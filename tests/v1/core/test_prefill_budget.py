@@ -7,6 +7,7 @@ import pytest
 
 from vllm_iluvatar.ilu_patch.general_patches import patch_prefill_budget as patch
 from vllm_iluvatar.v1.core.sched import prefill_supply as supply
+from vllm_iluvatar.v1.core.sched import prefill_supply_lmcache as supply_lmcache
 
 
 class Queue(list):
@@ -563,6 +564,16 @@ def test_connector_detection_nested_and_rebind():
     with_connector(sched, nested)
     plan_lmcache = supply.plan(sched, 4096)
     assert plan_lmcache is not None and plan_lmcache.isolate_waiting is True
+
+    # Write-only Decode LMCacheMPConnector inside MultiConnector MUST NOT
+    # activate prefill_supply_lmcache (BUG-004 isolation invariant).
+    wo_lmcache = LMCacheMPConnectorUpstream()
+    wo_lmcache._write_only = True
+    decode_multi = MultiConnector(OptNixlConnector(), wo_lmcache)
+    with_connector(sched, decode_multi)
+    assert supply_lmcache.has_lmcache_connector(sched) is False
+    plan_decode_wo = supply.plan(sched, 4096)
+    assert plan_decode_wo is not None and plan_decode_wo.isolate_waiting is False
 
 
 class _FakeBlocks:

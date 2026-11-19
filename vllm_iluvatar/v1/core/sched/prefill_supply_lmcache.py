@@ -96,8 +96,22 @@ def _short_work_limit(scheduler, budget: int) -> int:
     return short_chunks * budget
 
 
+def _is_async_lookup_lmcache(child) -> bool:
+    if not any(
+        cls.__name__ in _ASYNC_LOOKUP_CONNECTORS for cls in type(child).__mro__
+    ):
+        return False
+    # Write-only Decode staging connectors never submit LOOKUP/RETRIEVE and
+    # must never route Decode's DP scheduler into Prefill budget planning.
+    if getattr(child, "_write_only", False):
+        return False
+    if not getattr(child, "_lookup_enabled", True):
+        return False
+    return True
+
+
 def _find_lmcache_connector(scheduler):
-    """Return ``(top_connector, lmcache_child)`` if LMCache MP is present."""
+    """Return ``(top_connector, lmcache_child)`` if lookup-capable LMCache MP is present."""
     connector = getattr(scheduler, "connector", None)
     cached = scheduler.__dict__.get("_p_async_lookup_connector")
     if isinstance(cached, tuple) and len(cached) == 3 and cached[0] is connector:
@@ -110,9 +124,7 @@ def _find_lmcache_connector(scheduler):
         if child is None or id(child) in seen:
             continue
         seen.add(id(child))
-        if any(
-            cls.__name__ in _ASYNC_LOOKUP_CONNECTORS for cls in type(child).__mro__
-        ):
+        if _is_async_lookup_lmcache(child):
             lmc_child = child
             break
         children = (

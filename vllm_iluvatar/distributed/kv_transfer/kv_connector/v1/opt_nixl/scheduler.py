@@ -277,6 +277,7 @@ class NixlConnectorScheduler:
             "teardown_protocol_version": 1,
             "kv_group_infos": self.kv_group_infos,  # the p/d kv group must be the same
         }
+        self._refresh_kv_offload_node_info()
 
         # ---- transferring ----
         # Background thread for handling new handshake requests.
@@ -1023,6 +1024,15 @@ class NixlConnectorScheduler:
             logger.fatal("An exception occurred in the scheduler background thread")
             traceback.print_exc()
 
+    def _refresh_kv_offload_node_info(self) -> None:
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is None:
+            return
+        from ..ilu_nixl_common import update_kv_offload_node_info
+
+        server_addr = str(self.node_info.get("server_addr", _SERVER_ADDR))
+        update_kv_offload_node_info(self.node_info, vllm_config, server_addr)
+
     async def _proxy_connector(self, metadata: dict[int, KVConnectorHandshakeMetadata]):
         """
         TODO(gyf): add a zmq based to keep alive
@@ -1030,6 +1040,7 @@ class NixlConnectorScheduler:
         connect_failures = 0
         disconnect_failures = 0
         while not self._stop_event.is_set():
+            self._refresh_kv_offload_node_info()
             addr = _PROXY_ADDR.replace("tcp://", "")
             host, port = addr.rsplit(":", 1)
             keepalive_port = int(port) + 1

@@ -135,13 +135,22 @@ def plan(scheduler, budget):
             elif (
                 probes < 4
                 and st.key(request, budget, scheduler.prefix_replay_tokens) in st.seen
-                and not scheduler.kv_cache_manager.enable_kv_cache_events
             ):
-                # Read-only coverage probe. Do not retain block views or mutate
-                # num_computed_tokens. Normal admission revalidates after any
-                # running allocations, and decides whether host loading is needed.
+                # Read-only coverage probe. Do not retain block views, mutate
+                # num_computed_tokens, or emit cached-block KV events when
+                # enable_kv_cache_events is active.
+                mgr = scheduler.kv_cache_manager
+                lookup_ok = getattr(mgr, "prefix_cache_lookup_enabled", None)
+                if callable(lookup_ok) and not lookup_ok(request):
+                    continue
                 probes += 1
-                _, cached, _ = scheduler.kv_cache_manager.get_computed_blocks(request)
+                coordinator = getattr(mgr, "coordinator", None)
+                if mgr.enable_kv_cache_events and coordinator is not None:
+                    _, cached, _ = coordinator.find_longest_cache_hit(
+                        request.block_hashes, request.num_tokens - 1
+                    )
+                else:
+                    _, cached, _ = mgr.get_computed_blocks(request)
                 count = request.num_tokens - max(
                     0, cached - scheduler.prefix_replay_tokens
                 )

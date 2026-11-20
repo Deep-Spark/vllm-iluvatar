@@ -167,12 +167,14 @@ class ProxyRegistrationMixin:
             return ""
 
     def _proxy_node_info(self) -> dict[str, Any]:
+        from ..ilu_nixl_common import update_kv_offload_node_info
+
         parallel = self.vllm_config.parallel_config
         transfer_cfg = self.vllm_config.kv_transfer_config
         block_size = int(
             getattr(self, "registered_block_size", getattr(self, "block_size", 0)) or 0
         )
-        return {
+        node_info = {
             "server_addr": getattr(self, "_proxy_server_addr", "") or _server_addr(),
             "side_channel_addr": (f"{self.side_channel_host}:{self.side_channel_port}"),
             "pp_size": int(getattr(parallel, "pipeline_parallel_size", 1)),
@@ -185,6 +187,7 @@ class ProxyRegistrationMixin:
             # Required by vllm-router ``--opt-nixl-proxy`` registration check.
             "teardown_protocol_version": 1,
         }
+        return update_kv_offload_node_info(node_info, self.vllm_config)
 
     # --- keepalive ----------------------------------------------------- #
 

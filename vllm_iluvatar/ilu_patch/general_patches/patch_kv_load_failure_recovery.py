@@ -2,7 +2,7 @@
 """Recover failed KV loads from scheduler-side connector output.
 
 Corresponds to: vllm/v1/core/sched/scheduler.py
-Target   : Scheduler.update_from_output, Scheduler._update_from_kv_xfer_finished
+Target   : Scheduler.update_from_output and failed remote KV completion
 Baseline : v0.30.0rc0 (7ce3d3b074)
 Why      : community consumes ``failed_recving`` before
            ``_update_from_kv_xfer_finished`` calls
@@ -80,6 +80,24 @@ def patch_kv_xfer_finished_source(source: str) -> str:
 def _apply() -> None:
     from vllm.v1.core.sched import scheduler as sched_mod
     from vllm.v1.core.sched.scheduler import Scheduler
+
+    completion = Scheduler._update_waiting_for_remote_kv
+    if not getattr(completion, "_ilu_failed_prefill_reservation", False):
+        @wraps(completion)
+        def finish_remote_kv(self, request):
+            released = (
+                request.request_id in self.failed_recving_kv_req_ids
+                and request.num_computed_tokens == 0
+            )
+            result = completion(self, request)
+            if released:
+                # The SDK freed every block for this failed receive. Its next
+                # admission must compete for a fresh reservation.
+                self._inflight_prefills.discard(request)
+            return result
+
+        finish_remote_kv._ilu_failed_prefill_reservation = True
+        Scheduler._update_waiting_for_remote_kv = finish_remote_kv
 
     current = Scheduler.update_from_output
     if not getattr(current, "_ilu_kv_load_recovery_patched", False):

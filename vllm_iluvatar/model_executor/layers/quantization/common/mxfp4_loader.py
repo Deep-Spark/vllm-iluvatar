@@ -239,6 +239,13 @@ class Mxfp4ToIxMMFP4FP8Loader(Mxfp4WeightLoader):
         )
 
 
+class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
+    def convert_shard(self, weight, scale, target, target_scale):
+        from ixformer.inference import functions as ops
+
+        ops.pack_mxfp4_for_ixmm(weight, scale, target, target_scale)
+
+
 def make_mxfp4_loader(weight_spec, load_spec):
     # Match complete semantic contracts, not just a shared TN/NN spelling.
     if weight_spec.format_id == "ixinfer_w4a8_nn_v1" and load_spec.tp_size != 1:
@@ -262,8 +269,18 @@ def make_mxfp4_loader(weight_spec, load_spec):
             "ixmm_nn",
             MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
         ),
+        "ixmm_mxfp4fp8": (
+            Mxfp4ToIxMMMXFP4FP8Loader,
+            MoEWeightSpec(
+                "ixmm_mxfp4fp8",
+                "mxfp4fp8",
+                torch.uint8,
+                torch.uint8,
+                scale_group_size=32,
+            ),
+        ),
         "ixmm_fp4fp8": (
-            None,
+            Mxfp4ToIxMMFP4FP8Loader,
             MoEWeightSpec(
                 "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
             ),
@@ -272,7 +289,7 @@ def make_mxfp4_loader(weight_spec, load_spec):
     entry = contracts.get(weight_spec.format_id)
     if entry is None or entry[1] != weight_spec:
         raise ValueError(f"No MXFP4 loader for weight contract {weight_spec}")
-    weight_format, _ = entry
-    if weight_format is None:
-        return Mxfp4ToIxMMFP4FP8Loader(weight_spec, load_spec)
-    return Mxfp4ToW4A8Loader(weight_spec, load_spec, weight_format)
+    converter, _ = entry
+    if isinstance(converter, str):
+        return Mxfp4ToW4A8Loader(weight_spec, load_spec, converter)
+    return converter(weight_spec, load_spec)

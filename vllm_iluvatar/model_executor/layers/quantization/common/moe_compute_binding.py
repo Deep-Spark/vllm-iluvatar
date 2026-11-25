@@ -213,7 +213,7 @@ class MoEComputeBindingMixin:
         return FusedMoEMethodBase.maybe_make_prepare_finalize(self, routing_tables)
 
     def get_fused_moe_quant_config(self, layer):
-        if self._select_compute().name == "ixmm_fp4fp8":
+        if self._select_compute().name in ("ixmm_fp4fp8", "ixmm_mxfp4fp8"):
             return mxfp4_w4a8_moe_quant_config(
                 w1_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,

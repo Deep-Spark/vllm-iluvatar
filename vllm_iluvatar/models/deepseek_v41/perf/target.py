@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+from vllm_iluvatar.models.deepseek_v41.vl_model import (
+    DeepseekV4Aligner,
+    DeepseekV4ViT,
+    IluDeepseekV41VLForCausalLM,
+    VllmConfig,
+    WeightsMapper,
+    _make_vl_weights_mapper,
+    is_vit_use_data_parallel,
+    maybe_prefix,
+    nn,
+    torch,
+)
+
+
+class CQForCausalLM(IluDeepseekV41VLForCausalLM):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        nn.Module.__init__(self)
+        model_config = vllm_config.model_config
+        config = model_config.hf_config
+        self.config = config
+        self.multimodal_config = model_config.multimodal_config
+        assert self.multimodal_config is not None
+
+        # The tower is always built; _mark_tower_model stubs it out
+        # (StageMissingLayer, weights skipped) when the image limit is 0.
+        with (
+            self._mark_tower_model(vllm_config, {"image"}),
+            self._tower_on_first_pp_stage_only(vllm_config),
+        ):
+            self.use_data_parallel = is_vit_use_data_parallel(config.vision_n_heads)
+            self.vision = DeepseekV4ViT(config)
+            self.aligner = DeepseekV4Aligner(config)
+            self.image_start = nn.Parameter(
+                torch.empty(config.hidden_size, dtype=torch.float32)
+            )
+            self.image_end = nn.Parameter(
+                torch.empty(config.hidden_size, dtype=torch.float32)
+            )
+            self.image_newline = nn.Parameter(
+                torch.empty(config.hidden_size, dtype=torch.float32)
+            )
+            self.vision.to(dtype=model_config.dtype)
+            self.aligner.to(dtype=model_config.dtype)
+
+        with self._mark_language_model(vllm_config):
+            from .model import CQTextModel
+
+            self.language_model = CQTextModel(
+                vllm_config=vllm_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+            )
+        # ``load_weights`` resolves HF names into this wrapper's namespace up
+        # front, so the text model's own mapper must be a no-op: its suffix
+        # rules are not idempotent ("lm_head.weight".endswith("head.weight")
+        # would re-fire and produce "lm_lm_head.weight").
+        self.language_model.hf_to_vllm_mapper = WeightsMapper()
+        self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
+            self.language_model.make_empty_intermediate_tensors
+        )
+        self.hf_to_vllm_mapper = _make_vl_weights_mapper()
+
+    @staticmethod
+    def get_model_state_cls():
+        from .model_state import CQModelState
+
+        return CQModelState

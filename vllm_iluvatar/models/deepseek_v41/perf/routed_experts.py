@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CQ W4A8 routed experts for the V4.1 target and DSpark draft."""
+
+from functools import lru_cache
+from pathlib import Path
+
+import dsv41_kernels as kernels
+import torch
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+    _get_ilu_output_scale,
+)
+from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w4a8_nn import (
+    IluMxfp4ToW4A8NNMoEMethod,
+)
+
+logger = init_logger(__name__)
+
+
+@lru_cache
+def draft_ops():
+    torch.ops.load_library(
+        str(Path(kernels.__file__).with_name("libdraft_backbone.so"))
+    )
+    return torch.ops.dsv41_draft_opt
+
+
+def _nn_weight(panels):
+    """Restore the NN operand for a call that the panel GEMM cannot serve."""
+    return panels.transpose(1, 2).contiguous().flatten(2)
+
+
+class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
+    def apply_owner(self, layer, packet, mailbox, bank):
+        if self._runtime_context is not None:
+            self._runtime_context.assert_validation_complete()
+        return mailbox.routed(
+            packet,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            _get_ilu_output_scale(layer),
+            bank,
+        )
+
+    @torch.no_grad()
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        n = layer.local_num_experts
+        if (layer.top_k, layer.global_num_experts, n) not in (
+            (6, 384, 48),
+            (3, 128, 16),
+        ):
+            raise ValueError("V4.1 CQ expects 48 target or 16 draft experts per rank")
+        weight1, weight2 = layer.w13_weight, layer.w2_weight
+        for weight, scale, width in (
+            (weight1, layer.w13_weight_scale, 4608),
+            (weight2, layer.w2_weight_scale, 5120),
+        ):
+            if (
+                weight.requires_grad
+                or not weight.is_contiguous()
+                or not weight.is_cuda
+                or scale.device != weight.device
+                or scale.dtype != torch.float32
+                or scale.numel() != n * width
+                or not scale.is_contiguous()
+            ):
+                raise ValueError(
+                    "V4.1 CQ requires device NN weights and per-channel FP32 scales"
+                )
+        panels1 = kernels.pack_moe_w13_panels(weight1, allow_any_experts=True)
+        panels2 = kernels.pack_moe_w2(weight2, allow_any_experts=True)
+        # Preserve registered Parameter identities; keep one storage per operand.
+        weight1.data = panels1
+        weight2.data = panels2
+        start = layer.moe_config.ep_rank * n
+        logger.info(
+            "V4.1 CQ W4A8 panels ready: layer=%s ep_rank=%d experts=[%d,%d) converted=%d w13=%s w2=%s",
+            layer.layer_name,
+            layer.moe_config.ep_rank,
+            start,
+            start + n,
+            len(self._converted),
+            tuple(weight1.shape),
+            tuple(weight2.shape),
+        )
+
+    def _group_gemm(
+        self,
+        gemm_info,
+        act,
+        a_scale,
+        weight,
+        w_scales,
+        group_layout,
+        rows,
+        dtype,
+        output=None,
+    ):
+        if weight.ndim == 4:
+            if (
+                dtype == torch.bfloat16
+                and output is None
+                and rows <= (2**31 - 1) // (2 * gemm_info.get_pad_n())
+                and act.is_contiguous()
+                and a_scale.is_contiguous()
+                and group_layout.is_contiguous()
+                and act.data_ptr() % 64 == 0
+                and group_layout.data_ptr() % 8 == 0
+            ):
+                gemm = (
+                    kernels.moe_grouped_w13
+                    if gemm_info is self.gemm1_info
+                    else kernels.moe_grouped_w2
+                )
+                return gemm(
+                    act,
+                    a_scale.view(-1),
+                    group_layout,
+                    weight,
+                    w_scales.view(weight.shape[0], -1),
+                )
+            weight = _nn_weight(weight)
+        return super()._group_gemm(
+            gemm_info, act, a_scale, weight, w_scales, group_layout, rows, dtype, output
+        )
+
+    def _apply_group_gemm(self, layer, x, topk_weights, topk_ids, shared_experts_input):
+        packet, offset, dtype = self._unpack_input(x)
+        tokens = packet.shape[0]
+        # At 97/100 local draft rows the runner gathers the generic router
+        # packet. The normal route expansion uses its transmitted logits/IDs.
+        if not (
+            type(offset) is int
+            and offset == 5120
+            and dtype == torch.bfloat16
+            and packet.size(1) == 5184
+            and 0 < tokens <= 8192
+            and packet.data_ptr() % 16 == 0
+            and layer.swiglu_limit == 10
+            and layer.activation.value in ("silu", "swiglu")
+            and shared_experts_input is None
+            and topk_ids.dtype == torch.int32
+            and topk_weights.dtype == torch.float32
+            and topk_ids.shape == topk_weights.shape == (tokens, layer.top_k)
+            and topk_ids.device == topk_weights.device == packet.device
+        ):
+            return super()._apply_group_gemm(
+                layer,
+                x,
+                topk_weights.contiguous(),
+                topk_ids.contiguous(),
+                shared_experts_input,
+            )
+
+        n = layer.local_num_experts
+        start = layer.moe_config.ep_rank * n
+        if layer.top_k == 3:
+            return self._draft_packet(layer, packet, topk_weights, topk_ids, start)
+        act, scale, layout, offsets, mapping, weights, valid = kernels.prepare_moe(
+            packet, topk_ids, topk_weights, start, n
+        )
+        projected = self._group_gemm(
+            self.gemm1_info,
+            act,
+            scale,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layout,
+            act.size(0),
+            dtype,
+        )
+        act, scale = kernels.routed_swiglu_quant(projected, valid)
+        out = self._group_gemm(
+            self.gemm2_info,
+            act,
+            scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            layout,
+            act.size(0),
+            dtype,
+        )
+        return kernels.ep8_weighted_bf16(
+            out, offsets, mapping, weights, _get_ilu_output_scale(layer)
+        )
+
+    def _draft_packet(self, layer, packet, weights, ids, start):
+        ops = draft_ops()
+        tokens = packet.size(0)
+        rows = tokens * 3
+        n = layer.local_num_experts
+        expanded = packet.new_empty((rows, 5120))
+        scales = weights.new_empty(rows)
+        layout = ids.new_empty((n, 2))
+        offsets, mapping = ids.new_empty(tokens + 1), ids.new_empty(rows)
+        packed_weights, valid = weights.new_empty(rows), ids.new_empty(1)
+        header = (
+            ids.stride() == weights.stride() == (5184 // 4, 1)
+            and weights.data_ptr() == packet.data_ptr() + 5124
+            and ids.data_ptr() == packet.data_ptr() + 5148
+        )
+        ops.moe_prepare_16_top3(
+            None if header else ids.contiguous(),
+            None if header else weights.contiguous(),
+            packet,
+            expanded,
+            scales,
+            layout,
+            offsets,
+            mapping,
+            packed_weights,
+            valid,
+            ids.new_empty(tokens * 6) if header else None,
+            tokens,
+            5184,
+            start,
+            n,
+            header,
+        )
+        w13 = packet.new_empty((rows, 4608), dtype=torch.bfloat16)
+        ops.grouped_w13_16(
+            expanded,
+            scales,
+            layer.w13_weight,
+            layer.w13_weight_scale.view(n, 4608),
+            layout,
+            w13,
+            rows,
+            True,
+            -1,
+        )
+        intermediate = packet.new_empty((rows, 2304))
+        row_scales = weights.new_empty(rows)
+        ops.routed_swiglu_2304(w13, valid, intermediate, row_scales, rows, -1)
+        w2 = w13.new_empty((rows, 5120))
+        ops.grouped_w2_16(
+            intermediate,
+            row_scales,
+            layer.w2_weight,
+            layer.w2_weight_scale.view(n, 5120),
+            layout,
+            w2,
+            rows,
+            True,
+            -1,
+        )
+        out = w13.new_empty((tokens, 5120))
+        ops.weighted_reduce_bf16(
+            w2,
+            offsets,
+            mapping,
+            packed_weights,
+            None,
+            out,
+            tokens,
+            _get_ilu_output_scale(layer),
+        )
+        return out
+
+
+class CQRoutedExperts(RoutedExperts):
+    def _get_quant_method(self, prefix, quant_config, moe_config):
+        # Resolve and validate the configured loader before allocating weights.
+        base = super()._get_quant_method(prefix, quant_config, moe_config)
+        if type(base) is not IluMxfp4ToW4A8NNMoEMethod:
+            raise ValueError(
+                "V4.1 CQ routed experts require MXFP4 to W4A8 NN conversion"
+            )
+        return CQOnlineW4A8(
+            self,
+            runtime_context=base._runtime_context,
+            max_pending_shards=base.max_pending_shards,
+        )

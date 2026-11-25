@@ -130,6 +130,13 @@ def _register_models() -> None:
             if callable(hook):
                 hook()
 
+    from vllm import envs
+
+    if envs.VLLM_ILU_DSV41_PERF:
+        from vllm_iluvatar.models.deepseek_v41.perf import register_model
+
+        register_model()
+
 
 def _validate_oot_overrides() -> None:
     """Run the prefix-compatible signature check on our OOT subclasses.

@@ -1,0 +1,83 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41ForCausalLM
+from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
+from vllm_iluvatar.models.deepseek_v41.perf.model_state import (
+    CQModelState,
+    RejectionSampler,
+    Sampler,
+)
+
+
+def make_runner():
+    rejection = RejectionSampler.__new__(RejectionSampler)
+    rejection.use_block_verification = False
+    original = Mock(return_value="original")
+    original._cq_target_sampling = False
+    return SimpleNamespace(
+        sampler=Sampler.__new__(Sampler),
+        rejection_sampler=rejection,
+        adaptive_verification=None,
+        batch_sharder=None,
+        sample=original,
+    )
+
+
+def test_model_state_is_scoped_to_registered_class():
+    from vllm_iluvatar.models.deepseek_v41.perf.target import CQForCausalLM
+
+    assert CQForCausalLM.get_model_state_cls() is CQModelState
+    assert IluDeepseekV41ForCausalLM.get_model_state_cls() is IluDeepseekV41ModelState
+
+
+@pytest.mark.parametrize(
+    "requests,rows,fused",
+    [(1, 1, True), (16, 16, True), (17, 17, False), (3, 18, False)],
+)
+def test_instance_sampling(monkeypatch, requests, rows, fused):
+    module = pytest.importorskip("dsv41_kernels.target_greedy")
+    runner, other = make_runner(), make_runner()
+    original = runner.sample
+    get_handle = Mock()
+    attempt = Mock(return_value="specialized")
+    monkeypatch.setattr(module, "get_handle", get_handle)
+    monkeypatch.setattr(module, "try_sample_target_greedy", attempt)
+    state = CQModelState.__new__(CQModelState)
+    state.configure_cq_target_sampling(runner)
+    state.configure_cq_target_sampling(runner)
+    get_handle.assert_called_once()
+    batch = SimpleNamespace(num_reqs=requests, logits_indices=torch.arange(rows))
+    assert runner.sample(None, batch, None) == ("specialized" if fused else "original")
+    assert attempt.call_count == int(fused)
+    attempt.return_value = None
+    assert runner.sample(None, batch, "grammar") == "original"
+    original.assert_called_with(None, batch, "grammar")
+    assert other.sample(None, batch, None) == "original"
+
+
+@pytest.mark.parametrize(
+    "option", ["block", "watermark", "adaptive", "sharder", "projection"]
+)
+def test_alternative_sampling_stays_on_runner(option):
+    runner = make_runner()
+    if option == "block":
+        runner.rejection_sampler.use_block_verification = True
+    elif option == "watermark":
+
+        class CustomSampler(Sampler):
+            pass
+
+        runner.sampler = CustomSampler.__new__(CustomSampler)
+    elif option == "adaptive":
+        runner.adaptive_verification = object()
+    elif option == "sharder":
+        runner.batch_sharder = object()
+    else:
+        runner._ilu_dp_vocab_projection = object()
+    original = runner.sample
+    CQModelState.__new__(CQModelState).configure_cq_target_sampling(runner)
+    assert runner.sample is original

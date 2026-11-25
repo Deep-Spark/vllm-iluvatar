@@ -102,6 +102,8 @@ def select_four_bit_expert_compute(arch, mode, *, source):
     )
 
     modes = _EXPERT_MODES.get(arch, {})
+    if arch == "ivcore30" and source == "MXFP4":
+        modes = {**modes, "ixmm_mxfp4fp8": ("ixmm_mxfp4fp8", "mxfp4fp8")}
     if mode == "auto":
         mode = _EXPERT_DEFAULTS.get(arch)
     if not isinstance(mode, str) or mode not in modes:

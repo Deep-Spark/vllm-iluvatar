@@ -366,6 +366,41 @@ class TestKernelHandlesOwnDispatch:
 
 
 class TestForward:
+    @pytest.mark.parametrize("defer,tp", [(False, 1), (True, 1), (True, 2)])
+    def test_prequantized_expert_sum(self, defer, tp):
+        pytest.importorskip("dsv41_kernels")
+        from vllm_iluvatar.models.deepseek_v41.perf.moe import CQMoERunner
+
+        runner = _make_stub_runner()
+        runner.__class__ = CQMoERunner
+        runner.router = MagicMock()
+        runner.moe_config.tp_size = tp
+        runner.moe_config.is_sequence_parallel = False
+        runner.routed_input_transform = None
+        runner.routed_output_transform = None
+        shared = torch.full((2, 3), 3.0, dtype=torch.bfloat16)
+        routed = torch.full_like(shared, 7.0)
+        runner._maybe_pad_hidden_states = MagicMock(return_value=(shared, None, None))
+        runner._encode_layer_name = MagicMock(return_value="test")
+        runner._forward_entry = MagicMock(return_value=(shared, routed))
+        runner._maybe_reduce_shared_expert_output = lambda x: x
+        runner._maybe_apply_routed_scale_to_output = lambda s, r: (s, r)
+        runner._maybe_reduce_final_output = MagicMock(side_effect=lambda x, _: x)
+        runner._maybe_add_zero_expert_output = lambda x: x
+        module = "vllm_iluvatar.models.deepseek_v41.perf.moe"
+        with patch(module + ".get_tp_group", return_value=MagicMock(world_size=tp)):
+            result = runner.forward(
+                (shared.to(torch.int8), torch.ones(2, 1), shared),
+                shared,
+                return_uncombined_outputs=defer,
+            )
+        if defer and tp == 1:
+            assert result[0] is shared and result[1] is routed
+            runner._maybe_reduce_final_output.assert_not_called()
+        else:
+            torch.testing.assert_close(result, shared + routed)
+            runner._maybe_reduce_final_output.assert_called_once()
+
     def test_non_tuple_hidden_states_delegate_to_community_forward(self):
         runner = _make_stub_runner()
         hidden_states = torch.ones((2, 3))

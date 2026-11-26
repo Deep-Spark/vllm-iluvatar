@@ -53,6 +53,266 @@ _ASYNC_LOOKUP_CONNECTORS = frozenset(
 _MIN_SHORT_WORK_CHUNKS = 4
 _ASYNC_STEP_PENALTY_TOKENS = 1024
 _DEFAULT_ASYNC_LOAD_CAP_TOKENS = 131072
+_SCHEDULABLE_WAITING = ("WAITING", "PREEMPTED")
+
+
+def _is_preempted(request) -> bool:
+    status = getattr(getattr(request, "status", None), "name", None)
+    return status == "PREEMPTED" or int(getattr(request, "num_preemptions", 0) or 0) > 0
+
+
+def _sync_preemption_gen(request, st) -> None:
+    if st is None:
+        return
+    rid = getattr(request, "request_id", None)
+    if rid is None:
+        return
+    preempt_map = getattr(st, "preempt_gen", None)
+    if preempt_map is None:
+        preempt_map = {}
+        st.preempt_gen = preempt_map
+    raw_gen = int(getattr(request, "num_preemptions", 0) or 0)
+    status = getattr(getattr(request, "status", None), "name", None)
+    gen = raw_gen if raw_gen > 0 else (1 if status == "PREEMPTED" else 0)
+    prev = preempt_map.get(rid, 0)
+    if gen != prev:
+        preempt_map[rid] = gen
+        st.submitted.discard(rid)
+        st.resolved_hits.pop(rid, None)
+        st.local_hits.pop(rid, None)
+        st.ultra_ids.discard(rid)
+
+
+def _estimate_initial_alloc_blocks(
+    scheduler,
+    request,
+    *,
+    local_toks: int,
+    ext_toks: int,
+    is_async: bool,
+    step_new_tokens: int,
+    has_scheduled_reqs: bool,
+    co_scheduling: bool = False,
+) -> tuple[int, int] | None:
+    """Return ``(required_blocks, available_blocks)`` or ``None`` if pool unavailable."""
+    kvm = getattr(scheduler, "kv_cache_manager", None)
+    block_pool = getattr(kvm, "block_pool", None)
+    coordinator = getattr(kvm, "coordinator", None)
+    if block_pool is None or coordinator is None:
+        return None
+    get_free = getattr(block_pool, "get_num_free_blocks", None)
+    get_alloc = getattr(coordinator, "get_num_blocks_to_allocate", None)
+    if not callable(get_free) or not callable(get_alloc):
+        return None
+
+    empty_blocks_obj = getattr(kvm, "empty_kv_cache_blocks", None)
+    empty_block_list = getattr(empty_blocks_obj, "blocks", None)
+    if empty_block_list is None:
+        return None
+
+    max_model_len = int(getattr(scheduler, "max_model_len", request.num_tokens) or request.num_tokens)
+    num_local = int(getattr(request, "num_computed_tokens", 0) or 0) + max(0, int(local_toks))
+    num_ext = 0 if getattr(request, "num_computed_tokens", 0) else max(0, int(ext_toks))
+    total_computed = min(num_local + num_ext, max_model_len)
+
+    status_name = getattr(getattr(request, "status", None), "name", None)
+    watermark = (
+        int(getattr(kvm, "watermark_blocks", 0) or 0)
+        if has_scheduled_reqs and status_name in _SCHEDULABLE_WAITING
+        else 0
+    )
+    free_blocks = int(get_free())
+
+    short_limit = _short_work_limit(
+        scheduler, max(1, int(getattr(scheduler, "max_num_scheduled_tokens", 4096)))
+    )
+    cand_rem = max(0, min(int(request.num_tokens), max_model_len) - total_computed)
+    is_bounded_short = not is_async and cand_rem <= short_limit
+
+    reserved = 0
+    if is_async or co_scheduling:
+        inflight = getattr(scheduler, "_inflight_prefills", ())
+        inflight_fn = getattr(scheduler, "_inflight_prefill_reserved_blocks", None)
+        spec_fn = getattr(scheduler, "_spec_decode_step_blocks", None)
+        if callable(inflight_fn):
+            reserved += int(inflight_fn())
+            if request in inflight:
+                rem_fn = getattr(scheduler, "_request_remaining_blocks", None)
+                if callable(rem_fn):
+                    reserved = max(0, reserved - int(rem_fn(request)))
+        if callable(spec_fn):
+            reserved += int(spec_fn())
+        # Reserve remaining full-sequence growth of currently RUNNING prefills
+        # before admitting another long/async request so two 500k prefills cannot
+        # enter an 875k pool together and ping-pong preempt each other. Bounded
+        # <= short_limit fast-lane requests finish in 1–2 steps and free their
+        # KV blocks immediately, so reserve only the current step's long-prefill
+        # chunk growth for them.
+        if co_scheduling and scheduler.running:
+            if is_bounded_short:
+                step_budget = max(
+                    1, int(getattr(scheduler, "max_num_scheduled_tokens", 4096))
+                )
+                bsz = max(1, int(getattr(scheduler, "block_size", 64)))
+                for r in scheduler.running:
+                    r_step = min(_remaining(r), step_budget)
+                    reserved += (r_step + bsz - 1) // bsz
+            else:
+                rem_fn = getattr(scheduler, "_request_remaining_blocks", None)
+                if callable(rem_fn):
+                    for r in scheduler.running:
+                        reserved += int(rem_fn(r))
+                else:
+                    for r in scheduler.running:
+                        r_full = min(int(r.num_tokens), max_model_len)
+                        r_comp = int(getattr(r, "num_computed_tokens", 0) or 0)
+                        reserved += max(
+                            0,
+                            int(
+                                get_alloc(
+                                    request_id=r.request_id,
+                                    num_tokens=r_full,
+                                    new_computed_blocks=empty_block_list,
+                                    num_encoder_tokens=0,
+                                    total_computed_tokens=r_comp,
+                                    num_local_computed_tokens=r_comp,
+                                    num_tokens_main_model=r_full,
+                                    apply_admission_cap=True,
+                                )
+                            ),
+                        )
+
+    avail_blocks = free_blocks - reserved
+
+    # When co-scheduling alongside active running / in-flight / earlier-packed
+    # work (or when scheduler_reserve_full_isl is enabled), require the candidate's
+    # full-sequence peak KV footprint to fit in avail_blocks so two 500k requests
+    # never enter an 875k pool together and ping-pong preempt each other.
+    check_full_peak = co_scheduling or (
+        not is_async and bool(getattr(scheduler, "scheduler_reserve_full_isl", False))
+    )
+    if check_full_peak:
+        full_tokens = min(int(request.num_tokens), max_model_len)
+        full_blocks = int(
+            get_alloc(
+                request_id=request.request_id,
+                num_tokens=full_tokens,
+                new_computed_blocks=empty_block_list,
+                num_encoder_tokens=0,
+                total_computed_tokens=total_computed,
+                num_local_computed_tokens=num_local,
+                num_tokens_main_model=full_tokens,
+                apply_admission_cap=True,
+            )
+        )
+        if co_scheduling or full_blocks + watermark > avail_blocks:
+            return full_blocks + watermark, avail_blocks
+
+    lookahead = (
+        0
+        if is_async
+        else int(getattr(scheduler, "num_lookahead_tokens", 0) or 0)
+    )
+    new_toks = 0 if is_async else max(1, int(step_new_tokens))
+    num_tokens_main = total_computed + new_toks
+    num_tokens_slot = min(num_tokens_main + lookahead, max_model_len)
+
+    num_blocks = int(
+        get_alloc(
+            request_id=request.request_id,
+            num_tokens=num_tokens_slot,
+            new_computed_blocks=empty_block_list,
+            num_encoder_tokens=0,
+            total_computed_tokens=total_computed,
+            num_local_computed_tokens=num_local,
+            num_tokens_main_model=num_tokens_main,
+            apply_admission_cap=False,
+        )
+    )
+    return num_blocks + watermark, avail_blocks
+
+
+def _fits_kv_budget(
+    scheduler,
+    request,
+    *,
+    local_toks: int,
+    ext_toks: int,
+    is_async: bool,
+    step_new_tokens: int,
+    has_scheduled_reqs: bool,
+    sim_used_blocks: int = 0,
+    co_scheduling: bool | None = None,
+) -> tuple[bool, int]:
+    """Return ``(fits, blocks_consumed_by_this_step)``."""
+    if co_scheduling is None:
+        inflight = getattr(scheduler, "_inflight_prefills", ())
+        has_other_inflight = any(r is not request for r in inflight)
+        co_scheduling = (
+            bool(scheduler.running) or has_other_inflight or sim_used_blocks > 0
+        )
+    est = _estimate_initial_alloc_blocks(
+        scheduler,
+        request,
+        local_toks=local_toks,
+        ext_toks=ext_toks,
+        is_async=is_async,
+        step_new_tokens=step_new_tokens,
+        has_scheduled_reqs=has_scheduled_reqs,
+        co_scheduling=co_scheduling,
+    )
+    if est is None:
+        return True, 0
+    req_blocks, avail_blocks = est
+    if req_blocks + sim_used_blocks > avail_blocks:
+        return False, req_blocks
+    # Watermark is per-check headroom, not consumed from the pool; subtract it
+    # when tracking cumulative blocks claimed by earlier candidates in the step.
+    kvm = getattr(scheduler, "kv_cache_manager", None)
+    status_name = getattr(getattr(request, "status", None), "name", None)
+    wm = (
+        int(getattr(kvm, "watermark_blocks", 0) or 0)
+        if has_scheduled_reqs and status_name in _SCHEDULABLE_WAITING
+        else 0
+    )
+    # When packing multiple requests in one step, reserve this candidate's full
+    # peak blocks in sim_used_blocks so subsequent candidates in the same step
+    # see the true peak commitment even when this first candidate entered while
+    # the engine was idle (co_scheduling == False).
+    if not co_scheduling:
+        max_model_len = int(
+            getattr(scheduler, "max_model_len", request.num_tokens)
+            or request.num_tokens
+        )
+        full_tokens = min(int(request.num_tokens), max_model_len)
+        num_local = int(getattr(request, "num_computed_tokens", 0) or 0) + max(
+            0, int(local_toks)
+        )
+        num_ext = (
+            0
+            if getattr(request, "num_computed_tokens", 0)
+            else max(0, int(ext_toks))
+        )
+        total_computed = min(num_local + num_ext, max_model_len)
+        coordinator = getattr(kvm, "coordinator", None)
+        get_alloc = getattr(coordinator, "get_num_blocks_to_allocate", None)
+        empty_blocks_obj = getattr(kvm, "empty_kv_cache_blocks", None)
+        empty_block_list = getattr(empty_blocks_obj, "blocks", None)
+        if callable(get_alloc) and empty_block_list is not None:
+            peak_blocks = int(
+                get_alloc(
+                    request_id=request.request_id,
+                    num_tokens=full_tokens,
+                    new_computed_blocks=empty_block_list,
+                    num_encoder_tokens=0,
+                    total_computed_tokens=total_computed,
+                    num_local_computed_tokens=num_local,
+                    num_tokens_main_model=full_tokens,
+                    apply_admission_cap=True,
+                )
+            )
+            return True, max(0, req_blocks - wm, peak_blocks)
+    return True, max(0, req_blocks - wm)
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -143,6 +403,44 @@ def has_lmcache_connector(scheduler) -> bool:
     return top is not None
 
 
+def _find_nixl_producer(scheduler):
+    """Return producer child connector implementing ``has_consumer_destination``."""
+    connector = getattr(scheduler, "connector", None)
+    cached = scheduler.__dict__.get("_p_nixl_producer_connector")
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is connector:
+        return cached[1]
+    seen = set()
+    stack = [connector]
+    nixl_child = None
+    while stack:
+        child = stack.pop()
+        if child is None or id(child) in seen:
+            continue
+        seen.add(id(child))
+        if callable(getattr(child, "has_consumer_destination", None)) and callable(
+            getattr(child, "consumer_remote_engine_id", None)
+        ):
+            nixl_child = child
+            break
+        children = (
+            getattr(child, "sub_connectors", None)
+            or getattr(child, "_connectors", None)
+        )
+        if children:
+            stack.extend(children)
+    scheduler.__dict__["_p_nixl_producer_connector"] = (connector, nixl_child)
+    return nixl_child
+
+
+def _consumer_dest_info(nixl_child, request) -> tuple[str | None, bool]:
+    if nixl_child is None:
+        return None, True
+    remote_id = nixl_child.consumer_remote_engine_id(request)
+    if remote_id is None:
+        return None, True
+    return remote_id, bool(nixl_child.has_consumer_destination(request))
+
+
 class LMCacheBudgetPlan:
     def __init__(
         self,
@@ -167,6 +465,10 @@ class LMCacheBudgetPlan:
         async_cap_max: int = 1,
         async_cap_idle_max: int = 2,
         active_large_dma_ids: set[str] | None = None,
+        nixl_child=None,
+        ready_dest_waiting_exists: bool = False,
+        ready_dest_engines: set[str] | None = None,
+        unjoined_active_count: int = 0,
     ):
         self.budget_split = bool(budget_split)
         self.short_ids = set(short_ids)
@@ -197,7 +499,22 @@ class LMCacheBudgetPlan:
         self.async_cap_max = int(async_cap_max)
         self.async_cap_idle_max = int(async_cap_idle_max)
         self.active_large_dma_ids = set(active_large_dma_ids or ())
+        self.nixl_child = nixl_child
+        self.ready_dest_waiting_exists = bool(ready_dest_waiting_exists)
+        self.ready_dest_engines = set(ready_dest_engines or ())
+        self.unjoined_active_count = int(unjoined_active_count)
+        self.sim_used_blocks = 0
         self._last_reject_reason: str | None = None
+
+    def _consumer_dest_blocked(self, request) -> bool:
+        remote_id, has_dest = _consumer_dest_info(self.nixl_child, request)
+        if has_dest or remote_id is None:
+            return False
+        if self.ready_dest_waiting_exists or remote_id in self.ready_dest_engines:
+            return True
+        if self.unjoined_active_count >= 1:
+            return True
+        return False
 
     def has_pending_async_init(self) -> bool:
         return bool(self.async_init_ids)
@@ -322,6 +639,23 @@ class LMCacheBudgetPlan:
         # Never block a request that already holds in-flight reserved KV blocks.
         inflight = getattr(scheduler, "_inflight_prefills", ())
         if request not in inflight:
+            # 0. Cross-engine PD consumer destination gate:
+            # Never admit an unjoined request (Decode DP has not yet allocated
+            # destination blocks) ahead of any destination-ready request or while
+            # another unjoined request is already active/pending send.
+            if self._consumer_dest_blocked(request):
+                if self.st is not None:
+                    self.st.dest_wait_skips += 1
+                if self.ordered_queue and self.ordered_queue[0] == rid:
+                    self.ordered_queue.popleft()
+                if self._promoted_queue and self._promoted_queue[0] == rid:
+                    self._promoted_queue.popleft()
+                    self.promoted_waiting_id = (
+                        self._promoted_queue[0] if self._promoted_queue else None
+                    )
+                self._last_reject_reason = "no_consumer_dest"
+                return False
+
             # 1. Strategy B1: ultra-long compute concurrency cap.
             if self.cap_tokens > 0:
                 rem = max(0, request.num_tokens - num_computed_tokens)
@@ -352,6 +686,64 @@ class LMCacheBudgetPlan:
                         self._last_reject_reason = "b_async_cap"
                         return False
 
+            # 3. Co-scheduling peak HBM fit & preemption recovery HOL bypass:
+            # When active running / in-flight / earlier-admitted requests already
+            # occupy the engine, enforce exact full-sequence peak KV fit using the
+            # true num_computed_tokens discovered by schedule() (preventing e.g.
+            # a 508k APC-hit request from co-scheduling with a 502k request in an
+            # 875k pool and ping-pong preempting). When idle, still defer an
+            # oversized head if a fitting recovery request is waiting behind it.
+            co_sched_now = (
+                bool(scheduler.running)
+                or any(r is not request for r in inflight)
+                or self.sim_used_blocks > 0
+            )
+            if co_sched_now or (
+                not self.isolate_waiting and self._current_target(scheduler) is None
+            ):
+                loc_now = (
+                    self.st.local_hits.get(rid, 0)
+                    if (self.st is not None and not request.num_computed_tokens)
+                    else 0
+                )
+                if not request.num_computed_tokens and not load_kv_async:
+                    # Synchronous admission: all num_computed_tokens are local APC
+                    # (or synchronous external) tokens already known to schedule().
+                    loc_now = max(loc_now, int(num_computed_tokens))
+                ext_now = (
+                    max(0, num_computed_tokens - loc_now)
+                    if (not request.num_computed_tokens and load_kv_async)
+                    else 0
+                )
+                rem_now = max(1, request.num_tokens - num_computed_tokens)
+                step_cap = self.short_budget if rid in self.short_ids else self.long_budget
+                fits_now, _ = _fits_kv_budget(
+                    scheduler,
+                    request,
+                    local_toks=loc_now,
+                    ext_toks=ext_now,
+                    is_async=load_kv_async,
+                    step_new_tokens=min(rem_now, max(1, step_cap)),
+                    has_scheduled_reqs=bool(scheduler.running),
+                    sim_used_blocks=self.sim_used_blocks,
+                    co_scheduling=co_sched_now,
+                )
+                if not fits_now:
+                    if co_sched_now or self._has_fitting_recovery_behind(
+                        scheduler, rid
+                    ):
+                        if self.ordered_queue and self.ordered_queue[0] == rid:
+                            self.ordered_queue.popleft()
+                        if self._promoted_queue and self._promoted_queue[0] == rid:
+                            self._promoted_queue.popleft()
+                            self.promoted_waiting_id = (
+                                self._promoted_queue[0]
+                                if self._promoted_queue
+                                else None
+                            )
+                        self._last_reject_reason = "kv_fit"
+                        return False
+
         return True
 
     def on_admit_waiting(
@@ -380,6 +772,96 @@ class LMCacheBudgetPlan:
             loc = self.st.local_hits.get(rid, 0) if self.st is not None else 0
             if max(0, num_computed_tokens - loc) >= self.async_cap_tokens:
                 self.active_large_dma_ids.add(rid)
+        remote_id, has_dest = _consumer_dest_info(self.nixl_child, request)
+        if remote_id is not None and not has_dest:
+            self.unjoined_active_count += 1
+        # Track peak KV blocks of synchronous admissions in this step (async loads
+        # enter _inflight_prefills immediately inside scheduler.schedule()).
+        if not load_kv_async:
+            loc_admit = (
+                max(
+                    self.st.local_hits.get(rid, 0) if self.st is not None else 0,
+                    int(num_computed_tokens),
+                )
+                if not request.num_computed_tokens
+                else 0
+            )
+            _, used_blk = _fits_kv_budget(
+                scheduler,
+                request,
+                local_toks=loc_admit,
+                ext_toks=0,
+                is_async=False,
+                step_new_tokens=max(1, request.num_tokens - num_computed_tokens),
+                has_scheduled_reqs=bool(scheduler.running),
+                sim_used_blocks=self.sim_used_blocks,
+            )
+            self.sim_used_blocks += used_blk
+
+    def _has_fitting_recovery_behind(self, scheduler, rid: str) -> bool:
+        inflight = getattr(scheduler, "_inflight_prefills", ())
+        done = getattr(scheduler, "finished_recving_kv_req_ids", ())
+        replay = getattr(scheduler, "prefix_replay_tokens", 0)
+        for q in (scheduler.skipped_waiting, scheduler.waiting):
+            for other in q:
+                if other.request_id == rid:
+                    continue
+                st_name = other.status.name
+                if st_name == "WAITING_FOR_REMOTE_KVS" and other.request_id in done:
+                    return True
+                if st_name not in _SCHEDULABLE_WAITING:
+                    continue
+                if other in inflight:
+                    return True
+                if not _is_preempted(other):
+                    continue
+                eff_ok = (
+                    self.cap_tokens <= 0
+                    or self._quick_eff_rem(scheduler, other) < self.cap_tokens
+                    or (
+                        self._effective_cap() is not None
+                        and len(self.active_ultra_ids) < self._effective_cap()
+                    )
+                )
+                async_ok = (
+                    self.async_cap_tokens <= 0
+                    or self._quick_async_load(other) < self.async_cap_tokens
+                    or (
+                        self._effective_async_cap() is not None
+                        and len(self.active_large_dma_ids)
+                        < self._effective_async_cap()
+                    )
+                )
+                if not (eff_ok and async_ok):
+                    continue
+                if other.num_computed_tokens:
+                    o_loc, o_ext, o_async = 0, 0, False
+                    o_rem = _remaining(other)
+                else:
+                    if self.st is None or other.request_id not in self.st.resolved_hits:
+                        continue
+                    o_loc = self.st.local_hits.get(other.request_id, 0)
+                    o_tot = self.st.resolved_hits[other.request_id]
+                    o_ext = max(0, o_tot - o_loc)
+                    o_async = bool(o_ext > 0 and o_tot > replay)
+                    best = max(o_loc, o_tot)
+                    o_rem = (
+                        max(1, other.num_tokens - max(0, best - replay))
+                        if best > 0
+                        else other.num_tokens
+                    )
+                fits, _ = _fits_kv_budget(
+                    scheduler,
+                    other,
+                    local_toks=o_loc,
+                    ext_toks=o_ext if o_async else 0,
+                    is_async=o_async,
+                    step_new_tokens=min(max(1, o_rem), self.long_budget),
+                    has_scheduled_reqs=bool(scheduler.running),
+                )
+                if fits:
+                    return True
+        return False
 
     def should_skip_waiting(self, scheduler, rid: str) -> bool:
         # 1. Promoted short / async-init targets in Regime 1.
@@ -411,7 +893,76 @@ class LMCacheBudgetPlan:
             ):
                 return True
 
-        # 4. Strategy B rejected an ultra-long compute or large async-load candidate:
+        # 4. KV-fit HOL bypass: skip an oversized candidate if a fitting recovery
+        #    request (or any fitting smaller request when co-scheduling) is behind it.
+        if self._last_reject_reason == "kv_fit" and not self.isolate_waiting:
+            if self._has_fitting_recovery_behind(scheduler, rid):
+                return True
+            inflight = getattr(scheduler, "_inflight_prefills", ())
+            co_sched_now = (
+                bool(scheduler.running)
+                or bool(inflight)
+                or self.sim_used_blocks > 0
+            )
+            if co_sched_now:
+                replay = getattr(scheduler, "prefix_replay_tokens", 0)
+                for q in (scheduler.skipped_waiting, scheduler.waiting):
+                    for other in q:
+                        if other.request_id == rid:
+                            continue
+                        if other.status.name not in _SCHEDULABLE_WAITING:
+                            continue
+                        if self._consumer_dest_blocked(other):
+                            continue
+                        if other.num_computed_tokens:
+                            o_loc, o_ext, o_async = 0, 0, False
+                            o_rem = _remaining(other)
+                        elif (
+                            self.st is not None
+                            and other.request_id in self.st.resolved_hits
+                        ):
+                            o_loc = self.st.local_hits.get(other.request_id, 0)
+                            o_tot = self.st.resolved_hits[other.request_id]
+                            o_ext = max(0, o_tot - o_loc)
+                            o_async = bool(o_ext > 0 and o_tot > replay)
+                            best = max(o_loc, o_tot)
+                            o_rem = (
+                                max(1, other.num_tokens - max(0, best - replay))
+                                if best > 0
+                                else other.num_tokens
+                            )
+                        else:
+                            o_loc, o_ext, o_async = 0, 0, False
+                            o_rem = other.num_tokens
+                        fits, _ = _fits_kv_budget(
+                            scheduler,
+                            other,
+                            local_toks=o_loc,
+                            ext_toks=o_ext if o_async else 0,
+                            is_async=o_async,
+                            step_new_tokens=min(max(1, o_rem), self.long_budget),
+                            has_scheduled_reqs=bool(scheduler.running),
+                            sim_used_blocks=self.sim_used_blocks,
+                            co_scheduling=True,
+                        )
+                        if fits:
+                            return True
+            return False
+
+        # 5. Cross-engine PD consumer destination gate: skip an unjoined candidate
+        #    if a destination-ready or non-blocked candidate is waiting behind it.
+        if self._last_reject_reason == "no_consumer_dest" and not self.isolate_waiting:
+            for q in (scheduler.skipped_waiting, scheduler.waiting):
+                for other in q:
+                    if other.request_id == rid:
+                        continue
+                    if other.status.name not in _SCHEDULABLE_WAITING:
+                        continue
+                    if not self._consumer_dest_blocked(other):
+                        return True
+            return False
+
+        # 6. Strategy B rejected an ultra-long compute or large async-load candidate:
         #    skip it if there is an eligible request behind it to try.
         if (
             self._last_reject_reason in ("b_cap", "b_async_cap")
@@ -465,9 +1016,28 @@ def _lookup_hit(scheduler, connector, request, st=None):
 
 def _passive_adapter_hit(lmc_child, rid: str, st) -> int | None:
     """Read an in-flight LMCache lookup result without mutating tracker state."""
-    if rid in st.resolved_hits:
-        return st.resolved_hits[rid]
     adapter = getattr(lmc_child, "scheduler_adapter", None)
+    if rid in st.resolved_hits:
+        cached_hit = st.resolved_hits[rid]
+        if cached_hit > 0 and adapter is not None:
+            exp_fn = getattr(adapter, "lookup_read_lease_expired", None)
+            lookups = getattr(adapter, "_lookups", None)
+            if callable(exp_fn) and exp_fn(rid) is True:
+                st.resolved_hits.pop(rid, None)
+                st.submitted.discard(rid)
+                return None
+            if isinstance(lookups, dict) and rid not in lookups:
+                # Lookup was abandoned/retired before admission; re-evaluate cleanly.
+                trackers = getattr(lmc_child, "request_trackers", None)
+                tr = trackers.get(rid) if isinstance(trackers, dict) else None
+                st_name = getattr(getattr(tr, "state", None), "name", None)
+                if st_name == "BYPASS_LMCACHE":
+                    st.resolved_hits[rid] = st.local_hits.get(rid, 0)
+                    return st.resolved_hits[rid]
+                st.resolved_hits.pop(rid, None)
+                st.submitted.discard(rid)
+                return None
+        return cached_hit
     lookups = getattr(adapter, "_lookups", None)
     if not isinstance(lookups, dict) or rid not in lookups:
         return None
@@ -500,13 +1070,18 @@ def _priority_key(
     now: float,
     starve_sec: float,
     aging_rate: float,
-) -> tuple[int, float, int, float, str]:
+    *,
+    has_dest: bool = True,
+) -> tuple[int, int, float, int, float, str]:
     """Compute tier-aware short-first priority key with smooth aging & FCFS bailout.
 
-    - ``tier == 0`` (waited >= ``starve_sec``): ordered strictly oldest-first by
-      ``arrival_time`` so aged ultra-long requests cannot be jumped anymore by
-      younger aged medium requests under heavy steady-state queues.
-    - ``tier == 1`` (normal): ordered by ``max(0, sched_cost - aging_rate * wait_sec)``,
+    - ``tier == -1`` (preempted recovery): ordered by consumer-destination
+      readiness first, then oldest-first by ``arrival_time`` so requests that
+      already pre-allocated Decode DP KV blocks resume first.
+    - ``tier == 0`` (waited >= ``starve_sec``): ordered by consumer-destination
+      readiness first, then strictly oldest-first by ``arrival_time``.
+    - ``tier == 1`` (normal, destination ready) / ``tier == 2`` (normal, awaiting
+      Decode destination blocks): ordered by ``max(0, sched_cost - aging_rate * wait_sec)``,
       breaking ties in favor of locally ready work (``is_async_load=0``) before
       async DMA loads (``is_async_load=1``), then ``arrival_time``.
     """
@@ -518,10 +1093,14 @@ def _priority_key(
         arr = float(raw_arr)
     wait_sec = max(0.0, now - arr)
     async_flag = 1 if is_async_load else 0
+    dest_wait_flag = 0 if has_dest else 1
+    if _is_preempted(request):
+        return (-1, dest_wait_flag, arr, async_flag, sched_cost, rid_str)
     if starve_sec > 0.0 and wait_sec >= starve_sec:
-        return (0, arr, async_flag, sched_cost, rid_str)
+        return (0, dest_wait_flag, arr, async_flag, sched_cost, rid_str)
     aged_score = max(0.0, sched_cost - aging_rate * wait_sec)
-    return (1, aged_score, async_flag, arr, rid_str)
+    tier = 1 if has_dest else 2
+    return (tier, dest_wait_flag, aged_score, async_flag, arr, rid_str)
 
 
 def _submit_lookups(
@@ -536,18 +1115,20 @@ def _submit_lookups(
 ) -> dict[str, int | None]:
     """Submit the connector lookup of waiting requests before they are visited."""
     probed: dict[str, int | None] = {}
+    waiting = [*scheduler.skipped_waiting, *scheduler.waiting]
+    for r in waiting:
+        _sync_preemption_gen(r, st)
     limit = _env_int("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", 0)
     if limit <= 0 or connector is None:
         return probed
     if scheduler.kv_cache_manager.enable_kv_cache_events:
         return probed
-    waiting = [*scheduler.skipped_waiting, *scheduler.waiting]
     st.submitted.intersection_update(r.request_id for r in waiting)
     eligible = [
         r
         for r in waiting
         if r.request_id not in st.submitted
-        and r.status.name == "WAITING"
+        and r.status.name in _SCHEDULABLE_WAITING
         and not r.num_computed_tokens
         and not r.has_encoder_inputs
     ]
@@ -569,23 +1150,57 @@ def _select_candidate(scheduler, connector, st, candidates, probed):
         return candidates[0]
     track_submitted = _env_int("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", 0) > 0
     limit = max(1, _lookup_ahead())
+    replay = getattr(scheduler, "prefix_replay_tokens", 0)
+    short_budget_cap = max(1, getattr(scheduler, "max_num_scheduled_tokens", 4096) // 2)
     for candidate in candidates[:limit]:
         request = candidate[-1]
         if request.num_computed_tokens or getattr(
             request, "skip_reading_prefix_cache", False
         ):
-            return candidate
+            fits, _ = _fits_kv_budget(
+                scheduler,
+                request,
+                local_toks=0,
+                ext_toks=0,
+                is_async=False,
+                step_new_tokens=min(max(1, _remaining(request)), short_budget_cap),
+                has_scheduled_reqs=True,
+            )
+            if fits:
+                return candidate
+            continue
         rid = request.request_id
         if rid in probed:
             hit = probed[rid]
         elif rid in st.resolved_hits:
-            hit = st.resolved_hits[rid]
+            hit = max(0, st.resolved_hits[rid] - st.local_hits.get(rid, 0))
         else:
             if track_submitted:
                 st.submitted.add(rid)
             hit = _lookup_hit(scheduler, connector, request, st)
         if hit is not None:
-            return candidate
+            loc = st.local_hits.get(rid, 0)
+            tot = st.resolved_hits.get(rid, loc + hit)
+            raw_a = max(0, tot - loc)
+            is_async = bool(raw_a > 0 and tot > replay)
+            c_rem = (
+                max(1, request.num_tokens - max(0, max(loc, tot) - replay))
+                if max(loc, tot) > 0
+                else request.num_tokens
+            )
+            if c_rem > _short_work_limit(scheduler, max(1, getattr(scheduler, "max_num_scheduled_tokens", 4096))):
+                continue
+            fits, _ = _fits_kv_budget(
+                scheduler,
+                request,
+                local_toks=loc,
+                ext_toks=raw_a if is_async else 0,
+                is_async=is_async,
+                step_new_tokens=min(max(1, c_rem), short_budget_cap),
+                has_scheduled_reqs=True,
+            )
+            if fits:
+                return candidate
     return None
 
 
@@ -611,10 +1226,15 @@ def _prune_state(scheduler, st) -> None:
     if st.first_seen:
         for k in [k for k in st.first_seen if k not in active_rids]:
             st.first_seen.pop(k, None)
+    preempt_map = getattr(st, "preempt_gen", None)
+    if preempt_map:
+        for k in [k for k in preempt_map if k not in active_rids]:
+            preempt_map.pop(k, None)
 
 
 def _baseline_plan(scheduler, connector, budget: int, st):
     """Exact 0130d65b LMCache behavior when both Strategy A and Strategy B are off."""
+    _prune_state(scheduler, st)
     probed = _submit_lookups(scheduler, connector, st)
     short_limit = _short_work_limit(scheduler, budget)
     short = {
@@ -632,6 +1252,7 @@ def _baseline_plan(scheduler, connector, budget: int, st):
         for n, request in enumerate(list(queue)):
             if n >= 64:
                 break
+            _sync_preemption_gen(request, st)
             status = request.status.name
             if (
                 status == "WAITING_FOR_REMOTE_KVS"
@@ -639,7 +1260,7 @@ def _baseline_plan(scheduler, connector, budget: int, st):
             ):
                 scheduler._try_promote_blocked_waiting_request(request)
                 status = request.status.name
-            if status != "WAITING" or request.has_encoder_inputs:
+            if status not in _SCHEDULABLE_WAITING or request.has_encoder_inputs:
                 continue
             if request.num_computed_tokens:
                 count = _remaining(request)
@@ -829,6 +1450,26 @@ def plan(scheduler, budget: int, st):
             for r in scheduler.running
         )
 
+    nixl_child = _find_nixl_producer(scheduler)
+    unjoined_active_count = 0
+    ready_dest_engines: set[str] = set()
+    ready_dest_waiting_exists = False
+    if nixl_child is not None:
+        unjoined_fn = getattr(nixl_child, "unjoined_inflight_send_count", None)
+        if callable(unjoined_fn):
+            unjoined_active_count += int(unjoined_fn())
+        seen_active: set[str] = set()
+        for r in (*scheduler.running, *inflight):
+            if r.request_id in seen_active:
+                continue
+            seen_active.add(r.request_id)
+            rem_id, h_dest = _consumer_dest_info(nixl_child, r)
+            if rem_id is not None:
+                if h_dest:
+                    ready_dest_engines.add(rem_id)
+                else:
+                    unjoined_active_count += 1
+
     # Scan waiting queues and inspect candidates.
     scanned = []
     probes = 0
@@ -837,8 +1478,13 @@ def plan(scheduler, budget: int, st):
         for n, request in enumerate(list(queue)):
             if n >= 128:
                 break
+            _sync_preemption_gen(request, st)
             status = request.status.name
-            if status != "WAITING" or request.has_encoder_inputs:
+            if status not in _SCHEDULABLE_WAITING or request.has_encoder_inputs:
+                if status == "WAITING_FOR_REMOTE_KVS" and nixl_child is not None:
+                    rem_id_w, h_dest_w = _consumer_dest_info(nixl_child, request)
+                    if rem_id_w is not None and h_dest_w:
+                        ready_dest_engines.add(rem_id_w)
                 if (
                     cap_tokens > 0
                     and not has_short_pressure
@@ -848,6 +1494,11 @@ def plan(scheduler, budget: int, st):
                 ):
                     has_short_pressure = True
                 continue
+
+            rem_id, has_dest = _consumer_dest_info(nixl_child, request)
+            if rem_id is not None and has_dest:
+                ready_dest_waiting_exists = True
+                ready_dest_engines.add(rem_id)
 
             compute_rem, async_load_toks, resolved_hint, async_hint, probes = (
                 _estimate_candidate(
@@ -870,7 +1521,14 @@ def plan(scheduler, budget: int, st):
                 async_weight if short_first else 0.0,
             )
             pkey = _priority_key(
-                cost, async_hint, request, st, now, starve_sec, aging_rate
+                cost,
+                async_hint,
+                request,
+                st,
+                now,
+                starve_sec,
+                aging_rate,
+                has_dest=has_dest,
             )
             scanned.append(
                 (
@@ -899,6 +1557,16 @@ def plan(scheduler, budget: int, st):
             if async_cap_idle_max > 0:
                 eff_async_cap = async_cap_idle_max
 
+    def _allowed_by_dest(request, cur_unjoined: int) -> bool:
+        rem_id, h_dest = _consumer_dest_info(nixl_child, request)
+        if h_dest or rem_id is None:
+            return True
+        if ready_dest_waiting_exists or rem_id in ready_dest_engines:
+            return False
+        if cur_unjoined >= 1:
+            return False
+        return True
+
     def _allowed_by_b(
         request, compute_rem: int, async_load_toks: int, cur_ultra: int, cur_dma: int
     ) -> bool:
@@ -915,23 +1583,38 @@ def plan(scheduler, budget: int, st):
             return False
         return True
 
-    def _resolve_one_lane_candidate(candidates, cur_ultra: int, cur_dma: int):
-        """Resolve at most LOOKUP_AHEAD candidates and return the first B-eligible one."""
+    def _resolve_one_lane_candidate(
+        candidates, cur_ultra: int, cur_dma: int, sim_used_blocks: int = 0
+    ):
+        """Resolve at most LOOKUP_AHEAD candidates and return the first B-eligible & fitting one."""
         if not candidates:
             return None
         candidates.sort(key=lambda x: x[0])
         if connector is None or scheduler.kv_cache_manager.enable_kv_cache_events:
-            return candidates[0]
+            c0 = candidates[0]
+            return (*c0, 0)
         track_sub = _env_int("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", 0) > 0
         limit = max(1, _lookup_ahead())
         replay = getattr(scheduler, "prefix_replay_tokens", 0)
+        short_step_cap = max(1, budget // 2)
         for cand in candidates[:limit]:
             _k, c_rem, a_load, tier, q_idx, queue, is_async, req = cand
             if req.num_computed_tokens or getattr(
                 req, "skip_reading_prefix_cache", False
             ):
                 if _allowed_by_b(req, c_rem, 0, cur_ultra, cur_dma):
-                    return (_k, c_rem, 0, tier, q_idx, queue, False, req)
+                    fits, used_blk = _fits_kv_budget(
+                        scheduler,
+                        req,
+                        local_toks=0,
+                        ext_toks=0,
+                        is_async=False,
+                        step_new_tokens=min(max(1, c_rem), short_step_cap),
+                        has_scheduled_reqs=True,
+                        sim_used_blocks=sim_used_blocks,
+                    )
+                    if fits:
+                        return (_k, c_rem, 0, tier, q_idx, queue, False, req, used_blk)
                 continue
             rid = req.request_id
             if rid in probed and probed[rid] is not None:
@@ -957,7 +1640,18 @@ def plan(scheduler, budget: int, st):
             if c_rem <= short_limit and _allowed_by_b(
                 req, c_rem, a_load, cur_ultra, cur_dma
             ):
-                return (_k, c_rem, a_load, tier, q_idx, queue, is_async, req)
+                fits, used_blk = _fits_kv_budget(
+                    scheduler,
+                    req,
+                    local_toks=loc,
+                    ext_toks=a_load,
+                    is_async=is_async,
+                    step_new_tokens=min(max(1, c_rem), short_step_cap),
+                    has_scheduled_reqs=True,
+                    sim_used_blocks=sim_used_blocks,
+                )
+                if fits:
+                    return (_k, c_rem, a_load, tier, q_idx, queue, is_async, req, used_blk)
         return None
 
     short = {
@@ -985,6 +1679,8 @@ def plan(scheduler, budget: int, st):
                 req,
             ) = item
             if compute_rem <= 0 or compute_rem > short_limit:
+                continue
+            if not _allowed_by_dest(req, unjoined_active_count):
                 continue
             if not _allowed_by_b(
                 req,
@@ -1017,12 +1713,12 @@ def plan(scheduler, budget: int, st):
             lane_candidates, len(active_ultra_ids), sim_dma
         )
         if selected is not None:
-            _k, c_rem, a_load, tier, q_idx, _queue, is_async, req = selected
+            _k, c_rem, a_load, tier, q_idx, _queue, is_async, req, used_blk1 = selected
             promoted_ids.append(req.request_id)
             chosen_by_q[q_idx].append(req)
             if short_first:
                 st.a_promotions += 1
-                if tier == 0:
+                if tier <= 0:
                     st.a_starve_promotions += 1
 
             if short_first and is_async:
@@ -1033,24 +1729,29 @@ def plan(scheduler, budget: int, st):
                 async_init_ids.add(req.request_id)
                 if async_cap_tokens > 0 and a_load >= async_cap_tokens:
                     sim_dma += 1
+                sel_rem_id, sel_has_dest = _consumer_dest_info(nixl_child, req)
+                sim_unjoined_lane = unjoined_active_count + (
+                    1 if (sel_rem_id is not None and not sel_has_dest) else 0
+                )
                 sync_cands = [
                     c
                     for c in lane_candidates
                     if c[-1] is not req
                     and not c[6]  # not is_async
                     and (c[4] >= q_idx)  # preserve skipped_waiting -> waiting visit order
+                    and _allowed_by_dest(c[-1], sim_unjoined_lane)
                 ]
                 sync_sel = _resolve_one_lane_candidate(
-                    sync_cands, len(active_ultra_ids), sim_dma
+                    sync_cands, len(active_ultra_ids), sim_dma, used_blk1
                 )
                 if sync_sel is not None and not sync_sel[6]:
-                    _k2, c_rem2, _a2, tier2, q_idx2, _q2, _isa2, req2 = sync_sel
+                    _k2, c_rem2, _a2, tier2, q_idx2, _q2, _isa2, req2, _ub2 = sync_sel
                     if q_idx2 >= q_idx:
                         promoted_ids.append(req2.request_id)
                         chosen_by_q[q_idx2].append(req2)
                         short[req2.request_id] = c_rem2
                         st.a_promotions += 1
-                        if tier2 == 0:
+                        if tier2 <= 0:
                             st.a_starve_promotions += 1
             else:
                 # Synchronous ready short request (or legacy non-short_first mode):
@@ -1083,6 +1784,10 @@ def plan(scheduler, budget: int, st):
                 async_cap_max=async_cap_max,
                 async_cap_idle_max=async_cap_idle_max,
                 active_large_dma_ids=active_large_dma_ids,
+                nixl_child=nixl_child,
+                ready_dest_waiting_exists=ready_dest_waiting_exists,
+                ready_dest_engines=ready_dest_engines,
+                unjoined_active_count=unjoined_active_count,
             )
 
         if cap_tokens <= 0 and not short_first:
@@ -1102,7 +1807,10 @@ def plan(scheduler, budget: int, st):
         cum_compute = 0
         sim_ultra = len(active_ultra_ids)
         sim_dma = len(active_large_dma_ids)
+        sim_unjoined = unjoined_active_count
         sim_long_admits = 0
+        sim_used_blocks = 0
+        skipped_unfit = False
         chosen_by_queue: tuple[list, list] = ([], [])
         seen_waiting_queue = False
         max_pack = max(
@@ -1124,6 +1832,9 @@ def plan(scheduler, budget: int, st):
                 async_hint,
                 req,
             ) = item
+            if not _allowed_by_dest(req, sim_unjoined):
+                skipped_unfit = True
+                continue
             if not _allowed_by_b(
                 req, compute_rem, async_load_toks, sim_ultra, sim_dma
             ):
@@ -1138,6 +1849,14 @@ def plan(scheduler, budget: int, st):
                 if connector is None or scheduler.kv_cache_manager.enable_kv_cache_events:
                     is_resolved = True
                 elif ahead_used < ahead_budget:
+                    # Do not fire new lookahead ZMQ LOOKUPs (starting 300s read
+                    # leases) when an earlier admitted candidate in this step
+                    # already saturated ultra-long compute or large-DMA gates.
+                    if ordered_ids and (
+                        (eff_cap is not None and sim_ultra >= eff_cap)
+                        or (eff_async_cap is not None and sim_dma >= eff_async_cap)
+                    ):
+                        break
                     rid = req.request_id
                     if rid in probed and probed[rid] is not None:
                         ext = probed[rid]
@@ -1172,6 +1891,26 @@ def plan(scheduler, budget: int, st):
                     break
                 continue
 
+            step_toks = max(1, min(compute_rem, avail_budget - cum_compute))
+            cand_loc = (
+                0
+                if req.num_computed_tokens
+                else st.local_hits.get(req.request_id, 0)
+            )
+            fits_kv, used_blk = _fits_kv_budget(
+                scheduler,
+                req,
+                local_toks=cand_loc,
+                ext_toks=async_load_toks if is_async else 0,
+                is_async=is_async,
+                step_new_tokens=step_toks,
+                has_scheduled_reqs=bool(scheduler.running) or bool(ordered_ids),
+                sim_used_blocks=sim_used_blocks,
+            )
+            if not fits_kv:
+                skipped_unfit = True
+                continue
+
             if q_idx == 0 and seen_waiting_queue:
                 strict_ordered = True
                 break
@@ -1180,8 +1919,12 @@ def plan(scheduler, budget: int, st):
 
             ordered_ids.append(req.request_id)
             chosen_by_queue[q_idx].append(req)
+            sim_used_blocks += used_blk
+            rem_id_sel, h_dest_sel = _consumer_dest_info(nixl_child, req)
+            if rem_id_sel is not None and not h_dest_sel:
+                sim_unjoined += 1
             st.a_promotions += 1
-            if pkey[0] == 0:
+            if pkey[0] <= 0:
                 st.a_starve_promotions += 1
             if compute_rem > short_limit:
                 sim_long_admits += 1
@@ -1201,6 +1944,9 @@ def plan(scheduler, budget: int, st):
                 sim_dma += 1
             if not is_async:
                 cum_compute += compute_rem
+
+        if skipped_unfit and ordered_ids:
+            strict_ordered = True
 
         # Place chosen candidates at the front of their respective queues in exact order.
         for q_idx, queue in enumerate((scheduler.skipped_waiting, scheduler.waiting)):
@@ -1230,4 +1976,8 @@ def plan(scheduler, budget: int, st):
         async_cap_max=async_cap_max,
         async_cap_idle_max=async_cap_idle_max,
         active_large_dma_ids=active_large_dma_ids,
+        nixl_child=nixl_child,
+        ready_dest_waiting_exists=ready_dest_waiting_exists,
+        ready_dest_engines=ready_dest_engines,
+        unjoined_active_count=unjoined_active_count,
     )

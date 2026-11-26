@@ -380,6 +380,21 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
             return False
         return self.connector_scheduler.has_pending_push_work()
 
+    def consumer_remote_engine_id(self, request: "Request") -> str | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.consumer_remote_engine_id(request)
+
+    def has_consumer_destination(self, request: "Request") -> bool:
+        if self.connector_scheduler is None:
+            return True
+        return self.connector_scheduler.has_consumer_destination(request)
+
+    def unjoined_inflight_send_count(self) -> int:
+        if self.connector_scheduler is None:
+            return 0
+        return self.connector_scheduler.unjoined_inflight_send_count()
+
     def shutdown(self):
         if self.connector_worker is not None:
             self.connector_worker.shutdown()

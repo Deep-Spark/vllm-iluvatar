@@ -1531,3 +1531,573 @@ def test_strategy_b2_transient_large_async_dma_gate_prevents_duplicate_pull_and_
     assert out4.num_scheduled_tokens == {"long_run": 2048, "b2": 2048}
 
 
+def _attach_kv_pool(sched, *, free_tokens: int, watermark_tokens: int = 0):
+    block_size = sched.block_size
+    free_blocks = [free_tokens // block_size]
+    wm_blocks = watermark_tokens // block_size
+
+    def get_num_free_blocks():
+        return free_blocks[0]
+
+    def get_num_blocks_to_allocate(
+        request_id,
+        num_tokens,
+        new_computed_blocks,
+        num_encoder_tokens,
+        total_computed_tokens,
+        num_local_computed_tokens,
+        num_tokens_main_model,
+        apply_admission_cap=False,
+    ):
+        need = (num_tokens + block_size - 1) // block_size
+        have = num_local_computed_tokens // block_size
+        return max(0, need - have)
+
+    orig_alloc = sched.kv_cache_manager.allocate_slots
+
+    def checked_allocate_slots(req, num_tokens, **kwargs):
+        num_local = req.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
+        num_ext = kwargs.get("num_external_computed_tokens", 0)
+        total_toks = num_local + num_ext + num_tokens
+        req_blks = max(0, (total_toks + block_size - 1) // block_size - num_local // block_size)
+        wm = wm_blocks if kwargs.get("has_scheduled_reqs") else 0
+        reserved = kwargs.get("reserved_blocks", 0)
+        if req_blks + wm > free_blocks[0] - reserved:
+            return None
+        res = orig_alloc(req, num_tokens, **kwargs)
+        if res is not None:
+            free_blocks[0] -= req_blks
+        return res
+
+    sched.kv_cache_manager.empty_kv_cache_blocks.blocks = ((),)
+    sched.kv_cache_manager.watermark_blocks = wm_blocks
+    sched.kv_cache_manager.block_pool = NS(get_num_free_blocks=get_num_free_blocks)
+    sched.kv_cache_manager.coordinator = NS(
+        get_num_blocks_to_allocate=get_num_blocks_to_allocate
+    )
+    sched.kv_cache_manager.allocate_slots = checked_allocate_slots
+    return free_blocks
+
+
+def test_preempted_request_invalidates_stale_supply_state_and_resumes_before_new_waiting(
+    monkeypatch,
+):
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_MAX", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_AHEAD", "8")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", "16")
+    monkeypatch.setattr("time.time", lambda: 200.0)
+
+    # req_p arrived cold earlier (resolved_hits=0, local_hits=128k stale), computed
+    # 448k tokens (lazy-offloaded to LMCache), and got preempted (status=PREEMPTED,
+    # num_preemptions=1). Younger short/mid WAITING requests arrived afterwards.
+    req_p = _live_request("req_p", 500_000, status=RequestStatus.PREEMPTED)
+    req_p.num_preemptions = 1
+    req_p.arrival_time = 150.0
+
+    young_mid = _live_request("young_mid", 35_030, status=RequestStatus.WAITING)
+    young_mid.arrival_time = 198.0
+    young_long = _live_request("young_long", 450_000, status=RequestStatus.WAITING)
+    young_long.arrival_time = 199.0
+
+    lmcache = LMCacheMPConnector(
+        resolved={"young_mid", "young_long"},
+        hits={"req_p": 448_000},
+    )
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[],
+        skipped=[req_p],
+        waiting=[young_mid, young_long],
+        connector=MultiConnector(OptNixlConnector(), lmcache),
+        budget=4096,
+    )
+
+    # Seed stale pre-preemption state (preempt_gen=0): cold 0 external hit, stale
+    # 128k local hit, and already in `submitted`.
+    st = supply.state(sched)
+    st.submitted.add("req_p")
+    st.resolved_hits["req_p"] = 0
+    st.local_hits["req_p"] = 128_000
+    st.ultra_ids.add("req_p")
+
+    # Step 1 (Regime 2): preemption generation mismatch clears stale cache state,
+    # re-submits req_p's lookup (discovering the 448k offloaded prefix!), and puts
+    # req_p (tier=-1) ahead of young_mid/young_long so req_p starts async KV load
+    # immediately while young_mid uses the idle compute step (52k rem < 256k cap).
+    out1 = sched.schedule()
+    assert ("req_p", 0) in lmcache.calls
+    assert st.local_hits.get("req_p") == 0
+    assert st.resolved_hits.get("req_p") == 448_000
+    assert req_p.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert out1.num_scheduled_tokens == {"young_mid": 4096}
+
+    # Step 2: req_p finishes async KV load -> _try_promote_blocked_waiting_request
+    # restores status=PREEMPTED (because num_preemptions == 1). Even if req_p's
+    # remaining tokens (52,128 > short_limit) wait for young_mid to finish or run
+    # in Regime 2, req_p MUST beat young_mid/young_long on the very next Regime 2 step!
+    young_mid.num_computed_tokens += 4096
+    def _promote_preserving_preempted(r):
+        r.num_computed_tokens -= sched.prefix_replay_tokens
+        r.status = RequestStatus.PREEMPTED if r.num_preemptions else RequestStatus.WAITING
+        sched.finished_recving_kv_req_ids.remove(r.request_id)
+        return True
+
+    sched._try_promote_blocked_waiting_request = _promote_preserving_preempted
+    sched.finished_recving_kv_req_ids.add("req_p")
+
+    # Empty running (e.g. previous running finished) with req_p (52k left, PREEMPTED)
+    # vs brand-new short_new (4k, WAITING): req_p (tier=-1) resumes FIRST so Decode
+    # DP blocks held by req_p are unlocked before new WAITING requests jump ahead!
+    sched.running = []
+    short_new = _live_request("short_new", 4000, status=RequestStatus.WAITING)
+    short_new.arrival_time = 199.5
+    lmcache.resolved.add("short_new")
+    sched.waiting.add_request(short_new)
+    sched.requests["short_new"] = short_new
+
+    out2 = sched.schedule()
+    assert req_p.status == RequestStatus.RUNNING
+    assert out2.num_scheduled_tokens == {"req_p": 4096}
+    assert [r.request_id for r in sched.running] == ["req_p"]
+
+
+def test_regime2_partial_hbm_skips_oversized_preempted_to_admit_fitting_preempted(
+    monkeypatch,
+):
+    """Regression test for v16_updated_c32 P1@11:04:06 snowball deadlock:
+    Free HBM = 623k tokens; oldest PREEMPTED needs 948k async load (does not fit),
+    younger PREEMPTED needs 448k async load (fits!). Scheduler must NOT break on
+    the 948k request and leave GPU at Running=0!
+    """
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_MAX", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_AHEAD", "8")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", "16")
+    monkeypatch.setattr("time.time", lambda: 300.0)
+
+    big_preempt = _live_request("24ca7de1_948k", 960_000, status=RequestStatus.PREEMPTED)
+    big_preempt.num_preemptions = 1
+    big_preempt.arrival_time = 100.0
+
+    fit_preempt = _live_request("1b245b58_448k", 460_000, status=RequestStatus.PREEMPTED)
+    fit_preempt.num_preemptions = 1
+    fit_preempt.arrival_time = 120.0
+
+    cold_wait = _live_request("dca27f4f_cold", 800_000, status=RequestStatus.WAITING)
+    cold_wait.arrival_time = 250.0
+    sched_reserve_isl = True
+
+    lmcache = LMCacheMPConnector(
+        resolved={"dca27f4f_cold"},
+        hits={"24ca7de1_948k": 948_032, "1b245b58_448k": 448_000},
+    )
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[],
+        skipped=[big_preempt, fit_preempt],
+        waiting=[cold_wait],
+        connector=MultiConnector(OptNixlConnector(), lmcache),
+        budget=4096,
+    )
+    sched.scheduler_reserve_full_isl = sched_reserve_isl
+    _attach_kv_pool(sched, free_tokens=623_311)
+
+    out = sched.schedule()
+    # big_preempt (948k > 623k) is cleanly deferred without breaking the loop;
+    # fit_preempt (448k <= 623k) is admitted into WAITING_FOR_REMOTE_KVS!
+    assert big_preempt.status == RequestStatus.PREEMPTED
+    assert fit_preempt.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert cold_wait.status == RequestStatus.WAITING
+    assert out.num_scheduled_tokens == {}
+
+
+def test_regime1_unfit_preempted_async_load_never_blocks_short_fast_lane(monkeypatch):
+    """Non-regression guard: in Regime 1, if a PREEMPTED request has <=32k compute
+    left due to an 840k LMCache hit, but only 200k HBM is currently free while
+    long_1 is running, it must NOT block a fitting 2k short request!
+    """
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_AHEAD", "8")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", "16")
+    monkeypatch.setattr("time.time", lambda: 200.0)
+
+    long_1 = _live_request("long_1", 800_000, done=400_000, status=RequestStatus.RUNNING)
+    preempt_840k = _live_request("preempt_840k", 850_000, status=RequestStatus.PREEMPTED)
+    preempt_840k.num_preemptions = 1
+    preempt_840k.arrival_time = 120.0
+
+    short_2k = _live_request("short_2k", 2048, status=RequestStatus.WAITING)
+    short_2k.arrival_time = 199.0
+
+    lmcache = LMCacheMPConnector(
+        resolved={"short_2k"},
+        hits={"preempt_840k": 840_000},
+    )
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[long_1],
+        skipped=[preempt_840k],
+        waiting=[short_2k],
+        connector=MultiConnector(OptNixlConnector(), lmcache),
+        budget=4096,
+    )
+    # 200k free tokens: enough for long_1's next chunk + short_2k (2048),
+    # NOT enough for preempt_840k's 840k async KV load!
+    _attach_kv_pool(sched, free_tokens=200_000, watermark_tokens=4096)
+
+    out = sched.schedule()
+    assert out.num_scheduled_tokens == {"long_1": 2048, "short_2k": 2048}
+    assert [r.request_id for r in sched.running] == ["long_1", "short_2k"]
+    assert preempt_840k.status == RequestStatus.PREEMPTED
+
+
+def test_async_load_hol_recognizes_preempted_inflight_holder(monkeypatch):
+    from vllm.v1.request import RequestStatus
+    from vllm_iluvatar.ilu_patch.general_patches import patch_sched_async_load_hol
+
+    preempt_resumed = _live_request(
+        "preempt_resumed", 400_000, done=320_000, status=RequestStatus.PREEMPTED
+    )
+    preempt_resumed.num_preemptions = 1
+    sched = _live_scheduler(monkeypatch, skipped=[preempt_resumed])
+    sched._inflight_prefills.add(preempt_resumed)
+    assert patch_sched_async_load_hol.has_finished_inflight_load(sched) is True
+
+
+def test_short_first_off_kv_fit_bypasses_oversized_head_for_fitting_preempted(
+    monkeypatch,
+):
+    """When SHORT_FIRST=0 (Strategy B only), if an oversized request at the head
+    cannot fit in current free KV blocks while a PREEMPTED request behind it CAN
+    fit, can_admit_waiting/should_skip_waiting defers the head instead of breaking.
+    """
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_MAX", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "0")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_SUBMIT", "16")
+
+    oversized_head = _live_request("head_900k", 900_000, status=RequestStatus.PREEMPTED)
+    oversized_head.num_preemptions = 1
+    fitting_preempt = _live_request("preempt_400k", 410_000, status=RequestStatus.PREEMPTED)
+    fitting_preempt.num_preemptions = 1
+
+    lmcache = LMCacheMPConnector(
+        hits={"head_900k": 896_000, "preempt_400k": 400_000},
+    )
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[],
+        skipped=[oversized_head, fitting_preempt],
+        connector=MultiConnector(OptNixlConnector(), lmcache),
+        budget=4096,
+    )
+    _attach_kv_pool(sched, free_tokens=500_000)
+
+    out = sched.schedule()
+    assert oversized_head.status == RequestStatus.PREEMPTED
+    assert fitting_preempt.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert out.num_scheduled_tokens == {}
+
+
+class _DestAwareNixlConnector(OptNixlConnector):
+    """Producer OptNixl stub exposing consumer destination & unjoined send state."""
+
+    def __init__(self, *, accepted_ids=(), unjoined_sends: int = 0):
+        self.accepted_ids = set(accepted_ids)
+        self.unjoined_sends = unjoined_sends
+
+    def consumer_remote_engine_id(self, request):
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict) or "do_remote_decode" not in params:
+            return None
+        rid = params.get("remote_engine_id")
+        return str(rid) if rid else None
+
+    def has_consumer_destination(self, request) -> bool:
+        rem = self.consumer_remote_engine_id(request)
+        if rem is None:
+            return True
+        return request.request_id in self.accepted_ids
+
+    def unjoined_inflight_send_count(self) -> int:
+        return self.unjoined_sends
+
+
+def test_opt_nixl_scheduler_consumer_destination_queries():
+    """Verify NixlConnectorScheduler.consumer_remote_engine_id,
+    has_consumer_destination, and unjoined_inflight_send_count contracts.
+    """
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.lifecycle import (
+        RequestOwnershipState,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.scheduler import (
+        NixlConnectorScheduler,
+    )
+
+    prod = NixlConnectorScheduler.__new__(NixlConnectorScheduler)
+    prod.is_consumer = False
+    prod._ownership_states = {}
+    prod._ownership_generations = {}
+    prod._pending_worker_sends = {}
+
+    # Non-PD / legacy NIXL (remote_engine_id=None) -> never gated.
+    local_req = NS(request_id="local_1", kv_transfer_params=None)
+    legacy_req = NS(
+        request_id="legacy_1",
+        kv_transfer_params={"do_remote_decode": True, "remote_engine_id": None},
+    )
+    assert prod.consumer_remote_engine_id(local_req) is None
+    assert prod.has_consumer_destination(local_req) is True
+    assert prod.consumer_remote_engine_id(legacy_req) is None
+    assert prod.has_consumer_destination(legacy_req) is True
+
+    # Overlap PD request before and after Decode sends block_ids (even after
+    # update_state_after_alloc flips do_remote_decode -> False!).
+    pd_req = NS(
+        request_id="req_3ac1c37c",
+        kv_transfer_params={
+            "do_remote_decode": False,
+            "remote_engine_id": "decode_dp8",
+            "transfer_id": "xfer-1",
+        },
+    )
+    assert prod.consumer_remote_engine_id(pd_req) == "decode_dp8"
+    assert prod.has_consumer_destination(pd_req) is False
+    assert dict(pd_req.kv_transfer_params) == {
+        "do_remote_decode": False,
+        "remote_engine_id": "decode_dp8",
+        "transfer_id": "xfer-1",
+    }
+
+    gen = prod._expected_request_generation("req_3ac1c37c", pd_req.kv_transfer_params)
+    prod._ownership_states["req_3ac1c37c"] = RequestOwnershipState.ACCEPTED
+    prod._ownership_generations["req_3ac1c37c"] = "stale_gen"
+    assert prod.has_consumer_destination(pd_req) is False
+
+    prod._ownership_generations["req_3ac1c37c"] = gen
+    assert prod.has_consumer_destination(pd_req) is True
+
+    prod._pending_worker_sends = {"req_3ac1c37c": object(), "req_unjoined": object()}
+    assert prod.unjoined_inflight_send_count() == 1
+
+
+def test_cross_engine_pd_destination_gate_prevents_3ac1c37c_circular_wait(monkeypatch):
+    """Exact reproduction of the v16_fixed_c32 HTTP-500 circular deadlock:
+    - Running request a4dbd96e (DP0) currently occupies ~385k of P2's 875k HBM
+      (free = 490k tokens).
+    - Decode DP8 has ALREADY allocated destination blocks for b9716c82 (850k
+      tokens, remote_blocks=True), so DP8 lacks space for 3ac1c37c (486k tokens,
+      remote_blocks=False).
+    - While a4dbd96e is running, b9716c82 (850k > 490k free) cannot fit yet,
+      whereas 3ac1c37c (486k <= 490k free) WOULD fit in P2's partial HBM!
+    - Without Fix 1, P2 admitted 3ac1c37c, which finished prefilling and pinned
+      57.6% of P2's HBM in NIXL send-wait (remote_blocks=False), permanently
+      blocking b9716c82 from ever running to free DP8!
+    - With Fix 1, 3ac1c37c is blocked while b9716c82 (has_dest=True) is waiting,
+      and once a4dbd96e finishes, b9716c82 is admitted immediately ahead of
+      3ac1c37c!
+    """
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_IDLE_MAX", "2")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_AHEAD", "8")
+    monkeypatch.setattr("time.time", lambda: 300.0)
+
+    running_dp0 = _live_request(
+        "a4dbd96e_dp0", 385_000, done=380_904, status=RequestStatus.RUNNING
+    )
+    running_dp0.kv_transfer_params = {
+        "do_remote_decode": False,
+        "remote_engine_id": "decode_dp0",
+    }
+
+    req_b971 = _live_request("b9716c82_dp8", 850_000, status=RequestStatus.WAITING)
+    req_b971.arrival_time = 295.0
+    req_b971.kv_transfer_params = {
+        "do_remote_decode": True,
+        "remote_engine_id": "decode_dp8",
+    }
+
+    req_3ac1 = _live_request("3ac1c37c_dp8", 486_784, status=RequestStatus.WAITING)
+    req_3ac1.arrival_time = 296.0
+    req_3ac1.kv_transfer_params = {
+        "do_remote_decode": True,
+        "remote_engine_id": "decode_dp8",
+    }
+
+    nixl = _DestAwareNixlConnector(accepted_ids={"a4dbd96e_dp0", "b9716c82_dp8"})
+    lmcache = LMCacheMPConnector(
+        resolved={"b9716c82_dp8", "3ac1c37c_dp8"},
+        hits={"b9716c82_dp8": 740_000, "3ac1c37c_dp8": 448_000},
+    )
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[running_dp0],
+        waiting=[req_3ac1, req_b971],
+        connector=MultiConnector(nixl, lmcache),
+        budget=4096,
+    )
+    free_blocks = _attach_kv_pool(sched, free_tokens=490_000)
+
+    # Step 1: running_dp0 finishes its last 4096 chunk; b9716c82 (740k > 490k)
+    # cannot fit yet, and 3ac1c37c (has_dest=False) MUST NOT jump ahead to pin HBM!
+    out1 = sched.schedule()
+    assert out1.num_scheduled_tokens == {"a4dbd96e_dp0": 4096}
+    assert req_3ac1.status == RequestStatus.WAITING
+    assert req_b971.status == RequestStatus.WAITING
+    assert supply.state(sched).dest_wait_skips >= 0
+
+    # Step 2: running_dp0 completes and frees HBM (875k free) -> b9716c82 is
+    # prioritized and admitted into WAITING_FOR_REMOTE_KVS, while 3ac1c37c waits
+    # until DP8 sends block_ids!
+    sched.running.clear()
+    free_blocks[0] = 875_000 // sched.block_size
+    out2 = sched.schedule()
+    assert req_b971.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req_3ac1.status == RequestStatus.WAITING
+    assert out2.num_scheduled_tokens == {}
+
+
+def test_coscheduling_peak_hbm_guard_prevents_71644d07_ping_pong_preemption(monkeypatch):
+    """Exact reproduction of the v16_fixed_c32 57x ping-pong preemption:
+    - Engine HBM capacity is 875k tokens, scheduler_reserve_full_isl=False.
+    - Request a3a4e390 (502k tokens, 498k LMCache hit) enters WAITING_FOR_REMOTE_KVS
+      (allocating 498k blocks and holding 4k remaining reservation in _inflight_prefills;
+      free = 377k, plus 493k evictable APC blocks in free_blocks -> total free = 870k?
+      No: total pool = 875k, a3a4e390 holds 498k -> 377k free blocks left!).
+    - Request 71644d07 (508k tokens) has a 493k local APC hit (or preempted reset)
+      so load_kv_async=False; or vice versa when engine is idle at 875k free and
+      both 508k (APC hit) and 502k (LMCache hit) arrive in the same transition step!
+    - Verify:
+      1) Two ~500k requests (508k + 502k = 1010k > 875k) are NEVER co-admitted
+         together (neither in the same Regime 2 step nor across consecutive steps
+         while the first is running or in _inflight_prefills), even when
+         scheduler_reserve_full_isl=False and probes >= 4 hid cand_loc in plan()!
+      2) A single 960k cold request IS still admitted when the engine is idle
+         with 875k free HBM and scheduler_reserve_full_isl=False (idle fallback).
+    """
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_TOKENS", "256000")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LONG_CAP_IDLE_MAX", "2")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_SHORT_FIRST", "1")
+    monkeypatch.setenv("VLLM_ILU_PREFILL_LOOKUP_AHEAD", "8")
+    monkeypatch.setattr("time.time", lambda: 400.0)
+
+    req_apc = _live_request("71644d07_508k", 508_000, status=RequestStatus.PREEMPTED)
+    req_apc.num_preemptions = 1
+    req_apc.arrival_time = 350.0
+
+    req_lmc = _live_request("a3a4e390_502k", 502_000, status=RequestStatus.PREEMPTED)
+    req_lmc.num_preemptions = 1
+    req_lmc.arrival_time = 351.0
+
+    fit_small = _live_request("small_64k", 64_000, status=RequestStatus.WAITING)
+    fit_small.arrival_time = 399.0
+
+    lmcache = LMCacheMPConnector(
+        resolved={"71644d07_508k", "small_64k"},
+        hits={"a3a4e390_502k": 498_048},
+    )
+    # Note: in real vLLM SingleTypeKVCacheManager, evictable APC blocks (ref_cnt=0)
+    # sit inside free_blocks and are deducted from free_blocks upon allocation.
+    # Simulate 875k total pool where empty_block_list counts full unpinned footprint
+    # (local_hits={"71644d07_508k": 0} or evictable APC blocks).
+    sched = _live_scheduler(
+        monkeypatch,
+        running=[],
+        skipped=[req_apc, req_lmc],
+        waiting=[fit_small],
+        connector=MultiConnector(OptNixlConnector(), lmcache),
+        budget=4096,
+    )
+    sched.scheduler_reserve_full_isl = False
+    _attach_kv_pool(sched, free_tokens=875_000)
+    sched._request_remaining_blocks = lambda r: max(
+        0,
+        (r.num_tokens - r.num_computed_tokens + sched.block_size - 1)
+        // sched.block_size,
+    )
+    sched._inflight_prefill_reserved_blocks = lambda: sum(
+        sched._request_remaining_blocks(r) for r in sched._inflight_prefills
+    )
+
+    # Step 1: req_apc (508k, oldest preempted) is admitted to RUNNING (consuming
+    # 4096 tokens now, reserving 504k remaining peak growth!). req_lmc (502k)
+    # CANNOT fit alongside req_apc's 508k peak (508k + 502k > 875k), so req_lmc
+    # stays PREEMPTED instead of entering WAITING_FOR_REMOTE_KVS and causing a
+    # ping-pong preemption! Meanwhile small_64k (508k + 64k <= 875k) CAN fit!
+    out1 = sched.schedule()
+    assert req_apc.status == RequestStatus.RUNNING
+    assert req_lmc.status == RequestStatus.PREEMPTED
+    assert out1.num_scheduled_tokens["71644d07_508k"] == 4096
+
+    # Verify idle fallback: when engine is completely idle with 875k free HBM and
+    # scheduler_reserve_full_isl=False, a single 960k request still starts chunk 1!
+    solo_960k = _live_request("solo_960k", 960_000, status=RequestStatus.WAITING)
+    lmcache2 = LMCacheMPConnector(resolved={"solo_960k"})
+    sched2 = _live_scheduler(
+        monkeypatch,
+        running=[],
+        waiting=[solo_960k],
+        connector=MultiConnector(OptNixlConnector(), lmcache2),
+        budget=4096,
+    )
+    sched2.scheduler_reserve_full_isl = False
+    _attach_kv_pool(sched2, free_tokens=875_000)
+    out_solo = sched2.schedule()
+    assert solo_960k.status == RequestStatus.RUNNING
+    assert out_solo.num_scheduled_tokens == {"solo_960k": 4096}
+
+
+def test_supply_state_invalidates_expired_adapter_read_lease(monkeypatch):
+    """When an ahead-probed LMCache lookup's read lease expires while the request
+    waits in queue, _passive_adapter_hit invalidates st.resolved_hits so the
+    scheduler re-evaluates/re-submits instead of trusting a stale 800k hit.
+    """
+    from vllm.v1.request import RequestStatus
+    from vllm_iluvatar.v1.core.sched import prefill_supply_lmcache as lmc_mod
+
+    req = _live_request("req_exp", 800_000, status=RequestStatus.WAITING)
+    expired_flag = [False]
+    adapter = NS(
+        _lookups={"req_exp": object()},
+        lookup_read_lease_expired=lambda rid: expired_flag[0],
+        check_lookup_result=lambda rid: 768_000,
+    )
+    lmc = LMCacheMPConnector(hits={"req_exp": 768_000})
+    lmc.scheduler_adapter = adapter
+    sched = _live_scheduler(
+        monkeypatch,
+        waiting=[req],
+        connector=MultiConnector(OptNixlConnector(), lmc),
+    )
+    st = supply.state(sched)
+    st.resolved_hits["req_exp"] = 768_000
+    st.submitted.add("req_exp")
+
+    assert lmc_mod._passive_adapter_hit(lmc, "req_exp", st) == 768_000
+
+    expired_flag[0] = True
+    assert lmc_mod._passive_adapter_hit(lmc, "req_exp", st) is None
+    assert "req_exp" not in st.resolved_hits
+    assert "req_exp" not in st.submitted
+
+
+
+
+

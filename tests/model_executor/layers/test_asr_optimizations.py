@@ -61,6 +61,24 @@ def test_prefill_fp8_gemm_matches_fp32(monkeypatch) -> None:
 
 
 @torch.inference_mode()
+def test_decode_fp8_gemv_matches_fp32(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ILU_PREFILL_FP8_GEMM", "1")
+    layer = torch.nn.Linear(
+        1024,
+        2048,
+        bias=True,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    x = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    actual = default_unquantized_gemm(layer, x, layer.weight, layer.bias)
+    expected = F.linear(x.float(), layer.weight.float(), layer.bias.float())
+    torch.testing.assert_close(actual.float(), expected, atol=1e-1, rtol=1e-1)
+    assert layer._ilu_fp8_w.dtype == torch.float8_e4m3fn
+
+
+@torch.inference_mode()
 def test_lm_head_fp8_reuses_weight_cache() -> None:
     layer = torch.nn.Linear(
         1024,
@@ -78,3 +96,22 @@ def test_lm_head_fp8_reuses_weight_cache() -> None:
 
     fp8_lm_head(layer, x, None)
     assert layer._ilu_fp8_w is cached_weight
+
+
+@torch.inference_mode()
+def test_decode_fp8_gemv_can_be_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ILU_PREFILL_FP8_GEMM", "1")
+    monkeypatch.setenv("VLLM_ILU_DECODE_FP8_GEMV", "0")
+    layer = torch.nn.Linear(
+        1024,
+        2048,
+        bias=False,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    x = torch.randn(4, 1024, device="cuda", dtype=torch.bfloat16) * 0.1
+
+    actual = default_unquantized_gemm(layer, x, layer.weight, None)
+    expected = F.linear(x.float(), layer.weight.float())
+    torch.testing.assert_close(actual.float(), expected, atol=5e-2, rtol=5e-2)
+    assert not hasattr(layer, "_ilu_fp8_w")

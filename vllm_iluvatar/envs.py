@@ -279,6 +279,7 @@ if TYPE_CHECKING:
     VLLM_ILU_VIT_ATTN_LAYER: str = ""
     VLLM_ILU_PREFILL_FP8_GEMM: bool = False
     VLLM_ILU_PREFILL_FP8_GEMM_MIN_M: int = 16
+    VLLM_ILU_DECODE_FP8_GEMV: bool = True
     VLLM_ILU_LM_HEAD_FP8: bool = True
     VLLM_ILU_AUDIO_LAYERNORM_IXF: bool = True
     VLLM_ILU_GDN_ATTN_BACKEND: bool = False
@@ -564,6 +565,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_PREFILL_FP8_GEMM_MIN_M": _int_reader(
         "VLLM_ILU_PREFILL_FP8_GEMM_MIN_M", 16, minimum=1
     ),
+    "VLLM_ILU_DECODE_FP8_GEMV": _bool_reader("VLLM_ILU_DECODE_FP8_GEMV", "1"),
     "VLLM_ILU_LM_HEAD_FP8": _bool_reader("VLLM_ILU_LM_HEAD_FP8", "1"),
     "VLLM_ILU_AUDIO_LAYERNORM_IXF": _bool_reader("VLLM_ILU_AUDIO_LAYERNORM_IXF", "1"),
     "VLLM_ILU_MOE_RUNTIME_LAYOUT": _moe_runtime_layout,

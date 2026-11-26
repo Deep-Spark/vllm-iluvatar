@@ -14,6 +14,7 @@ import torch
 _PREFILL_FP8_MIN_M_DEFAULT = 16
 logger = logging.getLogger(__name__)
 _LOGGED_PREFILL_FP8 = False
+_LOGGED_DECODE_FP8 = False
 
 
 def process_unquantized_weights_after_loading(
@@ -122,6 +123,65 @@ def _prefill_fp8_linear(
     return out.view(*orig_shape[:-1], weight.shape[0])
 
 
+def _decode_fp8_gemv_enabled() -> bool:
+    return os.environ.get("VLLM_ILU_DECODE_FP8_GEMV", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _can_use_decode_fp8_gemv(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Use the fused low-M kernel for BF16 decoder projections."""
+    if not (_prefill_fp8_gemm_enabled() and _decode_fp8_gemv_enabled()):
+        return False
+    if not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False
+    if x.ndim < 1 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
+        return False
+    m = x.numel() // x.shape[-1]
+    n, k = weight.shape
+    return 1 <= m <= 5 and n > 0 and n % 32 == 0 and 64 <= k <= 8192 and k % 64 == 0
+
+
+def _decode_fp8_gemv(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x2d = x.reshape(-1, x.shape[-1])
+    if x2d.stride(-1) != 1:
+        x2d = x2d.contiguous()
+    w_fp8, w_scale = _get_or_create_fp8_weight(layer, weight)
+    out = torch.empty(
+        (x2d.shape[0], w_fp8.shape[0]),
+        dtype=torch.bfloat16,
+        device=x.device,
+    )
+    bias_bf16 = None
+    if bias is not None:
+        bias_bf16 = bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16)
+    ixf_ops.per_channel_gemv_bf16_fp8_bf16(
+        x2d,
+        w_fp8,
+        w_scale,
+        out,
+        bias_bf16,
+    )
+    global _LOGGED_DECODE_FP8
+    if not _LOGGED_DECODE_FP8:
+        _LOGGED_DECODE_FP8 = True
+        logger.info(
+            "ILU: decode fused FP8 GEMV M=%d K=%d N=%d",
+            x2d.shape[0],
+            x2d.shape[1],
+            w_fp8.shape[0],
+        )
+    return out.view(*orig_shape[:-1], weight.shape[0])
+
+
 def _can_use_prefill_fp8(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if not _prefill_fp8_gemm_enabled():
         return False
@@ -156,8 +216,10 @@ def default_unquantized_gemm(
     if x.dtype == torch.float32:
         return torch.nn.functional.linear(x, weight, bias)
 
-    # Prefill-only: W8A8-style FP8 (per-token act x per-channel weight).
-    # Decode / small-M stays on the BF16 ixformer linear path (cudagraph-safe).
+    # Low-M decode uses a fused BF16-input / FP8-weight GEMV. Larger prefill
+    # batches retain the separate activation quantization + FP8 GEMM path.
+    if _can_use_decode_fp8_gemv(x, weight):
+        return _decode_fp8_gemv(layer, x, weight, bias)
     if _can_use_prefill_fp8(x, weight):
         return _prefill_fp8_linear(layer, x, weight, bias)
 

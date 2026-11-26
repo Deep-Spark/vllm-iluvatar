@@ -173,6 +173,17 @@ def _install_fake_ixformer(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     return calls
 
 
+def test_max_seqlen_tensor_is_synchronized_once():
+    from vllm_iluvatar.model_executor.layers.attention.mm_encoder_attention import (
+        _cached_scalar_int,
+    )
+
+    max_seqlen = torch.tensor(7)
+    assert _cached_scalar_int(max_seqlen) == 7
+    max_seqlen.fill_(9)
+    assert _cached_scalar_int(max_seqlen) == 7
+
+
 @pytest.mark.parametrize("opt_level", [0, 1, 2])
 def test_forward_fa_matches_torch_attention_with_head_padding(
     monkeypatch: pytest.MonkeyPatch,

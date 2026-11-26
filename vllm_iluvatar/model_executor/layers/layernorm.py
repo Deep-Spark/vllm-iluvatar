@@ -32,11 +32,53 @@ from __future__ import annotations
 
 import ixformer.inference.functions as ixf_ops
 import torch
+from torch import nn
 from vllm import envs, ir
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.triton_utils import tl, triton
+
+_IXF_LAYER_NORM_MAX_HIDDEN = 65536
+
+
+class IluLayerNorm(nn.LayerNorm):
+    """Plain LayerNorm routed through ixformer's register-cached kernel."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self._use_ixformer(x):
+            return super().forward(x)
+        return ixf_ops.layer_norm(
+            x,
+            [self.normalized_shape[0]],
+            self.weight,
+            self.bias,
+            self.eps,
+        )
+
+    def _use_ixformer(self, x: torch.Tensor) -> bool:
+        if torch.compiler.is_compiling():
+            return False
+        if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+            return False
+        if not x.is_contiguous() or len(self.normalized_shape) != 1:
+            return False
+        if self.weight is None or self.bias is None:
+            return False
+        if self.weight.dtype != x.dtype or self.bias.dtype != x.dtype:
+            return False
+        hidden = self.normalized_shape[0]
+        return hidden % 2 == 0 and hidden <= _IXF_LAYER_NORM_MAX_HIDDEN
+
+
+def convert_layer_norms_(root: nn.Module) -> int:
+    """Retype plain LayerNorm children without replacing their state."""
+    converted = 0
+    for module in root.modules():
+        if type(module) is nn.LayerNorm:
+            module.__class__ = IluLayerNorm
+            converted += 1
+    return converted
 
 
 def fused_add_rms_norm(

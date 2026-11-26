@@ -30,6 +30,17 @@ from vllm.model_executor.layers.attention.mm_encoder_attention import (
 
 _VIT_HEAD_PAD_TO = 128
 _BLOCK_IDX_RE = re.compile(r"\.blocks\.(\d+)\.")
+_MAX_SEQLEN_CACHE_ATTR = "_vllm_ilu_cached_max_seqlen"
+
+
+def _cached_scalar_int(value: torch.Tensor | int) -> int:
+    if not isinstance(value, torch.Tensor):
+        return int(value)
+    cached = getattr(value, _MAX_SEQLEN_CACHE_ATTR, None)
+    if cached is None:
+        cached = int(value.item())
+        setattr(value, _MAX_SEQLEN_CACHE_ATTR, cached)
+    return cached
 
 
 @MMEncoderAttention.register_oot()
@@ -96,11 +107,9 @@ class IluMMEncoderAttention(MMEncoderAttention):
             eff_max_q = q_len
             eff_max_kv = kv_len
         else:
-            eff_max = (
-                int(max_seqlen.item())
-                if isinstance(max_seqlen, torch.Tensor)
-                else int(max_seqlen)
-            )
+            # The same scalar tensor is shared by every encoder layer. Cache
+            # its host value so only the first layer synchronizes the GPU queue.
+            eff_max = _cached_scalar_int(max_seqlen)
             eff_max_q = eff_max
             eff_max_kv = eff_max
 

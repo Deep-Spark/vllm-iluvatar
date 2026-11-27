@@ -169,6 +169,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_SYNC_READY_REPLAY: bool = False
     VLLM_ILU_MOE_DECODE_IMPL: str = "legacy"
     VLLM_ILU_MOE_IXMM_FUSION: bool = False
+    VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE: bool = True
     VLLM_ILU_DP_PREFILL_REARM: bool = False
     VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS: int = 8
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
@@ -368,6 +369,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_DECODE_IMPL": moe_decode_impl,
     "VLLM_ILU_MOE_IXMM_FUSION": _bool_reader("VLLM_ILU_MOE_IXMM_FUSION", "0"),
+    "VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE": _bool_reader(
+        "VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE", "1"
+    ),
     "VLLM_ILU_DP_PREFILL_REARM": _bool_reader("VLLM_ILU_DP_PREFILL_REARM", "0"),
     "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS": lambda: max(
         0,

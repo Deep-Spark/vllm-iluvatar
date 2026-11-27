@@ -406,6 +406,17 @@ def apply_standard(
     require(state is not None, "missing fused replay weights")
     s1, s2 = state.scale1, state.scale2
     y = compact_ffn(x, sa.reshape(-1), w1, w2, s1, s2, counts)
+    if envs.VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE:
+        logger.info_once("Compact MoE replay uses mapped output reduction")
+        return ixff.moe_gather_output_reduce_sum(
+            y,
+            topk_weights,
+            src,
+            output=output,
+            extra_residual=extra_residual,
+            scaling_factor=experts.runner_scaling_factor,
+            backend="ixformer_native",
+        )
     scattered = torch.empty((tokens * topk, 5120), device=y.device, dtype=y.dtype)
     scattered.index_copy_(0, dst[: y.shape[0]].long(), y)
     result = ixff.moe_output_reduce_sum(

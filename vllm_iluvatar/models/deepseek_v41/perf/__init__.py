@@ -30,9 +30,9 @@ def cq_decoder_layer(vllm_config):
         parallel.pipeline_parallel_size,
         parallel.data_parallel_size,
         parallel.enable_expert_parallel,
-    ) != (1, 1, 8, True):
+    ) not in ((1, 1, 8, True), (1, 1, 16, True)):
         raise ValueError(
-            "V4.1 CQ performance mode requires TP1, PP1, DP8 and expert parallelism"
+            "V4.1 CQ performance mode requires TP1, PP1, DP8 or DP16, and expert parallelism"
         )
     if (
         parallel.all2all_backend not in ("allgather_reducescatter", "ag-rs", "ag_rs")
@@ -44,7 +44,7 @@ def cq_decoder_layer(vllm_config):
         or envs.VLLM_ILU_DECODE_EP_BACKEND is not None
     ):
         raise ValueError(
-            "V4.1 CQ requires fixed linear EP8 placement and AllGather/ReduceScatter"
+            "V4.1 CQ requires fixed linear expert placement and AllGather/ReduceScatter"
         )
     spec = vllm_config.speculative_config
     if spec is None or (spec.method, spec.num_speculative_tokens) != ("dspark", 5):

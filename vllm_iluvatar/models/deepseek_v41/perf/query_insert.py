@@ -2,19 +2,14 @@
 """Small decode WQ-B projection, rotary embedding and SWA cache insertion."""
 
 import math
-from functools import lru_cache
-from pathlib import Path
 
-import dsv41_kernels
 import torch
 from vllm import envs
 
 from .shared_expert import _nn_params
 
 
-@lru_cache(maxsize=1)
 def _load_ops():
-    torch.ops.load_library(str(Path(dsv41_kernels.__file__).with_name("libdsv41_wqb.so")))
     return torch.ops.dsv41, torch.ops.dsv41_deferred_q
 
 
@@ -46,7 +41,7 @@ def project_and_insert(layer, qr, kv, positions, metadata):
     ):
         return None
     x, sx, _ = qr
-    if not x.is_cuda or x.ndim != 2 or x.shape[1] != 1280 or not 1 <= x.shape[0] <= 96:
+    if not x.is_cuda or x.ndim != 2 or x.shape[1] != 1280 or not 1 <= x.shape[0] <= 256:
         return None
     rows = x.shape[0]
     swa = metadata.get(layer.swa_cache_layer.prefix)
@@ -57,8 +52,6 @@ def project_and_insert(layer, qr, kv, positions, metadata):
         and ((layer.compress_ratio in (1, 2) and rows <= 32)
              or (layer.compress_ratio == 0 and rows <= 80))
     )
-    if not deferred and 64 < rows < 96:
-        return None
     angles, cache = layer.cos_sin, layer.swa_cache_layer.kv_cache
     fp8, scale = layer._q_fp8_pt[:rows], layer._q_scale_pt[:rows]
     if not (

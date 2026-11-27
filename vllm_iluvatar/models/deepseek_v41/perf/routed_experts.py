@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CQ W4A8 routed experts for the V4.1 target and DSpark draft."""
 
-from functools import lru_cache
-from pathlib import Path
-
 import dsv41_kernels as kernels
 import torch
 from vllm.logger import init_logger
@@ -19,11 +16,7 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w
 logger = init_logger(__name__)
 
 
-@lru_cache
 def draft_ops():
-    torch.ops.load_library(
-        str(Path(kernels.__file__).with_name("libdraft_backbone.so"))
-    )
     return torch.ops.dsv41_draft_opt
 
 
@@ -52,9 +45,11 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         n = layer.local_num_experts
         if (layer.top_k, layer.global_num_experts, n) not in (
             (6, 384, 48),
+            (6, 384, 24),
             (3, 128, 16),
+            (3, 128, 8),
         ):
-            raise ValueError("V4.1 CQ expects 48 target or 16 draft experts per rank")
+            raise ValueError("V4.1 CQ requires linear EP8 or EP16 expert shards")
         weight1, weight2 = layer.w13_weight, layer.w2_weight
         for weight, scale, width in (
             (weight1, layer.w13_weight_scale, 4608),
@@ -78,6 +73,12 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         weight1.data = panels1
         weight2.data = panels2
         start = layer.moe_config.ep_rank * n
+        if layer.top_k == 6 and n == 24:
+            # Slot 63 marks a non-local expert. A replication count of one
+            # preserves the checkpoint's fixed, contiguous expert placement.
+            slots = torch.full((384,), 63, device=weight1.device, dtype=torch.int32)
+            slots[start : start + n] = torch.arange(n, device=slots.device)
+            layer.register_buffer("_cq_ep16_slots", slots | (1 << 10), persistent=False)
         logger.info(
             "V4.1 CQ W4A8 panels ready: layer=%s ep_rank=%d experts=[%d,%d) converted=%d w13=%s w2=%s",
             layer.layer_name,
@@ -132,8 +133,6 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
     def _apply_group_gemm(self, layer, x, topk_weights, topk_ids, shared_experts_input):
         packet, offset, dtype = self._unpack_input(x)
         tokens = packet.shape[0]
-        # At 97/100 local draft rows the runner gathers the generic router
-        # packet. The normal route expansion uses its transmitted logits/IDs.
         if not (
             type(offset) is int
             and offset == 5120
@@ -161,9 +160,20 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         start = layer.moe_config.ep_rank * n
         if layer.top_k == 3:
             return self._draft_packet(layer, packet, topk_weights, topk_ids, start)
-        act, scale, layout, offsets, mapping, weights, valid = kernels.prepare_moe(
-            packet, topk_ids, topk_weights, start, n
-        )
+        if (
+            n == 24
+            and packet.is_contiguous()
+            and packet.data_ptr() % 64 == 0
+            and topk_ids.stride() == topk_weights.stride() == (1296, 1)
+            and topk_weights.data_ptr() == packet.data_ptr() + 5124
+            and topk_ids.data_ptr() == packet.data_ptr() + 5148
+        ):
+            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+                packet, layer._cq_ep16_slots, None, n
+            )
+        else:
+            prepared = kernels.prepare_moe(packet, topk_ids, topk_weights, start, n)
+        act, scale, layout, offsets, mapping, weights, valid = prepared
         projected = self._group_gemm(
             self.gemm1_info,
             act,

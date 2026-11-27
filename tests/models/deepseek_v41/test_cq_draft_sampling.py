@@ -23,8 +23,7 @@ def speculator():
     "rows,change",
     [
         (0, {}),
-        (17, {}),
-        (20, {}),
+        (65, {}),
         (4, {"draft_logits": torch.empty(1)}),
         (4, {"_draft_topk": 8}),
         (4, {"use_confidence_head": True}),

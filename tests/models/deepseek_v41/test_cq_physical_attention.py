@@ -21,11 +21,10 @@ def test_physical_index_view():
 
 @pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
 @pytest.mark.parametrize(
-    ("rows", "dual", "expected"),
-    [(80, False, True), (81, False, False), (100, False, False),
-     (120, False, False), (120, True, True)],
+    ("rows", "dual"),
+    [(80, False), (81, False), (100, False), (120, False), (256, False), (120, True)],
 )
-def test_fused_int8_reader(rows, dual, expected):
+def test_fused_int8_reader(rows, dual):
     device = torch.device("cuda", torch.cuda.current_device())
     fp8 = torch.float8_e4m3fn
     q = torch.zeros((rows, 64, 512), device=device, dtype=torch.bfloat16)
@@ -54,15 +53,13 @@ def test_fused_int8_reader(rows, dual, expected):
         else (None,) * 3
     )
     result = CQAttention._grouped_fp8_decode(obj, q, idx, length, *extra, pos)
-    if not expected:
-        assert result is None
+    if not dual and 80 < rows <= 128:
         out = torch.empty_like(q)
         assert CQAttention._swa_bf16_decode(obj, q, idx, length, pos, out)
         reference = length.float() / (1 + length.float())
         torch.testing.assert_close(
             out.float(), reference[:, None, None].expand_as(out), rtol=0.008, atol=1e-6
         )
-        return
     assert result.inverse_rope_applied
     # Zero logits include one sink with unit weight. Every cache row is constant.
     reference = (length.float() * (3 if dual else 1)) / (
@@ -79,8 +76,9 @@ def test_fused_int8_reader(rows, dual, expected):
     [
         (1, True, 0, True),
         (96, True, 0, True),
-        (97, True, 0, False),
-        (100, True, 0, False),
+        (97, True, 0, True),
+        (256, True, 0, True),
+        (257, True, 0, False),
         (96, False, 0, False),
         (1, True, 1, False),
     ],

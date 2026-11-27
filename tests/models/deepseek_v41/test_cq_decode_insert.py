@@ -12,7 +12,7 @@ from vllm_iluvatar.models.deepseek_v41.perf import attention
     [
         (1, 8, "dense", "cq"), (6, 16, "dense", "cq"), (100, 32, "dense", "cq"),
         (120, 64, "strided_cache", "cq"), (128, 64, "dense", "cq"),
-        (129, 64, "dense", "main"), (120, 48, "dense", "main"),
+        (256, 64, "dense", "cq"), (257, 64, "dense", "main"), (120, 48, "dense", "main"),
         (120, 64, "no_quant", "main"), (120, 64, "slots32", "main"),
         (120, 64, "unaligned", "main"), (120, 64, "cpu", "main"),
     ],

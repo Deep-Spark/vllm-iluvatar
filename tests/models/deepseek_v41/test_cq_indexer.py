@@ -52,7 +52,7 @@ def make_args(rows, width, device):
     [
         ({}, 0, True),
         ({}, 4, True),
-        ({}, 2, False),
+        ({}, 2, True),
         ({"candidate_write": True}, 0, False),
         ({"topk_tokens": 128}, 0, False),
         ({"initialized_decode": True}, 0, False),
@@ -98,7 +98,7 @@ def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
     if selected:
         assert calls[0][0] is args["q"]
         assert calls[0][-4] is args["topk_indices_buffer"]
-        assert calls[0][-3:] == (6, 65536, slices == 0)
+        assert calls[0][-3:] == (6, 65536, slices != 4)
     else:
         assert calls[0]["topk_indices_buffer"] is args["topk_indices_buffer"]
 

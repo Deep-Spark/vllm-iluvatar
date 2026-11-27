@@ -97,7 +97,7 @@ def _window_rows(attn, q, swa_indices, swa_lens, positions, *, local_width=None)
 
 def _cq_qkv_insert(q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_scale, backend):
     device = q.device
-    if q.is_cuda and q.ndim == 3 and 0 < q.shape[0] <= 128:
+    if q.is_cuda and q.ndim == 3 and 0 < q.shape[0] <= 256:
         rows, heads, dim = q.shape
         if (
             heads in (8, 16, 32, 64)
@@ -163,7 +163,7 @@ class CQAttention(CQAttentionForward):
             dtype == torch.bfloat16
             and values.is_cuda
             and values.ndim == 3
-            and 0 < values.shape[1] <= 96
+            and 0 < values.shape[1] <= 256
             and getattr(layer.quant_method, "gemm_format", None) == "NN"
         ):
             rows, device = values.shape[1], values.device
@@ -192,7 +192,7 @@ class CQAttention(CQAttentionForward):
             or values.dtype != torch.bfloat16
             or values.ndim != 2
             or values.shape[1] != 8192
-            or not 0 < values.shape[0] <= 128
+            or not 0 < values.shape[0] <= 256
         ):
             return super()._project_grouped_wo_b(values)
         params = _nn_params(layer, values.device, 8192, 5120)
@@ -202,8 +202,6 @@ class CQAttention(CQAttentionForward):
         if values.data_ptr() % 16:
             return super()._project_grouped_wo_b(values)
         q, scale = kernels.wo_quant_8192(values)
-        if values.shape[0] > 96:
-            return layer((q, scale.reshape(-1, 1), values.dtype))
         weight, channels = params
         output = values.new_empty((values.shape[0], 5120))
         kernels.wo_b(q, weight, scale, channels, output)
@@ -245,7 +243,7 @@ class CQAttention(CQAttentionForward):
             and x.is_cuda
             and x.ndim == 2
             and x.dtype == torch.bfloat16
-            and 0 < x.shape[0] <= 96
+            and 0 < x.shape[0] <= 256
             and (x.shape[1], self.q_lora_rank, self.head_dim) == (5120, 1280, 512)
         ):
             return None
@@ -299,7 +297,7 @@ class CQAttention(CQAttentionForward):
             and self._fmha_woa
             and not swa_only
             and selection is None
-            and 0 < q.shape[0] <= 96
+            and 0 < q.shape[0] <= 256
             and attn_metadata is not None
             and swa_metadata.num_decode_tokens == q.shape[0]
             and not swa_metadata.num_prefills
@@ -421,7 +419,7 @@ class CQAttention(CQAttentionForward):
             if (
                 extra_indices is not None
                 or extra_lens is not None
-                or rows > 80
+                or rows > 256
                 or idx.shape[1] not in (128, 256)
             ):
                 return None

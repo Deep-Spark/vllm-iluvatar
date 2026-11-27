@@ -29,11 +29,12 @@ def operand(shape, dtype):
     [
         (6, "native"),
         (96, "native"),
-        (97, "quant"),
-        (100, "quant"),
-        (120, "quant"),
-        (128, "quant"),
-        (129, "base"),
+        (97, "native"),
+        (100, "native"),
+        (120, "native"),
+        (128, "native"),
+        (256, "native"),
+        (257, "base"),
         (0, "base"),
     ],
 )
@@ -56,12 +57,6 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
         layer.assert_called_once_with(x)
         params.assert_not_called()
         quant.assert_not_called()
-    elif expected == "quant":
-        quant.assert_called_once_with(x)
-        (prequant,) = layer.call_args.args
-        assert prequant[0] is q and prequant[1].data_ptr() == s.data_ptr()
-        assert prequant[2] == torch.bfloat16 and result is layer.return_value
-        native.assert_not_called()
     else:
         quant.assert_called_once_with(x)
         native.assert_called_once_with(
@@ -75,8 +70,9 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
     [
         (1, "NN", True),
         (96, "NN", True),
-        (97, "NN", False),
-        (120, "NN", False),
+        (97, "NN", True),
+        (256, "NN", True),
+        (257, "NN", False),
         (6, "TN", False),
     ],
 )

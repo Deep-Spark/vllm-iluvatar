@@ -1,7 +1,5 @@
 """Model-scoped SWA metadata and target token selection for V4.1 CQ."""
 
-from pathlib import Path
-
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
@@ -143,17 +141,15 @@ class CQModelState(IluDeepseekV41ModelState):
             return
         from dsv41_kernels import target_greedy
 
-        library = Path(target_greedy.__file__).with_name("libdsv41_target_greedy.so")
-        target_greedy.get_handle(library)
+        target_greedy.get_handle()
         original = runner.sample
 
         def sample(hidden_states, input_batch, grammar_output):
-            if input_batch.num_reqs <= 16 and input_batch.logits_indices.numel() <= 16:
-                result = target_greedy.try_sample_target_greedy(
-                    runner, hidden_states, input_batch, grammar_output, so_path=library
-                )
-                if result is not None:
-                    return result
+            result = target_greedy.try_sample_target_greedy(
+                runner, hidden_states, input_batch, grammar_output
+            )
+            if result is not None:
+                return result
             return original(hidden_states, input_batch, grammar_output)
 
         sample._cq_target_sampling = True

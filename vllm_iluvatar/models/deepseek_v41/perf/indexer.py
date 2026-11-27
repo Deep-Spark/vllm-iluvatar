@@ -100,7 +100,7 @@ def _candidate_scores(
     device, rows = q.device, q.shape[0]
     requests, width = cu_seqlens_q.numel() - 1, max_context_len
     if not (
-        1 <= rows <= 128
+        1 <= rows <= 256
         and 1 <= max_q_len <= 6
         and rows == requests * max_q_len
         and 65536 <= width <= 131072
@@ -133,7 +133,7 @@ def _candidate_scores(
         return False
     choose = _slice_selector()
     slices = choose(rows, width) if choose is not None else None
-    if slices not in (0, 4):
+    if slices not in (0, 2, 4):
         return False
     kernels.candidate_mqa_topk_out(
         q,
@@ -148,7 +148,7 @@ def _candidate_scores(
         topk_indices_buffer,
         max_q_len,
         width,
-        slices == 0,
+        slices != 4,
     )
     return True
 
@@ -225,10 +225,10 @@ def _dense_scores(
         in ((64, False, False), (128, True, True))
         and (
             page == 64
-            or (candidate_block_size == 8 and (rows <= 96 or rows in (102, 120)))
+            or candidate_block_size == 8
         )
         and width == page * 1024
-        and 6 <= rows <= 128
+        and 6 <= rows <= 256
         and rows == 6 * requests
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
         and kv_cache.device == device
@@ -269,7 +269,7 @@ def _dense_scores(
         and choose is not None
         and choose(rows, width) == 2
     )
-    if two_slice or (rows > 96 and not full_six_query):
+    if two_slice:
         if page != 64:
             return False
         scores = ixfops.dsa_indexer_mqa_logits_with_kvcache_fp8(
@@ -297,7 +297,7 @@ def _dense_scores(
     if choose is None:
         return False
     tokens, blocks = choose(rows, width), choose(rows, width // 8)
-    if tokens not in (0, 4) or blocks not in (0, 4):
+    if tokens not in (0, 2, 4) or blocks not in (0, 2, 4):
         return False
     if logits is None:
         logits = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
@@ -319,8 +319,8 @@ def _dense_scores(
             bounds,
             candidates,
             topk_indices_buffer,
-            tokens == 0,
-            blocks == 0,
+            tokens != 4,
+            blocks != 4,
         )
     return True
 

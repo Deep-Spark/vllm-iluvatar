@@ -34,7 +34,7 @@ from ..dspark import _insert_context_kv
 
 def _sample_small_greedy(sampler, spec, hidden, num_reqs):
     if (
-        not 1 <= num_reqs <= 16
+        not 1 <= num_reqs <= 64
         or spec.draft_logits is not None
         or spec._draft_topk is not None
         or spec.use_confidence_head
@@ -43,6 +43,8 @@ def _sample_small_greedy(sampler, spec, hidden, num_reqs):
         return False
     if sample_sharded_vocab(spec, hidden, num_reqs, sampler=sampler):
         return True
+    if num_reqs > 16:
+        return False
     logits = spec.model.compute_draft_logits_local(hidden)
     logits = logits.view(num_reqs, spec.num_speculative_steps, logits.shape[-1])
     return sampler.sample(spec, logits, num_reqs)
@@ -348,7 +350,7 @@ def install_draft_sampling(spec):
 
     def sample_sequential(num_reqs, head_hidden):
         if (
-            1 <= num_reqs <= 16
+            1 <= num_reqs <= 64
             and spec.draft_logits is None
             and spec._draft_topk is None
             and not spec.use_confidence_head

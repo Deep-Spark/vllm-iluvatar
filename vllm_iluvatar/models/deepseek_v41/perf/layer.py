@@ -32,7 +32,8 @@ class CQDecoderLayer(CQDecoderForward):
         from vllm.logger import init_logger
 
         if (
-            config.parallel_config.use_ubatching
+            config.parallel_config.data_parallel_size != 8
+            or config.parallel_config.use_ubatching
             or config.compilation_config.cudagraph_mode
             != CUDAGraphMode.FULL_DECODE_ONLY
             or len(layers) != 40
@@ -72,7 +73,7 @@ class CQDecoderLayer(CQDecoderForward):
             and shared is None
             and routed.is_cuda
             and routed.dtype == torch.bfloat16
-            and 0 < routed.size(0) <= 128
+            and 0 < routed.size(0) <= 256
             and routed.shape[1:] == (4, 5120)
             and routed.is_contiguous()
             and pre_mix.shape == (routed.size(0), 4)
@@ -99,7 +100,7 @@ class CQDecoderLayer(CQDecoderForward):
         ):
             quantize = (
                 valid_prefix is None
-                and 0 < routed.shape[0] <= 128
+                and 0 < routed.shape[0] <= 256
                 and self.attn._accepts_query_i8(routed.device)
             )
             result = self._fused_mhc(
@@ -119,9 +120,9 @@ class CQDecoderLayer(CQDecoderForward):
             torch.cuda.current_stream(residual.device).cuda_stream,
         )
         if key not in self._mhc_workspaces:
-            zero = residual.new_zeros((128, 5120))
-            post = residual.new_zeros((128, 4), dtype=torch.float32)
-            comb = residual.new_zeros((128, 4, 4), dtype=torch.float32)
+            zero = residual.new_zeros((256, 5120))
+            post = residual.new_zeros((256, 4), dtype=torch.float32)
+            comb = residual.new_zeros((256, 4, 4), dtype=torch.float32)
             comb.diagonal(dim1=1, dim2=2).fill_(1)
             self._mhc_workspaces[key] = zero, post, comb
         return tuple(t[: residual.size(0)] for t in self._mhc_workspaces[key])
@@ -169,7 +170,7 @@ class CQDecoderLayer(CQDecoderForward):
         norm = getattr(self, name + "_norm").weight
         if not (
             h.is_cuda
-            and 0 < rows <= 128
+            and 0 < rows <= 256
             and h.shape == (rows, 5120)
             and h.dtype == norm.dtype == torch.bfloat16
             and all(
@@ -196,7 +197,7 @@ class CQDecoderLayer(CQDecoderForward):
         )
         if key not in self._mhc_workspaces:
             self._mhc_workspaces[key] = make_mega_mhc_workspace(
-                128, h.device, quantize=single_input_quant
+                256, h.device, quantize=single_input_quant
             )
         partials, counters = self._mhc_workspaces[key]
         fn = self._hc_fn_io_cache.get(name)

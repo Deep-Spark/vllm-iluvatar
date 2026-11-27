@@ -35,10 +35,10 @@ def test_model_state_is_scoped_to_registered_class():
 
 
 @pytest.mark.parametrize(
-    "requests,rows,fused",
-    [(1, 1, True), (16, 16, True), (17, 17, False), (3, 18, False)],
+    "requests,rows",
+    [(1, 1), (16, 16), (17, 17), (20, 120), (10, 60)],
 )
-def test_instance_sampling(monkeypatch, requests, rows, fused):
+def test_instance_sampling(monkeypatch, requests, rows):
     module = pytest.importorskip("dsv41_kernels.target_greedy")
     runner, other = make_runner(), make_runner()
     original = runner.sample
@@ -51,8 +51,8 @@ def test_instance_sampling(monkeypatch, requests, rows, fused):
     state.configure_cq_target_sampling(runner)
     get_handle.assert_called_once()
     batch = SimpleNamespace(num_reqs=requests, logits_indices=torch.arange(rows))
-    assert runner.sample(None, batch, None) == ("specialized" if fused else "original")
-    assert attempt.call_count == int(fused)
+    assert runner.sample(None, batch, None) == "specialized"
+    attempt.assert_called_once_with(runner, None, batch, None)
     attempt.return_value = None
     assert runner.sample(None, batch, "grammar") == "original"
     original.assert_called_with(None, batch, "grammar")

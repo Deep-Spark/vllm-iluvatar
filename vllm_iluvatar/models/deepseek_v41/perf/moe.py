@@ -27,7 +27,7 @@ def _gate_workspace(top_k, device, stream_id):
     if top_k == 6:
         return kernels.make_mega_gate_workspace(512, device)
     return (
-        torch.empty(8 * 128 * 128, dtype=torch.float32, device=device),
+        torch.empty(8 * 256 * 128, dtype=torch.float32, device=device),
         torch.zeros(16, dtype=torch.int32, device=device),
     )
 
@@ -36,13 +36,13 @@ def _use_compact_packet(top_k, dp_metadata):
     if dp_metadata is None or not dp_metadata.all_ranks_decode_only:
         return False
     # Every participant must select the same wire format before AllGather.
-    limit = 96 if top_k == 3 else 512
+    limit = 256 if top_k == 3 else 512
     return int(dp_metadata.num_tokens_across_dp_cpu.max()) <= limit
 
 
 @lru_cache
 def _shared_activation_scratch(device, stream_id):
-    return torch.empty((128, 2304), dtype=torch.float32, device=device)
+    return torch.empty((256, 2304), dtype=torch.float32, device=device)
 
 
 class CQMoERunner(IluMoERunner):
@@ -54,10 +54,8 @@ class CQMoERunner(IluMoERunner):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.router.top_k == 3:
-            draft_ops()
-            if self._shared_experts is not None:
-                self._shared_experts._layer.small_w2_rows = 80
+        if self.router.top_k == 3 and self._shared_experts is not None:
+            self._shared_experts._layer.small_w2_rows = 256
 
     def forward(
         self,
@@ -316,7 +314,7 @@ class CQMoERunner(IluMoERunner):
         if (
             top_k not in (3, 6)
             or self._ag_shared_overlap_enabled
-            or not (full_target or 0 < rows <= (32 if top_k == 6 else 96))
+            or not (full_target or 0 < rows <= (32 if top_k == 6 else 256))
             or x.dtype != torch.bfloat16
             or x.shape != (rows, 5120)
             or x.data_ptr() % 16
@@ -327,7 +325,7 @@ class CQMoERunner(IluMoERunner):
             return None
         inputs = (
             layer._shared_w13_inputs(shared_input, max_rows=rows)
-            if full_target
+            if full_target or top_k == 3
             else layer._shared_w13_inputs(shared_input)
         )
         if inputs is None:

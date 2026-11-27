@@ -15,10 +15,11 @@ from vllm_iluvatar.models.deepseek_v41.perf import moe
     "top_k,sizes,compact",
     [
         (3, [96] * 8, True),
-        (3, [97] * 8, False),
-        (3, [100] * 8, False),
+        (3, [97] * 8, True),
+        (3, [50] * 16, True),
+        (3, [256] * 8, True),
         (3, [0, 8, 2, 96, 7, 1, 17, 4], True),
-        (3, [96, 96, 96, 96, 96, 96, 96, 97], False),
+        (3, [96, 96, 96, 96, 96, 96, 96, 257], False),
         (6, [120] * 8, True),
         (6, [512] * 8, True),
         (6, [1, 2, 3, 4, 5, 6, 7, 513], False),
@@ -89,8 +90,9 @@ def test_forward_packet_policy(top_k, sizes, compact):
         (33, False, True),
         (80, False, True),
         (96, False, True),
-        (97, False, False),
-        (100, False, False),
+        (97, False, True),
+        (100, False, True),
+        (257, False, False),
         (6, True, False),
     ],
 )
@@ -129,7 +131,7 @@ def test_joint_draft_gate_shared(monkeypatch, rows, overlap, use_joint):
         assert result is None
         native.gate_shared_packet_128.assert_not_called()
         return
-    layer._shared_w13_inputs.assert_called_once_with(shared_input)
+    layer._shared_w13_inputs.assert_called_once_with(shared_input, max_rows=rows)
     packet, act = result
     assert packet.shape == (rows, 5184) and packet.dtype == torch.int8
     assert isinstance(act, moe.SharedW2Input)
@@ -171,7 +173,7 @@ def test_target_owner_combine(sizes, capture, enabled, owner, monkeypatch):
         "get_forward_context",
         lambda: SimpleNamespace(dp_metadata=meta, is_padding=None),
     )
-    group = Mock(world_size=8, rank_in_group=0)
+    group = Mock(world_size=len(sizes), rank_in_group=0)
     packet = torch.zeros((sum(sizes), 5184), dtype=torch.int8)
     group.all_gatherv.return_value = packet
     monkeypatch.setattr(moe, "get_dp_group", lambda: group)

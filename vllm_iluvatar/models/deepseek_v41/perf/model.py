@@ -82,7 +82,7 @@ class CQModel(IluDeepseekV41Model):
                 layer_options["ffn_rows"] = ffn_rows
             elif (
                 getattr(layer, "supports_deferred_expert_sum", False)
-                and 0 < positions.shape[0] <= 128
+                and 0 < positions.shape[0] <= 256
                 and idx + 1 < self.end_layer
                 and self.layers[idx + 1].engram is None
             ):

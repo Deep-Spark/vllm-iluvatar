@@ -70,6 +70,7 @@ from .metadata import (
     RegionPairing,
     ReqMeta,
 )
+from .progress import ucx_progress
 from .registration import RegistrationMixin
 from .xfer_plan import (
     CompiledXferPlan,
@@ -115,6 +116,7 @@ class IluNixlPushConnectorWorkerMixin(
     _host_staging_producer = False
     _cuda_device_id: int | None = None
     _supports_pp_hma = False
+    _explicit_ucx_progress = False
 
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs.get("vllm_config")
@@ -179,7 +181,9 @@ class IluNixlPushConnectorWorkerMixin(
             except Exception:
                 object.__setattr__(parallel_config, "pipeline_parallel_size", 1)
         try:
-            super().__init__(*args, **kwargs)
+            with ucx_progress(vllm_config.kv_transfer_config) as explicit:
+                self._explicit_ucx_progress = explicit
+                super().__init__(*args, **kwargs)
         finally:
             if should_bypass_upstream_pp_guard:
                 try:
@@ -405,7 +409,11 @@ class IluNixlPushConnectorWorkerMixin(
             name="nixl-push-writer",
         )
         self._push_writer_thread.start()
-        logger.info("nixl-push-writer thread started (rank=%d)", self.tp_rank)
+        logger.info(
+            "nixl-push-writer thread started (rank=%d, explicit_ucx_progress=%s)",
+            self.tp_rank,
+            self._explicit_ucx_progress,
+        )
 
     def _drain_single_owner_inboxes(self) -> None:
         # Phase-2 handshake NIXL installations
@@ -582,7 +590,11 @@ class IluNixlPushConnectorWorkerMixin(
             if active:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
-                self._push_writer_wake.wait()
+                # Remote PUSH_REG and completion messages cannot set a Python
+                # Event. In explicit mode this thread also drives idle peers.
+                self._push_writer_wake.wait(
+                    timeout=0.005 if self._explicit_ucx_progress else None
+                )
                 self._push_writer_wake.clear()
 
     def _pop_done_transfers(

@@ -142,6 +142,8 @@ MoE 场景的 All2All 由 `all2all.py` 提供 `NaiveAll2AllManager`（基于 all
 
 纯 UCX 的 P/D 两端可在该 connector 的 `kv_connector_extra_config` 设置 `{"enable_prog_thread":false,"num_threads":0}`。此时 `nixl-push-writer` 负责推进通信，空闲时也会轮询入站登记和完成通知。使用 `MultiConnector` 时将这两个参数放在 NIXL 子 connector 内。省略参数时沿用 NIXL 后台进度。
 
+Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请求也占用准入水位。即使它仍在等待传输，后来的 push 请求也须给它保留生成空间。空闲 rank 的第一条长请求可使用全部可用块。
+
 注册函数放在 `distributed.kv_transfer` 包内，由 `register_general()` 的第三步 `apply_kv_transfer_registrations()` 调用。它集中使用 vLLM 官方 `KVConnectorFactory.register_connector` 注册 pull / push connector 名称，使 `--kv-transfer-config '{"kv_connector":"IluNixlConnector", ...}'`、`IluNixlPullConnector` 或 `IluNixlPushConnector` 都能解析到插件实现。各 connector 包内不再保留单独的 `nixl_patch.py` 注册入口，避免重复注册。
 
 ---

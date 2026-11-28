@@ -55,7 +55,12 @@ def test_int8_query_scores_with_ixinfer(monkeypatch):
     monkeypatch.setattr(
         sparse_attn_indexer.ixfops, "dsa_indexer_mqa_logits_with_kvcache", ixinfer
     )
-    sparse_attn_indexer.ixfops.dsa_indexer_mqa_logits_with_kvcache_fp8 = fp8
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        fp8,
+        raising=False,
+    )
 
     q = torch.empty((2, 64, 128), dtype=torch.int8)
     kv_cache = torch.empty((1, 64, 132), dtype=torch.uint8)

@@ -63,6 +63,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 from .attention import (
     _HYV4_DSA_FP8_CACHE_DTYPES,
@@ -217,7 +218,8 @@ def _can_use_ihc_fp8_ops(config: PretrainedConfig) -> bool:
     and ``Hy4-Flash`` (3072) share ``HYV4Model`` and must fall back to
     ``hc.py`` plus generic ``_quant_pp_act`` / ``_dequant_pp_act``.
     """
-    if not getattr(config, "enable_ihc", False):
+    # The FP8 pre-projection uses the CQ small-N per-channel GEMM.
+    if not is_ivcore30() or not getattr(config, "enable_ihc", False):
         return False
     shape = (getattr(config, "hc_mult", None), getattr(config, "hidden_size", None))
     if shape != _IHC_FP8_SUPPORTED_SHAPE:

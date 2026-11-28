@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import os
 from dataclasses import dataclass
@@ -167,71 +166,6 @@ def _safetensors_entry(path: str, name: str) -> tuple[int, list[int], torch.dtyp
     return 8 + header_len + meta["data_offsets"][0], meta["shape"], dtype
 
 
-def _map_locked_rows(
-    path: str, name: str, start: int, end: int
-) -> tuple[torch.Tensor, object]:
-    """Read-only shared mmap of checkpoint rows, locked for native UVA lookup.
-
-    Retain the mapping for the lifetime of its device view. PROT_READ avoids
-    private COW copies; mlock failure is explicit rather than a slow fallback.
-    """
-    import ctypes
-    import mmap
-    import resource
-
-    abs_off, shape, dtype = _safetensors_entry(path, name)
-    if not 0 <= start < end <= shape[0]:
-        raise ValueError(f"{name}: invalid row interval {start}:{end} for {shape}")
-    itemsize = torch.empty((), dtype=dtype).element_size()
-    row_elems = 1
-    for d in shape[1:]:
-        row_elems *= d
-    row_bytes = row_elems * itemsize
-    nbytes = (end - start) * row_bytes
-    abs_off += start * row_bytes
-
-    # mmap 的 offset 必须页对齐，向下取整，差值交给 frombuffer 的 offset 抵掉。
-    granularity = mmap.ALLOCATIONGRANULARITY
-    map_off = abs_off - (abs_off % granularity)
-    skew = abs_off - map_off
-
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        region = mmap.mmap(
-            fd, nbytes + skew, mmap.MAP_SHARED, mmap.PROT_READ, offset=map_off
-        )
-    finally:
-        os.close(fd)
-
-    import warnings
-
-    with warnings.catch_warnings():
-        # 只读 buffer 会触发 "PyTorch 不支持不可写张量" 的告警。这里正是要不可写：
-        # 表只被 index_select 读，写它反而是 bug。
-        warnings.simplefilter("ignore")
-        flat = torch.frombuffer(
-            region, dtype=dtype, count=nbytes // itemsize, offset=skew
-        )
-    table = flat.view(end - start, *shape[1:])
-
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    # 提不动就照原样试，锁不上会走下面的回退
-    with contextlib.suppress(OSError, ValueError):
-        resource.setrlimit(
-            resource.RLIMIT_MEMLOCK, (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
-        )
-    addr = table.data_ptr()
-    page = os.sysconf("SC_PAGESIZE")
-    lo = addr - (addr % page)
-    if libc.mlock(ctypes.c_void_p(lo), ctypes.c_size_t(nbytes + (addr - lo))) != 0:
-        errno = ctypes.get_errno()
-        raise OSError(
-            errno, f"mlock {nbytes / 2**30:.2f} GiB 失败: {os.strerror(errno)}"
-        )
-    return table, region
-
-
 def _find_next_prime(start: int, seen: set[int]) -> int:
     from sympy import isprime
 
@@ -381,33 +315,22 @@ class EngramEmbedding(nn.Module):
         for suffix in ("weight", "scale"):
             name = f"{prefix}.{suffix}"
             checkpoint = os.path.join(path, weight_map[name])
-            if self._shared_group is not None:
-                table, view, region = map_shared_checkpoint_rows(
-                    checkpoint,
-                    name,
-                    self.start_idx,
-                    self.end_idx,
-                    self._shared_group,
-                    _safetensors_entry,
-                )
-                setattr(
-                    self,
-                    f"_dev_{suffix}",
-                    view.view(torch.uint8) if suffix == "scale" else view,
-                )
-            else:
-                table, region = _map_locked_rows(
-                    checkpoint, name, self.start_idx, self.end_idx
-                )
+            table, view, region = map_shared_checkpoint_rows(
+                checkpoint,
+                name,
+                self.start_idx,
+                self.end_idx,
+                self._shared_group,
+                _safetensors_entry,
+            )
             setattr(self, suffix, table)
+            setattr(
+                self,
+                f"_dev_{suffix}",
+                view.view(torch.uint8) if suffix == "scale" else view,
+            )
             self._regions.append(region)
             result.append(table.nbytes)
-        # Register before warmup/capture. No CPU gather fallback in serving.
-        if self._shared_group is None:
-            self._dev_weight = ixfshared.get_cuda_view_from_cpu_tensor(self.weight)
-            self._dev_scale = ixfshared.get_cuda_view_from_cpu_tensor(
-                self.scale.view(torch.uint8)
-            )
         logger.info(
             "Engram head shard %d:%d rows %d:%d mapped %.2f GiB (%s)",
             self.head_start,

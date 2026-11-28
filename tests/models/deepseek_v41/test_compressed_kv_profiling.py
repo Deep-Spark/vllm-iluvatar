@@ -325,8 +325,8 @@ def test_worker_profiles_before_budget_and_deducts_fixed_storage_once(
     monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", fmt.name)
     import vllm.envs as envs
 
-    monkeypatch.setattr(envs, "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "", raising=False)
-    monkeypatch.setattr(envs, "VLLM_ILU_MLA_ATTN_QUANT_TYPE", "", raising=False)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "")
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_MLA_ATTN_QUANT_TYPE", "")
     worker = IluWorker.__new__(IluWorker)
     worker.vllm_config, worker.cache_config = cfg, cfg.cache_config
     worker.model_runner, worker.device = runner, runner.device

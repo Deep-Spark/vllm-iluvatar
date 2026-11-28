@@ -1,10 +1,10 @@
-import ixformer.inference.functions as shared_ops
 import torch
 from ixformer.inference.backend_registry import registry
 from ixformer.inference.functions import deepseekv41 as ops
 from safetensors.torch import save_file
 
-from vllm_iluvatar.models.deepseek_v41.engram import _map_locked_rows
+from vllm_iluvatar.models.deepseek_v41.engram import _safetensors_entry
+from vllm_iluvatar.models.deepseek_v41.engram_storage import map_shared_checkpoint_rows
 
 
 def _hash_case():
@@ -63,23 +63,22 @@ def test_readonly_mmap_uva_lookup_graph(tmp_path):
     scales = torch.full((rows, dim // 32), 127, dtype=torch.uint8)
     path = str(tmp_path / "table.safetensors")
     save_file({"weight": weight, "scale": scales}, path)
-    host_w, region_w = _map_locked_rows(path, "weight", 0, rows)
-    host_s, region_s = _map_locked_rows(path, "scale", 0, rows)
-    dev_w = shared_ops.get_cuda_view_from_cpu_tensor(host_w)
-    dev_s = shared_ops.get_cuda_view_from_cpu_tensor(host_s)
+    host_w, dev_w, region_w = map_shared_checkpoint_rows(
+        path, "weight", 0, rows, None, _safetensors_entry
+    )
+    host_s, dev_s, region_s = map_shared_checkpoint_rows(
+        path, "scale", 0, rows, None, _safetensors_entry
+    )
     ids = torch.tensor(
         [[0, rows - 1, -1], [3, 4, rows]], dtype=torch.int32, device="cuda"
     )
     out = torch.zeros(2, 3, dim, dtype=torch.bfloat16, device="cuda")
 
-    def run():
-        ops.engram_lookup_out(ids, dev_w, dev_s, out, 0, rows, 0, 3)
-
-    run()
+    ops.engram_lookup_out(ids, dev_w, dev_s, out, 0, rows, 0, 3)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        run()
+        ops.engram_lookup_out(ids, dev_w, dev_s, out, 0, rows, 0, 3)
     g.replay()
     torch.cuda.synchronize()
     assert torch.all(out[:, :2] == 1) and torch.all(out[:, 2] == 0)
@@ -87,6 +86,9 @@ def test_readonly_mmap_uva_lookup_graph(tmp_path):
     g.replay()
     torch.cuda.synchronize()
     assert torch.all(out == 0)
+    del g, dev_w, dev_s, host_w, host_s
+    assert region_w.closed
+    assert region_s.closed
 
 
 def test_hash_graph_cross_chunk_and_padding():

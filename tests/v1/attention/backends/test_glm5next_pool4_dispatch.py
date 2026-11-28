@@ -8,6 +8,16 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def _read_test_environment_without_cache(monkeypatch):
+    from vllm import envs
+
+    # A prior test may have warmed the service's process-wide env cache.
+    reader = envs.__getattr__
+    if hasattr(reader, "__wrapped__"):
+        monkeypatch.setattr(envs, "__getattr__", reader.__wrapped__)
+
+
 def _config(cache="bfloat16", **shape):
     text = dict(
         kv_lora_rank=512,

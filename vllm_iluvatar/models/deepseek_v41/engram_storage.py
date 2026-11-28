@@ -66,6 +66,7 @@ def map_shared_checkpoint_rows(path, name, start, end, group, entry):
     Mapping the safetensors file directly with `MAP_SHARED` and `PROT_READ`
     lets all DP replicas (and co-located Prefill workers on the same host) share
     one kernel page-cache copy instead of duplicating ~189 GiB into `/dev/shm`.
+    With no group, map the rank-local rows without a collective.
     """
     offset, shape, dtype = entry(path, name)
     if not 0 <= start < end <= shape[0]:
@@ -126,8 +127,11 @@ def map_shared_checkpoint_rows(path, name, start, end, group, entry):
         mapping = None
         finalizer = None
         error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * group.world_size
-    torch.distributed.all_gather_object(errors, error, group=group.cpu_group)
+    if group is None:
+        errors = [error]
+    else:
+        errors = [None] * group.world_size
+        torch.distributed.all_gather_object(errors, error, group=group.cpu_group)
     if any(errors):
         _detach_tensor_storage(view)
         _detach_tensor_storage(tensor)

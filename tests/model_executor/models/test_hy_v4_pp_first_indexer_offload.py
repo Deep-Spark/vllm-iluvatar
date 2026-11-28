@@ -556,7 +556,11 @@ def test_pp_boundary_single_tensor_pack_unpack_roundtrip(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CoreX GPU")
 def test_pp_fp8_boundary_operators():
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
     from vllm_iluvatar.models.hy_v4 import model
+
+    if not is_ivcore30():
+        pytest.skip("FP8 iHC pre-projection requires ivcore30")
 
     tokens, hc, hidden = 8, 4, 6144
     x = torch.ones((tokens, hidden), device="cuda", dtype=torch.bfloat16)
@@ -776,7 +780,8 @@ def test_ihc_fp8_narrow_widths_fallback_cleanly(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CoreX GPU")
 def test_ihc_fp8_res_without_pp_act_fp8_keeps_bf16_pp_wire(monkeypatch):
-    """Review #4: IHC_FP8_RES=1 + PP_ACT_FP8=0 must emit BF16 PP boundary matching receiver."""
+    """IHC_FP8_RES=1 + PP_ACT_FP8=0 emits BF16 at the PP boundary."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
     from vllm_iluvatar.models.hy_v4 import model as hy4_model
 
     monkeypatch.setenv("VLLM_ILU_HYV4_IHC_FP8_RES", "1")
@@ -795,7 +800,7 @@ def test_ihc_fp8_res_without_pp_act_fp8_keeps_bf16_pp_wire(monkeypatch):
         enable_ihc=True,
         index_topk=2048,
     )
-    assert hy4_model._can_use_ihc_fp8_ops(cfg)
+    assert hy4_model._can_use_ihc_fp8_ops(cfg) == is_ivcore30()
 
     def _build_layer_stub(is_stage_last: bool):
         hc_attn, hc_mlp, in_ln, post_ln = _build_hc_and_norms_no_dist(cfg, device)
@@ -831,7 +836,11 @@ def test_ihc_fp8_res_without_pp_act_fp8_keeps_bf16_pp_wire(monkeypatch):
     mid_out, _ = hy4_model.HYV4DecoderLayer._forward_ihc(
         _build_layer_stub(is_stage_last=False), positions, x_3d
     )
-    assert isinstance(mid_out, tuple)
+    if is_ivcore30():
+        assert isinstance(mid_out, tuple)
+    else:
+        assert isinstance(mid_out, torch.Tensor)
+        assert mid_out.dtype == torch.bfloat16
 
     # Stage-last layer with PP_ACT_FP8=0 converts back to BF16 matching receiver buffer.
     end_out, _ = hy4_model.HYV4DecoderLayer._forward_ihc(

@@ -135,6 +135,7 @@ def _worker(rank, rendezvous, pcp):
     # gather-before-gate path disabled so the test only exercises the
     # phase-aware AG/RS and shared-expert schedules it is intended to cover.
     runner._gather_before_gate_enabled = False
+    runner._shared_routed_overlap_enabled = False
     runner._shared_experts = IluSharedExperts(Shared(), config, False, lambda: False)
     runner._sequence_parallel_context = nullcontext
     runner.router = SimpleNamespace(select_experts=router)

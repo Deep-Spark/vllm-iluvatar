@@ -132,6 +132,8 @@ class IluNixlPushBaseConnector(NixlBaseConnector):
 class IluNixlPushConnector(IluNixlPushBaseConnector):
     """Push-based Iluvatar NIXL connector (chunked-bulk / non-layerwise)."""
 
+    watermark_inflight_loads = True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

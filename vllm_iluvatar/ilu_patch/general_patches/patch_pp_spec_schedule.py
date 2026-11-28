@@ -43,6 +43,10 @@ from vllm_iluvatar.ilu_patch import general_patch as p
 
 _IDLE_CHECK = "if num_new_tokens == 0:"
 _IDLE_CHECK_FIXED = "if num_new_tokens <= 0:"
+_WATERMARK_ARG = "has_scheduled_reqs=bool(self.running),"
+_PUSH_WATERMARK_ARG = (
+    "has_scheduled_reqs=_ilu_has_watermark_peer(self, request, load_kv_async),"
+)
 _READY_GATE_OLD = """\
     defer_prefills = (
         throttle_prefills and not self.prefill_capacity_bound
@@ -96,12 +100,30 @@ def _patched_schedule_source(source: str) -> str:
 
     source = patch_schedule_source(source)
     source = _patch_ready_replay_throttle_source(source)
+    if "has_scheduled_reqs=" in source:
+        if source.count(_WATERMARK_ARG) != 1:
+            raise RuntimeError(
+                "Scheduler.schedule changed its KV watermark admission argument"
+            )
+        source = source.replace(_WATERMARK_ARG, _PUSH_WATERMARK_ARG, 1)
     if _IDLE_CHECK not in source:
         raise RuntimeError(
             "Scheduler.schedule no longer contains "
             f"{_IDLE_CHECK!r}; re-sync patch_pp_spec_schedule.py"
         )
     return source.replace(_IDLE_CHECK, _IDLE_CHECK_FIXED)
+
+
+def _has_watermark_peer(scheduler: Any, request: Any, load_kv_async: bool) -> bool:
+    if scheduler.running:
+        return True
+    if not load_kv_async or not getattr(
+        scheduler.connector, "watermark_inflight_loads", False
+    ):
+        return False
+    # A previously admitted push owns blocks while waiting for its WRITE.
+    # Leave growth room for that peer even before it enters the running queue.
+    return any(peer is not request for peer in scheduler._inflight_prefills)
 
 
 def _align_computed_for_drafts(scheduler: Any, draft_token_ids: Any) -> None:
@@ -157,6 +179,7 @@ def _apply() -> None:
     )
 
     sched_mod._ilu_align_prefix_replay_ext_tokens = align_prefix_replay_ext_tokens
+    sched_mod._ilu_has_watermark_peer = _has_watermark_peer
 
     if getattr(Scheduler.schedule, "_ilu_pp_spec_schedule_patched", False):
         _patch_update_draft_token_ids(Scheduler)

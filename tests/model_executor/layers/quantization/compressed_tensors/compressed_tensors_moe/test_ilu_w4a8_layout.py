@@ -30,7 +30,16 @@ def _pack_reference(raw: torch.Tensor, layout: str) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "shape", [(2, 128, 256), (3, 256, 128), (1, 144, 192), (1, 129, 257)]
+    "shape",
+    [
+        (2, 128, 256),
+        (3, 256, 128),
+        (1, 144, 192),
+        (1, 129, 257),
+        (2, 17, 16),
+        (2, 31, 17),
+        (1, 15, 31),
+    ],
 )
 def test_tn_to_nn_matches_reference_with_padding(shape):
     experts, n, k = shape
@@ -40,7 +49,8 @@ def test_tn_to_nn_matches_reference_with_padding(shape):
     tn_k = max(256, (k + 127) // 128 * 128)
     nn_n = (n + 127) // 128 * 128
     nn_k = max(256, (k + 63) // 64 * 64)
-    tn_plain = torch.zeros((experts, tn_n, tn_k), dtype=torch.int8)
+    # Fill TN padding with nonzero nibbles so copying them into NN is visible.
+    tn_plain = torch.full((experts, tn_n, tn_k), -1, dtype=torch.int8)
     tn_plain[:, :n, :k] = raw
     nn_plain = torch.zeros((experts, nn_n, nn_k), dtype=torch.int8)
     nn_plain[:, :n, :k] = raw

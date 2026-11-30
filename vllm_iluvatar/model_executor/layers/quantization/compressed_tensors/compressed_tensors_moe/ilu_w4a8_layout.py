@@ -21,7 +21,7 @@ def repack_w4a8_tn_to_nn(
     nn_n: int,
     nn_k: int,
 ) -> torch.Tensor:
-    """Return packed NN weights, one expert at a time to cap temporary memory.
+    """Return NN weights by permuting the packed TN bytes directly.
 
     ``packed_tn`` may already contain TN zero-padding. ``logical_n`` and
     ``logical_k`` identify checkpoint payload dimensions; output padding is
@@ -47,28 +47,29 @@ def repack_w4a8_tn_to_nn(
         dtype=torch.int8,
         device=packed_tn.device,
     )
-    for expert in range(experts):
-        # In TN each 16-byte group has K[0:16] in low nibbles and
-        # K[16:32] in high nibbles. Keep the raw 4-bit payloads unsigned.
-        chunks = packed_tn[expert].view(tn_n, tn_k // 32, 16)
-        unpacked = torch.cat((chunks & 0x0F, (chunks >> 4) & 0x0F), dim=-1).reshape(
-            tn_n, tn_k
-        )
+    # The NN swizzle exchanges the two tiles' half selectors. As a result,
+    # K[j] and K[j+16] stay paired in the same byte, in the same nibble order.
+    # Index the output in TN order [E, N//32, N-half, N%16, K//32, K%16].
+    nn_tiles = packed_nn.view(experts, nn_k // 32, 2, 16, nn_n // 32, 16)
+    dst = nn_tiles.permute(0, 4, 2, 5, 1, 3)
+    k_groups = (logical_k + 31) // 32
+    dst = dst[..., :k_groups, :]
+    src = packed_tn.view(experts, tn_n, tn_k // 32, 16)[:, :logical_n, :k_groups]
 
-        # NN begins with K-major storage, then swizzles each 32x32 tile.
-        k_major = torch.zeros((nn_k, nn_n), dtype=torch.int8, device=packed_tn.device)
-        k_major[:logical_k, :logical_n].copy_(
-            unpacked[:logical_n, :logical_k].transpose(0, 1)
-        )
-        swizzled = (
-            k_major.view(nn_k // 32, 2, 16, nn_n // 32, 2, 16)
-            .permute(0, 4, 2, 3, 1, 5)
-            .contiguous()
-            .view(nn_k, nn_n)
-        )
-        pairs = swizzled.view(nn_k, nn_n // 32, 32)
-        packed_nn[expert].copy_(
-            ((pairs[..., :16] & 0x0F) | (pairs[..., 16:] << 4)).reshape(nn_k, nn_n // 2)
-        )
+    if logical_n != nn_n or logical_k != nn_k:
+        packed_nn.zero_()
+    n_tiles, tail_rows = divmod(logical_n, 32)
+    if n_tiles:
+        full = src[:, : n_tiles * 32].unflatten(1, (n_tiles, 2, 16))
+        dst[:, :n_tiles].copy_(full)
+    if tail_rows:
+        for half, rows in enumerate(src[:, n_tiles * 32 :].split(16, dim=1)):
+            dst[:, n_tiles, half, : rows.size(1)].copy_(rows)
 
+    # A partial K group can contain a valid low nibble paired with TN padding.
+    tail_k = logical_k % 32
+    if tail_k:
+        last = dst[..., -1, :]
+        last[..., max(0, tail_k - 16) : min(16, tail_k)].bitwise_and_(0x0F)
+        last[..., min(16, tail_k) :].zero_()
     return packed_nn

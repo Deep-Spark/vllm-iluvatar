@@ -89,6 +89,26 @@ def test_ivcore11_grouped_loader_reuses_existing_bmm(monkeypatch, preference):
     assert method.apply_with_rope.__func__ is IluV4W8A8BMMLinearMethod.apply_with_rope
 
 
+def test_ivcore30_dsv41_perf_enables_grouped_wo_a_int8(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
+        IluDeepseekV41Fp8GroupedInt8Method,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setattr(envs, "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8", False)
+    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    config = SimpleNamespace(
+        ignored_layers=[], packed_modules_mapping={}, weight_block_size=[32, 32]
+    )
+    method = IluDeepseekV41FP8Config.get_quant_method(
+        config, object.__new__(LinearBase), "model.layers.0.attn.wo_a"
+    )
+    assert type(method) is IluDeepseekV41Fp8GroupedInt8Method
+
+
 def test_grouped_source_finalization_preserves_group_channel_scales():
     from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
         IluDeepseekV41Fp8GroupedInt8Method,

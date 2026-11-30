@@ -96,7 +96,13 @@ class IluDeepseekV41FP8Config(IluDeepseekV4FP8Config):
                 arch = cuda_arch()
                 use_grouped_int8 = (
                     arch == "ivcore11" and envs.VLLM_ILU_DS41_GROUPED_INT8_O_PROJ
-                ) or (arch == "ivcore30" and envs.VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8)
+                ) or (
+                    arch == "ivcore30"
+                    and (
+                        envs.VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8
+                        or envs.VLLM_ILU_DSV41_PERF
+                    )
+                )
                 if use_grouped_int8:
                     from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
                         IluDeepseekV41Fp8GroupedInt8Method,

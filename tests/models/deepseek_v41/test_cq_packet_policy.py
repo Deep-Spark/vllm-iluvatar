@@ -211,3 +211,38 @@ def test_target_owner_combine(sizes, capture, enabled, owner, monkeypatch):
     else:
         method.apply_owner.assert_not_called()
         runner._maybe_combine.assert_called_once()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
+    from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import _nn_weight
+
+    rng = torch.Generator().manual_seed(9100)
+    experts = 8
+    w13_raw = torch.randint(
+        -128, 128, (experts, 5120, 2304), generator=rng, dtype=torch.int8
+    ).cuda()
+    s13_raw = torch.rand((experts, 4608), generator=rng, dtype=torch.float32).cuda()
+    w2_raw = torch.randint(
+        -128, 128, (experts, 2304, 2560), generator=rng, dtype=torch.int8
+    ).cuda()
+    s2_raw = torch.rand((experts, 5120), generator=rng, dtype=torch.float32).cuda()
+
+    panels13 = moe.kernels.pack_moe_w13_panels(w13_raw, allow_any_experts=True)
+    panels2 = moe.kernels.pack_moe_w2(w2_raw, allow_any_experts=True)
+    s13_swz = moe.kernels.swizzle_n32(s13_raw)
+    s2_swz = moe.kernels.swizzle_n32(s2_raw)
+
+    assert torch.equal(_nn_weight(panels13), w13_raw)
+    assert torch.equal(_nn_weight(panels2), w2_raw)
+    assert torch.equal(moe.kernels.unswizzle_n32(s13_swz), s13_raw)
+    assert torch.equal(moe.kernels.unswizzle_n32(s2_swz), s2_raw)
+
+    rows = 24
+    act13 = torch.randint(-8, 8, (rows, 5120), generator=rng, dtype=torch.int8).cuda()
+    sa13 = torch.full((rows,), 0.125, device="cuda", dtype=torch.float32)
+    layout = torch.zeros((experts, 2), device="cuda", dtype=torch.int32)
+    layout[0, 0], layout[0, 1] = 0, rows
+    out_panel = moe.kernels.moe_grouped_w13(act13, sa13, layout, panels13, s13_swz)
+    out_raw = moe.kernels.moe_grouped_w13(act13, sa13, layout, w13_raw, s13_raw)
+    assert torch.equal(out_panel, out_raw)

@@ -261,33 +261,6 @@ def _dense_scores(
         and choose(rows, width) == 0
         and (page == 64 or choose(rows, width // 8) == 0)
     )
-    # The two-slice selector at intermediate batch sizes consumes resident
-    # logits. Keep the scorer separate so it can parallelize a long KV prefix.
-    two_slice = (
-        page == 64
-        and rows in (36, 42, 48)
-        and choose is not None
-        and choose(rows, width) == 2
-    )
-    if two_slice:
-        if page != 64:
-            return False
-        scores = ixfops.dsa_indexer_mqa_logits_with_kvcache_fp8(
-            q,
-            cu_seqlens_q,
-            cu_seqlens_kv,
-            kv_cache,
-            block_table,
-            weights,
-            logits=logits,
-            max_q_len=max_q_len,
-            max_kv_len=max_kv_len,
-            max_context_len=width,
-            valid_lens=valid_lens,
-            backend="ixformer_native",
-        )
-        _select_topk(scores, cu_seqlen_ks, cu_seqlen_ke, 512, topk_indices_buffer)
-        return True
 
     candidates = None
     if candidate_blocks is not None:

@@ -328,9 +328,24 @@ class CQDraftModel(IluDSparkV41DraftModel):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def process_weights_after_loading(self) -> None:
+        import os
+
+        from .layer import prepare_cq_layer_weights
+
         prepare = getattr(self.model, "prepare_context_projection", None)
         if prepare is not None:
             prepare()
+        prepare_cq_layer_weights(self.model.layers)
+        if os.environ.get("DSV41_EP_P2P_ALL2ALL") == "1":
+            try:
+                from dsv41_kernels import ep_p2p
+                from vllm.distributed import get_dp_group
+
+                dp_group = get_dp_group()
+                if dp_group.world_size in (8, 16):
+                    ep_p2p.get_ep_p2p_context(dp_group, 128 // dp_group.world_size, 3)
+            except ImportError:
+                pass
 
 
 def install_draft_sampling(spec):

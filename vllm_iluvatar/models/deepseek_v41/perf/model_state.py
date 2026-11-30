@@ -119,12 +119,19 @@ class CQModelState(IluDeepseekV41ModelState):
         from vllm import envs
 
         from .dspark import CQDraftModel, install_draft_sampling
+        from .layer import prepare_cq_layer_weights
 
         prefix = super().configure_prefix_reuse(runner)
+        model = getattr(runner, "model", None)
+        language = getattr(model, "language_model", model)
+        layers = getattr(getattr(language, "model", None), "layers", None)
+        if layers is not None:
+            prepare_cq_layer_weights(layers)
         if not envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
             self.configure_cq_target_sampling(runner)
         spec = runner.speculator
         if spec is not None and isinstance(spec.model, CQDraftModel):
+            prepare_cq_layer_weights(spec.model.model.layers)
             install_draft_sampling(spec)
         return prefix
 

@@ -16,7 +16,7 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_
 from .attention_forward import CQAttentionForward, _quantized_fp8_query
 from .query_insert import _load_ops, is_deferred_query, project_and_insert
 from .routed_experts import draft_ops
-from .shared_expert import _nn_params
+from .shared_expert import _nn_params, ensure_n32_swizzled
 
 
 def _index_rows(indices, rows, device, *, local_width=None):
@@ -157,17 +157,118 @@ class CQAttention(CQAttentionForward):
                 persistent=False,
             )
 
+    def prepare_cq_weights(self) -> None:
+        wqb_weight = getattr(self.wq_b, "weight", None)
+        if isinstance(wqb_weight, torch.Tensor) and wqb_weight.is_cuda:
+            params = _nn_params(self.wq_b, wqb_weight.device, 1280, 32768)
+            if params is not None:
+                ensure_n32_swizzled(self.wq_b, *params)
+        if getattr(self.wo_a.quant_method, "gemm_format", None) == "NN":
+            w_a = getattr(self.wo_a, "W_int8_grouped", None)
+            s_a = getattr(self.wo_a, "W_int8_scales", None)
+            if (
+                isinstance(w_a, torch.Tensor)
+                and w_a.is_cuda
+                and w_a.shape == (8, 4096, 1024)
+                and isinstance(s_a, torch.Tensor)
+                and s_a.shape in ((8, 1024), (8, 1, 1024))
+            ):
+                ensure_n32_swizzled(self.wo_a, w_a, s_a)
+        wob_weight = getattr(self.wo_b, "weight", None)
+        if isinstance(wob_weight, torch.Tensor) and wob_weight.is_cuda:
+            params = _nn_params(self.wo_b, wob_weight.device, 8192, 5120)
+            if params is not None:
+                ensure_n32_swizzled(self.wo_b, *params)
+
+    def _wq_b_proj(self, qr):
+        prequantized = isinstance(qr, tuple)
+        if prequantized:
+            if len(qr) != 3:
+                return super()._wq_b_proj(qr)
+            x, sx, dtype = qr
+        else:
+            x, sx, dtype = qr, None, qr.dtype
+        if (
+            dtype == torch.bfloat16
+            and x.is_cuda
+            and x.ndim == 2
+            and x.shape[1] == 1280
+            and x.shape[0] > 0
+            and (self.n_local_heads, self.head_dim) == (64, 512)
+        ):
+            params = _nn_params(self.wq_b, x.device, 1280, 32768)
+            if params is not None:
+                weight, channels = params
+                if ensure_n32_swizzled(self.wq_b, weight, channels):
+                    if not prequantized:
+                        x, sx, _ = vllm_ops.scaled_int8_quant(
+                            x.contiguous(), None, None, symmetric=True
+                        )
+                    elif (
+                        x.is_contiguous()
+                        and x.data_ptr() % 64 != 0
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        x = x.clone()
+                    rows = x.shape[0]
+                    if (
+                        x.dtype == torch.int8
+                        and x.is_contiguous()
+                        and x.data_ptr() % 64 == 0
+                        and sx is not None
+                        and sx.dtype == torch.float32
+                        and sx.numel() == rows
+                        and sx.is_contiguous()
+                    ):
+                        output = x.new_empty((rows, 32768), dtype=dtype)
+                        if rows <= 65536:
+                            kernels.wqb_gemm(
+                                x, weight, sx.view(-1), channels, output
+                            )
+                        else:
+                            for start in range(0, rows, 65536):
+                                end = min(start + 65536, rows)
+                                kernels.wqb_gemm(
+                                    x[start:end],
+                                    weight,
+                                    sx.view(-1)[start:end],
+                                    channels,
+                                    output[start:end],
+                                )
+                        return output.view(rows, 64, 512)
+        return super()._wq_b_proj(qr)
+
+    def _project_with_rope_wo_a(self, attn_out, positions):
+        if attn_out.shape[0] == 0:
+            return attn_out.new_empty((0, self.n_local_groups, 1024))
+        if getattr(self.wo_a.quant_method, "gemm_format", None) == "NN":
+            from ixformer.inference.functions.models.deepseek_v4.mla_sparse.int8.ds4_inv_rope_int8_quant import (
+                ds4_inv_rope_int8_quant,
+            )
+
+            activations, scales = ds4_inv_rope_int8_quant(
+                attn_out, positions, self.cos_sin, self.n_local_groups
+            )
+            return self._project_quantized_wo_a(activations, scales, attn_out.dtype)
+        return super()._project_with_rope_wo_a(attn_out, positions)
+
     def _project_quantized_wo_a(self, values, scales, dtype):
         layer = self.wo_a
         if (
             dtype == torch.bfloat16
             and values.is_cuda
             and values.ndim == 3
-            and 0 < values.shape[1] <= 256
+            and values.shape[1] > 0
             and getattr(layer.quant_method, "gemm_format", None) == "NN"
         ):
             rows, device = values.shape[1], values.device
             weight, channels = layer.W_int8_grouped, layer.W_int8_scales
+            if (
+                values.is_contiguous()
+                and values.data_ptr() % 64 != 0
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                values = values.clone()
             if (
                 _dense(values, (8, rows, 4096), torch.int8, device)
                 and values.data_ptr() % 64 == 0
@@ -176,9 +277,21 @@ class CQAttention(CQAttentionForward):
                 and _dense(scales, (8, rows), torch.float32, device)
                 and channels.shape in ((8, 1024), (8, 1, 1024))
                 and _dense(channels, channels.shape, torch.float32, device)
+                and ensure_n32_swizzled(layer, weight, channels)
             ):
                 output = values.new_empty((rows, 8, 1024), dtype=dtype)
-                kernels.wo_a(values, weight, scales, channels, output)
+                if rows <= 65536:
+                    kernels.wo_a(values, weight, scales, channels, output)
+                else:
+                    for start in range(0, rows, 65536):
+                        end = min(start + 65536, rows)
+                        kernels.wo_a(
+                            values[:, start:end, :].contiguous(),
+                            weight,
+                            scales[:, start:end].contiguous(),
+                            channels,
+                            output[start:end],
+                        )
                 return output
         return super()._project_quantized_wo_a(values, scales, dtype)
 
@@ -192,19 +305,40 @@ class CQAttention(CQAttentionForward):
             or values.dtype != torch.bfloat16
             or values.ndim != 2
             or values.shape[1] != 8192
-            or not 0 < values.shape[0] <= 256
+            or values.shape[0] <= 0
         ):
             return super()._project_grouped_wo_b(values)
         params = _nn_params(layer, values.device, 8192, 5120)
         if params is None:
             return super()._project_grouped_wo_b(values)
-        values = values.contiguous()
-        if values.data_ptr() % 16:
-            return super()._project_grouped_wo_b(values)
-        q, scale = kernels.wo_quant_8192(values)
         weight, channels = params
-        output = values.new_empty((values.shape[0], 5120))
-        kernels.wo_b(q, weight, scale, channels, output)
+        if not ensure_n32_swizzled(layer, weight, channels):
+            return super()._project_grouped_wo_b(values)
+        values = values.contiguous()
+        rows = values.shape[0]
+        if rows <= 256 and values.data_ptr() % 16 == 0:
+            q, scale = kernels.wo_quant_8192(values)
+        else:
+            q, scale, _ = vllm_ops.scaled_int8_quant(
+                values, None, None, symmetric=True
+            )
+            if (
+                q.is_contiguous()
+                and q.data_ptr() % 64 != 0
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                q = q.clone()
+            if q.data_ptr() % 64 != 0:
+                return super()._project_grouped_wo_b(values)
+        output = values.new_empty((rows, 5120))
+        if rows <= 65536:
+            kernels.wo_b(q, weight, scale, channels, output)
+        else:
+            for start in range(0, rows, 65536):
+                end = min(start + 65536, rows)
+                kernels.wo_b(
+                    q[start:end], weight, scale[start:end], channels, output[start:end]
+                )
         return output
 
     def _accepts_query_i8(self, device):

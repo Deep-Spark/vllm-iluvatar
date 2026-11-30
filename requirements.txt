@@ -38,6 +38,11 @@
 #     ixformer's ``ds4_mhc_pre_*`` kernels rather than the tilelang ones.
 #   * ``ray`` and ``diskcache`` are additions -- upstream 0.26.0 no longer
 #     lists ray in common.txt, and diskcache backs the outlines disk cache.
+#   * Upstream ``vllm[audio]`` extras (``av``, ``scipy < 1.18``,
+#     ``soundfile``, ``soxr``) are folded in so audio/ASR serving works out of
+#     the box without ``torchcodec`` (dropped above) and with ``vllm``
+#     installed ``--no-deps``.  ``scipy`` is capped at ``< 1.18`` because
+#     1.18+ requires ``numpy >= 2``.
 #   * ``loguru`` / ``pycountry`` are transitive gap-fillers, kept explicit so
 #     the ``--no-deps`` install path in install_vllm_iluvatar.sh does not
 #     leave them out.  Extend that group (not the --no-deps list) when a new
@@ -112,6 +117,15 @@ apache-tvm-ffi>=0.1.9 # pulled in by xgrammar; upstream cuda.txt pins == 0.1.10
 # nvtx / tokenspeed / humming / quack / cutlass entries from upstream cuda.txt
 # are dropped (NVIDIA-only, not applicable to the CoreX platform), as are
 # tilelang and fastsafetensors (optional imports, unused on this platform).
+
+# ---- vllm[audio] extras (upstream setup.py extras_require["audio"]) ---------
+# Upstream cuda.txt relies on torchcodec by default and keeps these in the
+# optional vllm[audio] extra; since torchcodec is dropped above and vLLM is
+# installed --no-deps, include them here for out-of-the-box audio/ASR serving.
+av # PyAV audio fallback and resampling (load_audio_pyav / resample_audio_pyav)
+scipy < 1.18 # Required for audio processing; 1.18+ declares numpy>=2
+soundfile # Primary audio decoding backend (load_audio_soundfile)
+soxr # Audio resampling backend (resample_audio_soxr / mistral_common[audio])
 
 # ---- iluvatar transitive gap-fillers ----------------------------------------
 loguru # compressed-tensors imports loguru at module load for logging

@@ -5,12 +5,13 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
     push_worker,
+    registration,
 )
 
 
@@ -197,3 +198,45 @@ def test_shutdown_keeps_native_handles_until_writer_has_stopped(monkeypatch):
     worker.shutdown()
     assert worker._push_writer_thread is None
     shutdown_native.assert_called_once_with()
+
+
+@pytest.mark.parametrize("mixed_memory", [False, True])
+def test_plain_kv_registration_finishes_before_writer_launch(monkeypatch, mixed_memory):
+    worker = object.__new__(push_worker.IluNixlPushConnectorWorker)
+    worker.pp_size = 2
+    worker._is_packed_kv_cache = lambda _: False
+    worker._mixed_mem_types = mixed_memory
+    worker.layer_region_ids = {"attention": 0}
+    worker.region_num_blocks = [20]
+    worker._normalize_single_pp_split = Mock()
+    worker._build_region_ids_by_group = Mock()
+    worker._build_hma_transfer_regions = Mock(
+        return_value=[SimpleNamespace(num_blocks=20)]
+    )
+    worker._compute_push_compat_hash = Mock()
+    calls = Mock()
+    worker._set_push_handshake_metadata = calls.publish_handshake
+    worker._start_push_writer = calls.start_writer
+    caches = {"attention": object()}
+    monkeypatch.setattr(registration, "get_skip_layers", set)
+
+    def register(instance, supplied_caches):
+        assert instance is worker and supplied_caches == caches
+        assert worker.pp_size == 1
+        calls.register()
+
+    monkeypatch.setattr(
+        registration.NixlBaseConnectorWorker, "register_kv_caches", register
+    )
+    if mixed_memory:
+        with pytest.raises(NotImplementedError, match="mixed-memory KV"):
+            worker.register_kv_caches(caches)
+        assert calls.mock_calls == [call.register()]
+    else:
+        worker.register_kv_caches(caches)
+        assert calls.mock_calls == [
+            call.register(),
+            call.publish_handshake(),
+            call.start_writer(),
+        ]
+    assert worker.pp_size == 2

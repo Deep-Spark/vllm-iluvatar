@@ -70,7 +70,7 @@ from .metadata import (
     RegionPairing,
     ReqMeta,
 )
-from .progress import ucx_progress
+from .progress import PushWriterWake, ucx_progress
 from .registration import RegistrationMixin
 from .xfer_plan import (
     CompiledXferPlan,
@@ -180,10 +180,14 @@ class IluNixlPushConnectorWorkerMixin(
                 parallel_config.pipeline_parallel_size = 1
             except Exception:
                 object.__setattr__(parallel_config, "pipeline_parallel_size", 1)
+        native_wake = PushWriterWake()
         try:
-            with ucx_progress(vllm_config.kv_transfer_config) as explicit:
+            with ucx_progress(vllm_config.kv_transfer_config, native_wake) as explicit:
                 self._explicit_ucx_progress = explicit
                 super().__init__(*args, **kwargs)
+        except BaseException:
+            native_wake.close()
+            raise
         finally:
             if should_bypass_upstream_pp_guard:
                 try:
@@ -194,6 +198,9 @@ class IluNixlPushConnectorWorkerMixin(
                         "pipeline_parallel_size",
                         original_pp_size,
                     )
+
+        if native_wake.enabled:
+            self._push_writer_wake = native_wake
 
         if should_bypass_upstream_pp_guard:
             self.pp_size = original_pp_size
@@ -465,9 +472,23 @@ class IluNixlPushConnectorWorkerMixin(
         self._ensure_req_indices()
 
         sleep_s = 1.0 / 1000.0
+        wake = self._push_writer_wake
+        native_wake = isinstance(wake, PushWriterWake)
+        if native_wake:
+            logger.info(
+                "nixl-push-writer uses native notification wakeup "
+                "(explicit_ucx_progress=%s)",
+                self._explicit_ucx_progress,
+            )
         idle_poll_confirmed = False
         confirm_idle_poll = False
         while not self._push_writer_stop.is_set():
+            # Read the event before consuming queues so producers cannot lose
+            # a wake between observing an empty queue and entering the wait.
+            wake.clear()
+            if self._push_writer_stop.is_set():
+                break
+            failed = False
             try:
                 # 0. Single-Owner NIXL installs, heartbeats, and raw notifs.
                 self._drain_single_owner_inboxes()
@@ -585,6 +606,7 @@ class IluNixlPushConnectorWorkerMixin(
                                     old_eid,
                                 )
             except Exception:
+                failed = True
                 logger.exception("nixl-push-writer error; continuing")
 
             active = bool(
@@ -598,13 +620,13 @@ class IluNixlPushConnectorWorkerMixin(
                     and not self._handshake_install_inbox.empty()
                 )
             )
-            if active:
+            if native_wake:
+                wake.wait(timeout=sleep_s if active or failed else None)
+            elif active:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
-                # Remote PUSH_REG and completion messages cannot set a Python
-                # Event, even when native NIXL progress is running.
-                woke = self._push_writer_wake.wait(timeout=0.005)
-                self._push_writer_wake.clear()
+                # Older backends support only periodic notification polling.
+                woke = wake.wait(timeout=0.005)
                 confirm_idle_poll = not woke and not idle_poll_confirmed
 
     def _pop_done_transfers(
@@ -1610,7 +1632,12 @@ class IluNixlPushConnectorWorkerMixin(
                 # valid until the writer exits.
                 raise RuntimeError("NIXL push writer did not stop before shutdown")
             self._push_writer_thread = None
-        super().shutdown()
+        try:
+            super().shutdown()
+        finally:
+            wake = getattr(self, "_push_writer_wake", None)
+            if isinstance(wake, PushWriterWake):
+                wake.close()
 
 
 class IluNixlPushConnectorWorker(

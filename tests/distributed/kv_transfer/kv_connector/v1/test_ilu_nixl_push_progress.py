@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import gc
+import os
 import queue
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -65,7 +68,7 @@ def test_invalid_explicit_progress_config(options, progress):
 
 
 @contextmanager
-def idle_writer(monkeypatch, *, explicit, wrapper):
+def idle_writer(monkeypatch, *, explicit, wrapper, native_wake=None):
     worker = object.__new__(push_worker.IluNixlPushConnectorWorker)
     worker._explicit_ucx_progress = explicit
     worker._cuda_device_id = 0
@@ -97,7 +100,7 @@ def idle_writer(monkeypatch, *, explicit, wrapper):
             return super().wait(timeout)
 
     worker._handle_push_reg_notif = registrations.put
-    worker._push_writer_wake = IdleWake()
+    worker._push_writer_wake = native_wake if native_wake is not None else IdleWake()
     worker.nixl_wrapper = wrapper
     thread = threading.Thread(target=worker._push_writer_loop, daemon=True)
     thread.start()
@@ -108,6 +111,81 @@ def idle_writer(monkeypatch, *, explicit, wrapper):
         worker._push_writer_wake.set()
         thread.join(timeout=2)
         assert not thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("progress_thread", "num_threads"),
+    [(True, 4), (False, 0)],
+    ids=["background-4", "explicit-0"],
+)
+def test_native_notification_wakes_blocked_writer(
+    monkeypatch, progress, progress_thread, num_threads
+):
+    nixl = pytest.importorskip("nixl._api")
+    options = nixl.nixl_agent_config(
+        backends=["UCX"],
+        enable_prog_thread=progress_thread,
+        enable_listen_thread=False,
+        num_threads=num_threads,
+    )
+    sender = nixl.nixl_agent(str(uuid.uuid4()))
+    if "notification_event_fd" not in sender.get_plugin_params("UCX"):
+        pytest.skip("requires a NIXL UCX plugin with notification wakeup")
+
+    observed_waits = queue.Queue()
+    first_wait = threading.Event()
+
+    class ObservedWake(progress.PushWriterWake):
+        def wait(self, timeout=None):
+            observed_waits.put(timeout)
+            assert first_wait.wait(5)
+            return super().wait(timeout)
+
+    wake = ObservedWake()
+    try:
+        with progress.ucx_progress(
+            config(enable_prog_thread=progress_thread, num_threads=num_threads), wake
+        ):
+            receiver = progress.base_worker.NixlWrapper(str(uuid.uuid4()), options)
+        assert wake.enabled
+        assert options.backends == ["UCX"]
+        sender.add_remote_agent(receiver.get_agent_metadata())
+        receiver.add_remote_agent(sender.get_agent_metadata())
+
+        with idle_writer(
+            monkeypatch,
+            explicit=not progress_thread,
+            wrapper=receiver,
+            native_wake=wake,
+        ) as (_, registrations, completions):
+            try:
+                assert observed_waits.get(timeout=5) is None
+                registration = push_worker.PUSH_REG_NOTIF_PREFIX + b"event"
+                # Arrival may race the transition into epoll_wait.
+                sender.send_notif(receiver.name, registration)
+            finally:
+                first_wait.set()
+            assert registrations.get(timeout=5) == registration
+            assert observed_waits.get(timeout=5) is None
+            # Manual progress can get one extra level-triggered wake when
+            # getNotifs itself enqueues the notification. It must settle.
+            for _ in range(8):
+                try:
+                    assert observed_waits.get(timeout=0.03) is None
+                except queue.Empty:
+                    break
+            else:
+                pytest.fail("native notification readiness never became idle")
+            messages = [f"completion-{i}".encode() for i in range(64)]
+            for message in messages:
+                sender.send_notif(receiver.name, message)
+            assert [completions.get(timeout=5) for _ in messages] == messages
+        sender.remove_remote_agent(receiver.name)
+        receiver.remove_remote_agent(sender.name)
+        del receiver
+    finally:
+        first_wait.set()
+        wake.close()
 
 
 def expect_remote_messages(inbox, send, *, timeout):
@@ -198,6 +276,74 @@ def test_shutdown_keeps_native_handles_until_writer_has_stopped(monkeypatch):
     worker.shutdown()
     assert worker._push_writer_thread is None
     shutdown_native.assert_called_once_with()
+
+
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="requires Linux eventfd")
+def test_shutdown_keeps_wake_fd_until_writer_has_stopped(monkeypatch, progress):
+    worker = object.__new__(push_worker.IluNixlPushConnectorWorker)
+    worker._push_writer_stop = threading.Event()
+    worker._push_writer_wake = wake = progress.PushWriterWake()
+    event_fd = int(wake.open()["notification_event_fd"])
+    writer = Mock()
+    worker._push_writer_thread = writer
+    shutdown_native = Mock(side_effect=lambda: os.fstat(event_fd))
+    monkeypatch.setattr(
+        push_worker.NixlPushConnectorWorker, "shutdown", shutdown_native
+    )
+
+    try:
+        writer.is_alive.return_value = True
+        with pytest.raises(RuntimeError, match="writer did not stop"):
+            worker.shutdown()
+        os.fstat(event_fd)
+        shutdown_native.assert_not_called()
+
+        writer.is_alive.return_value = False
+        worker.shutdown()
+        shutdown_native.assert_called_once_with()
+        assert not wake.enabled
+        with pytest.raises(OSError):
+            os.fstat(event_fd)
+    finally:
+        wake.close()
+
+
+@pytest.mark.parametrize(("progress_thread", "num_threads"), [(True, 4), (False, 0)])
+def test_native_notification_fd_is_released_with_backend(
+    progress, progress_thread, num_threads
+):
+    nixl = pytest.importorskip("nixl._api")
+    options = nixl.nixl_agent_config(
+        backends=[], enable_prog_thread=progress_thread, num_threads=num_threads,
+    )
+    agent = nixl.nixl_agent(str(uuid.uuid4()), options)
+    if "notification_event_fd" not in agent.get_plugin_params("UCX"):
+        pytest.skip("requires a NIXL UCX plugin with notification wakeup")
+
+    def eventfd_identity(path):
+        try:
+            return next(
+                (line for line in path.read_text().splitlines()
+                 if line.startswith("eventfd-id:")),
+                None,
+            )
+        except FileNotFoundError:
+            return None
+
+    wake = progress.PushWriterWake()
+    try:
+        params = wake.open()
+        fdinfo = Path("/proc/self/fdinfo")
+        identity = eventfd_identity(fdinfo / params["notification_event_fd"])
+        assert identity is not None
+        params["num_threads"] = str(num_threads)
+        agent.create_backend("UCX", params)
+        assert sum(eventfd_identity(fd) == identity for fd in fdinfo.iterdir()) == 2
+        del agent
+        gc.collect()
+        assert sum(eventfd_identity(fd) == identity for fd in fdinfo.iterdir()) == 1
+    finally:
+        wake.close()
 
 
 @pytest.mark.parametrize("mixed_memory", [False, True])

@@ -1,6 +1,5 @@
 """CQ V4.1 decode routing over the model's existing DP/EP groups."""
 
-import os
 from functools import lru_cache
 
 import dsv41_kernels as kernels
@@ -261,24 +260,23 @@ class CQMoERunner(IluMoERunner):
             else:
                 packet, joint_w2 = joint
                 shared_input = joint_w2
-            if os.environ.get("DSV41_EP_P2P_ALL2ALL") == "1":
-                try:
-                    from dsv41_kernels import ep_p2p
+            try:
+                from dsv41_kernels import ep_p2p
 
-                    p2p_out = ep_p2p.try_run_ep_p2p_moe(
-                        self,
-                        packet,
-                        joint_w2,
-                        (q.contiguous(), scale.contiguous(), dtype),
-                        self._shared_experts is not None,
-                        sizes,
-                    )
-                    if p2p_out is not None:
-                        if isinstance(p2p_out, tuple):
-                            return self._maybe_combine(*p2p_out)
-                        return p2p_out
-                except ImportError:
-                    pass
+                p2p_out = ep_p2p.try_run_ep_p2p_moe(
+                    self,
+                    packet,
+                    joint_w2,
+                    (q.contiguous(), scale.contiguous(), dtype),
+                    self._shared_experts is not None,
+                    sizes,
+                )
+                if p2p_out is not None:
+                    if isinstance(p2p_out, tuple):
+                        return self._maybe_combine(*p2p_out)
+                    return p2p_out
+            except ImportError:
+                pass
             overlap_w2 = self._ag_shared_overlap_enabled or (
                 joint is not None
                 and len(sizes) >= 2

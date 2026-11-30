@@ -44,6 +44,13 @@ FORCED_SHUTDOWN = re.compile(
 )
 
 
+OFFICIAL_WEIGHT_OWNERS = {
+    "DeepSeek-V4-Flash-0731": "DeepSeek",
+    "DeepSeek-V4.1-Flash-1017": "DeepSeek",
+    "GLM-5.3-Flash": "Zhipu AI",
+}
+
+
 def read_json(path):
     return json.loads(Path(path).read_text())
 
@@ -153,7 +160,9 @@ def load_plan(manifest_path, selected, cases_path):
         ):
             raise ValueError("Invalid expected answer: " + case["id"])
     for model in models:
-        if model["owner"] != "iluvatar-aiac-llmfp-inference":
+        if model["owner"] != OFFICIAL_WEIGHT_OWNERS.get(
+            model["slug"], "iluvatar-aiac-llmfp-inference"
+        ):
             raise ValueError("Unexpected ModelHub owner")
         expected_path = ".snapshots/model/{}/{}".format(
             model["slug"], model["platform_version"]

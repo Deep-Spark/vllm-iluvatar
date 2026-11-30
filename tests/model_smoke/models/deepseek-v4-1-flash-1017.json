@@ -1,9 +1,9 @@
 {
   "name": "DeepSeek-V4.1-Flash-1017",
-  "owner": "iluvatar-aiac-llmfp-inference",
-  "slug": "DeepSeek-V4.1-Flash-1017-iluvatar-compressed-tensors-v0",
+  "owner": "DeepSeek",
+  "slug": "DeepSeek-V4.1-Flash-1017",
   "platform_version": "v1",
-  "revision": "c01e96558ba210eb89143599c217c3ee13ce56421e98799512c622cc6333a342",
+  "revision": "212f34f0af413f1d4efc17d7ed500fbbf465c2440054fdb0e69cd4bda754bff1",
   "weight_manifest": "weights/deepseek-v4-1-flash-1017.json",
   "id": "deepseek-v4-1-flash-1017",
   "logical_gpus": 16,

@@ -266,7 +266,7 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn"}}}'
 ```
 
-省略 mode 或选择 `auto` 时，150 默认 IxInfer W4A8 NN（`ixinfer_w4a8_nn_v2`），300 默认 IxMM FP4FP8（`ixmm_fp4fp8`）。150 上的 block-FP8、MXFP4、MXFP8 可显式指定 `ixinfer_w4a8_nn_v1`。`ixmm_w4a8_nn` 在 150 上仅开放给 block-FP8。
+省略 `mode` 或选择 `auto` 时，150 默认 IxInfer W4A8 NN（`ixinfer_w4a8_nn_v2`），300 默认 IxMM FP4FP8（`ixmm_fp4fp8`）。150 上的 block-FP8、MXFP4、MXFP8 均可显式指定 `ixinfer_w4a8_nn_v1` 或 `ixmm_w4a8_nn`。
 
 为兼容已有启动方式，在未提供 MoE compute 配置时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
 

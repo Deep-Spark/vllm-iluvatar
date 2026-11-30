@@ -240,6 +240,8 @@ class Mxfp4ToIxMMFP4FP8Loader(Mxfp4WeightLoader):
 
 
 class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
+    source_alignment = 64
+
     def convert_shard(self, weight, scale, target, target_scale):
         from ixformer.inference import functions as ops
 
@@ -277,6 +279,7 @@ def make_mxfp4_loader(weight_spec, load_spec):
                 torch.uint8,
                 torch.uint8,
                 scale_group_size=32,
+                alignment=64,
             ),
         ),
         "ixmm_fp4fp8": (

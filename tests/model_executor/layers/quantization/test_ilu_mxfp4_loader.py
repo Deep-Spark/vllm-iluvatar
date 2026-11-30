@@ -142,11 +142,24 @@ def loader_for(
 
 
 @requires_corex30
-def test_per32_mxfp4_routed_expert_gemm():
+@pytest.mark.parametrize("local_width", [256, 384])
+def test_per32_mxfp4_routed_expert_gemm(local_width):
+    hidden, tp = 512, 2
+    global_width = local_width * tp
     selection = select_mxfp4_compute("ivcore30", "ixmm_mxfp4fp8")
-    compute = make_moe_compute(MoEComputeConfig(512, 256, 2, 6, limit=7.0), selection)
+    compute = make_moe_compute(
+        MoEComputeConfig(hidden, local_width, 2, 6, limit=7.0), selection
+    )
     layer = ExpertLayer()
-    loader = loader_for(layer, selection.name, selection.layout, "cuda", tp=2, rank=1)
+    loader = loader_for(
+        layer,
+        selection.name,
+        selection.layout,
+        "cuda",
+        tp=tp,
+        rank=1,
+        width=local_width,
+    )
     generator = torch.Generator().manual_seed(43)
     expected = {}
     # Each group contains -1, 0, 1, 2 and one outlier of 3 in E2M1.
@@ -154,21 +167,24 @@ def test_per32_mxfp4_routed_expert_gemm():
     magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
     for expert in (4, 5):
         for shard in ("w1", "w3", "w2"):
-            offsets = torch.randint(32, (512, 16, 1), generator=generator)
+            n, k = (hidden, global_width) if shard == "w2" else (global_width, hidden)
+            offsets = torch.randint(32, (n, k // 32, 1), generator=generator)
             nibble = codes[(torch.arange(32) + offsets) % 32].flatten(1)
             packed = nibble[:, ::2] | (nibble[:, 1::2] << 4)
             scale = torch.randint(
-                123, 131, (512, 16), dtype=torch.uint8, generator=generator
+                123, 131, (n, k // 32), dtype=torch.uint8, generator=generator
             )
             assert deliver(layer, shard, expert, scale, scale=True)
             assert deliver(layer, shard, expert, packed)
             values = magnitude[(nibble & 7).long()] * torch.where(nibble < 8, 1, -1)
             values *= torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
-            expected[expert, shard] = values[:, 256:] if shard == "w2" else values[256:]
+            expected[expert, shard] = (
+                values[:, local_width:] if shard == "w2" else values[local_width:]
+            )
     weights = loader.finalize()
     compute.validate_weights(weights)
 
-    for prefix, k in (("w13", 512), ("w2", 256)):
+    for prefix, k in (("w13", hidden), ("w2", local_width)):
         for rows in (32, 96):
             # One-hot inputs sample K across scale groups in both GEMM modes.
             columns = torch.randperm(k, generator=generator)[:rows]

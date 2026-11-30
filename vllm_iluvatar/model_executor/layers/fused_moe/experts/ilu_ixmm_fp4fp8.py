@@ -258,13 +258,13 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
             torch.uint8,
             torch.uint8,
             scale_group_size=32,
+            alignment=64,
         )
     }
 
     @staticmethod
     def _decode_mode(rows, hidden, top_k):
-        # Per-32 mode 1 handles at most 64 rows per expert. Let ixformer
-        # select it from the row count even when V4.1 decode tuning is on.
+        # Use ixformer's automatic per-32 tile selection based on total rows.
         return None
 
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):

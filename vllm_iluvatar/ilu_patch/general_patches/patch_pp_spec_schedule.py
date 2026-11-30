@@ -44,8 +44,29 @@ from vllm_iluvatar.ilu_patch import general_patch as p
 _IDLE_CHECK = "if num_new_tokens == 0:"
 _IDLE_CHECK_FIXED = "if num_new_tokens <= 0:"
 _WATERMARK_ARG = "has_scheduled_reqs=bool(self.running),"
-_PUSH_WATERMARK_ARG = (
-    "has_scheduled_reqs=_ilu_has_watermark_peer(self, request, load_kv_async),"
+_WAITING_RESERVATION = textwrap.indent(
+    """\
+reserved_blocks = 0
+if load_kv_async:
+    # An async load holds its blocks for the whole transfer with
+    # no forward progress and isn't preemptible here. Admit it
+    # only if it fits in (free - other in-flight reservations)
+    # plus its own spec decode step blocks, to avoid deadlock and
+    # predictable preemptions.
+    reserved_blocks = (
+        self._inflight_prefill_reserved_blocks()
+        + self._spec_decode_step_blocks()
+    )
+""",
+    " " * 12,
+)
+_PUSH_WAITING_RESERVATION = textwrap.indent(
+    """\
+reserved_blocks, has_watermark_peer = _ilu_waiting_kv_budget(
+    self, request, load_kv_async
+)
+""",
+    " " * 12,
 )
 _READY_GATE_OLD = """\
     defer_prefills = (
@@ -101,11 +122,12 @@ def _patched_schedule_source(source: str) -> str:
     source = patch_schedule_source(source)
     source = _patch_ready_replay_throttle_source(source)
     if "has_scheduled_reqs=" in source:
-        if source.count(_WATERMARK_ARG) != 1:
-            raise RuntimeError(
-                "Scheduler.schedule changed its KV watermark admission argument"
-            )
-        source = source.replace(_WATERMARK_ARG, _PUSH_WATERMARK_ARG, 1)
+        if source.count(_WATERMARK_ARG) != 1 or source.count(_WAITING_RESERVATION) != 1:
+            raise RuntimeError("Scheduler.schedule changed its waiting KV admission")
+        source = source.replace(_WAITING_RESERVATION, _PUSH_WAITING_RESERVATION, 1)
+        source = source.replace(
+            _WATERMARK_ARG, "has_scheduled_reqs=has_watermark_peer,", 1
+        )
     if _IDLE_CHECK not in source:
         raise RuntimeError(
             "Scheduler.schedule no longer contains "
@@ -114,16 +136,41 @@ def _patched_schedule_source(source: str) -> str:
     return source.replace(_IDLE_CHECK, _IDLE_CHECK_FIXED)
 
 
-def _has_watermark_peer(scheduler: Any, request: Any, load_kv_async: bool) -> bool:
-    if scheduler.running:
-        return True
-    if not load_kv_async or not getattr(
-        scheduler.connector, "watermark_inflight_loads", False
-    ):
-        return False
-    # A previously admitted push owns blocks while waiting for its WRITE.
-    # Leave growth room for that peer even before it enters the running queue.
-    return any(peer is not request for peer in scheduler._inflight_prefills)
+def _uses_push_watermark(connector: Any) -> bool:
+    return bool(getattr(connector, "watermark_inflight_loads", False)) or any(
+        _uses_push_watermark(child)
+        for child in getattr(connector, "sub_connectors", ())
+    )
+
+
+def _waiting_kv_budget(
+    scheduler: Any, request: Any, load_kv_async: bool
+) -> tuple[int, bool]:
+    cache = scheduler.kv_cache_manager
+    own_async_blocks = scheduler._spec_decode_step_blocks() if load_kv_async else 0
+    if not cache.watermark_blocks or not _uses_push_watermark(scheduler.connector):
+        reserved = scheduler._inflight_prefill_reserved_blocks() if load_kv_async else 0
+        return reserved + own_async_blocks, bool(scheduler.running)
+
+    # Failed receives can remain in _inflight_prefills after the scheduler
+    # frees their blocks. A replay can also rewind computed tokens to zero
+    # while retaining KV. Look at the pool when deciding who still owns KV.
+    holding = {
+        admitted
+        for admitted in scheduler._inflight_prefills
+        if any(
+            not block.is_null
+            for group in cache.get_blocks(admitted.request_id).blocks
+            for block in reversed(group)
+        )
+    }
+    resuming = request in holding and not load_kv_async
+    holding.discard(request)
+    reserved = sum(scheduler._request_remaining_blocks(peer) for peer in holding)
+    # A request resuming from an existing allocation keeps the other
+    # reservations and still has to fit in the free blocks.
+    has_watermark_peer = not resuming and (bool(scheduler.running) or bool(holding))
+    return reserved + own_async_blocks, has_watermark_peer
 
 
 def _align_computed_for_drafts(scheduler: Any, draft_token_ids: Any) -> None:
@@ -179,7 +226,7 @@ def _apply() -> None:
     )
 
     sched_mod._ilu_align_prefix_replay_ext_tokens = align_prefix_replay_ext_tokens
-    sched_mod._ilu_has_watermark_peer = _has_watermark_peer
+    sched_mod._ilu_waiting_kv_budget = _waiting_kv_budget
 
     if getattr(Scheduler.schedule, "_ilu_pp_spec_schedule_patched", False):
         _patch_update_draft_token_ids(Scheduler)

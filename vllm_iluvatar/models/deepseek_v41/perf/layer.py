@@ -1,7 +1,5 @@
 """CQ fused residual update, mHC pre-mix and RMSNorm for V4.1 layers."""
 
-import os
-
 import torch
 from dsv41_kernels import (
     make_mega_mhc_workspace,
@@ -58,16 +56,17 @@ class CQDecoderLayer(CQDecoderForward):
         ):
             return
         dp_size = config.parallel_config.data_parallel_size
-        if os.environ.get("DSV41_EP_P2P_ALL2ALL") == "1" and dp_size in (8, 16):
+        if dp_size in (8, 16):
             try:
                 from dsv41_kernels import ep_p2p, online_eplb
 
-                ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
-                if dp_size == 16:
-                    online_eplb.init_eplb_buffers(get_dp_group())
+                ctx = ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
+                if ctx is not None:
+                    if dp_size == 16:
+                        online_eplb.init_eplb_buffers(get_dp_group())
+                    return
             except ImportError:
                 pass
-            return
         if dp_size != 8:
             return
         group = get_dp_group().cpu_group

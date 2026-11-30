@@ -21,8 +21,8 @@ def draft_ops():
 
 
 def _nn_weight(panels):
-    """Restore the NN operand for a call that the panel GEMM cannot serve."""
-    return panels.transpose(1, 2).contiguous().flatten(2)
+    """Restore the canonical NN INT4 operand for a call that the panel GEMM cannot serve."""
+    return kernels.unpack_moe_panels(panels)
 
 
 class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
@@ -72,6 +72,12 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         # Preserve registered Parameter identities; keep one storage per operand.
         weight1.data = panels1
         weight2.data = panels2
+        layer.w13_weight_scale.data.copy_(
+            kernels.swizzle_n32(layer.w13_weight_scale.detach())
+        )
+        layer.w2_weight_scale.data.copy_(
+            kernels.swizzle_n32(layer.w2_weight_scale.detach())
+        )
         start = layer.moe_config.ep_rank * n
         if layer.top_k == 6 and n == 24:
             # Slot 63 marks a non-local expert. A replication count of one
@@ -79,6 +85,12 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             slots = torch.full((384,), 63, device=weight1.device, dtype=torch.int32)
             slots[start : start + n] = torch.arange(n, device=slots.device)
             layer.register_buffer("_cq_ep16_slots", slots | (1 << 10), persistent=False)
+            try:
+                from dsv41_kernels import online_eplb
+
+                online_eplb.register_layer(layer)
+            except ImportError:
+                pass
         logger.info(
             "V4.1 CQ W4A8 panels ready: layer=%s ep_rank=%d experts=[%d,%d) converted=%d w13=%s w2=%s",
             layer.layer_name,
@@ -126,6 +138,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                     w_scales.view(weight.shape[0], -1),
                 )
             weight = _nn_weight(weight)
+            w_scales = kernels.unswizzle_n32(w_scales)
         return super()._group_gemm(
             gemm_info, act, a_scale, weight, w_scales, group_layout, rows, dtype, output
         )
@@ -168,18 +181,29 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             and topk_weights.data_ptr() == packet.data_ptr() + 5124
             and topk_ids.data_ptr() == packet.data_ptr() + 5148
         ):
-            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
-                packet, layer._cq_ep16_slots, None, n
-            )
+            if getattr(layer, "_eplb_meta", None) is not None:
+                prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+                    packet, layer._eplb_meta, layer._eplb_hist, 32
+                )
+                w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
+                w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
+            else:
+                prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+                    packet, layer._cq_ep16_slots, None, n
+                )
+                w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
+                w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         else:
             prepared = kernels.prepare_moe(packet, topk_ids, topk_weights, start, n)
+            w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
+            w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         act, scale, layout, offsets, mapping, weights, valid = prepared
         projected = self._group_gemm(
             self.gemm1_info,
             act,
             scale,
-            layer.w13_weight,
-            layer.w13_weight_scale,
+            w13_w,
+            w13_s,
             layout,
             act.size(0),
             dtype,
@@ -189,8 +213,8 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             self.gemm2_info,
             act,
             scale,
-            layer.w2_weight,
-            layer.w2_weight_scale,
+            w2_w,
+            w2_s,
             layout,
             act.size(0),
             dtype,

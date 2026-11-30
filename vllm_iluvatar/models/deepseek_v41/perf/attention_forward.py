@@ -113,11 +113,14 @@ class CQAttentionForward(IluDeepseekV41Attention):
                     hidden_states.dtype,
                 )
             else:
-                grouped = self.wo_a.quant_method.apply_with_rope(
-                    self.wo_a, attn_out, positions, self.cos_sin
-                )
+                grouped = self._project_with_rope_wo_a(attn_out, positions)
             return self._project_grouped_wo_b(grouped.flatten(1))
         return self._project_attention_output(attn_out, positions)
+
+    def _project_with_rope_wo_a(self, attn_out, positions):
+        return self.wo_a.quant_method.apply_with_rope(
+            self.wo_a, attn_out, positions, self.cos_sin
+        )
 
     def _project_quantized_wo_a(self, values, scales, dtype):
         return self.wo_a.quant_method.apply_quantized(

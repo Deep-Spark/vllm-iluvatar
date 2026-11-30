@@ -12,13 +12,31 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes
 )
 from vllm_iluvatar.models.deepseek_v4.fp8_model import IluDeepseekV4Fp8MLP
 
-from .routed_experts import draft_ops
-
 
 class SharedW2Input(NamedTuple):
     values: torch.Tensor
     scales: torch.Tensor
     dtype: torch.dtype
+    half_chip: bool = False
+
+
+def ensure_n32_swizzled(holder, *tensors) -> bool:
+    """Permute N-dimension 32-column blocks to [0, 2, ..., 30, 1, 3, ..., 31] once."""
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        return True
+    key = tuple((id(t), t.data_ptr()) for t in tensors)
+    if getattr(holder, "_cq_swizzled_n32", None) == key:
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    with torch.no_grad():
+        for t in tensors:
+            t.data.copy_(kernels.swizzle_n32(t.detach()))
+    try:
+        holder._cq_swizzled_n32 = key
+    except AttributeError:
+        pass
+    return True
 
 
 def _nn_params(linear, device, k, n):
@@ -61,9 +79,17 @@ def _scales(value, device, rows):
 
 
 class CQSharedMLP(IluDeepseekV4Fp8MLP):
-    small_w2_rows = 16
+    def prepare_cq_weights(self) -> None:
+        if self.down_proj.reduce_results:
+            return
+        weight = getattr(self.down_proj, "weight", None)
+        if not isinstance(weight, torch.Tensor) or not weight.is_cuda:
+            return
+        params = _nn_params(self.down_proj, weight.device, 2304, 5120)
+        if params is not None:
+            ensure_n32_swizzled(self.down_proj, *params)
 
-    def _shared_w13_inputs(self, x, *, max_rows=96):
+    def _shared_w13_inputs(self, x, *, max_rows=256):
         prequantized = isinstance(x, tuple)
         if prequantized and (len(x) != 3 or x[2] != torch.bfloat16):
             return None
@@ -98,28 +124,61 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
             )
         return data, scale, *params
 
-    def _shared_w2(self, q, scale):
+    def _shared_w2(self, q, scale, *, half_chip: bool = False):
         rows = q.shape[0]
-        if rows <= max(32, self.small_w2_rows) and not self.down_proj.reduce_results:
+        if not self.down_proj.reduce_results:
             params = _nn_params(self.down_proj, q.device, 2304, 5120)
             if params is not None:
                 weight, channels = params
-                if rows <= self.small_w2_rows:
-                    output = q.new_empty((rows, 5120), dtype=torch.bfloat16)
-                    draft_ops().shared_w2_nn(
-                        q, weight, scale.view(-1), channels.view(-1), output
-                    )
-                    return output
-                output = kernels.try_shared_w2_nn(q, weight, scale, channels)
-                if output is not None:
-                    return output
+                swizzled = ensure_n32_swizzled(self.down_proj, weight, channels)
+                if rows == 0:
+                    return q.new_empty((0, 5120), dtype=torch.bfloat16)
+                if (
+                    q.is_contiguous()
+                    and q.data_ptr() % 64 != 0
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    q = q.clone()
+                if q.is_contiguous() and q.data_ptr() % 64 == 0:
+                    if rows <= 65536:
+                        return kernels.shared_w2_nn(
+                            q, weight, scale, channels, swizzled, half_chip
+                        )
+                    out = q.new_empty((rows, 5120), dtype=torch.bfloat16)
+                    for start in range(0, rows, 65536):
+                        end = min(start + 65536, rows)
+                        out[start:end].copy_(
+                            kernels.shared_w2_nn(
+                                q[start:end],
+                                weight,
+                                scale[start:end],
+                                channels,
+                                swizzled,
+                                False,
+                            )
+                        )
+                    return out
         return self.down_proj((q, scale.reshape(-1, 1), torch.bfloat16))[0]
 
     def forward(self, x):
         if isinstance(x, SharedW2Input):
+            if x.half_chip:
+                return self._shared_w2(x.values, x.scales, half_chip=True)
             return self._shared_w2(x.values, x.scales)
         inputs = self._shared_w13_inputs(x)
         if inputs is None:
+            data = x[0] if isinstance(x, tuple) else x
+            if (
+                isinstance(data, torch.Tensor)
+                and data.is_cuda
+                and not self.down_proj.reduce_results
+                and _nn_params(self.down_proj, data.device, 2304, 5120) is not None
+            ):
+                gate_up, _ = self.gate_up_proj(x)
+                act = self.act_fn(gate_up)
+                if isinstance(act, tuple) and len(act) == 3 and act[2] == torch.bfloat16:
+                    return self._shared_w2(act[0], act[1])
+                return self.down_proj(act)[0]
             return super().forward(x)
         q, scale = kernels.shared_w13_swiglu_quant(*inputs)
         return self._shared_w2(q, scale)

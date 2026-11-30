@@ -1,5 +1,6 @@
 """CQ V4.1 decode routing over the model's existing DP/EP groups."""
 
+import os
 from functools import lru_cache
 
 import dsv41_kernels as kernels
@@ -51,11 +52,6 @@ class CQMoERunner(IluMoERunner):
     routed_experts_cls = CQRoutedExperts
     shared_mlp_cls = CQSharedMLP
     owner_mailbox = None
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.router.top_k == 3 and self._shared_experts is not None:
-            self._shared_experts._layer.small_w2_rows = 256
 
     def forward(
         self,
@@ -261,10 +257,45 @@ class CQMoERunner(IluMoERunner):
                 packet = self._local_packet(
                     x, shared_input[0], shared_input[1], padding, ids
                 )
+                joint_w2 = None
             else:
-                packet, shared_input = joint
+                packet, joint_w2 = joint
+                shared_input = joint_w2
+            if os.environ.get("DSV41_EP_P2P_ALL2ALL") == "1":
+                try:
+                    from dsv41_kernels import ep_p2p
+
+                    p2p_out = ep_p2p.try_run_ep_p2p_moe(
+                        self,
+                        packet,
+                        joint_w2,
+                        (q.contiguous(), scale.contiguous(), dtype),
+                        self._shared_experts is not None,
+                        sizes,
+                    )
+                    if p2p_out is not None:
+                        if isinstance(p2p_out, tuple):
+                            return self._maybe_combine(*p2p_out)
+                        return p2p_out
+                except ImportError:
+                    pass
+            overlap_w2 = self._ag_shared_overlap_enabled or (
+                joint is not None
+                and len(sizes) >= 2
+                and x.shape[0] > 0
+                and all(n == x.shape[0] for n in sizes)
+            )
+            if (
+                overlap_w2
+                and isinstance(shared_input, SharedW2Input)
+                and self.router.top_k == 6
+                and 17 <= x.shape[0] <= 96
+            ):
+                shared_input = SharedW2Input(
+                    shared_input.values, shared_input.scales, shared_input.dtype, True
+                )
             stream = self._shared_experts.begin_dispatch(
-                shared_input, overlap=self._ag_shared_overlap_enabled
+                shared_input, overlap=overlap_w2
             )
             gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
             shared = self._shared_experts.end_dispatch(stream)

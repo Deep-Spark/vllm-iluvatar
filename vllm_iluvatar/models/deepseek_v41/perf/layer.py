@@ -1,5 +1,7 @@
 """CQ fused residual update, mHC pre-mix and RMSNorm for V4.1 layers."""
 
+import os
+
 import torch
 from dsv41_kernels import (
     make_mega_mhc_workspace,
@@ -13,6 +15,19 @@ from .decoder import CQDecoderForward
 from .moe import CQMoERunner
 
 
+def prepare_cq_layer_weights(layers) -> None:
+    for layer in layers:
+        attn_prep = getattr(getattr(layer, "attn", None), "prepare_cq_weights", None)
+        if callable(attn_prep):
+            attn_prep()
+        ffn = getattr(layer, "ffn", None)
+        sh_prep = getattr(
+            getattr(ffn, "shared_experts", None), "prepare_cq_weights", None
+        )
+        if callable(sh_prep):
+            sh_prep()
+
+
 class CQDecoderLayer(CQDecoderForward):
     _attention_cls = CQAttention
     _moe_runner_cls = CQMoERunner
@@ -24,7 +39,7 @@ class CQDecoderLayer(CQDecoderForward):
 
     @staticmethod
     def prepare_owner_mailboxes(config, layers):
-        """Allocate one pair of peer mailboxes for the model, before graph capture."""
+        """Allocate peer communication buffers for the model before graph capture."""
         from dsv41_kernels.owner import OwnerMailbox
         from vllm.config.compilation import CUDAGraphMode
         from vllm.distributed import get_dp_group, get_ep_group
@@ -32,8 +47,7 @@ class CQDecoderLayer(CQDecoderForward):
         from vllm.logger import init_logger
 
         if (
-            config.parallel_config.data_parallel_size != 8
-            or config.parallel_config.use_ubatching
+            config.parallel_config.use_ubatching
             or config.compilation_config.cudagraph_mode
             != CUDAGraphMode.FULL_DECODE_ONLY
             or len(layers) != 40
@@ -42,6 +56,19 @@ class CQDecoderLayer(CQDecoderForward):
                 for layer in layers
             )
         ):
+            return
+        dp_size = config.parallel_config.data_parallel_size
+        if os.environ.get("DSV41_EP_P2P_ALL2ALL") == "1" and dp_size in (8, 16):
+            try:
+                from dsv41_kernels import ep_p2p, online_eplb
+
+                ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
+                if dp_size == 16:
+                    online_eplb.init_eplb_buffers(get_dp_group())
+            except ImportError:
+                pass
+            return
+        if dp_size != 8:
             return
         group = get_dp_group().cpu_group
         if not all(in_the_same_node_as(group)):

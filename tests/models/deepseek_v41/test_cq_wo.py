@@ -27,14 +27,15 @@ def operand(shape, dtype):
 @pytest.mark.parametrize(
     "rows,expected",
     [
-        (6, "native"),
-        (96, "native"),
-        (97, "native"),
-        (100, "native"),
-        (120, "native"),
-        (128, "native"),
-        (256, "native"),
-        (257, "base"),
+        (6, "fast_quant"),
+        (96, "fast_quant"),
+        (97, "fast_quant"),
+        (100, "fast_quant"),
+        (120, "fast_quant"),
+        (128, "fast_quant"),
+        (256, "fast_quant"),
+        (257, "prefill_quant"),
+        (4096, "prefill_quant"),
         (0, "base"),
     ],
 )
@@ -45,11 +46,14 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
     torch.nn.Module.__init__(attn)
     attn.wo_b = layer
     x = operand((rows, 8192), torch.bfloat16)
-    q, s = object(), torch.zeros(rows, 1)
+    q = operand((rows, 8192), torch.int8)
+    s = torch.zeros(rows, 1)
     native = Mock()
     quant = Mock(return_value=(q, s))
+    prefill_quant = Mock(return_value=(q, s, None))
     monkeypatch.setattr(cq.kernels, "wo_b", native)
     monkeypatch.setattr(cq.kernels, "wo_quant_8192", quant)
+    monkeypatch.setattr(cq.vllm_ops, "scaled_int8_quant", prefill_quant)
     params = Mock(return_value=(object(), object()))
     monkeypatch.setattr(cq, "_nn_params", params)
     result = attn._project_grouped_wo_b(x)
@@ -57,8 +61,17 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
         layer.assert_called_once_with(x)
         params.assert_not_called()
         quant.assert_not_called()
-    else:
+        prefill_quant.assert_not_called()
+    elif expected == "fast_quant":
         quant.assert_called_once_with(x)
+        prefill_quant.assert_not_called()
+        native.assert_called_once_with(
+            q, params.return_value[0], s, params.return_value[1], result
+        )
+        layer.assert_not_called()
+    else:
+        prefill_quant.assert_called_once_with(x, None, None, symmetric=True)
+        quant.assert_not_called()
         native.assert_called_once_with(
             q, params.return_value[0], s, params.return_value[1], result
         )
@@ -72,7 +85,8 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
         (96, "NN", True),
         (97, "NN", True),
         (256, "NN", True),
-        (257, "NN", False),
+        (257, "NN", True),
+        (4096, "NN", True),
         (6, "TN", False),
     ],
 )
@@ -98,3 +112,55 @@ def test_grouped_wo_a_dispatch(monkeypatch, rows, fmt, fast):
             layer, q, s, output_dtype=torch.bfloat16
         )
         native.assert_not_called()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize("rows", [6, 96, 300])
+def test_n32_swizzled_wo_a_exact_on_gpu(rows):
+    rng = torch.Generator().manual_seed(7700 + rows)
+    q = torch.randint(-8, 8, (8, rows, 4096), generator=rng, dtype=torch.int8).cuda()
+    w = torch.randint(-8, 8, (8, 4096, 1024), generator=rng, dtype=torch.int8).cuda()
+    s = torch.full((8, rows), 0.125, device="cuda", dtype=torch.float32)
+    c = (
+        (torch.arange(8 * 1024, device="cuda", dtype=torch.float32).view(8, 1024) % 16)
+        + 1.0
+    ) * 0.0625
+    gold = (
+        torch.einsum("gtk,gkn->gtn", q.float(), w.float()) * s[:, :, None] * c[:, None, :]
+    ).transpose(0, 1).contiguous().to(torch.bfloat16)
+
+    attn = cq.CQAttention.__new__(cq.CQAttention)
+    torch.nn.Module.__init__(attn)
+    attn.wo_a = SimpleNamespace(
+        quant_method=SimpleNamespace(gemm_format="NN"),
+        W_int8_grouped=w.clone(),
+        W_int8_scales=c.clone(),
+    )
+    out1 = attn._project_quantized_wo_a(q, s, torch.bfloat16)
+    out2 = attn._project_quantized_wo_a(q, s, torch.bfloat16)
+    assert torch.equal(out1, gold)
+    assert torch.equal(out2, gold)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize("rows", [6, 96, 300])
+def test_n32_swizzled_wqb_proj_exact_on_gpu(monkeypatch, rows):
+    rng = torch.Generator().manual_seed(7900 + rows)
+    x = torch.randint(-8, 8, (rows, 1280), generator=rng, dtype=torch.int8).cuda()
+    w = torch.randint(-8, 8, (1280, 32768), generator=rng, dtype=torch.int8).cuda()
+    sx = torch.full((rows, 1), 0.125, device="cuda", dtype=torch.float32)
+    sw = ((torch.arange(32768, device="cuda", dtype=torch.float32) % 16) + 1.0) * 0.0625
+    gold = ((x.float() @ w.float()) * sx * sw.unsqueeze(0)).to(torch.bfloat16).view(
+        rows, 64, 512
+    )
+
+    attn = cq.CQAttention.__new__(cq.CQAttention)
+    torch.nn.Module.__init__(attn)
+    attn.n_local_heads, attn.head_dim = 64, 512
+    attn.wq_b = SimpleNamespace()
+    w_live, sw_live = w.clone(), sw.clone()
+    monkeypatch.setattr(cq, "_nn_params", lambda *args: (w_live, sw_live))
+    out1 = attn._wq_b_proj((x, sx, torch.bfloat16))
+    out2 = attn._wq_b_proj((x, sx, torch.bfloat16))
+    assert torch.equal(out1, gold)
+    assert torch.equal(out2, gold)

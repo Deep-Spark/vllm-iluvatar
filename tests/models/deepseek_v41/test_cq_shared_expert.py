@@ -22,56 +22,44 @@ def mlp():
 
 
 @pytest.mark.parametrize(
-    "limit,rows,path",
+    "rows,half_chip",
     [
-        (16, 1, "draft"),
-        (16, 16, "draft"),
-        (16, 17, "tile"),
-        (16, 32, "tile"),
-        (16, 33, "linear"),
-        (80, 17, "draft"),
-        (80, 80, "draft"),
-        (80, 81, "linear"),
-        (80, 96, "linear"),
+        (1, False),
+        (16, False),
+        (17, True),
+        (32, True),
+        (33, False),
+        (80, True),
+        (96, True),
+        (300, False),
     ],
 )
-def test_shared_w2_dispatch(monkeypatch, limit, rows, path):
+def test_shared_w2_dispatch(monkeypatch, rows, half_chip):
     layer = mlp()
-    layer.small_w2_rows = limit
-    q = torch.empty(rows, 2304, dtype=torch.int8)
-    scale = torch.ones(rows)
-    weight, channels = object(), torch.empty(5120)
-    monkeypatch.setattr(shared, "_nn_params", lambda *args: (weight, channels))
-    draft = Mock()
-    tile = Mock()
-    monkeypatch.setattr(shared, "draft_ops", lambda: draft)
-    monkeypatch.setattr(shared.kernels, "try_shared_w2_nn", tile)
-    layer.down_proj.return_value = (object(), None)
-    out = layer._shared_w2(q, scale)
-    if path == "draft":
-        x, w, xs, ws, dest = draft.shared_w2_nn.call_args.args
-        assert x is q and w is weight and dest is out
-        assert (
-            xs.data_ptr() == scale.data_ptr() and ws.data_ptr() == channels.data_ptr()
-        )
-        assert dest.shape == (rows, 5120) and dest.dtype == torch.bfloat16
-    elif path == "tile":
-        tile.assert_called_once_with(q, weight, scale, channels)
-        assert out is tile.return_value
-    else:
-        (prequantized,) = layer.down_proj.call_args.args
-        assert prequantized[0] is q and prequantized[2] == torch.bfloat16
-        assert prequantized[1].shape == (rows, 1)
-        assert prequantized[1].data_ptr() == scale.data_ptr()
-        assert out is layer.down_proj.return_value[0]
-    assert (
-        draft.shared_w2_nn.call_count + tile.call_count + layer.down_proj.call_count
-        == 1
+    q = Mock(
+        is_cuda=True,
+        ndim=2,
+        shape=(rows, 2304),
+        dtype=torch.int8,
+        device=torch.device("cpu"),
     )
+    q.is_contiguous.return_value = True
+    q.data_ptr.return_value = 64
+    scale = torch.ones(rows)
+    weight, channels = object(), object()
+    monkeypatch.setattr(shared, "_nn_params", lambda *args: (weight, channels))
+    nn_op = Mock()
+    monkeypatch.setattr(shared.kernels, "shared_w2_nn", nn_op)
+    layer.down_proj.return_value = (object(), None)
+    out = layer._shared_w2(q, scale, half_chip=half_chip)
+    nn_op.assert_called_once_with(q, weight, scale, channels, True, half_chip)
+    assert out is nn_op.return_value
+    layer.down_proj.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "rows,accepted", [(0, False), (1, True), (96, True), (97, False), (120, False)]
+    "rows,accepted",
+    [(0, False), (1, True), (96, True), (97, True), (192, True), (256, True), (257, False)],
 )
 def test_w13_reuses_prequantized_input(monkeypatch, rows, accepted):
     layer = mlp()
@@ -105,3 +93,22 @@ def test_unsupported_input_uses_parent_forward(monkeypatch):
     x = torch.empty(2, 5120, dtype=torch.bfloat16)
     assert layer(x) is orig.return_value
     orig.assert_called_once_with(x)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize("rows", [6, 24, 96, 300])
+def test_n32_swizzled_shared_w2_exact_on_gpu(monkeypatch, rows):
+    rng = torch.Generator().manual_seed(8800 + rows)
+    q = torch.randint(-8, 8, (rows, 2304), generator=rng, dtype=torch.int8).cuda()
+    w = torch.randint(-8, 8, (2304, 5120), generator=rng, dtype=torch.int8).cuda()
+    s = torch.full((rows, 1), 0.125, device="cuda", dtype=torch.float32)
+    c = ((torch.arange(5120, device="cuda", dtype=torch.float32) % 16) + 1.0) * 0.0625
+    gold = ((q.float() @ w.float()) * s * c.unsqueeze(0)).to(torch.bfloat16)
+
+    layer = mlp()
+    w_live, c_live = w.clone(), c.clone()
+    monkeypatch.setattr(shared, "_nn_params", lambda *args: (w_live, c_live))
+    out1 = layer._shared_w2(q, s)
+    out2 = layer._shared_w2(q, s, half_chip=(17 <= rows <= 96))
+    assert torch.equal(out1, gold)
+    assert torch.equal(out2, gold)

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import queue
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -61,9 +63,10 @@ def test_invalid_explicit_progress_config(options, progress):
         pytest.fail("invalid configuration accepted")
 
 
-def test_idle_writer_receives_remote_notification_without_engine_wake(monkeypatch):
+@contextmanager
+def idle_writer(monkeypatch, *, explicit, wrapper):
     worker = object.__new__(push_worker.IluNixlPushConnectorWorker)
-    worker._explicit_ucx_progress = True
+    worker._explicit_ucx_progress = explicit
     worker._cuda_device_id = 0
     monkeypatch.setattr(push_worker, "current_platform", Mock())
     for name in (
@@ -84,26 +87,113 @@ def test_idle_writer_receives_remote_notification_without_engine_wake(monkeypatc
     worker._activate_pending_chunks = lambda: None
     worker._drain_chunk_inbox = lambda: None
     worker._push_writer_stop = threading.Event()
-    worker._push_writer_wake = threading.Event()
-    first_poll = threading.Event()
+    in_idle_wait = threading.Event()
+    registrations = queue.Queue()
+
+    class IdleWake(threading.Event):
+        def wait(self, timeout=None):
+            in_idle_wait.set()
+            return super().wait(timeout)
+
+    worker._handle_push_reg_notif = registrations.put
+    worker._push_writer_wake = IdleWake()
+    worker.nixl_wrapper = wrapper
+    thread = threading.Thread(target=worker._push_writer_loop, daemon=True)
+    thread.start()
+    try:
+        yield in_idle_wait, registrations, worker._pending_completion_notifs
+    finally:
+        worker._push_writer_stop.set()
+        worker._push_writer_wake.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def expect_remote_messages(inbox, send, *, timeout):
+    in_idle_wait, registrations, completions = inbox
+    registration = push_worker.PUSH_REG_NOTIF_PREFIX + b"test"
+    assert in_idle_wait.wait(timeout=timeout)
+    send(registration)
+    assert registrations.get(timeout=timeout) == registration
+    in_idle_wait.clear()
+    assert in_idle_wait.wait(timeout=timeout)
+    send(b"remote-completion")
+    assert completions.get(timeout=timeout) == b"remote-completion"
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["background", "explicit"])
+def test_idle_writer_receives_remote_notifications_without_engine_wake(
+    monkeypatch, explicit
+):
     remote = queue.Queue()
 
     def poll():
         try:
             return {"peer": [remote.get_nowait()]}
         except queue.Empty:
-            first_poll.set()
             return {}
 
-    worker.nixl_wrapper = SimpleNamespace(get_new_notifs=poll)
-    thread = threading.Thread(target=worker._push_writer_loop)
-    thread.start()
-    try:
-        assert first_poll.wait(timeout=2)
-        remote.put(b"remote-completion")
-        assert worker._pending_completion_notifs.get(timeout=1) == b"remote-completion"
-    finally:
-        worker._push_writer_stop.set()
-        worker._push_writer_wake.set()
-        thread.join(timeout=2)
-    assert not thread.is_alive()
+    wrapper = SimpleNamespace(get_new_notifs=poll)
+    with idle_writer(monkeypatch, explicit=explicit, wrapper=wrapper) as inbox:
+        expect_remote_messages(inbox, remote.put, timeout=1)
+
+
+@pytest.mark.parametrize(
+    ("progress_thread", "num_threads"),
+    [(True, 4), (False, 0)],
+    ids=["background-4", "explicit-0"],
+)
+def test_native_nixl_idle_writer(monkeypatch, progress_thread, num_threads):
+    nixl = pytest.importorskip("nixl._api")
+    receiver = nixl.nixl_agent(
+        str(uuid.uuid4()),
+        nixl.nixl_agent_config(
+            backends=["UCX"],
+            enable_prog_thread=progress_thread,
+            enable_listen_thread=False,
+            num_threads=num_threads,
+        ),
+    )
+    sender = nixl.nixl_agent(
+        str(uuid.uuid4()),
+        nixl.nixl_agent_config(
+            backends=["UCX"], enable_prog_thread=True, enable_listen_thread=False
+        ),
+    )
+    sender.add_remote_agent(receiver.get_agent_metadata())
+    receiver.add_remote_agent(sender.get_agent_metadata())
+
+    def send(notif):
+        sender.send_notif(receiver.name, notif)
+
+    with idle_writer(
+        monkeypatch, explicit=not progress_thread, wrapper=receiver
+    ) as inbox:
+        expect_remote_messages(inbox, send, timeout=5)
+    sender.remove_remote_agent(receiver.name)
+    receiver.remove_remote_agent(sender.name)
+
+
+def test_shutdown_keeps_native_handles_until_writer_has_stopped(monkeypatch):
+    worker = object.__new__(push_worker.IluNixlPushConnectorWorker)
+    worker._push_writer_stop = threading.Event()
+    worker._push_writer_wake = threading.Event()
+    writer = Mock()
+    worker._push_writer_thread = writer
+    shutdown_native = Mock()
+    monkeypatch.setattr(
+        push_worker.NixlPushConnectorWorker, "shutdown", shutdown_native
+    )
+
+    writer.is_alive.return_value = True
+    with pytest.raises(RuntimeError, match="writer did not stop"):
+        worker.shutdown()
+    assert worker._push_writer_stop.is_set()
+    assert worker._push_writer_wake.is_set()
+    assert worker._push_writer_thread is writer
+    shutdown_native.assert_not_called()
+
+    writer.is_alive.return_value = False
+    worker.shutdown()
+    assert worker._push_writer_thread is None
+    shutdown_native.assert_called_once_with()

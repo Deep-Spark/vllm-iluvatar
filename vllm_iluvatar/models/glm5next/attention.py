@@ -860,9 +860,7 @@ class IluGlm5NextMLAAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        if envs.VLLM_ILU_GLM5NEXT_MLA_PROJ_W8A8 and (
-            quant_config is None or quant_config.get_name() == "ilu_f4f8"
-        ):
+        if envs.VLLM_ILU_GLM5NEXT_MLA_PROJ_W8A8 and quant_config is None:
             projections = (
                 (self.fused_qkv_a_proj, self.q_b_proj, self.o_proj)
                 if self.q_lora_rank is not None

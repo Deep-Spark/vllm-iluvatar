@@ -9,6 +9,7 @@ from dsv41_kernels.dspark.bounded_markov import BoundedGreedyMarkov
 from dsv41_kernels.dspark.sharded_vocab import sample as sample_sharded_vocab
 from vllm import _custom_ops as ops
 from vllm import envs
+from vllm.distributed import get_dp_group
 
 from vllm_iluvatar.models.deepseek_v41.dspark import (
     DSparkMarkovHead,
@@ -336,13 +337,44 @@ class CQDraftModel(IluDSparkV41DraftModel):
         prepare_cq_layer_weights(self.model.layers)
         try:
             from dsv41_kernels import ep_p2p
-            from vllm.distributed import get_dp_group
 
             dp_group = get_dp_group()
             if dp_group.world_size in (8, 16):
                 ep_p2p.get_ep_p2p_context(dp_group, 128 // dp_group.world_size, 3)
         except (ImportError, AssertionError, RuntimeError):
             pass
+
+
+def _capture_with_vocab_warmup(spec, capture):
+    # The sharded sampler skips eager forwards. Warm its first BLAS call on
+    # the stream vLLM selects for this descriptor, before capture begins.
+    manager = spec.query_cudagraph_manager
+    select_stream = manager._capture_stream
+    group = get_dp_group()
+    weight = spec.model.lm_head.weight
+    width = weight.size(0) // group.world_size
+    shard = weight.narrow(0, group.rank_in_group * width, width)
+    warmed = set()
+
+    def capture_stream(desc):
+        stream = select_stream(desc)
+        num_reqs = desc.num_reqs or min(desc.num_tokens, manager.max_num_reqs)
+        key = (stream.cuda_stream, num_reqs)
+        if 1 <= num_reqs <= 64 and key not in warmed:
+            rows = num_reqs * spec.num_speculative_steps * group.world_size
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                torch.nn.functional.linear(
+                    weight.new_zeros((rows, weight.size(1))), shard
+                )
+            stream.synchronize()
+            warmed.add(key)
+        return stream
+
+    manager._capture_stream = capture_stream
+    try:
+        return capture(spec)
+    finally:
+        manager._capture_stream = select_stream
 
 
 def install_draft_sampling(spec):
@@ -358,6 +390,15 @@ def install_draft_sampling(spec):
     greedy = spec.model.model.prepare_greedy_draft(spec, spec.model)
     if greedy is None:
         return
+    if (
+        parallel.enable_expert_parallel
+        and parallel.tensor_parallel_size == 1
+        and parallel.data_parallel_size in (8, 16)
+        and spec.num_speculative_steps == 5
+        and spec.model.get_draft_vocab_shard() == (0, 0)
+        and spec.model.lm_head.weight.dtype == torch.bfloat16
+    ):
+        spec._ilu_capture_with_vocab_warmup = partial(_capture_with_vocab_warmup, spec)
     original = spec._sample_sequential
 
     def sample_sequential(num_reqs, head_hidden):

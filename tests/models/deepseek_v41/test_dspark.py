@@ -102,3 +102,77 @@ def test_draft_decode_dispatches_noncausal_indices(monkeypatch):
     md = SimpleNamespace(causal=False, num_decodes=1, num_decode_tokens=5)
     a._forward_decode(None, None, None, md, None, True, None)
     assert seen == [(indices, lens)]
+
+
+@pytest.mark.parametrize(
+    "dp,tp,mode,expected_rows",
+    [
+        (8, 1, "FULL", [40, 80]),
+        (16, 1, "FULL", [80, 160]),
+        (4, 2, "FULL", []),
+        (16, 1, "NONE", []),
+    ],
+)
+def test_cq_vocab_projection_warmup(monkeypatch, dp, tp, mode, expected_rows):
+    from contextlib import nullcontext
+
+    pytest.importorskip("dsv41_kernels")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf import dspark
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark.speculator import make_capture
+
+    parallel = SimpleNamespace(
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+        use_ubatching=False,
+        enable_expert_parallel=True,
+        tensor_parallel_size=tp,
+        data_parallel_size=dp,
+    )
+    stream = SimpleNamespace(cuda_stream=42, synchronize=lambda: None)
+
+    def select_stream(desc):
+        return stream
+
+    manager = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode[mode],
+        max_num_reqs=80,
+        _capture_stream=select_stream,
+    )
+    weight = torch.arange(64 * 4).reshape(64, 4).to(torch.bfloat16)
+    spec = SimpleNamespace(
+        num_speculative_steps=5,
+        vllm_config=SimpleNamespace(parallel_config=parallel, lora_config=None),
+        model=SimpleNamespace(
+            model=SimpleNamespace(prepare_greedy_draft=lambda *_: True),
+            get_draft_vocab_shard=lambda: (0, 0),
+            lm_head=SimpleNamespace(weight=weight),
+        ),
+        query_cudagraph_manager=manager,
+        _sample_sequential=None,
+        _speculator_name="dspark",
+    )
+    monkeypatch.setattr(
+        dspark, "get_dp_group", lambda: SimpleNamespace(world_size=dp, rank_in_group=2)
+    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda selected: nullcontext())
+    rows = []
+
+    def project(x, shard):
+        assert x.dtype == weight.dtype and x.shape[1] == weight.shape[1]
+        assert torch.equal(shard, weight.chunk(dp)[2])
+        rows.append(x.shape[0])
+
+    monkeypatch.setattr(torch.nn.functional, "linear", project)
+
+    def capture(_):
+        for n in (1, 1, 2, 65):
+            assert manager._capture_stream(SimpleNamespace(num_reqs=n)) is stream
+        assert rows == expected_rows
+
+    dspark.install_draft_sampling(spec)
+    make_capture(capture)(spec)
+    assert rows == expected_rows
+    assert manager._capture_stream is select_stream

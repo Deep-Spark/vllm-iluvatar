@@ -465,6 +465,8 @@ class IluNixlPushConnectorWorkerMixin(
         self._ensure_req_indices()
 
         sleep_s = 1.0 / 1000.0
+        idle_poll_confirmed = False
+        confirm_idle_poll = False
         while not self._push_writer_stop.is_set():
             try:
                 # 0. Single-Owner NIXL installs, heartbeats, and raw notifs.
@@ -508,7 +510,16 @@ class IluNixlPushConnectorWorkerMixin(
                     self._evict_finished_request(rid)
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
-                for notifs in self.nixl_wrapper.get_new_notifs().values():
+                incoming = self.nixl_wrapper.get_new_notifs()
+                if confirm_idle_poll:
+                    logger.info(
+                        "nixl-push-writer polled notifications after idle timeout "
+                        "(explicit_ucx_progress=%s)",
+                        self._explicit_ucx_progress,
+                    )
+                    idle_poll_confirmed = True
+                    confirm_idle_poll = False
+                for notifs in incoming.values():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
@@ -591,11 +602,10 @@ class IluNixlPushConnectorWorkerMixin(
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
                 # Remote PUSH_REG and completion messages cannot set a Python
-                # Event. In explicit mode this thread also drives idle peers.
-                self._push_writer_wake.wait(
-                    timeout=0.005 if self._explicit_ucx_progress else None
-                )
+                # Event, even when native NIXL progress is running.
+                woke = self._push_writer_wake.wait(timeout=0.005)
                 self._push_writer_wake.clear()
+                confirm_idle_poll = not woke and not idle_poll_confirmed
 
     def _pop_done_transfers(
         self, transfers, kind: str | None = None
@@ -1590,6 +1600,16 @@ class IluNixlPushConnectorWorkerMixin(
         if self._pipeline is not None:
             self._pipeline.shutdown()
             self._pipeline = None
+        writer = self._push_writer_thread
+        if writer is not None:
+            self._push_writer_stop.set()
+            self._push_writer_wake.set()
+            writer.join(timeout=2)
+            if writer.is_alive():
+                # The NIXL agent may still be in use. Its handles must remain
+                # valid until the writer exits.
+                raise RuntimeError("NIXL push writer did not stop before shutdown")
+            self._push_writer_thread = None
         super().shutdown()
 
 

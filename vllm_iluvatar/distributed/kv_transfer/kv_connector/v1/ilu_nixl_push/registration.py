@@ -10,6 +10,9 @@ import msgspec
 import numpy as np
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
 )
@@ -753,17 +756,18 @@ class RegistrationMixin:
             self._start_push_writer()
             return
 
-        if getattr(self, "pp_size", 1) > 1 or getattr(
-            self, "_bypass_upstream_pp_hma_guard", False
-        ):
-            original_pp_size = self.pp_size
-            self.pp_size = 1
-            try:
-                super().register_kv_caches(active_kv_caches)
-            finally:
-                self.pp_size = original_pp_size
-        else:
-            super().register_kv_caches(active_kv_caches)
+        # The upstream push wrapper starts its writer before returning.
+        # Keep the agent on this thread until our handshake is complete.
+        original_pp_size = self.pp_size
+        self.pp_size = 1
+        try:
+            NixlBaseConnectorWorker.register_kv_caches(self, active_kv_caches)
+        finally:
+            self.pp_size = original_pp_size
+        if self._mixed_mem_types:
+            raise NotImplementedError(
+                "NixlPushConnector does not support mixed-memory KV caches"
+            )
 
         self.device_kv_caches = compute_caches
         self.layer_region_ids = getattr(
@@ -781,3 +785,4 @@ class RegistrationMixin:
         )
         self.compat_hash = self._compute_push_compat_hash()
         self._set_push_handshake_metadata()
+        self._start_push_writer()

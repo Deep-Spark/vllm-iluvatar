@@ -250,6 +250,9 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
                 self._speculator_name,
             )
             return
+        capture_with_warmup = getattr(self, "_ilu_capture_with_vocab_warmup", None)
+        if capture_with_warmup is not None:
+            return capture_with_warmup(orig_capture)
         orig_capture(self)
 
     return capture

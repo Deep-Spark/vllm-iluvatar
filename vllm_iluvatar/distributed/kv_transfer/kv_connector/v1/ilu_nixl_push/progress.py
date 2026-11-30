@@ -7,8 +7,13 @@ from functools import wraps
 from threading import Lock
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+from vllm.logger import init_logger
 
-_explicit_progress = ContextVar("ilu_push_explicit_progress", default=False)
+logger = init_logger(__name__)
+
+_background_progress: ContextVar[bool | None] = ContextVar(
+    "ilu_push_background_progress", default=None
+)
 _install_lock = Lock()
 _installed = False
 
@@ -16,9 +21,17 @@ _installed = False
 def _scoped_config(factory):
     @wraps(factory)
     def config(*args, **kwargs):
-        if _explicit_progress.get():
+        background = _background_progress.get()
+        if background is False:
             kwargs.update(enable_prog_thread=False, num_threads=0)
-        return factory(*args, **kwargs)
+        agent_config = factory(*args, **kwargs)
+        if background is not None:
+            logger.info(
+                "NIXL push agent config: enable_prog_thread=%s num_threads=%s",
+                getattr(agent_config, "enable_pthread", None),
+                getattr(agent_config, "num_threads", None),
+            )
+        return agent_config
 
     return config
 
@@ -30,8 +43,6 @@ def _install_dispatcher():
     global _installed
     with _install_lock:
         if not _installed:
-            if base_worker.nixl_agent_config is None:
-                raise RuntimeError("Explicit push progress requires NIXL agent config")
             base_worker.nixl_agent_config = _scoped_config(
                 base_worker.nixl_agent_config
             )
@@ -46,14 +57,18 @@ def ucx_progress(kv_config):
         background = get("enable_prog_thread", True)
         if not isinstance(background, bool):
             raise ValueError("enable_prog_thread must be a boolean")
-        if not background:
-            if get("backends", ["UCX"]) != ["UCX"] or get("num_threads", 0) != 0:
-                raise ValueError(
-                    "Explicit push progress requires only UCX and num_threads=0"
-                )
-            _install_dispatcher()
-    token = _explicit_progress.set(not background)
+        if not background and (
+            get("backends", ["UCX"]) != ["UCX"] or get("num_threads", 0) != 0
+        ):
+            raise ValueError(
+                "Explicit push progress requires only UCX and num_threads=0"
+            )
+    if base_worker.nixl_agent_config is not None:
+        _install_dispatcher()
+    elif not background:
+        raise RuntimeError("Explicit push progress requires NIXL agent config")
+    token = _background_progress.set(background)
     try:
         yield not background
     finally:
-        _explicit_progress.reset(token)
+        _background_progress.reset(token)

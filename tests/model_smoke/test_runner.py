@@ -65,6 +65,8 @@ class SmokeTests(unittest.TestCase):
         smoke.write_json(self.path / ".ci-modelhub-ready.json", self.marker)
 
     def test_owner_rename_accepts_only_the_exact_original_ready_receipt(self):
+        # Exercise the company-owned snapshot format predating official sources.
+        self.model["owner"] = "iluvatar-aiac-llmfp-inference"
         source = {
             key: self.model[key]
             for key in (
@@ -192,6 +194,7 @@ class SmokeTests(unittest.TestCase):
 
     def test_manifest_rejects_unsafe_or_inconsistent_config(self):
         mutations = [
+            lambda m: m.update(owner="DeepSeek"),
             lambda m: m.update(cache_relpath="../escape"),
             lambda m: m.update(logical_gpus=32),
             lambda m: m["parallel"].update(tp=32),

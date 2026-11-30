@@ -38,7 +38,7 @@ From the repository root, select your GPU architecture and build the wheel:
 # Use the architecture of your GPU, for example ivcore11 or ivcore30.
 export COREX_ARCH=ivcore11
 bash build_vllm_iluvatar.sh
-VLLM_ILUVATAR_INSTALL_RUNTIME_DEPS=1 bash install_vllm_iluvatar.sh
+bash install_vllm_iluvatar.sh
 ```
 
 `_C.so` contains CUDA kernels, so it must be compiled for the ivcore

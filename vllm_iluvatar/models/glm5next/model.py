@@ -387,13 +387,8 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
                     or (
                         is_mtp_layer
                         and _target_sequence_parallel(vllm_config, is_mtp_layer=False)
-                        and quant_config is not None
-                        and (
-                            quant_config.get_name() == "ilu_f4f8"
-                            or (
-                                is_ivcore30() and isinstance(quant_config, IluFp8Config)
-                            )
-                        )
+                        and is_ivcore30()
+                        and isinstance(quant_config, IluFp8Config)
                     )
                 ),
                 quant_config=quant_config,

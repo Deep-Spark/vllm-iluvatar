@@ -393,42 +393,6 @@ def test_silu_limit_reaches_compute_contract(monkeypatch):
     assert config.limit == 10.0
 
 
-def test_maybe_build_f4f8_experts_guards_contract(monkeypatch):
-    mod = _load_moe_backend(monkeypatch)
-    monkeypatch.setattr(mod, "ilu_f4f8_moe_backends_available", lambda: (True, None))
-
-    valid_layer = types.SimpleNamespace(
-        activation="silu",
-        swiglu_limit=10.0,
-        apply_router_weight_on_input=False,
-        w13_weight=torch.empty((4, 256, 512), dtype=torch.uint8),
-        w2_weight=torch.empty((4, 128, 512), dtype=torch.uint8),
-    )
-    experts = mod._maybe_build_f4f8_experts(valid_layer)
-    assert experts is not None
-    assert experts.swiglu_limit == 10.0
-
-    # K-padded w2 (e.g. inter=128 padded to 256) or step5/swiglustep stays on mxfp4
-    padded_layer = types.SimpleNamespace(
-        activation="silu",
-        swiglu_limit=10.0,
-        apply_router_weight_on_input=False,
-        w13_weight=torch.empty((4, 256, 256), dtype=torch.uint8),
-        w2_weight=torch.empty((4, 128, 512), dtype=torch.uint8),
-    )
-    assert mod._maybe_build_f4f8_experts(padded_layer) is None
-
-    step5_layer = types.SimpleNamespace(
-        activation="silu",
-        swiglu_limit=10.0,
-        apply_router_weight_on_input=False,
-        _ilu_step5_native_activation=True,
-        w13_weight=torch.empty((4, 256, 512), dtype=torch.uint8),
-        w2_weight=torch.empty((4, 128, 512), dtype=torch.uint8),
-    )
-    assert mod._maybe_build_f4f8_experts(step5_layer) is None
-
-
 def test_activation_prequant_thread_local_and_contiguous_bf16_guards():
     import threading
 
@@ -458,3 +422,86 @@ def test_activation_prequant_thread_local_and_contiguous_bf16_guards():
         assert other_thread_hit == [None]
     finally:
         clear_activation_prequant()
+
+
+@pytest.mark.parametrize(
+    "capacity, expert_tokens, logical_experts, hidden_size, topk, mode",
+    [
+        (1, 1, 16, 512, 2, 1),
+        (32, 16, 256, 3072, 6, 1),
+        (64, 64, 160, 2048, 4, 1),
+        (64, 64, 288, 4096, 8, 1),
+        (65, 65, 160, 2048, 4, 0),
+        (256, 32, 160, 2048, 4, 0),
+    ],
+)
+def test_batched_f4f8_gemv_requires_bounded_expert_rows(
+    monkeypatch,
+    capacity,
+    expert_tokens,
+    logical_experts,
+    hidden_size,
+    topk,
+    mode,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import (
+        batch_experts,
+    )
+
+    moe_config = SimpleNamespace(
+        num_experts=logical_experts,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        activation_situ_beta=None,
+        activation_situ_linear_beta=None,
+    )
+    quant_config = SimpleNamespace(
+        w1_scale=None,
+        w2_scale=None,
+        gemm1_clamp_limit=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+    )
+    experts = batch_experts.IluMoEBatchedExpertsFp8(
+        moe_config, quant_config, max_num_tokens=capacity, num_dispatchers=4
+    )
+    experts._scratch_cache = {}
+    ops = Mock()
+    ops.moe_group_gemv_swiglu_quant_fp8.return_value = (
+        torch.empty(capacity, 256, dtype=torch.float8_e4m3fn),
+        torch.ones(capacity),
+    )
+    monkeypatch.setattr(batch_experts, "ixff", ops)
+
+    output = torch.empty(1, capacity, hidden_size, dtype=torch.bfloat16)
+    experts.apply(
+        output=output,
+        hidden_states=torch.empty_like(output, dtype=torch.float8_e4m3fn),
+        w1=torch.empty(1, hidden_size // 2, 512, dtype=torch.uint8),
+        w2=torch.empty(1, 128, hidden_size, dtype=torch.uint8),
+        topk_weights=torch.ones(32, topk),
+        topk_ids=torch.arange(topk, dtype=torch.int32).expand(32, topk),
+        activation=MoEActivation.SILU,
+        global_num_experts=logical_experts,
+        expert_map=None,
+        a1q_scale=torch.ones(1, capacity),
+        a2_scale=None,
+        workspace13=torch.empty(0),
+        workspace2=torch.empty(0),
+        expert_tokens_meta=mk.ExpertTokensMetadata(
+            expert_num_tokens=torch.tensor([expert_tokens], dtype=torch.int32),
+            expert_num_tokens_cpu=None,
+        ),
+    )
+
+    assert [call.kwargs["mode"] for call in ops.group_gemm_fp4.call_args_list] == [
+        mode,
+        mode,
+    ]

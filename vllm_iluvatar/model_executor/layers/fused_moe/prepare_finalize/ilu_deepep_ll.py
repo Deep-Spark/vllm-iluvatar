@@ -285,14 +285,16 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                     )
                 self.buffer = self.buffer.buffer
 
-            split_dispatch = os.environ.get("IXFORMER_NVSM_DISPATCH_VARIANT") == "batch_split"
+            split_supported = getattr(nvsm_ep, "nvsm_comm_uses_split_dispatch", None)
+            split_dispatch = (
+                split_supported(self.buffer) if split_supported is not None
+                else os.environ.get("IXFORMER_NVSM_DISPATCH_VARIANT") == "batch_split"
+            )
             dispatch_fn = (nvsm_ep.nvsm_low_latency_dispatch_begin if split_dispatch
                            else nvsm_ep.nvsm_low_latency_dispatch)
-            recv_x, num_tokens_per_local_experts_gpu, recv_scales, *_ = (
-                dispatch_fn(
-                    self.buffer, a1, topk_ids.int(), topk_weights,
-                    w2_direct_finalize=w2_direct_finalize,
-                )
+            recv_x, num_tokens_per_local_experts_gpu, recv_scales, *_ = dispatch_fn(
+                self.buffer, a1, topk_ids.int(), topk_weights,
+                w2_direct_finalize=w2_direct_finalize,
             )
 
             expert_tokens_meta = mk.ExpertTokensMetadata(
@@ -381,6 +383,23 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         hook()
         return receiver()
 
+    def uses_routed_protocol(self) -> bool:
+        if not DISABLE_DEEPEP or self.buffer is None:
+            return False
+        from ixformer.distributed import nvsm_ep
+
+        is_routed = getattr(nvsm_ep, "nvsm_comm_is_routed", None)
+        comm = self.buffer.buffer if isinstance(self.buffer, BufferWrapper) else self.buffer
+        return is_routed is not None and is_routed(comm)
+
+    def can_finalize_with_shared(self, output: torch.Tensor, shared: torch.Tensor) -> bool:
+        if not DISABLE_DEEPEP:
+            return False
+        from ixformer.distributed import nvsm_ep
+
+        can_fuse = getattr(nvsm_ep, "nvsm_can_fuse_shared", None)
+        return can_fuse is not None and can_fuse(self.buffer, output, shared)
+
     def _finalize(
         self,
         output: torch.Tensor,
@@ -390,12 +409,19 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
         do_async: bool,
+        shared_x: torch.Tensor | None = None,
     ) -> tuple[Callable, Callable]:
         if DISABLE_DEEPEP:
             from ixformer.distributed import nvsm_ep
 
+            shared_kwargs = {"shared_x": shared_x} if shared_x is not None else {}
             nvsm_ep.nvsm_low_latency_combine(
-                self.buffer, fused_expert_output, topk_ids, topk_weights, out=output
+                self.buffer,
+                fused_expert_output,
+                topk_ids,
+                topk_weights,
+                out=output,
+                **shared_kwargs,
             )
             return lambda: output, lambda: None
 
@@ -427,6 +453,13 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             out=output,
         )
 
+        def receive():
+            if shared_x is not None:
+                output.add_(shared_x)
+
+        if do_recv_hook:
+            return recv_hook, receive
+        receive()
         return recv_hook, lambda: None
 
     def finalize_async(
@@ -437,6 +470,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         topk_ids: torch.Tensor,
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
+        shared_x: torch.Tensor | None = None,
     ) -> tuple[Callable, Callable]:
         return self._finalize(
             output,
@@ -446,6 +480,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             apply_router_weight_on_input,
             weight_and_reduce_impl,
             do_async=True,
+            shared_x=shared_x,
         )
 
     def finalize(

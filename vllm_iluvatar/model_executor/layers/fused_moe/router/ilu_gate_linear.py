@@ -35,10 +35,14 @@ from torch.nn.parameter import Parameter
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 
+from vllm_iluvatar.envs import moe_decode_routed_enabled
+
 logger = init_logger("vllm." + __name__)
 # Opt-in: FP32 split-K accumulation can change top-k routing relative to the
 # stock small-batch GEMV. Keep model quality validation separate from op error.
-_DS41_ROUTER_SPLITK = os.getenv("VLLM_ILU_DS41_ROUTER_SPLITK", "0") == "1"
+_DS41_ROUTER_SPLITK = os.getenv(
+    "VLLM_ILU_DS41_ROUTER_SPLITK", "1" if moe_decode_routed_enabled() else "0"
+) == "1"
 
 
 @GateLinear.register_oot()

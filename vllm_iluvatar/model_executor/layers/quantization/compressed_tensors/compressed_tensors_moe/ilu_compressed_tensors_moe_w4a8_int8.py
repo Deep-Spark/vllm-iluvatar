@@ -43,6 +43,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
     ixmm_moe,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe import linear_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
@@ -766,8 +767,9 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             w1_scale = w1_scale.reshape(w1_scale.shape[0], w1_scale.shape[-1])
             w2_scale = w2_scale.reshape(w2_scale.shape[0], w2_scale.shape[-1])
 
-        ep_rank = layer.moe_config.ep_rank
-        start_expert_id = ep_rank * layer.local_num_experts
+        start_expert_id, _ = linear_expert_range(
+            layer.global_num_experts, layer.moe_config.ep_size, layer.moe_config.ep_rank
+        )
         output = ixfops.fused_moe_w4a8_prefill(
             hidden_states=x,
             w1=layer.w13_weight,
@@ -808,11 +810,8 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 shared_experts_input,
                 _get_ilu_output_scale(layer),
             )
-        ep_rank = layer.moe_config.ep_rank
-        start_eid = ep_rank * layer.local_num_experts
-        end_eid = min(
-            (ep_rank + 1) * layer.local_num_experts,
-            layer.global_num_experts,
+        start_eid, end_eid = linear_expert_range(
+            layer.global_num_experts, layer.moe_config.ep_size, layer.moe_config.ep_rank
         )
 
         dtype = x.dtype

@@ -55,6 +55,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
     decode_graph_token_capacities,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    maybe_run_packed_prefill_experts,
+)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
     enable_ixmm_ll_decode,
     is_target_backbone_moe_layer,
@@ -284,6 +287,17 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
     def _uses_forward_dp_ep(self) -> bool:
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
+
+    def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
+        if envs.VLLM_ILU_V41_PACKED_PREFILL_DISPATCH:
+            output = maybe_run_packed_prefill_experts(
+                self, hidden_states, input_ids, ctx, dist_group, sizes
+            )
+            if output is not None:
+                return output
+        return super()._agrs_routed_experts(
+            hidden_states, input_ids, ctx, dist_group, sizes
+        )
 
     def forward(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None

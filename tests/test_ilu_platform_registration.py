@@ -145,6 +145,15 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     assert "VLLM_GLM52_RMS_ROPE_FP8_KV" not in registered
     assert "VLLM_FUSE_NORM_QUANT" not in registered
     assert "VLLM_FUSE_MOE_W13" not in registered
+    assert "VLLM_V41_PACKED_PREFILL_DISPATCH" not in registered
+
+    monkeypatch.delenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", raising=False)
+    packed_prefill_reader = registered["VLLM_ILU_V41_PACKED_PREFILL_DISPATCH"]
+    assert packed_prefill_reader() is False
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "1")
+    assert packed_prefill_reader() is True
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "0")
+    assert packed_prefill_reader() is False
 
     rms_rope_reader = registered["VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV"]
     assert rms_rope_reader() is True

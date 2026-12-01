@@ -14,9 +14,15 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
 
 from .ilu_compute_backend import (
     MoEComputeBackend,
+    MoEWeights,
     MoEWeightSpec,
     MoEWorkspaceSpec,
     register_moe_backend,
+)
+from .ilu_ixmm_w4a8 import (
+    _prepare_ixmm_nn_weights,
+    _run_ixmm_fc1_act_quant,
+    _w4a8_nn_grouped_support_error,
 )
 
 # SwiGLU-OAI, in the two layouts a checkpoint can declare. The activation op is
@@ -385,6 +391,39 @@ class IxInferW4A8Backend(MoEComputeBackend):
         if needs_crop:
             output_rows.copy_(gemm_output[:, : self.hidden])
         return output
+
+    def ixmm_nn_support_error(self, weights: MoEWeights) -> str | None:
+        if self.selection.layout != "NN" or self.pack_version != 2:
+            return (
+                f"{self.name} ({self.weight_spec.format_id}) does not use "
+                "IXMM-compatible NN weights"
+            )
+        return _w4a8_nn_grouped_support_error(self, weights)
+
+    def prepare_ixmm_nn_weights(self, weights: MoEWeights) -> MoEWeights:
+        return _prepare_ixmm_nn_weights(self, weights)
+
+    def run_ixmm_fc1_act_quant(
+        self,
+        x: torch.Tensor,
+        scale_x: torch.Tensor,
+        weights: MoEWeights,
+        group_layout: torch.Tensor,
+        *,
+        fc1_out: torch.Tensor,
+        act_out: torch.Tensor,
+        act_scale_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_ixmm_fc1_act_quant(
+            self,
+            x,
+            scale_x,
+            weights,
+            group_layout,
+            fc1_out=fc1_out,
+            act_out=act_out,
+            act_scale_out=act_scale_out,
+        )
 
 
 @register_moe_backend

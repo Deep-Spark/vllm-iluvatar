@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """IxMM INT4/INT8 experts; counts and expert ranges stay on device."""
 
+import inspect
 from dataclasses import replace
 
 import ixformer.inference.functions as ops
@@ -8,7 +9,134 @@ import torch
 
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 
-from .ilu_compute_backend import MoEComputeBackend, MoEWeightSpec, register_moe_backend
+from .ilu_compute_backend import (
+    MoEComputeBackend,
+    MoEWeights,
+    MoEWeightSpec,
+    register_moe_backend,
+)
+
+_IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
+_IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
+
+
+def _load_ixmm_graph_group_gemm():
+    from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v1
+
+    return gemm_i4_i8_fp16_graph_group_v1
+
+
+def _w4a8_nn_grouped_support_error(
+    backend: MoEComputeBackend, weights: MoEWeights
+) -> str | None:
+    if weights.spec.layout != "NN" or weights.spec.format_id not in (
+        "ixmm_w4a8_nn",
+        "ixinfer_w4a8_nn_v2",
+    ):
+        return f"unsupported weight format {weights.spec.format_id!r}"
+    cfg = backend.config
+    if cfg.activation not in _IXMM_GROUPED_SWIGLU_ACTIVATIONS:
+        return f"unsupported MoE activation {cfg.activation!r}"
+    if cfg.apply_router_weight_on_input:
+        return "apply_router_weight_on_input is not supported"
+    if (
+        cfg.w13_k != cfg.hidden
+        or cfg.w2_n != cfg.hidden
+        or cfg.w2_k != cfg.intermediate
+    ):
+        return "padded MoE dimensions are not supported"
+    if cfg.intermediate not in _IXMM_GROUPED_SWIGLU_WIDTHS:
+        return (
+            "moe_group_gemm_swiglu_quant requires intermediate in "
+            f"{_IXMM_GROUPED_SWIGLU_WIDTHS}, got {cfg.intermediate}"
+        )
+    expected_w13 = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
+    expected_w2 = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
+    if tuple(weights.w13_weight.shape) != expected_w13:
+        return (
+            f"unexpected FC1 packed weight shape {tuple(weights.w13_weight.shape)}, "
+            f"expected {expected_w13}"
+        )
+    if tuple(weights.w2_weight.shape) != expected_w2:
+        return (
+            f"unexpected FC2 packed weight shape {tuple(weights.w2_weight.shape)}, "
+            f"expected {expected_w2}"
+        )
+    try:
+        params = inspect.signature(ops.moe_group_gemm_swiglu_quant).parameters
+    except (AttributeError, TypeError, ValueError) as exc:
+        return (
+            f"ixformer.moe_group_gemm_swiglu_quant unavailable or uninspectable ({exc})"
+        )
+    if "group_layout" not in params or "backend" not in params:
+        return (
+            "ixformer.moe_group_gemm_swiglu_quant lacks 3-column group_layout support"
+        )
+    try:
+        backend._ixmm_fc1_gemm = _load_ixmm_graph_group_gemm()
+    except (ImportError, AttributeError, OSError, RuntimeError) as exc:
+        return str(exc)
+    return None
+
+
+def _prepare_ixmm_nn_weights(
+    backend: MoEComputeBackend, weights: MoEWeights
+) -> MoEWeights:
+    error = backend.ixmm_nn_support_error(weights)
+    if error is not None:
+        raise ValueError(error)
+    multiplier = weights.spec.code_multiplier
+    w13_scale = weights.w13_weight_scale.reshape(
+        backend.local_num_experts, 2 * backend.intermediate
+    )
+    w2_scale = weights.w2_weight_scale.reshape(
+        backend.local_num_experts, backend.hidden
+    )
+    if multiplier != 1:
+        w13_scale = w13_scale * multiplier
+        w2_scale = w2_scale * multiplier
+    return MoEWeights(
+        IxMMW4A8Backend.weight_specs["NN"],
+        weights.w13_weight,
+        w13_scale.contiguous(),
+        weights.w2_weight,
+        w2_scale.contiguous(),
+    )
+
+
+def _run_ixmm_fc1_act_quant(
+    backend: MoEComputeBackend,
+    x: torch.Tensor,
+    scale_x: torch.Tensor,
+    weights: MoEWeights,
+    group_layout: torch.Tensor,
+    *,
+    fc1_out: torch.Tensor,
+    act_out: torch.Tensor,
+    act_scale_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fc1_gemm = getattr(backend, "_ixmm_fc1_gemm", None)
+    if fc1_gemm is None:
+        fc1_gemm = _load_ixmm_graph_group_gemm()
+        backend._ixmm_fc1_gemm = fc1_gemm
+    fc1_gemm(
+        x,
+        weights.w13_weight,
+        scale_x,
+        weights.w13_weight_scale,
+        group_layout,
+        fc1_out,
+        backend="cpp",
+    )
+    ops.moe_group_gemm_swiglu_quant(
+        fc1_out,
+        i8_output=act_out,
+        output_scales=act_scale_out,
+        limit=backend.limit,
+        group_layout=group_layout,
+        backend="ixformer_native",
+    )
+    return act_out, act_scale_out
 
 
 @register_moe_backend
@@ -231,3 +359,31 @@ class IxMMW4A8Backend(MoEComputeBackend):
         if needs_crop:
             output_rows.copy_(gemm_output[:, : self.hidden])
         return output
+
+    def ixmm_nn_support_error(self, weights: MoEWeights) -> str | None:
+        return _w4a8_nn_grouped_support_error(self, weights)
+
+    def prepare_ixmm_nn_weights(self, weights: MoEWeights) -> MoEWeights:
+        return _prepare_ixmm_nn_weights(self, weights)
+
+    def run_ixmm_fc1_act_quant(
+        self,
+        x: torch.Tensor,
+        scale_x: torch.Tensor,
+        weights: MoEWeights,
+        group_layout: torch.Tensor,
+        *,
+        fc1_out: torch.Tensor,
+        act_out: torch.Tensor,
+        act_scale_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _run_ixmm_fc1_act_quant(
+            self,
+            x,
+            scale_x,
+            weights,
+            group_layout,
+            fc1_out=fc1_out,
+            act_out=act_out,
+            act_scale_out=act_scale_out,
+        )

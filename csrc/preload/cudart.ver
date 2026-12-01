@@ -1,0 +1,8 @@
+CUDART {
+  global:
+    cudaMalloc;
+    ucm_cudaMalloc;
+    ilu_malloc_tail_pad_active;
+  local:
+    *;
+};

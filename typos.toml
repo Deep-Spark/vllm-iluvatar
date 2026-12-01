@@ -35,3 +35,6 @@ hsi = "hsi"
 # All-gather / reduce-scatter communication backend (AGRS), not "args".
 # Preserve existing method names, environment variables and test filenames.
 agrs = "agrs"
+
+# Iluvatar Streaming Matrix Engine (SME) / ``sl_sme_load_*`` ISA mnemonic.
+sme = "sme"

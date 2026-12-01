@@ -99,6 +99,11 @@ class IluWorker(Worker):
         ``gpu_memory_utilization``). Lower ``--gpu-memory-utilization`` as well
         when a smaller automatic KV cache budget is needed.
         """
+        from vllm_iluvatar.ilu_util.malloc_tail_pad import (
+            report_worker_malloc_tail_pad_status,
+        )
+
+        report_worker_malloc_tail_pad_status()
         super().init_device()
         import vllm.envs as envs
 

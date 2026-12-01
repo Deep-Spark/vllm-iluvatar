@@ -25,6 +25,7 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
+from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     idle_dummy_batch_scope,
@@ -289,6 +290,21 @@ class IluWorker(Worker):
 
     def load_model(self, *args, **kwargs):
         result = super().load_model(*args, **kwargs)
+        parallel = self.vllm_config.parallel_config
+        if (
+            is_ilu_dsv41_model_config(self.vllm_config.model_config)
+            and parallel.enable_expert_parallel
+            and parallel.data_parallel_size > 1
+        ):
+            from vllm.distributed import get_ep_group, get_tp_group
+
+            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+                prepare_model_decode,
+            )
+
+            prepare_model_decode(
+                self.model_runner.get_model(), get_ep_group(), get_tp_group()
+            )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -310,6 +326,26 @@ class IluWorker(Worker):
                 self.model_runner, envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE
             )
         return result
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+            refresh_model_decode_scales,
+        )
+
+        super().reload_weights(*args, **kwargs)
+        refresh_model_decode_scales(self.get_model())
+
+    def finish_weight_update(self) -> None:
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+            refresh_model_decode_scales,
+        )
+
+        super().finish_weight_update()
+        model = (
+            self.get_draft_model() if self._weight_update_is_draft else self.get_model()
+        )
+        if model is not None:
+            refresh_model_decode_scales(model)
 
     @contextmanager
     def _pcp_memory_profile(self):

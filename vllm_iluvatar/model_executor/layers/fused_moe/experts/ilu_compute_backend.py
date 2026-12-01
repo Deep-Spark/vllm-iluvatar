@@ -299,6 +299,32 @@ class MoEComputeBackend(ABC):
     def run_batched(self, x, weights, scale, counts, *, output, workspace):
         """Write unweighted [E,capacity,H]; communication combine owns TopK."""
 
+    def ixmm_nn_support_error(self, weights: MoEWeights) -> str | None:
+        """Return why 3-column IXMM W4A8 NN grouped execution is unsupported, or None."""
+        return f"{self.name} does not support IXMM W4A8 NN grouped execution"
+
+    def prepare_ixmm_nn_weights(self, weights: MoEWeights) -> MoEWeights:
+        """Return non-owning W4A8 NN weights with IXMM-convention 2D FP32 scales."""
+        raise NotImplementedError(
+            f"{self.name} does not support IXMM W4A8 NN grouped execution"
+        )
+
+    def run_ixmm_fc1_act_quant(
+        self,
+        x: torch.Tensor,
+        scale_x: torch.Tensor,
+        weights: MoEWeights,
+        group_layout: torch.Tensor,
+        *,
+        fc1_out: torch.Tensor,
+        act_out: torch.Tensor,
+        act_scale_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run grouped W4A8 NN FC1 + SwiGLU INT8 quantization on a 3-column layout."""
+        raise NotImplementedError(
+            f"{self.name} does not support IXMM W4A8 NN grouped execution"
+        )
+
 
 @dataclass(frozen=True)
 class MoEComputeSelection:

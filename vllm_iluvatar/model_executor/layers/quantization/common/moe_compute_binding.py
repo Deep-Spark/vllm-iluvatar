@@ -237,14 +237,56 @@ class MoEComputeBindingMixin:
                 f"{self.compute_source} weights must be finalized before "
                 "binding communication"
             )
+        compute, weights = self._compute, self._runtime_weights
         if (
             prepare_finalize.activation_format
             == FusedMoEActivationFormat.BatchedExperts
         ):
             shrink_ll_max_tokens_to_decode(prepare_finalize)
+            if (
+                compute.selection.arch == "ivcore11"
+                and weights.spec.format_id == "ixmm_w4a8_nn"
+            ):
+                # MR's IxMM NN backend only consumes Standard activations.
+                # NVSM produces expert-major activations. The IxInfer v2 batched
+                # adapter uses the same packed codes with a different scale unit.
+                from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+                    MoEComputeSelection,
+                    MoEWeights,
+                    make_moe_compute,
+                )
+
+                compute = make_moe_compute(
+                    compute.config,
+                    MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
+                )
+                # All batched bindings must see scale updates at the same addresses.
+                converted = getattr(layer, "_ilu_ixmm_ll_nvsm_weights", None)
+                divisor = compute.weight_spec.code_multiplier
+                weights = MoEWeights(
+                    compute.weight_spec,
+                    weights.w13_weight,
+                    torch.div(
+                        weights.w13_weight_scale,
+                        divisor,
+                        out=converted.w13_weight_scale
+                        if converted is not None
+                        else None,
+                    ),
+                    weights.w2_weight,
+                    torch.div(
+                        weights.w2_weight_scale,
+                        divisor,
+                        out=converted.w2_weight_scale
+                        if converted is not None
+                        else None,
+                    ),
+                )
+                compute.validate_weights(weights)
+                layer._ilu_ixmm_ll_nvsm_weights = weights
         return bind_compute_experts(
-            self._compute,
-            self._runtime_weights,
+            compute,
+            weights,
             self.moe,
             self.moe_quant_config,
             prepare_finalize,

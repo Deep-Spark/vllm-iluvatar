@@ -161,9 +161,7 @@ def _cuda_mem_fraction() -> float | None:
             f"VLLM_ILU_CUDA_MEM_FRACTION must be a float in (0, 1], got {raw!r}"
         ) from exc
     if not (0.0 < value <= 1.0):
-        raise ValueError(
-            f"VLLM_ILU_CUDA_MEM_FRACTION must be in (0, 1], got {raw!r}"
-        )
+        raise ValueError(f"VLLM_ILU_CUDA_MEM_FRACTION must be in (0, 1], got {raw!r}")
     return value
 
 
@@ -324,6 +322,7 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
     # DP/PCP=1: overlap local shared MLP with routed expert compute (not AG).
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
+    VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_PACKED_FP8_DISPATCH: bool = False
@@ -870,6 +869,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
+    "VLLM_ILU_V41_IXMM_LL_DECODE": _bool_reader("VLLM_ILU_V41_IXMM_LL_DECODE", "0"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),

@@ -53,6 +53,11 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     _DECODE_EP_BACKEND,
     IluFusedMoEEP,
+    decode_graph_token_capacities,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    enable_ixmm_ll_decode,
+    is_target_backbone_moe_layer,
 )
 from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8ForCausalLM,
@@ -228,9 +233,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # FusedMoE runner alone does not dispatch/combine activations across
         # that group on Iluvatar; the platform mixin owns that collective.
         self.init_ep()
-        routed_experts = getattr(self.experts, "routed_experts", None)
-        if routed_experts is not None:
-            routed_experts._ilu_v41_skip_sort_supported = True
         quant = self.experts._quant_method
         quant = getattr(quant, "old_quant_method", quant)
         parallel = self.experts.moe_config.moe_parallel_config
@@ -251,6 +253,37 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 )
             )
         )
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        if routed_experts is not None:
+            routed_experts._ilu_v41_skip_sort_supported = True
+            moe_cfg = self.experts.moe_config
+            if (
+                self._uses_forward_dp_ep()
+                and ilu_envs.VLLM_ILU_DISABLE_DEEPEP
+                and (
+                    _DECODE_EP_BACKEND == "deepep_low_latency"
+                    or (
+                        _DECODE_EP_BACKEND is None
+                        and moe_cfg.moe_parallel_config.all2all_backend
+                        == "deepep_low_latency"
+                    )
+                )
+                and parallel_config.enable_expert_parallel
+                and moe_cfg.ep_size in (2, 4, 8, 16)
+                and moe_cfg.pcp_size == 1
+                and parallel_config.expert_placement_strategy == "linear"
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_eplb
+                and is_target_backbone_moe_layer(prefix, config)
+                and self.shared_experts is not None
+            ):
+                enable_ixmm_ll_decode(
+                    routed_experts,
+                    decode_graph_token_capacities(vllm_config, tp_size),
+                )
+
+    def _uses_forward_dp_ep(self) -> bool:
+        return not self._use_moe_runner and self._should_use_forward_dp_ep()
 
     def forward(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
@@ -261,7 +294,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             hidden_states[-1] if isinstance(hidden_states, tuple) else hidden_states
         )
         shape = router_input.shape
-        if not self._use_moe_runner and self._should_use_forward_dp_ep():
+        if self._uses_forward_dp_ep():
             return self.forward_dp_ep(hidden_states, input_ids).view(shape)
         return self.experts(
             hidden_states=hidden_states,

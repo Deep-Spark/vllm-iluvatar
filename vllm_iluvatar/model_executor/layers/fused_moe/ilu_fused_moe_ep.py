@@ -30,7 +30,7 @@ from types import MethodType
 import ixformer.distributed as ixfd
 import torch
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -86,6 +86,34 @@ def _decode_max_tokens_per_rank_from_config(vllm_config) -> int:
             getattr(speculative_config, "num_speculative_tokens", 0) or 0
         )
     return max_num_seqs * (1 + num_spec_tokens)
+
+
+def decode_graph_token_capacities(config: VllmConfig, tp_size: int) -> tuple[int, ...]:
+    """Symmetric send capacity per EP rank for each uniform decode graph."""
+    compilation = config.compilation_config
+    if (
+        config.model_config.enforce_eager
+        or compilation.cudagraph_mode.decode_mode() == CUDAGraphMode.NONE
+    ):
+        return ()
+    sizes = compilation.cudagraph_capture_sizes or ()
+    limit = _decode_max_tokens_per_rank_from_config(config)
+    query_len = 1 + config.num_speculative_tokens
+    shards = tp_size if VLLM_ILU_DEEPEP_USE_SCATTER or VLLM_ILU_LL_FUSED_AG_AR else 1
+    if compilation.cudagraph_mode.separate_routine():
+        # MRV2 rounds each configured key up to a whole decode request.
+        # Shorter/varlen graphs can use the next larger symmetric capacity.
+        upper = min(limit, compilation.max_cudagraph_capture_size or limit)
+        sizes = [
+            min(((n + query_len - 1) // query_len) * query_len, upper)
+            for n in sizes
+            if 0 < n <= upper
+        ]
+    else:
+        # A mixed graph may round the largest decode batch up to the next key.
+        upper = min((n for n in sizes if n >= limit), default=limit)
+        sizes = [n for n in sizes if 0 < n <= upper]
+    return tuple(sorted({(n + shards - 1) // shards for n in sizes}))
 
 
 def _decode_ll_max_tokens_per_rank() -> int:
@@ -521,14 +549,6 @@ class IluFusedMoEEP:
                 f"PCP (pcp_size={moe_config.pcp_size})."
             )
         quant_method = runner._quant_method
-        if moe_kernel is None:
-            moe_kernel = self._get_forward_dp_ep_ll_moe_kernel()
-            if moe_kernel is None:
-                raise NotImplementedError(
-                    f"{type(self).__name__}.forward_dp_ep_deep_ep requires the "
-                    "DeepEP LL-style modular kernel path. "
-                    f"Got quant method {quant_method.__class__.__name__}."
-                )
         shared_experts_input = hidden_states
 
         hidden_states, routed_shared_input = runner.apply_routed_input_transform(
@@ -552,6 +572,29 @@ class IluFusedMoEEP:
             )
             post_xform_trunc_size = hidden_dim
 
+        from .ilu_ixmm_ll_decode import select_ixmm_ll_decode
+
+        tp = get_tensor_model_parallel_world_size()
+        scatter = tp > 1 and (
+            VLLM_ILU_DEEPEP_USE_SCATTER
+            or (enable_fused_ag_ar and VLLM_ILU_LL_FUSED_AG_AR)
+        )
+        rows = hidden_states.shape[0]
+        chunk = (rows + tp - 1) // tp if scatter else rows
+        ixmm = None
+        if (
+            moe_kernel is None
+            and not runner.routed_experts.apply_router_weight_on_input
+        ):
+            ixmm = select_ixmm_ll_decode(self, hidden_states, chunk)
+        if ixmm is None and moe_kernel is None:
+            moe_kernel = self._get_forward_dp_ep_ll_moe_kernel()
+            if moe_kernel is None:
+                raise NotImplementedError(
+                    f"{type(self).__name__}.forward_dp_ep_deep_ep requires the "
+                    "DeepEP LL-style modular kernel path. "
+                    f"Got quant method {quant_method.__class__.__name__}."
+                )
         runner.routed_experts._ensure_moe_quant_config_init()
 
         if runner.gate is not None:
@@ -568,7 +611,11 @@ class IluFusedMoEEP:
 
         with sequence_parallel_ctx:
             router_input_ids = self._router_input_ids(runner, input_ids)
-            topk_indices_dtype = moe_kernel.prepare_finalize.topk_indices_dtype()
+            topk_indices_dtype = (
+                torch.int32
+                if ixmm is not None
+                else moe_kernel.prepare_finalize.topk_indices_dtype()
+            )
             topk_weights, topk_ids = runner.router.select_experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -585,6 +632,7 @@ class IluFusedMoEEP:
                 pre_xform_trunc_size=pre_xform_trunc_size,
                 enable_fused_ag_ar=enable_fused_ag_ar,
                 moe_kernel=moe_kernel,
+                ixmm=ixmm,
             )
 
         assert runner.routed_output_transform is None, (
@@ -879,25 +927,10 @@ class IluFusedMoEEP:
         pre_xform_trunc_size: int = None,
         enable_fused_ag_ar: bool = True,
         moe_kernel=None,
+        ixmm=None,
     ) -> torch.Tensor:
         runner = self.experts
         routed_experts = runner.routed_experts
-        moe_kernel = moe_kernel or self._get_forward_dp_ep_ll_moe_kernel()
-        if moe_kernel is None:
-            raise NotImplementedError(
-                f"{type(self).__name__}._forward_dp_ep_flatten requires an "
-                "initialized modular MoE kernel."
-            )
-
-        # init props
-        prepare_finalize = moe_kernel.prepare_finalize
-        fused_experts = moe_kernel.fused_experts
-        w1 = routed_experts.w13_weight
-        w2 = routed_experts.w2_weight
-        global_num_experts = routed_experts.global_num_experts
-        expert_map = routed_experts.expert_map
-        apply_router_weight_on_input = routed_experts.apply_router_weight_on_input
-
         # scatter
         orig_num_tokens = hidden_states.shape[0]
         tp_size = get_tensor_model_parallel_world_size()
@@ -932,6 +965,23 @@ class IluFusedMoEEP:
                 if shared_gate_up_input is None
                 else shared_gate_up_input
             )
+            if ixmm is not None:
+                from .ilu_ixmm_ll_decode import forward
+
+                state, capacity = ixmm
+                return forward(
+                    state,
+                    capacity,
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    runner.shared_experts._layer,
+                    shared_layer_input,
+                    state.compute.output_scale,
+                    tp_chunk_sizes,
+                    get_tp_group(),
+                    use_fused_ag_ar=use_fused_ag_ar,
+                )
             if (
                 getattr(self, "_ll_shared_dispatch_overlap_enabled", False)
                 and orig_num_tokens > 0
@@ -952,6 +1002,22 @@ class IluFusedMoEEP:
                         tensor.record_stream(shared_stream)
                 with torch.cuda.stream(shared_stream):
                     shared_output = runner.shared_experts._layer(shared_layer_input)
+
+        moe_kernel = moe_kernel or self._get_forward_dp_ep_ll_moe_kernel()
+        if moe_kernel is None:
+            raise NotImplementedError(
+                f"{type(self).__name__}._forward_dp_ep_flatten requires an "
+                "initialized modular MoE kernel."
+            )
+
+        # init props
+        prepare_finalize = moe_kernel.prepare_finalize
+        fused_experts = moe_kernel.fused_experts
+        w1 = routed_experts.w13_weight
+        w2 = routed_experts.w2_weight
+        global_num_experts = routed_experts.global_num_experts
+        expert_map = routed_experts.expert_map
+        apply_router_weight_on_input = routed_experts.apply_router_weight_on_input
 
         # dispatch
         assert prepare_finalize.supports_async()

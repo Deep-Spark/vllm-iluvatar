@@ -161,9 +161,7 @@ def _cuda_mem_fraction() -> float | None:
             f"VLLM_ILU_CUDA_MEM_FRACTION must be a float in (0, 1], got {raw!r}"
         ) from exc
     if not (0.0 < value <= 1.0):
-        raise ValueError(
-            f"VLLM_ILU_CUDA_MEM_FRACTION must be in (0, 1], got {raw!r}"
-        )
+        raise ValueError(f"VLLM_ILU_CUDA_MEM_FRACTION must be in (0, 1], got {raw!r}")
     return value
 
 
@@ -348,6 +346,7 @@ if TYPE_CHECKING:
     VLLM_ILU_NIXL_HOST_DTYPE: str = "auto"
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
     VLLM_ILU_NIXL_SCHEDULER_ADDR: str = ""
+    VLLM_ILU_NIXL_UCX_PROVIDER: str = ""
     VLLM_ILU_NIXL_FORCE_PER_RANK_SEND: bool = False
     VLLM_ILU_NIXL_SERVER_ADDR: str = ""
     VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER: bool = False
@@ -732,6 +731,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_NIXL_PROXY_ADDR": lambda: os.environ.get("VLLM_ILU_NIXL_PROXY_ADDR", ""),
     "VLLM_ILU_NIXL_SCHEDULER_ADDR": lambda: os.environ.get(
         "VLLM_ILU_NIXL_SCHEDULER_ADDR", ""
+    ),
+    "VLLM_ILU_NIXL_UCX_PROVIDER": lambda: os.environ.get(
+        "VLLM_ILU_NIXL_UCX_PROVIDER", ""
     ),
     "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND": _bool_reader(
         "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND", "0"

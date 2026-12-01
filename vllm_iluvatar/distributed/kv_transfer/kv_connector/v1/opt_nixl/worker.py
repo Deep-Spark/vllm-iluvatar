@@ -65,6 +65,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.v1.worker.prefill_state.configuration import config_pipeline_bounds
 
 from ..skip_layers import get_skip_layers, producer_last_layer
@@ -161,12 +162,12 @@ def _load_nixl_ucx_provider() -> None:
     scoped to NIXL initialization, which runs after IXCCL is ready.
     """
     global _NIXL_UCX_PROVIDER_LOADED
-    provider = os.getenv("VLLM_ILUVATAR_NIXL_UCX_PROVIDER")
+    provider = ilu_envs.VLLM_ILU_NIXL_UCX_PROVIDER
     if not provider or _NIXL_UCX_PROVIDER_LOADED:
         return
     if not os.path.isfile(provider):
         raise FileNotFoundError(
-            f"VLLM_ILUVATAR_NIXL_UCX_PROVIDER does not exist: {provider}"
+            f"VLLM_ILU_NIXL_UCX_PROVIDER does not exist: {provider}"
         )
     try:
         ctypes.CDLL(provider, mode=ctypes.RTLD_GLOBAL)

@@ -131,7 +131,13 @@ def _maybe_stripped(value: str) -> str | None:
 
 
 def _cuda_mem_fraction() -> float | None:
-    """Optional per-process CUDA caching allocator memory fraction in (0, 1]."""
+    """Optional per-process PyTorch CUDA caching allocator memory fraction in (0, 1].
+
+    Note: lowering this value only caps the PyTorch caching allocator and does
+    not automatically shrink vLLM's KV cache budget. When using automatic KV
+    cache sizing, lower ``--gpu-memory-utilization`` accordingly if a smaller
+    KV cache budget is also desired.
+    """
     raw = os.environ.get("VLLM_ILU_CUDA_MEM_FRACTION", "").strip()
     if not raw:
         return None
@@ -813,6 +819,11 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # (0, 1], applied in IluWorker.init_device() via
     # torch.cuda.set_per_process_memory_fraction(). Empty/unset leaves
     # PyTorch default (1.0) untouched.
+    # Note: lowering VLLM_ILU_CUDA_MEM_FRACTION only caps the PyTorch caching
+    # allocator; vLLM does not automatically shrink its KV cache budget
+    # (which is computed from physical total_memory * gpu_memory_utilization).
+    # When using automatic KV cache sizing, also lower --gpu-memory-utilization
+    # if you need to reduce the KV cache budget accordingly.
     "VLLM_ILU_CUDA_MEM_FRACTION": _cuda_mem_fraction,
 }
 

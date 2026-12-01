@@ -755,6 +755,12 @@ SampleW2Arg = (
 )
 
 
+def _tail_pad_guard_error() -> str | None:
+    from vllm_iluvatar.ilu_util.malloc_tail_pad import malloc_tail_pad_guard_error
+
+    return malloc_tail_pad_guard_error()
+
+
 def prepare_runtime(
     device: torch.device | str,
     group: Any,
@@ -793,6 +799,8 @@ def prepare_runtime(
         reason = "disabled"
     elif layer_error is not None:
         reason = layer_error
+    elif (guard_error := _tail_pad_guard_error()) is not None:
+        reason = guard_error
     elif cache.abort_session:
         raise _InconsistentCollective("IXMM SHMEM session aborted")
     elif cached is None and cache.shmem_failed:

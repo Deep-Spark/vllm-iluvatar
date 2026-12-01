@@ -384,6 +384,11 @@ def _make_iluvatar_platform():
 
         @classmethod
         def check_and_update_config(cls, vllm_config) -> None:
+            from vllm_iluvatar.ilu_util.malloc_tail_pad import (
+                configure_malloc_tail_pad_preload,
+            )
+
+            configure_malloc_tail_pad_preload()
             spec = getattr(vllm_config, "speculative_config", None)
             if (
                 getattr(spec, "rejection_sample_method", None) == "fly"

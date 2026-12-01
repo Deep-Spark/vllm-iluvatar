@@ -218,6 +218,21 @@ def _gdn_attn_backend_default() -> str:
     return "1" if is_ivcore30() else "0"
 
 
+def _malloc_tail_pad_enabled() -> bool:
+    """Enable SmallPool tail guard by default only for ivcore11 IXMM LL decode."""
+    raw = os.environ.get("VLLM_ILU_MALLOC_TAIL_PAD")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in _TRUE_VALS
+    if (
+        os.environ.get("VLLM_ILU_V41_IXMM_LL_DECODE", "0").strip().lower()
+        not in _TRUE_VALS
+    ):
+        return False
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    return bool(is_ivcore11())
+
+
 if TYPE_CHECKING:
     # Canonical names (new code should use these).
     VLLM_ILU_STEP5_SPARSE_ATTENTION: bool = True
@@ -298,6 +313,7 @@ if TYPE_CHECKING:
     VLLM_ILU_HBM_ECC_MAX_QUERY_FAILURES: int = 3
     VLLM_ILU_HBM_ECC_KMSG: bool = False
     VLLM_ILU_HBM_ECC_KILL_PROCESS_GROUP: bool = False
+    VLLM_ILU_MALLOC_TAIL_PAD: bool = False
     VLLM_ILU_FUSE_NORM_QUANT: bool = True
     VLLM_ILU_FUSE_MOE_W13: bool = True
     VLLM_ILU_GLM_SAMPLING_MODE: str = "off"
@@ -933,6 +949,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # When using automatic KV cache sizing, also lower --gpu-memory-utilization
     # if you need to reduce the KV cache budget accordingly.
     "VLLM_ILU_CUDA_MEM_FRACTION": _cuda_mem_fraction,
+    # Temporary UMD guard-page workaround: disabled by default and auto-enabled
+    # on ivcore11 (MR) only when VLLM_ILU_V41_IXMM_LL_DECODE=1.
+    "VLLM_ILU_MALLOC_TAIL_PAD": _malloc_tail_pad_enabled,
 }
 
 

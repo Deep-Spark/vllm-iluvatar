@@ -71,6 +71,11 @@ def _free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
+@pytest.fixture(autouse=True)
+def _stub_tail_pad_guard_for_protocol_tests(monkeypatch):
+    monkeypatch.setattr(decode, "_tail_pad_guard_error", lambda: None)
+
+
 @pytest.mark.parametrize("failing_rank", [0, 1])
 def test_missing_interface_on_one_rank_falls_back_before_shmem_init(
     monkeypatch, failing_rank
@@ -361,6 +366,7 @@ def _gloo_asymmetric_layer_worker(rank: int, port: int) -> None:
         with (
             pytest.MonkeyPatch.context() as mp_ctx,
         ):
+            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
             mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
             mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", fake_init)
             mp_ctx.setattr(
@@ -990,6 +996,7 @@ def _gloo_missing_swiglu_symbol_worker(rank: int, port: int) -> None:
         )
 
         with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
             mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
             mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", lambda self, *_a: True)
             mp_ctx.setattr(w4a8_mod, "_load_ixmm_graph_group_gemm", lambda: Mock())
@@ -1114,6 +1121,7 @@ def _gloo_disabled_switch_worker(rank: int, port: int, rank1_enabled: bool) -> N
         )
 
         with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
             mp_ctx.setattr(decode.dist, "all_gather_object", counted_gather)
             mp_ctx.setattr(decode, "_load_ixmm_ops", _mock_ixmm_ops)
             mp_ctx.setattr(
@@ -1346,6 +1354,7 @@ def _gloo_weight_prep_failure_worker(rank: int, port: int) -> None:
         real_prep = compute.prepare_ixmm_nn_weights
 
         with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
             mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
             mp_ctx.setattr(
                 "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
@@ -1506,6 +1515,7 @@ def _gloo_local_workspace_oom_worker(rank: int, port: int) -> None:
         real_empty = torch.empty
 
         with pytest.MonkeyPatch.context() as mp_ctx:
+            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
             mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
             mp_ctx.setattr(
                 "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",

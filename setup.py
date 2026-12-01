@@ -41,6 +41,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 
 STARTUP_PATCH_ENV = "VLLM_ILUVATAR_ENABLE_STARTUP_PATCH"
 PTH_NAME = "vllm_iluvatar_startup_patch.pth"
+PRELOAD_LIB_NAME = "libilu_malloc_tail_pad.so"
 # Inert unless the env flag is "1" (set by register_platform); only then does
 # Python startup call into the plugin to apply the early compat shims.
 PTH_CONTENT = (
@@ -236,11 +237,27 @@ class CMakeBuildExt(build_ext):
             "--target",
             "_C",
             "_C_self_id",
+            "ilu_malloc_tail_pad",
             "--parallel",
             str(num_jobs),
         ]
         logging.info("Running CMake build: %s", " ".join(build_cmd))
         subprocess.run(build_cmd, cwd=build_temp, env=cmake_env, check=True)
+
+    def get_outputs(self):
+        outputs = list(super().get_outputs())
+        preload_out = str(Path(self.build_lib) / "vllm_iluvatar" / PRELOAD_LIB_NAME)
+        if preload_out not in outputs:
+            outputs.append(preload_out)
+        return outputs
+
+    def copy_extensions_to_source(self) -> None:
+        super().copy_extensions_to_source()
+        built = (Path(self.build_lib) / "vllm_iluvatar" / PRELOAD_LIB_NAME).resolve()
+        if built.is_file():
+            self.copy_file(
+                str(built), str(ROOT_DIR / "vllm_iluvatar" / PRELOAD_LIB_NAME)
+            )
 
 
 class BuildPyWithStartupPatch(build_py):

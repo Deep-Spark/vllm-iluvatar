@@ -115,6 +115,185 @@ def test_w4a8_ep_uses_moe_config_ep_rank(monkeypatch):
     assert ixfops.moe_compute_token_index_ep.call_args.kwargs["end_expert_id"] == 10
 
 
+def test_w4a8_tn_packed_prefill_uses_existing_ep_gemm(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setattr(w4a8_moe, "is_ivcore11", lambda: True)
+    method = _make_w4a8_method("TN", 2)
+    method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 512)
+    method.gemm2_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 256)
+    method._expand_and_quant = MagicMock()
+    method._activation_and_quant = MagicMock(
+        return_value=(torch.zeros((2, 256), dtype=torch.int8), torch.ones(2))
+    )
+    layer = _non_ep_layer()
+    layer.moe_config.ep_rank = 0
+    layer.expert_map = torch.arange(4)
+    packet = torch.empty((2, 272), dtype=torch.int8)
+    inverse = torch.arange(2, dtype=torch.int32)
+    counts = torch.tensor([2, 0, 0, 0], dtype=torch.int32)
+    quantized = torch.zeros((2, 256), dtype=torch.int8)
+    scales = torch.ones(2)
+    expand = MagicMock(return_value=(quantized, scales))
+    monkeypatch.setattr(w4a8_moe, "expand_packed_routed_rows", expand)
+    ops = MagicMock()
+    ops.moe_compute_token_index_ep.return_value = (inverse, inverse, counts, counts, 2)
+    ops.moe_w4a8_group_gemm.return_value = torch.zeros((2, 512), dtype=torch.bfloat16)
+    ops.moe_output_reduce_sum.side_effect = lambda **kw: kw["input"].squeeze(1)
+    monkeypatch.setattr(w4a8_moe, "ixfops", ops)
+    context = SimpleNamespace(
+        attn_metadata=None, dp_metadata=SimpleNamespace(all_ranks_decode_only=False)
+    )
+    monkeypatch.setattr(w4a8_moe, "get_forward_context", lambda: context)
+    ids = torch.zeros((2, 1), dtype=torch.int32)
+    weights = torch.ones((2, 1))
+
+    assert method.supports_packed_int8_prefill
+    result = method.apply(
+        layer, (packet, 256, torch.bfloat16), weights, ids, None, None
+    )
+
+    expand.assert_called_once_with(packet, 256, inverse, 2, 1)
+    method._expand_and_quant.assert_not_called()
+    w13, w2 = (call.kwargs for call in ops.moe_w4a8_group_gemm.call_args_list)
+    assert w13["input"] is quantized and w13["i_scales"] is scales
+    assert w13["format"] == w2["format"] == method.gemm1_info.format
+    assert w13["version"] == w2["version"] == 2
+    assert result.shape == (2, 256) and result.dtype == torch.bfloat16
+
+    context.dp_metadata.all_ranks_decode_only = True
+    with pytest.raises(ValueError, match="eager EP Prefill"):
+        method.apply(layer, (packet, 256, torch.bfloat16), weights, ids, None, None)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "no_gemm1_info",
+        "nn_format",
+        "pack_v1",
+        "group_wise",
+        "asymmetric_weight",
+        "static_input_scales",
+        "padded_k",
+        "fused_moe_algo",
+        "non_ivcore11",
+    ],
+)
+def test_w4a8_supports_packed_int8_prefill_matrix(monkeypatch, reason):
+    monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setattr(w4a8_moe, "is_ivcore11", lambda: True)
+    method = _make_w4a8_method("TN", 2)
+    if reason != "no_gemm1_info":
+        method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 512)
+
+    if reason == "nn_format":
+        method.gemm_format = "NN"
+    elif reason == "pack_v1":
+        method.version = 1
+    elif reason == "group_wise":
+        method.group_size = 128
+    elif reason == "asymmetric_weight":
+        method.weight_symmetric = False
+    elif reason == "static_input_scales":
+        method.static_input_scales = True
+    elif reason == "padded_k":
+        method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 200, 512)
+        assert method.gemm1_info.get_k() != method.gemm1_info.get_pad_k()
+    elif reason == "fused_moe_algo":
+        monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "FUSED")
+    elif reason == "non_ivcore11":
+        monkeypatch.setattr(w4a8_moe, "is_ivcore11", lambda: False)
+
+    assert method.supports_packed_int8_prefill is False
+
+
+def test_w4a8_tn_packed_prefill_rejects_invalid_inputs_and_handles_empty(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setattr(w4a8_moe, "is_ivcore11", lambda: True)
+    method = _make_w4a8_method("TN", 2)
+    method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 512)
+    method.gemm2_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 256)
+
+    layer = _non_ep_layer()
+    layer.moe_config.ep_rank = 0
+    layer.expert_map = torch.arange(4)
+    context = SimpleNamespace(
+        attn_metadata=None, dp_metadata=SimpleNamespace(all_ranks_decode_only=False)
+    )
+    monkeypatch.setattr(w4a8_moe, "get_forward_context", lambda: context)
+
+    valid_packet = torch.zeros((2, 272), dtype=torch.int8)
+    ids = torch.zeros((2, 1), dtype=torch.int32)
+    weights = torch.ones((2, 1))
+
+    # Invalid tuple formats and packed payload invariants.
+    bad_inputs = [
+        (valid_packet, 256),  # wrong length
+        ("not-a-tensor", 256, torch.bfloat16),  # non-tensor packet
+        (valid_packet.to(torch.uint8), 256, torch.bfloat16),  # wrong dtype
+        (valid_packet.view(-1), 256, torch.bfloat16),  # non-2D
+        (
+            torch.zeros((2, 544), dtype=torch.int8)[:, ::2],
+            256,
+            torch.bfloat16,
+        ),  # non-contiguous
+        (torch.zeros((3, 272), dtype=torch.int8), 256, torch.bfloat16),  # row mismatch
+        (valid_packet, True, torch.bfloat16),  # bool instead of int
+        (valid_packet, 128, torch.bfloat16),  # hidden_size != gemm1_info.get_k()
+        (torch.zeros((2, 256), dtype=torch.int8), 256, torch.bfloat16),  # width < k+4
+        (
+            torch.zeros((2, 264), dtype=torch.int8),
+            256,
+            torch.bfloat16,
+        ),  # width % 16 != 0
+        (valid_packet, 256, torch.float16),  # non-bf16 dtype
+    ]
+    for bad_x in bad_inputs:
+        with pytest.raises(ValueError):
+            method.apply(layer, bad_x, weights, ids, None, None)
+
+    # Non-EP layer rejected cleanly.
+    layer.expert_map = None
+    with pytest.raises(ValueError, match="eager EP Prefill"):
+        method.apply(
+            layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
+        )
+    layer.expert_map = torch.arange(4)
+
+    # Smooth scales rejected cleanly.
+    layer.w13_input_scale = torch.ones((4, 256), dtype=torch.float32)
+    with pytest.raises(ValueError, match="Invalid packed INT8 input"):
+        method.apply(
+            layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
+        )
+    layer.w13_input_scale = None
+
+    # expert_sizes_cpu.sum() == 0 returns BF16 zeros (never int8).
+    zero_ops = _install_zero_expert_ep(monkeypatch)
+    out_zero = method.apply(
+        layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
+    )
+    assert out_zero.shape == (2, 256)
+    assert out_zero.dtype == torch.bfloat16
+    assert torch.count_nonzero(out_zero) == 0
+    zero_ops.moe_compute_token_index_ep.assert_called_once()
+
+    # num_tokens == 0 returns empty BF16 tensor without invoking token-index kernel.
+    zero_ops.moe_compute_token_index_ep.reset_mock()
+    empty_packet = torch.empty((0, 272), dtype=torch.int8)
+    out_empty = method.apply(
+        layer,
+        (empty_packet, 256, torch.bfloat16),
+        torch.empty((0, 1)),
+        torch.empty((0, 1), dtype=torch.int32),
+        None,
+        None,
+    )
+    assert out_empty.shape == (0, 256)
+    assert out_empty.dtype == torch.bfloat16
+    zero_ops.moe_compute_token_index_ep.assert_not_called()
+
+
 def test_w4a8_non_ep_uses_regular_token_index_and_group_gemm(monkeypatch):
     method = w4a8_moe.IluCompressedTensorsW4A8Int8MoEMethod.__new__(
         w4a8_moe.IluCompressedTensorsW4A8Int8MoEMethod

@@ -1,0 +1,1252 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for Packed INT8 Prefill dispatch and compute contracts."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from vllm.config import CUDAGraphMode
+
+from vllm_iluvatar.model_executor.layers.fused_moe import (
+    ilu_int8_packed_prefill_dispatch as packed_mod,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+    ilu_ixinfer_w4a8 as ixinfer_mod,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+    MoEComputeConfig,
+    MoEComputeSelection,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixinfer_w4a8 import (
+    IxInferW4A8Backend,
+    IxInferW4A8NNV1Backend,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    IxMMW4A8Backend,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    PackedRoutedRows,
+    RoutedPacketLayout,
+    aligned_packet_gather,
+    maybe_run_packed_prefill_experts,
+    pack_routed_rows,
+    unpack_routed_metadata,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+    IluMxfp4MoEMethod,
+)
+
+
+def _mock_quantize(monkeypatch):
+    calls = []
+
+    def fake_quant(hidden_states, *, dst_to_src, dst_tokens, topk, **kwargs):
+        calls.append(
+            {
+                "shape": tuple(hidden_states.shape),
+                "dst_to_src": dst_to_src,
+                "dst_tokens": dst_tokens,
+                "topk": topk,
+                "kwargs": kwargs,
+            }
+        )
+        rows, hidden = hidden_states.shape
+        q = (
+            (torch.arange(rows * hidden, dtype=torch.int32) % 251 - 125)
+            .to(torch.int8)
+            .view(rows, hidden)
+        )
+        scale = torch.linspace(0.25, 1.75, rows, dtype=torch.float32)
+        return q, scale
+
+    monkeypatch.setattr(
+        packed_mod.ops, "moe_expand_input_dynamic_scaled_int8", fake_quant
+    )
+    return calls
+
+
+def _make_fake_ixfd(monkeypatch, peer_packets: list[torch.Tensor], rank_in_group: int):
+    """Simulate DP collectives on CPU from one rank's viewpoint."""
+    events: list[dict] = []
+
+    def fake_all_gather(wire, send_buf, group=None, async_op=True):
+        assert wire.data_ptr() % 512 == 0
+        assert send_buf.data_ptr() % 512 == 0
+        chunk_bytes = send_buf.numel()
+        assert wire.numel() == len(peer_packets) * chunk_bytes
+        events.append(
+            {
+                "op": "all_gather",
+                "wire": wire,
+                "send_buf": send_buf,
+                "group": group,
+                "async_op": async_op,
+            }
+        )
+        for idx, peer in enumerate(peer_packets):
+            flat = peer.contiguous().view(-1)
+            dst = wire[idx * chunk_bytes : (idx + 1) * chunk_bytes]
+            if idx == rank_in_group:
+                dst.copy_(send_buf)
+            else:
+                dst[: flat.numel()].copy_(flat)
+                if flat.numel() < chunk_bytes:
+                    dst[flat.numel() :].zero_()
+
+    def fake_broadcast(chunk, root, group=None, async_op=True):
+        assert chunk.data_ptr() % 512 == 0
+        assert chunk.numel() > 0 and chunk.numel() % 512 == 0
+        events.append(
+            {
+                "op": "broadcast",
+                "chunk": chunk,
+                "root": root,
+                "group": group,
+                "async_op": async_op,
+            }
+        )
+        peer_idx = group["ranks"].index(root)
+        flat = peer_packets[peer_idx].contiguous().view(-1)
+        if peer_idx != rank_in_group:
+            chunk[: flat.numel()].copy_(flat)
+            if flat.numel() < chunk.numel():
+                chunk[flat.numel() :].zero_()
+
+    monkeypatch.setattr(packed_mod.ixfd, "all_gather_into_tensor", fake_all_gather)
+    monkeypatch.setattr(packed_mod.ixfd, "broadcast", fake_broadcast)
+    return events
+
+
+def _pattern(rows: int, row_bytes: int, seed: int, dtype=torch.int8) -> torch.Tensor:
+    grid = torch.arange(rows * row_bytes, dtype=torch.int32)
+    vals = ((grid * 17 + seed * 31) % 251).to(torch.uint8).view(rows, row_bytes)
+    return vals.view(dtype)
+
+
+# ---------------------------------------------------------------------------
+# RoutedPacketLayout
+# ---------------------------------------------------------------------------
+
+
+def test_routed_packet_layout_dims():
+    layout = RoutedPacketLayout.from_dims(5120, 6)
+    assert layout.hidden_bytes == 5120
+    assert layout.top_k == 6
+    assert layout.scale_offset == 5120
+    assert layout.ids_offset == 5124
+    assert layout.weights_offset == 5148
+    assert layout.payload_bytes == 5172
+    assert layout.row_bytes == 5184
+
+    small = RoutedPacketLayout.from_dims(256, 3)
+    assert small.scale_offset == 256
+    assert small.ids_offset == 260
+    assert small.weights_offset == 272
+    assert small.payload_bytes == 284
+    assert small.row_bytes == 288
+
+
+@pytest.mark.parametrize(
+    ("hidden", "top_k", "row_align"),
+    [
+        (0, 6, 16),
+        (-16, 6, 16),
+        (5122, 6, 16),
+        (256, 0, 16),
+        (256, -1, 16),
+        (256, 6, 0),
+        (256, 6, 6),
+    ],
+)
+def test_routed_packet_layout_rejects_invalid_dims(hidden, top_k, row_align):
+    with pytest.raises(ValueError):
+        RoutedPacketLayout.from_dims(hidden, top_k, row_align=row_align)
+
+
+# ---------------------------------------------------------------------------
+# pack_routed_rows & unpack_routed_metadata
+# ---------------------------------------------------------------------------
+
+
+def test_pack_and_unpack_roundtrip_and_prealigned_wire_buffer(monkeypatch):
+    packed_mod._IDENTITY_CACHE.clear()
+    calls = _mock_quantize(monkeypatch)
+    rows, hidden, top_k = 5, 64, 6
+    hidden_states = torch.randn((rows, hidden), dtype=torch.bfloat16)
+    topk_weights = torch.rand((rows, top_k), dtype=torch.float32)
+    topk_ids = torch.arange(rows * top_k, dtype=torch.int32).view(rows, top_k)
+
+    packed = pack_routed_rows(hidden_states, topk_weights, topk_ids)
+    assert isinstance(packed, PackedRoutedRows)
+    assert packed.layout == RoutedPacketLayout.from_dims(hidden, top_k)
+    assert packed.packet.shape == (rows, packed.layout.row_bytes)
+    assert packed.packet.dtype == torch.int8
+    assert packed.wire_buffer.ndim == 1
+    assert packed.wire_buffer.numel() % 512 == 0
+    assert packed.wire_buffer.data_ptr() % 512 == 0
+    assert packed.packet.data_ptr() == packed.wire_buffer.data_ptr()
+
+    # No check_valid kwarg forwarded to moe_expand_input_dynamic_scaled_int8.
+    assert len(calls) == 1
+    assert "check_valid" not in calls[0]["kwargs"]
+    assert torch.equal(calls[0]["dst_to_src"], torch.arange(rows, dtype=torch.int32))
+
+    # Identity cache reuses storage for smaller/equal rows and grows when needed.
+    first_id_ptr = calls[0]["dst_to_src"].data_ptr()
+    pack_routed_rows(hidden_states[:3], topk_weights[:3], topk_ids[:3])
+    assert calls[1]["dst_to_src"].data_ptr() == first_id_ptr
+
+    # Verify activations, scale, and (topk_weights, topk_ids) order roundtrip.
+    expected_q = (
+        (torch.arange(rows * hidden, dtype=torch.int32) % 251 - 125)
+        .to(torch.int8)
+        .view(rows, hidden)
+    )
+    expected_scale = torch.linspace(0.25, 1.75, rows, dtype=torch.float32)
+    assert torch.equal(packed.packet[:, :hidden], expected_q)
+    packed_scale = (
+        packed.packet[:, packed.layout.scale_offset : packed.layout.ids_offset]
+        .view(torch.float32)
+        .squeeze(-1)
+    )
+    assert torch.equal(packed_scale, expected_scale)
+    unpacked_weights, unpacked_ids = unpack_routed_metadata(
+        packed.packet, hidden, top_k
+    )
+    assert unpacked_weights.dtype == torch.float32
+    assert unpacked_ids.dtype == torch.int32
+    assert torch.equal(unpacked_weights, topk_weights)
+    assert torch.equal(unpacked_ids, topk_ids)
+
+
+def test_pack_routed_rows_empty_skips_quant(monkeypatch):
+    calls = _mock_quantize(monkeypatch)
+    hidden, top_k = 64, 6
+    packed = pack_routed_rows(
+        torch.empty((0, hidden), dtype=torch.bfloat16),
+        torch.empty((0, top_k), dtype=torch.float32),
+        torch.empty((0, top_k), dtype=torch.int32),
+    )
+    assert calls == []
+    assert packed.packet.shape == (
+        0,
+        RoutedPacketLayout.from_dims(hidden, top_k).row_bytes,
+    )
+    assert packed.wire_buffer.numel() == 0
+
+
+def test_pack_routed_rows_validation():
+    h = torch.randn((4, 64), dtype=torch.bfloat16)
+    w = torch.rand((4, 6), dtype=torch.float32)
+    ids = torch.zeros((4, 6), dtype=torch.int32)
+
+    # Swapped (topk_ids, topk_weights) must fail loudly instead of silent truncation.
+    with pytest.raises(ValueError, match="topk_weights must be torch.float32"):
+        pack_routed_rows(h, ids, w)
+    with pytest.raises(ValueError, match="topk_ids must be torch.int32"):
+        pack_routed_rows(h, w, ids.to(torch.int64))
+    with pytest.raises(ValueError, match="2D"):
+        pack_routed_rows(h.reshape(-1), w, ids)
+    with pytest.raises(ValueError, match="Invalid routed packet dims"):
+        pack_routed_rows(torch.randn((4, 62), dtype=torch.bfloat16), w, ids)
+    with pytest.raises(ValueError, match="match hidden_states rows"):
+        pack_routed_rows(h, w[:2], ids[:2])
+    with pytest.raises(ValueError, match="match hidden_states rows"):
+        pack_routed_rows(h, w[:, :4], ids)
+
+    with pytest.raises(ValueError):
+        unpack_routed_metadata(torch.zeros((4, 60), dtype=torch.int8), 64, 6)
+    with pytest.raises(ValueError):
+        unpack_routed_metadata(torch.zeros((4, 128), dtype=torch.float32), 64, 6)
+    with pytest.raises(ValueError):
+        unpack_routed_metadata(torch.zeros((128,), dtype=torch.int8), 64, 6)
+
+
+# ---------------------------------------------------------------------------
+# aligned_packet_gather
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("packet", "rows_per_rank", "ranks", "rank_in_group"),
+    [
+        (torch.zeros((16,), dtype=torch.int8), [1, 1], [0, 1], 0),  # 1D
+        (torch.zeros((1, 2, 4), dtype=torch.int8), [1, 1], [0, 1], 0),  # 3D
+        (torch.zeros((1, 16), dtype=torch.int8), [], [], 0),  # empty group
+        (torch.zeros((1, 16), dtype=torch.int8), [1, 1], [0], 0),  # length mismatch
+        (torch.zeros((1, 16), dtype=torch.int8), [1, 1], [0, 1], -1),  # negative rank
+        (torch.zeros((1, 16), dtype=torch.int8), [1, 1], [0, 1], 2),  # oob rank
+        (torch.zeros((1, 0), dtype=torch.int8), [1, 1], [0, 1], 0),  # row_bytes == 0
+        (torch.zeros((1, 16), dtype=torch.int8), [1, -1], [0, 1], 0),  # negative count
+        (torch.zeros((2, 16), dtype=torch.int8), [1, 1], [0, 1], 0),  # row mismatch
+        (torch.zeros((1, 16), dtype=torch.float32), [1, 1], [0, 1], 0),  # bad dtype
+        (
+            torch.zeros((2, 32), dtype=torch.int8)[:, ::2],
+            [2, 2],
+            [0, 1],
+            0,
+        ),  # non-contiguous
+    ],
+)
+def test_aligned_packet_gather_validation(packet, rows_per_rank, ranks, rank_in_group):
+    with pytest.raises(ValueError):
+        aligned_packet_gather(packet, rows_per_rank, ranks, rank_in_group, None)
+
+
+def test_empty_aligned_bytes_rejects_multi_byte_dtype():
+    with pytest.raises(ValueError, match="1-byte dtype"):
+        packed_mod._empty_aligned_bytes(
+            512, device=torch.device("cpu"), dtype=torch.float32
+        )
+
+
+def test_aligned_packet_gather_single_rank_and_all_zero(monkeypatch):
+    def fail_collective(*args, **kwargs):
+        raise AssertionError("collective should not be called")
+
+    monkeypatch.setattr(packed_mod.ixfd, "all_gather_into_tensor", fail_collective)
+    monkeypatch.setattr(packed_mod.ixfd, "broadcast", fail_collective)
+
+    single = _pattern(3, 64, seed=1)
+    assert aligned_packet_gather(single, [3], [0], 0, None) is single
+
+    zero = torch.empty((0, 64), dtype=torch.int8)
+    assert aligned_packet_gather(zero, [0, 0, 0, 0], [0, 4, 8, 12], 1, None) is zero
+
+
+def test_aligned_packet_gather_equal_aligned_and_prealigned_reuse(monkeypatch):
+    _mock_quantize(monkeypatch)
+    ranks = [0, 4, 8, 12]
+
+    # Case 1: Equal rows already 512B aligned (8 * 64 = 512) -> zero-copy receive.
+    peers = [_pattern(8, 64, seed=i) for i in range(4)]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=1)
+    out = aligned_packet_gather(peers[1], [8, 8, 8, 8], ranks, 1, {"ranks": ranks})
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert torch.equal(out, torch.cat(peers, dim=0))
+    assert (
+        out.untyped_storage().data_ptr()
+        == events[0]["wire"].untyped_storage().data_ptr()
+    )
+    assert out.data_ptr() == events[0]["wire"].data_ptr()
+
+    # Case 2: Equal rows with tail > 0 using PackedRoutedRows -> zero-copy reuse of wire_buffer.
+    rows, hidden, top_k = 5, 64, 6
+    packed_peers = [
+        pack_routed_rows(
+            torch.randn((rows, hidden), dtype=torch.bfloat16),
+            torch.rand((rows, top_k), dtype=torch.float32),
+            torch.full((rows, top_k), i, dtype=torch.int32),
+        )
+        for i in range(4)
+    ]
+    events = _make_fake_ixfd(
+        monkeypatch, [p.packet for p in packed_peers], rank_in_group=2
+    )
+    out = aligned_packet_gather(packed_peers[2], [rows] * 4, ranks, 2, {"ranks": ranks})
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert events[0]["send_buf"].data_ptr() == packed_peers[2].wire_buffer.data_ptr()
+    assert torch.equal(out, torch.cat([p.packet for p in packed_peers], dim=0))
+
+
+def test_aligned_packet_gather_equal_fallback_fpad_and_single_contiguous(monkeypatch):
+    ranks = [0, 4, 8, 12]
+    # 5 * 64 = 320 -> pad 192 bytes, plain 2D tensor falls back to F.pad.
+    peers = [_pattern(5, 64, seed=i) for i in range(4)]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=0)
+
+    cat_called = False
+    orig_cat = torch.cat
+
+    def spy_cat(*args, **kwargs):
+        nonlocal cat_called
+        cat_called = True
+        return orig_cat(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", spy_cat)
+    out = aligned_packet_gather(peers[0], [5, 5, 5, 5], ranks, 0, {"ranks": ranks})
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert events[0]["send_buf"].numel() == 512
+    assert events[0]["send_buf"].data_ptr() % 512 == 0
+    assert not cat_called
+    assert torch.equal(out, orig_cat(peers, dim=0))
+
+
+def test_aligned_packet_gather_misaligned_pointer_fallback(monkeypatch):
+    ranks = [0, 4, 8, 12]
+    # Allocate a 512B-aligned backing buffer, then slice row [1:9] (offset 64B).
+    raw = packed_mod._empty_aligned_bytes(
+        10 * 64, device=torch.device("cpu"), dtype=torch.int8
+    )
+    raw.copy_(torch.arange(10 * 64, dtype=torch.int32).remainder(127).to(torch.int8))
+    misaligned = raw.view(10, 64)[1:9]
+    assert misaligned.is_contiguous()
+    assert misaligned.numel() == 512  # tail == 0
+    assert misaligned.data_ptr() % 512 == 64
+
+    peers = [_pattern(8, 64, seed=i) for i in range(4)]
+    peers[1] = misaligned
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=1)
+    out = aligned_packet_gather(misaligned, [8, 8, 8, 8], ranks, 1, {"ranks": ranks})
+    assert [e["op"] for e in events] == ["all_gather"]
+    sent = events[0]["send_buf"]
+    assert sent.data_ptr() % 512 == 0
+    assert sent.data_ptr() != misaligned.data_ptr()
+    assert torch.equal(out, torch.cat(peers, dim=0))
+
+
+def test_aligned_packet_gather_uneven_rows_equal_wire_uses_all_gather(monkeypatch):
+    ranks = [0, 4, 8, 12]
+    rows_per_rank = [1, 2, 3, 4]
+    peers = [
+        _pattern(r, 17, seed=i, dtype=torch.uint8) for i, r in enumerate(rows_per_rank)
+    ]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=2)
+    out = aligned_packet_gather(peers[2], rows_per_rank, ranks, 2, {"ranks": ranks})
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert torch.equal(out, torch.cat(peers, dim=0))
+
+
+@pytest.mark.parametrize("rank_in_group", [0, 1])
+def test_aligned_packet_gather_ragged_broadcast_skips_empty_ranks(
+    monkeypatch, rank_in_group
+):
+    ranks = [0, 4, 8, 12]
+    rows_per_rank = [0, 9, 0, 17]
+    peers = [_pattern(r, 64, seed=i) for i, r in enumerate(rows_per_rank)]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=rank_in_group)
+    out = aligned_packet_gather(
+        peers[rank_in_group], rows_per_rank, ranks, rank_in_group, {"ranks": ranks}
+    )
+    assert [e["op"] for e in events] == ["broadcast", "broadcast"]
+    assert [e["root"] for e in events] == [4, 12]
+    assert torch.equal(out, torch.cat(peers, dim=0))
+
+
+@pytest.mark.parametrize(
+    ("rows_per_rank", "row_bytes", "rank_in_group", "expected_op"),
+    [
+        ([0, 0, 513, 0], 1, 2, "broadcast"),
+        ([4088, 4088, 0, 17], 5184, 3, "broadcast"),
+        ([4088, 4088, 4088, 17], 5184, 3, "all_gather"),
+        ([4088, 4088, 4088, 0], 5184, 3, "all_gather"),
+    ],
+    ids=[
+        "single-nonempty-rank-broadcast",
+        "trailing-unaligned-rank-broadcast",
+        "trailing-unaligned-rank-padded-allgather",
+        "trailing-empty-rank-padded-allgather",
+    ],
+)
+def test_aligned_packet_gather_zero_copy_when_no_internal_holes(
+    monkeypatch, rows_per_rank, row_bytes, rank_in_group, expected_op
+):
+    ranks = [0, 4, 8, 12]
+    peers = [
+        torch.full((r, row_bytes), (i + 1) * 7, dtype=torch.int8)
+        for i, r in enumerate(rows_per_rank)
+    ]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=rank_in_group)
+    out = aligned_packet_gather(
+        peers[rank_in_group], rows_per_rank, ranks, rank_in_group, {"ranks": ranks}
+    )
+    assert all(e["op"] == expected_op for e in events)
+    wire_tensor = (
+        events[0]["wire"] if expected_op == "all_gather" else events[0]["chunk"]
+    )
+    assert out.untyped_storage().data_ptr() == wire_tensor.untyped_storage().data_ptr()
+    assert out.shape == (sum(rows_per_rank), row_bytes)
+    assert torch.equal(out, torch.cat(peers, dim=0))
+
+
+@pytest.mark.parametrize(
+    ("rows_per_rank", "row_bytes", "expect_all_gather"),
+    [
+        # DP4: threshold is sum(wire) >= 3 * max(wire) (fill >= 0.75)
+        ([4088, 4088, 4088, 4080], 5184, True),
+        ([4088, 4088, 4088, 17], 5184, True),
+        ([0, 4088, 4088, 4088], 5184, True),
+        ([4088, 4088, 2048, 2048], 5184, True),
+        ([4088, 2560, 2560, 2560], 5184, False),
+        ([1152, 2304, 2304, 3456], 5184, False),
+        ([4088, 0, 0, 0], 5184, False),
+        # DP2: any two non-empty ranks satisfy sum(wire) >= 1 * max(wire)
+        ([16, 4], 64, True),
+        ([16, 0], 64, False),
+        # DP8: threshold is sum(wire) >= 7 * max(wire) (fill >= 0.875)
+        ([1024] * 7 + [6], 4176, True),
+        ([1024] * 7 + [0], 4176, True),
+        ([1024] * 6 + [6, 6], 4176, False),
+    ],
+)
+def test_aligned_packet_gather_routing_policy(
+    rows_per_rank, row_bytes, expect_all_gather
+):
+    wire_bytes = [
+        packed_mod._align(r * row_bytes, packed_mod._WIRE_ALIGN_BYTES)
+        for r in rows_per_rank
+    ]
+    assert packed_mod._should_use_all_gather(wire_bytes) is expect_all_gather
+    assert packed_mod._uses_ragged_broadcast(rows_per_rank, row_bytes) is (
+        not expect_all_gather
+    )
+
+
+@pytest.mark.parametrize("rank_in_group", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "rows_per_rank",
+    [
+        [0, 16, 16, 16],  # leading empty rank under padded all_gather
+        [16, 8, 16, 16],  # internal hole (all 512B-aligned payloads, must strip!)
+        [13, 14, 15, 16],  # unaligned ragged payloads
+    ],
+)
+def test_aligned_packet_gather_padded_allgather_strips_internal_holes(
+    monkeypatch, rows_per_rank, rank_in_group
+):
+    ranks = [0, 4, 8, 12]
+    row_bytes = 64  # 8 rows == 512 B
+    peers = [_pattern(r, row_bytes, seed=i) for i, r in enumerate(rows_per_rank)]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=rank_in_group)
+    out = aligned_packet_gather(
+        peers[rank_in_group], rows_per_rank, ranks, rank_in_group, {"ranks": ranks}
+    )
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert events[0]["send_buf"].numel() == 16 * row_bytes
+    assert events[0]["send_buf"].data_ptr() % 512 == 0
+    assert (
+        out.untyped_storage().data_ptr()
+        != events[0]["wire"].untyped_storage().data_ptr()
+    )
+    assert torch.equal(out, torch.cat(peers, dim=0))
+
+
+def test_aligned_packet_gather_padded_allgather_reuses_max_rank_wire_buffer(
+    monkeypatch,
+):
+    _mock_quantize(monkeypatch)
+    ranks = [0, 4, 8, 12]
+    rows_per_rank = [13, 14, 15, 17]
+    hidden, top_k = 64, 6
+    packed_peers = [
+        pack_routed_rows(
+            torch.randn((r, hidden), dtype=torch.bfloat16),
+            torch.rand((r, top_k), dtype=torch.float32),
+            torch.full((r, top_k), i, dtype=torch.int32),
+        )
+        for i, r in enumerate(rows_per_rank)
+    ]
+    # Max rank (rank 3, 17 rows) reuses its pre-aligned wire_buffer zero-copy.
+    events_max = _make_fake_ixfd(
+        monkeypatch, [p.packet for p in packed_peers], rank_in_group=3
+    )
+    out_max = aligned_packet_gather(
+        packed_peers[3], rows_per_rank, ranks, 3, {"ranks": ranks}
+    )
+    assert [e["op"] for e in events_max] == ["all_gather"]
+    assert (
+        events_max[0]["send_buf"].data_ptr() == packed_peers[3].wire_buffer.data_ptr()
+    )
+    assert torch.equal(out_max, torch.cat([p.packet for p in packed_peers], dim=0))
+
+    # Shorter rank (rank 0, 13 rows) allocates a padded 512B-aligned send_buf.
+    events_short = _make_fake_ixfd(
+        monkeypatch, [p.packet for p in packed_peers], rank_in_group=0
+    )
+    out_short = aligned_packet_gather(
+        packed_peers[0], rows_per_rank, ranks, 0, {"ranks": ranks}
+    )
+    assert [e["op"] for e in events_short] == ["all_gather"]
+    assert events_short[0]["send_buf"].numel() == packed_peers[3].wire_buffer.numel()
+    assert events_short[0]["send_buf"].data_ptr() % 512 == 0
+    assert torch.equal(out_short, torch.cat([p.packet for p in packed_peers], dim=0))
+
+
+# ---------------------------------------------------------------------------
+# maybe_run_packed_prefill_experts gating & end-to-end orchestration
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sizes, rank, expected_gate_rows, expected_start",
+    [
+        # gathered_rows <= 512: pad to gathered_rows at baseline row offset.
+        ([8, 0, 11, 1], 2, 20, 8),
+        # gathered_rows > 512 and local <= 512: tail-pad to 513 at offset 0.
+        ([8, 17, 0, 499], 1, 513, 0),
+        ([8, 512, 0, 1], 1, 513, 0),
+        ([4088, 4088, 4088, 17], 3, 513, 0),
+        # local > 512 or local == gathered_rows: run directly with zero copy.
+        ([8, 513, 0, 1], 1, 513, 0),
+        ([0, 17, 0, 0], 1, 17, 0),
+    ],
+)
+def test_packed_gate_keeps_small_ranks_on_baseline_batch_shape(
+    sizes, rank, expected_gate_rows, expected_start
+):
+    rows = sizes[rank]
+    hidden = torch.arange(rows * 4, dtype=torch.bfloat16).reshape(rows, 4)
+
+    def gate(x):
+        return x.float() + x.shape[0], None
+
+    mock_gate = MagicMock(side_effect=gate)
+    logits = packed_mod._packed_gate_logits(mock_gate, hidden, sizes, rank)
+
+    (gate_input,) = mock_gate.call_args.args
+    assert gate_input.shape == (expected_gate_rows, 4)
+    if rows != expected_gate_rows:
+        assert torch.equal(gate_input[expected_start : expected_start + rows], hidden)
+        assert not gate_input[:expected_start].count_nonzero()
+        assert not gate_input[expected_start + rows :].count_nonzero()
+    else:
+        assert gate_input is hidden
+    assert torch.equal(logits, hidden.float() + expected_gate_rows)
+
+
+def test_packed_gate_rejects_empty_local_rows():
+    mock_gate = MagicMock()
+    with pytest.raises(ValueError, match="non-empty"):
+        packed_mod._packed_gate_logits(
+            mock_gate, torch.empty((0, 4), dtype=torch.bfloat16), [0, 17], 0
+        )
+    mock_gate.assert_not_called()
+
+
+def test_expand_packed_routed_rows_allocates_and_forwards(monkeypatch):
+    recorded = {}
+
+    def fake_expand(**kwargs):
+        recorded.update(kwargs)
+        kwargs["output"].fill_(7)
+        kwargs["output_scale"].fill_(0.5)
+
+    monkeypatch.setattr(packed_mod.ops, "moe_expand_input_ep", fake_expand)
+    packet = torch.zeros((4, 288), dtype=torch.int8)
+    src_to_expert = torch.arange(8, dtype=torch.int32)
+    q, scale = packed_mod.expand_packed_routed_rows(packet, 256, src_to_expert, 6, 2)
+    assert q.shape == (6, 256) and q.dtype == torch.int8
+    assert scale.shape == (6,) and scale.dtype == torch.float32
+    assert torch.all(q == 7)
+    assert torch.all(scale == 0.5)
+    assert recorded["hidden_states"] is packet
+    assert recorded["src_to_expert_row"] is src_to_expert
+    assert recorded["expand_tokens"] == 6
+    assert recorded["topk"] == 2
+    assert recorded["packed_scale_offset"] == 256
+
+
+def _make_stub_moe_layer(*, top_k=6, hidden=64, supports_packed=True):
+    method = SimpleNamespace(
+        supports_packed_int8_prefill=supports_packed,
+        is_monolithic=False,
+    )
+    routed_experts = SimpleNamespace(
+        top_k=top_k,
+        quant_method=method,
+        expert_map=torch.arange(4),
+        custom_routing_function=None,
+        forward_modular=MagicMock(
+            side_effect=lambda x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input: torch.zeros((x[0].shape[0], hidden), dtype=x[2])
+        ),
+    )
+    router = SimpleNamespace(
+        select_experts=MagicMock(
+            side_effect=lambda hidden_states,
+            router_logits,
+            topk_indices_dtype,
+            input_ids: (
+                torch.full((hidden_states.shape[0], top_k), 0.5, dtype=torch.float32),
+                torch.zeros((hidden_states.shape[0], top_k), dtype=topk_indices_dtype),
+            )
+        )
+    )
+    gate = MagicMock(
+        side_effect=lambda x: (torch.zeros((x.shape[0], 16), dtype=torch.float32), None)
+    )
+    moe_config = SimpleNamespace(
+        pcp_size=1,
+        is_sequence_parallel=False,
+        moe_parallel_config=SimpleNamespace(enable_eplb=False),
+    )
+    runner = SimpleNamespace(
+        _quant_method=method,
+        routed_experts=routed_experts,
+        router=router,
+        gate=gate,
+        moe_config=moe_config,
+        _ilu_elastic_ep=False,
+    )
+    moe_layer = SimpleNamespace(
+        experts=runner,
+        gate=gate,
+        _router_input_ids=lambda r, ids: ids,
+    )
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=False),
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+    ranks = [0, 4]
+    dist_group = SimpleNamespace(
+        ranks=ranks,
+        rank_in_group=0,
+        device_communicator=SimpleNamespace(ixfd_group={"ranks": ranks}),
+    )
+    return moe_layer, ctx, dist_group
+
+
+@pytest.mark.parametrize(
+    "ineligible_reason",
+    [
+        "unsupported_method",
+        "wrapped_modular_method",
+        "monolithic_method",
+        "no_expert_map",
+        "hidden_mismatch",
+        "skip_padding",
+        "elastic_ep",
+        "pcp",
+        "no_dp_metadata",
+        "decode_only",
+        "decode_none",
+        "cudagraph_mode",
+        "stream_capturing",
+        "sequence_parallel",
+        "eplb",
+        "custom_routing",
+        "smooth_scales",
+        "no_comm",
+        "no_ixfd_group",
+        "non_bf16",
+    ],
+)
+def test_maybe_run_packed_prefill_experts_gating_matrix(monkeypatch, ineligible_reason):
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    moe_layer, ctx, dist_group = _make_stub_moe_layer()
+    hidden_states = torch.randn((4, 64), dtype=torch.bfloat16)
+
+    if ineligible_reason == "unsupported_method":
+        moe_layer.experts.routed_experts.quant_method.supports_packed_int8_prefill = (
+            False
+        )
+    elif ineligible_reason == "wrapped_modular_method":
+        inner = moe_layer.experts.routed_experts.quant_method
+        wrapped = SimpleNamespace(old_quant_method=inner, is_monolithic=False)
+        moe_layer.experts.routed_experts.quant_method = wrapped
+        moe_layer.experts._quant_method = wrapped
+    elif ineligible_reason == "monolithic_method":
+        moe_layer.experts.routed_experts.quant_method.is_monolithic = True
+    elif ineligible_reason == "no_expert_map":
+        moe_layer.experts.routed_experts.expert_map = None
+    elif ineligible_reason == "hidden_mismatch":
+        moe_layer.experts.routed_experts.quant_method.gemm1_info = SimpleNamespace(
+            get_k=lambda: 128
+        )
+    elif ineligible_reason == "skip_padding":
+        monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    elif ineligible_reason == "elastic_ep":
+        moe_layer.experts._ilu_elastic_ep = True
+    elif ineligible_reason == "pcp":
+        moe_layer.experts.moe_config.pcp_size = 2
+    elif ineligible_reason == "no_dp_metadata":
+        ctx.dp_metadata = None
+    elif ineligible_reason == "decode_only":
+        ctx.dp_metadata.all_ranks_decode_only = True
+    elif ineligible_reason == "decode_none":
+        ctx.dp_metadata.all_ranks_decode_only = None
+    elif ineligible_reason == "cudagraph_mode":
+        ctx.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    elif ineligible_reason == "stream_capturing":
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    elif ineligible_reason == "sequence_parallel":
+        moe_layer.experts.moe_config.is_sequence_parallel = True
+    elif ineligible_reason == "eplb":
+        moe_layer.experts.moe_config.moe_parallel_config.enable_eplb = True
+    elif ineligible_reason == "custom_routing":
+        moe_layer.experts.routed_experts.custom_routing_function = lambda *a: a
+    elif ineligible_reason == "smooth_scales":
+        moe_layer.experts.routed_experts.w13_input_scale = torch.ones((1, 64))
+    elif ineligible_reason == "no_comm":
+        dist_group.device_communicator = None
+    elif ineligible_reason == "no_ixfd_group":
+        dist_group.device_communicator.ixfd_group = None
+    elif ineligible_reason == "non_bf16":
+        hidden_states = hidden_states.to(torch.float16)
+
+    result = maybe_run_packed_prefill_experts(
+        moe_layer, hidden_states, None, ctx, dist_group, [4, 4]
+    )
+    assert result is None
+    moe_layer.experts.gate.assert_not_called()
+    moe_layer.experts.routed_experts.forward_modular.assert_not_called()
+
+
+def test_maybe_run_packed_prefill_local_zero_rows_and_fixed_ragged_log(monkeypatch):
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    _mock_quantize(monkeypatch)
+    moe_layer, ctx, dist_group = _make_stub_moe_layer(top_k=6, hidden=64)
+    layout = RoutedPacketLayout.from_dims(64, 6)
+    peers = [
+        torch.empty((0, layout.row_bytes), dtype=torch.int8),
+        _pattern(4, layout.row_bytes, seed=3),
+    ]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=0)
+    info_once_calls = []
+    monkeypatch.setattr(
+        packed_mod.logger,
+        "info_once",
+        lambda *args, **kwargs: info_once_calls.append((args, kwargs)),
+    )
+
+    hidden_states = torch.empty((0, 64), dtype=torch.bfloat16)
+    out = maybe_run_packed_prefill_experts(
+        moe_layer, hidden_states, None, ctx, dist_group, [0, 4]
+    )
+    assert out is not None
+    assert out.shape == (4, 64)
+    assert out.dtype == torch.bfloat16
+    # Local 0 rows skips gate/router but still participates in collective & forward_modular.
+    moe_layer.experts.gate.assert_not_called()
+    moe_layer.experts.router.select_experts.assert_not_called()
+    assert [e["op"] for e in events] == ["broadcast"]
+
+    fm_kwargs = moe_layer.experts.routed_experts.forward_modular.call_args.kwargs
+    packet_arg, scale_offset_arg, out_dtype_arg = fm_kwargs["x"]
+    assert packet_arg.shape == (4, layout.row_bytes)
+    assert scale_offset_arg == 64
+    assert out_dtype_arg == torch.bfloat16
+    assert fm_kwargs["topk_weights"].shape == (4, 6)
+    assert fm_kwargs["topk_ids"].shape == (4, 6)
+    assert fm_kwargs["shared_experts"] is None
+    assert fm_kwargs["shared_experts_input"] is None
+
+    # Ragged log uses a fixed message without dynamic sizes args.
+    assert (
+        ("Packed INT8 Prefill ragged dispatch active",),
+        {},
+    ) in info_once_calls
+
+
+def test_maybe_run_packed_prefill_equal_wire_does_not_log_ragged(monkeypatch):
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    _mock_quantize(monkeypatch)
+    moe_layer, ctx, dist_group = _make_stub_moe_layer(top_k=6, hidden=64)
+    layout = RoutedPacketLayout.from_dims(64, 6)
+    # 1 * 128 = 128 -> wire 512; 2 * 128 = 256 -> wire 512 (equal wire => AllGather, not ragged).
+    peers = [
+        _pattern(1, layout.row_bytes, seed=1),
+        _pattern(2, layout.row_bytes, seed=2),
+    ]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=0)
+    info_once_calls = []
+    monkeypatch.setattr(
+        packed_mod.logger,
+        "info_once",
+        lambda *args, **kwargs: info_once_calls.append(args),
+    )
+
+    out = maybe_run_packed_prefill_experts(
+        moe_layer,
+        torch.randn((1, 64), dtype=torch.bfloat16),
+        None,
+        ctx,
+        dist_group,
+        [1, 2],
+    )
+    assert out is not None
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert all("ragged" not in call[0] for call in info_once_calls)
+
+
+def test_maybe_run_packed_prefill_high_fill_ragged_uses_allgather_no_ragged_log(
+    monkeypatch,
+):
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    _mock_quantize(monkeypatch)
+    moe_layer, ctx, dist_group = _make_stub_moe_layer(top_k=6, hidden=64)
+    ranks = [0, 4, 8, 12]
+    dist_group.ranks = ranks
+    dist_group.rank_in_group = 0
+    dist_group.device_communicator.ixfd_group = {"ranks": ranks}
+    layout = RoutedPacketLayout.from_dims(64, 6)
+    # 16*128=2048, 12*128=1536 -> sum=7680 >= 3*2048=6144 => padded AllGather.
+    rows_per_rank = [16, 16, 16, 12]
+    peers = [_pattern(r, layout.row_bytes, seed=i) for i, r in enumerate(rows_per_rank)]
+    events = _make_fake_ixfd(monkeypatch, peers, rank_in_group=0)
+    info_once_calls = []
+    monkeypatch.setattr(
+        packed_mod.logger,
+        "info_once",
+        lambda *args, **kwargs: info_once_calls.append(args),
+    )
+
+    out = maybe_run_packed_prefill_experts(
+        moe_layer,
+        torch.randn((16, 64), dtype=torch.bfloat16),
+        None,
+        ctx,
+        dist_group,
+        rows_per_rank,
+    )
+    assert out is not None
+    assert out.shape == (sum(rows_per_rank), 64)
+    assert [e["op"] for e in events] == ["all_gather"]
+    assert all("ragged" not in call[0] for call in info_once_calls)
+
+
+# ---------------------------------------------------------------------------
+# IxInferW4A8Backend & IluMxfp4MoEMethod contracts
+# ---------------------------------------------------------------------------
+
+
+def _make_backend(cls, arch: str, layout: str, *, w13_k_padded=None):
+    config = MoEComputeConfig(
+        hidden=256,
+        intermediate=256,
+        local_num_experts=2,
+        global_num_experts=4,
+        ep_rank=0,
+        activation="silu",
+        limit=7.0,
+        w13_k_padded=w13_k_padded,
+    )
+    selection = MoEComputeSelection(cls.name, layout, arch)
+    return cls(config, selection)
+
+
+def test_backend_and_mxfp4_method_capability_flags():
+    nn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN")
+    padded_nn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN", w13_k_padded=320)
+    tn_v2_11 = _make_backend(IxInferW4A8Backend, "ivcore11", "TN")
+    tn_v2_30 = _make_backend(IxInferW4A8Backend, "ivcore30", "TN")
+    nn_v1 = _make_backend(IxInferW4A8NNV1Backend, "ivcore11", "NN")
+    ixmm = _make_backend(IxMMW4A8Backend, "ivcore11", "NN")
+
+    assert nn_v2.supports_packed_int8_prefill is True
+    assert nn_v2.supports_prequantized_int8 is False
+    assert padded_nn_v2.supports_packed_int8_prefill is False
+    assert tn_v2_11.supports_packed_int8_prefill is False
+    assert tn_v2_30.supports_packed_int8_prefill is False
+    assert nn_v1.supports_packed_int8_prefill is False
+    assert ixmm.supports_packed_int8_prefill is False
+    assert ixmm.supports_prequantized_int8 is True
+
+    method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    method._compute = None
+    assert method.supports_packed_int8_prefill is False
+    method._compute = nn_v2
+    assert method.supports_packed_int8_prefill is True
+    method._compute = nn_v1
+    assert method.supports_packed_int8_prefill is False
+
+
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+def test_mxfp4_method_apply_packed_tuple_protocol(output_dtype):
+    method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    method.selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
+    method._runtime_weights = object()
+
+    captured = {}
+
+    class StubCompute:
+        hidden = 256
+        supports_packed_int8_prefill = True
+        supports_prequantized_int8 = False
+        supports_prequantized_fp8 = False
+
+        def workspace_spec(self, rows, dtype, *, skip_sort):
+            captured["workspace_args"] = (rows, dtype, skip_sort)
+            return SimpleNamespace(allocate=lambda device: ("ws", device))
+
+        def run_standard(self, x, weights, topk_weights, topk_ids, expert_map, **kw):
+            captured["run_standard"] = (
+                x,
+                weights,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                kw,
+            )
+            return kw["output"]
+
+    method._compute = StubCompute()
+    layer = SimpleNamespace(expert_map=None)
+    packet = torch.zeros((4, 288), dtype=torch.int8)
+    weights = torch.ones((4, 6), dtype=torch.float32)
+    ids = torch.zeros((4, 6), dtype=torch.int32)
+
+    out = method.apply(layer, (packet, 256, output_dtype), weights, ids, None, None)
+    assert out.shape == (4, 256)
+    assert out.dtype == output_dtype
+    assert captured["workspace_args"] == (24, output_dtype, False)
+    kw = captured["run_standard"][5]
+    assert kw["quantized_input"] == (packet, 256)
+    assert kw["output"] is out
+
+
+def test_mxfp4_method_apply_rejects_invalid_packed_inputs():
+    method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    method.selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
+    method._runtime_weights = object()
+    method._compute = SimpleNamespace(
+        hidden=256,
+        supports_packed_int8_prefill=True,
+        supports_prequantized_int8=False,
+        supports_prequantized_fp8=False,
+    )
+    layer = SimpleNamespace(expert_map=None)
+    weights = torch.ones((4, 6), dtype=torch.float32)
+    ids = torch.zeros((4, 6), dtype=torch.int32)
+    valid_packet = torch.zeros((4, 288), dtype=torch.int8)
+
+    bad_inputs = [
+        (valid_packet, 256),  # wrong tuple length
+        (valid_packet.to(torch.uint8), 256, torch.bfloat16),  # wrong dtype
+        (valid_packet.view(-1), 256, torch.bfloat16),  # non-2D
+        (
+            torch.zeros((4, 576), dtype=torch.int8)[:, ::2],
+            256,
+            torch.bfloat16,
+        ),  # non-contig
+        (valid_packet, 128, torch.bfloat16),  # wrong scale offset
+        (valid_packet, torch.ones(4), torch.bfloat16),  # non-int scale offset
+        (
+            torch.zeros((4, 256), dtype=torch.int8),
+            256,
+            torch.bfloat16,
+        ),  # width < hidden+4
+        (
+            torch.zeros((4, 264), dtype=torch.int8),
+            256,
+            torch.bfloat16,
+        ),  # width % 16 != 0
+        (valid_packet, 256, torch.float32),  # unsupported output dtype
+    ]
+    for bad_x in bad_inputs:
+        with pytest.raises(ValueError):
+            method.apply(layer, bad_x, weights, ids, None, None)
+
+    method._compute.supports_packed_int8_prefill = False
+    with pytest.raises(ValueError):
+        method.apply(
+            layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
+        )
+
+    method._compute = None
+    with pytest.raises(RuntimeError, match="weights have not been finalized"):
+        method.apply(
+            layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
+        )
+
+
+def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
+    backend = _make_backend(IxInferW4A8Backend, "ivcore11", "NN")
+    nn_v1 = _make_backend(IxInferW4A8NNV1Backend, "ivcore11", "NN")
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((2, 256, 256), dtype=torch.int8),
+        w13_weight_scale=torch.ones((2, 1, 512), dtype=torch.float32),
+        w2_weight=torch.zeros((2, 256, 128), dtype=torch.int8),
+        w2_weight_scale=torch.ones((2, 1, 256), dtype=torch.float32),
+    )
+
+    # Invalid backend / invalid packed inputs / missing output.
+    packet = torch.zeros((4, 288), dtype=torch.int8)
+    topk_w = torch.ones((4, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    out_buf = torch.empty((4, 256), dtype=torch.bfloat16)
+    ws = backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        packet.device
+    )
+
+    with pytest.raises(ValueError):
+        nn_v1.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=out_buf,
+            quantized_input=(packet, 256),
+        )
+    with pytest.raises(ValueError):
+        backend.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=None,
+            quantized_input=(packet, 256),
+        )
+    with pytest.raises(ValueError):
+        backend.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=out_buf,
+            quantized_input=(packet[:, :264].contiguous(), 256),
+        )
+    with pytest.raises(ValueError):
+        backend.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=out_buf,
+            quantized_input=(packet, 128),
+        )
+    non_contig_out = torch.empty((4, 512), dtype=torch.bfloat16)[:, ::2]
+    assert not non_contig_out.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        backend.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=non_contig_out,
+            quantized_input=(packet, 256),
+        )
+
+    # Empty input x.shape[0] == 0 returns empty (0, hidden) with output dtype.
+    empty_packet = torch.empty((0, 288), dtype=torch.int8)
+    empty_out = torch.empty((0, 256), dtype=torch.bfloat16)
+    res_empty = backend.run_standard(
+        empty_packet,
+        weights,
+        torch.empty((0, 2), dtype=torch.float32),
+        torch.empty((0, 2), dtype=torch.int32),
+        None,
+        workspace=ws,
+        output=empty_out,
+        quantized_input=(empty_packet, 256),
+    )
+    assert res_empty is empty_out
+    assert res_empty.shape == (0, 256)
+    assert res_empty.dtype == torch.bfloat16
+
+    # decode=True with quantized_input raises ValueError.
+    decode_ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=True),
+        attn_metadata=None,
+    )
+    monkeypatch.setattr(ixinfer_mod, "get_forward_context", lambda: decode_ctx)
+    with pytest.raises(ValueError, match="Prefill/Mixed"):
+        backend.run_standard(
+            packet,
+            weights,
+            topk_w,
+            topk_ids,
+            None,
+            workspace=ws,
+            output=out_buf,
+            quantized_input=(packet, 256),
+        )
+
+    # host_counts.sum() == 0 returns zeroed [N, hidden] BF16 output.
+    prefill_ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=False),
+        attn_metadata=None,
+    )
+    monkeypatch.setattr(ixinfer_mod, "get_forward_context", lambda: prefill_ctx)
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_compute_token_index_ep",
+        lambda **kw: (
+            torch.full((8,), -1, dtype=torch.int32),
+            torch.zeros((0,), dtype=torch.int32),
+            torch.zeros((2,), dtype=torch.int32),
+            torch.zeros((2,), dtype=torch.int32),
+            0,
+        ),
+    )
+    out_buf.fill_(9.0)
+    res_zero = backend.run_standard(
+        packet,
+        weights,
+        topk_w,
+        topk_ids,
+        None,
+        workspace=ws,
+        output=out_buf,
+        quantized_input=(packet, 256),
+    )
+    assert res_zero is out_buf
+    assert res_zero.shape == (4, 256)
+    assert res_zero.dtype == torch.bfloat16
+    assert torch.count_nonzero(res_zero) == 0
+
+    # Happy path: verifies moe_expand_input_ep and full run_standard wiring.
+    recorded = {}
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_compute_token_index_ep",
+        lambda **kw: (
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32),
+            torch.tensor([4, 4], dtype=torch.int32),
+            torch.tensor([4, 4], dtype=torch.int32),
+            8,
+        ),
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_expand_input_ep",
+        lambda **kw: recorded.setdefault("expand", kw),
+    )
+    monkeypatch.setattr(
+        backend,
+        "gemm",
+        lambda w, q, s, prefix, counts, dtype, **kw: (
+            recorded.setdefault(f"gemm_{prefix}", (q.shape, s.shape, dtype, kw)),
+            kw["output"]
+            if kw.get("output") is not None
+            else torch.zeros((q.shape[0], 512), dtype=dtype),
+        )[1],
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "swiglu_limit_dynamic_scaled_int8",
+        lambda **kw: (
+            torch.zeros((8, 256), dtype=torch.int8),
+            torch.ones(8, dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_output_reduce_sum",
+        lambda **kw: (recorded.setdefault("reduce", kw), kw["output"].fill_(1.5))[1],
+    )
+    res = backend.run_standard(
+        packet,
+        weights,
+        topk_w,
+        topk_ids,
+        None,
+        workspace=ws,
+        output=out_buf,
+        quantized_input=(packet, 256),
+    )
+    assert res is out_buf
+    assert recorded["expand"]["hidden_states"] is packet
+    assert recorded["expand"]["packed_scale_offset"] == 256
+    assert recorded["expand"]["expand_tokens"] == 8
+    assert recorded["gemm_w13"][2] == torch.bfloat16
+    assert recorded["gemm_w2"][2] == torch.bfloat16
+    assert recorded["reduce"]["output"] is out_buf

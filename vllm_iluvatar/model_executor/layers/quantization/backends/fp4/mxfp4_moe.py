@@ -227,6 +227,10 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         # graph captures the backend.
         self._bind_compute(layer, self._checkpoint_loader.finalize())
 
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        return self._compute is not None and self._compute.supports_packed_int8_prefill
+
 
 def select_mxfp4_compute(arch, mode="auto"):
     from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute

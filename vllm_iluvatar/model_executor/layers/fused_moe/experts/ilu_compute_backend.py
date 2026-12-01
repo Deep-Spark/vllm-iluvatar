@@ -139,6 +139,7 @@ class MoEComputeBackend(ABC):
     requires_activation_limit: ClassVar[bool] = True
     supports_prequantized_fp8: ClassVar[bool] = False
     supports_prequantized_int8: ClassVar[bool] = False
+    supports_packed_int8_prefill: ClassVar[bool] = False
 
     def __init__(self, config: MoEComputeConfig, selection):
         self.config = config

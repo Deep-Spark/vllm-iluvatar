@@ -22,6 +22,7 @@ import types
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
@@ -143,6 +144,18 @@ def _make_iluvatar_platform():
         """
 
         device_name: str = "iluvatar"
+
+        @classmethod
+        def pre_register_and_update(
+            cls, parser: FlexibleArgumentParser | None = None
+        ) -> None:
+            super().pre_register_and_update(parser)
+            if parser is not None:
+                from vllm_iluvatar.ilu_patch.patch_sdc_serving import (
+                    register_sdc_serving_entrypoints,
+                )
+
+                register_sdc_serving_entrypoints()
 
         @classmethod
         def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:

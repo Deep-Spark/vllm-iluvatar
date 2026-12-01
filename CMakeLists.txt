@@ -105,7 +105,7 @@ file(GLOB_RECURSE VLLM_ILUVATAR_EXT_SRC CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/*.cu")
 list(FILTER VLLM_ILUVATAR_EXT_SRC EXCLUDE REGEX
-  "/csrc/plugin/onchip_check/")
+  "/csrc/plugin/(onchip_check|sdc)/")
 
 add_library(_C MODULE ${VLLM_ILUVATAR_EXT_SRC})
 
@@ -200,4 +200,36 @@ endif()
 if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
   set_target_properties(_onchip_check PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+endif()
+
+# --- SDC checker ----------------------------------------------------------
+# Keeps the ixMMA stress kernels and their CUDA context separate from _C.
+find_path(IXMMA_INCLUDE_DIR
+  NAMES ixmmahelper.cuh
+  HINTS "$ENV{IXMMA_ROOT}/inc"
+        "${IXFORMER_PYDIR}/../third_party/ixmma/inc"
+        "${COREX_ROOT}/include")
+if(NOT IXMMA_INCLUDE_DIR)
+  message(FATAL_ERROR "ixMMA headers are required for SDC detection. Set IXMMA_INCLUDE_DIR to the ixMMA inc directory.")
+endif()
+
+add_library(_sdc_check MODULE
+  csrc/plugin/sdc/sdc_check.cu
+  csrc/plugin/sdc/sdc_bindings.cpp)
+target_include_directories(_sdc_check PRIVATE
+  "${IXMMA_INCLUDE_DIR}" "${COREX_ROOT}/include")
+target_link_directories(_sdc_check PRIVATE "${COREX_ROOT}/lib")
+target_link_libraries(_sdc_check PRIVATE Python::Module cudart)
+target_compile_definitions(_sdc_check PRIVATE IXSW_ENV)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "ivcore11")
+  target_compile_definitions(_sdc_check PRIVATE BUILD_MR IXSDC_IVCORE=11)
+else()
+  target_compile_definitions(_sdc_check PRIVATE BUILD_CQ IXSDC_IVCORE=30)
+endif()
+target_compile_options(_sdc_check PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-x ivcore -std=c++20 -O3>)
+set_target_properties(_sdc_check PROPERTIES
+  PREFIX "" BUILD_RPATH "${COREX_ROOT}/lib" INSTALL_RPATH "${COREX_ROOT}/lib")
+if(PYTHON_EXTENSION_SUFFIX)
+  set_target_properties(_sdc_check PROPERTIES SUFFIX "${PYTHON_EXTENSION_SUFFIX}")
 endif()

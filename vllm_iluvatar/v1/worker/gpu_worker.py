@@ -365,6 +365,9 @@ class IluWorker(Worker):
                 controller.enable_dynamic_capacity()
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.start()
+            from vllm_iluvatar.ilu_util.sdc import register_worker_device
+
+            self._sdc_registration = register_worker_device(self.device, physical_gpu)
             return result
         except Exception:
             monitor.free()
@@ -423,6 +426,10 @@ class IluWorker(Worker):
                     logger.exception("Worker health shutdown check failed")
             super().shutdown()
             parent_shutdown_complete = True
+            registration = getattr(self, "_sdc_registration", None)
+            if registration is not None:
+                registration.unlink(missing_ok=True)
+                self._sdc_registration = None
         finally:
             # Any parent error may precede transport drain, including a failure
             # submitting it to the loop. Keep the live worker's owners for retry.

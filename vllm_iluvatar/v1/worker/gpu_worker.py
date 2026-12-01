@@ -90,6 +90,14 @@ def _pcp_profile_local_tokens(num_tokens: int, pcp_size: int, max_num_reqs: int)
 
 class IluWorker(Worker):
     def init_device(self):
+        """Initialize device and optionally cap PyTorch's caching allocator.
+
+        Note: ``VLLM_ILU_CUDA_MEM_FRACTION`` only caps PyTorch's caching
+        allocator via ``torch.cuda.set_per_process_memory_fraction()``; it does
+        not automatically reduce vLLM's KV cache budget (determined from
+        ``gpu_memory_utilization``). Lower ``--gpu-memory-utilization`` as well
+        when a smaller automatic KV cache budget is needed.
+        """
         super().init_device()
         import vllm.envs as envs
 

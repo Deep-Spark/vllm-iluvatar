@@ -125,9 +125,7 @@ def test_prefix_cache_copy_funcs_are_resolved_on_the_instance() -> None:
     assert set(by_type) == {"gdn"}
     assert by_type["gdn"][2] is get_temporal_copy_spec
 
-    outer = Qwen4ExpForConditionalGeneration.__new__(
-        Qwen4ExpForConditionalGeneration
-    )
+    outer = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
     nn.Module.__init__(outer)
     outer.language_model = model
     assert outer.get_mamba_state_copy_funcs({"gdn"})["gdn"][2] is get_temporal_copy_spec

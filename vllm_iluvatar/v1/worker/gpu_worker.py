@@ -295,6 +295,17 @@ class IluWorker(Worker):
 
     def load_model(self, *args, **kwargs):
         result = super().load_model(*args, **kwargs)
+        if not self.vllm_config.use_v2_model_runner:
+            from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
+
+            if uses_glm_mtp(self.vllm_config):
+                from vllm_iluvatar.v1.spec_decode.glm_mtp import install_draft_kv_hooks
+                from vllm_iluvatar.v1.worker.streaming import (
+                    install_prompt_score_update,
+                )
+
+                install_prompt_score_update(self.model_runner)
+                install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
         if (
             is_ilu_dsv41_model_config(self.vllm_config.model_config)
@@ -699,13 +710,15 @@ class IluWorker(Worker):
 
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
         # Only real requests may freeze the online scale; restore on failure too.
-        calibration_states = [
-            (layer, layer._fp8_kv_scale_calibration_enabled)
-            for layer in self.model_runner.model.modules()
+        get_draft_model = getattr(self.model_runner, "get_draft_model", None)
+        draft_model = get_draft_model() if callable(get_draft_model) else None
+        calibration_states = {
+            layer: layer._fp8_kv_scale_calibration_enabled
+            for model in (self.model_runner.model, draft_model)
+            if model is not None
+            for layer in model.modules()
             if isinstance(layer, IluGlmMoeDsaSparseMLA)
-        ]
-        for layer, _ in calibration_states:
-            layer._fp8_kv_scale_calibration_enabled = False
+        }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)
         device = getattr(self, "device", None)
@@ -713,6 +726,8 @@ class IluWorker(Worker):
         checker = self._get_onchip_checker()
         monitor = self._get_hbm_ecc_monitor()
         try:
+            for layer in calibration_states:
+                layer._fp8_kv_scale_calibration_enabled = False
             checker.start(
                 device,
                 rank=rank,
@@ -739,7 +754,7 @@ class IluWorker(Worker):
             checker.free()
             raise
         finally:
-            for layer, enabled in calibration_states:
+            for layer, enabled in calibration_states.items():
                 layer._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):

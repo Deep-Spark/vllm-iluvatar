@@ -272,8 +272,7 @@ class CQMoERunner(IluMoERunner):
                     sizes,
                 )
                 if p2p_out is not None:
-                    if isinstance(p2p_out, tuple):
-                        return self._maybe_combine(*p2p_out)
+                    # P2P returns routed rows already combined for this rank.
                     return p2p_out
             except ImportError:
                 pass

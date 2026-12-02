@@ -11,6 +11,44 @@ pytest.importorskip("dsv41_kernels")
 from vllm_iluvatar.models.deepseek_v41.perf import moe
 
 
+@pytest.mark.parametrize("top_k", [3, 6])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_p2p_returns_rank_local_output(monkeypatch, top_k, with_shared):
+    from dsv41_kernels import ep_p2p
+
+    rows = 120 if top_k == 3 else 12
+    sizes = [rows] * 8
+    meta = SimpleNamespace(
+        all_ranks_decode_only=True,
+        num_tokens_across_dp_cpu=torch.tensor(sizes),
+        get_chunk_sizes_across_dp_rank=lambda: sizes,
+    )
+    ctx = SimpleNamespace(dp_metadata=meta, is_padding=None)
+    monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
+    group = Mock(world_size=len(sizes), rank_in_group=0)
+    monkeypatch.setattr(moe, "get_dp_group", lambda: group)
+
+    runner = Mock()
+    runner.router.top_k = top_k
+    runner._compact_gate_supported.return_value = True
+    runner._sequence_parallel_context.side_effect = nullcontext
+    runner._joint_gate_shared.return_value = None
+    x = torch.empty(rows, 5120, dtype=torch.bfloat16)
+    runner._prepare_routed_input.return_value = (
+        x.to(torch.int8),
+        torch.ones(rows),
+        x.dtype,
+    )
+    local_output = (torch.empty_like(x), x) if with_shared else x
+    monkeypatch.setattr(ep_p2p, "try_run_ep_p2p_moe", Mock(return_value=local_output))
+
+    result = moe.CQMoERunner._forward_impl(runner, x, None, None)
+
+    assert result is local_output
+    runner._maybe_combine.assert_not_called()
+    group.all_gatherv.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "top_k,sizes,compact",
     [

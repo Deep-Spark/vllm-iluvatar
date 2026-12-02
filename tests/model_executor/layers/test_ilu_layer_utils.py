@@ -141,3 +141,35 @@ def test_process_unquantized_weights_after_loading_declasses_weight(monkeypatch)
     assert layer.weight.weight_loader is weight.weight_loader
     assert layer.weight._input_dim == 1
     assert layer.weight._output_dim == 0
+
+
+def test_unquantized_post_load_ignores_forwarded_stage_weight(monkeypatch):
+    import vllm.model_executor.parameter as parameter_module
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    impl, _ = _load_impl(monkeypatch)
+
+    class FakeModelWeightParameter(torch.nn.Parameter):
+        pass
+
+    monkeypatch.setattr(
+        parameter_module, "ModelWeightParameter", FakeModelWeightParameter
+    )
+    owner = torch.nn.Linear(2, 3, bias=False)
+    weight = FakeModelWeightParameter(
+        torch.arange(6, dtype=torch.bfloat16).reshape(3, 2),
+        requires_grad=False,
+    )
+    owner.weight = weight
+    missing = StageMissingLayer("vision", owner)
+
+    # StageMissingLayer forwards attribute lookup but owns no checkpoint weights.
+    assert missing.weight is weight
+    assert list(missing.named_parameters()) == []
+
+    impl.process_unquantized_weights_after_loading(object(), missing)
+
+    assert owner.weight is weight
+    assert missing.weight is weight
+    assert list(missing.named_parameters()) == []
+    assert list(missing.named_buffers()) == []

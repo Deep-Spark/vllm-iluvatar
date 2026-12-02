@@ -22,6 +22,22 @@ from __future__ import annotations
 import logging
 
 
+def _keep_indexer_log(record: logging.LogRecord) -> bool:
+    # CoreX omits this optional NVIDIA extension. Match only its ordinary
+    # missing-module warning, preserving other import failures and diagnostics.
+    match record.args:
+        case (ModuleNotFoundError(name="vllm._deepselect_C") as error,):
+            return not (
+                record.levelno == logging.WARNING
+                and record.msg
+                == "Failed to import the DeepSelect extension (vllm._deepselect_C): %s"
+                and str(error) == "No module named 'vllm._deepselect_C'"
+                and not record.exc_info
+                and not record.stack_info
+            )
+    return True
+
+
 def configure_ilu_logging() -> None:
     """Reparent the ``vllm_iluvatar`` logger tree under ``vllm``.
 
@@ -33,3 +49,6 @@ def configure_ilu_logging() -> None:
     (no double-print via lastResort). Idempotent.
     """
     logging.getLogger("vllm_iluvatar").parent = logging.getLogger("vllm")
+    logging.getLogger("vllm.model_executor.layers.indexer_topk").addFilter(
+        _keep_indexer_log
+    )

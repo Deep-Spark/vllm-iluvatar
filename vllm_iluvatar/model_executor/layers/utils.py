@@ -13,7 +13,9 @@ def process_unquantized_weights_after_loading(
 ) -> None:
     from vllm.model_executor.parameter import ModelWeightParameter
 
-    weight = getattr(layer, "weight", None)
+    # Missing stages can forward weight lookup to a module they do not own.
+    # Only convert checkpoint parameters registered directly on this layer.
+    weight = layer._parameters.get("weight")
     if not isinstance(weight, ModelWeightParameter):
         return
 

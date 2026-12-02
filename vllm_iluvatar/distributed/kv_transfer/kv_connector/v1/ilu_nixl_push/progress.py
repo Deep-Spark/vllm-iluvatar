@@ -3,7 +3,7 @@
 
 import os
 import select
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import copy
 from functools import wraps
@@ -57,16 +57,13 @@ class PushWriterWake:
     def set(self) -> None:
         with self._lock:
             if self._event_fd is not None:
-                try:
+                # A saturated eventfd is already readable.
+                with suppress(BlockingIOError):
                     os.eventfd_write(self._event_fd, 1)
-                except BlockingIOError:
-                    pass  # A saturated eventfd is already readable.
 
     def clear(self) -> None:
-        try:
+        with suppress(BlockingIOError):
             os.eventfd_read(self._event_fd)
-        except BlockingIOError:
-            pass
 
     def wait(self, timeout: float | None = None) -> bool:
         return bool(self._epoll.poll(-1 if timeout is None else timeout, 1))

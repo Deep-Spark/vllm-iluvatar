@@ -314,7 +314,9 @@ def test_native_notification_fd_is_released_with_backend(
 ):
     nixl = pytest.importorskip("nixl._api")
     options = nixl.nixl_agent_config(
-        backends=[], enable_prog_thread=progress_thread, num_threads=num_threads,
+        backends=[],
+        enable_prog_thread=progress_thread,
+        num_threads=num_threads,
     )
     agent = nixl.nixl_agent(str(uuid.uuid4()), options)
     if "notification_event_fd" not in agent.get_plugin_params("UCX"):
@@ -323,8 +325,11 @@ def test_native_notification_fd_is_released_with_backend(
     def eventfd_identity(path):
         try:
             return next(
-                (line for line in path.read_text().splitlines()
-                 if line.startswith("eventfd-id:")),
+                (
+                    line
+                    for line in path.read_text().splitlines()
+                    if line.startswith("eventfd-id:")
+                ),
                 None,
             )
         except FileNotFoundError:

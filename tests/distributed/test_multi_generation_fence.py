@@ -443,11 +443,13 @@ def test_unbound_receipts_are_bounded_and_overflow_withholds_credit(mesh):
 
 
 def test_native_generation_requires_a_fresh_transfer_identity_on_rid_reuse():
+    names = {"_request_generation", "_expected_request_generation"}
     scope = load_actual_methods(
         ROOT / "opt_nixl/scheduler.py", "NixlConnectorScheduler",
-        {"_request_generation"}, {"hashlib": hashlib},
+        names, {"hashlib": hashlib},
     )
-    generation = scope["_request_generation"]
+    scheduler = type("NixlConnectorScheduler", (), {name: scope[name] for name in names})
+    generation = scheduler._request_generation
     # A manual PD client that falls back to RID, or supplies the same wire
     # identity twice, cannot ask the receiver to distinguish those votes.
     assert generation("R", {}) == generation("R", {})

@@ -2096,8 +2096,3 @@ def test_supply_state_invalidates_expired_adapter_read_lease(monkeypatch):
     assert lmc_mod._passive_adapter_hit(lmc, "req_exp", st) is None
     assert "req_exp" not in st.resolved_hits
     assert "req_exp" not in st.submitted
-
-
-
-
-

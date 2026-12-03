@@ -314,7 +314,6 @@ class IluWorker(Worker):
         self._cq_eplb_draft_range = None
         if not self._cq_online_eplb_eligible():
             return 0
-        import sys
         from vllm.distributed import get_dp_group, get_ep_group
         from vllm.utils.mem_utils import DeviceMemoryProfiler
 
@@ -325,29 +324,27 @@ class IluWorker(Worker):
         draft_lo = 0
         capture_reserve = 0
         try:
-            import dsv41_kernels
-            from dsv41_kernels import online_eplb as _eplb
+            from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
+            from vllm_iluvatar.models.deepseek_v41.perf import (
+                ep_p2p as ep_p2p_mod,
+                online_eplb as _eplb,
+            )
+            from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
+                _op_supports_call,
+            )
 
             online_eplb = _eplb
             ep_comm = getattr(get_ep_group(), "device_communicator", None)
             pynccl = getattr(ep_comm, "pynccl_comm", None)
             has_pynccl = pynccl is not None and not getattr(pynccl, "disabled", True)
             has_handshake = hasattr(online_eplb, "_group_registry_signature")
-            prep_op = getattr(
-                getattr(torch.ops, "dsv41_ep_p2p", None), "prepare_moe_eplb", None
-            )
-            from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
-                _op_supports_call,
-            )
+            prep_op = getattr(cq_ep_comm, "prepare_moe_eplb", None)
 
             has_prep = prep_op is not None and _op_supports_call(prep_op, 4)
             target_layers = getattr(online_eplb, "_LAYERS", None) or []
             draft_layers = getattr(online_eplb, "_DRAFT_LAYERS", None) or []
             has_layers = bool(target_layers or draft_layers)
 
-            ep_p2p_mod = sys.modules.get("dsv41_kernels.ep_p2p") or getattr(
-                dsv41_kernels, "ep_p2p", None
-            )
             p2p_states = getattr(ep_p2p_mod, "_STATES", None) or {}
             target_lo = 16 if p2p_states.get((16, 24, 6)) is not None else 0
             draft_lo = 48 if p2p_states.get((16, 8, 3)) is not None else 0
@@ -367,10 +364,9 @@ class IluWorker(Worker):
             slot_bytes = 9 * 5120 * 256 + 10 * 2304 * 256 + (4608 + 5120) * 4
             net_bytes = (len(target_layers) + len(draft_layers)) * 8 * slot_bytes
             peak_margin = (24 if target_layers else 8) * slot_bytes + (20 << 20)
-            prep_schema = getattr(getattr(prep_op, "default", prep_op), "_schema", None)
-            prep_arity = len(prep_schema.arguments) if prep_schema is not None else 6
+            has_six_arity = _op_supports_call(prep_op, 6) if prep_op is not None else False
             capture_reserve = (16 << 20 if target_layers else 0) + (
-                (96 << 20 if prep_arity < 6 else 16 << 20) if draft_layers else 0
+                (16 << 20 if has_six_arity else 96 << 20) if draft_layers else 0
             )
             has_headroom = static_available_bytes >= max(
                 net_bytes + peak_margin,
@@ -432,7 +428,7 @@ class IluWorker(Worker):
         try:
             import inspect
             from vllm.config.compilation import CUDAGraphMode
-            from dsv41_kernels import online_eplb
+            from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
         except (ImportError, OSError, RuntimeError):
             return
         if not getattr(online_eplb, "_INITIALIZED", False):
@@ -538,8 +534,8 @@ class IluWorker(Worker):
         self._cq_eplb_step_draft = 0
         if not should_cleanup:
             return
-        online_eplb = sys.modules.get("dsv41_kernels.online_eplb") or sys.modules.get(
-            "dsv41_online_eplb"
+        online_eplb = sys.modules.get(
+            "vllm_iluvatar.models.deepseek_v41.perf.online_eplb"
         )
         if online_eplb is None:
             return

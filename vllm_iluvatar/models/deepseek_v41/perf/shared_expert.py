@@ -3,14 +3,14 @@
 
 from typing import NamedTuple
 
-import dsv41_kernels as kernels
 import torch
+from dsv41_kernels.ivcore30 import shared_expert
 from vllm import _custom_ops as ops
 
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
     IluCompressedTensorsW8A8Int8,
 )
-from vllm_iluvatar.models.deepseek_v4.fp8_model import IluDeepseekV4Fp8MLP
+from vllm_iluvatar.models.deepseek_v4.model import IluDeepseekV4Fp8MLP
 
 
 class SharedW2Input(NamedTuple):
@@ -31,7 +31,7 @@ def ensure_n32_swizzled(holder, *tensors) -> bool:
         return False
     with torch.no_grad():
         for t in tensors:
-            t.data.copy_(kernels.swizzle_n32(t.detach()))
+            t.data.copy_(shared_expert.swizzle_n32(t.detach()))
     try:
         holder._cq_swizzled_n32 = key
     except AttributeError:
@@ -141,14 +141,14 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
                     q = q.clone()
                 if q.is_contiguous() and q.data_ptr() % 64 == 0:
                     if rows <= 65536:
-                        return kernels.shared_w2_nn(
+                        return shared_expert.shared_w2_nn(
                             q, weight, scale, channels, swizzled, half_chip
                         )
                     out = q.new_empty((rows, 5120), dtype=torch.bfloat16)
                     for start in range(0, rows, 65536):
                         end = min(start + 65536, rows)
                         out[start:end].copy_(
-                            kernels.shared_w2_nn(
+                            shared_expert.shared_w2_nn(
                                 q[start:end],
                                 weight,
                                 scale[start:end],
@@ -180,5 +180,5 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
                     return self._shared_w2(act[0], act[1])
                 return self.down_proj(act)[0]
             return super().forward(x)
-        q, scale = kernels.shared_w13_swiglu_quant(*inputs)
+        q, scale = shared_expert.shared_w13_swiglu_quant(*inputs)
         return self._shared_w2(q, scale)

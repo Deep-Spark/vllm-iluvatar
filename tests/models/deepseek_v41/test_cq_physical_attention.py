@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf.attention import CQAttention, _index_rows
 
 
@@ -238,7 +238,7 @@ def test_query_projection_contract(monkeypatch, fused, prequantized):
         return "query", "query scale", "kv"
 
     monkeypatch.setattr(attention.vllm_ops, "scaled_int8_quant", int8)
-    monkeypatch.setattr(attention.kernels, "query_project_norm", project)
+    monkeypatch.setattr(attention.attention_writer, "query_project_norm", project)
     (query, kv), score, iw = obj._normalized_input_projections(hidden, ready)
     assert (kv, score, iw) == ("kv", "compressor score", "indexer weights")
     if fused:

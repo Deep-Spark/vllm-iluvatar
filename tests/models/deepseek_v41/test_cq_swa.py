@@ -14,7 +14,8 @@ from vllm_iluvatar.models.deepseek_v41.perf.model_state import CQModelState
 
 @pytest.fixture
 def decode(monkeypatch):
-    from dsv41_kernels.dspark import swa_groups
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    from vllm_iluvatar.models.deepseek_v41.perf import swa_groups
 
     batch = SimpleNamespace(
         num_reqs=2,

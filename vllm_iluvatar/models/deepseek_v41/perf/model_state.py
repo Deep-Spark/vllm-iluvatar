@@ -61,12 +61,11 @@ class CQModelState(IluDeepseekV41ModelState):
             or torch.cuda.is_current_stream_capturing()
         ):
             return build(attn_groups)
-        from dsv41_kernels.dspark.swa_groups import DecodeGroups, eligible_inputs
-
         from ..sparse_mla import (
             IluDeepseekSparseSWAFlashMLAMetadataBuilder,
             IluDeepseekV41SparseSWAMetadataBuilder,
         )
+        from . import swa_groups
 
         # The inherited V4.1 state writes replay starts into this stable buffer.
         # Always let it prepare the live anchor and handle prefix reuse itself.
@@ -93,7 +92,7 @@ class CQModelState(IluDeepseekV41ModelState):
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=input_batch.dcp_local_seq_lens_cpu_upper_bound,
         )
-        if not eligible_inputs(frame, ReplayAttnMetadata):
+        if not swa_groups.eligible_inputs(frame, ReplayAttnMetadata):
             return build(attn_groups)
         groups = getattr(self, "_cq_swa_groups", None)
         if (
@@ -105,7 +104,7 @@ class CQModelState(IluDeepseekV41ModelState):
                 IluDeepseekSparseSWAFlashMLAMetadataBuilder,
                 IluDeepseekV41SparseSWAMetadataBuilder,
             )
-            self._cq_swa_groups = groups = DecodeGroups(
+            self._cq_swa_groups = groups = swa_groups.DecodeGroups(
                 attn_groups,
                 types,
                 single_member_only=True,
@@ -146,7 +145,7 @@ class CQModelState(IluDeepseekV41ModelState):
             or getattr(runner.sample, "_cq_target_sampling", False)
         ):
             return
-        from dsv41_kernels import target_greedy
+        from . import target_greedy
 
         target_greedy.get_handle()
         original = runner.sample

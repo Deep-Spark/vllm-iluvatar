@@ -59,28 +59,8 @@ def _make_vllm_config(
     )
 
 
-def _fake_dsv41_kernels(online_eplb_mod):
-    mod = ModuleType("dsv41_kernels")
-    mod.online_eplb = online_eplb_mod
-    mod.pack_moe_w13_panels = lambda w, allow_any_experts=True: torch.empty(
-        (w.shape[0], 9, 5120, 256), dtype=torch.int8, device=w.device
-    )
-    mod.pack_moe_w2 = lambda w, allow_any_experts=True: torch.empty(
-        (w.shape[0], 10, 2304, 256), dtype=torch.int8, device=w.device
-    )
-    mod.swizzle_n32 = lambda t: t
-    mod.unswizzle_n32 = lambda t: t
-    mod.unpack_moe_panels = lambda t: t
-    mod.prepare_moe = Mock()
-    mod.moe_grouped_w13 = Mock()
-    mod.moe_grouped_w2 = Mock()
-    mod.routed_swiglu_quant = Mock()
-    mod.ep8_weighted_bf16 = Mock()
-    return mod
-
-
 def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
         _prepare_eplb_packet,
     )
@@ -117,7 +97,7 @@ def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
 
 @pytest.mark.parametrize("prep_arity,grouped_arity", [(6, 10), (5, 9)])
 def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity):
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
 
     tokens, eplb_slots = 8, 16
@@ -159,26 +139,26 @@ def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity)
     )
     w13_mock = _make_op_mock(grouped_arity)
     w2_mock = _make_op_mock(grouped_arity)
-    fake_draft_ops = SimpleNamespace(
-        moe_prepare_16_top3=Mock(),
-        grouped_w13_16=w13_mock,
-        routed_swiglu_2304=Mock(),
-        grouped_w2_16=w2_mock,
-        weighted_reduce_bf16=Mock(),
+    fake_routed = SimpleNamespace(
+        draft_moe_prepare_16_top3=Mock(),
+        draft_grouped_w13_16=w13_mock,
+        draft_routed_swiglu_2304=Mock(),
+        draft_grouped_w2_16=w2_mock,
+        draft_weighted_reduce_bf16=Mock(),
     )
     fake_p2p = SimpleNamespace(prepare_moe_eplb=prep_mock)
 
     method = object.__new__(re_mod.CQOnlineW4A8)
     with (
-        patch.object(re_mod, "draft_ops", return_value=fake_draft_ops),
+        patch.object(re_mod, "routed_expert", fake_routed),
+        patch.object(re_mod, "ep_comm", fake_p2p),
         patch.object(re_mod, "_get_ilu_output_scale", return_value=1.0),
-        patch.object(torch.ops, "dsv41_ep_p2p", fake_p2p, create=True),
         patch.object(torch.cuda, "is_initialized", return_value=True),
         patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
     ):
         method._draft_packet(layer, packet, weights, ids, 0)
 
-    fake_draft_ops.moe_prepare_16_top3.assert_not_called()
+    fake_routed.draft_moe_prepare_16_top3.assert_not_called()
     prep_args = prep_mock.call_args.args
     assert prep_args[1] is layer._eplb_meta
     assert prep_args[2] is layer._eplb_hist
@@ -210,9 +190,9 @@ def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity)
     # Eager call (outside graph capture) must suppress histogram updates.
     prep_mock.reset_mock()
     with (
-        patch.object(re_mod, "draft_ops", return_value=fake_draft_ops),
+        patch.object(re_mod, "routed_expert", fake_routed),
+        patch.object(re_mod, "ep_comm", fake_p2p),
         patch.object(re_mod, "_get_ilu_output_scale", return_value=1.0),
-        patch.object(torch.ops, "dsv41_ep_p2p", fake_p2p, create=True),
         patch.object(torch.cuda, "is_initialized", return_value=True),
         patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
@@ -238,7 +218,7 @@ def test_process_weights_registration_gated_by_eligibility(
     expect_registered,
     expect_slots,
 ):
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     import vllm.envs as envs
     from vllm.config.compilation import CUDAGraphMode
     from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
@@ -247,8 +227,7 @@ def test_process_weights_registration_gated_by_eligibility(
     vllm_cfg = _make_vllm_config(getattr(CUDAGraphMode, cg_mode_name))
 
     registered = []
-    fake_eplb = ModuleType("dsv41_kernels.online_eplb")
-    fake_eplb.register_layer = lambda layer: registered.append(layer)
+    fake_eplb = SimpleNamespace(register_layer=lambda layer: registered.append(layer))
 
     class _CudaMarkedMetaParam(torch.nn.Parameter):
         @property
@@ -285,23 +264,22 @@ def test_process_weights_registration_gated_by_eligibility(
             re_mod.IluMxfp4ToW4A8NNMoEMethod, "process_weights_after_loading"
         ),
         patch.object(
-            re_mod.kernels,
+            re_mod.routed_expert,
             "pack_moe_w13_panels",
             side_effect=lambda w, allow_any_experts=True: torch.empty(
                 (w.shape[0], 9, 5120, 256), dtype=torch.int8, device="meta"
             ),
         ),
         patch.object(
-            re_mod.kernels,
+            re_mod.routed_expert,
             "pack_moe_w2",
             side_effect=lambda w, allow_any_experts=True: torch.empty(
                 (w.shape[0], 10, 2304, 256), dtype=torch.int8, device="meta"
             ),
         ),
-        patch.object(re_mod.kernels, "swizzle_n32", side_effect=lambda t: t),
+        patch.object(re_mod.routed_expert, "swizzle_n32", side_effect=lambda t: t),
         patch("vllm.config.get_current_vllm_config", return_value=vllm_cfg),
-        patch.dict(sys.modules, {"dsv41_kernels.online_eplb": fake_eplb}),
-        patch.object(re_mod.kernels, "online_eplb", fake_eplb, create=True),
+        patch.object(re_mod, "online_eplb", fake_eplb),
     ):
         method.process_weights_after_loading(layer)
 
@@ -313,7 +291,7 @@ def test_process_weights_registration_gated_by_eligibility(
 def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
     p2p_ns_kind,
 ):
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
 
     tokens = 4
@@ -357,8 +335,8 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
     method.gemm1_info = SimpleNamespace(pad_k=5120, get_pad_n=lambda: 4608)
     method.gemm2_info = SimpleNamespace(pad_k=2304, get_pad_n=lambda: 5120)
     with (
-        patch.object(torch.ops, "dsv41_ep_p2p", p2p_ns, create=True),
-        patch.object(re_mod.kernels, "prepare_moe", prep_static),
+        patch.object(re_mod, "ep_comm", p2p_ns),
+        patch.object(re_mod.routed_expert, "prepare_moe", prep_static),
         patch.object(
             method,
             "_group_gemm",
@@ -367,7 +345,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
             ),
         ),
         patch.object(
-            re_mod.kernels,
+            re_mod.routed_expert,
             "routed_swiglu_quant",
             return_value=(
                 torch.zeros((tokens * 6, 2304), dtype=torch.int8),
@@ -375,7 +353,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
             ),
         ),
         patch.object(
-            re_mod.kernels,
+            re_mod.routed_expert,
             "ep8_weighted_bf16",
             return_value=torch.zeros((tokens, 5120), dtype=torch.bfloat16),
         ),
@@ -390,7 +368,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
 
 @pytest.mark.parametrize("capturing", [False, True])
 def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf import moe as moe_mod
 
     rows = 30
@@ -420,10 +398,11 @@ def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
     runner._joint_gate_shared = lambda *args: None
     runner._local_packet = lambda x, *args: torch.zeros(len(x), 5184, dtype=torch.int8)
 
-    fake_ep_p2p = ModuleType("dsv41_kernels.ep_p2p")
-    fake_ep_p2p.try_run_ep_p2p_moe = lambda r, *args: (
-        seen_hist.append(r.routed_experts._eplb_hist)
-        or torch.zeros((rows, 5120), dtype=torch.bfloat16)
+    fake_ep_p2p = SimpleNamespace(
+        try_run_ep_p2p_moe=lambda r, *args: (
+            seen_hist.append(r.routed_experts._eplb_hist)
+            or torch.zeros((rows, 5120), dtype=torch.bfloat16)
+        )
     )
     group = Mock(world_size=16, rank_in_group=0)
     x = torch.zeros(rows, 5120, dtype=torch.bfloat16)
@@ -433,8 +412,7 @@ def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
     with (
         patch.object(moe_mod, "get_forward_context", return_value=ctx),
         patch.object(moe_mod, "get_dp_group", return_value=group),
-        patch.dict(sys.modules, {"dsv41_kernels.ep_p2p": fake_ep_p2p}),
-        patch.object(moe_mod.kernels, "ep_p2p", fake_ep_p2p, create=True),
+        patch.object(moe_mod, "ep_p2p", fake_ep_p2p),
         patch.object(torch.cuda, "is_initialized", return_value=True),
         patch.object(torch.cuda, "is_current_stream_capturing", return_value=capturing),
     ):
@@ -522,7 +500,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
     static_kv_budget = 28 << 30
 
     fake_layer = SimpleNamespace(_eplb_w13="w13", _eplb_meta="meta", _eplb_hist="hist")
-    fake_eplb = ModuleType("dsv41_kernels.online_eplb")
+    fake_eplb = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.online_eplb")
     fake_eplb._LAYERS = [fake_layer]
     fake_eplb._DRAFT_LAYERS = [SimpleNamespace()]
     fake_eplb._INITIALIZED = False
@@ -534,10 +512,10 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
 
     fake_eplb.init_eplb_buffers = _fake_init
     fake_eplb.on_eplb_replay = lambda t_rows, d_rows=0: calls.append((t_rows, d_rows))
-    fake_ep_p2p = ModuleType("dsv41_kernels.ep_p2p")
+    fake_ep_p2p = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.ep_p2p")
     fake_ep_p2p._STATES = {(16, 24, 6): object(), (16, 8, 3): object()}
-    fake_pkg = _fake_dsv41_kernels(fake_eplb)
-    fake_pkg.ep_p2p = fake_ep_p2p
+    import vllm_iluvatar.models.deepseek_v41.perf as perf_pkg
+    from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
 
     mgr = SimpleNamespace(
         _capture_mem_samples=None,
@@ -582,17 +560,19 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
             pynccl_comm=SimpleNamespace(disabled=False)
         )
     )
-    fake_p2p = SimpleNamespace(prepare_moe_eplb=_make_op_mock(6))
+    prep_mock = _make_op_mock(6)
 
     with (
         patch.dict(
             sys.modules,
             {
-                "dsv41_kernels": fake_pkg,
-                "dsv41_kernels.online_eplb": fake_eplb,
-                "dsv41_kernels.ep_p2p": fake_ep_p2p,
+                "vllm_iluvatar.models.deepseek_v41.perf.online_eplb": fake_eplb,
+                "vllm_iluvatar.models.deepseek_v41.perf.ep_p2p": fake_ep_p2p,
             },
         ),
+        patch.object(perf_pkg, "online_eplb", fake_eplb, create=True),
+        patch.object(perf_pkg, "ep_p2p", fake_ep_p2p, create=True),
+        patch.object(cq_ep_comm, "prepare_moe_eplb", prep_mock),
         patch.object(
             base_gw_mod.Worker,
             "determine_available_memory",
@@ -627,7 +607,6 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
         patch("vllm.distributed.get_dp_group", return_value=dp_grp),
         patch("vllm.distributed.get_ep_group", return_value=ep_grp),
         patch.object(gw_mod.dist, "all_reduce"),
-        patch.object(torch.ops, "dsv41_ep_p2p", fake_p2p, create=True),
         patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
         avail = worker.determine_available_memory()
@@ -681,13 +660,14 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(monkeypatch):
 
     init_mock = Mock()
     fake_layer = SimpleNamespace(_eplb_meta="m")
-    fake_eplb = ModuleType("dsv41_kernels.online_eplb")
+    fake_eplb = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.online_eplb")
     fake_eplb._LAYERS = [fake_layer]
     fake_eplb._DRAFT_LAYERS = []
     fake_eplb._INITIALIZED = False
     fake_eplb._group_registry_signature = lambda layers: 1
     fake_eplb.init_eplb_buffers = init_mock
-    fake_pkg = _fake_dsv41_kernels(fake_eplb)
+    import vllm_iluvatar.models.deepseek_v41.perf as perf_pkg
+    from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
 
     vllm_cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
     worker = object.__new__(gw_mod.IluWorker)
@@ -700,17 +680,18 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(monkeypatch):
             pynccl_comm=SimpleNamespace(disabled=False)
         )
     )
-    fake_p2p = SimpleNamespace(prepare_moe_eplb=_make_op_mock(6))
+    prep_mock = _make_op_mock(6)
 
     with (
         patch.dict(
             sys.modules,
-            {"dsv41_kernels": fake_pkg, "dsv41_kernels.online_eplb": fake_eplb},
+            {"vllm_iluvatar.models.deepseek_v41.perf.online_eplb": fake_eplb},
         ),
+        patch.object(perf_pkg, "online_eplb", fake_eplb, create=True),
+        patch.object(cq_ep_comm, "prepare_moe_eplb", prep_mock),
         patch("vllm.distributed.get_dp_group", return_value=dp_grp),
         patch("vllm.distributed.get_ep_group", return_value=ep_grp),
         patch.object(gw_mod.dist, "all_reduce"),
-        patch.object(torch.ops, "dsv41_ep_p2p", fake_p2p, create=True),
     ):
         # 512 MiB static budget is below the 1 GiB KV floor -> skipped cleanly.
         assert worker._init_cq_online_eplb(512 << 20) == 0

@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Original-order BF16 Markov proposals for synchronized EP8/EP16 CQ draft graphs."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from dsv41_kernels.ivcore30 import dspark
+
+
+def preflight(sampler, table, draft, hidden, input_ids, num_reqs=None, steps: int = 5) -> bool:
+    min_reqs = 16 if num_reqs is None else num_reqs
+    weight = getattr(sampler, "weight", None)
+    return (
+        1 <= min_reqs <= 64
+        and 1 <= steps <= 8
+        and weight is not None
+        and getattr(sampler, "embed", None) is table
+        and weight.dtype == torch.bfloat16
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and weight.shape == (2020, 16, 4, 2, 4, 16, 2)
+        and table.shape == (129280, 256)
+        and table.dtype == weight.dtype
+        and table.device == weight.device == hidden.device
+        and table.is_contiguous()
+        and input_ids.device == table.device
+        and input_ids.dtype in (torch.int32, torch.int64)
+        and draft.dtype == torch.int64
+        and draft.device == table.device
+        and draft.ndim == 2
+        and draft.shape[0] >= min_reqs
+        and draft.shape[1] == steps
+        and draft.stride(1) == 1
+        and draft.stride(0) >= steps
+    )
+
+
+class ExactShard:
+    def __init__(self, sampler, start: int, total_rows: int = 128, width: int = 16160):
+        if not 1 <= total_rows <= 1024:
+            raise ValueError(f"ExactShard supports 1..1024 rows, got {total_rows}")
+        self.table = sampler.embed
+        self.start = int(start)
+        self.width = int(width)
+        self.total_rows = int(total_rows)
+        self.packed = sampler.weight[start // 64 :]
+        frag_blocks = (
+            4 * ((total_rows + 63) // 64) if total_rows > 32 else (total_rows + 15) // 16
+        )
+        max_tiles = ((start & 63) + self.width + 63) // 64
+        self.fragments = torch.zeros(
+            (frag_blocks, 2048), device=self.table.device, dtype=torch.int32
+        )
+        self.partial = torch.empty(
+            (total_rows, max_tiles), device=self.table.device, dtype=torch.int32
+        )
+        self.pairs = torch.empty(
+            (total_rows, 2), device=self.table.device, dtype=torch.float32
+        )
+
+    def run(self, ids: torch.Tensor, base: torch.Tensor, scores: torch.Tensor | None = None):
+        rows = ids.numel()
+        if not (0 < rows <= self.total_rows):
+            raise ValueError(
+                f"ExactShard configured for 1..{self.total_rows} rows, got {rows}"
+            )
+        if base.shape[0] < rows:
+            raise ValueError(f"base rows {base.shape[0]} < ids rows {rows}")
+        dspark.exact_shard_rows(
+            self.table,
+            self.packed,
+            base,
+            ids,
+            self.fragments,
+            self.partial,
+            self.pairs,
+            scores,
+            self.width,
+            rows,
+            self.start,
+        )
+        return self.pairs if rows == self.pairs.shape[0] else self.pairs[:rows]
+
+
+def select(
+    candidates: torch.Tensor,
+    table: torch.Tensor,
+    ids: torch.Tensor,
+    local_column: torch.Tensor,
+    rank: int,
+    next_embedding: torch.Tensor | None = None,
+    total_rows: int | None = None,
+    local_rows: int | None = None,
+    world_size: int = 8,
+) -> None:
+    if total_rows is None:
+        total_rows = ids.numel()
+    if local_rows is None:
+        local_rows = local_column.shape[0]
+    dspark.sharded_select(
+        candidates,
+        table,
+        ids,
+        local_column,
+        next_embedding,
+        total_rows,
+        local_rows,
+        rank,
+        world_size,
+    )
+
+
+def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
+    from vllm.distributed import get_dp_group
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    if sampler is None:
+        sampler = getattr(spec, "_greedy_markov", None)
+    if sampler is None or not torch.cuda.is_current_stream_capturing():
+        return False
+    group = get_dp_group()
+    model = spec.model
+    head = model.lm_head
+    markov = model.model.markov_head
+    steps = spec.num_speculative_steps
+    world_size = group.world_size
+    if (
+        not spec.vllm_config.parallel_config.enable_expert_parallel
+        or world_size not in (8, 16)
+        or not 1 <= steps <= 8
+        or not 1 <= num_reqs <= 64
+        or hidden.shape != (steps * num_reqs, 5120)
+        or hidden.dtype != torch.bfloat16
+        or not hidden.is_cuda
+        or type(head) is not ParallelLMHead
+        or type(head.quant_method) is not UnquantizedEmbeddingMethod
+        or type(model.logits_processor) is not LogitsProcessor
+        or model.get_draft_vocab_shard() != (0, 0)
+        or head.weight.shape != (129280, 5120)
+        or head.weight.dtype != hidden.dtype
+        or head.weight.device != hidden.device
+        or not head.weight.is_contiguous()
+        or spec._d2t_scatter_index is not None
+        or getattr(spec, "_draft_vocab", None) is not None
+    ):
+        return False
+
+    dense = getattr(sampler, "dense", sampler)
+    table = markov.markov_w1.weight
+    if not preflight(
+        dense, table, spec.draft_tokens, hidden, spec.input_buffers.input_ids, num_reqs, steps=steps
+    ):
+        return False
+    total_reqs = world_size * num_reqs
+    rank = group.rank_in_group
+    width = 129280 // world_size
+    start = rank * width
+    query = group.all_gather(model.model.norm(hidden), dim=0)
+    base = F.linear(query, head.weight.narrow(0, start, width)).view(
+        total_reqs, steps, width
+    )
+    anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+    previous = group.all_gather(anchors, dim=0)
+    exact = ExactShard(dense, start, total_reqs, width=width)
+    previous = previous.long()
+    ids = torch.empty_like(previous)
+    for step in range(steps):
+        pairs = exact.run(previous, base[:, step])
+        candidates = group.all_gather(pairs, dim=0)
+        select(
+            candidates,
+            table,
+            ids,
+            spec.draft_tokens[:num_reqs, step],
+            rank,
+            total_rows=total_reqs,
+            local_rows=num_reqs,
+            world_size=world_size,
+        )
+        previous = ids
+    return True

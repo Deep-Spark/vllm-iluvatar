@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import shared_expert as shared
 
 
@@ -49,7 +49,7 @@ def test_shared_w2_dispatch(monkeypatch, rows, half_chip):
     weight, channels = object(), object()
     monkeypatch.setattr(shared, "_nn_params", lambda *args: (weight, channels))
     nn_op = Mock()
-    monkeypatch.setattr(shared.kernels, "shared_w2_nn", nn_op)
+    monkeypatch.setattr(shared.shared_expert, "shared_w2_nn", nn_op)
     layer.down_proj.return_value = (object(), None)
     out = layer._shared_w2(q, scale, half_chip=half_chip)
     nn_op.assert_called_once_with(q, weight, scale, channels, True, half_chip)

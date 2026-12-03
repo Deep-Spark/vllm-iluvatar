@@ -5,8 +5,7 @@ from functools import partial
 
 import ixformer.inference.functions as ixf
 import torch
-from dsv41_kernels.dspark.bounded_markov import BoundedGreedyMarkov
-from dsv41_kernels.dspark.sharded_vocab import sample as sample_sharded_vocab
+from dsv41_kernels.ivcore30 import attention_writer
 from vllm import _custom_ops as ops
 from vllm import envs
 from vllm.distributed import get_dp_group
@@ -31,6 +30,9 @@ from vllm_iluvatar.models.deepseek_v41.dspark import (
 )
 
 from ..dspark import _insert_context_kv
+from . import ep_p2p
+from .markov import BoundedGreedyMarkov
+from .sharded_vocab import sample as sample_sharded_vocab
 
 
 def _sample_small_greedy(sampler, spec, hidden, num_reqs):
@@ -248,8 +250,6 @@ class CQDSparkModel(IluDSparkV41Model):
                 _insert_context_kv(attn, kv, context_positions, slots)
 
     def _insert_joined_context(self, projected, positions, mappings):
-        from dsv41_kernels import context_kv_insert
-
         slots = (
             mappings if isinstance(mappings, list) else [mappings] * len(self.layers)
         )
@@ -274,7 +274,7 @@ class CQDSparkModel(IluDSparkV41Model):
             or any(not isinstance(s, (float, int)) for s in scales)
         ):
             return False
-        context_kv_insert(
+        attention_writer.context_kv_insert(
             projected,
             positions,
             [a.kv_norm.weight for a in atts],
@@ -336,12 +336,10 @@ class CQDraftModel(IluDSparkV41DraftModel):
             prepare()
         prepare_cq_layer_weights(self.model.layers)
         try:
-            from dsv41_kernels import ep_p2p
-
             dp_group = get_dp_group()
             if dp_group.world_size in (8, 16):
                 ep_p2p.get_ep_p2p_context(dp_group, 128 // dp_group.world_size, 3)
-        except (ImportError, AssertionError, RuntimeError):
+        except (AssertionError, RuntimeError):
             pass
 
 

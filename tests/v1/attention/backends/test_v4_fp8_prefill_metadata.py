@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Actual FP8 builder contracts with CPU tensors and mocked native operations."""
+"""FP8 metadata builder contracts and native DSpark graph replay."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+from conftest import requires_corex30
 
 from tests.v1.attention.backends.test_ilu_sparse_swa_builder import (
     _make_builder,
@@ -13,6 +14,9 @@ from tests.v1.attention.backends.test_ilu_sparse_swa_builder import (
 )
 from vllm_iluvatar.models.deepseek_v4 import sparse_swa
 from vllm_iluvatar.models.deepseek_v4.fp8_attention import IluDeepseekV4Fp8Attention
+from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
+    build_dspark_noncausal_swa_indices,
+)
 
 
 def _builder(*, dspark=False):
@@ -24,6 +28,10 @@ def _builder(*, dspark=False):
     builder._decode_swa_indices_noncausal = (
         torch.full((4096, 1, 256), -1, dtype=torch.int32) if dspark else None
     )
+    if dspark:
+        builder._dspark_valid_prefix = builder.decode_swa_lens.new_zeros(
+            (builder.max_num_batched_tokens + 1,)
+        )
     return builder
 
 
@@ -105,13 +113,22 @@ def test_pure_decode_keeps_persistent_buffers_and_ignores_replay(boundary):
     assert md.max_prefill_seq_len == 0
 
 
-def test_noncausal_dspark_keeps_existing_path_with_explicit_replay():
+def test_noncausal_dspark_uses_native_indices_with_explicit_replay():
     builder = _builder(dspark=True)
     cad = _make_cad(query_lens=[5], seq_lens=[8192], causal=False)
-    with patch.object(
-        sparse_swa.ixfops, "ds4_compute_swa_prefill_gather_lens"
-    ) as gather:
+    cad.slot_mapping[3:] = -1
+    with (
+        patch.object(
+            sparse_swa.ixfops, "ds4_compute_dspark_noncausal_swa_indices_and_lens"
+        ) as dspark,
+        patch.object(
+            sparse_swa.ixfops, "ds4_compute_swa_prefill_gather_lens"
+        ) as gather,
+    ):
         md = builder.build(0, cad, replay_start=torch.tensor([1024], dtype=torch.int32))
+    dspark.assert_called_once()
+    assert dspark.call_args.kwargs["query_start_loc"].tolist() == [0, 3]
+    assert dspark.call_args.kwargs["backend"] == "ixformer_native"
     gather.assert_not_called()
     assert not md.causal
     assert md.prefill_gather_lens is None
@@ -119,6 +136,70 @@ def test_noncausal_dspark_keeps_existing_path_with_explicit_replay():
         md.all_swa_indices.data_ptr()
         == builder._decode_swa_indices_noncausal.data_ptr()
     )
+
+
+@requires_corex30
+def test_noncausal_dspark_builds_fp8_indices_on_device_and_replays():
+    builder = _builder(dspark=True)
+    builder.device = torch.device("cuda")
+    for name in (
+        "_decode_swa_indices_noncausal",
+        "_dspark_valid_prefix",
+        "decode_swa_lens",
+        "is_valid_token",
+        "token_to_req_indices",
+    ):
+        setattr(builder, name, getattr(builder, name).cuda())
+    cad = _make_cad(query_lens=[5, 5], seq_lens=[191, 273], causal=False)
+    cad.block_table_tensor.add_(1)
+    for name in (
+        "query_start_loc",
+        "seq_lens",
+        "block_table_tensor",
+        "slot_mapping",
+        "_token_to_req_indices_cache",
+    ):
+        setattr(cad, name, getattr(cad, name).cuda())
+
+    def check(md):
+        assert md.all_swa_indices.data_ptr() == (
+            builder._decode_swa_indices_noncausal.data_ptr()
+        )
+        assert md.all_swa_indices.stride(0) == 256
+        assert md.all_swa_lens.data_ptr() == builder.decode_swa_lens.data_ptr()
+        valid = cad.slot_mapping.cpu() >= 0
+        indices, lens = build_dspark_noncausal_swa_indices(
+            seq_lens=cad.seq_lens.cpu(),
+            query_start_loc=cad.query_start_loc_cpu,
+            block_table=cad.block_table_tensor.cpu(),
+            is_valid_token=valid,
+            block_size=builder.block_size,
+            window_size=builder.window_size,
+            index_width=builder.noncausal_index_width,
+            num_decode_tokens=valid.numel(),
+            device=torch.device("cpu"),
+        )
+        actual_lens = md.all_swa_lens.cpu()
+        actual_indices = md.all_swa_indices.cpu()
+        for row, length in enumerate(lens.tolist()):
+            expected = indices[row, 0, :length]
+            # Physical page zero is the null placeholder.
+            expected = expected[expected >= builder.block_size]
+            assert actual_lens[row].item() == expected.numel()
+            torch.testing.assert_close(
+                actual_indices[row, 0, : expected.numel()], expected
+            )
+        assert not builder.decode_swa_lens[valid.numel() :].any().item()
+
+    check(builder.build(0, cad))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = builder.build(0, cad)
+    cad.slot_mapping[2:5].fill_(-1)
+    cad.block_table_tensor[1, 39] = 0
+    builder.decode_swa_lens[10:].fill_(17)
+    graph.replay()
+    check(captured)
 
 
 @pytest.mark.parametrize("plain", [False, True])

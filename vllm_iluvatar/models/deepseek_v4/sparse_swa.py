@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import SlidingWindowMLASpec, get_kv_quant_mode
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
     IluDeepseekSparseSWABackend,
     IluDeepseekV4SWACache,
-    build_dspark_noncausal_swa_indices,
 )
 
 if TYPE_CHECKING:
@@ -118,30 +117,26 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         else:
             self._packed_swa_indices = None
 
-        # DSpark draft blocks are drafted non-causally: every query in the block
-        # shares one key set (trailing window context + all block keys). The
-        # causal ixformer kernel cannot express that, so those windows are built
-        # in Torch (``build_dspark_noncausal_swa_indices``) into a dedicated
-        # buffer whose backing row is 256-aligned (the fp8 decode kernel checks
-        # ``indices.stride(0) % 256 == 0``, same constraint as the causal path).
+        # Each DSpark draft query sees the context window and the whole draft
+        # block. Its wider output buffer still needs 256-aligned backing rows.
         spec_config = get_current_vllm_config().speculative_config
         self.is_dspark = spec_config is not None and spec_config.use_dspark()
-        self.noncausal_index_width = (
-            cdiv(self.window_size + self.num_speculative_tokens, _FP8_SWA_INDEX_ALIGN)
-            * _FP8_SWA_INDEX_ALIGN
-            if self.is_dspark
-            else 0
-        )
-        self._decode_swa_indices_noncausal = (
-            torch.full(
+        if self.is_dspark:
+            draft_width = self.window_size + self.num_speculative_tokens
+            self.noncausal_index_width = (
+                cdiv(draft_width, _FP8_SWA_INDEX_ALIGN) * _FP8_SWA_INDEX_ALIGN
+            )
+            self._decode_swa_indices_noncausal = self.decode_swa_indices.new_full(
                 (self.decode_swa_indices.shape[0], 1, self.noncausal_index_width),
                 -1,
-                dtype=torch.int32,
-                device=self.decode_swa_indices.device,
             )
-            if self.is_dspark
-            else None
-        )
+            # Entry zero stays zero, making prefix[offset] an exclusive count.
+            self._dspark_valid_prefix = self.decode_swa_lens.new_zeros(
+                (self.decode_swa_lens.numel() + 1,)
+            )
+        else:
+            self.noncausal_index_width = 0
+            self._decode_swa_indices_noncausal = None
 
     def build(
         self,
@@ -190,26 +185,35 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             # are never read.
             self.decode_swa_lens[num_swa_tokens:] = 0
             if not causal:
-                # DSpark draft block: every query shares one non-causal key set
-                # (trailing window context + all block keys). Built in Torch;
-                # ``ds4_compute_swa_decode_indices_and_lens`` is causal-only.
                 assert self.is_dspark, (
                     "Non-causal DeepseekV4 fp8 SWA is only supported for the "
                     "DSpark speculation mode, but causal=False was set without "
                     "DSpark."
                 )
-                build_dspark_noncausal_swa_indices(
-                    seq_lens=seq_lens,
-                    query_start_loc=query_start_loc,
-                    block_table=block_table,
-                    is_valid_token=is_valid_token,
-                    block_size=self.block_size,
+                # ixformer uses offset differences as draft lengths. Count only
+                # valid queries when a draft is truncated at max_model_len.
+                torch.cumsum(
+                    is_valid_token[:num_swa_tokens],
+                    dim=0,
+                    dtype=torch.int32,
+                    out=self._dspark_valid_prefix[1 : num_swa_tokens + 1],
+                )
+                valid_query_start_loc = self._dspark_valid_prefix.index_select(
+                    0, query_start_loc.clamp_max(num_swa_tokens)
+                )
+                ixfops.ds4_compute_dspark_noncausal_swa_indices_and_lens(
+                    swa_indices=self._decode_swa_indices_noncausal,
+                    swa_lens=self.decode_swa_lens,
                     window_size=self.window_size,
                     index_width=self.noncausal_index_width,
+                    query_start_loc=valid_query_start_loc,
+                    seq_lens=seq_lens,
+                    token_to_req_indices=token_to_req_indices,
+                    is_valid_token=is_valid_token,
+                    block_table=block_table,
+                    block_size=self.block_size,
                     num_decode_tokens=num_swa_tokens,
-                    device=self.device,
-                    out_indices=self._decode_swa_indices_noncausal,
-                    out_lens=self.decode_swa_lens,
+                    backend="ixformer_native",
                 )
             else:
                 # ``ds4_compute_swa_decode_indices_and_lens`` is purely
@@ -232,12 +236,9 @@ class IluDeepseekV4Fp8SWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
                         :num_swa_tokens, :, : self.window_size
                     ].copy_(self.decode_swa_indices[:num_swa_tokens])
 
-        # Non-causal DSpark exposes the wider Torch-built buffer; the causal path
-        # narrows to window_size. Either way stride(0) is 256-aligned.
+        # Both paths expose 256-aligned rows. Only causal rows need narrowing.
         if not causal and self.is_dspark:
-            all_swa_indices = self._decode_swa_indices_noncausal[
-                :num_swa_tokens, :, : self.noncausal_index_width
-            ]
+            all_swa_indices = self._decode_swa_indices_noncausal[:num_swa_tokens]
         elif self._packed_swa_indices is not None:
             all_swa_indices = self._packed_swa_indices[
                 :num_swa_tokens, :, : self.window_size

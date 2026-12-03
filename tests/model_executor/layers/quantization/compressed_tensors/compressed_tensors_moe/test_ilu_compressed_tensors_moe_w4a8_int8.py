@@ -26,7 +26,7 @@ def _make_w4a8_method(gemm_format: str, pack_version: int):
             strategy=QuantizationStrategy.TOKEN,
             dynamic=True,
         ),
-        moe=SimpleNamespace(has_bias=False),
+        moe=SimpleNamespace(has_bias=False, num_experts=8, ep_size=2),
         ilu_params={"gemm_format": gemm_format, "pack_version": pack_version},
     )
 
@@ -115,19 +115,49 @@ def test_w4a8_ep_uses_moe_config_ep_rank(monkeypatch):
     assert ixfops.moe_compute_token_index_ep.call_args.kwargs["end_expert_id"] == 10
 
 
-def test_w4a8_tn_packed_prefill_uses_existing_ep_gemm(monkeypatch):
+@pytest.mark.parametrize(
+    ("checkpoint_layout", "runtime_layout", "version", "gemm_format"),
+    [("TN", "TN", 1, 2), ("NN", "NN", 1, 0), ("TN", "TN", 2, 2), ("TN", "NN", 2, 0)],
+)
+def test_w4a8_loaded_weights_use_existing_packed_prefill_gemm(
+    monkeypatch, checkpoint_layout, runtime_layout, version, gemm_format
+):
     monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", runtime_layout)
     monkeypatch.setattr(w4a8_moe, "is_ivcore11", lambda: True)
-    method = _make_w4a8_method("TN", 2)
-    method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 512)
-    method.gemm2_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 256)
-    method._expand_and_quant = MagicMock()
-    method._activation_and_quant = MagicMock(
-        return_value=(torch.zeros((2, 256), dtype=torch.int8), torch.ones(2))
-    )
-    layer = _non_ep_layer()
-    layer.moe_config.ep_rank = 0
+    method = _make_w4a8_method(checkpoint_layout, version)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(ep_rank=0)
+    layer.local_num_experts = 4
+    layer.global_num_experts = 8
     layer.expert_map = torch.arange(4)
+    layer.top_k = 1
+    method.create_weights(layer, 4, 256, 256, torch.bfloat16)
+    layer.w13_weight.zero_()
+    layer.w2_weight.zero_()
+    layer.w13_weight[:, 1, 0] = 0x12
+    layer.w2_weight[:, 1, 0] = 0x34
+    weight_scales = (
+        layer.w13_weight_scale.fill_(0.25),
+        layer.w2_weight_scale.fill_(0.5),
+    )
+    method.process_weights_after_loading(layer)
+
+    assert method.gemm_format == runtime_layout
+    if runtime_layout == "NN":
+        assert (layer.w13_weight.shape, layer.w2_weight.shape) == (
+            (4, 256, 256),
+            (4, 256, 128),
+        )
+    # Repacking moves the TN byte at [1, 0] to [0, 1] in the NN tile.
+    row, col = (0, 1) if checkpoint_layout != runtime_layout else (1, 0)
+    assert layer.w13_weight[:, row, col].tolist() == [0x12] * 4
+    assert layer.w2_weight[:, row, col].tolist() == [0x34] * 4
+
+    method._expand_and_quant = MagicMock()
+    w2_input = torch.zeros((2, 256), dtype=torch.int8)
+    w2_scales = torch.full((2,), 0.25, dtype=torch.float32)
+    method._activation_and_quant = MagicMock(return_value=(w2_input, w2_scales))
     packet = torch.empty((2, 272), dtype=torch.int8)
     inverse = torch.arange(2, dtype=torch.int32)
     counts = torch.tensor([2, 0, 0, 0], dtype=torch.int32)
@@ -156,8 +186,12 @@ def test_w4a8_tn_packed_prefill_uses_existing_ep_gemm(monkeypatch):
     method._expand_and_quant.assert_not_called()
     w13, w2 = (call.kwargs for call in ops.moe_w4a8_group_gemm.call_args_list)
     assert w13["input"] is quantized and w13["i_scales"] is scales
-    assert w13["format"] == w2["format"] == method.gemm1_info.format
-    assert w13["version"] == w2["version"] == 2
+    assert w2["input"] is w2_input and w2["i_scales"] is w2_scales
+    assert w13["weight"] is layer.w13_weight and w2["weight"] is layer.w2_weight
+    assert w13["w_scales"] is weight_scales[0] and w2["w_scales"] is weight_scales[1]
+    assert w13["format"] == w2["format"] == gemm_format
+    assert w13["version"] == w2["version"] == version
+    assert w13["group_size"] == w2["group_size"] == -1
     assert result.shape == (2, 256) and result.dtype == torch.bfloat16
 
     context.dp_metadata.all_ranks_decode_only = True
@@ -169,8 +203,8 @@ def test_w4a8_tn_packed_prefill_uses_existing_ep_gemm(monkeypatch):
     "reason",
     [
         "no_gemm1_info",
-        "nn_format",
-        "pack_v1",
+        "unsupported_format",
+        "single_expert_on_peer",
         "group_wise",
         "asymmetric_weight",
         "static_input_scales",
@@ -186,10 +220,10 @@ def test_w4a8_supports_packed_int8_prefill_matrix(monkeypatch, reason):
     if reason != "no_gemm1_info":
         method.gemm1_info = w4a8_moe.W4A8GroupGemmInfo("TN", 256, 512)
 
-    if reason == "nn_format":
-        method.gemm_format = "NN"
-    elif reason == "pack_v1":
-        method.version = 1
+    if reason == "unsupported_format":
+        method.gemm_format = "NT"
+    elif reason == "single_expert_on_peer":
+        method.moe.num_experts = 3
     elif reason == "group_wise":
         method.group_size = 128
     elif reason == "asymmetric_weight":

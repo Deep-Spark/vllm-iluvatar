@@ -84,12 +84,13 @@ class IxInferW4A8Backend(MoEComputeBackend):
 
     @property
     def supports_packed_int8_prefill(self) -> bool:
-        """True when the packed activation width is also the W13 input width."""
+        """Accept packed Prefill on supported W4A8 projections."""
         return (
             self.selection.arch == "ivcore11"
-            and self.selection.layout == "NN"
-            and self.pack_version == 2
+            and self.selection.layout in ("NN", "TN")
             and self.config.w13_k == self.hidden
+            # TN GEMM needs at least two local experts on this rank.
+            and (self.selection.layout == "NN" or self.local_num_experts >= 2)
         )
 
     # [ILU override] MoEComputeBackend.dimension_error -- delta: the rule the

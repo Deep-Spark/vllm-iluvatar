@@ -2516,7 +2516,8 @@ class IluNixlPushConnectorWorkerMixin(
         # before tearing down NIXL resources.
         if self._writer_is_live():
             sessions = getattr(self, "_remote_sessions", {})
-            with self._session_lock:
+            session_lock = getattr(self, "_session_lock", None)
+            with session_lock or contextlib.nullcontext():
                 active_eids = [
                     eid
                     for eid, sess in sessions.items()
@@ -2528,10 +2529,11 @@ class IluNixlPushConnectorWorkerMixin(
                 float(getattr(self, "_producer_disconnect_drain_timeout", 300.0)),
                 5.0,
             )
+            send_lock = getattr(self, "_sending_transfers_lock", None)
             deadline = time.perf_counter() + drain_bound
             while time.perf_counter() < deadline:
-                with self._sending_transfers_lock:
-                    has_proc = bool(self._sending_transfers)
+                with send_lock or contextlib.nullcontext():
+                    has_proc = bool(getattr(self, "_sending_transfers", None))
                 if not has_proc and not self._has_draining_or_stuck_sessions():
                     break
                 time.sleep(0.01)
@@ -2551,7 +2553,7 @@ class IluNixlPushConnectorWorkerMixin(
         if self._pipeline is not None:
             self._pipeline.shutdown()
             self._pipeline = None
-        writer = self._push_writer_thread
+        writer = getattr(self, "_push_writer_thread", None)
         if writer is not None:
             self._push_writer_stop.set()
             self._push_writer_wake.set()
@@ -2562,16 +2564,19 @@ class IluNixlPushConnectorWorkerMixin(
                 raise RuntimeError("NIXL push writer did not stop before shutdown")
             self._push_writer_thread = None
         try:
-            with self._sending_transfers_lock:
-                lingering_proc = len(self._sending_transfers)
+            send_lock = getattr(self, "_sending_transfers_lock", None)
+            with send_lock or contextlib.nullcontext():
+                lingering_proc = len(getattr(self, "_sending_transfers", ()))
             if lingering_proc:
                 logger.error(
                     "Shutdown retains %d request(s) with PROC NIXL handles; "
                     "deferring dlist and registered memory release to process exit.",
                     lingering_proc,
                 )
-                with contextlib.suppress(Exception):
-                    self._handshake_initiation_executor.shutdown(wait=False)
+                executor = getattr(self, "_handshake_initiation_executor", None)
+                if executor is not None:
+                    with contextlib.suppress(Exception):
+                        executor.shutdown(wait=False)
                 return
             super().shutdown()
         finally:

@@ -1065,6 +1065,33 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def ixformer_torch_ops_enabled() -> bool:
+    """Read the live IxFormer mode used by its operator facades."""
+    try:
+        from ixformer.core import config
+
+        return bool(config.IXFORMER_USE_TORCH_OPS)
+    except ImportError:
+        return False
+
+
+def _ixformer_kernel_backend() -> str | None:
+    try:
+        from ixformer.core import config
+
+        return config.IXFORMER_KERNEL_BACKEND
+    except ImportError:
+        return None
+
+
+def _ixformer_projection_runtime_overrides() -> tuple[tuple[str, str], ...]:
+    from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+        projection_runtime_overrides,
+    )
+
+    return projection_runtime_overrides()
+
+
 def apply() -> None:
     """Inject Iluvatar env defaults and register env readers."""
     for key, value in _ILU_DEFAULTS.items():
@@ -1077,6 +1104,12 @@ def apply() -> None:
     envs.environment_variables.update(_ILU_ENV_ALIASES)
     envs.environment_variables.update(_ILU_CANONICAL_ONLY_ENV_VARS)
     envs.environment_variables.update(_ILU_GUARD_ENV_VARS)
+    # vLLM hashes registered readers for both AOT and Inductor caches.
+    envs.environment_variables["IXFORMER_USE_TORCH_OPS"] = ixformer_torch_ops_enabled
+    envs.environment_variables["IXFORMER_KERNEL_BACKEND"] = _ixformer_kernel_backend
+    envs.environment_variables["IXFORMER_PROJECTION_RUNTIME_OVERRIDES"] = (
+        _ixformer_projection_runtime_overrides
+    )
     logger.debug(
         "ILU envs: registered %d canonical + %d legacy-alias + "
         "%d canonical-only + %d guard env vars",

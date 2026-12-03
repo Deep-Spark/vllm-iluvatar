@@ -59,6 +59,38 @@ def test_dsa_indexer_prepare_env_reader_defaults_on(monkeypatch):
     assert reader() is True
 
 
+def test_compile_factors_distinguish_effective_ixformer_modes(monkeypatch):
+    from ixformer.core import config
+
+    name = "IXFORMER_USE_TORCH_OPS"
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    monkeypatch.setenv(name, "1")
+    envs.apply()
+
+    with config.enable_torch_ops(False):
+        without_torch_ops = vllm_envs.compile_factors()
+    with config.enable_torch_ops(True):
+        with_torch_ops = vllm_envs.compile_factors()
+    assert without_torch_ops[name] is False
+    assert with_torch_ops[name] is True
+
+
+def test_compile_factors_include_ixformer_backend_override(monkeypatch):
+    from ixformer.core import config
+
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    name = "IXFORMER_KERNEL_BACKEND"
+    monkeypatch.setattr(config, name, "fp8_per_channel_mm:torch")
+    envs.apply()
+    assert vllm_envs.compile_factors()[name] == "fp8_per_channel_mm:torch"
+
+
 @pytest.mark.parametrize(
     "name",
     [

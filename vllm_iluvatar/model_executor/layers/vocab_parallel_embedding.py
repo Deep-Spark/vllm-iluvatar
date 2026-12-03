@@ -4,26 +4,28 @@
 Corresponds to: vllm/model_executor/layers/vocab_parallel_embedding.py
 
 When ``VLLM_ILU_LM_HEAD_FP8=1`` and native FP8 kernels are available on the
-active architecture, per-channel FP8 weight is built once at load on
+active architecture, per-channel FP8 weight is built once at load on BF16
 ``ParallelLMHead`` (or lazily on first logits projection for models that reuse
 ``VocabParallelEmbedding`` directly as ``lm_head`` without ``ParallelLMHead``)
 and cached on that logits module. Plain input ``embed_tokens`` modules never
-allocate an unused FP8 copy, while the original FP16/BF16 ``weight`` stays
-intact for token embedding lookup.
+allocate an unused FP8 copy, while the original BF16 ``weight`` stays
+intact for token embedding lookup. FP16 and batch-invariant mode use the
+original projection.
 """
 
 from __future__ import annotations
 
 import logging
 
-import ixformer.inference.functions as ixf_ops
 import torch
+from vllm import envs
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.utils import (
     _clear_single_fp8_weight_cache,
     _get_or_create_fp8_weight,
     _has_native_fp8_gemm_backends,
+    _run_fp8_gemm_2d,
     _weight_eligible_for_fp8,
 )
 
@@ -33,7 +35,7 @@ _LOGGED_APPLY = False
 
 
 def _lm_head_fp8_enabled() -> bool:
-    return ilu_envs.VLLM_ILU_LM_HEAD_FP8
+    return ilu_envs.VLLM_ILU_LM_HEAD_FP8 and not envs.VLLM_BATCH_INVARIANT
 
 
 def maybe_prequant_lm_head(layer: torch.nn.Module) -> None:
@@ -86,7 +88,7 @@ def _can_use_fp8_lm_head(layer: torch.nn.Module, x: torch.Tensor) -> bool:
         return False
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
         return False
-    if x.dtype not in (torch.float16, torch.bfloat16) or x.ndim < 1:
+    if x.dtype != torch.bfloat16 or x.ndim < 1 or x.numel() == 0:
         return False
     weight = getattr(layer, "weight", None)
     if not _weight_eligible_for_fp8(weight):
@@ -118,8 +120,6 @@ def fp8_lm_head(
         )
         return out2d.view(*orig_shape[:-1], layer.weight.shape[0])
     x2d = x.reshape(-1, x.shape[-1])
-    if x2d.stride(-1) != 1:
-        x2d = x2d.contiguous()
     layer._ilu_used_as_lm_head = True
     had_cache = getattr(layer, "__dict__", {}).get("_ilu_fp8_w") is not None
     w_fp8, w_scale = _get_or_create_fp8_weight(layer, layer.weight)
@@ -133,17 +133,5 @@ def fp8_lm_head(
             w_fp8.shape[0],
             had_cache,
         )
-    a_fp8, a_scale = ixf_ops.fp8_per_token_dynamic_scaled(x2d)
-    bias_bf16 = None
-    if bias is not None:
-        bias_bf16 = bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16)
-    out = ixf_ops.fp8_per_channel_mm(
-        a_fp8,
-        w_fp8,
-        a_scale,
-        w_scale,
-        bias=bias_bf16,
-    )
-    if out.dtype != x.dtype:
-        out = out.to(x.dtype)
+    out = _run_fp8_gemm_2d(x2d, w_fp8, w_scale, bias, log_linear=False)
     return out.view(*orig_shape[:-1], layer.weight.shape[0])

@@ -706,3 +706,418 @@ def test_linear_and_lm_head_fp8_hit_fast_paths_under_inductor_compile(
         invalidate_fp8_weight_cache(layer)
         x4 = torch.ones(4, 256, device="cuda", dtype=torch.bfloat16)
         assert torch.all(compiled_linear(x4) == 0)
+
+
+@pytest.mark.parametrize("kind", ("gemv", "gemm", "tied_lm_head"))
+@pytest.mark.parametrize("warm_cache", (True, False))
+@torch.inference_mode()
+def test_fp8_cuda_graph_replays_updated_weights(
+    single_tp_embedding_env, monkeypatch, kind: str, warm_cache: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.utils import _COMPILED_FP8_WEIGHT_CACHE
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    worker = object.__new__(IluWorker)
+    worker.vllm_config = SimpleNamespace()
+    worker._weight_update_is_draft = kind == "tied_lm_head"
+
+    if kind == "tied_lm_head":
+        model = torch.nn.Module()
+        model.embed = vpe.VocabParallelEmbedding(512, 256, params_dtype=torch.bfloat16)
+        model.head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16)
+        model.cuda()
+        model.head = model.head.tie_weights(model.embed)
+        weight = model.embed.weight
+        assert model.head.weight is weight
+
+        def project(inp):
+            return model.head.quant_method.apply(model.head, inp)
+    else:
+        model = torch.nn.Linear(256, 128, bias=False, dtype=torch.bfloat16).cuda()
+        weight = model.weight
+
+        def project(inp):
+            return default_unquantized_gemm(model, inp, model.weight)
+
+    inactive_model = torch.nn.Module()
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: inactive_model if worker._weight_update_is_draft else model,
+        get_draft_model=lambda: model,
+        reset_lora_state=lambda: None,
+        reload_weights=lambda: weight.fill_(-0.25),
+    )
+    worker.weight_transfer_engine = SimpleNamespace(
+        finish_weight_update=lambda: weight.zero_(),
+        reset_weight_update_target=lambda: None,
+    )
+    worker._weight_update_active = True
+
+    weight.fill_(1)
+    m = 32 if kind == "gemm" else 4
+    x = torch.ones((m, 256), device="cuda", dtype=torch.bfloat16)
+    compiled = torch.compile(project, backend="inductor", fullgraph=True)
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        compiled(x)
+    torch.cuda.current_stream().wait_stream(warmup)
+    if not warm_cache:
+        invalidate_fp8_weight_cache(model)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = compiled(x)
+    if not warm_cache:
+        assert id(weight) not in _COMPILED_FP8_WEIGHT_CACHE
+    graph.replay()
+    assert out.abs().max().item() > 0
+
+    worker.finish_weight_update()
+    graph.replay()
+    torch.testing.assert_close(out, torch.zeros_like(out), atol=0, rtol=0)
+
+    worker._weight_update_is_draft = False
+    worker.reload_weights()
+    graph.replay()
+    torch.testing.assert_close(out, torch.full_like(out, -64), atol=1, rtol=0.02)
+    torch.testing.assert_close(out, compiled(x), atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_fp8_logits_preserves_quantized_head_method(
+    single_tp_embedding_env, default_vllm_config, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16).cuda()
+    head.weight.fill_(1)
+    x = torch.ones((4, 256), device="cuda", dtype=torch.bfloat16)
+    expected = torch.full((4, 512), 7, device=x.device, dtype=x.dtype)
+    head.quant_method = SimpleNamespace(apply=lambda layer, inp, bias: expected)
+
+    processor = LogitsProcessor(vocab_size=512)
+    assert processor._apply_head(head, x, None) is expected
+
+
+@pytest.mark.parametrize("rows", [4, 32])
+@torch.inference_mode()
+def test_fp8_projection_accepts_unaligned_views(monkeypatch, rows):
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8_GEMM_MIN_M", "16")
+    device = "cuda"
+    dtype = torch.bfloat16
+    layer = torch.nn.Module()
+    # The inner stride is one in both activations, but their row stride or
+    # storage address violates IxFormer's native FP8 requirements.
+    row_slice = torch.randn(rows, 257, device=device, dtype=dtype)[:, :256]
+    offset_slice = torch.randn(rows * 256 + 1, device=device, dtype=dtype)[1:].view(
+        rows, 256
+    )
+    weight = torch.randn(128 * 256 + 1, device=device, dtype=dtype)[1:].view(128, 256)
+    bias = torch.randn(129, device=device, dtype=dtype)[1:]
+
+    compiled = torch.compile(
+        lambda x: default_unquantized_gemm(layer, x, weight, bias),
+        backend="inductor",
+        fullgraph=True,
+    )
+    for x in (row_slice, offset_slice):
+        expected = default_unquantized_gemm(
+            layer,
+            x.clone(memory_format=torch.contiguous_format),
+            weight.clone(),
+            bias.clone(),
+        )
+        torch.testing.assert_close(
+            default_unquantized_gemm(layer, x, weight, bias), expected
+        )
+        torch.testing.assert_close(compiled(x), expected)
+
+
+@torch.inference_mode()
+def test_fp8_lm_head_accepts_padded_rows(single_tp_embedding_env, monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    dtype = torch.bfloat16
+    head = vpe.ParallelLMHead(512, 256, params_dtype=dtype).cuda()
+    head.weight.normal_(std=0.05)
+    x = torch.randn(4, 257, device="cuda", dtype=dtype)[:, :256]
+    expected = head.quant_method.apply(head, x.contiguous())
+    torch.testing.assert_close(head.quant_method.apply(head, x), expected)
+
+
+@torch.inference_mode()
+def test_lm_head_fp8_respects_batch_invariance(
+    single_tp_embedding_env, default_vllm_config, monkeypatch
+):
+    from vllm import envs as vllm_envs
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    monkeypatch.setattr(vllm_envs, "VLLM_BATCH_INVARIANT", True)
+    head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16).cuda()
+    x = torch.ones(4, 256, device="cuda", dtype=torch.bfloat16)
+    invariant_logits = torch.full((4, 512), 7, device=x.device, dtype=x.dtype)
+    monkeypatch.setattr(vpe, "linear_batch_invariant", lambda *args: invariant_logits)
+
+    head.quant_method.process_weights_after_loading(head)
+    assert not hasattr(head, "_ilu_fp8_w")
+    assert head.quant_method.apply(head, x) is invariant_logits
+    assert (
+        LogitsProcessor(vocab_size=512)._apply_head(head, x, None) is invariant_logits
+    )
+
+
+@torch.inference_mode()
+def test_fp8_lm_head_empty_batch_falls_back(single_tp_embedding_env, monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    dtype = torch.bfloat16
+    head = vpe.ParallelLMHead(512, 256, params_dtype=dtype).cuda()
+    x = torch.empty(0, 256, device="cuda", dtype=dtype)
+
+    def project(inp):
+        return head.quant_method.apply(head, inp)
+
+    expected = torch.empty(0, 512, device=x.device, dtype=x.dtype)
+    torch.testing.assert_close(project(x), expected)
+    torch.testing.assert_close(
+        torch.compile(project, backend="eager", fullgraph=True)(x), expected
+    )
+
+
+@torch.inference_mode()
+def test_level2_wake_refreshes_only_preserved_fp8_graph_weights(
+    single_tp_embedding_env, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    model = torch.nn.Module()
+    model.head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16).cuda()
+    model.other_head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16).cuda()
+    model.head.weight.fill_(1)
+    model.other_head.weight.fill_(1)
+    for head in (model.head, model.other_head):
+        head.quant_method.process_weights_after_loading(head)
+    x = torch.ones((4, 256), device="cuda", dtype=torch.bfloat16)
+
+    def project():
+        return model.head.quant_method.apply(model.head, x)
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        project()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = project()
+    graph.replay()
+    expected = out.clone()
+    assert expected.abs().max().item() > 0
+
+    worker = object.__new__(IluWorker)
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False)
+    )
+    worker.model_runner = SimpleNamespace(model=model)
+    worker._sleep_saved_parameters = {"head.weight": model.head.weight.cpu()}
+    worker._sleep_saved_buffers = {}
+    worker._sleep_saved_draft_buffers = {}
+    worker.synchronize_device = torch.cuda.synchronize
+
+    head_ptr = model.head._ilu_fp8_w.data_ptr()
+
+    def simulate_remap(tags):
+        if tags is None or "weights" in tags:
+            for head in (model.head, model.other_head):
+                head.weight.zero_()
+                head._ilu_fp8_w.zero_()
+                head._ilu_fp8_ws.zero_()
+
+    monkeypatch.setattr(
+        Worker,
+        "sleep_mode_backend",
+        property(lambda self: SimpleNamespace(resume=simulate_remap)),
+    )
+
+    worker.wake_up(["kv_cache"])
+    assert "head.weight" in worker._sleep_saved_parameters
+    worker.wake_up(["weights"])
+    assert not worker._sleep_saved_parameters
+    assert model.head._ilu_fp8_w.data_ptr() == head_ptr
+    assert torch.count_nonzero(model.other_head._ilu_fp8_w.float()) == 0
+    graph.replay()
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("reference_op", "rows"),
+    (
+        ("fp8_per_token_dynamic_scaled", 32),
+        ("fp8_per_channel_mm", 32),
+        ("per_channel_gemv_bf16_fp8_bf16", 4),
+    ),
+)
+@torch.inference_mode()
+def test_selected_reference_backend_bypasses_fp8(
+    single_tp_embedding_env, monkeypatch, reference_op, rows
+):
+    from ixformer.inference.backend_registry import registry
+
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8_GEMM_MIN_M", "16")
+    assert any(b != "torch" for b in registry.available_backends(reference_op))
+    registry.set_backend(reference_op, "torch")
+
+    def fail_quant(*args, **kwargs):
+        pytest.fail("FP8 quantization ran despite selecting a reference backend")
+
+    monkeypatch.setattr(ixf_ops, "fp8_per_token_dynamic_scaled", fail_quant)
+    try:
+        layer = torch.nn.Linear(
+            256, 128, bias=False, device="cuda", dtype=torch.bfloat16
+        )
+        x = torch.ones((rows, 256), device="cuda", dtype=torch.bfloat16)
+        layer.weight.fill_(1)
+
+        def project(inp):
+            return default_unquantized_gemm(layer, inp, layer.weight)
+
+        expected = torch.full_like(x[:, :128], 256)
+        torch.testing.assert_close(project(x), expected, atol=0, rtol=0)
+        compiled = torch.compile(project, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), expected, atol=0, rtol=0)
+
+        if reference_op != "per_channel_gemv_bf16_fp8_bf16":
+            head = vpe.ParallelLMHead(512, 256, params_dtype=torch.bfloat16).cuda()
+            head.weight.fill_(1)
+            head.quant_method.process_weights_after_loading(head)
+            assert not hasattr(head, "_ilu_fp8_w")
+            torch.testing.assert_close(
+                head.quant_method.apply(head, x),
+                torch.full((rows, 512), 256, device=x.device, dtype=x.dtype),
+                atol=0,
+                rtol=0,
+            )
+    finally:
+        registry.reset_backend(reference_op)
+
+
+@pytest.mark.parametrize("projection", ["linear", "lm_head"])
+@torch.inference_mode()
+def test_fp16_projection_preserves_finite_output(
+    single_tp_embedding_env, monkeypatch, projection
+):
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "1")
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8_GEMM_MIN_M", "16")
+    dtype = torch.float16
+    x = torch.zeros(32, 256, device="cuda", dtype=dtype)
+    bias = torch.full((128,), torch.finfo(dtype).max, device=x.device, dtype=dtype)
+
+    if projection == "linear":
+        layer = torch.nn.Linear(256, 128, bias=False, device=x.device, dtype=dtype)
+
+        def project(inp):
+            return default_unquantized_gemm(layer, inp, layer.weight, bias)
+
+    else:
+        layer = vpe.ParallelLMHead(128, 256, params_dtype=dtype).cuda()
+
+        def project(inp):
+            return layer.quant_method.apply(layer, inp, bias)
+
+    layer.weight.zero_()
+    if projection == "lm_head":
+        layer.quant_method.process_weights_after_loading(layer)
+
+    expected = bias.expand(x.shape[0], -1)
+    torch.testing.assert_close(project(x), expected, atol=0, rtol=0)
+    compiled = torch.compile(project, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(x), expected, atol=0, rtol=0)
+    assert not hasattr(layer, "_ilu_fp8_w")
+
+
+@pytest.mark.parametrize(
+    ("rows", "op_name", "linear_fp8"),
+    [
+        (4, "per_channel_gemv_bf16_fp8_bf16", "1"),
+        (8, "linear", "1"),
+        (8, "linear", "0"),
+    ],
+)
+@torch.inference_mode()
+def test_captured_projection_rejects_runtime_backend_change(
+    monkeypatch, rows, op_name, linear_fp8
+):
+    from types import SimpleNamespace
+
+    from ixformer.inference.backend_registry import registry
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+        worker_projection_backend_policy,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8", linear_fp8)
+    monkeypatch.setenv("VLLM_ILU_LM_HEAD_FP8", "0")
+    monkeypatch.setenv("VLLM_ILU_LINEAR_FP8_GEMM_MIN_M", "16")
+    monkeypatch.setattr(registry, "_user_override", registry._user_override.copy())
+    monkeypatch.setattr(registry, "set_backend", registry.set_backend)
+    monkeypatch.setattr(registry, "reset_backend", registry.reset_backend)
+    monkeypatch.setattr(
+        registry, "_vllm_ilu_frozen_projection_ops", None, raising=False
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        ),
+    )
+
+    with worker_projection_backend_policy(config):
+        x = torch.ones((rows, 256), device="cuda", dtype=torch.bfloat16)
+        layer = torch.nn.Linear(256, 128, bias=False, device="cuda", dtype=x.dtype)
+        layer.weight.fill_(1)
+
+        def project(inp):
+            return default_unquantized_gemm(layer, inp, layer.weight)
+
+        # The compiled FP8 dispatcher falls back to ordinary linear at M=8.
+        run = project
+        if rows == 8:
+            run = torch.compile(project, backend="eager", fullgraph=True)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run(x)
+        torch.cuda.current_stream().wait_stream(stream)
+        assert hasattr(layer, "_ilu_fp8_w") == (op_name != "linear")
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run(x)
+
+        graph.replay()
+        before = out.clone()
+        with pytest.raises(RuntimeError, match="restart the worker"):
+            registry.set_backend(op_name, "torch")
+        graph.replay()
+        torch.testing.assert_close(out, before, atol=0, rtol=0)
+
+    del graph
+    registry.set_backend(op_name, "torch")
+    assert registry.resolve(op_name) == "torch"

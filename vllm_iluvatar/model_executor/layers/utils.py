@@ -6,30 +6,50 @@ from __future__ import annotations
 import logging
 import sys
 import weakref
+from collections.abc import Iterable
+from dataclasses import dataclass
 
 import ixformer.inference.functions as ixf_ops
 import torch
 from vllm.utils.torch_utils import direct_register_custom_op, vllm_lib
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+    FP8_GEMM_OP,
+    FP8_GEMV_OP,
+    FP8_QUANT_OP,
+    selected_native_backend,
+)
 
 logger = logging.getLogger(__name__)
 _LOGGED_LINEAR_FP8_GEMM = False
 _LOGGED_LINEAR_FP8_GEMV = False
 
-# Keyed by id(weight) -> (weakref(weight), (data_ptr, ver, shape, dtype), w_fp8, w_scale)
-# Shared between eager ``layer._ilu_fp8_w`` and compiled custom-op execution so
-# ``torch.compile`` never mutates ``nn.Module`` attributes during tracing and
-# never allocates a duplicate FP8 weight buffer.
-_COMPILED_FP8_WEIGHT_CACHE: dict[
-    int,
-    tuple[
-        weakref.ReferenceType[torch.Tensor],
-        tuple[int, int, tuple[int, ...], torch.dtype],
-        torch.Tensor,
-        torch.Tensor,
-    ],
-] = {}
+# The storage key also identifies tied weights presented through separate
+# Tensor objects. Include the view and device so unrelated tensors cannot match.
+_WeightStorageKey = tuple[
+    torch.device, int, tuple[int, ...], tuple[int, ...], torch.dtype
+]
+
+
+@dataclass
+class _FP8WeightEntry:
+    source: weakref.ReferenceType[torch.Tensor]
+    storage: _WeightStorageKey
+    version: int
+    fp8: torch.Tensor
+    scale: torch.Tensor
+    captured: bool = False
+
+    @torch.inference_mode()
+    def refresh(self, weight: torch.Tensor, version: int) -> None:
+        _quant_weight_per_channel(weight, fp8=self.fp8, scale=self.scale)
+        self.version = version
+
+
+# Eager and compiled dispatch share the cached buffers. Keep buffers used by a
+# graph alive as long as the source parameter, which already has to outlive it.
+_COMPILED_FP8_WEIGHT_CACHE: dict[int, _FP8WeightEntry] = {}
 
 
 def process_unquantized_weights_after_loading(
@@ -55,37 +75,72 @@ def process_unquantized_weights_after_loading(
     _clear_single_fp8_weight_cache(layer)
 
 
-def _evict_compiled_fp8_weight(weight: object) -> None:
-    if not isinstance(weight, torch.Tensor):
+def _clear_layer_fp8_attributes(layer: object) -> None:
+    attrs = getattr(layer, "__dict__", None)
+    if isinstance(attrs, dict):
+        attrs.pop("_ilu_fp8_w", None)
+        attrs.pop("_ilu_fp8_ws", None)
+
+
+def _invalidate_fp8_weights(layers: Iterable[object]) -> None:
+    storage_keys = set()
+    for layer in layers:
+        _clear_layer_fp8_attributes(layer)
+        weight = getattr(layer, "weight", None)
+        if _COMPILED_FP8_WEIGHT_CACHE and _weight_eligible_for_fp8(weight):
+            storage_keys.add(_weight_storage_key(weight))
+    if not storage_keys:
         return
-    _COMPILED_FP8_WEIGHT_CACHE.pop(id(weight), None)
-    ptr = weight.data_ptr()
-    stale_ids = [
-        wid
-        for wid, entry in list(_COMPILED_FP8_WEIGHT_CACHE.items())
-        if entry[1][0] == ptr
-    ]
-    for wid in stale_ids:
-        _COMPILED_FP8_WEIGHT_CACHE.pop(wid, None)
+
+    for wid, entry in list(_COMPILED_FP8_WEIGHT_CACHE.items()):
+        if entry.storage not in storage_keys:
+            continue
+        weight = entry.source()
+        if (
+            entry.captured
+            and weight is not None
+            and _weight_storage_key(weight) == entry.storage
+        ):
+            # Replay bypasses Python and reads the original addresses.
+            entry.refresh(weight, _weight_version(weight))
+        elif not entry.captured:
+            _COMPILED_FP8_WEIGHT_CACHE.pop(wid, None)
 
 
 def _clear_single_fp8_weight_cache(layer: object) -> None:
-    _evict_compiled_fp8_weight(getattr(layer, "weight", None))
-    d = getattr(layer, "__dict__", None)
-    if isinstance(d, dict):
-        d.pop("_ilu_fp8_w", None)
-        d.pop("_ilu_fp8_ws", None)
-        d.pop("_ilu_fp8_w_key", None)
+    _invalidate_fp8_weights((layer,))
 
 
 def invalidate_fp8_weight_cache(module: torch.nn.Module) -> None:
-    """Drop cached per-channel FP8 weights on ``module`` and its submodules."""
+    """Refresh graph-bound weights in place and drop other cached weights."""
     modules_fn = getattr(module, "modules", None)
-    targets = modules_fn() if callable(modules_fn) else (module,)
-    for sub in targets:
-        _clear_single_fp8_weight_cache(sub)
-        for tied in tuple(getattr(sub, "_ilu_tied_lm_heads", ())):
-            _clear_single_fp8_weight_cache(tied)
+    layers = list(modules_fn()) if callable(modules_fn) else [module]
+    tied_heads = [
+        tied for layer in layers for tied in getattr(layer, "_ilu_tied_lm_heads", ())
+    ]
+    _invalidate_fp8_weights((*layers, *tied_heads))
+
+
+def refresh_preserved_fp8_weights(weights: Iterable[torch.Tensor]) -> bool:
+    """Rebuild existing copies of weights restored by level-2 sleep."""
+    if not _COMPILED_FP8_WEIGHT_CACHE:
+        return False
+    keys = {
+        _weight_storage_key(weight)
+        for weight in weights
+        if _weight_eligible_for_fp8(weight)
+    }
+    refreshed = False
+    for entry in list(_COMPILED_FP8_WEIGHT_CACHE.values()):
+        if entry.storage not in keys:
+            continue
+        weight = entry.source()
+        if weight is not None and _weight_storage_key(weight) == entry.storage:
+            # Remapping kept the pointers but discarded the FP8 values. Reuse
+            # the existing buffers, including those referenced by CUDA graphs.
+            entry.refresh(weight, _weight_version(weight))
+            refreshed = True
+    return refreshed
 
 
 def _linear_fp8_enabled() -> bool:
@@ -96,125 +151,137 @@ def _linear_fp8_gemm_min_m() -> int:
     return ilu_envs.VLLM_ILU_LINEAR_FP8_GEMM_MIN_M
 
 
-def _ixformer_uses_torch_ops() -> bool:
-    try:
-        from ixformer.core import config as ixf_config
-
-        return bool(ixf_config.IXFORMER_USE_TORCH_OPS)
-    except Exception:
-        return False
-
-
-def _has_native_ixformer_backend(op_name: str) -> bool:
-    """Return True iff ixformer exposes a non-reference backend on this arch."""
-    try:
-        from ixformer.inference.backend_registry import registry
-
-        backends = registry.available_backends(op_name)
-    except Exception:
-        return False
-    return any(b != "torch" for b in backends)
-
-
 def _has_native_fp8_gemm_backends() -> bool:
-    return _has_native_ixformer_backend(
-        "fp8_per_token_dynamic_scaled"
-    ) and _has_native_ixformer_backend("fp8_per_channel_mm")
+    return selected_native_backend(FP8_QUANT_OP) and selected_native_backend(
+        FP8_GEMM_OP
+    )
 
 
 def _has_native_fp8_gemv_backend() -> bool:
-    return _has_native_ixformer_backend(
-        "fp8_per_token_dynamic_scaled"
-    ) and _has_native_ixformer_backend("per_channel_gemv_bf16_fp8_bf16")
+    return selected_native_backend(FP8_QUANT_OP) and selected_native_backend(
+        FP8_GEMV_OP
+    )
 
 
 def _weight_eligible_for_fp8(weight: object) -> bool:
-    """Shared dtype/device/alignment check for FP8 weight quantization & GEMM."""
+    """Check weights for the FP8 path, whose projection output is BF16."""
     if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
         return False
-    if not weight.is_cuda or weight.dtype not in (torch.float16, torch.bfloat16):
+    if not weight.is_cuda or weight.dtype != torch.bfloat16:
         return False
     n, k = weight.shape
     return n > 0 and k >= 64 and k % 64 == 0
 
 
+def _fp8_aligned_matrix(value: torch.Tensor) -> torch.Tensor:
+    """Keep aligned, padded rows and copy layouts the native FP8 kernels reject."""
+    if (
+        value.stride(-1) == 1
+        and value.shape[-1] <= value.stride(0) <= 2**31 - 1
+        and value.stride(0) % 8 == 0
+        and value.data_ptr() % 16 == 0
+    ):
+        return value
+    # An offset view may already be contiguous but still have an unaligned pointer.
+    return value.clone(memory_format=torch.contiguous_format)
+
+
+def _fp8_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
+    if bias is None:
+        return None
+    bias = bias.to(torch.bfloat16)
+    if not bias.is_contiguous() or bias.data_ptr() % 4:
+        bias = bias.clone(memory_format=torch.contiguous_format)
+    return bias
+
+
 def _quant_weight_per_channel(
     weight: torch.Tensor,
+    *,
+    fp8: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """BF16/FP16 weight [N,K] -> FP8 e4m3 + per-row (output-channel) scale [N]."""
-    w = weight.detach()
-    if not w.is_contiguous():
-        w = w.contiguous()
-    return ixf_ops.fp8_per_token_dynamic_scaled(w)
+    """BF16 weight [N,K] -> FP8 e4m3 + per-row (output-channel) scale [N]."""
+    weight = _fp8_aligned_matrix(weight.detach())
+    if fp8 is None and scale is None:
+        return ixf_ops.fp8_per_token_dynamic_scaled(weight)
+    return ixf_ops.fp8_per_token_dynamic_scaled(
+        weight, fp8_output=fp8, output_scales=scale
+    )
 
 
-def _weight_cache_meta_key(
+def _weight_storage_key(weight: torch.Tensor) -> _WeightStorageKey:
+    return (
+        weight.device,
+        weight.data_ptr(),
+        tuple(weight.shape),
+        weight.stride(),
+        weight.dtype,
+    )
+
+
+def _weight_version(weight: torch.Tensor) -> int:
+    return -1 if weight.is_inference() else weight._version
+
+
+def _store_fp8_weight(
     weight: torch.Tensor,
-) -> tuple[int, int, tuple[int, ...], torch.dtype]:
-    ver = -1 if weight.is_inference() else weight._version
-    return (weight.data_ptr(), ver, tuple(weight.shape), weight.dtype)
-
-
-def _store_compiled_fp8_weight(
-    weight: torch.Tensor,
-    meta_key: tuple[int, int, tuple[int, ...], torch.dtype],
-    w_fp8: torch.Tensor,
-    w_scale: torch.Tensor,
+    storage: _WeightStorageKey,
+    version: int,
+    fp8: torch.Tensor,
+    scale: torch.Tensor,
 ) -> None:
     wid = id(weight)
 
-    def _evict_dead_ref(
-        dead_ref: weakref.ReferenceType[torch.Tensor],
-        k: int = wid,
-    ) -> None:
-        cur = _COMPILED_FP8_WEIGHT_CACHE.get(k)
-        if cur is not None and cur[0] is dead_ref:
-            _COMPILED_FP8_WEIGHT_CACHE.pop(k, None)
+    def _evict_dead_ref(dead_ref: weakref.ReferenceType[torch.Tensor]) -> None:
+        entry = _COMPILED_FP8_WEIGHT_CACHE.get(wid)
+        if entry is not None and entry.source is dead_ref:
+            _COMPILED_FP8_WEIGHT_CACHE.pop(wid, None)
 
-    ref = weakref.ref(weight, _evict_dead_ref)
-    _COMPILED_FP8_WEIGHT_CACHE[wid] = (ref, meta_key, w_fp8, w_scale)
+    source = weakref.ref(weight, _evict_dead_ref)
+    _COMPILED_FP8_WEIGHT_CACHE[wid] = _FP8WeightEntry(
+        source, storage, version, fp8, scale
+    )
 
 
 def _get_or_create_fp8_weight_for_tensor(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    meta_key = _weight_cache_meta_key(weight)
+    storage = _weight_storage_key(weight)
+    version = _weight_version(weight)
     entry = _COMPILED_FP8_WEIGHT_CACHE.get(id(weight))
-    if entry is not None and entry[0]() is weight and entry[1] == meta_key:
-        return entry[2], entry[3]
-    w_fp8, w_scale = _quant_weight_per_channel(weight)
-    _store_compiled_fp8_weight(weight, meta_key, w_fp8, w_scale)
-    return w_fp8, w_scale
+    capturing = torch.cuda.is_current_stream_capturing()
+    if entry is not None and entry.source() is weight and entry.storage == storage:
+        if entry.version == version:
+            entry.captured |= capturing
+            return entry.fp8, entry.scale
+        if entry.captured and not capturing:
+            entry.refresh(weight, version)
+            return entry.fp8, entry.scale
+
+    fp8, scale = _quant_weight_per_channel(weight)
+    # A cold capture quantizes from the live weight on every replay. Its
+    # graph-pool allocations cannot be reused by eager code or another graph.
+    if not capturing:
+        _store_fp8_weight(weight, storage, version, fp8, scale)
+    return fp8, scale
 
 
 def _get_or_create_fp8_weight(
     layer: torch.nn.Module,
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return cached per-channel FP8 weight (rebuilt on reload or copy_)."""
-    meta_key = _weight_cache_meta_key(weight)
-    key = (meta_key[0], meta_key[1])
-    d = getattr(layer, "__dict__", None)
-    if isinstance(d, dict):
-        w_fp8 = d.get("_ilu_fp8_w")
-        w_scale = d.get("_ilu_fp8_ws")
-        cached_key = d.get("_ilu_fp8_w_key")
-    else:
-        w_fp8 = getattr(layer, "_ilu_fp8_w", None)
-        w_scale = getattr(layer, "_ilu_fp8_ws", None)
-        cached_key = getattr(layer, "_ilu_fp8_w_key", None)
-    if w_fp8 is not None and w_scale is not None and cached_key == key:
-        _store_compiled_fp8_weight(weight, meta_key, w_fp8, w_scale)
-        return w_fp8, w_scale
-    w_fp8, w_scale = _get_or_create_fp8_weight_for_tensor(weight)
-    layer._ilu_fp8_w = w_fp8
-    layer._ilu_fp8_ws = w_scale
-    layer._ilu_fp8_w_key = key
-    return w_fp8, w_scale
+    """Get the shared FP8 weight and expose persistent buffers on the layer."""
+    fp8, scale = _get_or_create_fp8_weight_for_tensor(weight)
+    entry = _COMPILED_FP8_WEIGHT_CACHE.get(id(weight))
+    if entry is not None and entry.fp8 is fp8:
+        layer._ilu_fp8_w = fp8
+        layer._ilu_fp8_ws = scale
+    return fp8, scale
 
 
 def _gemv_shape_and_dtype_ok(x: torch.Tensor, weight: torch.Tensor, m: int) -> bool:
-    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+    if x.dtype != torch.bfloat16:
         return False
     n, k = weight.shape
     return 1 <= m <= 5 and n > 0 and n % 32 == 0 and 64 <= k <= 8192 and k % 64 == 0
@@ -224,9 +291,9 @@ def _can_use_linear_fp8_gemv(x: object, weight: object) -> bool:
     """Check whether ``1 <= M <= 5`` BF16 input/weight fits fused FP8 GEMV."""
     if not _linear_fp8_enabled():
         return False
-    if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
+    if not isinstance(x, torch.Tensor) or not _weight_eligible_for_fp8(weight):
         return False
-    if not x.is_cuda or not weight.is_cuda:
+    if not x.is_cuda:
         return False
     if x.ndim < 1 or weight.ndim != 2 or x.shape[-1] != weight.shape[1]:
         return False
@@ -242,22 +309,18 @@ def _run_fp8_gemv_2d(
     w_scale: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    if x2d.stride(-1) != 1:
-        x2d = x2d.contiguous()
+    x2d = _fp8_aligned_matrix(x2d)
     out = torch.empty(
         (x2d.shape[0], w_fp8.shape[0]),
         dtype=torch.bfloat16,
         device=x2d.device,
     )
-    bias_bf16 = None
-    if bias is not None:
-        bias_bf16 = bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16)
     ixf_ops.per_channel_gemv_bf16_fp8_bf16(
         x2d,
         w_fp8,
         w_scale,
         out,
-        bias_bf16,
+        _fp8_bias(bias),
     )
     global _LOGGED_LINEAR_FP8_GEMV
     if not _LOGGED_LINEAR_FP8_GEMV:
@@ -290,7 +353,7 @@ def _can_use_linear_fp8_gemm(x: object, weight: object) -> bool:
         return False
     if not isinstance(x, torch.Tensor) or not _weight_eligible_for_fp8(weight):
         return False
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+    if not x.is_cuda or x.dtype != torch.bfloat16:
         return False
     if x.ndim < 1 or x.shape[-1] != weight.shape[1]:
         return False
@@ -309,8 +372,7 @@ def _run_fp8_gemm_2d(
     *,
     log_linear: bool = True,
 ) -> torch.Tensor:
-    if x2d.stride(-1) != 1:
-        x2d = x2d.contiguous()
+    x2d = _fp8_aligned_matrix(x2d)
     if log_linear:
         global _LOGGED_LINEAR_FP8_GEMM
         if not _LOGGED_LINEAR_FP8_GEMM:
@@ -322,19 +384,13 @@ def _run_fp8_gemm_2d(
                 w_fp8.shape[0],
             )
     a_fp8, a_scale = ixf_ops.fp8_per_token_dynamic_scaled(x2d)
-    bias_bf16 = None
-    if bias is not None:
-        bias_bf16 = bias if bias.dtype == torch.bfloat16 else bias.to(torch.bfloat16)
-    out = ixf_ops.fp8_per_channel_mm(
+    return ixf_ops.fp8_per_channel_mm(
         a_fp8,
         w_fp8,
         a_scale,
         w_scale,
-        bias=bias_bf16,
+        bias=_fp8_bias(bias),
     )
-    if out.dtype != x2d.dtype:
-        out = out.to(x2d.dtype)
-    return out
 
 
 def _linear_fp8_gemm(
@@ -358,6 +414,9 @@ def _ilu_linear_fp8_dispatch_impl(
     min_m: int,
     allow_gemv: bool,
 ) -> torch.Tensor:
+    # The FP8 GEMM writes BF16 and can overflow when cast back to FP16.
+    if x2d.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return ixf_ops.linear(x2d, weight, bias)
     m = x2d.shape[0]
     if (
         allow_gemv
@@ -418,7 +477,7 @@ def _can_compile_linear_fp8(x: object, weight: object) -> bool:
         return False
     if not isinstance(x, torch.Tensor) or not _weight_eligible_for_fp8(weight):
         return False
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+    if not x.is_cuda or x.dtype != torch.bfloat16:
         return False
     if x.ndim < 1 or x.shape[-1] != weight.shape[1]:
         return False
@@ -452,7 +511,7 @@ def default_unquantized_gemm(
                 True,
             )
             return out2d.view(*x.shape[:-1], weight.shape[0])
-        if _ixformer_uses_torch_ops():
+        if ilu_envs.ixformer_torch_ops_enabled():
             return ixf_ops.linear(x, weight, bias)
         return torch.nn.functional.linear(x, weight, bias)
 

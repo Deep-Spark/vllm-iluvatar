@@ -45,6 +45,7 @@ def register() -> None:
 
 
 def _apply() -> None:
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         UnquantizedEmbeddingMethod,
@@ -88,8 +89,13 @@ def _apply() -> None:
         # Intercept here so we still win if a later logits_processor change
         # stops going through UnquantizedEmbeddingMethod.apply.
         if (
-            self.head_dtype is None or self.head_dtype == hidden_states.dtype
-        ) and _can_use_fp8_lm_head(lm_head, hidden_states):
+            (self.head_dtype is None or self.head_dtype == hidden_states.dtype)
+            and isinstance(
+                lm_head.quant_method,
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
+            and _can_use_fp8_lm_head(lm_head, hidden_states)
+        ):
             return fp8_lm_head(lm_head, hidden_states, embedding_bias)
         return orig_head(self, lm_head, hidden_states, embedding_bias)
 

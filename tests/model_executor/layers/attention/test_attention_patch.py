@@ -16,7 +16,10 @@ from vllm_iluvatar.model_executor.layers.attention.attention import (
 def test_attention_init_restores_opaque_boundary_for_ixformer_torch_ops(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setenv("IXFORMER_USE_TORCH_OPS", "1")
+    monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.attention.attention.ixformer_torch_ops_enabled",
+        lambda: True,
+    )
 
     class Attention:
         use_direct_call = True
@@ -34,10 +37,9 @@ def test_attention_init_restores_opaque_boundary_for_ixformer_torch_ops(
 def test_attention_init_preserves_default_direct_call_without_ixformer(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.delenv("IXFORMER_USE_TORCH_OPS", raising=False)
     monkeypatch.setattr(
         "vllm_iluvatar.model_executor.layers.attention.attention."
-        "_ixformer_torch_ops_enabled",
+        "ixformer_torch_ops_enabled",
         lambda: False,
     )
 

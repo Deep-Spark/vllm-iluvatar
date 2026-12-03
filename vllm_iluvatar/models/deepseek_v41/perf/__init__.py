@@ -60,6 +60,67 @@ def cq_decoder_layer(vllm_config):
     return CQDecoderLayer
 
 
+def cq_online_eplb_eligible(vllm_config) -> bool:
+    """Return True iff vllm_config matches the supported EP16 CQ online EPLB setup."""
+    import os
+
+    if (
+        vllm_config is None
+        or os.environ.get("VLLM_ILU_DSV41_ONLINE_EPLB", "1") == "0"
+        or not getattr(envs, "VLLM_ILU_DSV41_PERF", False)
+        or getattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False)
+    ):
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+
+    parallel = getattr(vllm_config, "parallel_config", None)
+    comp = getattr(vllm_config, "compilation_config", None)
+    model_cfg = getattr(vllm_config, "model_config", None)
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    offload_cfg = getattr(vllm_config, "offload_config", None)
+    if (
+        parallel is None
+        or comp is None
+        or model_cfg is None
+        or not getattr(vllm_config, "use_v2_model_runner", False)
+        or getattr(parallel, "data_parallel_size", None) != 16
+        or getattr(parallel, "tensor_parallel_size", None) != 1
+        or getattr(parallel, "pipeline_parallel_size", None) != 1
+        or not getattr(parallel, "enable_expert_parallel", False)
+        or getattr(parallel, "enable_elastic_ep", False)
+        or getattr(parallel, "enable_eplb", False)
+        or getattr(parallel, "use_ubatching", False)
+        or getattr(comp, "cudagraph_mode", None) != CUDAGraphMode.FULL_DECODE_ONLY
+        or getattr(model_cfg, "enable_sleep_mode", False)
+        or getattr(model_cfg, "enable_cumem_allocator", False)
+        or getattr(vllm_config, "weight_transfer_config", None) is not None
+        or (
+            cache_cfg is not None
+            and (
+                getattr(cache_cfg, "cache_dtype", "fp8_e4m3") != "fp8_e4m3"
+                or int(getattr(cache_cfg, "kv_cache_memory_bytes", 0) or 0) > 0
+                or getattr(cache_cfg, "num_gpu_blocks_override", None) is not None
+                or float(getattr(cache_cfg, "cpu_offload_gb", 0) or 0) > 0
+            )
+        )
+        or (
+            offload_cfg is not None
+            and (
+                int(getattr(getattr(offload_cfg, "prefetch", None), "offload_group_size", 0) or 0) > 0
+                or float(getattr(getattr(offload_cfg, "uva", None), "cpu_offload_gb", 0) or 0) > 0
+            )
+        )
+    ):
+        return False
+    hf_cfg = getattr(
+        model_cfg, "hf_text_config", getattr(model_cfg, "hf_config", None)
+    )
+    return getattr(hf_cfg, "model_type", None) in (
+        "deepseek_v41",
+        "deepseek_v41_text",
+    )
+
+
 def register_model():
     from vllm import ModelRegistry
 

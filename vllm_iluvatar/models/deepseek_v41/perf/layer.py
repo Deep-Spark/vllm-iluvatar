@@ -58,12 +58,10 @@ class CQDecoderLayer(CQDecoderForward):
         dp_size = config.parallel_config.data_parallel_size
         if dp_size in (8, 16):
             try:
-                from dsv41_kernels import ep_p2p, online_eplb
+                from dsv41_kernels import ep_p2p
 
                 ctx = ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
                 if ctx is not None:
-                    if dp_size == 16:
-                        online_eplb.init_eplb_buffers(get_dp_group())
                     return
             except ImportError:
                 pass

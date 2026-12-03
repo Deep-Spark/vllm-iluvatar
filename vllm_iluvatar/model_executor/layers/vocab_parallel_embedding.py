@@ -3,22 +3,28 @@
 
 Corresponds to: vllm/model_executor/layers/vocab_parallel_embedding.py
 
-Weight is static, so per-channel FP8 is built once at load (or lazily on first
-apply) and cached on the lm_head module. Activations stay dynamic per-token
-quant. The BF16 ``weight`` is left intact because ASR / Qwen3 tie lm_head to
-``embed_tokens``; embedding lookup still needs the original tensor.
+When ``VLLM_ILU_LM_HEAD_FP8=1`` and native FP8 kernels are available on the
+active architecture, per-channel FP8 weight is built once at load on
+``ParallelLMHead`` (or lazily on first logits projection for models that reuse
+``VocabParallelEmbedding`` directly as ``lm_head`` without ``ParallelLMHead``)
+and cached on that logits module. Plain input ``embed_tokens`` modules never
+allocate an unused FP8 copy, while the original FP16/BF16 ``weight`` stays
+intact for token embedding lookup.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 
 import ixformer.inference.functions as ixf_ops
 import torch
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.utils import (
+    _clear_single_fp8_weight_cache,
     _get_or_create_fp8_weight,
+    _has_native_fp8_gemm_backends,
+    _weight_eligible_for_fp8,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,65 +33,63 @@ _LOGGED_APPLY = False
 
 
 def _lm_head_fp8_enabled() -> bool:
-    return os.environ.get("VLLM_ILU_LM_HEAD_FP8", "1").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-
-
-def _weight_eligible_for_fp8(weight: torch.Tensor) -> bool:
-    if weight.ndim != 2:
-        return False
-    # Quantizer upcasts to fp32 internally; production ASR weights are bf16,
-    # but a float32 Parameter is still a valid source for the cached FP8 copy.
-    if weight.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return False
-    k = weight.shape[1]
-    return k >= 64 and k % 64 == 0
+    return ilu_envs.VLLM_ILU_LM_HEAD_FP8
 
 
 def maybe_prequant_lm_head(layer: torch.nn.Module) -> None:
-    """Load-time: stash FP8(weight) + per-row scale on the logits module.
+    """Refresh or clear FP8 weight cache after (re)loading weights.
 
-    ASR / Qwen3 with ``tie_word_embeddings`` alias ``lm_head`` to
-    ``embed_tokens`` (a ``VocabParallelEmbedding``), so we cannot key off
-    ``ParallelLMHead`` alone. Token embedding still uses ``.embedding()`` on
-    the BF16 ``weight``; the FP8 copy is only consumed by ``.apply()``.
+    Only ``ParallelLMHead`` (including tied heads created via
+    ``ParallelLMHead.tie_weights(embed_tokens)``) and embedding modules already
+    known to participate in logits projection pre-build an FP8 copy. Plain
+    input ``VocabParallelEmbedding`` layers do not allocate an unused copy.
     """
-    if not _lm_head_fp8_enabled():
+    _clear_single_fp8_weight_cache(layer)
+    for tied_head in tuple(getattr(layer, "_ilu_tied_lm_heads", ())):
+        if tied_head is not layer:
+            maybe_prequant_lm_head(tied_head)
+
+    if not _lm_head_fp8_enabled() or not _has_native_fp8_gemm_backends():
         return
+
     from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
         VocabParallelEmbedding,
     )
 
     if not isinstance(layer, VocabParallelEmbedding):
         return
-    weight = getattr(layer, "weight", None)
-    if weight is None or not _weight_eligible_for_fp8(weight):
+    if not (
+        isinstance(layer, ParallelLMHead)
+        or bool(getattr(layer, "_ilu_used_as_lm_head", False))
+    ):
         return
+
+    weight = getattr(layer, "weight", None)
+    if not _weight_eligible_for_fp8(weight):
+        return
+
     _get_or_create_fp8_weight(layer, weight)
     global _LOGGED_PREQUANT
     if not _LOGGED_PREQUANT:
         _LOGGED_PREQUANT = True
-        msg = (
-            "ILU: cached FP8 lm_head weight "
-            f"{tuple(layer._ilu_fp8_w.shape)} {layer._ilu_fp8_w.dtype} "
-            f"(~{(layer._ilu_fp8_w.nbytes + layer._ilu_fp8_ws.nbytes) / 1e6:.1f} MB); "
-            "BF16 weight kept"
+        logger.info(
+            "ILU: cached FP8 lm_head weight %s %s (~%.1f MB); BF16/FP16 weight kept",
+            tuple(layer._ilu_fp8_w.shape),
+            layer._ilu_fp8_w.dtype,
+            (layer._ilu_fp8_w.nbytes + layer._ilu_fp8_ws.nbytes) / 1e6,
         )
-        logger.info(msg)
 
 
 def _can_use_fp8_lm_head(layer: torch.nn.Module, x: torch.Tensor) -> bool:
     if not _lm_head_fp8_enabled():
         return False
-    if torch.compiler.is_compiling():
+    if not isinstance(x, torch.Tensor) or not x.is_cuda:
         return False
-    if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16):
+    if x.dtype not in (torch.float16, torch.bfloat16) or x.ndim < 1:
         return False
     weight = getattr(layer, "weight", None)
-    if weight is None or not _weight_eligible_for_fp8(weight):
+    if not _weight_eligible_for_fp8(weight):
         return False
     if x.shape[-1] != weight.shape[1]:
         return False
@@ -93,7 +97,9 @@ def _can_use_fp8_lm_head(layer: torch.nn.Module, x: torch.Tensor) -> bool:
         VocabParallelEmbedding,
     )
 
-    return isinstance(layer, VocabParallelEmbedding)
+    if not isinstance(layer, VocabParallelEmbedding):
+        return False
+    return _has_native_fp8_gemm_backends()
 
 
 def fp8_lm_head(
@@ -102,20 +108,31 @@ def fp8_lm_head(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     orig_shape = x.shape
+    if torch.compiler.is_compiling():
+        out2d = torch.ops.vllm.ilu_linear_fp8_dispatch(
+            x.reshape(-1, x.shape[-1]),
+            layer.weight,
+            bias,
+            0,
+            False,
+        )
+        return out2d.view(*orig_shape[:-1], layer.weight.shape[0])
     x2d = x.reshape(-1, x.shape[-1])
     if x2d.stride(-1) != 1:
         x2d = x2d.contiguous()
-    had_cache = getattr(layer, "_ilu_fp8_w", None) is not None
+    layer._ilu_used_as_lm_head = True
+    had_cache = getattr(layer, "__dict__", {}).get("_ilu_fp8_w") is not None
     w_fp8, w_scale = _get_or_create_fp8_weight(layer, layer.weight)
     global _LOGGED_APPLY
     if not _LOGGED_APPLY:
         _LOGGED_APPLY = True
-        msg = (
-            "ILU: lm_head FP8 GEMM "
-            f"M={x2d.shape[0]} K={x2d.shape[1]} N={w_fp8.shape[0]} "
-            f"load_time_cache={had_cache}"
+        logger.info(
+            "ILU: lm_head FP8 GEMM M=%d K=%d N=%d load_time_cache=%s",
+            x2d.shape[0],
+            x2d.shape[1],
+            w_fp8.shape[0],
+            had_cache,
         )
-        logger.info(msg)
     a_fp8, a_scale = ixf_ops.fp8_per_token_dynamic_scaled(x2d)
     bias_bf16 = None
     if bias is not None:

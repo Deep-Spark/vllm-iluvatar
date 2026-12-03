@@ -336,13 +336,22 @@ class IluWorker(Worker):
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
         )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
+        )
 
         super().reload_weights(*args, **kwargs)
-        refresh_model_decode_scales(self.get_model())
+        model = self.get_model()
+        if model is not None:
+            invalidate_fp8_weight_cache(model)
+            refresh_model_decode_scales(model)
 
     def finish_weight_update(self) -> None:
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
+        )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
         )
 
         super().finish_weight_update()
@@ -350,6 +359,7 @@ class IluWorker(Worker):
             self.get_draft_model() if self._weight_update_is_draft else self.get_model()
         )
         if model is not None:
+            invalidate_fp8_weight_cache(model)
             refresh_model_decode_scales(model)
 
     @contextmanager

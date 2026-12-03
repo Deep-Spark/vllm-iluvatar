@@ -792,14 +792,17 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         gemm1_info = getattr(self, "gemm1_info", None)
         return (
             gemm1_info is not None
-            and self.gemm_format == "TN"
-            and self.version == 2
+            and self.gemm_format in ("TN", "NN")
             and self.group_size == -1
             and self.weight_symmetric
             and not self.static_input_scales
             and gemm1_info.get_k() == gemm1_info.get_pad_k()
             and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
             and is_ivcore11()
+            # Use the group-wide expert count for the TN single-expert limit.
+            and (
+                self.gemm_format == "NN" or self.moe.num_experts >= 2 * self.moe.ep_size
+            )
         )
 
     def apply(
@@ -1139,7 +1142,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         packed = isinstance(x, tuple)
         if packed:
             if len(x) != 3:
-                raise ValueError("Invalid packed INT8 input for TN W4A8 Prefill")
+                raise ValueError("Invalid packed INT8 input for W4A8 Prefill")
             x, hidden_size, dtype = x
             if (
                 run_decode
@@ -1156,9 +1159,13 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 or x.shape[1] % 16 != 0
                 or dtype != torch.bfloat16
             ):
-                raise ValueError("Invalid packed INT8 input for TN W4A8 Prefill")
+                raise ValueError(
+                    f"Invalid packed INT8 input for {self.gemm_format} W4A8 Prefill"
+                )
             logger.info_once(
-                "Packed INT8 Prefill active for compressed-tensors W4A8 TN v2"
+                "Packed INT8 Prefill active for compressed-tensors W4A8 %s v%d",
+                self.gemm_format,
+                self.version,
             )
         else:
             hidden_size = x.shape[1]

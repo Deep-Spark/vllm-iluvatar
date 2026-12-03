@@ -156,6 +156,17 @@ class MoEComputeBindingMixin:
     def supports_eplb(self):
         return False
 
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        if self._compute is None or not self._compute.supports_packed_int8_prefill:
+            return False
+        # Use the group-wide expert count for the TN single-expert limit so
+        # every EP rank makes the same collective decision.
+        return (
+            self._compute.selection.layout == "NN"
+            or self.moe.num_experts >= 2 * self.moe.ep_size
+        )
+
     def _select_compute(self):
         if self.selection is None:
             from vllm_iluvatar.config.ilu_compute import (

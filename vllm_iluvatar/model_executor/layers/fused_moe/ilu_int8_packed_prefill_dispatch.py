@@ -2,7 +2,7 @@
 """End-to-end routed-expert execution for eager Prefill/Mixed packed INT8 dispatch.
 
 Covers eager Prefill and Prefill/Decode mixed batches
-(``dp_metadata.all_ranks_decode_only is False``) on ivcore11 with W4A8 v2
+(``dp_metadata.all_ranks_decode_only is False``) on ivcore11 with W4A8 v1/v2
 experts: local routing, dynamic INT8 quantization matching
 the expert baseline, 512-byte rank-aligned DP packet gather, metadata unpack,
 and routed expert execution through ``RoutedExperts.forward_modular``.

@@ -35,8 +35,23 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispa
     pack_routed_rows,
     unpack_routed_metadata,
 )
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+    IluFp8MoEMethod,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
     IluMxfp4MoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.nvfp4_moe import (
+    IluModelOptNvFp4MoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.mxfp8.moe import (
+    IluMxFp8MoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.native.moe import (
+    IluNativeToW4A8MoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    MoEComputeBindingMixin,
 )
 
 
@@ -903,16 +918,24 @@ def test_maybe_run_packed_prefill_high_fill_ragged_uses_allgather_no_ragged_log(
 
 
 # ---------------------------------------------------------------------------
-# IxInferW4A8Backend & IluMxfp4MoEMethod contracts
+# IxInferW4A8Backend and shared online MoE Method contracts
 # ---------------------------------------------------------------------------
 
 
-def _make_backend(cls, arch: str, layout: str, *, w13_k_padded=None):
+def _make_backend(
+    cls,
+    arch: str,
+    layout: str,
+    *,
+    w13_k_padded=None,
+    local_num_experts: int = 2,
+    global_num_experts: int = 4,
+):
     config = MoEComputeConfig(
         hidden=256,
         intermediate=256,
-        local_num_experts=2,
-        global_num_experts=4,
+        local_num_experts=local_num_experts,
+        global_num_experts=global_num_experts,
         ep_rank=0,
         activation="silu",
         limit=7.0,
@@ -922,10 +945,17 @@ def _make_backend(cls, arch: str, layout: str, *, w13_k_padded=None):
     return cls(config, selection)
 
 
-def test_backend_and_mxfp4_method_capability_flags():
+def test_backend_packed_prefill_capability_flags():
     nn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN")
     padded_nn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN", w13_k_padded=320)
     tn_v2_11 = _make_backend(IxInferW4A8Backend, "ivcore11", "TN")
+    tn_v2_single_local = _make_backend(
+        IxInferW4A8Backend,
+        "ivcore11",
+        "TN",
+        local_num_experts=1,
+        global_num_experts=4,
+    )
     tn_v2_30 = _make_backend(IxInferW4A8Backend, "ivcore30", "TN")
     nn_v1 = _make_backend(IxInferW4A8NNV1Backend, "ivcore11", "NN")
     ixmm = _make_backend(IxMMW4A8Backend, "ivcore11", "NN")
@@ -933,31 +963,68 @@ def test_backend_and_mxfp4_method_capability_flags():
     assert nn_v2.supports_packed_int8_prefill is True
     assert nn_v2.supports_prequantized_int8 is False
     assert padded_nn_v2.supports_packed_int8_prefill is False
-    assert tn_v2_11.supports_packed_int8_prefill is False
+    assert tn_v2_11.supports_packed_int8_prefill is True
+    assert tn_v2_single_local.supports_packed_int8_prefill is False
     assert tn_v2_30.supports_packed_int8_prefill is False
-    assert nn_v1.supports_packed_int8_prefill is False
+    assert nn_v1.supports_packed_int8_prefill is True
     assert ixmm.supports_packed_int8_prefill is False
     assert ixmm.supports_prequantized_int8 is True
 
+
+@pytest.mark.parametrize(("layout", "expected"), [("TN", False), ("NN", True)])
+@pytest.mark.parametrize(("ep_rank", "local_experts"), [(0, 2), (1, 1)])
+def test_single_expert_on_peer_capability_by_layout(
+    layout, expected, ep_rank, local_experts
+):
     method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    method.selection = MoEComputeSelection("ixinfer_w4a8", layout, "ivcore11")
+    moe_config = SimpleNamespace(
+        hidden_dim=256,
+        intermediate_size_per_partition=256,
+        intermediate_size_per_partition_unpadded=256,
+        ep_rank=ep_rank,
+        ep_size=2,
+        num_experts=3,
+    )
+    method.moe = moe_config
+    layer = SimpleNamespace(
+        moe_config=moe_config,
+        local_num_experts=local_experts,
+        global_num_experts=3,
+        activation="silu",
+        apply_router_weight_on_input=False,
+    )
+    method._compute = IxInferW4A8Backend(
+        method._compute_config(layer), method.selection
+    )
+    assert method.supports_packed_int8_prefill is expected
+    if layout == "TN" and local_experts >= 2:
+        moe_config.num_experts = 4
+        assert method.supports_packed_int8_prefill is True
+
+
+@pytest.mark.parametrize(
+    "method_cls",
+    [
+        IluMxfp4MoEMethod,
+        IluFp8MoEMethod,
+        IluMxFp8MoEMethod,
+        IluModelOptNvFp4MoEMethod,
+        IluNativeToW4A8MoEMethod,
+    ],
+)
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
+def test_shared_method_apply_packed_tuple_protocol(method_cls, output_dtype):
+    method = method_cls.__new__(method_cls)
     method._compute = None
     assert method.supports_packed_int8_prefill is False
-    method._compute = nn_v2
-    assert method.supports_packed_int8_prefill is True
-    method._compute = nn_v1
-    assert method.supports_packed_int8_prefill is False
-
-
-@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16])
-def test_mxfp4_method_apply_packed_tuple_protocol(output_dtype):
-    method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
-    method.selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
     method._runtime_weights = object()
 
     captured = {}
 
     class StubCompute:
         hidden = 256
+        selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
         supports_packed_int8_prefill = True
         supports_prequantized_int8 = False
         supports_prequantized_fp8 = False
@@ -978,6 +1045,7 @@ def test_mxfp4_method_apply_packed_tuple_protocol(output_dtype):
             return kw["output"]
 
     method._compute = StubCompute()
+    assert method.supports_packed_int8_prefill is True
     layer = SimpleNamespace(expert_map=None)
     packet = torch.zeros((4, 288), dtype=torch.int8)
     weights = torch.ones((4, 6), dtype=torch.float32)
@@ -991,10 +1059,12 @@ def test_mxfp4_method_apply_packed_tuple_protocol(output_dtype):
     assert kw["quantized_input"] == (packet, 256)
     assert kw["output"] is out
 
+    method._compute.supports_packed_int8_prefill = False
+    assert method.supports_packed_int8_prefill is False
 
-def test_mxfp4_method_apply_rejects_invalid_packed_inputs():
-    method = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
-    method.selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
+
+def test_shared_method_apply_rejects_invalid_packed_inputs():
+    method = MoEComputeBindingMixin()
     method._runtime_weights = object()
     method._compute = SimpleNamespace(
         hidden=256,
@@ -1047,17 +1117,24 @@ def test_mxfp4_method_apply_rejects_invalid_packed_inputs():
         )
 
 
-def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
-    backend = _make_backend(IxInferW4A8Backend, "ivcore11", "NN")
-    nn_v1 = _make_backend(IxInferW4A8NNV1Backend, "ivcore11", "NN")
-    weights = SimpleNamespace(
-        w13_weight=torch.zeros((2, 256, 256), dtype=torch.int8),
-        w13_weight_scale=torch.ones((2, 1, 512), dtype=torch.float32),
-        w2_weight=torch.zeros((2, 256, 128), dtype=torch.int8),
-        w2_weight_scale=torch.ones((2, 1, 256), dtype=torch.float32),
+def _make_stub_weights(backend):
+    w13_shape, w13_scale_shape = backend.weight_spec.shapes(2, 512, 256)
+    w2_shape, w2_scale_shape = backend.weight_spec.shapes(2, 256, 256)
+    return SimpleNamespace(
+        w13_weight=torch.zeros(w13_shape, dtype=torch.int8),
+        w13_weight_scale=torch.ones(w13_scale_shape, dtype=torch.float32),
+        w2_weight=torch.zeros(w2_shape, dtype=torch.int8),
+        w2_weight_scale=torch.ones(w2_scale_shape, dtype=torch.float32),
     )
 
-    # Invalid backend / invalid packed inputs / missing output.
+
+@pytest.mark.parametrize("backend_cls", [IxInferW4A8NNV1Backend, IxInferW4A8Backend])
+def test_ixinfer_w4a8_run_standard_packed_validation_and_empty(
+    monkeypatch, backend_cls
+):
+    backend = _make_backend(backend_cls, "ivcore11", "NN")
+    weights = _make_stub_weights(backend)
+
     packet = torch.zeros((4, 288), dtype=torch.int8)
     topk_w = torch.ones((4, 2), dtype=torch.float32)
     topk_ids = torch.zeros((4, 2), dtype=torch.int32)
@@ -1066,8 +1143,9 @@ def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
         packet.device
     )
 
-    with pytest.raises(ValueError):
-        nn_v1.run_standard(
+    unsupported = _make_backend(backend_cls, "ivcore11", "NN", w13_k_padded=320)
+    with pytest.raises(ValueError, match="does not support packed INT8 prefill"):
+        unsupported.run_standard(
             packet,
             weights,
             topk_w,
@@ -1192,7 +1270,33 @@ def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
     assert res_zero.dtype == torch.bfloat16
     assert torch.count_nonzero(res_zero) == 0
 
-    # Happy path: verifies moe_expand_input_ep and full run_standard wiring.
+
+@pytest.mark.parametrize(
+    ("backend_cls", "layout", "gemm_format", "version"),
+    [
+        (IxInferW4A8NNV1Backend, "NN", 0, 1),
+        (IxInferW4A8Backend, "NN", 0, 2),
+        (IxInferW4A8Backend, "TN", 2, 2),
+    ],
+)
+def test_ixinfer_w4a8_run_standard_packed_gemm_forwarding(
+    monkeypatch, backend_cls, layout, gemm_format, version
+):
+    backend = _make_backend(backend_cls, "ivcore11", layout)
+    weights = _make_stub_weights(backend)
+    packet = torch.zeros((4, 288), dtype=torch.int8)
+    topk_w = torch.ones((4, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    out_buf = torch.empty((4, 256), dtype=torch.bfloat16)
+    ws = backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        packet.device
+    )
+    prefill_ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=False),
+        attn_metadata=None,
+    )
+    monkeypatch.setattr(ixinfer_mod, "get_forward_context", lambda: prefill_ctx)
+
     recorded = {}
     monkeypatch.setattr(
         ixinfer_mod.ops,
@@ -1210,23 +1314,20 @@ def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
         "moe_expand_input_ep",
         lambda **kw: recorded.setdefault("expand", kw),
     )
-    monkeypatch.setattr(
-        backend,
-        "gemm",
-        lambda w, q, s, prefix, counts, dtype, **kw: (
-            recorded.setdefault(f"gemm_{prefix}", (q.shape, s.shape, dtype, kw)),
+    gemm = MagicMock(
+        side_effect=lambda **kw: (
             kw["output"]
-            if kw.get("output") is not None
-            else torch.zeros((q.shape[0], 512), dtype=dtype),
-        )[1],
+            if kw["output"] is not None
+            else torch.zeros((8, 512), dtype=kw["output_dtype"])
+        )
     )
+    monkeypatch.setattr(ixinfer_mod.ops, "moe_w4a8_group_gemm", gemm)
+    w2_input = torch.zeros((8, 256), dtype=torch.int8)
+    w2_scales = torch.ones(8, dtype=torch.float32)
     monkeypatch.setattr(
         ixinfer_mod.ops,
         "swiglu_limit_dynamic_scaled_int8",
-        lambda **kw: (
-            torch.zeros((8, 256), dtype=torch.int8),
-            torch.ones(8, dtype=torch.float32),
-        ),
+        lambda **kw: (w2_input, w2_scales),
     )
     monkeypatch.setattr(
         ixinfer_mod.ops,
@@ -1247,6 +1348,17 @@ def test_ixinfer_w4a8_run_standard_packed_paths_and_errors(monkeypatch):
     assert recorded["expand"]["hidden_states"] is packet
     assert recorded["expand"]["packed_scale_offset"] == 256
     assert recorded["expand"]["expand_tokens"] == 8
-    assert recorded["gemm_w13"][2] == torch.bfloat16
-    assert recorded["gemm_w2"][2] == torch.bfloat16
+    w13, w2 = (call.kwargs for call in gemm.call_args_list)
+    assert w13["input"] is recorded["expand"]["output"]
+    assert w13["i_scales"] is recorded["expand"]["output_scale"]
+    assert w2["input"] is w2_input and w2["i_scales"] is w2_scales
+    assert w13["weight"] is weights.w13_weight and w2["weight"] is weights.w2_weight
+    assert w13["w_scales"] is weights.w13_weight_scale
+    assert w2["w_scales"] is weights.w2_weight_scale
+    for args in (w13, w2):
+        assert args["format"] == gemm_format
+        assert args["version"] == version
+        assert args.get("enable_cuda_graph", False) is False
+        assert args["group_size"] == -1
+        assert args["output_dtype"] == torch.bfloat16
     assert recorded["reduce"]["output"] is out_buf

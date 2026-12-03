@@ -536,9 +536,12 @@ class IluNixlIoActorMixin:
             return
 
         def request_ready(f: Future[Any], entry=(req_id, meta)):
+            if getattr(meta, "_ilu_expired", False):
+                return
             try:
                 f.result()
-                self._ready_requests.put(entry)
+                if not getattr(meta, "_ilu_expired", False):
+                    self._ready_requests.put(entry)
             except Exception as e:
                 self._log_failure(
                     failure_type="handshake_failed",
@@ -546,21 +549,38 @@ class IluNixlIoActorMixin:
                     error=e,
                     meta=meta,
                 )
-                self._handle_failed_transfer(req_id, None)
+                if getattr(meta, "awaiting_kvs", False) or any(
+                    getattr(meta, "local_block_ids", ()) or ()
+                ):
+                    self._handle_failed_transfer(req_id, None)
 
         fut.add_done_callback(request_ready)
 
-    def _pop_done_transfers(self, transfers: dict[str, list[int]]) -> set[str]:
+    def _recv_req_marked_expired(self, req_id: str) -> bool:
+        recv_failures = getattr(self, "_recv_failures", None)
+        if isinstance(recv_failures, set) and req_id in recv_failures:
+            return True
+        meta = getattr(self, "_recving_metadata", {}).get(req_id)
+        return bool(getattr(meta, "_ilu_expired", False))
+
+    def _pop_done_transfers(
+        self, transfers: dict[str, list[int]]
+    ) -> tuple[set[str], set[str]]:
+        """Poll transfers; match upstream ``(done_req_ids, failed_req_ids)`` contract."""
         done_req_ids: set[str] = set()
+        failed_req_ids: set[str] = set()
         handle_info_map = getattr(self, "_handle_remote_info", None)
         for req_id, handles in list(transfers.items()):
             in_progress: list[int] = []
+            marked_expired = self._recv_req_marked_expired(req_id)
             for handle in handles:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
-                        if hasattr(self, "xfer_stats"):
+                        # Timed-out reads still settle via normal poll, but must
+                        # not be counted as healthy transfers.
+                        if hasattr(self, "xfer_stats") and not marked_expired:
                             self.xfer_stats.record_transfer(res)
                         self.nixl_wrapper.release_xfer_handle(handle)
                         h_info = (
@@ -568,6 +588,12 @@ class IluNixlIoActorMixin:
                             if isinstance(handle_info_map, dict)
                             else None
                         )
+                        if (
+                            marked_expired
+                            and h_info is not None
+                            and hasattr(self, "_notify_remote_read_failed")
+                        ):
+                            self._notify_remote_read_failed(*h_info)
                         self._on_handle_settled_for_session(
                             handle, h_info[0] if h_info is not None else None
                         )
@@ -589,6 +615,7 @@ class IluNixlIoActorMixin:
                         if h_info is not None:
                             self._notify_remote_read_failed(*h_info)
                             self._on_handle_settled_for_session(handle, h_info[0])
+                        failed_req_ids.add(req_id)
                         self._handle_failed_transfer(req_id, handle)
                 except Exception as e:
                     self._log_failure(
@@ -605,6 +632,7 @@ class IluNixlIoActorMixin:
                     if h_info is not None:
                         self._notify_remote_read_failed(*h_info)
                         self._on_handle_settled_for_session(handle, h_info[0])
+                    failed_req_ids.add(req_id)
                     self._handle_failed_transfer(req_id, handle)
 
             if not in_progress:
@@ -612,7 +640,7 @@ class IluNixlIoActorMixin:
                 del transfers[req_id]
             else:
                 transfers[req_id] = in_progress
-        return done_req_ids
+        return done_req_ids, failed_req_ids
 
     def _flush_pending_heartbeats_for_engine(self, engine_id: str) -> None:
         pending_map = getattr(self, "_pending_heartbeats_by_engine", None)
@@ -691,6 +719,154 @@ class IluNixlIoActorMixin:
             self._io_thread_started = True
             t.start()
 
+    def _get_recv_timeout(self) -> float:
+        timeout = getattr(self, "_recv_timeout", None)
+        if timeout is not None:
+            return float(timeout)
+        cfg = getattr(self, "kv_transfer_config", None)
+        get_extra = getattr(cfg, "get_from_extra_config", None)
+        if callable(get_extra):
+            decoder_ttl = float(get_extra("decoder_kv_blocks_ttl", 480))
+            return float(
+                get_extra(
+                    "recv_timeout",
+                    get_extra("pull_recv_timeout", decoder_ttl),
+                )
+            )
+        return 480.0
+
+    def _arm_recv_deadline(self, req_id: str, now: float | None = None) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        if not isinstance(recv_deadlines, dict):
+            recv_deadlines = {}
+            self._recv_deadlines = recv_deadlines
+        ts = time.perf_counter() if now is None else now
+        recv_deadlines.setdefault(req_id, ts + self._get_recv_timeout())
+
+    def _clear_recv_deadline(self, req_id: str) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        if isinstance(recv_deadlines, dict):
+            recv_deadlines.pop(req_id, None)
+
+    def _drop_pending_recv_handshake(self, req_id: str, engine_id: str | None) -> None:
+        if not engine_id:
+            return
+        pending_by_engine = getattr(self, "_io_pending_reqs_by_engine", None)
+        if not isinstance(pending_by_engine, dict):
+            return
+        entries = pending_by_engine.get(engine_id)
+        if not entries:
+            return
+        remaining = [(rid, m) for rid, m in entries if rid != req_id]
+        if remaining:
+            pending_by_engine[engine_id] = remaining
+        else:
+            pending_by_engine.pop(engine_id, None)
+
+    def _mark_expired_recv_blocks_invalid(self, meta: Any) -> None:
+        """Mark single-group non-HMA local blocks invalid once DMA has settled."""
+        invalid_queue = getattr(self, "_invalid_block_ids", None)
+        num_kv_groups = len(
+            getattr(getattr(self, "kv_cache_config", None), "kv_cache_groups", ())
+        )
+        local_block_ids = getattr(meta, "local_block_ids", ()) or ()
+        if (
+            invalid_queue is not None
+            and not getattr(self, "_is_hma_required", False)
+            and num_kv_groups <= 1
+            and local_block_ids
+            and local_block_ids[0]
+        ):
+            invalid_queue.put(set(local_block_ids[0]))
+
+    def _expire_one_recv_req(
+        self,
+        req_id: str,
+        meta: Any,
+        done_recving: set[str],
+        failed_recv_reqs: set[str],
+    ) -> None:
+        """Mark a timed-out recv as failed; defer handle release to normal poll.
+
+        Like push, in-flight handles stay in ``_recving_transfers`` and are
+        settled by ``_pop_done_transfers``. Failure is remembered in
+        ``_recv_failures`` / ``_ilu_expired`` so completion still reports
+        ``failed_recving`` instead of a healthy recv.
+        """
+        already_expired = bool(getattr(meta, "_ilu_expired", False))
+        with suppress(Exception):
+            meta._ilu_expired = True
+        remote = getattr(meta, "remote", None)
+        remote_engine_id = getattr(remote, "engine_id", None)
+        self._drop_pending_recv_handshake(req_id, remote_engine_id)
+
+        recv_failures = getattr(self, "_recv_failures", None)
+        if not isinstance(recv_failures, set):
+            recv_failures = set()
+            self._recv_failures = recv_failures
+        recv_failures.add(req_id)
+
+        if not already_expired:
+            stats = getattr(self, "xfer_stats", None)
+            if stats is not None and hasattr(stats, "record_kv_expired_req"):
+                stats.record_kv_expired_req()
+            logger.warning(
+                "Pull receive for request %s timed out; marking as failed_recving.",
+                req_id,
+            )
+
+        transfers = getattr(self, "_recving_transfers", None)
+        if isinstance(transfers, dict) and transfers.get(req_id):
+            # Outstanding DMA: wait for _pop_done_transfers; do not force-release
+            # or invalidate local blocks while the NIC may still write to them.
+            return
+
+        recv_failures.discard(req_id)
+        self._mark_expired_recv_blocks_invalid(meta)
+        failed_recv_reqs.add(req_id)
+        done_recving.add(req_id)
+
+    def _reap_expired_recv_reqs(
+        self,
+        now: float,
+        done_recving: set[str],
+        failed_recv_reqs: set[str],
+    ) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        if not isinstance(recv_deadlines, dict) or not recv_deadlines:
+            return
+        recv_metadata = getattr(self, "_recving_metadata", {})
+        for req_id in tuple(recv_deadlines):
+            if req_id in done_recving or req_id not in recv_metadata:
+                recv_deadlines.pop(req_id, None)
+        expired = [
+            req_id for req_id, expires in list(recv_deadlines.items()) if now >= expires
+        ]
+        for req_id in expired:
+            recv_deadlines.pop(req_id, None)
+            meta = recv_metadata.get(req_id)
+            if meta is None or req_id in done_recving or req_id in failed_recv_reqs:
+                continue
+            self._expire_one_recv_req(req_id, meta, done_recving, failed_recv_reqs)
+
+    def _reap_expired_recv_reqs_main(self, results: Any, now: float) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        if not isinstance(recv_deadlines, dict) or not recv_deadlines:
+            return
+        for req_id in results.finished_recving:
+            recv_deadlines.pop(req_id, None)
+        for req_id in results.failed_recving:
+            recv_deadlines.pop(req_id, None)
+        expired_done: set[str] = set()
+        expired_failed: set[str] = set()
+        self._reap_expired_recv_reqs(now, expired_done, expired_failed)
+        if expired_failed:
+            recv_metadata = getattr(self, "_recving_metadata", {})
+            for req_id in expired_done:
+                recv_metadata.pop(req_id, None)
+            results.finished_recving.update(expired_done)
+            results.failed_recving.update(expired_failed)
+
     def start_load_kv(self, metadata) -> None:
         if not getattr(self, "_io_thread_enabled", False):
             lease_starts = getattr(self, "_send_lease_started_at", None)
@@ -699,15 +875,20 @@ class IluNixlIoActorMixin:
                 self._send_lease_started_at = lease_starts
             for req_id in metadata.reqs_not_processed:
                 lease_starts.pop(req_id, None)
+            now_local = time.perf_counter()
             if metadata.reqs_to_send:
-                now_local = time.perf_counter()
                 for req_id in metadata.reqs_to_send:
                     if (
                         req_id in self._reqs_to_process
                         or req_id in metadata.reqs_in_batch
                     ):
                         lease_starts.setdefault(req_id, now_local)
-            return super().start_load_kv(metadata)
+            recv_req_ids = list(metadata.reqs_to_recv) if metadata.reqs_to_recv else []
+            ret = super().start_load_kv(metadata)
+            for req_id in recv_req_ids:
+                if req_id in self._recving_metadata:
+                    self._arm_recv_deadline(req_id, now_local)
+            return ret
         self._ensure_io_thread_started()
         arrival_local = time.perf_counter()
         self._io_inbox.put(("step", metadata, arrival_local))
@@ -724,7 +905,9 @@ class IluNixlIoActorMixin:
             )
             assert meta.remote is not None
             remote_engine_id = meta.remote.engine_id
-            self._recving_metadata[req_id] = meta
+            if getattr(meta, "awaiting_kvs", False) or any(meta.local_block_ids):
+                self._recving_metadata[req_id] = meta
+                self._arm_recv_deadline(req_id, arrival_local)
 
             if remote_engine_id not in self._remote_agents:
                 fut = self._ensure_handshake_on_io(
@@ -912,7 +1095,11 @@ class IluNixlIoActorMixin:
                     error=e,
                     meta=req_meta,
                 )
-                self._handle_failed_transfer(req_id, None)
+                if req_id in self._recving_metadata or (
+                    getattr(req_meta, "awaiting_kvs", False)
+                    or any(getattr(req_meta, "local_block_ids", ()) or ())
+                ):
+                    self._handle_failed_transfer(req_id, None)
 
     def _io_send_heartbeats(self, metadata) -> None:
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
@@ -952,7 +1139,14 @@ class IluNixlIoActorMixin:
             return False
 
         done_sending = self._get_new_notifs()
-        done_recving = self._pop_done_transfers(self._recving_transfers)
+        done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
+        recv_failures_set = getattr(self, "_recv_failures", None)
+        if newly_failed:
+            if isinstance(recv_failures_set, set):
+                recv_failures_set.update(newly_failed)
+            else:
+                self._recv_failures = set(newly_failed)
+                recv_failures_set = self._recv_failures
 
         failed_recv_reqs: set[str] = set()
         while not self._failed_recv_reqs.empty():
@@ -960,20 +1154,28 @@ class IluNixlIoActorMixin:
                 failed_recv_reqs.add(self._failed_recv_reqs.get_nowait())
             except queue.Empty:
                 break
-        recv_failures_set = getattr(self, "_recv_failures", None)
         if isinstance(recv_failures_set, set) and recv_failures_set:
-            failed_recv_reqs.update(recv_failures_set)
-            recv_failures_set.clear()
+            for req_id in tuple(recv_failures_set):
+                if req_id not in self._recving_metadata:
+                    recv_failures_set.remove(req_id)
+                elif req_id not in self._recving_transfers:
+                    recv_failures_set.remove(req_id)
+                    meta = self._recving_metadata.get(req_id)
+                    if meta is not None and getattr(meta, "_ilu_expired", False):
+                        self._mark_expired_recv_blocks_invalid(meta)
+                    failed_recv_reqs.add(req_id)
+
+        now = time.perf_counter()
+        self._reap_expired_recv_reqs(now, done_recving, failed_recv_reqs)
 
         done_recving.update(failed_recv_reqs)
 
         recv_meta_batch: dict[str, Any] = {}
         for req_id in done_recving:
+            self._clear_recv_deadline(req_id)
             meta = self._recving_metadata.pop(req_id, None)
             if meta is not None:
                 recv_meta_batch[req_id] = meta
-
-        now = time.perf_counter()
         while self._reqs_to_send:
             req_id, expires = next(iter(self._reqs_to_send.items()))
             if now < expires:
@@ -1026,6 +1228,7 @@ class IluNixlIoActorMixin:
             or self._reqs_to_send
             or self._handshake_futures
             or getattr(self, "_draining_sessions", None)
+            or getattr(self, "_recv_deadlines", None)
         )
 
     def _run_io_loop(self) -> None:

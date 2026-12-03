@@ -147,6 +147,16 @@ class IluNixlWorkerMixin(
         self._consumer_disconnect_grace = float(
             30.0 if get_extra is None else get_extra("consumer_disconnect_grace", 30.0)
         )
+        decoder_ttl = (
+            480 if get_extra is None else get_extra("decoder_kv_blocks_ttl", 480)
+        )
+        recv_timeout_raw = (
+            decoder_ttl
+            if get_extra is None
+            else get_extra("recv_timeout", get_extra("pull_recv_timeout", decoder_ttl))
+        )
+        self._recv_timeout: float = float(recv_timeout_raw)
+        self._recv_deadlines: dict[str, float] = {}
         io_thread_cfg = (
             True if get_extra is None else get_extra("enable_ilu_io_thread", True)
         )

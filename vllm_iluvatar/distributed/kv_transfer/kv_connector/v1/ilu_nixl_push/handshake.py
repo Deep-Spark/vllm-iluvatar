@@ -25,6 +25,7 @@ from vllm.utils.network_utils import make_zmq_path
 from ..ilu_nixl_common.dsv41 import validate_wire_format_tags, wire_dsv41_layout
 from ..ilu_nixl_common.semantic_pairing import pp_layer_range
 from ..ilu_nixl_common.types import encode_push_reg_wire
+from .lifecycle import RemoteEngineSession, RemoteSessionState
 from .metadata import (
     IluNixlPushAgentMetadata,
     IluNixlPushHandshakePayload,
@@ -46,6 +47,7 @@ class _HandshakeInstallTask:
     notif_agents_only: bool
     fetched_ranks: list[tuple[int, int, int, IluNixlPushAgentMetadata]]
     done_future: Future[dict[int, str]]
+    generation: int = 0
 
 
 class HandshakeMixin:
@@ -98,6 +100,15 @@ class HandshakeMixin:
             return
 
         remote_engine_id = reg_data["remote_engine_id"]
+        session_check = getattr(self, "_session_accepts_work", None)
+        if callable(session_check) and not session_check(remote_engine_id):
+            logger.warning(
+                "Dropping PUSH_REG for request %s: remote engine %s is disconnecting.",
+                req_id,
+                remote_engine_id,
+            )
+            self._failed_recv_reqs.put(req_id)
+            return
         remote_pp_size = int(reg_data.get("remote_pp_size", 1))
         remote_pp_split = reg_data.get("remote_pp_split", "") or ""
         fut = self._ensure_handshake(
@@ -180,6 +191,9 @@ class HandshakeMixin:
 
     def _writer_send_heartbeat(self, engine_id: str, hb_info: Any) -> None:
         if not hb_info.req_ids:
+            return
+        session_check = getattr(self, "_session_accepts_work", None)
+        if callable(session_check) and not session_check(engine_id):
             return
         if not self._is_tp_leader_for_remote(
             int(hb_info.tp_size), int(getattr(hb_info, "dcp_size", 1))
@@ -396,8 +410,34 @@ class HandshakeMixin:
         remote_pp_size: int,
         notif_agents_only: bool,
         fetched_ranks: list[tuple[int, int, int, IluNixlPushAgentMetadata]],
+        generation: int = 0,
     ) -> dict[int, str]:
         """Phase 2: register NIXL remote agents & prepped dlists (runs on writer when live)."""
+        if generation > 0:
+            sessions = getattr(self, "_remote_sessions", None)
+            session_lock = getattr(self, "_session_lock", None)
+            if isinstance(sessions, dict):
+                if session_lock is not None:
+                    with session_lock:
+                        cur = sessions.get(engine_id)
+                        stale = (
+                            cur is None
+                            or cur.generation != generation
+                            or not cur.accepts_work
+                        )
+                else:
+                    cur = sessions.get(engine_id)
+                    stale = (
+                        cur is None
+                        or cur.generation != generation
+                        or not cur.accepts_work
+                    )
+                if stale:
+                    raise RuntimeError(
+                        f"Aborted stale handshake install for engine {engine_id} "
+                        f"(generation={generation}); peer disconnected during handshake."
+                    )
+
         remote_rank_to_agent_name: dict[int, str] = {}
         for (
             remote_key,
@@ -430,6 +470,27 @@ class HandshakeMixin:
                 port,
                 notif_agents_only=notif_agents_only,
             )
+
+        sessions = getattr(self, "_remote_sessions", None)
+        session_lock = getattr(self, "_session_lock", None)
+        if isinstance(sessions, dict):
+            if session_lock is not None:
+                with session_lock:
+                    cur = sessions.get(engine_id)
+                    if (
+                        cur is not None
+                        and (generation == 0 or cur.generation == generation)
+                        and cur.accepts_work
+                    ):
+                        cur.activate()
+            else:
+                cur = sessions.get(engine_id)
+                if (
+                    cur is not None
+                    and (generation == 0 or cur.generation == generation)
+                    and cur.accepts_work
+                ):
+                    cur.activate()
         return remote_rank_to_agent_name
 
     def _nixl_handshake(
@@ -442,6 +503,7 @@ class HandshakeMixin:
         notif_agents_only: bool = False,
         *,
         remote_pp_split: str = "",
+        generation: int = 0,
     ) -> dict[int, str]:
         fetched = self._fetch_and_validate_handshake(
             host,
@@ -464,6 +526,7 @@ class HandshakeMixin:
                     notif_agents_only=notif_agents_only,
                     fetched_ranks=fetched,
                     done_future=done_fut,
+                    generation=generation,
                 )
             )
             self._push_writer_wake.set()
@@ -477,6 +540,7 @@ class HandshakeMixin:
             remote_pp_size=remote_pp_size,
             notif_agents_only=notif_agents_only,
             fetched_ranks=fetched,
+            generation=generation,
         )
 
     def _complete_handshake(
@@ -488,6 +552,7 @@ class HandshakeMixin:
         pp_size: int,
         pp_split: str,
         notif_agents_only: bool,
+        generation: int = 0,
     ) -> dict[int, str]:
         return self._nixl_handshake(
             host,
@@ -497,6 +562,7 @@ class HandshakeMixin:
             remote_pp_size=pp_size,
             remote_pp_split=pp_split,
             notif_agents_only=notif_agents_only,
+            generation=generation,
         )
 
     def _ensure_handshake(
@@ -510,11 +576,74 @@ class HandshakeMixin:
         notif_agents_only: bool = False,
     ):
         self._evict_stale_engines()
+        generation = 0
+        sessions = getattr(self, "_remote_sessions", None)
+        session_lock = getattr(self, "_session_lock", None)
+        if isinstance(sessions, dict):
+
+            def _acquire_session() -> tuple[int, RemoteEngineSession | None]:
+                cur = sessions.get(engine_id)
+                if cur is not None and cur.is_draining_or_stuck:
+                    return -1, cur
+                if cur is None or cur.state == RemoteSessionState.CLOSED:
+                    gens = getattr(self, "_engine_generations", None)
+                    if not isinstance(gens, dict):
+                        gens = {}
+                        self._engine_generations = gens
+                    gen = gens.get(engine_id, 0) + 1
+                    gens[engine_id] = gen
+                    role = getattr(self, "_session_role", "producer")
+                    cur = RemoteEngineSession(
+                        engine_id=engine_id,
+                        generation=gen,
+                        role=role,
+                    )
+                    sessions[engine_id] = cur
+                return cur.generation, cur
+
+            if session_lock is not None:
+                with session_lock:
+                    generation, cur_session = _acquire_session()
+            else:
+                generation, cur_session = _acquire_session()
+
+            if generation < 0 and cur_session is not None:
+                logger.warning(
+                    "Rejecting handshake for engine %s while generation %s is %s",
+                    engine_id,
+                    cur_session.generation,
+                    cur_session.state.name,
+                )
+                rejected_fut: Future[dict[int, str]] = Future()
+                rejected_fut.set_exception(
+                    RuntimeError(
+                        f"Remote engine {engine_id} generation "
+                        f"{cur_session.generation} is {cur_session.state.name}"
+                    )
+                )
+                return rejected_fut
+
         with self._handshake_lock:
             if engine_id in self._remote_agents:
+                if isinstance(sessions, dict):
+                    if session_lock is not None:
+                        with session_lock:
+                            cur = sessions.get(engine_id)
+                            if cur is not None and cur.accepts_work:
+                                cur.activate()
+                    else:
+                        cur = sessions.get(engine_id)
+                        if cur is not None and cur.accepts_work:
+                            cur.activate()
                 return None
             fut = self._handshake_futures.get(engine_id)
-            if fut is not None:
+            fut_gens = getattr(self, "_handshake_future_gens", None)
+            if not isinstance(fut_gens, dict):
+                fut_gens = {}
+                self._handshake_future_gens = fut_gens
+            if fut is not None and (
+                generation == 0 or fut_gens.get(engine_id) == generation
+            ):
                 return fut
             fut = self._handshake_initiation_executor.submit(
                 self._complete_handshake,
@@ -525,12 +654,16 @@ class HandshakeMixin:
                 pp_size,
                 pp_split,
                 notif_agents_only,
+                generation,
             )
             self._handshake_futures[engine_id] = fut
+            fut_gens[engine_id] = generation
 
             def done_callback(f, eid=engine_id):
                 with self._handshake_lock:
-                    self._handshake_futures.pop(eid, None)
+                    if self._handshake_futures.get(eid) is f:
+                        self._handshake_futures.pop(eid, None)
+                        fut_gens.pop(eid, None)
                 if (error := f.exception()) is not None:
                     self._log_failure(
                         failure_type="handshake_setup_failed",

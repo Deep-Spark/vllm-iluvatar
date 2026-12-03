@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Push scheduler with PP topology, Write-Once chunked-bulk, and hybrid Mamba split-cadence push."""
 
+import time
+
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
@@ -23,7 +25,7 @@ from ..ilu_nixl_common.fp8_hetero.wire_layout import (
 )
 from ..ilu_nixl_common.pool_directory import PoolDirectory
 from .base_scheduler import IluNixlPushBaseConnectorScheduler
-from .metadata import ChunkPushReqMeta
+from .metadata import ChunkPushReqMeta, resolve_push_registration_timeout
 from .proxy_registration import ProxyRegistrationMixin
 
 logger = init_logger(__name__)
@@ -197,6 +199,14 @@ class IluNixlPushConnectorScheduler(
                 "PD hardware heterogeneity must transfer through a host buffer"
             )
         self._pool_dir = PoolDirectory() if self._host_staging_producer else None
+        # Override upstream NixlPushConnectorScheduler's fallback to
+        # decoder_kv_blocks_ttl so only push_registration_timeout (default 480s)
+        # controls D-side registration timeout.
+        transfer_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        self._push_registration_timeout = resolve_push_registration_timeout(
+            transfer_cfg
+        )
+
         self._requantize_pending: dict[str, tuple[tuple[int, ...], ...]] = {}
         self._hit_prefix: dict[str, tuple[int, ...]] = {}
         self._init_proxy_registration()
@@ -258,6 +268,11 @@ class IluNixlPushConnectorScheduler(
             "remote_pp_size": int(params.get("pp_size", 1)),
             "remote_pp_split": params.get("pp_split", "") or "",
         }
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if not isinstance(staged_map, dict):
+            staged_map = {}
+            self._pending_reg_staged_at = staged_map
+        staged_map[request_id] = time.monotonic()
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
         prefix_state = getattr(self, "prefix_state", None)
@@ -303,6 +318,11 @@ class IluNixlPushConnectorScheduler(
         block_starts = self.compute_remote_block_starts(blocks)
         self._remote_block_starts[request.request_id] = block_starts
         pending["remote_block_starts"] = block_starts
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if not isinstance(staged_map, dict):
+            staged_map = {}
+            self._pending_reg_staged_at = staged_map
+        staged_map[request.request_id] = time.monotonic()
         logger.info(
             "[push] D staged PUSH_REG %s: external_tokens=%d "
             "local_block_groups=%s remote_block_starts=%s",
@@ -669,8 +689,30 @@ class IluNixlPushConnectorScheduler(
             self._chunk_candidates.pop(request_id, None)
             self._chunk_blocks.pop(request_id, None)
 
+    def update_connector_output(self, connector_output) -> None:
+        super().update_connector_output(connector_output)
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        for req_id in getattr(connector_output, "failed_recving", None) or ():
+            self._push_registration_deadlines.pop(req_id, None)
+            self._push_pending_registrations.pop(req_id, None)
+            if isinstance(staged_map, dict):
+                staged_map.pop(req_id, None)
+
     def build_connector_meta(self, scheduler_output):
+        prev_deadlines = set(self._push_registration_deadlines)
         meta = super().build_connector_meta(scheduler_output)
+        staged_map = getattr(self, "_pending_reg_staged_at", None)
+        if isinstance(staged_map, dict) and staged_map:
+            pending_regs = getattr(self, "_push_pending_registrations", None)
+            if isinstance(pending_regs, dict):
+                for req_id in list(staged_map):
+                    if req_id not in pending_regs:
+                        staged_map.pop(req_id, None)
+            else:
+                staged_map.clear()
+        expired_regs = prev_deadlines - set(self._push_registration_deadlines)
+        if expired_regs and hasattr(meta, "expired_recv_reqs"):
+            meta.expired_recv_reqs = tuple(sorted(expired_regs))
         if not self._chunk_candidates:
             return meta
 

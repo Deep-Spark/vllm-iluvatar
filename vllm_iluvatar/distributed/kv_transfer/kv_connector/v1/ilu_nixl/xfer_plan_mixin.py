@@ -1486,22 +1486,49 @@ class IluNixlXferPlanMixin:
                 exc_info=True,
             )
 
-    def _handle_failed_transfer(self, req_id: str, handle: int | None) -> None:
-        """P0-2: Mark ALL non-empty HMA local block groups invalid on READ failure."""
-        meta = getattr(self, "_recving_metadata", {}).get(req_id)
-        invalid_queue = getattr(self, "_invalid_block_ids", None)
-        if meta is not None and invalid_queue is not None:
-            dirty_blocks: set[int] = set()
-            for grp in getattr(meta, "local_block_ids", ()) or ():
-                if grp:
-                    dirty_blocks.update(int(b) for b in grp)
-            if dirty_blocks:
-                invalid_queue.put(dirty_blocks)
-        if hasattr(self, "_failed_recv_reqs"):
-            self._failed_recv_reqs.put(req_id)
-        if handle is not None and getattr(self, "nixl_wrapper", None) is not None:
-            self.nixl_wrapper.release_xfer_handle(handle)
-        self._record_stat_failed_transfer()
+    def _handle_failed_transfer(
+        self,
+        req_id: str,
+        handle: int | None,
+        failed_req_ids: set[str] | None = None,
+        record_failed_transfer: bool = True,
+    ) -> bool:
+        """Record a READ failure, matching both Ilu 2-arg and upstream 4-arg calls.
+
+        Upstream ``NixlBaseConnectorWorker.get_transfer_results()`` drains
+        ``_failed_recv_reqs`` and invokes ``_handle_failed_transfer(req_id,
+        None, self._recv_failures, record_failed_transfer=False)``. When
+        ``failed_req_ids`` is provided, record into that set without re-queuing
+        ``_failed_recv_reqs`` (which would loop forever).
+        """
+        if failed_req_ids is not None:
+            failed_req_ids.add(req_id)
+        else:
+            meta = getattr(self, "_recving_metadata", {}).get(req_id)
+            invalid_queue = getattr(self, "_invalid_block_ids", None)
+            if meta is not None and invalid_queue is not None:
+                dirty_blocks: set[int] = set()
+                for grp in getattr(meta, "local_block_ids", ()) or ():
+                    if grp:
+                        dirty_blocks.update(int(b) for b in grp)
+                if dirty_blocks:
+                    invalid_queue.put(dirty_blocks)
+            if hasattr(self, "_failed_recv_reqs"):
+                self._failed_recv_reqs.put(req_id)
+
+        if record_failed_transfer:
+            self._record_stat_failed_transfer()
+
+        if handle is None:
+            return True
+        if hasattr(self, "_try_release_xfer_handle"):
+            return bool(self._try_release_xfer_handle(req_id, handle))
+        if getattr(self, "nixl_wrapper", None) is not None:
+            try:
+                self.nixl_wrapper.release_xfer_handle(handle)
+            except Exception:
+                return False
+        return True
 
     def _compute_mamba_desc_ids_for_regions(
         self,
@@ -1615,6 +1642,8 @@ class IluNixlXferPlanMixin:
         )
 
     def _read_blocks_for_req(self, req_id: str, meta):
+        if getattr(meta, "_ilu_expired", False):
+            return
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
         if not self._is_heterogeneous_pp_engine(engine_id):

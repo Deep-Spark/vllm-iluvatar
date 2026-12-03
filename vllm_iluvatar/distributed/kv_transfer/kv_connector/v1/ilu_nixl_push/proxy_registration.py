@@ -87,7 +87,8 @@ class ProxyRegistrationMixin:
         self._proxy_writer: asyncio.StreamWriter | None = None
         self._proxy_server_addr: str = ""
         self._proxy_meta_cache: dict[str, dict[str, Any]] = {}
-        self._disconnected_peer_engines: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._proxy_meta_cache_lock = threading.Lock()
+        self._disconnected_peer_engines: queue.SimpleQueue[Any] = queue.SimpleQueue()
 
     def _stop_proxy_registration(self) -> None:
         stop = getattr(self, "_proxy_stop", None)
@@ -289,7 +290,13 @@ class ProxyRegistrationMixin:
 
     def _query_proxy_node_meta(self, engine_id: str) -> dict[str, Any] | None:
         """``GET_NODE_META_MSG`` for a peer engine, cached for the process."""
-        cached = getattr(self, "_proxy_meta_cache", {}).get(engine_id)
+        cache = getattr(self, "_proxy_meta_cache", {})
+        cache_lock = getattr(self, "_proxy_meta_cache_lock", None)
+        if cache_lock is not None:
+            with cache_lock:
+                cached = cache.get(engine_id)
+        else:
+            cached = cache.get(engine_id)
         if cached is not None:
             return cached
         addr = proxy_addr()
@@ -324,7 +331,11 @@ class ProxyRegistrationMixin:
             return None
         if not isinstance(meta, dict):
             return None
-        self._proxy_meta_cache[engine_id] = meta
+        if cache_lock is not None:
+            with cache_lock:
+                self._proxy_meta_cache[engine_id] = meta
+        else:
+            self._proxy_meta_cache[engine_id] = meta
         return meta
 
     def _fill_remote_topology_from_proxy(self, params: dict[str, Any]) -> None:

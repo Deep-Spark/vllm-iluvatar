@@ -36,6 +36,42 @@ if TYPE_CHECKING:
 # Preserve exact public type identity for msgspec serialization & external callers.
 IluNixlPushTransferRegion = SemanticTransferRegion
 
+# Single authoritative D-side registration / receive timeout configuration.
+DEFAULT_PUSH_REGISTRATION_TIMEOUT_S = 480.0
+PUSH_REGISTRATION_TIMEOUT_KEY = "push_registration_timeout"
+
+# Router / Worker teardown control-plane protocol constants (vllm-router v1).
+WORKER_CTRL_REGISTER_MSG = "worker_ctrl_register"
+WORKER_CTRL_REGISTERED_REPLY = b"worker_registered"
+TEARDOWN_COMPLETE_MSG = "teardown_complete"
+TEARDOWN_RESULT_OK = b"teardown_complete"
+TEARDOWN_RESULT_FAILED = b"teardown_failed"
+
+
+def resolve_push_registration_timeout(kv_transfer_config: Any) -> float:
+    """Resolve ``push_registration_timeout`` without legacy alias fallbacks.
+
+    Only ``push_registration_timeout`` is honoured; legacy ``recv_timeout`` and
+    ``decoder_kv_blocks_ttl`` are intentionally ignored so deployment scripts
+    have a single unambiguous knob (default: ``480.0`` seconds).
+    """
+    raw = None
+    get_extra = getattr(kv_transfer_config, "get_from_extra_config", None)
+    if callable(get_extra):
+        raw = get_extra(PUSH_REGISTRATION_TIMEOUT_KEY, None)
+    else:
+        extra_cfg = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+        if isinstance(extra_cfg, dict):
+            raw = extra_cfg.get(PUSH_REGISTRATION_TIMEOUT_KEY)
+    if raw is not None:
+        timeout = float(raw)
+        if timeout <= 0:
+            raise ValueError(
+                f"{PUSH_REGISTRATION_TIMEOUT_KEY} must be > 0, got {timeout}"
+            )
+        return timeout
+    return DEFAULT_PUSH_REGISTRATION_TIMEOUT_S
+
 
 @dataclass
 class PushObservabilityStats:
@@ -230,7 +266,10 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
     def __init__(self) -> None:
         super().__init__()
         self.reqs_to_send_chunked: dict[ReqId, ChunkPushReqMeta] = {}
-        self.disconnected_engines: tuple[str, ...] = ()
+        # ``(engine_id, teardown_id)`` pairs so workers can ignore stale
+        # disconnect metadata after a peer has already torn down / reconnected.
+        self.disconnected_engines: tuple[tuple[str, int], ...] = ()
+        self.expired_recv_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
 

@@ -2055,3 +2055,460 @@ def test_glm5_hetero_mamba_align_uses_kernel_pages_and_preserves_kpool_tail():
         )
         > 0
     )
+
+
+def test_ilu_nixl_io_thread_recv_timeout_reports_failed_recving(monkeypatch):
+    import queue
+    from collections import defaultdict
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.io_actor_mixin import (
+        IluNixlIoActorMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.metadata import (
+        ReqMeta,
+    )
+
+    class _DummyPullWorker(IluNixlIoActorMixin):
+        def _logical_to_kernel_block_ids(self, block_ids, ratio):
+            return block_ids
+
+        def _get_new_notifs(self):
+            return set()
+
+        def _pop_done_transfers(self, transfers):
+            # Settle only after expire marked — mirrors normal poll finishing DMA.
+            done = set()
+            for rid, handles in list(transfers.items()):
+                meta = self._recving_metadata.get(rid)
+                if not getattr(meta, "_ilu_expired", False):
+                    continue
+                for handle in list(handles):
+                    released_handles.append(handle)
+                    h_info = (
+                        self._handle_remote_info.pop(handle, None)
+                        if isinstance(self._handle_remote_info, dict)
+                        else None
+                    )
+                    if h_info is not None:
+                        self._notify_remote_read_failed(*h_info)
+                        self._on_handle_settled_for_session(handle, h_info[0])
+                del transfers[rid]
+                done.add(rid)
+            return done, set()
+
+        def _progress_draining_sessions(self, now):
+            return None
+
+        def _ensure_handshake_on_io(self, *args, **kwargs):
+            return object()
+
+        def _io_send_heartbeats(self, metadata):
+            return None
+
+        def _notify_remote_read_failed(self, *args):
+            notified.append(args)
+
+        def _on_handle_settled_for_session(self, handle, engine_id):
+            settled.append((handle, engine_id))
+
+        def _sync_device_after_mamba_recv(self, *args, **kwargs):
+            return None
+
+    notified = []
+    settled = []
+    released_handles = []
+    expired_recorded = []
+
+    w = _DummyPullWorker()
+    w.transfer_topo = object()
+    w._physical_blocks_per_logical_kv_block = 1
+    w._recving_metadata = {}
+    w._recving_transfers = {}
+    w._remote_agents = {}
+    w._io_pending_reqs_by_engine = defaultdict(list)
+    w._reqs_to_process = set()
+    w._reqs_to_send = {}
+    w._handshake_futures = {}
+    w._failed_recv_reqs = queue.Queue()
+    w._recv_failures = set()
+    w._invalid_block_ids = queue.Queue()
+    w._io_completion_outbox = queue.SimpleQueue()
+    w._recv_timeout = 1.0
+    w._recv_deadlines = {}
+    w._is_hma_required = True
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
+    w.use_host_buffer = False
+    w._handle_remote_info = {99: ("eng-p", "remote-req-1", 0)}
+    w.nixl_wrapper = SimpleNamespace()
+    w.xfer_stats = SimpleNamespace(
+        record_kv_expired_req=lambda: expired_recorded.append(1)
+    )
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import RemoteMeta
+
+    meta = IluNixlConnectorMetadata()
+    meta.reqs_to_recv["req-timeout"] = ReqMeta(
+        local_block_ids=([10, 11], [20]),
+        local_physical_block_ids=([10, 11], [20]),
+        remote=RemoteMeta(
+            block_ids=([1, 2], [3]),
+            engine_id="eng-p",
+            request_id="remote-req-1",
+            host="127.0.0.1",
+            port=5000,
+        ),
+        tp_size=1,
+        awaiting_kvs=True,
+    )
+    # Full local hit must NOT arm recv deadline or enter _recving_metadata.
+    meta.reqs_to_recv["req-full-hit"] = ReqMeta(
+        local_block_ids=(),
+        local_physical_block_ids=(),
+        tp_size=1,
+        remote=RemoteMeta(
+            block_ids=([1],),
+            engine_id="eng-p",
+            request_id="remote-hit",
+            host="127.0.0.1",
+            port=5000,
+        ),
+        awaiting_kvs=False,
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.io_actor_mixin.time.perf_counter",
+        lambda: clock[0],
+    )
+    w._io_process_step_metadata(meta, arrival_local=100.0)
+    assert "req-timeout" in w._recving_metadata
+    assert "req-full-hit" not in w._recving_metadata
+    assert "req-full-hit" not in w._recv_deadlines
+    assert len(w._io_pending_reqs_by_engine["eng-p"]) == 2
+
+    # Simulate active handle attached before expiry.
+    w._recving_transfers["req-timeout"] = [99]
+
+    # Before deadline: no completion.
+    assert w._io_progress_once() is True
+    assert w._io_completion_outbox.empty()
+
+    # After deadline: mark expired/failed but keep in-flight handle for poll settle.
+    clock[0] = 101.5
+    assert w._io_progress_once() is True
+    assert w._io_completion_outbox.empty()
+    assert "req-timeout" in w._recving_transfers
+    assert "req-timeout" in w._recv_failures
+    assert expired_recorded == [1]
+    assert [rid for rid, _ in w._io_pending_reqs_by_engine["eng-p"]] == ["req-full-hit"]
+
+    # Next poll settles the handle and reports failed_recving.
+    assert w._io_progress_once() is False
+    res = w._drain_io_transfer_results()
+    assert res.finished_recving == {"req-timeout"}
+    assert res.failed_recving == {"req-timeout"}
+    assert released_handles == [99]
+    assert notified == [("eng-p", "remote-req-1", 0)]
+    assert settled == [(99, "eng-p")]
+    assert "req-timeout" not in w._recving_metadata
+    assert "req-timeout" not in w._recv_deadlines
+    # Multi-group / HMA does not emit invalid_block_ids (avoids scheduler multi-group error).
+    assert w._invalid_block_ids.empty()
+
+
+def test_ilu_nixl_pull_worker_non_io_thread_preserves_failed_and_reaps_timeout(
+    monkeypatch,
+):
+    import queue
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+        NixlPullConnectorWorker,
+    )
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.metadata import (
+        ReqMeta,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_worker import (
+        IluNixlPullConnectorWorker,
+    )
+
+    def _fake_start_load_kv(self, metadata):
+        for rid, m in metadata.reqs_to_recv.items():
+            self._recving_metadata[rid] = m
+
+    def _fake_get_transfer_results(self):
+        return KVConnectorTransferResults(
+            finished_recving={"req-err"},
+            failed_recving={"req-err"},
+        )
+
+    monkeypatch.setattr(NixlPullConnectorWorker, "start_load_kv", _fake_start_load_kv)
+    monkeypatch.setattr(
+        NixlBaseConnectorWorker, "get_transfer_results", _fake_get_transfer_results
+    )
+
+    w = object.__new__(IluNixlPullConnectorWorker)
+    w._io_thread_started = False
+    w._io_thread_enabled = False
+    w._recving_metadata = {}
+    w._recving_transfers = {}
+    w._recv_timeout = 2.0
+    w._recv_deadlines = {}
+    w._send_lease_started_at = {}
+    w._reqs_to_process = set()
+    w._is_hma_required = False
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
+    w._invalid_block_ids = queue.Queue()
+    w.xfer_stats = SimpleNamespace(record_kv_expired_req=lambda: None)
+
+    clock = [10.0]
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.io_actor_mixin.time.perf_counter",
+        lambda: clock[0],
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_worker.time.perf_counter",
+        lambda: clock[0],
+    )
+
+    meta = IluNixlConnectorMetadata()
+    meta.reqs_to_recv["req-expire"] = ReqMeta(
+        local_block_ids=([7, 8],),
+        local_physical_block_ids=([7, 8],),
+        tp_size=1,
+        awaiting_kvs=True,
+    )
+    w.start_load_kv(meta)
+    assert w._recv_deadlines["req-expire"] == 12.0
+
+    clock[0] = 12.5
+    res = w.get_transfer_results()
+    assert res.finished_recving == {"req-err", "req-expire"}
+    assert res.failed_recving == {"req-err", "req-expire"}
+    assert w._invalid_block_ids.get_nowait() == {7, 8}
+    assert "req-expire" not in w._recving_metadata
+    assert "req-expire" not in w._recv_deadlines
+
+
+def test_ilu_nixl_expire_defers_inflight_handle_to_pop_done(monkeypatch):
+    """Timeout marks failure, but in-flight handles settle via ``_pop_done_transfers``."""
+    import queue
+    from collections import defaultdict
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import RemoteMeta
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.io_actor_mixin import (
+        IluNixlIoActorMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.metadata import (
+        ReqMeta,
+    )
+
+    xfer_state = {"77": "PROC"}
+    notified = []
+    recorded_transfers = []
+
+    class _DummyPullWorker(IluNixlIoActorMixin):
+        def _logical_to_kernel_block_ids(self, block_ids, ratio):
+            return block_ids
+
+        def _get_new_notifs(self):
+            return set()
+
+        def _progress_draining_sessions(self, now):
+            return None
+
+        def _ensure_handshake_on_io(self, *args, **kwargs):
+            return object()
+
+        def _io_send_heartbeats(self, metadata):
+            return None
+
+        def _notify_remote_read_failed(self, *args):
+            notified.append(args)
+
+        def _on_handle_settled_for_session(self, handle, engine_id):
+            return None
+
+        def _handle_failed_transfer(self, req_id, handle):
+            return None
+
+        def _sync_device_after_mamba_recv(self, *args, **kwargs):
+            return None
+
+    w = _DummyPullWorker()
+    w.transfer_topo = object()
+    w._physical_blocks_per_logical_kv_block = 1
+    w._recving_metadata = {}
+    w._recving_transfers = {}
+    w._remote_agents = {}
+    w._io_pending_reqs_by_engine = defaultdict(list)
+    w._reqs_to_process = set()
+    w._reqs_to_send = {}
+    w._handshake_futures = {}
+    w._failed_recv_reqs = queue.Queue()
+    w._recv_failures = set()
+    w._invalid_block_ids = queue.Queue()
+    w._io_completion_outbox = queue.SimpleQueue()
+    w._recv_timeout = 1.0
+    w._recv_deadlines = {}
+    w._is_hma_required = True
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
+    w.use_host_buffer = False
+    w._handle_remote_info = {77: ("eng-p", "remote-req", 0)}
+    w.nixl_wrapper = SimpleNamespace(
+        check_xfer_state=lambda h: xfer_state[str(h)],
+        get_xfer_telemetry=lambda h: {"bytes": 1},
+        release_xfer_handle=lambda h: None,
+    )
+    w.xfer_stats = SimpleNamespace(
+        record_kv_expired_req=lambda: None,
+        record_transfer=lambda res: recorded_transfers.append(res),
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(
+        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.io_actor_mixin.time.perf_counter",
+        lambda: clock[0],
+    )
+
+    meta = IluNixlConnectorMetadata()
+    meta.reqs_to_recv["req-defer"] = ReqMeta(
+        local_block_ids=([1],),
+        local_physical_block_ids=([1],),
+        remote=RemoteMeta(
+            block_ids=([1],),
+            engine_id="eng-p",
+            request_id="remote-req",
+            host="127.0.0.1",
+            port=5000,
+        ),
+        tp_size=1,
+        awaiting_kvs=True,
+    )
+    w._io_process_step_metadata(meta, arrival_local=100.0)
+    w._recving_transfers["req-defer"] = [77]
+
+    clock[0] = 101.5
+    assert w._io_progress_once() is True
+    assert w._io_completion_outbox.empty()
+    assert "req-defer" in w._recving_transfers
+    assert "req-defer" not in w._recv_deadlines
+    assert "req-defer" in w._recv_failures
+    assert getattr(w._recving_metadata["req-defer"], "_ilu_expired", False)
+
+    # DMA completes after timeout: settle via poll, still report failed_recving.
+    xfer_state["77"] = "DONE"
+    assert w._io_progress_once() is False
+    res = w._drain_io_transfer_results()
+    assert res.failed_recving == {"req-defer"}
+    assert res.finished_recving == {"req-defer"}
+    assert notified == [("eng-p", "remote-req", 0)]
+    assert recorded_transfers == []
+    assert "req-defer" not in w._recving_transfers
+
+
+def test_ilu_nixl_pull_worker_sync_real_parent_idle_and_failed_reqs():
+    """Call real parent ``get_transfer_results`` with zero in-flight & failed reqs."""
+    import queue
+    import threading
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.metadata import (
+        ReqMeta,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_worker import (
+        IluNixlPullConnectorWorker,
+    )
+
+    w = object.__new__(IluNixlPullConnectorWorker)
+    w._io_thread_started = False
+    w._io_thread_enabled = False
+    w.transfer_topo = object()
+    w.tp_rank = 0
+    w.use_host_buffer = False
+    w._is_hma_required = False
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
+    w._recving_transfers = {}
+    w._recving_metadata = {}
+    w._recv_failures = set()
+    w._failed_recv_reqs = queue.Queue()
+    w._replicated_pcp_done_sending = set()
+    w._pending_recv_notifs = {}
+    w._invalid_block_ids = queue.Queue()
+    w._recv_deadlines = {}
+    w._reqs_to_send = {}
+    w._send_lease_started_at = {}
+    w._handle_remote_info = {}
+    w._draining_sessions = {}
+    w._handshake_lock = threading.Lock()
+    w._handshake_futures = {}
+    w._remote_agents = {}
+    w._engine_by_address = {}
+    xfer_state = {"88": "PROC"}
+    w.nixl_wrapper = SimpleNamespace(
+        get_new_notifs=lambda: {},
+        check_xfer_state=lambda handle: xfer_state.get(str(handle), "PROC"),
+        get_xfer_telemetry=lambda handle: {"bytes": 1},
+        release_xfer_handle=lambda handle: None,
+    )
+    w._get_new_notifs = lambda: set()
+    w._progress_draining_sessions = lambda now: None
+    w._on_handle_settled_for_session = lambda handle, eid: None
+    w._notify_remote_read_failed = lambda *args: None
+    w._record_stat_failed_transfer = lambda: None
+    w.xfer_stats = SimpleNamespace(
+        record_kv_expired_req=lambda: None,
+        record_failed_transfer=lambda: None,
+        record_transfer=lambda res: None,
+    )
+
+    # 1. Idle sync poll through real NixlBaseConnectorWorker.get_transfer_results.
+    idle_res = w.get_transfer_results()
+    assert idle_res.finished_sending == set()
+    assert idle_res.finished_recving == set()
+    assert idle_res.failed_recving == set()
+
+    # 2. Background failure queued in _failed_recv_reqs invokes 4-arg
+    #    _handle_failed_transfer(..., record_failed_transfer=False) without
+    #    TypeError or infinite re-queue loop.
+    w._recving_metadata["req-bg-fail"] = ReqMeta(
+        local_block_ids=([11, 12],),
+        local_physical_block_ids=([11, 12],),
+        tp_size=1,
+        awaiting_kvs=True,
+    )
+    w._failed_recv_reqs.put("req-bg-fail")
+    fail_res = w.get_transfer_results()
+    assert fail_res.finished_recving == {"req-bg-fail"}
+    assert fail_res.failed_recving == {"req-bg-fail"}
+    assert w._invalid_block_ids.get_nowait() == {11, 12}
+    assert w._failed_recv_reqs.empty()
+    assert "req-bg-fail" not in w._recving_metadata
+
+    # 3. Timed-out req with in-flight DMA handle must NOT invalidate blocks
+    #    while PROC, and must invalidate once when DMA finishes.
+    w._recving_metadata["req-inflight-exp"] = ReqMeta(
+        local_block_ids=([21, 22],),
+        local_physical_block_ids=([21, 22],),
+        tp_size=1,
+        awaiting_kvs=True,
+    )
+    w._recving_transfers["req-inflight-exp"] = [88]
+    w._recv_deadlines["req-inflight-exp"] = 0.0
+    mid_res = w.get_transfer_results()
+    assert mid_res.failed_recving == set()
+    assert w._invalid_block_ids.empty()
+    assert "req-inflight-exp" in w._recv_failures
+
+    xfer_state["88"] = "DONE"
+    done_res = w.get_transfer_results()
+    assert done_res.finished_recving == {"req-inflight-exp"}
+    assert done_res.failed_recving == {"req-inflight-exp"}
+    assert w._invalid_block_ids.get_nowait() == {21, 22}
+    assert w._invalid_block_ids.empty()

@@ -24,15 +24,13 @@ class IluNixlPullConnectorWorker(IluNixlWorkerMixin, NixlPullConnectorWorker):
             KVConnectorTransferResults,
         )
 
+        now = time.perf_counter()
         if getattr(self, "_io_thread_enabled", False):
             results = KVConnectorTransferResults()
         else:
-            done_sending, done_recving = super().get_finished()
-            results = KVConnectorTransferResults(
-                finished_sending=done_sending,
-                finished_recving=done_recving,
-            )
-        now = time.perf_counter()
+            results = super().get_transfer_results()
+            if hasattr(self, "_reap_expired_recv_reqs_main"):
+                self._reap_expired_recv_reqs_main(results, now)
         if results.finished_sending:
             lease_starts = getattr(self, "_send_lease_started_at", None)
             stats = getattr(self, "xfer_stats", None)

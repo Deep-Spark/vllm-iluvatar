@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import queue
 import threading
@@ -11,8 +12,10 @@ import time
 from collections import defaultdict
 from typing import Any
 
+import msgspec
 import numpy as np
 import torch
+import zmq
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -36,6 +39,7 @@ from vllm.distributed.parallel_state import get_pp_group
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from ..ilu_nixl_common.dsv41 import (
@@ -53,6 +57,7 @@ from ..ilu_nixl_common.types import (
     format_push_notif,
     parse_push_notif,
 )
+from .base_scheduler import _parse_disconnect_payload
 from .base_worker import IluNixlPushWorkerMixin
 from .chunk_tracker import (
     _CHUNK_PROGRESS_PREFIX,
@@ -61,7 +66,11 @@ from .chunk_tracker import (
     request_id_match_keys,
 )
 from .handshake import HandshakeMixin, _HandshakeInstallTask
+from .lifecycle import RemoteEngineSession, RemoteSessionState, WorkerRole
 from .metadata import (
+    TEARDOWN_COMPLETE_MSG,
+    WORKER_CTRL_REGISTER_MSG,
+    WORKER_CTRL_REGISTERED_REPLY,
     ChunkPushPlan,
     ChunkPushReqMeta,
     HmaTransferRoute,
@@ -69,6 +78,7 @@ from .metadata import (
     PushObservabilityStats,
     RegionPairing,
     ReqMeta,
+    resolve_push_registration_timeout,
 )
 from .progress import PushWriterWake, ucx_progress
 from .registration import RegistrationMixin
@@ -260,15 +270,83 @@ class IluNixlPushConnectorWorkerMixin(
         # behaviour) stranded every block on ``kv_lease_duration``.
         self._send_done_pending: dict[str, float] = {}
         self._send_done_pending_lock = threading.Lock()
-        # Per-request heartbeat renewals, so a decoder that keeps heartbeating
-        # cannot pin producer blocks forever.
-        self._lease_renewals: dict[str, int] = {}
+        # Per-request absolute hard deadline for P-side KV leases, so a decoder
+        # that keeps heartbeating cannot pin producer blocks forever, while
+        # defaulting safely above ``push_registration_timeout + kv_lease_duration``.
         self._kv_lease_duration_cfg = int(
             self.kv_transfer_config.get_from_extra_config("kv_lease_duration", 30)
         )
-        self._max_lease_renewals = int(
-            self.kv_transfer_config.get_from_extra_config("push_max_lease_renewals", 12)
+        self._push_registration_timeout = resolve_push_registration_timeout(
+            self.kv_transfer_config
         )
+        raw_max_lease_dur = self.kv_transfer_config.get_from_extra_config(
+            "push_max_lease_duration", None
+        )
+        if raw_max_lease_dur is not None:
+            configured_max_lease = float(raw_max_lease_dur)
+            if configured_max_lease <= 0:
+                raise ValueError(
+                    f"push_max_lease_duration must be > 0, got {configured_max_lease}"
+                )
+            self._max_lease_duration = max(
+                configured_max_lease, float(self._kv_lease_duration_cfg)
+            )
+        else:
+            self._max_lease_duration = self._push_registration_timeout + float(
+                self._kv_lease_duration_cfg
+            )
+        self._lease_hard_deadlines: dict[str, float] = {}
+        self._lease_capped_reqs: set[str] = set()
+        self._lease_err_notified_reqs: set[str] = set()
+        self._lease_err_inbox: queue.Queue[str] = queue.Queue()
+        self._req_peer_targets: dict[str, tuple[str, str]] = {}
+        self._recv_deadlines: dict[str, float] = {}
+        self._scheduler_expired_recv_reqs: set[str] = set()
+
+        # Disconnect / teardown lifecycle state (aligned with opt_nixl params).
+        self._is_consumer_role = bool(is_consumer)
+        self._session_role: WorkerRole = (
+            "consumer" if self._is_consumer_role else "producer"
+        )
+        self._consumer_disconnect_grace = float(
+            self.kv_transfer_config.get_from_extra_config(
+                "consumer_disconnect_grace", 30.0
+            )
+        )
+        self._producer_disconnect_drain_timeout = float(
+            self.kv_transfer_config.get_from_extra_config(
+                "producer_disconnect_drain_timeout", 300.0
+            )
+        )
+        dp_index = int(
+            getattr(
+                getattr(self.vllm_config, "parallel_config", None),
+                "data_parallel_index",
+                0,
+            )
+            or 0
+        )
+        side_host = envs.VLLM_NIXL_SIDE_CHANNEL_HOST
+        if side_host in ("0.0.0.0", "::", ""):
+            side_host = "127.0.0.1"
+        side_port = int(envs.VLLM_NIXL_SIDE_CHANNEL_PORT) + dp_index
+        self._scheduler_side_channel_addr = make_zmq_path("tcp", side_host, side_port)
+        self._worker_global_rank = self.pp_rank * self.world_size + self.tp_rank
+
+        self._session_lock = threading.Lock()
+        self._remote_sessions: dict[str, RemoteEngineSession] = {}
+        self._engine_generations: dict[str, int] = {}
+        self._handshake_future_gens: dict[str, int] = {}
+        self._disconnect_inbox: queue.Queue[tuple[str, int]] = queue.Queue()
+        self._acked_teardown_ids: dict[int, str] = {}
+        self._teardown_report_outbox: queue.Queue[tuple[str, int, int, int, str]] = (
+            queue.Queue()
+        )
+        self._ctrl_listener_stop = threading.Event()
+        self._ctrl_listener_thread: threading.Thread | None = None
+        self._recv_state_lock = threading.Lock()
+        self._recving_engine_by_req: dict[str, str] = {}
+        self._disconnect_failed_recv_reqs: set[str] = set()
 
         # Chunked-bulk push state + O(1) request indices
         self._chunk_lock = threading.Lock()
@@ -343,17 +421,76 @@ class IluNixlPushConnectorWorkerMixin(
                 else:
                     self._recv_meta_index.add(req_id)
 
+        pending_recv_ids = list(metadata.reqs_to_recv) if metadata.reqs_to_recv else []
         super().start_load_kv(metadata)
+        if metadata.reqs_to_send:
+            hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
+            if not isinstance(hard_deadlines, dict):
+                hard_deadlines = {}
+                self._lease_hard_deadlines = hard_deadlines
+            now_local = time.perf_counter()
+            max_dur = self._get_max_lease_duration()
+            for req_id in metadata.reqs_to_send:
+                if req_id in self._reqs_to_send:
+                    hard_deadlines.setdefault(req_id, now_local + max_dur)
+        if pending_recv_ids:
+            recv_deadlines = getattr(self, "_recv_deadlines", None)
+            if not isinstance(recv_deadlines, dict):
+                recv_deadlines = {}
+                self._recv_deadlines = recv_deadlines
+            recv_state_lock = getattr(self, "_recv_state_lock", None)
+            recving_engine_by_req = getattr(self, "_recving_engine_by_req", None)
+            disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
+            deadline = time.perf_counter() + self._get_push_recv_timeout()
+            for req_id in pending_recv_ids:
+                meta = self._recving_metadata.get(req_id)
+                if meta is None:
+                    continue
+                recv_deadlines.setdefault(req_id, deadline)
+                remote = getattr(meta, "remote", None)
+                remote_eid = (
+                    getattr(remote, "engine_id", None) if remote is not None else None
+                )
+                if remote_eid:
+                    if isinstance(recving_engine_by_req, dict):
+                        if recv_state_lock is not None:
+                            with recv_state_lock:
+                                recving_engine_by_req[req_id] = remote_eid
+                        else:
+                            recving_engine_by_req[req_id] = remote_eid
+                    # Fail immediately if this request raced with an already-dispatched
+                    # disconnect for its remote producer.
+                    if self._is_consumer_disconnect_dispatched(remote_eid):
+                        if isinstance(disconnect_failed, set):
+                            if recv_state_lock is not None:
+                                with recv_state_lock:
+                                    disconnect_failed.add(req_id)
+                            else:
+                                disconnect_failed.add(req_id)
+                        self._failed_recv_reqs.put(req_id)
+        expired_recv_reqs = getattr(metadata, "expired_recv_reqs", ()) or ()
+        if expired_recv_reqs:
+            sched_expired = getattr(self, "_scheduler_expired_recv_reqs", None)
+            if not isinstance(sched_expired, set):
+                sched_expired = set()
+                self._scheduler_expired_recv_reqs = sched_expired
+            sched_expired.update(expired_recv_reqs)
         if metadata.reqs_not_processed:
             with self._send_done_pending_lock:
                 for req_id in metadata.reqs_not_processed:
                     self._send_done_pending.pop(req_id, None)
-                    self._lease_renewals.pop(req_id, None)
             for req_id in metadata.reqs_not_processed:
+                self._clear_lease_tracking(req_id)
                 self._evict_finished_inbox.put(req_id)
             self._push_writer_wake.set()
-        for dead_eid in getattr(metadata, "disconnected_engines", ()) or ():
-            self._schedule_or_run_engine_eviction(dead_eid, log_eviction=False)
+        for item in getattr(metadata, "disconnected_engines", ()) or ():
+            if isinstance(item, (tuple, list)):
+                dead_eid = item[0]
+                teardown_id = int(item[1]) if len(item) > 1 and item[1] else 0
+            else:
+                dead_eid = item
+                teardown_id = 0
+            self._enqueue_disconnect(str(dead_eid), teardown_id)
         self._link_pre_recvs()
         self._arm_chunk_requests(metadata)
 
@@ -405,24 +542,553 @@ class IluNixlPushConnectorWorkerMixin(
             return True
         return bool(event.query())
 
-    # --- Single-Owner Writer Loop -------------------------------------- #
+    # --- Single-Owner Writer Loop & Control-Plane Disconnect Channel ---- #
 
     def _start_push_writer(self) -> None:
-        if self._push_writer_thread is not None:
+        if self._push_writer_thread is None:
+            self._push_writer_thread = threading.Thread(
+                target=self._push_writer_loop,
+                daemon=True,
+                name="nixl-push-writer",
+            )
+            self._push_writer_thread.start()
+            logger.info(
+                "nixl-push-writer thread started (rank=%d, explicit_ucx_progress=%s)",
+                self.tp_rank,
+                self._explicit_ucx_progress,
+            )
+        self._start_ctrl_listener()
+
+    def _start_ctrl_listener(self) -> None:
+        if not getattr(self, "_scheduler_side_channel_addr", ""):
             return
-        self._push_writer_thread = threading.Thread(
-            target=self._push_writer_loop,
+        thread = getattr(self, "_ctrl_listener_thread", None)
+        if thread is not None and thread.is_alive():
+            return
+        stop_ev = getattr(self, "_ctrl_listener_stop", None)
+        if stop_ev is None or stop_ev.is_set():
+            self._ctrl_listener_stop = threading.Event()
+        self._ctrl_listener_thread = threading.Thread(
+            target=self._ctrl_listener_loop,
             daemon=True,
-            name="nixl-push-writer",
+            name="nixl-push-ctrl",
         )
-        self._push_writer_thread.start()
-        logger.info(
-            "nixl-push-writer thread started (rank=%d, explicit_ucx_progress=%s)",
-            self.tp_rank,
-            self._explicit_ucx_progress,
+        self._ctrl_listener_thread.start()
+
+    def _send_teardown_report_req(
+        self,
+        ctx: zmq.Context,
+        report: tuple[str, int, int, int, str],
+    ) -> None:
+        engine_id, generation, teardown_id, global_rank, status = report
+        payload = msgspec.msgpack.encode(
+            (
+                TEARDOWN_COMPLETE_MSG,
+                (engine_id, generation, teardown_id, global_rank, status),
+            )
+        )
+        addr = self._scheduler_side_channel_addr
+        for attempt in range(5):
+            sock = ctx.socket(zmq.REQ)
+            try:
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.setsockopt(zmq.SNDTIMEO, 3000)
+                sock.setsockopt(zmq.RCVTIMEO, 3000)
+                sock.connect(addr)
+                sock.send(payload)
+                sock.recv()
+                return
+            except Exception as exc:
+                logger.warning(
+                    "NIXL push teardown report retry %d/5 failed for %s: %s",
+                    attempt + 1,
+                    engine_id,
+                    exc,
+                )
+                time.sleep(0.2 * (attempt + 1))
+            finally:
+                sock.close(linger=0)
+        logger.error(
+            "Unable to deliver NIXL push teardown report for %s rank %s",
+            engine_id,
+            global_rank,
         )
 
+    def _ctrl_listener_loop(self) -> None:
+        """Listen for async disconnect pushes from Scheduler ROUTER & send ACKs."""
+        addr = self._scheduler_side_channel_addr
+        worker_rank = int(getattr(self, "_worker_global_rank", 0))
+        ctx = zmq.Context()
+        dealer = ctx.socket(zmq.DEALER)
+        try:
+            dealer.setsockopt(zmq.LINGER, 0)
+            dealer.setsockopt(zmq.RCVTIMEO, 100)
+            dealer.connect(addr)
+            registered = False
+            last_reg_attempt = 0.0
+            reg_payload = msgspec.msgpack.encode(
+                (WORKER_CTRL_REGISTER_MSG, worker_rank)
+            )
+
+            while not self._ctrl_listener_stop.is_set():
+                now_mono = time.monotonic()
+                if not registered and (now_mono - last_reg_attempt) >= 0.2:
+                    try:
+                        dealer.send_multipart((b"", reg_payload))
+                    except Exception:
+                        logger.debug(
+                            "Worker control registration send failed", exc_info=True
+                        )
+                    last_reg_attempt = now_mono
+
+                # Deliver any pending teardown ACK reports reliably via REQ.
+                while True:
+                    try:
+                        report = self._teardown_report_outbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._send_teardown_report_req(ctx, report)
+
+                try:
+                    frames = dealer.recv_multipart()
+                except zmq.Again:
+                    continue
+                except Exception:
+                    if self._ctrl_listener_stop.is_set():
+                        break
+                    logger.debug(
+                        "Worker control listener recv error; continuing",
+                        exc_info=True,
+                    )
+                    continue
+
+                if not frames:
+                    continue
+                raw = frames[-1]
+                if raw == WORKER_CTRL_REGISTERED_REPLY:
+                    registered = True
+                    continue
+                try:
+                    msg = msgspec.msgpack.decode(raw)
+                except Exception:
+                    logger.debug(
+                        "Ignoring undecodable control message on worker rank %d",
+                        worker_rank,
+                    )
+                    continue
+                if (
+                    isinstance(msg, (list, tuple))
+                    and msg
+                    and msg[0] in ("disconnect", b"disconnect")
+                ):
+                    arg = msg[1] if len(msg) > 1 else ""
+                    dead_eid, teardown_id = _parse_disconnect_payload(arg)
+                    if dead_eid:
+                        self._enqueue_disconnect(dead_eid, teardown_id)
+
+            # Flush any remaining teardown reports queued just before stop.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    report = self._teardown_report_outbox.get_nowait()
+                except queue.Empty:
+                    break
+                self._send_teardown_report_req(ctx, report)
+        finally:
+            dealer.close(linger=0)
+            ctx.destroy(linger=0)
+
+    def _enqueue_disconnect(self, engine_id: str, teardown_id: int = 0) -> None:
+        if not engine_id:
+            return
+        if self._writer_is_live() and hasattr(self, "_disconnect_inbox"):
+            self._disconnect_inbox.put((engine_id, int(teardown_id)))
+            self._push_writer_wake.set()
+            return
+        self._mark_engine_disconnected(engine_id, int(teardown_id))
+
+    def _is_consumer_disconnect_dispatched(self, engine_id: str) -> bool:
+        if not getattr(self, "_is_consumer_role", False):
+            return False
+        sessions = getattr(self, "_remote_sessions", None)
+        if not isinstance(sessions, dict):
+            return False
+        lock = getattr(self, "_session_lock", None)
+        if lock is not None:
+            with lock:
+                session = sessions.get(engine_id)
+                return bool(
+                    session is not None
+                    and session.is_draining_or_stuck
+                    and session.disconnect_fail_dispatched
+                )
+        session = sessions.get(engine_id)
+        return bool(
+            session is not None
+            and session.is_draining_or_stuck
+            and session.disconnect_fail_dispatched
+        )
+
+    def _has_draining_or_stuck_sessions(self) -> bool:
+        sessions = getattr(self, "_remote_sessions", None)
+        if not isinstance(sessions, dict) or not sessions:
+            return False
+        lock = getattr(self, "_session_lock", None)
+        if lock is not None:
+            with lock:
+                return any(s.is_draining_or_stuck for s in sessions.values())
+        return any(s.is_draining_or_stuck for s in sessions.values())
+
+    def _has_pending_recvs_for_engine(self, engine_id: str) -> bool:
+        recving_by_req = getattr(self, "_recving_engine_by_req", None)
+        if isinstance(recving_by_req, dict):
+            lock = getattr(self, "_recv_state_lock", None)
+            if lock is not None:
+                with lock:
+                    return any(eid == engine_id for eid in recving_by_req.values())
+            return any(eid == engine_id for eid in recving_by_req.values())
+        return any(
+            meta.remote is not None and meta.remote.engine_id == engine_id
+            for meta in getattr(self, "_recving_metadata", {}).values()
+        )
+
+    def _fail_pending_recvs_for_engine(self, engine_id: str) -> list[str]:
+        """Mark every D-side request waiting on ``engine_id`` as failed immediately."""
+        recving_by_req = getattr(self, "_recving_engine_by_req", None)
+        disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
+        lock = getattr(self, "_recv_state_lock", None)
+        matched: list[str] = []
+        if isinstance(recving_by_req, dict):
+            if lock is not None:
+                with lock:
+                    matched = [
+                        req_id
+                        for req_id, eid in recving_by_req.items()
+                        if eid == engine_id
+                    ]
+                    if isinstance(disconnect_failed, set):
+                        disconnect_failed.update(matched)
+            else:
+                matched = [
+                    req_id for req_id, eid in recving_by_req.items() if eid == engine_id
+                ]
+                if isinstance(disconnect_failed, set):
+                    disconnect_failed.update(matched)
+        else:
+            matched = [
+                req_id
+                for req_id, meta in list(getattr(self, "_recving_metadata", {}).items())
+                if meta.remote is not None and meta.remote.engine_id == engine_id
+            ]
+            if isinstance(disconnect_failed, set):
+                disconnect_failed.update(matched)
+
+        failed_q = getattr(self, "_failed_recv_reqs", None)
+        recving_transfers = getattr(self, "_recving_transfers", {})
+        emitted: list[str] = []
+        for req_id in matched:
+            if req_id in recving_transfers:
+                continue
+            emitted.append(req_id)
+            if failed_q is not None:
+                failed_q.put(req_id)
+        if emitted:
+            logger.warning(
+                "Remote producer %s disconnected; failing %d pending recv "
+                "request(s) immediately.",
+                engine_id,
+                len(emitted),
+            )
+        return emitted
+
+    def _has_inflight_sends_for_engine(self, engine_id: str) -> bool:
+        send_lock = getattr(self, "_sending_transfers_lock", None)
+        if send_lock is None:
+            return False
+        with send_lock:
+            inflight_engines = getattr(self, "_inflight_send_engines", {})
+            for rid, eid in inflight_engines.items():
+                if eid == engine_id and self._sending_transfers.get(rid):
+                    return True
+        return False
+
+    def _abort_pending_sends_for_engine(self, engine_id: str) -> None:
+        """Cancel P-side queued/chunked sends for ``engine_id`` that are not in PROC."""
+        self._ensure_req_indices()
+        aborted_reqs: set[str] = set()
+
+        with self._chunk_lock:
+            for reg_id, reg in list(
+                getattr(self, "_pending_d_registrations", {}).items()
+            ):
+                if isinstance(reg, dict) and reg.get("decode_engine_id") == engine_id:
+                    self._pending_d_registrations.pop(reg_id, None)
+                    self._pending_reg_index.discard(reg_id)
+
+            for plan_key in list(getattr(self, "_chunk_pending", ())):
+                req_id = plan_key[0]
+                cm = self._chunk_pending.get(plan_key)
+                reg = getattr(self, "_chunk_registrations", {}).get(req_id)
+                target_eid = (
+                    reg.get("decode_engine_id")
+                    if isinstance(reg, dict)
+                    else getattr(cm, "decode_engine_id", None)
+                )
+                if target_eid == engine_id:
+                    self._chunk_pending.pop(plan_key, None)
+                    self._chunk_dec_pending_locked(req_id)
+                    self._chunk_expected_layers.pop(plan_key, None)
+                    self._chunk_meta.pop(plan_key, None)
+                    if hasattr(self, "_chunk_armed_at"):
+                        self._chunk_armed_at.pop(plan_key, None)
+                    aborted_reqs.add(req_id)
+
+            for plan_key in list(getattr(self, "_chunk_plans", ())):
+                plan = self._chunk_plans.get(plan_key)
+                if plan is not None and plan.decode_engine_id == engine_id:
+                    self._chunk_plans.pop(plan_key, None)
+                    self._chunk_dec_live_locked(plan_key[0])
+                    self._chunk_expected_layers.pop(plan_key, None)
+                    self._chunk_meta.pop(plan_key, None)
+                    if hasattr(self, "_chunk_armed_at"):
+                        self._chunk_armed_at.pop(plan_key, None)
+                    aborted_reqs.add(plan_key[0])
+
+            for req_id, reg in list(getattr(self, "_chunk_registrations", {}).items()):
+                if isinstance(reg, dict) and reg.get("decode_engine_id") == engine_id:
+                    self._chunk_registrations.pop(req_id, None)
+                    aborted_reqs.add(req_id)
+
+        if aborted_reqs and hasattr(self, "_chunk_deferred"):
+            self._chunk_deferred = [
+                task
+                for task in self._chunk_deferred
+                if task.request_id not in aborted_reqs
+            ]
+
+        if aborted_reqs:
+            release_now: list[str] = []
+            with self._sending_transfers_lock:
+                for rid in aborted_reqs:
+                    self._unmark_chunk_open_locked(rid)
+                    if not self._sending_transfers.get(rid):
+                        if hasattr(self, "_inflight_send_engines"):
+                            self._inflight_send_engines.pop(rid, None)
+                        if hasattr(self, "_inflight_send_targets"):
+                            self._inflight_send_targets.pop(rid, None)
+                        release_now.append(rid)
+            for rid in release_now:
+                if hasattr(self, "_tail_chunk_ready_at"):
+                    self._tail_chunk_ready_at.pop(rid, None)
+                self._writer_done_sending.put((rid, False))
+            logger.info(
+                "Aborted %d pending push send(s) for disconnected engine %s "
+                "(%d ready for immediate KV block release).",
+                len(aborted_reqs),
+                engine_id,
+                len(release_now),
+            )
+
+    def _remember_acked_teardown(self, engine_id: str, teardown_id: int | None) -> None:
+        if not teardown_id:
+            return
+        acked = getattr(self, "_acked_teardown_ids", None)
+        if not isinstance(acked, dict):
+            acked = {}
+            self._acked_teardown_ids = acked
+        acked[int(teardown_id)] = engine_id
+        if len(acked) > 4096:
+            acked.pop(next(iter(acked)))
+
+    def _report_teardown(self, session: RemoteEngineSession, status: str) -> None:
+        if session.teardown_id is None:
+            return
+        if session.reported_teardown_id == session.teardown_id:
+            return
+        session.reported_teardown_id = session.teardown_id
+        self._remember_acked_teardown(session.engine_id, session.teardown_id)
+        outbox = getattr(self, "_teardown_report_outbox", None)
+        if outbox is not None:
+            outbox.put(
+                (
+                    session.engine_id,
+                    session.generation,
+                    session.teardown_id,
+                    int(getattr(self, "_worker_global_rank", 0)),
+                    status,
+                )
+            )
+
+    def _finalize_closed_session(self, session: RemoteEngineSession) -> None:
+        engine_id = session.engine_id
+        if engine_id in getattr(self, "_remote_agents", {}):
+            self._cleanup_remote_engine(engine_id, log_eviction=False)
+        else:
+            self._cleanup_remote_engine_aux_state(engine_id)
+        lock = getattr(self, "_session_lock", None)
+        if lock is not None:
+            with lock:
+                session.state = RemoteSessionState.CLOSED
+        else:
+            session.state = RemoteSessionState.CLOSED
+        logger.info(
+            "Closed remote engine %s generation %s",
+            engine_id,
+            session.generation,
+        )
+        self._report_teardown(session, "closed")
+
+    def _mark_engine_disconnected(self, engine_id: str, teardown_id: int = 0) -> None:
+        now = time.perf_counter()
+        sessions = getattr(self, "_remote_sessions", None)
+        if not isinstance(sessions, dict):
+            sessions = {}
+            self._remote_sessions = sessions
+        gens = getattr(self, "_engine_generations", None)
+        if not isinstance(gens, dict):
+            gens = {}
+            self._engine_generations = gens
+        lock = getattr(self, "_session_lock", None)
+        is_consumer = bool(getattr(self, "_is_consumer_role", False))
+        role: WorkerRole = getattr(
+            self, "_session_role", "consumer" if is_consumer else "producer"
+        )
+        timeout = float(
+            getattr(self, "_consumer_disconnect_grace", 30.0)
+            if is_consumer
+            else getattr(self, "_producer_disconnect_drain_timeout", 300.0)
+        )
+        # Ignore stale metadata / proxy retries for an already-ACKed teardown so
+        # a reconnected ACTIVE generation is not drained again.
+        if teardown_id:
+            acked = getattr(self, "_acked_teardown_ids", None)
+            if isinstance(acked, dict) and acked.get(int(teardown_id)) == engine_id:
+                return
+
+        def _transition() -> tuple[RemoteEngineSession, bool]:
+            session = sessions.get(engine_id)
+            if session is not None and session.state == RemoteSessionState.CLOSED:
+                if teardown_id:
+                    session.teardown_id = teardown_id
+                    session.reported_teardown_id = None
+                return session, True
+            if session is None:
+                gen = gens.get(engine_id, 0) + 1
+                gens[engine_id] = gen
+                session = RemoteEngineSession(
+                    engine_id=engine_id,
+                    generation=gen,
+                    role=role,
+                )
+                sessions[engine_id] = session
+            if teardown_id:
+                session.teardown_id = teardown_id
+            session.start_draining(now, timeout)
+            return session, False
+
+        if lock is not None:
+            with lock:
+                session, already_closed = _transition()
+        else:
+            session, already_closed = _transition()
+
+        if already_closed:
+            # Re-verify no stale pending receives exist for this engine before
+            # ACKing an already-closed session.
+            if is_consumer and self._has_pending_recvs_for_engine(engine_id):
+                self._fail_pending_recvs_for_engine(engine_id)
+            if teardown_id:
+                self._report_teardown(session, "closed")
+            return
+
+        if not is_consumer:
+            self._abort_pending_sends_for_engine(engine_id)
+
+        self._progress_single_session(session, now)
+
+    def _progress_single_session(
+        self, session: RemoteEngineSession, now: float
+    ) -> None:
+        if session.state == RemoteSessionState.CLOSED:
+            return
+        if session.state == RemoteSessionState.DRAINING:
+            if session.role == "consumer":
+                has_pending = self._has_pending_recvs_for_engine(session.engine_id)
+                if (
+                    has_pending
+                    and session.drain_deadline is not None
+                    and now >= session.drain_deadline
+                ):
+                    self._fail_pending_recvs_for_engine(session.engine_id)
+                    session.disconnect_fail_dispatched = True
+                    has_pending = False
+                elif not has_pending:
+                    session.disconnect_fail_dispatched = True
+                if not has_pending:
+                    self._finalize_closed_session(session)
+                return
+
+            has_proc = self._has_inflight_sends_for_engine(session.engine_id)
+            if not has_proc:
+                self._finalize_closed_session(session)
+                return
+            if session.drain_deadline is not None and now >= session.drain_deadline:
+                lock = getattr(self, "_session_lock", None)
+                if lock is not None:
+                    with lock:
+                        session.state = RemoteSessionState.STUCK
+                else:
+                    session.state = RemoteSessionState.STUCK
+                if not session.stuck_reported:
+                    session.stuck_reported = True
+                    logger.error(
+                        "Remote engine %s generation %s remains in PROC after "
+                        "disconnect drain timeout (%.1fs); retaining NIXL "
+                        "resources.",
+                        session.engine_id,
+                        session.generation,
+                        float(
+                            getattr(self, "_producer_disconnect_drain_timeout", 300.0)
+                        ),
+                    )
+                    self._report_teardown(session, "stuck")
+            return
+
+        if session.state == RemoteSessionState.STUCK:
+            if session.role == "producer" and not self._has_inflight_sends_for_engine(
+                session.engine_id
+            ):
+                self._finalize_closed_session(session)
+            elif (
+                session.teardown_id is not None
+                and session.reported_teardown_id != session.teardown_id
+            ):
+                self._report_teardown(session, "stuck")
+
+    def _progress_remote_sessions(self, now: float) -> None:
+        sessions = getattr(self, "_remote_sessions", None)
+        if not isinstance(sessions, dict) or not sessions:
+            return
+        lock = getattr(self, "_session_lock", None)
+        if lock is not None:
+            with lock:
+                snapshot = list(sessions.values())
+        else:
+            snapshot = list(sessions.values())
+        for session in snapshot:
+            if session.is_draining_or_stuck:
+                self._progress_single_session(session, now)
+
     def _drain_single_owner_inboxes(self) -> None:
+        # Disconnect events (highest priority so stale installs/sends are rejected)
+        if hasattr(self, "_disconnect_inbox"):
+            while True:
+                try:
+                    dead_eid, teardown_id = self._disconnect_inbox.get_nowait()
+                except queue.Empty:
+                    break
+                self._mark_engine_disconnected(dead_eid, teardown_id)
+
         # Phase-2 handshake NIXL installations
         if hasattr(self, "_handshake_install_inbox"):
             while True:
@@ -441,6 +1107,7 @@ class IluNixlPushConnectorWorkerMixin(
                         remote_pp_size=hs_task.remote_pp_size,
                         notif_agents_only=hs_task.notif_agents_only,
                         fetched_ranks=hs_task.fetched_ranks,
+                        generation=hs_task.generation,
                     )
                     hs_task.done_future.set_result(agents)
                 except Exception as exc:
@@ -522,6 +1189,16 @@ class IluNixlPushConnectorWorkerMixin(
                         self._push_finished_blocks[rid] = blocks
                         self._finished_blocks_index.add(rid)
 
+                # 3a. Emit fast :ERR for send leases capped by max absolute duration
+                # BEFORE evicting peer target metadata.
+                if hasattr(self, "_lease_err_inbox"):
+                    while True:
+                        try:
+                            rid = self._lease_err_inbox.get_nowait()
+                        except queue.Empty:
+                            break
+                        self._emit_lease_expired_err_on_writer(rid)
+
                 # 3b. Evict finished/expired block state.
                 while True:
                     try:
@@ -567,6 +1244,8 @@ class IluNixlPushConnectorWorkerMixin(
                             if rid in failed_send and target is not None:
                                 failed_targets[rid] = target
                     for rid, (dst_eid, rem_req_id, rkeys) in failed_targets.items():
+                        if not self._session_accepts_work(dst_eid):
+                            continue
                         for rkey in rkeys:
                             self._emit_fast_err_notif(rem_req_id, dst_eid, rkey)
                     for rid in done_send:
@@ -593,6 +1272,8 @@ class IluNixlPushConnectorWorkerMixin(
                             old_eid, log_eviction = item, False
                         if hasattr(self, "_pending_engine_evictions"):
                             self._pending_engine_evictions.discard(old_eid)
+                        if not self._session_accepts_work(old_eid):
+                            continue
                         if (
                             old_eid in self._remote_agents
                             and old_eid not in self._engines_with_inflight_transfers()
@@ -600,11 +1281,18 @@ class IluNixlPushConnectorWorkerMixin(
                             self._cleanup_remote_engine(
                                 old_eid, log_eviction=log_eviction
                             )
+                            sessions = getattr(self, "_remote_sessions", None)
+                            if isinstance(sessions, dict) and old_eid in sessions:
+                                with self._session_lock:
+                                    sessions[old_eid].state = RemoteSessionState.CLOSED
                             if not log_eviction:
                                 logger.info(
                                     "Released NIXL state for replaced remote engine %s.",
                                     old_eid,
                                 )
+
+                # 6b. Progress draining / stuck disconnect sessions.
+                self._progress_remote_sessions(time.perf_counter())
             except Exception:
                 failed = True
                 logger.exception("nixl-push-writer error; continuing")
@@ -615,6 +1303,15 @@ class IluNixlPushConnectorWorkerMixin(
                 or self._chunk_deferred
                 or not self._chunk_inbox.empty()
                 or self._sending_transfers
+                or self._has_draining_or_stuck_sessions()
+                or (
+                    hasattr(self, "_disconnect_inbox")
+                    and not self._disconnect_inbox.empty()
+                )
+                or (
+                    hasattr(self, "_lease_err_inbox")
+                    and not self._lease_err_inbox.empty()
+                )
                 or (
                     hasattr(self, "_handshake_install_inbox")
                     and not self._handshake_install_inbox.empty()
@@ -773,6 +1470,19 @@ class IluNixlPushConnectorWorkerMixin(
             return None
 
         decode_engine_id = registration_data["decode_engine_id"]
+        if not self._session_accepts_work(decode_engine_id):
+            logger.warning(
+                "Skipping push WRITE for request %s: decode engine %s is disconnecting.",
+                request_id,
+                decode_engine_id,
+            )
+            decode_req_id = str(registration_data.get("request_id", ""))
+            if not decode_req_id.startswith(_CHUNK_PROGRESS_PREFIX):
+                with self._sending_transfers_lock:
+                    has_inflight = bool(self._sending_transfers.get(request_id))
+                if not has_inflight:
+                    self._writer_done_sending.put((request_id, False))
+            return None
         fut = self._ensure_handshake(
             decode_engine_id,
             registration_data["decode_host"],
@@ -1406,15 +2116,157 @@ class IluNixlPushConnectorWorkerMixin(
                 del self.consumer_notification_counts_by_req[req_id]
                 self._reqs_to_process.discard(req_id)
                 self._reqs_to_send.pop(req_id, None)
+                self._clear_lease_tracking(req_id)
         return notified_req_ids
 
+    def _get_max_lease_duration(self) -> float:
+        configured = getattr(self, "_max_lease_duration", None)
+        if configured is not None:
+            return float(configured)
+        return self._get_push_recv_timeout() + float(
+            getattr(self, "_kv_lease_duration_cfg", 30)
+        )
+
+    def _clear_lease_tracking(self, req_id: str) -> None:
+        hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
+        if isinstance(hard_deadlines, dict):
+            hard_deadlines.pop(req_id, None)
+        capped = getattr(self, "_lease_capped_reqs", None)
+        if isinstance(capped, set):
+            capped.discard(req_id)
+        err_notified = getattr(self, "_lease_err_notified_reqs", None)
+        if isinstance(err_notified, set):
+            err_notified.discard(req_id)
+
+    def _emit_lease_expired_err_on_writer(self, req_id: str) -> None:
+        """Best-effort fast :ERR to D when P's absolute lease cap fires (writer thread)."""
+        dst_eid: str | None = None
+        rem_req_id: str | None = None
+        rkeys: list[int] | None = None
+
+        send_lock = getattr(self, "_sending_transfers_lock", None)
+        targets = getattr(self, "_inflight_send_targets", None)
+        if send_lock is not None and isinstance(targets, dict):
+            with send_lock:
+                target = targets.get(req_id)
+            if target is not None:
+                dst_eid, rem_req_id, rkeys = target
+
+        if dst_eid is None:
+            chunk_lock = getattr(self, "_chunk_lock", None)
+            if chunk_lock is not None:
+                with chunk_lock:
+                    match = self._find_matching_registration(req_id)
+                if match is not None:
+                    reg = match[1]
+                    dst_eid = reg.get("decode_engine_id")
+                    rem_req_id = reg.get("request_id")
+
+        if dst_eid is None:
+            peer_targets = getattr(self, "_req_peer_targets", None)
+            if isinstance(peer_targets, dict):
+                pair = peer_targets.get(get_base_request_id(req_id))
+                if pair is not None:
+                    dst_eid, rem_req_id = pair
+
+        if not dst_eid or not rem_req_id:
+            return
+        if not self._session_accepts_work(dst_eid):
+            return
+        remote_agents = getattr(self, "_remote_agents", {}).get(dst_eid)
+        if not remote_agents:
+            return
+        target_rkeys = rkeys if rkeys else sorted(remote_agents)
+        for rkey in target_rkeys:
+            self._emit_fast_err_notif(str(rem_req_id), str(dst_eid), rkey)
+
+    def _session_accepts_work(self, engine_id: str) -> bool:
+        """Return False only if ``engine_id`` is explicitly DRAINING or STUCK."""
+        sessions = getattr(self, "_remote_sessions", None)
+        if not isinstance(sessions, dict):
+            return True
+        lock = getattr(self, "_session_lock", None)
+        if lock is not None:
+            with lock:
+                session = sessions.get(engine_id)
+                return True if session is None else not session.is_draining_or_stuck
+        session = sessions.get(engine_id)
+        return True if session is None else not session.is_draining_or_stuck
+
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
-        before = set(self._reqs_to_send)
-        super()._reap_expired_send_leases(done_sending)
-        expired_now = before - set(self._reqs_to_send)
+        if not self._reqs_to_send:
+            self._last_lease_expired = set()
+            return
+        now = time.perf_counter()
+        hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
+        if not isinstance(hard_deadlines, dict):
+            hard_deadlines = {}
+            self._lease_hard_deadlines = hard_deadlines
+        capped_reqs = getattr(self, "_lease_capped_reqs", None)
+        if not isinstance(capped_reqs, set):
+            capped_reqs = set()
+            self._lease_capped_reqs = capped_reqs
+        err_notified = getattr(self, "_lease_err_notified_reqs", None)
+        if not isinstance(err_notified, set):
+            err_notified = set()
+            self._lease_err_notified_reqs = err_notified
+
+        expired_now: set[str] = set()
+        notify_writer = False
+        for req_id, expires in list(self._reqs_to_send.items()):
+            hard_deadline = hard_deadlines.get(req_id)
+            hit_hard_cap = req_id in capped_reqs or (
+                hard_deadline is not None and now >= hard_deadline
+            )
+            if not hit_hard_cap and now < expires:
+                continue
+
+            if hit_hard_cap and req_id not in err_notified:
+                err_notified.add(req_id)
+                if req_id not in capped_reqs:
+                    capped_reqs.add(req_id)
+                    self._push_obs_stats().lease_renewal_capped += 1
+                    logger.warning(
+                        "Max absolute KV lease duration (%.1fs) reached for "
+                        "request %s; expiring KV lease and notifying consumer.",
+                        self._get_max_lease_duration(),
+                        req_id,
+                    )
+                err_inbox = getattr(self, "_lease_err_inbox", None)
+                if err_inbox is not None:
+                    err_inbox.put(req_id)
+                    notify_writer = True
+
+            # Never free P KV blocks while an active RDMA WRITE handle is still
+            # in PROC reading from those blocks.
+            with self._sending_transfers_lock:
+                has_active_write = bool(self._sending_transfers.get(req_id))
+            if has_active_write:
+                logger.warning(
+                    "Deferring KV lease reclamation for request %s while "
+                    "NIXL WRITE handle is still in flight.",
+                    req_id,
+                )
+                continue
+
+            count = self.consumer_notification_counts_by_req.pop(req_id, 0)
+            self.expected_consumer_notifications_by_req.pop(req_id, None)
+            self.xfer_stats.record_kv_expired_req()
+            logger.warning(
+                "Releasing expired KV blocks for request %s which were "
+                "retrieved by %d remote worker(s) before lease expired.",
+                req_id,
+                count,
+            )
+            self._reqs_to_process.discard(req_id)
+            del self._reqs_to_send[req_id]
+            self._clear_lease_tracking(req_id)
+            done_sending.add(req_id)
+            expired_now.add(req_id)
+
+        if notify_writer and hasattr(self, "_push_writer_wake"):
+            self._push_writer_wake.set()
         self._last_lease_expired = expired_now
-        for req_id in expired_now:
-            self._lease_renewals.pop(req_id, None)
 
     def _send_ready_to_report(self, req_id: str) -> bool:
         """Whether a completed WRITE may be reported as ``finished_sending``.
@@ -1439,40 +2291,55 @@ class IluNixlPushConnectorWorkerMixin(
             return not self._sending_transfers.get(req_id)
 
     def _handle_heartbeat(self, payload: str) -> None:
-        """Extend leases, but never indefinitely.
+        """Extend leases, bounded by max absolute residence duration.
 
         Upstream renews every heartbeat without a ceiling. On the push path the
-        decoder heartbeats for as long as it is waiting for KV, so a blocked
-        decoder pinned producer blocks forever and the producer's KV pool filled
-        up until it could no longer schedule a single request. Cap the number of
-        renewals so the lease still eventually fires.
+        decoder heartbeats for as long as it is waiting for KV, so a stuck
+        decoder could pin producer blocks forever. Cap total residence time by
+        ``push_max_lease_duration`` (default:
+        ``push_registration_timeout + kv_lease_duration``) and clamp each
+        extension to the hard deadline.
         """
-        new_expiry = time.perf_counter() + self._lease_extension
+        now = time.perf_counter()
+        new_expiry = now + self._lease_extension
+        hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
+        if not isinstance(hard_deadlines, dict):
+            hard_deadlines = {}
+            self._lease_hard_deadlines = hard_deadlines
+        capped_reqs = getattr(self, "_lease_capped_reqs", None)
+        if not isinstance(capped_reqs, set):
+            capped_reqs = set()
+            self._lease_capped_reqs = capped_reqs
+        max_dur = self._get_max_lease_duration()
+
         for req_id in payload.split(","):
             if req_id not in self._reqs_to_send:
                 continue
-            renewals = self._lease_renewals.get(req_id, 0) + 1
-            self._lease_renewals[req_id] = renewals
-            if renewals > self._max_lease_renewals:
-                logger.warning(
-                    "Heartbeat renewal cap (%d) reached for request %s; "
-                    "letting its KV lease expire so producer blocks can be freed.",
-                    self._max_lease_renewals,
-                    req_id,
-                )
-                self._reqs_to_send[req_id] = time.perf_counter()
-                self._push_obs_stats().lease_renewal_capped += 1
+            hard_deadline = hard_deadlines.setdefault(req_id, now + max_dur)
+            if now >= hard_deadline:
+                if req_id not in capped_reqs:
+                    logger.warning(
+                        "Max absolute KV lease duration (%.1fs) reached for "
+                        "request %s; letting its KV lease expire and notifying "
+                        "consumer.",
+                        max_dur,
+                        req_id,
+                    )
+                    capped_reqs.add(req_id)
+                    self._push_obs_stats().lease_renewal_capped += 1
+                self._reqs_to_send[req_id] = now
                 continue
+            clamped_expiry = min(new_expiry, hard_deadline)
             old = self._reqs_to_send[req_id]
-            self._reqs_to_send[req_id] = max(old, new_expiry)
+            self._reqs_to_send[req_id] = max(old, clamped_expiry)
             logger.debug(
                 "Heartbeat extended lease for request %s by %ds "
-                "(renewal=%d, old_expiry=%.1f, new_expiry=%.1f)",
+                "(old_expiry=%.1f, new_expiry=%.1f, hard_deadline=%.1f)",
                 req_id,
                 self._lease_extension,
-                renewals,
                 old,
-                new_expiry,
+                clamped_expiry,
+                hard_deadline,
             )
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
@@ -1545,14 +2412,14 @@ class IluNixlPushConnectorWorkerMixin(
             with self._send_done_pending_lock:
                 for req_id in (*dropped, *orphaned, *reportable):
                     self._send_done_pending.pop(req_id, None)
-                for req_id in (*dropped, *orphaned):
-                    self._lease_renewals.pop(req_id, None)
+            for req_id in (*dropped, *orphaned):
+                self._clear_lease_tracking(req_id)
             successful.update(reportable)
 
         for req_id in successful:
             self._reqs_to_send.pop(req_id, None)
             self._reqs_to_process.discard(req_id)
-            self._lease_renewals.pop(req_id, None)
+            self._clear_lease_tracking(req_id)
             self.consumer_notification_counts_by_req.pop(req_id, None)
             done_sending.add(req_id)
 
@@ -1566,11 +2433,17 @@ class IluNixlPushConnectorWorkerMixin(
             # Still owned by the chunk state machine (e.g. bidirectional notif
             # arrived early): re-arm the lease and buffer the completion until
             # the last chunk completes.
+            hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
+            if not isinstance(hard_deadlines, dict):
+                hard_deadlines = {}
+                self._lease_hard_deadlines = hard_deadlines
+            max_dur = self._get_max_lease_duration()
             with self._send_done_pending_lock:
                 for req_id in retained:
                     self._reqs_to_send.setdefault(
                         req_id, now + self._kv_lease_duration_cfg
                     )
+                    hard_deadlines.setdefault(req_id, now + max_dur)
                     self._send_done_pending.setdefault(req_id, now)
 
         for req_id in done_sending:
@@ -1584,16 +2457,21 @@ class IluNixlPushConnectorWorkerMixin(
         results = self.get_transfer_results()
         return results.finished_sending, results.finished_recving
 
-    def _cleanup_remote_engine(
-        self, engine_id: str, *, log_eviction: bool = True
-    ) -> None:
-        with self._handshake_lock:
+    def _cleanup_remote_engine_aux_state(self, engine_id: str) -> None:
+        handshake_lock = getattr(self, "_handshake_lock", None)
+        if handshake_lock is not None:
+            with handshake_lock:
+                push_by_addr = getattr(self, "_push_engine_by_address", None)
+                if isinstance(push_by_addr, dict):
+                    for addr_key, eid in list(push_by_addr.items()):
+                        if eid == engine_id:
+                            del push_by_addr[addr_key]
+        else:
             push_by_addr = getattr(self, "_push_engine_by_address", None)
             if isinstance(push_by_addr, dict):
                 for addr_key, eid in list(push_by_addr.items()):
                     if eid == engine_id:
                         del push_by_addr[addr_key]
-        super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
         for attr in (
             "region_pairings",
             "_compiled_xfer_plans",
@@ -1614,7 +2492,46 @@ class IluNixlPushConnectorWorkerMixin(
             if isinstance(mapping, dict):
                 mapping.pop(engine_id, None)
 
+    def _cleanup_remote_engine(
+        self, engine_id: str, *, log_eviction: bool = True
+    ) -> None:
+        self._cleanup_remote_engine_aux_state(engine_id)
+        if engine_id in getattr(self, "_remote_agents", {}):
+            super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
+
     def shutdown(self):
+        # Gracefully drain any active remote sessions on the writer thread
+        # before tearing down NIXL resources.
+        if self._writer_is_live():
+            sessions = getattr(self, "_remote_sessions", {})
+            with self._session_lock:
+                active_eids = [
+                    eid
+                    for eid, sess in sessions.items()
+                    if sess.state != RemoteSessionState.CLOSED
+                ]
+            for eid in active_eids:
+                self._enqueue_disconnect(eid, 0)
+            drain_bound = min(
+                float(getattr(self, "_producer_disconnect_drain_timeout", 300.0)),
+                5.0,
+            )
+            deadline = time.perf_counter() + drain_bound
+            while time.perf_counter() < deadline:
+                with self._sending_transfers_lock:
+                    has_proc = bool(self._sending_transfers)
+                if not has_proc and not self._has_draining_or_stuck_sessions():
+                    break
+                time.sleep(0.01)
+
+        ctrl_stop = getattr(self, "_ctrl_listener_stop", None)
+        if ctrl_stop is not None:
+            ctrl_stop.set()
+        ctrl_thread = getattr(self, "_ctrl_listener_thread", None)
+        if ctrl_thread is not None and ctrl_thread.is_alive():
+            ctrl_thread.join(timeout=3.0)
+        self._ctrl_listener_thread = None
+
         if self._stager is not None:
             self._stager.stop()
             self._stager.join(timeout=5.0)
@@ -1633,6 +2550,17 @@ class IluNixlPushConnectorWorkerMixin(
                 raise RuntimeError("NIXL push writer did not stop before shutdown")
             self._push_writer_thread = None
         try:
+            with self._sending_transfers_lock:
+                lingering_proc = len(self._sending_transfers)
+            if lingering_proc:
+                logger.error(
+                    "Shutdown retains %d request(s) with PROC NIXL handles; "
+                    "deferring dlist and registered memory release to process exit.",
+                    lingering_proc,
+                )
+                with contextlib.suppress(Exception):
+                    self._handshake_initiation_executor.shutdown(wait=False)
+                return
             super().shutdown()
         finally:
             wake = getattr(self, "_push_writer_wake", None)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import queue
+import time
 from collections import defaultdict
 from contextlib import suppress
 from typing import Any
@@ -17,6 +18,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
     compute_tp_mapping,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    get_base_request_id,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
@@ -53,6 +57,7 @@ from .metadata import (
     IluNixlPushAgentMetadata,
     IluNixlPushTransferRegion,
     RegionPairing,
+    resolve_push_registration_timeout,
 )
 from .xfer_plan import CompiledXferPlan, compile_xfer_plan, nixl_block_size_ratio
 
@@ -1136,6 +1141,90 @@ class IluNixlPushWorkerMixin:
             )
         return remote_agent_name
 
+    def _get_push_recv_timeout(self) -> float:
+        timeout = getattr(self, "_push_registration_timeout", None)
+        if timeout is not None:
+            return float(timeout)
+        return resolve_push_registration_timeout(
+            getattr(self, "kv_transfer_config", None)
+        )
+
+    def _reap_expired_recv_reqs(self, done_recving: set[str]) -> None:
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        sched_expired = getattr(self, "_scheduler_expired_recv_reqs", None)
+
+        if isinstance(recv_deadlines, dict) and recv_deadlines:
+            for req_id in done_recving:
+                recv_deadlines.pop(req_id, None)
+            for req_id in self._recv_failures:
+                recv_deadlines.pop(req_id, None)
+            for req_id in tuple(recv_deadlines):
+                if req_id not in self._recving_metadata:
+                    recv_deadlines.pop(req_id, None)
+
+        expired_candidates: list[str] = []
+        seen: set[str] = set()
+        if isinstance(sched_expired, set) and sched_expired:
+            for req_id in tuple(sched_expired):
+                if req_id not in seen:
+                    seen.add(req_id)
+                    expired_candidates.append(req_id)
+            sched_expired.clear()
+
+        now = time.perf_counter()
+        if isinstance(recv_deadlines, dict) and recv_deadlines:
+            for req_id, expires in list(recv_deadlines.items()):
+                if now >= expires and req_id not in seen:
+                    seen.add(req_id)
+                    expired_candidates.append(req_id)
+
+        if not expired_candidates:
+            return
+
+        recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
+        pre_recvs = getattr(self, "pre_recvs", None)
+        failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
+
+        for req_id in expired_candidates:
+            if isinstance(recv_deadlines, dict):
+                recv_deadlines.pop(req_id, None)
+            meta = self._recving_metadata.get(req_id)
+            if (
+                meta is None
+                or req_id in done_recving
+                or req_id in self._recving_transfers
+            ):
+                continue
+
+            candidate_keys = [req_id]
+            remote = getattr(meta, "remote", None)
+            remote_req_id = (
+                getattr(remote, "request_id", None) if remote is not None else None
+            )
+            if remote_req_id and remote_req_id != req_id:
+                candidate_keys.append(remote_req_id)
+
+            for key in candidate_keys:
+                count_key = f"recv:{get_base_request_id(key)}"
+                if isinstance(recv_bitsets, dict):
+                    recv_bitsets.pop(count_key, None)
+                if isinstance(notif_counts, dict):
+                    notif_counts.pop(count_key, None)
+                if isinstance(pre_recvs, set):
+                    pre_recvs.discard(key)
+                if isinstance(failed_pre_recvs, set):
+                    failed_pre_recvs.discard(key)
+
+            stats = getattr(self, "xfer_stats", None)
+            if stats is not None and hasattr(stats, "record_kv_expired_req"):
+                stats.record_kv_expired_req()
+            logger.warning(
+                "Push receive for request %s timed out; marking as failed_recving.",
+                req_id,
+            )
+            self._recv_failures.add(req_id)
+
     def _base_push_transfer_results(self) -> KVConnectorTransferResults:
         """Push completion without pull-side KV post-processing."""
         assert self.transfer_topo is not None
@@ -1161,6 +1250,8 @@ class IluNixlPushWorkerMixin:
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
 
+        self._reap_expired_recv_reqs(done_recving)
+
         failed_recv_reqs: set[str] = set()
         if self._recv_failures:
             for req_id in tuple(self._recv_failures):
@@ -1171,15 +1262,73 @@ class IluNixlPushWorkerMixin:
                     failed_recv_reqs.add(req_id)
         done_recving.update(failed_recv_reqs)
 
+        recv_deadlines = getattr(self, "_recv_deadlines", None)
+        recv_state_lock = getattr(self, "_recv_state_lock", None)
+        recving_engine_by_req = getattr(self, "_recving_engine_by_req", None)
+        disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
+        recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
+        pre_recvs = getattr(self, "pre_recvs", None)
+        failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
+        num_kv_groups = len(
+            getattr(getattr(self, "kv_cache_config", None), "kv_cache_groups", ())
+        )
         direct_device_recving: set[str] = set()
         for req_id in done_recving:
+            if isinstance(recv_deadlines, dict):
+                recv_deadlines.pop(req_id, None)
+            if isinstance(recving_engine_by_req, dict):
+                if recv_state_lock is not None:
+                    with recv_state_lock:
+                        recving_engine_by_req.pop(req_id, None)
+                        was_disconnect_failed = (
+                            isinstance(disconnect_failed, set)
+                            and req_id in disconnect_failed
+                        )
+                        if was_disconnect_failed:
+                            disconnect_failed.discard(req_id)
+                else:
+                    recving_engine_by_req.pop(req_id, None)
+                    was_disconnect_failed = (
+                        isinstance(disconnect_failed, set)
+                        and req_id in disconnect_failed
+                    )
+                    if was_disconnect_failed:
+                        disconnect_failed.discard(req_id)
+            else:
+                was_disconnect_failed = False
             meta = self._recving_metadata.pop(req_id, None)
-            if hasattr(self, "_recv_meta_index"):
-                self._recv_meta_index.discard(req_id)
+            recv_meta_idx = getattr(self, "_recv_meta_index", None)
+            if recv_meta_idx is not None:
+                recv_meta_idx.discard(req_id)
             assert meta is not None, f"{req_id} not found in recving_metadata list"
             if req_id in failed_recv_reqs:
                 self._pending_recv_notifs.pop(req_id, None)
-                if not self._is_hma_required and meta.local_block_ids:
+                if was_disconnect_failed:
+                    candidate_keys = [req_id]
+                    remote = getattr(meta, "remote", None)
+                    remote_req_id = (
+                        getattr(remote, "request_id", None)
+                        if remote is not None
+                        else None
+                    )
+                    if remote_req_id and remote_req_id != req_id:
+                        candidate_keys.append(remote_req_id)
+                    for key in candidate_keys:
+                        count_key = f"recv:{get_base_request_id(key)}"
+                        if isinstance(recv_bitsets, dict):
+                            recv_bitsets.pop(count_key, None)
+                        if isinstance(notif_counts, dict):
+                            notif_counts.pop(count_key, None)
+                        if isinstance(pre_recvs, set):
+                            pre_recvs.discard(key)
+                        if isinstance(failed_pre_recvs, set):
+                            failed_pre_recvs.discard(key)
+                if (
+                    not self._is_hma_required
+                    and num_kv_groups <= 1
+                    and meta.local_block_ids
+                ):
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
                 logger.warning(
                     "Skipping KV post-processing for failed request %s",

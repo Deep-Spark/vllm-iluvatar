@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import queue
 import time
 from collections import defaultdict
@@ -303,6 +302,11 @@ class ChunkTrackerMixin:
             return
 
         base_rid = get_base_request_id(rid)
+        decode_eid = reg_data.get("decode_engine_id")
+        if decode_eid:
+            if not hasattr(self, "_req_peer_targets"):
+                self._req_peer_targets = {}
+            self._req_peer_targets[base_rid] = (str(decode_eid), rid)
         with self._chunk_lock:
             # Drop duplicate PUSH_REGs from sibling D TP/PP ranks in O(1).
             if base_rid in self._consumed_reg_bases:
@@ -591,6 +595,12 @@ class ChunkTrackerMixin:
 
             if decode_engine_id is None:
                 continue
+            session_check = getattr(self, "_session_accepts_work", None)
+            if callable(session_check) and not session_check(decode_engine_id):
+                abort_fn = getattr(self, "_abort_pending_sends_for_engine", None)
+                if callable(abort_fn):
+                    abort_fn(decode_engine_id)
+                continue
             fut = self._ensure_handshake(
                 decode_engine_id,
                 reg["decode_host"],
@@ -751,9 +761,6 @@ class ChunkTrackerMixin:
         if pending_lock is not None:
             with pending_lock:
                 self._send_done_pending.pop(rid, None)
-            renewals = getattr(self, "_lease_renewals", None)
-            if renewals is not None:
-                renewals.pop(rid, None)
         if self._push_finished_blocks.pop(rid, None) is not None:
             self._finished_blocks_index.discard(rid)
         if self._pending_d_registrations.pop(rid, None) is not None:
@@ -769,6 +776,13 @@ class ChunkTrackerMixin:
             self._consumed_reg_bases = {
                 k: ts for k, ts in self._consumed_reg_bases.items() if ts > cutoff
             }
+        peer_targets = getattr(self, "_req_peer_targets", None)
+        if isinstance(peer_targets, dict):
+            peer_targets.pop(base_id, None)
+            if len(peer_targets) > 4096:
+                # Drop oldest entries while keeping map bounded.
+                for stale_k in list(peer_targets)[: len(peer_targets) - 2048]:
+                    peer_targets.pop(stale_k, None)
 
         with self._chunk_lock:
             all_plan_keys = (
@@ -798,12 +812,16 @@ class ChunkTrackerMixin:
             for task in self._chunk_deferred
             if not self._request_ids_match(task.request_id, rid)
         ]
-        lingering: list[int] | None = None
+        # Never force-pop active PROC handles from _sending_transfers here:
+        # _pop_done_transfers owns handle polling & release, and disconnect
+        # draining relies on _inflight_send_engines staying accurate until all
+        # PROC handles leave the NIC/UCX layer.
         with self._sending_transfers_lock:
-            if hasattr(self, "_inflight_send_engines"):
-                self._inflight_send_engines.pop(rid, None)
-            if hasattr(self, "_inflight_send_targets"):
-                self._inflight_send_targets.pop(rid, None)
+            if not self._sending_transfers.get(rid):
+                if hasattr(self, "_inflight_send_engines"):
+                    self._inflight_send_engines.pop(rid, None)
+                if hasattr(self, "_inflight_send_targets"):
+                    self._inflight_send_targets.pop(rid, None)
             open_ids = [
                 open_id
                 for open_id in list(self._chunk_open)
@@ -811,13 +829,8 @@ class ChunkTrackerMixin:
             ]
             for open_id in open_ids:
                 self._unmark_chunk_open_locked(open_id)
-                if hasattr(self, "_inflight_send_engines"):
-                    self._inflight_send_engines.pop(open_id, None)
-                if hasattr(self, "_inflight_send_targets"):
-                    self._inflight_send_targets.pop(open_id, None)
-                leftover = self._sending_transfers.pop(open_id, None)
-                if leftover:
-                    lingering = (lingering or []) + leftover
-        for handle in lingering or []:
-            with contextlib.suppress(Exception):
-                self.nixl_wrapper.release_xfer_handle(handle)
+                if not self._sending_transfers.get(open_id):
+                    if hasattr(self, "_inflight_send_engines"):
+                        self._inflight_send_engines.pop(open_id, None)
+                    if hasattr(self, "_inflight_send_targets"):
+                        self._inflight_send_targets.pop(open_id, None)

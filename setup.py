@@ -272,6 +272,7 @@ if editable_wheel is not None:
 EXT_MODULES = [
     CMakeExtension(name="vllm_iluvatar._C"),
     CMakeExtension(name="vllm_iluvatar._onchip_check"),
+    CMakeExtension(name="vllm_iluvatar._sdc_check"),
 ]
 
 

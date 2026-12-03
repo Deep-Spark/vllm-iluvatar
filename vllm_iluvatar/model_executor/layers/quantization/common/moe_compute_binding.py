@@ -156,6 +156,17 @@ class MoEComputeBindingMixin:
     def supports_eplb(self):
         return False
 
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        if self._compute is None or not self._compute.supports_packed_int8_prefill:
+            return False
+        # Use the group-wide expert count for the TN single-expert limit so
+        # every EP rank makes the same collective decision.
+        return (
+            self._compute.selection.layout == "NN"
+            or self.moe.num_experts >= 2 * self.moe.ep_size
+        )
+
     def _select_compute(self):
         if self.selection is None:
             from vllm_iluvatar.config.ilu_compute import (
@@ -299,14 +310,25 @@ class MoEComputeBindingMixin:
         if self._compute is None:
             raise RuntimeError(f"{self.compute_source} weights have not been finalized")
         compute_kwargs = {}
+        if isinstance(x, tuple) and (len(x) != 3 or not isinstance(x[0], torch.Tensor)):
+            raise ValueError("Prequantized input must be (tensor, scale, output_dtype)")
         output_dtype = x.dtype if isinstance(x, torch.Tensor) else x[2]
         if isinstance(x, tuple):
             q, scale, _ = x
             packed = type(scale) is int
+            packed_int8_prefill = (
+                packed
+                and q.dtype == torch.int8
+                and self._compute.supports_packed_int8_prefill
+            )
             valid_dtype = (
-                q.dtype == torch.float8_e4m3fn
-                and self._compute.supports_prequantized_fp8
-            ) or (q.dtype == torch.int8 and self._compute.supports_prequantized_int8)
+                packed_int8_prefill
+                or (
+                    q.dtype == torch.float8_e4m3fn
+                    and self._compute.supports_prequantized_fp8
+                )
+                or (q.dtype == torch.int8 and self._compute.supports_prequantized_int8)
+            )
             if (
                 not valid_dtype
                 or q.ndim != 2
@@ -320,6 +342,7 @@ class MoEComputeBindingMixin:
                     scale != self._compute.hidden
                     or q.shape[1] < scale + 4
                     or not q.is_contiguous()
+                    or (packed_int8_prefill and q.shape[1] % 16 != 0)
                 ):
                     raise ValueError("Invalid inline activation scale")
             elif (

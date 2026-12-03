@@ -344,6 +344,7 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_PACKED_FP8_DISPATCH: bool = False
     VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT: bool = False
     VLLM_ILU_V41_PACKED_INT8_DISPATCH: bool = False
+    VLLM_ILU_V41_PACKED_PREFILL_DISPATCH: bool = False
     VLLM_ILU_V41_MOE_SKIP_SORT: bool = False
     VLLM_ILU_V41_DECODE_MOE_MODE1: bool = False
     VLLM_ILU_V41_PREFILL_UNSORTED: bool = False
@@ -892,6 +893,14 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_IXMM_LL_DECODE": _bool_reader("VLLM_ILU_V41_IXMM_LL_DECODE", "0"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
+    ),
+    # DeepSeek-V4.1 eager Prefill/Mixed packed INT8 dispatch (512-byte rank
+    # alignment) for ivcore11 W4A8 v2 experts (online IxInfer NN v2 and
+    # offline compressed-tensors TN v2). Distinct from the decode-only
+    # VLLM_ILU_V41_PACKED_FP8_DISPATCH and VLLM_ILU_V41_PACKED_INT8_DISPATCH
+    # switches.
+    "VLLM_ILU_V41_PACKED_PREFILL_DISPATCH": _bool_reader(
+        "VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "0"
     ),
     "VLLM_ILU_DP_VOCAB_GROUP_SIZE": _int_reader(
         "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, minimum=0

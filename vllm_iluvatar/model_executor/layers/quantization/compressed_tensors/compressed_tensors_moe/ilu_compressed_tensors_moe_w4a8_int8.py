@@ -45,6 +45,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    expand_packed_routed_rows,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_gemv import (
     w4a8_group_gemv,
 )
@@ -784,17 +787,38 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             w2_bias=layer.w2_bias,
         )
 
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        gemm1_info = getattr(self, "gemm1_info", None)
+        return (
+            gemm1_info is not None
+            and self.gemm_format in ("TN", "NN")
+            and self.group_size == -1
+            and self.weight_symmetric
+            and not self.static_input_scales
+            and gemm1_info.get_k() == gemm1_info.get_pad_k()
+            and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
+            and is_ivcore11()
+            # Use the group-wide expert count for the TN single-expert limit.
+            and (
+                self.gemm_format == "NN" or self.moe.num_experts >= 2 * self.moe.ep_size
+            )
+        )
+
     def apply(
         self,
         layer: RoutedExperts,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, int, torch.dtype],
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        packed = isinstance(x, tuple)
+        if packed and (len(x) != 3 or not isinstance(x[0], torch.Tensor)):
+            raise ValueError("Packed INT8 input must be (packet, scale_offset, dtype)")
         shared_experts_input = self._valid_extra_residual(
-            x=x,
+            x=x[0] if packed else x,
             shared_experts_input=shared_experts_input,
         )
         forward_context = get_forward_context()
@@ -812,6 +836,9 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             # coordination only replays that graph when every rank is decode.
             only_decode = bool(forward_context.dp_metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
+
+        if packed and (not use_ep or only_decode or is_capturing):
+            raise ValueError("Packed INT8 input requires eager EP Prefill or Mixed")
 
         if use_ep:
             return self._apply_ep(
@@ -1099,7 +1126,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
     def _apply_ep(
         self,
         layer: RoutedExperts,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, int, torch.dtype],
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
@@ -1112,11 +1139,49 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             layer.global_num_experts,
         )
 
-        dtype = x.dtype
+        packed = isinstance(x, tuple)
+        if packed:
+            if len(x) != 3:
+                raise ValueError("Invalid packed INT8 input for W4A8 Prefill")
+            x, hidden_size, dtype = x
+            if (
+                run_decode
+                or not self.supports_packed_int8_prefill
+                or layer.w13_input_scale is not None
+                or not isinstance(x, torch.Tensor)
+                or x.ndim != 2
+                or x.dtype != torch.int8
+                or not x.is_contiguous()
+                or x.shape[0] != topk_ids.shape[0]
+                or type(hidden_size) is not int
+                or hidden_size != self.gemm1_info.get_k()
+                or x.shape[1] < hidden_size + 4
+                or x.shape[1] % 16 != 0
+                or dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    f"Invalid packed INT8 input for {self.gemm_format} W4A8 Prefill"
+                )
+            logger.info_once(
+                "Packed INT8 Prefill active for compressed-tensors W4A8 %s v%d",
+                self.gemm_format,
+                self.version,
+            )
+        else:
+            hidden_size = x.shape[1]
+            dtype = x.dtype
         num_tokens = topk_ids.shape[0]
         num_experts = layer.global_num_experts
-        hidden_size = x.shape[1]
         decode_gemm = run_decode and getattr(self, "decode_group_gemm", False)
+
+        if not run_decode and num_tokens == 0:
+            if shared_experts_input is not None:
+                return shared_experts_input.clone()
+            return torch.empty(
+                (0, hidden_size),
+                device=x.device,
+                dtype=dtype,
+            )
 
         if self._use_ep_packed_decode(layer, x, run_decode):
             return self._apply_ep_packed_decode(
@@ -1162,22 +1227,27 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             return torch.zeros(
                 (num_tokens, hidden_size),
                 device=x.device,
-                dtype=x.dtype,
+                dtype=dtype,
             )
 
         # for decode, we need to expand the tokens to the full number of tokens
         if run_decode:
             expand_tokens = num_tokens * layer.top_k
 
-        act, a_scale = self._expand_and_quant(
-            layer=layer,
-            input=x,
-            expand_tokens=expand_tokens,
-            sorted_token_ids=sorted_token_ids,
-            src_to_dst=src_to_dst,
-            output_format=1 if (run_decode and not decode_gemm) else 0,
-            check_valid=run_decode,
-        )
+        if packed:
+            act, a_scale = expand_packed_routed_rows(
+                x, hidden_size, src_to_dst, expand_tokens, layer.top_k
+            )
+        else:
+            act, a_scale = self._expand_and_quant(
+                layer=layer,
+                input=x,
+                expand_tokens=expand_tokens,
+                sorted_token_ids=sorted_token_ids,
+                src_to_dst=src_to_dst,
+                output_format=1 if (run_decode and not decode_gemm) else 0,
+                check_valid=run_decode,
+            )
 
         if decode_gemm:
             act = self._decode_group_gemm(
@@ -1257,7 +1327,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         out = torch.empty(
             (num_tokens * layer.top_k, self.gemm2_info.get_pad_n()),
             device=x.device,
-            dtype=x.dtype,
+            dtype=dtype,
         )
         if decode_gemm:
             self._decode_group_gemm(

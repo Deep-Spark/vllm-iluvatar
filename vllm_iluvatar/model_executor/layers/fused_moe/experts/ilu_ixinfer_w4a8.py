@@ -11,6 +11,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    expand_packed_routed_rows,
+)
 
 from .ilu_compute_backend import (
     MoEComputeBackend,
@@ -77,6 +80,17 @@ class IxInferW4A8Backend(MoEComputeBackend):
             )
             if selection.layout == "NN"
             else frozenset()
+        )
+
+    @property
+    def supports_packed_int8_prefill(self) -> bool:
+        """Accept packed Prefill on supported W4A8 projections."""
+        return (
+            self.selection.arch == "ivcore11"
+            and self.selection.layout in ("NN", "TN")
+            and self.config.w13_k == self.hidden
+            # TN GEMM needs at least two local experts on this rank.
+            and (self.selection.layout == "NN" or self.local_num_experts >= 2)
         )
 
     # [ILU override] MoEComputeBackend.dimension_error -- delta: the rule the
@@ -251,15 +265,67 @@ class IxInferW4A8Backend(MoEComputeBackend):
         output=None,
         residual=None,
         w13_gemm_mode=None,
+        quantized_input=None,
     ):
+        if quantized_input is not None:
+            if not self.supports_packed_int8_prefill:
+                raise ValueError(
+                    f"{self.__class__.__name__} ({self.selection.arch}/"
+                    f"{self.selection.layout}/v{self.pack_version}) does not "
+                    "support packed INT8 prefill inputs"
+                )
+            if not (isinstance(quantized_input, tuple) and len(quantized_input) == 2):
+                raise ValueError(
+                    "quantized_input must be a (packet, packed_scale_offset) tuple"
+                )
+            source, packed_scale_offset = quantized_input
+            if (
+                not isinstance(source, torch.Tensor)
+                or source.dtype != torch.int8
+                or source.ndim != 2
+                or not source.is_contiguous()
+                or type(packed_scale_offset) is not int
+                or packed_scale_offset != self.hidden
+                or source.shape[1] < self.hidden + 4
+                or source.shape[1] % 16 != 0
+            ):
+                raise ValueError("Invalid packed INT8 prefill quantized_input")
+            if x.shape[0] != source.shape[0]:
+                raise ValueError("quantized_input row count must match x")
+            if output is None:
+                raise ValueError(
+                    "Packed INT8 quantized_input requires an explicit output tensor"
+                )
+            if (
+                output.ndim != 2
+                or output.shape != (source.shape[0], self.hidden)
+                or output.device != source.device
+                or output.dtype not in (torch.bfloat16, torch.float16)
+                or not output.is_contiguous()
+            ):
+                raise ValueError(
+                    "Packed INT8 quantized_input requires a contiguous [N, hidden] "
+                    "BF16/FP16 output"
+                )
+            output_dtype = output.dtype
+        else:
+            output_dtype = x.dtype if output is None else output.dtype
+
         if x.shape[0] == 0:
             return self.empty_standard_output(x, output, residual)
         ctx = get_forward_context()
         metadata = getattr(ctx, "dp_metadata", None)
         decode = _is_only_decode(ctx.attn_metadata)
-        if metadata is not None and not torch.cuda.is_current_stream_capturing():
+        is_capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        if metadata is not None and not is_capturing:
             decode = bool(metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(decode, ctx.attn_metadata)
+        if decode and quantized_input is not None:
+            raise ValueError(
+                "Packed INT8 routed rows are only supported for eager Prefill/Mixed"
+            )
         gemv = decode and self.pack_version == 2
         start, end = self.local_range(expert_map)
         result = ops.moe_compute_token_index_ep(
@@ -276,18 +342,24 @@ class IxInferW4A8Backend(MoEComputeBackend):
             rows = topk_ids.numel()
         elif host_counts.sum() == 0:
             return self.empty_standard_output(x, output, residual)
-        padding = self.config.w13_k - x.shape[-1]
-        padding_args = {"output_padding": padding} if padding else {}
-        q, scale = ops.moe_expand_input_dynamic_scaled_int8(
-            hidden_states=x,
-            dst_to_src=order,
-            dst_tokens=rows,
-            topk=topk_ids.shape[-1],
-            src_to_dst=inverse,
-            output_format=int(gemv),
-            check_valid=decode,
-            **padding_args,
-        )
+        if quantized_input is None:
+            padding = self.config.w13_k - x.shape[-1]
+            padding_args = {"output_padding": padding} if padding else {}
+            q, scale = ops.moe_expand_input_dynamic_scaled_int8(
+                hidden_states=x,
+                dst_to_src=order,
+                dst_tokens=rows,
+                topk=topk_ids.shape[-1],
+                src_to_dst=inverse,
+                output_format=int(gemv),
+                check_valid=decode,
+                **padding_args,
+            )
+        else:
+            source, packed_scale_offset = quantized_input
+            q, scale = expand_packed_routed_rows(
+                source, packed_scale_offset, inverse, rows, topk_ids.shape[-1]
+            )
         selected_counts = counts if decode else host_counts
         intermediate = self.gemm(
             weights,
@@ -295,7 +367,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
             scale,
             "w13",
             selected_counts,
-            x.dtype,
+            output_dtype,
             decode=decode,
             dense=dense,
         )
@@ -311,7 +383,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
             scale,
             "w2",
             selected_counts,
-            x.dtype,
+            output_dtype,
             decode=decode,
             dense=dense,
             order=order,

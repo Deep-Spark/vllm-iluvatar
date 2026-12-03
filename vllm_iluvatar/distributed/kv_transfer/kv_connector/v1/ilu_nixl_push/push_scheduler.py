@@ -128,6 +128,10 @@ class IluNixlPushConnectorScheduler(
         )
         self._pp_split = envs.VLLM_PP_LAYER_PARTITION or _infer_pp_split(vllm_config)
         self._host_staging_producer = use_host_staging_wire(vllm_config)
+        # A receive deadline is a request failure, not proof that remote RMA
+        # has stopped. The engine fails the request through finish_requests,
+        # retaining its destination blocks until a real completion arrives.
+        self._timed_out_recv_requests: set[str] = set()
 
         # P side: producer requests sent chunk-by-chunk, keyed by request id.
         self._chunk_candidates: dict[str, dict] = {}
@@ -669,8 +673,17 @@ class IluNixlPushConnectorScheduler(
             self._chunk_candidates.pop(request_id, None)
             self._chunk_blocks.pop(request_id, None)
 
+    def take_timed_out_receives(self) -> set[str]:
+        expired = self._timed_out_recv_requests
+        self._timed_out_recv_requests = set()
+        return expired
+
     def build_connector_meta(self, scheduler_output):
+        pending_deadlines = set(self._push_registration_deadlines)
         meta = super().build_connector_meta(scheduler_output)
+        self._timed_out_recv_requests.update(
+            pending_deadlines - self._push_registration_deadlines.keys()
+        )
         if not self._chunk_candidates:
             return meta
 

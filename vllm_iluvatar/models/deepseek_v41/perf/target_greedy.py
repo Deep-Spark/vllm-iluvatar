@@ -200,7 +200,13 @@ def can_use_target_greedy_fastpath(
         or not weight.is_contiguous()
     ):
         return False
-    if type(lp).__name__ != "LogitsProcessor":
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_iluvatar.model_executor.layers.logits_processor import (
+        IluLogitsProcessor,
+    )
+
+    if type(lp) not in (LogitsProcessor, IluLogitsProcessor):
         return False
     if (
         getattr(lp, "logits_as_input", False)

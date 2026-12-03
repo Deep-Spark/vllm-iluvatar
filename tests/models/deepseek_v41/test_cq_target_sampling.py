@@ -82,3 +82,70 @@ def test_alternative_sampling_stays_on_runner(option):
     original = runner.sample
     CQModelState.__new__(CQModelState).configure_cq_target_sampling(runner)
     assert runner.sample is original
+
+
+def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_subclass(
+    default_vllm_config,
+):
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    import numpy as np
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_iluvatar.model_executor.layers.logits_processor import (
+        IluLogitsProcessor,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.target_greedy import (
+        can_use_target_greedy_fastpath,
+    )
+
+    assert type(LogitsProcessor(129280)) is IluLogitsProcessor
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for tensor device check")
+    device = torch.device("cuda", 0)
+    hidden = torch.zeros((4, 5120), dtype=torch.bfloat16, device=device)
+    weight = torch.zeros((256, 5120), dtype=torch.bfloat16, device=device)
+    lm_head = SimpleNamespace(
+        tp_size=1,
+        bias=None,
+        quant_method=UnquantizedEmbeddingMethod(),
+        weight=weight,
+    )
+    sampler = SimpleNamespace(
+        compute_nans=False,
+        return_sampling_mask=False,
+        trace_replay_state=None,
+        needs_logits_processing=np.zeros(4, dtype=bool),
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(np=np.zeros(4, dtype=np.float32))
+        ),
+        get_logprobs_dims=lambda idx: None,
+    )
+    batch = SimpleNamespace(
+        has_structured_output_reqs=False,
+        num_reqs=2,
+        logits_indices=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_draft_tokens=0,
+    )
+    runner = SimpleNamespace(
+        is_last_pp_rank=True,
+        batch_sharder=None,
+        model_config=SimpleNamespace(is_encoder_decoder=False),
+        model=SimpleNamespace(
+            lm_head=lm_head,
+            logits_processor=LogitsProcessor(256),
+        ),
+        sampler=sampler,
+        rejection_sampler=None,
+    )
+    assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
+
+    class CustomLogitsProcessor(IluLogitsProcessor):
+        pass
+
+    runner.model.logits_processor = CustomLogitsProcessor(256)
+    assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)

@@ -120,6 +120,10 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
         UnquantizedEmbeddingMethod,
     )
 
+    from vllm_iluvatar.model_executor.layers.logits_processor import (
+        IluLogitsProcessor,
+    )
+
     if sampler is None:
         sampler = getattr(spec, "_greedy_markov", None)
     if sampler is None or not torch.cuda.is_current_stream_capturing():
@@ -140,7 +144,7 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
         or not hidden.is_cuda
         or type(head) is not ParallelLMHead
         or type(head.quant_method) is not UnquantizedEmbeddingMethod
-        or type(model.logits_processor) is not LogitsProcessor
+        or type(model.logits_processor) not in (LogitsProcessor, IluLogitsProcessor)
         or model.get_draft_vocab_shard() != (0, 0)
         or head.weight.shape != (129280, 5120)
         or head.weight.dtype != hidden.dtype

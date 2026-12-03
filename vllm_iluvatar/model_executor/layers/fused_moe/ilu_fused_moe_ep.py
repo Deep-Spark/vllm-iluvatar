@@ -487,11 +487,18 @@ class IluFusedMoEEP:
             )
 
         if all2all_backend == "deepep_high_throughput":
+            quant_method = self.experts._quant_method
+            moe_kernel = quant_method.moe_kernel
+            if moe_kernel is None:
+                raise RuntimeError(
+                    f"DeepEP HT requested, but {type(quant_method).__name__} "
+                    "did not initialize moe_kernel after weight loading"
+                )
             return self.forward_dp_ep_deep_ep(
                 hidden_states,
                 input_ids,
                 enable_fused_ag_ar=False,
-                moe_kernel=self.experts._quant_method.moe_kernel,
+                moe_kernel=moe_kernel,
                 shared_gate_up_input=shared_gate_up_input,
             )
 

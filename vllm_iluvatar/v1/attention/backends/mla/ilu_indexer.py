@@ -775,6 +775,20 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
+        # Prefill chunk tables for graph-replayable steps, allocated lazily
+        # by _ensure_prefill_buffers on first use: the final cudagraph mode
+        # is only resolved after this builder is constructed, so __init__
+        # cannot know whether piecewise replay will ever need them. Once
+        # allocated they are address-stable (captured kernels keep reading
+        # these base addresses; build() refreshes contents in place), and
+        # zero-filled tail rows are never selected (every real row scans
+        # stop at cu == total), so stale contents cannot be reached.
+        self.prefill_cu_seqlens_q_buffer: torch.Tensor | None = None
+        self.prefill_cu_seq_lens_buffer: torch.Tensor | None = None
+        self.prefill_cu_seqlen_ks_buffer: torch.Tensor | None = None
+        self.prefill_cu_seqlen_ke_buffer: torch.Tensor | None = None
+        self.prefill_valid_lens_buffer: torch.Tensor | None = None
+        self._prefill_block_table_buffer: torch.Tensor | None = None
 
         if not self._fused_glm5next_decode_metadata:
             self.expanded_block_table_buffer = torch.zeros(
@@ -822,6 +836,36 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             device=self.device,
         )
 
+    def _ensure_prefill_buffers(self) -> None:
+        if self.prefill_cu_seqlens_q_buffer is not None:
+            return
+        scheduler_config = self.vllm_config.scheduler_config
+        self.prefill_cu_seqlens_q_buffer = torch.zeros(
+            (scheduler_config.max_num_seqs + 1,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.prefill_cu_seq_lens_buffer = torch.zeros(
+            (scheduler_config.max_num_seqs + 1,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.prefill_cu_seqlen_ks_buffer = torch.zeros(
+            (scheduler_config.max_num_batched_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.prefill_cu_seqlen_ke_buffer = torch.zeros(
+            (scheduler_config.max_num_batched_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.prefill_valid_lens_buffer = torch.zeros(
+            (scheduler_config.max_num_batched_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+
     def build_one_prefill_chunk(
         self,
         req_slice: slice,
@@ -830,6 +874,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         seq_lens_cpu,
         block_table,
         skip_kv_gather: bool = False,
+        use_persistent: bool = False,
     ) -> IluDeepseekV32IndexerPrefillChunkMetadata:
         # ``seq_lens_cpu`` is in **uncompressed** token domain. For V4
         # (compress_ratio > 1) the indexer kernels operate over the
@@ -906,9 +951,23 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         chunk_ks = cu_seqlen_ks[query_slice]
         chunk_ke = cu_seqlen_ke[query_slice]
-        # Prefill is not CUDA-graph captured (FULL_DECODE_ONLY). Still produce
-        # valid_lens here so forward never subtracts.
-        valid_lens = chunk_ke - chunk_ks
+        if use_persistent:
+            self._ensure_prefill_buffers()
+            assert self.prefill_cu_seqlen_ks_buffer is not None
+            assert self.prefill_cu_seqlen_ke_buffer is not None
+            assert self.prefill_valid_lens_buffer is not None
+            num_chunk_tokens = chunk_ks.shape[0]
+            self.prefill_cu_seqlen_ks_buffer[:num_chunk_tokens].copy_(chunk_ks)
+            self.prefill_cu_seqlen_ke_buffer[:num_chunk_tokens].copy_(chunk_ke)
+            chunk_ks = self.prefill_cu_seqlen_ks_buffer[:num_chunk_tokens]
+            chunk_ke = self.prefill_cu_seqlen_ke_buffer[:num_chunk_tokens]
+            valid_lens = torch.sub(
+                chunk_ke,
+                chunk_ks,
+                out=self.prefill_valid_lens_buffer[:num_chunk_tokens],
+            )
+        else:
+            valid_lens = chunk_ke - chunk_ks
 
         context_lower_bound = 0
         # The score specialization requires uniform Q and <=10 Q CTAs.
@@ -927,6 +986,32 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 compress_ratio,
             )
 
+        chunk_block_table = block_table[req_slice]
+        if use_persistent:
+            assert self.prefill_cu_seq_lens_buffer is not None
+            assert self.prefill_cu_seqlens_q_buffer is not None
+            self.prefill_cu_seq_lens_buffer[: cu_seq_lens.shape[0]].copy_(cu_seq_lens)
+            cu_seq_lens = self.prefill_cu_seq_lens_buffer[: cu_seq_lens.shape[0]]
+            self.prefill_cu_seqlens_q_buffer[: cu_seqlens_q.shape[0]].copy_(
+                cu_seqlens_q
+            )
+            cu_seqlens_q = self.prefill_cu_seqlens_q_buffer[: cu_seqlens_q.shape[0]]
+            if (
+                self._prefill_block_table_buffer is None
+                or self._prefill_block_table_buffer.shape[1]
+                != chunk_block_table.shape[1]
+            ):
+                self._prefill_block_table_buffer = torch.zeros(
+                    (
+                        self.vllm_config.scheduler_config.max_num_seqs,
+                        chunk_block_table.shape[1],
+                    ),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+            self._prefill_block_table_buffer[:num_reqs].copy_(chunk_block_table)
+            chunk_block_table = self._prefill_block_table_buffer[:num_reqs]
+
         return IluDeepseekV32IndexerPrefillChunkMetadata(
             cu_seqlen_ks=chunk_ks,
             cu_seqlen_ke=chunk_ke,
@@ -935,7 +1020,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             token_to_seq=token_to_seq,
             total_seq_lens=total_seq_lens,
             cu_seqlens_q=cu_seqlens_q,
-            block_table=block_table[req_slice],
+            block_table=chunk_block_table,
             token_start=token_start + query_slice.start,
             token_end=token_start + query_slice.stop,
             num_reqs=num_reqs,
@@ -1441,6 +1526,22 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
+            # Only steps a piecewise graph can replay need the persistent
+            # buffers in build_one_prefill_chunk, and they must stay a
+            # single chunk (each extra chunk would need its own buffer
+            # set). Gate per step (mode read at build time; the runner may
+            # resolve it later) so eager steps keep the original chunking
+            # and allocations. The sentinel only disables the soft logits
+            # budget -- CPU-side accounting, never an allocation -- while
+            # the workspace cap stays the hard limit.
+            compilation_config = self.vllm_config.compilation_config
+            capture_limit = compilation_config.max_cudagraph_capture_size or 0
+            graph_replayable = (
+                compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+                and 0 < num_tokens <= capture_limit
+            )
+            if graph_replayable:
+                max_logits_bytes = 1 << 62
             chunk_specs = split_indexer_prefill_chunks(
                 compressed_seq_lens_cpu[num_decodes:],
                 prefill_query_lens_cpu,
@@ -1456,6 +1557,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     seq_lens_cpu,
                     indexer_block_table,
                     skip_kv_gather=query_slice.start > 0,
+                    use_persistent=graph_replayable and len(chunk_specs) == 1,
                 )
                 for req_slice, query_slice in chunk_specs
             ]

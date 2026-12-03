@@ -1,0 +1,1001 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Online cost-model-gated dynamic EPLB for EP16 (Target 24+8 slots and Draft 8+8 slots per GPU)."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+SLOTS = 32
+R_MAX = 8
+DRAFT_SLOTS = 16
+DRAFT_R_MAX = 8
+_MAX_EPLB_SLOTS = 63
+_N13_I32 = (9 * 5120 * 256) // 4
+_NS13_I32 = 4608
+_N2_I32 = (10 * 2304 * 256) // 4
+_NS2_I32 = 5120
+_STAGE_LEN = _N13_I32 + _NS13_I32 + _N2_I32 + _NS2_I32
+
+_LAYERS: list[torch.nn.Module] = []
+_DRAFT_LAYERS: list[torch.nn.Module] = []
+_INITIALIZED = False
+_MY_RANK = 0
+_DP_GROUP = None
+_STAGE_I32: torch.Tensor | None = None
+_REPLAY_STEP = 0
+_EVAL_WINDOW_STEPS = 0
+_STEPS_SINCE_EVAL = 0
+_REGIME_EP_TOKENS = 0
+_LAST_PROBED_EP_TOKENS = 0
+_PENDING_SHIFT_DIR = 0
+_PENDING_SHIFT_STREAK = 0
+_REGIME_CONFIRM_DUE = 0
+_LAST_DIST: np.ndarray | None = None
+_DRAFT_LAST_DIST: np.ndarray | None = None
+_LAST_EP_TOKENS = 0.0
+_DRAFT_LAST_EP_TOKENS = 0.0
+_CUR_PLANS: list[tuple[list[list[int]], list[list[int]]]] | None = None
+_DRAFT_CUR_PLANS: list[tuple[list[list[int]], list[list[int]]]] | None = None
+_REBALANCE_COUNT = 0
+_DRAFT_REBALANCE_COUNT = 0
+
+
+def reset_eplb_state() -> None:
+    global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32
+    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL
+    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS
+    global _PENDING_SHIFT_DIR, _PENDING_SHIFT_STREAK, _REGIME_CONFIRM_DUE
+    global _LAST_DIST, _DRAFT_LAST_DIST, _LAST_EP_TOKENS, _DRAFT_LAST_EP_TOKENS
+    global _CUR_PLANS, _DRAFT_CUR_PLANS, _REBALANCE_COUNT, _DRAFT_REBALANCE_COUNT
+    for layers in (_LAYERS, _DRAFT_LAYERS):
+        for layer in layers:
+            for attr in (
+                "_eplb_w13",
+                "_eplb_s13",
+                "_eplb_w2",
+                "_eplb_s2",
+                "_eplb_meta",
+                "_eplb_hist",
+                "_eplb_ws",
+            ):
+                if hasattr(layer, attr):
+                    delattr(layer, attr)
+        layers.clear()
+    _INITIALIZED = False
+    _MY_RANK = 0
+    _DP_GROUP = None
+    _STAGE_I32 = None
+    _REPLAY_STEP = 0
+    _EVAL_WINDOW_STEPS = 0
+    _STEPS_SINCE_EVAL = 0
+    _REGIME_EP_TOKENS = 0
+    _LAST_PROBED_EP_TOKENS = 0
+    _PENDING_SHIFT_DIR = 0
+    _PENDING_SHIFT_STREAK = 0
+    _REGIME_CONFIRM_DUE = 0
+    _LAST_DIST = None
+    _DRAFT_LAST_DIST = None
+    _LAST_EP_TOKENS = 0.0
+    _DRAFT_LAST_EP_TOKENS = 0.0
+    _CUR_PLANS = None
+    _DRAFT_CUR_PLANS = None
+    _REBALANCE_COUNT = 0
+    _DRAFT_REBALANCE_COUNT = 0
+
+
+def register_layer(layer: torch.nn.Module) -> None:
+    if _INITIALIZED:
+        return
+    top_k = getattr(layer, "top_k", 0)
+    g_exp = getattr(layer, "global_num_experts", 0)
+    l_exp = getattr(layer, "local_num_experts", 0)
+    if top_k == 6 and g_exp == 384 and l_exp == 24 and layer not in _LAYERS:
+        _LAYERS.append(layer)
+    elif top_k == 3 and g_exp == 128 and l_exp == 8 and layer not in _DRAFT_LAYERS:
+        _DRAFT_LAYERS.append(layer)
+
+
+def _slot_cost_scalar(v: float) -> float:
+    if v <= 0.25:
+        return 0.0
+    pairs = int(v // 128.0)
+    rem = v - pairs * 128.0
+    if rem <= 0.25:
+        rc = 0.0
+    elif rem <= 32.0:
+        rc = 0.92
+    elif rem <= 64.0:
+        rc = 1.00
+    elif rem <= 96.0:
+        rc = 1.31
+    else:
+        rc = 1.62
+    return pairs * 1.56 + rc + 0.002 * v
+
+
+def _eval_plan_max_cost(
+    scaled: np.ndarray, replicas: list[list[int]], rank_slots: list[list[int]]
+) -> float:
+    n_exp = len(replicas)
+    eff_c = [
+        _slot_cost_scalar(float(scaled[e]) / len(replicas[e])) for e in range(n_exp)
+    ]
+    rank_c = [0.0] * 16
+    for e in range(n_exp):
+        c = eff_c[e]
+        if c > 0.0:
+            for r in replicas[e]:
+                rank_c[r] += c
+    return max(rank_c)
+
+
+def _build_metas_i32(
+    counts: np.ndarray,
+    total_sampled_tokens: int,
+    replicas: list[list[int]],
+    rank_slots: list[list[int]],
+    meta_width: int = 384,
+) -> np.ndarray:
+    n_exp = len(replicas)
+    for r in range(16):
+        if len(rank_slots[r]) > _MAX_EPLB_SLOTS:
+            raise ValueError(
+                f"EPLB slot count {len(rank_slots[r])} exceeds max {_MAX_EPLB_SLOTS}"
+            )
+    metas = np.full((16, meta_width), (1 << 10) | (15 << 6) | 63, dtype=np.uint32)
+    denom = max(1.0, float(total_sampled_tokens))
+    h4096_arr = np.minimum(
+        32767, np.rint(4096.0 * counts.astype(np.float64) / denom).astype(np.uint32)
+    )
+    for e in range(n_exp):
+        max_rep = len(replicas[e])
+        base_bits = (int(h4096_arr[e]) << 15) | (max_rep << 10)
+        metas[:, e] = base_bits | (15 << 6) | 63
+        for rep_idx, r in enumerate(replicas[e]):
+            my_slot = rank_slots[r].index(e)
+            metas[r, e] = base_bits | (rep_idx << 6) | my_slot
+    return metas.view(np.int32)
+
+
+def _eval_plan_active_cost(
+    counts: np.ndarray,
+    total_sampled_tokens: int,
+    work_ep_tokens: float,
+    packet_ep_tokens: float,
+    replicas: list[list[int]],
+) -> float:
+    n_exp = len(replicas)
+    denom = max(1.0, float(total_sampled_tokens))
+    pkt_int = max(1, int(round(packet_ep_tokens)))
+    scale_f = float(work_ep_tokens) / denom
+    rank_c = [0.0] * 16
+    for e in range(n_exp):
+        max_rep = len(replicas[e])
+        if max_rep <= 1:
+            active_k = 1
+        else:
+            h4096 = min(32767, int(round(4096.0 * float(counts[e]) / denom)))
+            est_hits = (pkt_int * h4096) >> 12
+            active_k = max(1, min(max_rep, (est_hits + 63) >> 6))
+        c = _slot_cost_scalar((float(counts[e]) * scale_f) / float(active_k))
+        if c > 0.0:
+            for r in replicas[e][:active_k]:
+                rank_c[r] += c
+    return max(rank_c)
+
+
+def _active_k_breakpoints(
+    counts: np.ndarray,
+    total_sampled_tokens: int,
+    reps_a: list[list[int]],
+    reps_b: list[list[int]],
+    lo_pkt: float,
+    hi_pkt: float,
+) -> list[float]:
+    lo_i = max(1, int(round(lo_pkt)))
+    hi_i = max(lo_i, int(round(hi_pkt)))
+    pts = {lo_i, hi_i}
+    if hi_i > lo_i:
+        denom = max(1.0, float(total_sampled_tokens))
+        n_exp = len(reps_a)
+        for e in range(n_exp):
+            max_r = max(len(reps_a[e]), len(reps_b[e]))
+            if max_r <= 1:
+                continue
+            h4096 = min(32767, int(round(4096.0 * float(counts[e]) / denom)))
+            if h4096 <= 0:
+                continue
+            for m in range(1, max_r):
+                bp = (((64 * m + 1) << 12) + h4096 - 1) // h4096
+                if lo_i < bp < hi_i:
+                    pts.add(bp)
+    return [float(p) for p in sorted(pts)]
+
+
+def build_eplb_tables(
+    counts_384: np.ndarray,
+    total_sampled_tokens: int,
+    target_ep_tokens: float = 4096.0,
+    prev_rank_slots: list[list[int]] | None = None,
+    perm_per_rank: int = 24,
+    slots_per_rank: int = SLOTS,
+    meta_width: int = 384,
+    allow_migration: bool = True,
+) -> tuple[list[list[int]], list[list[int]], np.ndarray, float]:
+    counts = counts_384
+    if slots_per_rank > _MAX_EPLB_SLOTS:
+        raise ValueError(
+            f"slots_per_rank={slots_per_rank} exceeds max {_MAX_EPLB_SLOTS}"
+        )
+    n_exp = int(counts.shape[0])
+    r_max = slots_per_rank - perm_per_rank
+    scale_f = float(target_ep_tokens) / max(1.0, float(total_sampled_tokens))
+    scaled = [float(counts[e]) * scale_f for e in range(n_exp)]
+
+    replicas: list[list[int]] = [[e // perm_per_rank] for e in range(n_exp)]
+    active: list[list[int]] = [
+        list(range(r * perm_per_rank, (r + 1) * perm_per_rank)) for r in range(16)
+    ]
+    extra_slots: list[list[int]] = [[] for _ in range(16)]
+    eff = list(scaled)
+    ec = [_slot_cost_scalar(v) for v in eff]
+    costs = [sum(ec[e] for e in active[r]) for r in range(16)]
+    locked = [False] * 16
+
+    for _ in range(16 * r_max):
+        sr = -1
+        sr_c = -1.0
+        for r in range(16):
+            if not locked[r] and costs[r] > sr_c:
+                sr_c = costs[r]
+                sr = r
+        if sr < 0:
+            break
+        cand_e = [e for e in active[sr] if eff[e] > 64.0 and len(replicas[e]) < 16]
+        cand_e.sort(key=lambda e: (-eff[e], e))
+
+        moved = False
+        for e in cand_e:
+            reps = replicas[e]
+            dr = -1
+            dr_c = 1e18
+            for r in range(16):
+                if len(extra_slots[r]) < r_max and r not in reps and costs[r] < dr_c:
+                    dr_c = costs[r]
+                    dr = r
+            if dr < 0:
+                continue
+            old_c = ec[e]
+            new_eff = scaled[e] / (len(reps) + 1)
+            new_c = _slot_cost_scalar(new_eff)
+            new_sr_c = sr_c - old_c + new_c
+            new_dr_c = dr_c + new_c
+            if new_sr_c < sr_c - 0.05 and new_dr_c < sr_c - 0.15:
+                delta = new_c - old_c
+                for r_old in reps:
+                    costs[r_old] += delta
+                reps.append(dr)
+                active[dr].append(e)
+                extra_slots[dr].append(e)
+                costs[dr] = new_dr_c
+                eff[e] = new_eff
+                ec[e] = new_c
+                for r in range(16):
+                    locked[r] = False
+                moved = True
+                break
+        if not moved:
+            locked[sr] = True
+
+    if allow_migration:
+        for _ in range(16 * r_max):
+            sr = 0
+            sr_c = costs[0]
+            for r in range(1, 16):
+                if costs[r] > sr_c:
+                    sr_c = costs[r]
+                    sr = r
+            dr = -1
+            dr_c = 1e18
+            for r in range(16):
+                if r != sr and len(extra_slots[r]) < r_max and costs[r] < dr_c:
+                    dr_c = costs[r]
+                    dr = r
+            if dr < 0 or (sr_c - dr_c) <= 0.65:
+                break
+
+            best_e = -1
+            best_pair_max = sr_c - 0.30
+            for e in active[sr]:
+                ce = ec[e]
+                if ce <= 0.25 or dr in replicas[e]:
+                    continue
+                pmax = max(sr_c - ce, dr_c + ce)
+                if pmax < best_pair_max:
+                    best_pair_max = pmax
+                    best_e = e
+            if best_e < 0:
+                break
+
+            e = best_e
+            ce = ec[e]
+            reps = replicas[e]
+            reps[reps.index(sr)] = dr
+            active[sr].remove(e)
+            active[dr].append(e)
+            if e // perm_per_rank != sr:
+                extra_slots[sr].remove(e)
+            if e // perm_per_rank != dr:
+                extra_slots[dr].append(e)
+            costs[sr] -= ce
+            costs[dr] += ce
+
+    rank_slots = [
+        list(range(r * perm_per_rank, (r + 1) * perm_per_rank)) + extra_slots[r]
+        for r in range(16)
+    ]
+
+    if prev_rank_slots is not None:
+        for r in range(16):
+            extras = rank_slots[r][perm_per_rank:]
+            if not extras:
+                continue
+            prev_extras = prev_rank_slots[r][perm_per_rank:]
+            n_ex = len(extras)
+            extra_set = set(extras)
+            placed: list[int | None] = [None] * n_ex
+            used: set[int] = set()
+            for idx in range(min(n_ex, len(prev_extras))):
+                ge = prev_extras[idx]
+                if ge in extra_set:
+                    placed[idx] = ge
+                    used.add(ge)
+            rem = [ge for ge in extras if ge not in used]
+            ri = 0
+            for idx in range(n_ex):
+                if placed[idx] is None:
+                    placed[idx] = rem[ri]
+                    ri += 1
+            rank_slots[r] = rank_slots[r][:perm_per_rank] + [
+                int(x) for x in placed if x is not None
+            ]
+
+    metas_i32 = _build_metas_i32(
+        counts, total_sampled_tokens, replicas, rank_slots, meta_width
+    )
+    return replicas, rank_slots, metas_i32, float(max(costs))
+
+
+def _pack_expert_into_stage(
+    stage: torch.Tensor, layer: torch.nn.Module, owner_s: int, perm_per_rank: int
+) -> None:
+    o = 0
+    stage[o : o + _N13_I32].copy_(
+        layer.w13_weight.data[owner_s].reshape(-1).view(torch.int32)
+    )
+    o += _N13_I32
+    stage[o : o + _NS13_I32].copy_(
+        layer.w13_weight_scale.data.view(perm_per_rank, 4608)[owner_s].view(torch.int32)
+    )
+    o += _NS13_I32
+    stage[o : o + _N2_I32].copy_(
+        layer.w2_weight.data[owner_s].reshape(-1).view(torch.int32)
+    )
+    o += _N2_I32
+    stage[o : o + _NS2_I32].copy_(
+        layer.w2_weight_scale.data.view(perm_per_rank, 5120)[owner_s].view(torch.int32)
+    )
+
+
+def _unpack_stage_into_slot(
+    recv_i32: torch.Tensor, layer: torch.nn.Module, dst_s: int
+) -> None:
+    o = 0
+    layer._eplb_w13[dst_s].copy_(
+        recv_i32[o : o + _N13_I32].view(torch.int8).reshape(9, 5120, 256)
+    )
+    o += _N13_I32
+    layer._eplb_s13[dst_s].copy_(recv_i32[o : o + _NS13_I32].view(torch.float32))
+    o += _NS13_I32
+    layer._eplb_w2[dst_s].copy_(
+        recv_i32[o : o + _N2_I32].view(torch.int8).reshape(10, 2304, 256)
+    )
+    o += _N2_I32
+    layer._eplb_s2[dst_s].copy_(recv_i32[o : o + _NS2_I32].view(torch.float32))
+
+
+def _make_identity_meta(
+    n_exp: int, perm_per_rank: int, my_rank: int, dev: torch.device
+) -> torch.Tensor:
+    meta_id = np.full((384,), (1 << 10) | (15 << 6) | 63, dtype=np.uint32)
+    for e in range(n_exp):
+        if e // perm_per_rank == my_rank:
+            meta_id[e] = np.uint32((1 << 10) | (e % perm_per_rank))
+        else:
+            meta_id[e] = np.uint32((1 << 10) | (15 << 6) | 63)
+    return torch.from_numpy(meta_id.view(np.int32)).to(dev)
+
+
+def _layer_identity(layer: torch.nn.Module) -> str:
+    for attr in ("prefix", "layer_name", "_dsv41_layer_name"):
+        val = getattr(layer, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _group_registry_signature(layers: list[torch.nn.Module]) -> int:
+    seen: set[str] = set()
+    h = hashlib.blake2b(digest_size=8)
+    for li, layer in enumerate(layers):
+        ident = _layer_identity(layer)
+        if not ident or ident in seen:
+            return 0
+        seen.add(ident)
+        tag = (
+            f"{li}:{ident}:"
+            f"{getattr(layer, 'top_k', 0)}:"
+            f"{getattr(layer, 'global_num_experts', 0)}:"
+            f"{getattr(layer, 'local_num_experts', 0)}"
+        )
+        h.update(tag.encode("utf-8"))
+    return (int.from_bytes(h.digest(), "little") & ((1 << 62) - 1)) or 1
+
+
+def init_eplb_buffers(dp_group) -> None:
+    global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32, _CUR_PLANS, _DRAFT_CUR_PLANS
+    if _INITIALIZED:
+        return
+    if dp_group.world_size != 16:
+        return
+
+    sig_t = _group_registry_signature(_LAYERS) if _LAYERS else 0
+    sig_d = _group_registry_signature(_DRAFT_LAYERS) if _DRAFT_LAYERS else 0
+    local_info = [len(_LAYERS), sig_t, len(_DRAFT_LAYERS), sig_d]
+    t_min = torch.tensor(local_info, dtype=torch.int64, device="cpu")
+    t_max = t_min.clone()
+    dist.all_reduce(t_min, op=dist.ReduceOp.MIN, group=dp_group.cpu_group)
+    dist.all_reduce(t_max, op=dist.ReduceOp.MAX, group=dp_group.cpu_group)
+    if (
+        int(t_min[1].item()) == 0
+        or int(t_min[0].item()) != int(t_max[0].item())
+        or int(t_min[1].item()) != int(t_max[1].item())
+    ):
+        _LAYERS.clear()
+    if (
+        int(t_min[3].item()) == 0
+        or int(t_min[2].item()) != int(t_max[2].item())
+        or int(t_min[3].item()) != int(t_max[3].item())
+    ):
+        _DRAFT_LAYERS.clear()
+    if not _LAYERS and not _DRAFT_LAYERS:
+        return
+
+    _DP_GROUP = dp_group
+    _MY_RANK = int(dp_group.rank_in_group)
+    anchor_layer = _LAYERS[0] if _LAYERS else _DRAFT_LAYERS[0]
+    dev = anchor_layer.w13_weight.device
+
+    d_meta_target = _make_identity_meta(384, 24, _MY_RANK, dev)
+    d_meta_draft = _make_identity_meta(128, 8, _MY_RANK, dev)
+
+    with torch.no_grad():
+        shared_ws = torch.zeros((8192 * 6,), dtype=torch.int32, device=dev)
+        for layer in _LAYERS:
+            w13 = torch.zeros((SLOTS, 9, 5120, 256), dtype=torch.int8, device=dev)
+            s13 = torch.zeros((SLOTS, 4608), dtype=torch.float32, device=dev)
+            w2 = torch.zeros((SLOTS, 10, 2304, 256), dtype=torch.int8, device=dev)
+            s2 = torch.zeros((SLOTS, 5120), dtype=torch.float32, device=dev)
+            w13[:24].copy_(layer.w13_weight.data)
+            s13[:24].copy_(layer.w13_weight_scale.data.view(24, 4608))
+            w2[:24].copy_(layer.w2_weight.data)
+            s2[:24].copy_(layer.w2_weight_scale.data.view(24, 5120))
+            if w13[:24].shape == layer.w13_weight.data.shape:
+                layer.w13_weight.data = w13[:24]
+            if s13[:24].numel() == layer.w13_weight_scale.data.numel():
+                layer.w13_weight_scale.data = s13[:24].view_as(
+                    layer.w13_weight_scale.data
+                )
+            if w2[:24].shape == layer.w2_weight.data.shape:
+                layer.w2_weight.data = w2[:24]
+            if s2[:24].numel() == layer.w2_weight_scale.data.numel():
+                layer.w2_weight_scale.data = s2[:24].view_as(layer.w2_weight_scale.data)
+            layer._eplb_w13 = w13
+            layer._eplb_s13 = s13
+            layer._eplb_w2 = w2
+            layer._eplb_s2 = s2
+            layer._eplb_meta = d_meta_target.clone()
+            layer._eplb_hist = torch.zeros((384,), dtype=torch.int32, device=dev)
+            layer._eplb_ws = shared_ws
+
+        for layer in _DRAFT_LAYERS:
+            w13 = torch.zeros((DRAFT_SLOTS, 9, 5120, 256), dtype=torch.int8, device=dev)
+            s13 = torch.zeros((DRAFT_SLOTS, 4608), dtype=torch.float32, device=dev)
+            w2 = torch.zeros((DRAFT_SLOTS, 10, 2304, 256), dtype=torch.int8, device=dev)
+            s2 = torch.zeros((DRAFT_SLOTS, 5120), dtype=torch.float32, device=dev)
+            w13[:8].copy_(layer.w13_weight.data)
+            s13[:8].copy_(layer.w13_weight_scale.data.view(8, 4608))
+            w2[:8].copy_(layer.w2_weight.data)
+            s2[:8].copy_(layer.w2_weight_scale.data.view(8, 5120))
+            if w13[:8].shape == layer.w13_weight.data.shape:
+                layer.w13_weight.data = w13[:8]
+            if s13[:8].numel() == layer.w13_weight_scale.data.numel():
+                layer.w13_weight_scale.data = s13[:8].view_as(
+                    layer.w13_weight_scale.data
+                )
+            if w2[:8].shape == layer.w2_weight.data.shape:
+                layer.w2_weight.data = w2[:8]
+            if s2[:8].numel() == layer.w2_weight_scale.data.numel():
+                layer.w2_weight_scale.data = s2[:8].view_as(layer.w2_weight_scale.data)
+            layer._eplb_w13 = w13
+            layer._eplb_s13 = s13
+            layer._eplb_w2 = w2
+            layer._eplb_s2 = s2
+            layer._eplb_meta = d_meta_draft.clone()
+            layer._eplb_hist = torch.zeros((384,), dtype=torch.int32, device=dev)
+            layer._eplb_ws = shared_ws
+
+        _STAGE_I32 = torch.zeros((_STAGE_LEN,), dtype=torch.int32, device=dev)
+        from vllm.distributed import get_ep_group
+
+        pynccl = get_ep_group().device_communicator.pynccl_comm
+        assert pynccl is not None and not pynccl.disabled
+        chk_perm = 24 if _LAYERS else 8
+        if _MY_RANK == 0:
+            _pack_expert_into_stage(_STAGE_I32, anchor_layer, 0, chk_perm)
+        else:
+            _STAGE_I32.zero_()
+        recv_chk = pynccl.all_reduce(_STAGE_I32)
+        _unpack_stage_into_slot(recv_chk, anchor_layer, chk_perm)
+        anchor_layer._eplb_w13[chk_perm].zero_()
+        anchor_layer._eplb_s13[chk_perm].zero_()
+        anchor_layer._eplb_w2[chk_perm].zero_()
+        anchor_layer._eplb_s2[chk_perm].zero_()
+
+    id_rep_t = [[e // 24] for e in range(384)]
+    id_slots_t = [list(range(r * 24, (r + 1) * 24)) for r in range(16)]
+    _CUR_PLANS = [(id_rep_t, id_slots_t) for _ in _LAYERS]
+
+    id_rep_d = [[e // 8] for e in range(128)]
+    id_slots_d = [list(range(r * 8, (r + 1) * 8)) for r in range(16)]
+    _DRAFT_CUR_PLANS = [(id_rep_d, id_slots_d) for _ in _DRAFT_LAYERS]
+
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    _INITIALIZED = True
+    if _MY_RANK == 0:
+        print(
+            f"[OnlineEPLB] Initialized {len(_LAYERS)} target layers (32 slots/GPU) + "
+            f"{len(_DRAFT_LAYERS)} draft layers (16 slots/GPU, stage_i32={_STAGE_LEN}) self-check OK",
+            flush=True,
+        )
+
+
+def _copy_adaptive_slot(layer: torch.nn.Module, src_s: int, dst_s: int) -> None:
+    layer._eplb_w13[dst_s].copy_(layer._eplb_w13[src_s])
+    layer._eplb_s13[dst_s].copy_(layer._eplb_s13[src_s])
+    layer._eplb_w2[dst_s].copy_(layer._eplb_w2[src_s])
+    layer._eplb_s2[dst_s].copy_(layer._eplb_s2[src_s])
+
+
+def _relocate_resident_slots(
+    layer: torch.nn.Module,
+    old_r_slots: list[int],
+    new_r_slots: list[int],
+    perm_per_rank: int,
+) -> None:
+    cur_pos: dict[int, int] = {
+        ge: s for s, ge in enumerate(old_r_slots) if s >= perm_per_rank
+    }
+    moves: list[tuple[int, int]] = []
+    for dst_s in range(perm_per_rank, len(new_r_slots)):
+        ge = new_r_slots[dst_s]
+        src_s = cur_pos.get(ge)
+        if src_s is not None and src_s != dst_s:
+            moves.append((src_s, dst_s))
+    if not moves:
+        return
+    moves.sort(key=lambda pair: pair[1])
+    for src_s, dst_s in moves:
+        _copy_adaptive_slot(layer, src_s, dst_s)
+
+
+def _apply_group_plans(
+    layers: list[torch.nn.Module],
+    cur_plans: list[tuple[list[list[int]], list[list[int]]]],
+    new_plans: list[tuple[list[list[int]], list[list[int]], np.ndarray, bool]],
+    perm_per_rank: int,
+    n_exp: int,
+    sampled_tokens: int,
+    target_ep_tokens: float,
+    gain_ratio: float,
+    tag: str,
+    rebal_idx: int,
+) -> list[tuple[list[list[int]], list[list[int]]]]:
+    from vllm.distributed import get_ep_group
+
+    pynccl = get_ep_group().device_communicator.pynccl_comm
+    assert pynccl is not None and not pynccl.disabled and _STAGE_I32 is not None
+
+    t0 = time.monotonic()
+    total_slots_used = 0
+    copied_experts = 0
+    updated_layers = 0
+    with torch.no_grad():
+        for li, layer in enumerate(layers):
+            replicas, rank_slots, metas_i32, weights_changed = new_plans[li]
+            total_slots_used += sum(
+                len(rank_slots[r]) - perm_per_rank for r in range(16)
+            )
+            if weights_changed:
+                updated_layers += 1
+                _, old_slots = cur_plans[li]
+                _relocate_resident_slots(
+                    layer, old_slots[_MY_RANK], rank_slots[_MY_RANK], perm_per_rank
+                )
+                old_resident = [set(old_slots[r][perm_per_rank:]) for r in range(16)]
+                remote_experts = [
+                    e
+                    for e in range(n_exp)
+                    if any(r != (e // perm_per_rank) for r in replicas[e])
+                ]
+                for ge in remote_experts:
+                    need_bcast = False
+                    for r in replicas[ge]:
+                        dst_s = rank_slots[r].index(ge)
+                        if dst_s >= perm_per_rank and ge not in old_resident[r]:
+                            need_bcast = True
+                            break
+                    if not need_bcast:
+                        continue
+                    copied_experts += 1
+                    owner_r = ge // perm_per_rank
+                    owner_s = ge % perm_per_rank
+                    if _MY_RANK == owner_r:
+                        _pack_expert_into_stage(
+                            _STAGE_I32, layer, owner_s, perm_per_rank
+                        )
+                    else:
+                        _STAGE_I32.zero_()
+                    recv_i32 = pynccl.all_reduce(_STAGE_I32)
+                    if _MY_RANK in replicas[ge]:
+                        dst_s = rank_slots[_MY_RANK].index(ge)
+                        if (
+                            dst_s >= perm_per_rank
+                            and ge not in old_resident[_MY_RANK]
+                        ):
+                            _unpack_stage_into_slot(recv_i32, layer, dst_s)
+            layer._eplb_meta.copy_(torch.from_numpy(metas_i32[_MY_RANK]))
+    torch.cuda.current_stream().synchronize()
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    if _MY_RANK == 0:
+        print(
+            f"[OnlineEPLB:{tag}] Rebalance #{rebal_idx} applied in {dt_ms:.1f}ms "
+            f"(sampled_tokens={sampled_tokens}, ep_tok={target_ep_tokens:.0f}, "
+            f"cost_ratio={gain_ratio:.3f}, layers={updated_layers}/{len(layers)}, "
+            f"avg_extra_slots/layer={total_slots_used / max(1, len(layers)):.1f}, bcast={copied_experts})",
+            flush=True,
+        )
+    return [(p[0], p[1]) for p in new_plans]
+
+
+def _refresh_group_metas(
+    layers: list[torch.nn.Module],
+    cur_plans: list[tuple[list[list[int]], list[list[int]]]],
+    hist_np: np.ndarray,
+    tot_tok: int,
+) -> None:
+    with torch.no_grad():
+        for li, layer in enumerate(layers):
+            cur_rep, cur_slots = cur_plans[li]
+            refreshed = _build_metas_i32(
+                hist_np[li], tot_tok, cur_rep, cur_slots, meta_width=384
+            )
+            layer._eplb_meta.copy_(torch.from_numpy(refreshed[_MY_RANK]))
+
+
+def _maybe_rebalance_group(
+    layers: list[torch.nn.Module],
+    cur_plans: list[tuple[list[list[int]], list[list[int]]]],
+    last_dist: np.ndarray | None,
+    last_ep_tokens: float,
+    n_exp: int,
+    top_k: int,
+    perm_per_rank: int,
+    slots_per_rank: int,
+    win_steps: int,
+    explicit_ep_tokens: float,
+    max_ep_tokens: float,
+    force_check: bool,
+    tag: str,
+    rebal_cnt: int,
+) -> tuple[list[tuple[list[list[int]], list[list[int]]]], np.ndarray | None, float, int]:
+    if not layers:
+        return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+    if _MY_RANK == 0:
+        stacked = (
+            torch.stack([layer._eplb_hist[:n_exp] for layer in layers])
+            .to(torch.int64)
+            .cpu()
+        )
+        meta_vec = stacked.reshape(-1).contiguous()
+    else:
+        meta_vec = torch.zeros((len(layers) * n_exp,), dtype=torch.int64, device="cpu")
+    dist.broadcast(meta_vec, src=_DP_GROUP.ranks[0], group=_DP_GROUP.cpu_group)
+
+    for layer in layers:
+        layer._eplb_hist.zero_()
+
+    hist_np = meta_vec.numpy().reshape(len(layers), n_exp)
+    tot_hits = int(hist_np[0].sum())
+    if tot_hits < top_k * 256:
+        return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+    tot_tok = max(1, tot_hits // top_k)
+    obs_ep_tokens = float(tot_tok) / float(max(1, win_steps))
+    work_ep_tokens = (
+        min(obs_ep_tokens, max_ep_tokens) if max_ep_tokens > 0.0 else obs_ep_tokens
+    )
+    if explicit_ep_tokens > 0.0:
+        target_ep_tokens = explicit_ep_tokens
+        packet_ep_candidates = [explicit_ep_tokens]
+    else:
+        target_ep_tokens = work_ep_tokens
+        packet_ep_candidates = [work_ep_tokens]
+        if max_ep_tokens > work_ep_tokens:
+            packet_ep_candidates.append(max_ep_tokens)
+    if work_ep_tokens < 1.0 or target_ep_tokens < 1.0:
+        return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+
+    sat_ep_tokens = 64.0 * float(n_exp) / float(top_k)
+    plan_ep_tokens = max(work_ep_tokens, target_ep_tokens, sat_ep_tokens)
+
+    row_sums = np.maximum(1.0, hist_np.sum(axis=1, keepdims=True).astype(np.float64))
+    p_new = hist_np.astype(np.float64) / row_sums
+    scale_shifted = (
+        last_ep_tokens <= 0.0
+        or target_ep_tokens >= last_ep_tokens * 1.5
+        or target_ep_tokens * 1.5 <= last_ep_tokens
+    )
+    if (
+        not force_check
+        and not scale_shifted
+        and last_dist is not None
+        and float(np.abs(p_new - last_dist).sum(axis=1).mean()) < 0.22
+    ):
+        _refresh_group_metas(layers, cur_plans, hist_np, tot_tok)
+        return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+
+    keep_sum = 0.0
+    new_sum = 0.0
+    new_plans: list[tuple[list[list[int]], list[list[int]], np.ndarray, bool]] = []
+    any_weight_change = False
+    for li in range(len(layers)):
+        scaled = hist_np[li].astype(np.float64) * (plan_ep_tokens / float(tot_tok))
+        cur_rep, cur_slots = cur_plans[li]
+        keep_c = _eval_plan_max_cost(scaled, cur_rep, cur_slots)
+        rep, rslots, metas_i32, new_c = build_eplb_tables(
+            hist_np[li],
+            tot_tok,
+            target_ep_tokens=plan_ep_tokens,
+            prev_rank_slots=cur_slots,
+            perm_per_rank=perm_per_rank,
+            slots_per_rank=slots_per_rank,
+            meta_width=384,
+        )
+        if work_ep_tokens < plan_ep_tokens and new_c < keep_c * 0.96:
+            pkt_lo = packet_ep_candidates[0]
+            pkt_hi = packet_ep_candidates[-1]
+            check_pkts = _active_k_breakpoints(
+                hist_np[li], tot_tok, cur_rep, rep, pkt_lo, pkt_hi
+            )
+            regressed = any(
+                _eval_plan_active_cost(hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep)
+                > _eval_plan_active_cost(
+                    hist_np[li], tot_tok, work_ep_tokens, pkt_ep, cur_rep
+                )
+                * 1.01
+                for pkt_ep in check_pkts
+            )
+            if regressed:
+                rep_s, rslots_s, metas_s, new_c_s = build_eplb_tables(
+                    hist_np[li],
+                    tot_tok,
+                    target_ep_tokens=plan_ep_tokens,
+                    prev_rank_slots=cur_slots,
+                    perm_per_rank=perm_per_rank,
+                    slots_per_rank=slots_per_rank,
+                    meta_width=384,
+                    allow_migration=False,
+                )
+                check_pkts_s = _active_k_breakpoints(
+                    hist_np[li], tot_tok, cur_rep, rep_s, pkt_lo, pkt_hi
+                )
+                regressed_s = any(
+                    _eval_plan_active_cost(
+                        hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep_s
+                    )
+                    > _eval_plan_active_cost(
+                        hist_np[li], tot_tok, work_ep_tokens, pkt_ep, cur_rep
+                    )
+                    * 1.01
+                    for pkt_ep in check_pkts_s
+                )
+                if not regressed_s:
+                    rep, rslots, metas_i32, new_c = rep_s, rslots_s, metas_s, new_c_s
+                else:
+                    new_c = keep_c
+        keep_sum += keep_c
+        if new_c < keep_c * 0.96:
+            new_sum += new_c
+            new_plans.append((rep, rslots, metas_i32, True))
+            any_weight_change = True
+        else:
+            new_sum += keep_c
+            refreshed = _build_metas_i32(
+                hist_np[li], tot_tok, cur_rep, cur_slots, meta_width=384
+            )
+            new_plans.append((cur_rep, cur_slots, refreshed, False))
+
+    ratio = new_sum / max(1e-6, keep_sum)
+    if any_weight_change and ratio < 0.955:
+        rebal_cnt += 1
+        cur_plans = _apply_group_plans(
+            layers,
+            cur_plans,
+            new_plans,
+            perm_per_rank,
+            n_exp,
+            tot_tok,
+            target_ep_tokens,
+            ratio,
+            tag,
+            rebal_cnt,
+        )
+        last_dist = p_new
+        last_ep_tokens = target_ep_tokens
+    else:
+        _refresh_group_metas(layers, cur_plans, hist_np, tot_tok)
+    return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+
+
+def _probe_group_ep_tokens(
+    local_rows: int, draft_local_rows: int = 0
+) -> tuple[int, int]:
+    t = torch.tensor(
+        [int(local_rows), int(draft_local_rows)], dtype=torch.int64, device="cpu"
+    )
+    dist.all_reduce(t, op=dist.ReduceOp.SUM, group=_DP_GROUP.cpu_group)
+    return int(t[0].item()), int(t[1].item())
+
+
+def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
+    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL
+    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS
+    global _PENDING_SHIFT_DIR, _PENDING_SHIFT_STREAK, _REGIME_CONFIRM_DUE
+    global _LAST_DIST, _DRAFT_LAST_DIST, _LAST_EP_TOKENS, _DRAFT_LAST_EP_TOKENS
+    global _CUR_PLANS, _DRAFT_CUR_PLANS, _REBALANCE_COUNT, _DRAFT_REBALANCE_COUNT
+    if (
+        not _INITIALIZED
+        or _DP_GROUP is None
+        or _CUR_PLANS is None
+        or _DRAFT_CUR_PLANS is None
+    ):
+        return
+    _REPLAY_STEP += 1
+    if _REPLAY_STEP == 1:
+        _EVAL_WINDOW_STEPS = 0
+        _STEPS_SINCE_EVAL = 0
+        _REGIME_EP_TOKENS = 0
+        _LAST_PROBED_EP_TOKENS = 0
+        _PENDING_SHIFT_DIR = 0
+        _PENDING_SHIFT_STREAK = 0
+        _REGIME_CONFIRM_DUE = 0
+        for layer in _LAYERS:
+            layer._eplb_hist.zero_()
+        for layer in _DRAFT_LAYERS:
+            layer._eplb_hist.zero_()
+        return
+
+    _EVAL_WINDOW_STEPS += 1
+    _STEPS_SINCE_EVAL += 1
+
+    probed_draft_ep = 0
+    if _REPLAY_STEP % 4 == 0:
+        ep_tok, probed_draft_ep = _probe_group_ep_tokens(local_rows, draft_local_rows)
+        _LAST_PROBED_EP_TOKENS = ep_tok
+        if _REGIME_EP_TOKENS <= 0:
+            _REGIME_EP_TOKENS = ep_tok
+            _PENDING_SHIFT_DIR = 0
+            _PENDING_SHIFT_STREAK = 0
+        else:
+            if ep_tok * 5 >= _REGIME_EP_TOKENS * 9:
+                shift_dir = 1
+            elif ep_tok * 9 <= _REGIME_EP_TOKENS * 5:
+                shift_dir = -1
+            else:
+                shift_dir = 0
+            if shift_dir != 0:
+                if shift_dir == _PENDING_SHIFT_DIR:
+                    _PENDING_SHIFT_STREAK += 1
+                else:
+                    _PENDING_SHIFT_DIR = shift_dir
+                    _PENDING_SHIFT_STREAK = 1
+                if _PENDING_SHIFT_STREAK >= 2 and _STEPS_SINCE_EVAL < 80:
+                    _REGIME_EP_TOKENS = ep_tok
+                    _PENDING_SHIFT_DIR = 0
+                    _PENDING_SHIFT_STREAK = 0
+                    _EVAL_WINDOW_STEPS = 0
+                    _REGIME_CONFIRM_DUE = 12
+                    for layer in _LAYERS:
+                        layer._eplb_hist.zero_()
+                    for layer in _DRAFT_LAYERS:
+                        layer._eplb_hist.zero_()
+                    return
+            else:
+                _PENDING_SHIFT_DIR = 0
+                _PENDING_SHIFT_STREAK = 0
+
+    due_initial = _REPLAY_STEP == 16 and _REGIME_CONFIRM_DUE == 0
+    due_regime = _REGIME_CONFIRM_DUE > 0 and _EVAL_WINDOW_STEPS >= _REGIME_CONFIRM_DUE
+    due_periodic = _STEPS_SINCE_EVAL >= 96
+    if not (due_initial or due_regime or due_periodic):
+        return
+
+    if _REPLAY_STEP % 4 != 0 or _LAST_PROBED_EP_TOKENS <= 0:
+        _LAST_PROBED_EP_TOKENS, probed_draft_ep = _probe_group_ep_tokens(
+            local_rows, draft_local_rows
+        )
+        if _REGIME_EP_TOKENS <= 0:
+            _REGIME_EP_TOKENS = _LAST_PROBED_EP_TOKENS
+
+    win_steps = max(1, _EVAL_WINDOW_STEPS)
+    force_check = due_initial or due_regime
+    _EVAL_WINDOW_STEPS = 0
+    _STEPS_SINCE_EVAL = 0
+    _REGIME_CONFIRM_DUE = 0
+
+    torch.cuda.current_stream().synchronize()
+    target_ep = float(_LAST_PROBED_EP_TOKENS)
+    _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = _maybe_rebalance_group(
+        _LAYERS,
+        _CUR_PLANS,
+        _LAST_DIST,
+        _LAST_EP_TOKENS,
+        384,
+        6,
+        24,
+        SLOTS,
+        win_steps,
+        target_ep,
+        target_ep,
+        force_check,
+        "target",
+        _REBALANCE_COUNT,
+    )
+    if _DRAFT_LAYERS:
+        (
+            _DRAFT_CUR_PLANS,
+            _DRAFT_LAST_DIST,
+            _DRAFT_LAST_EP_TOKENS,
+            _DRAFT_REBALANCE_COUNT,
+        ) = _maybe_rebalance_group(
+            _DRAFT_LAYERS,
+            _DRAFT_CUR_PLANS,
+            _DRAFT_LAST_DIST,
+            _DRAFT_LAST_EP_TOKENS,
+            128,
+            3,
+            8,
+            DRAFT_SLOTS,
+            win_steps,
+            float(probed_draft_ep),
+            target_ep,
+            force_check,
+            "draft",
+            _DRAFT_REBALANCE_COUNT,
+        )

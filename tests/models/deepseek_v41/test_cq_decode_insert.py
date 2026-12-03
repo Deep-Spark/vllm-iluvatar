@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import attention
 
 
@@ -40,7 +40,7 @@ def test_insert_selection(monkeypatch, rows, heads, kind, expected):
     out = None if kind == "no_quant" else torch.empty_like(host, dtype=torch.float8_e4m3fn)
     scales = torch.empty(rows)
     calls = []
-    monkeypatch.setattr(attention.kernels, "qkv_decode_insert", lambda *a: calls.append(("cq", a)))
+    monkeypatch.setattr(attention.attention_writer, "qkv_decode_insert", lambda *a: calls.append(("cq", a)))
     monkeypatch.setattr(attention.ixfops, "qkv_rope_fp8_pt_insert",
                         lambda *a, **kw: calls.append(("main", a)))
     attention._cq_qkv_insert(q, cache, kv, slots, pos, cs, kv_scale=1.0,

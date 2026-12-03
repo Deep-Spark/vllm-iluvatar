@@ -116,7 +116,7 @@ def test_draft_decode_dispatches_noncausal_indices(monkeypatch):
 def test_cq_vocab_projection_warmup(monkeypatch, dp, tp, mode, expected_rows):
     from contextlib import nullcontext
 
-    pytest.importorskip("dsv41_kernels")
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_iluvatar.models.deepseek_v41.perf import dspark

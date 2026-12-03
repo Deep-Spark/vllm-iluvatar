@@ -2,10 +2,9 @@
 
 from functools import lru_cache
 
-import dsv41_kernels as kernels
 import torch
 import torch.nn.functional as F
-from dsv41_kernels.owner import ROWS as OWNER_ROWS
+from dsv41_kernels.ivcore30 import router
 from vllm import envs
 from vllm.distributed import get_dp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -17,7 +16,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import 
     _unpack,
 )
 
-from .routed_experts import CQOnlineW4A8, CQRoutedExperts, draft_ops
+from . import ep_p2p
+from .owner_mailbox import ROWS as OWNER_ROWS
+from .routed_experts import CQOnlineW4A8, CQRoutedExperts
 from .shared_expert import CQSharedMLP, SharedW2Input
 
 
@@ -25,7 +26,7 @@ from .shared_expert import CQSharedMLP, SharedW2Input
 def _gate_workspace(top_k, device, stream_id):
     # Each stream consumes the counters in launch order. Kernels reset them.
     if top_k == 6:
-        return kernels.make_mega_gate_workspace(512, device)
+        return router.make_mega_gate_workspace(512, device)
     return (
         torch.empty(8 * 256 * 128, dtype=torch.float32, device=device),
         torch.zeros(16, dtype=torch.int32, device=device),
@@ -183,7 +184,7 @@ class CQMoERunner(IluMoERunner):
         bias = self.router.e_score_correction_bias
         factor = self.router.routed_scaling_factor
         if top_k == 6:
-            return kernels.mega_gate_packet(
+            return router.mega_gate_packet(
                 x,
                 self.gate.weight,
                 bias,
@@ -200,7 +201,7 @@ class CQMoERunner(IluMoERunner):
         weights = x.new_empty((rows, 3), dtype=torch.float32)
         ids = x.new_empty((rows, 3), dtype=torch.int32)
         if rows:
-            draft_ops().mega_gate_128(
+            router.draft_mega_gate_128(
                 x,
                 self.gate.weight,
                 bias,
@@ -213,7 +214,7 @@ class CQMoERunner(IluMoERunner):
             )
         # The wire format has six routes in every row. Inactive routes carry
         # zero weight and an invalid expert. The draft GEMM consumes three.
-        return kernels.pack_moe_packet(
+        return router.pack_moe_packet(
             q,
             scale,
             F.pad(weights, (0, 3)),
@@ -260,37 +261,32 @@ class CQMoERunner(IluMoERunner):
             else:
                 packet, joint_w2 = joint
                 shared_input = joint_w2
-            try:
-                from dsv41_kernels import ep_p2p
-
-                layer = self.routed_experts
-                saved_hist = getattr(layer, "_eplb_hist", None)
-                suppress_hist = isinstance(saved_hist, torch.Tensor) and (
-                    (
-                        not (isinstance(packet, torch.Tensor) and packet.is_cuda)
-                        and not torch.cuda.is_initialized()
-                    )
-                    or not torch.cuda.is_current_stream_capturing()
+            layer = self.routed_experts
+            saved_hist = getattr(layer, "_eplb_hist", None)
+            suppress_hist = isinstance(saved_hist, torch.Tensor) and (
+                (
+                    not (isinstance(packet, torch.Tensor) and packet.is_cuda)
+                    and not torch.cuda.is_initialized()
                 )
+                or not torch.cuda.is_current_stream_capturing()
+            )
+            if suppress_hist:
+                layer._eplb_hist = None
+            try:
+                p2p_out = ep_p2p.try_run_ep_p2p_moe(
+                    self,
+                    packet,
+                    joint_w2,
+                    (q.contiguous(), scale.contiguous(), dtype),
+                    self._shared_experts is not None,
+                    sizes,
+                )
+            finally:
                 if suppress_hist:
-                    layer._eplb_hist = None
-                try:
-                    p2p_out = ep_p2p.try_run_ep_p2p_moe(
-                        self,
-                        packet,
-                        joint_w2,
-                        (q.contiguous(), scale.contiguous(), dtype),
-                        self._shared_experts is not None,
-                        sizes,
-                    )
-                finally:
-                    if suppress_hist:
-                        layer._eplb_hist = saved_hist
-                if p2p_out is not None:
-                    # P2P returns routed rows already combined for this rank.
-                    return p2p_out
-            except ImportError:
-                pass
+                    layer._eplb_hist = saved_hist
+            if p2p_out is not None:
+                # P2P returns routed rows already combined for this rank.
+                return p2p_out
             overlap_w2 = self._ag_shared_overlap_enabled or (
                 joint is not None
                 and len(sizes) >= 2
@@ -336,7 +332,7 @@ class CQMoERunner(IluMoERunner):
                 weights = footer[:, :top_k]
                 expert_ids = footer[:, 6 : 6 + top_k].view(torch.int32)
             else:
-                weights, expert_ids = kernels.unpack_moe_packet(gathered)
+                weights, expert_ids = router.unpack_moe_packet(gathered)
                 weights = weights[:, :top_k].contiguous()
                 expert_ids = expert_ids[:, :top_k].contiguous()
             routed = self.routed_experts.forward_modular(
@@ -352,7 +348,7 @@ class CQMoERunner(IluMoERunner):
         rows = x.shape[0]
         top_k = self.router.top_k
         full_target = top_k == 6 and rows in getattr(
-            kernels, "FULL_TARGET_GATE_SHARED_ROWS", ()
+            router, "FULL_TARGET_GATE_SHARED_ROWS", ()
         )
         if (
             top_k not in (3, 6)
@@ -408,7 +404,7 @@ class CQMoERunner(IluMoERunner):
             vision_bias = getattr(self.router, "bias_vl", None)
             if channels.data_ptr() % 16 or (vision_bias is not None and ids is None):
                 return None
-            packet, values, scales = kernels.gate_shared_nn_packet(
+            packet, values, scales = router.gate_shared_nn_packet(
                 x,
                 gate,
                 bias,
@@ -428,7 +424,7 @@ class CQMoERunner(IluMoERunner):
         packet = q.new_empty((rows, 5184))
         values = q.new_empty((rows, 2304))
         scales = scale.new_empty(rows)
-        draft_ops().gate_shared_packet_128(
+        router.draft_gate_shared_packet_128(
             x,
             None,
             None,

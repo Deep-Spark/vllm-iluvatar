@@ -4,13 +4,10 @@
 import math
 
 import torch
+from dsv41_kernels.ivcore30 import attention_writer
 from vllm import envs
 
 from .shared_expert import _nn_params, ensure_n32_swizzled
-
-
-def _load_ops():
-    return torch.ops.dsv41, torch.ops.dsv41_deferred_q
 
 
 def is_deferred_query(layer, q):
@@ -86,13 +83,12 @@ def project_and_insert(layer, qr, kv, positions, metadata):
         return None
     slots = layer._padded_insert_slots(swa.slot_mapping, rows)
     args = (x, sx, weight, channels, kv, cache, slots, positions, angles)
-    direct, delayed = _load_ops()
     if deferred:
-        q = delayed.wqb_project(*args, layer.kv_scale)
+        q = attention_writer.wqb_project(*args, layer.kv_scale)
         # A consumer which cannot take BF16 will quantize this slice on demand.
         layer._prefill_q_source = None
         layer._cq_deferred_query = (q.data_ptr(), rows, q.stride(0) * q.element_size())
     else:
-        q = direct.wqb_insert(*args, fp8, scale, layer.kv_scale)
+        q = attention_writer.wqb_insert(*args, fp8, scale, layer.kv_scale)
         layer._prefill_q_source = (q.data_ptr(), rows, q.stride(0) * q.element_size())
     return q

@@ -263,14 +263,29 @@ class CQMoERunner(IluMoERunner):
             try:
                 from dsv41_kernels import ep_p2p
 
-                p2p_out = ep_p2p.try_run_ep_p2p_moe(
-                    self,
-                    packet,
-                    joint_w2,
-                    (q.contiguous(), scale.contiguous(), dtype),
-                    self._shared_experts is not None,
-                    sizes,
+                layer = self.routed_experts
+                saved_hist = getattr(layer, "_eplb_hist", None)
+                suppress_hist = isinstance(saved_hist, torch.Tensor) and (
+                    (
+                        not (isinstance(packet, torch.Tensor) and packet.is_cuda)
+                        and not torch.cuda.is_initialized()
+                    )
+                    or not torch.cuda.is_current_stream_capturing()
                 )
+                if suppress_hist:
+                    layer._eplb_hist = None
+                try:
+                    p2p_out = ep_p2p.try_run_ep_p2p_moe(
+                        self,
+                        packet,
+                        joint_w2,
+                        (q.contiguous(), scale.contiguous(), dtype),
+                        self._shared_experts is not None,
+                        sizes,
+                    )
+                finally:
+                    if suppress_hist:
+                        layer._eplb_hist = saved_hist
                 if p2p_out is not None:
                     # P2P returns routed rows already combined for this rank.
                     return p2p_out

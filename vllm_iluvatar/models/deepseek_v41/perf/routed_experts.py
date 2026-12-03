@@ -20,6 +20,100 @@ def draft_ops():
     return torch.ops.dsv41_draft_opt
 
 
+def _op_supports_call(op, call_arity: int) -> bool:
+    default = getattr(op, "default", op)
+    schema = getattr(default, "_schema", None)
+    if schema is None:
+        return True
+    args = getattr(schema, "arguments", None)
+    if args is None or len(args) < call_arity:
+        return False
+    for arg in args[call_arity:]:
+        has_default = getattr(arg, "has_default_value", None)
+        if callable(has_default):
+            if not has_default():
+                return False
+        elif not getattr(arg, "has_default", False):
+            return False
+    return True
+
+
+def _prepare_eplb_packet(
+    packet: torch.Tensor,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    top_k: int,
+) -> torch.Tensor:
+    tokens = packet.size(0)
+    packet_ptr = packet.data_ptr()
+    embedded = (
+        packet.is_contiguous()
+        and (tokens == 1 or (ids.stride(0) == 5184 // 4 and weights.stride(0) == 5184 // 4))
+        and ids.stride(1) == 1
+        and weights.stride(1) == 1
+        and weights.data_ptr() == packet_ptr + 5124
+        and ids.data_ptr() == packet_ptr + 5148
+    )
+    if embedded and packet_ptr % 64 == 0 and packet.stride() == (5184, 1):
+        return packet
+    # Normalize stride to (5184, 1) and 64B alignment so all EP ranks stay on the
+    # same EPLB ownership path regardless of local view layout or T==1 strides.
+    packet_in = torch.empty((tokens, 5184), dtype=packet.dtype, device=packet.device)
+    packet_in.copy_(packet)
+    if not embedded:
+        w_end = 5124 + 4 * top_k
+        i_end = 5148 + 4 * top_k
+        packet_in[:, 5124:w_end].view(torch.float32).copy_(weights[:, :top_k])
+        packet_in[:, 5148:i_end].view(torch.int32).copy_(ids[:, :top_k])
+        if top_k < 6:
+            packet_in[:, w_end:5148].zero_()
+            packet_in[:, i_end:5172].view(torch.int32).fill_(-1)
+    return packet_in
+
+
+def _prepare_draft_eplb(packet_in, meta, hist, eplb_slots: int, rows: int):
+    op = torch.ops.dsv41_ep_p2p.prepare_moe_eplb
+    if _op_supports_call(op, 6):
+        return op(packet_in, meta, hist, eplb_slots, None, 3)
+    # Legacy prepare_moe_eplb scans all 6 route lanes; explicitly invalidate unused
+    # lanes 3..5 on a copy even when packet_in arrived with embedded routes.
+    safe_pkt = torch.empty(
+        (packet_in.size(0), 5184), dtype=packet_in.dtype, device=packet_in.device
+    )
+    safe_pkt.copy_(packet_in)
+    safe_pkt[:, 5136:5148].zero_()
+    safe_pkt[:, 5160:5172].view(torch.int32).fill_(-1)
+    expanded, scales, layout, offsets, mapping, packed_w, valid = op(
+        safe_pkt, meta, hist, eplb_slots
+    )
+    return (
+        expanded[:rows],
+        scales[:rows],
+        layout,
+        offsets,
+        mapping[:rows],
+        packed_w[:rows],
+        valid,
+    )
+
+
+def _eplb_hist_for_call(packet: torch.Tensor, hist):
+    """Record histogram hits only during FULL CUDA graph capture so histogram
+    totals stay aligned with on_eplb_replay() step accounting."""
+    if hist is None:
+        return None
+    if not packet.is_cuda and not torch.cuda.is_initialized():
+        return None
+    return hist if torch.cuda.is_current_stream_capturing() else None
+
+
+def _call_grouped_16(op, *args, global_experts: int) -> None:
+    if _op_supports_call(op, 10):
+        op(*args, global_experts)
+    else:
+        op(*args)
+
+
 def _nn_weight(panels):
     """Restore the canonical NN INT4 operand for a call that the panel GEMM cannot serve."""
     return kernels.unpack_moe_panels(panels)
@@ -79,16 +173,31 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             kernels.swizzle_n32(layer.w2_weight_scale.detach())
         )
         start = layer.moe_config.ep_rank * n
-        if layer.top_k == 6 and n == 24:
-            # Slot 63 marks a non-local expert. A replication count of one
-            # preserves the checkpoint's fixed, contiguous expert placement.
-            slots = torch.full((384,), 63, device=weight1.device, dtype=torch.int32)
-            slots[start : start + n] = torch.arange(n, device=slots.device)
-            layer.register_buffer("_cq_ep16_slots", slots | (1 << 10), persistent=False)
+        if (layer.top_k == 6 and layer.global_num_experts == 384 and n == 24) or (
+            layer.top_k == 3 and layer.global_num_experts == 128 and n == 8
+        ):
+            if layer.top_k == 6:
+                # Slot 63 marks a non-local expert. A replication count of one
+                # preserves the checkpoint's fixed, contiguous expert placement.
+                slots = torch.full((384,), 63, device=weight1.device, dtype=torch.int32)
+                slots[start : start + n] = torch.arange(n, device=slots.device)
+                layer.register_buffer(
+                    "_cq_ep16_slots", slots | (1 << 10), persistent=False
+                )
             try:
-                from dsv41_kernels import online_eplb
+                from vllm.config import get_current_vllm_config
+                from vllm_iluvatar.models.deepseek_v41.perf import (
+                    cq_online_eplb_eligible,
+                )
 
-                online_eplb.register_layer(layer)
+                try:
+                    cur_cfg = get_current_vllm_config()
+                except AssertionError:
+                    cur_cfg = None
+                if cq_online_eplb_eligible(cur_cfg):
+                    from dsv41_kernels import online_eplb
+
+                    online_eplb.register_layer(layer)
             except ImportError:
                 pass
         logger.info(
@@ -146,13 +255,14 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
     def _apply_group_gemm(self, layer, x, topk_weights, topk_ids, shared_experts_input):
         packet, offset, dtype = self._unpack_input(x)
         tokens = packet.shape[0]
+        has_eplb = getattr(layer, "_eplb_meta", None) is not None
         if not (
             type(offset) is int
             and offset == 5120
             and dtype == torch.bfloat16
             and packet.size(1) == 5184
             and 0 < tokens <= 8192
-            and packet.data_ptr() % 16 == 0
+            and (has_eplb or packet.data_ptr() % 16 == 0)
             and layer.swiglu_limit == 10
             and layer.activation.value in ("silu", "swiglu")
             and shared_experts_input is None
@@ -173,26 +283,31 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         start = layer.moe_config.ep_rank * n
         if layer.top_k == 3:
             return self._draft_packet(layer, packet, topk_weights, topk_ids, start)
-        if (
+        if has_eplb:
+            packet_in = _prepare_eplb_packet(packet, topk_weights, topk_ids, 6)
+            eplb_slots = int(layer._eplb_w13.shape[0])
+            eplb_hist = _eplb_hist_for_call(packet_in, layer._eplb_hist)
+            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+                packet_in, layer._eplb_meta, eplb_hist, eplb_slots
+            )
+            w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
+            w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
+        elif (
             n == 24
+            and hasattr(torch.ops, "dsv41_ep_p2p")
+            and hasattr(torch.ops.dsv41_ep_p2p, "prepare_moe_eplb")
+            and _op_supports_call(torch.ops.dsv41_ep_p2p.prepare_moe_eplb, 4)
             and packet.is_contiguous()
             and packet.data_ptr() % 64 == 0
             and topk_ids.stride() == topk_weights.stride() == (1296, 1)
             and topk_weights.data_ptr() == packet.data_ptr() + 5124
             and topk_ids.data_ptr() == packet.data_ptr() + 5148
         ):
-            if getattr(layer, "_eplb_meta", None) is not None:
-                prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
-                    packet, layer._eplb_meta, layer._eplb_hist, 32
-                )
-                w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
-                w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
-            else:
-                prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
-                    packet, layer._cq_ep16_slots, None, n
-                )
-                w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
-                w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
+            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+                packet, layer._cq_ep16_slots, None, n
+            )
+            w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
+            w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         else:
             prepared = kernels.prepare_moe(packet, topk_ids, topk_weights, start, n)
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
@@ -228,60 +343,96 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         tokens = packet.size(0)
         rows = tokens * 3
         n = layer.local_num_experts
-        expanded = packet.new_empty((rows, 5120))
-        scales = weights.new_empty(rows)
-        layout = ids.new_empty((n, 2))
-        offsets, mapping = ids.new_empty(tokens + 1), ids.new_empty(rows)
-        packed_weights, valid = weights.new_empty(rows), ids.new_empty(1)
-        header = (
-            ids.stride() == weights.stride() == (5184 // 4, 1)
-            and weights.data_ptr() == packet.data_ptr() + 5124
-            and ids.data_ptr() == packet.data_ptr() + 5148
+        use_eplb = (
+            getattr(layer, "_eplb_meta", None) is not None
+            and hasattr(torch.ops, "dsv41_ep_p2p")
+            and hasattr(torch.ops.dsv41_ep_p2p, "prepare_moe_eplb")
         )
-        ops.moe_prepare_16_top3(
-            None if header else ids.contiguous(),
-            None if header else weights.contiguous(),
-            packet,
-            expanded,
-            scales,
-            layout,
-            offsets,
-            mapping,
-            packed_weights,
-            valid,
-            ids.new_empty(tokens * 6) if header else None,
-            tokens,
-            5184,
-            start,
-            n,
-            header,
-        )
+        if use_eplb:
+            packet_in = _prepare_eplb_packet(packet, weights, ids, 3)
+            eplb_slots = int(layer._eplb_w13.shape[0])
+            eplb_hist = _eplb_hist_for_call(packet_in, layer._eplb_hist)
+            expanded, scales, layout, offsets, mapping, packed_weights, valid = (
+                _prepare_draft_eplb(
+                    packet_in, layer._eplb_meta, eplb_hist, eplb_slots, rows
+                )
+            )
+            w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
+            w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
+            slots = eplb_slots
+        else:
+            expanded = packet.new_empty((rows, 5120))
+            scales = weights.new_empty(rows)
+            layout = ids.new_empty((n, 2))
+            offsets, mapping = ids.new_empty(tokens + 1), ids.new_empty(rows)
+            packed_weights, valid = weights.new_empty(rows), ids.new_empty(1)
+            header = (
+                packet.is_contiguous()
+                and packet.stride() == (5184, 1)
+                and (
+                    tokens == 1
+                    or (
+                        ids.stride(0) == 5184 // 4
+                        and weights.stride(0) == 5184 // 4
+                    )
+                )
+                and ids.stride(1) == 1
+                and weights.stride(1) == 1
+                and weights.data_ptr() == packet.data_ptr() + 5124
+                and ids.data_ptr() == packet.data_ptr() + 5148
+            )
+            ops.moe_prepare_16_top3(
+                None if header else ids.contiguous(),
+                None if header else weights.contiguous(),
+                packet,
+                expanded,
+                scales,
+                layout,
+                offsets,
+                mapping,
+                packed_weights,
+                valid,
+                ids.new_empty(tokens * 6) if header else None,
+                tokens,
+                5184,
+                start,
+                n,
+                header,
+            )
+            w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
+            w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
+            slots = n
+        global_exp = int(getattr(layer, "global_num_experts", 128))
         w13 = packet.new_empty((rows, 4608), dtype=torch.bfloat16)
-        ops.grouped_w13_16(
+        _call_grouped_16(
+            ops.grouped_w13_16,
             expanded,
             scales,
-            layer.w13_weight,
-            layer.w13_weight_scale.view(n, 4608),
+            w13_w,
+            w13_s.view(slots, 4608),
             layout,
             w13,
             rows,
             True,
             -1,
+            global_experts=global_exp,
         )
         intermediate = packet.new_empty((rows, 2304))
         row_scales = weights.new_empty(rows)
         ops.routed_swiglu_2304(w13, valid, intermediate, row_scales, rows, -1)
         w2 = w13.new_empty((rows, 5120))
-        ops.grouped_w2_16(
+        _call_grouped_16(
+            ops.grouped_w2_16,
             intermediate,
             row_scales,
-            layer.w2_weight,
-            layer.w2_weight_scale.view(n, 5120),
+            w2_w,
+            w2_s.view(slots, 5120),
             layout,
             w2,
             rows,
             True,
             -1,
+            global_experts=global_exp,
         )
         out = w13.new_empty((tokens, 5120))
         ops.weighted_reduce_bf16(

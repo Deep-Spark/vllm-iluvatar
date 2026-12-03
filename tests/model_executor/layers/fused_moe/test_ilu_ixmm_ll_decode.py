@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from vllm.config import CUDAGraphMode
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
 from vllm_iluvatar.model_executor.layers.fused_moe import (
     ilu_fused_moe_ep as ep,
@@ -2055,7 +2055,12 @@ def _decode_worker(model, model_type):
 
     worker = object.__new__(IluWorker)
     worker.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=model_type), enforce_eager=True
+        ),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
         parallel_config=SimpleNamespace(
             enable_expert_parallel=True, data_parallel_size=8
         ),

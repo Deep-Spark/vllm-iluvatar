@@ -227,6 +227,23 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         # graph captures the backend.
         self._bind_compute(layer, self._checkpoint_loader.finalize())
 
+        if self.moe.use_deepep_ht_kernels:
+            from vllm.model_executor.layers.fused_moe.all2all_utils import (
+                maybe_make_prepare_finalize,
+            )
+            from vllm.model_executor.layers.fused_moe.modular_kernel import (
+                FusedMoEKernel,
+            )
+
+            self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            prepare_finalize = maybe_make_prepare_finalize(
+                self.moe, self.moe_quant_config
+            )
+            if prepare_finalize is None:
+                raise RuntimeError("DeepEP HT prepare/finalize was not initialized")
+            experts = self.select_gemm_impl(prepare_finalize, layer)
+            self.moe_kernel = FusedMoEKernel(prepare_finalize, experts)
+
 
 def select_mxfp4_compute(arch, mode="auto"):
     from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute

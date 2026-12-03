@@ -698,3 +698,60 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(monkeypatch):
     init_mock.assert_not_called()
     assert fake_eplb._LAYERS == []
     assert not hasattr(fake_layer, "_eplb_meta")
+
+
+def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+
+    online_eplb.reset_eplb_state()
+    fake_layer = SimpleNamespace(
+        _eplb_hist=torch.zeros((384,), dtype=torch.int32),
+        _eplb_meta=torch.zeros((384,), dtype=torch.int32),
+    )
+    online_eplb._LAYERS.append(fake_layer)
+    online_eplb._INITIALIZED = True
+    online_eplb._DP_GROUP = SimpleNamespace(ranks=list(range(16)), cpu_group="cpu_pg")
+    id_rep = [[e // 24] for e in range(384)]
+    id_slots = [list(range(r * 24, (r + 1) * 24)) for r in range(16)]
+    online_eplb._CUR_PLANS = [(id_rep, id_slots)]
+    online_eplb._DRAFT_CUR_PLANS = []
+
+    rebal_calls = []
+
+    def _fake_rebal(layers, cur_plans, last_dist, last_ep_tokens, *args):
+        force_check = args[7]
+        rebal_cnt = args[9]
+        rebal_calls.append((float(args[5]), bool(force_check), int(rebal_cnt)))
+        return cur_plans, last_dist, float(args[5]), rebal_cnt + (1 if rebal_cnt == 0 else 0)
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        tensor.mul_(16)
+
+    try:
+        with (
+            patch.object(online_eplb.dist, "all_reduce", side_effect=_fake_all_reduce),
+            patch.object(online_eplb, "_maybe_rebalance_group", side_effect=_fake_rebal),
+            patch.object(
+                torch.cuda,
+                "current_stream",
+                return_value=SimpleNamespace(synchronize=lambda: None),
+            ),
+        ):
+            # 16 full C160 steps (60 rows/rank -> 960 ep_tok) trigger initial rebalance once.
+            for _ in range(16):
+                online_eplb.on_eplb_replay(60, 50)
+            assert rebal_calls == [(960.0, True, 0)]
+
+            # Drain tail (6 rows/rank -> 96 ep_tok) must NOT overwrite regime or trigger rebalance.
+            for _ in range(32):
+                online_eplb.on_eplb_replay(6, 5)
+            assert rebal_calls == [(960.0, True, 0)]
+            assert online_eplb._REGIME_EP_TOKENS == 960
+
+            # Returning to C160 (60 rows/rank -> 960 ep_tok) for 200 steps must NOT re-trigger regime rebalance.
+            for _ in range(200):
+                online_eplb.on_eplb_replay(60, 50)
+            assert rebal_calls == [(960.0, True, 0)]
+    finally:
+        online_eplb.reset_eplb_state()

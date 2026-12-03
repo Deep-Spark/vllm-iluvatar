@@ -20,6 +20,7 @@ Remove   : when upstream exposes backend hooks for ViT FA padding/quantization.
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 
 import torch
 import torch.nn.functional as F
@@ -30,6 +31,26 @@ from vllm.model_executor.layers.attention.mm_encoder_attention import (
 
 _VIT_HEAD_PAD_TO = 128
 _BLOCK_IDX_RE = re.compile(r"\.blocks\.(\d+)\.")
+# Set only by encoders that share read-only maxima between attention blocks.
+_ENCODER_SEQ_LEN_CACHE: ContextVar[dict[torch.Tensor, tuple[int, int]] | None] = (
+    ContextVar("ilu_encoder_seq_len_cache", default=None)
+)
+
+
+def _host_max_seqlen(value: torch.Tensor | int) -> int:
+    if not isinstance(value, torch.Tensor):
+        return int(value)
+    if not value.is_cuda or torch.compiler.is_compiling():
+        return int(value.item())
+    cache = _ENCODER_SEQ_LEN_CACHE.get()
+    if cache is None:
+        return int(value.item())
+    version = -1 if value.is_inference() else value._version
+    cached = cache.get(value)
+    if cached is None or cached[0] != version:
+        cached = (version, int(value.item()))
+        cache[value] = cached
+    return cached[1]
 
 
 @MMEncoderAttention.register_oot()
@@ -83,7 +104,7 @@ class IluMMEncoderAttention(MMEncoderAttention):
         key: torch.Tensor,
         value: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: torch.Tensor | int | None = None,
     ) -> torch.Tensor:
         assert (cu_seqlens is not None and max_seqlen is not None) or (
             cu_seqlens is None and max_seqlen is None
@@ -96,13 +117,7 @@ class IluMMEncoderAttention(MMEncoderAttention):
             eff_max_q = q_len
             eff_max_kv = kv_len
         else:
-            eff_max = (
-                int(max_seqlen.item())
-                if isinstance(max_seqlen, torch.Tensor)
-                else int(max_seqlen)
-            )
-            eff_max_q = eff_max
-            eff_max_kv = eff_max
+            eff_max_q = eff_max_kv = _host_max_seqlen(max_seqlen)
 
         head_size = self.head_size
         target_head = self.padded_head_dim
@@ -152,7 +167,7 @@ class IluMMEncoderAttention(MMEncoderAttention):
                 eff_max_kv,
             )
         if padded_head > head_size:
-            out = out[..., :head_size]
+            out = out[..., :head_size].contiguous()
         if is_reshaped:
             out = out.reshape(bsz, q_len, -1)
         return out

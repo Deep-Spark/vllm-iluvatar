@@ -277,6 +277,10 @@ if TYPE_CHECKING:
     VLLM_ILU_USE_LORA_FUSION: bool = False
     VLLM_ILU_VIT_ATTN_OPT_LEVEL: int = 0
     VLLM_ILU_VIT_ATTN_LAYER: str = ""
+    VLLM_ILU_LINEAR_FP8: bool = False
+    VLLM_ILU_LINEAR_FP8_GEMM_MIN_M: int = 16
+    VLLM_ILU_LM_HEAD_FP8: bool = False
+    VLLM_ILU_AUDIO_LAYERNORM_IXF: bool = True
     VLLM_ILU_GDN_ATTN_BACKEND: bool = False
     VLLM_ILU_FORCE_NCCL_COMM: bool = False
     VLLM_ILU_CUDAGRAPH_ASYNC_REPLAY: bool = False
@@ -556,6 +560,12 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
 
 
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
+    "VLLM_ILU_LINEAR_FP8": _bool_reader("VLLM_ILU_LINEAR_FP8", "0"),
+    "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M": _int_reader(
+        "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M", 16, minimum=1
+    ),
+    "VLLM_ILU_LM_HEAD_FP8": _bool_reader("VLLM_ILU_LM_HEAD_FP8", "0"),
+    "VLLM_ILU_AUDIO_LAYERNORM_IXF": _bool_reader("VLLM_ILU_AUDIO_LAYERNORM_IXF", "1"),
     "VLLM_ILU_MOE_RUNTIME_LAYOUT": _moe_runtime_layout,
     # Opt in to supported NN MoE W4A8 GEMV perf kernels; layout is separate.
     "VLLM_ILU_MOE_W4A8_GEMV_PERF": _bool_reader("VLLM_ILU_MOE_W4A8_GEMV_PERF", "0"),
@@ -1046,6 +1056,33 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def ixformer_torch_ops_enabled() -> bool:
+    """Read the live IxFormer mode used by its operator facades."""
+    try:
+        from ixformer.core import config
+
+        return bool(config.IXFORMER_USE_TORCH_OPS)
+    except ImportError:
+        return False
+
+
+def _ixformer_kernel_backend() -> str | None:
+    try:
+        from ixformer.core import config
+
+        return config.IXFORMER_KERNEL_BACKEND
+    except ImportError:
+        return None
+
+
+def _ixformer_projection_runtime_overrides() -> tuple[tuple[str, str], ...]:
+    from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+        projection_runtime_overrides,
+    )
+
+    return projection_runtime_overrides()
+
+
 def apply() -> None:
     """Inject Iluvatar env defaults and register env readers."""
     for key, value in _ILU_DEFAULTS.items():
@@ -1058,6 +1095,12 @@ def apply() -> None:
     envs.environment_variables.update(_ILU_ENV_ALIASES)
     envs.environment_variables.update(_ILU_CANONICAL_ONLY_ENV_VARS)
     envs.environment_variables.update(_ILU_GUARD_ENV_VARS)
+    # vLLM hashes registered readers for both AOT and Inductor caches.
+    envs.environment_variables["IXFORMER_USE_TORCH_OPS"] = ixformer_torch_ops_enabled
+    envs.environment_variables["IXFORMER_KERNEL_BACKEND"] = _ixformer_kernel_backend
+    envs.environment_variables["IXFORMER_PROJECTION_RUNTIME_OVERRIDES"] = (
+        _ixformer_projection_runtime_overrides
+    )
     logger.debug(
         "ILU envs: registered %d canonical + %d legacy-alias + "
         "%d canonical-only + %d guard env vars",

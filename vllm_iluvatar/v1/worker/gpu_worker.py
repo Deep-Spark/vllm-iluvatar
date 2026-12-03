@@ -14,7 +14,7 @@ IluWorker — subclass of the community Worker with following overrides:
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 
 import torch
@@ -90,6 +90,8 @@ def _pcp_profile_local_tokens(num_tokens: int, pcp_size: int, max_num_reqs: int)
 
 
 class IluWorker(Worker):
+    _projection_backend_scope: ExitStack | None = None
+
     def init_device(self):
         """Initialize device and optionally cap PyTorch's caching allocator.
 
@@ -294,6 +296,19 @@ class IluWorker(Worker):
             )
 
     def load_model(self, *args, **kwargs):
+        from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+            worker_projection_backend_policy,
+        )
+
+        if self._projection_backend_scope is not None:
+            return self._load_model_with_ilu_config(*args, **kwargs)
+        with ExitStack() as scope:
+            scope.enter_context(worker_projection_backend_policy(self.vllm_config))
+            result = self._load_model_with_ilu_config(*args, **kwargs)
+            self._projection_backend_scope = scope.pop_all()
+            return result
+
+    def _load_model_with_ilu_config(self, *args, **kwargs):
         result = super().load_model(*args, **kwargs)
         parallel = self.vllm_config.parallel_config
         if (
@@ -332,17 +347,43 @@ class IluWorker(Worker):
             )
         return result
 
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        wake_weights = tags is None or "weights" in tags
+        # The upstream wake-up clears these names after restoring the parameters.
+        preserved = tuple(self._sleep_saved_parameters) if wake_weights else ()
+        super().wake_up(tags)
+        if not preserved:
+            return
+
+        from vllm_iluvatar.model_executor.layers.utils import (
+            refresh_preserved_fp8_weights,
+        )
+
+        model = self.model_runner.model
+        restored = (model.get_parameter(name) for name in preserved)
+        if refresh_preserved_fp8_weights(restored):
+            self.synchronize_device()
+
     def reload_weights(self, *args, **kwargs) -> None:
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
         )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
+        )
 
         super().reload_weights(*args, **kwargs)
-        refresh_model_decode_scales(self.get_model())
+        model = self.get_model()
+        if model is not None:
+            invalidate_fp8_weight_cache(model)
+            refresh_model_decode_scales(model)
 
     def finish_weight_update(self) -> None:
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
+        )
+        from vllm_iluvatar.model_executor.layers.utils import (
+            invalidate_fp8_weight_cache,
         )
 
         super().finish_weight_update()
@@ -350,6 +391,7 @@ class IluWorker(Worker):
             self.get_draft_model() if self._weight_update_is_draft else self.get_model()
         )
         if model is not None:
+            invalidate_fp8_weight_cache(model)
             refresh_model_decode_scales(model)
 
     @contextmanager
@@ -813,6 +855,10 @@ class IluWorker(Worker):
         orig_cls = self._try_replace_model_runner_class()
         try:
             super().shutdown()
+            if self._projection_backend_scope is not None:
+                scope = self._projection_backend_scope
+                self._projection_backend_scope = None
+                scope.close()
         finally:
             state = getattr(self, "_compressed_kv_state", None)
             if state is not None:

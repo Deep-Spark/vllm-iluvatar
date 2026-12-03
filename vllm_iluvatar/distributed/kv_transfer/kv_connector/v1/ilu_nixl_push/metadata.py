@@ -270,6 +270,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         # disconnect metadata after a peer has already torn down / reconnected.
         self.disconnected_engines: tuple[tuple[str, int], ...] = ()
         self.expired_recv_reqs: tuple[str, ...] = ()
+        self.failed_recv_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
 
@@ -285,14 +286,14 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         return ReqMeta(
             local_block_ids=local_block_ids,
             local_physical_block_ids=local_block_ids,
-            tp_size=kv_transfer_params.get("tp_size", 1),
-            dcp_size=kv_transfer_params.get("dcp_size", 1),
+            tp_size=kv_transfer_params.get("tp_size") or 1,
+            dcp_size=kv_transfer_params.get("dcp_size") or 1,
             remote_block_size=kv_transfer_params.get("remote_block_size"),
-            pp_size=kv_transfer_params.get("pp_size", 1),
+            pp_size=kv_transfer_params.get("pp_size") or 1,
             local_num_computed_blocks=local_num_computed_blocks,
             awaiting_kvs=awaiting_kvs,
-            remote_pp_size=kv_transfer_params.get("pp_size", 1),
-            remote_pp_split=kv_transfer_params.get("pp_split", ""),
+            remote_pp_size=kv_transfer_params.get("pp_size") or 1,
+            remote_pp_split=kv_transfer_params.get("pp_split") or "",
             remote_block_starts=remote_block_starts,
             prompt_token_len=prompt_token_len,
         )

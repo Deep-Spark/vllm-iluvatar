@@ -475,6 +475,18 @@ class IluNixlPushConnectorWorkerMixin(
                 sched_expired = set()
                 self._scheduler_expired_recv_reqs = sched_expired
             sched_expired.update(expired_recv_reqs)
+        failed_recv_reqs = getattr(metadata, "failed_recv_reqs", ()) or ()
+        if failed_recv_reqs:
+            recv_state_lock = getattr(self, "_recv_state_lock", None)
+            disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
+            for req_id in failed_recv_reqs:
+                if isinstance(disconnect_failed, set):
+                    if recv_state_lock is not None:
+                        with recv_state_lock:
+                            disconnect_failed.add(req_id)
+                    else:
+                        disconnect_failed.add(req_id)
+                self._failed_recv_reqs.put(req_id)
         if metadata.reqs_not_processed:
             with self._send_done_pending_lock:
                 for req_id in metadata.reqs_not_processed:

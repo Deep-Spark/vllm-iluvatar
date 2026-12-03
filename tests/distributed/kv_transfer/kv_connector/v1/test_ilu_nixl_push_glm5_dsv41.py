@@ -3681,3 +3681,217 @@ def test_disconnected_engines_metadata_keeps_teardown_id_and_worker_dedupes():
     w._enqueue_disconnect("eng-p1", 88)
     assert w._remote_sessions["eng-p1"].state == RemoteSessionState.ACTIVE
     assert cleaned == []
+
+
+def _make_minimal_push_scheduler():
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_rank=9,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+    )
+    sched.engine_id = "eng-d9"
+    sched.side_channel_host = "172.18.31.6"
+    sched.side_channel_port = 6619
+    sched.block_size = 64
+    sched._pp_split = ""
+    sched._ilu_group_clips = ()
+    sched._has_mamba = False
+    sched._host_staging_producer = False
+    sched._pool_dir = None
+    sched.use_host_buffer = False
+    sched._init_proxy_registration()
+    sched._reqs_need_recv = {}
+    sched._remote_block_starts = {}
+    sched._reqs_need_send = {}
+    sched._reqs_in_batch = set()
+    sched._reqs_not_processed = set()
+    sched._heartbeat_by_engine = {}
+    sched._heartbeat_req_engine = {}
+    sched._last_heartbeat_time = 0.0
+    sched._heartbeat_interval = 5
+    sched._push_registration_deadlines = {}
+    sched._push_pending_registrations = {}
+    sched._newly_finished_push_blocks = {}
+    sched._chunk_candidates = {}
+    sched._immediate_failed_recv_reqs = set()
+    sched.get_exchange_clipped_blocks = lambda block_ids, clip_ssm=True: block_ids
+    return sched
+
+
+def _make_minimal_d_worker():
+    w = _lease_report_worker()
+    w.pcp_rank = 0
+    w.pcp_dcp_sharded = False
+    w.use_host_buffer = False
+    w._is_hma_required = True
+    w._physical_blocks_per_logical_kv_block = 1
+    w._logical_to_kernel_block_ids = lambda block_ids, ratio: block_ids
+    w.kv_cache_config = SimpleNamespace(kv_cache_groups=(object(), object()))
+    w._remote_agents = {}
+    w._engine_last_active = {}
+    w._recving_metadata = {}
+    w._recving_transfers = {}
+    w._recv_failures = set()
+    w._failed_recv_reqs = queue.Queue()
+    w._pending_recv_notifs = {}
+    w._recv_deadlines = {}
+    w._scheduler_expired_recv_reqs = set()
+    w._recving_engine_by_req = {}
+    w._disconnect_failed_recv_reqs = set()
+    w._recv_state_lock = threading.Lock()
+    w._recv_meta_index = set()
+    w._is_consumer_role = True
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._failed_pre_recvs = set()
+    w.pre_recvs = set()
+    w._arm_chunk_requests = lambda metadata: None
+    w._sync_device_after_direct_recv = lambda reqs: None
+    w._cleanup_replaced_remote_engines = lambda: None
+    w._get_new_notifs = lambda: set()
+    w._pop_done_transfers = lambda transfers: (set(), set())
+    w._handle_failed_transfer = (
+        lambda req_id, handle, failures, record_failed_transfer=True: failures.add(
+            req_id
+        )
+    )
+    w.transfer_topo = SimpleNamespace()
+    w.xfer_stats = SimpleNamespace(
+        expired_count=0,
+        record_kv_expired_req=lambda: setattr(
+            w.xfer_stats, "expired_count", w.xfer_stats.expired_count + 1
+        ),
+    )
+    return w
+
+
+def test_missing_remote_topology_fails_decode_recv_without_keyerror():
+    """In-flight decode request racing with P disconnect must fail cleanly, not KeyError."""
+    sched = _make_minimal_push_scheduler()
+    # Simulate P1 already evicted from _proxy_meta_cache and gone from PD proxy.
+    sched._query_proxy_node_meta = lambda engine_id: None
+
+    prefix_state = SimpleNamespace(
+        requests={},
+        allocated=lambda req, blocks, ext: prefix_state.requests.__setitem__(
+            req.request_id, {"remote_engine_id": "eng-p1", "request": req}
+        ),
+        add_metadata=lambda meta, sched_out, peers: None,
+    )
+    sched.prefix_state = prefix_state
+
+    req = SimpleNamespace(
+        request_id="req-missing-tp",
+        num_prompt_tokens=128,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": "6600",
+        },
+    )
+    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((1, 2), (3,)))
+
+    sched.on_new_request(req)
+    assert "tp_size" not in req.kv_transfer_params
+
+    # Must not raise KeyError: 'tp_size'.
+    sched.update_state_after_alloc(req, blocks, num_external_tokens=10)
+    assert req.kv_transfer_params["do_remote_prefill"] is False
+    assert "req-missing-tp" not in sched._push_pending_registrations
+    assert "req-missing-tp" not in sched._push_registration_deadlines
+    assert "req-missing-tp" not in prefix_state.requests
+
+    meta = sched.build_connector_meta(SimpleNamespace())
+    assert "req-missing-tp" in meta.reqs_to_recv
+    assert not meta.push_registrations
+    assert meta.failed_recv_reqs == ("req-missing-tp",)
+    assert meta.expired_recv_reqs == ()
+
+    # Cold worker (never connected to eng-p1) must still fail the request on the next step.
+    w = _make_minimal_d_worker()
+    w.start_load_kv(meta)
+    res = w.get_transfer_results()
+    assert res.failed_recving == {"req-missing-tp"}
+    assert res.finished_recving == {"req-missing-tp"}
+    assert "req-missing-tp" not in w._recving_metadata
+    assert w.xfer_stats.expired_count == 0
+
+
+def test_missing_remote_host_port_and_full_hit_fallback():
+    """Missing host/port/None tp_size fails safely; full D hit (ext=0) still succeeds."""
+    sched = _make_minimal_push_scheduler()
+    sched._query_proxy_node_meta = lambda engine_id: None
+
+    # Case 1: remote_host/remote_port/remote_engine_id missing and tp_size=None.
+    req_bad = SimpleNamespace(
+        request_id="req-missing-all",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "tp_size": None,
+        },
+    )
+    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((4,),))
+    sched.on_new_request(req_bad)
+    sched.update_state_after_alloc(req_bad, blocks, num_external_tokens=16)
+
+    meta = sched.build_connector_meta(SimpleNamespace())
+    assert meta.failed_recv_reqs == ("req-missing-all",)
+    recv_meta = meta.reqs_to_recv["req-missing-all"]
+    assert recv_meta.tp_size == 1
+    assert recv_meta.remote.host == ""
+    assert recv_meta.remote.port == 0
+
+    w = _make_minimal_d_worker()
+    w.start_load_kv(meta)
+    res = w.get_transfer_results()
+    assert res.failed_recving == {"req-missing-all"}
+    assert res.finished_recving == {"req-missing-all"}
+
+    # Case 2: full prefix-cache hit on D (num_external_tokens == 0) with missing tp_size
+    # does not need remote KV and must not be marked failed.
+    req_hit = SimpleNamespace(
+        request_id="req-full-hit",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": 6600,
+        },
+    )
+    sched.on_new_request(req_hit)
+    sched.update_state_after_alloc(req_hit, blocks, num_external_tokens=0)
+    meta_hit = sched.build_connector_meta(SimpleNamespace())
+    assert req_hit.kv_transfer_params["do_remote_prefill"] is False
+    assert meta_hit.failed_recv_reqs == ()
+    assert "req-full-hit" not in meta_hit.reqs_to_recv
+
+    # Case 3: clipped/empty local_block_ids with missing topology still reports
+    # failed_recving instead of being dropped as a release-only recv.
+    req_empty_blks = SimpleNamespace(
+        request_id="req-empty-blks",
+        num_prompt_tokens=64,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_engine_id": "eng-p1",
+            "remote_host": "172.18.31.5",
+            "remote_port": 6600,
+        },
+    )
+    empty_blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((),))
+    sched.on_new_request(req_empty_blks)
+    sched.update_state_after_alloc(req_empty_blks, empty_blocks, num_external_tokens=8)
+    meta_empty = sched.build_connector_meta(SimpleNamespace())
+    assert meta_empty.failed_recv_reqs == ("req-empty-blks",)
+    w2 = _make_minimal_d_worker()
+    w2.start_load_kv(meta_empty)
+    res_empty = w2.get_transfer_results()
+    assert res_empty.failed_recving == {"req-empty-blks"}
+    assert res_empty.finished_recving == {"req-empty-blks"}

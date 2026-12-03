@@ -209,6 +209,7 @@ class IluNixlPushConnectorScheduler(
 
         self._requantize_pending: dict[str, tuple[tuple[int, ...], ...]] = {}
         self._hit_prefix: dict[str, tuple[int, ...]] = {}
+        self._immediate_failed_recv_reqs: set[str] = set()
         self._init_proxy_registration()
 
     def on_new_request(self, request) -> None:
@@ -274,12 +275,88 @@ class IluNixlPushConnectorScheduler(
             self._pending_reg_staged_at = staged_map
         staged_map[request_id] = time.monotonic()
 
+    def _stage_failed_decode_recv(
+        self,
+        request,
+        blocks,
+        params: dict,
+        missing_fields: list[str],
+        prefix_state,
+    ) -> None:
+        """Fail a decode recv immediately when remote P topology is unavailable.
+
+        This avoids crashing ``EngineCore`` with ``KeyError`` in upstream
+        ``NixlPushConnectorScheduler.update_state_after_alloc`` when an
+        in-flight decode request races with a producer disconnect that evicted
+        ``_proxy_meta_cache`` and removed the node from the PD proxy.
+        """
+        req_id = request.request_id
+        if prefix_state is not None:
+            prefix_state.requests.pop(req_id, None)
+        self._stop_heartbeat(req_id)
+
+        local_block_ids = blocks.get_unhashed_block_ids_all_groups()
+        local_block_ids = self.get_exchange_clipped_blocks(local_block_ids)
+
+        # Ensure ``add_new_req_to_recv`` can build ``RemoteMeta`` safely so the
+        # worker registers ``_recving_metadata[req_id]`` and reports
+        # ``failed_recving`` on the next step without stalling the request in
+        # ``WAITING_FOR_REMOTE_KVS``.
+        params["remote_block_ids"] = ()
+        params["remote_engine_id"] = str(params.get("remote_engine_id") or "")
+        params["remote_request_id"] = str(params.get("remote_request_id") or req_id)
+        params["remote_host"] = str(params.get("remote_host") or "")
+        raw_port = params.get("remote_port")
+        try:
+            params["remote_port"] = int(raw_port) if raw_port else 0
+        except (TypeError, ValueError):
+            params["remote_port"] = 0
+        if not params.get("tp_size"):
+            params.pop("tp_size", None)
+
+        # Mark ``awaiting_kvs=True`` so ``push_worker.start_load_kv`` never
+        # drops the request from ``reqs_to_recv`` (even if ``local_block_ids``
+        # is empty after clipping) before ``failed_recv_reqs`` settles it.
+        self._reqs_need_recv[req_id] = (request, local_block_ids, (), True)
+        params["do_remote_prefill"] = False
+
+        failed_reqs = getattr(self, "_immediate_failed_recv_reqs", None)
+        if not isinstance(failed_reqs, set):
+            failed_reqs = set()
+            self._immediate_failed_recv_reqs = failed_reqs
+        failed_reqs.add(req_id)
+
+        logger.warning(
+            "[push] D failing request %s immediately: missing remote producer "
+            "topology field(s) %s (remote_engine_id=%s); peer likely "
+            "disconnected before request reached scheduler.",
+            req_id,
+            missing_fields,
+            params.get("remote_engine_id"),
+        )
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
         prefix_state = getattr(self, "prefix_state", None)
         if prefix_state is not None:
             prefix_state.allocated(request, blocks, num_external_tokens)
         params = request.kv_transfer_params
         is_decode_registration = params is not None and params.get("do_remote_prefill")
+        if is_decode_registration and num_external_tokens > 0:
+            missing_fields = [
+                key
+                for key in (
+                    "remote_engine_id",
+                    "remote_host",
+                    "remote_port",
+                    "tp_size",
+                )
+                if not params.get(key)
+            ]
+            if missing_fields:
+                self._stage_failed_decode_recv(
+                    request, blocks, params, missing_fields, prefix_state
+                )
+                return
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if (
             self._host_staging_producer
@@ -713,6 +790,11 @@ class IluNixlPushConnectorScheduler(
         expired_regs = prev_deadlines - set(self._push_registration_deadlines)
         if expired_regs and hasattr(meta, "expired_recv_reqs"):
             meta.expired_recv_reqs = tuple(sorted(expired_regs))
+        immediate_failed = getattr(self, "_immediate_failed_recv_reqs", None)
+        if isinstance(immediate_failed, set) and immediate_failed:
+            if hasattr(meta, "failed_recv_reqs"):
+                meta.failed_recv_reqs = tuple(sorted(immediate_failed))
+            immediate_failed.clear()
         if not self._chunk_candidates:
             return meta
 
@@ -773,4 +855,7 @@ class IluNixlPushConnectorScheduler(
         self._requantize_pending.pop(request.request_id, None)
         self._hit_prefix.pop(request.request_id, None)
         self._remote_block_starts.pop(request.request_id, None)
+        immediate_failed = getattr(self, "_immediate_failed_recv_reqs", None)
+        if isinstance(immediate_failed, set):
+            immediate_failed.discard(request.request_id)
         return delay_free_blocks, params

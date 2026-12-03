@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -173,15 +173,101 @@ def _install_fake_ixformer(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     return calls
 
 
-def test_max_seqlen_tensor_is_synchronized_once():
-    from vllm_iluvatar.model_executor.layers.attention.mm_encoder_attention import (
-        _cached_scalar_int,
+@pytest.mark.parametrize("inference", [False, True])
+def test_forward_fa_reads_updated_max_seqlen(monkeypatch, inference):
+    attn = _make_attn(monkeypatch=monkeypatch)
+    observed = []
+
+    def record_max_seqlen(self, q, k, v, *args):
+        observed.append(args[-2:])
+        return q
+
+    monkeypatch.setattr(
+        ilu_mm.IluMMEncoderAttention, "_forward_fa_bf16", record_max_seqlen
+    )
+    q = torch.zeros(1, 9, attn.num_heads, attn.head_size)
+    with torch.inference_mode(inference):
+        max_seqlen = torch.tensor(7)
+        cu_seqlens = torch.tensor([0, 7])
+        attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+        max_seqlen.fill_(9)
+        cu_seqlens[-1] = 9
+        attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+    assert observed == [(7, 7), (9, 9)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_qwen_producer_converts_current_flash_attention_length(monkeypatch):
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_iluvatar.ilu_patch.general_patches.patch_qwen3_omni_encoder_seqlen import (
+        _convert_at_producer,
     )
 
-    max_seqlen = torch.tensor(7)
-    assert _cached_scalar_int(max_seqlen) == 7
-    max_seqlen.fill_(9)
-    assert _cached_scalar_int(max_seqlen) == 7
+    class Encoder:
+        def compute_attn_mask_seqlen(self, cu_seqlens):
+            return (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+
+    _convert_at_producer(Encoder, "layers", "self_attn")
+    encoder = Encoder()
+    attn = _make_attn(monkeypatch=monkeypatch)
+    attn.attn_backend = AttentionBackendEnum.FLASH_ATTN
+    encoder.layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attn))]
+    cu_seqlens = torch.tensor([0, 7], device="cuda")
+    assert type(encoder.compute_attn_mask_seqlen(cu_seqlens)) is int
+    assert encoder.compute_attn_mask_seqlen(cu_seqlens) == 7
+    cu_seqlens[-1] = 9
+    assert encoder.compute_attn_mask_seqlen(cu_seqlens) == 9
+
+    attn.attn_backend = AttentionBackendEnum.TRITON_ATTN
+    assert isinstance(encoder.compute_attn_mask_seqlen(cu_seqlens), torch.Tensor)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("inference", [False, True])
+def test_shared_encoder_max_seqlen_reads_once_per_forward(monkeypatch, inference):
+    from vllm_iluvatar.ilu_patch.general_patches.patch_mm_encoder_seqlen import (
+        _scope_encoder_forward,
+    )
+
+    attn = _make_attn(monkeypatch=monkeypatch)
+    lengths = []
+
+    def record_max_seqlen(self, q, k, v, *args):
+        lengths.append(args[-2:])
+        return q
+
+    monkeypatch.setattr(
+        ilu_mm.IluMMEncoderAttention, "_forward_fa_bf16", record_max_seqlen
+    )
+
+    class Encoder:
+        def forward(self, q, cu_seqlens, max_seqlen):
+            for _ in range(3):
+                attn._forward_fa(q, q, q, cu_seqlens, max_seqlen)
+
+    _scope_encoder_forward(Encoder)
+    encoder = Encoder()
+    q = torch.zeros(1, 9, attn.num_heads, attn.head_size, device="cuda")
+    with torch.inference_mode(inference):
+        max_seqlen = torch.tensor(7, device="cuda")
+        cu_seqlens = torch.tensor([0, 7], device="cuda")
+        reads = []
+        original_item = torch.Tensor.item
+
+        def record_read(value):
+            if value is max_seqlen:
+                reads.append(None)
+            return original_item(value)
+
+        monkeypatch.setattr(torch.Tensor, "item", record_read)
+        encoder.forward(q, cu_seqlens, max_seqlen)
+        max_seqlen.fill_(9)
+        cu_seqlens[-1] = 9
+        encoder.forward(q, cu_seqlens, max_seqlen)
+
+    assert lengths == [(7, 7)] * 3 + [(9, 9)] * 3
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("opt_level", [0, 1, 2])

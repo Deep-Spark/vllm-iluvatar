@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -178,6 +178,51 @@ def test_ilu_worker_is_subclass():
 
     # The stub Worker is the base in the test environment.
     assert issubclass(IluWorker, sys.modules["vllm.v1.worker.gpu_worker"].Worker)
+
+
+@pytest.mark.parametrize("fail_load", [False, True])
+def test_projection_policy_follows_model_load_and_shutdown(monkeypatch, fail_load):
+    from vllm_iluvatar.model_executor.layers import fp8_backend_policy
+
+    class Runner:
+        pass
+
+    worker = _make_worker(Runner())
+    worker.vllm_config = object()
+    events = []
+
+    @contextmanager
+    def policy(config):
+        assert config is worker.vllm_config
+        events.append("acquire")
+        try:
+            yield
+        finally:
+            events.append("release")
+
+    def load_model():
+        events.append("load")
+        if fail_load:
+            raise RuntimeError("load failed")
+        return "loaded"
+
+    monkeypatch.setattr(fp8_backend_policy, "worker_projection_backend_policy", policy)
+    monkeypatch.setattr(worker, "_load_model_with_ilu_config", load_model)
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+
+    if fail_load:
+        with pytest.raises(RuntimeError, match="load failed"):
+            worker.load_model()
+        assert events == ["acquire", "load", "release"]
+        assert worker._projection_backend_scope is None
+        return
+
+    assert worker.load_model() == "loaded"
+    assert worker.load_model() == "loaded"
+    assert events == ["acquire", "load", "load"]
+    worker.shutdown()
+    assert worker.base_calls == ["shutdown"]
+    assert events == ["acquire", "load", "load", "release"]
 
 
 def test_pcp_profile_bound_covers_mixed_dual_chunk_batches():

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import attention as cq
 
 
@@ -51,8 +51,8 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
     native = Mock()
     quant = Mock(return_value=(q, s))
     prefill_quant = Mock(return_value=(q, s, None))
-    monkeypatch.setattr(cq.kernels, "wo_b", native)
-    monkeypatch.setattr(cq.kernels, "wo_quant_8192", quant)
+    monkeypatch.setattr(cq.attention_reader, "wo_b", native)
+    monkeypatch.setattr(cq.attention_reader, "wo_quant_8192", quant)
     monkeypatch.setattr(cq.vllm_ops, "scaled_int8_quant", prefill_quant)
     params = Mock(return_value=(object(), object()))
     monkeypatch.setattr(cq, "_nn_params", params)
@@ -102,7 +102,7 @@ def test_grouped_wo_a_dispatch(monkeypatch, rows, fmt, fast):
     q = operand((8, rows, 4096), torch.int8)
     s = operand((8, rows), torch.float32)
     native = Mock()
-    monkeypatch.setattr(cq.kernels, "wo_a", native)
+    monkeypatch.setattr(cq.attention_reader, "wo_a", native)
     result = attn._project_quantized_wo_a(q, s, torch.bfloat16)
     if fast:
         native.assert_called_once_with(q, w, s, c, result)

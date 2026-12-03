@@ -5,9 +5,9 @@ import ctypes
 import os
 from functools import lru_cache
 
-import dsv41_kernels as kernels
 import ixformer.inference.functions as ixfops
 import torch
+from dsv41_kernels.ivcore30 import sparse_indexer
 from vllm import envs
 from vllm.forward_context import get_forward_context
 
@@ -135,7 +135,7 @@ def _candidate_scores(
     slices = choose(rows, width) if choose is not None else None
     if slices not in (0, 2, 4):
         return False
-    kernels.candidate_mqa_topk_out(
+    sparse_indexer.candidate_mqa_topk_out(
         q,
         kv_cache,
         weights,
@@ -169,7 +169,7 @@ def _select_topk(scores, starts, ends, k, out):
         ):
             choose = _slice_selector()
             if choose is not None and choose(rows, width) == 4:
-                kernels.window_topk_out(scores, starts, ends, out)
+                sparse_indexer.window_topk_out(scores, starts, ends, out)
                 return
     ixfops.dsa_update_topk_indices(scores, starts, ends, k, out)
 
@@ -276,15 +276,15 @@ def _dense_scores(
         logits = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
     score_args = q, kv_cache, weights, block_table, cu_seqlens_kv, valid_lens, logits
     if page == 64 and (tokens == 4 or full_six_query):
-        kernels.dense_mqa_scores_out(*score_args)
+        sparse_indexer.dense_mqa_scores_out(*score_args)
         _select_topk(logits, cu_seqlen_ks, cu_seqlen_ke, 512, topk_indices_buffer)
     else:
         if candidates is None:
             candidates = torch.empty((rows, 2048), dtype=torch.int32, device=device)
         pooled = torch.empty((rows, width // 8), dtype=torch.bfloat16, device=device)
         bounds = torch.empty((2, rows), dtype=torch.int32, device=device)
-        kernels.dense_mqa_scores_out(*score_args, pooled, bounds)
-        kernels.dense_mqa_select_out(
+        sparse_indexer.dense_mqa_scores_out(*score_args, pooled, bounds)
+        sparse_indexer.dense_mqa_select_out(
             logits,
             cu_seqlen_ks,
             cu_seqlen_ke,

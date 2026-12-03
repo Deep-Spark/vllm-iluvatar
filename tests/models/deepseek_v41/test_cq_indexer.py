@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import indexer
 
 
@@ -78,7 +78,7 @@ def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
     calls = []
     monkeypatch.setattr(indexer, "_slice_selector", lambda: lambda m, n: slices)
     monkeypatch.setattr(
-        indexer.kernels, "candidate_mqa_topk_out", lambda *a: calls.append(a)
+        indexer.sparse_indexer, "candidate_mqa_topk_out", lambda *a: calls.append(a)
     )
     monkeypatch.setattr(
         indexer, "_indexer_logits_and_topk", lambda **kw: calls.append(kw)
@@ -212,7 +212,7 @@ def test_window_dispatch(monkeypatch, rows, width, slices, aligned, expect_windo
     calls = []
     monkeypatch.setattr(indexer, "_slice_selector", lambda: lambda m, n: slices)
     monkeypatch.setattr(
-        indexer.kernels, "window_topk_out", lambda *a: calls.append("window")
+        indexer.sparse_indexer, "window_topk_out", lambda *a: calls.append("window")
     )
     monkeypatch.setattr(
         indexer.ixfops, "dsa_update_topk_indices", lambda *a: calls.append("main")

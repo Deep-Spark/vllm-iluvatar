@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CQ W4A8 routed experts for the V4.1 target and DSpark draft."""
 
-import dsv41_kernels as kernels
+import inspect
+
 import torch
+from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
@@ -13,29 +15,45 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w
     IluMxfp4ToW4A8NNMoEMethod,
 )
 
+from . import online_eplb
+
 logger = init_logger(__name__)
-
-
-def draft_ops():
-    return torch.ops.dsv41_draft_opt
 
 
 def _op_supports_call(op, call_arity: int) -> bool:
     default = getattr(op, "default", op)
     schema = getattr(default, "_schema", None)
-    if schema is None:
-        return True
-    args = getattr(schema, "arguments", None)
-    if args is None or len(args) < call_arity:
-        return False
-    for arg in args[call_arity:]:
-        has_default = getattr(arg, "has_default_value", None)
-        if callable(has_default):
-            if not has_default():
-                return False
-        elif not getattr(arg, "has_default", False):
+    if schema is not None:
+        args = getattr(schema, "arguments", None)
+        if args is None or len(args) < call_arity:
             return False
-    return True
+        for arg in args[call_arity:]:
+            has_default = getattr(arg, "has_default_value", None)
+            if callable(has_default):
+                if not has_default():
+                    return False
+            elif not getattr(arg, "has_default", False):
+                return False
+        return True
+    try:
+        sig = inspect.signature(op)
+    except (TypeError, ValueError):
+        return True
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    pos = [
+        p
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(pos) < call_arity:
+        return False
+    return all(p.default is not inspect.Parameter.empty for p in pos[call_arity:])
 
 
 def _prepare_eplb_packet(
@@ -72,7 +90,7 @@ def _prepare_eplb_packet(
 
 
 def _prepare_draft_eplb(packet_in, meta, hist, eplb_slots: int, rows: int):
-    op = torch.ops.dsv41_ep_p2p.prepare_moe_eplb
+    op = ep_comm.prepare_moe_eplb
     if _op_supports_call(op, 6):
         return op(packet_in, meta, hist, eplb_slots, None, 3)
     # Legacy prepare_moe_eplb scans all 6 route lanes; explicitly invalidate unused
@@ -116,7 +134,7 @@ def _call_grouped_16(op, *args, global_experts: int) -> None:
 
 def _nn_weight(panels):
     """Restore the canonical NN INT4 operand for a call that the panel GEMM cannot serve."""
-    return kernels.unpack_moe_panels(panels)
+    return routed_expert.unpack_moe_panels(panels)
 
 
 class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
@@ -161,16 +179,16 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 raise ValueError(
                     "V4.1 CQ requires device NN weights and per-channel FP32 scales"
                 )
-        panels1 = kernels.pack_moe_w13_panels(weight1, allow_any_experts=True)
-        panels2 = kernels.pack_moe_w2(weight2, allow_any_experts=True)
+        panels1 = routed_expert.pack_moe_w13_panels(weight1, allow_any_experts=True)
+        panels2 = routed_expert.pack_moe_w2(weight2, allow_any_experts=True)
         # Preserve registered Parameter identities; keep one storage per operand.
         weight1.data = panels1
         weight2.data = panels2
         layer.w13_weight_scale.data.copy_(
-            kernels.swizzle_n32(layer.w13_weight_scale.detach())
+            routed_expert.swizzle_n32(layer.w13_weight_scale.detach())
         )
         layer.w2_weight_scale.data.copy_(
-            kernels.swizzle_n32(layer.w2_weight_scale.detach())
+            routed_expert.swizzle_n32(layer.w2_weight_scale.detach())
         )
         start = layer.moe_config.ep_rank * n
         if (layer.top_k == 6 and layer.global_num_experts == 384 and n == 24) or (
@@ -184,22 +202,15 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 layer.register_buffer(
                     "_cq_ep16_slots", slots | (1 << 10), persistent=False
                 )
+            from vllm.config import get_current_vllm_config
+            from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
+
             try:
-                from vllm.config import get_current_vllm_config
-                from vllm_iluvatar.models.deepseek_v41.perf import (
-                    cq_online_eplb_eligible,
-                )
-
-                try:
-                    cur_cfg = get_current_vllm_config()
-                except AssertionError:
-                    cur_cfg = None
-                if cq_online_eplb_eligible(cur_cfg):
-                    from dsv41_kernels import online_eplb
-
-                    online_eplb.register_layer(layer)
-            except ImportError:
-                pass
+                cur_cfg = get_current_vllm_config()
+            except AssertionError:
+                cur_cfg = None
+            if cq_online_eplb_eligible(cur_cfg):
+                online_eplb.register_layer(layer)
         logger.info(
             "V4.1 CQ W4A8 panels ready: layer=%s ep_rank=%d experts=[%d,%d) converted=%d w13=%s w2=%s",
             layer.layer_name,
@@ -235,9 +246,9 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 and group_layout.data_ptr() % 8 == 0
             ):
                 gemm = (
-                    kernels.moe_grouped_w13
+                    routed_expert.moe_grouped_w13
                     if gemm_info is self.gemm1_info
-                    else kernels.moe_grouped_w2
+                    else routed_expert.moe_grouped_w2
                 )
                 return gemm(
                     act,
@@ -247,7 +258,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                     w_scales.view(weight.shape[0], -1),
                 )
             weight = _nn_weight(weight)
-            w_scales = kernels.unswizzle_n32(w_scales)
+            w_scales = routed_expert.unswizzle_n32(w_scales)
         return super()._group_gemm(
             gemm_info, act, a_scale, weight, w_scales, group_layout, rows, dtype, output
         )
@@ -283,33 +294,33 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         start = layer.moe_config.ep_rank * n
         if layer.top_k == 3:
             return self._draft_packet(layer, packet, topk_weights, topk_ids, start)
+        prep_eplb = getattr(ep_comm, "prepare_moe_eplb", None)
         if has_eplb:
             packet_in = _prepare_eplb_packet(packet, topk_weights, topk_ids, 6)
             eplb_slots = int(layer._eplb_w13.shape[0])
             eplb_hist = _eplb_hist_for_call(packet_in, layer._eplb_hist)
-            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+            prepared = prep_eplb(
                 packet_in, layer._eplb_meta, eplb_hist, eplb_slots
             )
             w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
             w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
         elif (
             n == 24
-            and hasattr(torch.ops, "dsv41_ep_p2p")
-            and hasattr(torch.ops.dsv41_ep_p2p, "prepare_moe_eplb")
-            and _op_supports_call(torch.ops.dsv41_ep_p2p.prepare_moe_eplb, 4)
+            and prep_eplb is not None
+            and _op_supports_call(prep_eplb, 4)
             and packet.is_contiguous()
             and packet.data_ptr() % 64 == 0
             and topk_ids.stride() == topk_weights.stride() == (1296, 1)
             and topk_weights.data_ptr() == packet.data_ptr() + 5124
             and topk_ids.data_ptr() == packet.data_ptr() + 5148
         ):
-            prepared = torch.ops.dsv41_ep_p2p.prepare_moe_eplb(
+            prepared = prep_eplb(
                 packet, layer._cq_ep16_slots, None, n
             )
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         else:
-            prepared = kernels.prepare_moe(packet, topk_ids, topk_weights, start, n)
+            prepared = routed_expert.prepare_moe(packet, topk_ids, topk_weights, start, n)
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         act, scale, layout, offsets, mapping, weights, valid = prepared
@@ -323,7 +334,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             act.size(0),
             dtype,
         )
-        act, scale = kernels.routed_swiglu_quant(projected, valid)
+        act, scale = routed_expert.routed_swiglu_quant(projected, valid)
         out = self._group_gemm(
             self.gemm2_info,
             act,
@@ -334,19 +345,17 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             act.size(0),
             dtype,
         )
-        return kernels.ep8_weighted_bf16(
+        return routed_expert.ep8_weighted_bf16(
             out, offsets, mapping, weights, _get_ilu_output_scale(layer)
         )
 
     def _draft_packet(self, layer, packet, weights, ids, start):
-        ops = draft_ops()
         tokens = packet.size(0)
         rows = tokens * 3
         n = layer.local_num_experts
         use_eplb = (
             getattr(layer, "_eplb_meta", None) is not None
-            and hasattr(torch.ops, "dsv41_ep_p2p")
-            and hasattr(torch.ops.dsv41_ep_p2p, "prepare_moe_eplb")
+            and getattr(ep_comm, "prepare_moe_eplb", None) is not None
         )
         if use_eplb:
             packet_in = _prepare_eplb_packet(packet, weights, ids, 3)
@@ -381,7 +390,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 and weights.data_ptr() == packet.data_ptr() + 5124
                 and ids.data_ptr() == packet.data_ptr() + 5148
             )
-            ops.moe_prepare_16_top3(
+            routed_expert.draft_moe_prepare_16_top3(
                 None if header else ids.contiguous(),
                 None if header else weights.contiguous(),
                 packet,
@@ -405,7 +414,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         global_exp = int(getattr(layer, "global_num_experts", 128))
         w13 = packet.new_empty((rows, 4608), dtype=torch.bfloat16)
         _call_grouped_16(
-            ops.grouped_w13_16,
+            routed_expert.draft_grouped_w13_16,
             expanded,
             scales,
             w13_w,
@@ -419,10 +428,12 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         )
         intermediate = packet.new_empty((rows, 2304))
         row_scales = weights.new_empty(rows)
-        ops.routed_swiglu_2304(w13, valid, intermediate, row_scales, rows, -1)
+        routed_expert.draft_routed_swiglu_2304(
+            w13, valid, intermediate, row_scales, rows, -1
+        )
         w2 = w13.new_empty((rows, 5120))
         _call_grouped_16(
-            ops.grouped_w2_16,
+            routed_expert.draft_grouped_w2_16,
             intermediate,
             row_scales,
             w2_w,
@@ -435,7 +446,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             global_experts=global_exp,
         )
         out = w13.new_empty((tokens, 5120))
-        ops.weighted_reduce_bf16(
+        routed_expert.draft_weighted_reduce_bf16(
             w2,
             offsets,
             mapping,

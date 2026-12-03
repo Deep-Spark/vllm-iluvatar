@@ -368,7 +368,7 @@ class TestKernelHandlesOwnDispatch:
 class TestForward:
     @pytest.mark.parametrize("defer,tp", [(False, 1), (True, 1), (True, 2)])
     def test_prequantized_expert_sum(self, defer, tp):
-        pytest.importorskip("dsv41_kernels")
+        pytest.importorskip("dsv41_kernels.ivcore30")
         from vllm_iluvatar.models.deepseek_v41.perf.moe import CQMoERunner
 
         runner = _make_stub_runner()

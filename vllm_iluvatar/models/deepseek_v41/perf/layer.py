@@ -1,12 +1,7 @@
 """CQ fused residual update, mHC pre-mix and RMSNorm for V4.1 layers."""
 
 import torch
-from dsv41_kernels import (
-    make_mega_mhc_workspace,
-    mega_mhc,
-    mega_mhc_add,
-    mega_mhc_add_aux,
-)
+from dsv41_kernels.ivcore30 import mhc
 
 from .attention import CQAttention
 from .decoder import CQDecoderForward
@@ -38,11 +33,13 @@ class CQDecoderLayer(CQDecoderForward):
     @staticmethod
     def prepare_owner_mailboxes(config, layers):
         """Allocate peer communication buffers for the model before graph capture."""
-        from dsv41_kernels.owner import OwnerMailbox
         from vllm.config.compilation import CUDAGraphMode
         from vllm.distributed import get_dp_group, get_ep_group
         from vllm.distributed.parallel_state import in_the_same_node_as
         from vllm.logger import init_logger
+
+        from . import ep_p2p
+        from .owner_mailbox import OwnerMailbox
 
         if (
             config.parallel_config.use_ubatching
@@ -57,14 +54,9 @@ class CQDecoderLayer(CQDecoderForward):
             return
         dp_size = config.parallel_config.data_parallel_size
         if dp_size in (8, 16):
-            try:
-                from dsv41_kernels import ep_p2p
-
-                ctx = ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
-                if ctx is not None:
-                    return
-            except ImportError:
-                pass
+            ctx = ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
+            if ctx is not None:
+                return
         if dp_size != 8:
             return
         group = get_dp_group().cpu_group
@@ -220,7 +212,7 @@ class CQDecoderLayer(CQDecoderForward):
             single_input_quant,
         )
         if key not in self._mhc_workspaces:
-            self._mhc_workspaces[key] = make_mega_mhc_workspace(
+            self._mhc_workspaces[key] = mhc.make_mega_mhc_workspace(
                 256, h.device, quantize=single_input_quant
             )
         partials, counters = self._mhc_workspaces[key]
@@ -256,9 +248,9 @@ class CQDecoderLayer(CQDecoderForward):
             scale,
         )
         if aux is not None:
-            mega_mhc_add_aux(shared, h, *args, aux)
+            mhc.mega_mhc_add_aux(shared, h, *args, aux)
         elif shared is not None:
-            mega_mhc_add(shared, h, *args)
+            mhc.mega_mhc_add(shared, h, *args)
         else:
-            mega_mhc(h, *args)
+            mhc.mega_mhc(h, *args)
         return updated, post, comb, normed, pre, quant, scale

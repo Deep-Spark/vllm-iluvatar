@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused physical-page FP8 decode and grouped INT8 WO-A input for CQ."""
 
-import dsv41_kernels as kernels
 import torch
+from dsv41_kernels.ivcore30 import attention_reader, attention_writer
 from ixformer.inference.functions.models import deepseek_v41 as ixfops
 from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
     GroupedInt8AttentionOutput,
@@ -14,8 +14,7 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_
 )
 
 from .attention_forward import CQAttentionForward, _quantized_fp8_query
-from .query_insert import _load_ops, is_deferred_query, project_and_insert
-from .routed_experts import draft_ops
+from .query_insert import is_deferred_query, project_and_insert
 from .shared_expert import _nn_params, ensure_n32_swizzled
 
 
@@ -128,7 +127,7 @@ def _cq_qkv_insert(q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_sca
             and cache.stride(0) % 8 == 0
             and cache.data_ptr() % 8 == 0
         ):
-            kernels.qkv_decode_insert(q, cache, kv, slots, positions, cs, kv_scale, q_fp8, q_scale)
+            attention_writer.qkv_decode_insert(q, cache, kv, slots, positions, cs, kv_scale, q_fp8, q_scale)
             return
     ixfops.qkv_rope_fp8_pt_insert(
         q, cache, kv, slots, positions, cs,
@@ -222,13 +221,13 @@ class CQAttention(CQAttentionForward):
                     ):
                         output = x.new_empty((rows, 32768), dtype=dtype)
                         if rows <= 65536:
-                            kernels.wqb_gemm(
+                            attention_writer.wqb_gemm(
                                 x, weight, sx.view(-1), channels, output
                             )
                         else:
                             for start in range(0, rows, 65536):
                                 end = min(start + 65536, rows)
-                                kernels.wqb_gemm(
+                                attention_writer.wqb_gemm(
                                     x[start:end],
                                     weight,
                                     sx.view(-1)[start:end],
@@ -281,11 +280,11 @@ class CQAttention(CQAttentionForward):
             ):
                 output = values.new_empty((rows, 8, 1024), dtype=dtype)
                 if rows <= 65536:
-                    kernels.wo_a(values, weight, scales, channels, output)
+                    attention_reader.wo_a(values, weight, scales, channels, output)
                 else:
                     for start in range(0, rows, 65536):
                         end = min(start + 65536, rows)
-                        kernels.wo_a(
+                        attention_reader.wo_a(
                             values[:, start:end, :].contiguous(),
                             weight,
                             scales[:, start:end].contiguous(),
@@ -317,7 +316,7 @@ class CQAttention(CQAttentionForward):
         values = values.contiguous()
         rows = values.shape[0]
         if rows <= 256 and values.data_ptr() % 16 == 0:
-            q, scale = kernels.wo_quant_8192(values)
+            q, scale = attention_reader.wo_quant_8192(values)
         else:
             q, scale, _ = vllm_ops.scaled_int8_quant(
                 values, None, None, symmetric=True
@@ -332,11 +331,11 @@ class CQAttention(CQAttentionForward):
                 return super()._project_grouped_wo_b(values)
         output = values.new_empty((rows, 5120))
         if rows <= 65536:
-            kernels.wo_b(q, weight, scale, channels, output)
+            attention_reader.wo_b(q, weight, scale, channels, output)
         else:
             for start in range(0, rows, 65536):
                 end = min(start + 65536, rows)
-                kernels.wo_b(
+                attention_reader.wo_b(
                     q[start:end], weight, scale[start:end], channels, output[start:end]
                 )
         return output
@@ -356,7 +355,7 @@ class CQAttention(CQAttentionForward):
         else:
             inputs, scales, _ = query_i8
         weight, weight_scale = weights
-        query, query_scale, kv = kernels.query_project_norm(
+        query, query_scale, kv = attention_writer.query_project_norm(
             inputs,
             weight,
             scales,
@@ -512,11 +511,10 @@ class CQAttention(CQAttentionForward):
             scales,
         )
         if is_deferred_query(self, q):
-            _, delayed = _load_ops()
-            delayed.h64_from_bf16_out(q, *args)
+            attention_reader.h64_from_bf16_out(q, *args)
         else:
             query, query_scale = _quantized_fp8_query(self, q)
-            kernels.h64_local_topk_int8_out(query, query_scale, *args)
+            attention_reader.h64_local_topk_int8_out(query, query_scale, *args)
         return GroupedInt8AttentionOutput(values, scales, True)
 
     def _swa_bf16_decode(self, q, swa_indices, swa_lens, positions, output):
@@ -571,7 +569,7 @@ class CQAttention(CQAttentionForward):
         values = torch.empty((8, rows, 4096), device=device, dtype=torch.int8)
         scales = torch.empty((8, rows), device=device, dtype=torch.float32)
         if extra_cache is None:
-            draft_ops().fmha_swa(
+            attention_reader.draft_fmha_swa(
                 query,
                 cache,
                 idx,
@@ -588,7 +586,7 @@ class CQAttention(CQAttentionForward):
                 -1,
             )
         else:
-            kernels.fmha_decode_int8(
+            attention_reader.fmha_decode_int8(
                 query,
                 query_scale,
                 cache,

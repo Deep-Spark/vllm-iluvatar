@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels.dspark.bounded_markov")
+pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import dspark
 
 

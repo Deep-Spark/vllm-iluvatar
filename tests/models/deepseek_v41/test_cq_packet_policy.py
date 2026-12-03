@@ -7,14 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-pytest.importorskip("dsv41_kernels")
-from vllm_iluvatar.models.deepseek_v41.perf import moe
+pytest.importorskip("dsv41_kernels.ivcore30")
+from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, moe
 
 
 @pytest.mark.parametrize("top_k", [3, 6])
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_p2p_returns_rank_local_output(monkeypatch, top_k, with_shared):
-    from dsv41_kernels import ep_p2p
 
     rows = 120 if top_k == 3 else 12
     sizes = [rows] * 8
@@ -92,7 +91,7 @@ def test_forward_packet_policy(top_k, sizes, compact):
     with (
         patch.object(moe, "get_forward_context", return_value=ctx),
         patch.object(moe, "get_dp_group", return_value=group),
-        patch.object(moe.kernels, "unpack_moe_packet", return_value=routes),
+        patch.object(moe.router, "unpack_moe_packet", return_value=routes),
         patch.object(moe.IluMoERunner, "_forward_impl") as generic,
     ):
         for rank, rows in enumerate(sizes):
@@ -156,7 +155,7 @@ def test_joint_draft_gate_shared(monkeypatch, rows, overlap, use_joint):
     runner.gate = SimpleNamespace(weight=gate)
     runner._ag_shared_overlap_enabled = overlap
     native = Mock()
-    monkeypatch.setattr(moe, "draft_ops", lambda: native)
+    monkeypatch.setattr(moe.router, "draft_gate_shared_packet_128", native)
     monkeypatch.setattr(
         moe.torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=42)
     )
@@ -167,14 +166,14 @@ def test_joint_draft_gate_shared(monkeypatch, rows, overlap, use_joint):
     result = runner._joint_gate_shared(x, shared_input, padding, ids)
     if not use_joint:
         assert result is None
-        native.gate_shared_packet_128.assert_not_called()
+        native.assert_not_called()
         return
     layer._shared_w13_inputs.assert_called_once_with(shared_input, max_rows=rows)
     packet, act = result
     assert packet.shape == (rows, 5184) and packet.dtype == torch.int8
     assert isinstance(act, moe.SharedW2Input)
     assert act.values.shape == (rows, 2304) and act.scales.shape == (rows,)
-    args = native.gate_shared_packet_128.call_args.args
+    args = native.call_args.args
     assert args[0] is x and args[3] is q and args[4].data_ptr() == s.data_ptr()
     assert args[5] is gate and args[6] is w13 and args[7].data_ptr() == c13.data_ptr()
     assert args[8] is bias and args[9] is padding and args[10] is ids
@@ -253,6 +252,7 @@ def test_target_owner_combine(sizes, capture, enabled, owner, monkeypatch):
 
 @pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
 def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
+    from dsv41_kernels.ivcore30 import routed_expert
     from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import _nn_weight
 
     rng = torch.Generator().manual_seed(9100)
@@ -266,21 +266,21 @@ def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
     ).cuda()
     s2_raw = torch.rand((experts, 5120), generator=rng, dtype=torch.float32).cuda()
 
-    panels13 = moe.kernels.pack_moe_w13_panels(w13_raw, allow_any_experts=True)
-    panels2 = moe.kernels.pack_moe_w2(w2_raw, allow_any_experts=True)
-    s13_swz = moe.kernels.swizzle_n32(s13_raw)
-    s2_swz = moe.kernels.swizzle_n32(s2_raw)
+    panels13 = routed_expert.pack_moe_w13_panels(w13_raw, allow_any_experts=True)
+    panels2 = routed_expert.pack_moe_w2(w2_raw, allow_any_experts=True)
+    s13_swz = routed_expert.swizzle_n32(s13_raw)
+    s2_swz = routed_expert.swizzle_n32(s2_raw)
 
     assert torch.equal(_nn_weight(panels13), w13_raw)
     assert torch.equal(_nn_weight(panels2), w2_raw)
-    assert torch.equal(moe.kernels.unswizzle_n32(s13_swz), s13_raw)
-    assert torch.equal(moe.kernels.unswizzle_n32(s2_swz), s2_raw)
+    assert torch.equal(routed_expert.unswizzle_n32(s13_swz), s13_raw)
+    assert torch.equal(routed_expert.unswizzle_n32(s2_swz), s2_raw)
 
     rows = 24
     act13 = torch.randint(-8, 8, (rows, 5120), generator=rng, dtype=torch.int8).cuda()
     sa13 = torch.full((rows,), 0.125, device="cuda", dtype=torch.float32)
     layout = torch.zeros((experts, 2), device="cuda", dtype=torch.int32)
     layout[0, 0], layout[0, 1] = 0, rows
-    out_panel = moe.kernels.moe_grouped_w13(act13, sa13, layout, panels13, s13_swz)
-    out_raw = moe.kernels.moe_grouped_w13(act13, sa13, layout, w13_raw, s13_raw)
+    out_panel = routed_expert.moe_grouped_w13(act13, sa13, layout, panels13, s13_swz)
+    out_raw = routed_expert.moe_grouped_w13(act13, sa13, layout, w13_raw, s13_raw)
     assert torch.equal(out_panel, out_raw)

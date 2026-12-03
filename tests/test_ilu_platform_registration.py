@@ -64,6 +64,8 @@ def test_dsa_indexer_prepare_env_reader_defaults_on(monkeypatch):
     [
         "VLLM_ILU_MOE_AG_SHARED_OVERLAP",
         "VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP",
+        "VLLM_ILU_LINEAR_FP8",
+        "VLLM_ILU_LM_HEAD_FP8",
     ],
 )
 def test_moe_all_gather_env_readers_are_opt_in(monkeypatch, name):
@@ -309,3 +311,19 @@ def test_register_platform_applies_envs_before_attention_backends(monkeypatch):
     )
     assert os.environ[plugin.STARTUP_PATCH_ENV] == "1"
     assert calls == ["compat", "envs", "backends", "hooks"]
+
+
+def test_linear_fp8_gemm_min_m_env_reader(monkeypatch):
+    name = "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M"
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        vllm_envs, "environment_variables", dict(vllm_envs.environment_variables)
+    )
+    monkeypatch.delenv(name, raising=False)
+    envs.apply()
+    reader = vllm_envs.environment_variables[name]
+    assert reader() == 16
+    monkeypatch.setenv(name, "8")
+    assert reader() == 8
+    monkeypatch.setenv(name, "0")
+    assert reader() == 1

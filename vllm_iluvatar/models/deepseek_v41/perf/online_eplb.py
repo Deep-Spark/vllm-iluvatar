@@ -733,7 +733,8 @@ def _maybe_rebalance_group(
 
     hist_np = meta_vec.numpy().reshape(len(layers), n_exp)
     tot_hits = int(hist_np[0].sum())
-    if tot_hits < top_k * 256:
+    min_tok = 256 if rebal_cnt == 0 else 4096
+    if tot_hits < top_k * min_tok:
         return cur_plans, last_dist, last_ep_tokens, rebal_cnt
     tot_tok = max(1, tot_hits // top_k)
     obs_ep_tokens = float(tot_tok) / float(max(1, win_steps))
@@ -758,14 +759,14 @@ def _maybe_rebalance_group(
     p_new = hist_np.astype(np.float64) / row_sums
     scale_shifted = (
         last_ep_tokens <= 0.0
-        or target_ep_tokens >= last_ep_tokens * 1.5
-        or target_ep_tokens * 1.5 <= last_ep_tokens
+        or target_ep_tokens >= last_ep_tokens * 1.8
     )
+    l1_thresh = 0.22 if rebal_cnt == 0 else 0.35
     if (
         not force_check
         and not scale_shifted
         and last_dist is not None
-        and float(np.abs(p_new - last_dist).sum(axis=1).mean()) < 0.22
+        and float(np.abs(p_new - last_dist).sum(axis=1).mean()) < l1_thresh
     ):
         _refresh_group_metas(layers, cur_plans, hist_np, tot_tok)
         return cur_plans, last_dist, last_ep_tokens, rebal_cnt
@@ -842,7 +843,13 @@ def _maybe_rebalance_group(
             new_plans.append((cur_rep, cur_slots, refreshed, False))
 
     ratio = new_sum / max(1e-6, keep_sum)
-    if any_weight_change and ratio < 0.955:
+    if rebal_cnt == 0:
+        ratio_thresh = 0.955
+    elif force_check:
+        ratio_thresh = 0.90
+    else:
+        ratio_thresh = 0.82
+    if any_weight_change and ratio < ratio_thresh:
         rebal_cnt += 1
         cur_plans = _apply_group_plans(
             layers,
@@ -857,10 +864,16 @@ def _maybe_rebalance_group(
             rebal_cnt,
         )
         last_dist = p_new
-        last_ep_tokens = target_ep_tokens
+        last_ep_tokens = max(last_ep_tokens, target_ep_tokens)
     else:
         _refresh_group_metas(layers, cur_plans, hist_np, tot_tok)
+        if last_dist is None:
+            last_dist = p_new
     return cur_plans, last_dist, last_ep_tokens, rebal_cnt
+
+
+_MIN_REBAL_EP_TOKENS = 384
+_PERIODIC_EVAL_STEPS = 512
 
 
 def _probe_group_ep_tokens(
@@ -905,53 +918,74 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
     _STEPS_SINCE_EVAL += 1
 
     probed_draft_ep = 0
-    if _REPLAY_STEP % 4 == 0:
+    if _REPLAY_STEP % 8 == 0:
         ep_tok, probed_draft_ep = _probe_group_ep_tokens(local_rows, draft_local_rows)
+        eff_ep_tok = ep_tok if ep_tok > 0 else probed_draft_ep
         _LAST_PROBED_EP_TOKENS = ep_tok
-        if _REGIME_EP_TOKENS <= 0:
-            _REGIME_EP_TOKENS = ep_tok
+        if eff_ep_tok < _MIN_REBAL_EP_TOKENS:
+            # Ignore low-concurrency warmups and batch drain tails: prepare_moe_eplb
+            # already scales active_k down dynamically from live packet rows without
+            # rewriting resident expert slots.
             _PENDING_SHIFT_DIR = 0
             _PENDING_SHIFT_STREAK = 0
-        else:
-            if ep_tok * 5 >= _REGIME_EP_TOKENS * 9:
-                shift_dir = 1
-            elif ep_tok * 9 <= _REGIME_EP_TOKENS * 5:
-                shift_dir = -1
+        elif _REGIME_EP_TOKENS <= 0:
+            _REGIME_EP_TOKENS = eff_ep_tok
+            _PENDING_SHIFT_DIR = 0
+            _PENDING_SHIFT_STREAK = 0
+            if _REPLAY_STEP > 16 and _REBALANCE_COUNT == 0 and _DRAFT_REBALANCE_COUNT == 0:
+                _EVAL_WINDOW_STEPS = 0
+                _REGIME_CONFIRM_DUE = 16
+                for layer in _LAYERS:
+                    layer._eplb_hist.zero_()
+                for layer in _DRAFT_LAYERS:
+                    layer._eplb_hist.zero_()
+                return
+        elif eff_ep_tok * 5 >= _REGIME_EP_TOKENS * 9:
+            if _PENDING_SHIFT_DIR == 1:
+                _PENDING_SHIFT_STREAK += 1
             else:
-                shift_dir = 0
-            if shift_dir != 0:
-                if shift_dir == _PENDING_SHIFT_DIR:
-                    _PENDING_SHIFT_STREAK += 1
-                else:
-                    _PENDING_SHIFT_DIR = shift_dir
-                    _PENDING_SHIFT_STREAK = 1
-                if _PENDING_SHIFT_STREAK >= 2 and _STEPS_SINCE_EVAL < 80:
-                    _REGIME_EP_TOKENS = ep_tok
-                    _PENDING_SHIFT_DIR = 0
-                    _PENDING_SHIFT_STREAK = 0
-                    _EVAL_WINDOW_STEPS = 0
-                    _REGIME_CONFIRM_DUE = 12
-                    for layer in _LAYERS:
-                        layer._eplb_hist.zero_()
-                    for layer in _DRAFT_LAYERS:
-                        layer._eplb_hist.zero_()
-                    return
-            else:
+                _PENDING_SHIFT_DIR = 1
+                _PENDING_SHIFT_STREAK = 1
+            if _PENDING_SHIFT_STREAK >= 2:
+                _REGIME_EP_TOKENS = eff_ep_tok
                 _PENDING_SHIFT_DIR = 0
                 _PENDING_SHIFT_STREAK = 0
+                _EVAL_WINDOW_STEPS = 0
+                _REGIME_CONFIRM_DUE = 16
+                for layer in _LAYERS:
+                    layer._eplb_hist.zero_()
+                for layer in _DRAFT_LAYERS:
+                    layer._eplb_hist.zero_()
+                return
+        else:
+            _PENDING_SHIFT_DIR = 0
+            _PENDING_SHIFT_STREAK = 0
 
     due_initial = _REPLAY_STEP == 16 and _REGIME_CONFIRM_DUE == 0
     due_regime = _REGIME_CONFIRM_DUE > 0 and _EVAL_WINDOW_STEPS >= _REGIME_CONFIRM_DUE
-    due_periodic = _STEPS_SINCE_EVAL >= 96
+    due_periodic = (
+        _STEPS_SINCE_EVAL >= _PERIODIC_EVAL_STEPS
+        and _REPLAY_STEP % 8 == 0
+        and _REGIME_CONFIRM_DUE == 0
+    )
     if not (due_initial or due_regime or due_periodic):
         return
 
-    if _REPLAY_STEP % 4 != 0 or _LAST_PROBED_EP_TOKENS <= 0:
+    if _REPLAY_STEP % 8 != 0 or (_LAST_PROBED_EP_TOKENS <= 0 and probed_draft_ep <= 0):
         _LAST_PROBED_EP_TOKENS, probed_draft_ep = _probe_group_ep_tokens(
             local_rows, draft_local_rows
         )
-        if _REGIME_EP_TOKENS <= 0:
-            _REGIME_EP_TOKENS = _LAST_PROBED_EP_TOKENS
+    eff_now = _LAST_PROBED_EP_TOKENS if _LAST_PROBED_EP_TOKENS > 0 else probed_draft_ep
+    if eff_now < _MIN_REBAL_EP_TOKENS:
+        # Defer evaluation while concurrency is below the multi-replica threshold
+        # (e.g. batch drain tail or 1-request warmup).
+        if due_regime:
+            _REGIME_CONFIRM_DUE = 0
+        return
+    if _REGIME_EP_TOKENS <= 0:
+        _REGIME_EP_TOKENS = eff_now
+    elif due_periodic and eff_now >= _MIN_REBAL_EP_TOKENS:
+        _REGIME_EP_TOKENS = max(_REGIME_EP_TOKENS, eff_now)
 
     win_steps = max(1, _EVAL_WINDOW_STEPS)
     force_check = due_initial or due_regime
@@ -961,23 +995,24 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
 
     torch.cuda.current_stream().synchronize()
     target_ep = float(_LAST_PROBED_EP_TOKENS)
-    _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = _maybe_rebalance_group(
-        _LAYERS,
-        _CUR_PLANS,
-        _LAST_DIST,
-        _LAST_EP_TOKENS,
-        384,
-        6,
-        24,
-        SLOTS,
-        win_steps,
-        target_ep,
-        target_ep,
-        force_check,
-        "target",
-        _REBALANCE_COUNT,
-    )
-    if _DRAFT_LAYERS:
+    if _LAYERS and target_ep >= float(_MIN_REBAL_EP_TOKENS):
+        _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = _maybe_rebalance_group(
+            _LAYERS,
+            _CUR_PLANS,
+            _LAST_DIST,
+            _LAST_EP_TOKENS,
+            384,
+            6,
+            24,
+            SLOTS,
+            win_steps,
+            target_ep,
+            target_ep,
+            force_check,
+            "target",
+            _REBALANCE_COUNT,
+        )
+    if _DRAFT_LAYERS and probed_draft_ep >= 320:
         (
             _DRAFT_CUR_PLANS,
             _DRAFT_LAST_DIST,
@@ -994,7 +1029,7 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             DRAFT_SLOTS,
             win_steps,
             float(probed_draft_ep),
-            target_ep,
+            max(target_ep, float(probed_draft_ep)),
             force_check,
             "draft",
             _DRAFT_REBALANCE_COUNT,

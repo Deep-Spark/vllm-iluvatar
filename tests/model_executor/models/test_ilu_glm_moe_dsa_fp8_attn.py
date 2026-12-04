@@ -585,29 +585,37 @@ def test_worker_warmup_preserves_calibration_state(
 
     from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
 
-    mla = _make_sparse_mla(monkeypatch, scale_frozen=False)
-    mla._fp8_kv_scale_calibration_enabled = initially_enabled
+    target = _make_sparse_mla(monkeypatch, scale_frozen=False)
+    draft = _make_sparse_mla(monkeypatch, scale_frozen=False)
+    target._fp8_kv_scale_calibration_enabled = initially_enabled
+    draft._fp8_kv_scale_calibration_enabled = not initially_enabled
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     kv = torch.full((2, 512), 2.0)
     slots = torch.tensor([0, 1])
 
     def warmup(self):
-        mla._maybe_init_fp8_kv_scale(kv, slots)
-        assert not mla._fp8_kv_scale_frozen
+        for layer in (target, draft):
+            assert not layer._fp8_kv_scale_calibration_enabled
+            layer._maybe_init_fp8_kv_scale(kv, slots)
+            assert not layer._fp8_kv_scale_frozen
         if fail_warmup:
             raise RuntimeError("warmup failed")
         return "ready"
 
     monkeypatch.setattr(Worker, "compile_or_warm_up_model", warmup)
     worker = object.__new__(IluWorker)
-    worker.model_runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: [mla]))
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(modules=lambda: [target]),
+        get_draft_model=lambda: SimpleNamespace(modules=lambda: [target, draft]),
+    )
     if fail_warmup:
         with pytest.raises(RuntimeError, match="warmup failed"):
             worker.compile_or_warm_up_model()
     else:
         assert worker.compile_or_warm_up_model() == "ready"
-    assert mla._fp8_kv_scale_calibration_enabled is initially_enabled
-    mla._maybe_init_fp8_kv_scale(kv, slots)
-    assert mla._fp8_kv_scale_frozen is initially_enabled
-    if initially_enabled:
-        assert mla._k_scale.item() == pytest.approx(2.0 / 448.0)
+    for layer, enabled in ((target, initially_enabled), (draft, not initially_enabled)):
+        assert layer._fp8_kv_scale_calibration_enabled is enabled
+        layer._maybe_init_fp8_kv_scale(kv, slots)
+        assert layer._fp8_kv_scale_frozen is enabled
+        if enabled:
+            assert layer._k_scale.item() == pytest.approx(2.0 / 448.0)

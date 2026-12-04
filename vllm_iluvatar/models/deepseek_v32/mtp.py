@@ -42,6 +42,13 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    get_sparse_mla_index_group_max_rows,
+)
+
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    IluSparseMLAIndexGroupBuilder,
+)
 
 from .model import IluDeepseekV32DecoderLayer
 
@@ -64,6 +71,12 @@ class IluDeepseekV32MultiTokenPredictorLayer(nn.Module):
             dtype=torch.int32,
             device=current_platform.device_type,
         )
+        index_group_builder = None
+        if vllm_config.attention_config.hisparse_config is not None:
+            index_group_builder = IluSparseMLAIndexGroupBuilder(
+                topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(vllm_config),
+            )
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
@@ -72,6 +85,7 @@ class IluDeepseekV32MultiTokenPredictorLayer(nn.Module):
             prefix,
             config=config,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
     def forward(

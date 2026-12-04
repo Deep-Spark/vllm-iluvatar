@@ -64,6 +64,10 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
@@ -71,7 +75,7 @@ from vllm.v1.attention.ops.pcp import (
     maybe_gather_indexer_k,
     maybe_gather_mla_latent_cache_inputs,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
     IluCompressedTensorsW8A8Int8,
@@ -85,6 +89,9 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerBackend,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    IluSparseMLAIndexGroupBuilder,
 )
 
 logger = init_logger(__name__)
@@ -307,6 +314,7 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
+            cache_role=SparseCacheRole.INDEXER,
         )
 
     def forward(self): ...
@@ -592,6 +600,8 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         topk_convert_cache: GlmDsaTopkConvertCache | None = None,
+        is_index_group_leader: bool = False,
+        index_group_builder: IluSparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads  # local (TP-sharded) head count
@@ -612,6 +622,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
         self.topk_indices_buffer = topk_indices_buffer
         self.topk_convert_cache = topk_convert_cache
         self.prefix = prefix
+        self.is_index_group_leader = is_index_group_leader
 
         kv_cache_dtype = (
             cache_config.cache_dtype
@@ -763,6 +774,60 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+        # HiSparse: register into the shared index group so bind_hisparse_kv_caches
+        # can find ``hisparse_cache`` on this AttentionLayerBase. Forward uses
+        # write_target / finish_kv_update, decode hot slab, and prefill staging
+        # (bf16 + packed fp8 row gather).
+        self.index_group = None
+        self.index_group_index = 0
+        self.hisparse_cache = None
+        if (
+            self._vllm_config.attention_config.hisparse_config is not None
+            and self._vllm_config.parallel_config.prefill_context_parallel_size > 1
+        ):
+            # PCP remaps slot_mapping into the host id space; write_target returns
+            # resident slots. Mixing them writes the resident view with host ids.
+            raise ValueError(
+                "HiSparse does not support GLM DSA with prefill context "
+                "parallelism (PCP > 1)."
+            )
+        if (
+            index_group_builder is None
+            and topk_indices_buffer is not None
+            and self._vllm_config.attention_config.hisparse_config is not None
+        ):
+            # Cap workspace like the model-level builder; uncapped defaults to
+            # max_num_batched_tokens (~64MB/group).
+            index_group_builder = IluSparseMLAIndexGroupBuilder(
+                topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(self._vllm_config),
+            )
+        if index_group_builder is not None:
+            # Packed FP8 rows are uint8[640]. Upstream only special-cases
+            # fp8_ds_mla; IluHiSparseMLAIndexGroup maps fp8_glm_dsa /
+            # (fp8 + head_size==640) so the handle matches get_kv_cache_spec.
+            hisparse_head_size = (
+                _GLM_DSA_FP8_ROW_BYTES if self.use_fp8_attn else self.head_size
+            )
+            hisparse_kv_dtype = (
+                "fp8_glm_dsa" if self.use_fp8_attn else self.kv_cache_dtype
+            )
+            self.index_group, self.index_group_index = (
+                index_group_builder.register_layer(
+                    is_index_group_leader,
+                    self._vllm_config,
+                    head_size=hisparse_head_size,
+                    kv_cache_dtype=hisparse_kv_dtype,
+                )
+            )
+            if isinstance(self.index_group, HiSparseMLAIndexGroup):
+                self.hisparse_cache = self.index_group.cache(self.index_group_index)
+
+    def record_logical_topk_ready(self) -> None:
+        """Signal indexer top-k is ready for HiSparse side-stream convert/swap."""
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]: the sparse MLA ixformer kernels
         # (fused_glm_dsa_*_kv_insert / dsa_flash_mla_*) index a 3-D cache.
@@ -779,6 +844,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
                 head_size=_GLM_DSA_FP8_ROW_BYTES,
                 dtype=torch.uint8,
                 cache_dtype_str="fp8",
+                is_index_group_leader=self.is_index_group_leader,
             )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
@@ -789,6 +855,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             head_size=self.head_size,
             dtype=kv_cache_dtype,
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
+            is_index_group_leader=self.is_index_group_leader,
         )
 
     def _k_up_proj(self, q_nope: torch.Tensor) -> torch.Tensor:
@@ -916,42 +983,39 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             cache.put(num_tokens, result)
         return result
 
-    def _sparse_mla_kernel(
+    def _run_sparse_prefill_bf16(
         self,
         q: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: IluFlashMLASparseMetadata,
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_length: torch.Tensor | None,
     ) -> torch.Tensor:
-        """DSA sparse MLA via ixformer ``dsa_flash_mla_sparse_fwd`` (qk=576, v=512)."""
+        """bf16 sparse MLA; ``reshape`` tolerates interleaved HiSparse views."""
         num_tokens = q.shape[0]
-        topk_indices, topk_length = self._global_topk(num_tokens, attn_metadata)
-        kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(
-            -1, 1, kv_c_and_k_pe_cache.shape[-1]
-        )
-        # Sparse MLA returns latent V (kv_lora_rank=512); v_up_proj maps to
-        # v_head_dim afterwards. Do not pass self.v_head_dim (256 on GLM-5.2).
+        row_width = kv_cache.shape[-1]
+        kv_cache = kv_cache.reshape(-1, 1, row_width)
+        topk_indices = topk_indices.view(num_tokens, 1, -1)
         return ixf_ops.dsa_flash_mla_sparse_fwd_diff_kv(
             q,
-            kv_c_and_k_pe_cache,
+            kv_cache,
             topk_indices,
             self.softmax_scale,
             d_v=self.kv_lora_rank,
             topk_length=topk_length,
         )
 
-    def _sparse_mla_kernel_fp8(
+    def _run_sparse_prefill_fp8(
         self,
         q_nope: torch.Tensor,
         q_pe: torch.Tensor,
         kv_cache: torch.Tensor,
-        attn_metadata: IluFlashMLASparseMetadata,
+        topk_indices: torch.Tensor,
+        topk_length: torch.Tensor,
         prepared_q: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Packed 640B sparse MLA via ``dsa_flash_mla_with_fp8_kvcache``."""
+        """Packed 640B sparse MLA against an arbitrary physical KV view."""
         num_tokens = q_nope.shape[0]
         q_heads = self._fp8_q_heads
-        topk_indices, topk_length = self._global_topk(num_tokens, attn_metadata)
-
         if prepared_q is not None:
             q_packed, q_scale = prepared_q
         else:
@@ -966,10 +1030,14 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             )
             ixf_ops.glm_dsa_fp8_q_pack(q_nope, q_pe, q_packed, q_scale)
 
+        # Interleaved HiSparse views may be non-contiguous.
+        kv_cache = kv_cache.reshape(
+            kv_cache.shape[0], kv_cache.shape[1], 1, kv_cache.shape[-1]
+        )
         out = ixf_ops.dsa_flash_mla_sparse_with_fp8_kvcache_diff_kv(
             q_packed.view(num_tokens, 1, q_heads, _GLM_DSA_FP8_ROW_BYTES),
-            kv_cache.unsqueeze(2),
-            topk_indices,
+            kv_cache,
+            topk_indices.view(num_tokens, 1, -1),
             topk_length,
             q_scale,
             self._k_scale,
@@ -978,6 +1046,175 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
         if self.num_heads == q_heads:
             return out
         return out[:, : self.num_heads, :].contiguous()
+
+    def _sparse_mla_kernel(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        topk_offset: int = 0,
+    ) -> torch.Tensor:
+        """DSA sparse MLA via ixformer ``dsa_flash_mla_sparse_fwd`` (qk=576, v=512)."""
+        num_tokens = q.shape[0]
+        if topk_offset == 0 and num_tokens == attn_metadata.num_actual_tokens:
+            topk_indices, topk_length = self._global_topk(num_tokens, attn_metadata)
+            topk_indices = topk_indices.view(num_tokens, -1)
+        else:
+            logical_topk = self.topk_indices_buffer[
+                topk_offset : topk_offset + num_tokens
+            ]
+            req_ids = attn_metadata.req_id_per_token[
+                topk_offset : topk_offset + num_tokens
+            ]
+            topk_indices, topk_length = triton_convert_req_index_to_global_index(
+                req_ids,
+                attn_metadata.block_table,
+                logical_topk,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=logical_topk.shape[1],
+                return_valid_counts=True,
+            )
+        return self._run_sparse_prefill_bf16(
+            q, kv_c_and_k_pe_cache, topk_indices, topk_length
+        )
+
+    def _sparse_mla_kernel_fp8(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        prepared_q: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        topk_offset: int = 0,
+    ) -> torch.Tensor:
+        """Packed 640B sparse MLA via ``dsa_flash_mla_with_fp8_kvcache``."""
+        num_tokens = q_nope.shape[0]
+        if topk_offset == 0 and num_tokens == attn_metadata.num_actual_tokens:
+            topk_indices, topk_length = self._global_topk(num_tokens, attn_metadata)
+            topk_indices = topk_indices.view(num_tokens, -1)
+        else:
+            logical_topk = self.topk_indices_buffer[
+                topk_offset : topk_offset + num_tokens
+            ]
+            req_ids = attn_metadata.req_id_per_token[
+                topk_offset : topk_offset + num_tokens
+            ]
+            topk_indices, topk_length = triton_convert_req_index_to_global_index(
+                req_ids,
+                attn_metadata.block_table,
+                logical_topk,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=logical_topk.shape[1],
+                return_valid_counts=True,
+            )
+        return self._run_sparse_prefill_fp8(
+            q_nope, q_pe, kv_cache, topk_indices, topk_length, prepared_q
+        )
+
+    def _sparse_mla_kernel_hisparse_decode(
+        self,
+        q: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+    ) -> torch.Tensor:
+        """Decode read (bf16): swap_in then attend on the hot slab."""
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q.shape[0]
+        logical_topk = self.topk_indices_buffer[:num_tokens]
+        physical_topk, topk_length = self.index_group.convert_logical_to_physical_topk(
+            self.index_group_index,
+            logical_topk,
+            attn_metadata,
+            block_stride_rows=None,
+            return_valid_counts=True,
+        )
+        hot_kv = self.index_group.physical_kv_cache(self.index_group_index)
+        return self._run_sparse_prefill_bf16(q, hot_kv, physical_topk, topk_length)
+
+    def _sparse_mla_kernel_hisparse_prefill(
+        self,
+        q: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        topk_offset: int,
+    ) -> torch.Tensor:
+        """Prefill read (bf16): stage host/resident rows then attend."""
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q.shape[0]
+        logical_topk = self.topk_indices_buffer[topk_offset : topk_offset + num_tokens]
+        staged, block_table, req_ids = self.index_group.stage_prefill_rows(
+            self.index_group_index,
+            self.kv_cache,
+            attn_metadata,
+        )
+        topk_indices, topk_length = triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            logical_topk,
+            BLOCK_SIZE=attn_metadata.block_size,
+            NUM_TOPK_TOKENS=logical_topk.shape[1],
+            return_valid_counts=True,
+        )
+        return self._run_sparse_prefill_bf16(q, staged, topk_indices, topk_length)
+
+    def _sparse_mla_kernel_fp8_hisparse_decode(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        prepared_q: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Decode read (packed fp8): swap_in then attend on the hot slab."""
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q_nope.shape[0]
+        logical_topk = self.topk_indices_buffer[:num_tokens]
+        physical_topk, topk_length = self.index_group.convert_logical_to_physical_topk(
+            self.index_group_index,
+            logical_topk,
+            attn_metadata,
+            block_stride_rows=None,
+            return_valid_counts=True,
+        )
+        hot_kv = self.index_group.physical_kv_cache(self.index_group_index)
+        return self._run_sparse_prefill_fp8(
+            q_nope, q_pe, hot_kv, physical_topk, topk_length, prepared_q
+        )
+
+    def _sparse_mla_kernel_fp8_hisparse_prefill(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        topk_offset: int,
+        prepared_q: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Prefill read (packed fp8): stage uint8 rows then attend.
+
+        Row gather is dtype-agnostic (``hisparse_gather_plan``). DS-style
+        ``cp_gather_and_upconvert_fp8_kv_cache`` (fp8_ds_mla 656B) is M2 /
+        DeepSeek-only and not used here.
+        """
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q_nope.shape[0]
+        logical_topk = self.topk_indices_buffer[topk_offset : topk_offset + num_tokens]
+        staged, block_table, req_ids = self.index_group.stage_prefill_rows(
+            self.index_group_index,
+            self.kv_cache,
+            attn_metadata,
+        )
+        topk_indices, topk_length = triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            logical_topk,
+            BLOCK_SIZE=attn_metadata.block_size,
+            NUM_TOPK_TOKENS=logical_topk.shape[1],
+            return_valid_counts=True,
+        )
+        return self._run_sparse_prefill_fp8(
+            q_nope, q_pe, staged, topk_indices, topk_length, prepared_q
+        )
 
     def forward(
         self,
@@ -1020,7 +1257,11 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
         num_actual_toks = attn_metadata.num_actual_tokens
         if num_actual_toks == 0 and attn_metadata.pcp_world_size <= 1:
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
-        kv_cache = self.kv_cache
+        # Non-HiSparse: GPU [B,N,C] bound on this layer.
+        # HiSparse: self.kv_cache is the host source pool; writes go to the GPU
+        # resident view via hisparse_cache.write_target.
+        attn_kv = self.kv_cache
+        cache = self.hisparse_cache
         use_pcp = attn_metadata.pcp_world_size > 1
 
         k_pe = k_pe.unsqueeze(1)
@@ -1031,6 +1272,9 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
 
         from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
+        # Host pool (HiSparse) or GPU cache (baseline) must be bound before
+        # insert / fusion; numel()>0 is the same gate in both modes.
+        kv_bound = attn_kv.numel() > 0
         use_decode_prepare = (
             self._decode_prepare_enabled
             and is_ivcore30()
@@ -1039,7 +1283,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             and q.dtype == torch.bfloat16
             and 0 < num_actual_toks <= 65535
             and attn_metadata.block_size == 64
-            and kv_cache.numel() > 0
+            and kv_bound
             and (self._fp8_kv_scale_frozen or torch.cuda.is_current_stream_capturing())
         )
         prepared_q = None
@@ -1047,7 +1291,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             (self.use_rms_rope_fp8_kv_fusion or use_decode_prepare)
             and not use_pcp
             and kv_rms_weight is not None
-            and kv_cache.numel() > 0
+            and kv_bound
         )
         if kv_rms_weight is not None and kv_rms_eps is None:
             raise ValueError("kv_rms_eps is required with kv_rms_weight")
@@ -1069,110 +1313,282 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase):
             q_nope = self._k_up_proj(q_nope)
             q_nope = q_nope.view(-1, self.num_heads, self.kv_lora_rank)
 
-        if kv_cache.numel() > 0:
-            slot_mapping = attn_metadata.slot_mapping.flatten()[:num_actual_toks]
-            cache_kv_c, cache_k_pe = kv_c_normed, k_pe
+        if cache is not None:
+            if cache.runtime.is_group_leader:
+                cache.prepare_group_for_batch(attn_metadata)
+            if cache.view is not None:
+                attn_kv = cache.view.cache
+
+        slot_mapping = attn_metadata.slot_mapping.flatten()
+        write_kv = None
+        write_slots = None
+        num_write_rows = 0
+        if cache is not None:
+            if not cache.dummy_batch and cache.view is not None:
+                write_kv, write_slots, num_write_rows = cache.write_target(
+                    kv_c_normed.shape[0], slot_mapping.numel()
+                )
+        elif attn_kv.numel() > 0:
+            write_kv = attn_kv
+            write_slots = slot_mapping[:num_actual_toks]
+            num_write_rows = num_actual_toks
+
+        if write_kv is not None and num_write_rows > 0 and write_kv.numel() > 0:
+            cache_kv_c = kv_c_normed[:num_write_rows]
+            cache_k_pe = k_pe[:num_write_rows]
+            # Packed PCP gather writes straight into the destination cache;
+            # HiSparse uses write_target slots instead (skip packed path).
+            # Fusion / decode_prepare already require not use_pcp.
             use_packed_pcp = (
-                use_pcp
+                cache is None
+                and use_pcp
                 and self.use_fp8_attn
                 and self._fp8_kv_scale_frozen
                 and attn_metadata.num_decode_tokens
-                < attn_metadata.slot_mapping.numel() // attn_metadata.pcp_world_size
+                < slot_mapping.numel() // attn_metadata.pcp_world_size
             )
             if use_packed_pcp:
                 _gather_and_cache_packed_fp8_kv(
                     kv_c_normed,
                     k_pe,
-                    kv_cache,
-                    attn_metadata.slot_mapping.flatten(),
+                    write_kv,
+                    slot_mapping,
                     self._k_scale,
                     attn_metadata.pcp_world_size,
                     attn_metadata.num_decode_tokens,
                 )
-            elif use_pcp:
-                # Collective sizes and rank-major slot strides use the runner's
-                # padded length, including ranks with no local prefill tokens.
-                slot_mapping = attn_metadata.slot_mapping.flatten()
-                local_tokens = slot_mapping.numel() // attn_metadata.pcp_world_size
-                padding = local_tokens - num_actual_toks
-                if padding:
-                    cache_kv_c = torch.nn.functional.pad(cache_kv_c, (0, 0, 0, padding))
-                    cache_k_pe = torch.nn.functional.pad(
-                        cache_k_pe, (0, 0, 0, 0, 0, padding)
+            else:
+                if use_pcp:
+                    # Collective sizes and rank-major slot strides use the
+                    # runner's padded length, including ranks with no local
+                    # prefill tokens.
+                    write_slots = slot_mapping
+                    local_tokens = write_slots.numel() // attn_metadata.pcp_world_size
+                    padding = local_tokens - num_write_rows
+                    if padding:
+                        cache_kv_c = torch.nn.functional.pad(
+                            cache_kv_c, (0, 0, 0, padding)
+                        )
+                        cache_k_pe = torch.nn.functional.pad(
+                            cache_k_pe, (0, 0, 0, 0, 0, padding)
+                        )
+                    cache_kv_c, cache_k_pe, write_slots = (
+                        maybe_gather_mla_latent_cache_inputs(
+                            cache_kv_c,
+                            cache_k_pe,
+                            write_slots,
+                            attn_metadata.num_decode_tokens,
+                            True,
+                        )
                     )
-                cache_kv_c, cache_k_pe, slot_mapping = (
-                    maybe_gather_mla_latent_cache_inputs(
-                        cache_kv_c,
-                        cache_k_pe,
-                        slot_mapping,
-                        attn_metadata.num_decode_tokens,
-                        True,
-                    )
-                )
-            if self.use_fp8_attn and not use_packed_pcp:
-                if use_decode_prepare:
-                    # BF16 absorbed einsum can return head-major storage.
-                    # Keep compatible token-major (including padded) Q as-is.
-                    if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
-                        q_nope = q_nope.contiguous()
-                    logger.info_once("GLM decode glm_dsa_prepare path")
-                    prepared_q = ixf_ops.glm_dsa_prepare(
-                        q_nope,
-                        q_pe,
-                        k_pe.squeeze(1),
-                        kv_c,
-                        kv_rms_weight,
-                        kv_cache,
-                        slot_mapping,
-                        positions,
-                        self.rotary_emb._match_cos_sin_cache_dtype(q_pe),
-                        self._k_scale,
-                        eps=kv_rms_eps,
-                    )
-                elif use_rms_rope_fp8_kv_fusion:
-                    ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
-                        q_pe,
-                        k_pe,
-                        kv_c,
-                        kv_rms_weight,
-                        kv_rms_eps,
-                        kv_cache,
-                        slot_mapping,
-                        positions,
-                        self.rotary_emb._match_cos_sin_cache_dtype(q_pe),
-                        self._k_scale,
-                        attn_metadata.block_size,
-                    )
+
+                if self.use_fp8_attn:
+                    if use_decode_prepare:
+                        # BF16 absorbed einsum can return head-major storage.
+                        if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
+                            q_nope = q_nope.contiguous()
+                        logger.info_once("GLM decode glm_dsa_prepare path")
+                        prepared_q = ixf_ops.glm_dsa_prepare(
+                            q_nope[:num_write_rows],
+                            q_pe[:num_write_rows],
+                            cache_k_pe.squeeze(1),
+                            kv_c[:num_write_rows],
+                            kv_rms_weight,
+                            write_kv,
+                            write_slots,
+                            positions[:num_write_rows],
+                            self.rotary_emb._match_cos_sin_cache_dtype(
+                                q_pe[:num_write_rows]
+                            ),
+                            self._k_scale,
+                            eps=kv_rms_eps,
+                        )
+                        if cache is not None:
+                            mirror_target = cache.mirror_write_target(num_write_rows)
+                            if mirror_target is not None:
+                                mirror_cache, mirror_slots = mirror_target
+                                ixf_ops.glm_dsa_prepare(
+                                    q_nope[:num_write_rows],
+                                    q_pe[:num_write_rows],
+                                    cache_k_pe.squeeze(1),
+                                    kv_c[:num_write_rows],
+                                    kv_rms_weight,
+                                    mirror_cache,
+                                    mirror_slots,
+                                    positions[:num_write_rows],
+                                    self.rotary_emb._match_cos_sin_cache_dtype(
+                                        q_pe[:num_write_rows]
+                                    ),
+                                    self._k_scale,
+                                    eps=kv_rms_eps,
+                                )
+                    elif use_rms_rope_fp8_kv_fusion:
+                        ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
+                            q_pe[:num_write_rows],
+                            cache_k_pe,
+                            kv_c[:num_write_rows],
+                            kv_rms_weight,
+                            kv_rms_eps,
+                            write_kv,
+                            write_slots,
+                            positions[:num_write_rows],
+                            self.rotary_emb._match_cos_sin_cache_dtype(
+                                q_pe[:num_write_rows]
+                            ),
+                            self._k_scale,
+                            attn_metadata.block_size,
+                        )
+                        if cache is not None:
+                            mirror_target = cache.mirror_write_target(num_write_rows)
+                            if mirror_target is not None:
+                                mirror_cache, mirror_slots = mirror_target
+                                ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
+                                    q_pe[:num_write_rows],
+                                    cache_k_pe,
+                                    kv_c[:num_write_rows],
+                                    kv_rms_weight,
+                                    kv_rms_eps,
+                                    mirror_cache,
+                                    mirror_slots,
+                                    positions[:num_write_rows],
+                                    self.rotary_emb._match_cos_sin_cache_dtype(
+                                        q_pe[:num_write_rows]
+                                    ),
+                                    self._k_scale,
+                                    attn_metadata.block_size,
+                                )
+                    else:
+                        self._maybe_init_fp8_kv_scale(cache_kv_c, write_slots)
+                        ixf_ops.glm_dsa_fp8_kv_insert(
+                            cache_kv_c,
+                            cache_k_pe,
+                            write_kv,
+                            write_slots,
+                            self._k_scale,
+                            attn_metadata.block_size,
+                        )
+                        if cache is not None:
+                            mirror_target = cache.mirror_write_target(
+                                cache_kv_c.shape[0]
+                            )
+                            if mirror_target is not None:
+                                mirror_cache, mirror_slots = mirror_target
+                                ixf_ops.glm_dsa_fp8_kv_insert(
+                                    cache_kv_c,
+                                    cache_k_pe,
+                                    mirror_cache,
+                                    mirror_slots,
+                                    self._k_scale,
+                                    attn_metadata.block_size,
+                                )
                 else:
-                    self._maybe_init_fp8_kv_scale(cache_kv_c, slot_mapping)
-                    ixf_ops.glm_dsa_fp8_kv_insert(
+                    ops.concat_and_cache_mla(
                         cache_kv_c,
                         cache_k_pe,
-                        kv_cache,
-                        slot_mapping,
-                        self._k_scale,
-                        attn_metadata.block_size,
+                        write_kv,
+                        write_slots,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                        scale=self._k_scale,
                     )
-            elif not self.use_fp8_attn:
-                ops.concat_and_cache_mla(
-                    cache_kv_c,
-                    cache_k_pe,
-                    kv_cache,
-                    slot_mapping,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                    scale=self._k_scale,
-                )
+                    if cache is not None:
+                        mirror_target = cache.mirror_write_target(cache_kv_c.shape[0])
+                        if mirror_target is not None:
+                            mirror_cache, mirror_slots = mirror_target
+                            ops.concat_and_cache_mla(
+                                cache_kv_c,
+                                cache_k_pe,
+                                mirror_cache,
+                                mirror_slots,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                                scale=self._k_scale,
+                            )
+
+        if cache is not None:
+            cache.finish_kv_update()
 
         if num_actual_toks == 0:
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
 
-        if self.use_fp8_attn:
+        # HiSparse read: decode → hot slab; prefill → staging gather.
+        if cache is not None and isinstance(self.index_group, HiSparseMLAIndexGroup):
+            num_decode_tokens = min(attn_metadata.num_decode_tokens, num_actual_toks)
+            parts: list[torch.Tensor] = []
+            if self.use_fp8_attn:
+                decode_prepared = None
+                if prepared_q is not None and num_decode_tokens > 0:
+                    pq, ps = prepared_q
+                    decode_prepared = (
+                        pq[:num_decode_tokens],
+                        ps[:num_decode_tokens],
+                    )
+                if num_decode_tokens > 0:
+                    parts.append(
+                        self._sparse_mla_kernel_fp8_hisparse_decode(
+                            q_nope[:num_decode_tokens],
+                            q_pe[:num_decode_tokens],
+                            attn_metadata,
+                            decode_prepared,
+                        )
+                    )
+                if num_actual_toks > num_decode_tokens:
+                    prefill = attn_metadata.prefill
+                    prefill_prepared = None
+                    if prepared_q is not None:
+                        pq, ps = prepared_q
+                        prefill_prepared = (
+                            pq[num_decode_tokens:num_actual_toks],
+                            ps[num_decode_tokens:num_actual_toks],
+                        )
+                    if (
+                        prefill is None
+                        or getattr(prefill, "host_staging_plan", None) is None
+                    ):
+                        raise RuntimeError(
+                            "HiSparse prefill requires host_staging_plan; refusing "
+                            "resident+host block_table fallback (wrong slots / stride)."
+                        )
+                    parts.append(
+                        self._sparse_mla_kernel_fp8_hisparse_prefill(
+                            q_nope[num_decode_tokens:],
+                            q_pe[num_decode_tokens:],
+                            attn_metadata,
+                            topk_offset=num_decode_tokens,
+                            prepared_q=prefill_prepared,
+                        )
+                    )
+            else:
+                q_cat = torch.cat([q_nope, q_pe], dim=-1)
+                if num_decode_tokens > 0:
+                    parts.append(
+                        self._sparse_mla_kernel_hisparse_decode(
+                            q_cat[:num_decode_tokens], attn_metadata
+                        )
+                    )
+                if num_actual_toks > num_decode_tokens:
+                    prefill = attn_metadata.prefill
+                    if (
+                        prefill is None
+                        or getattr(prefill, "host_staging_plan", None) is None
+                    ):
+                        raise RuntimeError(
+                            "HiSparse prefill requires host_staging_plan; refusing "
+                            "resident+host block_table fallback (wrong slots / stride)."
+                        )
+                    parts.append(
+                        self._sparse_mla_kernel_hisparse_prefill(
+                            q_cat[num_decode_tokens:],
+                            attn_metadata,
+                            topk_offset=num_decode_tokens,
+                        )
+                    )
+            attn_out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        elif self.use_fp8_attn:
             attn_out = self._sparse_mla_kernel_fp8(
-                q_nope, q_pe, kv_cache, attn_metadata, prepared_q
+                q_nope, q_pe, attn_kv, attn_metadata, prepared_q
             )
         else:
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            attn_out = self._sparse_mla_kernel(q, kv_cache, attn_metadata)
+            q_cat = torch.cat([q_nope, q_pe], dim=-1)
+            attn_out = self._sparse_mla_kernel(q_cat, attn_kv, attn_metadata)
 
         if num_actual_toks == num_tokens:
             return self._v_up_proj(attn_out).reshape(
@@ -1254,6 +1670,7 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         reduce_results: bool = True,
         topk_convert_cache: GlmDsaTopkConvertCache | None = None,
+        index_group_builder: IluSparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -1380,6 +1797,8 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             topk_convert_cache=topk_convert_cache,
+            is_index_group_leader=self.indexer is not None,
+            index_group_builder=index_group_builder,
         )
 
     def forward(
@@ -1425,6 +1844,8 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             self.indexer(hidden_bf16, q_projection_input, positions, self.rotary_emb)
             if self.topk_convert_cache is not None:
                 self.topk_convert_cache.invalidate()
+            # After invalidate so side-stream convert sees a fresh cache epoch.
+            self.mla_attn.record_logical_topk_ready()
 
         if (
             self.mla_attn.use_rms_rope_fp8_kv_fusion

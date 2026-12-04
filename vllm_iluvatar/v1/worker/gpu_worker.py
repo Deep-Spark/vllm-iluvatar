@@ -295,6 +295,13 @@ class IluWorker(Worker):
 
     def load_model(self, *args, **kwargs):
         result = super().load_model(*args, **kwargs)
+        if not self.vllm_config.use_v2_model_runner:
+            from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
+
+            if uses_glm_mtp(self.vllm_config):
+                from vllm_iluvatar.v1.spec_decode.glm_mtp import install_draft_kv_hooks
+
+                install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
         if (
             is_ilu_dsv41_model_config(self.vllm_config.model_config)

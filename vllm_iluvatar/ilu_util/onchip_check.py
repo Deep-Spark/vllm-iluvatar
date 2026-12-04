@@ -83,7 +83,7 @@ class OnchipChecker:
     def enabled() -> bool:
         import vllm.envs as envs
 
-        return bool(envs.VLLM_ILU_ONCHIP_CHECK)
+        return envs.VLLM_ILU_ONCHIP_CHECK
 
     def _load_native(self) -> Any:
         if self._native is None:
@@ -173,7 +173,7 @@ class OnchipChecker:
         self._local_rank = local_rank
         self._logical_device = logical_device
         self._physical_gpu = physical_gpu
-        level_mask = int(envs.VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK)
+        level_mask = envs.VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK
         if not 0 <= level_mask <= 0xF:
             raise WorkerHealthCheckError(
                 f"VLLM_ILU_ONCHIP_CHECK_LEVEL_MASK must be between 0 and 15, "

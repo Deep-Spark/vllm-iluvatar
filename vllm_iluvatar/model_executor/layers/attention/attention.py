@@ -13,6 +13,8 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
+from vllm_iluvatar import envs
+
 
 def _ixformer_torch_ops_enabled() -> bool:
     """Read the same torch-op switch used by the legacy attention path."""
@@ -84,7 +86,7 @@ def make_process_weights_after_loading(
 
     @wraps(original_process_weights_after_loading)
     def _ilu_process_weights_after_loading(self: Any, act_dtype: Any) -> None:
-        scale_path = os.environ.get("VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH", "")
+        scale_path = envs.VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH
         if (
             scale_path
             and os.path.isfile(scale_path)

@@ -41,6 +41,40 @@
 
 ### Changed
 
+- 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
+- **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
+  `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`
+  仍是 live「OS 上有没有非空」，与值缓存无关；冻结后再改 env 可能导致
+  `is_set` 与 `envs.X` 不一致，服务起来后不要改这些变量。
+- `_bool/_int/_float/_str_reader` 支持 opt-in ``default=None``：未设置或空白时返回
+  `None`（三态/可选）。默认值不变；值解析见下条。
+- **(迁移)** 空/空白 = 未设置（回默认），不再当 False。旧写法 `export VLLM_ILU_X=`
+  对默认开启的开关无效，请改成 `=0` / `=false` / `=off`。布尔接受
+  `1/true/yes/on/y` 与 `0/false/no/off/n`；以前 call site 只认字面 `1` 的脚本
+  （如 `TOP_P_BF16_SORT=true`）现在会按字面生效。`VLLM_ILU_V41_DISABLE_ENGRAM`
+  从「非 `0` 即禁用」改为布尔解析：`=false`/`=off` 不再禁用 Engram。
+- **(迁移)** NIXL 去掉内置 lab 默认地址。PD 必须显式设置
+  `VLLM_ILU_NIXL_PROXY_ADDR`（或 `IXLLM_ADDR_PD`）；建议同时设
+  `VLLM_ILU_NIXL_SERVER_ADDR`。`opt_nixl` 启动时缺 PROXY 直接 `ValueError`，
+  缺 SERVER 在 scheduler 打一次 warning（不再拖到首个请求才失败）。
+- `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
+  `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
+- Mooncake / live indexer 共用 `indexer_kv_dtype_for_config()`：按
+  `architectures`∈`GLM5NEXT_ARCHS` 选 GLM5Next 解析器，否则走
+  `indexer_kv_dtype()`（默认 `fp8`）。`VLLM_ILU_INDEXER_KV_DTYPE` 主要是
+  GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
+  旧 cache 会 miss。
+- **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
+- **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
+  请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。
+- **(迁移)** 旧名 `ILU_GLM5_PROFILE` 不再读取；请改用 `VLLM_ILU_GLM5_PROFILE`。
+- 注册 Mooncake/KV-event 变量：`VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS`、
+  `..._ENDPOINT`、`..._TOPIC`、`VLLM_ILU_KV_POOL_METRICS_URL`、
+  `VLLM_ILU_KV_OFFLOAD_SHARED`。
+- 保留已无消费者的 deprecated 注册（避免 `validate_environ` 告警）：
+  `VLLM_ILU_MIX_QUANTIZATION_TYPE`、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
+  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER`、
+  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。
 - 量化模块按职责重新组织:`configs/`(checkpoint 配置)、`backends/`(执行
   实现)、`ilu_runtime/`(runtime 配置驱动的加载期量化)、`conversions/`(格式转换)、`common/`。顶层
   `ilu_*.py` 不再逐个自动发现,改由 `_registration.py` 按依赖顺序显式导入。

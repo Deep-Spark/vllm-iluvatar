@@ -14,7 +14,6 @@ CUDA graph.
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +28,8 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+
+from vllm_iluvatar import envs
 
 logger = init_logger(__name__)
 
@@ -45,7 +46,7 @@ def _draft_supports_local_logits(model: Any) -> bool:
 
 
 def _can_use_fused_markov(self: Any) -> bool:
-    if os.environ.get("VLLM_ILU_DSPARK_FUSED_MARKOV", "1") != "1":
+    if not envs.VLLM_ILU_DSPARK_FUSED_MARKOV:
         return False
     if self._draft_topk is not None:
         return False
@@ -177,7 +178,7 @@ def make_init_cudagraph_manager(
         is_dspark = self.__class__.__name__ == "DSparkSpeculator"
         backbone_cg = (
             is_dspark
-            and os.environ.get("VLLM_ILU_DSPARK_BACKBONE_CG", "1") == "1"
+            and envs.VLLM_ILU_DSPARK_BACKBONE_CG
             and get_pp_group().world_size == 1
         )
         if getattr(self.speculative_config, "enforce_eager", False) and not backbone_cg:

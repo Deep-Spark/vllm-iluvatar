@@ -123,7 +123,7 @@ def _relayout_int4_tn_to_nn(w_tn: torch.Tensor) -> torch.Tensor:
 
 
 def _fuse_moe_w13_enabled() -> bool:
-    return bool(getattr(envs, "VLLM_ILU_FUSE_MOE_W13", False))
+    return ilu_envs.VLLM_ILU_FUSE_MOE_W13
 
 
 def _log_fuse_w13_skip(reason: str) -> None:

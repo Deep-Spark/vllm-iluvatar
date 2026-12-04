@@ -68,7 +68,8 @@ def test_glm_phase_dispatch(monkeypatch, backend, override, rank_decode, prequan
 
     output = moe.forward((q, scales, x) if prequantized else x)
 
-    selected = override if rank_decode == (True, True) else None
+    # None is unset; keep selected=None for the experts path.
+    selected = override if rank_decode == (True, True) and override else None
     targets = {
         None: moe.experts,
         "naive": moe.forward_dp_ep_naive,
@@ -152,13 +153,13 @@ def test_override_rejects_unsupported_layer_at_init(monkeypatch, override, unsup
 )
 def test_decode_override_env_values(monkeypatch, value, expected):
     monkeypatch.setenv("VLLM_ILU_DECODE_EP_BACKEND", value)
-    assert ilu_envs._decode_ep_backend() == expected
+    assert expected == ilu_envs.VLLM_ILU_DECODE_EP_BACKEND
 
 
 def test_invalid_decode_override_rejected_when_read(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DECODE_EP_BACKEND", "typo")
     with pytest.raises(ValueError, match="Invalid VLLM_ILU_DECODE_EP_BACKEND"):
-        ilu_envs._decode_ep_backend()
+        _ = ilu_envs.VLLM_ILU_DECODE_EP_BACKEND
 
 
 def test_configured_ll_does_not_preinit_duplicate_handle(monkeypatch):

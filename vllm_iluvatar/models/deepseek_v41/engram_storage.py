@@ -12,13 +12,14 @@ import weakref
 import numpy as np
 import torch
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.ilu_util.mmap_utils import mmap_byte_array
 
 
 def validate_engram_config(vllm_config):
     """Reject unsupported storage before workers allocate model weights."""
     model = vllm_config.model_config
-    if model is None or os.getenv("VLLM_ILU_V41_DISABLE_ENGRAM", "0") != "0":
+    if model is None or envs.VLLM_ILU_V41_DISABLE_ENGRAM:
         return
     hf = model.hf_text_config
     if not getattr(hf, "engram_layer_ids", None):
@@ -26,7 +27,7 @@ def validate_engram_config(vllm_config):
     config = vllm_config.engram_config
     if config is None:
         raise ValueError("Iluvatar Engram requires EngramConfig")
-    if not config.cpu_offload or os.getenv("VLLM_PLE_CPU_OFFLOAD") == "0":
+    if not config.cpu_offload or not envs.VLLM_ILU_PLE_CPU_OFFLOAD:
         raise ValueError(
             "Iluvatar Engram requires cpu_offload=True: the approximately "
             "189 GiB Flash tables do not fit in V300 HBM"

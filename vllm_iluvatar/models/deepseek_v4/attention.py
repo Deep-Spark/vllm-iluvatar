@@ -80,6 +80,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import _custom_ops as ilu_ops
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
     IluCompressedTensorsW8A8Int8,
 )
@@ -122,13 +123,13 @@ _QK_NORM_QUANT_MAX_TOKENS = 16
 #   marlin (default) : bf16 activation, INT8 weight in Marlin layout
 #   msd              : W8A16 int8-TCU above _WO_A_MSD_MIN_TOKENS, marlin below
 #   w8a8             : INT8 weight + dynamic per-(token, group) activation quant
-_WO_A_QUANT = os.environ.get("VLLM_ILU_WO_A_QUANT", "marlin").strip().lower()
+_WO_A_QUANT = ilu_envs.VLLM_ILU_WO_A_QUANT
 if _WO_A_QUANT not in ("marlin", "msd", "w8a8"):
     logger.warning(
         "VLLM_ILU_WO_A_QUANT=%s is invalid; falling back to marlin", _WO_A_QUANT
     )
     _WO_A_QUANT = "marlin"
-_WO_A_MSD_MIN_TOKENS = int(os.environ.get("VLLM_ILU_WO_A_MSD_MIN_TOKENS", "256"))
+_WO_A_MSD_MIN_TOKENS = ilu_envs.VLLM_ILU_WO_A_MSD_MIN_TOKENS
 
 
 def _can_fuse_qr_norm_quant(

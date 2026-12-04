@@ -29,7 +29,7 @@ def test_scaled_mq_limits_response_caps_chunk_bytes():
 
 def test_scaled_mq_limits_env_override():
     chunks, nbytes = _scaled_mq_limits(
-        16, _COMMUNITY_DEFAULT_CHUNKS, 24 * 1024 * 1024, env_raw="64"
+        16, _COMMUNITY_DEFAULT_CHUNKS, 24 * 1024 * 1024, env_chunks=64
     )
     assert chunks == 64
     assert nbytes == 24 * 1024 * 1024

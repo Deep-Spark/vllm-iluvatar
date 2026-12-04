@@ -37,7 +37,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
     register_activation_prequant,
@@ -177,9 +177,9 @@ def _can_fuse_indexer_k_insert(
     cos_sin: torch.Tensor,
     kv_cache: torch.Tensor,
 ) -> bool:
-    if not _ILU_CANONICAL_ONLY_ENV_VARS[
-        "VLLM_ILU_HYV4_FUSE_INDEXER_K"
-    ]() or not hasattr(ixfops, "hy4_indexer_k_norm_rope_fp8_insert"):
+    if not ilu_envs.VLLM_ILU_HYV4_FUSE_INDEXER_K or not hasattr(
+        ixfops, "hy4_indexer_k_norm_rope_fp8_insert"
+    ):
         return False
     if not k_raw.is_cuda:
         # Host-only unit tests mock ixfops; real execution is always CUDA.
@@ -347,13 +347,9 @@ def compute_offload_split_t(
     prefill_end = chunks[-1].token_end
     prefill_tokens = prefill_end - prefill_start
     try:
-        min_tokens = _ILU_CANONICAL_ONLY_ENV_VARS[
-            "VLLM_ILU_HYV4_PP_OFFLOAD_MIN_TOKENS"
-        ]()
-        ratio = _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_PP_OFFLOAD_RATIO"]()
-        min_half_tokens = _ILU_CANONICAL_ONLY_ENV_VARS[
-            "VLLM_ILU_HYV4_PP_OFFLOAD_MIN_HALF_TOKENS"
-        ]()
+        min_tokens = ilu_envs.VLLM_ILU_HYV4_PP_OFFLOAD_MIN_TOKENS
+        ratio = ilu_envs.VLLM_ILU_HYV4_PP_OFFLOAD_RATIO
+        min_half_tokens = ilu_envs.VLLM_ILU_HYV4_PP_OFFLOAD_MIN_HALF_TOKENS
     except ValueError:
         return None
     if not math.isfinite(ratio):

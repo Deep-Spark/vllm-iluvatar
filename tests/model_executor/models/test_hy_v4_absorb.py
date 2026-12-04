@@ -98,7 +98,6 @@ def test_fp8_indexer_passes_prefill_cpu_context_bound(monkeypatch, context_bound
     assert score.call_args.kwargs["valid_lens"] is chunk.valid_lens
 
 
-@pytest.mark.parametrize("legacy_env", [None, "0", "1"])
 @pytest.mark.parametrize(
     "sparse,dcp,pcp,force_mqa,expected",
     [
@@ -110,12 +109,8 @@ def test_fp8_indexer_passes_prefill_cpu_context_bound(monkeypatch, context_bound
     ],
 )
 def test_k_up_selection_follows_execution_mode(
-    monkeypatch, legacy_env, sparse, dcp, pcp, force_mqa, expected
+    monkeypatch, sparse, dcp, pcp, force_mqa, expected
 ):
-    if legacy_env is None:
-        monkeypatch.delenv("VLLM_ILU_HYV4_FP8_K_UP", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_ILU_HYV4_FP8_K_UP", legacy_env)
     monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_KV_UP", "0")
 
     def init_base(self, *args, **kwargs):

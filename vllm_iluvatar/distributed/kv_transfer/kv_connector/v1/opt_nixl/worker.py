@@ -66,6 +66,10 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.addrs import (
+    require_proxy_zmq_path,
+    resolve_scheduler_addr,
+)
 from vllm_iluvatar.v1.worker.prefill_state.configuration import config_pipeline_bounds
 
 from ..skip_layers import get_skip_layers, producer_last_layer
@@ -137,9 +141,6 @@ from .xfer_plan import (
     RemoteXfer,
     build_xfer_plan,
 )
-
-_PROXY_ADDR = os.getenv("VLLM_ILU_NIXL_PROXY_ADDR", "tcp://172.31.0.123:8079")
-_SCHEDULER_ADDR = os.getenv("VLLM_ILU_NIXL_SCHEDULER_ADDR", "tcp://127.0.0.1:19001")
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -551,7 +552,8 @@ class NixlConnectorWorker:
         self.dp_world_size = vllm_config.parallel_config.data_parallel_size
         # Must match the port this rank's own scheduler binds.
         self.scheduler_addr = dp_scoped_addr(
-            _SCHEDULER_ADDR, vllm_config.parallel_config.data_parallel_index
+            resolve_scheduler_addr(),
+            vllm_config.parallel_config.data_parallel_index,
         )
         dp_index = vllm_config.parallel_config.data_parallel_index
         self.side_channel_addr = (
@@ -636,6 +638,7 @@ class NixlConnectorWorker:
                 "NIXL push worker only supports kv_producer or kv_consumer, "
                 f"got {role!r}"
             )
+        require_proxy_zmq_path(connector="opt_nixl")
         self._session_role = "consumer" if role == "kv_consumer" else "producer"
         self.consumer_disconnect_grace = float(
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -1130,7 +1133,7 @@ class NixlConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
             main_kv_format=agent_metadata.main_kv_format,
-            indexer_kv_layout=os.getenv("VLLM_ILU_DS41_INDEXER_KV_LAYOUT", "legacy"),
+            indexer_kv_layout=ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT,
         )
 
     ############################################################
@@ -1304,7 +1307,7 @@ class NixlConnectorWorker:
             remote_engine_id=engine_id,
         )
         validate_indexer_kv_layout(
-            os.getenv("VLLM_ILU_DS41_INDEXER_KV_LAYOUT", "legacy"),
+            ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT,
             getattr(handshake_payload, "indexer_kv_layout", "legacy"),
             remote_engine_id=engine_id,
         )
@@ -1586,7 +1589,8 @@ class NixlConnectorWorker:
         # [remote tp][local layer] and [remote tp][pp slice]; transposed below.
         per_layer_by_tp: list[list[RemoteXfer | None]] = []
         per_rank_by_tp: list[list[RemoteXfer | None]] = []
-        with zmq_ctx(zmq.REQ, _PROXY_ADDR) as sock:
+        proxy = require_proxy_zmq_path(connector="opt_nixl")
+        with zmq_ctx(zmq.REQ, proxy) as sock:
             # Set receive timeout to 5 seconds to avoid hanging on dead server
             sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
 

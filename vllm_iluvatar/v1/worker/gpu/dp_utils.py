@@ -19,7 +19,6 @@ Remove   : when community DP sync writes this bit into forward metadata.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
@@ -36,6 +35,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     is_idle_dummy_batch,
@@ -98,7 +98,7 @@ def sync_cudagraph_and_dp_padding(
     """Community V2 DP sync, plus the all-ranks decode-only bit."""
     if _ORIGINAL_SYNC is None:
         raise RuntimeError("sync_cudagraph_and_dp_padding patch is not installed")
-    if os.environ.get("VLLM_ILU_MERGE_DP_SYNC", "1") == "1":
+    if envs.VLLM_ILU_MERGE_DP_SYNC:
         from .merged_dp_sync import sync_cudagraph_and_dp_padding as sync
     else:
         if _publish_all_ranks_decode_only(uniform_decode, dp_size, dp_rank):

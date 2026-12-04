@@ -968,7 +968,7 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
         Returns True if marlin path was used, False to fall back to standard.
         """
-        if not envs.VLLM_MLA_CUSTOMIZE:
+        if not envs.VLLM_ILU_MLA_CUSTOMIZE:
             return False
 
         kv_b_proj_module = self.kv_b_proj

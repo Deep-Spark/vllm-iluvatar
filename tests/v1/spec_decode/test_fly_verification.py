@@ -23,7 +23,7 @@ def test_fly_gate_is_registered(monkeypatch, value, enabled):
         monkeypatch.setenv(key, value)
     envs.apply()
     assert community_envs.environment_variables[key]() is enabled
-    assert envs.fly_rejection_enabled() is enabled
+    assert envs.VLLM_ILU_ENABLE_FLY_REJECTION is enabled
 
 
 def test_v1_runner_cannot_silently_ignore_fly():

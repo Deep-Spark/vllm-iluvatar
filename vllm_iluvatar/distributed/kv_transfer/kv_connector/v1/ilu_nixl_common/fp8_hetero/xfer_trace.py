@@ -12,14 +12,15 @@ from collections import deque
 
 from vllm.logger import init_logger
 
-from .stage_prof import _env_flag, _gpu_label
+from vllm_iluvatar import envs as ilu_envs
+
+from .stage_prof import _gpu_label
 
 logger = init_logger("vllm.fp8_xfer_trace")
 
-ENABLED: bool = _env_flag("VLLM_FP8_XFER_TRACE")
-OUTPUT_DIR: str = os.environ.get(
-    "VLLM_FP8_XFER_TRACE_DIR", "/workspace/scripts/logs/fp8_xfer_trace"
-)
+# Canonical VLLM_ILU_FP8_*; legacy OS names VLLM_FP8_* still work via envs.
+ENABLED: bool = ilu_envs.VLLM_ILU_FP8_XFER_TRACE
+OUTPUT_DIR: str = ilu_envs.VLLM_ILU_FP8_XFER_TRACE_DIR
 _MAX_QUEUED = 1 << 20
 _DRAIN_INTERVAL_S = 0.25
 

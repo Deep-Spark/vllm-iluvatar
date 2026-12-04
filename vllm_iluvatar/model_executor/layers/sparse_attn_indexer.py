@@ -27,6 +27,7 @@ from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks imp
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
+    indexer_kv_dtype,
 )
 
 logger = init_logger(__name__)
@@ -185,7 +186,7 @@ def _indexer_logits_and_topk(
     if (
         candidate_blocks is None
         and kv_cache.dtype == torch.uint8
-        and envs.VLLM_ILU_V41_INDEXER_KV_DTYPE == "fp8"
+        and indexer_kv_dtype() == "fp8"
     ):
         indexer_mqa_topk_fp8(
             q,

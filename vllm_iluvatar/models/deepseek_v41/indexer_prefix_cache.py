@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from functools import wraps
 
 from vllm.logger import init_logger
@@ -15,6 +14,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import RequestStatus
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 from vllm_iluvatar.models.deepseek_v41.compressed_kv import layer_specs
 from vllm_iluvatar.models.deepseek_v41.indexer_kv import is_split_indexer_spec
@@ -68,13 +68,10 @@ def configure_indexer_prefix_hits(scheduler) -> bool:
     with non-append-only state retain their original policies. Replayed SWA
     and compressor rings are scratch and never become shareable cache entries.
     """
-    setting = os.getenv("VLLM_ILU_DS41_INDEXER_PREFIX_SUBPAGE", "1")
-    if setting not in ("0", "1"):
-        raise ValueError("VLLM_ILU_DS41_INDEXER_PREFIX_SUBPAGE must be 0 or 1")
     config = scheduler.vllm_config
     transfer = config.kv_transfer_config
     if (
-        setting == "0"
+        not envs.VLLM_ILU_DS41_INDEXER_PREFIX_SUBPAGE
         or not is_ilu_dsv41_config(config)
         or getattr(transfer, "kv_role", None) != "kv_producer"
         or config.speculative_config is not None

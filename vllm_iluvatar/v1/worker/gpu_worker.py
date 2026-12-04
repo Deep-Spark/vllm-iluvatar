@@ -342,9 +342,8 @@ class IluWorker(Worker):
             draft_layers = getattr(online_eplb, "_DRAFT_LAYERS", None) or []
             has_layers = bool(target_layers or draft_layers)
 
-            p2p_states = getattr(ep_p2p_mod, "_STATES", None) or {}
-            target_lo = 16 if p2p_states.get((16, 24, 6)) is not None else 0
-            draft_lo = 48 if p2p_states.get((16, 8, 3)) is not None else 0
+            target_lo = 16 if ep_p2p_mod.cached_context(dp_group, 24, 6) is not None else 0
+            draft_lo = 48 if ep_p2p_mod.cached_context(dp_group, 8, 3) is not None else 0
 
             capture_sizes = (
                 getattr(self.vllm_config.compilation_config, "cudagraph_capture_sizes", None)
@@ -582,6 +581,14 @@ class IluWorker(Worker):
                 setattr(online_eplb, fzero_attr, 0.0)
 
     def load_model(self, *args, **kwargs):
+        import vllm.envs as envs
+
+        if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
+            self.vllm_config.model_config
+        ):
+            from vllm.distributed import get_dp_group
+
+            self._cq_p2p_owner = (get_dp_group(), torch.cuda.current_device())
         result = super().load_model(*args, **kwargs)
         parallel = self.vllm_config.parallel_config
         if (
@@ -608,8 +615,6 @@ class IluWorker(Worker):
         self.prefix_state = (
             configure(self.model_runner) if configure is not None else None
         )
-        import vllm.envs as envs
-
         if envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
             if not self.vllm_config.use_v2_model_runner:
                 raise ValueError("DP vocabulary projection requires model runner V2")
@@ -1117,6 +1122,12 @@ class IluWorker(Worker):
 
     def shutdown(self) -> None:
         self._shutdown_cq_online_eplb()
+        owner = getattr(self, "_cq_p2p_owner", None)
+        if owner is not None:
+            from vllm_iluvatar.models.deepseek_v41.perf.ep_p2p import close_group_contexts
+
+            close_group_contexts(*owner)
+            self._cq_p2p_owner = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()

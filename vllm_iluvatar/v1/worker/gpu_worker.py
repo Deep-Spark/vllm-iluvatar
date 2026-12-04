@@ -699,13 +699,15 @@ class IluWorker(Worker):
 
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
         # Only real requests may freeze the online scale; restore on failure too.
-        calibration_states = [
-            (layer, layer._fp8_kv_scale_calibration_enabled)
-            for layer in self.model_runner.model.modules()
+        get_draft_model = getattr(self.model_runner, "get_draft_model", None)
+        draft_model = get_draft_model() if callable(get_draft_model) else None
+        calibration_states = {
+            layer: layer._fp8_kv_scale_calibration_enabled
+            for model in (self.model_runner.model, draft_model)
+            if model is not None
+            for layer in model.modules()
             if isinstance(layer, IluGlmMoeDsaSparseMLA)
-        ]
-        for layer, _ in calibration_states:
-            layer._fp8_kv_scale_calibration_enabled = False
+        }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)
         device = getattr(self, "device", None)
@@ -713,6 +715,8 @@ class IluWorker(Worker):
         checker = self._get_onchip_checker()
         monitor = self._get_hbm_ecc_monitor()
         try:
+            for layer in calibration_states:
+                layer._fp8_kv_scale_calibration_enabled = False
             checker.start(
                 device,
                 rank=rank,
@@ -739,7 +743,7 @@ class IluWorker(Worker):
             checker.free()
             raise
         finally:
-            for layer, enabled in calibration_states:
+            for layer, enabled in calibration_states.items():
                 layer._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):

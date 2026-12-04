@@ -59,9 +59,15 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    get_sparse_mla_index_group_max_rows,
+)
 
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    IluSparseMLAIndexGroupBuilder,
 )
 
 logger = init_logger(__name__)
@@ -100,6 +106,15 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
+        index_group_builder = None
+        if (
+            topk_indices_buffer is not None
+            and vllm_config.attention_config.hisparse_config is not None
+        ):
+            index_group_builder = IluSparseMLAIndexGroupBuilder(
+                topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(vllm_config),
+            )
         # The ilu self-contained decoder layer (MLA + DSA indexer + MoE). Passing
         # the layer prefix (ending in the numeric MTP layer index) keeps
         # ``int(prefix.split('.')[-1])`` == the MTP layer id (>= num_hidden_layers).
@@ -107,6 +122,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             vllm_config=vllm_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
     def forward(

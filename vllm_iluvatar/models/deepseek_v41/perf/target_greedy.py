@@ -219,6 +219,7 @@ def can_use_target_greedy_fastpath(
     if (
         org_vocab_size <= 0
         or org_vocab_size > weight.shape[0]
+        or (num_tokens > _FUSED_MAX_TOKENS and org_vocab_size != weight.shape[0])
         or (org_vocab_size % 16) != 0
     ):
         return False

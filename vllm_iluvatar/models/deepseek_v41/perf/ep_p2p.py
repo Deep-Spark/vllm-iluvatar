@@ -11,7 +11,7 @@ import torch
 
 from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 
-_STATES: dict[tuple[int, int, int], "EpP2PContext | None"] = {}
+_STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
 _NUM_BANKS = 4
 _MAX_LOCAL_TOKENS = 256
 
@@ -221,6 +221,10 @@ class EpP2PContext:
         if self._closed:
             return
         self._closed = True
+        key = (self.pg, self.dev_idx, self.local_experts, self.top_k)
+        if _STATES.get(key) is self:
+            del _STATES[key]
+        atexit.unregister(self.close)
         try:
             torch.cuda.synchronize(self.device)
         except Exception:
@@ -357,15 +361,24 @@ class EpP2PContext:
         )
 
 
+def cached_context(group, local_experts: int, top_k: int):
+    pg = getattr(group, "cpu_group", group)
+    return _STATES.get((pg, torch.cuda.current_device(), local_experts, top_k))
+
+
+def close_group_contexts(group, device_index: int) -> None:
+    pg = getattr(group, "cpu_group", group)
+    for (owner, device, _, _), context in list(_STATES.items()):
+        if owner is pg and device == device_index:
+            context.close()
+
+
 def get_ep_p2p_context(group, local_experts: int, top_k: int) -> EpP2PContext | None:
-    if load_ep_p2p_ops() is None:
-        return None
-    world = int(group.world_size if hasattr(group, "world_size") else group.size())
-    key = (world, int(local_experts), int(top_k))
-    if key in _STATES:
-        return _STATES[key]
-    ctx = EpP2PContext.try_create(group, local_experts, top_k)
-    _STATES[key] = ctx
+    ctx = cached_context(group, local_experts, top_k)
+    if ctx is None and load_ep_p2p_ops() is not None:
+        ctx = EpP2PContext.try_create(group, local_experts, top_k)
+        if ctx is not None:
+            _STATES[(ctx.pg, ctx.dev_idx, local_experts, top_k)] = ctx
     return ctx
 
 
@@ -377,7 +390,7 @@ def try_run_ep_p2p_moe(
     schedule_shared: bool,
     sizes: list[int],
 ):
-    if not any(_STATES.values()):
+    if not _STATES:
         return None
     if (
         prebuilt_packet is None
@@ -424,7 +437,10 @@ def try_run_ep_p2p_moe(
     ):
         return None
 
-    ctx = _STATES.get((len(sizes), int(layer.local_num_experts), top_k))
+    from vllm.distributed import get_dp_group
+
+    dp_group = get_dp_group()
+    ctx = cached_context(dp_group, int(layer.local_num_experts), top_k)
     if ctx is None:
         return None
 
@@ -564,15 +580,11 @@ def try_run_ep_p2p_moe(
         256,
     )
     use_owner_w2 = has_panel_w2 and rows <= owner_max_tok
-    dp_group = None
     if rows > disp_max_tok:
         if not use_owner_w2 or prebuilt_packet.data_ptr() % 64 != 0:
             return None
         if getattr(layer, "_eplb_meta", None) is None and ctx.id_eplb_meta is None:
             return None
-        from vllm.distributed import get_dp_group
-
-        dp_group = get_dp_group()
         if len(sizes) != dp_group.world_size:
             return None
 

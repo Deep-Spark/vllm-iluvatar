@@ -316,7 +316,11 @@ class IluWorker(Worker):
 
             if uses_glm_mtp(self.vllm_config):
                 from vllm_iluvatar.v1.spec_decode.glm_mtp import install_draft_kv_hooks
+                from vllm_iluvatar.v1.worker.streaming import (
+                    install_prompt_score_update,
+                )
 
+                install_prompt_score_update(self.model_runner)
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
         if (

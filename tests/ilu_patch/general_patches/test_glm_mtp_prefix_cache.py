@@ -551,6 +551,49 @@ def test_changed_successor_detaches_a_tail_still_held_by_a_reader():
     assert tail.ref_cnt == 1 and tail.block_hash == stored
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_new_prompt_score_settings_apply_to_the_correct_stream_turn(queued):
+    from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+    from vllm.v1.engine.output_processor import OutputProcessor, RequestState
+
+    from vllm_iluvatar.v1.engine.output_processor import (
+        make_update_streaming_request_state,
+    )
+
+    patch_glm_mtp_prefix_cache.register()
+    state = object.__new__(RequestState)
+    state.prompt = None
+    state.prompt_token_ids = [1]
+    state.queue = None
+    state.detokenizer = IncrementalDetokenizer()
+    state.stats = None
+    state.input_chunk_queue = deque() if queued else None
+    old = SimpleNamespace(sampling_params=SamplingParams())
+    scores = LogprobsProcessor.from_new_request(None, old)
+    state.logprobs_processor = scores
+    proc = object.__new__(OutputProcessor)
+    receive = make_update_streaming_request_state(proc._update_streaming_request_state)
+
+    def new(k, token):
+        return SimpleNamespace(
+            resumable=True,
+            prompt_token_ids=[token],
+            arrival_time=0.0,
+            sampling_params=SamplingParams(prompt_logprobs=k),
+        )
+
+    receive(state, new(1, 2), None)
+    if queued:
+        receive(state, new(None, 3), None)
+        assert scores.num_prompt_logprobs is None
+        state.apply_streaming_update(state.input_chunk_queue.popleft())
+    assert scores.num_prompt_logprobs == 1 and scores.prompt_logprobs == [None]
+    if queued:
+        state.apply_streaming_update(state.input_chunk_queue.popleft())
+        assert scores.num_prompt_logprobs is None and scores.prompt_logprobs is None
+
+
 @pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
 def test_single_token_decode_only_calls_native_cache_when_a_page_advances(
     scheduler_cls,

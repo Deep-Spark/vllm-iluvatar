@@ -694,18 +694,43 @@ class IluWorker(Worker):
             self._hbm_ecc_monitor = monitor
         return monitor
 
-    def compile_or_warm_up_model(self):
-        from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
+    @staticmethod
+    def _fp8_kv_scale_calibrators(model_runner):
+        """Attention layers whose online FP8 KV scale must ignore warmup.
 
-        # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
-        # Only real requests may freeze the online scale; restore on failure too.
-        calibration_states = [
-            (layer, layer._fp8_kv_scale_calibration_enabled)
-            for layer in self.model_runner.model.modules()
-            if isinstance(layer, IluGlmMoeDsaSparseMLA)
+        Covers the MTP/draft model as well as the main one, and checks both a
+        module and its ``impl``: GLM keeps the flag on the SparseMLA module,
+        HY V4 on the backend behind ``MLAAttention.impl``.
+        """
+        models = [getattr(model_runner, "model", None)]
+        models += [
+            getattr(getattr(model_runner, attr, None), "model", None)
+            for attr in ("speculator", "drafter")
         ]
-        for layer, _ in calibration_states:
-            layer._fp8_kv_scale_calibration_enabled = False
+        seen: set[int] = set()
+        for model in models:
+            modules = getattr(model, "modules", None)
+            if not callable(modules):
+                continue
+            for module in modules():
+                for target in (module, getattr(module, "impl", None)):
+                    if (
+                        hasattr(target, "_fp8_kv_scale_calibration_enabled")
+                        and id(target) not in seen
+                    ):
+                        seen.add(id(target))
+                        yield target
+
+    def compile_or_warm_up_model(self):
+        # v0.31 warmup can simulate requests with valid KV slots even at PCP=1,
+        # and reaches the MTP/draft model too. Only real requests may freeze the
+        # online scale; restore on failure too.
+        calibration_states = [
+            (target, target._fp8_kv_scale_calibration_enabled)
+            for target in self._fp8_kv_scale_calibrators(self.model_runner)
+        ]
+        for target, _ in calibration_states:
+            target._fp8_kv_scale_calibration_enabled = False
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)
         device = getattr(self, "device", None)
@@ -739,8 +764,8 @@ class IluWorker(Worker):
             checker.free()
             raise
         finally:
-            for layer, enabled in calibration_states:
-                layer._fp8_kv_scale_calibration_enabled = enabled
+            for target, enabled in calibration_states:
+                target._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):
         controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)

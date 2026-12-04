@@ -84,6 +84,7 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
     #     and decode alike), so there is no dense MHA prefill to offer.
     masked_mha_available: ClassVar[bool] = False
     supports_dense_mha_prefill: ClassVar[bool] = False
+    _fp8_kv_scale_calibration_enabled: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
         # ``MLAAttention`` passes the sink through the impl kwargs as ``sinks``;
@@ -234,7 +235,11 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         k_scale: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self._fp8_kv_scale_frozen or kv_c.numel() == 0:
+        if (
+            not self._fp8_kv_scale_calibration_enabled
+            or self._fp8_kv_scale_frozen
+            or kv_c.numel() == 0
+        ):
             return
         if torch.cuda.is_current_stream_capturing():
             return

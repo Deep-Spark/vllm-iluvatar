@@ -53,7 +53,10 @@ def load_method(name):
 class HYV4KVScaleCPU(unittest.TestCase):
     def setUp(self):
         self.layer = SimpleNamespace(
-            _fp8_kv_scale_frozen=False, prefix="test.layer", use_fp8_attn=True
+            _fp8_kv_scale_calibration_enabled=True,
+            _fp8_kv_scale_frozen=False,
+            prefix="test.layer",
+            use_fp8_attn=True,
         )
         self.layer._maybe_init_fp8_kv_scale = MethodType(
             load_method("_maybe_init_fp8_kv_scale"), self.layer
@@ -107,6 +110,17 @@ class HYV4KVScaleCPU(unittest.TestCase):
         self.scale.fill_(0.25)
         self.calibrate([4.0], [0])
         self.assertEqual(self.scale.item(), 0.25)
+
+    def test_disabled_calibration_skips_valid_warmup_then_calibrates_real(self):
+        self.layer._fp8_kv_scale_calibration_enabled = False
+        self.calibrate([6.0, 6.0], [0, 1])
+        self.assertFalse(self.layer._fp8_kv_scale_frozen)
+        self.assertEqual(self.scale.item(), 1.0)
+
+        self.layer._fp8_kv_scale_calibration_enabled = True
+        self.calibrate([24.0, 12.0], [2, 3])
+        self.assertTrue(self.layer._fp8_kv_scale_frozen)
+        torch.testing.assert_close(self.scale, torch.tensor(24.0 / 448.0))
 
     def test_update_passes_slots_and_calibrates_before_insert(self):
         kv = torch.tensor([4.0, 40.0]).reshape(-1, 1).expand(-1, 512)

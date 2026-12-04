@@ -297,6 +297,52 @@ def test_warmup_temporarily_disables_glm_calibration(monkeypatch, pcp_size):
     assert layer._fp8_kv_scale_calibration_enabled is True
 
 
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_warmup_temporarily_disables_impl_and_draft_calibration(
+    monkeypatch, fail_warmup
+):
+    class Impl:
+        _fp8_kv_scale_calibration_enabled = True
+
+    main_impl = Impl()
+    draft_impl = Impl()
+    draft_impl._fp8_kv_scale_calibration_enabled = False
+    draft_active_impl = Impl()
+
+    main_model = SimpleNamespace(modules=lambda: [SimpleNamespace(impl=main_impl)])
+    draft_model = SimpleNamespace(
+        modules=lambda: [
+            SimpleNamespace(impl=draft_impl),
+            SimpleNamespace(impl=draft_active_impl),
+        ]
+    )
+    # MTP reaches the draft model through ``speculator.model``.
+    runner = SimpleNamespace(
+        model=main_model,
+        speculator=SimpleNamespace(model=draft_model),
+    )
+    worker = _make_worker(runner)
+    base = sys.modules["vllm.v1.worker.gpu_worker"].Worker
+
+    def base_warmup(self):
+        assert main_impl._fp8_kv_scale_calibration_enabled is False
+        assert draft_impl._fp8_kv_scale_calibration_enabled is False
+        assert draft_active_impl._fp8_kv_scale_calibration_enabled is False
+        if fail_warmup:
+            raise RuntimeError("warmup failed")
+        return "base"
+
+    monkeypatch.setattr(base, "compile_or_warm_up_model", base_warmup, raising=False)
+    if fail_warmup:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            worker.compile_or_warm_up_model()
+    else:
+        assert worker.compile_or_warm_up_model() == "base"
+    assert main_impl._fp8_kv_scale_calibration_enabled is True
+    assert draft_impl._fp8_kv_scale_calibration_enabled is False
+    assert draft_active_impl._fp8_kv_scale_calibration_enabled is True
+
+
 @pytest.mark.parametrize(
     "limit,pp,eager,expected",
     [(20, 8, True, 21), (20, 1, True, 20), (20, 8, False, 20), (32, 8, True, 32)],

@@ -14,14 +14,16 @@ Why      : The community LB relies on coordinator-reported (waiting, running)
            record of every in-flight request (``reqs_in_flight``).  Counting
            that directly eliminates the lag and gives optimal least-loaded
            routing.  (The ``eng_start_index`` rotation for tie-breaking has
-           been adopted upstream and is no longer an ILU-only delta.)
-How      : full-method copy with one delta (see ``ILU MODIFICATION`` markers),
+           been adopted upstream and is no longer an ILU-only delta.) Streaming
+           continuations retain their owning engine and count as one request.
+How      : full-method copy with stream affinity and env-gated LB branches
+           (see ``ILU MODIFICATION`` markers),
            guarded by a source fingerprint against the baseline snapshot
            inlined below.  Class attribute ``_ilu_use_exact_inflight`` is read
            from ``VLLM_ILU_DP_LB_EXACT_INFLIGHT`` (registered in ``envs.py``).
 Scope    : DPLBAsyncMPClient on Iluvatar when data-parallelism is enabled.
 Remove   : when upstream adopts a pluggable LB strategy or the exact-inflight
-           algorithm.
+           algorithm and preserves the owning engine for continued inputs.
 Fingerprint: get_core_engine_for_request community source is hashed at
            register-time against the GET_CORE_ENGINE_FOR_REQUEST baseline
            below; gated by VLLM_ILU_PATCH_CHECK_FINGERPRINT (default on) so

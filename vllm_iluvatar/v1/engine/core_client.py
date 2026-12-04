@@ -109,10 +109,16 @@ def _next_global_rr_engine_index(
         return eng_index, (eng_index + 1) % num_engines
 
 
-# [ILU override] get_core_engine_for_request — delta: exact-inflight LB
-# branch (env-gated).  Full-method copy of the baseline; only the lines
-# inside the MODIFICATION blocks differ from community.
+# [ILU override] get_core_engine_for_request — delta: stream ownership and
+# env-gated global RR / exact-inflight LB. Behavioral changes from the
+# community baseline are marked inside the method.
 def _ilu_get_core_engine_for_request(self, request):
+    # >>> ILU MODIFICATION — keep streamed inputs on their owning engine >>>
+    # A stream reuses its live internal ID for both continuations and its
+    # end marker. Route them to the owning rank and count the session once.
+    if (owner := self.reqs_in_flight.get(request.request_id)) is not None:
+        return owner
+    # <<< ILU MODIFICATION <<<
     if (eng_index := request.data_parallel_rank) is None and (
         eng_index := get_late_interaction_engine_index(
             request.pooling_params, len(self.core_engines)

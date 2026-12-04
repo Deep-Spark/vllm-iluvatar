@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.ilu_patch import general_patch as p
 
 
@@ -15,10 +16,7 @@ def register() -> None:
 
 
 def _apply() -> None:
-    setting = os.environ.get("VLLM_ILU_CUDAGRAPH_ASYNC_REPLAY", "0")
-    if setting not in ("0", "1"):
-        raise ValueError("VLLM_ILU_CUDAGRAPH_ASYNC_REPLAY must be 0 or 1")
-    if setting == "0":
+    if not envs.VLLM_ILU_CUDAGRAPH_ASYNC_REPLAY:
         return
 
     import ixformer.cuda

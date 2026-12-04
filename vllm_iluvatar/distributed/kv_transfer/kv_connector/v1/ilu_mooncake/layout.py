@@ -228,6 +228,15 @@ def _resolve_pp_layer_bounds(vllm_config: Any) -> list[list[int]]:
     return [[stage, stage + 1] for stage in range(pp_size)]
 
 
+def _mooncake_indexer_kv_dtype(vllm_config: Any) -> str:
+    """Indexer dtype factor for Mooncake identity; match the live model path."""
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        indexer_kv_dtype_for_config,
+    )
+
+    return indexer_kv_dtype_for_config(vllm_config)
+
+
 def compute_store_topology_namespace(
     vllm_config: Any,
     kv_cache_config: KVCacheConfig,
@@ -309,17 +318,13 @@ def compute_store_topology_namespace(
         )
     pp_bounds = _resolve_pp_layer_bounds(vllm_config)
 
+    from vllm_iluvatar import envs as ilu_envs
+
     ilu_kv_factors = {
-        "ds41_compressed_kv": os.getenv(
-            "VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none"
-        ).strip(),
-        "ds41_indexer_layout": os.getenv(
-            "VLLM_ILU_DS41_INDEXER_KV_LAYOUT", "legacy"
-        ).strip(),
-        "ds4_indexer_dtype": os.getenv(
-            "VLLM_ILU_DS4_INDEXER_KV_DTYPE",
-            os.getenv("VLLM_ILU_INDEXER_KV_DTYPE", "bf16"),
-        ).strip(),
+        "ds41_compressed_kv": ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT or "none",
+        "ds41_indexer_layout": ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT or "legacy",
+        # Match the live indexer resolver for this model (V41/DS4 vs GLM5Next).
+        "ds4_indexer_dtype": _mooncake_indexer_kv_dtype(vllm_config),
     }
 
     identity = {

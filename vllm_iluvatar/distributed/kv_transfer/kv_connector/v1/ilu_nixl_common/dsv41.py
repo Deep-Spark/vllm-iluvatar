@@ -16,6 +16,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_iluvatar import envs as ilu_envs
+
 from ..skip_layers import producer_last_layer
 from .handshake_validation import (
     validate_indexer_kv_layout,
@@ -74,7 +76,7 @@ def resolve_quantized_kv_format(name: str):
 
 
 def resolve_main_kv_format_name() -> str:
-    value = os.environ.get("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none")
+    value = ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT
     if value == "none":
         return "none"
     return resolve_quantized_kv_format(value).name
@@ -438,6 +440,42 @@ def validate_dsv41_peer_handshake(
     return requires_compat
 
 
+def prefix_replay_alignment_for_specs(
+    all_specs: set[KVCacheSpec],
+    *,
+    is_consumer: bool,
+    has_mamba: bool,
+    is_dsv41: bool,
+) -> int | None:
+    """Shared ALIGN2 gate for opt_nixl / push / pull.
+
+    ``VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2`` defaults ON; explicit ``0`` disables
+    even when prefill_state reuse is enabled.
+    """
+    if not is_consumer or has_mamba or not is_dsv41:
+        return None
+    if not ilu_envs.VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2:
+        return None
+    replay_specs = [s for s in all_specs if getattr(s, "prefix_replay_tokens", 0)]
+    if not replay_specs:
+        return None
+    if all(
+        isinstance(s, SlidingWindowMLASpec)
+        and s.prefix_replay_tokens == 128
+        and s.block_size == 64
+        for s in replay_specs
+    ) and all(
+        isinstance(
+            s,
+            (SlidingWindowMLASpec, MLAAttentionSpec, CircularBufferSpec),
+        )
+        and getattr(s, "tokens_per_state", 1) in (1, 2)
+        for s in all_specs
+    ):
+        return 2
+    return None
+
+
 def compute_prefix_replay_alignment(
     vllm_config: Any,
     kv_cache_config: KVCacheConfig,
@@ -446,8 +484,6 @@ def compute_prefix_replay_alignment(
     has_mamba: bool,
 ) -> int | None:
     """Return block-multiple alignment (2) for V4.1 D-side CR2 bounded replay."""
-    if not is_consumer or has_mamba or not is_dsv41_config(vllm_config):
-        return None
     all_specs: set[KVCacheSpec] = set()
     for group in getattr(kv_cache_config, "kv_cache_groups", ()):
         spec = group.kv_cache_spec
@@ -455,26 +491,9 @@ def compute_prefix_replay_alignment(
             all_specs.update(spec.kv_cache_specs.values())
         else:
             all_specs.add(spec)
-    replay_specs = [s for s in all_specs if getattr(s, "prefix_replay_tokens", 0)]
-    if not replay_specs:
-        return None
-    align_enabled = os.getenv("VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", "1") != "0"
-    if (
-        align_enabled
-        and all(
-            isinstance(s, SlidingWindowMLASpec)
-            and s.prefix_replay_tokens == 128
-            and s.block_size == 64
-            for s in replay_specs
-        )
-        and all(
-            isinstance(
-                s,
-                (SlidingWindowMLASpec, MLAAttentionSpec, CircularBufferSpec),
-            )
-            and getattr(s, "tokens_per_state", 1) in (1, 2)
-            for s in all_specs
-        )
-    ):
-        return 2
-    return None
+    return prefix_replay_alignment_for_specs(
+        all_specs,
+        is_consumer=is_consumer,
+        has_mamba=has_mamba,
+        is_dsv41=is_dsv41_config(vllm_config),
+    )

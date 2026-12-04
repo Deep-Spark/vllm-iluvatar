@@ -662,10 +662,11 @@ def test_runtime_layout_is_frozen_at_construction(monkeypatch, setting, expected
     assert method.runtime_gemm_format == expected
 
 
-@pytest.mark.parametrize("setting", ["", "NT", "invalid"])
+@pytest.mark.parametrize("setting", ["NT", "invalid"])
 def test_runtime_layout_rejects_invalid_configuration(monkeypatch, setting):
+    # None / blank = unset (falls back to method gemm_format); invalid raises.
     monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", setting)
-    with pytest.raises(ValueError, match="must be NN or TN"):
+    with pytest.raises(ValueError, match="expected one of"):
         _make_w4a8_method("TN", 2)
 
 

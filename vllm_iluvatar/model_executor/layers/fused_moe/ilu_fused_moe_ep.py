@@ -244,7 +244,7 @@ class IluFusedMoEEP:
         )
 
     def _validate_decode_ep_backend(self) -> None:
-        if _DECODE_EP_BACKEND is None:
+        if not _DECODE_EP_BACKEND:
             return
         if not self._should_use_forward_dp_ep():
             raise ValueError(
@@ -262,7 +262,7 @@ class IluFusedMoEEP:
             )
 
     def _use_decode_ep_override(self) -> bool:
-        return _DECODE_EP_BACKEND is not None and self._is_all_ranks_decode_only()
+        return bool(_DECODE_EP_BACKEND) and self._is_all_ranks_decode_only()
 
     def _is_all_ranks_decode_only(self) -> bool:
         ctx = get_forward_context()
@@ -299,7 +299,7 @@ class IluFusedMoEEP:
         if quant_config is not None:
             return nvsm_dispatch_quant_kwargs(quant_config)
         return {
-            "use_int8": bool(envs.VLLM_ILU_DEEPEP_USE_INT8),
+            "use_int8": envs.VLLM_ILU_DEEPEP_USE_INT8,
             "use_fp8": False,
         }
 

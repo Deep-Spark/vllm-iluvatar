@@ -21,7 +21,9 @@ from vllm_iluvatar.ilu_patch.general_patches import patch_async_cuda_graph
         ("1", "ivcore11", "1", None, "error"),
         ("1", "ivcore11", "0", "0", "error"),
         ("1", "ivcore11", "0", "1", "error"),
-        ("yes", "ivcore11", "0", None, "error"),
+        # bool_reader accepts yes/true/... ; garbage tokens still error via raise_error.
+        ("yes", "ivcore11", "0", None, "on"),
+        ("maybe", "ivcore11", "0", None, "error"),
     ],
 )
 def test_replay_policy(

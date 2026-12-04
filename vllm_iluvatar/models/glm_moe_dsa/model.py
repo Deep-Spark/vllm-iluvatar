@@ -104,7 +104,7 @@ _FUSE_NORM_QUANT_WARNED = False
 
 
 def _fuse_norm_quant_enabled() -> bool:
-    return bool(getattr(envs, "VLLM_ILU_FUSE_NORM_QUANT", True))
+    return envs.VLLM_ILU_FUSE_NORM_QUANT
 
 
 def _residual_rms_norm_with_quant(

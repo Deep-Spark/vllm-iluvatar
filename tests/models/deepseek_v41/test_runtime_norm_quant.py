@@ -52,7 +52,8 @@ def test_mhc_norm_quant_and_graph(rows):
 
 
 @pytest.mark.parametrize(
-    "converted,override", [(True, None), (False, None), (True, "deepep_low_latency")]
+    "converted,override",
+    [(True, None), (False, None), (True, "deepep_low_latency")],
 )
 def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
     from types import SimpleNamespace

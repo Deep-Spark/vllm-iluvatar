@@ -239,7 +239,6 @@ def test_gpu_first_indexer_offload_bitwise_exact(
     monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT", "1")
     monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_INDEXER_K", "1")
     monkeypatch.setenv("IXFORMER_DSA_FAST_RADIX_TOPK", "1")
-    monkeypatch.setenv("VLLM_ILU_HYV4_FAST_RADIX_TOPK", "1")  # legacy alias
     monkeypatch.setenv("VLLM_ILU_HYV4_PP_OFFLOAD_RATIO", "0.45")
 
     torch.manual_seed(20261124)
@@ -1123,9 +1122,9 @@ def test_gpu_chunked_prefill_small_first_chunk_syncs_helper_k_cache(monkeypatch)
     assert torch.equal(topk_fallback, topk_ref2)
 
 
-@pytest.mark.parametrize("false_str", ["0", "false", "False", "no", "off", ""])
+@pytest.mark.parametrize("false_str", ["0", "false", "False", "no", "off"])
 def test_canonical_env_switches_and_nan_ratio_handling(monkeypatch, false_str: str):
-    """Pre-push audit: boolean/float env switches must accept false/off/empty and reject NaN."""
+    """Pre-push audit: boolean/float env switches must accept false/off and reject NaN."""
     from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar.models.hy_v4 import flashmla_sparse as fmla_mod
     from vllm_iluvatar.models.hy_v4.fp8_indexer import compute_offload_split_t
@@ -1133,10 +1132,17 @@ def test_canonical_env_switches_and_nan_ratio_handling(monkeypatch, false_str: s
     monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_MLA_REMAP", false_str)
     assert fmla_mod._hyv4_fuse_mla_remap() is False
 
-    # Explicit empty primary env var must NOT fall through to legacy truthy alias.
+    # Explicit false primary wins over a truthy legacy alias.
     monkeypatch.setenv("VLLM_ILU_MXFP4_MOE_PREQUANT", false_str)
     monkeypatch.setenv("VLLM_ILU_HYV4_MOE_EXPAND_PREQUANT", "1")
     assert ilu_envs.VLLM_ILU_MXFP4_MOE_PREQUANT is False
+
+    # Blank primary = unset: fall through to legacy / default.
+    monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_MLA_REMAP", "")
+    assert fmla_mod._hyv4_fuse_mla_remap() is True
+    monkeypatch.setenv("VLLM_ILU_MXFP4_MOE_PREQUANT", "")
+    monkeypatch.setenv("VLLM_ILU_HYV4_MOE_EXPAND_PREQUANT", "1")
+    assert ilu_envs.VLLM_ILU_MXFP4_MOE_PREQUANT is True
 
     # NaN or invalid float ratio must disable offload cleanly instead of raising.
     bt = torch.zeros((1, 16), dtype=torch.int32)

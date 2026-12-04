@@ -245,7 +245,8 @@ vllm serve /path/to/model \
 
 #### `VLLM_ILU_DECODE_EP_BACKEND`
 
-- 默认值：未设置（空字符串也视为未设置）。GLM 默认使用 MoERunner。
+- 默认值：未设置（空字符串 / 空白也视为未设置；读取器返回 `None`）。
+  GLM 默认使用 MoERunner。
 - 合法覆盖值：`naive`、`deepep_low_latency`；其它非空值报错。
 - 作用：仅在所有 DP rank 都是 decode-only 时覆盖模型的执行入口；
   Prefill/混合批次继续使用模型原入口和配置的 backend。

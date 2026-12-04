@@ -13,8 +13,9 @@ group 19 is [layers.20, layers.30] and only layers.30 is a forwarder), so
 ``KVCacheGroupSpec.enable_kv_transfer`` cannot express it.
 """
 
-import os
 from typing import TYPE_CHECKING
+
+from vllm_iluvatar import envs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -48,8 +49,7 @@ def producer_last_layer(vllm_config: "VllmConfig") -> int | None:
     transfer = vllm_config.kv_transfer_config
     if transfer is None or transfer.kv_role != "kv_producer":
         return None
-    raw = os.getenv("VLLM_ILU_PD_PREFILL_FULL_DEPTH", "0").lower()
-    if raw in ("1", "true", "yes"):
+    if envs.VLLM_ILU_PD_PREFILL_FULL_DEPTH:
         return None
     # Truncation leaves layers above the last kv source without a window.
     # That is valid only when the decoder rebuilds the window.
@@ -69,10 +69,6 @@ def producer_kv_only_layer(vllm_config: "VllmConfig") -> int | None:
     post-attention hidden state are transient; D rebuilds them during replay.
     Full-depth producers, consumers and standalone inference keep full compute.
     """
-    if os.getenv("VLLM_ILU_PD_PREFILL_KV_ONLY", "1").lower() not in (
-        "1",
-        "true",
-        "yes",
-    ):
+    if not envs.VLLM_ILU_PD_PREFILL_KV_ONLY:
         return None
     return producer_last_layer(vllm_config)

@@ -13,7 +13,6 @@ Registered via IluPlatform.get_device_communicator_cls().
 """
 
 import math
-import os
 
 import ixformer.distributed as ixfd
 import torch
@@ -24,7 +23,7 @@ from vllm.distributed.device_communicators.cuda_communicator import (
 )
 from vllm.distributed.utils import StatelessProcessGroup
 
-from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar import envs
 
 from .compact_ragged import compact_all_gather, compact_gather_beneficial
 
@@ -49,10 +48,7 @@ class IluCommunicator(CudaCommunicator):
         tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
-        compact = os.environ.get("VLLM_ILU_COMPACT_RAGGED_GATHER", "0")
-        if compact not in ("0", "1"):
-            raise ValueError("VLLM_ILU_COMPACT_RAGGED_GATHER must be 0 or 1")
-        self._compact_ragged_gather = compact == "1"
+        self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
         super().__init__(
             cpu_group,
             device,
@@ -63,7 +59,7 @@ class IluCommunicator(CudaCommunicator):
             tcp_store_group,
             use_all2all=use_all2all,
         )
-        self.use_vllm_comm = not ilu_envs.VLLM_ILU_FORCE_NCCL_COMM
+        self.use_vllm_comm = not envs.VLLM_ILU_FORCE_NCCL_COMM
         self.tcp_store_group = tcp_store_group
         self.is_stateless_group = _world.pg_map.get(cpu_group, None) is None
         self.use_vllm_comm = self.use_vllm_comm and not self.is_stateless_group

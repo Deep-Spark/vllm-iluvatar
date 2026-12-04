@@ -355,9 +355,10 @@ def apply() -> None:
         return
     _applied = True
     try:
-        from vllm_iluvatar.envs import fly_rejection_enabled
+        from vllm_iluvatar import envs as ilu_envs
 
-        if fly_rejection_enabled():
+        # Readable via envs.__getattr__ before vllm.envs.apply().
+        if ilu_envs.VLLM_ILU_ENABLE_FLY_REJECTION:
             from vllm_iluvatar.ilu_patch.patch_fly import register
 
             register()

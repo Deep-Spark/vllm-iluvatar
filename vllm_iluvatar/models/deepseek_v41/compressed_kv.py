@@ -7,7 +7,6 @@ allocation's layer placement and uses those same IDs; it has no block table.
 from __future__ import annotations
 
 import operator
-import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from typing import Any
 
 import torch
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.compressed_kv_restore import RestorePlanTracker
 
 PAYLOAD_PAGE_BYTES = 65536
@@ -83,7 +83,7 @@ def _workspace_bytes(value: int) -> int:
 
 def main_kv_format():
     """Resolve the opt-in format without changing the global SWA cache dtype."""
-    value = os.environ.get("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none")
+    value = envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT
     if value == "none":
         return None
     from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (

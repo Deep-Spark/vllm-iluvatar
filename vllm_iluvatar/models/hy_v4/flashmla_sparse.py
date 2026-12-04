@@ -38,7 +38,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 
-from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluFlashMLASparseBackend,
     IluFlashMLASparseImpl,
@@ -54,7 +54,7 @@ _HYV4_DSA_FP8_E4M3_MAX = 448.0
 
 
 def _hyv4_fuse_mla_remap() -> bool:
-    return _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_MLA_REMAP"]()
+    return ilu_envs.VLLM_ILU_HYV4_FUSE_MLA_REMAP
 
 
 @functools.lru_cache(maxsize=1)

@@ -75,6 +75,7 @@ class ConfigurationCPU(unittest.TestCase):
         reader = module._ILU_CANONICAL_ONLY_ENV_VARS[SAMPLING]
         for value, expected in (
             (None, "off"),
+            ("", "off"),  # blank = unset → default
             ("OFF", "off"),
             (" sorted ", "sorted"),
             ("RADIX", "radix"),
@@ -83,11 +84,11 @@ class ConfigurationCPU(unittest.TestCase):
                 if value is not None:
                     os.environ[SAMPLING] = value
                 self.assertEqual(reader(), expected)
-        for value in ("", "true", "1", "other"):
+        for value in ("true", "1", "other"):
             with (
                 self.subTest(value=value),
                 patch.dict(os.environ, {SAMPLING: value}),
-                self.assertRaisesRegex(ValueError, "must be one of"),
+                self.assertRaisesRegex(ValueError, "expected one of"),
             ):
                 reader()
 

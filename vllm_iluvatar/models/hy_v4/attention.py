@@ -29,7 +29,6 @@ import copy
 import inspect
 import json
 import math
-import os
 from functools import cache, lru_cache
 from typing import cast
 
@@ -61,7 +60,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
-from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import cuda_arch, is_ivcore30
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
@@ -184,7 +183,7 @@ def build_hy4_ropes(
         # Host metadata is created once, outside forward/capture. Do not make
         # it a buffer: Module.to(cuda) must not move it to the device.
         if (
-            _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_NATIVE_MROPE"]()
+            ilu_envs.VLLM_ILU_HYV4_NATIVE_MROPE
             and len(section) == 3
             and sum(section) == head_size // 2
         ):
@@ -219,13 +218,13 @@ def _load_hyv4_fp8_kv_scale_table(path: str) -> dict[str, float]:
 
 
 def _resolve_hyv4_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
-    scale_env = os.environ.get("VLLM_ILU_HYV4_DSA_FP8_KV_SCALE", "")
-    if scale_env.strip():
+    scale_env = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE
+    if scale_env:
         return float(scale_env), "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE"
 
-    path = os.environ.get("VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH", "")
-    if path.strip():
-        table = _load_hyv4_fp8_kv_scale_table(path.strip())
+    path = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH
+    if path:
+        table = _load_hyv4_fp8_kv_scale_table(path)
         candidates = [
             prefix,
             prefix.removeprefix("model."),
@@ -370,7 +369,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
         kv_lora_rank = getattr(self, "kv_lora_rank", None)
         v_head_dim = getattr(self, "v_head_dim", None)
         self.fuse_v_up = (
-            _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_KV_UP"]()
+            ilu_envs.VLLM_ILU_HYV4_FUSE_KV_UP
             and is_ivcore30()
             and (
                 kv_lora_rank is None
@@ -389,10 +388,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
         )
         # Folding the gate is separable from running v-up in FP8, which keeps
         # the two halves of this change independently switchable.
-        self.fuse_gate = (
-            self.fuse_v_up
-            and _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_KV_UP_GATE"]()
-        )
+        self.fuse_gate = self.fuse_v_up and ilu_envs.VLLM_ILU_HYV4_FUSE_KV_UP_GATE
         self.W_UV_FP8: torch.Tensor | None = None
         self.W_UV_FP8_S: torch.Tensor | None = None
         # Gate logits for the current token batch, handed over by the attention
@@ -1333,7 +1329,7 @@ class HYV4MLAAttention(nn.Module):
         positions: torch.Tensor,
     ) -> bool:
         global _MLA_KV_FUSE_LOGGED
-        if not _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_MLA_KV"]():
+        if not ilu_envs.VLLM_ILU_HYV4_FUSE_MLA_KV:
             return False
         if cuda_arch() not in ("ivcore11", "ivcore30"):
             return False
@@ -1516,7 +1512,7 @@ class HYV4MLAAttention(nn.Module):
         *,
         allow_breakable_cudagraph: bool = False,
     ) -> bool:
-        if not _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT"]():
+        if not ilu_envs.VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT:
             return False
         if not allow_breakable_cudagraph and is_breakable_cudagraph_enabled():
             return False

@@ -3,7 +3,6 @@
 """Scheduler-side logic for the NIXL connector."""
 
 import asyncio
-import os
 import threading
 import time
 import traceback
@@ -31,15 +30,23 @@ from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
     MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.addrs import (
+    require_proxy_zmq_path,
+    resolve_scheduler_addr,
+    resolve_server_addr,
+    warn_if_server_addr_missing,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.dsv41 import (
+    is_dsv41_config,
+    prefix_replay_alignment_for_specs,
+)
 from vllm_iluvatar.v1.worker.prefill_state.configuration import (
     config_pipeline_bounds,
-    enabled,
 )
 from vllm_iluvatar.v1.worker.prefill_state.scheduler_state import PrefixSchedulerState
 
@@ -67,15 +74,8 @@ from .utils import (
     zmq_ctx,
 )
 
-_SERVER_ADDR = os.getenv("VLLM_ILU_NIXL_SERVER_ADDR", "172.31.0.123:8000")
-_PROXY_ADDR = os.getenv("VLLM_ILU_NIXL_PROXY_ADDR", "tcp://172.31.0.123:8079")
-_SCHEDULER_ADDR = os.getenv("VLLM_ILU_NIXL_SCHEDULER_ADDR", "tcp://127.0.0.1:19001")
 _KEEPALIVE_RETRY_INTERVAL_S = 5.0
-_FORCE_PER_RANK_SEND = os.getenv("VLLM_ILU_NIXL_FORCE_PER_RANK_SEND", "0").lower() in {
-    "1",
-    "true",
-    "yes",
-}
+_FORCE_PER_RANK_SEND = ilu_envs.VLLM_ILU_NIXL_FORCE_PER_RANK_SEND
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -85,6 +85,26 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger("vllm." + __name__)
+
+
+def resolve_prefix_replay_alignment(
+    vllm_config: "VllmConfig",
+    *,
+    all_specs: set,
+    is_consumer: bool,
+    has_mamba: bool,
+) -> int | None:
+    """Even-align remote prefix hits for V4.1 D-side CR2 bounded replay.
+
+    Same gate as push/pull ``compute_prefix_replay_alignment``: ALIGN2
+    defaults ON; explicit ``0`` disables.
+    """
+    return prefix_replay_alignment_for_specs(
+        all_specs,
+        is_consumer=is_consumer,
+        has_mamba=has_mamba,
+        is_dsv41=is_dsv41_config(vllm_config),
+    )
 
 
 def transfer_slice(spec: "KVCacheSpec") -> slice | None:
@@ -136,9 +156,9 @@ class NixlConnectorScheduler:
         dp_index = vllm_config.parallel_config.data_parallel_index
         self.side_channel_port = envs.VLLM_NIXL_SIDE_CHANNEL_PORT + dp_index
         # Each DP rank binds its own scheduler->worker publisher.
-        self.scheduler_addr = dp_scoped_addr(_SCHEDULER_ADDR, dp_index)
         self.scheduler_addr = dp_scoped_addr(
-            _SCHEDULER_ADDR, vllm_config.parallel_config.data_parallel_index
+            resolve_scheduler_addr(),
+            vllm_config.parallel_config.data_parallel_index,
         )
         assert vllm_config.kv_transfer_config is not None
         if current_platform.device_type == "cpu":
@@ -220,35 +240,15 @@ class NixlConnectorScheduler:
             "kv_consumer",
         ], f"Unsupported kv role: {vllm_config.kv_transfer_config.kv_role}"
         self.is_consumer = vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+        require_proxy_zmq_path(connector="opt_nixl")
+        warn_if_server_addr_missing(connector="opt_nixl")
         # Partial prompt blocks are private receive destinations; the even hit
         # keeps CR2 replay aligned and its first SWA block live.
-        replay_specs = [s for s in self._all_specs if s.prefix_replay_tokens]
-        self.prefix_replay_alignment = (
-            2
-            if (
-                enabled(vllm_config)
-                or os.getenv("VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", "0") == "1"
-            )
-            and self.is_consumer
-            and vllm_config.model_config.hf_config.model_type
-            in ("deepseek_v41", "deepseek_v41_text")
-            and not self._has_mamba
-            and replay_specs
-            and all(
-                isinstance(s, SlidingWindowMLASpec)
-                and s.prefix_replay_tokens == 128
-                and s.block_size == 64
-                for s in replay_specs
-            )
-            and all(
-                isinstance(
-                    s,
-                    (SlidingWindowMLASpec, MLAAttentionSpec, CircularBufferSpec),
-                )
-                and getattr(s, "tokens_per_state", 1) in (1, 2)
-                for s in self._all_specs
-            )
-            else None
+        self.prefix_replay_alignment = resolve_prefix_replay_alignment(
+            vllm_config,
+            all_specs=self._all_specs,
+            is_consumer=self.is_consumer,
+            has_mamba=self._has_mamba,
         )
         logger.info("Remote-prefix replay alignment: %s", self.prefix_replay_alignment)
         self.pp_split = [start for start, _ in config_pipeline_bounds(vllm_config)]
@@ -265,7 +265,7 @@ class NixlConnectorScheduler:
         )
         self.local_addr = f"{self.side_channel_host}:{self.side_channel_port}"
         self.node_info = {
-            "server_addr": _SERVER_ADDR,  # vllm openai server ip:port
+            "server_addr": resolve_server_addr(),  # vllm openai server ip:port
             "side_channel_addr": self.local_addr,  # p/d direct information exchange ip:port
             "pp_size": vllm_config.parallel_config.pipeline_parallel_size,
             "tp_size": vllm_config.parallel_config.tensor_parallel_size,
@@ -557,7 +557,8 @@ class NixlConnectorScheduler:
         if peer_meta := self.peer_node_metas.get(remote_engine_id):
             return peer_meta
 
-        with zmq_ctx(zmq.REQ, _PROXY_ADDR) as sock:
+        proxy = require_proxy_zmq_path(connector="opt_nixl")
+        with zmq_ctx(zmq.REQ, proxy) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 5000)
             peer_infos: dict[str, Any] = msgspec.msgpack.decode(
                 zmq_comm2proxy(
@@ -1001,9 +1002,9 @@ class NixlConnectorScheduler:
 
         async def tasks():
             background_tasks = {
-                asyncio.create_task(self._proxy_connector(metadata)),
                 asyncio.create_task(self._worker_data_forward()),
                 asyncio.create_task(self._run_send_infos()),
+                asyncio.create_task(self._proxy_connector(metadata)),
             }
             done, pending = await asyncio.wait(
                 background_tasks,
@@ -1030,7 +1031,7 @@ class NixlConnectorScheduler:
             return
         from ..ilu_nixl_common import update_kv_offload_node_info
 
-        server_addr = str(self.node_info.get("server_addr", _SERVER_ADDR))
+        server_addr = str(self.node_info.get("server_addr", resolve_server_addr()))
         update_kv_offload_node_info(self.node_info, vllm_config, server_addr)
 
     async def _proxy_connector(self, metadata: dict[int, KVConnectorHandshakeMetadata]):
@@ -1039,9 +1040,10 @@ class NixlConnectorScheduler:
         """
         connect_failures = 0
         disconnect_failures = 0
+        proxy = require_proxy_zmq_path(connector="opt_nixl")
         while not self._stop_event.is_set():
             self._refresh_kv_offload_node_info()
-            addr = _PROXY_ADDR.replace("tcp://", "")
+            addr = proxy.replace("tcp://", "")
             host, port = addr.rsplit(":", 1)
             keepalive_port = int(port) + 1
             # this port is used for keep alive

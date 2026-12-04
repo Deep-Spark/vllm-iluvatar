@@ -157,7 +157,7 @@ def register() -> None:
 def _enabled() -> bool:
     import vllm.envs as envs
 
-    return bool(envs.VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P)
+    return envs.VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P
 
 
 def _apply() -> None:

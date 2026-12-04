@@ -135,7 +135,7 @@ def _apply() -> None:
         get_kv_cache_group_metadata
     )
 
-    coalesce_ms = float(envs.VLLM_ILU_PP_PREFILL_COALESCE_MS)
+    coalesce_ms = envs.VLLM_ILU_PP_PREFILL_COALESCE_MS
     if coalesce_ms > 0:
         p.check_fingerprint(
             "EngineCore.step_with_batch_queue",
@@ -156,8 +156,8 @@ def _apply() -> None:
         EngineCore.step_with_batch_queue = step_with_batch_queue
         logger.info("PP prefill initial-fill coalescing budget: %.1f ms", coalesce_ms)
 
-    sync_prefills = bool(envs.VLLM_ILU_DP_ENABLE_SYNC_PREFILLS)
-    replacement_wait_ms = float(envs.VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS)
+    sync_prefills = envs.VLLM_ILU_DP_ENABLE_SYNC_PREFILLS
+    replacement_wait_ms = envs.VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS
     if not sync_prefills or replacement_wait_ms <= 0:
         return
 

@@ -7,7 +7,6 @@ import ixformer.inference.functions as ixfops
 import torch
 import triton
 import triton.language as tl
-import vllm.envs as envs
 from ixformer.cuda import cuda_arch
 from ixformer.inference import ixattn_backend
 from ixformer.inference.functions.models.glm5next import (
@@ -47,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (  # noqa: E501
     IluW8A8OnlineLinearMethod,
@@ -60,11 +60,23 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
 def resolve_glm5next_indexer_kv_dtype(
     quant_config: QuantizationConfig | None = None,
 ) -> str:
-    if envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE"):
-        return envs.VLLM_ILU_INDEXER_KV_DTYPE
-    if is_ivcore30() and isinstance(quant_config, IluFp8Config):
-        return "fp8"
-    return "bf16"
+    """GLM5Next indexer KV dtype: explicit knob, else ivcore30+FP8 → fp8, else bf16.
+
+    ``VLLM_ILU_INDEXER_KV_DTYPE`` is the GLM5Next-facing override; when set it
+    must be ``bf16`` / ``fp8`` / ``int8``. Non-GLM5Next paths that also honour
+    this knob (when set) live in ``indexer_kv_dtype()``.
+    """
+    if ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE"):
+        dtype = ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
+    elif is_ivcore30() and isinstance(quant_config, IluFp8Config):
+        dtype = "fp8"
+    else:
+        dtype = "bf16"
+    if dtype not in ("bf16", "fp8", "int8"):
+        raise ValueError(
+            f"VLLM_ILU_INDEXER_KV_DTYPE must be bf16, fp8, or int8, got {dtype!r}"
+        )
+    return dtype
 
 
 @triton.jit
@@ -113,7 +125,7 @@ def glm5next_uses_compact_pool_indices(vllm_config: VllmConfig, kpool: int) -> b
     arch = getattr(torch, "corex_arch", None)
     if arch == "ivcore11":
         return True
-    if arch != "ivcore30" or envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8":
+    if arch != "ivcore30" or ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8":
         return False
 
     config = vllm_config.model_config.hf_text_config
@@ -145,6 +157,15 @@ GLM5NEXT_ARCHS = (
     "Glm5NextForConditionalGeneration",
     "Glm5NextForCausalLM",
 )
+
+
+def is_glm5next_config(vllm_config: VllmConfig | None) -> bool:
+    """True when model architectures include a GLM5Next entry point."""
+    if vllm_config is None:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    archs = getattr(model_config, "architectures", None) or []
+    return any(arch in archs for arch in GLM5NEXT_ARCHS)
 
 
 def _glm5next_fp8_mla_unmet_reason(vllm_config: VllmConfig) -> str | None:
@@ -192,19 +213,15 @@ def _glm5next_fp8_mla_unmet_reason(vllm_config: VllmConfig) -> str | None:
 
 def glm5next_fp8_attn_enabled_for_config(vllm_config: VllmConfig | None) -> bool:
     """Single-source-of-truth config predicate for CQ GLM5Next FP8 NoPE MLA."""
-    if vllm_config is None:
-        return False
-    model_config = getattr(vllm_config, "model_config", None)
-    archs = getattr(model_config, "architectures", None) or []
-    if not any(arch in archs for arch in GLM5NEXT_ARCHS):
+    if not is_glm5next_config(vllm_config):
         return False
     cache_config = getattr(vllm_config, "cache_config", None)
     requested = (
-        envs.VLLM_ILU_GLM5_FP8_ATTN
-        if envs.is_set("VLLM_ILU_GLM5_FP8_ATTN")
+        ilu_envs.VLLM_ILU_GLM5_FP8_ATTN
+        if ilu_envs.is_set("VLLM_ILU_GLM5_FP8_ATTN")
         else bool(
             getattr(cache_config, "_ilu_glm5next_fp8_kv", False)
-            or envs.VLLM_ILU_GLM5_FP8_ATTN
+            or ilu_envs.VLLM_ILU_GLM5_FP8_ATTN
         )
     )
     if not requested:
@@ -860,7 +877,7 @@ class IluGlm5NextMLAAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        if envs.VLLM_ILU_GLM5NEXT_MLA_PROJ_W8A8 and quant_config is None:
+        if ilu_envs.VLLM_ILU_GLM5NEXT_MLA_PROJ_W8A8 and quant_config is None:
             projections = (
                 (self.fused_qkv_a_proj, self.q_b_proj, self.o_proj)
                 if self.q_lora_rank is not None

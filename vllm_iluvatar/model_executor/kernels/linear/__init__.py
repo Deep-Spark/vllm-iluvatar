@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
@@ -13,15 +12,15 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel as _community_choose_mp_linear_kernel,
 )
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.kernels.linear.mixed_precision.ilu_gptq_marlin import (
     IluGPTQMarlinLinearKernel,
 )
 
 
 def _get_linear_backend() -> str:
-    ilu_backend = getattr(envs, "VLLM_ILU_LINEAR_BACKEND", "").strip()
-    if ilu_backend:
-        return ilu_backend
+    if ilu_envs.VLLM_ILU_LINEAR_BACKEND:
+        return ilu_envs.VLLM_ILU_LINEAR_BACKEND
 
     config = get_current_vllm_config_or_none()
     if config is not None:

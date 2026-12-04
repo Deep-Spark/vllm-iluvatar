@@ -13,9 +13,9 @@ def test_scaled_mq_limits_tracks_pp_batches():
         _scaled_mq_limits,
     )
 
-    chunks, _ = _scaled_mq_limits(8, 10, 8 << 20, "", min_chunks=0)
+    chunks, _ = _scaled_mq_limits(8, 10, 8 << 20, 0, min_chunks=0)
     assert chunks == 24
-    chunks_deep, _ = _scaled_mq_limits(8, 10, 8 << 20, "", min_chunks=32)
+    chunks_deep, _ = _scaled_mq_limits(8, 10, 8 << 20, 0, min_chunks=32)
     assert chunks_deep == 32
 
 

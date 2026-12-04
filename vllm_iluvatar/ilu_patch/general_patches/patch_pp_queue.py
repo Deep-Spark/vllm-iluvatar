@@ -29,10 +29,11 @@ MAX_CONCURRENT_BATCHES_SOURCE_SHA = (
 
 
 def _apply() -> None:
-    import vllm.envs as envs
     from vllm.config import VllmConfig
 
-    depth = int(getattr(envs, "VLLM_ILU_PP_MAX_CONCURRENT_BATCHES", 0) or 0)
+    from vllm_iluvatar import envs as ilu_envs
+
+    depth = ilu_envs.VLLM_ILU_PP_MAX_CONCURRENT_BATCHES
     if depth <= 0:
         return
 

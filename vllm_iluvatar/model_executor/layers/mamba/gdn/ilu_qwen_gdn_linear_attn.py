@@ -19,7 +19,6 @@ Scope    : Shared Iluvatar GDN metadata/OOT for Qwen3-Next / Qwen3.5 / Qwen3.8.
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import ixformer._C as ixf_c_ops
@@ -35,6 +34,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.layers.mamba.ops.ilu_causal_conv1d import (
     causal_conv1d_fn,
@@ -289,12 +289,7 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
     @staticmethod
     def _ixformer_spec_enabled() -> bool:
-        return os.getenv("VLLM_ILU_GDN_IXFORMER_SPEC", "1").lower() not in {
-            "0",
-            "false",
-            "off",
-            "no",
-        }
+        return ilu_envs.VLLM_ILU_GDN_IXFORMER_SPEC
 
     def _ensure_ixformer_buffers(
         self, device: torch.device, dtype: torch.dtype | None = None

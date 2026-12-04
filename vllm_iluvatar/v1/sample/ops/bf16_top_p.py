@@ -9,7 +9,6 @@ FP32 rounding. Any active processor or unsupported sampling mode falls back.
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 import ixformer.inference.functions as ixfops
@@ -19,6 +18,8 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+
+from vllm_iluvatar import envs
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler
@@ -32,9 +33,9 @@ def eligible(
     idx_mapping_np: np.ndarray,
     skip_top_k_top_p: bool,
 ) -> bool:
-    min_rows = 6 if os.environ.get("VLLM_ILU_TOP_P_BF16_HIST", "0") == "1" else 24
+    min_rows = 6 if envs.VLLM_ILU_TOP_P_BF16_HIST else 24
     if (
-        os.environ.get("VLLM_ILU_TOP_P_BF16_SORT", "1") != "1"
+        not envs.VLLM_ILU_TOP_P_BF16_SORT
         or skip_top_k_top_p
         or not logits.is_cuda
         or logits.dtype != torch.bfloat16

@@ -231,12 +231,12 @@ def _resolve_glm_dsa_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
          (skipped during CUDA-graph capture; prefer 1/2 for production).
     """
     scale_env = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE
-    if scale_env.strip():
+    if scale_env:
         return float(scale_env), "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
 
     path = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
-    if path.strip():
-        table = _load_glm_dsa_fp8_kv_scale_table(path.strip())
+    if path:
+        table = _load_glm_dsa_fp8_kv_scale_table(path)
         candidates = [
             prefix,
             prefix.removeprefix("model."),

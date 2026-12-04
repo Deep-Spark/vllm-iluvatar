@@ -4,12 +4,13 @@ import copy
 import hashlib
 import json
 import math
-import os
 import threading
 import time
 
 import numpy as np
 import torch
+
+from vllm_iluvatar import envs
 
 from .cache_rows import indexer_row_views, main_boundary_sources, restore_indexer_row
 from .configuration import PrefixGeometry, prefix_transfer_config, session_paths
@@ -27,10 +28,7 @@ def save(path, value):
 class ConsumerPrefixState(PrefixRuntime):
     def __init__(self, runner, model):
         super().__init__(runner, model)
-        compact_engram = os.environ.get("VLLM_ILU_E25_COMPACT_ENGRAM", "0")
-        if compact_engram not in ("0", "1"):
-            raise ValueError("VLLM_ILU_E25_COMPACT_ENGRAM must be 0 or 1")
-        self._p21_compact_engram = compact_engram == "1"
+        self._p21_compact_engram = envs.VLLM_ILU_E25_COMPACT_ENGRAM
         self.geometry = PrefixGeometry.from_config(self.vllm_config)
         from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 

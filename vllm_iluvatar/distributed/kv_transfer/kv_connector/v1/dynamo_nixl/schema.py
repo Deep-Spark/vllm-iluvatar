@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +12,8 @@ from typing import Any
 
 import msgspec
 from vllm.v1.kv_cache_interface import get_kv_cache_spec_kind
+
+from vllm_iluvatar import envs
 
 
 class KVCacheStorageView(msgspec.Struct, frozen=True):
@@ -131,7 +132,7 @@ def resolve_model_identity(model_config: Any) -> str:
         # Local checkpoints carry no HF commit hash. An operator who vouches
         # for the checkpoint's immutability may declare the identity
         # explicitly; without it external caches keep failing closed.
-        override = os.environ.get("VLLM_ILU_HMA_MODEL_COMMIT_HASH", "").strip()
+        override = envs.VLLM_ILU_HMA_MODEL_COMMIT_HASH
         if override:
             commit_hash = _identity_component(override)
     identity = {

@@ -75,6 +75,27 @@ class PrecomputedLogits(IluLogitsProcessor):
         return hidden_states.clone()
 
 
+@pytest.mark.parametrize(
+    "processor_cls,kwargs,expected",
+    [
+        (LogitsProcessor, {}, True),
+        (PrecomputedLogits, {}, False),
+        (LogitsProcessor, {"logits_as_input": True}, False),
+        (LogitsProcessor, {"scale": 0.5}, False),
+        (LogitsProcessor, {"soft_cap": 3.0}, False),
+    ],
+)
+def test_target_vocab_logits_eligibility(
+    default_vllm_config, processor_cls, kwargs, expected
+):
+    from vllm_iluvatar.models.deepseek_v41.target_vocab import _supports_target_logits
+
+    processor = processor_cls(1024, **kwargs)
+    if processor_cls is LogitsProcessor:
+        assert type(processor) is IluLogitsProcessor
+    assert _supports_target_logits(processor) is expected
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 @pytest.mark.parametrize("scale,soft_cap", [(1.0, None), (0.5, None), (2.0, 3.0)])
 def test_top_tokens_padding_and_transform(default_vllm_config, dtype, scale, soft_cap):

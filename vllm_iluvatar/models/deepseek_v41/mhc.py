@@ -177,6 +177,12 @@ def hc_pre_mixes(
     return post.squeeze(-1), comb, layer_input, pre_out, fp8_h, h_scale
 
 
+def ffn_post_pre(x, residual, post, comb, pre, fn, scale, base, norm, eps):
+    return ixfops.mhc_post_pre_bf16(
+        x, residual, post, comb, pre, fn, scale, base, norm, eps
+    )
+
+
 def hc_post(
     x: torch.Tensor,
     residual: torch.Tensor,

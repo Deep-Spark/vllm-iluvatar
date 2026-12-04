@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import ixformer.inference.functions as ops
 import pytest
 import torch
+from conftest import requires_cuda
 
 from tests.mxfp4_reference import mxfp4_channel_int4
 from vllm_iluvatar.ilu_util.arch import cuda_arch
@@ -21,6 +22,8 @@ from vllm_iluvatar.model_executor.layers.quantization.common.mxfp4_loader import
 from vllm_iluvatar.model_executor.layers.quantization.common.paired_moe_loader import (
     ExpertUploadBuffer,
 )
+
+pytestmark = requires_cuda
 
 
 @pytest.mark.parametrize(
@@ -600,7 +603,12 @@ def test_fp4fp8_independent_forward_matches_existing_contract(
             )
         )
     layer = SimpleNamespace(
-        moe_config=SimpleNamespace(hidden_dim=h, intermediate_size_per_partition=i),
+        moe_config=SimpleNamespace(
+            hidden_dim=h,
+            hidden_dim_unpadded=h,
+            intermediate_size_per_partition=i,
+            intermediate_size_per_partition_unpadded=i,
+        ),
         local_num_experts=e,
         activation=SimpleNamespace(value=activation),
         swiglu_limit=limit,

@@ -180,8 +180,8 @@ def _indexer_logits_and_topk(
     When the fp8 KV cache has no candidate-block stage (the common V4.1 path),
     scoring and top-k go through the fused ``indexer_mqa_topk_fp8`` entry,
     which shares one logits buffer and leaves room for a single fused kernel.
-    The candidate-block and bf16 paths keep the explicit logits -> mask -> top-k
-    sequence, since the mask has to run between the two kernels.
+    Supported FP8 shapes apply the candidate mask during scoring. Other
+    shapes apply it before top-k in a separate step.
     """
     if (
         candidate_blocks is None
@@ -210,8 +210,81 @@ def _indexer_logits_and_topk(
         return
 
     if (
-        envs.VLLM_ILU_V41_PREFILL_SCORE_MASK
-        and is_prefill
+        candidate_write
+        and not is_prefill
+        and candidate_blocks is not None
+        and envs.VLLM_ILU_DS4_CANDIDATE_FILTER
+        and candidate_block_size == 8
+        and topk_tokens == 512
+        and kv_scales is None
+        and owned_logits is None
+        and previous_extent is None
+        and envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND == "ixformer_native"
+        and max_context_len == max_kv_len
+    ):
+        publish = getattr(ixfops, "try_publish_fp8_candidate_blocks", None)
+        if publish is not None and publish(
+            q,
+            kv_cache,
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            block_table,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            valid_lens,
+            candidate_blocks[token_start:token_end],
+            topk_indices_buffer,
+            max_q_len,
+            max_context_len,
+        ):
+            logger.info_once(
+                "Using grouped FP8 scoring with block maxima.", scope="process"
+            )
+            return
+
+    masked_prefill = (
+        is_prefill
+        and envs.VLLM_ILU_V41_PREFILL_SCORE_MASK
+        and 128 < q.shape[0] <= 16384
+        and 16384 < max_context_len <= 32768
+    )
+    masked_decode = False
+    if (
+        not is_prefill
+        and candidate_blocks is not None
+        and not candidate_write
+        and envs.VLLM_ILU_DS4_CANDIDATE_FILTER
+    ):
+        supports_decode = getattr(ixfops, "supports_fp8_candidate_decode", None)
+        masked_decode = (
+            supports_decode is not None
+            and not initialized_decode
+            and kv_scales is None
+            and owned_logits is None
+            and previous_extent is None
+            and cu_seqlens_q.numel() <= 257
+            and block_table.is_contiguous()
+            and envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND == "ixformer_native"
+            and (
+                logits is None
+                or (
+                    logits.dtype == torch.bfloat16
+                    and logits.stride(1) == 1
+                    and logits.stride(0) % 8 == 0
+                    and logits.data_ptr() % 16 == 0
+                )
+            )
+            and supports_decode(
+                q,
+                kv_cache,
+                candidate_blocks[token_start:token_end],
+                max_q_len,
+                max_context_len,
+            )
+        )
+    if (
+        (masked_prefill or masked_decode)
         and cuda_arch == "ivcore30"
         and candidate_blocks is not None
         and not candidate_write
@@ -219,10 +292,33 @@ def _indexer_logits_and_topk(
         and q.dtype == torch.float8_e4m3fn
         and kv_cache.dtype == torch.uint8
         and q.shape[1] == 32
-        and 128 < q.shape[0] <= 16384
-        and 16384 < max_context_len <= 32768
         and candidate_blocks.is_contiguous()
     ):
+        compact_topk = getattr(ixfops, "try_indexer_mqa_candidate_topk_fp8", None)
+        if (
+            masked_decode
+            and topk_tokens == 512
+            and compact_topk is not None
+            and compact_topk(
+                q,
+                kv_cache,
+                cu_seqlens_q,
+                cu_seqlens_kv,
+                block_table,
+                weights,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                valid_lens,
+                candidate_blocks[token_start:token_end],
+                topk_indices_buffer,
+                max_q_len,
+                max_context_len,
+            )
+        ):
+            logger.info_once(
+                "Using compact FP8 candidate Top-512 for decode.", scope="process"
+            )
+            return
         logits = ixfops.dsa_indexer_mqa_logits_with_candidate_mask_fp8(
             q,
             cu_seqlens_q,
@@ -239,7 +335,8 @@ def _indexer_logits_and_topk(
             backend="ixformer_native",
         )
         logger.info_once(
-            "Using fused H32 FP8 indexer scoring and candidate masking for prefill.",
+            "Using H32 FP8 candidate scoring for %s.",
+            "prefill" if is_prefill else "decode",
             scope="process",
         )
     else:

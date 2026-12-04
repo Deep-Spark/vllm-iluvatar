@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 
@@ -68,8 +71,6 @@ def test_prepare_dummy_inputs_reuses_one_buffer(monkeypatch):
 
 
 def test_native_request_and_attention_callbacks_keep_parent_behavior(monkeypatch):
-    from types import SimpleNamespace
-
     events = []
     state = _state()
     state.prefix_state = SimpleNamespace(
@@ -103,3 +104,58 @@ def test_native_request_and_attention_callbacks_keep_parent_behavior(monkeypatch
     ]
     assert state.prepare_attn("batch", "mode", "tables", "slots") == "base_metadata"
     assert events[-1] == ("prefix_attn", "batch", "tables", "slots")
+
+
+@pytest.mark.parametrize(("for_capture", "ubatch_idx"), [(True, 0), (False, 1)])
+def test_grouped_swa_delegates_capture_and_ubatch(monkeypatch, for_capture, ubatch_idx):
+    groups = object()
+
+    def prepare(self, batch, mode, tables, slots, attn_groups, cache, **kwargs):
+        assert attn_groups is groups
+        assert kwargs["for_capture"] is for_capture
+        assert kwargs["ubatch_idx"] == ubatch_idx
+        return "upstream"
+
+    monkeypatch.setattr(DeepseekV41ModelState, "prepare_attn", prepare)
+    batch = SimpleNamespace(num_reqs=1, num_tokens=1)
+    assert (
+        _state()._prepare_grouped_swa(
+            batch, None, None, None, groups, None, for_capture, ubatch_idx
+        )
+        == "upstream"
+    )
+
+
+@pytest.mark.parametrize(
+    ("causal", "cached"), [(False, False), (False, True), (True, True)]
+)
+def test_grouped_swa_checks_live_causality(monkeypatch, causal, cached):
+    from vllm_iluvatar.models.deepseek_v41.grouped_swa import DecodeGroups
+
+    builder = SimpleNamespace()
+    groups = [
+        [SimpleNamespace(layer_names=[name], get_metadata_builder=lambda idx: builder)]
+        for name in ("anchor", "other")
+    ]
+    decode = DecodeGroups(groups, (type(builder),))
+    monkeypatch.setattr(decode, "signature", lambda frame: ())
+    anchor = SimpleNamespace(causal=causal, token_to_req_indices=torch.zeros(1))
+    calls = []
+    if cached:
+        native = SimpleNamespace(replay=lambda: calls.append("replay"))
+        entries = [(("other",), SimpleNamespace(causal=True))]
+        decode.plans[1] = ((), native, entries, anchor.token_to_req_indices.data_ptr())
+
+    def build(attn_groups, **kwargs):
+        return {g.layer_names[0]: anchor for row in attn_groups for g in row}
+
+    frame = {
+        "num_tokens": 1,
+        "attn_groups": groups,
+        "query_start_loc_cpu": torch.tensor([0, 1]),
+    }
+    result = decode.run(build, frame)
+    assert set(result) == {"anchor", "other"}
+    assert result["other"].causal is causal
+    assert calls == (["replay"] if causal else [])
+    assert bool(decode.plans) is causal

@@ -67,11 +67,16 @@ def test_requantizes_when_reuse_is_invalid(reuse, monkeypatch, reason):
 
 
 @pytest.mark.parametrize(
-    ("heads", "with_rope", "expected"),
-    [(8, False, "sparse"), (8, True, "inv_rope"), (16, True, "fmhadsa")],
+    ("heads", "with_rope", "enabled", "expected"),
+    [
+        (8, False, True, "sparse"),
+        (8, True, True, "inv_rope"),
+        (16, True, True, "fmhadsa"),
+        (16, True, False, "inv_rope"),
+    ],
 )
 def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
-    reuse, monkeypatch, heads, with_rope, expected
+    reuse, monkeypatch, heads, with_rope, enabled, expected
 ):
     obj, _, calls = reuse
     q = torch.zeros(2, heads, 512, dtype=torch.bfloat16)
@@ -87,13 +92,17 @@ def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
 
         return call
 
-    monkeypatch.setattr(attention, "_v41_prefill_fmhadsa", lambda: True)
+    obj.kv_cache_dtype = "fp8_e4m3"
+    obj.compressed_kv_format = None
+    obj._prefill_inv_rope_applied = False
+    monkeypatch.setattr(obj, "_uses_prefill_fp8_o_proj", lambda rows: False)
+    monkeypatch.setattr(attention, "_v41_prefill_fmhadsa", lambda: enabled)
     monkeypatch.setattr(attention.ixfops, "fmhadsa", reader("fmhadsa"))
     monkeypatch.setattr(attention.ixfops, "sparse_mla_fp8_pt", reader("sparse"))
     monkeypatch.setattr(
         attention.ixfops, "sparse_mla_fp8_pt_inv_rope", reader("inv_rope")
     )
-    applied = obj._sparse_fp8_pt_mla(
+    obj._sparse_mla(
         q,
         None,
         None,
@@ -102,11 +111,12 @@ def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
         None,
         torch.empty_like(q),
         use_fmhadsa=True,
+        prefill=True,
         positions=torch.arange(2) if with_rope else None,
         cos_sin_cache=torch.zeros(2, 64) if with_rope else None,
     )
     assert seen == [expected]
-    assert applied is (expected == "inv_rope")
+    assert obj._prefill_inv_rope_applied is (expected == "inv_rope")
     assert [call[0] for call in calls] == ["quant"]
 
 

@@ -161,6 +161,5 @@ def test_q_quant_has_one_effective_switch(monkeypatch, canonical, legacy, expect
         monkeypatch.setenv("VLLM_ILU_V41_FUSED_Q_QUANT", canonical)
     if legacy is not None:
         monkeypatch.setenv("VLLM_V41_PREFILL_FUSED_Q", legacy)
+    # Effective switch is FUSED_Q_QUANT (ORs the legacy PREFILL OS env).
     assert ilu_envs.VLLM_ILU_V41_FUSED_Q_QUANT is expected
-    assert ilu_envs.VLLM_ILU_V41_PREFILL_FUSED_Q is expected
-    assert ilu_envs.VLLM_V41_PREFILL_FUSED_Q is expected

@@ -20,7 +20,8 @@ How      : When callers leave max_chunks at the community default (10), raise
              - multi-reader (rpc_broadcast): max(10, 2*n_reader + 8)
              - single-reader (worker response): max(10, 48), and cap
                max_chunk_bytes to 4MiB so 16× response rings stay affordable
-           Override with VLLM_ILU_MQ_MAX_CHUNKS (int) when set.
+           Override with VLLM_ILU_MQ_MAX_CHUNKS (int) when set;
+           unset/blank → auto-scale, explicit 0 → keep community 10.
 Scope    : Iluvatar multiproc PP (and any other default-chunk MQ).
 Remove   : when upstream sizes max_chunks from max_concurrent_batches.
 """
@@ -41,15 +42,18 @@ def _scaled_mq_limits(
     n_reader: int,
     max_chunks: int,
     max_chunk_bytes: int,
-    env_raw: str = "",
+    env_chunks: int | None = None,
     min_chunks: int = 0,
 ) -> tuple[int, int]:
-    """Scale default-10 rings; leave explicit caller sizes unchanged."""
+    """Scale default-10 rings; leave explicit caller sizes unchanged.
+
+    ``env_chunks is None`` means VLLM_ILU_MQ_MAX_CHUNKS unset → auto-scale.
+    Explicit 0 (or any int) overrides: return max(10, env_chunks).
+    """
     if max_chunks != _COMMUNITY_DEFAULT_CHUNKS:
         return max_chunks, max_chunk_bytes
-    env_raw = env_raw.strip()
-    if env_raw.isdigit():
-        return max(_COMMUNITY_DEFAULT_CHUNKS, int(env_raw)), max_chunk_bytes
+    if env_chunks is not None:
+        return max(_COMMUNITY_DEFAULT_CHUNKS, env_chunks), max_chunk_bytes
     if n_reader > 1:
         return (
             max(_COMMUNITY_DEFAULT_CHUNKS, 2 * int(n_reader) + 8, int(min_chunks)),
@@ -70,9 +74,10 @@ def register() -> None:
 
 
 def _apply() -> None:
-    import vllm.envs as envs
     from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
     from vllm.logger import init_logger
+
+    from vllm_iluvatar import envs as ilu_envs
 
     logger = init_logger(__name__)
 
@@ -87,11 +92,14 @@ def _apply() -> None:
         n_reader = bound.arguments["n_reader"]
         max_chunks = bound.arguments["max_chunks"]
         max_chunk_bytes = bound.arguments["max_chunk_bytes"]
-        env_raw = str(getattr(envs, "VLLM_ILU_MQ_MAX_CHUNKS", "") or "")
-        pp_batches = int(getattr(envs, "VLLM_ILU_PP_MAX_CONCURRENT_BATCHES", 0) or 0)
+        pp_batches = ilu_envs.VLLM_ILU_PP_MAX_CONCURRENT_BATCHES
         min_chunks = (2 * pp_batches + 4) if pp_batches > 0 else 0
         new_chunks, new_bytes = _scaled_mq_limits(
-            n_reader, max_chunks, max_chunk_bytes, env_raw, min_chunks=min_chunks
+            n_reader,
+            max_chunks,
+            max_chunk_bytes,
+            ilu_envs.VLLM_ILU_MQ_MAX_CHUNKS,
+            min_chunks=min_chunks,
         )
         if (new_chunks, new_bytes) != (max_chunks, max_chunk_bytes):
             bound.arguments["max_chunks"] = new_chunks

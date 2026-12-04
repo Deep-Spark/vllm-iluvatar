@@ -14,6 +14,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from vllm import envs
+
+from vllm_iluvatar import envs as ilu_envs
+
 SESSION_KEY = "_ilu_prefix_state_session"
 _NIXL_CONNECTORS = (
     "OptNixlConnector",
@@ -146,7 +150,7 @@ def initialize_config(config: Any) -> None:
                 hf.num_hidden_layers,
                 config.parallel_config.pipeline_parallel_size,
                 last,
-                os.getenv("VLLM_PP_LAYER_PARTITION"),
+                envs.VLLM_PP_LAYER_PARTITION,
             )
             # Upstream layer-count helpers must see the same cut as the model
             # and the connector, including when state reuse is disabled.
@@ -252,7 +256,7 @@ def config_pipeline_bounds(config: Any) -> tuple[tuple[int, int], ...]:
         from vllm.distributed.utils import get_pp_indices
 
         return tuple(get_pp_indices(depth, rank, world) for rank in range(world))
-    return pipeline_bounds(depth, world, last, os.getenv("VLLM_PP_LAYER_PARTITION"))
+    return pipeline_bounds(depth, world, last, envs.VLLM_PP_LAYER_PARTITION)
 
 
 @dataclass(frozen=True)
@@ -389,8 +393,13 @@ class PrefixGeometry:
 
     @classmethod
     def from_config(cls, config: Any) -> PrefixGeometry:
+        from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+            indexer_kv_dtype,
+        )
+
         hf = text_config(config)
-        dtype = os.getenv("VLLM_ILU_DS4_INDEXER_KV_DTYPE", "bf16")
+        # Same resolution as the live indexer (V41 → legacy DS4 → fp8).
+        dtype = indexer_kv_dtype()
         width = (
             hf.index_head_dim + 4 if dtype in ("int8", "fp8") else hf.index_head_dim * 2
         )
@@ -404,7 +413,7 @@ class PrefixGeometry:
             hf.candidate_topk_blocks,
             tuple(i for i in hf.kv_source_layer_ids if hf.compress_ratios[i] > 1),
             width,
-            os.getenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none"),
+            ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT,
         )
 
     def fields(self, n: int, ring_rows: dict[int, int] | None = None) -> dict:

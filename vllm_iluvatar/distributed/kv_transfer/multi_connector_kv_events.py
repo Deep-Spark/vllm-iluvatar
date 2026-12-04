@@ -30,6 +30,7 @@ from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip, split_zmq_path
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
     IluMooncakeStoreConfig,
     get_requester_local_hostname,
@@ -326,7 +327,7 @@ def enable_ephemeral_kv_events_for_producer(
     kv_role: str | None = None,
 ) -> None:
     """Auto-enable ephemeral ZMQ KV events on Prefill KV-offload producers."""
-    if not parse_bool(os.getenv("VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS", "1"), default=True):
+    if not ilu_envs.VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS:
         return
 
     kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
@@ -357,10 +358,9 @@ def enable_ephemeral_kv_events_for_producer(
             return
 
     default_endpoint = (
-        os.getenv("VLLM_ILU_MOONCAKE_KV_EVENTS_ENDPOINT", "tcp://0.0.0.0:0").strip()
-        or "tcp://0.0.0.0:0"
+        ilu_envs.VLLM_ILU_MOONCAKE_KV_EVENTS_ENDPOINT or "tcp://0.0.0.0:0"
     )
-    default_topic = os.getenv("VLLM_ILU_MOONCAKE_KV_EVENTS_TOPIC", "")
+    default_topic = ilu_envs.VLLM_ILU_MOONCAKE_KV_EVENTS_TOPIC or ""
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True,
         publisher="zmq",
@@ -488,7 +488,7 @@ def _resolve_mooncake_metrics_url(
 ) -> str | None:
     explicit = (
         str(mc_extra.get("metrics_url", "")).strip() if mc_extra is not None else ""
-    ) or os.getenv("VLLM_ILU_KV_POOL_METRICS_URL", "").strip()
+    ) or (ilu_envs.VLLM_ILU_KV_POOL_METRICS_URL or "")
     if explicit:
         return explicit
 
@@ -532,7 +532,7 @@ def build_opt_nixl_mooncake_node_info(
     server_host = _extract_server_host(server_addr)
     usable_host = server_host if server_host not in _WILDCARD_HOSTS else ""
     has_mc, mc_extra, _ = find_mooncake_store_extra_config(vllm_config)
-    env_shared = os.getenv("VLLM_ILU_KV_OFFLOAD_SHARED", "").strip().lower()
+    env_shared = ilu_envs.VLLM_ILU_KV_OFFLOAD_SHARED or ""
     if has_mc:
         raw_shared = (
             str(mc_extra.get("kv_offload_shared", "")).strip().lower()

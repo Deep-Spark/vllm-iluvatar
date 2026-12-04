@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Cache lifecycle for vllm_iluvatar.envs after apply / enable_envs_cache."""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+import vllm.envs as community_envs
+
+
+@pytest.fixture
+def ilu_envs(monkeypatch):
+    """Fresh apply state with an isolated community registry copy."""
+    ilu = importlib.import_module("vllm_iluvatar.envs")
+    monkeypatch.setattr(
+        community_envs,
+        "environment_variables",
+        dict(community_envs.environment_variables),
+    )
+    community_envs.disable_envs_cache()
+    monkeypatch.setattr(ilu, "_applied", False)
+    yield ilu
+    community_envs.disable_envs_cache()
+    monkeypatch.setattr(ilu, "_applied", False)
+
+
+def test_getattr_before_apply_reads_local(ilu_envs, monkeypatch):
+    name = "VLLM_ILU_PATCH_VERBOSE"
+    monkeypatch.delenv(name, raising=False)
+    assert ilu_envs._applied is False
+    assert getattr(ilu_envs, name) is False
+    monkeypatch.setenv(name, "1")
+    assert getattr(ilu_envs, name) is True
+
+
+def test_getattr_rejects_unregistered_community_name(ilu_envs):
+    with pytest.raises(AttributeError, match="VLLM_USE_FLASHINFER_SAMPLER"):
+        _ = ilu_envs.VLLM_USE_FLASHINFER_SAMPLER
+
+
+def test_apply_delegates_then_falls_back_when_registry_replaced(ilu_envs, monkeypatch):
+    name = "VLLM_ILU_PATCH_VERBOSE"
+    monkeypatch.delenv(name, raising=False)
+    ilu_envs.apply()
+    assert ilu_envs._applied is True
+    assert name in community_envs.environment_variables
+    assert getattr(ilu_envs, name) is False
+
+    monkeypatch.setenv(name, "1")
+    # Live until community cache is enabled.
+    assert getattr(ilu_envs, name) is True
+    assert getattr(community_envs, name) is True
+
+    # Simulate a test that restored / replaced the community registry.
+    monkeypatch.setattr(community_envs, "environment_variables", {})
+    assert getattr(ilu_envs, name) is True  # local fallback
+
+
+def test_enable_envs_cache_freezes_both_paths(ilu_envs, monkeypatch):
+    name = "VLLM_ILU_PATCH_VERBOSE"
+    monkeypatch.delenv(name, raising=False)
+    ilu_envs.apply()
+    assert getattr(ilu_envs, name) is False
+
+    ilu_envs.enable_envs_cache()
+    monkeypatch.setenv(name, "1")
+    assert getattr(ilu_envs, name) is False
+    assert getattr(community_envs, name) is False
+
+    ilu_envs.disable_envs_cache()
+    assert getattr(ilu_envs, name) is True
+    assert getattr(community_envs, name) is True
+
+
+def test_is_set_stays_live_after_cache(ilu_envs, monkeypatch):
+    name = "VLLM_ILU_PATCH_VERBOSE"
+    monkeypatch.delenv(name, raising=False)
+    ilu_envs.apply()
+    ilu_envs.enable_envs_cache()
+    assert ilu_envs.is_set(name) is False
+    monkeypatch.setenv(name, "1")
+    assert ilu_envs.is_set(name) is True
+    assert getattr(ilu_envs, name) is False

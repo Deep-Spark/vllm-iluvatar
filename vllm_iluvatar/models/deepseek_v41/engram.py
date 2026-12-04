@@ -29,6 +29,7 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.engram_storage import (
     check_shared_group,
     map_shared_checkpoint_rows,
@@ -637,7 +638,7 @@ class IluEngram(nn.Module):
         if self.wkv_scale is None:
             x = rows.flatten(-2)
             if (
-                os.getenv("VLLM_ILU_ENGRAM_LINEAR", "0") == "1"
+                envs.VLLM_ILU_ENGRAM_LINEAR
                 and 0 < x.shape[0] <= 32
                 and x.dtype == torch.bfloat16
                 and self.wkv_weight.dtype == torch.bfloat16

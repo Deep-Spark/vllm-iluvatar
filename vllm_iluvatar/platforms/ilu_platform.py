@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import sys
 import types
 from typing import TYPE_CHECKING
+
+from vllm_iluvatar import envs
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -89,11 +90,9 @@ def _smoke_import_ilu_backend_modules() -> None:
     global _ILU_BACKEND_MODULES_SMOKED
     if _ILU_BACKEND_MODULES_SMOKED:
         return
-    if os.environ.get("VLLM_ILU_BACKEND_IMPORT_GUARD", "1") != "1":
+    if not envs.VLLM_ILU_BACKEND_IMPORT_GUARD:
         _ILU_BACKEND_MODULES_SMOKED = True
         return
-
-    import vllm.envs as envs
 
     paths = list(_ILU_BACKEND_MODULE_PATHS)
     if envs.VLLM_ILU_GDN_ATTN_BACKEND:
@@ -336,16 +335,12 @@ def _make_iluvatar_platform():
             from vllm.utils.math_utils import cdiv
 
             from vllm_iluvatar.models.glm5next.attention import (
-                GLM5NEXT_ARCHS,
                 glm5next_fp8_attn_enabled_for_config,
+                is_glm5next_config,
             )
 
             cache_config = getattr(vllm_config, "cache_config", None)
-            model_config = getattr(vllm_config, "model_config", None)
-            archs = getattr(model_config, "architectures", None) or []
-            if cache_config is None or not any(
-                arch in archs for arch in GLM5NEXT_ARCHS
-            ):
+            if cache_config is None or not is_glm5next_config(vllm_config):
                 super().update_block_size_for_backend(vllm_config)
                 return
 

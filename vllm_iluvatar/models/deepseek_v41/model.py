@@ -7,7 +7,6 @@ checkpoints reach this class through that wrapper with the tower stubbed out.
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -85,7 +84,7 @@ logger = init_logger(f"vllm.{__name__}")
 
 def _ll_shared_dispatch_overlap_enabled() -> bool:
     """Decode NVSM/LL: overlap shared MLP on the auxiliary stream. Default off."""
-    return bool(ilu_envs.VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP)
+    return ilu_envs.VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP
 
 
 def _allreduce_mhc_post_supported(config, tp_size: int) -> bool:
@@ -241,7 +240,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         parallel = self.experts.moe_config.moe_parallel_config
         self._use_moe_runner = (
             isinstance(quant, IluW4A8NNMoEMethod)
-            and _DECODE_EP_BACKEND is None
+            and not _DECODE_EP_BACKEND
             and parallel.all2all_backend
             in ("allgather_reducescatter", "ag-rs", "ag_rs")
         )
@@ -706,7 +705,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
 
         self._bind_index_buffers(max_tokens)
 
-        disable_engram = os.getenv("VLLM_ILU_V41_DISABLE_ENGRAM", "0") != "0"
+        disable_engram = ilu_envs.VLLM_ILU_V41_DISABLE_ENGRAM
         self.engram_layer_ids = (
             []
             if disable_engram

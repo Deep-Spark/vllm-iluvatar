@@ -53,11 +53,16 @@ NODE_META_QUERY_TIMEOUT_MS = 1500
 
 
 def proxy_addr() -> tuple[str, int] | None:
-    """``(host, port)`` of the proxy control plane, or None when unused."""
-    raw = (os.environ.get("VLLM_ILU_NIXL_PROXY_ADDR") or "").strip()
-    if not raw:
-        raw = (os.environ.get("IXLLM_ADDR_PD") or "").strip()
-    raw = raw.removeprefix("tcp://")
+    """``(host, port)`` of the proxy control plane, or None when unused.
+
+    Unset ``VLLM_ILU_NIXL_PROXY_ADDR`` means no push-proxy registration; fall
+    back to ``IXLLM_ADDR_PD`` via ``resolve_proxy_addr``.
+    """
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.addrs import (
+        resolve_proxy_addr,
+    )
+
+    raw = resolve_proxy_addr().removeprefix("tcp://")
     if not raw:
         return None
     host, _, port = raw.rpartition(":")
@@ -69,7 +74,11 @@ def proxy_addr() -> tuple[str, int] | None:
 
 def _server_addr() -> str:
     """This engine's own OpenAI HTTP endpoint, as the proxy will call it."""
-    return (os.environ.get("VLLM_ILU_NIXL_SERVER_ADDR") or "").strip()
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.addrs import (
+        resolve_server_addr,
+    )
+
+    return resolve_server_addr()
 
 
 class ProxyRegistrationMixin:

@@ -7,8 +7,8 @@ fingerprint helpers, and a uniform "applied" announcement.
 
 Env switches (read at register-time through ``vllm.envs.<NAME>``; the readers +
 defaults are registered in vllm_iluvatar/envs.py. register_general runs after
-register_platform -> envs.apply(), so the readers are in place by then. A direct
-os.environ read is used as a fallback if vllm.envs is unavailable):
+register_platform -> envs.apply(), so the readers are in place by then. If
+vllm.envs is unavailable, the same readers are read from vllm_iluvatar.envs):
 
   VLLM_ILU_PATCH_CHECK_SIGNATURE   (default ON)  strict signature validation
   VLLM_ILU_PATCH_CHECK_FINGERPRINT (default ON)  full-method-copy drift guard
@@ -27,7 +27,6 @@ Convention: each general-plugins patch wiring module lives under
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 import textwrap
 from collections.abc import Callable
@@ -42,33 +41,22 @@ ENV_CHECK_SIGNATURE = "VLLM_ILU_PATCH_CHECK_SIGNATURE"
 ENV_CHECK_FINGERPRINT = "VLLM_ILU_PATCH_CHECK_FINGERPRINT"
 ENV_VERBOSE = "VLLM_ILU_PATCH_VERBOSE"
 
-_TRUE = ("1", "true", "yes", "on")
-
-# Fallback defaults used only when vllm.envs is unavailable (e.g. accessed before
-# envs.apply() ran, or in a vllm-less unit test). The authoritative parsing +
-# defaults live in vllm_iluvatar/envs.py (_ILU_GUARD_ENV_VARS).
-_FALLBACK_DEFAULTS = {
-    ENV_CHECK_SIGNATURE: True,
-    ENV_CHECK_FINGERPRINT: True,
-    ENV_VERBOSE: False,
-}
-
 
 def _enabled(env: str) -> bool:
     """Read a plugin control flag through vllm.envs (the project's env registry).
 
     These vars are registered in vllm_iluvatar/envs.py and surfaced via
-    ``vllm.envs.<NAME>``. Falls back to a direct os.environ read if vllm.envs is
-    not importable yet or the var is not registered.
+    ``vllm.envs.<NAME>``. Falls back to vllm_iluvatar.envs if vllm.envs is
+    not importable yet or the var is not registered there.
     """
     try:
         import vllm.envs as envs
 
-        return bool(getattr(envs, env))
+        return getattr(envs, env)
     except (ImportError, AttributeError):
-        default = _FALLBACK_DEFAULTS.get(env, False)
-        raw = os.environ.get(env, "1" if default else "0")
-        return raw.strip().lower() in _TRUE
+        import vllm_iluvatar.envs as ilu_envs
+
+        return getattr(ilu_envs, env)
 
 
 def normalize_src(src: str) -> str:

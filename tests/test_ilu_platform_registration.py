@@ -156,7 +156,6 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     )
     monkeypatch.delenv("VLLM_ILU_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_GDN_ATTN_BACKEND", raising=False)
-    monkeypatch.delenv("USE_DEFAULT_FLA_NORM", raising=False)
     monkeypatch.delenv("VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_NORM_QUANT", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_MOE_W13", raising=False)
@@ -167,8 +166,8 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     assert (
         registered["VLLM_ILU_GDN_ATTN_BACKEND"] is registered["VLLM_GDN_ATTN_BACKEND"]
     )
-    assert "VLLM_ILU_USE_DEFAULT_FLA_NORM" not in registered
-    assert "VLLM_USE_DEFAULT_FLA_NORM" not in registered
+    # Upstream FLA/vLLM getenv; must not be registered into plugin envs.
+    assert "USE_DEFAULT_FLA_NORM" not in registered
 
     monkeypatch.setenv("VLLM_GDN_ATTN_BACKEND", "true")
     assert registered["VLLM_ILU_GDN_ATTN_BACKEND"]() is True
@@ -262,7 +261,6 @@ def test_v41_string_env_reader_prefers_canonical_name(monkeypatch):
 )
 def test_gdn_backend_default_follows_arch(monkeypatch, is_ivcore30, expected):
     envs = importlib.import_module("vllm_iluvatar.envs")
-    arch = importlib.import_module("vllm_iluvatar.ilu_util.arch")
     monkeypatch.setattr(
         vllm_envs,
         "environment_variables",
@@ -270,7 +268,8 @@ def test_gdn_backend_default_follows_arch(monkeypatch, is_ivcore30, expected):
     )
     monkeypatch.delenv("VLLM_ILU_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_GDN_ATTN_BACKEND", raising=False)
-    monkeypatch.setattr(arch, "is_ivcore30", lambda: is_ivcore30)
+    # Patch the name bound in envs (from-import), not ilu_util.arch.
+    monkeypatch.setattr(envs, "is_ivcore30", lambda: is_ivcore30)
 
     envs.apply()
 

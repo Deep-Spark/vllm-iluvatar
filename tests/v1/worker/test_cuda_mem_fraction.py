@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from vllm.v1.worker.gpu_worker import Worker
 
 import vllm_iluvatar.envs as ilu_envs
@@ -19,7 +18,12 @@ def test_cuda_mem_fraction_env_unset_and_empty(monkeypatch):
 
     monkeypatch.setenv("VLLM_ILU_CUDA_MEM_FRACTION", "   ")
     assert ilu_envs.VLLM_ILU_CUDA_MEM_FRACTION is None
-    assert ilu_envs.is_set("VLLM_ILU_CUDA_MEM_FRACTION")
+    # Blank counts as unset for both the reader and is_set().
+    assert not ilu_envs.is_set("VLLM_ILU_CUDA_MEM_FRACTION")
+
+    monkeypatch.setenv("VLLM_ILU_CUDA_MEM_FRACTION", "0")
+    with pytest.raises(ValueError, match="VLLM_ILU_CUDA_MEM_FRACTION"):
+        _ = ilu_envs.VLLM_ILU_CUDA_MEM_FRACTION
 
 
 @pytest.mark.parametrize(
@@ -28,7 +32,7 @@ def test_cuda_mem_fraction_env_unset_and_empty(monkeypatch):
 )
 def test_cuda_mem_fraction_env_valid(monkeypatch, raw, expected):
     monkeypatch.setenv("VLLM_ILU_CUDA_MEM_FRACTION", raw)
-    assert ilu_envs.VLLM_ILU_CUDA_MEM_FRACTION == pytest.approx(expected)
+    assert pytest.approx(expected) == ilu_envs.VLLM_ILU_CUDA_MEM_FRACTION
 
 
 @pytest.mark.parametrize("raw", ["0", "-0.1", "1.05", "nan", "inf", "abc"])

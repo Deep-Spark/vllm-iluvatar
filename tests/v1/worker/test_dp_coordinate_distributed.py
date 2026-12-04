@@ -19,6 +19,7 @@ import torch.multiprocessing as mp
 
 
 def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
+    # None means unset — match env default.
     if override is None:
         os.environ.pop("VLLM_ILU_DECODE_EP_BACKEND", None)
     else:
@@ -123,9 +124,9 @@ def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
                 assert graph_mode == CUDAGraphMode.NONE.value
                 assert sizes.tolist() == list(rows)
             assert dp_utils.get_last_all_ranks_decode_only() is decode
-            expected = {None: 0, "naive": 1, "deepep_low_latency": 2}[
-                override if decode else None
-            ]
+            # "" is the env unset sentinel; map it to the experts path (0).
+            selected = override if decode and override else None
+            expected = {None: 0, "naive": 1, "deepep_low_latency": 2}[selected]
             calls = []
 
             def endpoint(path, x, expected=expected, calls=calls):

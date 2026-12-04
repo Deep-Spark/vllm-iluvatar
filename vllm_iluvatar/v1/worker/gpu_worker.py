@@ -109,6 +109,7 @@ class IluWorker(Worker):
         super().init_device()
         import vllm.envs as envs
 
+        # None / unset leave PyTorch's default alone; 0 is rejected by the reader.
         fraction = envs.VLLM_ILU_CUDA_MEM_FRACTION
         if fraction is not None:
             torch.cuda.set_per_process_memory_fraction(fraction, self.device)

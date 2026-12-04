@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     add_skip_layers,
 )
@@ -294,7 +295,7 @@ _INDEXER_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 _INDEXER_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 _ATTN_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 
-_DBG_TOPK = os.environ.get("VLLM_V41_DEBUG_TOPK", "0") == "1"
+_DBG_TOPK = ilu_envs.VLLM_ILU_V41_DEBUG_TOPK
 
 _dbg_topk_seen: dict[str, int] = {}
 

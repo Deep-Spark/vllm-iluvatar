@@ -7,10 +7,10 @@ are not flattened into unrelated manager blocks.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 import torch
+from vllm import envs
 
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 
@@ -297,7 +297,7 @@ def _validate_target_geometry(vllm_config, geometry: tuple[int, ...]) -> None:
     expected_partitions = _REVIEWED_PARTITIONS.get((pp_size, tp_size, world_size))
     if expected_partitions is None:
         return
-    partition_text = os.environ.get("VLLM_PP_LAYER_PARTITION", "")
+    partition_text = envs.VLLM_PP_LAYER_PARTITION or ""
     try:
         partition = tuple(int(value) for value in partition_text.split(","))
     except ValueError as exc:

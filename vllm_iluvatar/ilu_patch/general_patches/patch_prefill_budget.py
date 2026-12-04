@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Install producer chunk sharing without changing the vLLM source tree."""
 
-import os
 from functools import wraps
+
+from vllm import envs
 
 from vllm_iluvatar.ilu_patch import general_patch as p
 from vllm_iluvatar.v1.core.sched import prefill_supply
@@ -10,7 +11,7 @@ from vllm_iluvatar.v1.core.sched import prefill_supply
 
 def register() -> None:
     # D normally has no PP partition. Do not even wrap its scheduler methods.
-    if os.environ.get("VLLM_PP_LAYER_PARTITION"):
+    if envs.VLLM_PP_LAYER_PARTITION:
         p.register_once(__name__, _apply, detail="PP producer prefill chunk sharing")
 
 

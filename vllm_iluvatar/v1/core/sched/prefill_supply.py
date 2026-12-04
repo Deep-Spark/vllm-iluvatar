@@ -10,7 +10,8 @@ not the seen-prefix hint (the hint only bounds expensive cache probes).
 """
 
 import collections
-import os
+
+from vllm import envs
 
 
 class SupplyState:
@@ -76,7 +77,7 @@ def remaining(request):
 def enabled(scheduler):
     config = scheduler.vllm_config.kv_transfer_config
     return bool(
-        os.environ.get("VLLM_PP_LAYER_PARTITION")
+        envs.VLLM_PP_LAYER_PARTITION
         and config is not None
         and config.is_kv_producer
         and not config.is_kv_consumer

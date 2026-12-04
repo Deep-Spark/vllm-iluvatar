@@ -135,7 +135,7 @@ class HbmEccMonitor:
     def enabled() -> bool:
         import vllm.envs as envs
 
-        return bool(envs.VLLM_ILU_HBM_ECC_CHECK)
+        return envs.VLLM_ILU_HBM_ECC_CHECK
 
     def _device_context(self) -> str:
         parts = []
@@ -191,8 +191,8 @@ class HbmEccMonitor:
         self._poll_interval = envs.VLLM_ILU_HBM_ECC_POLL_INTERVAL_MS / 1000.0
         self._heartbeat_timeout = envs.VLLM_ILU_HBM_ECC_HEARTBEAT_TIMEOUT_MS / 1000.0
         self._max_query_failures = envs.VLLM_ILU_HBM_ECC_MAX_QUERY_FAILURES
-        self._kmsg = bool(envs.VLLM_ILU_HBM_ECC_KMSG)
-        self._kill_process_group = bool(envs.VLLM_ILU_HBM_ECC_KILL_PROCESS_GROUP)
+        self._kmsg = envs.VLLM_ILU_HBM_ECC_KMSG
+        self._kill_process_group = envs.VLLM_ILU_HBM_ECC_KILL_PROCESS_GROUP
         if self._heartbeat_timeout <= self._poll_interval:
             raise WorkerHealthCheckError(
                 "VLLM_ILU_HBM_ECC_HEARTBEAT_TIMEOUT_MS must be greater than "

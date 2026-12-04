@@ -13,25 +13,15 @@ from contextlib import contextmanager
 import torch
 from vllm.logger import init_logger
 
+from vllm_iluvatar import envs as ilu_envs
+
 logger = init_logger("vllm.fp8_stage_prof")
 
-
-def _env_flag(name: str, default: str = "0") -> bool:
-    return os.environ.get(name, default).strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-ENABLED: bool = _env_flag("VLLM_FP8_STAGE_PROF")
-INTERVAL_S: float = float(os.environ.get("VLLM_FP8_STAGE_PROF_INTERVAL", "10"))
-OUTPUT_DIR: str = os.environ.get(
-    "VLLM_FP8_STAGE_PROF_DIR", "/workspace/scripts/logs/fp8_stage_prof"
-)
-STRICT: bool = ENABLED and _env_flag("VLLM_FP8_STAGE_PROF_STRICT")
+# Canonical VLLM_ILU_FP8_*; legacy OS names VLLM_FP8_* still work via envs.
+ENABLED: bool = ilu_envs.VLLM_ILU_FP8_STAGE_PROF
+INTERVAL_S: float = ilu_envs.VLLM_ILU_FP8_STAGE_PROF_INTERVAL
+OUTPUT_DIR: str = ilu_envs.VLLM_ILU_FP8_STAGE_PROF_DIR
+STRICT: bool = ENABLED and ilu_envs.VLLM_ILU_FP8_STAGE_PROF_STRICT
 
 _MAX_SAMPLES = 16384
 

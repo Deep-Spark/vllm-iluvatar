@@ -4,6 +4,7 @@ import os
 import torch
 from vllm.triton_utils import tl, triton
 
+# Upstream flash-linear-attention / vLLM knob (not an Iluvatar VLLM_ILU_* env).
 USE_DEFAULT_FLA_NORM = int(os.getenv("USE_DEFAULT_FLA_NORM", "0"))
 
 

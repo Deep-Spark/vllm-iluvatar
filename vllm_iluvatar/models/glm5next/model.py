@@ -792,7 +792,7 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         profile = envs.VLLM_ILU_GLM5_PROFILE
-        if profile is None:
+        if not profile:
             return self._forward_impl(
                 input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
             )

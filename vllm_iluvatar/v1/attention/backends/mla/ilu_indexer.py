@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -37,30 +36,54 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_iluvatar import envs as ilu_envs
+
 from .indexer_decode_metadata import build_indexer_decode_metadata
 
 
 def indexer_kv_dtype() -> str:
-    """Record the lightning indexer keeps its index keys in.
+    """Indexer KV dtype for V4.1 / DS4 (and non-GLM5Next callers).
 
-    ``VLLM_ILU_V41_INDEXER_KV_DTYPE`` (or legacy ``VLLM_ILU_DS4_INDEXER_KV_DTYPE``);
-    unset means ``fp8``. Read live so a test can point the process at another
-    record before the model is built.
+    Priority: ``VLLM_ILU_V41_INDEXER_KV_DTYPE`` → ``VLLM_ILU_DS4_INDEXER_KV_DTYPE``
+    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` (global override when set; primarily
+    the GLM5Next knob, but also honoured here) → ``fp8``. Prefer
+    ``indexer_kv_dtype_for_config`` when a ``VllmConfig`` is available so
+    GLM5Next uses its own defaults. Read live so tests can retarget before
+    the model is built.
     """
     dtype = (
-        (
-            os.environ.get("VLLM_ILU_V41_INDEXER_KV_DTYPE")
-            or os.environ.get("VLLM_ILU_DS4_INDEXER_KV_DTYPE")
-            or "fp8"
+        ilu_envs.VLLM_ILU_V41_INDEXER_KV_DTYPE
+        or ilu_envs.VLLM_ILU_DS4_INDEXER_KV_DTYPE
+        or (
+            ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
+            if ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
+            else ""
         )
-        .strip()
-        .lower()
+        or "fp8"
     )
     if dtype not in ("bf16", "fp8", "int8"):
         raise ValueError(
             f"VLLM_ILU_V41_INDEXER_KV_DTYPE must be bf16, fp8, or int8, got {dtype!r}"
         )
     return dtype
+
+
+def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
+    """Single resolver for live indexer layout and Mooncake store identity.
+
+    Uses ``architectures`` (same predicate as GLM5Next platform checks), not
+    ``model_type`` string prefixes, so composite / renamed configs stay aligned.
+    """
+    from vllm_iluvatar.models.glm5next.attention import (
+        is_glm5next_config,
+        resolve_glm5next_indexer_kv_dtype,
+    )
+
+    if is_glm5next_config(vllm_config):
+        return resolve_glm5next_indexer_kv_dtype(
+            getattr(vllm_config, "quant_config", None)
+        )
+    return indexer_kv_dtype()
 
 
 @triton.jit

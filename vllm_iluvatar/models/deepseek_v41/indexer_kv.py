@@ -7,16 +7,17 @@ PP forwarders receive storage; aliases of identical physical pages share it.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 import torch
+
+from vllm_iluvatar import envs
 
 SPLIT_INDEXER_FORMAT = "int8_indexer_split"
 
 
 def indexer_kv_layout() -> str:
-    layout = os.getenv("VLLM_ILU_DS41_INDEXER_KV_LAYOUT", "legacy")
+    layout = envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT
     if layout not in ("legacy", "split"):
         raise ValueError("Indexer KV layout must be 'legacy' or 'split'")
     if layout == "split":

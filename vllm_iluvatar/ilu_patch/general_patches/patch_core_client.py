@@ -146,7 +146,7 @@ def _apply() -> None:
     impl.get_late_interaction_engine_index = get_late_interaction_engine_index
 
     # Set env-gated class attribute.
-    use_exact = bool(getattr(envs, "VLLM_ILU_DP_LB_EXACT_INFLIGHT", False))
+    use_exact = envs.VLLM_ILU_DP_LB_EXACT_INFLIGHT
     DPLBAsyncMPClient._ilu_use_exact_inflight = use_exact  # type: ignore[attr-defined]
 
     DPLBAsyncMPClient.get_core_engine_for_request = (  # type: ignore[assignment]

@@ -46,9 +46,9 @@ layers 0-20:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
+from vllm import envs
 from vllm.distributed.utils import get_pp_indices
 
 
@@ -175,7 +175,7 @@ def build_rank_plan(
         from vllm_iluvatar.v1.worker.prefill_state.configuration import pipeline_bounds
 
         cuts = pipeline_bounds(
-            num_layers, world, last_layer, os.getenv("VLLM_PP_LAYER_PARTITION")
+            num_layers, world, last_layer, envs.VLLM_PP_LAYER_PARTITION
         )
     else:
         cuts = tuple(get_pp_indices(num_layers, r, world) for r in range(world))

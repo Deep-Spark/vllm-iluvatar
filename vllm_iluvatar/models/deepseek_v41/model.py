@@ -46,6 +46,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     producer_kv_only_layer,
     producer_last_layer,
 )
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     clear_activation_prequant,
     register_activation_prequant,
@@ -307,6 +308,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
     """Independent V4.1 decoder layer with optional Engram write."""
 
     _fuse_attn_allreduce_post = False
+    _fuse_ffn_post_pre = False
 
     def __init__(
         self,
@@ -377,6 +379,25 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # Set by IluDeepseekV41Model for the engram layers only.
         self.engram: IluEngram | None = None
         self._hc_fn_io_cache: dict[str, torch.Tensor] = {}
+        self._fuse_ffn_post_pre = (
+            tp_size == 1
+            and is_ivcore30()
+            and self.hidden_size == 5120
+            and self.hc_mult == 4
+            and self.hc_sinkhorn_iters == 20
+            and self.hc_eps == 1e-6
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and vllm_config.model_config.quantization == "deepseek_v41_fp8"
+            and envs.VLLM_ILU_V41_MHC_FUSE_REDUCTIONS
+            and hasattr(torch.ops._ixformer_C, "mhc_post_pre_bf16")
+        )
+
+    def _hc_weights(self, name, weights, dtype):
+        cached = self._hc_fn_io_cache.get(name)
+        if cached is None or cached.dtype != dtype:
+            cached = weights.to(dtype).contiguous()
+            self._hc_fn_io_cache[name] = cached
+        return cached
 
     def _hc_pre_mixes(
         self,
@@ -398,10 +419,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
-        cached = self._hc_fn_io_cache.get(name)
-        if cached is None or cached.dtype != x.dtype:
-            cached = hc_fn.to(x.dtype).contiguous()
-            self._hc_fn_io_cache[name] = cached
+        cached = self._hc_weights(name, hc_fn, x.dtype)
         can_fold = norm is not None and sqrsum is not None and not want_int8
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
@@ -531,6 +549,28 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     self.attn(positions[:valid_prefix], h[:valid_prefix], None)
                 )
             h[valid_prefix:].zero_()
+        if (
+            self._fuse_ffn_post_pre
+            and valid_prefix is None
+            and ffn_rows is None
+            and 96 <= h.shape[0] <= 128
+            and not getattr(self.ffn, "reuse_norm_quant", False)
+        ):
+            residual, post, comb, hidden, pre = mhc.ffn_post_pre(
+                h,
+                residual,
+                attn_post,
+                attn_comb,
+                attn_pre,
+                self._hc_weights("ffn", self.hc_ffn_fn, h.dtype),
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.ffn_norm.weight,
+                self.rms_norm_eps,
+            )
+            logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
+            return self.ffn(hidden, input_ids), residual, post, comb, pre
+
         if self._fuse_attn_allreduce_post:
             residual, attn_sqrsum = mhc.allreduce_hc_post(
                 h,

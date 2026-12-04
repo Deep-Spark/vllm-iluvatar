@@ -30,12 +30,20 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+import vllm.envs as envs
+from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41ModelState,
+    ReplayAttnMetadata,
+)
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.states import RequestState
 
 # The kwarg the model reads when ``input_ids`` has been blanked. Not named
 # ``input_ids``: the runner overwrites that key right after the merge.
+logger = init_logger(__name__)
+
 RAW_INPUT_IDS_KWARG = "raw_input_ids"
 
 
@@ -47,6 +55,13 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
     def configure_prefix_reuse(self, runner):
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
 
+        if (
+            envs.VLLM_ILU_V41_TARGET_VOCAB_GREEDY
+            and not envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE
+        ):
+            from .target_vocab import install_target_vocab
+
+            install_target_vocab(runner)
         if not enabled(runner.vllm_config):
             return None
         from .model import IluDeepseekV41Model
@@ -90,9 +105,121 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
     ):
         if self.prefix_state is not None:
             self.prefix_state.prepare_attn(input_batch, block_tables, slot_mappings)
-        return super().prepare_attn(
+        if (
+            self.prefix_state is not None
+            or cudagraph_mode != CUDAGraphMode.FULL
+            or not envs.VLLM_ILU_V41_GROUPED_SWA
+        ):
+            return super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                *args,
+                **kwargs,
+            )
+        return self._prepare_grouped_swa(
             input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
         )
+
+    def _prepare_grouped_swa(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
+        prepare = super().prepare_attn
+
+        def build(attn_groups, **_):
+            return prepare(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
+
+        n, t = input_batch.num_reqs, input_batch.num_tokens
+        if (
+            for_capture
+            or ubatch_idx
+            or n != input_batch.num_reqs_after_padding
+            or t != input_batch.num_tokens_after_padding
+            or not n
+            or not t
+            or input_batch.is_prefilling_np.any()
+            or model_specific_attn_metadata is not None
+            or self._replay is None
+            or (
+                self.supports_mm_inputs
+                and self.encoder_cache is not None
+                and self.model_config.is_mm_prefix_lm
+            )
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return build(attn_groups)
+        from .grouped_swa import DecodeGroups, eligible_inputs
+        from .sparse_mla import (
+            IluDeepseekSparseSWAFlashMLAMetadataBuilder,
+            IluDeepseekV41SparseSWAMetadataBuilder,
+        )
+
+        # The inherited V4.1 state writes replay starts into this stable buffer.
+        # Always let it prepare the live anchor and handle prefix reuse itself.
+        replay = ReplayAttnMetadata(self._replay_start[:n]) if self._replay[0] else None
+        query_len = input_batch.max_query_len
+        if query_len is None:
+            query_len = input_batch.num_scheduled_tokens.max().item()
+        frame = dict(
+            num_reqs=n,
+            num_tokens=t,
+            max_query_len=query_len,
+            query_start_loc_cpu=torch.from_numpy(
+                input_batch.query_start_loc_np[: n + 1]
+            ),
+            query_start_loc_gpu=input_batch.query_start_loc[: n + 1],
+            seq_lens=input_batch.seq_lens,
+            slot_mappings=slot_mappings,
+            block_tables=block_tables,
+            attn_groups=attn_groups,
+            kv_cache_config=kv_cache_config,
+            model_specific_attn_metadata=replay,
+            fast_prefill=input_batch.fast_prefill,
+            rswa_prefix_lens=input_batch.prompt_lens,
+            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+            dcp_local_seq_lens_cpu_upper_bound=input_batch.dcp_local_seq_lens_cpu_upper_bound,
+        )
+        if not eligible_inputs(frame, ReplayAttnMetadata):
+            return build(attn_groups)
+        groups = getattr(self, "_grouped_swa", None)
+        if (
+            groups is None
+            or groups.groups is not attn_groups
+            or groups.topology != groups.group_signature(attn_groups)
+        ):
+            types = (
+                IluDeepseekSparseSWAFlashMLAMetadataBuilder,
+                IluDeepseekV41SparseSWAMetadataBuilder,
+            )
+            self._grouped_swa = groups = DecodeGroups(
+                attn_groups,
+                types,
+                single_member_only=True,
+                on_first_replay=lambda: logger.info(
+                    "V4.1 native batched SWA metadata replay active"
+                ),
+            )
+        return groups.run(build, frame)
 
     _dummy_input_ids: torch.Tensor | None = None
 

@@ -201,3 +201,86 @@ def test_add_bias_argmax_on_strided_logits(monkeypatch, rows, dtype):
     actual = impl.add_bias_vocab_parallel_argmax(base, bias, 32768, 1)
     expected = (base + bias)[:, :-1].argmax(-1) + 32768
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize("requests", (1, 4))
+def test_bounded_greedy_uses_full_tp1_vocabulary_at_low_concurrency(
+    monkeypatch, requests
+):
+    monkeypatch.setattr(impl, "cuda_arch", "ivcore30")
+    vocab, steps = 64, 5
+    generator = torch.Generator().manual_seed(27)
+    logits = torch.randn(requests, steps, vocab, generator=generator).bfloat16()
+    bias = torch.randn(vocab, vocab, generator=generator).bfloat16()
+    anchors = torch.arange(requests)
+    expected = []
+    previous = anchors
+    for index in range(steps):
+        previous = (logits[:, index] + bias[previous]).argmax(-1)
+        expected.append(previous)
+    expected = torch.stack(expected, dim=1)
+
+    def bounded(scores, ids):
+        torch.testing.assert_close(scores, logits)
+        assert torch.equal(ids, anchors)
+        return expected
+
+    model = SimpleNamespace(
+        prefer_full_gather_for_small_batches=True,
+        _greedy_markov_weight=True,
+        _greedy_bounds=True,
+        compute_draft_logits_local=lambda _: logits.flatten(0, 1),
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_bias_local=lambda _: pytest.fail("unexpected full projection"),
+        bounded_greedy_ids=bounded,
+    )
+    owner = SimpleNamespace(
+        model=model,
+        _draft_topk=None,
+        _d2t_scatter_index=None,
+        use_local_argmax_reduction=True,
+        use_confidence_head=False,
+        draft_logits=None,
+        draft_tokens=torch.full_like(expected, -1),
+        input_buffers=SimpleNamespace(input_ids=anchors),
+        sample_indices=torch.arange(requests * steps),
+        _anchor_idx=anchors,
+        num_speculative_steps=steps,
+        vocab_size=vocab,
+    )
+    impl.sample_sequential(owner, requests, logits.flatten(0, 1))
+    assert torch.equal(owner.draft_tokens, expected)
+
+
+def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(impl, "_can_use_fused_markov", lambda owner: False)
+
+    class DSparkSpeculator:
+        pass
+
+    owner = DSparkSpeculator()
+    owner.speculative_config = SimpleNamespace(enforce_eager=True)
+    owner.draft_model_config = SimpleNamespace(get_hidden_size=lambda: 4)
+    owner.max_num_tokens, owner.num_query_per_req = 12, 6
+    owner.device, owner.dtype = "cpu", torch.bfloat16
+    events = []
+    manager = SimpleNamespace(
+        capture=lambda: events.append(("capture", owner._ilu_capturing_backbone_cg)),
+        run_fullgraph=lambda desc: events.append(("replay", desc.num_tokens)),
+    )
+
+    def init(obj, mode):
+        assert mode == CUDAGraphMode.FULL
+        obj.query_cudagraph_manager = manager
+
+    owner._sample_sequential = lambda n, h: events.append(("sample", n, h.shape))
+    impl.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
+    manager.capture()
+    assert not owner._ilu_capturing_backbone_cg
+    owner._ilu_current_num_reqs = 1
+    manager.run_fullgraph(SimpleNamespace(num_tokens=12))
+    assert events == [("capture", True), ("replay", 12), ("sample", 1, (12, 4))]

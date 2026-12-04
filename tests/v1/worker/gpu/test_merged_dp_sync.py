@@ -16,7 +16,17 @@ from vllm_iluvatar.v1.worker.gpu import merged_dp_sync as merged
 
 @pytest.mark.parametrize(
     "scenario",
-    ["decode", "mixed_vote", "mixed_query", "eager", "empty", "skip", "varlen"],
+    [
+        "decode",
+        "mixed_vote",
+        "mixed_query",
+        "eager",
+        "empty",
+        "skip",
+        "varlen",
+        "sharded",
+        "one_shard",
+    ],
 )
 @pytest.mark.parametrize("rank", [0, 1])
 def test_agreement_matches_upstream(monkeypatch, scenario, rank):
@@ -45,12 +55,19 @@ def test_agreement_matches_upstream(monkeypatch, scenario, rank):
         data[0] = 0
     if scenario == "varlen":
         data[3] = torch.tensor([6, 8])
+    votes = {"sharded": (6, 12), "one_shard": (0, 12), "skip": (6, 12)}.get(scenario)
+    state = SimpleNamespace(vote=votes[rank], capacity_now=24) if votes else None
+    monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: state))
+    packed = data.clone()
+    if votes:
+        packed[6] |= torch.tensor(votes, dtype=packed.dtype) << 1
     calls = []
 
     def reduce(tensor, group):
         calls.append(tuple(tensor.shape))
-        assert torch.equal(tensor[:, rank], data[: len(tensor), rank])
-        tensor.copy_(data[: len(tensor)])
+        expected_data = packed if len(tensor) == len(data) else data[:6]
+        assert torch.equal(tensor[:, rank], expected_data[:, rank])
+        tensor.copy_(expected_data)
 
     original = dp_utils._ORIGINAL_SYNC or upstream.sync_cudagraph_and_dp_padding
     monkeypatch.setattr(merged.dist, "all_reduce", reduce)
@@ -101,6 +118,9 @@ def test_agreement_matches_upstream(monkeypatch, scenario, rank):
     expected = (
         bool(data[6, rank]) if scenario == "skip" else bool(torch.all(data[6] == 1))
     )
+    if state is not None:
+        assert state.vote == 0
+        assert state.capacity_now == (12 if scenario == "sharded" else 0)
     assert get_last_all_ranks_decode_only() == expected
     assert calls == ([] if scenario == "skip" else [(6, 2), (8, 2)])
 
@@ -111,7 +131,12 @@ def test_all_idle_dummy_short_circuits_to_zero_tokens(monkeypatch):
         was_idle_dummy_short_circuited,
     )
 
+    state = SimpleNamespace(vote=6, capacity_now=24)
+    monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: state))
+
     def reduce(tensor, group):
+        # An idle rank must not advertise a stale target vocabulary vote.
+        assert tensor[6, 1].item() == 1
         # Simulate both DP ranks being in runtime idle_dummy_batch_scope.
         tensor[:, 0] = tensor[:, 1]
 
@@ -137,6 +162,7 @@ def test_all_idle_dummy_short_circuits_to_zero_tokens(monkeypatch):
         assert was_idle_dummy_short_circuited() is True
     assert desc == Desc(cg_mode=Mode.NONE, num_tokens=0, num_reqs=0)
     assert sync is None
+    assert state.vote == state.capacity_now == 0
     assert get_last_all_ranks_decode_only() is False
 
 

@@ -635,6 +635,9 @@ class IluMoERunner(MoERunner):
             clear_activation_prequant,
             register_activation_prequant,
         )
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fp8_packed_dispatch import (
+            apply_packed_fp8_experts,
+        )
 
         assert self.gate is not None
         hidden_size = int(hidden_states.shape[1])
@@ -693,20 +696,8 @@ class IluMoERunner(MoERunner):
             # Keep q_sh/s_sh alive across the aux-stream join above.
             del q_sh, s_sh
 
-            topk_weights, topk_ids = ixfops.moe_ep_unpack_fp8_routed_meta(
-                gathered_pack, hidden_size, top_k
-            )
-            packed_arg = (
-                gathered_pack.view(torch.float8_e4m3fn),
-                hidden_size,
-                compute_dtype,
-            )
-            fused_out = self.routed_experts.forward_modular(
-                x=packed_arg,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None,
-                shared_experts_input=None,
+            fused_out = apply_packed_fp8_experts(
+                self.routed_experts, gathered_pack, hidden_size, top_k, compute_dtype
             )
             logger.info_once(
                 "MoERunner phase=decode, decode_packed_fp8=True, shared_overlap=%s",

@@ -341,6 +341,11 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
+    VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
+    VLLM_ILU_V41_DRAFT_CONTEXT_KV: bool = False
+    VLLM_ILU_V41_DECODE_FMHADSA: bool = False
+    VLLM_ILU_V41_GROUPED_SWA: bool = False
+    VLLM_ILU_V41_TARGET_VOCAB_GREEDY: bool = False
     VLLM_ILU_V41_PACKED_FP8_DISPATCH: bool = False
     VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT: bool = False
     VLLM_ILU_V41_PACKED_INT8_DISPATCH: bool = False
@@ -508,6 +513,17 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     # DeepSeek-V4.1 optimization switches. Keep these in the same reader
     # registry as the other Iluvatar switches so both canonical and legacy
     # names are recognized and values are read at use time.
+    "VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS": _ilu_bool_reader(
+        "VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", "0"
+    ),
+    "VLLM_ILU_V41_DRAFT_CONTEXT_KV": _ilu_bool_reader(
+        "VLLM_ILU_V41_DRAFT_CONTEXT_KV", "0"
+    ),
+    "VLLM_ILU_V41_DECODE_FMHADSA": _ilu_bool_reader("VLLM_ILU_V41_DECODE_FMHADSA", "0"),
+    "VLLM_ILU_V41_GROUPED_SWA": _ilu_bool_reader("VLLM_ILU_V41_GROUPED_SWA", "0"),
+    "VLLM_ILU_V41_TARGET_VOCAB_GREEDY": _ilu_bool_reader(
+        "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", "0"
+    ),
     "VLLM_ILU_V41_PACKED_FP8_DISPATCH": _ilu_bool_reader(
         "VLLM_ILU_V41_PACKED_FP8_DISPATCH", "0"
     ),
@@ -937,6 +953,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": lambda: os.environ.get(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", ""
     ),
+    "VLLM_ILU_DSPARK_FUSED_MARKOV": _bool_reader("VLLM_ILU_DSPARK_FUSED_MARKOV", "1"),
+    "VLLM_ILU_DSPARK_BACKBONE_CG": _bool_reader("VLLM_ILU_DSPARK_BACKBONE_CG", "1"),
     # Optional override for MessageQueue max_chunks (see patch_message_queue).
     # Empty / unset → auto: broadcast max(10, 2*n_reader+8), response max 48.
     "VLLM_ILU_MQ_MAX_CHUNKS": lambda: os.environ.get("VLLM_ILU_MQ_MAX_CHUNKS", ""),
@@ -1000,8 +1018,6 @@ _ILU_GUARD_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_TOP_P_BF16_SORT": _bool_reader("VLLM_ILU_TOP_P_BF16_SORT", "1"),
     "VLLM_ILU_TOP_P_BF16_HIST": _bool_reader("VLLM_ILU_TOP_P_BF16_HIST", "0"),
     "VLLM_ILU_PD_PREFILL_KV_ONLY": _bool_reader("VLLM_ILU_PD_PREFILL_KV_ONLY", "1"),
-    "VLLM_ILU_DSPARK_FUSED_MARKOV": _bool_reader("VLLM_ILU_DSPARK_FUSED_MARKOV", "1"),
-    "VLLM_ILU_DSPARK_BACKBONE_CG": _bool_reader("VLLM_ILU_DSPARK_BACKBONE_CG", "1"),
     "VLLM_ILU_MERGE_DP_SYNC": _bool_reader("VLLM_ILU_MERGE_DP_SYNC", "1"),
     "VLLM_ILU_PATCH_CHECK_SIGNATURE": _bool_reader(
         "VLLM_ILU_PATCH_CHECK_SIGNATURE", "1"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in DSV4.1 TP2/DP4 decode dispatch with one packed FP8 AllGather."""
+"""DeepSeek V4.1 decode dispatch with one packed FP8 AllGather."""
 
 import ixformer.distributed as ixfd
 import ixformer.inference.functions as ops
@@ -211,39 +211,65 @@ def expand_prequantized_input(quantized_input, input_scales, mapping, topk):
     return output, output_scales
 
 
+def apply_packed_fp8_experts(layer, packet, hidden_size, top_k, compute_dtype):
+    """Apply the modular experts to a gathered packet with an inline FP32 scale."""
+    weights, ids = ops.moe_ep_unpack_fp8_routed_meta(packet, hidden_size, top_k)
+    return layer.forward_modular(
+        x=(packet.view(torch.float8_e4m3fn), hidden_size, compute_dtype),
+        topk_weights=weights,
+        topk_ids=ids,
+        shared_experts=None,
+        shared_experts_input=None,
+    )
+
+
 def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     runner = owner.experts
     layer = runner.routed_experts
-    communicator = group.device_communicator
     # Every collective decision uses replicated configuration/global DP state.
     if not (
         type(owner).__module__ == "vllm_iluvatar.models.deepseek_v41.model"
-        and type(runner._quant_method).__name__ == "IluMxfp4MoEMethod"
         and ctx.dp_metadata is not None
         and ctx.dp_metadata.all_ranks_decode_only
+        and not getattr(ctx, "_ilu_is_padding_gathered", False)
         and not runner.moe_config.is_sequence_parallel
-        and get_tensor_model_parallel_world_size() == 2
-        and len(sizes) == 4
-        and all(n == sizes[0] for n in sizes)
-        and 24 <= sizes[0] <= 96
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.shape[1] == _HIDDEN_SIZE
-        and getattr(runner.moe_config, "experts_per_token", 0) == _TOP_K
-        and layer.w13_weight.dtype == torch.uint8
         and getattr(layer, "w13_bias", None) is None
         and getattr(layer, "w2_bias", None) is None
-        and communicator is not None
-        and communicator.ixfd_group is not None
-        and not getattr(ctx, "_ilu_is_padding_gathered", False)
+        and sizes
+        and all(n == sizes[0] for n in sizes)
+    ):
+        return None
+    tp_size = get_tensor_model_parallel_world_size()
+    quant = runner._quant_method
+    top_k = getattr(runner.moe_config, "experts_per_token", 0)
+    if len(sizes) == 8:
+        if not (
+            tp_size == 1
+            and group.world_size == 8
+            and 0 < sizes[0] <= 256
+            and top_k in (3, 6)
+            and getattr(quant, "ilu_compute_backend", None) == "ixmm_fp4fp8"
+            and not runner.moe_config.moe_parallel_config.enable_eplb
+            and hasattr(ops, "moe_ep_pack_fp8_routed")
+            and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
+        ):
+            return None
+    elif not (
+        len(sizes) == 4
+        and tp_size == 2
+        and 24 <= sizes[0] <= 96
+        and top_k == _TOP_K
+        and type(quant).__name__ == "IluMxfp4MoEMethod"
+        and layer.w13_weight.dtype == torch.uint8
+        and group.device_communicator is not None
+        and group.device_communicator.ixfd_group is not None
     ):
         return None
     # A rank-local stride must not choose a different collective from peers.
     # Normalize locally instead of taking a rank-local BF16 fallback.
     hidden_states = hidden_states.contiguous()
-    from .ilu_mxfp4_fused_moe import _ilu_mxfp4_fused_experts_ixformer
-
-    local_tokens = hidden_states.shape[0]
-    total_tokens = sum(sizes)
     gate = runner.gate if runner.gate is not None else owner.gate
     logits, _ = gate(hidden_states)
     # Keep the local padding mask and local hash/vision token IDs here.
@@ -255,6 +281,20 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     )
     local_expert_indices = local_expert_indices.to(torch.int32).contiguous()
     local_weights = local_weights.float().contiguous()
+    if tp_size == 1:
+        packet, _, _ = ops.moe_ep_pack_fp8_routed(
+            hidden_states, local_weights, local_expert_indices
+        )
+        gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
+        logger.info_once("V4.1 DP8 packed FP8 dispatch active")
+        return apply_packed_fp8_experts(
+            layer, gathered, _HIDDEN_SIZE, top_k, hidden_states.dtype
+        )
+
+    from .ilu_mxfp4_fused_moe import _ilu_mxfp4_fused_experts_ixformer
+
+    local_tokens = hidden_states.shape[0]
+    total_tokens = sum(sizes)
     packet = torch.empty(
         (local_tokens, _PACKET_BYTES), device=hidden_states.device, dtype=torch.uint8
     )
@@ -292,7 +332,7 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
             1024,
         )
     ixfd.all_gather_into_tensor(
-        gathered, packet, group=communicator.ixfd_group, async_op=True
+        gathered, packet, group=group.device_communicator.ixfd_group, async_op=True
     )
     full_scales = torch.empty(
         total_tokens, device=hidden_states.device, dtype=torch.float32

@@ -144,6 +144,14 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
     )
     assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
 
+    runner.model.logits_processor.org_vocab_size = 240
+    batch.logits_indices = torch.zeros(64, dtype=torch.int32, device=device)
+    assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
+    batch.logits_indices = torch.zeros(65, dtype=torch.int32, device=device)
+    assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
+    runner.model.logits_processor.org_vocab_size = 256
+    assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
+
     class CustomLogitsProcessor(IluLogitsProcessor):
         pass
 

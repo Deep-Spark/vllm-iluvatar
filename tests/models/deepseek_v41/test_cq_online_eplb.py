@@ -513,7 +513,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
     fake_eplb.init_eplb_buffers = _fake_init
     fake_eplb.on_eplb_replay = lambda t_rows, d_rows=0: calls.append((t_rows, d_rows))
     fake_ep_p2p = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.ep_p2p")
-    fake_ep_p2p._STATES = {(16, 24, 6): object(), (16, 8, 3): object()}
+    fake_ep_p2p.cached_context = lambda group, experts, k: (experts, k) in {(24, 6), (8, 3)} or None
     import vllm_iluvatar.models.deepseek_v41.perf as perf_pkg
     from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
 

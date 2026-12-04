@@ -38,6 +38,8 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
 from . import mhc
 from .model import IluDeepseekV41DecoderLayer
 
@@ -195,6 +197,19 @@ class IluDSparkV41Model(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mappings: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
+        from vllm import envs
+
+        grouped = (
+            envs.VLLM_ILU_V41_DRAFT_CONTEXT_KV
+            and len(self.layers) <= 8
+            and is_ivcore30()
+        )
+        if grouped:
+            from vllm_iluvatar.model_executor.kernels.attention.dsa import (
+                draft_context_kv,
+            )
+
+        pending = []
         # Context projection uses the same combined target states in all layers.
         quant_x: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
         for i, layer in enumerate(self.layers):
@@ -262,7 +277,28 @@ class IluDSparkV41Model(nn.Module):
                     attn.kv_norm.weight,
                     attn.eps,
                 )
+            if grouped and attn.kv_cache_dtype == "fp8_e4m3":
+                cache = attn.swa_cache_layer.kv_cache
+                if cache.dtype == torch.uint8:
+                    cache = cache.view(torch.float8_e4m3fn)
+                if draft_context_kv.supported(
+                    kv,
+                    cache,
+                    slot_mapping,
+                    context_positions,
+                    attn.cos_sin,
+                    attn.kv_scale,
+                ):
+                    pending.append(
+                        (kv, cache, slot_mapping, attn.cos_sin, attn.kv_scale)
+                    )
+                    continue
             _insert_context_kv(attn, kv, context_positions, slot_mapping)
+        if pending:
+            logger.info_once(
+                "Using grouped DSpark FP8 context KV insertion.", scope="process"
+            )
+            draft_context_kv.store_context(pending, context_positions)
 
     def forward(
         self,
@@ -380,6 +416,7 @@ class IluDSparkV41DraftModel(nn.Module):
             prefix=maybe_prefix(prefix, "lm_head"),
             owns_weight=self.has_own_lm_head,
         )
+        self.register_buffer("_greedy_markov_weight", None, persistent=False)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -438,6 +475,84 @@ class IluDSparkV41DraftModel(nn.Module):
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids
+
+    def prepare_greedy_markov(self) -> None:
+        """Pack the replicated, unquantized BF16 transition head once after loading."""
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            UnquantizedEmbeddingMethod,
+        )
+
+        head = self.model.markov_head.markov_w2
+        weight = getattr(head, "weight", None)
+        table = self.model.markov_head.markov_w1.weight
+        if (
+            not hasattr(torch.ops._ixformer_C, "markov_greedy_bf16")
+            or get_tensor_model_parallel_world_size() != 1
+            or self.get_draft_vocab_shard() != (0, 0)
+            or self.logits_processor.soft_cap is not None
+            or self.logits_processor.scale != 1
+            or self.logits_processor.head_dtype not in (None, torch.bfloat16)
+            or not isinstance(
+                head.quant_method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)
+            )
+            or weight is None
+            or weight.dtype != torch.bfloat16
+            or not weight.is_cuda
+            or weight.shape != table.shape
+            or weight.shape != (self.config.vocab_size, 256)
+            or weight.shape[0] % 64
+            or table.device != weight.device
+            or table.dtype != torch.bfloat16
+            or not table.is_contiguous()
+        ):
+            return
+        from ixformer.inference.functions.models.deepseek_v41.dspark.float.markov import (
+            pack_markov_projection,
+        )
+
+        self._greedy_markov_weight = pack_markov_projection(weight.detach())
+
+    def prepare_greedy_bounds(self) -> None:
+        from ixformer.inference.functions.models.deepseek_v41.dspark.float.markov import (
+            prepare_markov_bounds,
+        )
+
+        markov = self.model.markov_head
+        self._greedy_bounds = prepare_markov_bounds(
+            markov.markov_w1.weight, markov.markov_w2.weight
+        )
+
+    def bounded_greedy_ids(
+        self, base: torch.Tensor, previous: torch.Tensor
+    ) -> torch.Tensor:
+        from ixformer.inference.functions.models.deepseek_v41.dspark.float.markov import (
+            bounded_markov_bf16,
+        )
+
+        markov = self.model.markov_head
+        return bounded_markov_bf16(
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            self._greedy_markov_weight,
+            base,
+            previous,
+            self._greedy_bounds,
+        )
+
+    def greedy_markov_ids(
+        self, base: torch.Tensor, previous: torch.Tensor
+    ) -> torch.Tensor:
+        from ixformer.inference.functions.models.deepseek_v41.dspark.float.markov import (
+            markov_greedy_bf16,
+        )
+
+        return markov_greedy_bf16(
+            self.model.markov_head.markov_w1.weight,
+            self._greedy_markov_weight,
+            base,
+            previous,
+        )
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)
@@ -511,6 +626,7 @@ class IluDSparkV41DraftModel(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load only the three MTP stages; target embedding/head are shared."""
+        self._greedy_markov_weight = None
         stacked_params_mapping = [
             ("gate_up_proj", "w1", 0),
             ("gate_up_proj", "w3", 1),

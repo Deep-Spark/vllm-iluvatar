@@ -95,3 +95,25 @@ def test_dsv41_perf_requires_ivcore30(ilu_envs, monkeypatch, architecture, reque
     expected = requested and architecture == "ivcore30"
     assert community_envs.VLLM_ILU_DSV41_PERF is expected
     assert ilu_envs.VLLM_ILU_DSV41_PERF is expected
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "DRAFT_MARKOV_BOUNDS",
+        "DRAFT_CONTEXT_KV",
+        "DECODE_FMHADSA",
+        "GROUPED_SWA",
+        "TARGET_VOCAB_GREEDY",
+    ],
+)
+def test_v41_native_decode_switches_honor_legacy_names(ilu_envs, monkeypatch, suffix):
+    name, legacy = f"VLLM_ILU_V41_{suffix}", f"VLLM_V41_{suffix}"
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(legacy, raising=False)
+    ilu_envs.apply()
+    assert getattr(community_envs, name) is False
+    monkeypatch.setenv(legacy, "1")
+    assert getattr(community_envs, name) is True
+    monkeypatch.setenv(name, "0")
+    assert getattr(community_envs, name) is False

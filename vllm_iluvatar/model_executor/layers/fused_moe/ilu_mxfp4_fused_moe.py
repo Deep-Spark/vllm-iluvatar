@@ -368,6 +368,7 @@ def _ilu_mxfp4_fused_experts_ixformer(
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
     skip_moe_sort: bool = False,
+    quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """The ixformer pipeline.
 
@@ -493,12 +494,19 @@ def _ilu_mxfp4_fused_experts_ixformer(
     # --- 2) Expand + per-token E4M3 -------------------------------------
     prequant = (
         _lookup_activation_prequant(hidden_states)
-        if expert_map is None
+        if quantized_input is None
+        and expert_map is None
         and envs.VLLM_ILU_MXFP4_MOE_PREQUANT
         and hasattr(ixfops, "moe_expand_input_ep")
         else None
     )
-    if prequant is not None:
+    if quantized_input is not None:
+        from .ilu_fp8_packed_dispatch import expand_prequantized_input
+
+        a1_fp8, a1_scale = expand_prequantized_input(
+            *quantized_input, dst_to_src, top_k
+        )
+    elif prequant is not None:
         q_fp8, q_scale = prequant
         a1_fp8_i8 = torch.empty((M, H), dtype=torch.int8, device=hidden_states.device)
         a1_scale = torch.empty((M,), dtype=torch.float32, device=hidden_states.device)

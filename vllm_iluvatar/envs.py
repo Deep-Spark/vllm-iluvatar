@@ -484,6 +484,11 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
+    VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
+    VLLM_ILU_V41_DRAFT_CONTEXT_KV: bool = False
+    VLLM_ILU_V41_DECODE_FMHADSA: bool = False
+    VLLM_ILU_V41_GROUPED_SWA: bool = False
+    VLLM_ILU_V41_TARGET_VOCAB_GREEDY: bool = False
     VLLM_ILU_V41_PACKED_FP8_DISPATCH: bool = False
     VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT: bool = False
     VLLM_ILU_V41_PACKED_INT8_DISPATCH: bool = False
@@ -760,6 +765,21 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     # DeepSeek-V4.1 optimization switches. Keep these in the same reader
     # registry as the other Iluvatar switches so both canonical and legacy
     # names are recognized and values are read at use time.
+    "VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS": _bool_reader(
+        "VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_DRAFT_CONTEXT_KV": _bool_reader(
+        "VLLM_ILU_V41_DRAFT_CONTEXT_KV", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_DECODE_FMHADSA": _bool_reader(
+        "VLLM_ILU_V41_DECODE_FMHADSA", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_GROUPED_SWA": _bool_reader(
+        "VLLM_ILU_V41_GROUPED_SWA", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_TARGET_VOCAB_GREEDY": _bool_reader(
+        "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", "0", legacy=True
+    ),
     "VLLM_ILU_V41_PACKED_FP8_DISPATCH": _bool_reader(
         "VLLM_ILU_V41_PACKED_FP8_DISPATCH", "0", legacy=True
     ),

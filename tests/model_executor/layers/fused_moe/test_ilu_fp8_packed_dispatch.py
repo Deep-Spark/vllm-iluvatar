@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression coverage for the packed FP8 activation and routing layout."""
 
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 import triton
@@ -40,6 +44,68 @@ def test_switches_are_runtime_readers_with_legacy_precedence(name, monkeypatch):
     assert getattr(envs, legacy) is False
     monkeypatch.setenv(name, "1")
     assert getattr(envs, name) is True
+
+
+@pytest.mark.parametrize(("route", "top_k"), [("plain", 3), ("hash", 6), ("vision", 6)])
+def test_dp8_routes_before_gather_and_consumes_mainline_packet(
+    monkeypatch, route, top_k
+):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fp8_packed_dispatch as packed,
+    )
+    from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41MoE
+
+    owner = IluDeepseekV41MoE.__new__(IluDeepseekV41MoE)
+    torch.nn.Module.__init__(owner)
+    layer = SimpleNamespace(forward_modular=Mock())
+    router = SimpleNamespace(
+        _hash_indices_table=True if route == "hash" else None,
+        bias_vl=True if route == "vision" else None,
+        select_experts=Mock(),
+    )
+    owner.experts = SimpleNamespace(
+        routed_experts=layer,
+        router=router,
+        gate=lambda x: (x, None),
+        _quant_method=SimpleNamespace(ilu_compute_backend="ixmm_fp4fp8"),
+        moe_config=SimpleNamespace(
+            experts_per_token=top_k,
+            is_sequence_parallel=False,
+            moe_parallel_config=SimpleNamespace(enable_eplb=False),
+        ),
+    )
+    ctx = SimpleNamespace(dp_metadata=SimpleNamespace(all_ranks_decode_only=True))
+    group = SimpleNamespace(
+        world_size=8, all_gatherv=Mock(side_effect=lambda x, **kw: x.repeat(8, 1))
+    )
+    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: 1)
+    for name in ("moe_ep_pack_fp8_routed", "moe_ep_unpack_fp8_routed_meta"):
+        op = getattr(packed.ops, name)
+        monkeypatch.setattr(packed.ops, name, partial(op, backend="torch"))
+
+    x = torch.ones((2, HIDDEN_SIZE), dtype=torch.bfloat16)
+    tokens = torch.tensor([17, 31], dtype=torch.int32)
+    ids = tokens[:, None] + torch.arange(top_k, dtype=torch.int32)
+    weights = torch.arange(2 * top_k, dtype=torch.float32).view_as(ids)
+    router.select_experts.return_value = weights, ids
+    # A ragged step must fall back on all ranks before any collective or routing.
+    assert (
+        packed.maybe_packed_experts(owner, x, tokens, ctx, group, [1] + [2] * 7) is None
+    )
+    router.select_experts.assert_not_called()
+    group.all_gatherv.assert_not_called()
+    result = packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * 8)
+    assert result is layer.forward_modular.return_value
+    assert router.select_experts.call_args.kwargs["input_ids"] is (
+        None if route == "plain" else tokens
+    )
+    assert group.all_gatherv.call_args.kwargs == {"dim": 0, "sizes": [2] * 8}
+    args = layer.forward_modular.call_args.kwargs
+    rows, offset, dtype = args["x"]
+    assert offset == HIDDEN_SIZE and dtype == x.dtype
+    assert rows.shape[0] == 16 and rows.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(args["topk_ids"], ids.repeat(8, 1))
+    torch.testing.assert_close(args["topk_weights"], weights.repeat(8, 1))
 
 
 def routing(rows):

@@ -761,8 +761,10 @@ def test_ixmm_uses_parameterized_fused_packed_swiglu_quant(
     fake_ixfops.fp8_per_token_dynamic_scaled.assert_not_called()
 
 
-@pytest.mark.parametrize("skip_sort", [False, True])
-def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort):
+@pytest.mark.parametrize(
+    "skip_sort, packed", [(False, False), (True, False), (False, True)]
+)
+def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort, packed):
     """w13 keeps its K while w2 and the SwiGLU activation pad 640 to 768."""
     expert_count = 4
     hidden_size = 256
@@ -786,11 +788,24 @@ def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort):
     )
     topk_weights, topk_ids = _rand_routing(_TOKENS, expert_count, _TOPK, seed=25)
 
-    fake_ixfops, _ = _install_fake_ixfops(monkeypatch)
+    fake_ixfops, routing = _install_fake_ixfops(monkeypatch)
     fake_ixfops.moe_expand_input_dynamic_scaled_fp8.return_value = (
         torch.empty(_TOKENS * _TOPK, hidden_size, dtype=torch.float8_e4m3fn),
         torch.ones(_TOKENS * _TOPK, dtype=torch.float32),
     )
+
+    packet_input = None
+    if packed:
+        from vllm_iluvatar.model_executor.layers.fused_moe import ilu_fp8_packed_dispatch
+
+        packet_input = (
+            torch.empty_like(hidden_states, dtype=torch.float8_e4m3fn),
+            torch.ones(_TOKENS, dtype=torch.float32),
+        )
+        expand = MagicMock(
+            return_value=fake_ixfops.moe_expand_input_dynamic_scaled_fp8.return_value
+        )
+        monkeypatch.setattr(ilu_fp8_packed_dispatch, "expand_prequantized_input", expand)
 
     def _swiglu(*args, fp8_output):
         assert fp8_output.shape == (_TOKENS * _TOPK, padded_inter_size)
@@ -820,6 +835,7 @@ def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort):
         w2_bias=None,
         gemm_backend="ixmm",
         skip_moe_sort=skip_sort,
+        quantized_input=packet_input,
         gemm_mode=0,
         swiglu_variant="dsv4_clamp",
     )
@@ -829,8 +845,12 @@ def test_ixmm_pipeline_pads_only_w2_k(monkeypatch, skip_sort):
     ]
     assert layout.shape == (expert_count, 2 if skip_sort else 3)
 
-    expand_input = fake_ixfops.moe_expand_input_dynamic_scaled_fp8.call_args.args[0]
-    assert expand_input is hidden_states
+    if packed:
+        expand.assert_called_once_with(*packet_input, routing["v"][1], _TOPK)
+        fake_ixfops.moe_expand_input_dynamic_scaled_fp8.assert_not_called()
+    else:
+        expand_input = fake_ixfops.moe_expand_input_dynamic_scaled_fp8.call_args.args[0]
+        assert expand_input is hidden_states
 
     gemm_calls = fake_ixfops.group_gemm_fp4.call_args_list
     assert w13.shape[1] * 2 == hidden_size

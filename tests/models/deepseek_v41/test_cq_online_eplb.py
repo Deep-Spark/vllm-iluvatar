@@ -529,7 +529,9 @@ def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
     return worker, dp_group
 
 
-def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
+def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(
+    monkeypatch, require_dsv41_kernels
+):
     from vllm.v1.worker.gpu_worker import Worker
 
     from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
@@ -671,7 +673,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
 
 @pytest.mark.parametrize("rank_disagrees", [False, True])
 def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
-    monkeypatch, rank_disagrees
+    monkeypatch, rank_disagrees, require_dsv41_kernels
 ):
     from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
 

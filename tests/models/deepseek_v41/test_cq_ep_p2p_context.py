@@ -3,10 +3,10 @@ from unittest.mock import Mock
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
 
+def test_context_ownership_retry_and_teardown(monkeypatch, require_dsv41_kernels):
+    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
 
-def test_context_ownership_retry_and_teardown(monkeypatch):
     group_a = SimpleNamespace(cpu_group=object())
     group_b = SimpleNamespace(cpu_group=object())
     device = 0

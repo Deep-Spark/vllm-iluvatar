@@ -138,19 +138,6 @@ def _nn_weight(panels):
 
 
 class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
-    def apply_owner(self, layer, packet, mailbox, bank):
-        if self._runtime_context is not None:
-            self._runtime_context.assert_validation_complete()
-        return mailbox.routed(
-            packet,
-            layer.w13_weight,
-            layer.w13_weight_scale,
-            layer.w2_weight,
-            layer.w2_weight_scale,
-            _get_ilu_output_scale(layer),
-            bank,
-        )
-
     @torch.no_grad()
     def process_weights_after_loading(self, layer):
         super().process_weights_after_loading(layer)

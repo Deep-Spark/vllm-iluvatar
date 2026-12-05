@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import torch
-
 from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 
 _STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
@@ -16,7 +16,7 @@ _NUM_BANKS = 4
 _MAX_LOCAL_TOKENS = 256
 
 
-@lru_cache(maxsize=None)
+@cache
 def _side_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
@@ -28,7 +28,7 @@ def load_ep_p2p_ops():
 
 class EpP2PContext:
     @classmethod
-    def try_create(cls, group, local_experts: int, top_k: int) -> "EpP2PContext | None":
+    def try_create(cls, group, local_experts: int, top_k: int) -> EpP2PContext | None:
         import torch.distributed as dist
 
         ops = load_ep_p2p_ops()
@@ -44,10 +44,14 @@ class EpP2PContext:
             pass
 
         my_rank = int(
-            group.rank_in_group if hasattr(group, "rank_in_group") else dist.get_rank(group)
+            group.rank_in_group
+            if hasattr(group, "rank_in_group")
+            else dist.get_rank(group)
         )
         world_size = int(
-            group.world_size if hasattr(group, "world_size") else dist.get_world_size(group)
+            group.world_size
+            if hasattr(group, "world_size")
+            else dist.get_world_size(group)
         )
         dev_idx = torch.cuda.current_device()
 
@@ -63,10 +67,8 @@ class EpP2PContext:
         dist.all_gather_object(gathered_meta, my_meta, group=pg)
         if any(m[3] is not None for m in gathered_meta):
             if local_rec is not None:
-                try:
+                with contextlib.suppress(Exception):
                     ops.release_cumem_slab(*local_rec)
-                except Exception:
-                    pass
             return None
 
         slab_bases: list[int] = []
@@ -94,10 +96,8 @@ class EpP2PContext:
             if local_rec is not None and local_rec not in alloc_records:
                 alloc_records.append(local_rec)
             for dptr, sz, h, fd in reversed(alloc_records):
-                try:
+                with contextlib.suppress(Exception):
                     ops.release_cumem_slab(dptr, sz, h, fd)
-                except Exception:
-                    pass
             return None
 
         return cls(
@@ -115,10 +115,14 @@ class EpP2PContext:
             raise RuntimeError("dsv41_kernels.ivcore30.ep_comm is not loaded")
         self.ops = ops
         self.my_rank = int(
-            group.rank_in_group if hasattr(group, "rank_in_group") else dist.get_rank(group)
+            group.rank_in_group
+            if hasattr(group, "rank_in_group")
+            else dist.get_rank(group)
         )
         self.world_size = int(
-            group.world_size if hasattr(group, "world_size") else dist.get_world_size(group)
+            group.world_size
+            if hasattr(group, "world_size")
+            else dist.get_world_size(group)
         )
         self.pg = group.cpu_group if hasattr(group, "cpu_group") else group
         self.local_experts = int(local_experts)
@@ -167,7 +171,10 @@ class EpP2PContext:
         )
         if self.world_size * self.local_experts == 384 and self.local_experts <= 64:
             id_meta = torch.full(
-                (384,), (1 << 10) | (15 << 6) | 63, dtype=torch.int32, device=self.device
+                (384,),
+                (1 << 10) | (15 << 6) | 63,
+                dtype=torch.int32,
+                device=self.device,
             )
             s_e = self.my_rank * self.local_experts
             for i in range(self.local_experts):
@@ -225,15 +232,11 @@ class EpP2PContext:
         if _STATES.get(key) is self:
             del _STATES[key]
         atexit.unregister(self.close)
-        try:
+        with contextlib.suppress(Exception):
             torch.cuda.synchronize(self.device)
-        except Exception:
-            pass
         for dptr, sz, h, fd in reversed(self._alloc_records):
-            try:
+            with contextlib.suppress(Exception):
                 self.ops.release_cumem_slab(dptr, sz, h, fd)
-            except Exception:
-                pass
         self._alloc_records.clear()
 
     def next_bank(self) -> int:
@@ -491,7 +494,9 @@ def try_run_ep_p2p_moe(
 
         sh_stream = (
             runner._shared_experts.begin_dispatch(
-                shared_w2_input if shared_w2_input is not None else shared_experts_input,
+                shared_w2_input
+                if shared_w2_input is not None
+                else shared_experts_input,
                 overlap=runner._ag_shared_overlap_enabled,
             )
             if schedule_shared
@@ -610,7 +615,9 @@ def try_run_ep_p2p_moe(
 
         sh_stream = (
             runner._shared_experts.begin_dispatch(
-                shared_w2_input if shared_w2_input is not None else shared_experts_input,
+                shared_w2_input
+                if shared_w2_input is not None
+                else shared_experts_input,
                 overlap=runner._ag_shared_overlap_enabled,
             )
             if schedule_shared
@@ -631,7 +638,9 @@ def try_run_ep_p2p_moe(
 
         sh_stream = (
             runner._shared_experts.begin_dispatch(
-                shared_w2_input if shared_w2_input is not None else shared_experts_input,
+                shared_w2_input
+                if shared_w2_input is not None
+                else shared_experts_input,
                 overlap=runner._ag_shared_overlap_enabled,
             )
             if schedule_shared

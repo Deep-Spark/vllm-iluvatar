@@ -95,8 +95,8 @@ def test_ivcore30_dsv41_perf_enables_grouped_wo_a_int8(monkeypatch):
     )
 
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
-    monkeypatch.setattr(envs, "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8", False)
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setenv("VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8", "0")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     monkeypatch.setattr(
         "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
     )

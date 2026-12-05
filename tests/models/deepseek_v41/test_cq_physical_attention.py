@@ -84,7 +84,9 @@ def test_fused_int8_reader(rows, dual):
     ],
 )
 def test_local_reader_gate(monkeypatch, rows, causal, prefills, use_local):
-    from vllm_iluvatar.models.deepseek_v41.perf.attention_forward import CQAttentionForward
+    from vllm_iluvatar.models.deepseek_v41.perf.attention_forward import (
+        CQAttentionForward,
+    )
 
     calls = []
 
@@ -243,7 +245,9 @@ def test_query_projection_contract(monkeypatch, fused, prequantized):
     assert (kv, score, iw) == ("kv", "compressor score", "indexer weights")
     if fused:
         assert query == ("query", "query scale", hidden.dtype)
-        assert calls == (["aux", "fused"] if prequantized else ["aux", "quant", "fused"])
+        assert calls == (
+            ["aux", "fused"] if prequantized else ["aux", "quant", "fused"]
+        )
     else:
         assert query == "query"
         assert calls == ["aux", "linear", "norm"]
@@ -254,7 +258,9 @@ def test_deferred_query_reuses_only_contiguous_rows_from_current_projection():
 
     backing = torch.empty((6, 64, 512), dtype=torch.bfloat16)
     source = backing[1:5]
-    obj = SimpleNamespace(_cq_deferred_query=(source.data_ptr(), 4, source.stride(0) * 2))
+    obj = SimpleNamespace(
+        _cq_deferred_query=(source.data_ptr(), 4, source.stride(0) * 2)
+    )
     assert is_deferred_query(obj, source)
     assert is_deferred_query(obj, source[1:3])
     for other in (source[:0], backing[:1], backing[4:], source.clone(), source[::2]):

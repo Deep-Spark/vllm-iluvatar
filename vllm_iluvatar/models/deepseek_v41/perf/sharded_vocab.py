@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
-
 from dsv41_kernels.ivcore30 import dspark
 
 
-def preflight(sampler, table, draft, hidden, input_ids, num_reqs=None, steps: int = 5) -> bool:
+def preflight(
+    sampler, table, draft, hidden, input_ids, num_reqs=None, steps: int = 5
+) -> bool:
     min_reqs = 16 if num_reqs is None else num_reqs
     weight = getattr(sampler, "weight", None)
     return (
@@ -47,7 +48,9 @@ class ExactShard:
         self.total_rows = int(total_rows)
         self.packed = sampler.weight[start // 64 :]
         frag_blocks = (
-            4 * ((total_rows + 63) // 64) if total_rows > 32 else (total_rows + 15) // 16
+            4 * ((total_rows + 63) // 64)
+            if total_rows > 32
+            else (total_rows + 15) // 16
         )
         max_tiles = ((start & 63) + self.width + 63) // 64
         self.fragments = torch.zeros(
@@ -60,7 +63,9 @@ class ExactShard:
             (total_rows, 2), device=self.table.device, dtype=torch.float32
         )
 
-    def run(self, ids: torch.Tensor, base: torch.Tensor, scores: torch.Tensor | None = None):
+    def run(
+        self, ids: torch.Tensor, base: torch.Tensor, scores: torch.Tensor | None = None
+    ):
         rows = ids.numel()
         if not (0 < rows <= self.total_rows):
             raise ValueError(
@@ -158,7 +163,13 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
     dense = getattr(sampler, "dense", sampler)
     table = markov.markov_w1.weight
     if not preflight(
-        dense, table, spec.draft_tokens, hidden, spec.input_buffers.input_ids, num_reqs, steps=steps
+        dense,
+        table,
+        spec.draft_tokens,
+        hidden,
+        spec.input_buffers.input_ids,
+        num_reqs,
+        steps=steps,
     ):
         return False
     total_reqs = world_size * num_reqs

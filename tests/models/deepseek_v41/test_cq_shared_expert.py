@@ -59,7 +59,15 @@ def test_shared_w2_dispatch(monkeypatch, rows, half_chip):
 
 @pytest.mark.parametrize(
     "rows,accepted",
-    [(0, False), (1, True), (96, True), (97, True), (192, True), (256, True), (257, False)],
+    [
+        (0, False),
+        (1, True),
+        (96, True),
+        (97, True),
+        (192, True),
+        (256, True),
+        (257, False),
+    ],
 )
 def test_w13_reuses_prequantized_input(monkeypatch, rows, accepted):
     layer = mlp()

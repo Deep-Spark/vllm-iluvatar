@@ -89,9 +89,7 @@ def test_sharded_vocab_accepts_oot_ilu_logits_processor_and_rejects_subclass(
 
     group = SimpleNamespace(world_size=8, rank_in_group=0)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(
-        "vllm.distributed.get_dp_group", lambda: group
-    )
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group)
     reached_preflight = []
 
     def fake_preflight(*args, **kwargs):

@@ -30,11 +30,14 @@ def project_and_insert(layer, qr, kv, positions, metadata):
     layer._cq_deferred_query = None
     if not (
         envs.VLLM_ILU_V41_FUSED_Q_QUANT
-        and isinstance(qr, tuple) and len(qr) == 3 and qr[2] == torch.bfloat16
+        and isinstance(qr, tuple)
+        and len(qr) == 3
+        and qr[2] == torch.bfloat16
         and isinstance(metadata, dict)
         and layer.kv_cache_dtype == "fp8_e4m3"
         and (layer.n_local_heads, layer.head_dim) == (64, 512)
-        and hasattr(layer, "_q_fp8_pt") and hasattr(layer, "_q_scale_pt")
+        and hasattr(layer, "_q_fp8_pt")
+        and hasattr(layer, "_q_scale_pt")
     ):
         return None
     x, sx, _ = qr
@@ -45,35 +48,60 @@ def project_and_insert(layer, qr, kv, positions, metadata):
     if swa is None or swa.num_prefill_tokens != 0:
         return None
     deferred = (
-        layer._fmha_woa and swa.num_prefills == 0
-        and ((layer.compress_ratio in (1, 2) and rows <= 32)
-             or (layer.compress_ratio == 0 and rows <= 80))
+        layer._fmha_woa
+        and swa.num_prefills == 0
+        and (
+            (layer.compress_ratio in (1, 2) and rows <= 32)
+            or (layer.compress_ratio == 0 and rows <= 80)
+        )
     )
     angles, cache = layer.cos_sin, layer.swa_cache_layer.kv_cache
     fp8, scale = layer._q_fp8_pt[:rows], layer._q_scale_pt[:rows]
     if not (
-        kv.shape == (rows, 512) and sx.numel() == rows
-        and positions.ndim == 1 and positions.numel() >= rows
+        kv.shape == (rows, 512)
+        and sx.numel() == rows
+        and positions.ndim == 1
+        and positions.numel() >= rows
         and swa.slot_mapping.ndim == 1
-        and fp8.shape == (rows, 64, 512) and scale.numel() == rows
-        and angles is not None and angles.ndim == 2 and angles.shape[1] == 64
+        and fp8.shape == (rows, 64, 512)
+        and scale.numel() == rows
+        and angles is not None
+        and angles.ndim == 2
+        and angles.shape[1] == 64
         and 0 < angles.shape[0] <= 2**24
-        and cache is not None and cache.ndim == 3 and cache.shape[0] > 0
-        and cache.shape[2] == 512 and 64 <= cache.shape[1] <= 32768
+        and cache is not None
+        and cache.ndim == 3
+        and cache.shape[0] > 0
+        and cache.shape[2] == 512
+        and 64 <= cache.shape[1] <= 32768
         and (cache.shape[1] & (cache.shape[1] - 1)) == 0
-        and cache.stride()[1:] == (512, 1) and cache.stride(0) >= cache.shape[1] * 512
-        and cache.stride(0) % 8 == 0 and cache.data_ptr() % 8 == 0
-        and cache.device == x.device and cache.dtype == torch.float8_e4m3fn
-        and math.isfinite(layer.kv_scale) and layer.kv_scale > 0
+        and cache.stride()[1:] == (512, 1)
+        and cache.stride(0) >= cache.shape[1] * 512
+        and cache.stride(0) % 8 == 0
+        and cache.data_ptr() % 8 == 0
+        and cache.device == x.device
+        and cache.dtype == torch.float8_e4m3fn
+        and math.isfinite(layer.kv_scale)
+        and layer.kv_scale > 0
     ):
         return None
     operands = (
-        (x, torch.int8, 64), (sx, torch.float32, 4), (kv, torch.bfloat16, 16),
-        (positions, torch.int64, 8), (swa.slot_mapping, torch.int64, 8),
-        (angles, torch.float32, 16), (fp8, torch.float8_e4m3fn, 8), (scale, torch.float32, 4),
+        (x, torch.int8, 64),
+        (sx, torch.float32, 4),
+        (kv, torch.bfloat16, 16),
+        (positions, torch.int64, 8),
+        (swa.slot_mapping, torch.int64, 8),
+        (angles, torch.float32, 16),
+        (fp8, torch.float8_e4m3fn, 8),
+        (scale, torch.float32, 4),
     )
-    if any(t.device != x.device or t.dtype != dtype or not t.is_contiguous()
-           or t.data_ptr() % alignment for t, dtype, alignment in operands):
+    if any(
+        t.device != x.device
+        or t.dtype != dtype
+        or not t.is_contiguous()
+        or t.data_ptr() % alignment
+        for t, dtype, alignment in operands
+    ):
         return None
     params = _nn_params(layer.wq_b, x.device, 1280, 32768)
     if params is None:

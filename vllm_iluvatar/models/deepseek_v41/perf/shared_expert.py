@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CQ shared-expert projections for the validated dynamic W8A8 NN layout."""
 
+import contextlib
 from typing import NamedTuple
 
 import torch
@@ -32,10 +33,8 @@ def ensure_n32_swizzled(holder, *tensors) -> bool:
     with torch.no_grad():
         for t in tensors:
             t.data.copy_(shared_expert.swizzle_n32(t.detach()))
-    try:
+    with contextlib.suppress(AttributeError):
         holder._cq_swizzled_n32 = key
-    except AttributeError:
-        pass
     return True
 
 
@@ -176,7 +175,11 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
             ):
                 gate_up, _ = self.gate_up_proj(x)
                 act = self.act_fn(gate_up)
-                if isinstance(act, tuple) and len(act) == 3 and act[2] == torch.bfloat16:
+                if (
+                    isinstance(act, tuple)
+                    and len(act) == 3
+                    and act[2] == torch.bfloat16
+                ):
                     return self._shared_w2(act[0], act[1])
                 return self.down_proj(act)[0]
             return super().forward(x)

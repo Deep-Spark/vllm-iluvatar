@@ -223,10 +223,7 @@ def _dense_scores(
     if not (
         (page, candidate_write, candidate_blocks is not None)
         in ((64, False, False), (128, True, True))
-        and (
-            page == 64
-            or candidate_block_size == 8
-        )
+        and (page == 64 or candidate_block_size == 8)
         and width == page * 1024
         and 6 <= rows <= 256
         and rows == 6 * requests

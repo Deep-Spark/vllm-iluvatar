@@ -14,7 +14,6 @@ CUDA graph.
 from __future__ import annotations
 
 import functools
-import os
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +28,8 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+
+from vllm_iluvatar import envs as ilu_envs
 
 logger = init_logger(__name__)
 
@@ -45,7 +46,7 @@ def _draft_supports_local_logits(model: Any) -> bool:
 
 
 def _can_use_fused_markov(self: Any) -> bool:
-    if os.environ.get("VLLM_ILU_DSPARK_FUSED_MARKOV", "1") != "1":
+    if not ilu_envs.VLLM_ILU_DSPARK_FUSED_MARKOV:
         return False
     if self._draft_topk is not None:
         return False
@@ -177,7 +178,7 @@ def make_init_cudagraph_manager(
         is_dspark = self.__class__.__name__ == "DSparkSpeculator"
         backbone_cg = (
             is_dspark
-            and os.environ.get("VLLM_ILU_DSPARK_BACKBONE_CG", "1") == "1"
+            and ilu_envs.VLLM_ILU_DSPARK_BACKBONE_CG
             and get_pp_group().world_size == 1
         )
         if getattr(self.speculative_config, "enforce_eager", False) and not backbone_cg:
@@ -320,6 +321,27 @@ def load_draft_model(self, target_model, target_attn_layer_names):
         or self.vllm_config.lora_config is not None
     ):
         return model
+    prepare = getattr(model, "prepare_greedy_markov", None)
+    if (
+        callable(prepare)
+        and cuda_arch == "ivcore30"
+        and ilu_envs.VLLM_ILU_DSPARK_FUSED_MARKOV
+        and self.use_local_argmax_reduction
+        and self.draft_logits is None
+        and self._draft_topk is None
+        and self._d2t_scatter_index is None
+        and getattr(self, "acceptance_estimator", None) is None
+        and not self.use_confidence_head
+    ):
+        prepare()
+        if (
+            ilu_envs.VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS
+            and self.num_speculative_steps == 5
+            and getattr(model, "_greedy_markov_weight", None) is not None
+            and hasattr(model, "prepare_greedy_bounds")
+            and hasattr(torch.ops._ixformer_C, "bounded_markov_bf16")
+        ):
+            model.prepare_greedy_bounds()
     bind = getattr(model, "try_bind_target_context", None)
     if callable(bind):
         self._ilu_target_context_direct = bind(target_model, self.hidden_states)
@@ -471,6 +493,40 @@ def sample_sequential(self: Any, num_reqs: int, head_hidden: torch.Tensor) -> No
     vocab_start, num_vocab_padding = self.model.get_draft_vocab_shard()
     local_vocab_size = base_logits.shape[-1]
     base_logits = base_logits.view(num_reqs, n_spec, local_vocab_size)
+
+    # Bounds are prepared only for an exact TP1 full-vocabulary projection.
+    # No tensor-parallel gather is necessary even at the smallest batch.
+    use_bounds = (
+        self.use_local_argmax_reduction
+        and getattr(self.model, "_greedy_bounds", None) is not None
+        and n_spec == 5
+        and 0 < num_reqs <= 16
+        and base_logits.is_contiguous()
+    )
+    if (
+        getattr(self.model, "_greedy_markov_weight", None) is not None
+        and (local_greedy or use_bounds)
+        and self.draft_logits is None
+        and not self.use_confidence_head
+        and self._d2t_scatter_index is None
+        and 0 < num_reqs <= 32
+        and vocab_start == num_vocab_padding == 0
+        and base_logits.dtype == torch.bfloat16
+        and base_logits.stride(-1) == 1
+        and local_vocab_size == self.vocab_size
+    ):
+        logger.info_once("Using BF16 DSpark Markov projection with greedy argmax.")
+        prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]].long()
+        if use_bounds:
+            logger.info_once("Using bounded BF16 DSpark greedy projection.")
+            self.draft_tokens[:num_reqs, :n_spec].copy_(
+                self.model.bounded_greedy_ids(base_logits, prev)
+            )
+            return
+        for i in range(n_spec):
+            prev = self.model.greedy_markov_ids(base_logits[:, i], prev)
+            self.draft_tokens[:num_reqs, i] = prev
+        return
 
     if self._d2t_scatter_index is not None:
         draft_vocab_size = self._d2t_scatter_index.shape[0]

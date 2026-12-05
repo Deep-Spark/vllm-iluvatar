@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """0.31 DP sync with the decode-only vote appended to its existing collective.
 
-Keep all six upstream metadata rows and DPSyncState semantics intact.
-Derived from the paired vLLM source; only row 6 and bit publication are added.
+Rows 0–5 preserve the upstream DPSyncState contract. Row 6 carries the decode
+bit and target vocabulary vote; row 7 marks idle dummy batches.
 """
 
 from __future__ import annotations
+
+from contextvars import ContextVar
 
 import torch
 import torch.distributed as dist
@@ -26,6 +28,8 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
     is_idle_dummy_batch,
     mark_idle_dummy_short_circuited,
 )
+
+target_vocab_step = ContextVar("ilu_target_vocab_step", default=None)
 
 
 def sync_cudagraph_and_dp_padding(
@@ -59,13 +63,25 @@ def sync_cudagraph_and_dp_padding(
     tensor[3][dp_rank] = max_query_len or -1  # (-1 means None)
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
-    tensor[6][dp_rank] = int(uniform_decode)
-    tensor[7][dp_rank] = int(is_idle_dummy_batch())
+    target = target_vocab_step.get()
+    idle = is_idle_dummy_batch()
+    vote = target.vote if target is not None and not idle else 0
+    # Keep the uniform-decode bit independent of target vocabulary participation.
+    tensor[6][dp_rank] = int(uniform_decode) | (vote << 1)
+    tensor[7][dp_rank] = int(idle)
     if skip_coord:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         dist.all_reduce(tensor, group=group)
 
+    if target is not None:
+        votes = tensor[6] >> 1
+        target.capacity_now = (
+            int(votes.max())
+            if vote and not skip_coord and bool(torch.all(votes > 0))
+            else 0
+        )
+        target.vote = 0
     if not skip_coord and bool(torch.all(tensor[7] == 1).item()):
         set_last_all_ranks_decode_only(False)
         mark_idle_dummy_short_circuited()
@@ -76,7 +92,7 @@ def sync_cudagraph_and_dp_padding(
             None,
         )
 
-    set_last_all_ranks_decode_only(bool(torch.all(tensor[6] == 1).item()))
+    set_last_all_ranks_decode_only(bool(torch.all((tensor[6] & 1) != 0).item()))
 
     num_tokens_across_dp = tensor[0]
     cg_mode_across_dp = tensor[1]

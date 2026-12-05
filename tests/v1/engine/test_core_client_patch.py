@@ -6,6 +6,8 @@ from __future__ import annotations
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from vllm_iluvatar.ilu_patch.general_patches import patch_core_client
 
 
@@ -63,6 +65,21 @@ def _setup_modules(monkeypatch, use_exact_inflight: bool):
 
 class TestExactInflightLB:
     """Tests for the exact-inflight LB strategy."""
+
+    @pytest.mark.parametrize("exact", [False, True])
+    def test_stream_chunks_and_end_marker_reuse_one_dp_slot(self, monkeypatch, exact):
+        client = _setup_modules(monkeypatch, use_exact_inflight=exact)(
+            [bytes([i]) for i in range(8)]
+        )
+        req = _make_request("session")
+        req.resumable = True
+        owner = client.get_core_engine_for_request(req)
+        for _ in range(4):
+            assert client.get_core_engine_for_request(req) == owner
+        req.resumable = False
+        assert client.get_core_engine_for_request(req) == owner
+        assert sum(client.engine_inflight.values()) == 1
+        assert client.get_core_engine_for_request(_make_request("peer")) != owner
 
     def test_routes_to_least_loaded_engine(self, monkeypatch):
         Cls = _setup_modules(monkeypatch, use_exact_inflight=True)

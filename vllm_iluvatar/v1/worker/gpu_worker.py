@@ -90,6 +90,9 @@ def _pcp_profile_local_tokens(num_tokens: int, pcp_size: int, max_num_reqs: int)
 
 
 class IluWorker(Worker):
+    _cq_worker_state = None
+    _cq_replay = None
+
     def init_device(self):
         """Initialize device and optionally cap PyTorch's caching allocator.
 
@@ -294,6 +297,14 @@ class IluWorker(Worker):
             )
 
     def load_model(self, *args, **kwargs):
+        import vllm.envs as envs
+
+        if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
+            self.vllm_config.model_config
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
+
+            self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
         parallel = self.vllm_config.parallel_config
         if (
@@ -318,8 +329,6 @@ class IluWorker(Worker):
         self.prefix_state = (
             configure(self.model_runner) if configure is not None else None
         )
-        import vllm.envs as envs
-
         if envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
             if not self.vllm_config.use_v2_model_runner:
                 raise ValueError("DP vocabulary projection requires model runner V2")
@@ -333,6 +342,8 @@ class IluWorker(Worker):
         return result
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload()
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
         )
@@ -505,6 +516,14 @@ class IluWorker(Worker):
                 )
             with profiling, self._pcp_memory_profile():
                 available = super().determine_available_memory()
+            if self._cq_worker_state is not None:
+                deduction = self._cq_worker_state.reserve_memory(
+                    self.model_runner, available
+                )
+                if deduction:
+                    available = max(0, available - deduction)
+                    if hasattr(self, "available_kv_cache_memory_bytes"):
+                        self.available_kv_cache_memory_bytes = available
             self._indexer_kv_available_memory = available
             return available
         finally:
@@ -733,6 +752,10 @@ class IluWorker(Worker):
                 controller.enable_dynamic_capacity()
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.start()
+            if self._cq_worker_state is not None:
+                self._cq_replay = self._cq_worker_state.install_replay_hooks(
+                    self.model_runner
+                )
             return result
         except Exception:
             monitor.free()
@@ -749,12 +772,16 @@ class IluWorker(Worker):
             or not controller.dynamic_capacity
             or self.model_runner.execute_model_state is None
         ):
-            return super().sample_tokens(grammar_output)
-        # Read the shared CPU agreement before the runner clears its execute
-        # state. Do not retain that state and its activation owners here.
-        dp_sync = self.model_runner.execute_model_state.dp_sync
-        with controller.pair(dp_sync):
-            return super().sample_tokens(grammar_output)
+            result = super().sample_tokens(grammar_output)
+        else:
+            # Read the shared CPU agreement before the runner clears its execute
+            # state. Do not retain that state and its activation owners here.
+            dp_sync = self.model_runner.execute_model_state.dp_sync
+            with controller.pair(dp_sync):
+                result = super().sample_tokens(grammar_output)
+        if self._cq_replay is not None:
+            self._cq_replay.finish_step()
+        return result
 
     def _run_execute_model(self, scheduler_output):
         state = getattr(self, "_compressed_kv_state", None)
@@ -765,6 +792,9 @@ class IluWorker(Worker):
         return super().execute_model(scheduler_output)
 
     def execute_model(self, scheduler_output):
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         self._get_hbm_ecc_monitor().check()
         rows = scheduler_output.total_num_scheduled_tokens
         if rows > 0:
@@ -796,10 +826,14 @@ class IluWorker(Worker):
                     pending=pending,
                     retain_send=defer,
                 ):
-                    return self._run_execute_model(scheduler_output)
-            if getattr(self, "_pp_deferred_sends", None):
-                drain_pp_send_wait(self)
-            return self._run_execute_model(scheduler_output)
+                    result = self._run_execute_model(scheduler_output)
+            else:
+                if getattr(self, "_pp_deferred_sends", None):
+                    drain_pp_send_wait(self)
+                result = self._run_execute_model(scheduler_output)
+            if replay is not None and result is not None:
+                replay.finish_step()
+            return result
         finally:
             if original is not None:
                 self.model_runner.execute_model = original
@@ -807,6 +841,9 @@ class IluWorker(Worker):
                 context.end_step()
 
     def shutdown(self) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.close()
+            self._cq_worker_state = self._cq_replay = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
@@ -825,6 +862,9 @@ class IluWorker(Worker):
             self.model_runner.__class__ = orig_cls
 
     def execute_dummy_batch(self):
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         short_circuited = False
         try:
@@ -833,6 +873,8 @@ class IluWorker(Worker):
                     num_tokens, uniform_decode=True, profile_seq_lens=1
                 )
                 short_circuited = was_idle_dummy_short_circuited()
+            if replay is not None:
+                replay.finish_step()
         finally:
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.end_step()

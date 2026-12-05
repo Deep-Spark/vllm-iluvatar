@@ -1,0 +1,162 @@
+"""Model-scoped SWA metadata and target token selection for V4.1 CQ."""
+
+import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
+from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
+from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+from ..model_state import IluDeepseekV41ModelState
+
+logger = init_logger(__name__)
+
+
+class CQModelState(IluDeepseekV41ModelState):
+    def prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
+        prepare = super().prepare_attn
+
+        def build(attn_groups, **_):
+            return prepare(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
+
+        n, t = input_batch.num_reqs, input_batch.num_tokens
+        if (
+            cudagraph_mode != CUDAGraphMode.FULL
+            or for_capture
+            or ubatch_idx
+            or n != input_batch.num_reqs_after_padding
+            or t != input_batch.num_tokens_after_padding
+            or not n
+            or not t
+            or input_batch.is_prefilling_np.any()
+            or model_specific_attn_metadata is not None
+            or self._replay is None
+            or self.prefix_state is not None
+            or (
+                self.supports_mm_inputs
+                and self.encoder_cache is not None
+                and self.model_config.is_mm_prefix_lm
+            )
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return build(attn_groups)
+        from ..sparse_mla import (
+            IluDeepseekSparseSWAFlashMLAMetadataBuilder,
+            IluDeepseekV41SparseSWAMetadataBuilder,
+        )
+        from . import swa_groups
+
+        # The inherited V4.1 state writes replay starts into this stable buffer.
+        # Always let it prepare the live anchor and handle prefix reuse itself.
+        replay = ReplayAttnMetadata(self._replay_start[:n]) if self._replay[0] else None
+        query_len = input_batch.max_query_len
+        if query_len is None:
+            query_len = input_batch.num_scheduled_tokens.max().item()
+        frame = dict(
+            num_reqs=n,
+            num_tokens=t,
+            max_query_len=query_len,
+            query_start_loc_cpu=torch.from_numpy(
+                input_batch.query_start_loc_np[: n + 1]
+            ),
+            query_start_loc_gpu=input_batch.query_start_loc[: n + 1],
+            seq_lens=input_batch.seq_lens,
+            slot_mappings=slot_mappings,
+            block_tables=block_tables,
+            attn_groups=attn_groups,
+            kv_cache_config=kv_cache_config,
+            model_specific_attn_metadata=replay,
+            fast_prefill=input_batch.fast_prefill,
+            rswa_prefix_lens=input_batch.prompt_lens,
+            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+            dcp_local_seq_lens_cpu_upper_bound=input_batch.dcp_local_seq_lens_cpu_upper_bound,
+        )
+        if not swa_groups.eligible_inputs(frame, ReplayAttnMetadata):
+            return build(attn_groups)
+        groups = getattr(self, "_cq_swa_groups", None)
+        if (
+            groups is None
+            or groups.groups is not attn_groups
+            or groups.topology != groups.group_signature(attn_groups)
+        ):
+            types = (
+                IluDeepseekSparseSWAFlashMLAMetadataBuilder,
+                IluDeepseekV41SparseSWAMetadataBuilder,
+            )
+            self._cq_swa_groups = groups = swa_groups.DecodeGroups(
+                attn_groups,
+                types,
+                single_member_only=True,
+                on_first_replay=lambda: logger.info(
+                    "V4.1 CQ batched SWA metadata replay active"
+                ),
+            )
+        return groups.run(build, frame)
+
+    def configure_prefix_reuse(self, runner):
+        from vllm import envs
+
+        from .dspark import CQDraftModel, install_draft_sampling
+        from .layer import prepare_cq_layer_weights
+
+        prefix = super().configure_prefix_reuse(runner)
+        model = getattr(runner, "model", None)
+        language = getattr(model, "language_model", model)
+        layers = getattr(getattr(language, "model", None), "layers", None)
+        if layers is not None:
+            prepare_cq_layer_weights(layers)
+        if not envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
+            self.configure_cq_target_sampling(runner)
+        spec = runner.speculator
+        if spec is not None and isinstance(spec.model, CQDraftModel):
+            prepare_cq_layer_weights(spec.model.model.layers)
+            install_draft_sampling(spec)
+        return prefix
+
+    def configure_cq_target_sampling(self, runner):
+        if (
+            type(runner.sampler) is not Sampler
+            or type(runner.rejection_sampler) is not RejectionSampler
+            or runner.rejection_sampler.use_block_verification
+            or runner.adaptive_verification is not None
+            or runner.batch_sharder is not None
+            or hasattr(runner, "_ilu_dp_vocab_projection")
+            or getattr(runner.sample, "_cq_target_sampling", False)
+        ):
+            return
+        from . import target_greedy
+
+        target_greedy.get_handle()
+        original = runner.sample
+
+        def sample(hidden_states, input_batch, grammar_output):
+            result = target_greedy.try_sample_target_greedy(
+                runner, hidden_states, input_batch, grammar_output
+            )
+            if result is not None:
+                return result
+            return original(hidden_states, input_batch, grammar_output)
+
+        sample._cq_target_sampling = True
+        runner.sample = sample

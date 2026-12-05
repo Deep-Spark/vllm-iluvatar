@@ -91,6 +91,8 @@ def _pcp_profile_local_tokens(num_tokens: int, pcp_size: int, max_num_reqs: int)
 
 class IluWorker(Worker):
     _projection_backend_scope: ExitStack | None = None
+    _cq_worker_state = None
+    _cq_replay = None
 
     def init_device(self):
         """Initialize device and optionally cap PyTorch's caching allocator.
@@ -296,293 +298,6 @@ class IluWorker(Worker):
                 min_free / (1024 * 1024),
             )
 
-    def _cq_online_eplb_eligible(self) -> bool:
-        vllm_cfg = getattr(self, "vllm_config", None)
-        if vllm_cfg is None:
-            return False
-        import vllm.envs as envs
-
-        if not getattr(envs, "VLLM_ILU_DSV41_PERF", False):
-            return False
-        from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
-
-        return cq_online_eplb_eligible(vllm_cfg)
-
-    def _init_cq_online_eplb(self, static_available_bytes: int) -> int:
-        self._cq_online_eplb_active = False
-        self._cq_eplb_target_range = None
-        self._cq_eplb_draft_range = None
-        if not self._cq_online_eplb_eligible():
-            return 0
-        from vllm.distributed import get_dp_group, get_ep_group
-        from vllm.utils.mem_utils import DeviceMemoryProfiler
-
-        dp_group = get_dp_group()
-        online_eplb = None
-        local_ready = 0
-        target_lo = 0
-        draft_lo = 0
-        capture_reserve = 0
-        try:
-            from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
-            from vllm_iluvatar.models.deepseek_v41.perf import (
-                ep_p2p as ep_p2p_mod,
-                online_eplb as _eplb,
-            )
-            from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
-                _op_supports_call,
-            )
-
-            online_eplb = _eplb
-            ep_comm = getattr(get_ep_group(), "device_communicator", None)
-            pynccl = getattr(ep_comm, "pynccl_comm", None)
-            has_pynccl = pynccl is not None and not getattr(pynccl, "disabled", True)
-            has_handshake = hasattr(online_eplb, "_group_registry_signature")
-            prep_op = getattr(cq_ep_comm, "prepare_moe_eplb", None)
-
-            has_prep = prep_op is not None and _op_supports_call(prep_op, 4)
-            target_layers = getattr(online_eplb, "_LAYERS", None) or []
-            draft_layers = getattr(online_eplb, "_DRAFT_LAYERS", None) or []
-            has_layers = bool(target_layers or draft_layers)
-
-            target_lo = 16 if ep_p2p_mod.cached_context(dp_group, 24, 6) is not None else 0
-            draft_lo = 48 if ep_p2p_mod.cached_context(dp_group, 8, 3) is not None else 0
-
-            capture_sizes = (
-                getattr(self.vllm_config.compilation_config, "cudagraph_capture_sizes", None)
-                or ()
-            )
-            has_usable_size = (not capture_sizes) or any(
-                (target_layers and target_lo < int(s) <= 512)
-                or (draft_layers and draft_lo < int(s) <= 256)
-                for s in capture_sizes
-            )
-
-            # Each extra expert slot uses ~17.73 MB (W13+W2+scales); leave at
-            # least 1 GiB KV floor plus replica peak and capture headroom.
-            slot_bytes = 9 * 5120 * 256 + 10 * 2304 * 256 + (4608 + 5120) * 4
-            net_bytes = (len(target_layers) + len(draft_layers)) * 8 * slot_bytes
-            peak_margin = (24 if target_layers else 8) * slot_bytes + (20 << 20)
-            has_six_arity = _op_supports_call(prep_op, 6) if prep_op is not None else False
-            capture_reserve = (16 << 20 if target_layers else 0) + (
-                (16 << 20 if has_six_arity else 96 << 20) if draft_layers else 0
-            )
-            has_headroom = static_available_bytes >= max(
-                net_bytes + peak_margin,
-                net_bytes + capture_reserve + (1 << 30),
-            )
-            if (
-                has_pynccl
-                and has_handshake
-                and has_prep
-                and has_layers
-                and has_usable_size
-                and has_headroom
-            ):
-                local_ready = 1
-        except (ImportError, OSError, RuntimeError, AttributeError):
-            local_ready = 0
-
-        agree = torch.tensor([local_ready], dtype=torch.int64, device="cpu")
-        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=dp_group.cpu_group)
-        if int(agree.item()) != 1 or online_eplb is None:
-            self._shutdown_cq_online_eplb()
-            return 0
-
-        with DeviceMemoryProfiler(getattr(self, "device", None)) as eplb_mem:
-            online_eplb.init_eplb_buffers(dp_group)
-        eplb_delta = max(0, int(eplb_mem.consumed_memory))
-        if hasattr(self.model_runner, "model_memory_usage"):
-            self.model_runner.model_memory_usage = max(
-                0,
-                self.model_runner.model_memory_usage + eplb_mem.consumed_memory,
-            )
-        self._cq_online_eplb_active = bool(getattr(online_eplb, "_INITIALIZED", False))
-        if not self._cq_online_eplb_active:
-            return eplb_delta
-        if getattr(online_eplb, "_LAYERS", None):
-            self._cq_eplb_target_range = (target_lo, 512)
-        if getattr(online_eplb, "_DRAFT_LAYERS", None):
-            self._cq_eplb_draft_range = (draft_lo, 256)
-        return eplb_delta + capture_reserve
-
-    def _flush_cq_online_eplb_step(self) -> None:
-        t_rows = getattr(self, "_cq_eplb_step_target", 0)
-        d_rows = getattr(self, "_cq_eplb_step_draft", 0)
-        self._cq_eplb_step_target = 0
-        self._cq_eplb_step_draft = 0
-        if t_rows <= 0 and d_rows <= 0:
-            return
-        cb = getattr(self, "_cq_eplb_replay_cb", None)
-        if cb is not None:
-            cb(t_rows, d_rows)
-
-    def _install_cq_online_eplb_replay_hook(self) -> None:
-        if not getattr(self, "_cq_online_eplb_active", False):
-            return
-        runner = self.model_runner
-        mgr = getattr(runner, "cudagraph_manager", None)
-        if mgr is None or getattr(mgr, "_cq_online_eplb_hooked", False):
-            return
-        try:
-            import inspect
-            from vllm.config.compilation import CUDAGraphMode
-            from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
-        except (ImportError, OSError, RuntimeError):
-            return
-        if not getattr(online_eplb, "_INITIALIZED", False):
-            return
-
-        target_range = getattr(self, "_cq_eplb_target_range", None)
-        draft_range = getattr(self, "_cq_eplb_draft_range", None)
-        if getattr(mgr, "varlen_decode", False):
-            target_range = None
-        speculator = getattr(runner, "speculator", None)
-        draft_mgr = getattr(speculator, "query_cudagraph_manager", None)
-        if (
-            draft_mgr is not None
-            and getattr(draft_mgr, "cudagraph_mode", None) == CUDAGraphMode.NONE
-        ):
-            draft_range = None
-
-        replay_fn = getattr(online_eplb, "on_eplb_replay", None)
-        if not callable(replay_fn):
-            return
-        try:
-            sig = inspect.signature(replay_fn)
-            supports_draft = True
-            try:
-                sig.bind(1, 0)
-            except TypeError:
-                supports_draft = False
-                sig.bind(1)
-        except (TypeError, ValueError):
-            return
-
-        if supports_draft:
-            self._cq_eplb_replay_cb = lambda t_rows, d_rows: replay_fn(t_rows, d_rows)
-        else:
-            draft_range = None
-            self._cq_eplb_replay_cb = (
-                lambda t_rows, d_rows: replay_fn(t_rows) if t_rows > 0 else None
-            )
-        if target_range is None and draft_range is None:
-            return
-
-        mgr._cq_online_eplb_hooked = True
-        self._cq_eplb_step_target = 0
-        self._cq_eplb_step_draft = 0
-
-        if (
-            draft_range is not None
-            and draft_mgr is not None
-            and hasattr(draft_mgr, "run_fullgraph")
-            and not getattr(draft_mgr, "_cq_online_eplb_hooked", False)
-        ):
-            draft_mgr._cq_online_eplb_hooked = True
-            orig_draft_run = draft_mgr.run_fullgraph
-            d_lo, d_hi = draft_range
-
-            def _draft_run_fullgraph(batch_desc):
-                out = orig_draft_run(batch_desc)
-                draft_rows = int(batch_desc.num_tokens)
-                if (
-                    d_lo < draft_rows <= d_hi
-                    and getattr(draft_mgr, "_capture_mem_samples", None) is None
-                    and getattr(draft_mgr, "_graphs_captured", False)
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    self._cq_eplb_step_draft = draft_rows
-                return out
-
-            draft_mgr.run_fullgraph = _draft_run_fullgraph
-
-        if target_range is not None:
-            orig_run_fullgraph = mgr.run_fullgraph
-            t_lo, t_hi = target_range
-
-            def _target_run_fullgraph(desc):
-                out = orig_run_fullgraph(desc)
-                target_rows = int(desc.num_tokens)
-                if (
-                    t_lo < target_rows <= t_hi
-                    and getattr(desc, "uniform_token_count", None) is not None
-                    and getattr(mgr, "_capture_mem_samples", None) is None
-                    and getattr(mgr, "_graphs_captured", False)
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    self._cq_eplb_step_target = target_rows
-                return out
-
-            mgr.run_fullgraph = _target_run_fullgraph
-
-    def _shutdown_cq_online_eplb(self) -> None:
-        import sys
-
-        should_cleanup = (
-            getattr(self, "_cq_online_eplb_active", False)
-            or getattr(self, "_cq_online_eplb_registered", False)
-            or self._cq_online_eplb_eligible()
-        )
-        self._cq_online_eplb_active = False
-        self._cq_online_eplb_registered = False
-        self._cq_eplb_target_range = None
-        self._cq_eplb_draft_range = None
-        self._cq_eplb_replay_cb = None
-        self._cq_eplb_step_target = 0
-        self._cq_eplb_step_draft = 0
-        if not should_cleanup:
-            return
-        online_eplb = sys.modules.get(
-            "vllm_iluvatar.models.deepseek_v41.perf.online_eplb"
-        )
-        if online_eplb is None:
-            return
-        reset = getattr(online_eplb, "reset_eplb_state", None)
-        if callable(reset):
-            reset()
-            return
-        for grp_attr in ("_LAYERS", "_DRAFT_LAYERS"):
-            layers = getattr(online_eplb, grp_attr, None)
-            if isinstance(layers, list):
-                for layer in layers:
-                    for attr in (
-                        "_eplb_w13",
-                        "_eplb_s13",
-                        "_eplb_w2",
-                        "_eplb_s2",
-                        "_eplb_meta",
-                        "_eplb_hist",
-                        "_eplb_ws",
-                    ):
-                        if hasattr(layer, attr):
-                            delattr(layer, attr)
-                layers.clear()
-        online_eplb._INITIALIZED = False
-        online_eplb._DP_GROUP = None
-        online_eplb._STAGE_I32 = None
-        online_eplb._CUR_PLANS = None
-        online_eplb._DRAFT_CUR_PLANS = None
-        online_eplb._LAST_DIST = None
-        online_eplb._DRAFT_LAST_DIST = None
-        for zero_attr in (
-            "_REPLAY_STEP",
-            "_EVAL_WINDOW_STEPS",
-            "_STEPS_SINCE_EVAL",
-            "_REGIME_EP_TOKENS",
-            "_LAST_PROBED_EP_TOKENS",
-            "_PENDING_SHIFT_DIR",
-            "_PENDING_SHIFT_STREAK",
-            "_REGIME_CONFIRM_DUE",
-            "_REBALANCE_COUNT",
-            "_DRAFT_REBALANCE_COUNT",
-        ):
-            if hasattr(online_eplb, zero_attr):
-                setattr(online_eplb, zero_attr, 0)
-        for fzero_attr in ("_LAST_EP_TOKENS", "_DRAFT_LAST_EP_TOKENS"):
-            if hasattr(online_eplb, fzero_attr):
-                setattr(online_eplb, fzero_attr, 0.0)
-
     def load_model(self, *args, **kwargs):
         from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
             worker_projection_backend_policy,
@@ -602,9 +317,9 @@ class IluWorker(Worker):
         if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
             self.vllm_config.model_config
         ):
-            from vllm.distributed import get_dp_group
+            from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
 
-            self._cq_p2p_owner = (get_dp_group(), torch.cuda.current_device())
+            self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
         parallel = self.vllm_config.parallel_config
         if (
@@ -621,8 +336,6 @@ class IluWorker(Worker):
             prepare_model_decode(
                 self.model_runner.get_model(), get_ep_group(), get_tp_group()
             )
-        if self._cq_online_eplb_eligible():
-            self._cq_online_eplb_registered = True
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -661,11 +374,8 @@ class IluWorker(Worker):
             self.synchronize_device()
 
     def reload_weights(self, *args, **kwargs) -> None:
-        if getattr(self, "_cq_online_eplb_active", False):
-            raise RuntimeError(
-                "In-place weight reload is unsupported while CQ online EPLB is "
-                "active; set VLLM_ILU_DSV41_ONLINE_EPLB=0 to keep static placement"
-            )
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload()
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
         )
@@ -848,10 +558,12 @@ class IluWorker(Worker):
                 )
             with profiling, self._pcp_memory_profile():
                 available = super().determine_available_memory()
-            eplb_deduction = self._init_cq_online_eplb(available)
-            available = max(0, available - eplb_deduction)
-            if hasattr(self, "available_kv_cache_memory_bytes"):
-                self.available_kv_cache_memory_bytes = available
+            if self._cq_worker_state is not None:
+                deduction = self._cq_worker_state.reserve_memory(self.model_runner, available)
+                if deduction:
+                    available = max(0, available - deduction)
+                    if hasattr(self, "available_kv_cache_memory_bytes"):
+                        self.available_kv_cache_memory_bytes = available
             self._indexer_kv_available_memory = available
             return available
         finally:
@@ -1080,7 +792,8 @@ class IluWorker(Worker):
                 controller.enable_dynamic_capacity()
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.start()
-            self._install_cq_online_eplb_replay_hook()
+            if self._cq_worker_state is not None:
+                self._cq_replay = self._cq_worker_state.install_replay_hooks(self.model_runner)
             return result
         except Exception:
             monitor.free()
@@ -1104,7 +817,8 @@ class IluWorker(Worker):
             dp_sync = self.model_runner.execute_model_state.dp_sync
             with controller.pair(dp_sync):
                 result = super().sample_tokens(grammar_output)
-        self._flush_cq_online_eplb_step()
+        if self._cq_replay is not None:
+            self._cq_replay.finish_step()
         return result
 
     def _run_execute_model(self, scheduler_output):
@@ -1116,8 +830,9 @@ class IluWorker(Worker):
         return super().execute_model(scheduler_output)
 
     def execute_model(self, scheduler_output):
-        self._cq_eplb_step_target = 0
-        self._cq_eplb_step_draft = 0
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         self._get_hbm_ecc_monitor().check()
         rows = scheduler_output.total_num_scheduled_tokens
         if rows > 0:
@@ -1154,8 +869,8 @@ class IluWorker(Worker):
                 if getattr(self, "_pp_deferred_sends", None):
                     drain_pp_send_wait(self)
                 result = self._run_execute_model(scheduler_output)
-            if result is not None:
-                self._flush_cq_online_eplb_step()
+            if replay is not None and result is not None:
+                replay.finish_step()
             return result
         finally:
             if original is not None:
@@ -1164,13 +879,9 @@ class IluWorker(Worker):
                 context.end_step()
 
     def shutdown(self) -> None:
-        self._shutdown_cq_online_eplb()
-        owner = getattr(self, "_cq_p2p_owner", None)
-        if owner is not None:
-            from vllm_iluvatar.models.deepseek_v41.perf.ep_p2p import close_group_contexts
-
-            close_group_contexts(*owner)
-            self._cq_p2p_owner = None
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.close()
+            self._cq_worker_state = self._cq_replay = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
@@ -1193,8 +904,9 @@ class IluWorker(Worker):
             self.model_runner.__class__ = orig_cls
 
     def execute_dummy_batch(self):
-        self._cq_eplb_step_target = 0
-        self._cq_eplb_step_draft = 0
+        replay = self._cq_replay
+        if replay is not None:
+            replay.clear_step()
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         short_circuited = False
         try:
@@ -1203,7 +915,8 @@ class IluWorker(Worker):
                     num_tokens, uniform_decode=True, profile_seq_lens=1
                 )
                 short_circuited = was_idle_dummy_short_circuited()
-            self._flush_cq_online_eplb_step()
+            if replay is not None:
+                replay.finish_step()
         finally:
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.end_step()

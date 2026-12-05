@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p
+from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
 
 
 def test_context_ownership_retry_and_teardown(monkeypatch):
@@ -32,7 +32,16 @@ def test_context_ownership_retry_and_teardown(monkeypatch):
     assert get(group_b, 24, 6) is b0
     device = 1
     assert get(group_a, 24, 6) is a1
-    ep_p2p.close_group_contexts(group_a, 0)
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group_a)
+    reset_eplb = Mock()
+    monkeypatch.setattr(online_eplb, "reset_eplb_state", reset_eplb)
+    device = 0
+    worker_state = online_eplb.CQWorkerState(
+        SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=8))
+    )
+    device = 1
+    worker_state.close()
+    reset_eplb.assert_not_called()
     assert a0._closed and not b0._closed and not a1._closed
     device = 0
     assert ep_p2p.cached_context(group_a, 24, 6) is None

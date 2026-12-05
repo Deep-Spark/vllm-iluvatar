@@ -10,6 +10,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from . import cq_online_eplb_eligible
+
 SLOTS = 32
 R_MAX = 8
 DRAFT_SLOTS = 16
@@ -43,6 +45,192 @@ _CUR_PLANS: list[tuple[list[list[int]], list[list[int]]]] | None = None
 _DRAFT_CUR_PLANS: list[tuple[list[list[int]], list[list[int]]]] | None = None
 _REBALANCE_COUNT = 0
 _DRAFT_REBALANCE_COUNT = 0
+
+
+class CQWorkerState:
+    """Own the CQ resources acquired across one worker's load and serve cycle."""
+
+    def __init__(self, vllm_config):
+        from vllm.distributed import get_dp_group
+
+        self.config = vllm_config
+        # Target and draft can create these contexts during weight loading, on EP8 too.
+        self.group = get_dp_group()
+        self.device_index = torch.cuda.current_device()
+        self._eplb_registered = cq_online_eplb_eligible(vllm_config)
+        self.active = False
+        self._target_range = None
+        self._draft_range = None
+        self._target_rows = self._draft_rows = 0
+        self._hooks = []
+
+    def reserve_memory(self, runner, static_available_bytes: int) -> int:
+        """Agree on EPLB and account for replicas before sizing the KV cache."""
+        if not cq_online_eplb_eligible(self.config):
+            return 0
+        from vllm.distributed import get_ep_group
+        from vllm.utils.mem_utils import DeviceMemoryProfiler
+
+        from .ep_p2p import cached_context
+
+        local_ready = False
+        target_lo = draft_lo = capture_reserve = 0
+        try:
+            from dsv41_kernels.ivcore30 import ep_comm
+
+            from .routed_experts import _op_supports_call
+
+            ep_device_comm = getattr(get_ep_group(), "device_communicator", None)
+            pynccl = getattr(ep_device_comm, "pynccl_comm", None)
+            prep_op = getattr(ep_comm, "prepare_moe_eplb", None)
+            target_lo = 16 if cached_context(self.group, 24, 6) is not None else 0
+            draft_lo = 48 if cached_context(self.group, 8, 3) is not None else 0
+
+            capture_sizes = (
+                getattr(self.config.compilation_config, "cudagraph_capture_sizes", None)
+                or ()
+            )
+            has_usable_size = not capture_sizes or any(
+                (_LAYERS and target_lo < int(size) <= 512)
+                or (_DRAFT_LAYERS and draft_lo < int(size) <= 256)
+                for size in capture_sizes
+            )
+
+            # Each replica uses one packed W13/W2 slot and its scales.
+            slot_bytes = _STAGE_LEN * 4
+            net_bytes = (len(_LAYERS) + len(_DRAFT_LAYERS)) * 8 * slot_bytes
+            peak_margin = (24 if _LAYERS else 8) * slot_bytes + (20 << 20)
+            has_six_arity = prep_op is not None and _op_supports_call(prep_op, 6)
+            capture_reserve = (16 << 20 if _LAYERS else 0) + (
+                (16 << 20 if has_six_arity else 96 << 20) if _DRAFT_LAYERS else 0
+            )
+            local_ready = bool(
+                self._owns_eplb_state()
+                and pynccl is not None
+                and not getattr(pynccl, "disabled", True)
+                and prep_op is not None
+                and _op_supports_call(prep_op, 4)
+                and (_LAYERS or _DRAFT_LAYERS)
+                and has_usable_size
+                and static_available_bytes
+                >= max(
+                    net_bytes + peak_margin,
+                    net_bytes + capture_reserve + (1 << 30),
+                )
+            )
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            pass
+
+        agree = torch.tensor([int(local_ready)], dtype=torch.int64, device="cpu")
+        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
+        if int(agree.item()) != 1:
+            self._reset_eplb()
+            return 0
+
+        self._eplb_registered = True
+        with DeviceMemoryProfiler(torch.device("cuda", self.device_index)) as memory:
+            init_eplb_buffers(self.group)
+        consumed = int(memory.consumed_memory)
+        if hasattr(runner, "model_memory_usage"):
+            runner.model_memory_usage = max(0, runner.model_memory_usage + consumed)
+        self.active = _INITIALIZED
+        if not self.active:
+            return max(0, consumed)
+        self._target_range = (target_lo, 512) if _LAYERS else None
+        self._draft_range = (draft_lo, 256) if _DRAFT_LAYERS else None
+        return max(0, consumed) + capture_reserve
+
+    def check_weight_reload(self) -> None:
+        if self.active:
+            raise RuntimeError(
+                "In-place weight reload is unsupported while CQ online EPLB is "
+                "active; set VLLM_ILU_DSV41_ONLINE_EPLB=0 to keep static placement"
+            )
+
+    def install_replay_hooks(self, runner) -> CQWorkerState | None:
+        """Install per-instance replay accounting after the runner's warmup."""
+        if not self.active:
+            return None
+        if self._hooks:
+            return self
+        from vllm.config.compilation import CUDAGraphMode
+
+        target = getattr(runner, "cudagraph_manager", None)
+        if target is None:
+            return None
+        if self._target_range is not None and not getattr(
+            target, "varlen_decode", False
+        ):
+            self._track_replay(target, self._target_range, draft=False)
+
+        speculator = getattr(runner, "speculator", None)
+        draft = getattr(speculator, "query_cudagraph_manager", None)
+        if (
+            self._draft_range is not None
+            and draft is not None
+            and getattr(draft, "cudagraph_mode", None) != CUDAGraphMode.NONE
+            and hasattr(draft, "run_fullgraph")
+        ):
+            self._track_replay(draft, self._draft_range, draft=True)
+        return self if self._hooks else None
+
+    def _track_replay(self, manager, row_range, *, draft: bool) -> None:
+        low, high = row_range
+        original = manager.run_fullgraph
+        override = vars(manager).get("run_fullgraph")
+
+        def run_fullgraph(desc):
+            output = original(desc)
+            rows = int(desc.num_tokens)
+            if (
+                low < rows <= high
+                and (draft or getattr(desc, "uniform_token_count", None) is not None)
+                and getattr(manager, "_capture_mem_samples", None) is None
+                and getattr(manager, "_graphs_captured", False)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                if draft:
+                    self._draft_rows = rows
+                else:
+                    self._target_rows = rows
+            return output
+
+        self._hooks.append((manager, run_fullgraph, override))
+        manager.run_fullgraph = run_fullgraph
+
+    def clear_step(self) -> None:
+        self._target_rows = self._draft_rows = 0
+
+    def finish_step(self) -> None:
+        target_rows, draft_rows = self._target_rows, self._draft_rows
+        self.clear_step()
+        if target_rows or draft_rows:
+            on_eplb_replay(target_rows, draft_rows)
+
+    def _owns_eplb_state(self) -> bool:
+        return _DP_GROUP is None or (
+            _DP_GROUP is self.group
+            and (_STAGE_I32 is None or _STAGE_I32.device.index == self.device_index)
+        )
+
+    def _reset_eplb(self) -> None:
+        if self._eplb_registered and self._owns_eplb_state():
+            reset_eplb_state()
+        self._eplb_registered = self.active = False
+
+    def close(self) -> None:
+        from .ep_p2p import close_group_contexts
+
+        for manager, installed, override in self._hooks:
+            if vars(manager).get("run_fullgraph") is installed:
+                if override is None:
+                    del manager.run_fullgraph
+                else:
+                    manager.run_fullgraph = override
+        self._hooks.clear()
+        self.clear_step()
+        self._reset_eplb()
+        close_group_contexts(self.group, self.device_index)
 
 
 def reset_eplb_state() -> None:

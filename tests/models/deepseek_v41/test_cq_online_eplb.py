@@ -3,9 +3,8 @@
 
 from __future__ import annotations
 
-import sys
 from contextlib import nullcontext
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -221,6 +220,7 @@ def test_process_weights_registration_gated_by_eligibility(
     pytest.importorskip("dsv41_kernels.ivcore30")
     import vllm.envs as envs
     from vllm.config.compilation import CUDAGraphMode
+
     from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
 
     monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
@@ -423,8 +423,9 @@ def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
 
 
 def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
-    from vllm.config.compilation import CUDAGraphMode
     import vllm.envs as envs
+    from vllm.config.compilation import CUDAGraphMode
+
     from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
 
     monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
@@ -483,220 +484,210 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
     )
 
 
-def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
+def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
+    from dsv41_kernels.ivcore30 import ep_comm
+    from vllm import envs
     from vllm.config.compilation import CUDAGraphMode
-    import vllm.envs as envs
-    from vllm.v1.worker import gpu_worker as base_gw_mod
-    from vllm_iluvatar.v1.worker import gpu_worker as gw_mod
+
+    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
+    from vllm_iluvatar.v1.worker import gpu_worker
 
     monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
     monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "", raising=False)
     monkeypatch.setattr(envs, "VLLM_ILU_MLA_ATTN_QUANT_TYPE", "", raising=False)
+    monkeypatch.setattr(ep_comm, "prepare_moe_eplb", _make_op_mock(6))
+    monkeypatch.setattr(online_eplb, "_LAYERS", layers)
+    monkeypatch.setattr(online_eplb, "_DRAFT_LAYERS", draft_layers)
+    monkeypatch.setattr(online_eplb, "_INITIALIZED", False)
+    monkeypatch.setattr(online_eplb, "_DP_GROUP", None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        ep_p2p,
+        "cached_context",
+        lambda group, experts, k: (
+            object() if (experts, k) in {(24, 6), (8, 3)} else None
+        ),
+    )
+
+    dp_group = SimpleNamespace(world_size=16, cpu_group=object())
+    ep_group = SimpleNamespace(
+        device_communicator=SimpleNamespace(pynccl_comm=SimpleNamespace(disabled=False))
+    )
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: dp_group)
+    monkeypatch.setattr("vllm.distributed.get_ep_group", lambda: ep_group)
+    worker = object.__new__(gpu_worker.IluWorker)
+    worker.vllm_config = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    worker.parallel_config = worker.vllm_config.parallel_config
+    worker.use_v2_model_runner = True
+    worker._cq_worker_state = online_eplb.CQWorkerState(worker.vllm_config)
+    return worker, dp_group
+
+
+def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
+    from vllm_iluvatar.v1.worker import gpu_worker
 
     calls = []
-    eplb_delta_bytes = 6 << 30
     mem_usage = [20 << 30]
-    static_kv_budget = 28 << 30
-
     fake_layer = SimpleNamespace(_eplb_w13="w13", _eplb_meta="meta", _eplb_hist="hist")
-    fake_eplb = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.online_eplb")
-    fake_eplb._LAYERS = [fake_layer]
-    fake_eplb._DRAFT_LAYERS = [SimpleNamespace()]
-    fake_eplb._INITIALIZED = False
-    fake_eplb._group_registry_signature = lambda layers: 1
-
-    def _fake_init(dp_grp):
-        mem_usage[0] += eplb_delta_bytes
-        fake_eplb._INITIALIZED = True
-
-    fake_eplb.init_eplb_buffers = _fake_init
-    fake_eplb.on_eplb_replay = lambda t_rows, d_rows=0: calls.append((t_rows, d_rows))
-    fake_ep_p2p = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.ep_p2p")
-    fake_ep_p2p.cached_context = lambda group, experts, k: (experts, k) in {(24, 6), (8, 3)} or None
-    import vllm_iluvatar.models.deepseek_v41.perf as perf_pkg
-    from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
-
-    mgr = SimpleNamespace(
-        _capture_mem_samples=None,
-        _graphs_captured=True,
-        run_fullgraph=lambda desc: f"t:{desc.num_tokens}",
+    worker, group = _mock_eplb_worker(
+        monkeypatch, layers=[fake_layer], draft_layers=[SimpleNamespace()]
     )
-    draft_mgr = SimpleNamespace(
-        _capture_mem_samples=None,
-        _graphs_captured=True,
-        run_fullgraph=lambda desc: f"d:{desc.num_tokens}",
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    monkeypatch.setattr(
+        online_eplb,
+        "on_eplb_replay",
+        lambda target, draft: calls.append((target, draft)),
+    )
+    close_contexts = Mock()
+    monkeypatch.setattr(ep_p2p, "close_group_contexts", close_contexts)
+
+    def init(group):
+        mem_usage[0] += 6 << 30
+        online_eplb._INITIALIZED = True
+        online_eplb._DP_GROUP = group
+
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", init)
+    monkeypatch.setattr(
+        "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage",
+        lambda self: mem_usage[0],
     )
 
-    vllm_cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
-    worker = object.__new__(gw_mod.IluWorker)
-    worker.local_rank = 0
-    worker.rank = 0
-    worker.device = torch.device("cpu")
-    worker.vllm_config = vllm_cfg
-    worker.parallel_config = vllm_cfg.parallel_config
-    worker.use_v2_model_runner = True
+    class GraphManager:
+        _capture_mem_samples = None
+        _graphs_captured = True
+
+        def run_fullgraph(self, desc):
+            return desc.num_tokens
+
+    target = GraphManager()
+    draft = GraphManager()
+    original_draft = Mock(return_value="draft")
+    draft.run_fullgraph = original_draft
+    target_desc = SimpleNamespace(num_tokens=256, uniform_token_count=6)
+    draft_desc = SimpleNamespace(num_tokens=192)
+    class FakeRunner(SimpleNamespace):
+        pass
+
     worker.available_kv_cache_memory_bytes = 0
-    class _FakeRunner:
-        def __init__(self):
-            self.model = torch.nn.Module()
-            self.model_memory_usage = 20 << 30
-            self.cudagraph_manager = mgr
-            self.speculator = SimpleNamespace(query_cudagraph_manager=draft_mgr)
-            self.execute_model_state = None
-
-    worker.model_runner = _FakeRunner()
-    worker._get_onchip_checker = lambda: SimpleNamespace(
-        start=lambda *a, **k: None, free=lambda: None
+    worker.model_runner = FakeRunner(
+        model=torch.nn.Module(),
+        model_memory_usage=20 << 30,
+        cudagraph_manager=target,
+        speculator=SimpleNamespace(query_cudagraph_manager=draft),
+        execute_model_state=None,
+        _dummy_run=lambda *a, **k: target.run_fullgraph(target_desc),
     )
-    worker._get_hbm_ecc_monitor = lambda: SimpleNamespace(
-        start=lambda *a, **k: None, free=lambda: None
-    )
+    worker._get_onchip_checker = lambda: Mock()
+    worker._get_hbm_ecc_monitor = lambda: Mock()
     worker._configure_eager_pp_exchange = lambda: None
-
-    dp_grp = SimpleNamespace(world_size=16, cpu_group="cpu_pg")
-    ep_grp = SimpleNamespace(
-        device_communicator=SimpleNamespace(
-            pynccl_comm=SimpleNamespace(disabled=False)
-        )
+    worker._eager_pp_direct_input_supported = lambda: False
+    monkeypatch.setattr(Worker, "determine_available_memory", lambda self: 28 << 30)
+    monkeypatch.setattr(
+        Worker,
+        "compile_or_warm_up_model",
+        lambda self: target.run_fullgraph(target_desc),
     )
-    prep_mock = _make_op_mock(6)
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.compressed_kv.main_kv_format", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.indexer_kv.indexer_kv_layout", lambda: None
+    )
+    monkeypatch.setattr(
+        gpu_worker.current_platform, "device_id_to_physical_device_id", lambda i: 0
+    )
 
-    with (
-        patch.dict(
-            sys.modules,
-            {
-                "vllm_iluvatar.models.deepseek_v41.perf.online_eplb": fake_eplb,
-                "vllm_iluvatar.models.deepseek_v41.perf.ep_p2p": fake_ep_p2p,
-            },
-        ),
-        patch.object(perf_pkg, "online_eplb", fake_eplb, create=True),
-        patch.object(perf_pkg, "ep_p2p", fake_ep_p2p, create=True),
-        patch.object(cq_ep_comm, "prepare_moe_eplb", prep_mock),
-        patch.object(
-            base_gw_mod.Worker,
-            "determine_available_memory",
-            lambda self: static_kv_budget,
-        ),
-        patch.object(
-            base_gw_mod.Worker,
-            "compile_or_warm_up_model",
-            lambda self: (
-                mgr.run_fullgraph(SimpleNamespace(num_tokens=256, uniform_token_count=6))
-                and "ok"
-            ),
-        ),
-        patch.object(base_gw_mod.Worker, "sample_tokens", lambda self, g: "sampled"),
-        patch(
-            "vllm_iluvatar.models.deepseek_v41.compressed_kv.main_kv_format",
-            return_value=None,
-        ),
-        patch(
-            "vllm_iluvatar.models.deepseek_v41.indexer_kv.indexer_kv_layout",
-            return_value=None,
-        ),
-        patch.object(
-            gw_mod.current_platform,
-            "device_id_to_physical_device_id",
-            return_value=0,
-        ),
-        patch(
-            "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage",
-            side_effect=lambda: mem_usage[0],
-        ),
-        patch("vllm.distributed.get_dp_group", return_value=dp_grp),
-        patch("vllm.distributed.get_ep_group", return_value=ep_grp),
-        patch.object(gw_mod.dist, "all_reduce"),
-        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
-    ):
-        avail = worker.determine_available_memory()
-        assert worker._cq_online_eplb_active is True
-        assert worker.model_runner.model_memory_usage == (26 << 30)
-        assert avail == (22 << 30) - (32 << 20)
+    def sample(self, grammar):
+        assert draft.run_fullgraph(draft_desc) == "draft"
+        return "sampled"
 
-        # Warmup/profiling replays inside compile_or_warm_up_model must NOT fire EPLB.
-        assert worker.compile_or_warm_up_model() == "ok"
-        assert calls == []
+    monkeypatch.setattr(Worker, "sample_tokens", sample)
+    monkeypatch.setattr(Worker, "shutdown", lambda self: None)
 
-        # Real step: target + draft counts flush together once sample_tokens completes.
-        mgr.run_fullgraph(SimpleNamespace(num_tokens=256, uniform_token_count=6))
-        draft_mgr.run_fullgraph(SimpleNamespace(num_tokens=192))
-        assert worker.sample_tokens(None) == "sampled"
-        assert calls == [(256, 192)]
+    available = (22 << 30) - (32 << 20)
+    assert worker.determine_available_memory() == available
+    assert worker.available_kv_cache_memory_bytes == available
+    assert worker.model_runner.model_memory_usage == 26 << 30
+    assert worker.compile_or_warm_up_model() == 256
+    assert calls == []
 
-        # Static-P2P sizes (<=16 target / <=48 draft) and non-uniform target descriptors are ignored.
-        mgr.run_fullgraph(SimpleNamespace(num_tokens=12, uniform_token_count=6))
-        draft_mgr.run_fullgraph(SimpleNamespace(num_tokens=48))
-        worker._flush_cq_online_eplb_step()
-        mgr.run_fullgraph(SimpleNamespace(num_tokens=128, uniform_token_count=None))
-        worker._flush_cq_online_eplb_step()
-        assert calls == [(256, 192)]
+    # A deferred model step keeps Target rows until Draft sampling completes.
+    schedule = SimpleNamespace(total_num_scheduled_tokens=256)
 
-        # Eager target + FULL draft advances window once on the same step.
-        draft_mgr.run_fullgraph(SimpleNamespace(num_tokens=64))
-        worker._flush_cq_online_eplb_step()
-        assert calls == [(256, 192), (0, 64)]
+    def execute(self, output):
+        assert target.run_fullgraph(target_desc) == 256
+        return None
 
-        # Reload rejected while EPLB is active.
-        with pytest.raises(RuntimeError, match="VLLM_ILU_DSV41_ONLINE_EPLB=0"):
-            worker.reload_weights()
+    monkeypatch.setattr(Worker, "execute_model", execute)
+    assert worker.execute_model(schedule) is None
+    assert calls == []
+    assert worker.sample_tokens(None) == "sampled"
+    assert calls == [(256, 192)]
+    worker._cq_replay.finish_step()
+    assert calls == [(256, 192)]
 
-        # Shutdown clears registries and layer attributes cleanly.
-        worker._shutdown_cq_online_eplb()
-        assert fake_eplb._INITIALIZED is False
-        assert fake_eplb._LAYERS == []
-        assert fake_eplb._DRAFT_LAYERS == []
-        assert not hasattr(fake_layer, "_eplb_meta")
-        assert worker._cq_online_eplb_active is False
+    monkeypatch.setattr(
+        Worker, "execute_model", lambda self, _: target.run_fullgraph(target_desc)
+    )
+    assert worker.execute_model(schedule) == 256
+    assert calls == [(256, 192), (256, 0)]
+    monkeypatch.setattr(
+        gpu_worker, "_poll_kv_connector_output_after_dummy", lambda _: "dummy"
+    )
+    assert worker.execute_dummy_batch() == "dummy"
+    assert calls == [(256, 192), (256, 0), (256, 0)]
+
+    target.run_fullgraph(SimpleNamespace(num_tokens=12, uniform_token_count=6))
+    target.run_fullgraph(SimpleNamespace(num_tokens=128, uniform_token_count=None))
+    draft.run_fullgraph(SimpleNamespace(num_tokens=48))
+    worker._cq_replay.finish_step()
+    assert calls == [(256, 192), (256, 0), (256, 0)]
+    draft.run_fullgraph(SimpleNamespace(num_tokens=64))
+    worker._cq_replay.finish_step()
+    assert calls[-1] == (0, 64)
+
+    with pytest.raises(RuntimeError, match="VLLM_ILU_DSV41_ONLINE_EPLB=0"):
+        worker.reload_weights()
+    worker.shutdown()
+    close_contexts.assert_called_once_with(group, 0)
+    assert not online_eplb._INITIALIZED
+    assert not hasattr(fake_layer, "_eplb_meta")
+    assert not online_eplb._LAYERS
+    assert not online_eplb._DRAFT_LAYERS
+    assert "run_fullgraph" not in vars(target)
+    assert draft.run_fullgraph is original_draft
+    assert worker._cq_worker_state is worker._cq_replay is None
 
 
-def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(monkeypatch):
-    from vllm.config.compilation import CUDAGraphMode
-    import vllm.envs as envs
-    from vllm_iluvatar.v1.worker import gpu_worker as gw_mod
+@pytest.mark.parametrize("rank_disagrees", [False, True])
+def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
+    monkeypatch, rank_disagrees
+):
+    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
 
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
-    monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False, raising=False)
-
-    init_mock = Mock()
     fake_layer = SimpleNamespace(_eplb_meta="m")
-    fake_eplb = ModuleType("vllm_iluvatar.models.deepseek_v41.perf.online_eplb")
-    fake_eplb._LAYERS = [fake_layer]
-    fake_eplb._DRAFT_LAYERS = []
-    fake_eplb._INITIALIZED = False
-    fake_eplb._group_registry_signature = lambda layers: 1
-    fake_eplb.init_eplb_buffers = init_mock
-    import vllm_iluvatar.models.deepseek_v41.perf as perf_pkg
-    from dsv41_kernels.ivcore30 import ep_comm as cq_ep_comm
+    worker, group = _mock_eplb_worker(monkeypatch, layers=[fake_layer], draft_layers=[])
+    init = Mock()
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", init)
 
-    vllm_cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
-    worker = object.__new__(gw_mod.IluWorker)
-    worker.vllm_config = vllm_cfg
-    worker.parallel_config = vllm_cfg.parallel_config
-    worker.model_runner = SimpleNamespace(model_memory_usage=0)
-    dp_grp = SimpleNamespace(world_size=16, cpu_group="cpu_pg")
-    ep_grp = SimpleNamespace(
-        device_communicator=SimpleNamespace(
-            pynccl_comm=SimpleNamespace(disabled=False)
-        )
-    )
-    prep_mock = _make_op_mock(6)
+    def agree(ready, *, op, group):
+        assert int(ready.item()) == int(rank_disagrees)
+        ready.zero_()
 
-    with (
-        patch.dict(
-            sys.modules,
-            {"vllm_iluvatar.models.deepseek_v41.perf.online_eplb": fake_eplb},
-        ),
-        patch.object(perf_pkg, "online_eplb", fake_eplb, create=True),
-        patch.object(cq_ep_comm, "prepare_moe_eplb", prep_mock),
-        patch("vllm.distributed.get_dp_group", return_value=dp_grp),
-        patch("vllm.distributed.get_ep_group", return_value=ep_grp),
-        patch.object(gw_mod.dist, "all_reduce"),
-    ):
-        # 512 MiB static budget is below the 1 GiB KV floor -> skipped cleanly.
-        assert worker._init_cq_online_eplb(512 << 20) == 0
-    init_mock.assert_not_called()
-    assert fake_eplb._LAYERS == []
+    reduce = Mock(side_effect=agree)
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", reduce)
+    budget = 28 << 30 if rank_disagrees else 512 << 20
+    assert worker._cq_worker_state.reserve_memory(SimpleNamespace(), budget) == 0
+    reduce.assert_called_once()
+    assert reduce.call_args.kwargs["group"] is group.cpu_group
+    assert reduce.call_args.kwargs["op"] == online_eplb.dist.ReduceOp.MIN
+    init.assert_not_called()
+    assert online_eplb._LAYERS == []
     assert not hasattr(fake_layer, "_eplb_meta")
 
 

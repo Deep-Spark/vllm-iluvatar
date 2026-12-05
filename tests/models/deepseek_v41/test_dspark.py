@@ -176,3 +176,22 @@ def test_cq_vocab_projection_warmup(monkeypatch, dp, tp, mode, expected_rows):
     make_capture(capture)(spec)
     assert rows == expected_rows
     assert manager._capture_stream is select_stream
+
+
+@pytest.mark.parametrize("mode,expected", [("FULL", 1), ("NONE", 0)])
+def test_capture_without_vocab_warmup_delegates_once(mode, expected):
+    from unittest.mock import Mock
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark.speculator import make_capture
+
+    spec = SimpleNamespace(
+        query_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode[mode]),
+        _speculator_name="dspark",
+    )
+    original = Mock()
+    make_capture(original)(spec)
+    assert original.call_count == expected
+    if expected:
+        original.assert_called_once_with(spec)

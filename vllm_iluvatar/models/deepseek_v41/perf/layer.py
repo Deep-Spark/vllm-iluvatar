@@ -32,14 +32,11 @@ class CQDecoderLayer(CQDecoderForward):
 
     @staticmethod
     def prepare_owner_mailboxes(config, layers):
-        """Allocate peer communication buffers for the model before graph capture."""
+        """Initialize EP P2P communication context for the model before graph capture."""
         from vllm.config.compilation import CUDAGraphMode
-        from vllm.distributed import get_dp_group, get_ep_group
-        from vllm.distributed.parallel_state import in_the_same_node_as
-        from vllm.logger import init_logger
+        from vllm.distributed import get_dp_group
 
         from . import ep_p2p
-        from .owner_mailbox import OwnerMailbox
 
         if (
             config.parallel_config.use_ubatching
@@ -54,29 +51,7 @@ class CQDecoderLayer(CQDecoderForward):
             return
         dp_size = config.parallel_config.data_parallel_size
         if dp_size in (8, 16):
-            ctx = ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
-            if ctx is not None:
-                return
-        if dp_size != 8:
-            return
-        group = get_dp_group().cpu_group
-        if not all(in_the_same_node_as(group)):
-            return
-        device = torch.device("cuda", torch.cuda.current_device())
-        pool, reason = OwnerMailbox.try_create(
-            group, device, get_ep_group().rank_in_group
-        )
-        logger = init_logger(__name__)
-        if pool is None:
-            logger.info(
-                "V4.1 CQ using BF16 ReduceScatter for small decode graphs: %s", reason
-            )
-            return
-        for layer in layers:
-            layer.ffn.experts.owner_mailbox = pool
-            layer.ffn.experts.owner_bank = layer.layer_id % 2
-            layer.ffn.experts.owner_last_layer = layer.layer_id == len(layers) - 1
-        logger.info("V4.1 CQ EP8 owner mailboxes ready for small target decode graphs")
+            ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
 
     def _prepare_attention(self, x, residual, post_mix, res_mix, pre_mix, valid_prefix):
         shared, routed = x if isinstance(x, tuple) else (None, x)

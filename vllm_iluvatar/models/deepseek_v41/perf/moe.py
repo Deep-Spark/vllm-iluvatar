@@ -17,7 +17,6 @@ from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import 
 )
 
 from . import ep_p2p
-from .owner_mailbox import ROWS as OWNER_ROWS
 from .routed_experts import CQOnlineW4A8, CQRoutedExperts
 from .shared_expert import CQSharedMLP, SharedW2Input
 
@@ -51,7 +50,6 @@ class CQMoERunner(IluMoERunner):
     _ilu_fused_ep_combine = False
     routed_experts_cls = CQRoutedExperts
     shared_mlp_cls = CQSharedMLP
-    owner_mailbox = None
 
     def forward(
         self,
@@ -309,25 +307,6 @@ class CQMoERunner(IluMoERunner):
             shared = self._shared_experts.end_dispatch(stream)
             top_k = self.router.top_k
             if isinstance(self._quant_method, CQOnlineW4A8):
-                if (
-                    self.owner_mailbox is not None
-                    and top_k == 6
-                    and dtype == torch.bfloat16
-                    and x.shape[0] in OWNER_ROWS
-                    and all(n == x.shape[0] for n in sizes)
-                    and self.routed_experts.swiglu_limit == 10
-                    and self.routed_experts.activation.value in ("silu", "swiglu")
-                    and torch.cuda.is_current_stream_capturing()
-                ):
-                    routed = self._quant_method.apply_owner(
-                        self.routed_experts,
-                        gathered,
-                        self.owner_mailbox,
-                        self.owner_bank,
-                    )
-                    if self.owner_last_layer:
-                        self.owner_mailbox.check_errors(x.shape[0])
-                    return shared, routed
                 footer = gathered[:, 5124:5172].view(torch.float32)
                 weights = footer[:, :top_k]
                 expert_ids = footer[:, 6 : 6 + top_k].view(torch.int32)

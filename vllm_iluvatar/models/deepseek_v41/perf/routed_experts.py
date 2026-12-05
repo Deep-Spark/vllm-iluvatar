@@ -66,7 +66,10 @@ def _prepare_eplb_packet(
     packet_ptr = packet.data_ptr()
     embedded = (
         packet.is_contiguous()
-        and (tokens == 1 or (ids.stride(0) == 5184 // 4 and weights.stride(0) == 5184 // 4))
+        and (
+            tokens == 1
+            or (ids.stride(0) == 5184 // 4 and weights.stride(0) == 5184 // 4)
+        )
         and ids.stride(1) == 1
         and weights.stride(1) == 1
         and weights.data_ptr() == packet_ptr + 5124
@@ -190,6 +193,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                     "_cq_ep16_slots", slots | (1 << 10), persistent=False
                 )
             from vllm.config import get_current_vllm_config
+
             from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
 
             try:
@@ -286,9 +290,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             packet_in = _prepare_eplb_packet(packet, topk_weights, topk_ids, 6)
             eplb_slots = int(layer._eplb_w13.shape[0])
             eplb_hist = _eplb_hist_for_call(packet_in, layer._eplb_hist)
-            prepared = prep_eplb(
-                packet_in, layer._eplb_meta, eplb_hist, eplb_slots
-            )
+            prepared = prep_eplb(packet_in, layer._eplb_meta, eplb_hist, eplb_slots)
             w13_w, w13_s = layer._eplb_w13, layer._eplb_s13
             w2_w, w2_s = layer._eplb_w2, layer._eplb_s2
         elif (
@@ -301,13 +303,13 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             and topk_weights.data_ptr() == packet.data_ptr() + 5124
             and topk_ids.data_ptr() == packet.data_ptr() + 5148
         ):
-            prepared = prep_eplb(
-                packet, layer._cq_ep16_slots, None, n
-            )
+            prepared = prep_eplb(packet, layer._cq_ep16_slots, None, n)
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         else:
-            prepared = routed_expert.prepare_moe(packet, topk_ids, topk_weights, start, n)
+            prepared = routed_expert.prepare_moe(
+                packet, topk_ids, topk_weights, start, n
+            )
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         act, scale, layout, offsets, mapping, weights, valid = prepared
@@ -367,10 +369,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 and packet.stride() == (5184, 1)
                 and (
                     tokens == 1
-                    or (
-                        ids.stride(0) == 5184 // 4
-                        and weights.stride(0) == 5184 // 4
-                    )
+                    or (ids.stride(0) == 5184 // 4 and weights.stride(0) == 5184 // 4)
                 )
                 and ids.stride(1) == 1
                 and weights.stride(1) == 1

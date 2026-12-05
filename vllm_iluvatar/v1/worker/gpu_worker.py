@@ -570,7 +570,9 @@ class IluWorker(Worker):
             with profiling, self._pcp_memory_profile():
                 available = super().determine_available_memory()
             if self._cq_worker_state is not None:
-                deduction = self._cq_worker_state.reserve_memory(self.model_runner, available)
+                deduction = self._cq_worker_state.reserve_memory(
+                    self.model_runner, available
+                )
                 if deduction:
                     available = max(0, available - deduction)
                     if hasattr(self, "available_kv_cache_memory_bytes"):
@@ -808,7 +810,9 @@ class IluWorker(Worker):
             if getattr(self, "prefix_state", None) is not None:
                 self.prefix_state.start()
             if self._cq_worker_state is not None:
-                self._cq_replay = self._cq_worker_state.install_replay_hooks(self.model_runner)
+                self._cq_replay = self._cq_worker_state.install_replay_hooks(
+                    self.model_runner
+                )
             return result
         except Exception:
             monitor.free()

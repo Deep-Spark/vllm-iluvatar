@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 import torch
-
 from dsv41_kernels.ivcore30 import dspark
 
 _MAX_FAST_TOKENS = 256
@@ -18,7 +17,9 @@ _SHARDED_FUSED_MAX_M = 96
 class _TargetGreedyState:
     def __init__(self) -> None:
         self._workspaces: dict[int, torch.Tensor] = {}
-        self._dense_bufs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._dense_bufs: dict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
 
     def get_workspace(self, device: torch.device) -> torch.Tensor:
         dev_idx = (
@@ -183,7 +184,10 @@ def can_use_target_greedy_fastpath(
     lp = getattr(language, "logits_processor", None)
     if lm_head is None or lp is None:
         return False
-    if getattr(lm_head, "tp_size", 1) != 1 or getattr(lm_head, "bias", None) is not None:
+    if (
+        getattr(lm_head, "tp_size", 1) != 1
+        or getattr(lm_head, "bias", None) is not None
+    ):
         return False
     if (
         type(getattr(lm_head, "quant_method", None)).__name__
@@ -314,7 +318,9 @@ def try_sample_target_greedy(
         if entry is None or entry[1].shape[1] != weight.shape[0]:
             entry = (
                 torch.empty((256, 5120), dtype=torch.bfloat16, device=device),
-                torch.empty((256, weight.shape[0]), dtype=torch.bfloat16, device=device),
+                torch.empty(
+                    (256, weight.shape[0]), dtype=torch.bfloat16, device=device
+                ),
                 torch.empty((256,), dtype=torch.int64, device=device),
             )
             handle._dense_bufs[dev_idx] = entry

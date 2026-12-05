@@ -11,7 +11,9 @@ import pytest
 import torch
 
 
-def _make_op_mock(arity: int, return_value=None, *, required: int | None = None) -> Mock:
+def _make_op_mock(
+    arity: int, return_value=None, *, required: int | None = None
+) -> Mock:
     if required is None:
         required = 4 if arity <= 6 else 9
     args = [
@@ -114,9 +116,13 @@ def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity)
         local_num_experts=8,
         _eplb_meta=torch.zeros((384,), dtype=torch.int32),
         _eplb_hist=torch.zeros((384,), dtype=torch.int32),
-        _eplb_w13=torch.empty((eplb_slots, 9, 5120, 256), dtype=torch.int8, device="meta"),
+        _eplb_w13=torch.empty(
+            (eplb_slots, 9, 5120, 256), dtype=torch.int8, device="meta"
+        ),
         _eplb_s13=torch.empty((eplb_slots, 4608), dtype=torch.float32, device="meta"),
-        _eplb_w2=torch.empty((eplb_slots, 10, 2304, 256), dtype=torch.int8, device="meta"),
+        _eplb_w2=torch.empty(
+            (eplb_slots, 10, 2304, 256), dtype=torch.int8, device="meta"
+        ),
         _eplb_s2=torch.empty((eplb_slots, 5120), dtype=torch.float32, device="meta"),
         w13_weight=torch.empty((8, 9, 5120, 256), dtype=torch.int8, device="meta"),
         w13_weight_scale=torch.empty((8, 4608), dtype=torch.float32, device="meta"),
@@ -260,9 +266,7 @@ def test_process_weights_registration_gated_by_eligibility(
     method = object.__new__(re_mod.CQOnlineW4A8)
     method._converted = set()
     with (
-        patch.object(
-            re_mod.IluMxfp4ToW4A8NNMoEMethod, "process_weights_after_loading"
-        ),
+        patch.object(re_mod.IluMxfp4ToW4A8NNMoEMethod, "process_weights_after_loading"),
         patch.object(
             re_mod.routed_expert,
             "pack_moe_w13_panels",
@@ -570,6 +574,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(monkeypatch):
     draft.run_fullgraph = original_draft
     target_desc = SimpleNamespace(num_tokens=256, uniform_token_count=6)
     draft_desc = SimpleNamespace(num_tokens=192)
+
     class FakeRunner(SimpleNamespace):
         pass
 
@@ -714,7 +719,12 @@ def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
         force_check = args[7]
         rebal_cnt = args[9]
         rebal_calls.append((float(args[5]), bool(force_check), int(rebal_cnt)))
-        return cur_plans, last_dist, float(args[5]), rebal_cnt + (1 if rebal_cnt == 0 else 0)
+        return (
+            cur_plans,
+            last_dist,
+            float(args[5]),
+            rebal_cnt + (1 if rebal_cnt == 0 else 0),
+        )
 
     def _fake_all_reduce(tensor, op=None, group=None):
         tensor.mul_(16)
@@ -722,7 +732,9 @@ def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
     try:
         with (
             patch.object(online_eplb.dist, "all_reduce", side_effect=_fake_all_reduce),
-            patch.object(online_eplb, "_maybe_rebalance_group", side_effect=_fake_rebal),
+            patch.object(
+                online_eplb, "_maybe_rebalance_group", side_effect=_fake_rebal
+            ),
             patch.object(
                 torch.cuda,
                 "current_stream",

@@ -844,7 +844,7 @@ def _apply_group_plans(
                     copied_experts += 1
                     owner_r = ge // perm_per_rank
                     owner_s = ge % perm_per_rank
-                    if _MY_RANK == owner_r:
+                    if owner_r == _MY_RANK:
                         _pack_expert_into_stage(
                             _STAGE_I32, layer, owner_s, perm_per_rank
                         )
@@ -853,10 +853,7 @@ def _apply_group_plans(
                     recv_i32 = pynccl.all_reduce(_STAGE_I32)
                     if _MY_RANK in replicas[ge]:
                         dst_s = rank_slots[_MY_RANK].index(ge)
-                        if (
-                            dst_s >= perm_per_rank
-                            and ge not in old_resident[_MY_RANK]
-                        ):
+                        if dst_s >= perm_per_rank and ge not in old_resident[_MY_RANK]:
                             _unpack_stage_into_slot(recv_i32, layer, dst_s)
             layer._eplb_meta.copy_(torch.from_numpy(metas_i32[_MY_RANK]))
     torch.cuda.current_stream().synchronize()
@@ -902,7 +899,9 @@ def _maybe_rebalance_group(
     force_check: bool,
     tag: str,
     rebal_cnt: int,
-) -> tuple[list[tuple[list[list[int]], list[list[int]]]], np.ndarray | None, float, int]:
+) -> tuple[
+    list[tuple[list[list[int]], list[list[int]]]], np.ndarray | None, float, int
+]:
     if not layers:
         return cur_plans, last_dist, last_ep_tokens, rebal_cnt
     if _MY_RANK == 0:
@@ -945,10 +944,7 @@ def _maybe_rebalance_group(
 
     row_sums = np.maximum(1.0, hist_np.sum(axis=1, keepdims=True).astype(np.float64))
     p_new = hist_np.astype(np.float64) / row_sums
-    scale_shifted = (
-        last_ep_tokens <= 0.0
-        or target_ep_tokens >= last_ep_tokens * 1.8
-    )
+    scale_shifted = last_ep_tokens <= 0.0 or target_ep_tokens >= last_ep_tokens * 1.8
     l1_thresh = 0.22 if rebal_cnt == 0 else 0.35
     if (
         not force_check
@@ -983,7 +979,9 @@ def _maybe_rebalance_group(
                 hist_np[li], tot_tok, cur_rep, rep, pkt_lo, pkt_hi
             )
             regressed = any(
-                _eval_plan_active_cost(hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep)
+                _eval_plan_active_cost(
+                    hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep
+                )
                 > _eval_plan_active_cost(
                     hist_np[li], tot_tok, work_ep_tokens, pkt_ep, cur_rep
                 )
@@ -1120,7 +1118,11 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             _REGIME_EP_TOKENS = eff_ep_tok
             _PENDING_SHIFT_DIR = 0
             _PENDING_SHIFT_STREAK = 0
-            if _REPLAY_STEP > 16 and _REBALANCE_COUNT == 0 and _DRAFT_REBALANCE_COUNT == 0:
+            if (
+                _REPLAY_STEP > 16
+                and _REBALANCE_COUNT == 0
+                and _DRAFT_REBALANCE_COUNT == 0
+            ):
                 _EVAL_WINDOW_STEPS = 0
                 _REGIME_CONFIRM_DUE = 16
                 for layer in _LAYERS:
@@ -1184,21 +1186,23 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
     torch.cuda.current_stream().synchronize()
     target_ep = float(_LAST_PROBED_EP_TOKENS)
     if _LAYERS and target_ep >= float(_MIN_REBAL_EP_TOKENS):
-        _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = _maybe_rebalance_group(
-            _LAYERS,
-            _CUR_PLANS,
-            _LAST_DIST,
-            _LAST_EP_TOKENS,
-            384,
-            6,
-            24,
-            SLOTS,
-            win_steps,
-            target_ep,
-            target_ep,
-            force_check,
-            "target",
-            _REBALANCE_COUNT,
+        _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = (
+            _maybe_rebalance_group(
+                _LAYERS,
+                _CUR_PLANS,
+                _LAST_DIST,
+                _LAST_EP_TOKENS,
+                384,
+                6,
+                24,
+                SLOTS,
+                win_steps,
+                target_ep,
+                target_ep,
+                force_check,
+                "target",
+                _REBALANCE_COUNT,
+            )
         )
     if _DRAFT_LAYERS and probed_draft_ep >= 320:
         (

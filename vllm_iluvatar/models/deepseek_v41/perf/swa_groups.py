@@ -151,7 +151,9 @@ class DecodeGroups:
                     if key.startswith("tile_sched_")
                 )
                 or m.replay_start.data_ptr()
-                != (b.no_replay_start if extra is None else extra.replay_start).data_ptr()
+                != (
+                    b.no_replay_start if extra is None else extra.replay_start
+                ).data_ptr()
             ):
                 return result
             rows.append((kw["slot_mappings"][i], b, m))

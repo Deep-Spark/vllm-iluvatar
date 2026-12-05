@@ -94,7 +94,9 @@ def _window_rows(attn, q, swa_indices, swa_lens, positions, *, local_width=None)
     return idx
 
 
-def _cq_qkv_insert(q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_scale, backend):
+def _cq_qkv_insert(
+    q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_scale, backend
+):
     device = q.device
     if q.is_cuda and q.ndim == 3 and 0 < q.shape[0] <= 256:
         rows, heads, dim = q.shape
@@ -109,7 +111,9 @@ def _cq_qkv_insert(q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_sca
             and q_fp8.data_ptr() % 8 == 0
             and _dense(q_scale, (rows,), torch.float32, device)
             and all(
-                t.ndim == 1 and t.numel() >= rows and _dense(t, t.shape, torch.int64, device)
+                t.ndim == 1
+                and t.numel() >= rows
+                and _dense(t, t.shape, torch.int64, device)
                 for t in (slots, positions)
             )
             and cs.ndim == 2
@@ -127,11 +131,21 @@ def _cq_qkv_insert(q, cache, kv, slots, positions, cs, *, kv_scale, q_fp8, q_sca
             and cache.stride(0) % 8 == 0
             and cache.data_ptr() % 8 == 0
         ):
-            attention_writer.qkv_decode_insert(q, cache, kv, slots, positions, cs, kv_scale, q_fp8, q_scale)
+            attention_writer.qkv_decode_insert(
+                q, cache, kv, slots, positions, cs, kv_scale, q_fp8, q_scale
+            )
             return
     ixfops.qkv_rope_fp8_pt_insert(
-        q, cache, kv, slots, positions, cs,
-        kv_scale=kv_scale, q_fp8=q_fp8, q_scale=q_scale, backend=backend,
+        q,
+        cache,
+        kv,
+        slots,
+        positions,
+        cs,
+        kv_scale=kv_scale,
+        q_fp8=q_fp8,
+        q_scale=q_scale,
+        backend=backend,
     )
 
 
@@ -318,9 +332,7 @@ class CQAttention(CQAttentionForward):
         if rows <= 256 and values.data_ptr() % 16 == 0:
             q, scale = attention_reader.wo_quant_8192(values)
         else:
-            q, scale, _ = vllm_ops.scaled_int8_quant(
-                values, None, None, symmetric=True
-            )
+            q, scale, _ = vllm_ops.scaled_int8_quant(values, None, None, symmetric=True)
             if (
                 q.is_contiguous()
                 and q.data_ptr() % 64 != 0
@@ -519,15 +531,25 @@ class CQAttention(CQAttentionForward):
 
     def _swa_bf16_decode(self, q, swa_indices, swa_lens, positions, output):
         rows = q.shape[0]
-        if not 80 < rows <= 128 or not _dense(output, q.shape, torch.bfloat16, q.device):
+        if not 80 < rows <= 128 or not _dense(
+            output, q.shape, torch.bfloat16, q.device
+        ):
             return False
         indices = _window_rows(self, q, swa_indices, swa_lens, positions)
         if indices is None or indices.shape[1] not in (128, 256):
             return False
         query, scale = _quantized_fp8_query(self, q)
         ixfops.fmhadsa(
-            query, scale, self.swa_cache_layer.kv_cache, indices, output,
-            self.scale, self.kv_scale, swa_lens, self.attn_sink, backend="ixformer_native",
+            query,
+            scale,
+            self.swa_cache_layer.kv_cache,
+            indices,
+            output,
+            self.scale,
+            self.kv_scale,
+            swa_lens,
+            self.attn_sink,
+            backend="ixformer_native",
         )
         # The ordinary output projection still owns inverse RoPE here.
         return True

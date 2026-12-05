@@ -106,15 +106,22 @@ def cq_online_eplb_eligible(vllm_config) -> bool:
         or (
             offload_cfg is not None
             and (
-                int(getattr(getattr(offload_cfg, "prefetch", None), "offload_group_size", 0) or 0) > 0
-                or float(getattr(getattr(offload_cfg, "uva", None), "cpu_offload_gb", 0) or 0) > 0
+                int(
+                    getattr(
+                        getattr(offload_cfg, "prefetch", None), "offload_group_size", 0
+                    )
+                    or 0
+                )
+                > 0
+                or float(
+                    getattr(getattr(offload_cfg, "uva", None), "cpu_offload_gb", 0) or 0
+                )
+                > 0
             )
         )
     ):
         return False
-    hf_cfg = getattr(
-        model_cfg, "hf_text_config", getattr(model_cfg, "hf_config", None)
-    )
+    hf_cfg = getattr(model_cfg, "hf_text_config", getattr(model_cfg, "hf_config", None))
     return getattr(hf_cfg, "model_type", None) in (
         "deepseek_v41",
         "deepseek_v41_text",

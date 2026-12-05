@@ -126,8 +126,15 @@ def test_n32_swizzled_wo_a_exact_on_gpu(rows):
         + 1.0
     ) * 0.0625
     gold = (
-        torch.einsum("gtk,gkn->gtn", q.float(), w.float()) * s[:, :, None] * c[:, None, :]
-    ).transpose(0, 1).contiguous().to(torch.bfloat16)
+        (
+            torch.einsum("gtk,gkn->gtn", q.float(), w.float())
+            * s[:, :, None]
+            * c[:, None, :]
+        )
+        .transpose(0, 1)
+        .contiguous()
+        .to(torch.bfloat16)
+    )
 
     attn = cq.CQAttention.__new__(cq.CQAttention)
     torch.nn.Module.__init__(attn)
@@ -150,8 +157,10 @@ def test_n32_swizzled_wqb_proj_exact_on_gpu(monkeypatch, rows):
     w = torch.randint(-8, 8, (1280, 32768), generator=rng, dtype=torch.int8).cuda()
     sx = torch.full((rows, 1), 0.125, device="cuda", dtype=torch.float32)
     sw = ((torch.arange(32768, device="cuda", dtype=torch.float32) % 16) + 1.0) * 0.0625
-    gold = ((x.float() @ w.float()) * sx * sw.unsqueeze(0)).to(torch.bfloat16).view(
-        rows, 64, 512
+    gold = (
+        ((x.float() @ w.float()) * sx * sw.unsqueeze(0))
+        .to(torch.bfloat16)
+        .view(rows, 64, 512)
     )
 
     attn = cq.CQAttention.__new__(cq.CQAttention)

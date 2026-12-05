@@ -41,6 +41,7 @@ def test_model_state_is_scoped_to_registered_class():
 def test_instance_sampling(monkeypatch, requests, rows):
     pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf import target_greedy as module
+
     runner, other = make_runner(), make_runner()
     original = runner.sample
     get_handle = Mock()

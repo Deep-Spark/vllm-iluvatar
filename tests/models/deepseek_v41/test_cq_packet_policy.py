@@ -14,7 +14,6 @@ from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, moe
 @pytest.mark.parametrize("top_k", [3, 6])
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_p2p_returns_rank_local_output(monkeypatch, top_k, with_shared):
-
     rows = 120 if top_k == 3 else 12
     sizes = [rows] * 8
     meta = SimpleNamespace(
@@ -189,6 +188,7 @@ def test_joint_draft_gate_shared(monkeypatch, rows, overlap, use_joint):
 @pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
 def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
     from dsv41_kernels.ivcore30 import routed_expert
+
     from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import _nn_weight
 
     rng = torch.Generator().manual_seed(9100)

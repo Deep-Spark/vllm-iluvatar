@@ -412,13 +412,21 @@ class IluWorker(Worker):
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config
+            from vllm.v1.worker.workspace import use_workspace_lane
 
             from vllm_iluvatar.models.deepseek_v41.perf.dspark import (
                 refresh_draft_sampling,
             )
 
-            with set_current_vllm_config(self.vllm_config), torch.inference_mode():
-                refresh_draft_sampling(self.model_runner.speculator)
+            runner = self.model_runner
+            # Refresh can recapture the draft graph. Use the same workspace as
+            # the runner's initial capture and subsequent draft execution.
+            with (
+                set_current_vllm_config(self.vllm_config),
+                torch.inference_mode(),
+                use_workspace_lane(runner._draft_workspace_lane),
+            ):
+                refresh_draft_sampling(runner.speculator)
 
     @contextmanager
     def _pcp_memory_profile(self):

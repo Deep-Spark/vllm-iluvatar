@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import hashlib
 import time
+from contextlib import contextmanager
 
 import numpy as np
 import torch
 import torch.distributed as dist
+from vllm.logger import init_logger
 
 from . import cq_online_eplb_eligible
+
+logger = init_logger(__name__)
 
 SLOTS = 32
 R_MAX = 8
@@ -31,9 +35,11 @@ _DP_GROUP = None
 _STAGE_I32: torch.Tensor | None = None
 _REPLAY_STEP = 0
 _EVAL_WINDOW_STEPS = 0
+_DRAFT_WINDOW_STEPS = 0
 _STEPS_SINCE_EVAL = 0
 _REGIME_EP_TOKENS = 0
 _LAST_PROBED_EP_TOKENS = 0
+_LAST_PROBED_DRAFT_TOKENS = 0
 _PENDING_SHIFT_DIR = 0
 _PENDING_SHIFT_STREAK = 0
 _REGIME_CONFIRM_DUE = 0
@@ -63,6 +69,51 @@ class CQWorkerState:
         self._draft_range = None
         self._target_rows = self._draft_rows = 0
         self._hooks = []
+        self._profile_replay = None
+
+    @staticmethod
+    def _replay_managers(runner):
+        from vllm.config.compilation import CUDAGraphMode
+
+        target = getattr(runner, "cudagraph_manager", None)
+        if getattr(runner, "adaptive_verification", None) is not None or getattr(
+            target, "varlen_decode", False
+        ):
+            target = None
+        draft = getattr(
+            getattr(runner, "speculator", None), "query_cudagraph_manager", None
+        )
+        return tuple(
+            manager
+            if hasattr(manager, "run_fullgraph")
+            and getattr(manager, "cudagraph_mode", None) != CUDAGraphMode.NONE
+            else None
+            for manager in (target, draft)
+        )
+
+    @contextmanager
+    def observe_profile_graphs(self, runner):
+        if not self._eplb_registered or not hasattr(runner, "initialize_kv_cache"):
+            yield
+            return
+        original = runner.initialize_kv_cache
+        override = vars(runner).get("initialize_kv_cache")
+
+        def initialize(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self._profile_replay = tuple(
+                manager is not None for manager in self._replay_managers(runner)
+            )
+            return result
+
+        runner.initialize_kv_cache = initialize
+        try:
+            yield
+        finally:
+            if override is None:
+                del runner.initialize_kv_cache
+            else:
+                runner.initialize_kv_cache = override
 
     def reserve_memory(self, runner, static_available_bytes: int) -> int:
         """Agree on EPLB and account for replicas before sizing the KV cache."""
@@ -90,19 +141,32 @@ class CQWorkerState:
                 getattr(self.config.compilation_config, "cudagraph_capture_sizes", None)
                 or ()
             )
-            has_usable_size = not capture_sizes or any(
-                (_LAYERS and target_lo < int(size) <= 512)
-                or (_DRAFT_LAYERS and draft_lo < int(size) <= 256)
-                for size in capture_sizes
+            target, draft = self._profile_replay or tuple(
+                manager is not None for manager in self._replay_managers(runner)
             )
+            if (
+                not target
+                or capture_sizes
+                and not any(target_lo < int(size) <= 512 for size in capture_sizes)
+            ):
+                target = False
+            if (
+                not draft
+                or capture_sizes
+                and not any(draft_lo < int(size) <= 256 for size in capture_sizes)
+            ):
+                draft = False
+
+            target_count = len(_LAYERS) if target else 0
+            draft_count = len(_DRAFT_LAYERS) if draft else 0
 
             # Each replica uses one packed W13/W2 slot and its scales.
             slot_bytes = _STAGE_LEN * 4
-            net_bytes = (len(_LAYERS) + len(_DRAFT_LAYERS)) * 8 * slot_bytes
-            peak_margin = (24 if _LAYERS else 8) * slot_bytes + (20 << 20)
+            net_bytes = (target_count + draft_count) * 8 * slot_bytes
+            peak_margin = (24 if target_count else 8) * slot_bytes + (20 << 20)
             has_six_arity = prep_op is not None and _op_supports_call(prep_op, 6)
-            capture_reserve = (16 << 20 if _LAYERS else 0) + (
-                (16 << 20 if has_six_arity else 96 << 20) if _DRAFT_LAYERS else 0
+            capture_reserve = (16 << 20 if target_count else 0) + (
+                (16 << 20 if has_six_arity else 96 << 20) if draft_count else 0
             )
             local_ready = bool(
                 self._owns_eplb_state()
@@ -110,8 +174,7 @@ class CQWorkerState:
                 and not getattr(pynccl, "disabled", True)
                 and prep_op is not None
                 and _op_supports_call(prep_op, 4)
-                and (_LAYERS or _DRAFT_LAYERS)
-                and has_usable_size
+                and (target_count or draft_count)
                 and static_available_bytes
                 >= max(
                     net_bytes + peak_margin,
@@ -128,6 +191,10 @@ class CQWorkerState:
             return 0
 
         self._eplb_registered = True
+        if not target:
+            _LAYERS.clear()
+        if not draft:
+            _DRAFT_LAYERS.clear()
         with DeviceMemoryProfiler(torch.device("cuda", self.device_index)) as memory:
             init_eplb_buffers(self.group)
         consumed = int(memory.consumed_memory)
@@ -140,8 +207,9 @@ class CQWorkerState:
         self._draft_range = (draft_lo, 256) if _DRAFT_LAYERS else None
         return max(0, consumed) + capture_reserve
 
-    def check_weight_reload(self) -> None:
-        if self.active:
+    def check_weight_reload(self, *, draft: bool = False) -> None:
+        owns_replicas = self._draft_range if draft else self._target_range
+        if self.active and owns_replicas:
             raise RuntimeError(
                 "In-place weight reload is unsupported while CQ online EPLB is "
                 "active; set VLLM_ILU_DSV41_ONLINE_EPLB=0 to keep static placement"
@@ -153,24 +221,10 @@ class CQWorkerState:
             return None
         if self._hooks:
             return self
-        from vllm.config.compilation import CUDAGraphMode
-
-        target = getattr(runner, "cudagraph_manager", None)
-        if target is None:
-            return None
-        if self._target_range is not None and not getattr(
-            target, "varlen_decode", False
-        ):
+        target, draft = self._replay_managers(runner)
+        if self._target_range is not None and target is not None:
             self._track_replay(target, self._target_range, draft=False)
-
-        speculator = getattr(runner, "speculator", None)
-        draft = getattr(speculator, "query_cudagraph_manager", None)
-        if (
-            self._draft_range is not None
-            and draft is not None
-            and getattr(draft, "cudagraph_mode", None) != CUDAGraphMode.NONE
-            and hasattr(draft, "run_fullgraph")
-        ):
+        if self._draft_range is not None and draft is not None:
             self._track_replay(draft, self._draft_range, draft=True)
         return self if self._hooks else None
 
@@ -235,8 +289,8 @@ class CQWorkerState:
 
 def reset_eplb_state() -> None:
     global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32
-    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL
-    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS
+    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL, _DRAFT_WINDOW_STEPS
+    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS, _LAST_PROBED_DRAFT_TOKENS
     global _PENDING_SHIFT_DIR, _PENDING_SHIFT_STREAK, _REGIME_CONFIRM_DUE
     global _LAST_DIST, _DRAFT_LAST_DIST, _LAST_EP_TOKENS, _DRAFT_LAST_EP_TOKENS
     global _CUR_PLANS, _DRAFT_CUR_PLANS, _REBALANCE_COUNT, _DRAFT_REBALANCE_COUNT
@@ -249,7 +303,6 @@ def reset_eplb_state() -> None:
                 "_eplb_s2",
                 "_eplb_meta",
                 "_eplb_hist",
-                "_eplb_ws",
             ):
                 if hasattr(layer, attr):
                     delattr(layer, attr)
@@ -260,9 +313,11 @@ def reset_eplb_state() -> None:
     _STAGE_I32 = None
     _REPLAY_STEP = 0
     _EVAL_WINDOW_STEPS = 0
+    _DRAFT_WINDOW_STEPS = 0
     _STEPS_SINCE_EVAL = 0
     _REGIME_EP_TOKENS = 0
     _LAST_PROBED_EP_TOKENS = 0
+    _LAST_PROBED_DRAFT_TOKENS = 0
     _PENDING_SHIFT_DIR = 0
     _PENDING_SHIFT_STREAK = 0
     _REGIME_CONFIRM_DUE = 0
@@ -635,6 +690,57 @@ def _group_registry_signature(layers: list[torch.nn.Module]) -> int:
     return (int.from_bytes(h.digest(), "little") & ((1 << 62) - 1)) or 1
 
 
+_EPLB_WEIGHT_ATTRS = (
+    ("w13_weight", "_eplb_w13"),
+    ("w13_weight_scale", "_eplb_s13"),
+    ("w2_weight", "_eplb_w2"),
+    ("w2_weight_scale", "_eplb_s2"),
+)
+
+
+def _allocate_eplb_layer(layer, meta, slots, permanent, device):
+    allocations = [
+        torch.zeros((slots, 9, 5120, 256), dtype=torch.int8, device=device),
+        torch.zeros((slots, 4608), dtype=torch.float32, device=device),
+        torch.zeros((slots, 10, 2304, 256), dtype=torch.int8, device=device),
+        torch.zeros((slots, 5120), dtype=torch.float32, device=device),
+    ]
+    new_meta = meta.clone()
+    hist = torch.zeros((384,), dtype=torch.int32, device=device)
+    for (parameter, _), allocation in zip(_EPLB_WEIGHT_ATTRS, allocations):
+        allocation[:permanent].view_as(getattr(layer, parameter)).copy_(
+            getattr(layer, parameter)
+        )
+    # Commit only after all allocations and copies for this layer succeeded.
+    for (parameter, attr), allocation in zip(_EPLB_WEIGHT_ATTRS, allocations):
+        weight = getattr(layer, parameter)
+        weight.data = allocation[:permanent].view_as(weight)
+        setattr(layer, attr, allocation)
+    layer._eplb_meta = new_meta
+    layer._eplb_hist = hist
+
+
+def _restore_eplb_weights():
+    for layer in (*_LAYERS, *_DRAFT_LAYERS):
+        for parameter, attr in _EPLB_WEIGHT_ATTRS:
+            if not hasattr(layer, attr):
+                continue
+            weight = getattr(layer, parameter)
+            device = weight.device
+            compact = weight.detach().to("cpu")
+            weight.data = torch.empty(0, dtype=weight.dtype, device=device)
+            delattr(layer, attr)
+            weight.data = compact.to(device)
+
+
+def _init_all_ranks_ready(dp_group, error) -> bool:
+    ready = torch.tensor([int(error is None)], dtype=torch.int64, device="cpu")
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=dp_group.cpu_group)
+    if error is not None:
+        logger.warning("CQ OnlineEPLB initialization failed: %s", error)
+    return bool(ready.item())
+
+
 def init_eplb_buffers(dp_group) -> None:
     global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32, _CUR_PLANS, _DRAFT_CUR_PLANS
     if _INITIALIZED:
@@ -669,81 +775,48 @@ def init_eplb_buffers(dp_group) -> None:
     anchor_layer = _LAYERS[0] if _LAYERS else _DRAFT_LAYERS[0]
     dev = anchor_layer.w13_weight.device
 
-    d_meta_target = _make_identity_meta(384, 24, _MY_RANK, dev)
-    d_meta_draft = _make_identity_meta(128, 8, _MY_RANK, dev)
+    error = None
+    try:
+        with torch.no_grad():
+            if _LAYERS:
+                meta = _make_identity_meta(384, 24, _MY_RANK, dev)
+                for layer in _LAYERS:
+                    _allocate_eplb_layer(layer, meta, SLOTS, 24, dev)
+            if _DRAFT_LAYERS:
+                meta = _make_identity_meta(128, 8, _MY_RANK, dev)
+                for layer in _DRAFT_LAYERS:
+                    _allocate_eplb_layer(layer, meta, DRAFT_SLOTS, 8, dev)
+            _STAGE_I32 = torch.zeros((_STAGE_LEN,), dtype=torch.int32, device=dev)
+            from vllm.distributed import get_ep_group
 
-    with torch.no_grad():
-        shared_ws = torch.zeros((8192 * 6,), dtype=torch.int32, device=dev)
-        for layer in _LAYERS:
-            w13 = torch.zeros((SLOTS, 9, 5120, 256), dtype=torch.int8, device=dev)
-            s13 = torch.zeros((SLOTS, 4608), dtype=torch.float32, device=dev)
-            w2 = torch.zeros((SLOTS, 10, 2304, 256), dtype=torch.int8, device=dev)
-            s2 = torch.zeros((SLOTS, 5120), dtype=torch.float32, device=dev)
-            w13[:24].copy_(layer.w13_weight.data)
-            s13[:24].copy_(layer.w13_weight_scale.data.view(24, 4608))
-            w2[:24].copy_(layer.w2_weight.data)
-            s2[:24].copy_(layer.w2_weight_scale.data.view(24, 5120))
-            if w13[:24].shape == layer.w13_weight.data.shape:
-                layer.w13_weight.data = w13[:24]
-            if s13[:24].numel() == layer.w13_weight_scale.data.numel():
-                layer.w13_weight_scale.data = s13[:24].view_as(
-                    layer.w13_weight_scale.data
-                )
-            if w2[:24].shape == layer.w2_weight.data.shape:
-                layer.w2_weight.data = w2[:24]
-            if s2[:24].numel() == layer.w2_weight_scale.data.numel():
-                layer.w2_weight_scale.data = s2[:24].view_as(layer.w2_weight_scale.data)
-            layer._eplb_w13 = w13
-            layer._eplb_s13 = s13
-            layer._eplb_w2 = w2
-            layer._eplb_s2 = s2
-            layer._eplb_meta = d_meta_target.clone()
-            layer._eplb_hist = torch.zeros((384,), dtype=torch.int32, device=dev)
-            layer._eplb_ws = shared_ws
+            pynccl = get_ep_group().device_communicator.pynccl_comm
+            assert pynccl is not None and not pynccl.disabled
+            chk_perm = 24 if _LAYERS else 8
+            if _MY_RANK == 0:
+                _pack_expert_into_stage(_STAGE_I32, anchor_layer, 0, chk_perm)
+            torch.cuda.current_stream(dev).synchronize()
+    except Exception as exc:
+        error = str(exc)
 
-        for layer in _DRAFT_LAYERS:
-            w13 = torch.zeros((DRAFT_SLOTS, 9, 5120, 256), dtype=torch.int8, device=dev)
-            s13 = torch.zeros((DRAFT_SLOTS, 4608), dtype=torch.float32, device=dev)
-            w2 = torch.zeros((DRAFT_SLOTS, 10, 2304, 256), dtype=torch.int8, device=dev)
-            s2 = torch.zeros((DRAFT_SLOTS, 5120), dtype=torch.float32, device=dev)
-            w13[:8].copy_(layer.w13_weight.data)
-            s13[:8].copy_(layer.w13_weight_scale.data.view(8, 4608))
-            w2[:8].copy_(layer.w2_weight.data)
-            s2[:8].copy_(layer.w2_weight_scale.data.view(8, 5120))
-            if w13[:8].shape == layer.w13_weight.data.shape:
-                layer.w13_weight.data = w13[:8]
-            if s13[:8].numel() == layer.w13_weight_scale.data.numel():
-                layer.w13_weight_scale.data = s13[:8].view_as(
-                    layer.w13_weight_scale.data
-                )
-            if w2[:8].shape == layer.w2_weight.data.shape:
-                layer.w2_weight.data = w2[:8]
-            if s2[:8].numel() == layer.w2_weight_scale.data.numel():
-                layer.w2_weight_scale.data = s2[:8].view_as(layer.w2_weight_scale.data)
-            layer._eplb_w13 = w13
-            layer._eplb_s13 = s13
-            layer._eplb_w2 = w2
-            layer._eplb_s2 = s2
-            layer._eplb_meta = d_meta_draft.clone()
-            layer._eplb_hist = torch.zeros((384,), dtype=torch.int32, device=dev)
-            layer._eplb_ws = shared_ws
+    ready = _init_all_ranks_ready(dp_group, error)
+    if ready:
+        try:
+            with torch.no_grad():
+                recv_chk = pynccl.all_reduce(_STAGE_I32)
+                _unpack_stage_into_slot(recv_chk, anchor_layer, chk_perm)
+                for _, attr in _EPLB_WEIGHT_ATTRS:
+                    getattr(anchor_layer, attr)[chk_perm].zero_()
+                torch.cuda.current_stream(dev).synchronize()
+        except Exception as exc:
+            error = str(exc)
+        ready = _init_all_ranks_ready(dp_group, error)
 
-        _STAGE_I32 = torch.zeros((_STAGE_LEN,), dtype=torch.int32, device=dev)
-        from vllm.distributed import get_ep_group
-
-        pynccl = get_ep_group().device_communicator.pynccl_comm
-        assert pynccl is not None and not pynccl.disabled
-        chk_perm = 24 if _LAYERS else 8
-        if _MY_RANK == 0:
-            _pack_expert_into_stage(_STAGE_I32, anchor_layer, 0, chk_perm)
-        else:
-            _STAGE_I32.zero_()
-        recv_chk = pynccl.all_reduce(_STAGE_I32)
-        _unpack_stage_into_slot(recv_chk, anchor_layer, chk_perm)
-        anchor_layer._eplb_w13[chk_perm].zero_()
-        anchor_layer._eplb_s13[chk_perm].zero_()
-        anchor_layer._eplb_w2[chk_perm].zero_()
-        anchor_layer._eplb_s2[chk_perm].zero_()
+    if not ready:
+        _STAGE_I32 = None
+        _restore_eplb_weights()
+        reset_eplb_state()
+        torch.cuda.empty_cache()
+        return
 
     id_rep_t = [[e // 24] for e in range(384)]
     id_slots_t = [list(range(r * 24, (r + 1) * 24)) for r in range(16)]
@@ -856,7 +929,7 @@ def _apply_group_plans(
                         if dst_s >= perm_per_rank and ge not in old_resident[_MY_RANK]:
                             _unpack_stage_into_slot(recv_i32, layer, dst_s)
             layer._eplb_meta.copy_(torch.from_numpy(metas_i32[_MY_RANK]))
-    torch.cuda.current_stream().synchronize()
+    torch.cuda.current_stream(_STAGE_I32.device).synchronize()
     dt_ms = (time.monotonic() - t0) * 1000.0
     if _MY_RANK == 0:
         print(
@@ -908,6 +981,7 @@ def _maybe_rebalance_group(
         stacked = (
             torch.stack([layer._eplb_hist[:n_exp] for layer in layers])
             .to(torch.int64)
+            .bitwise_and_(0xFFFFFFFF)
             .cpu()
         )
         meta_vec = stacked.reshape(-1).contiguous()
@@ -1072,9 +1146,21 @@ def _probe_group_ep_tokens(
     return int(t[0].item()), int(t[1].item())
 
 
+def _clear_histograms(*, target: bool = True, draft: bool = True) -> None:
+    global _EVAL_WINDOW_STEPS, _DRAFT_WINDOW_STEPS
+    if target:
+        for layer in _LAYERS:
+            layer._eplb_hist.zero_()
+        _EVAL_WINDOW_STEPS = 0
+    if draft:
+        for layer in _DRAFT_LAYERS:
+            layer._eplb_hist.zero_()
+        _DRAFT_WINDOW_STEPS = 0
+
+
 def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
-    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL
-    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS
+    global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL, _DRAFT_WINDOW_STEPS
+    global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS, _LAST_PROBED_DRAFT_TOKENS
     global _PENDING_SHIFT_DIR, _PENDING_SHIFT_STREAK, _REGIME_CONFIRM_DUE
     global _LAST_DIST, _DRAFT_LAST_DIST, _LAST_EP_TOKENS, _DRAFT_LAST_EP_TOKENS
     global _CUR_PLANS, _DRAFT_CUR_PLANS, _REBALANCE_COUNT, _DRAFT_REBALANCE_COUNT
@@ -1087,26 +1173,31 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
         return
     _REPLAY_STEP += 1
     if _REPLAY_STEP == 1:
-        _EVAL_WINDOW_STEPS = 0
+        _clear_histograms()
         _STEPS_SINCE_EVAL = 0
         _REGIME_EP_TOKENS = 0
-        _LAST_PROBED_EP_TOKENS = 0
+        _LAST_PROBED_EP_TOKENS = _LAST_PROBED_DRAFT_TOKENS = 0
         _PENDING_SHIFT_DIR = 0
         _PENDING_SHIFT_STREAK = 0
         _REGIME_CONFIRM_DUE = 0
-        for layer in _LAYERS:
-            layer._eplb_hist.zero_()
-        for layer in _DRAFT_LAYERS:
-            layer._eplb_hist.zero_()
         return
 
-    _EVAL_WINDOW_STEPS += 1
+    _EVAL_WINDOW_STEPS += int(local_rows > 0)
+    _DRAFT_WINDOW_STEPS += int(draft_local_rows > 0)
     _STEPS_SINCE_EVAL += 1
 
-    probed_draft_ep = 0
+    probed_draft_ep = _LAST_PROBED_DRAFT_TOKENS
     if _REPLAY_STEP % 8 == 0:
         ep_tok, probed_draft_ep = _probe_group_ep_tokens(local_rows, draft_local_rows)
         eff_ep_tok = ep_tok if ep_tok > 0 else probed_draft_ep
+        # Drop the drain/warmup samples before accepting a recovered group's
+        # high-concurrency distribution. Each group uses its own threshold.
+        if _REPLAY_STEP > 16:
+            _clear_histograms(
+                target=_LAST_PROBED_EP_TOKENS < _MIN_REBAL_EP_TOKENS <= ep_tok,
+                draft=_LAST_PROBED_DRAFT_TOKENS < 320 <= probed_draft_ep,
+            )
+        _LAST_PROBED_DRAFT_TOKENS = probed_draft_ep
         _LAST_PROBED_EP_TOKENS = ep_tok
         if eff_ep_tok < _MIN_REBAL_EP_TOKENS:
             # Ignore low-concurrency warmups and batch drain tails: prepare_moe_eplb
@@ -1123,12 +1214,9 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
                 and _REBALANCE_COUNT == 0
                 and _DRAFT_REBALANCE_COUNT == 0
             ):
-                _EVAL_WINDOW_STEPS = 0
+                _clear_histograms()
+                _STEPS_SINCE_EVAL = 0
                 _REGIME_CONFIRM_DUE = 16
-                for layer in _LAYERS:
-                    layer._eplb_hist.zero_()
-                for layer in _DRAFT_LAYERS:
-                    layer._eplb_hist.zero_()
                 return
         elif eff_ep_tok * 5 >= _REGIME_EP_TOKENS * 9:
             if _PENDING_SHIFT_DIR == 1:
@@ -1140,19 +1228,19 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
                 _REGIME_EP_TOKENS = eff_ep_tok
                 _PENDING_SHIFT_DIR = 0
                 _PENDING_SHIFT_STREAK = 0
-                _EVAL_WINDOW_STEPS = 0
+                _clear_histograms()
+                _STEPS_SINCE_EVAL = 0
                 _REGIME_CONFIRM_DUE = 16
-                for layer in _LAYERS:
-                    layer._eplb_hist.zero_()
-                for layer in _DRAFT_LAYERS:
-                    layer._eplb_hist.zero_()
                 return
         else:
             _PENDING_SHIFT_DIR = 0
             _PENDING_SHIFT_STREAK = 0
 
     due_initial = _REPLAY_STEP == 16 and _REGIME_CONFIRM_DUE == 0
-    due_regime = _REGIME_CONFIRM_DUE > 0 and _EVAL_WINDOW_STEPS >= _REGIME_CONFIRM_DUE
+    due_regime = (
+        _REGIME_CONFIRM_DUE > 0
+        and max(_EVAL_WINDOW_STEPS, _DRAFT_WINDOW_STEPS) >= _REGIME_CONFIRM_DUE
+    )
     due_periodic = (
         _STEPS_SINCE_EVAL >= _PERIODIC_EVAL_STEPS
         and _REPLAY_STEP % 8 == 0
@@ -1166,24 +1254,23 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             local_rows, draft_local_rows
         )
     eff_now = _LAST_PROBED_EP_TOKENS if _LAST_PROBED_EP_TOKENS > 0 else probed_draft_ep
-    if eff_now < _MIN_REBAL_EP_TOKENS:
-        # Defer evaluation while concurrency is below the multi-replica threshold
-        # (e.g. batch drain tail or 1-request warmup).
-        if due_regime:
-            _REGIME_CONFIRM_DUE = 0
+    if eff_now < _MIN_REBAL_EP_TOKENS and probed_draft_ep < 320:
+        # Discard the low-concurrency window without evaluating a new plan.
+        _clear_histograms()
+        _STEPS_SINCE_EVAL = 0
+        _REGIME_CONFIRM_DUE = 0
         return
     if _REGIME_EP_TOKENS <= 0:
         _REGIME_EP_TOKENS = eff_now
     elif due_periodic and eff_now >= _MIN_REBAL_EP_TOKENS:
         _REGIME_EP_TOKENS = max(_REGIME_EP_TOKENS, eff_now)
 
-    win_steps = max(1, _EVAL_WINDOW_STEPS)
+    target_steps, draft_steps = _EVAL_WINDOW_STEPS, _DRAFT_WINDOW_STEPS
     force_check = due_initial or due_regime
-    _EVAL_WINDOW_STEPS = 0
     _STEPS_SINCE_EVAL = 0
     _REGIME_CONFIRM_DUE = 0
 
-    torch.cuda.current_stream().synchronize()
+    torch.cuda.current_stream(_STAGE_I32.device).synchronize()
     target_ep = float(_LAST_PROBED_EP_TOKENS)
     if _LAYERS and target_ep >= float(_MIN_REBAL_EP_TOKENS):
         _CUR_PLANS, _LAST_DIST, _LAST_EP_TOKENS, _REBALANCE_COUNT = (
@@ -1196,7 +1283,7 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
                 6,
                 24,
                 SLOTS,
-                win_steps,
+                target_steps,
                 target_ep,
                 target_ep,
                 force_check,
@@ -1204,6 +1291,9 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
                 _REBALANCE_COUNT,
             )
         )
+        _EVAL_WINDOW_STEPS = 0
+    else:
+        _clear_histograms(draft=False)
     if _DRAFT_LAYERS and probed_draft_ep >= 320:
         (
             _DRAFT_CUR_PLANS,
@@ -1219,10 +1309,13 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             3,
             8,
             DRAFT_SLOTS,
-            win_steps,
+            draft_steps,
             float(probed_draft_ep),
             max(target_ep, float(probed_draft_ep)),
             force_check,
             "draft",
             _DRAFT_REBALANCE_COUNT,
         )
+        _DRAFT_WINDOW_STEPS = 0
+    else:
+        _clear_histograms(target=False)

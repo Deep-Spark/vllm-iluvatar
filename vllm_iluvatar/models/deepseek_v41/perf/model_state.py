@@ -147,7 +147,20 @@ class CQModelState(IluDeepseekV41ModelState):
             return
         from . import target_greedy
 
-        target_greedy.get_handle()
+        runner._cq_target_greedy = target_greedy._TargetGreedyState()
+        language = getattr(runner.model, "language_model", runner.model)
+        weight = language.lm_head.weight
+        if (
+            weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.shape == (129280, 5120)
+            and runner.max_num_tokens > target_greedy._FUSED_MAX_TOKENS
+        ):
+            reserved = runner._cq_target_greedy.reserve_dense(
+                weight.device, weight.shape[0]
+            )
+            # These buffers exist before the worker takes the profiling snapshot.
+            runner.model_memory_usage += reserved
         original = runner.sample
 
         def sample(hidden_states, input_batch, grammar_output):

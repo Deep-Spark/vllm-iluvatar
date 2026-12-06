@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select 512 tokens directly from the CQ H32 FP8 candidate blocks."""
 
-import ctypes
-import os
-from functools import lru_cache
-
 import ixformer.inference.functions as ixfops
 import torch
 from dsv41_kernels.ivcore30 import sparse_indexer
@@ -16,22 +12,6 @@ from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     _mqa_logits_for_candidates,
     _two_level_filter,
 )
-
-
-@lru_cache(maxsize=1)
-def _slice_selector():
-    # Use the resident IxFormer policy to keep the ordering of tied scores,
-    # including the process-wide IXFORMER_DSA_TOPK_SLICES override.
-    try:
-        native = ctypes.CDLL(
-            "libixformer_kernels.so", mode=os.RTLD_NOW | os.RTLD_NOLOAD
-        )
-        choose = native._ZN8ixformer7kernels5infer30dsa_update_topk_indices_slicesEii
-    except (AttributeError, OSError):
-        return None
-    choose.argtypes = [ctypes.c_int, ctypes.c_int]
-    choose.restype = ctypes.c_int
-    return choose
 
 
 def _dense(tensor, dtype, shape, device):
@@ -131,8 +111,7 @@ def _candidate_scores(
     ids = candidate_blocks[token_start:token_end]
     if not _matrix(ids, (rows, 2048), device):
         return False
-    choose = _slice_selector()
-    slices = choose(rows, width) if choose is not None else None
+    slices = sparse_indexer.topk_slices(rows, width)
     if slices not in (0, 2, 4):
         return False
     sparse_indexer.candidate_mqa_topk_out(
@@ -166,11 +145,10 @@ def _select_topk(scores, starts, ends, k, out):
             and _dense(starts, torch.int32, (rows,), scores.device)
             and _dense(ends, torch.int32, (rows,), scores.device)
             and _dense(out, torch.int32, (rows, 512), scores.device)
+            and sparse_indexer.topk_slices(rows, width) == 4
         ):
-            choose = _slice_selector()
-            if choose is not None and choose(rows, width) == 4:
-                sparse_indexer.window_topk_out(scores, starts, ends, out)
-                return
+            sparse_indexer.window_topk_out(scores, starts, ends, out)
+            return
     ixfops.dsa_update_topk_indices(scores, starts, ends, k, out)
 
 
@@ -251,22 +229,15 @@ def _dense_scores(
     ):
         return False
 
-    choose = _slice_selector()
-    full_six_query = (
-        rows in (102, 120)
-        and choose is not None
-        and choose(rows, width) == 0
-        and (page == 64 or choose(rows, width // 8) == 0)
-    )
+    tokens = sparse_indexer.topk_slices(rows, width)
+    blocks = sparse_indexer.topk_slices(rows, width // 8)
+    full_six_query = rows in (102, 120) and tokens == 0 and (page == 64 or blocks == 0)
 
     candidates = None
     if candidate_blocks is not None:
         candidates = candidate_blocks[token_start:token_end]
         if not _dense(candidates, torch.int32, (rows, 2048), device):
             return False
-    if choose is None:
-        return False
-    tokens, blocks = choose(rows, width), choose(rows, width // 8)
     if tokens not in (0, 2, 4) or blocks not in (0, 2, 4):
         return False
     if logits is None:

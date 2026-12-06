@@ -37,6 +37,8 @@ def test_fused_int8_reader(rows, dual):
     rope = torch.zeros((rows, 64), device=device)
     rope[:, :32] = 1
     obj = SimpleNamespace(
+        _fmha_woa=True,
+        kv_cache_dtype="fp8_e4m3",
         _q_fp8_pt=q.to(fp8),
         _q_scale_pt=qscale,
         _prefill_q_source=(q.data_ptr(), rows, q.stride(0) * q.element_size()),
@@ -52,14 +54,17 @@ def test_fused_int8_reader(rows, dual):
         if dual
         else (None,) * 3
     )
-    result = CQAttention._grouped_fp8_decode(obj, q, idx, length, *extra, pos)
-    if not dual and 80 < rows <= 128:
-        out = torch.empty_like(q)
-        assert CQAttention._swa_bf16_decode(obj, q, idx, length, pos, out)
-        reference = length.float() / (1 + length.float())
-        torch.testing.assert_close(
-            out.float(), reference[:, None, None].expand_as(out), rtol=0.008, atol=1e-6
-        )
+    obj._grouped_fp8_decode = CQAttention._grouped_fp8_decode.__get__(obj)
+    result = CQAttention._cq_decode_mla(
+        obj,
+        q,
+        idx,
+        length,
+        *extra,
+        torch.empty_like(q),
+        positions=pos,
+        quantize_output=True,
+    )
     assert result.inverse_rope_applied
     # Zero logits include one sink with unit weight. Every cache row is constant.
     reference = (length.float() * (3 if dual else 1)) / (

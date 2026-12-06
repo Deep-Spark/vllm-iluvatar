@@ -32,6 +32,21 @@ class _TargetGreedyState:
             self._workspaces[dev_idx] = ws
         return ws
 
+    def reserve_dense(self, device: torch.device, vocab: int) -> int:
+        if device.index in self._dense_bufs:
+            return 0
+        entry = (
+            torch.empty((_MAX_FAST_TOKENS, 5120), dtype=torch.bfloat16, device=device),
+            torch.empty((_MAX_FAST_TOKENS, vocab), dtype=torch.bfloat16, device=device),
+            torch.empty((_MAX_FAST_TOKENS,), dtype=torch.int64, device=device),
+        )
+        self._dense_bufs[device.index] = entry
+        return sum(tensor.nbytes for tensor in entry)
+
+    def close(self) -> None:
+        self._workspaces.clear()
+        self._dense_bufs.clear()
+
 
 _HANDLE: _TargetGreedyState | None = None
 
@@ -52,8 +67,9 @@ def lm_head_argmax(
     vocab_size: int | None = None,
     rms_eps: float = 1e-6,
     out: torch.Tensor | None = None,
+    handle: _TargetGreedyState | None = None,
 ) -> torch.Tensor:
-    handle = get_handle()
+    handle = handle or get_handle()
     num_tokens = (
         int(logits_indices.shape[0])
         if logits_indices is not None
@@ -92,8 +108,9 @@ def lm_head_greedy_reject(
     max_spec_steps: int = 5,
     vocab_size: int | None = None,
     rms_eps: float = 1e-6,
+    handle: _TargetGreedyState | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    handle = get_handle()
+    handle = handle or get_handle()
     num_reqs = int(cu_num_logits.shape[0] - 1)
     out_stride = int(max_spec_steps + 1)
     vsize = int(lm_head_weight.shape[0] if vocab_size is None else vocab_size)
@@ -250,6 +267,8 @@ def can_use_target_greedy_fastpath(
         getattr(input_batch, "num_draft_tokens", 0) > 0
         and getattr(runner, "rejection_sampler", None) is not None
     )
+    if not use_spec_reject and num_tokens != num_reqs:
+        return False
     if use_spec_reject:
         rs = runner.rejection_sampler
         prefill = runner.req_states.prefill_len.gpu
@@ -308,22 +327,14 @@ def try_sample_target_greedy(
         and getattr(runner, "rejection_sampler", None) is not None
     )
 
+    handle = getattr(runner, "_cq_target_greedy", None)
     if num_tokens > _FUSED_MAX_TOKENS:
-        handle = get_handle()
+        if handle is None:
+            return None
         device = hidden_states.device
-        dev_idx = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
-        entry = handle._dense_bufs.get(dev_idx)
+        entry = handle._dense_bufs.get(device.index)
         if entry is None or entry[1].shape[1] != weight.shape[0]:
-            entry = (
-                torch.empty((256, 5120), dtype=torch.bfloat16, device=device),
-                torch.empty(
-                    (256, weight.shape[0]), dtype=torch.bfloat16, device=device
-                ),
-                torch.empty((256,), dtype=torch.int64, device=device),
-            )
-            handle._dense_bufs[dev_idx] = entry
+            return None
         g_buf, l_buf, k_buf = entry
         dspark.gather_rows_bf16(hidden_states, logits_indices, g_buf, num_tokens)
         q_slice = g_buf[:num_tokens]
@@ -398,6 +409,7 @@ def try_sample_target_greedy(
         sampled_1d = lm_head_argmax(
             hidden_states,
             weight,
+            handle=handle,
             logits_indices=input_batch.logits_indices,
             vocab_size=org_vocab_size,
         )
@@ -418,6 +430,7 @@ def try_sample_target_greedy(
         hidden_states,
         weight,
         input_batch.cu_num_logits,
+        handle=handle,
         input_ids=input_batch.input_ids,
         positions=input_batch.positions,
         logits_indices=input_batch.logits_indices,

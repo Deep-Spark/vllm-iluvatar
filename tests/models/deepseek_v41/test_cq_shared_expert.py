@@ -48,6 +48,7 @@ def test_shared_w2_dispatch(monkeypatch, rows, half_chip):
     scale = torch.ones(rows)
     weight, channels = object(), object()
     monkeypatch.setattr(shared, "_nn_params", lambda *args: (weight, channels))
+    monkeypatch.setattr(shared, "has_n32_weights", lambda *args: True)
     nn_op = Mock()
     monkeypatch.setattr(shared.shared_expert, "shared_w2_nn", nn_op)
     layer.down_proj.return_value = (object(), None)
@@ -114,8 +115,15 @@ def test_n32_swizzled_shared_w2_exact_on_gpu(monkeypatch, rows):
     gold = ((q.float() @ w.float()) * s * c.unsqueeze(0)).to(torch.bfloat16)
 
     layer = mlp()
-    w_live, c_live = w.clone(), c.clone()
+    layer.down_proj = torch.nn.Module()
+    layer.down_proj.reduce_results = False
+    layer.down_proj.weight, layer.down_proj.weight_scale = w.clone(), c.clone()
+    layer.down_proj.quant_method = SimpleNamespace(
+        process_weights_after_loading=lambda _: None
+    )
+    w_live, c_live = layer.down_proj.weight, layer.down_proj.weight_scale
     monkeypatch.setattr(shared, "_nn_params", lambda *args: (w_live, c_live))
+    layer.prepare_cq_weights()
     out1 = layer._shared_w2(q, s)
     out2 = layer._shared_w2(q, s, half_chip=(17 <= rows <= 96))
     assert torch.equal(out1, gold)

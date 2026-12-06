@@ -56,6 +56,7 @@ def test_grouped_wo_b_dispatch(monkeypatch, rows, expected):
     monkeypatch.setattr(cq.vllm_ops, "scaled_int8_quant", prefill_quant)
     params = Mock(return_value=(object(), object()))
     monkeypatch.setattr(cq, "_nn_params", params)
+    monkeypatch.setattr(cq, "has_n32_weights", lambda *args: True)
     result = attn._project_grouped_wo_b(x)
     if expected == "base":
         layer.assert_called_once_with(x)
@@ -103,6 +104,7 @@ def test_grouped_wo_a_dispatch(monkeypatch, rows, fmt, fast):
     s = operand((8, rows), torch.float32)
     native = Mock()
     monkeypatch.setattr(cq.attention_reader, "wo_a", native)
+    monkeypatch.setattr(cq, "has_n32_weights", lambda *args: fast)
     result = attn._project_quantized_wo_a(q, s, torch.bfloat16)
     if fast:
         native.assert_called_once_with(q, w, s, c, result)
@@ -138,11 +140,14 @@ def test_n32_swizzled_wo_a_exact_on_gpu(rows):
 
     attn = cq.CQAttention.__new__(cq.CQAttention)
     torch.nn.Module.__init__(attn)
-    attn.wo_a = SimpleNamespace(
-        quant_method=SimpleNamespace(gemm_format="NN"),
-        W_int8_grouped=w.clone(),
-        W_int8_scales=c.clone(),
+    attn.wq_b = attn.wo_b = SimpleNamespace()
+    attn.wo_a = torch.nn.Module()
+    attn.wo_a.quant_method = SimpleNamespace(
+        gemm_format="NN", process_weights_after_loading=lambda _: None
     )
+    attn.wo_a.W_int8_grouped = w.clone()
+    attn.wo_a.W_int8_scales = c.clone()
+    attn.prepare_cq_weights()
     out1 = attn._project_quantized_wo_a(q, s, torch.bfloat16)
     out2 = attn._project_quantized_wo_a(q, s, torch.bfloat16)
     assert torch.equal(out1, gold)
@@ -166,9 +171,16 @@ def test_n32_swizzled_wqb_proj_exact_on_gpu(monkeypatch, rows):
     attn = cq.CQAttention.__new__(cq.CQAttention)
     torch.nn.Module.__init__(attn)
     attn.n_local_heads, attn.head_dim = 64, 512
-    attn.wq_b = SimpleNamespace()
-    w_live, sw_live = w.clone(), sw.clone()
+    attn.wo_a = SimpleNamespace(quant_method=SimpleNamespace(gemm_format=None))
+    attn.wo_b = SimpleNamespace()
+    attn.wq_b = torch.nn.Module()
+    attn.wq_b.quant_method = SimpleNamespace(
+        process_weights_after_loading=lambda _: None
+    )
+    attn.wq_b.weight, attn.wq_b.weight_scale = w.clone(), sw.clone()
+    w_live, sw_live = attn.wq_b.weight, attn.wq_b.weight_scale
     monkeypatch.setattr(cq, "_nn_params", lambda *args: (w_live, sw_live))
+    attn.prepare_cq_weights()
     out1 = attn._wq_b_proj((x, sx, torch.bfloat16))
     out2 = attn._wq_b_proj((x, sx, torch.bfloat16))
     assert torch.equal(out1, gold)

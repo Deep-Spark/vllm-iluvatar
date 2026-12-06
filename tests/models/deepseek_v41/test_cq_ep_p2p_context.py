@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 
@@ -47,3 +48,114 @@ def test_context_ownership_retry_and_teardown(monkeypatch, require_dsv41_kernels
     assert ep_p2p.cached_context(group_a, 24, 6) is None
     assert ep_p2p.cached_context(group_b, 24, 6) is b0
     assert create.call_count == 4
+
+
+def test_invalid_world_size_never_allocates(monkeypatch, require_dsv41_kernels):
+    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p
+
+    ops = Mock()
+    monkeypatch.setattr(ep_p2p, "load_ep_p2p_ops", lambda: ops)
+    for size in (1, 17):
+        group = SimpleNamespace(world_size=size, rank_in_group=0)
+        assert ep_p2p.EpP2PContext.try_create(group, 24, 6) is None
+        with pytest.raises(ValueError, match="world_size"):
+            ep_p2p.EpP2PContext(group, 24, 6)
+    ops.alloc_cumem_slab.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["alloc", "import", "table", "register", None])
+@pytest.mark.parametrize("direct", [True, False])
+def test_peer_init_faults_release_each_resource_once(
+    monkeypatch, require_dsv41_kernels, phase, direct
+):
+    import threading
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+
+    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p
+
+    local = threading.local()
+    size = 3
+    group = SimpleNamespace(cpu_group=object(), world_size=size)
+    barrier = threading.Barrier(size, timeout=5)
+    exchange = [None] * size
+    zeros = torch.zeros
+
+    def gather(out, value, **kwargs):
+        exchange[local.rank] = value
+        barrier.wait()
+        out[:] = exchange
+        barrier.wait()
+
+    register = ep_p2p.atexit.register
+
+    def register_callback(callback):
+        if phase == "register" and local.rank == 2:
+            raise RuntimeError("register")
+        return register(callback)
+
+    monkeypatch.setattr(ep_p2p.atexit, "register", register_callback)
+    monkeypatch.setattr(ep_p2p.dist, "all_gather_object", gather)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: local.rank)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *a, **kw: zeros(*a, **{**kw, "device": "cpu"}),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.in_the_same_node_as",
+        lambda pg: [True] * size,
+    )
+
+    acquired = []
+    released = []
+
+    def alloc(world, rank):
+        if phase == "alloc" and rank == 2:
+            raise RuntimeError("alloc")
+        rec = (100 + rank, 4096, 200 + rank, 10 + rank)
+        acquired.append(rec)
+        ptr, sz, handle, fd = rec
+        return ptr, fd, sz, handle
+
+    def import_peer(pid, fd, sz, rank):
+        if phase == "import" and rank == 2 and fd == 11:
+            raise RuntimeError("import")
+        ptr = 1000 + 100 * rank + fd
+        acquired.append((ptr, sz, ptr + 1000, -1))
+        return ptr, ptr + 1000
+
+    def table(*args):
+        if phase == "table" and local.rank == 2:
+            raise RuntimeError("table")
+
+    ops = SimpleNamespace(
+        alloc_cumem_slab=alloc,
+        import_cumem_slab=import_peer,
+        init_peer_table_from_slabs=table,
+        peer_table_bytes=lambda: 10,
+        release_cumem_slab=lambda *rec: released.append(rec),
+    )
+    monkeypatch.setattr(ep_p2p, "load_ep_p2p_ops", lambda: ops)
+
+    def run(rank):
+        local.rank = rank
+        peer = SimpleNamespace(**vars(group), rank_in_group=rank)
+        ctor = ep_p2p.EpP2PContext
+        try:
+            context = ctor(peer, 24, 6) if direct else ctor.try_create(peer, 24, 6)
+        except ep_p2p._PeerInitializationError:
+            return False
+        if context is None:
+            return False
+        context.close()
+        context.close()
+        return True
+
+    with ThreadPoolExecutor(size) as pool:
+        assert list(pool.map(run, range(size))) == [phase is None] * size
+    assert acquired
+    assert Counter(released) == Counter(acquired)

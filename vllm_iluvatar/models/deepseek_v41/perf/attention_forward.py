@@ -512,13 +512,6 @@ class CQAttentionForward(IluDeepseekV41Attention):
             )
             if grouped is not None:
                 return grouped
-            if (
-                extra_cache is None
-                and extra_indices is None
-                and extra_lens is None
-                and self._swa_bf16_decode(q, swa_indices, swa_lens, positions, output)
-            ):
-                return None
         return self._sparse_mla(
             q,
             swa_indices,

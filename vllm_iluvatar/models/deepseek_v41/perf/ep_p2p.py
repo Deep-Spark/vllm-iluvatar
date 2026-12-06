@@ -9,7 +9,11 @@ import os
 from functools import cache, lru_cache
 
 import torch
+import torch.distributed as dist
 from dsv41_kernels.ivcore30 import ep_comm, routed_expert
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
 _NUM_BANKS = 4
@@ -26,15 +30,21 @@ def load_ep_p2p_ops():
     return ep_comm
 
 
+class _PeerInitializationError(RuntimeError):
+    pass
+
+
 class EpP2PContext:
     @classmethod
     def try_create(cls, group, local_experts: int, top_k: int) -> EpP2PContext | None:
-        import torch.distributed as dist
-
-        ops = load_ep_p2p_ops()
-        if ops is None:
+        pg = getattr(group, "cpu_group", group)
+        world_size = (
+            group.world_size
+            if hasattr(group, "world_size")
+            else dist.get_world_size(pg)
+        )
+        if not 2 <= world_size <= 16 or load_ep_p2p_ops() is None:
             return None
-        pg = group.cpu_group if hasattr(group, "cpu_group") else group
         try:
             from vllm.distributed.parallel_state import in_the_same_node_as
 
@@ -43,110 +53,80 @@ class EpP2PContext:
         except ImportError:
             pass
 
-        my_rank = int(
-            group.rank_in_group
-            if hasattr(group, "rank_in_group")
-            else dist.get_rank(group)
-        )
-        world_size = int(
-            group.world_size
-            if hasattr(group, "world_size")
-            else dist.get_world_size(group)
-        )
-        dev_idx = torch.cuda.current_device()
-
-        local_rec: tuple[int, int, int, int] | None = None
         try:
-            dptr, share_fd, alloc_sz, handle = ops.alloc_cumem_slab(world_size, dev_idx)
-            local_rec = (int(dptr), int(alloc_sz), int(handle), int(share_fd))
-            my_meta = (os.getpid(), int(share_fd), int(alloc_sz), None)
-        except Exception as exc:
-            my_meta = (os.getpid(), -1, 0, str(exc))
-
-        gathered_meta = [None] * world_size
-        dist.all_gather_object(gathered_meta, my_meta, group=pg)
-        if any(m[3] is not None for m in gathered_meta):
-            if local_rec is not None:
-                with contextlib.suppress(Exception):
-                    ops.release_cumem_slab(*local_rec)
+            return cls(group, local_experts, top_k)
+        except _PeerInitializationError as exc:
+            logger.info("CQ EP P2P unavailable, using collective dispatch: %s", exc)
             return None
 
-        slab_bases: list[int] = []
-        alloc_records: list[tuple[int, int, int, int]] = []
-        import_err: str | None = None
-        try:
-            assert local_rec is not None
-            for r in range(world_size):
-                if r == my_rank:
-                    slab_bases.append(local_rec[0])
-                    alloc_records.append(local_rec)
-                else:
-                    p_pid, p_fd, p_sz, _ = gathered_meta[r]
-                    rem_ptr, rem_handle = ops.import_cumem_slab(
-                        int(p_pid), int(p_fd), int(p_sz), dev_idx
-                    )
-                    slab_bases.append(int(rem_ptr))
-                    alloc_records.append((int(rem_ptr), int(p_sz), int(rem_handle), -1))
-        except Exception as exc:
-            import_err = str(exc)
-
-        import_errs = [None] * world_size
-        dist.all_gather_object(import_errs, import_err, group=pg)
-        if any(e is not None for e in import_errs):
-            if local_rec is not None and local_rec not in alloc_records:
-                alloc_records.append(local_rec)
-            for dptr, sz, h, fd in reversed(alloc_records):
-                with contextlib.suppress(Exception):
-                    ops.release_cumem_slab(dptr, sz, h, fd)
-            return None
-
-        return cls(
-            group,
-            local_experts,
-            top_k,
-            _preallocated=(local_rec, slab_bases, alloc_records),
-        )
-
-    def __init__(self, group, local_experts: int, top_k: int, *, _preallocated=None):
-        import torch.distributed as dist
-
+    def __init__(self, group, local_experts: int, top_k: int):
         ops = load_ep_p2p_ops()
         if ops is None:
             raise RuntimeError("dsv41_kernels.ivcore30.ep_comm is not loaded")
         self.ops = ops
+        self.pg = getattr(group, "cpu_group", group)
         self.my_rank = int(
             group.rank_in_group
             if hasattr(group, "rank_in_group")
-            else dist.get_rank(group)
+            else dist.get_rank(self.pg)
         )
         self.world_size = int(
             group.world_size
             if hasattr(group, "world_size")
-            else dist.get_world_size(group)
+            else dist.get_world_size(self.pg)
         )
-        self.pg = group.cpu_group if hasattr(group, "cpu_group") else group
+        if not 2 <= self.world_size <= 16:
+            raise ValueError(f"Invalid EP P2P world_size: {self.world_size}")
         self.local_experts = int(local_experts)
         self.top_k = int(top_k)
         self.dev_idx = torch.cuda.current_device()
         self.device = torch.device(f"cuda:{self.dev_idx}")
         self._closed = False
+        self._alloc_records: list[tuple[int, int, int, int]] = []
 
-        max_glob = self.world_size * _MAX_LOCAL_TOKENS
-        table_bytes = int(ops.peer_table_bytes())
-
-        if _preallocated is None:
-            dptr, share_fd, alloc_sz, handle = ops.alloc_cumem_slab(
-                self.world_size, self.dev_idx
+        try:
+            meta = self._run_init_stage("allocating local slab", self._alloc_local)
+            self._run_init_stage(
+                "importing peers and initializing the table",
+                self._import_and_init_table,
+                meta,
             )
-            self.my_slab_ptr = int(dptr)
-            self.my_share_fd = int(share_fd)
-            self.alloc_sz = int(alloc_sz)
-            self._alloc_records: list[tuple[int, int, int, int]] = []
-        else:
-            local_rec, slab_bases, alloc_records = _preallocated
-            self.my_slab_ptr, self.alloc_sz, _, self.my_share_fd = local_rec
-            self._alloc_records = alloc_records
+        except BaseException:
+            self.close()
+            raise
 
+    def _run_init_stage(self, stage, run, *args):
+        result, error = None, None
+        try:
+            result = run(*args)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        all_results = [None] * self.world_size
+        dist.all_gather_object(all_results, (result, error), group=self.pg)
+        for rank, (_, failure) in enumerate(all_results):
+            if failure is not None:
+                raise _PeerInitializationError(f"{stage}, rank {rank}: {failure}")
+        return [value for value, _ in all_results]
+
+    def _alloc_local(self):
+        dptr, fd, size, handle = self.ops.alloc_cumem_slab(
+            self.world_size, self.dev_idx
+        )
+        self._alloc_records.append((dptr, size, handle, fd))
+        return os.getpid(), fd, size
+
+    def _import_and_init_table(self, meta):
+        slab_bases = []
+        for rank, (pid, fd, size) in enumerate(meta):
+            if rank == self.my_rank:
+                dptr = self._alloc_records[0][0]
+            else:
+                dptr, handle = self.ops.import_cumem_slab(pid, fd, size, self.dev_idx)
+                self._alloc_records.append((dptr, size, handle, -1))
+            slab_bases.append(dptr)
+        self.slab_bases = slab_bases
+        max_glob = self.world_size * _MAX_LOCAL_TOKENS
+        table_bytes = int(self.ops.peer_table_bytes())
         self.hit_masks = [
             torch.zeros((_MAX_LOCAL_TOKENS,), dtype=torch.int32, device=self.device)
             for _ in range(_NUM_BANKS)
@@ -163,9 +143,6 @@ class EpP2PContext:
             torch.zeros((1,), dtype=torch.int32, device=self.device)
             for _ in range(_NUM_BANKS)
         ]
-        self.dense_rs_buf = torch.empty(
-            (max_glob, 5120), dtype=torch.bfloat16, device=self.device
-        )
         self.table_buf = torch.zeros(
             (table_bytes + 256,), dtype=torch.uint8, device=self.device
         )
@@ -182,32 +159,7 @@ class EpP2PContext:
             self.id_eplb_meta: torch.Tensor | None = id_meta
         else:
             self.id_eplb_meta = None
-        torch.cuda.synchronize(self.device)
-
-        if _preallocated is None:
-            my_meta = (os.getpid(), self.my_share_fd, self.alloc_sz)
-            gathered_meta = [None] * self.world_size
-            dist.all_gather_object(gathered_meta, my_meta, group=self.pg)
-
-            slab_bases = []
-            for r in range(self.world_size):
-                if r == self.my_rank:
-                    slab_bases.append(self.my_slab_ptr)
-                    self._alloc_records.append(
-                        (self.my_slab_ptr, self.alloc_sz, int(handle), self.my_share_fd)
-                    )
-                else:
-                    p_pid, p_fd, p_sz = gathered_meta[r]
-                    rem_ptr, rem_handle = ops.import_cumem_slab(
-                        int(p_pid), int(p_fd), int(p_sz), self.dev_idx
-                    )
-                    slab_bases.append(int(rem_ptr))
-                    self._alloc_records.append(
-                        (int(rem_ptr), int(p_sz), int(rem_handle), -1)
-                    )
-        self.slab_bases = slab_bases
-
-        ops.init_peer_table_from_slabs(
+        self.ops.init_peer_table_from_slabs(
             self.table_buf,
             slab_bases,
             [int(t.data_ptr()) for t in self.hit_masks],
@@ -220,7 +172,6 @@ class EpP2PContext:
             self.top_k,
         )
         torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.pg)
         self.bank_counter = 0
         atexit.register(self.close)
 
@@ -232,12 +183,23 @@ class EpP2PContext:
         if _STATES.get(key) is self:
             del _STATES[key]
         atexit.unregister(self.close)
-        with contextlib.suppress(Exception):
-            torch.cuda.synchronize(self.device)
-        for dptr, sz, h, fd in reversed(self._alloc_records):
-            with contextlib.suppress(Exception):
-                self.ops.release_cumem_slab(dptr, sz, h, fd)
+        if self._alloc_records:
+            with torch.cuda.device(self.device):
+                with contextlib.suppress(Exception):
+                    torch.cuda.synchronize(self.device)
+                for record in reversed(self._alloc_records):
+                    with contextlib.suppress(Exception):
+                        self.ops.release_cumem_slab(*record)
         self._alloc_records.clear()
+        for attr in (
+            "table_buf",
+            "hit_masks",
+            "scratch_bits",
+            "active_toks",
+            "num_arrived",
+            "id_eplb_meta",
+        ):
+            self.__dict__.pop(attr, None)
 
     def next_bank(self) -> int:
         b = self.bank_counter & (_NUM_BANKS - 1)
@@ -340,29 +302,6 @@ class EpP2PContext:
             self.top_k,
         )
 
-    def combine_local_dense(
-        self,
-        w2_out: torch.Tensor,
-        offsets: torch.Tensor,
-        packed_to_row: torch.Tensor,
-        packed_weights: torch.Tensor,
-        bank: int,
-        rows_per_rank: int,
-        routed_scale: float,
-    ) -> torch.Tensor:
-        return self.ops.combine_local_dense(
-            w2_out,
-            offsets,
-            packed_to_row,
-            packed_weights,
-            self.table_buf,
-            bank,
-            rows_per_rank,
-            self.world_size,
-            float(routed_scale),
-            self.dense_rs_buf,
-        )
-
 
 def cached_context(group, local_experts: int, top_k: int):
     pg = getattr(group, "cpu_group", group)
@@ -406,13 +345,11 @@ def try_run_ep_p2p_moe(
     top_k = int(runner.router.top_k)
     if top_k == 6:
         disp_max_tok = 16 if len(sizes) >= 16 else 32
-        comb_max_tok = disp_max_tok
         owner_max_tok = 48
         max_handled_tok = max(disp_max_tok, owner_max_tok)
         expected_global_exp = 384
     elif top_k == 3:
         disp_max_tok = 48 if len(sizes) >= 16 else 256
-        comb_max_tok = disp_max_tok
         owner_max_tok = disp_max_tok
         max_handled_tok = disp_max_tok
         expected_global_exp = 128
@@ -741,19 +678,7 @@ def try_run_ep_p2p_moe(
                 torch.bfloat16,
             )
             w2_out = unpad_tensor(w2_out, method.gemm2_info.get_n(), contiguous=False)
-        if rows <= comb_max_tok:
-            routed_out = ctx.combine(
-                w2_out, offsets, p2r, pw, bank, rows, out_scale, None
-            )
-        else:
-            from vllm.distributed import get_ep_group
-
-            dense_rs = ctx.combine_local_dense(
-                w2_out, offsets, p2r, pw, bank, rows, out_scale
-            )
-            routed_out = get_ep_group().combine(
-                dense_rs, runner.moe_config.is_sequence_parallel
-            )
+        routed_out = ctx.combine(w2_out, offsets, p2r, pw, bank, rows, out_scale, None)
     shared_output = (
         runner._shared_experts.end_dispatch(sh_stream) if schedule_shared else None
     )

@@ -136,6 +136,7 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
     group = get_dp_group()
     model = spec.model
     head = model.lm_head
+    lp = model.logits_processor
     markov = model.model.markov_head
     steps = spec.num_speculative_steps
     world_size = group.world_size
@@ -149,7 +150,13 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
         or not hidden.is_cuda
         or type(head) is not ParallelLMHead
         or type(head.quant_method) is not UnquantizedEmbeddingMethod
-        or type(model.logits_processor) not in (LogitsProcessor, IluLogitsProcessor)
+        or getattr(head, "bias", None) is not None
+        or getattr(head, "tp_size", 1) != 1
+        or type(lp) not in (LogitsProcessor, IluLogitsProcessor)
+        or lp.logits_as_input
+        or lp.soft_cap is not None
+        or lp.scale != 1.0
+        or lp.org_vocab_size != 129280
         or model.get_draft_vocab_shard() != (0, 0)
         or head.weight.shape != (129280, 5120)
         or head.weight.dtype != hidden.dtype

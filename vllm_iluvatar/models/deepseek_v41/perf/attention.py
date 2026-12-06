@@ -2,7 +2,7 @@
 """Fused physical-page FP8 decode and grouped INT8 WO-A input for CQ."""
 
 import torch
-from dsv41_kernels.ivcore30 import attention_reader, attention_writer
+from dsv41_kernels.ivcore30 import attention_reader, attention_writer, shared_expert
 from ixformer.inference.functions.models import deepseek_v41 as ixfops
 from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
     GroupedInt8AttentionOutput,
@@ -15,7 +15,7 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_
 
 from .attention_forward import CQAttentionForward, _quantized_fp8_query
 from .query_insert import is_deferred_query, project_and_insert
-from .shared_expert import _nn_params, ensure_n32_swizzled
+from .shared_expert import _nn_params, has_n32_weights, prepare_n32_weights
 
 
 def _index_rows(indices, rows, device, *, local_width=None):
@@ -175,7 +175,7 @@ class CQAttention(CQAttentionForward):
         if isinstance(wqb_weight, torch.Tensor) and wqb_weight.is_cuda:
             params = _nn_params(self.wq_b, wqb_weight.device, 1280, 32768)
             if params is not None:
-                ensure_n32_swizzled(self.wq_b, *params)
+                prepare_n32_weights(self.wq_b, "weight", "weight_scale")
         if getattr(self.wo_a.quant_method, "gemm_format", None) == "NN":
             w_a = getattr(self.wo_a, "W_int8_grouped", None)
             s_a = getattr(self.wo_a, "W_int8_scales", None)
@@ -186,12 +186,14 @@ class CQAttention(CQAttentionForward):
                 and isinstance(s_a, torch.Tensor)
                 and s_a.shape in ((8, 1024), (8, 1, 1024))
             ):
-                ensure_n32_swizzled(self.wo_a, w_a, s_a)
+                prepare_n32_weights(
+                    self.wo_a, "W_int8_grouped", "W_int8_scales", grouped=True
+                )
         wob_weight = getattr(self.wo_b, "weight", None)
         if isinstance(wob_weight, torch.Tensor) and wob_weight.is_cuda:
             params = _nn_params(self.wo_b, wob_weight.device, 8192, 5120)
             if params is not None:
-                ensure_n32_swizzled(self.wo_b, *params)
+                prepare_n32_weights(self.wo_b, "weight", "weight_scale")
 
     def _wq_b_proj(self, qr):
         prequantized = isinstance(qr, tuple)
@@ -212,7 +214,7 @@ class CQAttention(CQAttentionForward):
             params = _nn_params(self.wq_b, x.device, 1280, 32768)
             if params is not None:
                 weight, channels = params
-                if ensure_n32_swizzled(self.wq_b, weight, channels):
+                if has_n32_weights(self.wq_b, weight, channels):
                     if not prequantized:
                         x, sx, _ = vllm_ops.scaled_int8_quant(
                             x.contiguous(), None, None, symmetric=True
@@ -290,7 +292,7 @@ class CQAttention(CQAttentionForward):
                 and _dense(scales, (8, rows), torch.float32, device)
                 and channels.shape in ((8, 1024), (8, 1, 1024))
                 and _dense(channels, channels.shape, torch.float32, device)
-                and ensure_n32_swizzled(layer, weight, channels)
+                and has_n32_weights(layer, weight, channels)
             ):
                 output = values.new_empty((rows, 8, 1024), dtype=dtype)
                 if rows <= 65536:
@@ -306,7 +308,10 @@ class CQAttention(CQAttentionForward):
                             output[start:end],
                         )
                 return output
-        return super()._project_quantized_wo_a(values, scales, dtype)
+        result = super()._project_quantized_wo_a(values, scales, dtype)
+        if result.numel() and hasattr(layer, "_cq_swizzled_n32"):
+            return shared_expert.unswizzle_n32(result)
+        return result
 
     def _project_grouped_wo_b(self, values):
         layer = self.wo_b
@@ -325,7 +330,7 @@ class CQAttention(CQAttentionForward):
         if params is None:
             return super()._project_grouped_wo_b(values)
         weight, channels = params
-        if not ensure_n32_swizzled(layer, weight, channels):
+        if not has_n32_weights(layer, weight, channels):
             return super()._project_grouped_wo_b(values)
         values = values.contiguous()
         rows = values.shape[0]
@@ -528,31 +533,6 @@ class CQAttention(CQAttentionForward):
             query, query_scale = _quantized_fp8_query(self, q)
             attention_reader.h64_local_topk_int8_out(query, query_scale, *args)
         return GroupedInt8AttentionOutput(values, scales, True)
-
-    def _swa_bf16_decode(self, q, swa_indices, swa_lens, positions, output):
-        rows = q.shape[0]
-        if not 80 < rows <= 128 or not _dense(
-            output, q.shape, torch.bfloat16, q.device
-        ):
-            return False
-        indices = _window_rows(self, q, swa_indices, swa_lens, positions)
-        if indices is None or indices.shape[1] not in (128, 256):
-            return False
-        query, scale = _quantized_fp8_query(self, q)
-        ixfops.fmhadsa(
-            query,
-            scale,
-            self.swa_cache_layer.kv_cache,
-            indices,
-            output,
-            self.scale,
-            self.kv_scale,
-            swa_lens,
-            self.attn_sink,
-            backend="ixformer_native",
-        )
-        # The ordinary output projection still owns inverse RoPE here.
-        return True
 
     def _grouped_fp8_decode(
         self,

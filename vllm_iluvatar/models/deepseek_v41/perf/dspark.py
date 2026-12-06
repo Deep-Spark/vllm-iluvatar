@@ -138,7 +138,7 @@ class CQDSparkModel(IluDSparkV41Model):
     @staticmethod
     def prepare_greedy_draft(spec, model):
         sampler = BoundedGreedyMarkov.prepare(spec, model)
-        return partial(_sample_small_greedy, sampler) if sampler is not None else None
+        return sampler
 
     @torch.no_grad()
     def prepare_context_projection(self) -> None:
@@ -385,8 +385,8 @@ def install_draft_sampling(spec):
         or spec.vllm_config.lora_config is not None
     ):
         return
-    greedy = spec.model.model.prepare_greedy_draft(spec, spec.model)
-    if greedy is None:
+    sampler = spec.model.model.prepare_greedy_draft(spec, spec.model)
+    if sampler is None:
         return
     if (
         parallel.enable_expert_parallel
@@ -397,19 +397,63 @@ def install_draft_sampling(spec):
         and spec.model.lm_head.weight.dtype == torch.bfloat16
     ):
         spec._ilu_capture_with_vocab_warmup = partial(_capture_with_vocab_warmup, spec)
+    spec._cq_markov_sampler = sampler
     original = spec._sample_sequential
 
     def sample_sequential(num_reqs, head_hidden):
+        active_sampler = spec._cq_markov_sampler
         if (
-            1 <= num_reqs <= 64
+            active_sampler is not None
+            and 1 <= num_reqs <= 64
             and spec.draft_logits is None
             and spec._draft_topk is None
             and not spec.use_confidence_head
             and not getattr(spec, "use_acceptance_estimator", False)
         ):
             indices = spec.sample_indices[: num_reqs * spec.num_speculative_steps]
-            if greedy(spec, head_hidden[indices], num_reqs):
+            if _sample_small_greedy(
+                active_sampler, spec, head_hidden[indices], num_reqs
+            ):
                 return
         return original(num_reqs, head_hidden)
 
     spec._sample_sequential = sample_sequential
+
+
+def _invalidate_draft_graphs(spec) -> bool:
+    manager = getattr(spec, "query_cudagraph_manager", None)
+    if manager is None:
+        return False
+    captured = manager._graphs_captured
+    manager._graphs_captured = False
+    manager.graphs.clear()
+    return captured
+
+
+def refresh_draft_sampling(spec):
+    sampler = getattr(spec, "_cq_markov_sampler", None)
+    if sampler is None:
+        return
+    model = spec.model
+    head = model.model.markov_head
+    weight, embed = head.markov_w2.weight, head.markov_w1.weight
+    try:
+        prepare_context = getattr(model.model, "prepare_context_projection", None)
+        if prepare_context is not None:
+            prepare_context()
+        if isinstance(sampler, BoundedGreedyMarkov):
+            refreshed = sampler.refresh(weight, embed, model.markov_bias_local)
+        else:
+            sampler.refresh(weight, embed)
+            refreshed = sampler
+        torch.cuda.current_stream(weight.device).synchronize()
+        if refreshed is not sampler:
+            spec._cq_markov_sampler = refreshed
+            if _invalidate_draft_graphs(spec):
+                spec.capture()
+    except Exception:
+        # The weight transfer has already committed. Do not replay graphs with
+        # pre-update bounds if refreshing or recapturing fails.
+        spec._cq_markov_sampler = None
+        _invalidate_draft_graphs(spec)
+        raise

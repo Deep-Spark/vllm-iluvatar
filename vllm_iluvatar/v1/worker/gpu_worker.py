@@ -389,6 +389,11 @@ class IluWorker(Worker):
             invalidate_fp8_weight_cache(model)
             refresh_model_decode_scales(model)
 
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload(draft=is_draft)
+        super()._start_weight_update(is_draft=is_draft)
+
     def finish_weight_update(self) -> None:
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
@@ -404,6 +409,16 @@ class IluWorker(Worker):
         if model is not None:
             invalidate_fp8_weight_cache(model)
             refresh_model_decode_scales(model)
+
+        if self._weight_update_is_draft and self._cq_worker_state is not None:
+            from vllm.config import set_current_vllm_config
+
+            from vllm_iluvatar.models.deepseek_v41.perf.dspark import (
+                refresh_draft_sampling,
+            )
+
+            with set_current_vllm_config(self.vllm_config), torch.inference_mode():
+                refresh_draft_sampling(self.model_runner.speculator)
 
     @contextmanager
     def _pcp_memory_profile(self):
@@ -556,7 +571,12 @@ class IluWorker(Worker):
                     workspace_bytes=0,
                     prefill_producer=prefill_producer_for_config(self.vllm_config),
                 )
-            with profiling, self._pcp_memory_profile():
+            cq_profile = (
+                self._cq_worker_state.observe_profile_graphs(self.model_runner)
+                if self._cq_worker_state is not None
+                else nullcontext()
+            )
+            with profiling, self._pcp_memory_profile(), cq_profile:
                 available = super().determine_available_memory()
             if self._cq_worker_state is not None:
                 deduction = self._cq_worker_state.reserve_memory(
@@ -897,6 +917,10 @@ class IluWorker(Worker):
                 self._projection_backend_scope = None
                 scope.close()
         finally:
+            target_greedy = getattr(self.model_runner, "_cq_target_greedy", None)
+            if target_greedy is not None:
+                target_greedy.close()
+                del self.model_runner._cq_target_greedy
             state = getattr(self, "_compressed_kv_state", None)
             if state is not None:
                 state.release()

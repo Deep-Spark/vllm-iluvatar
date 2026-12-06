@@ -7,7 +7,7 @@ import torch
 from dsv41_kernels.ivcore30 import attention_writer
 from vllm import envs
 
-from .shared_expert import _nn_params, ensure_n32_swizzled
+from .shared_expert import _nn_params, has_n32_weights
 
 
 def is_deferred_query(layer, q):
@@ -107,7 +107,7 @@ def project_and_insert(layer, qr, kv, positions, metadata):
     if params is None:
         return None
     weight, channels = params
-    if not ensure_n32_swizzled(layer.wq_b, weight, channels):
+    if not has_n32_weights(layer.wq_b, weight, channels):
         return None
     slots = layer._padded_insert_slots(swa.slot_mapping, rows)
     args = (x, sx, weight, channels, kv, cache, slots, positions, angles)

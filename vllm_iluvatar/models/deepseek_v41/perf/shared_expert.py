@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CQ shared-expert projections for the validated dynamic W8A8 NN layout."""
 
-import contextlib
 from typing import NamedTuple
 
 import torch
@@ -21,21 +20,53 @@ class SharedW2Input(NamedTuple):
     half_chip: bool = False
 
 
-def ensure_n32_swizzled(holder, *tensors) -> bool:
-    """Permute N-dimension 32-column blocks to [0, 2, ..., 30, 1, 3, ..., 31] once."""
-    if not all(isinstance(t, torch.Tensor) for t in tensors):
-        return True
-    key = tuple((id(t), t.data_ptr()) for t in tensors)
-    if getattr(holder, "_cq_swizzled_n32", None) == key:
-        return True
-    if torch.cuda.is_current_stream_capturing():
-        return False
-    with torch.no_grad():
-        for t in tensors:
-            t.data.copy_(shared_expert.swizzle_n32(t.detach()))
-    with contextlib.suppress(AttributeError):
-        holder._cq_swizzled_n32 = key
-    return True
+def _n32_storage(tensors):
+    return tuple((id(tensor), tensor.data_ptr()) for tensor in tensors)
+
+
+def has_n32_weights(holder, *tensors) -> bool:
+    return getattr(holder, "_cq_swizzled_n32", None) == _n32_storage(tensors)
+
+
+def _restore_n32_linear_output(layer, args, output):
+    # The GEMM treats the packed columns as a physical NN matrix. Interpret
+    # its output in that order, then restore the logical feature axis.
+    if isinstance(output, tuple):
+        values, bias = output
+        return (shared_expert.unswizzle_n32(values) if values.numel() else values), bias
+    return shared_expert.unswizzle_n32(output) if output.numel() else output
+
+
+@torch.no_grad()
+def prepare_n32_weights(holder, weight_name, scale_name, *, grouped=False) -> None:
+    names = (weight_name, scale_name)
+    tensors = tuple(getattr(holder, name) for name in names)
+    if has_n32_weights(holder, *tensors):
+        return
+
+    def pack(module):
+        for name in names:
+            tensor = getattr(module, name)
+            tensor.copy_(shared_expert.swizzle_n32(tensor))
+            if grouped:
+                # Layerwise reload copies processed buffers into the original
+                # storage, which the captured WO-A kernel still references.
+                delattr(module, name)
+                module.register_buffer(name, tensor)
+
+    method = holder.quant_method
+    original = method.process_weights_after_loading
+
+    def process(module):
+        original(module)
+        if module is holder:
+            pack(module)
+
+    pack(holder)
+    method.process_weights_after_loading = process
+    holder._cq_swizzled_n32 = _n32_storage(tensors)
+    if not grouped:
+        holder.register_forward_hook(_restore_n32_linear_output)
 
 
 def _nn_params(linear, device, k, n):
@@ -86,7 +117,7 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
             return
         params = _nn_params(self.down_proj, weight.device, 2304, 5120)
         if params is not None:
-            ensure_n32_swizzled(self.down_proj, *params)
+            prepare_n32_weights(self.down_proj, "weight", "weight_scale")
 
     def _shared_w13_inputs(self, x, *, max_rows=256):
         prequantized = isinstance(x, tuple)
@@ -129,7 +160,7 @@ class CQSharedMLP(IluDeepseekV4Fp8MLP):
             params = _nn_params(self.down_proj, q.device, 2304, 5120)
             if params is not None:
                 weight, channels = params
-                swizzled = ensure_n32_swizzled(self.down_proj, weight, channels)
+                swizzled = has_n32_weights(self.down_proj, weight, channels)
                 if rows == 0:
                     return q.new_empty((0, 5120), dtype=torch.bfloat16)
                 if (

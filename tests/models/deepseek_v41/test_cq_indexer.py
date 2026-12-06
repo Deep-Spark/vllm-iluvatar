@@ -53,6 +53,8 @@ def make_args(rows, width, device):
         ({}, 0, True),
         ({}, 4, True),
         ({}, 2, True),
+        ({}, 3, False),
+        ({}, 8, False),
         ({"candidate_write": True}, 0, False),
         ({"topk_tokens": 128}, 0, False),
         ({"initialized_decode": True}, 0, False),
@@ -76,7 +78,7 @@ def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
     args["q"] = QueryMetadata(args["q"])
     args.update(change)
     calls = []
-    monkeypatch.setattr(indexer, "_slice_selector", lambda: lambda m, n: slices)
+    monkeypatch.setattr(indexer.sparse_indexer, "topk_slices", lambda m, n: slices)
     monkeypatch.setattr(
         indexer.sparse_indexer, "candidate_mqa_topk_out", lambda *a: calls.append(a)
     )
@@ -104,7 +106,7 @@ def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
-def test_c160_candidate_physical_pages():
+def test_c160_candidate_physical_pages(monkeypatch):
     rows, width = 120, 65536
     args = make_args(rows, width, "cuda")
     # Each query scores only channel 0 of head 0, reproducing the per-key scale.
@@ -120,7 +122,16 @@ def test_c160_candidate_physical_pages():
     args["candidate_blocks"][:] = torch.arange(
         2047, -1, -1, dtype=torch.int32, device="cuda"
     )
-    assert indexer._candidate_scores(**args)
+    real = indexer.sparse_indexer.candidate_mqa_topk_out
+    calls = []
+
+    def select(*args):
+        calls.append(args[-1])
+        return real(*args)
+
+    monkeypatch.setattr(indexer.sparse_indexer, "candidate_mqa_topk_out", select)
+    indexer.decode_score_and_select(**args)
+    assert calls == [True]
     offset = (torch.arange(rows, device="cuda") // 6 % 2)[:, None] * 512
     expected = (offset + torch.arange(512, device="cuda")[None, :]).int()
     torch.testing.assert_close(
@@ -144,7 +155,7 @@ def test_c160_candidate_physical_pages():
         (128, 120),
     ],
 )
-def test_dense_decode_physical_pages(page, rows):
+def test_dense_decode_physical_pages(monkeypatch, page, rows):
     width = page * 1024
     args = make_args(rows, width, "cuda")
     storage = torch.zeros((1024, page, 132), dtype=torch.uint8, device="cuda")
@@ -162,7 +173,16 @@ def test_dense_decode_physical_pages(page, rows):
     scales = packed[:, page * 128 :].view(torch.float32)
     scales.fill_(1)
     scales[: 512 // page].fill_(2)
-    assert indexer._dense_scores(**args)
+    real = indexer.sparse_indexer.dense_mqa_scores_out
+    calls = []
+
+    def score(*args):
+        calls.append(True)
+        return real(*args)
+
+    monkeypatch.setattr(indexer.sparse_indexer, "dense_mqa_scores_out", score)
+    indexer.decode_score_and_select(**args)
+    assert calls == [True]
     offset = (torch.arange(rows, device="cuda") // 6 % 2)[:, None] * 512
     expected = offset + torch.arange(512, device="cuda")[None, :]
     torch.testing.assert_close(
@@ -210,7 +230,7 @@ def test_window_dispatch(monkeypatch, rows, width, slices, aligned, expect_windo
     bounds = torch.empty(rows, dtype=torch.int32)
     out = torch.empty(rows, 512, dtype=torch.int32)
     calls = []
-    monkeypatch.setattr(indexer, "_slice_selector", lambda: lambda m, n: slices)
+    monkeypatch.setattr(indexer.sparse_indexer, "topk_slices", lambda m, n: slices)
     monkeypatch.setattr(
         indexer.sparse_indexer, "window_topk_out", lambda *a: calls.append("window")
     )
@@ -219,3 +239,26 @@ def test_window_dispatch(monkeypatch, rows, width, slices, aligned, expect_windo
     )
     indexer._select_topk(Scores(), bounds, bounds, 512, out)
     assert calls == (["window"] if expect_window else ["main"])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+def test_window_dispatch_matches_public_topk_at_cutoff(monkeypatch):
+    rows, width = 6, 65536
+    scores = torch.zeros((rows, width), dtype=torch.bfloat16, device="cuda")
+    scores[:, 350:370] = 1
+    starts = torch.arange(rows, dtype=torch.int32, device="cuda") * 7 + 103
+    ends = starts + 3071
+    reference = torch.empty((rows, 512), dtype=torch.int32, device="cuda")
+    indexer.ixfops.dsa_update_topk_indices(scores, starts, ends, 512, reference)
+    out = torch.empty_like(reference)
+    real = indexer.sparse_indexer.window_topk_out
+    calls = []
+
+    def window(*args):
+        calls.append(True)
+        return real(*args)
+
+    monkeypatch.setattr(indexer.sparse_indexer, "window_topk_out", window)
+    indexer._select_topk(scores, starts, ends, 512, out)
+    assert calls == [True]
+    torch.testing.assert_close(out, reference, rtol=0, atol=0)

@@ -67,6 +67,12 @@ class GreedyMarkov:
         )
         self.fragments = torch.empty(depth * 8, dtype=torch.int32, device=embed.device)
 
+    @torch.inference_mode()
+    def refresh(self, weight: torch.Tensor, embed: torch.Tensor) -> None:
+        if self.embed.data_ptr() != embed.data_ptr():
+            self.embed.copy_(embed)
+        self.weight.copy_(dspark.pack_markov_weight(weight))
+
     def sample(self, speculator, logits: torch.Tensor, rows: int) -> bool:
         steps = speculator.num_speculative_steps
         vocab = self.embed.shape[0]
@@ -107,14 +113,18 @@ class BoundedGreedyMarkov:
         if dense is None or steps != 5:
             return dense
         weight = model.model.markov_head.markov_w2.weight
-        max_embed = dense.embed.abs().amax().item()
-        max_weight = weight.abs().amax().item()
-        if (
-            not max_embed * max_weight * weight.shape[1]
-            <= torch.finfo(torch.bfloat16).max / 2
-        ):
+        if not cls._can_bound(weight, dense.embed):
             return dense
         return cls(dense, weight, model.markov_bias_local, steps)
+
+    @staticmethod
+    def _can_bound(weight, embed) -> bool:
+        max_embed = embed.abs().amax().item()
+        max_weight = weight.abs().amax().item()
+        return (
+            max_embed * max_weight * weight.shape[1]
+            <= torch.finfo(torch.bfloat16).max / 2
+        )
 
     @torch.inference_mode()
     def __init__(
@@ -137,20 +147,7 @@ class BoundedGreedyMarkov:
         self.entries = torch.empty((vocab, width), dtype=torch.int32, device=device)
         self.upper = torch.empty((vocab, groups), dtype=torch.uint8, device=device)
         self.omitted = torch.empty(vocab, dtype=torch.bfloat16, device=device)
-        for start in range(0, vocab, self.rows):
-            row_slice = slice(start, start + self.rows)
-            bias = project(dense.embed[row_slice])
-            values, indices = bias.topk(width + 1)
-            listed = indices[:, :-1]
-            self.entries[row_slice].copy_(listed)
-            self.omitted[row_slice].copy_(values[:, -1])
-            remaining = bias.scatter(1, listed, -float("inf"))
-            padded = torch.nn.functional.pad(
-                remaining, (0, groups * 1024 - vocab), value=-float("inf")
-            )
-            upper = padded.view(self.rows, groups, 1024).amax(-1)
-            # Codes 0..254 represent exact multiples of 1/8 rounded upward. 255 means +infinity.
-            self.upper[row_slice].copy_(upper.float().mul_(8).ceil_().clamp_(0, 255))
+        self._refresh_bounds(project)
         self.tiles = torch.empty(
             (self.rows, steps, tiles), dtype=torch.int32, device=device
         )
@@ -160,6 +157,34 @@ class BoundedGreedyMarkov:
         self.floor = torch.empty(
             max(32, 2 * self.rows), dtype=torch.int64, device=device
         )
+
+    @torch.inference_mode()
+    def refresh(self, weight, embed, project) -> GreedyMarkov | BoundedGreedyMarkov:
+        self.dense.refresh(weight, embed)
+        if not self._can_bound(weight, embed):
+            return self.dense
+        if self.original.data_ptr() != weight.data_ptr():
+            self.original.copy_(weight)
+        self._refresh_bounds(project)
+        return self
+
+    def _refresh_bounds(self, project) -> None:
+        vocab, width = self.entries.shape
+        groups = self.upper.shape[1]
+        for start in range(0, vocab, self.rows):
+            row_slice = slice(start, start + self.rows)
+            bias = project(self.dense.embed[row_slice])
+            values, indices = bias.topk(width + 1)
+            listed = indices[:, :-1]
+            self.entries[row_slice].copy_(listed)
+            self.omitted[row_slice].copy_(values[:, -1])
+            remaining = bias.scatter(1, listed, -float("inf"))
+            padded = torch.nn.functional.pad(
+                remaining, (0, groups * 1024 - vocab), value=-float("inf")
+            )
+            upper = padded.view(-1, groups, 1024).amax(-1)
+            # Codes 0..254 represent exact multiples of 1/8 rounded upward. 255 means +infinity.
+            self.upper[row_slice].copy_(upper.float().mul_(8).ceil_().clamp_(0, 255))
 
     @staticmethod
     def _can_fast_gather(input_ids: torch.Tensor, anchor_idx: torch.Tensor) -> bool:

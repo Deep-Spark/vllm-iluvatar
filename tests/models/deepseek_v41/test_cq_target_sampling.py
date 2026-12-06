@@ -24,6 +24,7 @@ def make_runner():
         adaptive_verification=None,
         batch_sharder=None,
         sample=original,
+        model=SimpleNamespace(lm_head=SimpleNamespace(weight=torch.empty(1))),
     )
 
 
@@ -51,7 +52,9 @@ def test_instance_sampling(monkeypatch, requests, rows):
     state = CQModelState.__new__(CQModelState)
     state.configure_cq_target_sampling(runner)
     state.configure_cq_target_sampling(runner)
-    get_handle.assert_called_once()
+    get_handle.assert_not_called()
+    assert runner._cq_target_greedy is not None
+    assert not hasattr(other, "_cq_target_greedy")
     batch = SimpleNamespace(num_reqs=requests, logits_indices=torch.arange(rows))
     assert runner.sample(None, batch, None) == "specialized"
     attempt.assert_called_once_with(runner, None, batch, None)
@@ -147,8 +150,11 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
 
     runner.model.logits_processor.org_vocab_size = 240
     batch.logits_indices = torch.zeros(64, dtype=torch.int32, device=device)
+    assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
+    batch.num_reqs = 64
     assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
     batch.logits_indices = torch.zeros(65, dtype=torch.int32, device=device)
+    batch.num_reqs = 65
     assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
     runner.model.logits_processor.org_vocab_size = 256
     assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
@@ -158,3 +164,20 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
 
     runner.model.logits_processor = CustomLogitsProcessor(256)
     assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+def test_dense_target_buffer_reserved_once_and_scoped():
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    from vllm_iluvatar.models.deepseek_v41.perf.target_greedy import _TargetGreedyState
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    first, second = _TargetGreedyState(), _TargetGreedyState()
+    expected = 256 * (5120 + 129280) * 2 + 256 * 8
+    assert first.reserve_dense(device, 129280) == expected
+    assert first.reserve_dense(device, 129280) == 0
+    assert second.reserve_dense(device, 129280) == expected
+    first.close()
+    assert not first._dense_bufs
+    assert device.index in second._dense_bufs
+    second.close()

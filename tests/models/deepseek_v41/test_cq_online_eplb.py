@@ -689,7 +689,10 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
     reduce = Mock(side_effect=agree)
     monkeypatch.setattr(online_eplb.dist, "all_reduce", reduce)
     budget = 28 << 30 if rank_disagrees else 512 << 20
-    assert worker._cq_worker_state.reserve_memory(SimpleNamespace(), budget) == 0
+    runner = SimpleNamespace(
+        cudagraph_manager=SimpleNamespace(run_fullgraph=lambda desc: None)
+    )
+    assert worker._cq_worker_state.reserve_memory(runner, budget) == 0
     reduce.assert_called_once()
     assert reduce.call_args.kwargs["group"] is group.cpu_group
     assert reduce.call_args.kwargs["op"] == online_eplb.dist.ReduceOp.MIN
@@ -709,6 +712,7 @@ def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
     )
     online_eplb._LAYERS.append(fake_layer)
     online_eplb._INITIALIZED = True
+    online_eplb._STAGE_I32 = torch.empty(0)
     online_eplb._DP_GROUP = SimpleNamespace(ranks=list(range(16)), cpu_group="cpu_pg")
     id_rep = [[e // 24] for e in range(384)]
     id_slots = [list(range(r * 24, (r + 1) * 24)) for r in range(16)]
@@ -749,14 +753,148 @@ def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
             assert rebal_calls == [(960.0, True, 0)]
 
             # Drain tail (6 rows/rank -> 96 ep_tok) must NOT overwrite regime or trigger rebalance.
-            for _ in range(32):
-                online_eplb.on_eplb_replay(6, 5)
+            for _ in range(1040):
+                fake_layer._eplb_hist.add_(1)
+                online_eplb.on_eplb_replay(16, 17)
+            assert online_eplb._STEPS_SINCE_EVAL < 512
+            assert fake_layer._eplb_hist.max() < 512
             assert rebal_calls == [(960.0, True, 0)]
             assert online_eplb._REGIME_EP_TOKENS == 960
 
             # Returning to C160 (60 rows/rank -> 960 ep_tok) for 200 steps must NOT re-trigger regime rebalance.
             for _ in range(200):
                 online_eplb.on_eplb_replay(60, 50)
+            assert fake_layer._eplb_hist.max() == 0
             assert rebal_calls == [(960.0, True, 0)]
     finally:
         online_eplb.reset_eplb_state()
+
+
+def test_varlen_target_reserves_only_draft_replicas(monkeypatch, require_dsv41_kernels):
+    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+
+    draft_layer = SimpleNamespace()
+    worker, group = _mock_eplb_worker(
+        monkeypatch, layers=[object()], draft_layers=[draft_layer]
+    )
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    monkeypatch.setattr(
+        "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage", lambda self: 0
+    )
+    draft = SimpleNamespace(run_fullgraph=lambda desc: None)
+    target = SimpleNamespace(varlen_decode=True, run_fullgraph=lambda desc: None)
+    runner = SimpleNamespace(
+        cudagraph_manager=target,
+        speculator=SimpleNamespace(query_cudagraph_manager=draft),
+    )
+
+    def init(owner):
+        assert owner is group
+        assert online_eplb._LAYERS == []
+        assert [draft_layer] == online_eplb._DRAFT_LAYERS
+        online_eplb._INITIALIZED = True
+
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", init)
+    state = worker._cq_worker_state
+    assert state.reserve_memory(runner, 8 << 30) == 16 << 20
+    assert state.install_replay_hooks(runner) is state
+    assert [manager for manager, _, _ in state._hooks] == [draft]
+
+
+@pytest.mark.parametrize("fault", ["second_layer", "pynccl"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+def test_failed_eplb_initialization_restores_compact_weights(
+    monkeypatch, require_dsv41_kernels, fault
+):
+    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+
+    class DraftLayer(torch.nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.prefix = f"draft.{index}"
+            self.w13_weight = torch.nn.Parameter(
+                torch.full(
+                    (8, 9, 5120, 256), 3 + index, dtype=torch.int8, device="cuda"
+                ),
+                requires_grad=False,
+            )
+            self.w13_weight_scale = torch.nn.Parameter(
+                torch.full((8, 4608), 0.25, device="cuda"), requires_grad=False
+            )
+            self.w2_weight = torch.nn.Parameter(
+                torch.full(
+                    (8, 10, 2304, 256), 7 - index, dtype=torch.int8, device="cuda"
+                ),
+                requires_grad=False,
+            )
+            self.w2_weight_scale = torch.nn.Parameter(
+                torch.full((8, 5120), 0.125, device="cuda"), requires_grad=False
+            )
+
+    layers = [DraftLayer(0), DraftLayer(1)]
+    group = SimpleNamespace(world_size=16, rank_in_group=0, cpu_group=object())
+    monkeypatch.setattr(online_eplb, "_DRAFT_LAYERS", layers.copy())
+    monkeypatch.setattr(online_eplb, "_LAYERS", [])
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    all_reduce_calls = 0
+
+    def all_reduce(_):
+        nonlocal all_reduce_calls
+        all_reduce_calls += 1
+        raise RuntimeError("injected")
+
+    pynccl = SimpleNamespace(disabled=False, all_reduce=all_reduce)
+    monkeypatch.setattr(
+        "vllm.distributed.get_ep_group",
+        lambda: SimpleNamespace(
+            device_communicator=SimpleNamespace(pynccl_comm=pynccl)
+        ),
+    )
+    allocate = online_eplb._allocate_eplb_layer
+
+    def allocate_or_fail(layer, *args):
+        if fault == "second_layer" and layer is layers[1]:
+            raise torch.OutOfMemoryError("injected")
+        return allocate(layer, *args)
+
+    monkeypatch.setattr(online_eplb, "_allocate_eplb_layer", allocate_or_fail)
+    before = torch.cuda.memory_allocated()
+    online_eplb.init_eplb_buffers(group)
+    assert torch.cuda.memory_allocated() <= before
+    assert not online_eplb._INITIALIZED
+    assert online_eplb._DP_GROUP is online_eplb._STAGE_I32 is None
+    assert online_eplb._DRAFT_LAYERS == []
+    assert all_reduce_calls == int(fault == "pynccl")
+    for i, layer in enumerate(layers):
+        assert not any(name.startswith("_eplb") for name in vars(layer))
+        for weight, value in (
+            (layer.w13_weight, 3 + i),
+            (layer.w2_weight, 7 - i),
+            (layer.w13_weight_scale, 0.25),
+            (layer.w2_weight_scale, 0.125),
+        ):
+            assert weight.untyped_storage().nbytes() == weight.nbytes
+            assert torch.all(weight == value)
+
+
+def test_histogram_reads_unsigned_counter(monkeypatch, require_dsv41_kernels):
+    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+
+    layer = SimpleNamespace(_eplb_hist=torch.tensor([-1, -(2**31)], dtype=torch.int32))
+    monkeypatch.setattr(online_eplb, "_MY_RANK", 0)
+    monkeypatch.setattr(
+        online_eplb, "_DP_GROUP", SimpleNamespace(ranks=[0], cpu_group=object())
+    )
+
+    class StopAfterBroadcast(Exception):
+        pass
+
+    def inspect(tensor, **_kwargs):
+        assert tensor.tolist() == [2**32 - 1, 2**31]
+        raise StopAfterBroadcast
+
+    monkeypatch.setattr(online_eplb.dist, "broadcast", inspect)
+    with pytest.raises(StopAfterBroadcast):
+        online_eplb._maybe_rebalance_group(
+            [layer], [], None, 0, 2, 6, 24, 32, 1, 0, 0, False, "target", 0
+        )

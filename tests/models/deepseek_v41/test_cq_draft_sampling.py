@@ -132,6 +132,14 @@ def test_sharded_vocab_accepts_oot_ilu_logits_processor_and_rejects_subclass(
     sharded_vocab.sample(spec, hidden, 2, sampler=SimpleNamespace())
     assert len(reached_preflight) == 1
 
+    reached_preflight.clear()
+    head.bias = torch.ones(1)
+    assert not sharded_vocab.sample(spec, hidden, 2, sampler=SimpleNamespace())
+    head.bias = None
+    spec.model.logits_processor.logits_as_input = True
+    assert not sharded_vocab.sample(spec, hidden, 2, sampler=SimpleNamespace())
+    assert not reached_preflight
+
     class CustomLogitsProcessor(IluLogitsProcessor):
         pass
 
@@ -139,3 +147,183 @@ def test_sharded_vocab_accepts_oot_ilu_logits_processor_and_rejects_subclass(
     spec.model.logits_processor = CustomLogitsProcessor(129280)
     assert not sharded_vocab.sample(spec, hidden, 2, sampler=SimpleNamespace())
     assert len(reached_preflight) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+def test_draft_weight_update_keeps_markov_graph_and_exact_shard_current(
+    default_vllm_config, monkeypatch
+):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.reload import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    from vllm_iluvatar.models.deepseek_v41.perf.markov import (
+        BoundedGreedyMarkov,
+        GreedyMarkov,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.sharded_vocab import ExactShard
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    vocab, depth = 129280, 256
+    device = torch.device("cuda", torch.cuda.current_device())
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.markov_head = torch.nn.Module()
+    head = model.model.markov_head
+    for name in ("markov_w1", "markov_w2"):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(
+            torch.zeros((vocab, depth), dtype=torch.bfloat16, device=device),
+            requires_grad=False,
+        )
+        setattr(head, name, layer)
+
+    embed, weight = head.markov_w1.weight, head.markov_w2.weight
+
+    def project(e):
+        # All rows in the fixture have at most two nonzero coefficients.
+        return torch.nn.functional.linear(
+            e[:, :2].contiguous(), head.markov_w2.weight[:, :2].contiguous()
+        )
+
+    model.markov_bias_local = project
+    embed[:, 0].fill_(1)
+    weight[37, 0] = 8
+    dense = GreedyMarkov(weight, embed)
+    dense.ids = torch.zeros(256, dtype=torch.long, device=device)
+    sampler = BoundedGreedyMarkov(dense, weight, project)
+    shard = ExactShard(dense, 0, total_rows=1, width=128)
+    logits = torch.zeros((1, 5, vocab), dtype=torch.bfloat16, device=device)
+    draft = torch.empty((1, 5), dtype=torch.int64, device=device)
+    input_ids = torch.tensor([0], dtype=torch.int32, device=device)
+    anchors = torch.tensor([0], dtype=torch.int64, device=device)
+
+    def sample_graph():
+        sampler.run(
+            logits, dense.ids[:1], draft, input_ids=input_ids, anchor_idx=anchors
+        )
+        shard.run(input_ids.long(), logits[:, 0, :128].contiguous())
+
+    sample_graph()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sample_graph()
+    graph.replay()
+    assert draft.tolist() == [[37] * 5]
+    assert shard.pairs[0, 1].item() == 37
+    stable = [
+        tensor.data_ptr()
+        for tensor in (
+            embed,
+            weight,
+            dense.weight,
+            sampler.entries,
+            sampler.upper,
+            sampler.omitted,
+        )
+    ]
+
+    next_embed, next_weight = torch.zeros_like(embed), torch.zeros_like(weight)
+    next_embed[:, 1].fill_(1)
+    next_weight[89, 1] = 16
+    next_weight[1024:1090, 1] = 1
+    cfg = default_vllm_config
+    worker = object.__new__(IluWorker)
+    worker.vllm_config = cfg
+    worker._weight_update_active = False
+    worker._cq_worker_state = SimpleNamespace(check_weight_reload=lambda **kw: None)
+    worker._check_weight_transfer_engine = lambda: None
+    worker._set_draft_weight_update_target = lambda: None
+    worker.get_draft_model = lambda: model
+    worker.model_runner = SimpleNamespace(
+        speculator=SimpleNamespace(model=model, _cq_markov_sampler=sampler)
+    )
+    record_metadata_for_reloading(model)
+
+    def update_weights(_):
+        for parameter, next_weight_value in (
+            (head.markov_w1.weight, next_embed),
+            (head.markov_w2.weight, next_weight),
+        ):
+            parameter.weight_loader(parameter, next_weight_value)
+
+    worker.weight_transfer_engine = SimpleNamespace(
+        supports_draft_weight_update=True,
+        start_weight_update=lambda: initialize_layerwise_reload(model),
+        update_weights=update_weights,
+        finish_weight_update=lambda: finalize_layerwise_reload(model, cfg.model_config),
+        reset_weight_update_target=lambda: None,
+    )
+    with set_current_vllm_config(cfg), torch.inference_mode():
+        worker.start_draft_weight_update()
+        worker.update_weights({})
+        worker.finish_weight_update()
+
+    graph.replay()
+    expected = int((next_embed[0].float() @ next_weight.float().T).argmax())
+    assert expected == 89
+    assert draft.tolist() == [[expected] * 5]
+    assert shard.pairs[0, 1].item() == expected
+    assert sampler.entries[0, 0].item() == expected
+    assert sampler.upper[0, 1].item() == 8
+    assert sampler.omitted[0].item() == 1
+    assert [
+        tensor.data_ptr()
+        for tensor in (
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            dense.weight,
+            sampler.entries,
+            sampler.upper,
+            sampler.omitted,
+        )
+    ] == stable
+
+
+@pytest.mark.parametrize("refresh_fails", [False, True])
+def test_markov_out_of_bound_update_cannot_replay_old_graphs(
+    monkeypatch, refresh_fails
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.markov import BoundedGreedyMarkov
+
+    manager = SimpleNamespace(_graphs_captured=True, graphs={"old": object()})
+    weight = torch.full((4, 2), 1e20, dtype=torch.bfloat16)
+    embed = torch.full_like(weight, 1e20)
+    head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=embed),
+        markov_w2=SimpleNamespace(weight=weight),
+    )
+    sampler = BoundedGreedyMarkov.__new__(BoundedGreedyMarkov)
+    sampler.dense = Mock()
+    spec = SimpleNamespace(
+        _cq_markov_sampler=sampler,
+        query_cudagraph_manager=manager,
+        model=SimpleNamespace(
+            model=SimpleNamespace(markov_head=head), markov_bias_local=Mock()
+        ),
+    )
+
+    def capture():
+        assert not manager._graphs_captured and manager.graphs == {}
+        assert spec._cq_markov_sampler is sampler.dense
+        manager.graphs["new"] = object()
+        manager._graphs_captured = True
+
+    spec.capture = Mock(side_effect=capture)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: Mock())
+    if refresh_fails:
+        sampler.dense.refresh.side_effect = RuntimeError("pack failure")
+        with pytest.raises(RuntimeError, match="pack failure"):
+            dspark.refresh_draft_sampling(spec)
+        assert not manager._graphs_captured and manager.graphs == {}
+        assert spec._cq_markov_sampler is None
+        spec.capture.assert_not_called()
+    else:
+        dspark.refresh_draft_sampling(spec)
+        sampler.dense.refresh.assert_called_once_with(weight, embed)
+        spec.model.markov_bias_local.assert_not_called()
+        spec.capture.assert_called_once()
+        assert manager._graphs_captured and list(manager.graphs) == ["new"]

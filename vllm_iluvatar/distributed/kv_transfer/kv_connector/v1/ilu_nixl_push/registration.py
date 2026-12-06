@@ -132,9 +132,20 @@ class RegistrationMixin:
             if group_spec_types
             else None
         )
+        if self.kv_transfer_config.kv_role == "kv_producer":
+            from nixl._bindings import nixlRegDList
+
+            # D only sends notifications to a pure Push producer. Publishing P's
+            # memory keys here can keep its CUDA IPC allocations alive on D.
+            empty = nixlRegDList(self.nixl_wrapper.nixl_mems["VRAM"], 0)
+            published_metadata = self.nixl_wrapper.get_partial_agent_metadata(
+                empty, inc_conn_info=True
+            )
+        else:
+            published_metadata = self.nixl_wrapper.get_agent_metadata()
         agent_metadata = IluNixlPushAgentMetadata(
             engine_id=self.engine_id,
-            agent_metadata=self.nixl_wrapper.get_agent_metadata(),
+            agent_metadata=published_metadata,
             device_id=self.device_id,
             kv_caches_base_addr=(
                 self.kv_caches_base_addr[self.engine_id][self.tp_rank]

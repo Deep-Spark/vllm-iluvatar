@@ -8,6 +8,9 @@ from typing import Any
 
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -176,7 +179,16 @@ class IluFp8Config(Fp8Config):
             and not self._is_layer_skipped(prefix)
         ):
             return IluFp8MoEMethod(self, layer), "quantized"
-        return super().get_quant_method(layer, prefix), "quantized"
+        original = super().get_quant_method(layer, prefix)
+        # The community config returns BF16 for excluded experts. Preserve
+        # that method and expose its actual disposition to runtime overlays.
+        disposition = (
+            "ignored"
+            if isinstance(layer, RoutedExperts)
+            and isinstance(original, UnquantizedFusedMoEMethod)
+            else "quantized"
+        )
+        return original, disposition
 
     # [ILU override] Fp8Config.get_quant_method — delta: first preserve the
     # checkpoint's original dispatch, then optionally overlay a strictly

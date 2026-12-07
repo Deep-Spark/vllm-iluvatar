@@ -1,4 +1,4 @@
-"""Bounded packed Step5 FP8 loading into the existing online FP4 method.
+"""Bounded packed Step5 FP8/BF16 loading into online FP4 methods.
 
 Read mates from the original safetensors index and complete gate/up/down for
 one owned expert before advancing. CPU file mapping is checkpoint loading;
@@ -37,21 +37,34 @@ class Step5OnlineExpertLoader:
         self.seen = set()
         self.completed = set()
         self.expected = {}
+        self.expected_dtype = {}
+        self.suffixes = {}
         self.owned = {}
         for index, layer in layers.items():
             method = layer.quant_method
             h = method._hidden_size
             i = method._intermediate_size * layer.moe_config.moe_parallel_config.tp_size
             bn, bk = method.weight_block_size
+            dtype = getattr(method, "checkpoint_weight_dtype", torch.float8_e4m3fn)
+            if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+                raise ValueError(f"Step5 online unsupported checkpoint dtype: {dtype}")
+            self.suffixes[index] = (
+                ("weight",)
+                if dtype == torch.bfloat16
+                else ("weight", "weight_scale_inv")
+            )
             for projection, _, _ in _SHARDS:
                 n, k = (h, i) if projection == "down_proj" else (i, h)
                 base = f"model.layers.{index}.moe.{projection}"
                 self.expected[base + ".weight"] = (num_experts, n, k)
-                self.expected[base + ".weight_scale_inv"] = (
-                    num_experts,
-                    (n + bn - 1) // bn,
-                    (k + bk - 1) // bk,
-                )
+                self.expected_dtype[base + ".weight"] = dtype
+                if "weight_scale_inv" in self.suffixes[index]:
+                    self.expected[base + ".weight_scale_inv"] = (
+                        num_experts,
+                        (n + bn - 1) // bn,
+                        (k + bk - 1) // bk,
+                    )
+                    self.expected_dtype[base + ".weight_scale_inv"] = torch.float32
             mapping = {
                 expert: layer._map_global_expert_id_to_local_expert_id(expert)
                 for expert in range(num_experts)
@@ -70,10 +83,10 @@ class Step5OnlineExpertLoader:
         return name if name.startswith("model.") else "model." + name
 
     def _check_tensor(self, name, tensor, *, sliced=False):
+        if name not in self.expected:
+            raise ValueError(f"Step5 online unexpected checkpoint bank: {name}")
         expected = self.expected[name][1:] if sliced else self.expected[name]
-        dtype = (
-            torch.float32 if name.endswith("weight_scale_inv") else torch.float8_e4m3fn
-        )
+        dtype = self.expected_dtype[name]
         if tuple(tensor.shape) != expected or tensor.dtype != dtype:
             raise ValueError(
                 f"Step5 online {name}: expected {expected}/{dtype}, got {tuple(tensor.shape)}/{tensor.dtype}"
@@ -92,14 +105,16 @@ class Step5OnlineExpertLoader:
         names = [
             f"model.layers.{index}.moe.{projection}.{suffix}"
             for projection, _, _ in _SHARDS
-            for suffix in ("weight", "weight_scale_inv")
+            for suffix in self.suffixes[index]
         ]
         missing = set(names) - self.index.keys()
         if missing:
             raise ValueError(
                 f"Step5 online missing checkpoint mates: {sorted(missing)}"
             )
-        budget = 2 * method._intermediate_size * method._hidden_size
+        source_dtype = self.expected_dtype[names[0]]
+        element_size = 2 if source_dtype == torch.bfloat16 else 1
+        budget = 2 * method._intermediate_size * method._hidden_size * element_size
         with torch.device("cpu"), ExitStack() as stack:
             files = {
                 filename: stack.enter_context(
@@ -113,10 +128,7 @@ class Step5OnlineExpertLoader:
                     raise ValueError(f"Step5 online checkpoint shape mismatch: {name}")
             for expert in self.owned[index]:
                 for projection, shard, group in _SHARDS:
-                    for suffix, param_suffix in (
-                        ("weight", "weight"),
-                        ("weight_scale_inv", "weight_scale_inv"),
-                    ):
+                    for suffix in self.suffixes[index]:
                         name = f"model.layers.{index}.moe.{projection}.{suffix}"
                         tensor = (
                             trigger[expert]
@@ -128,7 +140,7 @@ class Step5OnlineExpertLoader:
                                 "Step5 checkpoint slices must remain on CPU until expert loading"
                             )
                         self._check_tensor(name, tensor, sliced=True)
-                        param_name = f"{group}_{param_suffix}"
+                        param_name = f"{group}_{suffix}"
                         param = getattr(layer, param_name)
                         local_name = (
                             f"layers.{index}.moe.experts.routed_experts.{param_name}"
@@ -152,13 +164,17 @@ class Step5OnlineExpertLoader:
                                 f"Step5 online staging {current} exceeds one-expert budget {budget}"
                             )
                 torch.cuda.synchronize(layer.w13_weight.device)
-        torch.cuda.empty_cache()
+        torch.cuda.synchronize(layer.w13_weight.device)
         if method._staging or method._pending_units():
             raise RuntimeError(f"Step5 online layer {index}: staging was not released")
         if method._conversions != 3 * len(self.owned[index]):
             raise RuntimeError(
                 f"Step5 online layer {index}: incomplete conversion count"
             )
+        # Conversion work is drained and no expert staging remains. Reclaim
+        # unused allocator slabs before loading the next layer; resident FP4
+        # tensors stay owned by the layer. Synchronizing alone retains slabs.
+        torch.cuda.empty_cache()
         self.completed.add(index)
 
     def remaining_weights(self, weights, *, finalize=True):

@@ -9,13 +9,30 @@ from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 
 class Step5GateLinear(GateLinear):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, compact_weights=False, **kwargs):
+        if not isinstance(compact_weights, bool):
+            raise TypeError("Step5 compact_router_weights must be a boolean")
         super().__init__(*args, **kwargs)
         self.register_buffer("_prepared_router_weight", None, persistent=False)
         self.register_buffer("_prepared_router_weight_nt", None, persistent=False)
         self._native_weights_ready = False
+        self._compact_weights = compact_weights
+        self._router_weight_compacted = False
+        if compact_weights:
+            loader = self.weight.weight_loader
+
+            def load_router_weight(param, loaded_weight, *args, **kwargs):
+                if self._router_weight_compacted:
+                    raise RuntimeError(
+                        "Reloading a compact Step5 router requires a fresh model"
+                    )
+                return loader(param, loaded_weight, *args, **kwargs)
+
+            self.weight.weight_loader = load_router_weight
 
     def prepare_native_weights(self):
+        if getattr(self, "_router_weight_compacted", False):
+            return
         if not self.is_unquantized or self.bias is not None:
             raise ValueError(
                 "Step5 native router requires unquantized bias-free weights"
@@ -32,6 +49,17 @@ class Step5GateLinear(GateLinear):
                 if prepared_nt.shape[1] == 4096 and prepared_nt.shape[0] % 16 == 0
                 else None
             )
+            if (
+                getattr(self, "_compact_weights", False)
+                and self.weight.dtype == torch.float32
+                and self.out_dtype == torch.float32
+                and self._prepared_router_weight_nt is not None
+            ):
+                # The equality check above proves that every FP32 value can
+                # be recovered exactly. Keep both existing GPU compute layouts;
+                # only remove their redundant FP32 master allocation.
+                self.weight.data = self._prepared_router_weight_nt
+                self._router_weight_compacted = True
         else:
             self._prepared_router_weight = None
             self._prepared_router_weight_nt = None
@@ -39,6 +67,10 @@ class Step5GateLinear(GateLinear):
 
     def forward(self, x):
         if not x.is_cuda:
+            if self._router_weight_compacted:
+                return self._return(
+                    torch.nn.functional.linear(x.float(), self.weight.float())
+                )
             return super().forward(x)
         if not self._native_weights_ready:
             raise RuntimeError("Step5 router weights must be prepared during loading")

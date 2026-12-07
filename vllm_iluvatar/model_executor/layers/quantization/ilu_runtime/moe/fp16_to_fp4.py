@@ -9,7 +9,7 @@ straight to MXFP4 (no block-FP8 detour). Parent file is not modified.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Self
 
 import torch
 from vllm.logger import init_logger
@@ -133,12 +133,11 @@ def convert_native_to_ix30_fp4(
     return ixmm_weight.squeeze(0), ixmm_scale.squeeze(0)
 
 
-@IluvatarQuantRegistry.register_method
-class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
-    """GLM load-time FP4 loader fed from MiniMax-M3 native BF16 expert shards."""
+class IluNativeBf16ToFp4MoEMethod(IluFp8ToFp4OnlineMoEMethod):
+    """Convert native BF16 experts during loading and validate the resident FP4 scales."""
 
     @classmethod
-    def from_ilu_runtime_config(cls, context: Any) -> IluFp16ToFp4OnlineMoEMethod:
+    def from_ilu_runtime_config(cls, context: Any) -> Self:
         group = context.group
         gid = group.group_id
         weights = group.weights
@@ -148,20 +147,20 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
             raise TypeError(f"{gid}: load-time FP4 only supports RoutedExperts")
         if not isinstance(context.original_method, UnquantizedFusedMoEMethod):
             raise TypeError(
-                f"{gid}: MiniMax-M3 load-time FP4 requires "
+                f"{gid}: native BF16 load-time FP4 requires "
                 f"UnquantizedFusedMoEMethod, got "
                 f"{type(context.original_method).__name__}"
             )
         if group.require.original_disposition != "ignored":
             raise ValueError(
-                f"{gid}: MiniMax-M3 load-time FP4 requires original_disposition=ignored"
+                f"{gid}: native BF16 load-time FP4 requires original_disposition=ignored"
             )
         if (
             weights.loading.mode != "transform"
             or weights.loading.stage != "weight_load"
         ):
             raise ValueError(
-                f"{gid}: MiniMax-M3 load-time FP4 requires "
+                f"{gid}: native BF16 load-time FP4 requires "
                 "loading=transform@weight_load"
             )
 
@@ -407,6 +406,25 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
                 f"{dtype_name(loaded_weight.dtype)} for {weight_name!r}"
             )
 
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        super().process_weights_after_loading(layer)
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            scale = getattr(layer, name)
+            bad_mask = ~torch.isfinite(scale)
+            if bad_mask.any():
+                bad_experts = bad_mask.reshape(scale.shape[0], -1).any(dim=1)
+                bad_ids = bad_experts.nonzero(as_tuple=False).flatten().tolist()
+                raise RuntimeError(
+                    f"{getattr(layer, 'layer_name', '<moe>')}: {name} has "
+                    f"{int(bad_mask.sum().item())} non-finite values after "
+                    f"load-time FP4 convert (local experts {bad_ids[:8]})"
+                )
+
+
+@IluvatarQuantRegistry.register_method
+class IluFp16ToFp4OnlineMoEMethod(IluNativeBf16ToFp4MoEMethod):
+    """MiniMax-M3 native BF16 loading with its existing activation contract."""
+
     def _compute_config(self, layer: RoutedExperts):
         # Reuse mixin construction; only enforce this path's activation contract
         # (MXFP8 / ``IxMMFP4FP8Backend.run_standard``): swigluoai needs
@@ -478,16 +496,9 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
             "MiniMax FP4 compute path"
         )
 
-    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
-        super().process_weights_after_loading(layer)
-        for name in ("w13_weight_scale", "w2_weight_scale"):
-            scale = getattr(layer, name)
-            bad_mask = ~torch.isfinite(scale)
-            if bad_mask.any():
-                bad_experts = bad_mask.reshape(scale.shape[0], -1).any(dim=1)
-                bad_ids = bad_experts.nonzero(as_tuple=False).flatten().tolist()
-                raise RuntimeError(
-                    f"{getattr(layer, 'layer_name', '<moe>')}: {name} has "
-                    f"{int(bad_mask.sum().item())} non-finite values after "
-                    f"load-time FP4 convert (local experts {bad_ids[:8]})"
-                )
+
+@IluvatarQuantRegistry.register_method
+class IluFp16ToFp4BatchedMoEMethod(IluNativeBf16ToFp4MoEMethod):
+    """Load native BF16 experts with the standard FP4 activation and EP backends."""
+
+    checkpoint_weight_dtype = torch.bfloat16

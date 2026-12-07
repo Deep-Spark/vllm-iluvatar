@@ -19,6 +19,7 @@
 | 阿里 Qwen | Qwen3 | W8A8 |
 | 阿里 Qwen | Qwen3.5 | W4A8 |
 | 阿里 Qwen | Qwen3.6-35B-A3B | W4A8 |
+| 阿里 Qwen | Qwen4-35B-A3B | W4A8 |
 | 阿里 Qwen | Qwen3.8 | W8A8 |
 | 阶跃 StepFun | Step-3.5 | W4A8 |
 | 阶跃 StepFun | Step-3.7-Flash | W4A8 |

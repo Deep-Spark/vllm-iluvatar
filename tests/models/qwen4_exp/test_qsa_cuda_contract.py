@@ -38,6 +38,16 @@ def test_qsa_runtime_forces_ixformer_native_dispatch() -> None:
     assert 'backend="ixformer_native"' in source
 
 
+def test_qsa_decode_block_table_width_matches_runner() -> None:
+    """40960 tokens at block size 416 is 99 columns before token alignment."""
+    from vllm.v1.worker.block_table import get_block_table_width
+
+    assert get_block_table_width(99, 416, token_alignment=128) == 100
+    source = inspect.getsource(qsa_cache.QSAMetadataBuilder.__init__)
+    assert "get_block_table_width" in source
+    assert "block_table_token_alignment" in source
+
+
 def test_qsa_required_ixformer_cuda_ops_are_available() -> None:
     required = (
         "qwen_qsa_build_metadata",

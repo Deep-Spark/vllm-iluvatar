@@ -133,6 +133,17 @@ class Qwen4ExpModelState(MambaHybridModelState):
             for module in model.modules()
             if type(module).__name__ == "QSAIndexer"
         ]
+        # The MTP drafter is loaded before this state is built, but it is not
+        # a child of the target module. Its attention owner sits in the static
+        # forward context; share this carry so the draft indexer sees the
+        # state_indices the target forward writes on the same object.
+        seen = {id(module) for module in indexers}
+        static_context = self.vllm_config.compilation_config.static_forward_context
+        for module in static_context.values():
+            indexer = getattr(module, "indexer", None)
+            if type(indexer).__name__ == "QSAIndexer" and id(indexer) not in seen:
+                indexers.append(indexer)
+                seen.add(id(indexer))
         if not indexers:
             return None
         head_dims = {int(indexer.index_head_dim) for indexer in indexers}
@@ -144,7 +155,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 (len(indexers), self.max_num_reqs, head_dims.pop()),
                 dtype=torch.float32,
                 device=self.device,
-            )
+            ),
+            state_indices_buf=torch.full(
+                (self.max_num_reqs,),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            ),
         )
         for row, indexer in enumerate(indexers):
             indexer.pool_carry = carry

@@ -164,7 +164,9 @@ class Step5OnlineExpertLoader:
                                 f"Step5 online staging {current} exceeds one-expert budget {budget}"
                             )
                 torch.cuda.synchronize(layer.w13_weight.device)
-        torch.cuda.synchronize(layer.w13_weight.device)
+            if not self.owned[index]:
+                # No per-expert fence ran on this rank before the layer reclaim.
+                torch.cuda.synchronize(layer.w13_weight.device)
         if method._staging or method._pending_units():
             raise RuntimeError(f"Step5 online layer {index}: staging was not released")
         if method._conversions != 3 * len(self.owned[index]):

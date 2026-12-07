@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import yaml
+from conftest import requires_corex30
 
 from tests.model_executor.layers.quantization import test_ilu_bf16_to_fp4_moe as shared
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.config import (
@@ -165,7 +166,7 @@ def test_fp8_config_preserves_ignored_expert_disposition(layer_id, monkeypatch):
     assert type(selected) is IluFp16ToFp4BatchedMoEMethod
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ivcore30 GPU")
+@requires_corex30
 @pytest.mark.parametrize("backend", ["torch", "ixformer_native"])
 def test_step5_loader_matches_explicit_conversion(
     backend, monkeypatch, default_vllm_config
@@ -192,7 +193,7 @@ def test_step5_loader_matches_explicit_conversion(
     shared._check_load_time_bf16_against_explicit_conversion(backend, monkeypatch)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ivcore30 GPU")
+@requires_corex30
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,tokens,top_k",
     [
@@ -293,7 +294,7 @@ def test_step5_fp4_apply_tracks_original_bf16(
     assert relative_error < 0.35, f"FP4/BF16 relative_error={relative_error:.6f}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ivcore30 GPU")
+@requires_corex30
 def test_packed_bf16_checkpoint_loads_owned_experts(
     tmp_path, monkeypatch, default_vllm_config
 ):

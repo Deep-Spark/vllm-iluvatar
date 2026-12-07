@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from collections import defaultdict
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -318,7 +319,59 @@ def test_dsv41_layout_pp_cut_handshake_and_replay_alignment(monkeypatch):
     assert conn.prefix_replay_alignment == 2
 
 
-def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
+@pytest.fixture
+def mock_nixl_bindings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Inject mock nixl._bindings for unit tests running without NIXL installed."""
+    empty = object()
+    reg_dlist = MagicMock(return_value=empty)
+    bindings_mod = ModuleType("nixl._bindings")
+    bindings_mod.nixlRegDList = reg_dlist
+    nixl_mod = ModuleType("nixl")
+    nixl_mod.__path__ = []
+    nixl_mod._bindings = bindings_mod
+    monkeypatch.setitem(sys.modules, "nixl", nixl_mod)
+    monkeypatch.setitem(sys.modules, "nixl._bindings", bindings_mod)
+    return SimpleNamespace(empty=empty, nixlRegDList=reg_dlist)
+
+
+def _configure_producer_nixl_wrapper(
+    wrapper: MagicMock,
+    *,
+    agent_metadata: bytes,
+) -> MagicMock:
+    """Configure mock NIXL wrapper for pure kv_producer partial-metadata handshake."""
+    wrapper.nixl_mems = {"VRAM": object()}
+    wrapper.get_agent_metadata.return_value = agent_metadata
+    wrapper.get_partial_agent_metadata.return_value = agent_metadata
+    return wrapper
+
+
+def _assert_producer_connection_metadata(
+    worker: IluNixlPushConnectorWorker,
+    mock_nixl_bindings: SimpleNamespace,
+    expected_metadata: bytes,
+) -> IluNixlPushAgentMetadata:
+    """Verify pure kv_producer published empty VRAM descriptors with connection info."""
+    import msgspec
+
+    mock_nixl_bindings.nixlRegDList.assert_called_once_with(
+        worker.nixl_wrapper.nixl_mems["VRAM"], 0
+    )
+    worker.nixl_wrapper.get_partial_agent_metadata.assert_called_once_with(
+        mock_nixl_bindings.empty, inc_conn_info=True
+    )
+    worker.nixl_wrapper.get_agent_metadata.assert_not_called()
+    decoded = msgspec.msgpack.decode(
+        worker.xfer_handshake_metadata.agent_metadata_bytes,
+        type=IluNixlPushAgentMetadata,
+    )
+    assert decoded.agent_metadata == expected_metadata
+    return decoded
+
+
+def test_dsv41_packed_multi_ratio_registration_and_paired_scales(
+    monkeypatch, mock_nixl_bindings
+):
     from vllm_iluvatar.models.deepseek_v41 import compressed_kv
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
         PAYLOAD_PAGE_BYTES,
@@ -489,11 +542,14 @@ def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
     w._stack_descs = lambda addrs, length, dev: np.column_stack(
         [addrs, np.full(len(addrs), length), np.full(len(addrs), dev)]
     )
-    w.nixl_wrapper = MagicMock()
-    w.nixl_wrapper.get_agent_metadata.return_value = b"agent"
+    w.nixl_wrapper = _configure_producer_nixl_wrapper(
+        MagicMock(), agent_metadata=b"agent"
+    )
     w.nixl_wrapper.prep_xfer_dlist.return_value = 77
 
     w.register_kv_caches(kv_caches)
+
+    _assert_producer_connection_metadata(w, mock_nixl_bindings, b"agent")
 
     assert w.num_blocks == num_blocks
     assert w._physical_blocks_per_logical_kv_block == 1
@@ -517,7 +573,9 @@ def test_dsv41_packed_multi_ratio_registration_and_paired_scales(monkeypatch):
     assert w.xfer_handshake_metadata.indexer_kv_layout == "split"
 
 
-def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypatch):
+def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
+    monkeypatch, mock_nixl_bindings
+):
     """Verify V4.1 PP stage with all layers skipped (e.g. stage [3,6) in 3,3,3,3,2,2,2,22)."""
     swa_only = "model.layers.3.attn.swa_cache"
     monkeypatch.setattr(skip_layers, "_SKIP_LAYERS", {swa_only})
@@ -590,8 +648,9 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypat
     p_worker._writer_done_sending = queue.Queue()
     p_worker._push_writer_thread = MagicMock()
     notifs = []
-    p_worker.nixl_wrapper = MagicMock()
-    p_worker.nixl_wrapper.get_agent_metadata.return_value = b"empty-agent"
+    p_worker.nixl_wrapper = _configure_producer_nixl_wrapper(
+        MagicMock(), agent_metadata=b"empty-agent"
+    )
     p_worker.nixl_wrapper.add_remote_agent.return_value = "d_agent_0"
     p_worker.nixl_wrapper.send_notif.side_effect = (
         lambda agent, notif_msg=None: notifs.append((agent, notif_msg))
@@ -603,11 +662,8 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(monkeypat
     assert p_worker.block_len_per_layer == []
 
     # D-side _add_notif_only_remote_agent must accept empty block_lens without IndexError!
-    import msgspec
-
-    empty_meta = msgspec.msgpack.decode(
-        p_worker.xfer_handshake_metadata.agent_metadata_bytes,
-        type=IluNixlPushAgentMetadata,
+    empty_meta = _assert_producer_connection_metadata(
+        p_worker, mock_nixl_bindings, b"empty-agent"
     )
     d_worker = object.__new__(IluNixlPushConnectorWorker)
     d_worker.block_len_per_layer = [65536]

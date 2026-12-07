@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Qwen4Exp MTP drafter.
+
+One full-attention ``Qwen4ExpDecoderLayer`` plus the two BF16 projections
+``fc_embedding`` and ``fc_hidden``. The target model drops the ``mtp.``
+prefix; this class loads those weights. Draft layer tensors use
+``mtp.layers.{num_hidden_layers}``.
+"""
+
+from collections.abc import Iterable
+
+import torch
+from torch import nn
+
+from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.interfaces import SupportsPP
+from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    make_empty_intermediate_tensors_factory,
+    maybe_fuse_shared_experts,
+    maybe_prefix,
+)
+from vllm.sequence import IntermediateTensors
+
+from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .model import (
+    _HC_WEIGHTS_MAPPER,
+    _QWEN4_EXP_IGNORED_MISSING_SUFFIXES,
+    Qwen4ExpDecoderLayer,
+    Qwen4ExpMixtureOfExperts,
+)
+
+
+def _remap_mtp_weight_name(name: str) -> str | None:
+    """Keep MTP, embed, and lm_head rows; drop the target backbone."""
+    for checkpoint_prefix in ("model.language_model.", "language_model."):
+        if name.startswith(checkpoint_prefix):
+            name = name.removeprefix(checkpoint_prefix)
+            break
+    if name.startswith("embed_tokens."):
+        name = f"model.{name}"
+    if name.startswith("mtp.shared_head.head."):
+        return name.replace("mtp.shared_head.head.", "lm_head.", 1)
+    if name.startswith("lm_head."):
+        return name
+    if name.startswith("model.lm_head."):
+        return name.removeprefix("model.")
+    if name.startswith("model.embed_tokens."):
+        return name
+    if name.startswith("mtp."):
+        return name.replace("mtp.", "model.", 1)
+    return None
+
+
+def mtp_draft_module_name(num_hidden_layers: int, idx: int = 0) -> str:
+    """Relative draft module name, for example ``layers.40``."""
+    return f"layers.{int(num_hidden_layers) + int(idx)}"
+
+
+def mtp_draft_layer_prefix(prefix: str, num_hidden_layers: int, idx: int = 0) -> str:
+    """Construction prefix. The layer number matches the module name."""
+    name = mtp_draft_module_name(num_hidden_layers, idx)
+    return f"{prefix}.{name}" if prefix else name
+
+
+def mtp_draft_layer_key(
+    num_hidden_layers: int,
+    spec_step_idx: int = 0,
+    num_mtp_layers: int = 1,
+) -> str:
+    """``ModuleDict`` key. ``spec_step_idx`` cycles inside ``num_mtp_layers``."""
+    if num_mtp_layers < 1:
+        raise ValueError("num_mtp_layers must be positive")
+    return str(int(num_hidden_layers) + (int(spec_step_idx) % int(num_mtp_layers)))
+
+
+class Qwen4ExpMultiTokenPredictor(nn.Module):
+    hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _HC_WEIGHTS_MAPPER
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_text_config
+        self.config = config
+        self.vocab_size = config.vocab_size
+        self.hidden_size = int(config.hidden_size)
+        self.hc_count = int(config.hc_count)
+        self.num_mtp_layers = int(getattr(config, "mtp_num_hidden_layers", 1) or 1)
+        if self.num_mtp_layers < 1:
+            raise ValueError("Qwen4Exp MTP requires mtp_num_hidden_layers >= 1")
+
+        self.embed_tokens = VocabParallelEmbedding(
+            self.vocab_size, self.hidden_size
+        )
+        # Checkpoint rows are BF16 and the quant ignore matches ``mtp.*``.
+        # Pass no quant config so a target regex cannot claim these projections.
+        self.fc_embedding = ColumnParallelLinear(
+            self.hidden_size,
+            self.hidden_size,
+            gather_output=True,
+            bias=False,
+            return_bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.fc_embedding",
+        )
+        self.fc_hidden = ColumnParallelLinear(
+            self.hidden_size,
+            self.hidden_size,
+            gather_output=True,
+            bias=False,
+            return_bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.fc_hidden",
+        )
+        # Checkpoint tensors and this module use the same index:
+        # ``mtp.layers.{num_hidden_layers + idx}`` (``"40"`` on the 35B model).
+        self.mtp_start_layer_idx = int(config.num_hidden_layers)
+        self.layers = nn.ModuleDict(
+            {
+                str(self.mtp_start_layer_idx + idx): Qwen4ExpDecoderLayer(
+                    vllm_config,
+                    layer_type="full_attention",
+                    prefix=mtp_draft_layer_prefix(
+                        prefix, self.mtp_start_layer_idx, idx
+                    ),
+                )
+                for idx in range(self.num_mtp_layers)
+            }
+        )
+        self.pre_fc_norm_embedding = GemmaRMSNorm(
+            self.hidden_size, eps=config.rms_norm_eps
+        )
+        self.pre_fc_norm_hidden = GemmaRMSNorm(
+            self.hidden_size * self.hc_count, eps=config.rms_norm_eps
+        )
+        hc_config = HyperConnectionConfig(
+            hc_count=config.hc_count,
+            hidden_size=config.hidden_size,
+            params_dtype=torch.bfloat16,
+            hc_lowrank=config.hc_lowrank,
+            rms_norm_eps=config.rms_norm_eps,
+            hc_per_branch_norm=True,
+        )
+        self.hyper_connection_mixer = GatedResidual(
+            hc_config,
+            use_combine=False,
+            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+        )
+        # Scale-1 injection: 2 * sigmoid(0 / hc_count) == 1, so the embedding
+        # is added onto every HC stream. The ixformer combine requires the
+        # logit tensor; a null logit is not the unscaled add.
+        self.register_buffer(
+            "_embed_injection",
+            torch.zeros(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                self.hc_count,
+                dtype=vllm_config.model_config.dtype,
+            ),
+            persistent=False,
+        )
+        self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+            ["hidden_states"], self.hidden_size * self.hc_count
+        )
+        first_key = mtp_draft_layer_key(self.mtp_start_layer_idx, 0, self.num_mtp_layers)
+        mlp = self.layers[first_key].mlp
+        self.is_fused_shared_expert_enabled = bool(
+            getattr(mlp, "is_fused_shared_expert_enabled", False)
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.embed_tokens(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+        if get_pp_group().is_first_rank:
+            if hidden_states is None:
+                raise ValueError("Qwen4Exp MTP requires target hidden states")
+            if inputs_embeds is None:
+                if input_ids is None:
+                    raise ValueError("Qwen4Exp MTP requires input_ids or inputs_embeds")
+                inputs_embeds = self.embed_input_ids(input_ids)
+            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+            inputs_embeds = self.fc_embedding(inputs_embeds)
+
+            num_tokens = hidden_states.shape[0]
+            hidden_states = self.pre_fc_norm_hidden(hidden_states)
+            flat = hidden_states.reshape(num_tokens * self.hc_count, self.hidden_size)
+            projected = self.fc_hidden(flat)
+            hidden_states = projected.view(
+                num_tokens, self.hc_count, self.hidden_size
+            ).flatten(-2)
+            prev_block_output = inputs_embeds
+            prev_injection = self._embed_injection[:num_tokens]
+        else:
+            if intermediate_tensors is None:
+                raise ValueError("pipeline stage requires intermediate tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+            prev_block_output = None
+            prev_injection = None
+
+        layer = self.layers[
+            mtp_draft_layer_key(
+                self.mtp_start_layer_idx,
+                spec_step_idx,
+                self.num_mtp_layers,
+            )
+        ]
+        hidden_states, block_output, injection = layer(
+            hidden_states=hidden_states,
+            prev_block_output=prev_block_output,
+            prev_injection=prev_injection,
+            positions=positions,
+            input_ids=None,
+            query_start_loc=None,
+            ngram_context=None,
+            ple_conv_state=None,
+            ple_state_indices=None,
+            state_indices=None,
+        )
+        if not get_pp_group().is_last_rank:
+            hidden_states = layer.mlp_hyper_connection.combine(
+                hidden_states, block_output, injection
+            )
+            return IntermediateTensors({"hidden_states": hidden_states})
+
+        multi_hidden, sample_hidden_states, _ = (
+            self.hyper_connection_mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+        )
+        return sample_hidden_states, multi_hidden
+
+
+class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+        "in_proj_ba": ["in_proj_b", "in_proj_a"],
+        "input_mix_weight_down_block_inject": [
+            "input_mix_weight_down",
+            "block_inject_weight",
+            "_input_mix_padding",
+        ],
+    }
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_text_config
+        self.vllm_config = vllm_config
+        self.config = config
+        self.quant_config = vllm_config.quant_config
+        if vllm_config.cache_config.mamba_cache_mode == "all":
+            raise NotImplementedError(
+                "Qwen4ExpMTP does not support mamba_cache_mode='all'; "
+                "use '--mamba-cache-mode=align'"
+            )
+        self.model = Qwen4ExpMultiTokenPredictor(
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "mtp"),
+        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
+        self.set_moe_parameters(self.model.layers.values())
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.model.embed_input_ids(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+        return self.model(
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=spec_step_idx,
+        )
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor | None:
+        del spec_step_idx
+        return self.logits_processor(self.lm_head, hidden_states)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        def remapped():
+            for name, weight in weights:
+                mapped = _remap_mtp_weight_name(name)
+                if mapped is not None:
+                    yield mapped, weight
+
+        fused = maybe_fuse_shared_experts(
+            remapped(),
+            enabled=self.model.is_fused_shared_expert_enabled,
+            n_routed_experts=getattr(self.config, "num_experts", 0) or 0,
+            n_shared_experts=1,
+            ckpt_prefix="mlp.shared_expert",
+        )
+        loader = AutoWeightsLoader(
+            self,
+            ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
+        )
+        return loader.load_weights(fused, mapper=self.model.hf_to_vllm_mapper)

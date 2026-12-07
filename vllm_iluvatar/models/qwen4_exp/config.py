@@ -275,12 +275,18 @@ def _register_configs() -> None:
     *override* (not merely ``setdefault``) both registries to keep its config
     -- and the model that depends on it -- the
     canonical one for ``model_type = "qwen4_exp"``.
+
+    Quantized checkpoints are renamed at quant time to ``qwen4_exp`` /
+    ``qwen4_exp_text`` and ``Qwen4ExpForConditionalGeneration``. Official
+    BF16 names are not registered here.
     """
     from transformers import AutoConfig
 
     # The vision config deliberately reuses model_type "qwen4_exp" to match the
     # checkpoint's nested vision_config block, so it is *not* registered by
-    # model type -- Qwen4ExpConfig.sub_configs is what reaches it.
+    # model type -- Qwen4ExpConfig.sub_configs is what reaches it. Official
+    # checkpoints nest ``model_type: qwen4_moe_vision``; that key is also left
+    # unregistered so AutoConfig cannot steal the dict from sub_configs.
     for cls in (Qwen4ExpConfig, Qwen4ExpTextConfig):
         AutoConfig.register(cls.model_type, cls, exist_ok=True)
 

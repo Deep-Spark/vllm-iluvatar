@@ -113,7 +113,6 @@ def test_qwen4_exp_rejects_invalid_qsa_config(
         _text_config(**overrides)
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 def test_qwen4_exp_mtp_override_preserves_text_backbone_layout() -> None:
     config = Qwen4ExpConfig(
         architectures=["Qwen4ExpForConditionalGeneration"],
@@ -135,7 +134,6 @@ def test_qwen4_exp_mtp_override_preserves_text_backbone_layout() -> None:
     ]
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 def test_qwen4_exp_text_mtp_override_sets_hc_mult() -> None:
     config = _text_config(architectures=["Qwen4ExpForCausalLM"])
 
@@ -147,7 +145,6 @@ def test_qwen4_exp_text_mtp_override_sets_hc_mult() -> None:
     assert draft_config.index_share_for_mtp_iteration is False
 
 
-@pytest.mark.skip(reason="Qwen4Exp MTP is gated off on this BI-V150 port")
 @pytest.mark.parametrize("wrapped_config", [False, True])
 def test_qwen4_exp_mtp_override_exposes_index_share_flag(
     wrapped_config: bool,
@@ -213,6 +210,9 @@ def test_qwen4_exp_register_model_points_at_the_plugin_package() -> None:
         "Qwen4ExpMTP",
     ):
         assert architecture in ModelRegistry.get_supported_archs()
+    registered = ModelRegistry.models["Qwen4ExpForConditionalGeneration"]
+    assert registered.module_name == "vllm_iluvatar.models.qwen4_exp.model"
+    assert registered.class_name == "Qwen4ExpForConditionalGeneration"
 
 
 def test_qwen4_exp_registers_v2_model_state() -> None:

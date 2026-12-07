@@ -573,8 +573,18 @@ class Qwen4ExpModel(nn.Module):
             # The QSA indexers sit behind an opaque attention op, so they read
             # this step's slot map off the shared carry instead of taking it as
             # an argument. Refreshing it here -- from this call's own inputs --
-            # is what keeps it in step with the batch.
-            self.qsa_pool_carry.state_indices = state_indices
+            # is what keeps it in step with the batch. The persistent buffer
+            # stays the object the draft graph captured, so a shorter view
+            # cannot shrink B out from under that graph.
+            buf = self.qsa_pool_carry.state_indices_buf
+            if state_indices is not None and buf is not None:
+                n = state_indices.shape[0]
+                buf[:n].copy_(state_indices)
+                if n < buf.shape[0]:
+                    buf[n:].fill_(-1)
+                self.qsa_pool_carry.state_indices = buf
+            else:
+                self.qsa_pool_carry.state_indices = state_indices
 
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -736,7 +746,7 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
         raise NotImplementedError("Qwen4Exp does not support pipeline parallelism")
     if getattr(parallel_config, "enable_eplb", False):
         raise NotImplementedError("Qwen4Exp does not support EPLB")
-    if vllm_config.speculative_config is not None:
+    if not _mtp_spec_allowed(vllm_config):
         raise NotImplementedError(
             "Qwen4Exp does not support MTP or speculative decoding"
         )
@@ -751,6 +761,25 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
     if getattr(vllm_config.cache_config, "cpu_offload_gb", 0):
         raise NotImplementedError("Qwen4Exp does not support CPU offload")
     _verify_prefix_caching_support(vllm_config)
+
+
+def _mtp_spec_allowed(vllm_config: VllmConfig) -> bool:
+    """Allow method ``mtp`` only at the checkpoint MTP depth.
+
+    ``num_speculative_tokens`` must equal ``text_config.mtp_num_hidden_layers``.
+    Other methods stay rejected. The running serve is 1 and 1.
+    """
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return True
+    if getattr(spec, "method", None) != "mtp":
+        return False
+    text_config = vllm_config.model_config.hf_text_config
+    n_predict = int(getattr(text_config, "mtp_num_hidden_layers", 0) or 0)
+    num_spec = getattr(spec, "num_speculative_tokens", None)
+    if n_predict <= 0 or num_spec is None:
+        return False
+    return int(num_spec) == n_predict
 
 
 def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
@@ -972,6 +1001,12 @@ class Qwen4ExpForCausalLM(
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+    def get_hf_processor(self, **kwargs: object):
+        # The checkpoint processor is Qwen4VLProcessor (trust_remote_code),
+        # not Qwen3VLProcessor. Forcing that class makes get_processor raise
+        # TypeError before an image can be read.
+        return self.ctx.get_hf_processor(**kwargs)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -1199,13 +1234,7 @@ class Qwen4ExpForConditionalGeneration(
         return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
 
-class Qwen4ExpMTP(nn.Module):
-    """MTP is gated off in this BI-V150 port."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        raise NotImplementedError(
-            "Qwen4Exp MTP is disabled on this port. Run without speculative decoding."
-        )
+from .mtp import Qwen4ExpMTP  # noqa: E402
 
 
 def register_model() -> None:

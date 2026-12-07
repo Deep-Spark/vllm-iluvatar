@@ -8,6 +8,7 @@
 | DeepSeek | DeepSeek-V3.1 | W4A8 |
 | DeepSeek | DeepSeek-V3.2 | W4A8 |
 | DeepSeek | DeepSeek-V4 | W4A8 |
+| DeepSeek | DeepSeek-V4.1-Flash-1017 | 路由专家 W4A8（TG300） |
 | 智谱 GLM | GLM-5.2 | W4A8 |
 | 腾讯 Hunyuan | Hy3 | W4A8 |
 | 腾讯 Hunyuan | HY4 | FP4（见下方预填充验证记录） |
@@ -21,6 +22,14 @@
 | 阿里 Qwen | Qwen3.8 | W8A8 |
 | 阶跃 StepFun | Step-3.5 | W4A8 |
 | 阶跃 StepFun | Step-3.7-Flash | W4A8 |
+
+## DeepSeek-V4.1-Flash-1017 配套版本
+
+2026-12-07 在 TG300 上验收的组合为 vllm-iluvatar `8ae2cac0ade723d1eafe03d6a3da95ddb0ed5905` 和
+dsv41-kernels 0.2.0 `ab26e125a01c3cded92a4646a7846688da4d87c7`（ixmma `390e879`）。
+TP1、EP8/EP16 均使用 DSpark 5 步。定频 1500 MHz 和 DVFS 的吞吐、客户端 TPOT 及 EP8 GSM8K 见
+ModelZoo 验收记录。
+对应算子变更见 kernels PR #4。
 
 ## HY4 FP4 预填充验证记录
 

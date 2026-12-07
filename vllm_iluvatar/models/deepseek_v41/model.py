@@ -391,7 +391,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.engram: IluEngram | None = None
         self._hc_fn_io_cache: dict[str, torch.Tensor] = {}
 
-    def materialize_hc_fn_io(self, dtype: torch.dtype) -> None:
+    def materialize_hc_fn_io(self, dtype: torch.dtype, device: torch.device) -> None:
         """Publish the kernel's dtype copy of ``hc_*_fn`` before profiling.
 
         The copy is what ``ds4_mhc_pre`` reads. Building it on the first
@@ -399,9 +399,16 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         teardown unmaps that address while this dict still holds it.
         """
         for name, param in (("attn", self.hc_attn_fn), ("ffn", self.hc_ffn_fn)):
-            if not isinstance(param, torch.Tensor) or param.numel() == 0:
-                continue
-            if param.device.type == "meta":
+            if (
+                not isinstance(param, torch.Tensor)
+                or param.is_meta
+                or param.numel() == 0
+                or param.device != device
+                or getattr(param, "_vllm_is_uva_offloaded", False)
+            ):
+                # Offloaded weights become available on the execution device in
+                # forward. A persistent device copy would defeat their offload.
+                self._hc_fn_io_cache.pop(name, None)
                 continue
             cached = self._hc_fn_io_cache.get(name)
             if (
@@ -437,9 +444,8 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         cached = self._hc_fn_io_cache.get(name)
-        if cached is None or cached.dtype != x.dtype:
+        if cached is None or cached.dtype != x.dtype or cached.device != x.device:
             cached = hc_fn.to(x.dtype).contiguous()
-            self._hc_fn_io_cache[name] = cached
         can_fold = norm is not None and sqrsum is not None and not want_int8
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
@@ -757,7 +763,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         for layer in self.layers:
             if isinstance(layer, PPMissingLayer):
                 continue
-            layer.materialize_hc_fn_io(self.dtype)
+            layer.materialize_hc_fn_io(self.dtype, self.topk_indices_buffer.device)
 
     # ---- construction -----------------------------------------------------
 

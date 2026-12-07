@@ -47,8 +47,9 @@ def test_allocating_recv_delegates_without_an_extra_buffer(monkeypatch):
 
 @pytest.mark.parametrize("use_ixfd", [True, False])
 @pytest.mark.parametrize("strided", [True, False])
-def test_fp8_pp_roundtrip_preserves_bits_and_destination(
-    monkeypatch, use_ixfd, strided
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
+def test_pp_roundtrip_preserves_bits_and_destination(
+    monkeypatch, use_ixfd, strided, dtype
 ):
     backend = module.ixfd if use_ixfd else torch.distributed
     comm = object.__new__(module.IluCommunicator)
@@ -57,19 +58,20 @@ def test_fp8_pp_roundtrip_preserves_bits_and_destination(
     comm.use_vllm_comm = use_ixfd
     comm.ixfd_group, comm.device_group = "ixfd", "torch"
     bits = torch.tensor([[0, 127], [128, 255]], dtype=torch.uint8)
-    source = bits.view(torch.float8_e4m3fn)
+    source = bits.view(dtype) if dtype.itemsize == 1 else bits.to(dtype)
+    wire_dtype = torch.uint8 if dtype.itemsize == 1 else dtype
     destination = torch.empty_like(source)
     if strided:
         source, destination = source.T, destination.T
     sent = []
 
     def send(buf, peer, group):
-        assert buf.dtype == torch.uint8 and buf.is_contiguous()
+        assert buf.dtype == wire_dtype and buf.is_contiguous()
         assert peer == 14 and group == ("ixfd" if use_ixfd else "torch")
         sent.append(buf.clone())
 
     def recv(buf, peer, group):
-        assert buf.dtype == torch.uint8 and buf.is_contiguous()
+        assert buf.dtype == wire_dtype and buf.is_contiguous()
         if not strided:
             assert buf.data_ptr() == destination.data_ptr()
         buf.copy_(sent.pop())
@@ -78,4 +80,7 @@ def test_fp8_pp_roundtrip_preserves_bits_and_destination(
     monkeypatch.setattr(backend, "recv", recv)
     comm.send(source)
     comm.recv_into(destination)
-    assert torch.equal(destination.view(torch.uint8), source.view(torch.uint8))
+    assert torch.equal(
+        destination.contiguous().view(torch.uint8),
+        source.contiguous().view(torch.uint8),
+    )

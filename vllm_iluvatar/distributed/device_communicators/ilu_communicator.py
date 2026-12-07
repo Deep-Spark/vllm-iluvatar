@@ -370,7 +370,8 @@ class IluCommunicator(CudaCommunicator):
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
 
-        tensor, _ = _as_transport_bytes(tensor)
+        # PP metadata carries shape and dtype, not the sender's strides.
+        tensor, _ = _as_transport_bytes(tensor.contiguous())
         if self.use_vllm_comm:
             ixfd.send(tensor, self.ranks[dst], self.ixfd_group)
         else:
@@ -388,13 +389,18 @@ class IluCommunicator(CudaCommunicator):
         if src is None:
             src = (self.rank_in_group - 1) % self.world_size
 
-        payload, original_dtype = _as_transport_bytes(tensor)
+        target = (
+            tensor
+            if tensor.is_contiguous()
+            else torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        )
+        payload, _ = _as_transport_bytes(target)
         if self.use_vllm_comm:
             ixfd.recv(payload, self.ranks[src], self.ixfd_group)
         else:
             torch.distributed.recv(payload, self.ranks[src], self.device_group)
-        if original_dtype is not None and not tensor.is_contiguous():
-            tensor.view(torch.uint8).copy_(payload)
+        if target is not tensor:
+            tensor.copy_(target)
 
     def batch_isend_irecv(self, p2p_ops: list) -> None:
         # Elastic EP scale-up transfers weights to standby workers via p2p.

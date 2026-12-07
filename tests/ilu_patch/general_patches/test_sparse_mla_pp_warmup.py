@@ -41,6 +41,8 @@ def _worker(role: str, *, use_v2: bool = False):
         attn_groups=[],
         vllm_config=vllm_config,
         max_num_reqs=32,
+        uniform_decode_query_len=1,
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
         decode_query_len=1,
         max_model_len=1048576,
         model_state=SimpleNamespace(max_encoder_len=0),
@@ -118,3 +120,29 @@ def test_pd_producer_uses_prefill_only_warmup(monkeypatch):
     consumer, _ = _worker("kv_consumer")
     warmup.deepseek_v4_sparse_mla_attention_warmup(consumer)
     assert original_calls == [consumer]
+
+
+def test_v1_warmup_builds_one_real_prefill_and_restores_config(monkeypatch):
+    from functools import partial
+
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    worker, runner = _worker("kv_producer")
+    saved = runner.scheduler_config
+    runner.vllm_config.model_config = SimpleNamespace(multimodal_config=None)
+    runner.max_num_tokens = worker.scheduler_config.max_num_batched_tokens
+    runner._dummy_run = partial(GPUModelRunner._dummy_run, runner)
+    monkeypatch.setattr(warmup, "_has_deepseek_v4_sparse_mla_backend", lambda _: True)
+
+    class BatchBuilt(Exception):
+        pass
+
+    def check_batch(**batch):
+        assert batch["num_scheduled_tokens_np"].tolist() == [16]
+        assert batch["num_reqs"] == 1
+        raise BatchBuilt
+
+    runner._determine_batch_execution_and_padding = check_batch
+    with pytest.raises(BatchBuilt):
+        patch._run_prefill_only_sparse_mla_warmup(worker)
+    assert runner.scheduler_config is saved and saved.max_num_seqs == 32

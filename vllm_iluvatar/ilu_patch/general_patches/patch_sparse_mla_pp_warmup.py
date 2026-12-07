@@ -16,6 +16,7 @@ Remove: when upstream warmup supports producer-only attention directly.
 from __future__ import annotations
 
 import logging
+from copy import copy
 from typing import Any
 
 from vllm_iluvatar.ilu_patch import general_patch as p
@@ -155,13 +156,27 @@ def _run_prefill_only_sparse_mla_warmup(worker: Any) -> None:
                 num_tokens,
             )
     else:
-        runner._dummy_run(
-            num_tokens=num_tokens,
-            skip_eplb=True,
-            is_profile=True,
-            force_attention=True,
-            create_mixed_batch=False,
-        )
+        threshold = runner.uniform_decode_query_len
+        num_tokens = min(max_tokens, max(num_tokens, threshold + 1))
+        if num_tokens <= threshold:
+            logger.warning("Token budget too small for a sparse MLA prefill warmup")
+            return
+        # V1 divides a dummy batch among up to max_num_seqs requests. Limit
+        # this startup call without changing the engine's shared configuration.
+        saved_config = runner.scheduler_config
+        warmup_config = copy(saved_config)
+        warmup_config.max_num_seqs = 1
+        runner.scheduler_config = warmup_config
+        try:
+            runner._dummy_run(
+                num_tokens=num_tokens,
+                skip_eplb=True,
+                is_profile=True,
+                force_attention=True,
+                create_mixed_batch=False,
+            )
+        finally:
+            runner.scheduler_config = saved_config
 
 
 def _apply() -> None:

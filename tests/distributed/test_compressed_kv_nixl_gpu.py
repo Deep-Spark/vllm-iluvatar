@@ -20,6 +20,9 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.layer_mappin
     LayerMappingPlanner,
     RegistrationView,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.lifecycle import (
+    IluReceiveLease,
+)
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
     MemoryRegistrationPlanner,
 )
@@ -279,7 +282,9 @@ def test_native_paired_public_registration_nonidentity_blocks_and_ready(
                 engine_id=sender.engine_id, local_block_ids=[destination_ids]
             )
         }
-        receiver._recv_deadlines = {request_id: time.perf_counter() + 10}
+        now = time.perf_counter()
+        receiver._recv_leases = {request_id: IluReceiveLease(now + 10, now + 10)}
+        receiver._kv_lease_duration = 10
         receiver._recv_notification_status = {}
         receiver._aborted_recv_requests = set()
         receiver.remote_sessions = {

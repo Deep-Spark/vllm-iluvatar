@@ -10,10 +10,15 @@ differently (P holds forwarder layers that D does not have).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVQuantMode,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -47,6 +52,8 @@ class RegistrationView:
     kernel_blocks: dict[str, list[int]]
     block_tokens: dict[str, list[int]]
     backend: dict[str, str]
+    mamba_cache_modes: dict[str, str] = field(default_factory=dict)
+    supports_attention_subblocks: bool = False
 
     @classmethod
     def from_agent_metadata(cls, metadata: NixlAgentMetadata) -> RegistrationView:
@@ -59,6 +66,10 @@ class RegistrationView:
             kernel_blocks=metadata.layer_kernel_blocks_mapping,
             block_tokens=metadata.layer_block_tokens_mapping,
             backend=metadata.layer_backend_mapping,
+            mamba_cache_modes=metadata.layer_mamba_cache_modes,
+            supports_attention_subblocks=getattr(
+                metadata, "supports_attention_subblocks", False
+            ),
         )
 
 
@@ -79,6 +90,8 @@ class PointerPair:
     local_group_id: int
     remote_group_id: int
     kernel_blocks: int
+    local_units: int = 1
+    remote_units: int = 1
 
 
 @dataclass(frozen=True)
@@ -124,9 +137,11 @@ class LayerMappingPlanner:
 
         Layers the model left unregistered (``skip_layers``) are absent from
         ``local.ptr`` and simply do not appear.  A layer registered here but
-        missing on the peer is a configuration error.  Block ids travel
-        unmodified, so both pointers of a pair must split a block into the
-        same number of kernel blocks and use the same block size in tokens.
+        missing on the peer is a configuration error. Manager IDs retain
+        their native ownership; dense FP8 full-attention pages may translate
+        them into common kernel transfer units when both peers support it.
+        Other attention token widths must match. Single-state Mamba modes
+        may use different checkpoint token widths.
         """
 
         if not 0 <= local_start < local_end <= self.num_layers:
@@ -195,15 +210,36 @@ class LayerMappingPlanner:
         for index, (local_ptr, remote_ptr) in enumerate(zip(local_ptrs, remote_ptrs)):
             local_kernel = self.local.kernel_blocks[kv_name][index]
             remote_kernel = remote.kernel_blocks[kv_name][index]
-            if local_kernel != remote_kernel:
+            local_tokens = self.local.block_tokens[kv_name][index]
+            remote_tokens = remote.block_tokens[kv_name][index]
+            subblocks = (
+                local_tokens != remote_tokens
+                and type(spec) is FullAttentionSpec
+                and spec.tokens_per_state == 1
+                and spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            )
+            if local_kernel != remote_kernel and not subblocks:
                 raise ValueError(
                     f"{kv_name}[{index}]: kernel blocks per block differ "
                     f"(local {local_kernel}, remote {remote_kernel}); both "
                     "sides must use the same kernel block size for this kv"
                 )
-            local_tokens = self.local.block_tokens[kv_name][index]
-            remote_tokens = remote.block_tokens[kv_name][index]
-            if local_tokens != remote_tokens:
+            # None/align modes hand over one running state, not a token
+            # range. Their block_size describes checkpoint allocation policy
+            # and may differ (prefix-off P versus prefix-on D). Require both
+            # peers to advertise that contract; byte/TP geometry is still
+            # validated by the transfer layout adjuster.
+            single_mamba_state = (
+                isinstance(spec, MambaSpec)
+                and spec.mamba_cache_mode in ("none", "align")
+                and self.local.mamba_cache_modes.get(kv_name) == spec.mamba_cache_mode
+                and remote.mamba_cache_modes.get(kv_name) in ("none", "align")
+            )
+            if (
+                local_tokens != remote_tokens
+                and not single_mamba_state
+                and not subblocks
+            ):
                 raise ValueError(
                     f"{kv_name}[{index}]: block size differs (local "
                     f"{local_tokens}, remote {remote_tokens} tokens); both "
@@ -212,6 +248,48 @@ class LayerMappingPlanner:
 
             local_desc = list(self.local.desc[kv_name][index])
             remote_desc = list(remote.desc[kv_name][index])
+            local_stride = self.local.block_stride[kv_name][index]
+            remote_stride = remote.block_stride[kv_name][index]
+            local_count = self.local.num_blocks[kv_name][index]
+            remote_count = remote.num_blocks[kv_name][index]
+            local_units = remote_units = 1
+            if subblocks:
+                if not (
+                    self.local.supports_attention_subblocks
+                    and remote.supports_attention_subblocks
+                ):
+                    raise ValueError(
+                        f"{kv_name}: peer does not support attention subblocks"
+                    )
+                if (
+                    self.has_mamba
+                    or min(local_kernel, remote_kernel) <= 0
+                    or local_tokens % local_kernel
+                    or remote_tokens % remote_kernel
+                    or local_tokens // local_kernel != remote_tokens // remote_kernel
+                ):
+                    raise ValueError(
+                        f"{kv_name}: incompatible attention kernel geometry"
+                    )
+                for desc, stride, units in (
+                    (local_desc, local_stride, local_kernel),
+                    (remote_desc, remote_stride, remote_kernel),
+                ):
+                    if len(desc) != 1 or desc[0][1] != stride or stride % units:
+                        raise ValueError(
+                            f"{kv_name}: subblocks require a dense registered page"
+                        )
+                local_units, remote_units = local_kernel, remote_kernel
+                local_desc = [
+                    (offset, size // local_units) for offset, size in local_desc
+                ]
+                remote_desc = [
+                    (offset, size // remote_units) for offset, size in remote_desc
+                ]
+                local_stride //= local_units
+                remote_stride //= remote_units
+                local_count *= local_units
+                remote_count *= remote_units
             # Registration keeps both the split segments (conv/ssm or K/V
             # halves) and a trailing whole-block segment: same TP moves the
             # whole block, heterogeneous TP needs the split segments.
@@ -234,13 +312,15 @@ class LayerMappingPlanner:
                     remote_ptr=remote_ptr,
                     local_desc=local_desc,
                     remote_desc=remote_desc,
-                    local_block_stride=self.local.block_stride[kv_name][index],
-                    remote_block_stride=remote.block_stride[kv_name][index],
-                    local_num_blocks=self.local.num_blocks[kv_name][index],
-                    remote_num_blocks=remote.num_blocks[kv_name][index],
+                    local_block_stride=local_stride,
+                    remote_block_stride=remote_stride,
+                    local_num_blocks=local_count,
+                    remote_num_blocks=remote_count,
                     local_group_id=self.local.group[kv_name][index],
                     remote_group_id=remote.group[kv_name][index],
-                    kernel_blocks=local_kernel,
+                    kernel_blocks=1 if subblocks else local_kernel,
+                    local_units=local_units,
+                    remote_units=remote_units,
                 )
             )
         return pairs

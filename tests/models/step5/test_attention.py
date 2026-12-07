@@ -132,17 +132,18 @@ def test_explicit_fp8_switch(monkeypatch):
         sparse_fp8_enabled()
 
 
-def test_real_cache_config_clone_preserves_global_dtype():
+@pytest.mark.parametrize("dtype", ["auto", "fp8"])
+def test_real_cache_config_clone_preserves_global_dtype(dtype):
     from vllm.config import CacheConfig
 
     from vllm_iluvatar.models.step5.fp8_attention import sparse_fp8_cache_config
 
-    global_config = CacheConfig(cache_dtype="auto", block_size=16)
+    global_config = CacheConfig(cache_dtype=dtype, block_size=16)
     local = sparse_fp8_cache_config(global_config)
-    assert global_config.cache_dtype == "auto"
+    assert global_config.cache_dtype == dtype
     assert local.cache_dtype == "fp8" and local.block_size == 16
     with pytest.raises(ValueError):
-        sparse_fp8_cache_config(CacheConfig(cache_dtype="fp8"))
+        sparse_fp8_cache_config(CacheConfig(cache_dtype="fp8_e5m2"))
 
 
 def test_eager_table_bound_and_graph_full_context():

@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 import traceback
+from collections import defaultdict
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -25,10 +26,12 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
+    KpoolTailSpec,
     MambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -51,12 +54,15 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 from vllm_iluvatar.v1.worker.prefill_state.scheduler_state import PrefixSchedulerState
 
 from .metadata import (
+    CANCEL_RECEIVE_MSG,
     DISCONNECT_MSG,
     GET_NODE_META_MSG,
     PUT_NODE_META_MSG,
+    QUEUED_RECEIVE_MSG,
     TEARDOWN_COMPLETE_MSG,
     TEARDOWN_RESULT_FAILED,
     TEARDOWN_RESULT_OK,
+    IluNixlReceiveWorkerMetadata,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -79,7 +85,8 @@ _FORCE_PER_RANK_SEND = ilu_envs.VLLM_ILU_NIXL_FORCE_PER_RANK_SEND
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.sched.output import KVConnectorBlockState
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -116,20 +123,28 @@ def transfer_slice(spec: "KVCacheSpec") -> slice | None:
       frees the blocks that drop out of the window before the
       ``request_finished_all_groups`` hook, so only the last n survive.
     * SSM/Mamba and the DeepSeek compressor ring: one block holds the whole
-      state, so the first one is enough. The ring is not prefix-cacheable,
-      but with bounded replay off the decoder does not rebuild it.
+      state. For align-mode Mamba the producer selects the current state
+      from the live block table in `update_prefill_req`. The ring is not
+      prefix-cacheable, but with bounded replay off the decoder does not
+      rebuild it.
     * outside prefix caching (DeepSeek-V4.1 SWA under bounded replay, HiSparse
       replicas): D rebuilds the group locally, so nothing has to travel.
 
     An empty slice keeps the group's seat in the block-id tuple -- P and D
     index that tuple by KV cache group id -- it does not drop the group.
     """
-    if isinstance(spec, CircularBufferSpec):
+    if isinstance(spec, (CircularBufferSpec, KpoolTailSpec)):
         return slice(0, 1)
     if not spec.prefix_cacheable:
         return slice(0, 0)
     if isinstance(spec, SlidingWindowSpec):
-        return slice(-(cdiv(spec.sliding_window, spec.block_size) + 1), None)
+        return slice(
+            -(
+                cdiv(spec.sliding_window + spec.extra_retained_tokens, spec.block_size)
+                + 1
+            ),
+            None,
+        )
     if isinstance(spec, MambaSpec):
         return slice(0, 1)
     return None
@@ -224,6 +239,12 @@ class NixlConnectorScheduler:
             self.transfer_slices = [
                 transfer_slice(g.kv_cache_spec) for g in kv_cache_config.kv_cache_groups
             ]
+        self._aligned_mamba_block_sizes = {
+            group_id: spec.block_size
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            if isinstance(spec := group.kv_cache_spec, MambaSpec)
+            and spec.mamba_cache_mode == "align"
+        }
 
         is_bidirectional_kv_xfer_enabled = (
             vllm_config.kv_transfer_config.get_from_extra_config(
@@ -296,7 +317,7 @@ class NixlConnectorScheduler:
 
         # recv/send used
         self._reqs_to_recv: dict[ReqId, tuple[Request, list[list[int]]]] = {}
-        self._reqs_to_send: dict[ReqId, tuple[int, bool, str]] = {}
+        self._reqs_to_send: dict[ReqId, tuple[int, bool, str, str | None]] = {}
         # Reqs to send and their expiration time
         self._reqs_to_send_time_record: dict[ReqId, float] = {}
         # The block info of local requests
@@ -304,7 +325,13 @@ class NixlConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed_recv: set[ReqId] = set()
-        self._reqs_not_send_to_worker: set[ReqId] = set()
+        # Receive leases begin at allocation and end at worker acknowledgement,
+        # including cancellation. A completed receive needs no second ack.
+        self._pending_worker_receives: dict[ReqId, EngineId] = {}
+        self._cancelled_receives: set[ReqId] = set()
+        self._queued_receives: dict[ReqId, EngineId] = {}
+        self._next_queue_heartbeat = 0.0
+        self._queue_heartbeat_interval = min(30.0, self._kv_lease_duration / 3)
         # Requests whose blocks are owned by the connector until workers
         # report finished_sending.  This keeps a producer-only engine stepping
         # even after its local prefill request has left the scheduler.
@@ -318,12 +345,16 @@ class NixlConnectorScheduler:
         self._sends_completed_early: set[ReqId] = set()
         self._sends_awaiting_release: set[ReqId] = set()
 
-        # Default per-layer unless cross or the env forces per-rank.
+        # Stateful layers do not all emit save_kv_layer hooks. Publish their
+        # complete local state from the runner's end-of-forward rank fence.
         self.prefer_layer_wise = not (
-            _FORCE_PER_RANK_SEND or self._force_rank_wise_sends
+            self._has_mamba or _FORCE_PER_RANK_SEND or self._force_rank_wise_sends
         )
 
         self.prefix_state = PrefixSchedulerState.create(vllm_config, kv_cache_config)
+
+    def bind_kv_cache_manager(self, manager: "KVCacheManager") -> None:
+        """Extension point for connector policies that certify received state."""
 
     def shutdown(self):
         if self.prefix_state is not None:
@@ -334,14 +365,35 @@ class NixlConnectorScheduler:
             self._scheduler_loop_t = None
 
     def on_new_request(self, request: "Request") -> None:
-        """Track a request that may need heartbeats."""
-        # NOTE(gyf): write not used heartbeat for now, it doesn't seem useful
-        return
+        """Keep producer KV alive while this decoder waits to allocate slots."""
+        params = request.kv_transfer_params
+        if (
+            self.is_consumer
+            and params
+            and params.get("do_remote_prefill")
+            and (peer := params.get("remote_engine_id"))
+        ):
+            self._queued_receives[request.request_id] = peer
 
-    def _stop_heartbeat(self, req_id: ReqId) -> None:
-        """Remove *req_id* from heartbeat tracking (if tracked)."""
-        # NOTE(gyf): write not used heartbeat for now, it doesn't seem useful
-        return
+    def _renew_queued_receives(self, now: float) -> None:
+        if not self._queued_receives or now < self._next_queue_heartbeat:
+            return
+        self._next_queue_heartbeat = now + self._queue_heartbeat_interval
+        by_peer: dict[EngineId, list[ReqId]] = defaultdict(list)
+        for req_id, peer in self._queued_receives.items():
+            by_peer[peer].append(req_id)
+        for peer, req_ids in by_peer.items():
+            try:
+                self._get_or_connect_peer(peer)
+            except NodeError as exc:
+                logger.warning(
+                    "Cannot renew queued NIXL receives for %s: %s", peer, exc
+                )
+                continue
+            self._async_loop.call_soon_threadsafe(
+                self.send_to_peer_infos.put_nowait,
+                (peer, (QUEUED_RECEIVE_MSG, (self.engine_id, req_ids))),
+            )
 
     def get_sw_clipped_blocks(self, block_ids: BlockIds) -> BlockIds:
         """Clip every group's block list down to what P actually has to send.
@@ -539,11 +591,12 @@ class NixlConnectorScheduler:
                     self._truncate_mamba_request_for_prefill(request)
                 # Remote prefill: get all prompt blocks from remote.
                 token_ids = request.prompt_token_ids or []
-                layerwise = not (_FORCE_PER_RANK_SEND or self._force_rank_wise_sends)
+                layerwise = self.prefer_layer_wise
                 self._reqs_to_send[request.request_id] = (
                     len(token_ids),
                     layerwise,
                     params.get("remote_engine_id"),
+                    params.get("transfer_id"),
                 )
                 # The producer computes KV locally. The async-load flag is only
                 # for consumers waiting on remote KV and would make vLLM assert
@@ -560,14 +613,17 @@ class NixlConnectorScheduler:
         proxy = require_proxy_zmq_path(connector="opt_nixl")
         with zmq_ctx(zmq.REQ, proxy) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 5000)
-            peer_infos: dict[str, Any] = msgspec.msgpack.decode(
-                zmq_comm2proxy(
-                    sock,
-                    msgspec.msgpack.encode((GET_NODE_META_MSG, remote_engine_id)),
-                    need_recv=True,
-                    logger=logger,
-                )
+            peer_info_bytes = zmq_comm2proxy(
+                sock,
+                msgspec.msgpack.encode((GET_NODE_META_MSG, remote_engine_id)),
+                need_recv=True,
+                logger=logger,
             )
+        if peer_info_bytes is None:
+            raise NodeError(
+                f"NIXL proxy did not return metadata for {remote_engine_id}"
+            )
+        peer_infos: dict[str, Any] = msgspec.msgpack.decode(peer_info_bytes)
 
         # Both workers register scheduler blocks (kernel blocks live inside a
         # registered block), so destination ids travel unmodified and the two
@@ -635,6 +691,7 @@ class NixlConnectorScheduler:
                         f"request {request.request_id} is missing remote_engine_id"
                     )
                 self._get_or_connect_peer(remote_engine_id)
+                self._queued_receives.pop(request.request_id, None)
                 block_ids_send_to_remote = [[] for _ in range(self.kv_group_nums)]
                 block_starts = [-1] * self.kv_group_nums
                 intent = TransferIntent.NO_TRANSFER
@@ -655,13 +712,12 @@ class NixlConnectorScheduler:
                         request,
                         block_ids_send_to_remote,
                     )
+                    self._pending_worker_receives[request.request_id] = remote_engine_id
                     # Replay groups are deliberately empty; a request with no
                     # destination at all would leave P nothing to write.
                     assert any(
                         len(block_id) for block_id in block_ids_send_to_remote
                     ), "D allocated external tokens but no KV group has blocks"
-                else:
-                    self._reqs_not_send_to_worker.add(request.request_id)
 
                 logger.debug(
                     "Sending transfer request_id %s intent %s with block ids %s",
@@ -708,13 +764,14 @@ class NixlConnectorScheduler:
         request_id: ReqId,
         num_scheduled_tokens: int,
         num_computed_tokens: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: BlockIds | None,
+        block_state: "KVConnectorBlockState | None",
     ):
         # Plain requests served by the producer itself have nothing to send.
         if request_id not in self._reqs_to_send:
             return
 
-        if new_block_ids is not None:
+        if new_block_ids is not None and not self._aligned_mamba_block_sizes:
             for index, new_block_id in enumerate(new_block_ids):
                 if request_id not in self._reqs_blocks:
                     self._reqs_blocks[request_id] = [
@@ -724,13 +781,38 @@ class NixlConnectorScheduler:
                     new_block_id if new_block_id is not None else []
                 )
 
-        prefill_tokens, layer_wise, remote_engine_id = self._reqs_to_send[request_id]
+        prefill_tokens, layer_wise, remote_engine_id, transfer_id = self._reqs_to_send[
+            request_id
+        ]
 
         if num_computed_tokens + num_scheduled_tokens < prefill_tokens:
             return
 
         send_dst = meta.reqs_to_send if not layer_wise else meta.reqs_to_send_layerwise
-        block_ids = self.get_sw_clipped_blocks(self._reqs_blocks[request_id])
+        if self._aligned_mamba_block_sizes:
+            if (
+                block_state is None
+                or (live_blocks := block_state.get_block_ids(request_id)) is None
+            ):
+                raise RuntimeError(f"Missing live KV block table for {request_id}")
+            clipped = list(self.get_sw_clipped_blocks(live_blocks))
+            # Align checkpoints can leave null gaps or move during CoW.
+            # D replays the final prompt token from the state at prefill_tokens.
+            for group_id, block_size in self._aligned_mamba_block_sizes.items():
+                state_index = cdiv(prefill_tokens, block_size) - 1
+                group = live_blocks[group_id]
+                if (
+                    not 0 <= state_index < len(group)
+                    or group[state_index] == NULL_BLOCK_ID
+                ):
+                    raise RuntimeError(
+                        f"Missing Mamba state for {request_id} in group {group_id} "
+                        f"at {prefill_tokens} tokens"
+                    )
+                clipped[group_id] = [group[state_index]]
+            block_ids = tuple(clipped)
+        else:
+            block_ids = self.get_sw_clipped_blocks(self._reqs_blocks[request_id])
 
         logger.debug("block ids send to local worker is: %s", block_ids)
         # Replay groups are deliberately empty; a request with no source at all
@@ -745,6 +827,7 @@ class NixlConnectorScheduler:
             remote_engine_id,
             False,
             prefill_tokens,
+            transfer_id=transfer_id,
         )
         self._pending_worker_sends.add(request_id)
         # Preemption can re-register a request; a half-handshake from the run
@@ -755,7 +838,7 @@ class NixlConnectorScheduler:
         self._reqs_to_send_time_record[request_id] = (
             time.perf_counter() + self._kv_lease_duration
         )
-        self._reqs_blocks.pop(request_id)
+        self._reqs_blocks.pop(request_id, None)
         self._reqs_to_send.pop(request_id)
 
     def build_connector_meta(
@@ -766,6 +849,7 @@ class NixlConnectorScheduler:
 
         # D side
         if self.is_consumer:
+            self._renew_queued_receives(time.perf_counter())
             # Loop through _reqs_to_recv and convert to ReqMeta.
             for req_id, (req, block_ids) in self._reqs_to_recv.items():
                 assert req.kv_transfer_params is not None
@@ -790,6 +874,7 @@ class NixlConnectorScheduler:
                     scheduler_output.num_scheduled_tokens[new_req.req_id],
                     new_req.num_computed_tokens,
                     new_req.block_ids,
+                    scheduler_output.kv_connector_block_state,
                 )
 
             # add chunked done requests
@@ -812,6 +897,7 @@ class NixlConnectorScheduler:
                     scheduler_output.num_scheduled_tokens[request_id],
                     scheduled_cached_reqs.num_computed_tokens[idx],
                     scheduled_cached_reqs.new_block_ids[idx],
+                    scheduler_output.kv_connector_block_state,
                 )
 
             meta.reqs_to_send_time_record = self._reqs_to_send_time_record
@@ -834,6 +920,14 @@ class NixlConnectorScheduler:
         """
         if self.prefix_state is not None:
             self.prefix_state.completed(connector_output)
+        if self.is_consumer:
+            for req_id in connector_output.finished_recving or ():
+                self._pending_worker_receives.pop(req_id, None)
+                self._cancelled_receives.discard(req_id)
+            worker_meta = connector_output.kv_connector_worker_meta
+            if isinstance(worker_meta, IluNixlReceiveWorkerMetadata):
+                for req_id in worker_meta.cancellations:
+                    self._cancel_active_receive(req_id)
         finished = connector_output.finished_sending
         if not finished:
             return
@@ -871,6 +965,21 @@ class NixlConnectorScheduler:
         if req_id in self._pending_worker_sends:
             self._sends_awaiting_release.add(req_id)
 
+    def _cancel_active_receive(self, req_id: ReqId) -> None:
+        peer = self._pending_worker_receives.get(req_id)
+        if peer is None or req_id in self._cancelled_receives:
+            return
+        try:
+            self._get_or_connect_peer(peer)
+        except NodeError as exc:
+            logger.warning("Cannot cancel active NIXL receive %s: %s", req_id, exc)
+            return
+        self._cancelled_receives.add(req_id)
+        self._async_loop.call_soon_threadsafe(
+            self.send_to_peer_infos.put_nowait,
+            (peer, (CANCEL_RECEIVE_MSG, (req_id, self.engine_id))),
+        )
+
     def has_pending_push_work(self) -> bool:
         """Keep the engine loop alive while push work can still make progress."""
         return bool(
@@ -899,6 +1008,8 @@ class NixlConnectorScheduler:
             request.status,
             params,
         )
+        if self.is_consumer:
+            self._queued_receives.pop(request.request_id, None)
         if not params:
             return False, None
 
@@ -934,28 +1045,10 @@ class NixlConnectorScheduler:
                 params["do_remote_prefill"] = False
                 return False, None
 
-            # Dropped on every finish, not only on abort: a fully locally cached
-            # request that finishes normally would otherwise stay here forever.
-            fully_local = request.request_id in self._reqs_not_send_to_worker
-            self._reqs_not_send_to_worker.discard(request.request_id)
-            if (
-                request.status
-                not in (
-                    RequestStatus.FINISHED_LENGTH_CAPPED,
-                    RequestStatus.FINISHED_STOPPED,
-                )
-                and params.get("do_remote_prefill") is not None
-            ):
-                assert not params.get("do_remote_prefill")
-                # for D, there are 2 cases.
-                if fully_local:
-                    # this req is full cache by local, when aborted, return False
-                    return False, {}
-                else:
-                    # wait kv cache write done from P
-                    self._reqs_not_processed_recv.add(request.request_id)
-                    return True, {}
-
+            if request.request_id in self._pending_worker_receives:
+                self._reqs_not_processed_recv.add(request.request_id)
+                self._cancel_active_receive(request.request_id)
+                return True, {}
             return False, None
         # P side
         else:

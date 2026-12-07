@@ -1,0 +1,113 @@
+# Experimental: quantizes BF16 routed experts 88-90 to FP4; quality requires validation.
+additional-config:
+  ilu_quant:
+    source: inline
+    schema_version: 1
+    enabled: true
+    applies_to:
+      model_types:
+      - step5
+      - step5_vl
+      quant_methods:
+      - fp8
+    ignore: []
+    config_groups:
+      step5_moe_fp8_to_ix30_fp4:
+        priority: 100
+        targets:
+        - re:^model\.layers\.(?:[3-9]|[1-7][0-9]|8[0-7])\.moe\.experts$
+        require:
+          original_disposition: quantized
+          checkpoint_dtypes:
+          - float8_e4m3fn
+        weights:
+          source:
+            format: fp8-block
+            dtypes:
+            - float8_e4m3fn
+            block_shape:
+            - 128
+            - 128
+          target:
+            format: ix30-fp4
+            dtype: uint8
+            strategy: group
+            group_size: 256
+            scale_format: running_acc
+          loading:
+            mode: transform
+            stage: weight_load
+        input_activations:
+          num_bits: 8
+          type: float
+          strategy: token
+          dynamic: true
+        output_activations: null
+        iluvatar:
+          method: IluFp8ToFp4OnlineMoEMethod
+          converter_backend: auto
+          max_pending_shards: 8
+      step5_backbone_bf16_to_fp8:
+        priority: 90
+        targets:
+        - re:^model\.layers\.(?:[0-9]|[1-8][0-9]|9[01])\.(?:mlp|moe\.share_expert)\.(?:gate_up_proj|down_proj)$
+        - re:^model\.layers\.(?:[0-9]|[1-8][0-9]|9[01])\.self_attn\.qkv_proj$
+        - re:^model\.layers\.(?:[0-9]|[1-8][0-9]|9[01])\.self_attn\.(?:o_proj|g_proj)$
+        require:
+          original_disposition: ignored
+          checkpoint_dtypes:
+          - bfloat16
+        weights:
+          source:
+            format: native
+            dtypes:
+            - bfloat16
+          target:
+            format: fp8
+            dtype: float8_e4m3fn
+            strategy: channel
+          loading:
+            mode: transform
+            stage: process_weights_after_loading
+        input_activations:
+          num_bits: 8
+          type: float
+          strategy: token
+          dynamic: true
+        output_activations: null
+        iluvatar:
+          method: IluFp8PerChannelOnlineLinearMethod
+          gemm_format: TN
+          shape_mismatch_policy: fallback_original
+      step5_final_bf16_moe_to_ix30_fp4:
+        priority: 110
+        targets:
+        - re:^model\.layers\.(?:88|89|90)\.moe\.experts$
+        require:
+          original_disposition: ignored
+          checkpoint_dtypes:
+          - bfloat16
+        weights:
+          source:
+            format: native
+            dtypes:
+            - bfloat16
+          target:
+            format: ix30-fp4
+            dtype: uint8
+            strategy: group
+            group_size: 256
+            scale_format: running_acc
+          loading:
+            mode: transform
+            stage: weight_load
+        input_activations:
+          num_bits: 8
+          type: float
+          strategy: token
+          dynamic: true
+        output_activations: null
+        iluvatar:
+          method: IluFp16ToFp4BatchedMoEMethod
+          converter_backend: auto
+          max_pending_shards: 8

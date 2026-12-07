@@ -28,8 +28,8 @@ from vllm_iluvatar import envs
 from .compact_ragged import compact_all_gather, compact_gather_beneficial
 
 
-def _as_gather_bytes(t: torch.Tensor) -> tuple[torch.Tensor, torch.dtype | None]:
-    """Reinterpret an fp8 payload as raw bytes for a movement-only collective."""
+def _as_transport_bytes(t: torch.Tensor) -> tuple[torch.Tensor, torch.dtype | None]:
+    """Move FP8 payload bits using a dtype understood by the transport."""
     dtype = t.dtype
     if dtype.is_floating_point and dtype.itemsize == 1:
         return t.contiguous().view(torch.uint8), dtype
@@ -116,7 +116,7 @@ class IluCommunicator(CudaCommunicator):
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             dim += input_.dim()
-        input_, restore_dtype = _as_gather_bytes(input_)
+        input_, restore_dtype = _as_transport_bytes(input_)
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         output_tensor = torch.empty(
@@ -199,7 +199,7 @@ class IluCommunicator(CudaCommunicator):
         if sizes is None:
 
             def _all_gather_dev(inp: torch.Tensor) -> torch.Tensor:
-                inp_c, restore_dtype = _as_gather_bytes(inp.contiguous())
+                inp_c, restore_dtype = _as_transport_bytes(inp.contiguous())
                 input_size = inp_c.size()
                 output_size = (input_size[0] * world_size,) + tuple(input_size[1:])
                 output_tensor = torch.empty(
@@ -228,7 +228,7 @@ class IluCommunicator(CudaCommunicator):
         max_size = max(sizes)
 
         def _all_gatherv_dev(inp: torch.Tensor) -> torch.Tensor:
-            inp_c, restore_dtype = _as_gather_bytes(inp.contiguous())
+            inp_c, restore_dtype = _as_transport_bytes(inp.contiguous())
             s_self = sizes[comm.rank_in_group]
             assert inp_c.shape[0] == s_self, f"{inp_c.shape[0]} != {s_self}"
             rest = tuple(inp_c.shape[1:])
@@ -370,6 +370,8 @@ class IluCommunicator(CudaCommunicator):
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
 
+        # PP metadata carries shape and dtype, not the sender's strides.
+        tensor, _ = _as_transport_bytes(tensor.contiguous())
         if self.use_vllm_comm:
             ixfd.send(tensor, self.ranks[dst], self.ixfd_group)
         else:
@@ -378,15 +380,27 @@ class IluCommunicator(CudaCommunicator):
     def recv(
         self, size: torch.Size, dtype: torch.dtype, src: int | None = None
     ) -> torch.Tensor:
+        tensor = torch.empty(size, dtype=dtype, device=self.device)
+        self.recv_into(tensor, src)
+        return tensor
+
+    def recv_into(self, tensor: torch.Tensor, src: int | None = None) -> None:
+        """Receive into an existing PP buffer using the selected backend."""
         if src is None:
             src = (self.rank_in_group - 1) % self.world_size
 
-        tensor = torch.empty(size, dtype=dtype, device=self.device)
+        target = (
+            tensor
+            if tensor.is_contiguous()
+            else torch.empty_like(tensor, memory_format=torch.contiguous_format)
+        )
+        payload, _ = _as_transport_bytes(target)
         if self.use_vllm_comm:
-            ixfd.recv(tensor, self.ranks[src], self.ixfd_group)
+            ixfd.recv(payload, self.ranks[src], self.ixfd_group)
         else:
-            torch.distributed.recv(tensor, self.ranks[src], self.device_group)
-        return tensor
+            torch.distributed.recv(payload, self.ranks[src], self.device_group)
+        if target is not tensor:
+            tensor.copy_(target)
 
     def batch_isend_irecv(self, p2p_ops: list) -> None:
         # Elastic EP scale-up transfers weights to standby workers via p2p.

@@ -229,7 +229,7 @@ class TransferStatusChecker:
             and payload.pp_layer_end == self.pp_layer_end
         )
 
-    def update(self, payload: NotifyPayload, logger) -> None:
+    def update(self, payload: NotifyPayload, logger) -> bool:
         if not (
             self.tp_start <= payload.src_tp < self.tp_end
             and self.pp_start <= payload.src_pp < self.pp_end
@@ -247,7 +247,7 @@ class TransferStatusChecker:
                 self.pp_layer_end,
                 payload,
             )
-            return
+            return False
         tp_index = payload.src_tp - self.tp_start
         cell = (tp_index, payload.src_pp - self.pp_start)
         declared = int(self.declared[cell])
@@ -261,11 +261,11 @@ class TransferStatusChecker:
                 declared,
                 payload.count,
             )
-            return
+            return False
         key = (tp_index, payload.pp_layer - self.pp_layer_start)
         if self.received[key]:
             logger.error("recv a double kv write: %s", payload)
-            return
+            return False
         if self.received_per_cell[cell] >= payload.count:
             logger.error(
                 "recv more notifications than declared for source tp %s pp %s: %s",
@@ -273,10 +273,11 @@ class TransferStatusChecker:
                 payload.src_pp,
                 payload,
             )
-            return
+            return False
         self.received[key] = True
         self.received_per_cell[cell] += 1
         logger.debug("notify accepted: %s", payload)
+        return True
 
     def is_done(self) -> bool:
         return bool(

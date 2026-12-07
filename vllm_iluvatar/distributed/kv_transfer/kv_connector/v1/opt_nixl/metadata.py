@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Metadata dataclasses and helpers for the NIXL connector."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.logger import init_logger
 
@@ -22,6 +23,8 @@ ReqId = str
 PUT_NODE_META_MSG = b"put_node_meta_msg"
 GET_NODE_META_MSG = b"get_node_meta_msg"
 GET_META_MSG = b"get_meta_msg"
+QUEUED_RECEIVE_MSG = "queued_receive"
+CANCEL_RECEIVE_MSG = "cancel_receive"
 DISCONNECT_MSG = msgspec.msgpack.encode(("disconnect", "test-id"))[
     : msgspec.msgpack.encode(("disconnect", "test-id")).index(b"d") + len("disconnect")
 ]
@@ -83,8 +86,10 @@ def parse_disconnect_payload(payload: object) -> tuple[str, int]:
 #  16: delimiter-safe request generations for native completion notifications
 #  17: explicit main KV format tags in envelope and agent metadata;
 #      compressed peers require matching tags and compatibility hashes
+#  18: queued decoder receive renewals and producer expiry notifications
+#  19: active receive cancellation and per-writer drain acknowledgement
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 19
 
 
 class TransferIntent(str, Enum):
@@ -100,6 +105,21 @@ class TransferNotificationStatus(str, Enum):
 
     SUCCESS = "success"
     FAILED = "failed"
+    EXPIRED = "expired"
+    DRAINED = "drained"
+
+
+@dataclass(frozen=True)
+class IluNixlReceiveWorkerMetadata(KVConnectorWorkerMetadata):
+    """Receive cancellation requests that must reach the scheduler before completion."""
+
+    cancellations: set[ReqId]
+
+    def aggregate(
+        self, other: KVConnectorWorkerMetadata
+    ) -> "IluNixlReceiveWorkerMetadata":
+        assert isinstance(other, IluNixlReceiveWorkerMetadata)
+        return IluNixlReceiveWorkerMetadata(self.cancellations | other.cancellations)
 
 
 @dataclass
@@ -141,6 +161,12 @@ class NixlAgentMetadata:
     tp_rank: int
     # Engine-wide setting, including ranks with no registered main KV views.
     main_kv_format: str = "none"
+    # Advertised only for Mamba views. None/align exchange one running state;
+    # their token widths are allocation policies, not transferred token axes.
+    layer_mamba_cache_modes: dict[str, str] = field(default_factory=dict)
+    # Supports translating full-attention manager blocks into common kernel
+    # transfer units. Older peers remain valid for identical block geometry.
+    supports_attention_subblocks: bool = False
 
 
 @dataclass
@@ -256,6 +282,7 @@ class ReqMeta:
     engine_id: str = None
     need_permute_after_recv: bool = False
     prompt_token_len: int = -1
+    transfer_id: str | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):

@@ -39,6 +39,8 @@ class RegionPair:
     # follow D's start offset, or the tail when D sent none.
     # Mamba state is a fixed set of blocks read from the head.
     tail_aligned: bool
+    local_units: int = 1
+    remote_units: int = 1
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,8 @@ class XferRegionGroup:
     # [regions, 1] first descriptor id of each region in the dlist.
     local_offsets: np.ndarray = field(repr=False)
     remote_offsets: np.ndarray = field(repr=False)
+    local_units: int = 1
+    remote_units: int = 1
 
     @property
     def num_regions(self) -> int:
@@ -72,6 +76,10 @@ class XferRegionGroup:
 
         local_ids = local_block_ids[self.local_group_id]
         remote_ids = remote_block_ids[self.remote_group_id]
+        if self.local_units != 1 or self.remote_units != 1:
+            return self._subblock_descriptor_ids(
+                local_ids, remote_ids, remote_block_starts
+            )
         num_local = local_ids.shape[1]
         num_remote = remote_ids.shape[1]
         if num_local == 0 or num_remote == 0:
@@ -104,6 +112,50 @@ class XferRegionGroup:
         return (
             (self.local_offsets + local_ids).reshape(-1),
             (self.remote_offsets + remote_ids).reshape(-1),
+        )
+
+    def _subblock_descriptor_ids(self, local_ids, remote_ids, remote_starts):
+        """Expand dense attention pages to kernel tiles without changing ownership.
+
+        Receiver starts are measured in receiver manager blocks. Descriptor
+        lists use common kernel tiles instead; only the final receiver page
+        may extend past the sender's allocated tail.
+        """
+        if not self.tail_aligned or min(self.local_units, self.remote_units) <= 0:
+            raise ValueError("attention subblocks require positive token-range units")
+        if not local_ids.size or not remote_ids.size:
+            return None
+        if remote_starts is None or remote_starts[self.remote_group_id] < 0:
+            raise ValueError(
+                "attention subblocks require an explicit receiver block start"
+            )
+
+        def expand(ids, units):
+            if np.any(ids < 0):
+                raise ValueError("negative attention manager block ID")
+            return (
+                ids.astype(np.int64).reshape(-1, 1) * units
+                + np.arange(units, dtype=np.int64)
+            ).reshape(1, -1)
+
+        local = expand(local_ids, self.local_units)
+        remote = expand(remote_ids, self.remote_units)
+        start = remote_starts[self.remote_group_id] * self.remote_units
+        available = local.shape[1] - start
+        count = min(available, remote.shape[1])
+        # A final partial receiver page can contain unused kernel tiles. Never
+        # copy beyond the sender's allocated tail, or silently truncate a page.
+        if count <= 0 or remote.shape[1] - count >= self.remote_units:
+            raise ValueError("attention receiver range exceeds the sender's blocks")
+        local = local[:, start : start + count]
+        remote = remote[:, :count]
+        if np.any(local // self.local_units == 0) or np.any(
+            remote // self.remote_units == 0
+        ):
+            raise ValueError("attention transfer must not access a null manager block")
+        return (
+            (self.local_offsets + local).reshape(-1),
+            (self.remote_offsets + remote).reshape(-1),
         )
 
 
@@ -156,11 +208,18 @@ def build_xfer_plan(pairs: list[RegionPair]) -> XferPlan:
     remote_offsets = _exclusive_cumsum([region.num_blocks for region in remote_regions])
 
     def group(selected: Iterable[RegionPair]) -> tuple[XferRegionGroup, ...]:
-        buckets: dict[tuple[int, int, bool], list[int]] = {}
+        buckets: dict[tuple[int, int, bool, int, int], list[int]] = {}
         for pair in selected:
             region = index_of[(pair.local, pair.remote)]
             bucket = buckets.setdefault(
-                (pair.local_group_id, pair.remote_group_id, pair.tail_aligned), []
+                (
+                    pair.local_group_id,
+                    pair.remote_group_id,
+                    pair.tail_aligned,
+                    pair.local_units,
+                    pair.remote_units,
+                ),
+                [],
             )
             if region not in bucket:
                 bucket.append(region)
@@ -171,10 +230,16 @@ def build_xfer_plan(pairs: list[RegionPair]) -> XferPlan:
                 tail_aligned=tail_aligned,
                 local_offsets=local_offsets[regions].reshape(-1, 1),
                 remote_offsets=remote_offsets[regions].reshape(-1, 1),
+                local_units=local_units,
+                remote_units=remote_units,
             )
-            for (local_group_id, remote_group_id, tail_aligned), regions in (
-                buckets.items()
-            )
+            for (
+                local_group_id,
+                remote_group_id,
+                tail_aligned,
+                local_units,
+                remote_units,
+            ), regions in (buckets.items())
         )
 
     by_layer: dict[int, list[RegionPair]] = {}

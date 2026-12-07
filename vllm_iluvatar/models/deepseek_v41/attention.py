@@ -725,12 +725,18 @@ class IluDeepseekV41Indexer(nn.Module):
         positions: torch.Tensor,
         rotary_emb,
         qr_scale: torch.Tensor | None = None,
+        *,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Publish this layer's index keys, then prepare the index query.
 
         Returns the prepared query, its scale (none in this layout) and the
         per-head weights, or three Nones when the short-context bypass filled
         the top-k outright and there is nothing to score.
+
+        ``cache_only`` is the PD producer terminal path: only the indexer K
+        cache is transferred, so skip top-k fill and index-Q prep. Decode
+        rebuilds selections during replay.
         """
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
@@ -741,6 +747,8 @@ class IluDeepseekV41Indexer(nn.Module):
             ):
                 if self.owns_k:
                     self._produce_k(latent, positions, rotary_emb)
+                if cache_only:
+                    return None, None, None
                 assert self.topk_indices_buffer is not None
                 topk_lens = getattr(self, "topk_lens_buffer", None)
                 assert topk_lens is not None
@@ -761,6 +769,9 @@ class IluDeepseekV41Indexer(nn.Module):
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(latent, positions, rotary_emb)
+
+        if cache_only:
+            return None, None, None
 
         # fused_wqb_rope_fp8 supports both BF16 and FP8 per-channel weights.
         wq_b_w = self.wq_b.weight
@@ -1972,6 +1983,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 indexer_weights,
                 positions,
                 self.indexer_rotary_emb,
+                cache_only=cache_only,
             )
 
         # Caches for this layer are written. The producer counts one call per

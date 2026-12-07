@@ -533,6 +533,9 @@ class Step5MoE(nn.Module, IluFusedMoEEP):
             config.moe_num_experts,
             out_dtype=torch.float32,
             params_dtype=torch.float32,
+            compact_weights=(vllm_config.additional_config or {}).get(
+                "step5_compact_router_weights", False
+            ),
             prefix=f"{prefix}.gate",
         )
         self.router_bias = nn.Parameter(
@@ -973,9 +976,20 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             raise ValueError(
                 f"Step5 checkpoint parameters not loaded: {sorted(missing)}"
             )
+        compacted_bytes = 0
         for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
             if layer.use_moe:
-                layer.moe.gate.prepare_native_weights()
+                gate = layer.moe.gate
+                gate.prepare_native_weights()
+                if gate._router_weight_compacted:
+                    compacted_bytes += gate.weight.numel() * 4
+        if compacted_bytes:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info(
+                "Step5 router weights released %d bytes of duplicate FP32 storage",
+                compacted_bytes,
+            )
         exempt = set(exemptions)
         cpu_parameters = [
             name

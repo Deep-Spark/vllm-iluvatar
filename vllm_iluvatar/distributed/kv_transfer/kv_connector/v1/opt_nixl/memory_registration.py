@@ -7,9 +7,9 @@ Every KV view is registered the same way, whatever its layout:
 * payload: the bytes of one scheduler block that are actually transferred,
   at the first block's ``view offset`` relative to the allocation base.
 
-Layer-outer views may start beyond one block stride. The offset plus every
-block stride and segment length must remain within the registered allocation;
-the segment must also remain inside its own block at that offset.
+Layer-outer views may start at any byte offset in the allocation: preceding
+layers can have different page sizes. Payloads must fit in one view-relative
+block, and the last block must remain within the registered allocation.
 
 All three are read off the view itself and cross-checked against what vLLM
 declared: ``KVCacheConfig`` for a layer placed in a shared per-block slab
@@ -93,11 +93,14 @@ class TensorRegistration:
                 raise ValueError(
                     f"{layer_name}: invalid payload segment ({offset}, {length})"
                 )
-            if offset % self.block_stride + length > self.block_stride:
-                raise ValueError(
-                    f"{layer_name}: payload segment ({offset}, {length}) exceeds "
-                    f"block stride {self.block_stride}"
-                )
+        origin = min(offset for offset, _ in self.payload_segments)
+        if (
+            max(offset + length for offset, length in self.payload_segments) - origin
+            > self.block_stride
+        ):
+            raise ValueError(
+                f"{layer_name}: payload span exceeds block stride {self.block_stride}"
+            )
 
         max_end = self.descriptor_span
         if max_end > self.registration_nbytes:
@@ -303,10 +306,10 @@ class MemoryRegistrationPlanner:
                 f"itemsize={tensor.element_size()}, num_blocks={num_blocks})"
             )
 
-        for offset, length in payload_segments:
-            if offset % block_stride + length > block_stride:
-                raise ValueError(f"{layer_name}: payload crosses a block boundary")
+        origin = min(offset for offset, _ in payload_segments)
         payload_end = max(offset + length for offset, length in payload_segments)
+        if payload_end - origin > block_stride:
+            raise ValueError(f"{layer_name}: payload crosses a view block boundary")
         descriptor_end = (num_blocks - 1) * block_stride + payload_end
         if descriptor_end > tensor.untyped_storage().nbytes():
             raise ValueError(

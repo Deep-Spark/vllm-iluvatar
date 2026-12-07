@@ -2,6 +2,7 @@ from inspect import signature
 
 import pytest
 import torch
+from conftest import requires_cuda
 from torch import nn
 
 from vllm_iluvatar.models.deepseek_v41 import engram as engram_mod
@@ -142,3 +143,66 @@ def test_engram_sqrsum_apply_dispatch(tokens, expect_sqrsum, monkeypatch):
     assert (sqrsum is not None) is expect_sqrsum
     assert ("fallback" not in calls) is expect_sqrsum
     assert torch.all(out == (1 if expect_sqrsum else 2))
+
+
+def test_materialize_hc_fn_io_keeps_the_same_storage():
+    layer = object.__new__(IluDeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer._hc_fn_io_cache = {}
+    layer.hc_attn_fn = nn.Parameter(
+        torch.arange(24, dtype=torch.float32).reshape(2, 12)
+    )
+    layer.hc_ffn_fn = nn.Parameter(
+        torch.arange(24, dtype=torch.float32).reshape(2, 12) + 1
+    )
+    layer.materialize_hc_fn_io(torch.bfloat16, layer.hc_attn_fn.device)
+    attn = layer._hc_fn_io_cache["attn"]
+    ffn = layer._hc_fn_io_cache["ffn"]
+    assert attn.dtype is torch.bfloat16 and ffn.dtype is torch.bfloat16
+    assert attn.shape == (2, 12) and ffn.shape == (2, 12)
+    attn_ptr = attn.data_ptr()
+    ffn_ptr = ffn.data_ptr()
+    with torch.no_grad():
+        layer.hc_attn_fn.add_(4)
+        layer.hc_ffn_fn.add_(8)
+    layer.materialize_hc_fn_io(torch.bfloat16, layer.hc_attn_fn.device)
+    assert layer._hc_fn_io_cache["attn"].data_ptr() == attn_ptr
+    assert layer._hc_fn_io_cache["ffn"].data_ptr() == ffn_ptr
+    torch.testing.assert_close(attn, layer.hc_attn_fn.detach().bfloat16())
+    torch.testing.assert_close(ffn, layer.hc_ffn_fn.detach().bfloat16())
+
+
+@requires_cuda
+def test_offloaded_hc_uses_each_forward_weight(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.offloader.uva import UVAOffloader
+
+    from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41Model
+
+    layer = object.__new__(IluDeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer._hc_fn_io_cache = {}
+    layer.hc_attn_fn = nn.Parameter(torch.zeros(2, 12, device="cuda"))
+    layer.hc_ffn_fn = nn.Parameter(torch.ones(2, 12, device="cuda"))
+    layer.hc_mult = layer.hc_sinkhorn_iters = 1
+    layer.rms_norm_eps = layer.hc_eps = layer.hc_post_alpha = 1e-5
+    x = torch.ones(2, 12, device="cuda", dtype=torch.bfloat16)
+    layer.forward = lambda x: layer._hc_pre_mixes(x, "attn", layer.hc_attn_fn, x, x, x)
+    offloader = UVAOffloader(1 << 20, {"hc_attn_fn"})
+    monkeypatch.setattr(offloader, "uva_offloading", False)
+    offloader.wrap_modules(iter([layer]))
+    assert layer.hc_attn_fn.device.type == "cpu"
+    model = SimpleNamespace(layers=[layer], dtype=x.dtype, topk_indices_buffer=x)
+    IluDeepseekV41Model.materialize_hc_fn_io(model)
+
+    def check(x, fn, *args, hc_fn_io, **kwargs):
+        assert hc_fn_io.device == x.device
+        torch.testing.assert_close(hc_fn_io, fn.to(x.dtype))
+        return (x, x, x, x, None, None)
+
+    monkeypatch.setattr(mhc, "hc_pre_mixes", check)
+    for value in (1, 2):
+        layer.hc_attn_fn.data.fill_(value)
+        layer(x)
+        assert set(layer._hc_fn_io_cache) == {"ffn"}

@@ -54,6 +54,7 @@ def config():
             max_model_len=1048576, original_max_model_len=1048576
         ),
         speculative_config=None,
+        kv_transfer_config=None,
         num_prefill_lookahead_tokens=1,
         max_in_flight_tokens=1024,
     )
@@ -219,7 +220,8 @@ def test_role_workspace_fits_real_v2_1m_groups_and_meta_allocation(
 ):
     cfg = config()
     cfg.kv_transfer_config = SimpleNamespace(
-        kv_role="kv_producer" if producer else "kv_consumer"
+        kv_role="kv_producer" if producer else "kv_consumer",
+        kv_connector="OptNixlConnector",
     )
     cfg.max_in_flight_tokens = 8192 if producer else 4096
     cfg.scheduler_config.max_num_batched_tokens = 2048

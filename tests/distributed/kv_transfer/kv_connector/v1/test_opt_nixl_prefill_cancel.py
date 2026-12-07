@@ -24,11 +24,14 @@ def test_prefill_cancel_releases_blocks_without_a_worker_send(submitted):
     scheduler.transfer_slices = (None,)
     scheduler._has_mamba = False
     scheduler._force_rank_wise_sends = True
+    scheduler.prefer_layer_wise = False
+    scheduler._aligned_mamba_block_sizes = {}
     scheduler._kv_lease_duration = 30
     scheduler._reqs_to_send = {}
     scheduler._reqs_blocks = {}
     scheduler._reqs_to_send_time_record = {}
     scheduler._pending_worker_sends = set()
+    scheduler._pending_worker_receives = {}
     scheduler._sends_completed_early = set()
     scheduler._sends_awaiting_release = set()
 

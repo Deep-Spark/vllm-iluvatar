@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only tests for the Iluvatar isend/irecv_tensor_dict PP patch.
 
-Verifies that on ivcore30 the patch replaces isend→send and irecv→recv
-(blocking), while on ivcore11 the community async path is preserved.
+Verifies that ivcore30 uses the selected GPU communicator and Gloo CPU
+payloads, while ivcore11 preserves the community async path.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ class FakeGroupCoordinator:
         self.device_group = "device_group"
         self.cpu_group = "cpu_group"
         self.use_cpu_custom_send_recv = False
-        self.device_communicator = None
+        self.device_communicator = MagicMock()
         self.calls: list[dict] = []
 
     def send_object(self, obj, dst):
@@ -123,7 +123,9 @@ def torch_mock():
     mock_torch.distributed.irecv = _irecv
     mock_torch.distributed.is_initialized.return_value = True
     mock_torch.cuda.current_stream.return_value = MagicMock()
-    mock_torch.empty = lambda size, dtype, device: FakeTensor(numel_val=size[0])
+    mock_torch.empty = lambda size, dtype, device: FakeTensor(
+        numel_val=size[0], is_cpu=device == "cpu"
+    )
     mock_torch.Tensor = FakeTensor
 
     mock_torch._call_log = call_log
@@ -183,7 +185,7 @@ def _bind_globals(torch_mock):
 
 class TestIsendTensorDict:
     def test_ivcore30_uses_blocking_send(self, _set_ivcore30, torch_mock):
-        """On ivcore30, isend_tensor_dict must call torch.distributed.send."""
+        """GPU payloads must not initialize a separate torch NCCL backend."""
         gc = FakeGroupCoordinator(world_size=2, rank=0)
         td = {"hidden": FakeTensor(4)}
 
@@ -193,9 +195,8 @@ class TestIsendTensorDict:
         wrapped = impl._make_isend_tensor_dict(orig_isend)
         handles = wrapped(gc, td)
 
-        assert torch_mock._call_log == ["send"], (
-            f"Expected blocking send, got {torch_mock._call_log}"
-        )
+        gc.device_communicator.send.assert_called_once_with(td["hidden"], 1)
+        assert torch_mock._call_log == []
         assert handles == [], "ivcore30 should return empty handles"
 
     def test_ivcore11_uses_async_isend(self, _set_ivcore11, torch_mock):
@@ -258,7 +259,7 @@ class TestIsendTensorDict:
 
 class TestIrecvTensorDict:
     def test_ivcore30_uses_blocking_recv(self, _set_ivcore30, torch_mock):
-        """On ivcore30, irecv_tensor_dict must call torch.distributed.recv."""
+        """GPU receives use the selected backend and the allocated buffer."""
         gc = FakeGroupCoordinator(world_size=2, rank=1)
 
         orig_irecv = lambda self, *a, **kw: (_ for _ in ()).throw(
@@ -267,9 +268,10 @@ class TestIrecvTensorDict:
         wrapped = impl._make_irecv_tensor_dict(orig_irecv)
         tensor_dict, handles, postprocess = wrapped(gc)
 
-        assert torch_mock._call_log == ["recv"], (
-            f"Expected blocking recv, got {torch_mock._call_log}"
+        gc.device_communicator.recv_into.assert_called_once_with(
+            tensor_dict["hidden"], 0
         )
+        assert torch_mock._call_log == []
         assert handles == [], "ivcore30 should return empty handles"
         assert "hidden" in tensor_dict
 
@@ -391,7 +393,8 @@ class TestUpperLayerCompat:
         for h in handles:
             h.wait()  # empty list → no-op, should not raise
 
-        assert torch_mock._call_log == ["send"]
+        gc.device_communicator.send.assert_called_once_with(td["hidden"], 1)
+        assert torch_mock._call_log == []
 
     def test_pp_send_work_compat(self, _set_ivcore30, torch_mock):
         """gpu_worker stores isend handles in _pp_send_work; next iteration
@@ -437,6 +440,35 @@ class TestUpperLayerCompat:
         assert len(postprocess) == 1, (
             "postprocess callback for all_gather should still be collected"
         )
+        gc.device_communicator.recv_into.assert_called_once_with(
+            tensor_dict["hidden"], 0
+        )
+        assert torch_mock._call_log == []
+        slice_tensor = tensor_dict["hidden"]
+        postprocess[0]()
+        mock_ag_group.all_gather.assert_called_once_with(slice_tensor, dim=0)
+
+
+def test_cpu_payloads_stay_on_gloo(_set_ivcore30, torch_mock):
+    gc = FakeGroupCoordinator(world_size=2, rank=0)
+    tensor = FakeTensor(4, is_cpu=True)
+    impl._ilu_isend_tensor_dict_sync(gc, {"cpu": tensor}, dst=1)
+    gc.recv_object = lambda src: [("cpu", TensorMetadata("cpu", "float32", (4,)))]
+    tensors, handles, postprocess = impl._ilu_irecv_tensor_dict_sync(gc, src=1)
+    assert tensors["cpu"].is_cpu
+    assert handles == postprocess == []
+    assert torch_mock._call_log == ["send", "recv"]
+    gc.device_communicator.send.assert_not_called()
+    gc.device_communicator.recv_into.assert_not_called()
+
+
+def test_gpu_payloads_require_a_device_communicator(_set_ivcore30):
+    gc = FakeGroupCoordinator(world_size=2, rank=0)
+    gc.device_communicator = None
+    with pytest.raises(ValueError, match="No device communicator"):
+        impl._ilu_isend_tensor_dict_sync(gc, {"gpu": FakeTensor(4)})
+    with pytest.raises(ValueError, match="No device communicator"):
+        impl._ilu_irecv_tensor_dict_sync(gc)
 
 
 @pytest.mark.parametrize("compressed", [False, True])

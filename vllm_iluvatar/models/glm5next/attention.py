@@ -538,7 +538,14 @@ class IluGlm5NextTailCache(DeepseekV32IndexerCache):
         self._index_kpool = index_kpool
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
-        span = self._index_kpool + vllm_config.num_speculative_tokens
+        from .pd_state import state_storage_speculative_tokens
+
+        speculative_tokens = state_storage_speculative_tokens(
+            vllm_config,
+            "kpool_tail_speculative_tokens",
+            vllm_config.num_speculative_tokens,
+        )
+        span = self._index_kpool + speculative_tokens
         ring = self._index_kpool * next_power_of_2(cdiv(span, self._index_kpool))
         assert self.cache_config.block_size % ring == 0, (
             f"IluGlm5NextTailCache: cache_config.block_size "

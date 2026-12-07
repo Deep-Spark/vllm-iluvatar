@@ -159,6 +159,37 @@ class RuntimeContractTests(unittest.TestCase):
             self.assertEqual(contract.validate_step5_runtime(config), None)
             runtime.assert_not_called()
 
+    def test_pd_explicit_fp8_and_existing_auto_pass_target_and_draft_startup(self):
+        infer = SimpleNamespace(sparse_gqa_fp8=lambda: None)
+        functions = SimpleNamespace(
+            gemv_bf16_bf16_fp32=lambda: None,
+            per_channel_gemv_bf16_fp8_bf16=lambda: None,
+        )
+        registry = SimpleNamespace(resolve=lambda op, backend: backend)
+        for dtype in ("auto", "fp8", "fp8_e5m2"):
+            for draft in (False, True):
+                cfg = configuration()
+                cfg.cache_config.cache_dtype = dtype
+                with (
+                    self.subTest(dtype=dtype, draft=draft),
+                    patch.object(contract, "_cuda_arch", return_value="ivcore30"),
+                    patch.object(
+                        contract, "_native_requirements", return_value=([], set(), {})
+                    ),
+                    patch.object(
+                        contract,
+                        "_native_runtime",
+                        return_value=(functions, infer, infer, registry),
+                    ),
+                ):
+                    if dtype == "fp8_e5m2":
+                        with self.assertRaisesRegex(ValueError, "cache-dtype"):
+                            contract.validate_step5_runtime(cfg, draft=draft)
+                    else:
+                        self.assertIsNone(
+                            contract.validate_step5_runtime(cfg, draft=draft)
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

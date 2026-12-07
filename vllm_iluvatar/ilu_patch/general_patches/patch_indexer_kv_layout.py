@@ -1,9 +1,29 @@
-"""Wire paired indexer scale budgeting without changing upstream allocation."""
+"""Wire paired indexer scale budgeting without changing upstream allocation.
+
+Corresponds to: vllm/v1/core/kv_cache_utils.py and vllm/v1/engine/core.py
+Target: get_kv_cache_configs
+Baseline: vLLM 0.31.0, 341bf7d4d1244424c94296ce4fc5626ad14b827a
+Why: indexer scales share the physical KV memory budget.
+How: install cache policy hooks before wrapping the native planner.
+Scope: compact-indexer memory planning through the plugin registration layer.
+Remove: when upstream accounts for paired indexer scales.
+"""
 
 from functools import wraps
 
+from vllm_iluvatar.ilu_patch import general_patch as p
+
 
 def register() -> None:
+    from . import patch_kv_cache_policy
+
+    # Specialize the native planner before capturing it in the scale wrapper.
+    patch_kv_cache_policy.register()
+
+    p.register_once(__name__, _apply, detail="paired indexer scale budgeting")
+
+
+def _apply() -> None:
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.engine import core
 

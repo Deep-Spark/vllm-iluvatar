@@ -44,6 +44,8 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes
 )
 from vllm_iluvatar.v1.attention.backends.ilu_gdn_attn import IluGDNAttentionMetadata
 
+from .pd_state import state_storage_speculative_tokens
+
 logger = init_logger(f"vllm.{__name__}")
 
 
@@ -176,7 +178,7 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
             self.num_heads,
             self.head_dim,
             conv_kernel_size=self.conv_size,
-            num_spec=self.num_spec,
+            num_spec=self._conv_storage_tokens,
         )
 
     def __init__(
@@ -195,6 +197,13 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
         self.conv_size = config.linear_conv_kernel_dim
+        # MTP extends each channel's conv history. Heterogeneous-TP handoff
+        # needs equal history strides even when P has no speculative model.
+        # The prefill conv kernel updates kernel_width-1 entries using the
+        # allocated strides; the remaining entries are decode scratch space.
+        self._conv_storage_tokens = state_storage_speculative_tokens(
+            vllm_config, "mamba_conv_speculative_tokens", self.num_spec
+        )
         assert self.num_heads % self.tp_size == 0
         self.local_num_heads = divide(self.num_heads, self.tp_size)
 

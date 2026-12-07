@@ -367,3 +367,39 @@ def test_linear_fp8_gemm_min_m_env_reader(monkeypatch):
     assert reader() == 8
     monkeypatch.setenv(name, "0")
     assert reader() == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [({}, [2, 4, 6, 8]), ({"ilu_preserve_cudagraph_capture_sizes": True}, [2, 8])],
+)
+def test_speculative_decode_capture_sizes_respect_explicit_list(
+    monkeypatch, options, expected
+):
+    from vllm_iluvatar.ilu_util import malloc_tail_pad
+    from vllm_iluvatar.model_executor.layers.quantization.configs import native
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    monkeypatch.setattr(
+        malloc_tail_pad, "configure_malloc_tail_pad_preload", lambda: None
+    )
+    monkeypatch.setattr(native, "native_quant_config", lambda cfg: None)
+    monkeypatch.setattr(
+        IluPlatform.__bases__[0],
+        "check_and_update_config",
+        classmethod(lambda cls, cfg: None),
+    )
+    compilation = SimpleNamespace(
+        cudagraph_capture_sizes=[2, 8], max_cudagraph_capture_size=8
+    )
+    config = SimpleNamespace(
+        model_config=None,
+        kv_transfer_config=None,
+        additional_config=options,
+        compilation_config=compilation,
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=8),
+        uniform_decode_query_len=2,
+    )
+    IluPlatform.check_and_update_config(config)
+    assert compilation.cudagraph_capture_sizes == expected
+    assert compilation.max_cudagraph_capture_size == 8

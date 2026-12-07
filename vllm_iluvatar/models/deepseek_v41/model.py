@@ -391,6 +391,38 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.engram: IluEngram | None = None
         self._hc_fn_io_cache: dict[str, torch.Tensor] = {}
 
+    def materialize_hc_fn_io(self, dtype: torch.dtype, device: torch.device) -> None:
+        """Publish the kernel's dtype copy of ``hc_*_fn`` before profiling.
+
+        The copy is what ``ds4_mhc_pre`` reads. Building it on the first
+        forward puts it in the activation allocator, and the profile
+        teardown unmaps that address while this dict still holds it.
+        """
+        for name, param in (("attn", self.hc_attn_fn), ("ffn", self.hc_ffn_fn)):
+            if (
+                not isinstance(param, torch.Tensor)
+                or param.is_meta
+                or param.numel() == 0
+                or param.device != device
+                or getattr(param, "_vllm_is_uva_offloaded", False)
+            ):
+                # Offloaded weights become available on the execution device in
+                # forward. A persistent device copy would defeat their offload.
+                self._hc_fn_io_cache.pop(name, None)
+                continue
+            cached = self._hc_fn_io_cache.get(name)
+            if (
+                cached is not None
+                and cached.dtype == dtype
+                and cached.shape == param.shape
+                and cached.device == param.device
+            ):
+                # load_weights may refresh values without changing geometry.
+                # Keep graph-visible addresses while updating the dtype copy.
+                cached.copy_(param.detach())
+                continue
+            self._hc_fn_io_cache[name] = param.detach().to(dtype=dtype).contiguous()
+
     def _hc_pre_mixes(
         self,
         x: torch.Tensor,
@@ -412,9 +444,8 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         cached = self._hc_fn_io_cache.get(name)
-        if cached is None or cached.dtype != x.dtype:
+        if cached is None or cached.dtype != x.dtype or cached.device != x.device:
             cached = hc_fn.to(x.dtype).contiguous()
-            self._hc_fn_io_cache[name] = cached
         can_fold = norm is not None and sqrsum is not None and not want_int8
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
@@ -659,6 +690,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
         self.device = current_platform.device_type
+        self.dtype = vllm_config.model_config.dtype
         # V4.1 has no global MHC head and no MTP draft, so neither the
         # ``hc_head_*`` parameters nor the residual buffer the V4 parent
         # allocates for one exist here.
@@ -726,6 +758,12 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         # Flipped at the end of load_weights. The listener is up before that,
         # and it refuses a snapshot until this is set.
         self._weights_ready = False
+
+    def materialize_hc_fn_io(self) -> None:
+        for layer in self.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
+            layer.materialize_hc_fn_io(self.dtype, self.topk_indices_buffer.device)
 
     # ---- construction -----------------------------------------------------
 
@@ -1422,6 +1460,9 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         loaded = super().load_weights(text_weights())
         if getattr(self.model, "engram_layer_ids", None):
             self.model.load_engram_weights()
+        # Still inside the weight pool: the MHC kernel keeps this copy for
+        # every later forward, including the one after profile teardown.
+        self.model.materialize_hc_fn_io()
         self.model._weights_ready = True
         return loaded
 

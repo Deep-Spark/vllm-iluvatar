@@ -28,6 +28,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
 from .metadata import (
+    IluNixlReceiveWorkerMetadata,
     NixlConnectorMetadata,
 )
 from .scheduler import (
@@ -42,7 +43,7 @@ from .worker import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -119,13 +120,39 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_transfer_config = vllm_config.kv_transfer_config
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler: NixlConnectorScheduler | None = (
-                NixlConnectorScheduler(vllm_config, kv_cache_config, self.engine_id)
+            from vllm_iluvatar.models.step5.ilu_pd.configuration import is_step5_pd
+
+            scheduler_cls = NixlConnectorScheduler
+            if is_step5_pd(vllm_config):
+                from vllm_iluvatar.models.step5.ilu_pd.connector import (
+                    IluStep5ConsumerNixlScheduler,
+                    IluStep5ProducerNixlScheduler,
+                )
+
+                scheduler_cls = (
+                    IluStep5ConsumerNixlScheduler
+                    if self.kv_transfer_config.kv_role == "kv_consumer"
+                    else IluStep5ProducerNixlScheduler
+                )
+            self.connector_scheduler: NixlConnectorScheduler | None = scheduler_cls(
+                vllm_config, kv_cache_config, self.engine_id
             )
             self.connector_worker: NixlConnectorWorker | None = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
-            self.connector_worker = NixlConnectorWorker(
+            from vllm_iluvatar.models.step5.ilu_pd.configuration import is_step5_pd
+
+            worker_cls = NixlConnectorWorker
+            if (
+                is_step5_pd(vllm_config)
+                and self.kv_transfer_config.kv_role == "kv_producer"
+            ):
+                from vllm_iluvatar.models.step5.ilu_pd.connector import (
+                    IluStep5ProducerNixlWorker,
+                )
+
+                worker_cls = IluStep5ProducerNixlWorker
+            self.connector_worker = worker_cls(
                 vllm_config, kv_cache_config, self.engine_id
             )
         else:
@@ -188,6 +215,11 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
@@ -296,6 +328,11 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
 
+    def build_connector_worker_meta(self) -> IluNixlReceiveWorkerMetadata | None:
+        assert self.connector_worker is not None
+        cancellations = self.connector_worker.take_recv_cancellations()
+        return IluNixlReceiveWorkerMetadata(cancellations) if cancellations else None
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs that failed to load via NIXL."""
         assert self.connector_worker is not None
@@ -353,8 +390,9 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
     def wait_for_save(self):
-        """Direct VRAM NIXL writes complete asynchronously via get_finished()."""
-        pass
+        """Fence complete local writes; transfer completion remains asynchronous."""
+        assert self.connector_worker is not None
+        self.connector_worker.complete_model_forward()
 
     def has_pending_push_work(self) -> bool:
         if self.connector_scheduler is None:

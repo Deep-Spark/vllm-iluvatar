@@ -12,7 +12,6 @@ from collections.abc import Iterable
 
 import torch
 from torch import nn
-
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -99,9 +98,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if self.num_mtp_layers < 1:
             raise ValueError("Qwen4Exp MTP requires mtp_num_hidden_layers >= 1")
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size, self.hidden_size
-        )
+        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
         # Checkpoint rows are BF16 and the quant ignore matches ``mtp.*``.
         # Pass no quant config so a target regex cannot claim these projections.
         self.fc_embedding = ColumnParallelLinear(
@@ -171,7 +168,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
-        first_key = mtp_draft_layer_key(self.mtp_start_layer_idx, 0, self.num_mtp_layers)
+        first_key = mtp_draft_layer_key(
+            self.mtp_start_layer_idx, 0, self.num_mtp_layers
+        )
         mlp = self.layers[first_key].mlp
         self.is_fused_shared_expert_enabled = bool(
             getattr(mlp, "is_fused_shared_expert_enabled", False)

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from conftest import requires_corex30
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 
 import vllm_iluvatar.model_executor.layers.quantization.backends.fp4.nvfp4_moe as impl
@@ -82,6 +83,36 @@ def test_conversion_is_bounded_and_idempotent(monkeypatch, stage_on_cpu):
     assert ("w13_weight" in layer._buffers) is stage_on_cpu
     m.process_weights_after_loading(layer)
     assert len(calls) == 4
+
+
+@requires_corex30
+@pytest.mark.parametrize("selected", ["w13_weight", "w13_weight_scale"])
+def test_prefetch_restores_only_the_selected_converted_parameter(monkeypatch, selected):
+    from vllm.model_executor.model_loader.utils import device_loading_context
+    from vllm.model_executor.offloader import PrefetchOffloader
+
+    decoder = torch.nn.Module()
+    decoder.norm = torch.nn.Parameter(torch.ones(1, device="cuda"))
+    decoder.experts = weights()
+    offloader = PrefetchOffloader(
+        group_size=1, num_in_group=1, prefetch_step=1, offload_params={selected}
+    )
+    monkeypatch.setattr(impl, "get_offloader", lambda: offloader)
+    offloader.wrap_modules(iter([decoder]), prefix="model.layers")
+
+    with device_loading_context(decoder.experts, decoder.norm.device):
+        method(stage_on_cpu=True).process_weights_after_loading(decoder.experts)
+    params = dict(decoder.experts.named_parameters())
+    assert set(params) == {selected}
+    assert params[selected].device.type == "cpu"
+    expected = params[selected].detach().clone()
+    assert all(buf.is_cuda for buf in decoder.experts.buffers())
+
+    offloader.post_init()
+    torch.cuda.synchronize(decoder.norm.device)
+    restored = getattr(decoder.experts, selected)
+    assert restored.device == decoder.norm.device
+    torch.testing.assert_close(restored.cpu(), expected)
 
 
 @pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])

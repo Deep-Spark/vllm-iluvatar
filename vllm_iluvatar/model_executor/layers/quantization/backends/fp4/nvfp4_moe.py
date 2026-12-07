@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
+from vllm.model_executor.offloader import PrefetchOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
@@ -112,6 +113,24 @@ def _get_ilu_output_scale(layer: RoutedExperts) -> float:
     ``topk_weights``.
     """
     return getattr(layer, "_ilu_output_scale", 1.0)
+
+
+def _prefetched_parameters(layer: torch.nn.Module) -> set[str]:
+    """Find the exact checkpoint names owned by vLLM's prefetch buffer pool."""
+    offloader = get_offloader()
+    if isinstance(offloader, PrefetchOffloader):
+        for group in offloader.module_offloaders:
+            for path, module in group.module.named_modules():
+                if module is layer:
+                    prefix = path + "." if path else ""
+                    # The pin tracks selected parameters by qualified name on
+                    # the wrapped decoder layer, including scale-only filters.
+                    return {
+                        name
+                        for name, _ in layer.named_parameters(recurse=False)
+                        if prefix + name in group._param_offloaders
+                    }
+    return set()
 
 
 class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
@@ -310,6 +329,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             else torch.device("cuda", torch.cuda.current_device())
         )
 
+        prefetched = _prefetched_parameters(layer) if self.stage_on_cpu else set()
         for group, global_scale in globals_by_group.items():
             weight = getattr(layer, group + "_weight")
             scale = getattr(layer, group + "_weight_scale")
@@ -360,11 +380,16 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 )
             if not torch.isfinite(out_scale).all():
                 raise ValueError(f"Invalid or non-finite NVFP4 {group} weights")
-            # Host-staged checkpoint parameters are restored to CPU by vLLM's
-            # loader context; derived buffers must stay on the compute device.
-            publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
-            publish(layer, group + "_weight", out_weight)
-            publish(layer, group + "_weight_scale", out_scale)
+            for name, converted in (
+                (group + "_weight", out_weight),
+                (group + "_weight_scale", out_scale),
+            ):
+                if self.stage_on_cpu and name not in prefetched:
+                    publish_derived_weight(layer, name, converted)
+                else:
+                    # The loader restores selected Parameters to the host with
+                    # their converted shape before prefetch allocates its pool.
+                    replace_parameter(layer, name, converted)
 
         for name in _UNUSED_AFTER_CONVERSION:
             if name in layer._parameters:

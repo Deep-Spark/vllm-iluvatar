@@ -89,9 +89,10 @@ def apply_oot_registrations() -> None:
 
     _register_ops()
     _register_models()
-    from .reasoning import register_reasoning_parsers
+    from .reasoning import register_reasoning_parsers, register_step5_parsers
 
     register_reasoning_parsers()
+    register_step5_parsers()
     from .model_loader import register_model_loaders
 
     register_model_loaders()

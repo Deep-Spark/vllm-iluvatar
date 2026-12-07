@@ -191,6 +191,22 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         return max(int(self.ngram_size) - 1, 0)
 
 
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    """Official ``model_type=qwen4_moe_text``. Same constructor as the base.
+
+    AutoConfig refuses a registration whose class ``model_type`` differs from
+    the key, and vLLM's config loader assigns ``model_type`` on the registered
+    class. A subclass keeps that assignment off ``Qwen4ExpTextConfig``.
+    ``PretrainedConfig`` turns a subclass into a dataclass and replaces
+    ``__init__``; put the base constructor back so the Qwen4 checks still run.
+    """
+
+    model_type = "qwen4_moe_text"
+
+
+Qwen4MoeTextConfig.__init__ = Qwen4ExpTextConfig.__init__
+
+
 class Qwen4ExpConfig(PretrainedConfig):
     model_type = "qwen4_exp"
     sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
@@ -246,10 +262,32 @@ class Qwen4ExpConfig(PretrainedConfig):
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
 
 
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    """Official ``model_type=qwen4_moe``. Same object graph as ``Qwen4ExpConfig``.
+
+    Nested text uses :class:`Qwen4MoeTextConfig`. Vision stays
+    :class:`Qwen4ExpVisionConfig` and ``qwen4_moe_vision`` is not registered:
+    AutoConfig would otherwise claim the nested vision dict itself.
+    """
+
+    model_type = "qwen4_moe"
+    sub_configs: ClassVar[dict[str, type[PretrainedConfig]]] = {
+        "vision_config": Qwen4ExpVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+
+# Same reason as ``Qwen4MoeTextConfig``: keep ``Qwen4ExpConfig.__init__``,
+# which builds text/vision through ``sub_configs`` instead of leaving dicts.
+Qwen4MoeConfig.__init__ = Qwen4ExpConfig.__init__
+
+
 __all__ = [
     "Qwen4ExpConfig",
     "Qwen4ExpTextConfig",
     "Qwen4ExpVisionConfig",
+    "Qwen4MoeConfig",
+    "Qwen4MoeTextConfig",
 ]
 
 
@@ -277,8 +315,10 @@ def _register_configs() -> None:
     canonical one for ``model_type = "qwen4_exp"``.
 
     Quantized checkpoints are renamed at quant time to ``qwen4_exp`` /
-    ``qwen4_exp_text`` and ``Qwen4ExpForConditionalGeneration``. Official
-    BF16 names are not registered here.
+    ``qwen4_exp_text`` and ``Qwen4ExpForConditionalGeneration``. Official BF16
+    checkpoints keep ``qwen4_moe`` / ``qwen4_moe_text``; those keys resolve to
+    :class:`Qwen4MoeConfig` and :class:`Qwen4MoeTextConfig`, which are the
+    Qwen4Exp config classes with only ``model_type`` changed.
     """
     from transformers import AutoConfig
 
@@ -287,7 +327,12 @@ def _register_configs() -> None:
     # model type -- Qwen4ExpConfig.sub_configs is what reaches it. Official
     # checkpoints nest ``model_type: qwen4_moe_vision``; that key is also left
     # unregistered so AutoConfig cannot steal the dict from sub_configs.
-    for cls in (Qwen4ExpConfig, Qwen4ExpTextConfig):
+    for cls in (
+        Qwen4ExpConfig,
+        Qwen4ExpTextConfig,
+        Qwen4MoeConfig,
+        Qwen4MoeTextConfig,
+    ):
         AutoConfig.register(cls.model_type, cls, exist_ok=True)
 
     from vllm.transformers_utils import config as vllm_config_utils
@@ -295,6 +340,8 @@ def _register_configs() -> None:
     registry = vllm_config_utils._CONFIG_REGISTRY
     registry[Qwen4ExpConfig.model_type] = Qwen4ExpConfig
     registry[Qwen4ExpTextConfig.model_type] = Qwen4ExpTextConfig
+    registry[Qwen4MoeConfig.model_type] = Qwen4MoeConfig
+    registry[Qwen4MoeTextConfig.model_type] = Qwen4MoeTextConfig
 
 
 _register_configs()

@@ -35,6 +35,14 @@ logger = init_logger("vllm." + __name__)
 _MAX_FILE_BYTES = 1024 * 1024
 _CACHE_ATTR = "_ilu_runtime_quant_config_cache"
 _ABSENT = object()
+# These are the ivcore11 native BF16 factories. A payload that selects only
+# them is the native execution path, not an ivcore30 online conversion.
+_IVCORE11_NATIVE_RUNTIME_METHODS = frozenset(
+    {
+        "IluNativeToW8A8Int8OnlineLinearMethod",
+        "IluNativeToW4A8MoEMethod",
+    }
+)
 
 
 def _strict_keys(
@@ -654,6 +662,12 @@ def parse_ilu_runtime_quant_config(
     )
 
 
+def _native_ivcore11_payload(config: IluRuntimeQuantConfig) -> bool:
+    """True when every group is an ivcore11 native BF16 runtime method."""
+    methods = {group.method for group in config.config_groups}
+    return bool(methods) and methods <= _IVCORE11_NATIVE_RUNTIME_METHODS
+
+
 def _get_cached_config(
     base_quant_config: QuantizationConfig,
 ) -> IluRuntimeQuantConfig | None:
@@ -686,7 +700,7 @@ def _get_cached_config(
     resolved = parse_ilu_runtime_quant_config(
         raw, model_type=model_type, quant_method=quant_method
     )
-    if resolved.enabled:
+    if resolved.enabled and not _native_ivcore11_payload(resolved):
         require_ivcore30("additional_config.ilu_quant")
     setattr(base_quant_config, _CACHE_ATTR, resolved)
     return resolved

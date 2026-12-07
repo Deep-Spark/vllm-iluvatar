@@ -1251,6 +1251,12 @@ def register_model() -> None:
             architecture,
             f"{module}:{architecture}",
         )
+    # Official BF16 checkpoints keep this architecture name. It is the same
+    # class as the renamed qwen4_exp conditional-generation model.
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
+        f"{module}:Qwen4ExpForConditionalGeneration",
+    )
 
 
 __all__ = [

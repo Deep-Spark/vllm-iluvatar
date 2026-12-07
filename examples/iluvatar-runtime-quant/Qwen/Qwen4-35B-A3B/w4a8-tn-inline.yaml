@@ -1,0 +1,91 @@
+# Qwen/Qwen4-35B-A3B 加载时量化（官方 BF16，无 quantization_config）
+# 开源权重：https://modelscope.cn/models/Qwen/Qwen4-35B-A3B
+#
+# 该 checkpoint 没有 quantization_config，必须同时传 --quantization ilu_runtime：
+#
+#   vllm serve /path/to/Qwen4-35B-A3B \
+#     --quantization ilu_runtime \
+#     --config examples/iluvatar-runtime-quant/Qwen/Qwen4-35B-A3B/w4a8-tn-inline.yaml \
+#     --trust-remote-code
+#
+# 层选择只由下面的 targets 决定：
+# - 全注意力 qkv/o、shared expert gate/up/down：BF16 → per-channel INT8
+# - routed experts（主干和 MTP）：BF16 → W4A8 TN v2
+# - 线性注意力、indexer、PLE key/value、router、embedding、lm_head：不在 targets 里，保持 BF16
+#
+# TN v2 不是省略 moe.mode 的默认值。ivcore11 的 auto 仍是 ixinfer_w4a8_nn_v2。
+# 这份配置显式写 moe.mode=ixinfer_w4a8_tn_v2。
+# PLE n-gram 表走 ple.backend（这里写 int8；省略时 auto 同样是 int8），不经过 ilu_quant group。
+additional-config:
+  ilu_compute:
+    schema_version: 1
+    moe:
+      mode: ixinfer_w4a8_tn_v2
+    ple:
+      backend: int8
+  ilu_quant:
+    source: inline
+    schema_version: 1
+    enabled: true
+    applies_to:
+      model_types: [qwen4_moe_text, qwen4_exp_text]
+      quant_methods: [ilu_runtime]
+    ignore: []
+    config_groups:
+      qwen4_full_attn_and_shared_w8a8:
+        priority: 100
+        targets:
+          - 're:.*\.self_attn\.(?:qkv_proj|q_proj|k_proj|v_proj|o_proj)$'
+          - 're:.*\.mlp\.shared_expert\.(?:gate_up_proj|gate_proj|up_proj|down_proj)$'
+        require:
+          original_disposition: ignored
+          checkpoint_dtypes: [bfloat16]
+        weights:
+          source:
+            format: native
+            dtypes: [bfloat16]
+          target:
+            format: int8-channel
+            dtype: int8
+            strategy: channel
+          loading:
+            mode: transform
+            stage: process_weights_after_loading
+        input_activations:
+          num_bits: 8
+          type: int
+          strategy: token
+          dynamic: true
+        output_activations: null
+        iluvatar:
+          method: IluNativeToW8A8Int8OnlineLinearMethod
+          gemm_format: TN
+          mixed_strategy: CHANNEL
+          gemm_mode: PERF
+      qwen4_routed_experts_w4a8_tn:
+        priority: 90
+        targets:
+          - 're:.*\.mlp\.experts(?:\.routed_experts)?$'
+        require:
+          original_disposition: ignored
+          checkpoint_dtypes: [bfloat16]
+        weights:
+          source:
+            format: native
+            dtypes: [bfloat16]
+          target:
+            format: int4-packed-tn
+            dtype: int8
+            strategy: channel
+            pack_version: 2
+          loading:
+            mode: transform
+            stage: weight_load
+        input_activations:
+          num_bits: 8
+          type: int
+          strategy: token
+          dynamic: true
+        output_activations: null
+        iluvatar:
+          method: IluNativeToW4A8MoEMethod

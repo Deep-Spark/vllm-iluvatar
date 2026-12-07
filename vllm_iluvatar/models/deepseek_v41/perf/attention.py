@@ -555,6 +555,7 @@ class CQAttention(CQAttentionForward):
                 or extra_lens is not None
                 or rows > 256
                 or idx.shape[1] not in (128, 256)
+                or idx.stride(0) > 16383
             ):
                 return None
         else:

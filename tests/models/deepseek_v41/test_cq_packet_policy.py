@@ -220,3 +220,89 @@ def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
     out_panel = routed_expert.moe_grouped_w13(act13, sa13, layout, panels13, s13_swz)
     out_raw = routed_expert.moe_grouped_w13(act13, sa13, layout, w13_raw, s13_raw)
     assert torch.equal(out_panel, out_raw)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+def test_draft_packet_reenables_smex_fastpath_and_falls_back_on_16b_packet(monkeypatch):
+    """Verify C1: _draft_packet passes row_routes=None on 64B packet and header=False on 16B packet."""
+    from dsv41_kernels.ivcore30 import routed_expert
+
+    from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
+
+    method = re_mod.CQOnlineW4A8.__new__(re_mod.CQOnlineW4A8)
+    tokens, local_experts = 160, 8
+    w13 = routed_expert.pack_moe_w13_panels(
+        torch.zeros((local_experts, 5120, 2304), dtype=torch.int8, device="cuda"),
+        allow_any_experts=True,
+    )
+    w2 = routed_expert.pack_moe_w2(
+        torch.zeros((local_experts, 2304, 2560), dtype=torch.int8, device="cuda"),
+        allow_any_experts=True,
+    )
+    layer = SimpleNamespace(
+        local_num_experts=local_experts,
+        global_num_experts=128,
+        _eplb_meta=None,
+        w13_weight=w13,
+        w13_weight_scale=torch.ones((local_experts, 4608), device="cuda"),
+        w2_weight=w2,
+        w2_weight_scale=torch.ones((local_experts, 5120), device="cuda"),
+    )
+    real_prep = routed_expert.draft_moe_prepare_16_top3
+    recorded = []
+
+    def spy_prep(*args):
+        # args[10] is row_routes_ws, args[15] is use_packet_header
+        recorded.append((args[10], args[15]))
+        return real_prep(*args)
+
+    monkeypatch.setattr(routed_expert, "draft_moe_prepare_16_top3", spy_prep)
+
+    # 1) 64B-aligned standard packet -> header=True and row_routes_ws is None (unlocks SMEX fastpath!)
+    pkt_64 = torch.zeros((tokens, 5184), dtype=torch.int8, device="cuda")
+    pkt_64[:, 5120:5124].view(torch.float32).fill_(0.25)
+    footer_64 = pkt_64[:, 5124:5172].view(torch.float32)
+    out_64 = method._draft_packet(
+        layer, pkt_64, footer_64[:, :3], footer_64[:, 6:9].view(torch.int32), 0
+    )
+    assert out_64.shape == (tokens, 5120)
+    assert recorded[-1] == (None, True)
+
+    # 2) 16B-aligned-but-not-64B-aligned packet -> header=False fallback (no exception!)
+    slab = torch.zeros((tokens * 5184 + 16,), dtype=torch.int8, device="cuda")
+    pkt_16 = slab[16:].view(tokens, 5184)
+    assert pkt_16.data_ptr() % 16 == 0 and pkt_16.data_ptr() % 64 != 0
+    pkt_16[:, 5120:5124].view(torch.float32).fill_(0.25)
+    footer_16 = pkt_16[:, 5124:5172].view(torch.float32)
+    out_16 = method._draft_packet(
+        layer, pkt_16, footer_16[:, :3], footer_16[:, 6:9].view(torch.int32), 0
+    )
+    assert out_16.shape == (tokens, 5120)
+    assert recorded[-1] == (None, False)
+
+
+def test_joint_target_gate_shared_requires_64b_alignment_on_33_to_256(monkeypatch):
+    """Verify A2: _joint_gate_shared returns None instead of throwing when top_k=6, rows=64 and x is only 16B aligned."""
+    rows = 64
+    runner = moe.CQMoERunner.__new__(moe.CQMoERunner)
+    torch.nn.Module.__init__(runner)
+    layer = moe.CQSharedMLP.__new__(moe.CQSharedMLP)
+    torch.nn.Module.__init__(layer)
+    q = torch.empty(rows, 5120, dtype=torch.int8)
+    s = torch.ones(rows, 1)
+    gate = torch.empty(384, 5120, dtype=torch.bfloat16)
+    bias = torch.ones(384)
+    w13, c13 = object(), torch.ones(4608)
+    x_slab = torch.empty(rows * 5120 + 8, dtype=torch.bfloat16)
+    offset = 8 if (x_slab.data_ptr() + 16) % 64 != 0 else 16
+    x_16b = x_slab[offset : offset + rows * 5120].view(rows, 5120)
+    assert x_16b.data_ptr() % 16 == 0 and x_16b.data_ptr() % 64 != 0
+    layer._shared_w13_inputs = Mock(return_value=(q, s, w13, c13))
+    runner._shared_experts = SimpleNamespace(_layer=layer)
+    runner.router = SimpleNamespace(
+        top_k=6, e_score_correction_bias=bias, routed_scaling_factor=1.5
+    )
+    runner.gate = SimpleNamespace(weight=gate)
+    runner._ag_shared_overlap_enabled = False
+    monkeypatch.setattr(moe.router, "FULL_TARGET_GATE_SHARED_ROWS", (64,), raising=False)
+    assert runner._joint_gate_shared(x_16b, (q, s, x_16b.dtype), None, None) is None

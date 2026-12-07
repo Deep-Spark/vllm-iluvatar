@@ -367,6 +367,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             header = (
                 packet.is_contiguous()
                 and packet.stride() == (5184, 1)
+                and packet.data_ptr() % 64 == 0
                 and (
                     tokens == 1
                     or (ids.stride(0) == 5184 // 4 and weights.stride(0) == 5184 // 4)
@@ -387,7 +388,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 mapping,
                 packed_weights,
                 valid,
-                ids.new_empty(tokens * 6) if header else None,
+                None,
                 tokens,
                 5184,
                 start,

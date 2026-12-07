@@ -262,3 +262,65 @@ def test_window_dispatch_matches_public_topk_at_cutoff(monkeypatch):
     indexer._select_topk(scores, starts, ends, 512, out)
     assert calls == [True]
     torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+
+def test_indexer_fastpath_falls_back_on_unaligned_q_or_logits(monkeypatch):
+    """Verify A2: unaligned q (% 64 != 0) or logits (% 16 != 0) falls back cleanly without calling ivcore30."""
+    args = make_args(120, 65536, "cpu")
+
+    class FakeQuery:
+        is_cuda = True
+
+        def __init__(self, tensor, ptr):
+            self.tensor = tensor
+            self._ptr = ptr
+
+        def data_ptr(self):
+            return self._ptr
+
+        def __getattr__(self, name):
+            return getattr(self.tensor, name)
+
+    raw_q = args["q"]
+    raw_logits = torch.zeros((120, 65536), dtype=torch.bfloat16)
+    monkeypatch.setattr(indexer.sparse_indexer, "topk_slices", lambda m, n: 0)
+    monkeypatch.setattr(
+        indexer.sparse_indexer,
+        "candidate_mqa_topk_out",
+        lambda *a: (_ for _ in ()).throw(AssertionError("should not call candidate_mqa")),
+    )
+    monkeypatch.setattr(
+        indexer.sparse_indexer,
+        "dense_mqa_scores_out",
+        lambda *a: (_ for _ in ()).throw(AssertionError("should not call dense_mqa")),
+    )
+    fallback_calls = []
+    monkeypatch.setattr(
+        indexer, "_mqa_logits_for_candidates", lambda *a, **kw: raw_logits
+    )
+    monkeypatch.setattr(indexer, "_two_level_filter", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        indexer, "_select_topk", lambda *a: fallback_calls.append("cand_fb")
+    )
+    monkeypatch.setattr(
+        indexer,
+        "_indexer_logits_and_topk",
+        lambda **kw: fallback_calls.append("dense_fb"),
+    )
+
+    # 1) Candidate path with q misaligned (% 64 == 16) -> falls back
+    args_q16 = dict(args, q=FakeQuery(raw_q, 4096 + 16))
+    indexer.decode_score_and_select(**args_q16)
+    assert fallback_calls == ["cand_fb"]
+
+    # 2) Dense path (page=64, candidate_blocks=None) with logits misaligned (% 16 == 4) -> falls back
+    fallback_calls.clear()
+    args_dense = dict(
+        args,
+        q=FakeQuery(raw_q, 4096),
+        candidate_blocks=None,
+        kv_cache=FakeQuery(torch.zeros((1024, 64, 132), dtype=torch.uint8), 4096),
+        logits=FakeQuery(raw_logits, 4096 + 4),
+    )
+    indexer.decode_score_and_select(**args_dense)
+    assert fallback_calls == ["dense_fb"]

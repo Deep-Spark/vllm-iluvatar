@@ -194,6 +194,8 @@ class CQDecoderLayer(CQDecoderForward):
         fn = self._hc_fn_io_cache.get(name)
         if fn is None:
             fn = getattr(self, f"hc_{name}_fn").to(h.dtype).contiguous()
+            if fn.data_ptr() % 64 != 0:
+                fn = fn.clone()
             self._hc_fn_io_cache[name] = fn
         updated = torch.empty_like(residual)
         normed = torch.empty_like(h)

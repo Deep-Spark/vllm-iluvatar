@@ -281,21 +281,14 @@ def _ple_embedding_quant_kind(
 
 
 def _qwen4_ple_int8_at_load(quant_config: QuantizationConfig | None) -> bool:
-    """INT8 n-gram tables for Qwen4Exp's documented native and runtime configs.
+    """INT8 n-gram tables on the ivcore11 automatic native path.
 
-    ``IluNativeQuantConfig`` is the ivcore11 automatic path. A selective policy
-    passes ``--quantization ilu_runtime`` and lands on ``IluRuntimeQuantBaseConfig``.
-    Both read ``ple.backend`` through ``native_ple_backend`` (``auto`` is INT8).
-    Other quant configs keep the checkpoint table. Only Qwen4Exp constructs this
-    embedding, so another model's ``ilu_runtime`` config does not quantize PLE.
+    ``IluNativeQuantConfig`` reads ``ple.backend`` through ``native_ple_backend``
+    (``auto`` is INT8). That is what turns the official BF16 table into INT8
+    when no quantization flag is passed. Other quant configs keep the
+    checkpoint table. Only Qwen4Exp constructs this embedding.
     """
     if isinstance(quant_config, IluNativeQuantConfig):
-        return native_ple_backend() == "int8"
-    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.base_config import (
-        IluRuntimeQuantBaseConfig,
-    )
-
-    if isinstance(quant_config, IluRuntimeQuantBaseConfig):
         return native_ple_backend() == "int8"
     return False
 

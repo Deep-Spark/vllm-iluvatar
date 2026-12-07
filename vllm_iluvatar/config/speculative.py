@@ -137,6 +137,15 @@ def make_hf_config_override(
             from vllm_iluvatar.models.step5.config import Step5MTPConfig
 
             return Step5MTPConfig.from_target(hf_config)
+        # Official BF16 keeps model_type qwen4_moe / qwen4_moe_text. The
+        # community override only rewrites qwen4_exp*, so alias those names
+        # on this draft copy before that rewrite. The target config is a
+        # separate object and stays qwen4_moe.
+        model_type = getattr(hf_config, "model_type", None)
+        if model_type == "qwen4_moe":
+            hf_config.model_type = "qwen4_exp"
+        elif model_type == "qwen4_moe_text":
+            hf_config.model_type = "qwen4_exp_text"
         hf_config = orig(hf_config)
 
         ilu_mtp_arch = _ILU_MTP_ARCH_MAP.get(initial_architecture)

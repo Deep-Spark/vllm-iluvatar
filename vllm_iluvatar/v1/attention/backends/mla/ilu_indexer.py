@@ -186,7 +186,8 @@ class IluDeepseekV32IndexerBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
     ) -> list[int | MultipleOf]:
-        return [1 if current_platform.is_rocm() else 64]
+        # 128: GLM-5.3 kpool indexer (index_kpool=4 -> block % 128 == 0).
+        return [1 if current_platform.is_rocm() else 64, 128]
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:

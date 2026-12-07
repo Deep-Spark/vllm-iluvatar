@@ -80,6 +80,10 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
@@ -368,6 +372,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         topk_convert_cache: GlmDsaTopkConvertCache | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -396,6 +401,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
             topk_indices_buffer=topk_indices_buffer,
             topk_convert_cache=topk_convert_cache,
+            index_group_builder=index_group_builder,
         )
 
         is_moe_layer = (
@@ -534,6 +540,14 @@ class IluGlmMoeDsaModel(nn.Module):
             if envs.VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE
             else None
         )
+        # Index groups allocate per-group GPU workspace + side stream; only
+        # needed when HiSparse is enabled.
+        index_group_builder = None
+        if vllm_config.attention_config.hisparse_config is not None:
+            index_group_builder = SparseMLAIndexGroupBuilder(
+                self.topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(vllm_config),
+            )
 
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -552,6 +566,7 @@ class IluGlmMoeDsaModel(nn.Module):
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 topk_convert_cache=self.topk_convert_cache,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )

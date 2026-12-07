@@ -28,10 +28,15 @@ from vllm.model_executor.models.deepseek_v2 import yarn_get_mscale
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
@@ -73,6 +78,7 @@ class IluDeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             dtype=self.dtype,
             cache_dtype_str="origin",
+            cache_role=SparseCacheRole.INDEXER,
         )
 
     def forward(self): ...
@@ -212,6 +218,8 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
         topk_indices_buffer: torch.Tensor | None,
         cache_config: CacheConfig | None = None,
         prefix: str = "",
+        is_index_group_leader: bool = False,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads  # local (TP-sharded) head count
@@ -228,6 +236,7 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
         self.rotary_emb = rotary_emb
         self.topk_indices_buffer = topk_indices_buffer
         self.prefix = prefix
+        self.is_index_group_leader = is_index_group_leader
 
         # ilu fork: BF16 KV cache. Reject explicit fp8 selection loudly.
         kv_cache_dtype = (
@@ -237,7 +246,7 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
         )
         if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
             raise ValueError(
-                "IluGlmMoeDsaSparseMLA does not support fp8 KV cache; "
+                "IluDeepseekV32SparseMLA does not support fp8 KV cache; "
                 f"got kv_cache_dtype={kv_cache_dtype!r}. Use --kv-cache-dtype "
                 "bfloat16."
             )
@@ -257,6 +266,39 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+        # HiSparse: register into the shared index group so bind_hisparse_kv_caches
+        # can find ``hisparse_cache`` on this AttentionLayerBase.
+        self.index_group = None
+        self.index_group_index = 0
+        self.hisparse_cache = None
+        if (
+            index_group_builder is None
+            and topk_indices_buffer is not None
+            and self._vllm_config.attention_config.hisparse_config is not None
+        ):
+            # Cap workspace like the model-level builder; uncapped defaults to
+            # max_num_batched_tokens (~64MB/group).
+            index_group_builder = SparseMLAIndexGroupBuilder(
+                topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(self._vllm_config),
+            )
+        if index_group_builder is not None:
+            self.index_group, self.index_group_index = (
+                index_group_builder.register_layer(
+                    is_index_group_leader,
+                    self._vllm_config,
+                    head_size=self.head_size,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+            )
+            if isinstance(self.index_group, HiSparseMLAIndexGroup):
+                self.hisparse_cache = self.index_group.cache(self.index_group_index)
+
+    def record_logical_topk_ready(self) -> None:
+        """Signal indexer top-k is ready for HiSparse side-stream convert/swap."""
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
@@ -274,6 +316,7 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
             head_size=self.head_size,
             dtype=kv_cache_dtype,
             cache_dtype_str=vllm_config.cache_config.cache_dtype,
+            is_index_group_leader=self.is_index_group_leader,
         )
 
     def _prepare_bf16_up_proj_weights(self, act_dtype: torch.dtype) -> None:
@@ -347,36 +390,106 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
         results = ops.sparse_prefill_fwd(q, kv, indices, sm_scale, d_v, topk_length)
         return results
 
+    def _run_sparse_prefill(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        topk_length: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Sparse MLA kernel with flat physical row indices into ``kv_cache``."""
+        num_tokens = q.shape[0]
+        # Interleaved HiSparse views may be non-contiguous; reshape is safe.
+        row_width = kv_cache.shape[-1]
+        kv_cache = kv_cache.reshape(-1, 1, row_width)
+        topk_indices = topk_indices.view(num_tokens, 1, -1)
+        return self.flash_mla_sparse_prefill(
+            q,
+            kv_cache,
+            topk_indices,
+            self.softmax_scale,
+            topk_length=topk_length,
+        )
+
     def _sparse_mla_kernel(
         self,
         q: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
         attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        topk_offset: int = 0,
     ) -> torch.Tensor:
         num_tokens = q.shape[0]
-        topk_indices = self.topk_indices_buffer[:num_tokens]
+        topk_indices = self.topk_indices_buffer[topk_offset : topk_offset + num_tokens]
         # Per-request indices -> global paged slots. The same pass counts the
         # entries it left >= 0, which is exactly the topk_length below.
+        req_ids = attn_metadata.req_id_per_token[topk_offset : topk_offset + num_tokens]
         topk_indices, topk_length = triton_convert_req_index_to_global_index(
-            attn_metadata.req_id_per_token,
+            req_ids,
             attn_metadata.block_table,
             topk_indices,
             BLOCK_SIZE=attn_metadata.block_size,
             NUM_TOPK_TOKENS=topk_indices.shape[1],
             return_valid_counts=True,
         )
+        return self._run_sparse_prefill(
+            q, kv_c_and_k_pe_cache, topk_indices, topk_length
+        )
 
-        kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(
-            -1, 1, kv_c_and_k_pe_cache.shape[-1]
+    def _sparse_mla_kernel_hisparse_decode(
+        self,
+        q: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+    ) -> torch.Tensor:
+        """Decode read: swap_in (via convert) then attend on the hot slab.
+
+        ``q`` / top-k cover the leading decode tokens of the batch
+        (``[:num_decode_tokens]``). Prefill tokens use staging instead.
+        """
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q.shape[0]
+        logical_topk = self.topk_indices_buffer[:num_tokens]
+        physical_topk, topk_length = self.index_group.convert_logical_to_physical_topk(
+            self.index_group_index,
+            logical_topk,
+            attn_metadata,
+            block_stride_rows=None,
+            return_valid_counts=True,
         )
-        topk_indices = topk_indices.view(num_tokens, 1, -1)
-        return self.flash_mla_sparse_prefill(
-            q,
-            kv_c_and_k_pe_cache,
-            topk_indices,
-            self.softmax_scale,
-            topk_length=topk_length,
+        hot_kv = self.index_group.physical_kv_cache(self.index_group_index)
+        return self._run_sparse_prefill(q, hot_kv, physical_topk, topk_length)
+
+    def _sparse_mla_kernel_hisparse_prefill(
+        self,
+        q: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        topk_offset: int,
+    ) -> torch.Tensor:
+        """Prefill read (bf16): stage host/resident rows then attend.
+
+        ``stage_prefill_rows`` builds a compact workspace with
+        ``hisparse_gather_plan`` (plus resident hits). Top-k is remapped onto
+        that workspace's block table.
+        """
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        num_tokens = q.shape[0]
+        logical_topk = self.topk_indices_buffer[topk_offset : topk_offset + num_tokens]
+        # ``self.kv_cache`` is the host source pool under HiSparse bind.
+        staged, block_table, req_ids = self.index_group.stage_prefill_rows(
+            self.index_group_index,
+            self.kv_cache,
+            attn_metadata,
         )
+        topk_indices, topk_length = triton_convert_req_index_to_global_index(
+            req_ids,
+            block_table,
+            logical_topk,
+            BLOCK_SIZE=attn_metadata.block_size,
+            NUM_TOPK_TOKENS=logical_topk.shape[1],
+            return_valid_counts=True,
+        )
+        return self._run_sparse_prefill(q, staged, topk_indices, topk_length)
 
     def forward(
         self,
@@ -415,7 +528,15 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
 
         num_actual_toks = attn_metadata.num_actual_tokens
-        kv_cache = self.kv_cache
+        if num_actual_toks == 0:
+            return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
+        # Non-HiSparse: GPU [B,N,C] bound on this layer.
+        # HiSparse: self.kv_cache is the host source pool; writes go to the GPU
+        # resident view via hisparse_cache.write_target (see 0900 §12.3 / P1-b).
+        # GLM DSA mirrors this path in IluGlmMoeDsaSparseMLA (bf16 + packed fp8).
+        attn_kv = self.kv_cache
+        slot_mapping = attn_metadata.slot_mapping.flatten()
+        cache = self.hisparse_cache
 
         k_pe = k_pe.unsqueeze(1)
         q = q[:num_actual_toks]
@@ -431,17 +552,81 @@ class IluDeepseekV32SparseMLA(nn.Module, AttentionLayerBase):
         q_nope = q_nope.view(-1, self.num_heads, self.kv_lora_rank)
         q = torch.cat([q_nope, q_pe], dim=-1)
 
-        if kv_cache.numel() > 0:
+        if cache is not None:
+            if cache.runtime.is_group_leader:
+                cache.prepare_group_for_batch(attn_metadata)
+            if cache.view is not None:
+                # Non-HiSparse-decode fallback (e.g. missing staging plan).
+                attn_kv = cache.view.cache
+            if not cache.dummy_batch and cache.view is not None:
+                write_cache, slot_mapping, num_rows = cache.write_target(
+                    kv_c_normed.shape[0], slot_mapping.numel()
+                )
+                kv_c_w = kv_c_normed[:num_rows]
+                k_pe_w = k_pe[:num_rows]
+                if write_cache.numel() > 0 and num_rows > 0:
+                    ops.concat_and_cache_mla(
+                        kv_c_w,
+                        k_pe_w,
+                        write_cache,
+                        slot_mapping,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                        scale=self._k_scale,
+                    )
+                    # Connector mode sets mirror_from_resident=True, so this is
+                    # usually a no-op; keep parity with upstream MLAAttention.
+                    mirror_target = cache.mirror_write_target(kv_c_w.shape[0])
+                    if mirror_target is not None:
+                        mirror_cache, mirror_slots = mirror_target
+                        ops.concat_and_cache_mla(
+                            kv_c_w,
+                            k_pe_w,
+                            mirror_cache,
+                            mirror_slots,
+                            kv_cache_dtype=self.kv_cache_dtype,
+                            scale=self._k_scale,
+                        )
+            cache.finish_kv_update()
+        elif attn_kv.numel() > 0:
             ops.concat_and_cache_mla(
                 kv_c_normed,
                 k_pe,
-                kv_cache,
-                attn_metadata.slot_mapping.flatten(),
+                attn_kv,
+                slot_mapping,
                 kv_cache_dtype=self.kv_cache_dtype,
                 scale=self._k_scale,
             )
 
-        attn_out = self._sparse_mla_kernel(q, kv_cache, attn_metadata)
+        # HiSparse read: decode → hot slab; prefill → bf16 staging gather.
+        if cache is not None and isinstance(self.index_group, HiSparseMLAIndexGroup):
+            num_decode_tokens = min(attn_metadata.num_decode_tokens, q.shape[0])
+            parts: list[torch.Tensor] = []
+            if num_decode_tokens > 0:
+                parts.append(
+                    self._sparse_mla_kernel_hisparse_decode(
+                        q[:num_decode_tokens], attn_metadata
+                    )
+                )
+            if q.shape[0] > num_decode_tokens:
+                prefill = attn_metadata.prefill
+                if (
+                    prefill is None
+                    or getattr(prefill, "host_staging_plan", None) is None
+                ):
+                    raise RuntimeError(
+                        "HiSparse prefill requires host_staging_plan; refusing "
+                        "resident+host block_table fallback (wrong slots / stride)."
+                    )
+                parts.append(
+                    self._sparse_mla_kernel_hisparse_prefill(
+                        q[num_decode_tokens:],
+                        attn_metadata,
+                        topk_offset=num_decode_tokens,
+                    )
+                )
+            attn_out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        else:
+            attn_out = self._sparse_mla_kernel(q, attn_kv, attn_metadata)
 
         output = q.new_empty((num_tokens, self.num_heads, self.v_head_dim))
         output[:num_actual_toks] = self._v_up_proj(attn_out)
@@ -458,6 +643,7 @@ class IluDeepseekV32Attention(nn.Module):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         reduce_results: bool = True,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
@@ -582,6 +768,8 @@ class IluDeepseekV32Attention(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             cache_config=cache_config,
             prefix=f"{prefix}.attn",
+            is_index_group_leader=self.indexer is not None,
+            index_group_builder=index_group_builder,
         )
 
     @property
@@ -614,6 +802,7 @@ class IluDeepseekV32Attention(nn.Module):
 
         if self.indexer is not None and not self.skip_topk:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+            self.mla_attn.record_logical_topk_ready()
 
         attn_out = self.mla_attn(q, kv_c_normed, k_pe, positions)
         return self.o_proj(attn_out)[0]

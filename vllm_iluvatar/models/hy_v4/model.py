@@ -61,6 +61,10 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
@@ -385,6 +389,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         topk_index_cache: HYV4TopkIndexCache | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -411,6 +416,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             topk_index_cache=topk_index_cache,
+            index_group_builder=index_group_builder,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -995,9 +1001,19 @@ class HYV4Model(nn.Module):
             # the 57 "shared" indexer layers reuse the global-slot conversion
             # and topk_length the preceding full layer already produced.
             self.topk_index_cache = HYV4TopkIndexCache()
+            # Index groups allocate per-group GPU workspace + side stream; only
+            # needed when HiSparse is enabled (Ilu builder also handles
+            # uint8[640] packed-fp8 rows, same as GLM DSA).
+            index_group_builder = None
+            if vllm_config.attention_config.hisparse_config is not None:
+                index_group_builder = SparseMLAIndexGroupBuilder(
+                    self.topk_indices_buffer,
+                    get_sparse_mla_index_group_max_rows(vllm_config),
+                )
         else:
             self.topk_indices_buffer = None
             self.topk_index_cache = None
+            index_group_builder = None
         self.config = config
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
@@ -1021,6 +1037,7 @@ class HYV4Model(nn.Module):
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 topk_index_cache=self.topk_index_cache,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )

@@ -25,10 +25,10 @@
 
 ## DeepSeek-V4.1-Flash-1017 配套版本
 
-当前 PR 的配套 dsv41-kernels 0.2.0 提交为 `f815816a7b9c2a112d9cb462007f09b8014f5b8d`（ixmma `390e879`）。
+当前 PR 的配套 dsv41-kernels 0.2.0 提交为 `7775d1aeabb67471fa1f3a6b049980bdda6f6572`（ixmma `390e879`）。
 
-2026-12-07 在 TG300 上完成整模性能及精度验收的组合为 vllm-iluvatar `a58bbb0eced7a6c6695a092466f7c9d978d788f0` 和
-dsv41-kernels 0.2.0 `f815816a7b9c2a112d9cb462007f09b8014f5b8d`（ixmma `390e879`）。
+2026-12-07 在 TG300 上完成整模性能及精度验收的组合为 vllm-iluvatar `99f7f0dd526a638eefa03a914d4963fe1a5d774e` 和
+dsv41-kernels 0.2.0 `7775d1aeabb67471fa1f3a6b049980bdda6f6572`（ixmma `390e879`）。
 TP1、EP8/EP16 均使用 DSpark 5 步。定频 1500 MHz 和 DVFS 的吞吐、客户端 TPOT 及 EP8 GSM8K 见
 ModelZoo 验收记录。
 对应算子变更见 kernels PR #4。

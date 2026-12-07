@@ -1472,6 +1472,22 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             self._vllm_config.parallel_config, "decode_context_parallel_size", 1
         )
         use_pcp = pcp_size > 1
+        self.dcp_world_size = dcp_size
+        self.dcp_interleave = getattr(
+            self._vllm_config.parallel_config, "cp_kv_cache_interleave_size", 1
+        )
+        if self.dcp_world_size > 1:
+            from vllm.distributed import get_dcp_group
+
+            self.dcp_group = get_dcp_group()
+            self.dcp_rank = self.dcp_group.rank_in_group
+            if not hasattr(ixf_ops, "dsa_sparse_attention_with_lse"):
+                raise RuntimeError("GLM DCP requires ixformer sparse attention with LSE")
+            logger.info_once(
+                "GLM DSA DCP enabled: size=%d, interleave=%d",
+                self.dcp_world_size,
+                self.dcp_interleave,
+            )
         if self.use_int8_kv:
             if is_ivcore30():
                 raise ValueError(
@@ -1713,7 +1729,14 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         abs_kv = kv_c.detach().float().abs()
         if slot_mapping is not None:
             abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
-        amax = float(abs_kv.amax())
+        amax_tensor = abs_kv.amax()
+        if getattr(self, "dcp_world_size", 1) > 1:
+            amax_tensor = self.dcp_group.all_gather(
+                amax_tensor.reshape(1), dim=0
+            ).amax()
+        amax = float(amax_tensor)
+        if not math.isfinite(amax) or amax <= 0.0:
+            return
         scale = amax / _GLM_DSA_FP8_E4M3_MAX
         # A near-zero warmup batch must not freeze a different divisor
         # from the one the native insert uses.
@@ -1746,20 +1769,38 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 return hit
 
         topk_indices = self.topk_indices_buffer[:num_tokens]
-        extra_kwargs = (
-            {"BLOCK_STRIDE_ROWS": block_stride_rows}
-            if block_stride_rows is not None
-            else {}
-        )
-        topk_indices, topk_length = triton_convert_req_index_to_global_index(
-            attn_metadata.req_id_per_token,
-            attn_metadata.block_table,
-            topk_indices,
-            BLOCK_SIZE=attn_metadata.block_size,
-            NUM_TOPK_TOKENS=topk_indices.shape[1],
-            return_valid_counts=True,
-            **extra_kwargs,
-        )
+        if getattr(self, "dcp_world_size", 1) > 1:
+            from vllm.v1.attention.backends.mla.sparse_utils import (
+                triton_filter_and_convert_dcp_index,
+            )
+
+            topk_indices, topk_length = triton_filter_and_convert_dcp_index(
+                attn_metadata.req_id_per_token,
+                attn_metadata.block_table,
+                topk_indices,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.dcp_interleave,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=topk_indices.shape[1],
+                return_valid_counts=True,
+                compact_valid_to_front=True,
+            )
+        else:
+            extra_kwargs = (
+                {"BLOCK_STRIDE_ROWS": block_stride_rows}
+                if block_stride_rows is not None
+                else {}
+            )
+            topk_indices, topk_length = triton_convert_req_index_to_global_index(
+                attn_metadata.req_id_per_token,
+                attn_metadata.block_table,
+                topk_indices,
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=topk_indices.shape[1],
+                return_valid_counts=True,
+                **extra_kwargs,
+            )
         result = (topk_indices.view(num_tokens, 1, -1), topk_length)
         if cache is not None:
             cache.put(num_tokens, result, block_stride_rows)
@@ -1784,6 +1825,63 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             num_tokens=num_tokens,
             hisparse=hisparse,
         )
+
+    def _dcp_sparse_attention(self, q_nope, q_pe, kv_cache, metadata):
+        from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+
+        group = self.dcp_group
+        q_scale = None
+        packed_q = (
+            self.use_fp8_attn
+            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and q_nope.shape[0] >= 4
+        )
+        if packed_q:
+            payload = ixf_ops.dcp_pack_fp8_q(q_nope, q_pe)
+            gathered = group.all_gather(payload, dim=0)
+            query, q_scale = ixf_ops.dcp_unpack_fp8_q(
+                gathered, q_nope.shape[0], q_nope.shape[1], group.world_size
+            )
+            logger.info_once("GLM DCP local FP8 Q pack + combined payload AllGather")
+        else:
+            query = group.all_gather(
+                torch.cat((q_nope, q_pe), dim=-1).contiguous(), dim=1
+            )
+        heads = query.shape[1]
+        indices, lengths = self._global_topk(query.shape[0], metadata)
+        if self.use_fp8_attn:
+            if not packed_q:
+                packed = torch.empty(
+                    (query.shape[0], heads, _GLM_DSA_FP8_ROW_BYTES),
+                    dtype=torch.uint8,
+                    device=query.device,
+                )
+                q_scale = torch.empty(
+                    query.shape[:2], dtype=torch.float32, device=query.device
+                )
+                ixf_ops.glm_dsa_fp8_q_pack(
+                    query[..., :512], query[..., 512:], packed, q_scale
+                )
+                query = packed.view(torch.float8_e4m3fn)
+            cache = kv_cache.view(-1, 1, _GLM_DSA_FP8_ROW_BYTES).view(
+                torch.float8_e4m3fn
+            )
+        else:
+            cache = kv_cache.view(-1, 1, self.head_size)
+        out, lse = ixf_ops.dsa_sparse_attention_with_lse(
+            query,
+            cache,
+            indices,
+            self.softmax_scale,
+            lengths,
+            q_scale=q_scale,
+            kv_scale=self._k_scale if self.use_fp8_attn else None,
+        )
+        result = cp_lse_ag_out_rs(out, lse, group, is_lse_base_on_e=False)
+        globally_empty = (self.topk_indices_buffer[: query.shape[0]] < 0).all(dim=1)
+        result.masked_fill_(globally_empty[:, None, None], 0)
+        logger.info_once("GLM DCP local sparse attention + log2-LSE merge path")
+        return result
 
     def _sparse_mla_kernel(
         self,
@@ -2217,6 +2315,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         use_decode_prepare = (
             self._decode_prepare_enabled
             and is_ivcore30()
+            and getattr(self, "dcp_world_size", 1) == 1
             and kv_rms_weight is not None
             and q.dtype == torch.bfloat16
             and 0 < num_actual_toks <= 65535
@@ -2467,15 +2566,20 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         if num_actual_toks == 0:
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
 
-        attn_out = self._sparse_attend(
-            q_nope,
-            q_pe,
-            attn_kv,
-            attn_metadata,
-            prepared_q,
-            hisparse=self.hisparse_read_enabled(),
-            prepared_q_bf16=prepared_q_bf16,
-        )
+        if getattr(self, "dcp_world_size", 1) > 1:
+            attn_out = self._dcp_sparse_attention(
+                q_nope, q_pe, attn_kv, attn_metadata
+            )
+        else:
+            attn_out = self._sparse_attend(
+                q_nope,
+                q_pe,
+                attn_kv,
+                attn_metadata,
+                prepared_q,
+                hisparse=self.hisparse_read_enabled(),
+                prepared_q_bf16=prepared_q_bf16,
+            )
 
         if num_actual_toks == num_tokens:
             if return_fp8_output and hasattr(self, "_v_up_proj_fp8"):

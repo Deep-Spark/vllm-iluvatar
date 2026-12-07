@@ -1086,14 +1086,28 @@ def _indexer_logits_and_topk(
         topk_indices_buffer,
     )
     if dcp_world_size > 1:
-        _merge_dcp_topk_global_ilu(
-            logits,
-            topk_indices_buffer,
-            topk_tokens,
-            dcp_rank,
-            dcp_world_size,
-            cp_interleave,
-        )
+        if envs.VLLM_ILU_GLM_DCP_PACKED_TOPK:
+            from vllm.distributed import get_dcp_group
+
+            from .dcp_sparse_utils import merge_topk
+
+            assert logits is not None, "DCP requires explicit indexer scores"
+            merge_topk(
+                logits,
+                topk_indices_buffer,
+                cu_seqlen_ke,
+                get_dcp_group(),
+                cp_interleave,
+            )
+        else:
+            _merge_dcp_topk_global_ilu(
+                logits,
+                topk_indices_buffer,
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+            )
 
 
 def ilu_sparse_attn_indexer(

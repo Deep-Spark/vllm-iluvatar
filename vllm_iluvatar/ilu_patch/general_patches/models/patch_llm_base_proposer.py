@@ -48,3 +48,12 @@ def _apply() -> None:
     # [ILU override] model_returns_tuple - delta: treat IluGlmMoeDsaMTPModel as
     # a DeepSeek-family tuple-returning MTP draft; delegate otherwise.
     SpecDecodeBaseProposer.model_returns_tuple = make_model_returns_tuple(orig)
+
+    if hasattr(SpecDecodeBaseProposer, "_update_positions_dependent_metadata"):
+        from vllm_iluvatar.v1.spec_decode.glm_dcp import make_update_positions
+
+        SpecDecodeBaseProposer._update_positions_dependent_metadata = (
+            make_update_positions(
+                SpecDecodeBaseProposer._update_positions_dependent_metadata
+            )
+        )

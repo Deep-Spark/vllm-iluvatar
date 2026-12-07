@@ -776,6 +776,12 @@ class IluWorker(Worker):
             return budget.payload_bytes
         orig_cls = self._try_replace_model_runner_class()
         try:
+            if self.parallel_config.decode_context_parallel_size > 1:
+                from vllm_iluvatar.v1.spec_decode.glm_dcp import (
+                    release_dcp_graphs,
+                )
+
+                release_dcp_graphs()
             from contextlib import nullcontext
 
             from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout

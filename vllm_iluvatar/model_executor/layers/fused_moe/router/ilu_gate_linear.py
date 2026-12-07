@@ -104,6 +104,25 @@ class IluGateLinear(GateLinear):
 
             n = self.weight.shape[0]
             if (
+                getattr(self, "batch_invariant_ds4_router", False)
+                and arch == IVCORE30
+                and x.ndim == 2
+                and x.shape[0] > 0
+                and self.weight.shape == (256, 4096)
+                and self.bias is None
+                and x.is_contiguous()
+                and self.weight.is_contiguous()
+                and hasattr(ixfops, "router_gate_gemm")
+            ):
+                # The ixMM split-K selection changes at M=256 for this projection.
+                # Each router_gate_gemm call uses the same K reduction up to M=512.
+                if x.shape[0] <= 512:
+                    output = ixfops.router_gate_gemm(x, self.weight)
+                else:
+                    output = torch.cat(
+                        [ixfops.router_gate_gemm(rows, self.weight) for rows in x.split(512)]
+                    )
+            elif (
                 hasattr(ixfops, "router_gate_gemm")
                 and n > ilu_envs.VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD
             ):

@@ -287,3 +287,36 @@ def test_fp32_router_dispatch_preserves_weight_and_arch_contract(
     assert calls == [expected] and bias is None
     assert output.shape == (m, n) and output.dtype == torch.float32
     assert gate.weight.data_ptr() == ptr and gate.weight.dtype == torch.float32
+
+
+@requires_cuda
+def test_ds4_target_gate_keeps_one_row_invariant_across_batch_shapes():
+    from vllm_iluvatar.ilu_util.arch import IVCORE30, cuda_arch
+
+    if cuda_arch() != IVCORE30:
+        pytest.skip("TG300 router GEMM regression")
+    generator = torch.Generator().manual_seed(1701)
+    weight = torch.randn(256, 4096, generator=generator).mul_(0.02).bfloat16()
+    row = torch.randn(4096, generator=generator).bfloat16()
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(weight.cuda(), requires_grad=False)
+    gate.bias = None
+    gate.out_dtype = torch.float32
+    gate.return_bias = True
+    gate.skip_bias_add = False
+    gate.batch_invariant_ds4_router = True
+    reference = weight.double() @ row.double()
+    device_row = row.cuda()
+    first = None
+    for size in (512, 6, 64, 256, 262, 513, 1024, 512):
+        x = torch.zeros(size, 4096, dtype=torch.bfloat16, device="cuda")
+        x[-1] = device_row
+        output, bias = gate(x)
+        assert bias is None and output.shape == (size, 256)
+        actual = output[-1].cpu()
+        torch.testing.assert_close(actual.double(), reference, rtol=1e-4, atol=2e-5)
+        if first is None:
+            first = actual
+        else:
+            assert torch.equal(first, actual)

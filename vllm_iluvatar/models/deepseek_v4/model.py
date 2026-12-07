@@ -810,6 +810,11 @@ class IluDeepseekV4Fp8Model(nn.Module):
             prefix=f"{prefix}.layers",
         )
 
+        # Only target layers opt in. DSpark's draft decoder constructs its own blocks.
+        if (config.n_routed_experts, config.hidden_size) == (256, 4096):
+            for index in range(self.start_layer, self.end_layer):
+                self.layers[index].ffn.gate.batch_invariant_ds4_router = True
+
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
         else:

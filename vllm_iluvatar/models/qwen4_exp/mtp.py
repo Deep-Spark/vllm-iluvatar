@@ -43,7 +43,6 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
 )
 
-
 _MTP_LAYER_INDEX = re.compile(r"(^|\.)layers\.(\d+)(?=\.)")
 
 

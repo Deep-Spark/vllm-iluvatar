@@ -4,10 +4,13 @@
 
 One full-attention ``Qwen4ExpDecoderLayer`` plus the two BF16 projections
 ``fc_embedding`` and ``fc_hidden``. The target model drops the ``mtp.``
-prefix; this class loads those weights. Draft layer tensors use
-``mtp.layers.{num_hidden_layers}``.
+prefix; this class loads those weights. The module tree is always
+``layers.{num_hidden_layers + idx}`` (``layers.40`` on the 35B model, which is
+also the QSA ``layer_id``). Official BF16 stores that block as
+``mtp.layers.0``; the qmtp checkpoint already uses ``mtp.layers.40``.
 """
 
+import re
 from collections.abc import Iterable
 
 import torch
@@ -41,8 +44,49 @@ from .model import (
 )
 
 
-def _remap_mtp_weight_name(name: str) -> str | None:
-    """Keep MTP, embed, and lm_head rows; drop the target backbone."""
+_MTP_LAYER_INDEX = re.compile(r"(^|\.)layers\.(\d+)(?=\.)")
+
+
+def _alias_mtp_layer_index(
+    name: str, num_hidden_layers: int, num_mtp_layers: int
+) -> str:
+    """Map a checkpoint MTP layer index onto the single module tree.
+
+    Official BF16 numbers the draft stack from zero (``layers.0``). The qmtp
+    checkpoint already uses the module key ``layers.{num_hidden_layers + idx}``.
+    An index that is already a module key is left alone; a stack index below
+    ``num_mtp_layers`` is shifted up. The two ranges do not overlap on Qwen4-35B
+    (40 backbone layers, 1 MTP layer).
+    """
+    if num_mtp_layers < 1:
+        return name
+    module_lo = int(num_hidden_layers)
+    module_hi = module_lo + int(num_mtp_layers)
+
+    def repl(match: re.Match[str]) -> str:
+        idx = int(match.group(2))
+        if module_lo <= idx < module_hi:
+            mapped = idx
+        elif 0 <= idx < int(num_mtp_layers):
+            mapped = module_lo + idx
+        else:
+            mapped = idx
+        return f"{match.group(1)}layers.{mapped}"
+
+    return _MTP_LAYER_INDEX.sub(repl, name, count=1)
+
+
+def _remap_mtp_weight_name(
+    name: str,
+    *,
+    num_hidden_layers: int,
+    num_mtp_layers: int = 1,
+) -> str | None:
+    """Keep MTP, embed, and lm_head rows; drop the target backbone.
+
+    ``mtp.layers.0`` and ``mtp.layers.{num_hidden_layers}`` both land on
+    ``model.layers.{num_hidden_layers}``.
+    """
     for checkpoint_prefix in ("model.language_model.", "language_model."):
         if name.startswith(checkpoint_prefix):
             name = name.removeprefix(checkpoint_prefix)
@@ -58,7 +102,8 @@ def _remap_mtp_weight_name(name: str) -> str | None:
     if name.startswith("model.embed_tokens."):
         return name
     if name.startswith("mtp."):
-        return name.replace("mtp.", "model.", 1)
+        name = name.replace("mtp.", "model.", 1)
+        return _alias_mtp_layer_index(name, num_hidden_layers, num_mtp_layers)
     return None
 
 
@@ -119,8 +164,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.fc_hidden",
         )
-        # Checkpoint tensors and this module use the same index:
-        # ``mtp.layers.{num_hidden_layers + idx}`` (``"40"`` on the 35B model).
+        # Module key and QSA layer_id stay ``num_hidden_layers + idx``
+        # (``"40"`` on the 35B model). Official disk names ``mtp.layers.0`` are
+        # rewritten onto that key in ``load_weights``.
         self.mtp_start_layer_idx = int(config.num_hidden_layers)
         self.layers = nn.ModuleDict(
             {
@@ -319,9 +365,16 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        num_hidden_layers = int(self.config.num_hidden_layers)
+        num_mtp_layers = int(getattr(self.config, "mtp_num_hidden_layers", 1) or 1)
+
         def remapped():
             for name, weight in weights:
-                mapped = _remap_mtp_weight_name(name)
+                mapped = _remap_mtp_weight_name(
+                    name,
+                    num_hidden_layers=num_hidden_layers,
+                    num_mtp_layers=num_mtp_layers,
+                )
                 if mapped is not None:
                     yield mapped, weight
 

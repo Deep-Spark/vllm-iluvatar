@@ -280,6 +280,26 @@ def _ple_embedding_quant_kind(
     return None
 
 
+def _qwen4_ple_int8_at_load(quant_config: QuantizationConfig | None) -> bool:
+    """INT8 n-gram tables for Qwen4Exp's documented native and runtime configs.
+
+    ``IluNativeQuantConfig`` is the ivcore11 automatic path. A selective policy
+    passes ``--quantization ilu_runtime`` and lands on ``IluRuntimeQuantBaseConfig``.
+    Both read ``ple.backend`` through ``native_ple_backend`` (``auto`` is INT8).
+    Other quant configs keep the checkpoint table. Only Qwen4Exp constructs this
+    embedding, so another model's ``ilu_runtime`` config does not quantize PLE.
+    """
+    if isinstance(quant_config, IluNativeQuantConfig):
+        return native_ple_backend() == "int8"
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.base_config import (
+        IluRuntimeQuantBaseConfig,
+    )
+
+    if isinstance(quant_config, IluRuntimeQuantBaseConfig):
+        return native_ple_backend() == "int8"
+    return False
+
+
 class Qwen4ExpNGramEmbedding(nn.Module):
     def __init__(
         self,
@@ -348,10 +368,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
-        self.quantize_ngram_at_load = (
-            isinstance(quant_config, IluNativeQuantConfig)
-            and native_ple_backend() == "int8"
-        )
+        self.quantize_ngram_at_load = _qwen4_ple_int8_at_load(quant_config)
         self.ngram_embedding = Qwen4ExpNGramTable(
             ((offset + divisor - 1) // divisor) * divisor,
             self.head_dim,

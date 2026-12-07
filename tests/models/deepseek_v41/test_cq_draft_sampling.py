@@ -150,6 +150,76 @@ def test_sharded_vocab_accepts_oot_ilu_logits_processor_and_rejects_subclass(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+def test_draft_reload_refreshes_context_without_local_argmax(
+    default_vllm_config, monkeypatch
+):
+    from vllm.config import set_current_vllm_config
+
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    model = dspark.CQDraftModel.__new__(dspark.CQDraftModel)
+    torch.nn.Module.__init__(model)
+    backbone = dspark.CQDSparkModel.__new__(dspark.CQDSparkModel)
+    torch.nn.Module.__init__(backbone)
+    model.model = backbone
+    backbone.hidden_size = 8
+    layer = torch.nn.Module()
+    layer.attn = torch.nn.Module()
+    layer.attn.q_lora_rank = 8
+    layer.attn.head_dim = 512
+    layer.attn.kv_cache_dtype = "fp8_e4m3"
+    linear = layer.attn.fused_wqa_wkv = torch.nn.Module()
+    linear.register_buffer(
+        "weight", torch.zeros(8, 520, dtype=torch.int8, device="cuda")
+    )
+    linear.register_buffer("weight_scale", torch.zeros(520, device="cuda"))
+    backbone.layers = torch.nn.ModuleList([layer])
+    backbone.prepare_context_projection()
+    weight, scale = backbone._joined_weight, backbone._joined_scale
+    spec = speculator()
+    spec.model = model
+    spec.vllm_config = default_vllm_config
+    spec.use_local_argmax_reduction = False
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    dspark.install_draft_sampling(spec)
+    assert getattr(spec, "_cq_markov_sampler", None) is None
+
+    worker = object.__new__(IluWorker)
+    worker.vllm_config = default_vllm_config
+    worker._weight_update_active = False
+    worker._cq_worker_state = SimpleNamespace(check_weight_reload=lambda **kw: None)
+    worker._check_weight_transfer_engine = lambda: None
+    worker._set_draft_weight_update_target = lambda: None
+    worker.get_draft_model = lambda: model
+    worker.model_runner = SimpleNamespace(_draft_workspace_lane=1, speculator=spec)
+
+    def load(weights):
+        for name, value in weights.items():
+            getattr(linear, name).copy_(value)
+
+    worker.weight_transfer_engine = SimpleNamespace(
+        supports_draft_weight_update=True,
+        start_weight_update=lambda: None,
+        update_weights=load,
+        finish_weight_update=lambda: None,
+        reset_weight_update_target=lambda: None,
+    )
+    next_weight = torch.arange(520, device="cuda").to(torch.int8).expand(8, -1)
+    next_scale = torch.arange(520, dtype=torch.float32, device="cuda")
+    with set_current_vllm_config(default_vllm_config), torch.inference_mode():
+        worker.start_draft_weight_update()
+        worker.update_weights({"weight": next_weight, "weight_scale": next_scale})
+        worker.finish_weight_update()
+
+    assert backbone._joined_weight.data_ptr() == weight.data_ptr()
+    assert backbone._joined_scale.data_ptr() == scale.data_ptr()
+    assert torch.equal(weight, next_weight[:, 8:])
+    assert torch.equal(scale, next_scale[8:])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
 def test_draft_weight_update_keeps_markov_graph_and_exact_shard_current(
     default_vllm_config, monkeypatch
 ):

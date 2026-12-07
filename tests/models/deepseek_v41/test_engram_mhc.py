@@ -142,3 +142,30 @@ def test_engram_sqrsum_apply_dispatch(tokens, expect_sqrsum, monkeypatch):
     assert (sqrsum is not None) is expect_sqrsum
     assert ("fallback" not in calls) is expect_sqrsum
     assert torch.all(out == (1 if expect_sqrsum else 2))
+
+
+def test_materialize_hc_fn_io_keeps_the_same_storage():
+    layer = object.__new__(IluDeepseekV41DecoderLayer)
+    nn.Module.__init__(layer)
+    layer._hc_fn_io_cache = {}
+    layer.hc_attn_fn = nn.Parameter(
+        torch.arange(24, dtype=torch.float32).reshape(2, 12)
+    )
+    layer.hc_ffn_fn = nn.Parameter(
+        torch.arange(24, dtype=torch.float32).reshape(2, 12) + 1
+    )
+    layer.materialize_hc_fn_io(torch.bfloat16)
+    attn = layer._hc_fn_io_cache["attn"]
+    ffn = layer._hc_fn_io_cache["ffn"]
+    assert attn.dtype is torch.bfloat16 and ffn.dtype is torch.bfloat16
+    assert attn.shape == (2, 12) and ffn.shape == (2, 12)
+    attn_ptr = attn.data_ptr()
+    ffn_ptr = ffn.data_ptr()
+    with torch.no_grad():
+        layer.hc_attn_fn.add_(4)
+        layer.hc_ffn_fn.add_(8)
+    layer.materialize_hc_fn_io(torch.bfloat16)
+    assert layer._hc_fn_io_cache["attn"].data_ptr() == attn_ptr
+    assert layer._hc_fn_io_cache["ffn"].data_ptr() == ffn_ptr
+    torch.testing.assert_close(attn, layer.hc_attn_fn.detach().bfloat16())
+    torch.testing.assert_close(ffn, layer.hc_ffn_fn.detach().bfloat16())

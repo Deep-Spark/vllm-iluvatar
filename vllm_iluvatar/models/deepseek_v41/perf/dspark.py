@@ -431,16 +431,18 @@ def _invalidate_draft_graphs(spec) -> bool:
 
 
 def refresh_draft_sampling(spec):
-    sampler = getattr(spec, "_cq_markov_sampler", None)
-    if sampler is None:
-        return
-    model = spec.model
-    head = model.model.markov_head
-    weight, embed = head.markov_w2.weight, head.markov_w1.weight
+    model = getattr(spec, "model", None)
+    backbone = getattr(model, "model", None)
     try:
-        prepare_context = getattr(model.model, "prepare_context_projection", None)
+        prepare_context = getattr(backbone, "prepare_context_projection", None)
         if prepare_context is not None:
             prepare_context()
+
+        sampler = getattr(spec, "_cq_markov_sampler", None)
+        if sampler is None:
+            return
+        head = backbone.markov_head
+        weight, embed = head.markov_w2.weight, head.markov_w1.weight
         if isinstance(sampler, BoundedGreedyMarkov):
             refreshed = sampler.refresh(weight, embed, model.markov_bias_local)
         else:

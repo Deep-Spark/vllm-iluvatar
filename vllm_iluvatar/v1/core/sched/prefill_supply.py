@@ -94,6 +94,15 @@ def plan(scheduler, budget):
         or scheduler.lora_config is not None
     ):
         return None
+    # A half-step cap smaller than a Mamba page can align every running
+    # request to zero tokens. Neither side then consumes its reserved budget,
+    # so sharing repeats the same empty schedule forever. Retain normal FCFS
+    # when the full step fits one aligned page but not two. If even the full
+    # step is smaller than a page, the scheduler permits sub-page progress.
+    if getattr(scheduler, "need_mamba_block_aligned_split", False):
+        block_size = scheduler.cache_config.block_size
+        if block_size <= budget < 2 * block_size:
+            return None
     st = state(scheduler)
     short = {
         r.request_id: remaining(r)

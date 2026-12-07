@@ -254,6 +254,26 @@ def test_receive_and_inflight_replay_are_invisible_to_prefix_lookup():
     assert manager.get_computed_blocks(make_request("probe"))[1] > 0
 
 
+def test_publication_excludes_an_inflight_suffix(monkeypatch):
+    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+
+    manager, request = make_manager(), make_request()
+    begin_receive(manager, request)
+    complete_replay(manager, request)
+    completed = request.num_computed_tokens
+    request.append_output_token_ids([1] * 16)
+    request.num_computed_tokens += 16
+    request.num_in_flight_tokens = 16
+    published = []
+    monkeypatch.setattr(
+        HybridKVCacheCoordinator,
+        "cache_blocks",
+        lambda self, req, count: published.append(count),
+    )
+    manager.coordinator.publish_replay(request)
+    assert published == [completed]
+
+
 @pytest.mark.parametrize(
     "status,published",
     [

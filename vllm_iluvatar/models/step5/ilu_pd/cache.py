@@ -135,7 +135,11 @@ class IluStep5PrefixCoordinator(HybridKVCacheCoordinator):
                     manager._remove_blocks_in_range(request.request_id, 0, end)
         del self.pending_replays[request.request_id]
         super().cache_blocks(
-            request, min(request.num_computed_tokens, request.num_tokens)
+            request,
+            min(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                request.num_tokens,
+            ),
         )
 
     def free(self, request_id: str) -> None:

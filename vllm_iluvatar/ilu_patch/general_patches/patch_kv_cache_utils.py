@@ -10,6 +10,9 @@ Why      : preserve the v0.31 Ilu INT8 shared-buffer planner while reserving
 Scope    : quantized planning is gated by the attention quantization
            environment; FP8 wire planning is gated to enabled IluNixl
            producer connectors.
+Baseline: vLLM 0.31.0, 341bf7d4d1244424c94296ce4fc5626ad14b827a
+How      : guard planner signatures and register plugin cache wrappers.
+Remove   : when upstream exposes equivalent quantized wire-cache planning.
 """
 
 from __future__ import annotations
@@ -35,6 +38,9 @@ _EXPECTED_PARAMETERS = {
 
 
 def register() -> None:
+    from . import patch_kv_cache_policy
+
+    patch_kv_cache_policy.register()
     p.register_once(
         __name__,
         _apply,

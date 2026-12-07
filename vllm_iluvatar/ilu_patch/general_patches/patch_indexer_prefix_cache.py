@@ -7,6 +7,8 @@ Why: a smaller indexer row expands its uniform physical page's token coverage;
      using that page as the local hit unit adds unnecessary producer forward rows.
 Scope: compatible DeepSeek V4.1 split-indexer producers, no speculative model.
 Remove when the community coordinator exposes an append-only MLA policy.
+Baseline: vLLM 0.31.0, 341bf7d4d1244424c94296ce4fc5626ad14b827a
+How: wrap native scheduler construction and configure the final cache manager.
 """
 
 from __future__ import annotations
@@ -17,6 +19,9 @@ from vllm_iluvatar.ilu_patch import general_patch as p
 
 
 def register() -> None:
+    from . import patch_kv_cache_policy
+
+    patch_kv_cache_policy.register()
     p.register_once(__name__, _apply, detail="compact-indexer producer subpage hits")
 
 

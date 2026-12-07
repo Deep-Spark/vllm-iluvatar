@@ -167,8 +167,8 @@ def validate_step5_runtime(vllm_config, *, draft=False):
             f"Step5 {role} native extension could not be loaded: {exc}"
         ) from exc
     if envs.VLLM_ILU_STEP5_SPARSE_FP8:
-        if vllm_config.cache_config.cache_dtype != "auto":
-            raise ValueError("Step5 sparse-only FP8 requires --kv-cache-dtype auto")
+        if vllm_config.cache_config.cache_dtype not in ("auto", "fp8"):
+            raise ValueError("Step5 sparse FP8 requires --kv-cache-dtype auto or fp8")
         # The composition is one standard native binding, not an experimental
         # module with separately exported producer/probe stages.
         if not callable(getattr(infer, "sparse_gqa_fp8", None)):

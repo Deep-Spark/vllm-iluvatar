@@ -120,13 +120,39 @@ class NixlConnector(KVConnectorBase_V1, SupportsHMA):
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self.kv_transfer_config = vllm_config.kv_transfer_config
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler: NixlConnectorScheduler | None = (
-                NixlConnectorScheduler(vllm_config, kv_cache_config, self.engine_id)
+            from vllm_iluvatar.models.step5.ilu_pd.configuration import is_step5_pd
+
+            scheduler_cls = NixlConnectorScheduler
+            if is_step5_pd(vllm_config):
+                from vllm_iluvatar.models.step5.ilu_pd.connector import (
+                    IluStep5ConsumerNixlScheduler,
+                    IluStep5ProducerNixlScheduler,
+                )
+
+                scheduler_cls = (
+                    IluStep5ConsumerNixlScheduler
+                    if self.kv_transfer_config.kv_role == "kv_consumer"
+                    else IluStep5ProducerNixlScheduler
+                )
+            self.connector_scheduler: NixlConnectorScheduler | None = scheduler_cls(
+                vllm_config, kv_cache_config, self.engine_id
             )
             self.connector_worker: NixlConnectorWorker | None = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
-            self.connector_worker = NixlConnectorWorker(
+            from vllm_iluvatar.models.step5.ilu_pd.configuration import is_step5_pd
+
+            worker_cls = NixlConnectorWorker
+            if (
+                is_step5_pd(vllm_config)
+                and self.kv_transfer_config.kv_role == "kv_producer"
+            ):
+                from vllm_iluvatar.models.step5.ilu_pd.connector import (
+                    IluStep5ProducerNixlWorker,
+                )
+
+                worker_cls = IluStep5ProducerNixlWorker
+            self.connector_worker = worker_cls(
                 vllm_config, kv_cache_config, self.engine_id
             )
         else:

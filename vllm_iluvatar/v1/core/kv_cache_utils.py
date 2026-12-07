@@ -675,6 +675,17 @@ def make_get_kv_cache_configs(
         kv_cache_specs: list[dict[str, KVCacheSpec]],
         available_memory: list[int],
     ) -> list[KVCacheConfig]:
+        from vllm_iluvatar.models.step5.ilu_pd.configuration import is_step5_pd
+
+        if is_step5_pd(vllm_config):
+            from vllm_iluvatar.models.step5.ilu_pd.geometry import plan_cache_configs
+
+            configs = plan_cache_configs(
+                vllm_config, kv_cache_specs, available_memory, original
+            )
+            _attach_group_pp_owners(vllm_config, configs)
+            return configs
+
         if not (
             use_fp8_ds_mla_wire_staging(vllm_config)
             or use_host_staging_wire(vllm_config)

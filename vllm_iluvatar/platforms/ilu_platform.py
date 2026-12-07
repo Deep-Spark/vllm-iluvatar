@@ -403,7 +403,16 @@ def _make_iluvatar_platform():
                 decode_query_len = getattr(vllm_config, "uniform_decode_query_len", 1)
                 max_num_seqs = getattr(scheduler_config, "max_num_seqs", 0)
                 max_tokens = getattr(scheduler_config, "max_num_batched_tokens", 0)
-                if decode_query_len > 1 and 1 <= max_num_seqs <= 16:
+                # Small-cache deployments may explicitly trade padding for
+                # fewer graph pools. Keep legacy auto-expansion by default.
+                preserve_sizes = (
+                    getattr(vllm_config, "additional_config", None) or {}
+                ).get("ilu_preserve_cudagraph_capture_sizes", False) is True
+                if (
+                    decode_query_len > 1
+                    and 1 <= max_num_seqs <= 16
+                    and not preserve_sizes
+                ):
                     # Ensure every uniform decode batch size (1..max_num_seqs)
                     # is captured so 3-req (M=18) does not pad up to 4-req (M=24).
                     extra_sizes = [
@@ -491,6 +500,12 @@ def _make_iluvatar_platform():
             from vllm_iluvatar.distributed.kv_transfer import configure_kv_transfer
 
             configure_kv_transfer(vllm_config)
+
+            from vllm_iluvatar.models.step5.ilu_pd.configuration import (
+                initialize_config as initialize_step5_pd,
+            )
+
+            initialize_step5_pd(vllm_config)
 
             pc = getattr(vllm_config, "parallel_config", None)
             if pc is not None and pc.worker_cls == "vllm.v1.worker.gpu_worker.Worker":

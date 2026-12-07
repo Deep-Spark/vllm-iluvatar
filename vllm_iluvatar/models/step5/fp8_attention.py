@@ -18,8 +18,8 @@ def sparse_fp8_enabled():
 def sparse_fp8_cache_config(cache_config):
     from dataclasses import replace
 
-    if cache_config is None or cache_config.cache_dtype != "auto":
-        raise ValueError("Step5 sparse-only FP8 requires --kv-cache-dtype auto")
+    if cache_config is None or cache_config.cache_dtype not in ("auto", "fp8"):
+        raise ValueError("Step5 sparse FP8 requires --kv-cache-dtype auto or fp8")
     return replace(cache_config, cache_dtype="fp8")
 
 

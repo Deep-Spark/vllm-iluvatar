@@ -925,6 +925,12 @@ class IluGlm5NextForCausalLM(Glm5NextForCausalLM, SupportsEagle3):
             vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
 
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        from .pd_state import mamba_state_shape_from_config
+
+        return mamba_state_shape_from_config(vllm_config)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super(Glm5NextForCausalLM, self).__init__()
         self.model_config = vllm_config.model_config
@@ -1010,6 +1016,10 @@ class IluGlm5NextForConditionalGeneration(
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        return IluGlm5NextForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)

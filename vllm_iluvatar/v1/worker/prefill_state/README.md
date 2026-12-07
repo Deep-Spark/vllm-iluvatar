@@ -18,6 +18,13 @@ perform a diagnostic comparison, set
 pipeline KV relays. Full-depth producers and unsupported model/cache layouts
 use ordinary inference.
 
+The complete prefix-state reuse currently accepts main-cache dtype `auto` or
+`bfloat16`. An FP8 main-cache configuration keeps ordinary OptNixl KV transfer
+and bounded replay without this additional state-reuse optimization. Indexer
+storage has its own dtype and does not remove the main-cache guard. Keep the
+requested Decode cache format when comparing PD with monolithic accuracy;
+switching it to BF16 would change that comparison.
+
 - Platform configuration resolves producer layer cuts and a per-engine session
   identity before spawning workers. The identity is not part of the compilation
   hash and requires no launcher nonce.

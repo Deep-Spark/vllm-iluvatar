@@ -151,11 +151,16 @@ def validate_descriptor_geometry(
                         f"{side} descriptor[{index}] has invalid segment "
                         f"({offset}, {length})"
                     )
-                if offset % block_stride + length > block_stride:
-                    raise ValueError(
-                        f"{side} descriptor[{index}] segment ({offset}, {length}) "
-                        f"exceeds block stride {block_stride}"
-                    )
+            # Offsets are relative to the backing allocation, whose earlier
+            # layers need not have this view's page size. Bound the complete
+            # payload relative to its own first byte, not allocation byte 0.
+            origin = min(offset for offset, _ in segments)
+            end = max(offset + length for offset, length in segments)
+            if end - origin > block_stride:
+                raise ValueError(
+                    f"{side} descriptor[{index}] payload span "
+                    f"exceeds block stride {block_stride}"
+                )
 
 
 def validate_block_id_groups(

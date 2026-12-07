@@ -57,7 +57,9 @@ from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    CircularBufferSpec,
     FullAttentionSpec,
+    KpoolTailSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -88,6 +90,8 @@ from .host_kv_stub import (
 )
 from .lifecycle import (
     CompletionBatch,
+    IluExpiredSendLease,
+    IluReceiveLease,
     LayerReadyBatch,
     RemoteEngineSession,
     RemoteSessionState,
@@ -108,7 +112,9 @@ from .memory_registration import (
     validate_registered_allocation_alias,
 )
 from .metadata import (
+    CANCEL_RECEIVE_MSG,
     GET_META_MSG,
+    QUEUED_RECEIVE_MSG,
     TEARDOWN_COMPLETE_MSG,
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -613,10 +619,8 @@ class NixlConnectorWorker:
         )
         pp_bounds = config_pipeline_bounds(vllm_config)
         self.pp_layer_start, self.pp_layer_end = pp_bounds[self.pp_rank]
-        # A PD prefiller stops at the last kv source (producer_last_layer), so
-        # only that many layers run their save hook. Leaving the stage bounds
-        # at the full depth would make un_send_layer_nums never reach 0 and
-        # pp_layer_end_closed name a layer that never fires.
+        # A PD prefiller stops at the last KV source. Layerwise metadata must
+        # not name layers beyond that bound.
         if (last_layer := producer_last_layer(vllm_config)) is not None:
             self.pp_layer_start = min(self.pp_layer_start, last_layer + 1)
             self.pp_layer_end = min(self.pp_layer_end, last_layer + 1)
@@ -681,7 +685,9 @@ class NixlConnectorWorker:
         )
         # Receive state is owned exclusively by the uvloop actor.
         self._recv_requests: dict[ReqId, ReqMeta] = {}
-        self._recv_deadlines: dict[ReqId, float] = {}
+        self._recv_leases: dict[ReqId, IluReceiveLease] = {}
+        self._receive_drain_failure: str | None = None
+        self._recv_cancellations: set[ReqId] = set()
         self._aborted_recv_requests: set[ReqId] = set()
         self._invalid_block_ids: set[int] = set()
         self._recv_notification_status: dict[ReqId, TransferStatusChecker] = {}
@@ -703,6 +709,8 @@ class NixlConnectorWorker:
         self._step_rank_sends: dict[ReqId, ReqMeta] = {}
         # Persistent producer state and transfer handles are uvloop-owned.
         self._send_requests: dict[ReqId, SendRequestState] = {}
+        self._expired_sends: dict[tuple[ReqId, EngineId, int], IluExpiredSendLease] = {}
+        self._early_send_cancellations: dict[tuple[str, ReqId], float] = {}
         self._send_transfers: dict[ReqId, TransferWrapper] = {}
         self._send_ready_queue: asyncio.Queue[LayerReadyBatch] = asyncio.Queue()
         self._host_send_ready_queue: asyncio.Queue[LayerReadyBatch] | None = (
@@ -713,13 +721,36 @@ class NixlConnectorWorker:
         self.xfer_stats = NixlKVConnectorStats()
         # int helper to per-layer transferring
         self.layer_index = self.pp_layer_start
-        self.un_send_layer_nums = self.num_layers
         # Loop-owned request leases and disconnect lifecycle.
         self._kv_lease_duration: int = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "kv_lease_duration", 480
             )
         )
+        self._max_queued_lease_duration: int = (
+            self.kv_transfer_config.get_from_extra_config(
+                "max_queued_lease_duration", max(3600, self._kv_lease_duration)
+            )
+        )
+        if not 0 < self._kv_lease_duration <= self._max_queued_lease_duration:
+            raise ValueError(
+                "Require 0 < kv_lease_duration <= max_queued_lease_duration"
+            )
+        self._max_receive_lease_duration = float(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "max_receive_lease_duration", max(3600, self._kv_lease_duration)
+            )
+        )
+        self._receive_drain_timeout = float(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "receive_drain_timeout", 30.0
+            )
+        )
+        if not (
+            self._kv_lease_duration <= self._max_receive_lease_duration < float("inf")
+            and 0 < self._receive_drain_timeout < float("inf")
+        ):
+            raise ValueError("Require finite receive lease and drain timeouts")
 
         self.worker_thread.start()
 
@@ -783,6 +814,25 @@ class NixlConnectorWorker:
         self.layer_block_tokens_mapping = defaultdict(list[int])
         self.layer_backend_mapping: dict[str, str] = {}
         self._skipped_layers = set()
+
+    def _registration_view(self) -> RegistrationView:
+        """Use the same local state policy for planning and wire metadata."""
+        return RegistrationView(
+            ptr=self.layer_ptr_mapping,
+            block_stride=self.layer_block_len_mapping,
+            desc=self.layer_desc_mapping,
+            num_blocks=self.layer_num_blocks_mapping,
+            group=self.layer_group_mapping,
+            kernel_blocks=self.layer_kernel_blocks_mapping,
+            block_tokens=self.layer_block_tokens_mapping,
+            backend=self.layer_backend_mapping,
+            supports_attention_subblocks=True,
+            mamba_cache_modes={
+                name: spec.mamba_cache_mode
+                for name, spec in self._layer_specs.items()
+                if name in self.layer_ptr_mapping and isinstance(spec, MambaSpec)
+            },
+        )
 
     def _record_registered_kv_region(
         self,
@@ -849,7 +899,7 @@ class NixlConnectorWorker:
         ((offset, payload),) = registration.payload_segments
         if not self._has_mamba or isinstance(layer_spec, MLAAttentionSpec):
             return [(offset, payload)]
-        whole = registration.block_stride - offset
+        whole = payload
         if isinstance(layer_spec, MambaSpec):
             assert self._conv_decomp is not None
             conv_size, ssm_size = self._mamba_ssm_size
@@ -1119,7 +1169,9 @@ class NixlConnectorWorker:
             layer_num_blocks_mapping=self.layer_num_blocks_mapping,
             layer_group_mapping=self.layer_group_mapping,
             layer_kernel_blocks_mapping=self.layer_kernel_blocks_mapping,
+            supports_attention_subblocks=True,
             layer_block_tokens_mapping=self.layer_block_tokens_mapping,
+            layer_mamba_cache_modes=self._registration_view().mamba_cache_modes,
             layer_backend_mapping=self.layer_backend_mapping,
             global_rank=self.global_rank,
             tp_rank=self.tp_rank,
@@ -1234,8 +1286,18 @@ class NixlConnectorWorker:
             remote_tp_size=remote_tp_size,
             dp_rank=remote_dp_rank,
             total_num_kv_heads=self.total_num_kv_heads,
+            # Kpool tail key/gate projections are replicated with disable_tp,
+            # independently of the model's attention-head count.
             use_mla=tuple(
-                isinstance(kv_spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                isinstance(
+                    kv_spec,
+                    (
+                        MLAAttentionSpec,
+                        SlidingWindowMLASpec,
+                        CircularBufferSpec,
+                        KpoolTailSpec,
+                    ),
+                )
                 for kv_spec in kv_specs
             ),
             is_mamba=tuple(isinstance(kv_spec, MambaSpec) for kv_spec in kv_specs),
@@ -1479,6 +1541,8 @@ class NixlConnectorWorker:
                         local_group_id=pointer.local_group_id,
                         remote_group_id=pointer.remote_group_id,
                         tail_aligned=not isinstance(pointer.spec, MambaSpec),
+                        local_units=pointer.local_units,
+                        remote_units=pointer.remote_units,
                     )
                 )
         return pairs
@@ -1566,16 +1630,7 @@ class NixlConnectorWorker:
         tp_num_remotes = max(1, remote_tp_size // self.tp_world_size)
         init_remote_tp_rank = self.transfer_topo.get_target_remote_rank(remote_tp_size)
         layer_planner = LayerMappingPlanner(
-            local=RegistrationView(
-                ptr=self.layer_ptr_mapping,
-                block_stride=self.layer_block_len_mapping,
-                desc=self.layer_desc_mapping,
-                num_blocks=self.layer_num_blocks_mapping,
-                group=self.layer_group_mapping,
-                kernel_blocks=self.layer_kernel_blocks_mapping,
-                block_tokens=self.layer_block_tokens_mapping,
-                backend=self.layer_backend_mapping,
-            ),
+            local=self._registration_view(),
             layer_specs=self._layer_specs,
             layer_global_index=self._layer_global_index,
             pp_layer_start=self.pp_layer_start,
@@ -1719,7 +1774,6 @@ class NixlConnectorWorker:
                 for block_id in meta.local_block_ids
             ]
         self.layer_index = self.pp_layer_start
-        self.un_send_layer_nums = self.num_layers
         # Step-scoped and main-thread-owned: the save hooks of this step's
         # forward consume them.  The 0.30 V2 runner calls start_load_kv only
         # after the forward (unless there are sync loads), so they must be
@@ -1815,6 +1869,10 @@ class NixlConnectorWorker:
                 session.activate()
         if self._accepting_work and session is not None and session.accepts_work:
             return True
+        if self._accepting_work and self.is_consumer and session is not None:
+            # The scheduler may already have sent the destination to the peer.
+            # Register it even if a disconnect overtook the local metadata.
+            return True
         reason = (
             "worker is shutting down"
             if not self._accepting_work
@@ -1862,26 +1920,217 @@ class NixlConnectorWorker:
             if not self._session_accepts_request(req_id, meta, aborted=aborted):
                 continue
             self._recv_requests[req_id] = meta
-            self._recv_deadlines[req_id] = now + self._kv_lease_duration
+            self._recv_leases[req_id] = IluReceiveLease(
+                deadline=now + self._kv_lease_duration,
+                hard_deadline=now + self._max_receive_lease_duration,
+            )
             session = self.remote_sessions[meta.engine_id]
             session.pending_recv.add(req_id)
+            if not session.accepts_work:
+                self._begin_recv_drain(req_id, "remote engine disconnected", now)
             if aborted:
                 self._aborted_recv_requests.add(req_id)
             self._early_recv_deadlines.pop(req_id, None)
             for notification in self._early_recv_notifications.pop(req_id, []):
                 self._apply_recv_notification(req_id, *notification)
 
+        if reqs_to_abort:
+            aborting = reqs_to_abort & self._recv_leases.keys()
+            self._aborted_recv_requests.update(aborting)
+            for req_id in aborting:
+                self._begin_recv_drain(req_id, "active receive cancelled", now)
+
         all_sends = {**reqs_to_send, **reqs_to_send_layerwise}
         for req_id, meta in all_sends.items():
             state = self._send_requests.setdefault(
                 req_id, SendRequestState(req_id=req_id)
             )
-            state.install_metadata(meta, send_expirations.get(req_id))
+            if state.draining:
+                continue
+            deadline = send_expirations.get(req_id)
+            state.install_metadata(meta, deadline)
             if not self._session_accepts_request(req_id, meta):
                 continue
             state.session = self.remote_sessions[meta.engine_id]
+            if self._get_expired_send(req_id, meta.engine_id) is not None:
+                self._finish_send(req_id, "send lease expired before transfer")
+                continue
+            if deadline is not None:
+                state.queue_deadline = (
+                    deadline - self._kv_lease_duration + self._max_queued_lease_duration
+                )
+            state.layerwise = req_id in reqs_to_send_layerwise
             state.session.pending_send.add(req_id)
+            for cancel_id in (req_id, meta.transfer_id):
+                if not cancel_id:
+                    continue
+                deadline = self._early_send_cancellations.pop(
+                    (meta.engine_id, cancel_id), None
+                )
+                if deadline is not None and now < deadline:
+                    self._mark_send_cancelled(state)
             self._maybe_start_or_continue_send(state)
+
+    def _renew_queued_sends(self, engine_id: EngineId, req_ids: list[ReqId]) -> None:
+        session = self.remote_sessions.get(engine_id)
+        if session is None or session.state != RemoteSessionState.ACTIVE:
+            return
+        now = time.perf_counter()
+        renewed = 0
+        for req_id in req_ids:
+            state = self._send_requests.get(req_id)
+            if (
+                state is None
+                or state.session is not session
+                or state.metadata is None
+                or state.started
+                or state.transfer_intent is not None
+                or state.queue_deadline is None
+                or state.deadline is None
+                or now >= state.deadline
+            ):
+                continue
+            new_deadline = min(now + self._kv_lease_duration, state.queue_deadline)
+            if new_deadline > state.deadline:
+                state.deadline = new_deadline
+                renewed += 1
+        if renewed:
+            logger.debug(
+                "Renewed %d queued NIXL send leases for %s", renewed, engine_id
+            )
+
+    def _get_expired_send(
+        self, req_id: ReqId, engine_id: EngineId
+    ) -> IluExpiredSendLease | None:
+        session = self.remote_sessions.get(engine_id)
+        if session is None:
+            return None
+        return self._expired_sends.get((req_id, engine_id, session.generation))
+
+    def _notify_expired_send(
+        self, req_id: ReqId, engine_id: EngineId, expired: IluExpiredSendLease
+    ) -> None:
+        if expired.notified:
+            return
+        expired.notified = True
+        mappings = (
+            self._remote_agents_per_layer
+            if expired.layerwise
+            else self._remote_agents_per_rank
+        )
+        for cells in mappings.get(engine_id, ()):
+            for cell in cells:
+                if cell is None:
+                    continue
+                try:
+                    self.nixl_wrapper.send_notif(
+                        cell.remote_agent_name,
+                        self._build_notification(
+                            req_id, cell.notify_msg, TransferNotificationStatus.EXPIRED
+                        ),
+                    )
+                except Exception as exc:
+                    self.xfer_stats.record_failed_notification()
+                    self._log_failure("expiry_notification_failed", req_id, error=exc)
+
+    def _expire_send(self, state: SendRequestState, now: float) -> None:
+        # This rank can certify that it has never submitted a WRITE for this
+        # request. Retain that fact without keeping any source block IDs.
+        req_id = state.req_id
+        session = state.session
+        if state.metadata is not None and session is not None:
+            key = (req_id, session.engine_id, session.generation)
+            expired = IluExpiredSendLease(
+                now + self._max_queued_lease_duration, state.layerwise
+            )
+            self._expired_sends[key] = expired
+            if state.transfer_intent == TransferIntent.RECEIVE_KV.value:
+                self._notify_expired_send(req_id, session.engine_id, expired)
+        self.xfer_stats.record_kv_expired_req()
+        self._finish_send(req_id, "send lease expired before transfer")
+
+    def _mark_send_cancelled(self, state: SendRequestState) -> None:
+        # Do not preempt a WRITE that already owns GPU transfer handles.
+        if state.started:
+            return
+        state.transfer_intent = TransferIntent.CANCEL.value
+        state.remote_block_ids = [
+            np.empty((1, 0), dtype=np.int32) for _ in range(self.num_groups)
+        ]
+        state.remote_block_starts = None
+
+    def _receive_send_cancel(self, cancel_id: ReqId, remote_engine_id: str) -> None:
+        """Resolve a peer cancellation to the producer's scheduler request."""
+        # The router may cancel by transfer_id before D registers a request.
+        # Keep the local request ID for completion and KV block release.
+        matches = [
+            state
+            for state in self._send_requests.values()
+            if state.metadata is not None
+            and state.metadata.engine_id == remote_engine_id
+            and (state.req_id == cancel_id or state.metadata.transfer_id == cancel_id)
+        ]
+        if len(matches) == 1:
+            state = matches[0]
+            self._mark_send_cancelled(state)
+            self._maybe_start_or_continue_send(state)
+        elif not matches:
+            self._early_send_cancellations.setdefault(
+                (remote_engine_id, cancel_id),
+                time.perf_counter() + self._kv_lease_duration,
+            )
+        else:
+            logger.warning(
+                "Ignoring ambiguous NIXL cancellation %s from %s",
+                cancel_id,
+                remote_engine_id,
+            )
+
+    def _cancel_active_send(self, req_id: ReqId, engine_id: EngineId) -> None:
+        """Stop submitting writes and acknowledge only after submitted writes drain."""
+        session = self.remote_sessions.get(engine_id)
+        if session is None:
+            return
+        state = self._send_requests.get(req_id)
+        if state is not None:
+            if state.session is not None and state.session is not session:
+                return
+            if state.metadata is not None and state.metadata.engine_id != engine_id:
+                return
+            state.session = session
+        now = time.perf_counter()
+        key = (req_id, engine_id, session.generation)
+        self._expired_sends.setdefault(
+            key, IluExpiredSendLease(now + self._max_queued_lease_duration, False)
+        )
+        if state is None:
+            self._notify_send_drained(req_id, engine_id)
+            return
+        state.draining = True
+        wrapper = self._send_transfers.get(req_id)
+        if wrapper is None:
+            self._finish_send(req_id, "active receive cancelled")
+        else:
+            # A layerwise send may have submitted only some of its layers.
+            # No future layer is needed to poll and release those handles.
+            wrapper.ready_for_check = True
+            self._send_failures.setdefault(req_id, "active receive cancelled")
+
+    def _notify_send_drained(self, req_id: ReqId, engine_id: EngineId) -> None:
+        for cells in self._remote_agents_per_rank.get(engine_id, ()):
+            for cell in cells:
+                if cell is None:
+                    continue
+                try:
+                    self.nixl_wrapper.send_notif(
+                        cell.remote_agent_name,
+                        self._build_notification(
+                            req_id, cell.notify_msg, TransferNotificationStatus.DRAINED
+                        ),
+                    )
+                except Exception as exc:
+                    self.xfer_stats.record_failed_notification()
+                    self._log_failure("drain_notification_failed", req_id, error=exc)
 
     def _maybe_start_or_continue_send(self, state: SendRequestState) -> None:
         """Join metadata, ACTIVE handshake, remote blocks and local readiness."""
@@ -1891,7 +2140,11 @@ class NixlConnectorWorker:
         req_id = state.req_id
         meta = state.metadata
         session = state.session
-        if not self._accepting_work or not state.is_ready():
+        if (
+            not self._accepting_work
+            or not state.is_ready()
+            or req_id in self._send_failures
+        ):
             return
 
         try:
@@ -1913,6 +2166,8 @@ class NixlConnectorWorker:
                     TransferIntent(state.transfer_intent),
                     state.remote_block_starts,
                 )
+                if req_id in self._send_failures:
+                    return
         except Exception as e:
             reason = f"failed to start NIXL transfer: {e}"
             self._log_failure("transfer_start_failed", req_id, error=e)
@@ -2015,7 +2270,9 @@ class NixlConnectorWorker:
                 for cell in pp_cells
             ]
 
-        new_handles = []
+        wrapper = self._send_transfers.setdefault(
+            request_id, TransferWrapper(False, [])
+        )
         for cell in cells:
             if cell is None:
                 continue
@@ -2031,7 +2288,9 @@ class NixlConnectorWorker:
             )
             if ids is None:
                 self.nixl_wrapper.send_notif(cell.remote_agent_name, success_notif)
-                new_handles.append([None, True, time.perf_counter(), dst_engine_id])
+                wrapper.transfer_list.append(
+                    [None, True, time.perf_counter(), dst_engine_id]
+                )
                 continue
 
             local_descs_id, remote_descs_id = ids
@@ -2046,7 +2305,9 @@ class NixlConnectorWorker:
                     notif_msg=success_notif,
                 )
                 self.nixl_wrapper.transfer(handle)
-                new_handles.append([handle, False, time.perf_counter(), dst_engine_id])
+                wrapper.transfer_list.append(
+                    [handle, False, time.perf_counter(), dst_engine_id]
+                )
                 logger.debug("transfer with notify_id: %s", success_notif)
             except Exception as e:
                 self._log_failure(
@@ -2079,19 +2340,16 @@ class NixlConnectorWorker:
                     except Exception:
                         xfer_state = "PROC"
                     if xfer_state == "PROC":
-                        new_handles.append(
+                        wrapper.transfer_list.append(
                             [handle, False, time.perf_counter(), dst_engine_id]
                         )
                     else:
                         self._release_xfer_handle(handle)
+                break
 
-        if request_id not in self._send_transfers:
-            headles = TransferWrapper(False, [])
-            self._send_transfers[request_id] = headles
-        else:
-            headles = self._send_transfers[request_id]
-        headles.transfer_list.extend(new_handles)
-        headles.ready_for_check = final_layer_or_rank
+        wrapper.ready_for_check = (
+            final_layer_or_rank or request_id in self._send_failures
+        )
 
     ############################################################
     # Main fun for put save tasks to async loop
@@ -2122,16 +2380,26 @@ class NixlConnectorWorker:
             )
 
         self.layer_index += 1
-        self.un_send_layer_nums -= 1
-        if not self.un_send_layer_nums and (reqs := self._step_rank_sends):
+
+    def complete_model_forward(self) -> None:
+        """Publish rank readiness after all local model KV writes are enqueued.
+
+        Sparse attention and stateful layers need not call save_kv_layer. The
+        model-runner's end-of-forward hook covers these writes as well. Host
+        staging retains its per-layer D2H readiness protocol.
+        """
+        if self.is_consumer or host_kv_enabled():
+            return
+        if reqs := self._step_rank_sends:
             self._async_loop.call_soon_threadsafe(
                 self._send_ready_queue.put_nowait,
                 LayerReadyBatch(
-                    requests=reqs,
+                    requests=dict(reqs),
                     layer_index=-1,
                     cuda_event=torch.cuda.current_stream().record_event(),
                 ),
             )
+            self._step_rank_sends = {}
 
     def save_kv_layer_host(
         self,
@@ -2239,6 +2507,8 @@ class NixlConnectorWorker:
                 )
                 manager.reset()
                 for req_id, meta in batch.requests.items():
+                    if self._get_expired_send(req_id, meta.engine_id) is not None:
+                        continue
                     state = self._send_requests.setdefault(
                         req_id, SendRequestState(req_id=req_id)
                     )
@@ -2253,7 +2523,7 @@ class NixlConnectorWorker:
         if meta is None:
             logger.warning("Dropping completion for unknown receive %s", req_id)
             return
-        self._recv_deadlines.pop(req_id, None)
+        self._recv_leases.pop(req_id, None)
         self._aborted_recv_requests.discard(req_id)
         self._recv_notification_status.pop(req_id, None)
         session = self.remote_sessions.get(meta.engine_id)
@@ -2270,7 +2540,7 @@ class NixlConnectorWorker:
         meta = self._recv_requests.pop(req_id, None)
         if meta is None:
             return
-        self._recv_deadlines.pop(req_id, None)
+        self._recv_leases.pop(req_id, None)
         self._recv_notification_status.pop(req_id, None)
         aborted = req_id in self._aborted_recv_requests
         self._aborted_recv_requests.discard(req_id)
@@ -2290,6 +2560,20 @@ class NixlConnectorWorker:
                 invalid_block_ids=invalid_block_ids,
                 failures={req_id: reason},
             )
+        )
+
+    def _begin_recv_drain(self, req_id: ReqId, reason: str, now: float) -> None:
+        lease = self._recv_leases[req_id]
+        if lease.failure is not None:
+            return
+        lease.failure = reason
+        lease.drain_deadline = now + self._receive_drain_timeout
+        if reason == "receive lease expired":
+            self.xfer_stats.record_kv_expired_req()
+        # Forward cancellation separately from final receive results. The
+        # scheduler must keep the destination pinned until the writers stop.
+        self._put_completion(
+            CompletionBatch(cancel_recving={req_id}, failures={req_id: reason})
         )
 
     def _apply_recv_notification(
@@ -2313,8 +2597,19 @@ class NixlConnectorWorker:
                 )
             return
 
+        lease = self._recv_leases[req_id]
+        now = time.perf_counter()
+        if status == TransferNotificationStatus.DRAINED:
+            drained = lease.acknowledge_drain(payload)
+            if drained is None:
+                return
+            self._begin_recv_drain(req_id, "active receive cancelled", now)
+            if drained:
+                assert lease.failure is not None
+                self._fail_recv(req_id, lease.failure)
+            return
         if status == TransferNotificationStatus.FAILED:
-            self._fail_recv(req_id, "remote NIXL transfer failed")
+            self._begin_recv_drain(req_id, "remote NIXL transfer failed", now)
             return
 
         transfer_helper = self._recv_notification_status.get(req_id)
@@ -2336,9 +2631,28 @@ class NixlConnectorWorker:
                 payload,
             )
             return
-        transfer_helper.update(payload, logger)
+        if not transfer_helper.update(payload, logger):
+            return
+        if lease.writer_range is None:
+            lease.writer_range = (
+                payload.tp_start,
+                payload.tp_end,
+                payload.pp_start,
+                payload.pp_end,
+            )
+        if status == TransferNotificationStatus.EXPIRED:
+            self._begin_recv_drain(
+                req_id, "producer KV lease expired before transfer", now
+            )
+        else:
+            lease.progress(now, self._kv_lease_duration)
         if transfer_helper.is_done():
-            self._complete_recv(req_id)
+            # A complete grid proves all writes finished even if a drain
+            # acknowledgement was lost or races with ordinary completion.
+            if lease.failure is not None:
+                self._fail_recv(req_id, lease.failure)
+            else:
+                self._complete_recv(req_id)
 
     def _poll_new_notifs(self) -> None:
         """Poll and account notifications on the uvloop owner thread."""
@@ -2380,6 +2694,8 @@ class NixlConnectorWorker:
                 if handle is not None:
                     self._release_xfer_handle(handle)
         state = self._send_requests.pop(req_id, None)
+        if state is not None and state.draining and state.session is not None:
+            self._notify_send_drained(req_id, state.session.engine_id)
         if state is not None and state.metadata is not None:
             engine_id = state.metadata.engine_id
         if engine_id is not None:
@@ -2442,9 +2758,29 @@ class NixlConnectorWorker:
                 self._finish_send(req_id, self._send_failures.pop(req_id, None))
 
     def _expire_requests(self, now: float) -> None:
-        for req_id, expires in list(self._recv_deadlines.items()):
+        while self._expired_sends:
+            key = next(iter(self._expired_sends))
+            if now < self._expired_sends[key].forget_after:
+                break
+            del self._expired_sends[key]
+
+        for key, expires in list(self._early_send_cancellations.items()):
             if now >= expires:
-                self._fail_recv(req_id, "receive lease expired")
+                del self._early_send_cancellations[key]
+
+        for req_id, lease in self._recv_leases.items():
+            if lease.drain_deadline is not None and now >= lease.drain_deadline:
+                # An unconfirmed destination cannot be handed to a new request.
+                # Fail the engine through the model-runner result path.
+                if self._accepting_work:
+                    self._accepting_work = False
+                    self._put_completion(
+                        CompletionBatch(
+                            fatal_error=f"NIXL receive {req_id} could not confirm remote write drain"
+                        )
+                    )
+            elif now >= lease.deadline:
+                self._begin_recv_drain(req_id, "receive lease expired", now)
 
         for req_id, expires in list(self._early_recv_deadlines.items()):
             if now >= expires:
@@ -2456,12 +2792,11 @@ class NixlConnectorWorker:
                     req_id,
                 )
 
-        for req_id, state in list(self._send_requests.items()):
+        for state in list(self._send_requests.values()):
             if state.deadline is None or now < state.deadline:
                 continue
             if not state.started:
-                self.xfer_stats.record_kv_expired_req()
-                self._finish_send(req_id, "send lease expired before transfer")
+                self._expire_send(state, now)
 
     def _progress_sessions(self, now: float) -> None:
         for session in list(self.remote_sessions.values()):
@@ -2472,7 +2807,7 @@ class NixlConnectorWorker:
                 and now >= session.drain_deadline
             ):
                 for req_id in list(session.pending_recv):
-                    self._fail_recv(req_id, "remote engine disconnected")
+                    self._begin_recv_drain(req_id, "remote engine disconnected", now)
             elif (
                 session.role == "producer"
                 and session.state == RemoteSessionState.DRAINING
@@ -2560,12 +2895,8 @@ class NixlConnectorWorker:
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Non-blockingly drain uvloop completions and run CUDA postprocess.
 
-        0.30 calls this instead of ``get_finished`` so that receive failures
-        reach the scheduler: a failed receive appears in both
-        ``finished_recving`` (to release the transfer wait) and
-        ``failed_recving`` (to mark the request as unusable).  The drain is
-        destructive, so ``get_finished`` delegates here rather than draining
-        a second time.
+        Report failed receives only after the remote writers have stopped.
+        Send cancellations through connector worker metadata while writes drain.
         """
         merged = CompletionBatch()
         while True:
@@ -2573,6 +2904,12 @@ class NixlConnectorWorker:
                 merged.merge(self._completion_outbox.get_nowait())
             except queue.Empty:
                 break
+        if merged.fatal_error:
+            self._receive_drain_failure = merged.fatal_error
+        if self._receive_drain_failure is not None:
+            raise RuntimeError(self._receive_drain_failure)
+        self._recv_cancellations.update(merged.cancel_recving)
+        self._recv_cancellations.difference_update(merged.done_recving)
 
         block_ids_to_permute: list[int] = []
         block_ids_to_quant: list[int] = []
@@ -2589,20 +2926,20 @@ class NixlConnectorWorker:
 
         if merged.failures:
             logger.warning(
-                "NIXL completed %s request(s) with failure: %s",
+                "NIXL reported %s transfer failure(s): %s",
                 len(merged.failures),
                 merged.failures,
             )
-        # A send failure is surfaced through stats and logs only; the scheduler
-        # has no failed_sending channel.
-        failed_recving = {
-            req_id for req_id in merged.failures if req_id in merged.done_recving
-        }
         return KVConnectorTransferResults(
             finished_sending=merged.done_sending,
             finished_recving=merged.done_recving,
-            failed_recving=failed_recving,
+            failed_recving=merged.done_recving & merged.failures.keys(),
         )
+
+    def take_recv_cancellations(self) -> set[ReqId]:
+        cancellations = self._recv_cancellations
+        self._recv_cancellations = set()
+        return cancellations
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         results = self.get_transfer_results()
@@ -2989,6 +3326,21 @@ class NixlConnectorWorker:
                             remote_engine_id,
                             remote_engine_id in self.remote_sessions,
                         )
+                        if intent == TransferIntent.CANCEL:
+                            if any(block_ids):
+                                logger.warning(
+                                    "Ignoring NIXL cancellation with destination blocks: %s",
+                                    req_id,
+                                )
+                                continue
+                            self._receive_send_cancel(req_id, remote_engine_id)
+                            continue
+                        if expired := self._get_expired_send(req_id, remote_engine_id):
+                            if intent == TransferIntent.RECEIVE_KV:
+                                self._notify_expired_send(
+                                    req_id, remote_engine_id, expired
+                                )
+                            continue
                         # D-side block_ids and local prefill metadata travel on
                         # independent paths. Preserve unmatched block_ids in a
                         # placeholder until metadata and handshake also arrive.
@@ -2999,6 +3351,8 @@ class NixlConnectorWorker:
                         state = self._send_requests.setdefault(
                             req_id, SendRequestState(req_id=req_id)
                         )
+                        if state.transfer_intent == TransferIntent.CANCEL.value:
+                            continue
                         state.transfer_intent = intent.value
                         state.remote_block_ids = remote_block_ids
                         state.remote_block_starts = block_starts
@@ -3008,6 +3362,14 @@ class NixlConnectorWorker:
                                 time.perf_counter() + self._kv_lease_duration
                             )
                         self._maybe_start_or_continue_send(state)
+                    elif op_type == CANCEL_RECEIVE_MSG:
+                        req_id, engine_id = remote_infos
+                        if not self.is_consumer:
+                            self._cancel_active_send(req_id, engine_id)
+                    elif op_type == QUEUED_RECEIVE_MSG:
+                        engine_id, req_ids = remote_infos
+                        if not self.is_consumer:
+                            self._renew_queued_sends(engine_id, req_ids)
                     elif op_type == "disconnect":
                         remote_engine_id, teardown_id = parse_disconnect_payload(
                             remote_infos
@@ -3066,7 +3428,7 @@ class NixlConnectorWorker:
                     else:
                         logger.info(
                             "get a unsupported op: %s, supported ops: block_ids, "
-                            "connect, disconnect, check_helper",
+                            "connect, disconnect, queued_receive, check_helper",
                             op_type,
                         )
                 except Exception as e:
@@ -3080,6 +3442,8 @@ class NixlConnectorWorker:
                 await asyncio.sleep(0.0005)
 
             for req_id, meta in batch.requests.items():
+                if self._get_expired_send(req_id, meta.engine_id) is not None:
+                    continue
                 state = self._send_requests.setdefault(
                     req_id, SendRequestState(req_id=req_id)
                 )

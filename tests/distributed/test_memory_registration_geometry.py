@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec
 
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.handshake_validation import (
     validate_descriptor_geometry,
@@ -12,6 +12,9 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.handshake_va
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
     MemoryRegistrationPlanner,
     TensorRegistration,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.worker import (
+    NixlConnectorWorker,
 )
 
 
@@ -85,7 +88,55 @@ def test_overlay_alias_has_identical_address_geometry():
     ) == planner.describe(layer_name="alias", tensor=cache, spec=spec, num_blocks=3)
 
 
-@pytest.mark.parametrize("offset,length", [(96, 40), (256, 64)])
+def test_mixed_page_pool_uses_view_relative_block_origin():
+    # A preceding, differently sized layer need not end on an indexer page.
+    pages, page_bytes, origin = 3, 96, 512
+    size = origin + 2 * pages * page_bytes
+    raw = torch.arange(size, dtype=torch.int64).to(torch.uint8)
+    config = SimpleNamespace(
+        kv_cache_tensors=[
+            SimpleNamespace(
+                offset=origin,
+                layer_stride=pages * page_bytes,
+                block_stride=page_bytes,
+                size=size,
+                layers=["indexer_a", "indexer_b"],
+            )
+        ]
+    )
+    planner = MemoryRegistrationPlanner(config)
+    spec = MLAAttentionSpec(
+        block_size=1, num_kv_heads=1, head_size=page_bytes, dtype=torch.uint8
+    )
+    for index, name in enumerate(config.kv_cache_tensors[0].layers):
+        offset = origin + index * pages * page_bytes
+        cache = torch.as_strided(
+            raw, (pages, 1, page_bytes), (page_bytes, page_bytes, 1), offset
+        )
+        geometry = planner.describe(
+            layer_name=name, tensor=cache, spec=spec, num_blocks=pages
+        )
+        assert offset % page_bytes != 0
+        assert geometry.payload_segments == ((offset, page_bytes),)
+        validate_descriptor_geometry(
+            local_ptr=[0],
+            remote_ptr=[0],
+            local_desc=[geometry.payload_segments],
+            remote_desc=[geometry.payload_segments],
+            local_block_len=[page_bytes],
+            remote_block_len=[page_bytes],
+            layer_desc=[spec],
+        )
+        # Descriptor addressing must select exactly each tensor row, including
+        # the final page, without copying the preceding layer or its padding.
+        for block in range(pages):
+            start = offset + block * geometry.block_stride
+            torch.testing.assert_close(
+                raw[start : start + page_bytes], cache[block].flatten()
+            )
+
+
+@pytest.mark.parametrize("offset,length", [(96, 65), (256, 64)])
 def test_global_offsets_still_reject_cross_page_or_allocation_overrun(offset, length):
     registration = TensorRegistration(
         registration_base=1 << 40,
@@ -116,9 +167,45 @@ def test_descriptor_geometry_retains_cross_block_bounds_check():
         validate_descriptor_geometry(
             local_ptr=[0],
             remote_ptr=[0],
-            local_desc=[[(3 * 64 + 32, 40)]],
+            local_desc=[[(3 * 64 + 32, 65)]],
             remote_desc=[[(0, 40)]],
             local_block_len=[64],
             remote_block_len=[64],
             layer_desc=[None],
         )
+
+
+def test_descriptor_geometry_rejects_multi_segment_span_larger_than_stride():
+    with pytest.raises(ValueError, match="exceeds block stride"):
+        validate_descriptor_geometry(
+            local_ptr=[0],
+            remote_ptr=[0],
+            local_desc=[[(96, 16), (144, 32)]],
+            remote_desc=[[(0, 16), (48, 32)]],
+            local_block_len=[64],
+            remote_block_len=[64],
+            layer_desc=[None],
+        )
+
+
+def test_hybrid_attention_segments_use_payload_with_global_layer_offset():
+    worker = NixlConnectorWorker.__new__(NixlConnectorWorker)
+    worker._has_mamba = True
+    spec = FullAttentionSpec(
+        block_size=4, num_kv_heads=2, head_size=4, dtype=torch.float32
+    )
+    payload = spec.page_size_bytes
+    registration = TensorRegistration(
+        registration_base=1 << 40,
+        registration_nbytes=4096,
+        block_stride=2 * payload,
+        payload_segments=((1024, payload),),
+        num_blocks=3,
+        kernel_blocks=1,
+        device_id=0,
+    )
+    assert worker._transfer_segments(spec, registration) == [
+        (1024, payload // 2),
+        (1024 + payload // 2, payload // 2),
+        (1024, payload),
+    ]

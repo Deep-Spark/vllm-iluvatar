@@ -7,6 +7,7 @@ import msgspec
 import pytest
 import torch
 
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl import metadata
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.metadata import (
     NixlAgentMetadata,
     NixlHandshakePayload,
@@ -57,6 +58,44 @@ def payload(format_name, *, inner_format=None, remote_hash="compatible"):
     )
 
 
+def test_mamba_state_policy_roundtrips_and_old_messages_default_to_unknown():
+    metadata = agent("none")
+    metadata.layer_mamba_cache_modes = {"state": "align"}
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(metadata), type=NixlAgentMetadata
+    )
+    assert decoded.layer_mamba_cache_modes == {"state": "align"}
+
+    old_message = asdict(metadata)
+    old_message.pop("layer_mamba_cache_modes")
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(old_message), type=NixlAgentMetadata
+    )
+    assert decoded.layer_mamba_cache_modes == {}
+
+
+def test_attention_subblock_capability_roundtrips_and_defaults_off_for_old_peers():
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.layer_mapping import (
+        RegistrationView,
+    )
+
+    value = agent("none")
+    value.supports_attention_subblocks = True
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(value), type=NixlAgentMetadata
+    )
+    assert RegistrationView.from_agent_metadata(decoded).supports_attention_subblocks
+
+    old_message = asdict(value)
+    old_message.pop("supports_attention_subblocks")
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(old_message), type=NixlAgentMetadata
+    )
+    assert not RegistrationView.from_agent_metadata(
+        decoded
+    ).supports_attention_subblocks
+
+
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_scheduler_global_prefix_width_is_not_a_hybrid_group_width(hybrid):
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.scheduler import (
@@ -84,10 +123,12 @@ def test_scheduler_global_prefix_width_is_not_a_hybrid_group_width(hybrid):
             )
 
 
-def fetch(local_format, encoded, monkeypatch, *, enforce=False):
+def fetch(
+    local_format, encoded, monkeypatch, *, enforce=False, local_hash="compatible"
+):
     monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", local_format)
     worker = NixlConnectorWorker.__new__(NixlConnectorWorker)
-    worker.compat_hash = "compatible"
+    worker.compat_hash = local_hash
     worker.enforce_handshake_compat = enforce
     module = __import__(NixlConnectorWorker.__module__, fromlist=["zmq_comm2proxy"])
     monkeypatch.setattr(module, "zmq_comm2proxy", lambda *args, **kwargs: encoded)
@@ -197,6 +238,40 @@ def test_legacy_none_to_none_preserves_hash_toggle(enforce, remote_hash, monkeyp
         )
 
 
+@pytest.mark.parametrize("older_version", [17, 18])
+def test_receive_drain_handshake_rejects_older_peers_in_both_directions(
+    monkeypatch, older_version
+):
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="test",
+            dtype=torch.bfloat16,
+            get_total_num_kv_heads=lambda: 1,
+            get_head_size=lambda: 8,
+            get_total_num_hidden_layers=lambda: 2,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+    )
+    current_hash = metadata.compute_nixl_compatibility_hash(config)
+    monkeypatch.setattr(metadata, "NIXL_CONNECTOR_VERSION", older_version)
+    old_hash = metadata.compute_nixl_compatibility_hash(config)
+
+    current = msgspec.msgpack.encode(payload("none", remote_hash=current_hash))
+    assert (
+        fetch(
+            "none", current, monkeypatch, enforce=True, local_hash=current_hash
+        ).main_kv_format
+        == "none"
+    )
+    old = msgspec.msgpack.encode(payload("none", remote_hash=old_hash))
+    with pytest.raises(RuntimeError, match="compatibility hash mismatch"):
+        fetch("none", old, monkeypatch, enforce=True, local_hash=current_hash)
+    with pytest.raises(RuntimeError, match="compatibility hash mismatch"):
+        fetch("none", current, monkeypatch, enforce=True, local_hash=old_hash)
+
+
 @pytest.mark.parametrize("format_name", ["none", "i8g64", "i4g32"])
 def test_public_registration_publishes_both_tags_on_empty_pp_rank(
     format_name, monkeypatch
@@ -214,6 +289,7 @@ def test_public_registration_publishes_both_tags_on_empty_pp_rank(
     for name, value in asdict(metadata).items():
         setattr(worker, name, value)
     worker._has_mamba = False
+    worker._layer_specs = {}
     worker.use_mla = True
     worker.tp_world_size = 1
     worker.model_config = SimpleNamespace(get_total_num_kv_heads=lambda: 1)
@@ -238,3 +314,4 @@ def test_public_registration_publishes_both_tags_on_empty_pp_rank(
     wire = worker.xfer_handshake_metadata
     inner = msgspec.msgpack.decode(wire.agent_metadata_bytes, type=NixlAgentMetadata)
     assert wire.main_kv_format == inner.main_kv_format == format_name
+    assert inner.layer_mamba_cache_modes == {}

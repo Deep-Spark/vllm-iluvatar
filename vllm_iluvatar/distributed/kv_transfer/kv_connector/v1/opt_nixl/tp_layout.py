@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TypeAlias
 
-# 一个 block 内的 NIXL 片段：(相对 block 起点的字节偏移, payload 字节数)。
+# NIXL 片段：(相对 backing allocation 起点的字节偏移, payload 字节数)。
 Descriptor: TypeAlias = tuple[int, int]
 # 外层按已注册 pointer 排列，内层是该 pointer 的一个或多个传输片段。
 LayerDescriptors: TypeAlias = list[list[Descriptor]]
@@ -104,9 +104,7 @@ class TpLayoutAdjuster:
         new_local_desc: LayerDescriptors = [[] for _ in local_desc]
         new_remote_desc: LayerDescriptors = [[] for _ in local_desc]
 
-        for index, (l_desc, r_desc, local_block_bytes, remote_block_bytes) in enumerate(
-            zip(local_desc, remote_desc, local_block_len, remote_block_len)
-        ):
+        for index, (l_desc, r_desc) in enumerate(zip(local_desc, remote_desc)):
             new_l_desc: list[Descriptor] = []
             new_r_desc: list[Descriptor] = []
 
@@ -118,8 +116,7 @@ class TpLayoutAdjuster:
                         # 多个 local TP writers 将各自的 state slice 写入
                         # 同一 remote rank 的不同字节区间。
                         self._require(
-                            l_len == r_len // tp_ratio
-                            and l_start == r_start // tp_ratio,
+                            l_len * tp_ratio == r_len,
                             "Mamba segment geometry mismatch for local TP "
                             f"split at pointer {index}, segment {segment_index}: "
                             f"local=({l_start}, {l_len}), "
@@ -134,8 +131,7 @@ class TpLayoutAdjuster:
                         # 一个 local TP writer 覆盖多个 remote ranks；每个
                         # remote rank 从 local state 中读取自己的 slice。
                         self._require(
-                            l_len // tp_ratio == r_len
-                            and l_start // tp_ratio == r_start,
+                            l_len == r_len * tp_ratio,
                             "Mamba segment geometry mismatch for remote TP "
                             f"split at pointer {index}, segment {segment_index}: "
                             f"local=({l_start}, {l_len}), "
@@ -197,8 +193,7 @@ class TpLayoutAdjuster:
                         (r_start, r_len),
                     ) in enumerate(zip(l_desc, r_desc)):
                         self._require(
-                            l_len == r_len // reduced_tp_ratio
-                            and l_start == r_start // reduced_tp_ratio,
+                            l_len * reduced_tp_ratio == r_len,
                             "GQA descriptor geometry mismatch at pointer "
                             f"{index}, segment {segment_index}: "
                             f"local=({l_start}, {l_len}), "
@@ -207,14 +202,6 @@ class TpLayoutAdjuster:
                         )
                         new_l_desc.append((l_start, l_len))
                         new_r_desc.append((r_start + slice_index * l_len, l_len))
-                self._require(
-                    remote_block_bytes == local_block_bytes * reduced_tp_ratio,
-                    "Remote P worker KV layer cache must be of shape "
-                    "[2, N, local_kv_heads*tp_ratio, block_size, head_dim] "
-                    "and same dtype: "
-                    f"local_block_len[{index}]={local_block_bytes}, "
-                    f"remote_block_len[{index}]={remote_block_bytes}",
-                )
 
             else:
                 # 普通 GQA/MHA，一个 local writer 覆盖多个 remote ranks：
@@ -235,23 +222,15 @@ class TpLayoutAdjuster:
                     zip(l_desc, r_desc)
                 ):
                     self._require(
-                        l_len // tp_ratio == r_len and l_start // tp_ratio == r_start,
+                        l_len == r_len * reduced_tp_ratio,
                         "GQA descriptor geometry mismatch at pointer "
                         f"{index}, segment {segment_index}: "
                         f"local=({l_start}, {l_len}), "
                         f"remote=({r_start}, {r_len}), "
-                        f"tp_ratio={tp_ratio}",
+                        f"tp_ratio={reduced_tp_ratio}",
                     )
                     new_l_desc.append((l_start + slice_index * r_len, r_len))
                     new_r_desc.append((r_start, r_len))
-                self._require(
-                    remote_block_bytes == local_block_bytes // reduced_tp_ratio,
-                    "Remote P worker KV layer cache must be of shape "
-                    "[2, N, local_kv_heads//tp_ratio, block_size, head_dim] "
-                    "and same dtype: "
-                    f"local_block_len[{index}]={local_block_bytes}, "
-                    f"remote_block_len[{index}]={remote_block_bytes}",
-                )
 
             new_local_desc[index] = new_l_desc
             new_remote_desc[index] = new_r_desc
@@ -350,5 +329,28 @@ class TpLayoutAdjuster:
                 len(l_desc) == len(r_desc) and bool(l_desc),
                 f"descriptor segment mismatch at pointer {index}: "
                 f"local={len(l_desc)}, remote={len(r_desc)}",
+            )
+            for side, descriptors, stride in (
+                ("local", l_desc, local_block_len[index]),
+                ("remote", r_desc, remote_block_len[index]),
+            ):
+                self._require(stride > 0, f"{side} page stride must be positive")
+                for start, length in descriptors:
+                    self._require(
+                        start >= 0 and length > 0,
+                        f"{side} descriptor exceeds its page at pointer {index}: "
+                        f"offset={start}, length={length}, stride={stride}",
+                    )
+                origin = min(start for start, _ in descriptors)
+                end = max(start + length for start, length in descriptors)
+                self._require(
+                    end - origin <= stride,
+                    f"{side} descriptor span exceeds its page at pointer {index}",
+                )
+        for tp_size in (self.local_tp_size, self.remote_tp_size):
+            self._require(
+                tp_size % self.total_num_kv_heads == 0
+                or self.total_num_kv_heads % tp_size == 0,
+                "TP size and KV head count must divide one another",
             )
         return use_mla_by_layer, is_mamba_by_layer

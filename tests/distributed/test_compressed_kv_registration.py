@@ -1,6 +1,8 @@
 """Paired registration and descriptor planning without agents or services."""
 
+import queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -14,6 +16,9 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.layer_mapping import (
     LayerMappingPlanner,
     RegistrationView,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.lifecycle import (
+    IluReceiveLease,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
     MemoryRegistrationPlanner,
@@ -211,11 +216,21 @@ def receiver():
     worker._recv_requests = {
         "request": SimpleNamespace(engine_id="peer", local_block_ids=[[1, 2], [3]])
     }
-    worker._recv_deadlines = {"request": 1}
+    worker._recv_leases = {"request": IluReceiveLease(float("inf"), float("inf"))}
+    worker._receive_drain_timeout = 30
+    worker._receive_drain_failure = None
+    worker._recv_cancellations = set()
+    worker._kv_lease_duration = 480
     worker._recv_notification_status = {}
     worker._aborted_recv_requests = set()
     worker.remote_sessions = {"peer": SimpleNamespace(pending_recv={"request"})}
     worker.num_groups = 2
+    worker._expired_sends = {}
+    worker._early_send_cancellations = {}
+    worker._early_recv_deadlines = {}
+    worker._send_requests = {}
+    worker._accepting_work = True
+    worker.xfer_stats = Mock()
     completions = []
     worker._put_completion = completions.append
     return worker, completions
@@ -253,7 +268,7 @@ def test_partial_and_duplicate_notifications_never_publish_ready():
     assert (
         worker._recv_requests
         == worker._recv_notification_status
-        == worker._recv_deadlines
+        == worker._recv_leases
         == {}
     )
     assert worker.remote_sessions["peer"].pending_recv == set()
@@ -270,12 +285,79 @@ def test_failed_pair_never_becomes_a_success_receipt_after_late_notification():
     worker._apply_recv_notification(
         "request", TransferNotificationStatus.SUCCESS, notification(1)
     )
-    assert len(completions) == 1 and "request" in completions[0].failures
-    assert completions[0].recv_metadata == {}
+    assert len(completions) == 2
+    assert completions[0].cancel_recving == {"request"}
+    assert not completions[0].done_recving
+    assert completions[1].done_recving == {"request"}
+    assert completions[1].failures.keys() == {"request"}
+    assert not any(completion.recv_metadata for completion in completions)
     assert (
         worker._recv_requests
         == worker._recv_notification_status
-        == worker._recv_deadlines
+        == worker._recv_leases
         == {}
     )
     assert worker.remote_sessions["peer"].pending_recv == set()
+
+
+def test_receive_idle_deadline_only_moves_on_new_progress(monkeypatch):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl import (
+        worker as worker_module,
+    )
+
+    receiver_worker, completions = receiver()
+    lease = receiver_worker._recv_leases["request"] = IluReceiveLease(10, 13)
+    receiver_worker._kv_lease_duration = 8
+    monkeypatch.setattr(worker_module.time, "perf_counter", lambda: 4)
+    receiver_worker._apply_recv_notification(
+        "request", TransferNotificationStatus.SUCCESS, notification(0)
+    )
+    assert lease.deadline == 12
+    monkeypatch.setattr(worker_module.time, "perf_counter", lambda: 8)
+    receiver_worker._apply_recv_notification(
+        "request", TransferNotificationStatus.SUCCESS, notification(0)
+    )
+    assert lease.deadline == 12
+    receiver_worker._apply_recv_notification(
+        "request", TransferNotificationStatus.SUCCESS, notification(1)
+    )
+    assert lease.deadline == 13
+    assert completions[0].done_recving == {"request"}
+
+
+def test_receive_timeout_holds_destination_until_all_ranks_acknowledge():
+    receiver_worker, completions = receiver()
+    receiver_worker._recv_leases["request"] = IluReceiveLease(10, 20)
+    receiver_worker._expire_requests(10)
+    assert len(completions) == 1
+    assert completions[0].cancel_recving == {"request"}
+    assert not completions[0].done_recving
+    assert not completions[0].invalid_block_ids
+    receiver_worker.xfer_stats.record_kv_expired_req.assert_called_once_with()
+
+    for rank in (0, 0, 1):
+        assert len(completions) == 1
+        receiver_worker._apply_recv_notification(
+            "request",
+            TransferNotificationStatus.DRAINED,
+            NotifyPayload(rank, 0, 2, rank, 0, 2, 0, 0, 1, 1),
+        )
+    assert completions[1].done_recving == {"request"}
+    assert completions[1].failures.keys() == {"request"}
+    assert not completions[1].recv_metadata
+    assert not receiver_worker._recv_requests
+
+
+def test_unconfirmed_receive_drain_is_fatal_without_freeing_the_destination():
+    receiver_worker, _ = receiver()
+    receiver_worker._completion_outbox = queue.SimpleQueue()
+    receiver_worker._put_completion = receiver_worker._completion_outbox.put
+    receiver_worker._recv_leases["request"] = IluReceiveLease(10, 20)
+    receiver_worker._expire_requests(10)
+    receiver_worker._expire_requests(40)
+    assert not receiver_worker._accepting_work
+    assert "request" in receiver_worker.remote_sessions["peer"].pending_recv
+    assert "request" in receiver_worker._recv_requests
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="could not confirm remote write drain"):
+            receiver_worker.get_transfer_results()

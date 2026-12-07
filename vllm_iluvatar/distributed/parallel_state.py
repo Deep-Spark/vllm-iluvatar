@@ -15,7 +15,8 @@ Why      : 1) route broadcast / GPU-tensor broadcast through the device
               communicator so Iluvatar (ixformer) collectives are used instead
               of torch.distributed defaults.
            2) on ivcore30, torch.distributed.isend/irecv are not reliable;
-              replace with blocking send/recv for PP tensor exchange.
+              use the selected device communicator for blocking PP payload
+              exchange instead of initializing another torch NCCL backend.
 How      : broadcast            -> wrapper delegating to the community method;
            broadcast_tensor_dict -> full-method copy (delta in MODIFICATION
                                     blocks below);
@@ -182,7 +183,7 @@ def broadcast_tensor_dict(
 # ivcore30: blocking send/recv for PP tensor exchange
 # ---------------------------------------------------------------------------
 # [ILU override] GroupCoordinator.isend_tensor_dict — delta: on ivcore30,
-# use blocking torch.distributed.send instead of isend and return empty
+# use blocking device-communicator send instead of isend and return empty
 # handles.  Full-method copy of the baseline; only the lines inside the
 # MODIFICATION blocks differ from community.
 def _ilu_isend_tensor_dict_sync(
@@ -210,7 +211,6 @@ def _ilu_isend_tensor_dict_sync(
     all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
     all_gather_rank = 0 if all_gather_group is None else all_gather_group.rank_in_group
 
-    group = self.device_group
     metadata_group = self.cpu_group
 
     metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
@@ -237,9 +237,13 @@ def _ilu_isend_tensor_dict_sync(
         ):
             tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-        comm_group = metadata_group if tensor.is_cpu else group
         # >>> ILU MODIFICATION >>>
-        torch.distributed.send(tensor, dst=self.ranks[dst], group=comm_group)
+        if tensor.is_cpu:
+            torch.distributed.send(tensor, dst=self.ranks[dst], group=metadata_group)
+        else:
+            if self.device_communicator is None:
+                raise ValueError("No device communicator found")
+            self.device_communicator.send(tensor, dst)
         # <<< ILU MODIFICATION <<<
         if tensor.is_cuda:
             tensor.record_stream(torch.cuda.current_stream(tensor.device))
@@ -248,9 +252,19 @@ def _ilu_isend_tensor_dict_sync(
 
 
 # [ILU override] GroupCoordinator.irecv_tensor_dict — delta: on ivcore30,
-# use blocking torch.distributed.recv instead of irecv and return empty
+# use blocking device-communicator recv instead of irecv and return empty
 # handles.  Full-method copy of the baseline; only the lines inside the
 # MODIFICATION blocks differ from community.
+def _recv_pp_tensor(self, tensor, src: int) -> None:
+    """Keep CPU payloads on Gloo and GPU payloads on the selected backend."""
+    if tensor.is_cpu:
+        torch.distributed.recv(tensor, src=self.ranks[src], group=self.cpu_group)
+    else:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        self.device_communicator.recv_into(tensor, src)
+
+
 def _ilu_irecv_tensor_dict_sync(
     self,
     src: int | None = None,
@@ -276,9 +290,6 @@ def _ilu_irecv_tensor_dict_sync(
 
     all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
     all_gather_rank = 0 if all_gather_group is None else all_gather_group.rank_in_group
-
-    group = self.device_group
-    metadata_group = self.cpu_group
 
     recv_metadata_list = self.recv_object(src=src)
     compressed_prefill = all_gather_size == 1 and any(
@@ -306,11 +317,8 @@ def _ilu_irecv_tensor_dict_sync(
             ):
                 orig_shape = full_tensor.shape
                 slice_tensor = full_tensor.reshape(all_gather_size, -1)[all_gather_rank]
-                comm_group = metadata_group if slice_tensor.is_cpu else group
                 # >>> ILU MODIFICATION >>>
-                torch.distributed.recv(
-                    slice_tensor, src=self.ranks[src], group=comm_group
-                )
+                _recv_pp_tensor(self, slice_tensor, src)
                 # <<< ILU MODIFICATION <<<
 
                 def _postprocess(
@@ -327,11 +335,8 @@ def _ilu_irecv_tensor_dict_sync(
                 postprocess.append(_postprocess)
                 tensor_dict[key] = slice_tensor
             else:
-                comm_group = metadata_group if full_tensor.is_cpu else group
                 # >>> ILU MODIFICATION >>>
-                torch.distributed.recv(
-                    full_tensor, src=self.ranks[src], group=comm_group
-                )
+                _recv_pp_tensor(self, full_tensor, src)
                 # <<< ILU MODIFICATION <<<
                 tensor_dict[key] = full_tensor
         else:

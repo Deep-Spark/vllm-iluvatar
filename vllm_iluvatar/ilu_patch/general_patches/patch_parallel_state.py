@@ -19,10 +19,10 @@ How      : broadcast            -> wrapper delegating to the community method;
                                     guarded by a source fingerprint against the
                                     baseline snapshot inlined below;
            isend_tensor_dict    -> wrapper: ivcore30 uses full-method copy
-                                    with blocking send, ivcore11 delegates to
+                                    with device-communicator send, ivcore11 delegates to
                                     community (fingerprint-guarded);
            irecv_tensor_dict    -> wrapper: ivcore30 uses full-method copy
-                                    with blocking recv, ivcore11 delegates to
+                                    with device-communicator recv, ivcore11 delegates to
                                     community (fingerprint-guarded).
 Fingerprint: broadcast_tensor_dict, isend_tensor_dict, irecv_tensor_dict
            community sources are hashed at register-time against the baseline

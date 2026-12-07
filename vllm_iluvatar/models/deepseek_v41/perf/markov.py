@@ -110,7 +110,11 @@ class BoundedGreedyMarkov:
     def prepare(cls, speculator, model):
         dense = GreedyMarkov.prepare(speculator, model)
         steps = speculator.num_speculative_steps
-        if dense is None or steps != 5:
+        if (
+            dense is None
+            or steps != 5
+            or model.model.markov_head.markov_w2.weight.data_ptr() % 4 != 0
+        ):
             return dense
         weight = model.model.markov_head.markov_w2.weight
         if not cls._can_bound(weight, dense.embed):
@@ -134,6 +138,8 @@ class BoundedGreedyMarkov:
         project,
         steps: int = 5,
     ):
+        if steps != 5:
+            raise ValueError(f"BoundedGreedyMarkov requires steps == 5, got {steps}")
         self.steps = steps
         self.rows = dense.ids.numel()
         self.vocab = original_weight.shape[0]
@@ -187,16 +193,27 @@ class BoundedGreedyMarkov:
             self.upper[row_slice].copy_(upper.float().mul_(8).ceil_().clamp_(0, 255))
 
     @staticmethod
-    def _can_fast_gather(input_ids: torch.Tensor, anchor_idx: torch.Tensor) -> bool:
+    def _can_fast_gather(
+        input_ids: torch.Tensor,
+        anchor_idx: torch.Tensor,
+        rows: int | None = None,
+        device: torch.device | None = None,
+    ) -> bool:
         return (
-            input_ids.is_contiguous()
+            input_ids.is_cuda
+            and anchor_idx.is_cuda
+            and input_ids.device == anchor_idx.device
+            and (device is None or input_ids.device == device)
+            and input_ids.is_contiguous()
             and anchor_idx.is_contiguous()
             and input_ids.dtype in (torch.int32, torch.int64)
             and anchor_idx.dtype in (torch.int64, torch.int32)
+            and input_ids.numel() <= (2**32 - 1)
+            and (rows is None or anchor_idx.numel() >= rows)
         )
 
     def _copy_anchor_ids(self, input_ids, anchor_idx, ids, rows: int) -> bool:
-        if self._can_fast_gather(input_ids, anchor_idx):
+        if self._can_fast_gather(input_ids, anchor_idx, rows, self.original.device):
             dspark.sparse_gather_ids(input_ids, anchor_idx, ids, rows)
             return True
         ids.copy_(input_ids[anchor_idx])
@@ -249,7 +266,9 @@ class BoundedGreedyMarkov:
     def _run_with_gather(
         self, logits, ids, dst, rows: int, input_ids, anchor_idx
     ) -> bool:
-        if self.steps == 5 and self._can_fast_gather(input_ids, anchor_idx):
+        if self.steps == 5 and self._can_fast_gather(
+            input_ids, anchor_idx, rows, self.original.device
+        ):
             self.run(logits, ids, dst, rows, input_ids, anchor_idx)
             return True
         fast_gather = self._copy_anchor_ids(input_ids, anchor_idx, ids, rows)
@@ -258,11 +277,14 @@ class BoundedGreedyMarkov:
 
     def sample(self, speculator, logits: torch.Tensor, rows: int) -> bool:
         if (
-            not (0 < rows <= min(16, self.rows))
+            self.steps != 5
+            or not (0 < rows <= min(16, self.rows))
             or logits.shape != (rows, self.steps, self.vocab)
             or not logits.is_contiguous()
             or logits.dtype != self.original.dtype
             or logits.device != self.original.device
+            or logits.data_ptr() % 4 != 0
+            or self.original.data_ptr() % 4 != 0
             or speculator.draft_tokens.stride() != (self.steps, 1)
         ):
             return self.dense.sample(speculator, logits, rows)

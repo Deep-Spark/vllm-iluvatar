@@ -627,3 +627,25 @@ def test_markov_out_of_bound_update_cannot_replay_old_graphs(
         spec.model.markov_bias_local.assert_not_called()
         spec.capture.assert_called_once()
         assert manager._graphs_captured and list(manager.graphs) == ["new"]
+
+
+def test_bounded_markov_requires_5_steps_and_fast_gather_guards():
+    """Verify C5: BoundedGreedyMarkov rejects steps != 5 and _can_fast_gather checks device & length."""
+    from vllm_iluvatar.models.deepseek_v41.perf.markov import BoundedGreedyMarkov
+
+    dense = SimpleNamespace(ids=torch.zeros(4, dtype=torch.int64))
+    w = torch.zeros((64, 256), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="steps == 5"):
+        BoundedGreedyMarkov(dense, w, lambda x: x @ w.T, steps=3)
+
+    cpu_ids = torch.zeros(8, dtype=torch.int32)
+    cpu_anc = torch.zeros(4, dtype=torch.int64)
+    assert not BoundedGreedyMarkov._can_fast_gather(cpu_ids, cpu_anc, rows=4)
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda", 0)
+        g_ids = torch.zeros(8, dtype=torch.int32, device=dev)
+        g_anc = torch.zeros(3, dtype=torch.int64, device=dev)
+        assert BoundedGreedyMarkov._can_fast_gather(g_ids, g_anc, rows=3, device=dev)
+        assert not BoundedGreedyMarkov._can_fast_gather(g_ids, g_anc, rows=4, device=dev)
+        assert not BoundedGreedyMarkov._can_fast_gather(cpu_ids, g_anc, rows=2, device=dev)

@@ -159,6 +159,12 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
     runner.model.logits_processor.org_vocab_size = 256
     assert can_use_target_greedy_fastpath(runner, hidden, batch, None)
 
+    # A2: unaligned lm_head.weight (% 64 != 0) must return False cleanly instead of crashing kernel
+    w_slab = torch.zeros((256 * 5120 + 8,), dtype=torch.bfloat16, device=device)
+    lm_head.weight = w_slab[8:].view(256, 5120)
+    assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
+    lm_head.weight = weight
+
     class CustomLogitsProcessor(IluLogitsProcessor):
         pass
 
@@ -176,7 +182,10 @@ def test_dense_target_buffer_reserved_once_and_scoped():
     expected = 256 * (5120 + 129280) * 2 + 256 * 8
     assert first.reserve_dense(device, 129280) == expected
     assert first.reserve_dense(device, 129280) == 0
-    assert second.reserve_dense(device, 129280) == expected
+    # Indexless torch.device("cuda") must normalize to current_device() and hit the same entry
+    assert first.reserve_dense(torch.device("cuda"), 129280) == 0
+    assert second.reserve_dense(torch.device("cuda"), 129280) == expected
+    assert device.index in second._dense_bufs
     first.close()
     assert not first._dense_bufs
     assert device.index in second._dense_bufs

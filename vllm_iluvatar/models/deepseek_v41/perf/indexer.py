@@ -86,6 +86,7 @@ def _candidate_scores(
         and 65536 <= width <= 131072
         and width % 8 == 0
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
+        and q.data_ptr() % 64 == 0
         and kv_cache.ndim == 3
         and kv_cache.device == device
         and kv_cache.dtype == torch.uint8
@@ -105,7 +106,13 @@ def _candidate_scores(
             for t in (cu_seqlen_ks, cu_seqlen_ke, valid_lens)
         )
         and _dense(topk_indices_buffer, torch.int32, (rows, 512), device)
-        and (logits is None or _dense(logits, torch.bfloat16, (rows, width), device))
+        and (
+            logits is None
+            or (
+                _dense(logits, torch.bfloat16, (rows, width), device)
+                and logits.data_ptr() % 16 == 0
+            )
+        )
     ):
         return False
     ids = candidate_blocks[token_start:token_end]
@@ -206,6 +213,7 @@ def _dense_scores(
         and 6 <= rows <= 256
         and rows == 6 * requests
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
+        and q.data_ptr() % 64 == 0
         and kv_cache.device == device
         and kv_cache.dtype == torch.uint8
         and kv_cache.shape[2] == 132
@@ -225,7 +233,13 @@ def _dense_scores(
             for t in (cu_seqlen_ks, cu_seqlen_ke, valid_lens)
         )
         and _dense(topk_indices_buffer, torch.int32, (rows, 512), device)
-        and (logits is None or _dense(logits, torch.bfloat16, (rows, width), device))
+        and (
+            logits is None
+            or (
+                _dense(logits, torch.bfloat16, (rows, width), device)
+                and logits.data_ptr() % 16 == 0
+            )
+        )
     ):
         return False
 

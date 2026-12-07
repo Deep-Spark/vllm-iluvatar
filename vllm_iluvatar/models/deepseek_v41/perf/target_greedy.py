@@ -14,6 +14,12 @@ _FUSED_MAX_TOKENS = 64
 _SHARDED_FUSED_MAX_M = 96
 
 
+def _device_index(device: torch.device) -> int:
+    return (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+
+
 class _TargetGreedyState:
     def __init__(self) -> None:
         self._workspaces: dict[int, torch.Tensor] = {}
@@ -22,9 +28,7 @@ class _TargetGreedyState:
         ] = {}
 
     def get_workspace(self, device: torch.device) -> torch.Tensor:
-        dev_idx = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
+        dev_idx = _device_index(device)
         ws = self._workspaces.get(dev_idx)
         req_bytes = dspark.target_greedy_workspace_bytes(256, 128)
         if ws is None or ws.numel() < req_bytes:
@@ -33,14 +37,15 @@ class _TargetGreedyState:
         return ws
 
     def reserve_dense(self, device: torch.device, vocab: int) -> int:
-        if device.index in self._dense_bufs:
+        dev_idx = _device_index(device)
+        if dev_idx in self._dense_bufs:
             return 0
         entry = (
             torch.empty((_MAX_FAST_TOKENS, 5120), dtype=torch.bfloat16, device=device),
             torch.empty((_MAX_FAST_TOKENS, vocab), dtype=torch.bfloat16, device=device),
             torch.empty((_MAX_FAST_TOKENS,), dtype=torch.int64, device=device),
         )
-        self._dense_bufs[device.index] = entry
+        self._dense_bufs[dev_idx] = entry
         return sum(tensor.nbytes for tensor in entry)
 
     def close(self) -> None:
@@ -170,6 +175,7 @@ def can_use_target_greedy_fastpath(
         or hidden_states.shape[1] != 5120
         or hidden_states.dtype != torch.bfloat16
         or not hidden_states.is_contiguous()
+        or hidden_states.data_ptr() % 4 != 0
     ):
         return False
 
@@ -219,6 +225,7 @@ def can_use_target_greedy_fastpath(
         or weight.dtype != torch.bfloat16
         or weight.device != hidden_states.device
         or not weight.is_contiguous()
+        or weight.data_ptr() % 64 != 0
     ):
         return False
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -332,7 +339,7 @@ def try_sample_target_greedy(
         if handle is None:
             return None
         device = hidden_states.device
-        entry = handle._dense_bufs.get(device.index)
+        entry = handle._dense_bufs.get(_device_index(device))
         if entry is None or entry[1].shape[1] != weight.shape[0]:
             return None
         g_buf, l_buf, k_buf = entry

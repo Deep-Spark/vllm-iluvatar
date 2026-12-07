@@ -182,9 +182,15 @@ class CQMoERunner(IluMoERunner):
         bias = self.router.e_score_correction_bias
         factor = self.router.routed_scaling_factor
         if top_k == 6:
+            gate_w = self.gate.weight
+            if 33 <= rows <= 256:
+                if x.data_ptr() % 64 != 0:
+                    x = x.clone()
+                if gate_w.data_ptr() % 64 != 0:
+                    gate_w = gate_w.clone()
             return router.mega_gate_packet(
                 x,
-                self.gate.weight,
+                gate_w,
                 bias,
                 q,
                 scale,
@@ -329,13 +335,14 @@ class CQMoERunner(IluMoERunner):
         full_target = top_k == 6 and rows in getattr(
             router, "FULL_TARGET_GATE_SHARED_ROWS", ()
         )
+        gate_align = 64 if (top_k == 6 and 33 <= rows <= 256) else 16
         if (
             top_k not in (3, 6)
             or self._ag_shared_overlap_enabled
             or not (full_target or 0 < rows <= (32 if top_k == 6 else 256))
             or x.dtype != torch.bfloat16
             or x.shape != (rows, 5120)
-            or x.data_ptr() % 16
+            or x.data_ptr() % gate_align
         ):
             return None
         layer = self._shared_experts._layer
@@ -353,7 +360,7 @@ class CQMoERunner(IluMoERunner):
         if (
             gate.device != x.device
             or not gate.is_contiguous()
-            or gate.data_ptr() % 16
+            or gate.data_ptr() % gate_align
             or bias.device != x.device
             or bias.dtype != torch.float32
             or bias.shape != ((384,) if top_k == 6 else (128,))

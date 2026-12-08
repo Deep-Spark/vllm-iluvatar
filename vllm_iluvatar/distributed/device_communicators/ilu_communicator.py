@@ -113,6 +113,19 @@ class IluCommunicator(CudaCommunicator):
             torch.distributed.all_reduce(input_, group=self.device_group)
         return input_
 
+    def all_gather_into_tensor(
+        self, output: torch.Tensor, input_: torch.Tensor
+    ) -> None:
+        """Gather equal contributions into an existing buffer on this communicator."""
+        if self.use_vllm_comm:
+            ixfd.all_gather_into_tensor(
+                output, input_, group=self.ixfd_group, async_op=True
+            )
+        else:
+            torch.distributed.all_gather_into_tensor(
+                output, input_, group=self.device_group
+            )
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             dim += input_.dim()
@@ -122,17 +135,7 @@ class IluCommunicator(CudaCommunicator):
         output_tensor = torch.empty(
             output_size, dtype=input_.dtype, device=input_.device
         )
-        if self.use_vllm_comm:
-            ixfd.all_gather_into_tensor(
-                output_tensor,
-                input_,
-                group=self.ixfd_group,
-                async_op=True,
-            )
-        else:
-            torch.distributed.all_gather_into_tensor(
-                output_tensor, input_, group=self.device_group
-            )
+        self.all_gather_into_tensor(output_tensor, input_)
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         output_tensor = output_tensor.reshape(

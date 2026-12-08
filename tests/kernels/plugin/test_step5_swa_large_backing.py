@@ -9,7 +9,6 @@ from conftest import requires_corex30
 pytestmark = requires_corex30
 
 
-@pytest.mark.ixinfer
 @pytest.mark.parametrize("heads,groups,queries", [(64, 4, 1), (64, 4, 4), (32, 2, 4)])
 def test_swa_varlen_large_packed_backing_and_graph(heads, groups, queries):
     from ixformer.contrib.vllm_flash_attn import flash_attn_varlen_func
@@ -46,7 +45,6 @@ def test_swa_varlen_large_packed_backing_and_graph(heads, groups, queries):
             causal=True,
             window_size=(511, 0),
             block_table=table,
-            backend="ixinfer",
         )
         return out
 

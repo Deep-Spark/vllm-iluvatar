@@ -206,13 +206,18 @@ def _worker(rank, rendezvous, pcp):
                 serial = run()
                 torch.testing.assert_close(serial, reference(), rtol=0.008, atol=0.0001)
                 runner._ag_shared_overlap_enabled = True
-                for _ in range(3):
-                    overlap = run()
+                # BLAS initializes per-stream workspace during warmup.
+                capture_stream = torch.cuda.Stream()
+                capture_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(3):
+                        overlap = run()
+                torch.cuda.current_stream().wait_stream(capture_stream)
                 torch.testing.assert_close(overlap, serial, rtol=0, atol=0)
                 torch.cuda.synchronize()
                 dist.barrier(group=sync)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, stream=capture_stream):
                     result = run()
                 for _ in range(2):
                     x.normal_(std=0.1)

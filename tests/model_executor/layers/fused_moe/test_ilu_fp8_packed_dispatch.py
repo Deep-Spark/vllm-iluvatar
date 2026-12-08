@@ -108,6 +108,42 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
     torch.testing.assert_close(args["topk_weights"], weights.repeat(8, 1))
 
 
+@pytest.mark.parametrize(("dp", "tp"), [(1, 8), (2, 4), (4, 2), (8, 1), (16, 1)])
+@pytest.mark.parametrize(
+    ("backend", "eplb"),
+    [("ixmm_w4a8", False), ("ixinfer_w4a8", False), ("ixmm_fp4fp8", True)],
+)
+def test_ineligible_experts_fall_back_before_routing(
+    monkeypatch, dp, tp, backend, eplb
+):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fp8_packed_dispatch as packed,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        IluMxfp4MoEMethod,
+    )
+    from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41MoE
+
+    quant = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    quant.ilu_compute_backend = backend
+    owner = IluDeepseekV41MoE.__new__(IluDeepseekV41MoE)
+    torch.nn.Module.__init__(owner)
+    owner.experts = SimpleNamespace(
+        routed_experts=SimpleNamespace(w13_weight=torch.empty(1, dtype=torch.uint8)),
+        _quant_method=quant,
+        moe_config=SimpleNamespace(
+            experts_per_token=TOP_K,
+            is_sequence_parallel=False,
+            moe_parallel_config=SimpleNamespace(enable_eplb=eplb),
+        ),
+    )
+    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: tp)
+    x = torch.empty(24, HIDDEN_SIZE, dtype=torch.bfloat16)
+    ctx = SimpleNamespace(dp_metadata=SimpleNamespace(all_ranks_decode_only=True))
+    group = SimpleNamespace(world_size=dp, device_communicator=Mock())
+    assert packed.maybe_packed_experts(owner, x, None, ctx, group, [24] * dp) is None
+
+
 def routing(rows):
     indices = torch.arange(rows * TOP_K, device="cuda", dtype=torch.int32).view(
         rows, TOP_K

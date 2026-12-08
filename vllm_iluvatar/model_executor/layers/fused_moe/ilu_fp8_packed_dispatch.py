@@ -233,6 +233,8 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
         and ctx.dp_metadata.all_ranks_decode_only
         and not getattr(ctx, "_ilu_is_padding_gathered", False)
         and not runner.moe_config.is_sequence_parallel
+        and not runner.moe_config.moe_parallel_config.enable_eplb
+        and getattr(runner._quant_method, "ilu_compute_backend", None) == "ixmm_fp4fp8"
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.shape[1] == _HIDDEN_SIZE
         and getattr(layer, "w13_bias", None) is None
@@ -250,8 +252,6 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
             and group.world_size == 8
             and 0 < sizes[0] <= 256
             and top_k in (3, 6)
-            and getattr(quant, "ilu_compute_backend", None) == "ixmm_fp4fp8"
-            and not runner.moe_config.moe_parallel_config.enable_eplb
             and hasattr(ops, "moe_ep_pack_fp8_routed")
             and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
         ):

@@ -338,20 +338,6 @@ class QSAIndexer(nn.Module):
         pool = (
             qwen_qsa_kpool_tail_update if is_decode else qwen_qsa_kpool_compress_store
         )
-        state_indices = None if carry is None else carry.state_indices
-        buf = None if carry is None else carry.state_indices_buf
-        batch = compressed_metadata.query_start_loc.shape[0] - 1
-        if (
-            state_indices is not None
-            and buf is not None
-            and state_indices.data_ptr() != buf.data_ptr()
-            and buf.numel() >= batch
-            and state_indices.numel() < batch
-        ):
-            # Draft capture does not re-enter the target forward, so the
-            # published view can still be a shorter slice from the last
-            # target batch. The kernel counts B from query_start_loc.
-            state_indices = buf
         pool(
             raw_keys.reshape(-1, 1, self.index_head_dim),
             compressed_key_cache,
@@ -366,7 +352,7 @@ class QSAIndexer(nn.Module):
             rotary_dim,
             self.compress_ratio,
             None if carry is None else carry.acc[self.pool_row],
-            state_indices,
+            None if carry is None else carry.state_indices,
             is_neox_style,
             backend="ixformer_native",
         )

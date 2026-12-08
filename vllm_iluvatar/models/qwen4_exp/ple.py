@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GPU-resident Qwen4Exp position-learning enhancement layers."""
+"""Qwen4Exp position-learning enhancement layers."""
 
 import math
 from collections.abc import Iterable
@@ -15,6 +15,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -32,6 +33,8 @@ from vllm_iluvatar.model_executor.layers.quantization.configs.native import (
 
 from .config import Qwen4ExpTextConfig
 from .ple_utils import copy_ple_embedding_shard_
+
+logger = init_logger(__name__)
 
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -153,6 +156,26 @@ class PLEVocabShard:
     org_vocab_end_index: int
 
 
+def _table_parameter(
+    shape: tuple[int, ...], dtype: torch.dtype, cpu_offload: bool
+) -> nn.Parameter:
+    if cpu_offload:
+        from ixformer.inference.functions import get_cuda_view_from_cpu_tensor
+
+        host = torch.zeros(shape, dtype=dtype, device="cpu", pin_memory=True)
+        param = nn.Parameter(get_cuda_view_from_cpu_tensor(host), requires_grad=False)
+        # Load and reload quantized rows on the CPU. Forward sees a stable GPU
+        # alias, including during decode graph replay.
+        param._ple_host_data = host
+        param._vllm_is_uva_offloaded = True
+        return param
+
+    data = torch.empty(shape, dtype=dtype)
+    # Some FP8 backends only implement zero_ on the underlying bytes.
+    (data.view(torch.uint8) if data.element_size() == 1 else data).zero_()
+    return nn.Parameter(data, requires_grad=False)
+
+
 class Qwen4ExpNGramTable(nn.Module):
     """TP-sharded n-gram lookup table, FP8 / INT8 / unquantized.
 
@@ -173,6 +196,7 @@ class Qwen4ExpNGramTable(nn.Module):
         quant_kind: str | None,
         params_dtype: torch.dtype,
         divisible_by: int,
+        cpu_offload: bool = False,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -202,22 +226,16 @@ class Qwen4ExpNGramTable(nn.Module):
         else:
             raise ValueError(f"unknown PLE embedding quant kind: {quant_kind}")
 
-        weight = torch.empty(rows, embedding_dim, dtype=weight_dtype)
-        # zero_() has no FP8 kernel on every backend; go through the raw bytes.
-        (weight.view(torch.uint8) if weight.element_size() == 1 else weight).zero_()
-        self.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
-        if scale_shape is None:
-            self.weight_scale = None
-        else:
-            self.register_parameter(
-                "weight_scale",
-                nn.Parameter(
-                    torch.zeros(
-                        scale_shape,
-                        dtype=torch.float32 if quant_kind == "int8" else torch.bfloat16,
-                    ),
-                    requires_grad=False,
-                ),
+        self.weight = _table_parameter((rows, embedding_dim), weight_dtype, cpu_offload)
+        self.weight_scale = None
+        if scale_shape is not None:
+            scale_dtype = torch.float32 if quant_kind == "int8" else torch.bfloat16
+            self.weight_scale = _table_parameter(scale_shape, scale_dtype, cpu_offload)
+        if cpu_offload:
+            logger.info(
+                "Qwen4 PLE n-gram table on mapped CPU memory: %d rows, %.2f GiB",
+                rows,
+                sum(param.nbytes for param in self.parameters()) / 2**30,
             )
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
@@ -348,10 +366,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
-        self.quantize_ngram_at_load = (
-            isinstance(quant_config, IluNativeQuantConfig)
-            and native_ple_backend() == "int8"
+        backend = (
+            native_ple_backend()
+            if isinstance(quant_config, IluNativeQuantConfig)
+            else None
         )
+        self.quantize_ngram_at_load = backend in ("int8", "int8_cpu")
         self.ngram_embedding = Qwen4ExpNGramTable(
             ((offset + divisor - 1) // divisor) * divisor,
             self.head_dim,
@@ -364,6 +384,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ),
             params_dtype=params_dtype or torch.get_default_dtype(),
             divisible_by=divisor,
+            cpu_offload=backend == "int8_cpu",
         )
 
     def _cuda_ngram_hash(
@@ -554,7 +575,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 name,
                 loaded_weight,
                 ".weight",
-                embedding.weight.data,
+                embedding.weight,
                 embedding.embedding_dim,
             ):
                 loaded.add("ngram_embedding.weight")
@@ -574,7 +595,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 name,
                 loaded_weight,
                 ".weight_scale",
-                weight_scale.data,
+                weight_scale,
                 1,
             ):
                 loaded.add("ngram_embedding.weight_scale")

@@ -939,12 +939,18 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 | --- | --- | --- |
 | `linear.native_backend` | `w8a8_int8` | `w8a8_int8`、`original` |
 | `moe.mode` | `ixinfer_w4a8_nn_v2` | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`original` |
-| `ple.backend` | `int8` | `int8`、`original` |
+| `ple.backend` | `int8` | `int8`、`int8_cpu`、`original` |
 
 `ple.backend` 适用于带 PLE n-gram 表的原生 Qwen4Exp 模型。INT8 路径在加载时按
 TP 行范围分块量化，生成逐行 FP32 scale，推理时反量化查到的行。已量化 checkpoint
 沿用 checkpoint 指定的表格式。各项的 `original` 使用 `--dtype` 选定的 BF16 或
 FP16。省略任意配置项时，该项独立使用默认值。
+
+将 INT8 表和逐行 scale 放在锁页主机内存，由 GPU 读取本批命中的行：
+
+```bash
+--additional-config '{"ilu_compute":{"ple":{"backend":"int8_cpu"}}}'
+```
 
 仅保留 PLE 表的原始精度：
 

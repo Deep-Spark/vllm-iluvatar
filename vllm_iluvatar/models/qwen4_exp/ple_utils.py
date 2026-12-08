@@ -76,6 +76,8 @@ def copy_ple_embedding_shard_(
 ) -> int:
     """Copy overlapping TP rows, deriving per-row scales for native input."""
 
+    destination = getattr(destination, "_ple_host_data", destination)
+    destination_scale = getattr(destination_scale, "_ple_host_data", destination_scale)
     if destination.ndim == 0 or loaded_weight.ndim != destination.ndim:
         raise ValueError("destination and loaded weight must have matching ranks")
     if destination.shape[1:] != loaded_weight.shape[1:]:

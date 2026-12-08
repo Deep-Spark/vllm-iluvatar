@@ -130,6 +130,7 @@ def test_ngram_embedding_loads_shards_and_ignores_legacy_token_lookup() -> None:
         ({}, torch.int8, True),
         ({"backend": "auto"}, torch.int8, True),
         ({"backend": "int8"}, torch.int8, True),
+        pytest.param({"backend": "int8_cpu"}, torch.int8, True, marks=requires_cuda),
         ({"backend": "original"}, torch.bfloat16, False),
     ],
 )
@@ -174,6 +175,9 @@ def test_native_ple_backend_dispatch(monkeypatch, settings, weight_dtype, has_sc
     )
     table = embedding.ngram_embedding
     assert table.weight.dtype == weight_dtype
+    if settings.get("backend") == "int8_cpu":
+        assert table.weight._ple_host_data.is_pinned()
+        assert table.weight_scale._ple_host_data.is_pinned()
     assert embedding.quantize_ngram_at_load is has_scale
     if has_scale:
         assert table.weight_scale.dtype == torch.float32
@@ -255,6 +259,55 @@ def test_ngram_table_dequantizes_int8_rows(monkeypatch) -> None:
     assert output.dtype == torch.bfloat16
     expected = torch.tensor([[16.0, 32.0], [1.0, 2.0]]) * torch.tensor([[0.125], [0.5]])
     torch.testing.assert_close(output.float(), expected)
+
+
+@requires_cuda
+@pytest.mark.parametrize("split", [False, True])
+def test_cpu_int8_table_reloads_and_replays(monkeypatch, split):
+    _single_rank(monkeypatch)
+    embedding = _make_ngram_embedding_for_load_test()
+    embedding.quantize_ngram_at_load = True
+    table = Qwen4ExpNGramTable(
+        8,
+        2,
+        quant_kind="int8",
+        params_dtype=torch.bfloat16,
+        divisible_by=1,
+        cpu_offload=True,
+    )
+    embedding.ngram_embedding = table
+    with torch.device("cuda"):
+        ref = Qwen4ExpNGramTable(
+            8, 2, quant_kind="int8", params_dtype=torch.bfloat16, divisible_by=1
+        )
+    ref_embedding = _make_ngram_embedding_for_load_test()
+    ref_embedding.quantize_ngram_at_load = True
+    ref_embedding.ngram_embedding = ref
+    for param in (table.weight, table.weight_scale):
+        assert param.is_cuda and param._ple_host_data.is_pinned()
+        assert param._ple_host_data.device.type == "cpu"
+    checkpoint = torch.arange(-8, 8, dtype=torch.bfloat16).reshape(8, 2)
+    ids = torch.tensor([[0, 7], [3, 3]], device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    for generation in range(2):
+        weights = (
+            [
+                ("ngram_embedding.shard_0.weight", checkpoint[:4]),
+                ("ngram_embedding.shard_1.weight", checkpoint[4:]),
+            ]
+            if split
+            else [("ngram_embedding.weight", checkpoint)]
+        )
+        embedding.load_weights(weights)
+        ref_embedding.load_weights(weights)
+        if generation == 0:
+            torch.testing.assert_close(table(ids), ref(ids), rtol=0, atol=0)
+            with torch.cuda.graph(graph):
+                result = table(ids)
+        graph.replay()
+        torch.testing.assert_close(result, ref(ids), rtol=0, atol=0)
+        checkpoint.neg_()
+        ids.copy_(ids.flip([0]))
 
 
 def test_ngram_table_masks_foreign_ids_and_sums_across_ranks(monkeypatch) -> None:

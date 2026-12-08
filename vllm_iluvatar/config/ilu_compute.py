@@ -60,10 +60,10 @@ def native_linear_backend() -> str:
 
 def native_ple_backend() -> str:
     backend = compute_options("ple").get("backend", "auto")
-    if backend in ("auto", "int8"):
+    if backend == "auto":
         return "int8"
-    if backend == NATIVE_PRECISION_MODE:
-        return NATIVE_PRECISION_MODE
+    if backend in ("int8", "int8_cpu", NATIVE_PRECISION_MODE):
+        return backend
     raise ValueError(f"Unsupported ilu_compute.ple.backend: {backend!r}")
 
 

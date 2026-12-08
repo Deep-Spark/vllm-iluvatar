@@ -12,6 +12,15 @@ def make_validate_config(original):
     def validate_config(vllm_config, supports_mm_inputs):
         parallel = vllm_config.parallel_config
         if (
+            supports_mm_inputs
+            and parallel.prefill_context_parallel_size > 1
+            and getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+            in ("glm_loop", "glm_loop_text")
+        ):
+            # GLM Loop's model state gathers each PCP segment's rotary
+            # positions, and the encoder gathers media from segment offsets.
+            supports_mm_inputs = False
+        if (
             parallel.prefill_context_parallel_size <= 1
             or parallel.pipeline_parallel_size <= 1
         ):

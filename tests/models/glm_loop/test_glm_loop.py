@@ -1,0 +1,707 @@
+# SPDX-License-Identifier: Apache-2.0
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from vllm import ModelRegistry
+from vllm import distributed as dist
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config.speculative import SpeculativeConfig
+from vllm.forward_context import set_forward_context
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.utils.torch_utils import set_default_torch_dtype
+
+from vllm_iluvatar import register_general, register_platform
+from vllm_iluvatar.models.glm_loop.attention import (
+    GlmLoopRotaryEmbedding,
+    _attend_ixattn,
+    _attend_torch,
+    _pad_query_heads,
+    apply_glm_mrope,
+    build_window_indices,
+    merge_banks,
+    sequence_positions,
+)
+from vllm_iluvatar.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig
+from vllm_iluvatar.models.glm_loop.layout import (
+    build_glm_mrope_axis_map,
+    expand_glm_loop_config,
+)
+from vllm_iluvatar.models.glm_loop.model import GlmLoopRegionState, _enter_region
+from vllm_iluvatar.models.glm_loop.mtp import GlmLoopMTPModel
+from vllm_iluvatar.models.glm_loop.multimodal import GlmLoopForConditionalGeneration
+
+CHECKPOINT = Path(os.getenv("GLM_LOOP_CHECKPOINT", "/data/models/GLM-5.4-FP8"))
+REFERENCE = Path(os.getenv("GLM_LOOP_REFERENCE", "/data/ref/vllm_ref"))
+
+
+@pytest.fixture(scope="module")
+def registration():
+    register_platform()
+    register_general()
+
+
+@pytest.fixture(scope="module")
+def hf_reference(tmp_path_factory):
+    if fixture_path := os.environ.get("GLM_LOOP_REFERENCE_DATA"):
+        return torch.load(fixture_path, weights_only=True)
+    result = tmp_path_factory.mktemp("glm_loop_reference") / "tensors.pt"
+    env = os.environ.copy()
+    source = REFERENCE / "transformers/src"
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (
+                str(source),
+                env.get("GLM_LOOP_HF_DEPS"),
+                env.get("PYTHONPATH"),
+            ),
+        )
+    )
+    env["OMP_NUM_THREADS"] = "2"
+    subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("hf_reference.py")), str(result)],
+        env=env,
+        check=True,
+    )
+    return torch.load(result, weights_only=True)
+
+
+def _metric(name, actual, expected, threshold):
+    error = (actual.float() - expected.float()).abs().max().item()
+    print(f"{name} max_abs_error={error:.9g} threshold={threshold:.9g}")
+    assert error < threshold
+
+
+def test_checkpoint_registration(registration):
+    model = ModelConfig(model=str(CHECKPOINT), skip_tokenizer_init=True)
+    main = model.hf_text_config
+    draft_model = ModelConfig(
+        model=str(CHECKPOINT),
+        runner="draft",
+        skip_tokenizer_init=True,
+        hf_overrides=SpeculativeConfig.hf_config_override,
+    )
+    draft = draft_model.hf_text_config
+    assert draft_model.get_total_num_hidden_layers() == 78
+    assert draft_model.is_deepseek_mla
+    assert set(
+        (
+            "GlmLoopForCausalLM",
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopMTPModel",
+        )
+    ).issubset(ModelRegistry.get_supported_archs())
+    assert main._glm_loop_physical_num_hidden_layers == draft.num_hidden_layers == 78
+    assert main.num_hidden_layers == model.get_total_num_hidden_layers() == 106
+    assert model.is_deepseek_mla and model.get_head_size() == 576
+    assert draft.architectures == ["GlmLoopMTPModel"]
+    assert draft.model_type == "glm_loop_mtp"
+    assert not main.loop_kv_cache_swa
+    print(
+        f"physical={draft.num_hidden_layers} slots={main.num_hidden_layers} mla={model.is_deepseek_mla} head_size={model.get_head_size()}"
+    )
+
+
+def test_checkpoint_layout():
+    config = GlmLoopConfig.from_dict(
+        json.loads((CHECKPOINT / "config.json").read_text())
+    )
+    text = config.text_config
+    path = REFERENCE / "vllm/vllm/models/glm_loop/common/layout.py"
+    spec = importlib.util.spec_from_file_location("glm_loop_layout_reference", path)
+    reference = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = reference
+    spec.loader.exec_module(reference)
+    # Each reference mutation uses its own physical config instance.
+    ref_config = GlmLoopConfig.from_dict(
+        json.loads((CHECKPOINT / "config.json").read_text())
+    ).text_config
+    expected = reference.expand_glm_loop_config(ref_config)
+    actual = expand_glm_loop_config(config)
+    slots = tuple(actual.slot_to_physical(i) for i in range(actual.effective_layers))
+    assert slots == expected.effective_to_physical
+    assert actual.region_boundaries == expected.region_boundaries == (26, 54, 82)
+    for physical in range(78):
+        assert actual.physical_to_slots(physical) == tuple(
+            slot for slot, src in enumerate(slots) if physical == src
+        )
+    actual_anchors = actual.index_anchors(text.indexer_types)
+    ref_anchors = []
+    current = None
+    for slot, kind in enumerate(ref_config.index_topk_pattern):
+        if slot in dict(expected.alias_pairs):
+            ref_anchors.append(ref_anchors[dict(expected.alias_pairs)[slot]])
+        else:
+            if kind == "F":
+                current = slot
+            ref_anchors.append(current)
+    assert actual_anchors == tuple(ref_anchors)
+    retained = sorted(set(actual_anchors[54:82]))
+    assert retained == [26, 30, 34, 38, 42, 46, 50]
+    assert text.indexer_types.count("full") == 21
+    print(
+        "slot, physical, boundary, index-share mappings match reference; retained anchors",
+        retained,
+    )
+
+
+def test_mrope(hf_reference):
+    axes = build_glm_mrope_axis_map([8, 12, 12])
+    assert [axes.count(axis) for axis in range(3)] == [8, 12, 12]
+    rotary = GlmLoopRotaryEmbedding(GlmLoopTextConfig(), 128)
+    positions = hf_reference["real_positions"]
+    cos, sin = rotary(positions)
+    _metric("M-RoPE cosine", cos, hf_reference["cos"][..., :32], 1e-6)
+    _metric("M-RoPE sine", sin, hf_reference["sin"][..., :32], 1e-6)
+    sample = torch.randn(positions.size(1), 2, 64)
+    cos_interleaved = hf_reference["cos"][..., :32].repeat_interleave(2, dim=-1)[
+        :, None
+    ]
+    sin_interleaved = hf_reference["sin"][..., :32].repeat_interleave(2, dim=-1)[
+        :, None
+    ]
+    rotated = torch.stack((-sample[..., 1::2], sample[..., ::2]), dim=-1).flatten(-2)
+    _metric(
+        "M-RoPE application",
+        apply_glm_mrope(sample, (cos, sin)),
+        sample * cos_interleaved + rotated * sin_interleaved,
+        1e-6,
+    )
+    for one_axis, three_axes in zip(
+        rotary(positions[0]), rotary(positions[0].expand(3, -1))
+    ):
+        torch.testing.assert_close(one_axis, three_axes, atol=0, rtol=0)
+
+
+def test_region_damp_math():
+    torch.manual_seed(892)
+    hidden, update, residual = (torch.randn(5, 16) for _ in range(3))
+    gate = torch.nn.Linear(16, 1)
+    state = GlmLoopRegionState()
+    first = _enter_region(hidden, None, state, gate)
+    expected_beta = torch.sigmoid(gate(torch.nn.functional.rms_norm(hidden, (16,))))
+    _metric("damp beta", state.beta, expected_beta, 1e-6)
+    expected = hidden + expected_beta * (update + residual - hidden)
+    first.detach().zero_()
+    _metric(
+        "damp blend",
+        _enter_region(update, residual, state, None),
+        expected,
+        1e-6,
+    )
+
+
+@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)])
+def test_dual_bank_math(dtype, atol):
+    md = SimpleNamespace(
+        req_id_per_token=torch.tensor([0, 0, 1, 1, 1]),
+        query_start_loc=torch.tensor([0, 2, 5]),
+        seq_lens=torch.tensor([5, 3]),
+    )
+    positions = sequence_positions(md, 5)
+    assert positions.tolist() == [3, 4, 0, 1, 2]
+    indices, lengths = build_window_indices(positions, -torch.arange(4))
+    assert indices.tolist()[2:] == [[0, -1, -1, -1], [1, 0, -1, -1], [2, 1, 0, -1]]
+    assert lengths.tolist() == [4, 4, 1, 2, 3]
+    torch.manual_seed(3728)
+    q = (torch.randn(5, 3, 10) * 0.5).to(dtype)
+    kv_a = (torch.randn(5, 10) * 0.5).to(dtype)
+    kv_b = (torch.randn(5, 10) * 0.5).to(dtype)
+    prefix = torch.tensor([[-1, -1], [3, 0], [0, -1], [0, 1], [2, 0]])
+    count_a = (prefix >= 0).sum(-1)
+    outputs = [
+        _attend_torch(q, kv_a, prefix, count_a, 0.25, 6),
+        _attend_torch(q, kv_b, indices, lengths, 0.25, 6),
+    ]
+    actual = merge_banks(*outputs[0], *outputs[1])
+    expected = []
+    for row, (length_a, length_b) in enumerate(zip(count_a, lengths)):
+        keys = torch.cat(
+            (kv_a[prefix[row, :length_a]], kv_b[indices[row, :length_b]])
+        ).float()
+        values = keys[:, :6]
+        expected.append(
+            torch.softmax((q[row].float() @ keys.T) * 0.25, dim=-1) @ values
+        )
+    _metric(f"dual bank {dtype}", actual, torch.stack(expected), atol)
+
+
+@pytest.fixture
+def tiny_engine_config(tmp_path, hf_reference, registration):
+    config = dict(hf_reference["config"])
+    config["architectures"] = ["GlmLoopForConditionalGeneration"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    model = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=128,
+        enforce_eager=True,
+    )
+    runtime = VllmConfig()
+    runtime.model_config = model
+    runtime.cache_config.block_size = 64
+    draft = SpeculativeConfig.hf_config_override(model.hf_config)
+    runtime.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_text_config=draft, max_model_len=128)
+    )
+    with set_current_vllm_config(runtime):
+        dist.init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            backend="gloo",
+            distributed_init_method=f"file://{tmp_path / 'distributed'}",
+        )
+        dist.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        try:
+            with set_forward_context(None, runtime):
+                yield runtime
+        finally:
+            dist.destroy_model_parallel()
+            dist.destroy_distributed_environment()
+
+
+@pytest.mark.parametrize(
+    "converted_gates,dtype",
+    [
+        (False, torch.float32),
+        (True, torch.float32),
+        (False, torch.bfloat16),
+    ],
+)
+@torch.inference_mode()
+def test_multimodal_and_draft(hf_reference, tiny_engine_config, converted_gates, dtype):
+    ref = hf_reference
+    runtime = tiny_engine_config
+    bf16 = dtype == torch.bfloat16
+    suffix = "_bf16" if bf16 else ""
+    atol = 1e-2 if bf16 else 1e-4
+    if bf16:
+        runtime.model_config.hf_text_config.index_topk = ref["ids"].numel()
+        runtime.speculative_config.draft_model_config.hf_text_config.index_topk = ref[
+            "ids"
+        ].numel()
+    with set_default_torch_dtype(dtype):
+        target = GlmLoopForConditionalGeneration(vllm_config=runtime)
+    target.configure_mm_token_handling(64, [50, 51])
+    weights = ref["weights"]
+    if converted_gates:
+        weights = {
+            name.replace(
+                "model.language_model.loop_damp_gates.", "loop_region_gate_1_"
+            ): value
+            for name, value in weights.items()
+        }
+    loaded = target.load_weights(weights.items())
+    assert {name for name, _ in target.named_parameters()} <= loaded
+    process_weights_after_loading(target, runtime.model_config, torch.device("cpu"))
+    layers = target.language_model.model.layers
+    assert layers[1].mlp is layers[3].mlp
+    assert layers[1].self_attn.kv_b_proj is layers[3].self_attn.kv_b_proj
+    assert not hasattr(layers[1].self_attn.kv_b_proj, "weight")
+    assert layers[1].self_attn.attn is not layers[3].self_attn.attn
+
+    vision = target.get_multimodal_embeddings(
+        pixel_values=ref["pixel_values"], image_grid_thw=ref["grid"]
+    )
+    _metric(f"vision {dtype}", torch.cat(vision), ref[f"vision_embeds{suffix}"], atol)
+    embeds = target.embed_input_ids(
+        ref["ids"], vision, is_multimodal=(ref["ids"] == 50)
+    )
+    hidden = target(None, ref["positions"], inputs_embeds=embeds)
+    _metric(
+        f"multimodal {dtype} target logits",
+        target.compute_logits(hidden),
+        ref[f"target_logits{suffix}"],
+        atol,
+    )
+
+    with set_default_torch_dtype(dtype):
+        draft = GlmLoopMTPModel(vllm_config=runtime, prefix="draft")
+    draft_source = dict(ref["draft_weights"])
+    draft_source["model.language_model.embed_tokens.weight"] = ref["weights"][
+        "model.language_model.embed_tokens.weight"
+    ]
+    draft_source["lm_head.weight"] = ref["weights"]["lm_head.weight"]
+    assert {name for name, _ in draft.named_parameters()} <= draft.load_weights(
+        draft_source.items()
+    )
+    process_weights_after_loading(draft, runtime.model_config, torch.device("cpu"))
+    draft_hidden, _ = draft(ref["draft_ids"], ref["positions"], hidden)
+    _metric(
+        f"multimodal {dtype} draft logits",
+        draft.compute_logits(draft_hidden),
+        ref[f"draft_logits{suffix}"],
+        atol,
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
+)
+@pytest.mark.parametrize("heads", [8, 16, 32, 64])
+@torch.inference_mode()
+def test_native_dual_bank(heads):
+    torch.manual_seed(811)
+    q = (torch.randn(3, heads, 576) * 0.5).bfloat16().cuda()
+    a = (torch.randn(16, 576) * 0.5).bfloat16().cuda()
+    b = (torch.randn(8, 576) * 0.5).bfloat16().cuda()
+    indices_a = torch.tensor([[-1, -1], [4, -1], [7, 1]], dtype=torch.int32).cuda()
+    indices_b = torch.tensor([[1, -1], [2, 1], [4, 2]], dtype=torch.int32).cuda()
+    counts_a = (indices_a >= 0).sum(-1).int()
+    counts_b = (indices_b >= 0).sum(-1).int()
+    padded = _pad_query_heads(q)
+    out_a, lse_a = _attend_ixattn(
+        padded, a, indices_a, counts_a, 1 / 16, return_lse=True
+    )
+    out_b, lse_b = _attend_ixattn(
+        padded, b, indices_b, counts_b, 1 / 16, return_lse=True
+    )
+    output = merge_banks(out_a, lse_a, out_b, lse_b)
+    ref_a = _attend_torch(
+        q.cpu(), a.cpu(), indices_a.cpu(), counts_a.cpu(), 1 / 16, 512
+    )
+    ref_b = _attend_torch(
+        q.cpu(), b.cpu(), indices_b.cpu(), counts_b.cpu(), 1 / 16, 512
+    )
+    _metric(
+        "native dual bank", output[:, :heads].cpu(), merge_banks(*ref_a, *ref_b), 1e-2
+    )
+
+
+def test_expert_only_nn_quantization(registration, monkeypatch):
+    from torch.nn import Linear
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import (
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+
+    from tests.model_executor.layers.quantization.test_ilu_w4a8_nn import (
+        _select_static_nn,
+        _static_nn_checkpoint_config,
+    )
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import nn_moe
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        IluQuantConfig,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setattr(nn_moe.registry, "available_backends", lambda op: ["ixmm"])
+    payload = _static_nn_checkpoint_config()
+    for path in (
+        "language_model.model.layers.26.mlp.experts",
+        "model.layers.78.mlp.experts",
+    ):
+        method = _select_static_nn(prefix=path, source=payload)
+        assert isinstance(method, nn_moe.IluW4A8NNMoEMethod)
+    quant = IluQuantConfig.from_config(payload)
+    with set_current_vllm_config(VllmConfig()):
+        probe = MagicMock(spec=ReplicatedLinear)
+        assert not isinstance(probe, RoutedExperts)
+        for suffix in (
+            "self_attn.fused_qkv_a_proj",
+            "self_attn.q_b_proj",
+            "self_attn.kv_b_proj",
+            "self_attn.o_proj",
+            "self_attn.indexer.wq_b",
+            "self_attn.indexer.wk",
+            "self_attn.indexer.weights_proj",
+            "mlp.gate_up_proj",
+            "mlp.down_proj",
+            "mlp.shared_experts.gate_up_proj",
+            "mlp.shared_experts.down_proj",
+            "eh_proj",
+            "shared_head.head",
+        ):
+            method = quant.get_quant_method(probe, f"model.layers.78.{suffix}")
+            assert method is None or isinstance(method, UnquantizedLinearMethod)
+        for prefix in ("model.loop_damp_gates.0", "visual.blocks.0.mlp.gate_up_proj"):
+            assert quant.get_quant_method(Linear(32, 32), prefix) is None
+
+
+@torch.inference_mode()
+def test_vision_bf16(hf_reference, tiny_engine_config):
+    from vllm_iluvatar.models.glm_loop.multimodal import GlmLoopVisionTransformer
+
+    ref = hf_reference
+    config = tiny_engine_config.model_config.hf_config.vision_config
+    vision = GlmLoopVisionTransformer(config).bfloat16()
+    prefix = "model.visual."
+    weights = (
+        (name.removeprefix(prefix), tensor)
+        for name, tensor in ref["weights"].items()
+        if name.startswith(prefix)
+    )
+    assert {name for name, _ in vision.named_parameters()} <= vision.load_weights(
+        weights
+    )
+    actual = vision(ref["pixel_values"], ref["grid"])
+    assert actual.dtype == torch.bfloat16
+    _metric("vision BF16", actual, ref["vision_embeds_bf16"], 1e-2)
+
+
+def test_mrv2_pcp_validation(registration):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    model = ModelConfig(
+        model=str(CHECKPOINT), skip_tokenizer_init=True, enforce_eager=True
+    )
+    cfg = SimpleNamespace(
+        model_config=model,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=2,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        lora_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    assert model.use_mla
+    PCPManager.validate_config(cfg, supports_mm_inputs=True)
+
+
+def test_partitioned_mrope():
+    from vllm_iluvatar.models.glm_loop.model_state import GlmLoopModelState
+
+    state = object.__new__(GlmLoopModelState)
+    state.use_pcp = True
+    absolute = torch.arange(12)
+    values = torch.stack((absolute, absolute + 10, absolute + 20))
+    output = torch.empty((3, 5), dtype=torch.long)
+    state.rope_state = SimpleNamespace(
+        num_dims=3,
+        max_model_len=12,
+        prefill_positions=SimpleNamespace(gpu=values),
+        prefill_delta=SimpleNamespace(gpu=torch.tensor([2])),
+        get_positions=lambda length: output[:, :length],
+    )
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens_after_padding=5,
+        query_start_loc=torch.tensor([0, 2, 4]),
+        idx_mapping=torch.tensor([0, 0]),
+        positions=torch.tensor([1, 2, 6, 7, 0]),
+    )
+    requests = SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([7])))
+    state.prepare_inputs(batch, requests)
+    expected = torch.cat(
+        (values[:, [1, 2, 6]], torch.full((3, 1), 9), torch.zeros(3, 1)), 1
+    )
+    torch.testing.assert_close(output, expected.long(), rtol=0, atol=0)
+
+
+def test_multimodal_sparse_metadata_builder(tiny_engine_config, monkeypatch):
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_flashmla_sparse
+
+    runtime = tiny_engine_config
+    runtime.speculative_config = None
+    # The production builder stages IDs in pinned host memory.
+    torch_proxy = MagicMock(wraps=torch)
+    torch_proxy.int32 = torch.int32
+    torch_proxy.zeros.side_effect = lambda *a, pin_memory=False, **kw: torch.zeros(
+        *a, **kw
+    )
+    monkeypatch.setattr(ilu_flashmla_sparse, "torch", torch_proxy)
+
+    model_config = runtime.model_config
+    assert model_config.architecture == "GlmLoopForConditionalGeneration"
+    assert not hasattr(model_config.hf_config, "index_topk")
+    spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=model_config.get_head_size(),
+        dtype=torch.bfloat16,
+    )
+    builder = ilu_flashmla_sparse.IluFlashMLASparseMetadataBuilder(
+        spec,
+        ["language_model.model.layers.0.self_attn.attn"],
+        runtime,
+        torch.device("cpu"),
+    )
+    assert builder.topk_tokens == model_config.hf_text_config.index_topk
+    assert builder.topk_tokens_tensor.eq(builder.topk_tokens).all()
+    assert not builder.is_deepseek_v4
+
+
+@torch.inference_mode()
+def test_indexer_cuda_dispatch_weights_are_bf16(tiny_engine_config, monkeypatch):
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopIndexer
+
+    class CudaBranchTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    runtime = tiny_engine_config
+    cfg = runtime.model_config.hf_text_config
+    buffer = torch.full((2, cfg.index_topk), -1, dtype=torch.int32)
+    with set_default_torch_dtype(torch.bfloat16):
+        indexer = GlmLoopIndexer(runtime, cfg, buffer, "indexer")
+    projection = indexer.weights_proj.weight
+    projection.fill_(0.125)
+    hidden = torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16).as_subclass(
+        CudaBranchTensor
+    )
+    qr = torch.ones(2, cfg.q_lora_rank, dtype=torch.bfloat16)
+    rotary = GlmLoopRotaryEmbedding(cfg, 2)
+    call = MagicMock()
+    monkeypatch.setattr(indexer.indexer_op, "forward", call)
+
+    indexer(hidden, qr, rotary(torch.arange(2)))
+    call.assert_called_once()
+    _, q, _, weights = call.call_args.args
+    assert weights.dtype == q.dtype == torch.bfloat16
+    assert weights.is_contiguous()
+    expected = (
+        torch.nn.functional.linear(
+            hidden.as_subclass(torch.Tensor).float(),
+            projection.float(),
+        )
+        * cfg.index_n_heads**-0.5
+        * cfg.index_head_dim**-0.5
+    )
+    torch.testing.assert_close(weights.as_subclass(torch.Tensor), expected.bfloat16())
+
+
+def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypatch):
+    from vllm_iluvatar.models.glm_loop import attention
+
+    runtime = tiny_engine_config
+    config = runtime.model_config.hf_text_config
+    config.loop_kv_cache_swa = True
+    buffer = torch.tensor([[0, 2, -1]], dtype=torch.int32)
+    source = attention.GlmLoopSparseMLA(runtime, config, "source", buffer)
+    window = attention.GlmLoopLaterCycleSparseMLA(runtime, config, "window", source)
+    width = source.head_size
+    source.bind_kv_cache(torch.arange(3 * 3 * 2 * width).view(3, 3, 2, width)[:, 0])
+    window.bind_kv_cache(torch.arange(3 * 2 * 2 * width).view(3, 2, 2, width)[:, 0])
+    md = SimpleNamespace(
+        block_size=2,
+        num_actual_tokens=1,
+        req_id_per_token=torch.zeros(1, dtype=torch.int32),
+        block_table=torch.tensor([[0, 2]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1]),
+        seq_lens=torch.tensor([3]),
+    )
+    monkeypatch.setattr(window, "_insert", lambda *args: None)
+
+    def paged_indices(
+        req_ids, table, logical, *, BLOCK_SIZE, BLOCK_STRIDE_ROWS, **kwargs
+    ):
+        pages = table[req_ids[:, None], logical.clamp_min(0) // BLOCK_SIZE]
+        indices = pages * BLOCK_STRIDE_ROWS + logical % BLOCK_SIZE
+        return indices.masked_fill(logical < 0, -1), (logical >= 0).sum(-1)
+
+    calls = []
+
+    def attend(q, rows, ids, lengths, scale, *, return_lse):
+        calls.append(rows[ids[0, : lengths[0]], 0].tolist())
+        return q.new_zeros((*q.shape[:2], config.kv_lora_rank)), q.new_zeros(
+            (q.size(1), q.size(0))
+        )
+
+    monkeypatch.setattr(
+        attention, "triton_convert_req_index_to_global_index", paged_indices
+    )
+    monkeypatch.setattr(attention, "_attend_ixattn", attend)
+    step = attention.GlmLoopAttentionStep(None)
+    q = torch.zeros(1, 16, width)
+    window._forward_cuda(q, None, None, md, {"source": md}, step)
+    assert calls == [[0, 12 * width], [8 * width, width]]
+    assert set(step.indices[id(buffer)]) == {(id(md), 6)}
+    assert set(step.window_indices) == {(id(md), 4)}
+
+
+@torch.inference_mode()
+def test_nn_expert_checkpoint_loads_target_and_mtp(tiny_engine_config, monkeypatch):
+    from vllm.model_executor.models.interfaces import is_mixture_of_experts
+
+    from tests.model_executor.layers.quantization.test_ilu_w4a8_nn import (
+        _static_nn_checkpoint_config,
+    )
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import nn_moe
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        IluQuantConfig,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setattr(nn_moe.registry, "available_backends", lambda op: ["ixmm"])
+    runtime = tiny_engine_config
+    draft_config = runtime.speculative_config.draft_model_config.hf_text_config
+    for config in (runtime.model_config.hf_text_config, draft_config):
+        config.hidden_size = config.moe_intermediate_size = 256
+    draft_config.loop_coda_layers += 78 - draft_config.num_hidden_layers
+    draft_config.num_hidden_layers = 78
+    runtime.quant_config = IluQuantConfig.from_config(_static_nn_checkpoint_config())
+    with set_default_torch_dtype(torch.bfloat16):
+        target = GlmLoopForConditionalGeneration(vllm_config=runtime)
+        draft = GlmLoopMTPModel(vllm_config=runtime, prefix="draft")
+
+    text = target.language_model
+    for model, count in ((text, 3), (target, 3), (draft, 1)):
+        assert is_mixture_of_experts(model)
+        assert model.num_moe_layers == len(set(model.moe_layers)) == count
+        assert model.num_expert_groups == model.num_shared_experts == 1
+        assert model.num_logical_experts == model.num_routed_experts == 4
+        assert model.num_physical_experts == model.num_local_physical_experts == 4
+        assert model.num_redundant_experts == 0
+        for runner in model.moe_layers:
+            assert isinstance(
+                runner.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod
+            )
+            assert runner.moe_config.skip_final_all_reduce is False
+
+    assert target.moe_layers is text.moe_layers
+    assert text.model.layers[0].mlp.down_proj.reduce_results
+    assert not text.model.layers[1].mlp.shared_experts.down_proj.reduce_results
+    assert text.model.layers[3].mlp is text.model.layers[1].mlp
+
+    target_layer = text.model.layers[1]
+    assert draft.physical_layers == 78
+    draft_layer = draft.model.layers["78"]
+    for model, layer, physical in (
+        (target, target_layer, 1),
+        (draft, draft_layer, draft.physical_layers),
+    ):
+        experts = layer.mlp.experts.routed_experts
+        topk = layer.self_attn.attn.topk_indices
+        assert topk.device == layer.self_attn.q_b_proj.weight.device
+        assert topk.eq(-1).all()
+
+        prefix = f"model.language_model.layers.{physical}.mlp.experts.2"
+        weights = {}
+        for i, proj in enumerate(("gate_proj", "up_proj", "down_proj"), start=1):
+            weights[f"{prefix}.{proj}.weight"] = torch.full(
+                (256, 128), i, dtype=torch.int8
+            )
+            weights[f"{prefix}.{proj}.weight_scale"] = torch.full((1, 256), i / 8)
+        loaded = model.load_weights(weights.items())
+        assert len(loaded) == 4
+        for field, dims, expected in (
+            ("w13_weight", (256, 256), (1, 2)),
+            ("w13_weight_scale", (1, 512), (1 / 8, 2 / 8)),
+            ("w2_weight", (256, 128), (3,)),
+            ("w2_weight_scale", (1, 256), (3 / 8,)),
+        ):
+            param = getattr(experts, field)[2]
+            assert param.shape == dims
+            for tensor, value in zip(param.chunk(len(expected), dim=-1), expected):
+                assert tensor.eq(value).all()

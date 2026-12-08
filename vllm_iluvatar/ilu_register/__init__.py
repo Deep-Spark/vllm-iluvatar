@@ -67,6 +67,7 @@ _OOT_MODEL_PACKAGES = [
     "vllm_iluvatar.models.deepseek_v4",
     "vllm_iluvatar.models.deepseek_v41",
     "vllm_iluvatar.models.glm5next",
+    "vllm_iluvatar.models.glm_loop",
     "vllm_iluvatar.models.glm_moe_dsa",
     "vllm_iluvatar.models.hy_v4",
     "vllm_iluvatar.models.hy_v4_flash",

@@ -84,5 +84,5 @@ def _apply() -> None:
     SpeculativeConfig.__post_init__ = wrapped_post_init
 
     community_speculative.MTPModelTypes = Literal[
-        (*get_args(community_speculative.MTPModelTypes), "step5_mtp")
+        (*get_args(community_speculative.MTPModelTypes), "step5_mtp", "glm_loop_mtp")
     ]

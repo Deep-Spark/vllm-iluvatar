@@ -57,8 +57,13 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
         # Persistent buffers for the captured _run_model outputs. Allocated
         # here (regular pool, before any graph pool) so the address is stable
         # across capture and replay; sized for the decode batch (num_reqs).
+        # Sampling consumes the LM head input. The recurrent state below
+        # can be wider when the draft carries multiple HC residual streams.
         self._cg_out_last_hidden = torch.zeros(
-            self.max_num_reqs, self.hidden_size, dtype=self.dtype, device=device
+            self.max_num_reqs,
+            self.draft_model_config.get_hidden_size(),
+            dtype=self.dtype,
+            device=device,
         )
         self._cg_out_hidden = torch.zeros(
             self.max_num_reqs, self.hidden_size, dtype=self.dtype, device=device

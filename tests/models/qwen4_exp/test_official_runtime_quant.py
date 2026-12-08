@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for official Qwen4 BF16 load-time quantization.
 
-No GPU and no checkpoint write. The official config directory is read only.
-Omitting ``--quantization`` on ivcore11 installs ``IluNativeQuantConfig``:
-NN v2 experts, W8A8 linears, and INT8 PLE. The yaml name
-``IluNativeToW4A8MoEMethod`` is not a registry method.
+No GPU and no machine-local checkpoint. Official names are loaded from a
+config written in the test tmp dir. Omitting ``--quantization`` on ivcore11
+installs ``IluNativeQuantConfig``: NN v2 experts, W8A8 linears, and INT8 PLE.
+The yaml name ``IluNativeToW4A8MoEMethod`` is not a registry method.
 """
 
 from types import SimpleNamespace
@@ -38,8 +38,6 @@ from vllm_iluvatar.models.qwen4_exp.config import (
     Qwen4MoeConfig,
     Qwen4MoeTextConfig,
 )
-
-OFFICIAL_CONFIG = "/home/data/nlp/Qwen4-35B-A3B"
 
 
 def _patch_ivcore11(monkeypatch) -> None:
@@ -88,10 +86,44 @@ def _layer(cls, params_dtype, **attrs):
     return layer
 
 
-def test_official_config_resolves_to_qwen4_exp_classes() -> None:
+def test_official_config_resolves_to_qwen4_exp_classes(tmp_path) -> None:
     from transformers import AutoConfig
 
-    loaded = get_config(OFFICIAL_CONFIG, trust_remote_code=False)
+    # CI does not have /home/data/nlp/Qwen4-35B-A3B. The official names and
+    # the nested unregistered vision type are what get_config must resolve.
+    text_config = Qwen4MoeTextConfig(
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=40,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=256,
+        layer_types=["full_attention"] * 10 + ["linear_attention"] * 30,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        num_experts=0,
+        hc_count=2,
+        hc_lowrank=4,
+        ple_layer_ids=[2],
+        mtp_num_hidden_layers=1,
+    )
+    config = Qwen4MoeConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config=text_config,
+    )
+    config.to_json_file(tmp_path / "config.json", use_diff=False)
+    saved = (tmp_path / "config.json").read_text()
+    saved = saved.replace(
+        '"model_type": "qwen4_exp"',
+        '"model_type": "qwen4_moe_vision"',
+        1,
+    )
+    (tmp_path / "config.json").write_text(saved)
+
+    loaded = get_config(tmp_path, trust_remote_code=False)
     text = loaded.get_text_config()
 
     assert isinstance(loaded, Qwen4ExpConfig)

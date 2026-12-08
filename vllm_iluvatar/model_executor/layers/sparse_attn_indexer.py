@@ -7,6 +7,7 @@ from __future__ import annotations
 import ixformer.inference.functions as ixfops
 import torch
 from ixformer.cuda import cuda_arch
+from ixformer.inference.functions.models import deepseek_v41 as v41_ops
 from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
     indexer_mqa_topk_fp8,
 )
@@ -173,6 +174,7 @@ def _indexer_logits_and_topk(
     initialized_decode: bool = False,
     kv_scales: torch.Tensor | None = None,
     is_prefill: bool = False,
+    tile_prefill_scores: bool = False,
     packed_queries: bool = False,
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
@@ -188,7 +190,10 @@ def _indexer_logits_and_topk(
         and kv_cache.dtype == torch.uint8
         and indexer_kv_dtype() == "fp8"
     ):
-        indexer_mqa_topk_fp8(
+        score = indexer_mqa_topk_fp8
+        if tile_prefill_scores:
+            score = getattr(v41_ops, "indexer_mqa_prefill_topk_fp8", score)
+        score(
             q,
             cu_seqlens_q,
             cu_seqlens_kv,
@@ -492,6 +497,7 @@ def ilu_sparse_attn_indexer(
                     continue
             _indexer_logits_and_topk(
                 is_prefill=True,
+                tile_prefill_scores=getattr(cache_layer, "tile_prefill_scores", False),
                 candidate_blocks=candidate_blocks,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,

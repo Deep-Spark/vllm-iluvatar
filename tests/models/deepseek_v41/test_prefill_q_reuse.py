@@ -39,6 +39,127 @@ def reuse(monkeypatch):
     return obj, q, calls
 
 
+@pytest.mark.parametrize(
+    "local,grouped", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_optional_prefill_outputs(reuse, monkeypatch, local, grouped):
+    layer, _, _ = reuse
+    monkeypatch.setenv("VLLM_ILU_V41_PREFILL_LOCAL_TOPK", str(int(local)))
+    monkeypatch.setenv("VLLM_ILU_V41_PREFILL_GROUPED_FP8", str(int(grouped)))
+    monkeypatch.setattr(attention, "_v41_prefill_fmhadsa", lambda: True)
+    monkeypatch.setattr(
+        attention.ixfops, "supports_fmhadsa_prefill", lambda *a: True, raising=False
+    )
+    for op in ("fmhadsa_local_topk", "fmhadsa_prefill_grouped_fp8"):
+        monkeypatch.setattr(attention.ixfops, op, lambda *args: None, raising=False)
+    monkeypatch.setattr(layer, "_uses_prefill_fp8_o_proj", lambda n: True)
+    monkeypatch.setattr(layer, "_uses_fused_inverse_rope", lambda: False)
+    layer.n_local_groups, layer.compress_ratio = 8, 2
+    layer.compressed_kv_format, layer.kv_cache_dtype = None, "fp8_e4m3"
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.empty(1024, 64))
+    q = torch.empty(257, 64, 512, device="meta", dtype=torch.bfloat16)
+    extra = torch.empty(1, 64, 512, device="meta")
+    swa = SimpleNamespace(num_decode_tokens=0, num_prefill_tokens=257, causal=True)
+    md = SimpleNamespace(block_size=128, block_table=None)
+    args = (q, q, swa, md, None, extra, None, None, None, None)
+    assert layer._prefill_fmhadsa_options(*args) == (local, grouped)
+    with monkeypatch.context() as partial_ops:
+        partial_ops.delattr(attention.ixfops, "fmhadsa_prefill_grouped_fp8")
+        assert layer._prefill_fmhadsa_options(*args) == (local, False)
+        partial_ops.delattr(attention.ixfops, "fmhadsa_local_topk")
+        assert layer._prefill_fmhadsa_options(*args) == (False, False)
+    swa.num_decode_tokens = 1
+    assert layer._prefill_fmhadsa_options(*args) == (False, False)
+    swa.num_decode_tokens = 0
+    layer.compressed_kv_format = "alternative"
+    assert layer._prefill_fmhadsa_options(*args) == (False, False)
+
+
+@pytest.mark.parametrize("local,grouped", [(True, False), (False, True), (True, True)])
+def test_prefill_native_dispatch_consumes_expected_indices(
+    reuse, monkeypatch, local, grouped
+):
+    layer, _, _ = reuse
+    n = 257
+    q = torch.empty(n, 64, 512, device="meta", dtype=torch.bfloat16)
+    pos = torch.arange(n)
+    output = torch.empty_like(q)
+    win = torch.empty(n, 1, 128, dtype=torch.int32)
+    window_lens = torch.full((n,), 128, dtype=torch.int32)
+    req = torch.zeros(n, dtype=torch.int32)
+    valid = torch.ones(n, dtype=torch.bool)
+    table = torch.zeros(1, 16, dtype=torch.int32)
+    layer.compress_ratio = 2
+    layer.rotary_emb = SimpleNamespace(cos_sin_cache=torch.empty(512, 64))
+    layer.topk_indices_buffer = torch.zeros(n, 512, dtype=torch.int32)
+    physical = torch.ones_like(layer.topk_indices_buffer)
+    lengths = torch.full_like(req, 512)
+    extra = torch.empty(1, 64, 512, device="meta")
+    swa = SimpleNamespace(
+        num_decode_tokens=0,
+        num_prefill_tokens=n,
+        causal=True,
+        prefill_swa_indices=win,
+        prefill_swa_lens=window_lens,
+        token_to_req_indices=req,
+        is_valid_token=valid,
+    )
+    md = SimpleNamespace(block_table=table, block_size=128)
+    calls = []
+
+    def map_ids(*args):
+        calls.append("map")
+        return physical, lengths
+
+    def read(*args, **kwargs):
+        calls.append("read")
+        ids = args[9] if grouped else args[10]
+        assert (
+            ids.data_ptr()
+            == (layer.topk_indices_buffer if local else physical).data_ptr()
+        )
+        if grouped:
+            assert (args[10] is None) == local
+            assert (kwargs["table"] is table) == local
+            return q, lengths
+        assert args[4] is output and args[12] is table
+
+    monkeypatch.setattr(
+        layer, "_prefill_fmhadsa_options", lambda *args: (local, grouped)
+    )
+    monkeypatch.setattr(layer, "_global_indices", map_ids)
+    monkeypatch.setattr(layer, "_fp8_query", lambda query: (query, pos))
+    monkeypatch.setattr(
+        attention.ixfops, "fmhadsa_prefill_grouped_fp8", read, raising=False
+    )
+    monkeypatch.setattr(attention.ixfops, "fmhadsa_local_topk", read, raising=False)
+    result = layer._forward_prefill_as_decode(
+        q, pos, extra, output, md, swa, return_projection=True
+    )
+    assert calls == (["read"] if local else ["map", "read"])
+    if grouped:
+        assert result.values is q and result.scales is lengths
+    else:
+        assert result is None
+
+    if grouped:
+        # The CQ caller ignores the return value and requires the BF16 destination.
+        if local:
+
+            def read_bf16(*args, **kwargs):
+                assert args[4] is output
+                calls.append("bf16")
+
+            monkeypatch.setattr(attention.ixfops, "fmhadsa_local_topk", read_bf16)
+        else:
+            monkeypatch.setattr(
+                layer, "_sparse_mla", lambda *a, **kw: calls.append("bf16")
+            )
+            monkeypatch.setattr(layer, "_mla_inv_rope_kwargs", lambda positions: {})
+        assert layer._forward_prefill_as_decode(q, pos, extra, output, md, swa) is None
+        assert calls[-1] == "bf16"
+
+
 @pytest.mark.parametrize("begin,end", [(0, 256), (0, 64), (37, 142), (192, 256)])
 def test_current_batch_slices(reuse, begin, end):
     obj, q, calls = reuse

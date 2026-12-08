@@ -497,6 +497,9 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_DECODE_MOE_MODE1: bool = False
     VLLM_ILU_V41_PREFILL_UNSORTED: bool = False
     VLLM_ILU_V41_PREFILL_FP8_O_PROJ: bool = False
+    VLLM_ILU_V41_PREFILL_LOCAL_TOPK: bool = False
+    VLLM_ILU_V41_PREFILL_TILED_INDEXER: bool = False
+    VLLM_ILU_V41_PREFILL_GROUPED_FP8: bool = False
     VLLM_ILU_V41_PREFILL_SCORE_MASK: bool = False
     # OS knob alone (default off). Effective fused-Q gate stays default ON via
     # VLLM_ILU_V41_FUSED_Q_QUANT, which ORs this legacy name.
@@ -800,6 +803,15 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_V41_PREFILL_FP8_O_PROJ": _bool_reader(
         "VLLM_ILU_V41_PREFILL_FP8_O_PROJ", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_PREFILL_LOCAL_TOPK": _bool_reader(
+        "VLLM_ILU_V41_PREFILL_LOCAL_TOPK", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_PREFILL_TILED_INDEXER": _bool_reader(
+        "VLLM_ILU_V41_PREFILL_TILED_INDEXER", "0", legacy=True
+    ),
+    "VLLM_ILU_V41_PREFILL_GROUPED_FP8": _bool_reader(
+        "VLLM_ILU_V41_PREFILL_GROUPED_FP8", "0", legacy=True
     ),
     "VLLM_ILU_V41_PREFILL_SCORE_MASK": _bool_reader(
         "VLLM_ILU_V41_PREFILL_SCORE_MASK", "0", legacy=True

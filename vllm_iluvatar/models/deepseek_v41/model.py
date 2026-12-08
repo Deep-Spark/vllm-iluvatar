@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from itertools import islice
 
@@ -475,6 +475,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         *,
         ffn_rows: tuple[int, ...] | None = None,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(x, residual, post_mix, res_mix, ffn_pre)``; FFN post is delayed."""
         # Each post hands the pre that follows it the sum of squares of the
@@ -521,7 +522,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             self.attn_norm,
             want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
         )
-        if getattr(self, "producer_kv_only", False):
+        if cache_only or getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
             # the delayed-post contract so PP/sampling/connector completion is
             # unchanged, without executing the terminal layer's FFN. Padded
@@ -1233,6 +1234,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             # flag: ``_prepare_engram`` still ANDs ``input_ids != dead_id``.
             logger.debug("V4.1 image-token flag skipped: forward context is not set")
 
+    prefill_replay = None
     producer_prefix_state = None
     consumer_prefix_state = None
 
@@ -1273,6 +1275,25 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 inputs_embeds,
                 lookback_token_ids,
             )
+
+    def _snapshot_replay_kv(self, num_tokens: int) -> dict[str, torch.Tensor]:
+        """Preserve full-width PP records before the compact pass reuses them."""
+        buffers = (
+            ("main_kv", self.main_kv_rows),
+            ("main_kv_scales", self.main_kv_scale_rows),
+            ("indexer_kv", self.indexer_kv_rows),
+        )
+        return {
+            name: rows[:num_tokens].clone()
+            for name, rows in buffers
+            if rows is not None
+        }
+
+    def _compact_replay_selections(self, rows: torch.Tensor) -> None:
+        # Remote paged KV is already installed. Only query-indexed selections move.
+        for buffer in (self.topk_indices_buffer, self.candidate_idxs_buffer):
+            if buffer is not None:
+                buffer[: rows.numel()].copy_(buffer.index_select(0, rows))
 
     def _forward_full(
         self,
@@ -1320,10 +1341,65 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
         ):
             ffn_rows = self.producer_prefix_state.tail_ffn_rows(positions.shape[0])
-        for idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer), self.start_layer
-        ):
-            if idx == source_layer and ffn_rows is not None:
+        replay = self.prefill_replay
+        full_size = hidden_states.shape[0]
+        batch, tail_context = (
+            (None, None)
+            if replay is None
+            else replay.context(get_forward_context(), self.parallel_config, full_size)
+        )
+        original_ids = input_ids
+        wire_kv = {}
+        with ExitStack() as stack:
+            for idx, layer in enumerate(
+                islice(self.layers, self.start_layer, self.end_layer), self.start_layer
+            ):
+                if tail_context is not None and idx == replay.cut:
+                    if batch is not None:
+                        # Write this source's KV for the whole chunk before narrowing
+                        # the attention queries, delayed mHC state, and routing IDs.
+                        if replay.writes_source:
+                            layer(
+                                hidden_states,
+                                positions,
+                                input_ids,
+                                pre_mix,
+                                post_mix,
+                                res_mix,
+                                residual,
+                                cache_only=True,
+                            )
+                            # The compact second pass reuses the sender buffers.
+                            # Keep the source records for every input row on the wire.
+                            if self.pp_plan.sends_kv:
+                                wire_kv = self._snapshot_replay_kv(full_size)
+                        else:
+                            self._compact_replay_selections(batch.rows)
+                        (
+                            hidden_states,
+                            positions,
+                            input_ids,
+                            pre_mix,
+                            post_mix,
+                            res_mix,
+                            residual,
+                        ) = (
+                            t.index_select(0, batch.rows) if t is not None else None
+                            for t in (
+                                hidden_states,
+                                positions,
+                                input_ids,
+                                pre_mix,
+                                post_mix,
+                                res_mix,
+                                residual,
+                            )
+                        )
+                        workspace = self._compressed_kv_workspace()
+                        if workspace is not None:
+                            workspace.restore.invalidate()
+                        early_aux = len(aux_hidden_states)
+                    stack.enter_context(override_forward_context(tail_context))
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,
                     positions,
@@ -1332,34 +1408,36 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     post_mix,
                     res_mix,
                     residual,
-                    ffn_rows=ffn_rows,
+                    ffn_rows=ffn_rows if idx == source_layer else None,
                 )
-            else:
-                hidden_states, residual, post_mix, res_mix, pre_mix = layer(
-                    hidden_states,
-                    positions,
-                    input_ids,
-                    pre_mix,
-                    post_mix,
-                    res_mix,
-                    residual,
-                )
-            if (idx + 1) in self.aux_hidden_state_layers:
-                # ``hidden_states`` is this layer's delayed FFN output, not the
-                # hc stream, so folding it is what the next layer would do first.
-                # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
-                # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                aux_hidden_states.append(
-                    mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
-                )
+                if (idx + 1) in self.aux_hidden_state_layers:
+                    # ``hidden_states`` is this layer's delayed FFN output, not the
+                    # hc stream, so folding it is what the next layer would do first.
+                    # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
+                    # wants -- a plain mean, not the learned ``pre_mix`` collapse.
+                    aux_hidden_states.append(
+                        mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
+                            dim=1
+                        )
+                    )
 
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
+        if batch is not None:
+            aux_hidden_states[early_aux:] = [
+                batch.restore(aux, full_size) for aux in aux_hidden_states[early_aux:]
+            ]
         pp_group = get_pp_group()
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
-            num_tokens = positions.shape[0]
+            num_tokens = full_size
+            if batch is not None:
+                tensors = {
+                    key: batch.restore(value, full_size)
+                    for key, value in tensors.items()
+                }
+                input_ids = original_ids
             if senders := envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS:
                 from ._prefill_pp_codec import maybe_encode_hidden_states
 
@@ -1383,6 +1461,13 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # designated sender.
                 assert self.candidate_idxs_buffer is not None
                 tensors["candidates"] = self.candidate_idxs_buffer[:num_tokens]
+            if batch is not None:
+                tensors.update(wire_kv)
+                for key in ("topk", "candidates"):
+                    if key in tensors:
+                        tensors[key] = batch.restore(
+                            tensors[key][: batch.rows.numel()], full_size
+                        )
             if input_ids is None:
                 raise ValueError(
                     "DeepSeek V4.1 pipeline stage has no input_ids to forward."
@@ -1394,6 +1479,8 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             return IntermediateTensors(tensors)
         hidden_states = mhc.hc_pre(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
+        if batch is not None:
+            hidden_states = batch.restore(hidden_states, full_size)
         aux_hidden_states = (
             self.collect_remote_aux_hidden_states(intermediate_tensors)
             + aux_hidden_states

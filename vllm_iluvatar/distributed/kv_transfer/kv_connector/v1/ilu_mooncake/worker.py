@@ -19,6 +19,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -116,14 +117,18 @@ def _resolve_parallel_ranks(
         tp_size = tp_size_cfg
         tp_rank = rank % tp_size
 
-    pp_rank = (rank // tp_size) % pp_size
-
     try:
         pcp_size = get_pcp_group().world_size
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
     except Exception:
         pcp_size = pcp_size_cfg
-        pcp_rank = (rank // (tp_size * pp_size)) % pcp_size if pcp_size > 1 else 0
+        pcp_rank = (rank // tp_size) % pcp_size
+
+    try:
+        pp_rank = get_pp_group().rank_in_group
+    except AssertionError:
+        # Process groups may be uninitialized. Match vLLM's PP x PCP x TP order.
+        pp_rank = (rank // (pcp_size * tp_size)) % pp_size
 
     try:
         dcp_size = get_dcp_group().world_size

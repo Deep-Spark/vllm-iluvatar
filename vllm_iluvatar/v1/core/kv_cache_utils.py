@@ -650,10 +650,13 @@ def _attach_group_pp_owners(
     if not groups:
         return
 
+    # vLLM orders worker ranks as DP x PP x PCP x TP.
+    pcp_size = max(1, int(getattr(parallel, "prefill_context_parallel_size", 1)))
+    ranks_per_pp_stage = pcp_size * tp_size
     num_groups = len(groups)
     owners_by_group: list[list[int]] = [[] for _ in range(num_groups)]
     for worker_idx, cfg in enumerate(configs):
-        pp_rank = (worker_idx // tp_size) % pp_size
+        pp_rank = (worker_idx // ranks_per_pp_stage) % pp_size
         worker_groups = getattr(cfg, "kv_cache_groups", ())
         if len(worker_groups) != num_groups:
             return
@@ -666,14 +669,15 @@ def _attach_group_pp_owners(
         setattr(cfg, KV_CACHE_GROUP_PP_OWNERS_ATTR, propagated)
 
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if len(configs) >= pp_size * tp_size and any(
+    if len(configs) >= pp_size * ranks_per_pp_stage and any(
         name == "IluMooncakeStoreConnector"
         for name, _, _ in iter_configured_kv_connectors(transfer)
     ):
         # Only rank zero runs the Store lookup server. It needs each PP
         # publisher's projected group shapes to reproduce its existing keys.
         stage_groups = tuple(
-            configs[stage * tp_size].prefix_cacheable_groups for stage in range(pp_size)
+            configs[stage * ranks_per_pp_stage].prefix_cacheable_groups
+            for stage in range(pp_size)
         )
         setattr(configs[0], MOONCAKE_PP_GROUPS_ATTR, stage_groups)
 

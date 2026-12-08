@@ -22,6 +22,7 @@ import hashlib
 import json
 import sys
 import threading
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -359,6 +360,7 @@ def _make_vllm_cfg(
     prefix_match_unit: int | None = None,
     rank: int = 0,
     pp_size: int = 1,
+    pcp_size: int = 1,
     extra_config: dict[str, Any] | None = None,
 ) -> Any:
     return SimpleNamespace(
@@ -368,10 +370,10 @@ def _make_vllm_cfg(
         parallel_config=SimpleNamespace(
             rank=rank,
             local_rank=rank,
-            world_size=pp_size,
+            world_size=pp_size * pcp_size,
             tensor_parallel_size=1,
             pipeline_parallel_size=pp_size,
-            prefill_context_parallel_size=1,
+            prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=1,
             data_parallel_index=0,
         ),
@@ -783,18 +785,31 @@ def test_dsv41_paired_layout_and_skip_layers(fmt_name: str, groups: int) -> None
         _idx_state.release()
 
 
-def test_lookup_matches_each_pp_publishers_projected_namespace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_lookup_matches_each_pp_publishers_projected_namespace(
+    tmp_path, monkeypatch, pcp_size
+):
     _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,2")
-    cfg = [_make_vllm_cfg("glm-pp", rank=rank, pp_size=2) for rank in range(2)]
     spec = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
     )
-    projections = []
-    for layers in (
+    stage_layers = (
         ["model.layers.0.attn"],
         ["model.layers.1.attn", "model.layers.2.attn"],
-    ):
+    )
+    coordinates = [
+        (pp, pcp) for pp in range(len(stage_layers)) for pcp in range(pcp_size)
+    ]
+    cfg = [
+        _make_vllm_cfg(
+            "glm-pp", rank=rank, pp_size=len(stage_layers), pcp_size=pcp_size
+        )
+        for rank in range(len(coordinates))
+    ]
+    projections = []
+    for pp, _ in coordinates:
+        layers = stage_layers[pp]
         group = UniformTypeKVCacheSpecs(
             block_size=16, kv_cache_specs={name: spec for name in layers}
         )
@@ -806,25 +821,28 @@ def test_lookup_matches_each_pp_publishers_projected_namespace(tmp_path, monkeyp
             )
         )
     caches = make_get_kv_cache_configs(lambda *_: projections)(
-        cfg[0], [{}] * 2, [1] * 2
+        cfg[0], [{}] * len(cfg), [1] * len(cfg)
     )
     workers = []
     try:
-        for rank in range(2):
+        for rank in range(len(cfg)):
             workers.append(
                 IluMooncakeStoreConnector(
                     cfg[rank], KVConnectorRole.WORKER, caches[rank]
                 )
             )
-        rank_zero, rank_one = (c.connector_worker for c in workers)
+        publishers = [c.connector_worker for c in workers]
+        assert [(w.pp_rank, w.pcp_rank) for w in publishers] == coordinates
         chunk_hash = BlockHash(b"example")
-        published = [w.token_dbs[0].key_for(chunk_hash) for w in (rank_zero, rank_one)]
-        assert published[0].split("@tp_rank")[0] != published[1].split("@tp_rank")[0]
+        published = [w.token_dbs[0].key_for(chunk_hash) for w in publishers]
+        namespaces = [key.split("@tp_rank")[0] for key in published]
+        assert namespaces[0] != namespaces[pcp_size]
+        assert len(set(published)) == len(coordinates)
         looked_up = [
             prefix + "@" + chunk_hash.hex()
-            for prefix in rank_zero._lookup_key_prefixes[0]
+            for prefix in publishers[0]._lookup_key_prefixes[0]
         ]
-        assert looked_up == published
+        assert sorted(looked_up) == sorted(published)
     finally:
         for worker in workers:
             worker.shutdown()
@@ -884,15 +902,18 @@ def test_nonuniform_pp_owners_tp_sharding_and_mamba() -> None:
         vllm_cfg, out[0], out[0].prefix_cacheable_group_ids
     ) == ((1, 2), (3,))
 
-    # Generic PP group-owner propagation should work regardless of kv_transfer_config.
+    # Replicas within a PP stage must not introduce extra owners.
     plain_pp_cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(
-            pipeline_parallel_size=4, tensor_parallel_size=1
+            pipeline_parallel_size=4,
+            prefill_context_parallel_size=2,
+            tensor_parallel_size=2,
         ),
         kv_transfer_config=None,
     )
-    plain_out = make_get_kv_cache_configs(lambda *_a: worker_configs)(
-        plain_pp_cfg, [{}] * 4, [1] * 4
+    replicas = [replace(cfg) for cfg in worker_configs for _ in range(2 * 2)]
+    plain_out = make_get_kv_cache_configs(lambda *_a: replicas)(
+        plain_pp_cfg, [{}] * len(replicas), [1] * len(replicas)
     )
     for cfg in plain_out:
         assert getattr(cfg, STORE_GROUP_PP_OWNERS_ATTR) == ((0, 1, 2, 3), (1, 2), (3,))

@@ -630,19 +630,62 @@ class IluNixlPushConnectorWorkerMixin(
         """Listen for async disconnect pushes from Scheduler ROUTER & send ACKs."""
         addr = self._scheduler_side_channel_addr
         worker_rank = int(getattr(self, "_worker_global_rank", 0))
+        engine_id = str(getattr(self, "engine_id", "") or "")
+        routing_id = f"worker-ctrl-{engine_id[:192]}-{worker_rank}".encode()
         ctx = zmq.Context()
         dealer = ctx.socket(zmq.DEALER)
+        monitor: zmq.Socket | None = None
         try:
             dealer.setsockopt(zmq.LINGER, 0)
             dealer.setsockopt(zmq.RCVTIMEO, 100)
+            dealer.setsockopt(zmq.ROUTING_ID, routing_id)
+            parse_monitor_message = None
+            try:
+                if hasattr(dealer, "get_monitor_socket"):
+                    from zmq.utils.monitor import (
+                        parse_monitor_message as _parse_monitor_message,
+                    )
+
+                    parse_monitor_message = _parse_monitor_message
+                    monitor = dealer.get_monitor_socket(
+                        zmq.EVENT_CONNECTED | zmq.EVENT_DISCONNECTED
+                    )
+            except Exception:
+                logger.debug(
+                    "Worker control socket monitor unavailable on rank %d",
+                    worker_rank,
+                    exc_info=True,
+                )
+                monitor = None
             dealer.connect(addr)
             registered = False
+            had_connected = False
             last_reg_attempt = 0.0
             reg_payload = msgspec.msgpack.encode(
                 (WORKER_CTRL_REGISTER_MSG, worker_rank)
             )
 
             while not self._ctrl_listener_stop.is_set():
+                if monitor is not None and parse_monitor_message is not None:
+                    while True:
+                        try:
+                            ev_frames = monitor.recv_multipart(zmq.NOBLOCK)
+                        except zmq.Again:
+                            break
+                        except Exception:
+                            break
+                        try:
+                            ev = parse_monitor_message(ev_frames).get("event")
+                        except Exception:
+                            continue
+                        if ev == zmq.EVENT_DISCONNECTED:
+                            registered = False
+                        elif ev == zmq.EVENT_CONNECTED:
+                            if had_connected:
+                                registered = False
+                                last_reg_attempt = 0.0
+                            had_connected = True
+
                 now_mono = time.monotonic()
                 if not registered and (now_mono - last_reg_attempt) >= 0.2:
                     try:
@@ -707,6 +750,10 @@ class IluNixlPushConnectorWorkerMixin(
                     break
                 self._send_teardown_report_req(ctx, report)
         finally:
+            if monitor is not None:
+                with contextlib.suppress(Exception):
+                    dealer.disable_monitor()
+                monitor.close(linger=0)
             dealer.close(linger=0)
             ctx.destroy(linger=0)
 

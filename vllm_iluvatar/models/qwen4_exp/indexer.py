@@ -14,7 +14,6 @@ from ixformer.inference.functions.models.qwen3_next import (
     qwen_qsa_indexer_topk_expand,
     qwen_qsa_kpool_compress_store,
     qwen_qsa_kpool_tail_update,
-    qwen_qsa_spec_pool,
 )
 from ixformer.inference.functions.models.qwen3_next.qsa.float.qsa_common import (
     align_logits_cols,
@@ -344,6 +343,10 @@ class QSAIndexer(nn.Module):
             and carry.raw_history is not None
             and carry.state_indices is not None
         ):
+            from ixformer.inference.functions.models.qwen3_next import (
+                qwen_qsa_spec_pool,
+            )
+
             # The native path consumes previous raw keys before replacing the
             # ring tail, including single-token forwards without an emitted group.
             qwen_qsa_spec_pool(

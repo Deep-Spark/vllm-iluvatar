@@ -37,10 +37,19 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.hisparse.runtime import (
+    HiSparsePrefillStagingPlan,
+    build_hisparse_prefill_staging_plan,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -100,7 +109,9 @@ class IluFlashMLASparseBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
     ) -> list[int | MultipleOf]:
-        return [64]
+        # GLM-5.3 kpool indexer needs block_size % (index_kpool * 32) == 0,
+        # i.e. 128 for index_kpool=4. Keep 64 for GLM-5.2 / DSv3.2.
+        return [64, 128]
 
     @staticmethod
     def get_name() -> str:
@@ -134,6 +145,18 @@ class IluFlashMLASparseBackend(AttentionBackend):
 
 
 @dataclass
+class IluHiSparsePrefillMeta:
+    """HiSparse bf16 prefill staging bag for the Ilu MQA-only sparse path.
+
+    Not a full community ``SparseMLAPrefillMetadata``: Ilu never takes the dense
+    MHA prefill branch. Only ``host_staging_plan`` is required for
+    ``HiSparseMLAIndexGroup.stage_prefill_rows``.
+    """
+
+    host_staging_plan: HiSparsePrefillStagingPlan
+
+
+@dataclass
 class IluFlashMLASparseMetadata(AttentionMetadata):
     num_reqs: int
     max_query_len: int
@@ -152,18 +175,12 @@ class IluFlashMLASparseMetadata(AttentionMetadata):
 
     block_table: torch.Tensor
     req_id_per_token: torch.Tensor
-    # The three fields below exist only for models that reach this backend
-    # through the community ``MLAAttention`` layer instead of a self-contained
-    # plugin attention module (V3.2 / V4 / GLM DSA all do the latter). That layer
-    # reads them unconditionally in ``forward`` / ``forward_impl``:
-    #   num_decode_tokens  -> PCP prefill-cache gather (needed even with PCP off)
-    #   prefill_max_seq_len, prefill -> the MQA/MHA split for sparse MLA
-    # ``prefill`` stays None on purpose: it makes the layer take the all-MQA
-    # route, which is the only one the ixformer sparse kernels implement (see
-    # ``forward_mqa`` -- it serves both prefill and decode).
+    # Community MLAAttention also reads these. Ilu plugin SparseMLA stays on
+    # the MQA kernel for both prefill and decode; ``prefill`` is only populated
+    # under HiSparse to carry ``host_staging_plan`` (bf16 gather).
     num_decode_tokens: int = 0
     prefill_max_seq_len: int = 0
-    prefill: None = None
+    prefill: IluHiSparsePrefillMeta | None = None
     block_size: int = 64
     topk_tokens: int = 2048
     # DeepSeek-V4: compress_ratio carried per-group (4 / 128). Defaults to 1 so the
@@ -478,6 +495,31 @@ class IluFlashMLASparseMetadataBuilder(
                 num_prefill_tokens=num_prefill_tokens,
             )
 
+        prefill_meta: IluHiSparsePrefillMeta | None = None
+        if (
+            num_prefills > 0
+            and self.vllm_config.attention_config.hisparse_config is not None
+        ):
+            # Same capacity recipe as SparseMLACommonMetadataBuilder (bf16 only).
+            seq_lens_cpu = cm.seq_lens_cpu_upper_bound
+            assert seq_lens_cpu is not None, (
+                "HiSparse prefill staging needs seq_lens_cpu_upper_bound"
+            )
+            block_size = self.kv_cache_spec.block_size
+            prefill_seq_lens_cpu = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
+            staging_block_capacity = int(
+                ((prefill_seq_lens_cpu + block_size - 1) // block_size).sum().item()
+            )
+            staging_plan = build_hisparse_prefill_staging_plan(
+                cm.block_table_tensor[num_decodes:],
+                cm.seq_lens[num_decodes:],
+                block_size,
+                staging_block_capacity,
+            )
+            prefill_meta = IluHiSparsePrefillMeta(host_staging_plan=staging_plan)
+
         metadata = IluFlashMLASparseMetadata(
             num_reqs=cm.num_reqs,
             max_query_len=cm.max_query_len,
@@ -499,6 +541,7 @@ class IluFlashMLASparseMetadataBuilder(
             topk_tokens=self.topk_tokens,
             compress_ratio=self.compress_ratio,
             pcp_world_size=self.pcp_world_size,
+            prefill=prefill_meta,
             **c128a_fields,
         )
 
@@ -525,6 +568,7 @@ class IluFlashMLASparseImpl(
         indexer: "Indexer | None" = None,
         **mla_args,
     ) -> None:
+        index_group_builder = mla_args.pop("index_group_builder", None)
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -542,8 +586,33 @@ class IluFlashMLASparseImpl(
         self._indexer = indexer
         self.softmax_scale = scale
         self.init_topk_indices_buffer(indexer, topk_indices_buffer)
+        # Match SparseMLACommonImpl: register into a shared index group so
+        # HiSparseMLAIndexGroup can allocate per-layer hisparse_cache handles.
         self.index_group = None
         self.index_group_index = 0
+        if index_group_builder is None and self.topk_indices_buffer is not None:
+            # Cap like model-level builders; uncapped is ~64MB/group.
+            # Skip when HiSparse is off (workspace + side stream per group).
+            vllm_config = get_current_vllm_config()
+            if vllm_config.attention_config.hisparse_config is not None:
+                index_group_builder = SparseMLAIndexGroupBuilder(
+                    self.topk_indices_buffer,
+                    get_sparse_mla_index_group_max_rows(vllm_config),
+                )
+        if index_group_builder is not None:
+            vllm_config = get_current_vllm_config()
+            # Subclasses (e.g. HYV4 fp8) override `_hisparse_row_layout` so the
+            # handle is created once with the real row width/dtype — never
+            # replace a registered handle (that orphans follower runtimes).
+            row_head_size, row_kv_dtype = self._hisparse_row_layout()
+            self.index_group, self.index_group_index = (
+                index_group_builder.register_layer(
+                    indexer is not None,
+                    vllm_config,
+                    head_size=row_head_size,
+                    kv_cache_dtype=row_kv_dtype,
+                )
+            )
         # Prefill BF16 kernel requires 64 on Hopper, 128 on Blackwell
         self.prefill_padding = (
             128 if current_platform.is_device_capability_family(100) else 64
@@ -628,6 +697,19 @@ class IluFlashMLASparseImpl(
             )
         self.W_UK_T: torch.Tensor | None = None
         self.W_UV: torch.Tensor | None = None
+
+    def _hisparse_row_layout(self) -> tuple[int, str]:
+        """``(head_size, kv_cache_dtype)`` used when registering HiSparse handles.
+
+        Override when the facade ``head_size`` / ``kv_cache_dtype`` differ from
+        the physical cache row (HYV4 packed fp8 is uint8[640]).
+        """
+        return self.head_size, self.kv_cache_dtype
+
+    def record_logical_topk_ready(self) -> None:
+        """Signal indexer top-k is ready for HiSparse side-stream convert/swap."""
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
 
     def _ixattn_physical_pool_rows(self, rows, topk_indices, attn_metadata, positions):
         if self._reuse_ixattn_pool_indices:
@@ -1117,6 +1199,15 @@ class IluFlashMLASparseImpl(
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # NOTE(lucas): for the sparse FlashMLA kernels the kernels want to use
         # MQA 576/512 approach for both prefill and decode
+        if isinstance(self.index_group, HiSparseMLAIndexGroup):
+            # HYV4 owns the HiSparse read path on HYV4FlashMLASparseImpl.
+            # Hitting this base impl means host pool rows would be indexed as
+            # if they were on-device (wrong addresses / silent corruption).
+            raise NotImplementedError(
+                "IluFlashMLASparseImpl has no HiSparse read path "
+                "(swap_in / host staging). Use a HiSparse-capable sparse MLA "
+                "backend (e.g. HYV4FlashMLASparse* with learnable_sink)."
+            )
 
         # Concatenate q if it's a tuple (ql_nope, q_pe)
         if isinstance(q, tuple):

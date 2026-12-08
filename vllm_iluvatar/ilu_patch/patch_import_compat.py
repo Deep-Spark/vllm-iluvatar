@@ -264,8 +264,9 @@ def _register_import_hooks() -> None:
 def _load_native_torch_ops() -> None:
     # Import the native ``vllm_iluvatar._C`` extension so its TORCH_LIBRARY static
     # registrations populate ``torch.ops._C.{rms_norm, weak_ref_tensor,
-    # get_cuda_view_from_cpu_tensor}`` BEFORE unmodified community code
-    # (vllm/kernels/vllm_c.py, vllm/utils/torch_utils.py) first calls them.
+    # get_cuda_view_from_cpu_tensor}`` and ``torch.ops._C_cuda_utils.*`` BEFORE
+    # unmodified community code (vllm/kernels/vllm_c.py, torch_utils / HiSparse)
+    # first calls them.
     # Non-fatal in non-strict mode: a missing build degrades gracefully (the
     # community call would then raise with a clear torch error), and dev hosts
     # without the compiled extension still import the plugin.
@@ -370,6 +371,7 @@ def apply() -> None:
         _patch_minimax_m3_nvidia_entrypoints()
         _install_import_shims()
         _register_import_hooks()
+        # Loads vllm_iluvatar._C (includes community-style _C_cuda_utils ops).
         _load_native_torch_ops()
         _define_missing_torch_c_compile_schema_ops()
     except Exception:

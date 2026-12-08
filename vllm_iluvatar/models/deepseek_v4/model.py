@@ -531,16 +531,13 @@ class IluDeepseekV4Fp8MoE(nn.Module, IluFusedMoEEP):
             enable_eplb=parallel_config.enable_eplb,
             num_redundant_experts=eplb_config.num_redundant_experts,
         )
-        # W4A8 uses Hybrid EP on every DP + EP step, including independent
-        # original-weight compute methods declaring this capability. Any other
-        # method with ``select_gemm_impl`` (native MXFP4) stays on the
-        # community runner unless the decode override is deepep_low_latency.
+        # W4A8 and MXFP4 with DeepEP HT own their DP+EP dispatch.
         method = self.experts._quant_method
         method = getattr(method, "old_quant_method", method)
         self._use_ilu_w4a8_ep = isinstance(
             method, IluCompressedTensorsW4A8Int8MoEMethod
         ) or getattr(method, "ilu_prefer_hybrid_ep", False)
-        # The 0.31 runner owns prefill. Opt decode into LL only.
+        # Methods using the default prefill runner can still opt decode into LL.
         self._ilu_decode_ll = (
             not self._use_ilu_w4a8_ep
             and hasattr(method, "select_gemm_impl")
@@ -555,8 +552,7 @@ class IluDeepseekV4Fp8MoE(nn.Module, IluFusedMoEEP):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Use Hybrid EP for converted W4A8. Native MXFP4 stays on the
-        community runner unless the decode LL override is active.
+        """Use Hybrid EP for W4A8 and for MXFP4 configured with DeepEP HT.
 
         Same shape as community ``DeepseekV4MoE.forward``.  There is **no**
         ``tensor_model_parallel_all_reduce`` here: the runner owns the single
@@ -569,7 +565,7 @@ class IluDeepseekV4Fp8MoE(nn.Module, IluFusedMoEEP):
         gate GEMM runs inside the runner (see ``MoERunner._forward_impl``).
         The community dropped the ``is_internal_router`` branch, so it is
         dropped here too. An explicit LL decode override uses
-        ``forward_dp_ep_deep_ep``; prefill stays on this runner.
+        ``forward_dp_ep_deep_ep`` on decode-only steps.
         """
         if self.gate.tid2eid is not None:
             if input_ids is None:

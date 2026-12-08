@@ -20,11 +20,11 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w
 from vllm_iluvatar.models.deepseek_v4 import model as mod
 
 
-def make_moe(monkeypatch, kind, hash_layer=True):
+def make_moe(monkeypatch, kind, hash_layer=True, ht=False):
     method = object.__new__(IluMxfp4ToW4A8TNOnlineMoEMethod)
     if kind in ("ixinfer_w4a8", "ixmm_w4a8", "ixmm_fp4fp8"):
         method = IluMxfp4MoEMethod(
-            SimpleNamespace(max_capture_size=32),
+            SimpleNamespace(max_capture_size=32, use_deepep_ht_kernels=ht),
             MoEComputeSelection(
                 kind,
                 "fp4fp8" if kind == "ixmm_fp4fp8" else "NN",
@@ -100,6 +100,18 @@ def test_method_admission_and_forward(monkeypatch, kind, eligible, hash_layer):
         assert torch.equal(routed_ids, ids)
     else:
         assert routed_ids is None
+
+
+def test_fp4fp8_ht_prefill_uses_hybrid_ep(monkeypatch):
+    moe, runner, init = make_moe(monkeypatch, "ixmm_fp4fp8", hash_layer=False, ht=True)
+    init.assert_called_once()
+    monkeypatch.setattr(moe, "_should_use_forward_dp_ep", lambda: True)
+    hidden = torch.zeros(2, 8)
+    hybrid = Mock(return_value=hidden)
+    monkeypatch.setattr(moe, "forward_dp_ep", hybrid)
+    moe(hidden)
+    hybrid.assert_called_once_with(hidden, None)
+    runner.assert_not_called()
 
 
 def test_fp4fp8_decode_ll_override(monkeypatch):

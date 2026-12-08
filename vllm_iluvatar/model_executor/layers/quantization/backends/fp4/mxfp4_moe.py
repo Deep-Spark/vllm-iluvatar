@@ -124,7 +124,10 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         self._checkpoint_loader = None
         self.ilu_compute_backend = selection.name
         self.ilu_weight_format = selection.layout
-        self.ilu_prefer_hybrid_ep = get_moe_backend(selection).prefer_hybrid_ep
+        # The HT modular kernel owns dispatch after routing selects the experts.
+        self.ilu_prefer_hybrid_ep = (
+            get_moe_backend(selection).prefer_hybrid_ep or moe.use_deepep_ht_kernels
+        )
 
     def _compute_config(self, layer):
         config = super()._compute_config(layer)

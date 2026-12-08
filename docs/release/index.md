@@ -7,6 +7,7 @@ vLLM 本体、`vllm-iluvatar` 插件、镜像、driver 和 CoreX runtime 来自�
 
 | 版本 | 状态 | 说明 |
 | --- | --- | --- |
+| [vLLM v0.31.0](0.31.0/index.md) | 已发布 | 适配 vLLM 0.31.0 与 Model Runner V2，当前发布 x86_64 版本。 |
 | [vLLM v0.27.1](0.27.1/index.md) | 已发布 | 首个 out-of-tree plugin 架构版本，x86_64 和 aarch64 均已发布。 |
 
 ## 阅读建议

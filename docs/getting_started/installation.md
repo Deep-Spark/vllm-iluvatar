@@ -108,7 +108,7 @@ docker exec -it vllm-iluvatar bash
 
 ## 什么时候不要继续安装
 
-遇到以下情况时，不要继续启动服务，先回到[版本说明](../release/0.27.1/index.md)确认：
+遇到以下情况时，不要继续启动服务，先回到[版本说明](../release/index.md)确认：
 
 - `vllm` 与 `vllm-iluvatar` 版本不配套。
 - 驱动、CoreX toolkit 和容器镜像来源不一致。

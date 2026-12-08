@@ -296,6 +296,7 @@ def test_dummy_graph_inputs_use_persistent_non_none_buffers(monkeypatch) -> None
     )
     state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     state.ple = object()
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state.ngram_ctx_len = 2
     state.ngram_eos_token_id = 42
     state.device = torch.device("cpu")
@@ -330,6 +331,7 @@ def test_live_graph_inputs_refresh_padded_tails_in_place(monkeypatch) -> None:
     state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
     state.ple = object()
     state._ple_state_indices_ready = True
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
     state.ngram_ctx_len = 2
     state.ngram_eos_token_id = 42
     state._state_indices_buf = torch.full((4,), 99, dtype=torch.int32)

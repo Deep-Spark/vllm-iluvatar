@@ -739,8 +739,13 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_state: torch.Tensor,
         state_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        ple_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        ops = _require_ple_ops("qwen_ple_dilated_conv")
+        from ixformer.inference.functions.models.qwen3_next import (
+            qwen_ple_dilated_conv,
+            qwen_ple_spec_conv,
+        )
+
         if not conv_in.is_cuda or conv_in.dtype != torch.bfloat16:
             raise RuntimeError(
                 "ixformer PLE dilated convolution requires CUDA bfloat16 tensors"
@@ -781,7 +786,12 @@ class Qwen4ExpPLELayer(nn.Module):
         # Zero first so those rows remain a neutral PLE residual; active rows
         # are overwritten by the kernel.
         out = torch.zeros_like(x)
-        ops.qwen_ple_dilated_conv(x, residual, weight, out, state, cu, idx, None, None)
+        if ple_starts is None:
+            qwen_ple_dilated_conv(
+                x, residual, weight, out, state, cu, idx, backend="ixformer_native"
+            )
+        else:
+            qwen_ple_spec_conv(x, residual, weight, out, state, cu, idx, ple_starts)
         return out
 
     def forward(
@@ -792,6 +802,7 @@ class Qwen4ExpPLELayer(nn.Module):
         ngram_context: torch.Tensor,
         conv_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        ple_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         if input_ids.shape[0] != hidden_states.shape[0]:
@@ -816,7 +827,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 dtype=torch.int32,
             )
         return self._cuda_dilated_conv(
-            conv_in, gated, conv_state, state_indices, query_start_loc
+            conv_in, gated, conv_state, state_indices, query_start_loc, ple_starts
         )
 
 

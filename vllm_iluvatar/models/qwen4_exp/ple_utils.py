@@ -28,7 +28,7 @@ def ple_conv_window_state_shape(
     state_len = (int(text_config.ple_conv_kernel_size) - 1) * int(
         text_config.ngram_size
     )
-    return channels, state_len
+    return channels, state_len + getattr(vllm_config, "num_speculative_tokens", 0)
 
 
 @dataclass(frozen=True)

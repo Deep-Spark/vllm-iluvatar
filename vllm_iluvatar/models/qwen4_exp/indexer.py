@@ -14,6 +14,7 @@ from ixformer.inference.functions.models.qwen3_next import (
     qwen_qsa_indexer_topk_expand,
     qwen_qsa_kpool_compress_store,
     qwen_qsa_kpool_tail_update,
+    qwen_qsa_spec_pool,
 )
 from ixformer.inference.functions.models.qwen3_next.qsa.float.qsa_common import (
     align_logits_cols,
@@ -56,6 +57,9 @@ class QSAPoolCarry:
     """Persistent ``[max_num_reqs]`` map. Draft prefill capture reads this
     after the target forward, and its query-start buffer can be wider than
     the slice the target just published."""
+
+    raw_history: torch.Tensor | None = None
+    """Raw keys retained across rejected drafts, indexed by request slot."""
 
 
 class QSAIndexer(nn.Module):
@@ -335,27 +339,54 @@ class QSAIndexer(nn.Module):
         )
 
         carry = self.pool_carry
-        pool = (
-            qwen_qsa_kpool_tail_update if is_decode else qwen_qsa_kpool_compress_store
-        )
-        pool(
-            raw_keys.reshape(-1, 1, self.index_head_dim),
-            compressed_key_cache,
-            self.k_layernorm.weight,
-            cos_sin_cache,
-            compressed_metadata.token_to_req,
-            compressed_metadata.query_start_loc,
-            compressed_metadata.seq_lens,
-            compressed_metadata.logical_positions,
-            compressed_metadata.slot_mapping,
-            self.k_layernorm.variance_epsilon,
-            rotary_dim,
-            self.compress_ratio,
-            None if carry is None else carry.acc[self.pool_row],
-            None if carry is None else carry.state_indices,
-            is_neox_style,
-            backend="ixformer_native",
-        )
+        if (
+            carry is not None
+            and carry.raw_history is not None
+            and carry.state_indices is not None
+        ):
+            # The native path consumes previous raw keys before replacing the
+            # ring tail, including single-token forwards without an emitted group.
+            qwen_qsa_spec_pool(
+                raw_keys,
+                compressed_key_cache,
+                self.k_layernorm.weight,
+                cos_sin_cache,
+                metadata.token_to_req,
+                metadata.query_start_loc,
+                metadata.logical_positions,
+                metadata.slot_mapping,
+                carry.state_indices,
+                carry.raw_history[self.pool_row],
+                torch.empty_like(raw_keys),
+                self.k_layernorm.variance_epsilon,
+                rotary_dim,
+                self.compress_ratio,
+                is_neox_style,
+            )
+        else:
+            pool = (
+                qwen_qsa_kpool_tail_update
+                if is_decode
+                else qwen_qsa_kpool_compress_store
+            )
+            pool(
+                raw_keys.reshape(-1, 1, self.index_head_dim),
+                compressed_key_cache,
+                self.k_layernorm.weight,
+                cos_sin_cache,
+                compressed_metadata.token_to_req,
+                compressed_metadata.query_start_loc,
+                compressed_metadata.seq_lens,
+                compressed_metadata.logical_positions,
+                compressed_metadata.slot_mapping,
+                self.k_layernorm.variance_epsilon,
+                rotary_dim,
+                self.compress_ratio,
+                None if carry is None else carry.acc[self.pool_row],
+                None if carry is None else carry.state_indices,
+                is_neox_style,
+                backend="ixformer_native",
+            )
 
         if self.skip_topk:
             if out is None:

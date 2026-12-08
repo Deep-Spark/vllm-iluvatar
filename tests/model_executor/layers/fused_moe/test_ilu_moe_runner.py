@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod as CommunityUnquantizedFusedMoEMethod,
 )
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
     IluMoERunner,
 )
@@ -366,6 +367,7 @@ class TestKernelHandlesOwnDispatch:
 
 
 class TestForward:
+    @requires_corex30
     @pytest.mark.parametrize("defer,tp", [(False, 1), (True, 1), (True, 2)])
     def test_prequantized_expert_sum(self, defer, tp):
         pytest.importorskip("dsv41_kernels.ivcore30")

@@ -842,6 +842,9 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
 }
 
 
+_dsv41_perf_requested = _bool_reader("VLLM_ILU_DSV41_PERF", "0")
+
+
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_LINEAR_FP8": _bool_reader("VLLM_ILU_LINEAR_FP8", "0"),
     "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M": _int_reader(
@@ -983,7 +986,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8": _bool_reader(
         "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8", "0"
     ),
-    "VLLM_ILU_DSV41_PERF": _bool_reader("VLLM_ILU_DSV41_PERF", "0"),
+    "VLLM_ILU_DSV41_PERF": lambda: _dsv41_perf_requested() and is_ivcore30(),
     "VLLM_ILU_DSV41_ONLINE_EPLB": _bool_reader("VLLM_ILU_DSV41_ONLINE_EPLB", "1"),
     "VLLM_ILU_DS41_WOA_INPUT_MODE": _str_reader(
         "VLLM_ILU_DS41_WOA_INPUT_MODE", "reader_int8"

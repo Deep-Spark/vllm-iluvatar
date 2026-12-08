@@ -93,8 +93,9 @@ def _corex30_available() -> bool:
     return device_arch == "ivcore30"
 
 
+COREX30_AVAILABLE = _corex30_available()
 requires_corex30 = pytest.mark.skipif(
-    not _corex30_available(),
+    not COREX30_AVAILABLE,
     reason="requires a CoreX30 device",
 )
 

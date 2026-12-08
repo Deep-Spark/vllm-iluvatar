@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41ForCausalLM
 from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
 from vllm_iluvatar.models.deepseek_v41.perf.model_state import (
@@ -35,6 +36,7 @@ def test_model_state_is_scoped_to_registered_class():
     assert IluDeepseekV41ForCausalLM.get_model_state_cls() is IluDeepseekV41ModelState
 
 
+@requires_corex30
 @pytest.mark.parametrize(
     "requests,rows",
     [(1, 1), (16, 16), (17, 17), (20, 120), (10, 60)],
@@ -88,6 +90,7 @@ def test_alternative_sampling_stays_on_runner(option):
     assert runner.sample is original
 
 
+@requires_corex30
 def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_subclass(
     default_vllm_config,
 ):
@@ -172,6 +175,7 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
     assert not can_use_target_greedy_fastpath(runner, hidden, batch, None)
 
 
+@requires_corex30
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
 def test_dense_target_buffer_reserved_once_and_scoped():
     pytest.importorskip("dsv41_kernels.ivcore30")

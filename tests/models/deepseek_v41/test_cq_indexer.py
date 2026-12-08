@@ -3,6 +3,10 @@
 import pytest
 import torch
 
+from tests.conftest import COREX30_AVAILABLE
+
+if not COREX30_AVAILABLE:
+    pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import indexer
 
@@ -287,7 +291,9 @@ def test_indexer_fastpath_falls_back_on_unaligned_q_or_logits(monkeypatch):
     monkeypatch.setattr(
         indexer.sparse_indexer,
         "candidate_mqa_topk_out",
-        lambda *a: (_ for _ in ()).throw(AssertionError("should not call candidate_mqa")),
+        lambda *a: (_ for _ in ()).throw(
+            AssertionError("should not call candidate_mqa")
+        ),
     )
     monkeypatch.setattr(
         indexer.sparse_indexer,

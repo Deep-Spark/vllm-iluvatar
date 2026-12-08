@@ -783,6 +783,53 @@ def test_dsv41_paired_layout_and_skip_layers(fmt_name: str, groups: int) -> None
         _idx_state.release()
 
 
+def test_lookup_matches_each_pp_publishers_projected_namespace(tmp_path, monkeypatch):
+    _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,2")
+    cfg = [_make_vllm_cfg("glm-pp", rank=rank, pp_size=2) for rank in range(2)]
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    projections = []
+    for layers in (
+        ["model.layers.0.attn"],
+        ["model.layers.1.attn", "model.layers.2.attn"],
+    ):
+        group = UniformTypeKVCacheSpecs(
+            block_size=16, kv_cache_specs={name: spec for name in layers}
+        )
+        projections.append(
+            KVCacheConfig(
+                num_blocks=8,
+                kv_cache_tensors=[],
+                kv_cache_groups=[KVCacheGroupSpec(layers, group)],
+            )
+        )
+    caches = make_get_kv_cache_configs(lambda *_: projections)(
+        cfg[0], [{}] * 2, [1] * 2
+    )
+    workers = []
+    try:
+        for rank in range(2):
+            workers.append(
+                IluMooncakeStoreConnector(
+                    cfg[rank], KVConnectorRole.WORKER, caches[rank]
+                )
+            )
+        rank_zero, rank_one = (c.connector_worker for c in workers)
+        chunk_hash = BlockHash(b"example")
+        published = [w.token_dbs[0].key_for(chunk_hash) for w in (rank_zero, rank_one)]
+        assert published[0].split("@tp_rank")[0] != published[1].split("@tp_rank")[0]
+        looked_up = [
+            prefix + "@" + chunk_hash.hex()
+            for prefix in rank_zero._lookup_key_prefixes[0]
+        ]
+        assert looked_up == published
+    finally:
+        for worker in workers:
+            worker.shutdown()
+
+
 def test_nonuniform_pp_owners_tp_sharding_and_mamba() -> None:
     swa_spec = SlidingWindowMLASpec(
         bounded_replay=True,

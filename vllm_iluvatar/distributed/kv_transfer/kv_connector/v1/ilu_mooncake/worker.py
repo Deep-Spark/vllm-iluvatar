@@ -66,6 +66,7 @@ from .layout import (
     RankNamespace,
     TPShardedStoreLayout,
     build_pool_key_string,
+    compute_lookup_namespaces,
     compute_store_topology_namespace,
     plan_group_store_regions,
     resolve_group_pp_owners,
@@ -474,6 +475,12 @@ class IluMooncakeStoreWorker:
             pp_rank=self.pp_rank,
             cache_prefix=str(extra_config.get("cache_prefix", "")),
             store_namespace=store_namespace,
+            lookup_namespaces=compute_lookup_namespaces(
+                vllm_config,
+                kv_cache_config,
+                hash_block_size=self.hash_block_size,
+                extra_namespace=extra_ns,
+            ),
         )
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()

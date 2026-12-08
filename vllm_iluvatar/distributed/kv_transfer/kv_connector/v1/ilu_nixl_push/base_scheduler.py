@@ -342,6 +342,9 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
             expected_workers = max(1, tp_size * pp_size)
 
         teardown_timeout = float(getattr(self, "_teardown_timeout", 330.0))
+        teardown_retry_interval = float(
+            getattr(self, "_teardown_retry_interval_s", 1.0)
+        )
         worker_identities: dict[int, bytes] = {}
         pending_teardowns: dict[int, dict[str, Any]] = {}
         completed_teardowns: dict[int, tuple[str, bytes]] = {}
@@ -364,12 +367,42 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     if len(completed_ids) > 4096:
                         completed_ids.pop(next(iter(completed_ids)))
 
+        def _push_disconnect_to_workers(
+            sock_obj: zmq.Socket,
+            dead_eid: str,
+            tid: int,
+            acked_ranks: dict[int, str] | None = None,
+        ) -> None:
+            if not worker_identities or not dead_eid:
+                return
+            fwd_payload = msgspec.msgpack.encode(("disconnect", [dead_eid, tid]))
+            for w_rank, w_ident in list(worker_identities.items()):
+                if acked_ranks is not None and w_rank in acked_ranks:
+                    continue
+                try:
+                    sock_obj.send_multipart((w_ident, b"", fwd_payload))
+                except Exception:
+                    logger.debug(
+                        "Failed to push disconnect %s to worker rank %d",
+                        dead_eid,
+                        w_rank,
+                        exc_info=True,
+                    )
+
         def _expire_teardowns(sock_obj: zmq.Socket) -> None:
             if not pending_teardowns:
                 return
             now_mono = time.monotonic()
             for tid, state in list(pending_teardowns.items()):
                 if now_mono < state["deadline"]:
+                    if (
+                        teardown_retry_interval > 0.0
+                        and (now_mono - state["last_push"]) >= teardown_retry_interval
+                    ):
+                        _push_disconnect_to_workers(
+                            sock_obj, state["engine_id"], tid, state["acks"]
+                        )
+                        state["last_push"] = now_mono
                     continue
                 logger.error(
                     "NIXL push teardown %s timed out for %s: %d/%d worker ACKs",
@@ -385,6 +418,8 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
 
         with zmq_ctx(zmq.ROUTER, path) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 100)
+            if hasattr(zmq, "ROUTER_HANDOVER"):
+                sock.setsockopt(zmq.ROUTER_HANDOVER, 1)
             ready_event.set()
             while True:
                 _expire_teardowns(sock)
@@ -560,29 +595,20 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                         if sink is not None:
                             sink.put((dead_eid, teardown_id, time.monotonic()))
                         if worker_identities:
-                            fwd_payload = msgspec.msgpack.encode(
-                                ("disconnect", [dead_eid, teardown_id])
-                            )
-                            for w_ident in list(worker_identities.values()):
-                                try:
-                                    sock.send_multipart((w_ident, b"", fwd_payload))
-                                except Exception:
-                                    logger.debug(
-                                        "Failed to push disconnect %s to worker",
-                                        dead_eid,
-                                        exc_info=True,
-                                    )
+                            _push_disconnect_to_workers(sock, dead_eid, teardown_id)
                     if teardown_id == 0:
                         # Legacy bare-engine disconnect: fire-and-forget ACK.
                         sock.send_multipart((identity, b"", b""))
                         continue
+                    now_mono = time.monotonic()
                     state = pending_teardowns.setdefault(
                         teardown_id,
                         {
                             "engine_id": dead_eid,
                             "acks": {},
                             "waiters": [],
-                            "deadline": time.monotonic() + teardown_timeout,
+                            "deadline": now_mono + teardown_timeout,
+                            "last_push": now_mono,
                         },
                     )
                     if state["engine_id"] != dead_eid:

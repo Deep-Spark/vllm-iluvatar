@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import sys
 import threading
@@ -3322,6 +3323,272 @@ def test_push_disconnect_idle_workers_end_to_end_teardown_ack():
         assert sorted(cleaned) == [(0, "eng-dead"), (1, "eng-dead")]
         assert "eng-dead" not in sched._proxy_meta_cache
     finally:
+        for w in workers:
+            w._ctrl_listener_stop.set()
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+        for w in workers:
+            if w._ctrl_listener_thread is not None:
+                w._ctrl_listener_thread.join(timeout=2.0)
+            if w._push_writer_thread is not None:
+                w._push_writer_thread.join(timeout=2.0)
+        stop.set()
+        listener.join(timeout=2.0)
+
+
+class _ResettableTcpProxy:
+    """Minimal loopback TCP proxy that can hard-RST active sockets on demand."""
+
+    def __init__(self, target_port: int) -> None:
+        import socket
+
+        self._target_port = target_port
+        self._stop = threading.Event()
+        self._allow_accept = threading.Event()
+        self._allow_accept.set()
+        self._lock = threading.Lock()
+        self._pairs: list[tuple[socket.socket, socket.socket]] = []
+        self.accept_count = 0
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(16)
+        self._srv.settimeout(0.1)
+        self.port = int(self._srv.getsockname()[1])
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _pipe(src, dst) -> None:
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                dst.shutdown(1)
+
+    def _accept_loop(self) -> None:
+        import socket
+
+        while not self._stop.is_set():
+            if not self._allow_accept.is_set():
+                time.sleep(0.05)
+                continue
+            try:
+                client, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.create_connection(
+                    ("127.0.0.1", self._target_port), timeout=2.0
+                )
+            except OSError:
+                client.close()
+                continue
+            with self._lock:
+                self._pairs.append((client, upstream))
+                self.accept_count += 1
+            threading.Thread(
+                target=self._pipe, args=(client, upstream), daemon=True
+            ).start()
+            threading.Thread(
+                target=self._pipe, args=(upstream, client), daemon=True
+            ).start()
+
+    def reset_active(self, *, pause_reconnect: bool = False) -> None:
+        import socket
+        import struct
+
+        if pause_reconnect:
+            self._allow_accept.clear()
+        with self._lock:
+            pairs = list(self._pairs)
+            self._pairs.clear()
+        linger_rst = struct.pack("ii", 1, 0)
+        for c, u in pairs:
+            for sock in (c, u):
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_rst)
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    sock.close()
+
+    def resume_accept(self) -> None:
+        self._allow_accept.set()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._allow_accept.set()
+        self.reset_active()
+        with contextlib.suppress(OSError):
+            self._srv.close()
+        self._thread.join(timeout=2.0)
+
+
+def _make_idle_ctrl_worker(
+    rank: int, addr: str, dead_eid: str, cleaned: list[tuple[int, str]]
+) -> IluNixlPushConnectorWorker:
+    w = _lease_report_worker()
+    w.engine_id = "eng-p2-ctrl-test"
+    w.tp_rank = rank
+    w._worker_global_rank = rank
+    w.device_id = 0
+    w._cuda_device_id = 0
+    w._is_consumer_role = False
+    w._session_role = "producer"
+    w._consumer_disconnect_grace = 0.0
+    w._producer_disconnect_drain_timeout = 5.0
+    w._scheduler_side_channel_addr = addr
+    w._session_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._engine_generations = {}
+    w._disconnect_inbox = queue.Queue()
+    w._teardown_report_outbox = queue.Queue()
+    w._ctrl_listener_stop = threading.Event()
+    w._ctrl_listener_thread = None
+    w._push_writer_stop = threading.Event()
+    w._push_writer_thread = None
+    w._recv_state_lock = threading.Lock()
+    w._recving_engine_by_req = {}
+    w._disconnect_failed_recv_reqs = set()
+    w._reg_send_inbox = queue.Queue()
+    w._deferred_push_inbox = queue.Queue()
+    w._finished_blocks_inbox = queue.Queue()
+    w._handshake_install_inbox = queue.Queue()
+    w._hb_send_inbox = queue.Queue()
+    w._raw_notif_send_inbox = queue.Queue()
+    w._evict_engine_inbox = queue.Queue()
+    w._pending_engine_evictions = set()
+    w._handshake_lock = threading.Lock()
+    w._remote_agents = {dead_eid: {0: f"agent-{rank}"}}
+    w.nixl_wrapper = SimpleNamespace(get_new_notifs=lambda: {})
+    w._cleanup_remote_engine = lambda eid, log_eviction=False, _r=rank, _w=w: (
+        _w._remote_agents.pop(eid, None),
+        cleaned.append((_r, eid)),
+    )
+    w._start_push_writer()
+    return w
+
+
+@pytest.mark.parametrize("disconnect_during_outage", [False, True])
+def test_worker_ctrl_channel_recovers_after_tcp_reset_and_completes_teardown(
+    disconnect_during_outage: bool,
+):
+    """Worker ctrl DEALER->ROUTER recovers after TCP RST and completes teardown.
+
+    Covers both:
+    - RST followed by reconnect, then peer disconnect while workers are idle;
+    - Peer disconnect arriving during the brief outage before reconnect completes.
+    """
+    import socket
+
+    import msgspec
+    import zmq
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        sched_port = int(s.getsockname()[1])
+
+    dead_eid = "eng-dead-window" if disconnect_during_outage else "eng-dead-after-rst"
+    teardown_id = 203 if disconnect_during_outage else 202
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 5.0
+    sched._teardown_retry_interval_s = 0.25
+    sched._proxy_meta_cache[dead_eid] = {"tp_size": 1}
+
+    ready = threading.Event()
+    stop = threading.Event()
+    encoded_data = {(0, 0): b"m0", (0, 1): b"m1"}
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=(encoded_data, ready, stop, "127.0.0.1", sched_port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    proxy = _ResettableTcpProxy(sched_port)
+    workers: list[IluNixlPushConnectorWorker] = []
+    cleaned: list[tuple[int, str]] = []
+    try:
+        workers.append(
+            _make_idle_ctrl_worker(
+                0, f"tcp://127.0.0.1:{sched_port}", dead_eid, cleaned
+            )
+        )
+        # Rank 1 connects via the resettable TCP proxy to simulate SOCK_DESTROY / RST.
+        workers.append(
+            _make_idle_ctrl_worker(
+                1, f"tcp://127.0.0.1:{proxy.port}", dead_eid, cleaned
+            )
+        )
+
+        # Wait until rank 1 has connected and completed initial registration.
+        deadline = time.monotonic() + 2.0
+        while proxy.accept_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert proxy.accept_count >= 1
+        time.sleep(0.35)
+
+        before_accepts = proxy.accept_count
+        if disconnect_during_outage:
+            # Drop rank 1's TCP link and hold it down while disconnect is issued.
+            proxy.reset_active(pause_reconnect=True)
+            time.sleep(0.2)
+
+        ctx = zmq.Context()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
+        router_sock.setsockopt(zmq.RCVTIMEO, 5000)
+        router_sock.connect(f"tcp://127.0.0.1:{sched_port}")
+        try:
+            if not disconnect_during_outage:
+                # Hard-RST rank 1's control TCP link and allow libzmq to reconnect.
+                proxy.reset_active(pause_reconnect=False)
+                deadline = time.monotonic() + 3.0
+                while (
+                    proxy.accept_count <= before_accepts and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                assert proxy.accept_count > before_accepts
+                time.sleep(0.35)
+                router_sock.send(
+                    msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+                )
+            else:
+                router_sock.send(
+                    msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+                )
+                # Let rank 0 ACK while rank 1 is disconnected, then heal rank 1.
+                time.sleep(0.4)
+                assert (0, dead_eid) in cleaned
+                assert (1, dead_eid) not in cleaned
+                proxy.resume_accept()
+
+            assert router_sock.recv() == b"teardown_complete"
+        finally:
+            router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+
+        assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
+    finally:
+        proxy.close()
         for w in workers:
             w._ctrl_listener_stop.set()
             w._push_writer_stop.set()

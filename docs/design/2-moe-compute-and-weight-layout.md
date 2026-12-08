@@ -297,6 +297,8 @@ MoE 和 Linear 可独立选择，例如将 MoE 切到 TN，同时保留 Linear �
 `ilu_compute.ple.backend` 单独控制原生 BF16/FP16 checkpoint 的 PLE n-gram 表。
 `auto`（默认）和 `int8` 均在建表时分配 INT8 权重和逐行 FP32 scale。加载器只取与本
 TP rank 重叠的行，在 CPU 上分块量化并直接写入目标表。推理先查表，再反量化命中的行。
+`int8_cpu` 使用相同的量化格式和 TP 分片，将大表和 scale 放在锁页主机内存。
+GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行。
 `original` 按 vLLM 的 `--dtype` 分配 BF16/FP16 表。已量化 checkpoint 的 PLE
 格式由 checkpoint 的量化配置确定。
 

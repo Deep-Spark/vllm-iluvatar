@@ -98,6 +98,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.distributed.kv_transfer import iter_configured_kv_connectors
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.fp8_layout import (
     FP8_WIRE_SCRATCH_BUFFER_COUNT,
     build_fp8_ds_mla_wire_config,
@@ -632,6 +633,7 @@ def _resize_wire_config(compute_config: KVCacheConfig) -> None:
 
 
 KV_CACHE_GROUP_PP_OWNERS_ATTR = "_ilu_kv_cache_group_pp_owners"
+MOONCAKE_PP_GROUPS_ATTR = "_ilu_mooncake_pp_groups"
 
 
 def _attach_group_pp_owners(
@@ -662,6 +664,18 @@ def _attach_group_pp_owners(
     propagated = tuple(tuple(sorted(stages)) for stages in owners_by_group)
     for cfg in configs:
         setattr(cfg, KV_CACHE_GROUP_PP_OWNERS_ATTR, propagated)
+
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if len(configs) >= pp_size * tp_size and any(
+        name == "IluMooncakeStoreConnector"
+        for name, _, _ in iter_configured_kv_connectors(transfer)
+    ):
+        # Only rank zero runs the Store lookup server. It needs each PP
+        # publisher's projected group shapes to reproduce its existing keys.
+        stage_groups = tuple(
+            configs[stage * tp_size].prefix_cacheable_groups for stage in range(pp_size)
+        )
+        setattr(configs[0], MOONCAKE_PP_GROUPS_ATTR, stage_groups)
 
 
 def make_get_kv_cache_configs(

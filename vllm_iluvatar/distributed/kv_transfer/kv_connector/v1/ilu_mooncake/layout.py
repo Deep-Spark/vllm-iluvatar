@@ -39,6 +39,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
 from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_GROUP_PP_OWNERS_ATTR as STORE_GROUP_PP_OWNERS_ATTR,
 )
+from vllm_iluvatar.v1.core.kv_cache_utils import MOONCAKE_PP_GROUPS_ATTR
 
 from .protocol import TailKeyBoundary
 
@@ -243,6 +244,7 @@ def compute_store_topology_namespace(
     *,
     hash_block_size: int,
     extra_namespace: str = "",
+    groups: Sequence[KVCacheGroupSpec] | None = None,
 ) -> str:
     """Compute a deterministic, process-invariant topology & KV-format namespace.
 
@@ -273,7 +275,7 @@ def compute_store_topology_namespace(
         layout_name = getattr(resolved, "name", str(resolved))
 
     group_specs_sig: list[dict[str, Any]] = []
-    for group in kv_cache_config.prefix_cacheable_groups:
+    for group in kv_cache_config.prefix_cacheable_groups if groups is None else groups:
         raw_spec = group.kv_cache_spec
         inner_spec = (
             next(iter(raw_spec.kv_cache_specs.values()))
@@ -347,6 +349,26 @@ def compute_store_topology_namespace(
     if extra_namespace:
         return f"{extra_namespace}@ilu_mc_v1:{digest}"
     return f"@ilu_mc_v1:{digest}"
+
+
+def compute_lookup_namespaces(
+    vllm_config: Any,
+    kv_cache_config: KVCacheConfig,
+    *,
+    hash_block_size: int,
+    extra_namespace: str = "",
+) -> tuple[str, ...]:
+    """Rebuild the namespace each PP stage used when it published its pages."""
+    return tuple(
+        compute_store_topology_namespace(
+            vllm_config,
+            kv_cache_config,
+            hash_block_size=hash_block_size,
+            extra_namespace=extra_namespace,
+            groups=groups,
+        )
+        for groups in getattr(kv_cache_config, MOONCAKE_PP_GROUPS_ATTR, ())
+    )
 
 
 def _extract_layer_id(layer_name: str) -> int | None:
@@ -434,6 +456,7 @@ class KeyMetadata:
     group_id: int = 0
     cache_prefix: str = ""
     store_namespace: str = ""
+    lookup_namespaces: tuple[str, ...] = ()
 
 
 def build_pool_key_prefix(
@@ -445,10 +468,13 @@ def build_pool_key_prefix(
     pp_rank: int | None = None,
 ) -> str:
     prefix = f"{key_metadata.cache_prefix}@" if key_metadata.cache_prefix else ""
+    namespace = key_metadata.store_namespace
+    if pp_rank is not None and key_metadata.lookup_namespaces:
+        namespace = key_metadata.lookup_namespaces[pp_rank]
     return (
         f"{prefix}"
         f"{key_metadata.model_name}"
-        f"{key_metadata.store_namespace}"
+        f"{namespace}"
         f"@tp_rank:{key_metadata.tp_rank if tp_rank is None else tp_rank}"
         f"@pcp{key_metadata.pcp_rank if pcp_rank is None else pcp_rank}"
         f"@dcp{key_metadata.dcp_rank if dcp_rank is None else dcp_rank}"

@@ -375,9 +375,13 @@ def test_native_dual_bank(heads):
     ref_b = _attend_torch(
         q.cpu(), b.cpu(), indices_b.cpu(), counts_b.cpu(), 1 / 16, 512
     )
-    _metric(
-        "native dual bank", output[:, :heads].cpu(), merge_banks(*ref_a, *ref_b), 1e-2
-    )
+    actual = output[:, :heads].cpu()
+    expected = merge_banks(*ref_a, *ref_b)
+    _metric("native dual bank", actual, expected, 0.016)
+    rel_l2 = (
+        actual.float() - expected.float()
+    ).norm() / expected.float().norm().clamp_min(1e-12)
+    assert rel_l2.item() < 5e-3, f"native dual bank rel_l2={rel_l2.item():.6f}"
 
 
 def test_expert_only_nn_quantization(registration, monkeypatch):

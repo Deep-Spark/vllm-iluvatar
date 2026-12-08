@@ -5,6 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import COREX30_AVAILABLE
+
+if not COREX30_AVAILABLE:
+    pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
 from dsv41_kernels.ivcore30.shared_expert import swizzle_n32
 from vllm.model_executor.model_loader.reload import (

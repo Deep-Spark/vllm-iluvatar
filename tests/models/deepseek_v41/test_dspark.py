@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
 from vllm_iluvatar.models.deepseek_v41.dspark import remap_dspark_name
 
@@ -104,6 +105,7 @@ def test_draft_decode_dispatches_noncausal_indices(monkeypatch):
     assert seen == [(indices, lens)]
 
 
+@requires_corex30
 @pytest.mark.parametrize(
     "dp,tp,mode,expected_rows",
     [

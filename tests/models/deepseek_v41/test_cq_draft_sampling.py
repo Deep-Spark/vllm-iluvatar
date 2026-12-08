@@ -4,6 +4,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.conftest import COREX30_AVAILABLE
+
+if not COREX30_AVAILABLE:
+    pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import dspark
 
@@ -639,13 +643,19 @@ def test_bounded_markov_requires_5_steps_and_fast_gather_guards():
         BoundedGreedyMarkov(dense, w, lambda x: x @ w.T, steps=3)
 
     cpu_ids = torch.zeros(8, dtype=torch.int32)
-    cpu_anc = torch.zeros(4, dtype=torch.int64)
-    assert not BoundedGreedyMarkov._can_fast_gather(cpu_ids, cpu_anc, rows=4)
+    cpu_anchors = torch.zeros(4, dtype=torch.int64)
+    assert not BoundedGreedyMarkov._can_fast_gather(cpu_ids, cpu_anchors, rows=4)
 
     if torch.cuda.is_available():
         dev = torch.device("cuda", 0)
         g_ids = torch.zeros(8, dtype=torch.int32, device=dev)
-        g_anc = torch.zeros(3, dtype=torch.int64, device=dev)
-        assert BoundedGreedyMarkov._can_fast_gather(g_ids, g_anc, rows=3, device=dev)
-        assert not BoundedGreedyMarkov._can_fast_gather(g_ids, g_anc, rows=4, device=dev)
-        assert not BoundedGreedyMarkov._can_fast_gather(cpu_ids, g_anc, rows=2, device=dev)
+        gpu_anchors = torch.zeros(3, dtype=torch.int64, device=dev)
+        assert BoundedGreedyMarkov._can_fast_gather(
+            g_ids, gpu_anchors, rows=3, device=dev
+        )
+        assert not BoundedGreedyMarkov._can_fast_gather(
+            g_ids, gpu_anchors, rows=4, device=dev
+        )
+        assert not BoundedGreedyMarkov._can_fast_gather(
+            cpu_ids, gpu_anchors, rows=2, device=dev
+        )

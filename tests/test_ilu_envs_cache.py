@@ -82,3 +82,16 @@ def test_is_set_stays_live_after_cache(ilu_envs, monkeypatch):
     monkeypatch.setenv(name, "1")
     assert ilu_envs.is_set(name) is True
     assert getattr(ilu_envs, name) is False
+
+
+@pytest.mark.parametrize("architecture", ["ivcore11", "ivcore30", None])
+@pytest.mark.parametrize("requested", [False, True])
+def test_dsv41_perf_requires_ivcore30(ilu_envs, monkeypatch, architecture, requested):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", str(int(requested)))
+    ilu_envs.apply()
+    expected = requested and architecture == "ivcore30"
+    assert community_envs.VLLM_ILU_DSV41_PERF is expected
+    assert ilu_envs.VLLM_ILU_DSV41_PERF is expected

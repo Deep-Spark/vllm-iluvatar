@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
 from vllm_iluvatar.models.deepseek_v41.perf.model_state import CQModelState
 
@@ -48,6 +49,7 @@ def decode(monkeypatch):
     return state, args, parent, planner
 
 
+@requires_corex30
 def test_stable_uniform_decode(decode):
     state, args, parent, planner = decode
     assert state.prepare_attn(*args) == {"selected": True}
@@ -60,6 +62,7 @@ def test_stable_uniform_decode(decode):
     assert parent.call_args.args[4] is kept
 
 
+@requires_corex30
 @pytest.mark.parametrize(
     "reason",
     [
@@ -111,6 +114,7 @@ def test_other_preparation_runs_parent(decode, reason):
     planner.assert_not_called()
 
 
+@requires_corex30
 def test_mixed_window_groups_cache_hit_and_replay():
     pytest.importorskip("dsv41_kernels.ivcore30")
     if not torch.cuda.is_available():

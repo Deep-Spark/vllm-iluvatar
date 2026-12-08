@@ -7,6 +7,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.conftest import COREX30_AVAILABLE
+
+if not COREX30_AVAILABLE:
+    pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, moe
 
@@ -304,5 +308,7 @@ def test_joint_target_gate_shared_requires_64b_alignment_on_33_to_256(monkeypatc
     )
     runner.gate = SimpleNamespace(weight=gate)
     runner._ag_shared_overlap_enabled = False
-    monkeypatch.setattr(moe.router, "FULL_TARGET_GATE_SHARED_ROWS", (64,), raising=False)
+    monkeypatch.setattr(
+        moe.router, "FULL_TARGET_GATE_SHARED_ROWS", (64,), raising=False
+    )
     assert runner._joint_gate_shared(x_16b, (q, s, x_16b.dtype), None, None) is None

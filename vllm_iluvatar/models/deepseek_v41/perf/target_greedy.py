@@ -15,9 +15,7 @@ _SHARDED_FUSED_MAX_M = 96
 
 
 def _device_index(device: torch.device) -> int:
-    return (
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
+    return device.index if device.index is not None else torch.cuda.current_device()
 
 
 class _TargetGreedyState:

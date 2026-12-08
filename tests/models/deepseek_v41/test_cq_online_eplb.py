@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
+
 
 def _make_op_mock(
     arity: int, return_value=None, *, required: int | None = None
@@ -60,6 +62,7 @@ def _make_vllm_config(
     )
 
 
+@requires_corex30
 def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
     pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
@@ -96,6 +99,7 @@ def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
     )
 
 
+@requires_corex30
 @pytest.mark.parametrize("prep_arity,grouped_arity", [(6, 10), (5, 9)])
 def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity):
     pytest.importorskip("dsv41_kernels.ivcore30")
@@ -205,6 +209,7 @@ def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity)
     assert prep_mock.call_args.args[2] is None
 
 
+@requires_corex30
 @pytest.mark.parametrize(
     "top_k,global_experts,local_experts,cg_mode_name,expect_registered,expect_slots",
     [
@@ -229,7 +234,7 @@ def test_process_weights_registration_gated_by_eligibility(
 
     from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
 
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
     vllm_cfg = _make_vllm_config(getattr(CUDAGraphMode, cg_mode_name))
 
     registered = []
@@ -291,6 +296,7 @@ def test_process_weights_registration_gated_by_eligibility(
     assert hasattr(layer, "_cq_ep16_slots") is expect_slots
 
 
+@requires_corex30
 @pytest.mark.parametrize("p2p_ns_kind", ["missing", "five_required"])
 def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
     p2p_ns_kind,
@@ -370,6 +376,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
     bad_prep.assert_not_called()
 
 
+@requires_corex30
 @pytest.mark.parametrize("capturing", [False, True])
 def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
     pytest.importorskip("dsv41_kernels.ivcore30")
@@ -432,8 +439,8 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
 
     from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
 
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
-    monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False, raising=False)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
     assert cq_online_eplb_eligible(_make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY))
 
     assert not cq_online_eplb_eligible(
@@ -496,8 +503,8 @@ def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
     from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
     from vllm_iluvatar.v1.worker import gpu_worker
 
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", True, raising=False)
-    monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False, raising=False)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
     monkeypatch.setattr(envs, "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "", raising=False)
     monkeypatch.setattr(envs, "VLLM_ILU_MLA_ATTN_QUANT_TYPE", "", raising=False)
     monkeypatch.setattr(ep_comm, "prepare_moe_eplb", _make_op_mock(6))
@@ -701,6 +708,7 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
     assert not hasattr(fake_layer, "_eplb_meta")
 
 
+@requires_corex30
 def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
     pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf import online_eplb

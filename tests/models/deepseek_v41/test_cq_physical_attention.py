@@ -5,6 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import COREX30_AVAILABLE
+
+if not COREX30_AVAILABLE:
+    pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf.attention import CQAttention, _index_rows
 

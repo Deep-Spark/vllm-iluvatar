@@ -219,7 +219,7 @@ class IluFlashMLASparseMetadataBuilder(
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         self.mla_dims = get_mla_dims(self.model_config)
-        self.topk_tokens = vllm_config.model_config.hf_config.index_topk
+        self.topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         # Shape: [max_num_seqs], all elements = topk_tokens (constant for full-CG)
@@ -268,7 +268,7 @@ class IluFlashMLASparseMetadataBuilder(
         self._req_id_per_token_slot = 0
 
         # DeepSeek-V4 detection: hf_config carries compress_ratios for V4.
-        hf_config = vllm_config.model_config.hf_config
+        hf_config = vllm_config.model_config.hf_text_config
         self.is_deepseek_v4 = (
             hasattr(hf_config, "compress_ratios")
             and len(getattr(hf_config, "compress_ratios", []) or []) > 0

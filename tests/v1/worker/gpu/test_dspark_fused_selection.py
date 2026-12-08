@@ -1,13 +1,93 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU control-flow checks; native arithmetic/TP are tested separately."""
+"""Check DSpark draft selection and compare GPU samples to the vLLM reference."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from conftest import requires_corex30
 
 from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as impl
+
+
+@requires_corex30
+@pytest.mark.parametrize("use_fp64", [False, True])
+def test_probabilistic_drafts_match_vllm_per_token_noise(monkeypatch, use_fp64):
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_FUSED_MARKOV", "1")
+    single_rank = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_TP", single_rank)
+    monkeypatch.setattr(parallel_state, "_PP", single_rank)
+    n, steps, vocab = 16, 5, 1024
+    rows = torch.arange(n, device="cuda", dtype=torch.int32)
+    flat = torch.arange(n * steps, device="cuda")
+    hidden = torch.zeros((n * steps, vocab), device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros_like(hidden[:n])
+    embedding = torch.nn.Embedding(vocab, 256, device="cuda", dtype=torch.bfloat16)
+    model = SimpleNamespace(
+        model=SimpleNamespace(markov_head=SimpleNamespace(markov_w1=embedding)),
+        compute_draft_logits_local=lambda h: h,
+        compute_draft_logits=lambda h: h,
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_embed=embedding,
+        markov_bias_local=lambda ids: bias,
+        markov_bias=lambda ids: bias,
+        map_draft_to_target=lambda ids: ids,
+    )
+
+    def make_state():
+        state = SimpleNamespace(
+            model=model,
+            _draft_topk=None,
+            _d2t_scatter_index=None,
+            _step_cols=torch.arange(steps, device="cuda", dtype=torch.int32),
+            _maybe_predict_acceptance=lambda *args: None,
+            max_num_reqs=n,
+            num_speculative_steps=steps,
+            sample_indices=flat,
+            sample_idx_mapping=rows.repeat_interleave(steps),
+            sample_pos=flat + 400,
+            input_buffers=SimpleNamespace(input_ids=rows),
+            _anchor_idx=rows.long(),
+            draft_logits=torch.full_like(hidden.view(n, steps, vocab), torch.nan),
+            draft_tokens=flat.view(n, steps).clone(),
+            temperature=(rows % 3).float() * 0.5,
+            seeds=rows.long() + 42,
+            use_confidence_head=False,
+            draft_watermarker=None,
+            use_local_argmax_reduction=False,
+            use_fp64_gumbel=use_fp64,
+            vocab_size=vocab,
+        )
+        state._sample_logits = DSparkSpeculator._sample_logits.__get__(state)
+        return state
+
+    expected, actual = make_state(), make_state()
+    reference = getattr(
+        DSparkSpeculator,
+        "_ilu_community_sample_sequential",
+        DSparkSpeculator._sample_sequential,
+    )
+    assert reference is not impl.sample_sequential
+    reference(expected, n, hidden)
+    impl.sample_sequential(actual, n, hidden)
+    assert torch.equal(actual.draft_tokens, expected.draft_tokens)
+    assert torch.equal(actual.draft_logits, expected.draft_logits)
+
+
+def test_acceptance_estimator_observes_every_draft_step():
+    original = Mock()
+    state = SimpleNamespace(
+        _draft_topk=None,
+        use_acceptance_estimator=True,
+        _ilu_community_sample_sequential=original,
+    )
+    hidden = torch.empty(1)
+    impl.sample_sequential(state, 1, hidden)
+    original.assert_called_once_with(1, hidden)
 
 
 @pytest.mark.parametrize("arch", ["ivcore30", "ivcore11"])
@@ -140,7 +220,6 @@ def test_sequential_selection_and_fallbacks(
 
 def test_non_v41_small_batch_keeps_local_argmax(monkeypatch):
     monkeypatch.setattr(impl, "cuda_arch", "ivcore30")
-    monkeypatch.setattr(impl, "_can_use_fused_markov", lambda self: False)
     calls = []
 
     def fused(base, bias, start, padding):
@@ -257,7 +336,6 @@ def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
 
     monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
     monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(impl, "_can_use_fused_markov", lambda owner: False)
 
     class DSparkSpeculator:
         pass

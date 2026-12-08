@@ -228,9 +228,8 @@ def test_nn_prefill_uses_ixformer_ixmm(ep, num_tokens, monkeypatch):
         activated = torch.nn.functional.silu(gate) * up
         act_scale = activated.abs().amax(dim=-1, keepdim=True) / 127
         inv = torch.where(act_scale > 0, act_scale.reciprocal(), 0)
-        # activation_dynamic_scaled_int8 keeps amax in FP32 but stores each
-        # activation in the input dtype before INT8 rounding (vals[i]).
-        qa = (activated.to(torch.bfloat16).float() * inv).round().clamp(-128, 127)
+        # Unclamped SwiGLU keeps the activation in FP32 until INT8 rounding.
+        qa = (activated * inv).round().clamp(-128, 127)
         routed = (
             ((qa @ raw[1][local].float().T) * act_scale * (scales[1][local] * 18))
             .to(torch.bfloat16)

@@ -275,6 +275,7 @@ def _has_ixmm_ivcore30() -> bool:
     reason="requires an ivcore30 GPU with ixmm backend",
 )
 @pytest.mark.parametrize("backend", ["torch", "ixformer_native"])
+@pytest.mark.usefixtures("default_vllm_config")
 def test_load_time_bf16_matches_explicit_native_to_fp4(backend, monkeypatch):
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
@@ -417,6 +418,7 @@ def _bf16_moe_reference(x, ckpt, topk_weights, topk_ids, limit, alpha, beta):
     ],
     ids=["small", "m3_shapes"],
 )
+@pytest.mark.usefixtures("default_vllm_config")
 def test_load_time_fp4_moe_matches_bf16_reference(hidden, inter, experts, monkeypatch):
     """The served FP4 MoE must track a BF16 reference, not just be self-consistent.
 

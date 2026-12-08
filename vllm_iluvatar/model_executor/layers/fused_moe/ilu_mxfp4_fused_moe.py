@@ -377,6 +377,9 @@ def _ilu_mxfp4_fused_experts_ixformer(
     final gather; ``fuse_swiglu=False`` because the SwiGLU needs the clamp and
     the community w13 layout is gate-then-up, not 16-column interleaved.
 
+    Packed dispatch passes E4M3 token rows and their FP32 scales in
+    ``quantized_input``. In that case ``hidden_states`` supplies only tensor metadata.
+
     ``gemm_backend`` is one of ``"torch"`` / ``"ixformer_native"`` / ``"ixmm"``
     and is forwarded verbatim to ``group_gemm_fp4``. It also selects how the
     weight shapes are read: ``ixmm`` consumes the preprocessed ``[E, K/2, N]``

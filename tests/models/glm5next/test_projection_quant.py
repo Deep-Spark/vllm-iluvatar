@@ -182,11 +182,14 @@ def test_gpu_projection_and_graph(m, n, k, rows):
     weight = torch.randn(n, k, dtype=torch.bfloat16)
     layer, _ = make_layer(weight.cuda(), rows)
     x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-    for _ in range(3):
-        layer.quant_method.apply(layer, x)
-    torch.cuda.synchronize()
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        for _ in range(3):
+            layer.quant_method.apply(layer, x)
+    capture_stream.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=capture_stream):
         output = layer.quant_method.apply(layer, x)
     for factor in (1.0, -0.5):
         x.mul_(factor)

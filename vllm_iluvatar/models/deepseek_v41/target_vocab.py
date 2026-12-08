@@ -6,7 +6,6 @@ from functools import wraps
 import ixformer.inference.functions as ixfops
 import numpy as np
 import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
 from vllm.distributed import get_dp_group
@@ -80,9 +79,10 @@ def _verify(
 
 
 class TargetVocab:
-    def __init__(self, runner, weight):
-        group = get_dp_group()
-        self.group = group.device_group
+    def __init__(self, runner, weight, group):
+        # Reuse the DP transport initialized by MoE. Direct c10d collectives
+        # can lazily allocate a second NCCL communicator during the first sample.
+        self.comm = group.device_communicator
         self.size, self.rank = group.world_size, group.rank_in_group
         self.width = runner.rejection_sampler.num_speculative_steps + 1
         self.capacity = runner.vllm_config.scheduler_config.max_num_seqs * self.width
@@ -126,9 +126,7 @@ class TargetVocab:
         torch.index_select(
             hidden, 0, batch.logits_indices, out=self.send[: n * self.width]
         )
-        dist.all_gather_into_tensor(
-            self.gathered[:rows], self.send[:cap], group=self.group
-        )
+        self.comm.all_gather_into_tensor(self.gathered[:rows], self.send[:cap])
         shard = self.weight.narrow(0, self.rank * self.cols, self.cols)
         ixfops.linear(self.gathered[:rows], shard, output=self.logits[:rows])
         _greedy_key[(rows,)](
@@ -138,8 +136,8 @@ class TargetVocab:
             self.rank * self.cols,
             TILE=triton.next_power_of_2(self.cols),
         )
-        dist.all_gather_into_tensor(
-            self.all_keys[: rows * self.size], self.keys[:rows], group=self.group
+        self.comm.all_gather_into_tensor(
+            self.all_keys[: rows * self.size], self.keys[:rows]
         )
         out = self.keys.new_empty((n, self.width))
         sampled = batch.idx_mapping.new_empty((n,), dtype=torch.int32)
@@ -230,7 +228,10 @@ def install_target_vocab(runner):
         or lp.org_vocab_size % cfg.data_parallel_size
     ):
         return
-    state = TargetVocab(runner, head.weight)
+    group = get_dp_group()
+    if not callable(getattr(group.device_communicator, "all_gather_into_tensor", None)):
+        return
+    state = TargetVocab(runner, head.weight, group)
     gather, execute, sample = (
         runner.gather_batch_req_state,
         runner.execute_model,

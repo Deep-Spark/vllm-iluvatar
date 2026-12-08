@@ -6,9 +6,9 @@ backbone execution and request state. This module replaces the sequential
 draft-head stage so Iluvatar's local-head APIs can avoid redundant full-vocab
 communication when the draft implements ``compute_draft_logits_local``.
 
-Path A (``VLLM_ILU_DSPARK_FUSED_MARKOV=1``): fuse base+bias+gumbel into a
-vectorized CUDA kernel via ixformer and keep the 3-layer backbone on its own
-CUDA graph.
+Greedy drafts can reduce shard-local maxima. Probabilistic drafts use vLLM's
+sampler so that each token receives independent noise and verification uses
+the same draft distribution.
 """
 
 from __future__ import annotations
@@ -19,12 +19,10 @@ from typing import Any
 
 import torch
 from ixformer.cuda import cuda_arch
-from ixformer.inference.functions.models import deepseek_v41 as dsv41
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
-    model_parallel_is_initialized,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -43,127 +41,6 @@ def _draft_supports_local_logits(model: Any) -> bool:
             "get_draft_vocab_shard",
         )
     )
-
-
-def _can_use_fused_markov(self: Any) -> bool:
-    if not envs.VLLM_ILU_DSPARK_FUSED_MARKOV:
-        return False
-    if self._draft_topk is not None:
-        return False
-    if self.draft_logits is None:
-        return False
-    if self.use_local_argmax_reduction:
-        return False
-    if (
-        not model_parallel_is_initialized()
-        or get_tensor_model_parallel_world_size() != 1
-    ):
-        return False
-    if not _draft_supports_local_logits(self.model):
-        return False
-    return hasattr(dsv41, "dspark_gumbel_bias_sample")
-
-
-def _sample_sequential_fused(
-    self: Any,
-    num_reqs: int,
-    head_hidden: torch.Tensor,
-) -> None:
-    """Fused Path-A Markov loop (TP=1 full-vocab probabilistic drafting)."""
-    n_spec = self.num_speculative_steps
-    num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-    base_logits = self.model.compute_draft_logits_local(sample_hidden)
-    vocab_start, num_vocab_padding = self.model.get_draft_vocab_shard()
-    del vocab_start
-    local_vocab_size = base_logits.shape[-1]
-    base_logits = base_logits.view(num_reqs, n_spec, local_vocab_size)
-    if num_vocab_padding > 0:
-        base_logits[..., -num_vocab_padding:] = float("-inf")
-
-    block_size = 1024
-    num_blocks = (local_vocab_size + block_size - 1) // block_size
-    device = base_logits.device
-
-    bufs = getattr(self, "_ilu_fused_markov_bufs", None)
-    if (
-        bufs is None
-        or bufs["local_argmax"].shape[0] < self.max_num_reqs
-        or bufs["local_argmax"].shape[1] < num_blocks
-    ):
-        bufs = {
-            "local_argmax": torch.empty(
-                self.max_num_reqs, num_blocks, dtype=torch.int64, device=device
-            ),
-            "local_max": torch.empty(
-                self.max_num_reqs, num_blocks, dtype=torch.float32, device=device
-            ),
-            "next_prev": torch.empty(
-                self.max_num_reqs, dtype=torch.int64, device=device
-            ),
-            "me": torch.empty(
-                self.max_num_reqs, 256, dtype=base_logits.dtype, device=device
-            ),
-        }
-        self._ilu_fused_markov_bufs = bufs
-
-    local_argmax = bufs["local_argmax"][:num_reqs, :num_blocks]
-    local_max = bufs["local_max"][:num_reqs, :num_blocks]
-    next_prev = bufs["next_prev"][:num_reqs]
-    me_buf = bufs["me"][:num_reqs]
-
-    idx_map_flat = self.sample_idx_mapping[:num_sample]
-    sample_pos_flat = self.sample_pos[:num_sample]
-    confidence_markov_embeds: list[torch.Tensor] = []
-
-    next_prev.copy_(self.input_buffers.input_ids[self._anchor_idx[:num_reqs]])
-
-    markov_w1 = self.model.model.markov_head.markov_w1.weight
-    use_embed_kernel = (
-        hasattr(dsv41, "dspark_markov_embed")
-        and markov_w1.dtype == torch.bfloat16
-        and markov_w1.shape[-1] == 256
-        and markov_w1.is_contiguous()
-    )
-
-    for i in range(n_spec):
-        if use_embed_kernel:
-            dsv41.dspark_markov_embed(me_buf, markov_w1, next_prev, None)
-            markov_embed = me_buf
-        else:
-            markov_embed = self.model.markov_embed(next_prev)
-            me_buf.copy_(markov_embed)
-
-        if self.use_confidence_head:
-            confidence_markov_embeds.append(me_buf.clone())
-
-        bias = self.model.markov_bias_local(markov_embed)
-        if not bias.is_contiguous():
-            bias = bias.contiguous()
-
-        dsv41.dspark_gumbel_bias_sample(
-            draft_tokens=self.draft_tokens[:num_reqs],
-            next_prev=next_prev,
-            local_argmax=local_argmax,
-            local_max=local_max,
-            logits_cache=self.draft_logits,
-            base_logits=base_logits,
-            bias=bias,
-            sample_idx_mapping=idx_map_flat,
-            sample_pos=sample_pos_flat,
-            temperatures=self.temperature,
-            seeds=self.seeds,
-            n_spec=n_spec,
-            step=i,
-            block_size=block_size,
-        )
-
-    if self.use_confidence_head:
-        confidence = self.model.compute_confidence(
-            sample_hidden,
-            torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1),
-        )
-        self.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
 
 
 def make_init_cudagraph_manager(
@@ -192,9 +69,7 @@ def make_init_cudagraph_manager(
 
         if getattr(self.speculative_config, "enforce_eager", False) and backbone_cg:
             logger.info(
-                "DSpark backbone-only CUDA graph enabled (3-layer backbone captured, "
-                "Markov sequential sampling %s).",
-                "fused" if _can_use_fused_markov(self) else "eager",
+                "DSpark backbone-only CUDA graph enabled with eager Markov sampling."
             )
             self._ilu_backbone_cg_only = True
             self._ilu_capturing_backbone_cg = False
@@ -473,11 +348,12 @@ def gather_vocab_parallel_logits(
 
 def sample_sequential(self: Any, num_reqs: int, head_hidden: torch.Tensor) -> None:
     """Run the DSpark Markov head, using shard-local logits when available."""
-    if self._draft_topk is not None or not _draft_supports_local_logits(self.model):
+    if (
+        self._draft_topk is not None
+        or getattr(self, "use_acceptance_estimator", False)
+        or not _draft_supports_local_logits(self.model)
+    ):
         return self._ilu_community_sample_sequential(num_reqs, head_hidden)
-
-    if _can_use_fused_markov(self):
-        return _sample_sequential_fused(self, num_reqs, head_hidden)
 
     # V4.1 CQ C16 has four requests per DP engine and favors full gather.
     local_greedy = (

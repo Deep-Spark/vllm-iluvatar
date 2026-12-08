@@ -280,19 +280,6 @@ def _ple_embedding_quant_kind(
     return None
 
 
-def _qwen4_ple_int8_at_load(quant_config: QuantizationConfig | None) -> bool:
-    """INT8 n-gram tables on the ivcore11 automatic native path.
-
-    ``IluNativeQuantConfig`` reads ``ple.backend`` through ``native_ple_backend``
-    (``auto`` is INT8). That is what turns the official BF16 table into INT8
-    when no quantization flag is passed. Other quant configs keep the
-    checkpoint table. Only Qwen4Exp constructs this embedding.
-    """
-    if isinstance(quant_config, IluNativeQuantConfig):
-        return native_ple_backend() == "int8"
-    return False
-
-
 class Qwen4ExpNGramEmbedding(nn.Module):
     def __init__(
         self,
@@ -361,7 +348,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
-        self.quantize_ngram_at_load = _qwen4_ple_int8_at_load(quant_config)
+        self.quantize_ngram_at_load = (
+            isinstance(quant_config, IluNativeQuantConfig)
+            and native_ple_backend() == "int8"
+        )
         self.ngram_embedding = Qwen4ExpNGramTable(
             ((offset + divisor - 1) // divisor) * divisor,
             self.head_dim,

@@ -10,31 +10,15 @@ The override implementation lives in
 ``vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator``; this
 module only performs register-time wiring.
 
-Target   : vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.
-           AutoRegressiveSpeculator.__init__ / capture / _multi_step_decode /
-           init_cudagraph_manager
-           (+ new _generate_draft_graph_part / _generate_draft_tail methods)
+Target   : AutoRegressiveSpeculator initialization, capture and draft replay.
 Baseline : v0.31.0 (db9527a468)
-Why      : ixfd TP all_gather (inside sample_draft/compute_logits) is not
-           CUDA-graph-safe; capturing it into the draft decode graph corrupts
-           the shared ixfd communicator and produces garbage output. all_reduce
-           is graph-safe (in-place), so only the draft — which captured the
-           whole _generate_draft — broke; the target was never affected.
-           Option B leaves the draft alternating captured replays with eager
-           all_gather tails on one communicator; community
-           AutoRegressiveSpeculator ties the draft's graph mode to the target's
-           and ignores speculative_config.enforce_eager, so there is no way to
-           take the draft out of CUDA graphs without also giving up the
-           target's decode graph. DFlashSpeculator already has this override.
-How      : wrap __init__ to add two persistent graph-output buffers; wrap
-           capture to route the non-fused decode_fn to the graph-safe part via
-           a temporary instance-attr swap; wrap _multi_step_decode to call the
-           eager tail after each run_fullgraph replay; add the two new methods.
-           Additionally wrap init_cudagraph_manager to force CUDAGraphMode.NONE
-           when speculative_config.enforce_eager is set, and wrap capture once
-           more to skip graph capture in that case.
-           No long upstream methods are copied (drift-free).
-Scope    : non-fused draft decode on Iluvatar (MTP/Eagle). Fused path untouched.
+Why      : capturing ixfd TP logits all_gather in the draft graph can affect
+           later target logits. Both the first step and non-fused later steps
+           sample after FULL graph replay. The upstream eager fallback still
+           performs its own sampling.
+How      : substitute graph-safe forward callbacks during capture, then run
+           the sampling tails from propose and _multi_step_decode. Honor the
+           draft-specific enforce_eager setting independently of the target.
 Remove   : when ixfd exposes a graph-safe all_gather (stream-bound or
            buffer-registered) so the collective can stay in the captured graph,
            and when upstream honors speculative_config.enforce_eager in
@@ -65,11 +49,13 @@ def _apply() -> None:
     from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive.speculator import (
         _generate_draft_graph_part,
         _generate_draft_tail,
+        _prefill_graph_part,
         make_capture,
         make_capture_eager,
         make_init,
         make_init_cudagraph_manager,
         make_multi_step_decode,
+        make_propose,
     )
 
     orig_init = AutoRegressiveSpeculator.__init__
@@ -81,6 +67,7 @@ def _apply() -> None:
     # Option B capture first, then the eager-draft skip on the outside so the
     # skip wins before any graph-safe routing is set up.
     wrapped_capture = make_capture_eager(make_capture(orig_capture))
+    wrapped_propose = make_propose(AutoRegressiveSpeculator.propose)
     wrapped_msd = make_multi_step_decode(orig_msd)
     wrapped_init_cg = make_init_cudagraph_manager(orig_init_cg)
 
@@ -89,10 +76,17 @@ def _apply() -> None:
         SimpleNamespace(
             __init__=wrapped_init,
             capture=wrapped_capture,
+            propose=wrapped_propose,
             _multi_step_decode=wrapped_msd,
             init_cudagraph_manager=wrapped_init_cg,
         ),
-        ["__init__", "capture", "_multi_step_decode", "init_cudagraph_manager"],
+        [
+            "__init__",
+            "capture",
+            "propose",
+            "_multi_step_decode",
+            "init_cudagraph_manager",
+        ],
         strict=True,
     )
 
@@ -102,6 +96,8 @@ def _apply() -> None:
     # [ILU override] capture - delta: non-fused decode_fn routes to
     # _generate_draft_graph_part (graph-safe) instead of _generate_draft, and
     # capture is skipped entirely when the draft runs eagerly.
+    AutoRegressiveSpeculator._prefill_graph_part = _prefill_graph_part
+    AutoRegressiveSpeculator.propose = wrapped_propose
     AutoRegressiveSpeculator.capture = wrapped_capture
     # [ILU override] _multi_step_decode - delta: each FULL replay is followed
     # by the eager tail _generate_draft_tail (all_gather + argmax + update).

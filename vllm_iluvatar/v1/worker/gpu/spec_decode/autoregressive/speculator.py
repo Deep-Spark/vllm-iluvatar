@@ -4,21 +4,12 @@
 Corresponds to: vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py ::
 ``AutoRegressiveSpeculator.__init__`` / ``capture`` / ``_multi_step_decode``
 
-ixfd's TP ``all_gather`` (used inside ``sample_draft``'s ``compute_logits``) is
-not CUDA-graph-safe: it allocates a fresh output buffer and issues an async
-collective, and ixfd has no NCCL-style graph-window registration. Capturing it
-into the draft decode graph corrupts the shared ixfd communicator and yields
-garbage draft/target logits (seen as repetitive-loop output). ``all_reduce`` is
-graph-safe (in-place, fixed buffer), so the target decode graph — which only
-captures the forward — is unaffected; only the draft, which originally captured
-the whole ``_generate_draft`` (including the all_gather), broke.
-
-Option B splits ``_generate_draft`` into a graph-captured part
-(``_generate_draft_graph_part``: ``_prepare_eplb_forward`` + ``_run_model`` +
-copy into persistent buffers) and an eager tail (``_generate_draft_tail``:
-``sample_draft`` + ``update_draft_inputs``). The persistent buffers are allocated
-in ``__init__`` (regular pool, before any graph pool), so their addresses are
-stable across capture and replay; no graph-pool tensor is held past capture.
+The first draft step and subsequent non-fused decode steps capture the model
+forward but sample eagerly after FULL graph replay. Capturing the TP logits
+all_gather during draft graph memory profiling can corrupt later target output.
+The first step saves the selected LM-head inputs, recurrent state and positions.
+Subsequent steps reuse the same LM-head input buffer. Both paths sample only
+the live requests, even when the captured batch includes padding.
 
 Option B still alternates a captured graph replay with an eager all_gather
 tail on the same ixfd communicator. ``make_init_cudagraph_manager`` /
@@ -73,15 +64,7 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
 
 
 def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
-    """Wrap ``capture`` so the non-fused decode graph captures only the
-    graph-safe part (``_generate_draft_graph_part``) instead of the full
-    ``_generate_draft``.
-
-    Done by temporarily shadowing ``self._generate_draft`` with
-    ``self._generate_draft_graph_part`` for the duration of the community
-    capture call, then restoring it so the eager fallback path keeps using the
-    real ``_generate_draft``. Avoids re-implementing the long capture method.
-    """
+    """Stage first and later step outputs during capture; keep eager callbacks intact."""
 
     @functools.wraps(orig_capture)
     def capture(self):  # type: ignore[no-redef]
@@ -89,15 +72,85 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
         # `decode_fn = ... else self._generate_draft` resolves to the
         # graph-safe part. Only affects the non-fused branch; the fused
         # branch uses self._generate_fused_drafts (unaffected).
+        self.__dict__["_prefill"] = self._prefill_graph_part
         self.__dict__["_generate_draft"] = self._generate_draft_graph_part
         try:
             orig_capture(self)
         finally:
             # Drop the shadow so self._generate_draft falls back to the real
             # class method (used by the eager fallback path).
+            self.__dict__.pop("_prefill", None)
             self.__dict__.pop("_generate_draft", None)
 
     return capture
+
+
+def _prefill_graph_part(
+    self,
+    num_reqs,
+    num_tokens,
+    attn_metadata,
+    slot_mappings,
+    num_tokens_across_dp,
+    cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    mm_inputs=None,
+):
+    """Stage first-step sampling inputs while preserving upstream prefill state."""
+    last = self.last_token_indices[:num_reqs]
+    positions = self.input_buffers.positions[last]
+    last_hidden, hidden = self._run_model(
+        num_tokens,
+        attn_metadata,
+        slot_mappings,
+        num_tokens_across_dp=num_tokens_across_dp,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
+        mm_inputs=mm_inputs,
+    )
+    if self.pcp_manager is not None:
+        last_hidden, hidden = self.pcp_manager.restore_draft_prefill(
+            last_hidden, hidden
+        )
+
+    sample_hidden = last_hidden[last]
+    self._cg_out_last_hidden[:num_reqs].copy_(sample_hidden)
+    self.hidden_states[:num_reqs].copy_(
+        sample_hidden if hidden is last_hidden else hidden[last]
+    )
+    self.input_buffers.positions[:num_reqs].copy_(positions)
+    self.sample_src_positions[:num_reqs].copy_(positions + 1)
+
+
+def make_propose(orig_propose):
+    """Sample the first token after FULL replay, using the live request count."""
+
+    @functools.wraps(orig_propose)
+    def propose(self, input_batch, *args, **kwargs):
+        mgr = self.prefill_cudagraph_manager
+        if mgr is None or mgr.cudagraph_mode == CUDAGraphMode.NONE:
+            return orig_propose(self, input_batch, *args, **kwargs)
+
+        replay = mgr.run_fullgraph
+
+        def replay_and_sample(desc):
+            replay(desc)
+            n = input_batch.num_reqs
+            self.draft_tokens[:n, 0] = self.sample_draft(
+                self._cg_out_last_hidden[:n],
+                self.sample_src_positions[:n],
+                self.idx_mapping[:n],
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
+
+        mgr.run_fullgraph = replay_and_sample
+        try:
+            return orig_propose(self, input_batch, *args, **kwargs)
+        finally:
+            mgr.run_fullgraph = replay
+
+    return propose
 
 
 def make_multi_step_decode(

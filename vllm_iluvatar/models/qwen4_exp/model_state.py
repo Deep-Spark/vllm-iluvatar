@@ -86,6 +86,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         self.ple_layers = _find_ple_layers(model)
         self.ple = self.ple_layers[0] if self.ple_layers else None
+        self._ple_start_buf = torch.zeros(
+            self.max_num_reqs, device=self.device, dtype=torch.long
+        )
         self._ple_state_indices_ready = False
         if self.ple is None:
             logger.info_once(
@@ -107,8 +110,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         # Rows are dense PLE-host rows, not all Mamba groups. This makes the
         # buffer size knowable before KV groups are initialized for capture.
+        shape = (len(self.ple_layers), self.max_num_reqs)
+        if self._align_mode and vllm_config.num_speculative_tokens:
+            shape += (1 + vllm_config.num_speculative_tokens,)
         self._ple_idx_buf = torch.full(
-            (len(self.ple_layers), self.max_num_reqs),
+            shape,
             NULL_BLOCK_ID,
             dtype=torch.int32,
             device=device,
@@ -150,12 +156,26 @@ class Qwen4ExpModelState(MambaHybridModelState):
         assert len(head_dims) == 1, (
             f"Qwen4Exp QSA layers must share one indexer head dim, got {head_dims}"
         )
+        depth = self.vllm_config.num_speculative_tokens
+        head_dim = head_dims.pop()
         carry = QSAPoolCarry(
             acc=torch.zeros(
-                (len(indexers), self.max_num_reqs, head_dims.pop()),
+                (len(indexers), self.max_num_reqs, head_dim),
                 dtype=torch.float32,
                 device=self.device,
             ),
+            raw_history=torch.zeros(
+                (
+                    len(indexers),
+                    self.max_num_reqs,
+                    self._compress_ratio + depth,
+                    head_dim,
+                ),
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if depth
+            else None,
             state_indices_buf=torch.full(
                 (self.max_num_reqs,),
                 -1,
@@ -353,7 +373,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
                 spec,
                 self.cache_config.mamba_cache_mode,
             )
-            out[row, :num_reqs].copy_(table[:, 0], non_blocking=True)
+            pages = table[:, : out.shape[-1]] if out.ndim == 3 else table[:, 0]
+            out[row, :num_reqs].copy_(pages, non_blocking=True)
         return out
 
     def prepare_attn(
@@ -471,6 +492,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
             model_inputs["ple_conv_state"] = None
             return model_inputs
         self._ple_state_indices_ready = False
+        if self.vllm_config.num_speculative_tokens:
+            starts = self._ple_start_buf[:padded_num_reqs]
+            starts.zero_()
+            starts[:num_reqs].copy_(
+                req_states.num_computed_tokens.gpu[state_indices[:num_reqs].long()]
+            )
+            model_inputs["ple_starts"] = starts
 
         # Consumed by the PLE conv directly and forwarded to the QSA carry by
         # Qwen4ExpModel.forward, so both read the same step's slot map.
@@ -492,6 +520,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["state_indices"] = self._state_indices_buf[:num_reqs].fill_(-1)
         if self.ple is None:
             return model_inputs
+        if self.vllm_config.num_speculative_tokens:
+            model_inputs["ple_starts"] = self._ple_start_buf[:num_reqs].zero_()
         base = num_tokens // num_reqs
         extra = num_tokens % num_reqs
         lens = [base + 1 if i >= num_reqs - extra else base for i in range(num_reqs)]

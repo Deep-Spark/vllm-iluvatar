@@ -366,6 +366,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_conv_state: torch.Tensor | None,
         ple_state_indices: torch.Tensor | None,
         state_indices: torch.Tensor | None,
+        ple_starts: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -386,6 +387,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 ngram_context,
                 ple_conv_state,
                 ple_state_indices,
+                ple_starts,
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -567,6 +569,7 @@ class Qwen4ExpModel(nn.Module):
         ple_conv_state: torch.Tensor | None = None,
         ple_state_indices: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
+        ple_starts: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if self.qsa_pool_carry is not None:
@@ -616,6 +619,7 @@ class Qwen4ExpModel(nn.Module):
                 ngram_context=ngram_context,
                 ple_conv_state=ple_conv_state,
                 ple_state_indices=ple_state_indices,
+                ple_starts=ple_starts,
                 state_indices=state_indices,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
@@ -764,11 +768,7 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
 
 
 def _mtp_spec_allowed(vllm_config: VllmConfig) -> bool:
-    """Allow method ``mtp`` only at the checkpoint MTP depth.
-
-    ``num_speculative_tokens`` must equal ``text_config.mtp_num_hidden_layers``.
-    Other methods stay rejected. The running serve is 1 and 1.
-    """
+    """The MTP predictor cycles through the checkpoint layers in order."""
     spec = vllm_config.speculative_config
     if spec is None:
         return True
@@ -779,7 +779,7 @@ def _mtp_spec_allowed(vllm_config: VllmConfig) -> bool:
     num_spec = getattr(spec, "num_speculative_tokens", None)
     if n_predict <= 0 or num_spec is None:
         return False
-    return int(num_spec) == n_predict
+    return int(num_spec) > 0 and int(num_spec) % n_predict == 0
 
 
 def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
@@ -1185,6 +1185,7 @@ class Qwen4ExpForConditionalGeneration(
             ngram_context=kwargs.get("ngram_context"),
             ple_conv_state=kwargs.get("ple_conv_state"),
             ple_state_indices=kwargs.get("ple_state_indices"),
+            ple_starts=kwargs.get("ple_starts"),
             state_indices=kwargs.get("state_indices"),
             deepstack_input_embeds=deepstack_input_embeds,
         )

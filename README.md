@@ -88,11 +88,11 @@ produces a runnable CoreX runtime image (SDK + torch / triton + source-built
 bash scripts/build_image.sh
 ```
 
-The image is tagged for a container registry with a CPU-arch and build-date
-suffix (`<base-tag>-<arch>-<YYYYMMDD>`, arch defaulting to `uname -m`); the vLLM
-version is carried by the repository name rather than the tag. Override the
-target via the `REGISTRY` / `PROJECT` / `NAME` / `BASE_TAG` / `CPU_ARCH` / `COREX_ARCH` /
-`BUILD_DATE` environment variables. The CoreX driver is deliberately **not**
+The default repository is `aiac-llmfp/vllm-iluvatar`. The tag uses the version
+from `version.json`, followed by `dev.<12-character commit>`, the environment,
+CPU and GPU architectures, and the Beijing build date. Set `RC_NUMBER=2` for
+an `rc2` candidate. See [the image build guide](docker/README.md) for overrides.
+The CoreX driver is deliberately **not**
 baked into the image; install it inside the (privileged) container before
 serving — see the comments at the top of the `Dockerfile`.
 

@@ -10,6 +10,7 @@ also the QSA ``layer_id``). Official BF16 stores that block as
 ``mtp.layers.0``; the qmtp checkpoint already uses ``mtp.layers.40``.
 """
 
+import copy
 import re
 from collections.abc import Iterable
 
@@ -17,9 +18,11 @@ import torch
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -42,6 +45,28 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
 )
+
+# Attribute holding the unquantized-module prefix list, per config class.
+_QUANT_EXCLUSION_ATTRS = (
+    "ignored_layers",
+    "modules_to_not_convert",
+    "exclude_modules",
+)
+
+# Checkpoint lists unfused shard names; runtime builds fused linears. Emit the
+# fused prefix too so ``is_layer_skipped`` matches even before
+# ``packed_modules_mapping`` is attached to the shared quant config.
+_FUSED_SUFFIX_ALIASES = (
+    (".self_attn.q_proj", ".self_attn.qkv_proj"),
+    (".self_attn.k_proj", ".self_attn.qkv_proj"),
+    (".self_attn.v_proj", ".self_attn.qkv_proj"),
+    (".shared_expert.gate_proj", ".shared_expert.gate_up_proj"),
+    (".shared_expert.up_proj", ".shared_expert.gate_up_proj"),
+    (".input_mix_weight_down", ".input_mix_weight_down_block_inject"),
+    (".block_inject_weight", ".input_mix_weight_down_block_inject"),
+)
+
+logger = init_logger(__name__)
 
 _MTP_LAYER_INDEX = re.compile(r"(^|\.)layers\.(\d+)(?=\.)")
 
@@ -126,6 +151,72 @@ def mtp_draft_layer_key(
     if num_mtp_layers < 1:
         raise ValueError("num_mtp_layers must be positive")
     return str(int(num_hidden_layers) + (int(spec_step_idx) % int(num_mtp_layers)))
+
+
+def _remap_mtp_quant_exclusions(
+    quant_config: QuantizationConfig | None,
+    *,
+    num_hidden_layers: int,
+    num_mtp_layers: int,
+    draft_prefix: str = "mtp",
+) -> QuantizationConfig | None:
+    """Map checkpoint MTP ignore prefixes onto draft construction prefixes.
+
+    Official FP8 configs list BF16 MTP modules as ``mtp.layers.0.self_attn.*``.
+    The draft builds those modules under ``mtp.layers.{num_hidden_layers}.*``
+    (``layers.40`` on the 35B). ``is_layer_skipped`` compares prefixes
+    literally, so without this remap the BF16 attention weights get an FP8
+    method with no scale and ``qkv_proj`` emits Inf/NaN.
+    """
+    if quant_config is None or num_mtp_layers < 1:
+        return quant_config
+
+    exclusion_attr: str | None = None
+    patterns: list[str] | None = None
+    for attr in _QUANT_EXCLUSION_ATTRS:
+        value = getattr(quant_config, attr, None)
+        if value:
+            exclusion_attr = attr
+            patterns = list(value)
+            break
+    if not patterns or exclusion_attr is None:
+        return quant_config
+
+    draft_root = draft_prefix.rstrip(".")
+    extra: list[str] = []
+    seen = set(patterns)
+
+    def _add(name: str) -> None:
+        if name not in seen:
+            seen.add(name)
+            extra.append(name)
+
+    for offset in range(int(num_mtp_layers)):
+        marker = f"mtp.layers.{offset}."
+        draft_layer = f"{draft_root}.layers.{int(num_hidden_layers) + offset}."
+        for pattern in patterns:
+            idx = pattern.find(marker)
+            if idx < 0:
+                continue
+            mapped = draft_layer + pattern[idx + len(marker) :]
+            _add(mapped)
+            for unfused, fused in _FUSED_SUFFIX_ALIASES:
+                if mapped.endswith(unfused):
+                    _add(mapped[: -len(unfused)] + fused)
+    if not extra:
+        return quant_config
+
+    # Target may share this object; copy before widening the list.
+    quant_config = copy.copy(quant_config)
+    setattr(quant_config, exclusion_attr, patterns + extra)
+    logger.info(
+        "Qwen4Exp MTP: mapped %d checkpoint quant exclusions (%s) onto draft "
+        "prefixes: %s",
+        len(extra),
+        exclusion_attr,
+        ", ".join(extra),
+    )
+    return quant_config
 
 
 class Qwen4ExpMultiTokenPredictor(nn.Module):
@@ -308,6 +399,17 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
+        draft_prefix = maybe_prefix(prefix, "mtp")
+        num_mtp_layers = int(getattr(config, "mtp_num_hidden_layers", 1) or 1)
+        remapped = _remap_mtp_quant_exclusions(
+            vllm_config.quant_config,
+            num_hidden_layers=int(config.num_hidden_layers),
+            num_mtp_layers=num_mtp_layers,
+            draft_prefix=draft_prefix,
+        )
+        if remapped is not vllm_config.quant_config:
+            vllm_config = copy.copy(vllm_config)
+            vllm_config.quant_config = remapped
         self.vllm_config = vllm_config
         self.config = config
         self.quant_config = vllm_config.quant_config
@@ -318,7 +420,7 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             )
         self.model = Qwen4ExpMultiTokenPredictor(
             vllm_config=vllm_config,
-            prefix=maybe_prefix(prefix, "mtp"),
+            prefix=draft_prefix,
         )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(

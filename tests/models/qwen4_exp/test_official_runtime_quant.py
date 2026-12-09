@@ -99,6 +99,36 @@ def test_official_architecture_uses_the_existing_conditional_generation_class() 
     )
 
 
+def test_mtp_quant_exclusions_remap_layers_0_to_layers_40() -> None:
+    """FP8 ignore lists ``mtp.layers.0.*``; draft builds ``mtp.layers.40.*``."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.qwen4_exp.mtp import _remap_mtp_quant_exclusions
+
+    cfg = SimpleNamespace(
+        ignored_layers=[
+            "mtp.layers.0.self_attn.q_proj",
+            "mtp.layers.0.self_attn.k_proj",
+            "mtp.layers.0.self_attn.v_proj",
+            "mtp.layers.0.self_attn.o_proj",
+            "mtp.fc_embedding",
+        ]
+    )
+    out = _remap_mtp_quant_exclusions(
+        cfg,  # type: ignore[arg-type]
+        num_hidden_layers=40,
+        num_mtp_layers=1,
+        draft_prefix="mtp",
+    )
+    assert out is not cfg
+    ignored = set(out.ignored_layers)
+    assert "mtp.layers.40.self_attn.q_proj" in ignored
+    assert "mtp.layers.40.self_attn.qkv_proj" in ignored
+    assert "mtp.layers.40.self_attn.o_proj" in ignored
+    # Already-matching prefixes stay untouched.
+    assert "mtp.fc_embedding" in ignored
+
+
 def test_mtp_remap_accepts_layers_0_and_layers_40() -> None:
     from vllm.model_executor.models.utils import AutoWeightsLoader, extract_layer_index
 

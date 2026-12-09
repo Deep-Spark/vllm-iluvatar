@@ -14,10 +14,15 @@ before any deep ``import vllm`` touches them.  They are applied via two paths:
      fires for vLLM worker processes (never for unrelated ``python`` calls).
 
 Shims (no-ops on stock CUDA torch):
-  1. ``_patch_torch`` — empty reserved hook. Torch 2.13.0+corex already ships
-     ``torch.accelerator``, GraphPickler.Options, inductor ``alignment_asserts``,
-     and functorch autograd-cache keys; re-fill this hook if a CoreX drop
-     regresses.
+  1. ``_patch_torch`` — **WILL REMOVE** (already empty). Older CoreX drops
+     needed attribute stand-ins (``torch.accelerator``, GraphPickler.Options,
+     inductor ``alignment_asserts``, functorch autograd-cache keys). Latest
+     Torch 2.13.0+corex ships them natively; keep the empty hook only until
+     we delete the call site. Re-fill only if a CoreX drop regresses.
+  1b. ``_patch_stream_tls`` — **latest** CoreX: ``StreamContext`` calls
+     ``torch_iluvatar.set_stream`` and skips vLLM's ``torch.cuda.set_stream``
+     TLS patch, so CUDAGraph capture can see the default stream. Lives here
+     with the other Torch/CoreX shims (not a separate general_plugins file).
   2. ``_ensure_symm_mem_ops_registered`` — CoreX can leave ``torch.ops.symm_mem``
      half-loaded (e.g. ``one_shot_all_reduce`` present, ``_low_contention_*``
      missing). Early-import ``torch.distributed._symmetric_memory`` so Inductor
@@ -34,9 +39,12 @@ Shims (no-ops on stock CUDA torch):
      import-only stand-ins for those entry points so Iluvatar code can import
      the hardware-neutral ``common`` package directly.
 
-Dropped on Triton 3.6.0+corex (native APIs present): Gluon
-(``triton.experimental.gluon`` / ``language.core._aggregate``) and
-``tl.mul`` / ``make_tensor_descriptor`` / ``reduce_or`` stand-ins.
+**WILL REMOVE** (already dropped on Triton 3.6.0+corex; native APIs present):
+Gluon (``triton.experimental.gluon`` / ``language.core._aggregate``) and
+``tl.mul`` / ``make_tensor_descriptor`` / ``reduce_or`` stand-ins. Do not
+reintroduce; delete leftover comments/call sites when cleaning old Torch
+compat.
+
 Then installs module *stand-in* shims (``_install_import_shims`` ->
 ``import_shims.install_all``): whole community modules that would otherwise be
 imported at *import time* and fail on corex are replaced in ``sys.modules`` with
@@ -136,15 +144,94 @@ def _has_torch_c_op(torch_ops_c: object, name: str) -> bool:
 
 
 def _patch_torch() -> None:
-    """Reserved Torch attribute shims (empty on Torch 2.13.0+corex).
+    """WILL REMOVE: old CoreX Torch attribute shims (empty on latest 2.13+corex).
 
-    Verified present on this CoreX build: ``torch.accelerator`` APIs used by
-    vLLM, ``torch._C._accelerator_setAllocatorSettings``,
-    ``torch.float4_e2m1fn_x2``, GraphPickler.Options, inductor
-    ``alignment_asserts``, and functorch autograd-cache keys. Re-fill here if
-    a future CoreX drop regresses.
+    Previously filled stand-ins for missing ``torch.accelerator`` /
+    GraphPickler.Options / inductor ``alignment_asserts`` / functorch
+    autograd-cache keys. Latest CoreX Torch ships them; this hook is a no-op.
+    Delete the function and its ``apply()`` call once cleanup lands. Re-fill
+    only if a future CoreX drop regresses.
     """
     return
+
+
+def _patch_stream_tls() -> None:
+    """Latest CoreX: keep vLLM stream TLS in sync for CUDAGraph capture.
+
+    Root cause (dual entry): CoreX initially aliases
+    ``torch.cuda.set_stream is torch_iluvatar.set_stream``. vLLM then replaces
+    only ``torch.cuda.set_stream`` with a TLS-updating wrapper.
+    ``StreamContext`` / ``torch.cuda.graph`` still call
+    ``torch_iluvatar.set_stream`` (and ``torch.iluvatar.stream``), so TLS
+    drifts and post-KV capture can fail with ``non-default stream``.
+
+    This wraps the **Iluvatar** symbol (the one StreamContext actually calls).
+    Defense-in-depth on ``current_stream`` / ``_capture_stream`` is applied
+    when ``cudagraph_utils`` finishes importing (torch_utils is complete by
+    then — avoid hooking torch_utils itself, which can fire on a partial
+    circular import).
+
+    Remove when CoreX ``StreamContext`` uses ``torch.cuda.set_stream`` again.
+    """
+    from functools import wraps
+
+    import torch
+    import torch_iluvatar
+
+    from vllm_iluvatar.ilu_patch import import_hook
+
+    prev_ilu_set = torch_iluvatar.set_stream
+
+    def _patched_iluvatar_set_stream(stream):
+        if stream is not None:
+            tu = sys.modules.get("vllm.utils.torch_utils")
+            tls = getattr(tu, "_current_stream_tls", None) if tu is not None else None
+            if tls is not None:
+                tls.value = stream
+        return prev_ilu_set(stream)
+
+    torch_iluvatar.set_stream = _patched_iluvatar_set_stream
+
+    def _heal_current_stream() -> None:
+        tu = sys.modules.get("vllm.utils.torch_utils")
+        if tu is None or not hasattr(tu, "current_stream"):
+            return
+        prev_current = tu.current_stream
+        if getattr(prev_current, "_ilu_default_stream_healed", False):
+            return
+
+        @wraps(prev_current)
+        def _patched_current_stream():
+            stream = prev_current()
+            if getattr(stream, "cuda_stream", None) == 0:
+                new_stream = torch.cuda.Stream()
+                new_stream.wait_stream(torch.cuda.current_stream())
+                torch.cuda.set_stream(new_stream)
+                return new_stream
+            return stream
+
+        _patched_current_stream._ilu_default_stream_healed = True  # type: ignore[attr-defined]
+        tu.current_stream = _patched_current_stream
+        cg = sys.modules.get("vllm.v1.worker.gpu.cudagraph_utils")
+        if cg is not None and getattr(cg, "current_stream", None) is prev_current:
+            cg.current_stream = _patched_current_stream
+
+    def _on_cudagraph_utils(module: object) -> None:
+        _heal_current_stream()
+        mgr_cls = module.CudaGraphManager
+        prev_capture_stream = mgr_cls._capture_stream
+
+        @wraps(prev_capture_stream)
+        def _patched_capture_stream(self, desc):
+            stream = prev_capture_stream(self, desc)
+            if getattr(stream, "cuda_stream", None) == 0:
+                stream = torch.cuda.Stream(device=self.device)
+                torch.cuda.set_stream(stream)
+            return stream
+
+        mgr_cls._capture_stream = _patched_capture_stream
+
+    import_hook.register("vllm.v1.worker.gpu.cudagraph_utils", _on_cudagraph_utils)
 
 
 def _define_missing_torch_c_compile_schema_ops() -> list[str]:
@@ -363,6 +450,7 @@ def apply() -> None:
 
             register()
         _patch_torch()
+        _patch_stream_tls()
         # Real symm_mem import before stub so half-loaded ops get completed.
         _ensure_symm_mem_ops_registered()
         _stub_symmetric_memory()

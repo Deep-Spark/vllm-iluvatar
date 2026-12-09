@@ -196,13 +196,14 @@ class PrefillReplay:
         if (
             not n
             or not batch.is_prefilling_np[:n].any()
-            or batch.num_draft_tokens
             or batch.fast_prefill is not None
         ):
             return None
         starts = batch.query_start_loc_np[: n + 1]
         ends = batch.seq_lens_cpu_upper_bound[:n].numpy()
         keep_all = ~batch.is_prefilling_np[:n]
+        if batch.num_draft_tokens_per_req is not None:
+            keep_all |= batch.num_draft_tokens_per_req[:n] > 0
         if self.full_requests:
             keep_all = keep_all | np.asarray(
                 [key in self.full_requests for key in batch.req_ids[:n]]
@@ -222,17 +223,25 @@ class PrefillReplay:
             return None
         rows = torch.from_numpy(indices).to(state.device)
         counts = np.diff(compact)
+        if batch.num_draft_tokens:
+            # Verification requests lead the batch and keep every row. Adaptive
+            # verification can move their internal boundaries on device while
+            # preserving the total size of that prefix.
+            dropped_before = torch.from_numpy(starts - compact).to(state.device)
+            query_start_loc = batch.query_start_loc[: n + 1] - dropped_before
+        else:
+            query_start_loc = torch.from_numpy(compact).to(state.device)
         small = replace(
             batch,
             num_tokens=len(indices),
             num_tokens_after_padding=len(indices),
             num_reqs_after_padding=n,
             num_scheduled_tokens=counts,
-            max_query_len=int(counts.max()),
+            max_query_len=max(int(counts.max()), batch.max_query_len or 0),
             positions=batch.positions.index_select(0, rows),
             is_padding=batch.is_padding.index_select(0, rows),
             query_start_loc_np=compact,
-            query_start_loc=torch.from_numpy(compact).to(state.device),
+            query_start_loc=query_start_loc,
         )
         small_slots = slots.index_select(1, rows)
         if self.groups is None:

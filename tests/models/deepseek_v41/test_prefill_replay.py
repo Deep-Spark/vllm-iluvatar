@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -12,141 +12,21 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
 from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41Model
 from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
-from vllm_iluvatar.models.deepseek_v41.prefill_replay import (
-    PrefillReplay,
-    ReplayBatch,
-    tail_layout,
+from vllm_iluvatar.models.deepseek_v41.sparse_mla import (
+    IluDeepseekV41SparseSWAMetadataBuilder,
 )
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_chunk_tail_preserves_each_requests_absolute_slots(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("GPU unavailable")
-    lengths = np.array([127, 128, 129, 384], dtype=np.int32)
-    starts = np.r_[np.int32(0), lengths.cumsum(dtype=np.int32)]
-    seq_ends = lengths + [0, 512, 1024, 2000]
-    compact, rows, floors = tail_layout(starts, seq_ends, 128)
-    np.testing.assert_array_equal(np.diff(compact), [127, 128, 128, 128])
-    np.testing.assert_array_equal(floors, [0, 0, 1025, 2256])
-    expected = np.concatenate(
-        [
-            np.arange(max(begin, end - 128), end)
-            for begin, end in zip(starts, starts[1:])
-        ]
-    )
-    np.testing.assert_equal(rows, expected)
-    indices = torch.from_numpy(rows).to(device)
-    tokens = torch.arange(int(starts[-1]), device=device)
-    selected = tokens.index_select(0, indices)
-    result = ReplayBatch(indices, {}, {}).restore(selected, tokens.numel())
-    torch.testing.assert_close(result[indices], selected)
-    assert result[255].item() == 0
-    torch.testing.assert_close(
-        result[torch.as_tensor(starts[1:] - 1, device=device)],
-        tokens[torch.as_tensor(starts[1:] - 1, device=device)],
-    )
-
-
-def test_protected_request_rows_survive_in_a_mixed_batch():
-    _, rows, floors = tail_layout(
-        np.array([0, 256, 512, 513]),
-        np.array([256, 256, 1024]),
-        128,
-        keep_all=np.array([False, True, True]),
-    )
-    np.testing.assert_array_equal(rows, np.arange(128, 513))
-    np.testing.assert_array_equal(floors, [128, 0, 0])
-
-
-def test_nonfinal_chunk_can_keep_one_row_for_an_eligible_long_prompt():
-    _, rows, floors = tail_layout(
-        np.array([0, 512]), np.array([512]), 128, tail_start=np.array([8192 - 256])
-    )
-    np.testing.assert_array_equal(rows, [511])
-    np.testing.assert_array_equal(floors, [511])
 
 
 @pytest.mark.parametrize(
-    ("start", "end", "cut"),
+    ("enabled", "prompt_logprobs"),
     [
-        (0, 5, None),
-        (15, 20, None),
-        (20, 25, None),
-        (25, 30, None),
-        (30, 35, None),
-        (35, 40, None),
-        (0, 40, 20),
-        (15, 40, 20),
+        pytest.param(False, None, id="full-prefill"),
+        pytest.param(True, None, id="bounded-replay"),
+        pytest.param(True, 0, id="sampled-prompt-logprobs"),
+        pytest.param(True, 1, id="top-prompt-logprobs"),
     ],
 )
-def test_replay_stages_with_replicated_moe_rows(start, end, cut):
-    parallel = SimpleNamespace(
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=1,
-        use_ubatching=False,
-        use_sequence_parallel_moe=False,
-    )
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(supports_multimodal_inputs=True),
-        speculative_config=None,
-        kv_transfer_config=None,
-        lora_config=None,
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
-        parallel_config=parallel,
-    )
-    config = SimpleNamespace(
-        num_hidden_layers=40,
-        kv_source_layer_ids=[2, 8, 14, 20],
-        engram_layer_ids=[0, 14],
-        index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
-        candidate_topk_blocks=2048,
-        candidate_source_layer_id=20,
-        sliding_window=128,
-    )
-    moe_config = SimpleNamespace(is_sequence_parallel=False)
-    model = SimpleNamespace(
-        config=config,
-        start_layer=start,
-        end_layer=end,
-        layers={
-            i: SimpleNamespace(
-                attn=SimpleNamespace(
-                    swa_cache_layer=SimpleNamespace(
-                        prefix=f"swa{i}", bounded_replay=True
-                    ),
-                    compress_ratio=1,
-                    compressed_cache_prefix=None,
-                    indexer=None,
-                ),
-                ffn=SimpleNamespace(experts=SimpleNamespace(moe_config=moe_config)),
-            )
-            for i in range(start, end)
-        },
-    )
-    plan = PrefillReplay.for_model(cfg, model)
-    if cut is None:
-        assert plan is None
-        return
-    assert plan.cut == cut
-    assert plan.prefixes == {f"swa{i}" for i in range(cut, end)}
-    cfg.speculative_config = SimpleNamespace(
-        use_dspark=lambda: True,
-        draft_model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(sliding_window=None)
-        ),
-    )
-    assert PrefillReplay.for_model(cfg, model) is None
-    cfg.speculative_config = None
-    parallel.use_sequence_parallel_moe = True
-    assert PrefillReplay.for_model(cfg, model) is None
-    parallel.use_sequence_parallel_moe = False
-    moe_config.is_sequence_parallel = True
-    assert PrefillReplay.for_model(cfg, model) is None
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
+def test_cold_prefill_matches_full_window(monkeypatch, enabled, prompt_logprobs):
     window, length = 128, 256
     device = torch.device("cpu")
     pos = torch.arange(length)
@@ -156,7 +36,7 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
     batch.is_padding.zero_()
     batch.prefill_len_np[:] = length
     batch.has_prefill = True
-    # Only a real target is eligible for the plugin's standalone replay.
+    # Exercise the target model state with one KV source and two consumers.
     model = IluDeepseekV41Model.__new__(IluDeepseekV41Model)
     torch.nn.Module.__init__(model)
     model.start_layer, model.end_layer = 0, 3
@@ -201,9 +81,19 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
         cfg, SimpleNamespace(model=model, token_lookback_depth=0), None, device
     )
     # No prefix hit. Use CPU staging so the metadata regression runs without a GPU.
-    state._replay = (window, torch.empty(0, dtype=torch.int64))
+    state._replay = (window if enabled else 0, torch.empty(0, dtype=torch.int64))
     state._replay_start_staging = SimpleNamespace(
         copy_to_gpu=lambda x, out: out.copy_(torch.as_tensor(x))
+    )
+    state.add_request(
+        0,
+        SimpleNamespace(
+            req_id=batch.req_ids[0],
+            replay_start=0,
+            sampling_params=SamplingParams(prompt_logprobs=prompt_logprobs),
+            mm_features=[],
+            prompt_embeds=None,
+        ),
     )
     table = torch.arange(1, 1 + length // 16).view(1, -1)
     computed_rows = []
@@ -213,13 +103,17 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
     def build(_, scheduled, mode, tables, slots, groups, cache, *args, **kwargs):
         rows = scheduled.positions
         computed_rows.append(len(rows))
-        metadata = kwargs["model_specific_attn_metadata"]
+        metadata = kwargs.get("model_specific_attn_metadata")
         # The source's KV exists for all rows. Each later layer writes its own KV.
         x = values
         for i in range(3):
-            floor = getattr(metadata, "source_floor", metadata.replay_start)
-            if i:
-                floor = metadata.replay_start
+            builder = MagicMock(spec=IluDeepseekV41SparseSWAMetadataBuilder)
+            builder.layer_names = [f"swa{i}"]
+            floor = (
+                metadata.get_extra_attn_kwargs(builder, 1).get("replay_start")
+                if metadata is not None
+                else None
+            )
             md = SimpleNamespace(
                 token_to_req_indices=torch.zeros_like(rows),
                 is_valid_token=torch.ones_like(rows, dtype=torch.bool),
@@ -237,6 +131,15 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
             ids, counts = IluDeepseekV41Attention._window_indices(
                 layer, md, 0, len(rows), rows
             )
+            # Inspect the physical slots for the first kept query and the last query.
+            # Page zero is reserved, so logical position zero maps to physical slot 16.
+            for query in (window, length - 1):
+                start = query - window + 1
+                row = (rows == query).nonzero().item()
+                assert counts[row].item() == window
+                torch.testing.assert_close(
+                    ids[row][ids[row] >= 0] - 16, torch.arange(start, query + 1)
+                )
             # Uniform attention (zero queries and keys), identity value projection.
             attended = torch.where(ids >= 0, x[(ids - 16).clamp_min(0)], 0).sum(1)
             x = torch.zeros_like(values).index_copy_(0, rows, attended / counts)
@@ -252,47 +155,11 @@ def test_cold_prefill_matches_upstream_attention_windows(monkeypatch, enabled):
         [],
         SimpleNamespace(kv_cache_groups=[]),
     )
-    expected = values
+    # Dense full-window attention is the reference for every request mode.
     mask = (pos[:, None] >= pos) & (pos[:, None] - pos < window)
-    for layer_index in range(3):
-        # Upstream writes full source KV, then truncates later private windows.
-        active = (
-            mask if not enabled or layer_index == 0 else mask & (pos >= length - window)
-        )
-        expected = (active * expected).sum(1) / active.sum(1).clamp_min(1)
-    torch.testing.assert_close(outputs[-1], expected[-1])
-    assert computed_rows == ([length, window] if enabled else [length])
+    full = values
+    for _ in range(3):
+        full = (mask * full).sum(1) / mask.sum(1)
 
-
-def test_all_decode_skips_collective_but_a_mixed_idle_rank_participates(monkeypatch):
-    replay = PrefillReplay(20, 128, "swa20", {"swa20"})
-    dp = SimpleNamespace(
-        num_tokens_across_dp_cpu=torch.tensor([129, 129]), all_ranks_decode_only=True
-    )
-    ctx = SimpleNamespace(
-        cudagraph_runtime_mode=CUDAGraphMode.NONE, attn_metadata={}, dp_metadata=dp
-    )
-    parallel = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
-    monkeypatch.setattr(
-        "vllm.v1.worker.dp_utils.should_skip_dp_coordination", lambda: False
-    )
-    group = SimpleNamespace(cpu_group=object())
-    monkeypatch.setattr(
-        "vllm_iluvatar.models.deepseek_v41.prefill_replay.get_dp_group", lambda: group
-    )
-
-    def peer_trims(counts, group):
-        counts[1] = 128
-        counts[-1] = 1
-
-    with patch("torch.distributed.all_reduce", side_effect=peer_trims) as reduce:
-        assert replay.context(ctx, parallel, 129) == (None, None)
-        reduce.assert_not_called()
-        dp.all_ranks_decode_only = False
-        with patch(
-            "vllm.forward_context.DPMetadata.make", return_value=SimpleNamespace()
-        ) as make:
-            local, shared = replay.context(ctx, parallel, 129)
-        reduce.assert_called_once()
-        assert local is None and shared is not None
-        assert make.call_args.args[2].tolist() == [129, 128]
+    torch.testing.assert_close(outputs[-1], full[-1])
+    assert computed_rows == [length]

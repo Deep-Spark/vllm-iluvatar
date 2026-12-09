@@ -931,6 +931,38 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 显式 FP8 执行与 INT8 target 冲突时拒绝。旧 compressed-tensors checkpoint
 继续使用其已有入口。所有权重转换发生在加载阶段，不进入 forward/Graph replay。
 
+## MXFP4 专家权重的在线 W4A8 量化
+
+本节仅适用于 ivcore11（BI150）：MXFP4 checkpoint 转为 `ixinfer_w4a8_nn_v2` 时，
+可通过 `ilu_compute.moe.quant_method` 选择逐通道量化方法。
+此处使用 `ilu_compute`，与本文前面仅支持 ivcore30 的 `ilu_quant` 配置入口不同：
+
+| 方法 | 加载时的行为 |
+| --- | --- |
+| `legacy`（默认） | 先量化到 INT8，再取整到 INT4 |
+| `humming` | 使用带符号的通道峰值确定 scale，直接量化到 INT4 |
+| `mse` | 搜索最小重构平方误差的 scale，再量化到 INT4 |
+| `mse_rescaled` | 将 MSE 搜索出的 scale 乘以固定系数 `1.0047`，再重新取整到 INT4 |
+
+例如：
+
+```bash
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
+```
+
+同一个方法用于 FC1 的 gate/up 和 FC2 的 down 权重。`mse_rescaled` 同时影响
+量化码和保存的 scale，并非仅放大输出。转换只在权重加载时执行，不进入 forward / Graph replay。
+非 `legacy` 方法要求 ixformer 的 `mxfp4_to_w4a8` 支持 `quant_method` 参数；
+Loader 在分配权重前检查接口，不支持时明确报错。这些方法仅适用于 MXFP4 转
+`ixinfer_w4a8_nn_v2`；其他权重格式和计算后端不支持这些方法。
+FP8 或 NVFP4 专家配置会在 Config 分发入口拒绝非 `legacy` 方法，
+不会静默退回默认量化。checkpoint 明确排除的层仍保留原有处理方式。
+
+TP 切片发生在量化转换之前。`w1`/`w3`（gate/up）沿 N 切分，各 rank 保有完整 K；
+`w2`（down）沿 K 切分，以上三种非 `legacy` 方法只在本 rank 的局部 K 分片上
+统计逐通道 scale。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线
+full-K 量化不同。所有专家层仍共用同一设备上的上传槽，每次转换后同步再复用。
+
 ## ivcore11 原生 BF16/FP16 checkpoint 的执行选择
 
 原生 checkpoint 的默认分发由 `additional_config.ilu_compute` 控制。每项可独立设置。

@@ -117,12 +117,16 @@ def loader_for(
     width=256,
     logical=None,
     w2_k_padded=None,
+    quant_method="legacy",
 ):
     arch = "ivcore11" if backend == "ixinfer_w4a8" else "ivcore30"
     selection = select_moe_backend(arch, name=backend, layout=layout)
     spec = get_moe_backend(selection).weight_specs[layout]
     loader = make_mxfp4_loader(
-        spec, Mxfp4LoadSpec(2, 512, width, tp, rank, logical, w2_k_padded)
+        spec,
+        Mxfp4LoadSpec(
+            2, 512, width, tp, rank, logical, w2_k_padded, quant_method=quant_method
+        ),
     )
     with torch.device(device):
         loader.create_weights(layer, {})
@@ -329,18 +333,22 @@ def test_per32_mxfp4_loader_rejects_reserved_scale():
 
 
 @pytest.mark.parametrize(
-    "backend,layout,device",
+    "backend,layout,device,method",
     [
-        ("ixinfer_w4a8", "TN", "cpu"),
-        ("ixinfer_w4a8", "NN", "cpu"),
-        ("ixinfer_w4a8", "TN", "cuda"),
-        ("ixinfer_w4a8", "NN", "cuda"),
-        ("ixmm_w4a8", "NN", "cuda"),
-        ("ixmm_fp4fp8", "fp4fp8", "cuda"),
+        ("ixinfer_w4a8", "TN", "cpu", "legacy"),
+        ("ixinfer_w4a8", "NN", "cpu", "legacy"),
+        ("ixinfer_w4a8", "TN", "cuda", "legacy"),
+        ("ixinfer_w4a8", "NN", "cuda", "legacy"),
+        ("ixmm_w4a8", "NN", "cuda", "legacy"),
+        ("ixmm_fp4fp8", "fp4fp8", "cuda", "legacy"),
+    ]
+    + [
+        ("ixinfer_w4a8", "NN", "cuda", method)
+        for method in ("humming", "mse", "mse_rescaled")
     ],
 )
 @pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1), (4, 3), (8, 7)])
-def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
+def test_streamed_shards_match_whole_expert(backend, layout, device, method, tp, rank):
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA required")
@@ -357,7 +365,9 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
     w2_k = {4: 640, 8: 384}[tp] if layout == "TN" and tp in (4, 8) else width
     torch.manual_seed(43)
     layer = ExpertLayer()
-    loader = loader_for(layer, backend, layout, device, tp, rank, width, logical, w2_k)
+    loader = loader_for(
+        layer, backend, layout, device, tp, rank, width, logical, w2_k, method
+    )
     pointers = {k: v.data_ptr() for k, v in layer.named_parameters()}
     sources = {}
     for shard, n, k in (
@@ -412,7 +422,23 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, tp, rank):
                 )
             local.append(tensor.to(device).contiguous())
         w, s = local
-        if backend == "ixmm_fp4fp8":
+        if method != "legacy":
+            from ixformer.inference import functions as ops
+
+            actual = getattr(layer, group + "_weight")
+            expected = torch.empty_like(actual)
+            scales = torch.empty_like(getattr(layer, group + "_weight_scale"))
+            for expert in range(2):
+                ops.mxfp4_to_w4a8(
+                    w[expert],
+                    s[expert],
+                    expected[expert],
+                    scales[expert],
+                    weight_format="ixinfer_nn",
+                    quant_method=method,
+                    backend="torch",
+                )
+        elif backend == "ixmm_fp4fp8":
             from ixformer.inference import functions as ops
 
             expected, scales = ops.preprocess_weight_for_ixmm(
@@ -478,6 +504,101 @@ def test_loader_rejects_different_scale_contract():
         )
 
 
+@pytest.mark.parametrize("method", [None, "legacy", "humming", "mse", "mse_rescaled"])
+def test_nn_v2_online_quant_method(monkeypatch, method):
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.config import ilu_compute
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        make_mxfp4_method,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    moe = {"mode": "ixinfer_w4a8_nn_v2"}
+    if method is not None:
+        moe["quant_method"] = method
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(additional_config={"ilu_compute": {"moe": moe}}),
+    )
+    monkeypatch.setattr(
+        MoEComputeBindingMixin,
+        "_compute_config",
+        lambda *_: MoEComputeConfig(512, 256, 1, 1),
+    )
+    layer = ExpertLayer()
+    layer.expert_map = None
+    layer.moe_config = SimpleNamespace(
+        intermediate_size_per_partition_unpadded=256,
+        hidden_dim_unpadded=512,
+        has_bias=False,
+        is_act_and_mul=True,
+        tp_size=1,
+        tp_rank=0,
+        max_capture_size=16,
+    )
+
+    def convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(convert)
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selected = make_mxfp4_method(layer)
+    selected.create_weights(layer, 1, 512, 256, torch.bfloat16)
+    loader = selected._checkpoint_loader
+    inputs = tuple(object() for _ in range(4))
+    loader.convert_shard(*inputs)
+    kwargs = {"weight_format": "ixinfer_nn", "backend": "ixformer_native"}
+    if method in ("mse", "humming", "mse_rescaled"):
+        kwargs["quant_method"] = method
+    converter.assert_called_once_with(*inputs, **kwargs)
+
+
+@pytest.mark.parametrize("method", ["legacy", "humming", "mse", "mse_rescaled"])
+def test_loader_checks_old_converter_before_creating_weights(monkeypatch, method):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+
+    def old_convert(weight, scale, target, target_scale, *, weight_format, backend):
+        pass
+
+    converter = create_autospec(old_convert)
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selection = select_moe_backend("ivcore11", name="ixinfer_w4a8", layout="NN")
+    spec = get_moe_backend(selection).weight_specs["NN"]
+    load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method=method)
+    if method == "legacy":
+        loader = make_mxfp4_loader(spec, load_spec)
+        inputs = tuple(object() for _ in range(4))
+        loader.convert_shard(*inputs)
+        converter.assert_called_once_with(
+            *inputs, weight_format="ixinfer_nn", backend="ixformer_native"
+        )
+    else:
+        with pytest.raises(
+            RuntimeError, match="upgrade ixformer before loading weights"
+        ):
+            make_mxfp4_loader(spec, load_spec)
+        converter.assert_not_called()
+
+
 def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
     from ixformer.inference.backend_registry import registry
 
@@ -490,6 +611,24 @@ def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
     with pytest.raises(RuntimeError, match="requires native"):
         _native_converter("mxfp4_to_w4a8")
     _native_converter.cache_clear()
+
+
+@pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
+@pytest.mark.parametrize(
+    "arch,backend,layout",
+    [
+        ("ivcore11", "ixinfer_w4a8", "TN"),
+        ("ivcore11", "ixinfer_w4a8_nn_v1", "NN"),
+        ("ivcore11", "ixmm_w4a8", "NN"),
+        ("ivcore30", "ixmm_fp4fp8", "fp4fp8"),
+        ("ivcore30", "ixmm_mxfp4fp8", "mxfp4fp8"),
+    ],
+)
+def test_quant_method_rejects_other_weight_formats(method, arch, backend, layout):
+    selection = select_moe_backend(arch, name=backend, layout=layout)
+    spec = get_moe_backend(selection).weight_specs[layout]
+    with pytest.raises(ValueError, match="requires ixinfer_w4a8_nn_v2"):
+        make_mxfp4_loader(spec, Mxfp4LoadSpec(1, 512, 256, quant_method=method))
 
 
 @pytest.mark.parametrize(

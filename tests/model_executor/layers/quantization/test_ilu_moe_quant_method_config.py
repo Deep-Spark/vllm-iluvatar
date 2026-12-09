@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise quant_method through the public Config entry, including fallbacks."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+from vllm_iluvatar.ilu_util import arch
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+    IluMxfp4MoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.configs.deepseek.v4_fp8 import (
+    IluDeepseekV4FP8Config,
+)
+from vllm_iluvatar.model_executor.layers.quantization.configs.deepseek.v41_fp8 import (
+    IluDeepseekV41FP8Config,
+)
+from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8Config
+
+CONFIGS = [IluFp8Config, IluDeepseekV4FP8Config, IluDeepseekV41FP8Config]
+PREFIX = "model.layers.1.ffn.experts"
+FALLBACKS = [
+    (IluFp8Config, "FP8"),
+    (IluFp8Config, "block-FP8"),
+    (IluDeepseekV4FP8Config, "block-FP8"),
+    (IluDeepseekV4FP8Config, "NVFP4"),
+    (IluDeepseekV41FP8Config, "block-FP8"),
+    (IluDeepseekV41FP8Config, "NVFP4"),
+]
+
+
+@contextmanager
+def config_entry(config_cls, source, method, *, skipped=False, mode=None):
+    """Use real checkpoint parsing and the active VllmConfig, without weights."""
+    config = VllmConfig()
+    hf = SimpleNamespace(
+        expert_dtype="fp4" if source in ("MXFP4", "NVFP4") else "fp8",
+        quantization_config={"moe_quant_algo": "NVFP4" if source == "NVFP4" else ""},
+    )
+    config.model_config = SimpleNamespace(hf_config=hf, hf_text_config=hf)
+    options = {} if method is None else {"quant_method": method}
+    if mode is not None:
+        options["mode"] = mode
+    config.additional_config = {"ilu_compute": {"moe": options}}
+    checkpoint = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": (
+            None
+            if source == "FP8"
+            else [32, 32]
+            if config_cls is IluDeepseekV41FP8Config
+            else [128, 128]
+        ),
+        "ignored_layers": [PREFIX] if skipped else [],
+    }
+    if config_cls is IluFp8Config and source == "MXFP4":
+        checkpoint["store_dtype"] = "mxfp4"
+    quant = config_cls.from_config(checkpoint)
+    layer = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = SimpleNamespace(max_capture_size=1)
+    with set_current_vllm_config(config):
+        yield quant, layer
+
+
+def fallback_factory(monkeypatch, config_cls, source):
+    # Mock only the final constructor: Config parsing, source dispatch and
+    # validation must all run, including the community parent's branches.
+    if source == "NVFP4":
+        target = (
+            "vllm.model_executor.layers.quantization.modelopt.ModelOptNvFp4FusedMoE"
+        )
+    elif config_cls is IluFp8Config and source == "block-FP8":
+        target = "vllm_iluvatar.model_executor.layers.quantization.configs.fp8.IluFp8MoEMethod"
+    else:
+        target = "vllm.model_executor.layers.quantization.fp8.Fp8MoEMethod"
+    factory = Mock(return_value=object())
+    monkeypatch.setattr(target, factory)
+    return factory
+
+
+@pytest.mark.parametrize("config_cls,source", FALLBACKS)
+@pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
+def test_config_rejects_quant_method_before_fallback(
+    monkeypatch, config_cls, source, method
+):
+    factory = fallback_factory(monkeypatch, config_cls, source)
+    with (
+        config_entry(config_cls, source, method) as (config, layer),
+        pytest.raises(
+            ValueError,
+            match=f"quant_method={method!r} requires MXFP4 weights, got {source}",
+        ),
+    ):
+        config.get_quant_method(layer, PREFIX)
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("config_cls,source", FALLBACKS)
+@pytest.mark.parametrize("method", [None, "legacy"])
+def test_config_preserves_legacy_fallback(monkeypatch, config_cls, source, method):
+    factory = fallback_factory(monkeypatch, config_cls, source)
+    with config_entry(config_cls, source, method) as (config, layer):
+        assert config.get_quant_method(layer, PREFIX) is factory.return_value
+    factory.assert_called_once()
+
+
+@pytest.mark.parametrize("config_cls", CONFIGS)
+@pytest.mark.parametrize("method", [None, "legacy", "humming", "mse", "mse_rescaled"])
+def test_config_passes_quant_method_to_mxfp4(monkeypatch, config_cls, method):
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.delenv("VLLM_ILU_MXFP4_MOE_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
+    with config_entry(config_cls, "MXFP4", method) as (config, layer):
+        selected = config.get_quant_method(layer, PREFIX)
+    assert isinstance(selected, IluMxfp4MoEMethod)
+    assert selected.quant_method == (method or "legacy")
+
+
+@pytest.mark.parametrize("config_cls", CONFIGS)
+@pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
+@pytest.mark.parametrize(
+    "device_arch,mode,legacy_layout",
+    [
+        ("ivcore30", None, None),
+        ("ivcore11", "ixinfer_w4a8_tn_v2", None),
+        ("ivcore11", None, "TN"),
+    ],
+)
+def test_config_rejects_incompatible_format_before_method(
+    monkeypatch, config_cls, method, device_arch, mode, legacy_layout
+):
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import mxfp4_moe
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
+    monkeypatch.delenv("VLLM_ILU_MXFP4_MOE_BACKEND", raising=False)
+    if legacy_layout is None:
+        monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", legacy_layout)
+    factory = Mock()
+    monkeypatch.setattr(mxfp4_moe, "IluMxfp4MoEMethod", factory)
+    with (
+        config_entry(config_cls, "MXFP4", method, mode=mode) as (config, layer),
+        pytest.raises(ValueError, match="requires ixinfer_w4a8_nn_v2"),
+    ):
+        config.get_quant_method(layer, PREFIX)
+    factory.assert_not_called()
+
+
+def test_fp8_config_rejects_nonserialized_checkpoint():
+    # The pinned community FP8 Config rejects this at construction, before
+    # the plugin can dispatch experts. Native online FP8 has a separate Config.
+    with pytest.raises(ValueError, match="no longer supports online"):
+        IluFp8Config(is_checkpoint_fp8_serialized=False)
+
+
+@pytest.mark.parametrize("config_cls", CONFIGS)
+@pytest.mark.parametrize("source", ["MXFP4", "block-FP8"])
+def test_config_preserves_excluded_experts(monkeypatch, config_cls, source):
+    module = (
+        "vllm.model_executor.layers.quantization.fp8"
+        if config_cls is IluFp8Config
+        else "vllm.models.deepseek_v4.quant_config"
+    )
+    factory = Mock(return_value=object())
+    monkeypatch.setattr(f"{module}.UnquantizedFusedMoEMethod", factory)
+    with config_entry(config_cls, source, "mse", skipped=True) as (config, layer):
+        assert config.get_quant_method(layer, PREFIX) is factory.return_value
+    factory.assert_called_once_with(layer.moe_config)
+
+
+@pytest.mark.parametrize("config_cls", CONFIGS)
+def test_moe_quant_method_does_not_validate_linear_source(monkeypatch, config_cls):
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    with config_entry(config_cls, "block-FP8", "mse", skipped=True) as (config, _):
+        method = config.get_quant_method(object.__new__(LinearBase), PREFIX)
+    assert isinstance(method, UnquantizedLinearMethod)

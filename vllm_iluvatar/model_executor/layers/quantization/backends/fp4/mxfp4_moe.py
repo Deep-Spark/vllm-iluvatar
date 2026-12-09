@@ -91,7 +91,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     # Mirrors community ``mxfp4.py:478-489``. If that constructor grows a field
     # the asserts below will not catch it, but every consumer of a missing field
     # raises ``AttributeError`` loudly rather than computing a wrong number.
-    def __init__(self, moe: FusedMoEConfig, selection):
+    def __init__(self, moe: FusedMoEConfig, selection, *, quant_method="legacy"):
         from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
             get_moe_backend,
         )
@@ -119,6 +119,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         assert self.is_monolithic is False
 
         self.selection = selection
+        self.quant_method = quant_method
         self._compute = None
         self._runtime_weights = None
         self._checkpoint_loader = None
@@ -210,6 +211,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
                 backend.config.w2_k_padded,
                 backend.config.w13_k_padded,
                 backend.config.w2_n_padded,
+                quant_method=self.quant_method,
             ),
         )
         layer.params_dtype = params_dtype
@@ -259,10 +261,16 @@ def make_mxfp4_method(layer):
     from vllm.logger import init_logger
 
     from vllm_iluvatar import envs
-    from vllm_iluvatar.config.ilu_compute import compute_options
+    from vllm_iluvatar.config.ilu_compute import moe_compute_options
     from vllm_iluvatar.ilu_util.arch import cuda_arch
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        get_moe_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.mxfp4_loader import (
+        validate_mxfp4_quant_method,
+    )
 
-    options = compute_options("moe")
+    options = moe_compute_options(source="MXFP4")
     arch = cuda_arch()
     mode = options.get("mode", "auto")
     # Checked whatever else is configured: the point is that a launch script
@@ -275,9 +283,9 @@ def make_mxfp4_method(layer):
             "to a compute backend's contract. Use ilu_compute.moe.mode to "
             "pick one."
         )
-    if not options and arch == "ivcore11":
+    if "mode" not in options and arch == "ivcore11":
         # Preserve the existing default/legacy layout override when no explicit
-        # MoE configuration is supplied. An explicit mode always takes
+        # MoE mode is supplied. An explicit mode always takes
         # precedence.
         layout = envs.VLLM_ILU_MOE_RUNTIME_LAYOUT
         if layout:
@@ -285,22 +293,27 @@ def make_mxfp4_method(layer):
                 layout, layout
             )
     selection = select_mxfp4_compute(arch, mode)
+    quant_method = options.get("quant_method", "legacy")
+    validate_mxfp4_quant_method(
+        get_moe_backend(selection).weight_specs[selection.layout], quant_method
+    )
     init_logger(__name__).info_once(
-        "MXFP4 compute: %s / %s on %s (streaming weights)",
+        "MXFP4 compute: %s / %s on %s (streaming weights, quant_method=%s)",
         selection.name,
         selection.layout,
         arch,
+        quant_method,
     )
-    return IluMxfp4MoEMethod(layer.moe_config, selection)
+    return IluMxfp4MoEMethod(layer.moe_config, selection, quant_method=quant_method)
 
 
 def select_mxfp4_method(original, runtime=None):
     """Let a validated ``ilu_quant`` conversion replace the checkpoint's method."""
-    from vllm_iluvatar.config.ilu_compute import compute_options
+    from vllm_iluvatar.config.ilu_compute import has_moe_compute_override
 
     if runtime is None:
         return original
-    if any(value != "auto" for value in compute_options("moe").values()):
+    if has_moe_compute_override():
         raise ValueError(
             "Explicit ilu_quant MoE conversion cannot be combined with "
             "ilu_compute.moe overrides yet"

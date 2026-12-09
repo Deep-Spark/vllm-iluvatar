@@ -322,9 +322,9 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
 def select_fp8_method(original, runtime):
     """Resolve explicit conversion before original-source compute preferences."""
     if runtime is not None:
-        from vllm_iluvatar.config.ilu_compute import compute_options
+        from vllm_iluvatar.config.ilu_compute import has_moe_compute_override
 
-        if any(value != "auto" for value in compute_options("moe").values()):
+        if has_moe_compute_override():
             raise ValueError(
                 "Explicit ilu_quant MoE conversion cannot be combined with ilu_compute.moe overrides yet"
             )

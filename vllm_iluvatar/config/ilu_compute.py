@@ -3,6 +3,8 @@
 
 from vllm.config import get_current_vllm_config
 
+_MOE_QUANT_METHODS = ("legacy", "humming", "mse", "mse_rescaled")
+
 
 def compute_options(section: str) -> dict:
     config = get_current_vllm_config()
@@ -11,7 +13,7 @@ def compute_options(section: str) -> dict:
         raise ValueError("ilu_compute must be an object")
     allowed = {
         "linear": {"fp8_backend", "native_backend"},
-        "moe": {"mode"},
+        "moe": {"mode", "quant_method"},
         "ple": {"backend"},
     }
     if set(raw) - {"schema_version", *allowed}:
@@ -25,7 +27,29 @@ def compute_options(section: str) -> dict:
         value = raw.get(key, {})
         if not isinstance(value, dict) or set(value) - fields:
             raise ValueError(f"Invalid ilu_compute.{key} fields")
+    method = raw.get("moe", {}).get("quant_method", "legacy")
+    if method not in _MOE_QUANT_METHODS:
+        raise ValueError(f"Unsupported ilu_compute.moe.quant_method: {method!r}")
     return raw.get(section, {})
+
+
+def has_moe_compute_override() -> bool:
+    options = compute_options("moe")
+    return (
+        options.get("mode", "auto") != "auto"
+        or options.get("quant_method", "legacy") != "legacy"
+    )
+
+
+def moe_compute_options(*, source: str) -> dict:
+    options = compute_options("moe")
+    method = options.get("quant_method", "legacy")
+    if method != "legacy" and source != "MXFP4":
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={method!r} requires MXFP4 weights, "
+            f"got {source}"
+        )
+    return options
 
 
 def fp8_linear_backend() -> str:
@@ -69,7 +93,7 @@ def native_ple_backend() -> str:
 
 def native_moe_compute():
     """The expert compute for a native checkpoint, or ``None`` to stay W16A16."""
-    mode = compute_options("moe").get("mode", "auto")
+    mode = moe_compute_options(source="native BF16/FP16").get("mode", "auto")
     if mode == NATIVE_PRECISION_MODE:
         return None
     return select_four_bit_expert_compute("ivcore11", mode, source="native BF16/FP16")

@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
+from vllm_iluvatar.config.ilu_compute import moe_compute_options
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
@@ -159,23 +160,23 @@ class IluFp8Config(Fp8Config):
         if (
             isinstance(layer, RoutedExperts)
             and self.is_checkpoint_fp8_serialized
-            and self.store_dtype == "mxfp4"
             and not self._is_layer_skipped(prefix)
         ):
-            from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
-                make_mxfp4_method,
+            if self.store_dtype == "mxfp4":
+                from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+                    make_mxfp4_method,
+                )
+
+                return make_mxfp4_method(layer), "quantized"
+
+            # Per-tensor FP8 delegates to community below, which cannot
+            # validate an Iluvatar-only quant_method. Check both FP8 routes
+            # here, before constructing a Method or allocating any weights.
+            moe_compute_options(
+                source="block-FP8" if self.weight_block_size is not None else "FP8"
             )
-
-            return make_mxfp4_method(layer), "quantized"
-
-        if (
-            isinstance(layer, RoutedExperts)
-            and self.is_checkpoint_fp8_serialized
-            and self.weight_block_size is not None
-            and self.store_dtype != "mxfp4"
-            and not self._is_layer_skipped(prefix)
-        ):
-            return IluFp8MoEMethod(self, layer), "quantized"
+            if self.weight_block_size is not None:
+                return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 
     # [ILU override] Fp8Config.get_quant_method — delta: first preserve the

@@ -45,7 +45,7 @@ vLLM 通过量化 Config 的 `get_quant_method()` 为专家层选择 MoE Method�
 
 当前入口包括通用 `configs/fp8.py` 的 `IluFp8Config` 与 `configs/deepseek/v4_fp8.py` 的 `IluDeepseekV4FP8Config`；V4.1 Config 继承后者的专家分支。两者最终都调用 `backends/fp4/mxfp4_moe.py` 的 `select_mxfp4_method()`，不各自维护 backend 选择逻辑。通用 FP8 Config 识别 `store_dtype` / `expert_dtype="mxfp4"`，两字段冲突时报错。顶层 Config 的 FP8 名称描述混合 checkpoint 的配置体系，本节的专家源权重仍是 MXFP4。
 
-Config 先保留原有分发并解析显式 `ilu_quant`；已匹配 runtime MoE 转换时优先使用该 Method，与非 auto 的 `ilu_compute.moe` 同时指定则拒绝冲突。无显式 MoE compute 配置时，300 上旧 `torch` / `ixformer_native` 选择继续走原 MXFP4 实现，不启用本文的统一 Loader；旧 compressed-tensors 预转换 checkpoint 也保留独立 Config/Method，不冒充原始 MXFP4。
+Config 先保留原有分发并解析显式 `ilu_quant`；已匹配 runtime MoE 转换时优先使用该 Method，与非 `auto` 的 `ilu_compute.moe.mode` 或非 `legacy` 的 `ilu_compute.moe.quant_method` 同时指定则拒绝冲突。无显式 MoE compute 配置时，300 上旧 `torch` / `ixformer_native` 选择继续走原 MXFP4 实现，不启用本文的统一 Loader；旧 compressed-tensors 预转换 checkpoint 也保留独立 Config/Method，不冒充原始 MXFP4。
 
 图 2：以 MXFP4 为例的 MoE 适配流程
 
@@ -276,7 +276,7 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 
 省略 `mode` 或选择 `auto` 时，150 默认 IxInfer W4A8 NN（`ixinfer_w4a8_nn_v2`），300 默认 IxMM FP4FP8（`ixmm_fp4fp8`）。150 上的 block-FP8、MXFP4、MXFP8 均可显式指定 `ixinfer_w4a8_nn_v1` 或 `ixmm_w4a8_nn`。
 
-为兼容已有启动方式，在未提供 MoE compute 配置时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
+为兼容已有启动方式，在未显式指定 `moe.mode` 时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
 
 #### ivcore11 原生 BF16/FP16 expert 权重
 
@@ -301,6 +301,20 @@ TP rank 重叠的行，在 CPU 上分块量化并直接写入目标表。推理�
 GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行。
 `original` 按 vLLM 的 `--dtype` 分配 BF16/FP16 表。已量化 checkpoint 的 PLE
 格式由 checkpoint 的量化配置确定。
+
+#### MXFP4 的在线 W4A8 量化方法
+
+仅在 ivcore11（BI150）上将原始 MXFP4 专家权重转换为 `ixinfer_w4a8_nn_v2` 时，`moe.quant_method` 可以设为 `humming`、`mse` 或 `mse_rescaled`（MSE scale 乘以 `1.0047` 后重新取整）；省略时沿用 `legacy`。例如：
+
+```bash
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
+```
+
+通用 FP8 与 DeepSeek V4/V4.1 Config 在专家分发入口校验源格式和目标计算格式，FP8/NVFP4 分支委托父类前也会拒绝非 `legacy` 方法。checkpoint 明确排除的层保留原有分发。非 `legacy` 方法要求 ixformer 的 `mxfp4_to_w4a8` 支持 `quant_method` 参数；Loader 在分配权重前检查该接口，不支持时明确报错。
+
+TP 切片发生在转换之前：`w1`/`w3`（gate/up）沿 N 切分，每个 rank 保有完整 K；`w2`（down）沿 K 切分，`humming`、`mse`、`mse_rescaled` 的逐通道 scale 只在本 rank 的局部 K 分片上统计。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线 full-K 量化不同。
+
+量化方法不改变公共加载会话：同一设备的所有专家层仍共用一个上传槽，转换后同步再复用。转换仅在加载期执行，不进入 forward / Graph replay。
 
 ### 6.2 启用 Hybrid LL decode
 
@@ -366,6 +380,8 @@ export VLLM_ILU_DISABLE_DEEPEP=1
 ```bash
 python -m pytest -q \
   tests/model_executor/layers/quantization/test_ilu_compute_config.py \
+  tests/model_executor/layers/quantization/test_ilu_moe_quant_method_config.py \
+  tests/model_executor/layers/quantization/test_fp8.py \
   tests/model_executor/layers/quantization/test_ilu_moe_backend.py \
   tests/model_executor/layers/quantization/test_ilu_mxfp4_loader.py \
   tests/model_executor/test_ilu_paired_weights.py \

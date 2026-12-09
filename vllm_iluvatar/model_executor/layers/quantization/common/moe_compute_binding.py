@@ -170,14 +170,14 @@ class MoEComputeBindingMixin:
     def _select_compute(self):
         if self.selection is None:
             from vllm_iluvatar.config.ilu_compute import (
-                compute_options,
+                moe_compute_options,
                 select_four_bit_expert_compute,
             )
             from vllm_iluvatar.ilu_util.arch import cuda_arch
 
             self.selection = select_four_bit_expert_compute(
                 cuda_arch(),
-                compute_options("moe").get("mode", "auto"),
+                moe_compute_options(source=self.compute_source).get("mode", "auto"),
                 source=self.compute_source,
             )
         return self.selection

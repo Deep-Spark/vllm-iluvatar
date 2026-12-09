@@ -512,6 +512,7 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_MHC_FUSE_REDUCTIONS: bool = True
     VLLM_ILU_V41_FUSE_FP8_NORM: bool = True
     VLLM_ILU_V41_ALLREDUCE_MHC_POST: bool = True
+    VLLM_ILU_V41_INDEXER_FAST_META: bool = True
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
     # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
     VLLM_ILU_FP8_BLOCK_SCALED_NATIVE: bool = False
@@ -1302,6 +1303,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_DISABLE_ENGRAM": _bool_reader("VLLM_ILU_V41_DISABLE_ENGRAM", "0"),
     "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2": _bool_reader(
         "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", "1"
+    ),
+    "VLLM_ILU_V41_INDEXER_FAST_META": _bool_reader(
+        "VLLM_ILU_V41_INDEXER_FAST_META", "1"
     ),
     # Mooncake / KV-event (was getenv-only; register for validate_environ).
     "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS": _bool_reader(

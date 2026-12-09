@@ -51,6 +51,21 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
     """V4.1 raw-token forwarding and optional producer-prefix lifecycle."""
 
     prefix_state = None
+    prefill_replay = None
+
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        from .model import IluDeepseekV41Model
+        from .prefill_replay import PrefillReplay
+
+        target = getattr(getattr(model, "language_model", model), "model", None)
+        if (
+            type(target) is IluDeepseekV41Model
+            and vllm_config.cache_config.swa_bounded_replay
+        ):
+            self.prefill_replay = target.prefill_replay = PrefillReplay.for_model(
+                vllm_config, target
+            )
 
     def configure_prefix_reuse(self, runner):
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
@@ -92,10 +107,22 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
+        if self.prefill_replay is not None:
+            params = new_req_data.sampling_params
+            if (
+                params is None
+                or params.prompt_logprobs is not None
+                or getattr(params, "prompt_logprob_token_ids", None) is not None
+                or new_req_data.mm_features
+                or new_req_data.prompt_embeds is not None
+            ):
+                self.prefill_replay.full_requests.add(new_req_data.req_id)
         if self.prefix_state is not None:
             self.prefix_state.add_request(req_index, new_req_data)
 
     def remove_request(self, req_id):
+        if self.prefill_replay is not None:
+            self.prefill_replay.full_requests.discard(req_id)
         if self.prefix_state is not None:
             self.prefix_state.remove_request(req_id)
         super().remove_request(req_id)
@@ -105,6 +132,16 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
     ):
         if self.prefix_state is not None:
             self.prefix_state.prepare_attn(input_batch, block_tables, slot_mappings)
+        replay = self.prefill_replay
+        if replay is not None and cudagraph_mode == CUDAGraphMode.NONE:
+            return self._prepare_prefill_replay(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                *args,
+                **kwargs,
+            )
         if (
             self.prefix_state is not None
             or cudagraph_mode != CUDAGraphMode.FULL
@@ -121,6 +158,45 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         return self._prepare_grouped_swa(
             input_batch, cudagraph_mode, block_tables, slot_mappings, *args, **kwargs
         )
+
+    def _prepare_prefill_replay(
+        self,
+        batch,
+        mode,
+        tables,
+        slots,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
+        metadata = super().prepare_attn(
+            batch,
+            mode,
+            tables,
+            slots,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+        replay = self.prefill_replay
+        anchor = metadata[replay.first]
+        anchor.prefill_replay = None
+        if not for_capture and not ubatch_idx and model_specific_attn_metadata is None:
+            anchor.prefill_replay = replay.prepare(
+                self, batch, tables, slots, attn_groups, kv_cache_config
+            )
+            if anchor.prefill_replay is not None:
+                logger.info_once(
+                    "V4.1 eager prefill replay from layer %d: %d -> %d rows",
+                    replay.cut,
+                    batch.num_tokens,
+                    anchor.prefill_replay.rows.numel(),
+                )
+        return metadata
 
     def _prepare_grouped_swa(
         self,

@@ -184,11 +184,13 @@ def _rank_nixl_devices() -> str | None:
     """Return the RDMA device list scoped to this worker's local GPU.
 
     NIXL creates one UCX backend per process.  ``VLLM_NIXL_DEVICE_MAPPING``
-    maps a local GPU index to the preferred NIC connected to that GPU.  The
-    launch environment must still expose every locally reachable RoCE device
-    to UCX: NICs can live on different subnets, and UCX needs a matching device
-    when a peer advertises an address from another subnet. The pinned NIXL
-    UCX backend accepts bare device names and adds port 1 itself.
+    maps a local GPU index to the preferred NIC connected to that GPU.  Kept
+    under the community-style ``VLLM_NIXL_*`` name (same family as
+    ``VLLM_NIXL_SIDE_CHANNEL_*``), not ``VLLM_ILU_NIXL_*``.  The launch
+    environment must still expose every locally reachable RoCE device to UCX:
+    NICs can live on different subnets, and UCX needs a matching device when a
+    peer advertises an address from another subnet. The pinned NIXL UCX
+    backend accepts bare device names and adds port 1 itself.
     """
     mapping = os.getenv("VLLM_NIXL_DEVICE_MAPPING", "").strip()
     if not mapping:

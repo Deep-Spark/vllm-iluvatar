@@ -163,16 +163,21 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     envs.apply()
 
     registered = vllm_envs.environment_variables
+    # Alias reader wraps the canonical one (deprecation warn); values must match.
+    assert "VLLM_GDN_ATTN_BACKEND" in registered
     assert (
-        registered["VLLM_ILU_GDN_ATTN_BACKEND"] is registered["VLLM_GDN_ATTN_BACKEND"]
+        registered["VLLM_ILU_GDN_ATTN_BACKEND"]
+        is not registered["VLLM_GDN_ATTN_BACKEND"]
     )
     # Upstream FLA/vLLM getenv; must not be registered into plugin envs.
     assert "USE_DEFAULT_FLA_NORM" not in registered
 
     monkeypatch.setenv("VLLM_GDN_ATTN_BACKEND", "true")
     assert registered["VLLM_ILU_GDN_ATTN_BACKEND"]() is True
+    assert registered["VLLM_GDN_ATTN_BACKEND"]() is True
     monkeypatch.setenv("VLLM_ILU_GDN_ATTN_BACKEND", "0")
     assert registered["VLLM_ILU_GDN_ATTN_BACKEND"]() is False
+    assert registered["VLLM_GDN_ATTN_BACKEND"]() is False
 
     assert "VLLM_ILU_MOE_W4A8_DECODE_GEMM" not in registered
     assert "VLLM_GLM52_RMS_ROPE_FP8_KV" not in registered

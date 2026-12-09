@@ -51,7 +51,12 @@ class RuntimeContractTests(unittest.TestCase):
             name, old = f"VLLM_ILU_STEP5_{suffix}", f"VLLM_STEP5_{suffix}"
             with self.subTest(suffix=suffix), patch.dict(os.environ, {}, clear=True):
                 self.assertEqual(getattr(envs, name), default)
-                self.assertIs(envs._ILU_ENV_VARS[name], envs._ILU_ENV_ALIASES[old])
+                alias_reader = envs._ILU_ENV_ALIASES[old]
+                # Alias wraps the canonical reader for deprecation warn.
+                self.assertIs(
+                    envs._ILU_ENV_VARS[name],
+                    getattr(alias_reader, "__wrapped__", alias_reader),
+                )
                 os.environ[old] = "1"
                 self.assertTrue(getattr(envs, name))
                 os.environ[name] = "0"

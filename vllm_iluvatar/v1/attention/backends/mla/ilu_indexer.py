@@ -44,26 +44,15 @@ from .indexer_decode_metadata import build_indexer_decode_metadata
 def indexer_kv_dtype() -> str:
     """Indexer KV dtype for V4.1 / DS4 (and non-GLM5Next callers).
 
-    Priority: ``VLLM_ILU_V41_INDEXER_KV_DTYPE`` → ``VLLM_ILU_DS4_INDEXER_KV_DTYPE``
-    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` (global override when set; primarily
-    the GLM5Next knob, but also honoured here) → ``fp8``. Prefer
+    Reads ``VLLM_ILU_INDEXER_KV_DTYPE`` only (unset → ``fp8``). Prefer
     ``indexer_kv_dtype_for_config`` when a ``VllmConfig`` is available so
     GLM5Next uses its own defaults. Read live so tests can retarget before
     the model is built.
     """
-    dtype = (
-        ilu_envs.VLLM_ILU_V41_INDEXER_KV_DTYPE
-        or ilu_envs.VLLM_ILU_DS4_INDEXER_KV_DTYPE
-        or (
-            ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
-            if ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
-            else ""
-        )
-        or "fp8"
-    )
+    dtype = ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE or "fp8"
     if dtype not in ("bf16", "fp8", "int8"):
         raise ValueError(
-            f"VLLM_ILU_V41_INDEXER_KV_DTYPE must be bf16, fp8, or int8, got {dtype!r}"
+            f"VLLM_ILU_INDEXER_KV_DTYPE must be bf16, fp8, or int8, got {dtype!r}"
         )
     return dtype
 

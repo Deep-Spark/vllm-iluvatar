@@ -38,9 +38,42 @@
 ### Removed
 
 - 移除 `third_party/ixformer`、`third_party/vllm` 两个 submodule、`.gitmodules` 及仅用于驱动 submodule 构建的 `scripts/build_third_party.sh`;ixformer / vllm 的锁定 commit 改由根目录 `Dockerfile` 的构建参数(`IXFORMER_COMMIT` / `VLLM_COMMIT`)管理。
+- 移除无消费者 env：`VLLM_ILU_MIX_QUANTIZATION_TYPE`（及 `VLLM_MIX_QUANTIZATION_TYPE`）、
+  `VLLM_ILU_DS4_MQA_QUANT_TYPE`、`VLLM_ILU_NIXL_HOST_DTYPE`、
+  `VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER`、`VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`、
+  `VLLM_ILU_MXFP4_MOE_BACKEND`。残留键在 `--fail-on-environ-validation` 下报未知；
+  其中 `MXFP4_MOE_BACKEND` 不再抛选型错误，设置无效。
+
+### Deprecated
+
+过渡期旧 OS 键仍生效并打 warning。下面不全是「改名」：多数是**同义合并**
+（多键控同一行为 → 留一个规范名），少数是**同功能换规范名**或**无 `ILU` 前缀别名**。
+
+**同义合并**（两键同设时：INDEXER 为 V41 > DS4 > 全局；DSA scale / LL overlap
+为 GLM > 旧名）
+
+- Indexer KV dtype：`VLLM_ILU_V41_INDEXER_KV_DTYPE` /
+  `VLLM_ILU_DS4_INDEXER_KV_DTYPE`（及 `VLLM_V41_INDEXER_KV_DTYPE`）并入
+  `VLLM_ILU_INDEXER_KV_DTYPE`（仅 V4.1/DS4 路径；GLM5Next 只认全局键）
+- Fused-Q：`VLLM_ILU_V41_PREFILL_FUSED_Q`（及 `VLLM_V41_PREFILL_FUSED_Q`）并入
+  `VLLM_ILU_V41_FUSED_Q_QUANT`（过渡期仍 OR 旧 PREFILL）
+- DSA FP8 KV scale：`VLLM_ILU_HYV4_DSA_FP8_KV_SCALE{,_PATH}` 并入
+  `VLLM_ILU_GLM_DSA_FP8_KV_SCALE{,_PATH}`（HYV4 与 GLM 共用同一套 scale）
+- LL shared dispatch overlap：`VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP` 并入
+  `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`（GLM 与 V41 共用同一开关）
+
+**同功能换规范名**（语义未变，旧名 warning → 右侧）
+
+- `VLLM_ILU_PP_ACT_FP8_FUSED` → `VLLM_ILU_HYV4_PP_ACT_FP8`（仅 HYV4 PP）
+- `VLLM_ILU_IHC_FP8_RES` → `VLLM_ILU_HYV4_IHC_FP8_RES`（仅 HYV4）
+- `VLLM_ILU_HYV4_MOE_EXPAND_PREQUANT` → `VLLM_ILU_MXFP4_MOE_PREQUANT`
+
+**无前缀机械别名**（`VLLM_<X>` 仍可读，warning 指向 `VLLM_ILU_<X>`）
 
 ### Changed
 
+- 同义 env 收敛：业务只读规范名；`INDEXER_KV_DTYPE` 未设为 `""`（有效默认仍由
+  `indexer_kv_dtype()` 落 `fp8`）；fused-Q / DSA scale / LL overlap 读点已切规范名。
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
 - **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
   `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`
@@ -65,16 +98,10 @@
   GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
   旧 cache 会 miss。
 - **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
-- **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
-  请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。
 - **(迁移)** 旧名 `ILU_GLM5_PROFILE` 不再读取；请改用 `VLLM_ILU_GLM5_PROFILE`。
 - 注册 Mooncake/KV-event 变量：`VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS`、
   `..._ENDPOINT`、`..._TOPIC`、`VLLM_ILU_KV_POOL_METRICS_URL`、
   `VLLM_ILU_KV_OFFLOAD_SHARED`。
-- 保留已无消费者的 deprecated 注册（避免 `validate_environ` 告警）：
-  `VLLM_ILU_MIX_QUANTIZATION_TYPE`、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
-  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER`、
-  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。
 - 量化模块按职责重新组织:`configs/`(checkpoint 配置)、`backends/`(执行
   实现)、`ilu_runtime/`(runtime 配置驱动的加载期量化)、`conversions/`(格式转换)、`common/`。顶层
   `ilu_*.py` 不再逐个自动发现,改由 `_registration.py` 按依赖顺序显式导入。

@@ -14,9 +14,11 @@ Naming policy:
     both OS env keys are honoured (VLLM_ILU_X preferred, then VLLM_X, then
     default).  Existing call sites (envs.VLLM_X) and launch scripts keep
     working unchanged; new code should migrate to VLLM_ILU_X.
-  - NIXL community vars are used directly with their community names.
-  - Iluvatar-only NIXL vars use VLLM_ILU_NIXL_* only and do not register
-    legacy aliases.
+  - NIXL community-style names stay ``VLLM_NIXL_*`` (e.g. upstream
+    ``VLLM_NIXL_SIDE_CHANNEL_*``, and plugin ``VLLM_NIXL_DEVICE_MAPPING`` via
+    ``os.getenv`` — not registered here).
+  - Iluvatar-only NIXL knobs use ``VLLM_ILU_NIXL_*`` only (no ``VLLM_NIXL_*``
+    legacy alias).
 
 Contents:
   1. _ILU_DEFAULTS    — community vars whose default differs for Iluvatar
@@ -24,12 +26,13 @@ Contents:
   2. _ILU_ENV_VARS    — new Iluvatar env vars with legacy aliases.
   3. _ILU_CANONICAL_ONLY_ENV_VARS — Iluvatar-only vars without aliases.
   4. _ILU_ENV_ALIASES — legacy VLLM_* names mapped to aliased readers.
-  5. apply()          — inject defaults + register env readers; after
+  5. _ILU_DEPRECATED_ENV_VARS — old canonical names (readable + warning).
+  6. apply()          — inject defaults + register env readers; after
                         apply, registered names delegate to vllm.envs so
                         community enable_envs_cache() freezes both paths
                         (AttributeError falls back to the local reader).
 
-Only names in the four Iluvatar registries are exposed. Attribute access is
+Only names in the Iluvatar registries are exposed. Attribute access is
 lazy until community ``enable_envs_cache()`` runs (EngineCore / multiproc
 worker after init); after that ``envs.X`` returns the frozen value and the
 reader does not re-run. ``is_set(name)`` is separate: it always checks live
@@ -69,12 +72,20 @@ def _env_get(name: str, *, legacy: bool = False) -> str | None:
 
     Blank / whitespace-only is treated as unset so ``export FOO=`` keeps the
     reader default (and, with legacy=, can still honour ``VLLM_*``).
+
+    With ``legacy=True``, a hit on the ``VLLM_*`` secondary key logs a
+    deprecation warning once.
     """
     keys = (name, _legacy_name(name)) if legacy else (name,)
-    for key in keys:
+    for i, key in enumerate(keys):
         val = os.environ.get(key)
         if val is None or not val.strip():
             continue
+        if i > 0:
+            # Call-time lookup: ``_DEPRECATED_REPLACEMENTS`` is filled later in
+            # this module (before any reader runs).
+            repl = _DEPRECATED_REPLACEMENTS.get(name, name)
+            _warn_deprecated_once(key, repl)
         return val
     return None
 
@@ -164,22 +175,59 @@ def _bool_reader_names(
 
     Same token / raise_error / ``default=None`` rules as ``_bool_reader``.
     Names are tried as-is (no VLLM_ILU→VLLM rewrite); pass every alias
-    explicitly. Attaches ``os_keys`` so ``is_set(canonical)`` also sees
-    alternate names.
+    explicitly. Non-canonical hits log a deprecation warning once. Attaches
+    ``os_keys`` so ``is_set(canonical)`` also sees alternate names.
     """
     if not names:
         raise ValueError("_bool_reader_names requires at least one name")
+    canonical = names[0]
 
     def read() -> bool | None:
         for name in names:
             raw = _env_get(name)
             if raw is None:
                 continue
+            if name != canonical:
+                _warn_deprecated_once(name, canonical)
             return _parse_bool(name, raw, raise_error=raise_error)
         resolved = _resolve_default(default)
         if resolved is None:
             return None
-        return _parse_bool(names[0], resolved, raise_error=raise_error)
+        return _parse_bool(canonical, resolved, raise_error=raise_error)
+
+    read.os_keys = names  # type: ignore[attr-defined]
+    return read
+
+
+def _str_reader_names(
+    *names: str,
+    default: str | None | Callable[[], str | None] = "",
+    lower: bool = False,
+    upper: bool = False,
+    valid: Sequence[str] | None = None,
+) -> Callable[[], str | None]:
+    """Prefer the first non-blank name among ``names``, else ``default``.
+
+    Same strip / case / valid rules as ``_str_reader``. Names are tried as-is
+    (no VLLM_ILU→VLLM rewrite). Non-canonical hits log a deprecation warning
+    once. Attaches ``os_keys`` so ``is_set(canonical)`` also sees alternates.
+    """
+    if not names:
+        raise ValueError("_str_reader_names requires at least one name")
+    canonical = names[0]
+
+    def read() -> str | None:
+        for name in names:
+            raw = _env_get(name)
+            if raw is None:
+                continue
+            if name != canonical:
+                _warn_deprecated_once(name, canonical)
+            return _parse_str(name, raw, lower=lower, upper=upper, valid=valid)
+        resolved = _resolve_default(default)
+        if resolved is None:
+            return None
+        return _parse_str(canonical, resolved, lower=lower, upper=upper, valid=valid)
 
     read.os_keys = names  # type: ignore[attr-defined]
     return read
@@ -340,6 +388,80 @@ def _str_reader(
             valid=valid,
         )
 
+    read.legacy = legacy  # type: ignore[attr-defined]
+    return read
+
+
+_warned_deprecated: set[str] = set()
+
+
+def _warn_deprecated_once(name: str, replacement: str | None) -> None:
+    """Log once per process when a deprecated OS env name is actually set."""
+    if name in _warned_deprecated:
+        return
+    _warned_deprecated.add(name)
+    repl = replacement if replacement is not None else "see changelog"
+    logger.warning(
+        "%s is deprecated and will be removed in the future; use %s",
+        name,
+        repl,
+    )
+
+
+def _deprecated_os_lookup(name: str, *, legacy: bool) -> tuple[str | None, str]:
+    """Resolve tombstone OS text without ``_env_get`` legacy warn (one warn later).
+
+    Prefer the canonical tombstone name, then optional ``VLLM_*`` twin. Returns
+    ``(raw, key_used)``; ``raw is None`` means unset.
+    """
+    raw = _env_get(name)
+    if raw is not None:
+        return raw, name
+    if legacy:
+        leg = _legacy_name(name)
+        raw = _env_get(leg)
+        if raw is not None:
+            return raw, leg
+    return None, name
+
+
+def _deprecated_str_reader(
+    name: str,
+    *,
+    lower: bool = False,
+    legacy: bool = False,
+) -> Callable[[], str]:
+    """Tombstone str reader: warn via ``_DEPRECATED_REPLACEMENTS[name]`` when set."""
+
+    def read() -> str:
+        raw, key = _deprecated_os_lookup(name, legacy=legacy)
+        if raw is not None:
+            # Warn for the key the user actually set (not also via ``_env_get`` legacy).
+            _warn_deprecated_once(key, _DEPRECATED_REPLACEMENTS.get(name))
+            return _parse_str(name, raw, lower=lower, upper=False, valid=None)
+        return ""
+
+    read.legacy = legacy  # type: ignore[attr-defined]
+    return read
+
+
+def _deprecated_bool_reader(
+    name: str,
+    *,
+    default: str = "0",
+    legacy: bool = False,
+    raise_error: bool = False,
+) -> Callable[[], bool]:
+    """Tombstone bool reader: warn via ``_DEPRECATED_REPLACEMENTS[name]`` when set."""
+
+    def read() -> bool:
+        raw, key = _deprecated_os_lookup(name, legacy=legacy)
+        if raw is not None:
+            _warn_deprecated_once(key, _DEPRECATED_REPLACEMENTS.get(name))
+            return _parse_bool(name, raw, raise_error=raise_error)
+        return _parse_bool(name, default, raise_error=raise_error)
+
+    read.legacy = legacy  # type: ignore[attr-defined]
     return read
 
 
@@ -469,7 +591,8 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_DECODE_PREQUANT_FP8: bool = True
     VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE: bool = True
     VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS: bool = False
-    VLLM_ILU_INDEXER_KV_DTYPE: str = "bf16"
+    # Unset/blank -> "". V4.1/DS4 effective default stays fp8 via indexer_kv_dtype().
+    VLLM_ILU_INDEXER_KV_DTYPE: str = ""
     VLLM_ILU_GLM5NEXT_MLA_POOL4_DECODE: bool = True
     VLLM_ILU_GLM5NEXT_MHC_DECODE_SPLITK: bool = False
     VLLM_ILU_GLM5NEXT_DRAFT_HEAD_W8A8: bool = True
@@ -542,7 +665,6 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_EP_LL_MOE_ALGO: str = "GEMV"
     VLLM_ILU_MOE_EP_RS_TP_AG: bool = False
     VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD: int = 256
-    VLLM_ILU_MXFP4_MOE_BACKEND: str = "ixmm"
     VLLM_ILU_REJECTION_SAMPLER_MAX_CHUNK_BYTES: int = 128 * 1024 * 1024
     # GLM DSA fp8 KV: single float shared by ALL layers. Prefer PATH for
     # per-layer tables; empty -> online amax/448 on first eager insert.
@@ -576,12 +698,6 @@ if TYPE_CHECKING:
     VLLM_ILU_MOONCAKE_KV_EVENTS_TOPIC: str = ""
     VLLM_ILU_KV_POOL_METRICS_URL: str = ""
     VLLM_ILU_KV_OFFLOAD_SHARED: str = ""
-    # Deprecated (no in-tree consumers; kept for validate_environ).
-    VLLM_ILU_MIX_QUANTIZATION_TYPE: str = ""
-    VLLM_ILU_DS4_MQA_QUANT_TYPE: str = ""
-    VLLM_ILU_NIXL_HOST_DTYPE: str = "auto"
-    VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER: bool = False
-    VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER: bool = False
     # FP8 host-wire staging / xfer debug; legacy OS names are VLLM_FP8_*.
     VLLM_ILU_FP8_STAGE_PROF: bool = False
     VLLM_ILU_FP8_STAGE_PROF_INTERVAL: float = 10.0
@@ -625,11 +741,11 @@ def _cuda_mem_fraction_reader() -> Callable[[], float | None]:
     return read
 
 
-# Effective fused-Q = FUSED_Q_QUANT (default ON) OR PREFILL_FUSED_Q (legacy
-# OS name, default OFF). Call sites must read FUSED_Q_QUANT, not the legacy
-# attribute alone — its False default does not mean fused-Q is off.
-_v41_fused_q_quant = _bool_reader("VLLM_ILU_V41_FUSED_Q_QUANT", "1", legacy=True)
-_v41_prefill_fused_q = _bool_reader("VLLM_ILU_V41_PREFILL_FUSED_Q", "0", legacy=True)
+# Effective fused-Q = FUSED_Q_QUANT (default ON) OR PREFILL_FUSED_Q (tombstone,
+# still OR'd until the next release). Call sites must read FUSED_Q_QUANT only.
+# ``_v41_prefill_fused_q`` is bound in the will-deprecate block below.
+_FUSED_Q_QUANT = "VLLM_ILU_V41_FUSED_Q_QUANT"
+_v41_fused_q_quant = _bool_reader(_FUSED_Q_QUANT, "1", legacy=True)
 
 # Shared by table entries and DP sync hybrid defaults (avoid dict self-lookup).
 _decode_ep_backend = _str_reader(
@@ -669,10 +785,6 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_EP_RS_TP_AG": _bool_reader(
         "VLLM_ILU_MOE_EP_RS_TP_AG", "0", legacy=True
-    ),
-    # Deprecated (no in-tree consumers; legacy alias kept for validate_environ).
-    "VLLM_ILU_MIX_QUANTIZATION_TYPE": _str_reader(
-        "VLLM_ILU_MIX_QUANTIZATION_TYPE", "", upper=True, legacy=True
     ),
     "VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD": _int_reader(
         "VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD",
@@ -805,7 +917,7 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_V41_PREFILL_SCORE_MASK", "0", legacy=True
     ),
     "VLLM_ILU_V41_FUSED_Q_QUANT": lambda: (
-        _v41_fused_q_quant() or _v41_prefill_fused_q()
+        _v41_fused_q_quant() or _v41_prefill_fused_q()  # keep OR until next release
     ),
     "VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS": _str_reader(
         "VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS", legacy=True
@@ -815,9 +927,6 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_V41_FP8_INDEXER_BACKEND": _str_reader(
         "VLLM_ILU_V41_FP8_INDEXER_BACKEND", "ixformer_native", legacy=True
-    ),
-    "VLLM_ILU_V41_INDEXER_KV_DTYPE": _str_reader(
-        "VLLM_ILU_V41_INDEXER_KV_DTYPE", lower=True, legacy=True
     ),
     "VLLM_ILU_V41_MHC_FUSE_REDUCTIONS": _bool_reader(
         "VLLM_ILU_V41_MHC_FUSE_REDUCTIONS", "1", legacy=True
@@ -857,8 +966,9 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
         legacy=True,
     ),
     # Appended vs 1d9238b9 (refactor / not in that tree order).
-    # Legacy OS switch only; effective gate is VLLM_ILU_V41_FUSED_Q_QUANT (OR).
-    "VLLM_ILU_V41_PREFILL_FUSED_Q": _v41_prefill_fused_q,
+    # VLLM_ILU_V41_PREFILL_FUSED_Q: tombstone in will-deprecate block.
+    # VLLM_NIXL_DEVICE_MAPPING: community-style OS key via os.getenv in
+    # opt_nixl (same family as VLLM_NIXL_SIDE_CHANNEL_*); not registered here.
 }
 
 
@@ -901,9 +1011,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # Unset/blank -> None. Legacy unprefixed ILU_GLM5_PROFILE is no longer read.
     "VLLM_ILU_GLM5_PROFILE": _str_reader("VLLM_ILU_GLM5_PROFILE", None),
     "VLLM_ILU_GLM5_FP8_ATTN": _bool_reader("VLLM_ILU_GLM5_FP8_ATTN", "0"),
-    "VLLM_ILU_INDEXER_KV_DTYPE": _str_reader(
-        "VLLM_ILU_INDEXER_KV_DTYPE", "bf16", lower=True
-    ),
+    # VLLM_ILU_INDEXER_KV_DTYPE: installed in the will-deprecate block below.
     "VLLM_ILU_HYV4_FUSE_IHC": _bool_reader("VLLM_ILU_HYV4_FUSE_IHC", "1"),
     "VLLM_ILU_HYV4_NATIVE_MROPE": _bool_reader("VLLM_ILU_HYV4_NATIVE_MROPE", "1"),
     "VLLM_ILU_HYV4_FUSE_INDEXER_K": _bool_reader("VLLM_ILU_HYV4_FUSE_INDEXER_K", "1"),
@@ -946,10 +1054,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_HYV4_STAGE_TIMER_STEPS": _int_reader(
         "VLLM_ILU_HYV4_STAGE_TIMER_STEPS", 8, minimum=0, raise_error=True
     ),
-    "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_HYV4_DSA_FP8_KV_SCALE"),
-    "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH": _str_reader(
-        "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH"
-    ),
+    # VLLM_ILU_HYV4_DSA_FP8_KV_SCALE{,_PATH}: tombstone in will-deprecate.
     # Shared MXFP4 MoE prequant; legacy alias HYV4_MOE_EXPAND_PREQUANT.
     "VLLM_ILU_MXFP4_MOE_PREQUANT": _bool_reader_names(
         "VLLM_ILU_MXFP4_MOE_PREQUANT",
@@ -1046,16 +1151,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND": _bool_reader(
         "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND", "0"
     ),
-    # Deprecated NIXL host-buffer knobs (no in-tree consumers).
-    "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER": _bool_reader(
-        "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER", "0"
-    ),
-    "VLLM_ILU_NIXL_HOST_DTYPE": _str_reader(
-        "VLLM_ILU_NIXL_HOST_DTYPE", "auto", lower=True
-    ),
-    "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER": _bool_reader(
-        "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER", "0"
-    ),
     "VLLM_ILU_NIXL_SERVER_ADDR": _str_reader("VLLM_ILU_NIXL_SERVER_ADDR", ""),
     # When unset, call sites use is_set() and fall back to kv_transfer config.
     "VLLM_ILU_NIXL_IO_THREAD": _bool_reader("VLLM_ILU_NIXL_IO_THREAD", "1"),
@@ -1103,9 +1198,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0"
     ),
     "VLLM_ILU_PP_SYNC_SENDRECV": _bool_reader("VLLM_ILU_PP_SYNC_SENDRECV", "1"),
-    "VLLM_ILU_MXFP4_MOE_BACKEND": _str_reader(
-        "VLLM_ILU_MXFP4_MOE_BACKEND", "ixmm", lower=True
-    ),
     "VLLM_ILU_REJECTION_SAMPLER_MAX_CHUNK_BYTES": _int_reader(
         "VLLM_ILU_REJECTION_SAMPLER_MAX_CHUNK_BYTES",
         128 * 1024 * 1024,
@@ -1129,13 +1221,14 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE": _bool_reader(
         "VLLM_ILU_GLM_DSA_TOPK_CONVERT_CACHE", "1"
     ),
-    "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
-        "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0"
+    # GLM first, then V41 synonym (os_keys). V41 also tombstoned below.
+    "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP": _bool_reader_names(
+        "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP",
+        "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP",
+        default="0",
     ),
     "VLLM_ILU_V41_IXMM_LL_DECODE": _bool_reader("VLLM_ILU_V41_IXMM_LL_DECODE", "0"),
-    "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
-        "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
-    ),
+    # VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: tombstone in will-deprecate.
     # DeepSeek-V4.1 eager Prefill/Mixed packed INT8 dispatch (512-byte rank
     # alignment) for ivcore11 W4A8 v2 experts (online IxInfer NN v2 and
     # offline compressed-tensors TN v2). Distinct from the decode-only
@@ -1168,9 +1261,14 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION": _bool_reader(
         "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION", "1"
     ),
-    "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
-    "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
-        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"
+    # GLM first, then HYV4 synonym (os_keys). HYV4 also tombstoned below.
+    "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader_names(
+        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE",
+        "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE",
+    ),
+    "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader_names(
+        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH",
+        "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH",
     ),
     # Unset/blank → None (auto-scale in patch_message_queue). Explicit 0 keeps
     # the community default of 10 and disables ILU auto-scale.
@@ -1196,9 +1294,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_DS41_INDEXER_PREFIX_SUBPAGE": _bool_reader(
         "VLLM_ILU_DS41_INDEXER_PREFIX_SUBPAGE", "1", raise_error=True
     ),
-    "VLLM_ILU_DS4_INDEXER_KV_DTYPE": _str_reader(
-        "VLLM_ILU_DS4_INDEXER_KV_DTYPE", lower=True
-    ),
     "VLLM_ILU_ENGRAM_LINEAR": _bool_reader("VLLM_ILU_ENGRAM_LINEAR", "0"),
     "VLLM_ILU_GDN_IXFORMER_SPEC": _bool_reader("VLLM_ILU_GDN_IXFORMER_SPEC", "1"),
     "VLLM_ILU_HMA_MODEL_COMMIT_HASH": _str_reader("VLLM_ILU_HMA_MODEL_COMMIT_HASH"),
@@ -1223,20 +1318,135 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_KV_OFFLOAD_SHARED": _str_reader(
         "VLLM_ILU_KV_OFFLOAD_SHARED", "", lower=True
     ),
-    # Deprecated (no in-tree consumers; keep registered to avoid unknown-env warn).
-    "VLLM_ILU_DS4_MQA_QUANT_TYPE": _str_reader(
-        "VLLM_ILU_DS4_MQA_QUANT_TYPE", "", upper=True
-    ),
 }
+
+
+# --- will deprecate (synonym window; remove in a later release) ---
+# Old INDEXER OS keys feed the *canonical* attribute. No ``os_keys`` —
+# ``is_set(INDEXER)`` remains global-only (presence ≠ merged value).
+# PREFILL_FUSED_Q tombstone; FUSED_Q_QUANT keeps OR'ing it until next release.
+# HYV4 DSA scale{,_PATH} tombstone; GLM reader keeps synonym via os_keys.
+# V41 LL shared-dispatch overlap tombstone; GLM reader keeps synonym.
+_INDEXER_KV_DTYPE = "VLLM_ILU_INDEXER_KV_DTYPE"
+_INDEXER_KV_DTYPE_V41 = "VLLM_ILU_V41_INDEXER_KV_DTYPE"
+_INDEXER_KV_DTYPE_DS4 = "VLLM_ILU_DS4_INDEXER_KV_DTYPE"
+_PREFILL_FUSED_Q = "VLLM_ILU_V41_PREFILL_FUSED_Q"
+_GLM_DSA_FP8_KV_SCALE = "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
+_GLM_DSA_FP8_KV_SCALE_PATH = "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"
+_HYV4_DSA_FP8_KV_SCALE = "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE"
+_HYV4_DSA_FP8_KV_SCALE_PATH = "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH"
+_GLM_LL_SHARED_DISPATCH_OVERLAP = "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP"
+_V41_LL_SHARED_DISPATCH_OVERLAP = "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP"
+
+# Single source for "old → canonical" warn text (tombstone readers + legacy path).
+_DEPRECATED_REPLACEMENTS: dict[str, str | None] = {
+    _INDEXER_KV_DTYPE_V41: _INDEXER_KV_DTYPE,
+    _INDEXER_KV_DTYPE_DS4: _INDEXER_KV_DTYPE,
+    _PREFILL_FUSED_Q: _FUSED_Q_QUANT,
+    _HYV4_DSA_FP8_KV_SCALE: _GLM_DSA_FP8_KV_SCALE,
+    _HYV4_DSA_FP8_KV_SCALE_PATH: _GLM_DSA_FP8_KV_SCALE_PATH,
+    _V41_LL_SHARED_DISPATCH_OVERLAP: _GLM_LL_SHARED_DISPATCH_OVERLAP,
+}
+
+# Same pattern as PREFILL: tombstone readers are OR'd into the canonical
+# value. Do **not** use ``_str_reader_names`` here — that would put V41/DS4 on
+# ``os_keys`` and make ``is_set(INDEXER)`` true when only an old key is set.
+_indexer_kv_dtype_v41 = _deprecated_str_reader(
+    _INDEXER_KV_DTYPE_V41, lower=True, legacy=True
+)
+_indexer_kv_dtype_ds4 = _deprecated_str_reader(_INDEXER_KV_DTYPE_DS4, lower=True)
+_indexer_kv_dtype_global = _str_reader(_INDEXER_KV_DTYPE, "", lower=True)
+
+
+def _indexer_kv_dtype_os_read() -> str:
+    """Canonical value: V41 (legacy) → DS4 → global → \"\"."""
+    return (
+        _indexer_kv_dtype_v41()
+        or _indexer_kv_dtype_ds4()
+        or _indexer_kv_dtype_global()
+        or ""
+    )
+
+
+# Canonical-only: do **not** put this in ``_ILU_ENV_VARS`` or a mechanical
+# ``VLLM_INDEXER_KV_DTYPE`` alias appears that never participates in the merge.
+_ILU_CANONICAL_ONLY_ENV_VARS[_INDEXER_KV_DTYPE] = _indexer_kv_dtype_os_read
+
+
+def indexer_kv_dtype_global_override() -> str:
+    """``VLLM_ILU_INDEXER_KV_DTYPE`` OS value only (no V41/DS4 synonyms).
+
+    GLM5Next uses this so leftover V41/DS4 exports do not override an explicit
+    global knob (or the model default when the global key is unset).
+    """
+    return _indexer_kv_dtype_global() or ""
+
+
+_v41_prefill_fused_q = _deprecated_bool_reader(
+    _PREFILL_FUSED_Q, default="0", legacy=True
+)
+
+_v41_ll_shared_dispatch_overlap = _deprecated_bool_reader(
+    _V41_LL_SHARED_DISPATCH_OVERLAP, default="0"
+)
+
+_ILU_DEPRECATED_ENV_VARS: dict[str, Callable[[], Any]] = {
+    _INDEXER_KV_DTYPE_V41: _indexer_kv_dtype_v41,
+    _INDEXER_KV_DTYPE_DS4: _indexer_kv_dtype_ds4,
+    _PREFILL_FUSED_Q: _v41_prefill_fused_q,
+    _HYV4_DSA_FP8_KV_SCALE: _deprecated_str_reader(_HYV4_DSA_FP8_KV_SCALE),
+    _HYV4_DSA_FP8_KV_SCALE_PATH: _deprecated_str_reader(_HYV4_DSA_FP8_KV_SCALE_PATH),
+    _V41_LL_SHARED_DISPATCH_OVERLAP: _v41_ll_shared_dispatch_overlap,
+}
+# --- end will deprecate ---
 
 
 # Legacy VLLM_* aliases -> same reader as the canonical name. Keeps existing
-# `envs.VLLM_X` call sites working.
+# `envs.VLLM_X` call sites working. Also cover deprecated names that shipped
+# with legacy=True so validate_environ still accepts VLLM_V41_INDEXER_KV_DTYPE.
+# Each alias entry is wrapped so reading via the alias name warns when that OS
+# key is set.
+_HAND_ALIAS_REPLACEMENTS: dict[str, str] = {
+    "VLLM_ILU_PP_ACT_FP8_FUSED": "VLLM_ILU_HYV4_PP_ACT_FP8",
+    "VLLM_ILU_IHC_FP8_RES": "VLLM_ILU_HYV4_IHC_FP8_RES",
+    "VLLM_ILU_HYV4_MOE_EXPAND_PREQUANT": "VLLM_ILU_MXFP4_MOE_PREQUANT",
+}
+
+
+def _alias_replacement(alias: str) -> str:
+    """Canonical name shown in the alias deprecation warning."""
+    hand = _HAND_ALIAS_REPLACEMENTS.get(alias)
+    if hand is not None:
+        return hand
+    if alias.startswith("VLLM_") and not alias.startswith("VLLM_ILU_"):
+        ilu = "VLLM_ILU_" + alias[len("VLLM_") :]
+        return _DEPRECATED_REPLACEMENTS.get(ilu, ilu)
+    return alias
+
+
+def _wrap_alias_reader(alias: str, reader: Callable[[], Any]) -> Callable[[], Any]:
+    """Warn once when ``alias`` OS key is set, then delegate to ``reader``."""
+    replacement = _alias_replacement(alias)
+
+    def read() -> Any:
+        if _env_get(alias) is not None:
+            _warn_deprecated_once(alias, replacement)
+        return reader()
+
+    # Do not copy ``legacy`` / ``os_keys``: ``is_set(alias)`` must check the
+    # alias OS key only (copying ``legacy`` would invent ``VLLM_E_*`` keys).
+    read.__wrapped__ = reader  # type: ignore[attr-defined]
+    return read
+
+
 _ILU_ENV_ALIASES: dict[str, Callable[[], Any]] = {
     _legacy_name(canonical): reader for canonical, reader in _ILU_ENV_VARS.items()
 }
+for _dep_name, _dep_reader in _ILU_DEPRECATED_ENV_VARS.items():
+    if getattr(_dep_reader, "legacy", False):
+        _ILU_ENV_ALIASES[_legacy_name(_dep_name)] = _dep_reader
 
-# Legacy names that resolve to renamed HYV4 / MXFP4 canonical readers.
+# Hand-renamed VLLM_ILU_* names (same readers as HYV4 / MXFP4 canonical).
 _ILU_ENV_ALIASES["VLLM_ILU_PP_ACT_FP8_FUSED"] = _ILU_CANONICAL_ONLY_ENV_VARS[
     "VLLM_ILU_HYV4_PP_ACT_FP8"
 ]
@@ -1246,6 +1456,11 @@ _ILU_ENV_ALIASES["VLLM_ILU_IHC_FP8_RES"] = _ILU_CANONICAL_ONLY_ENV_VARS[
 _ILU_ENV_ALIASES["VLLM_ILU_HYV4_MOE_EXPAND_PREQUANT"] = _ILU_CANONICAL_ONLY_ENV_VARS[
     "VLLM_ILU_MXFP4_MOE_PREQUANT"
 ]
+
+_ILU_ENV_ALIASES = {
+    alias: _wrap_alias_reader(alias, reader)
+    for alias, reader in _ILU_ENV_ALIASES.items()
+}
 
 
 # Plugin / feature toggles kept out of the main ILU tables (no legacy alias).
@@ -1291,6 +1506,7 @@ def _registered_readers() -> tuple[dict[str, Callable[[], Any]], ...]:
         _ILU_ENV_ALIASES,
         _ILU_CANONICAL_ONLY_ENV_VARS,
         _ILU_GUARD_ENV_VARS,
+        _ILU_DEPRECATED_ENV_VARS,
     )
 
 
@@ -1331,7 +1547,8 @@ def is_set(name: str) -> bool:
     os_keys = getattr(reader, "os_keys", None)
     if os_keys is not None:
         return any(_env_get(key) is not None for key in os_keys)
-    if name in _ILU_ENV_VARS:
+    legacy = bool(getattr(reader, "legacy", False)) or name in _ILU_ENV_VARS
+    if legacy:
         return _env_get(name, legacy=True) is not None
     return _env_get(name) is not None
 
@@ -1424,6 +1641,7 @@ def apply() -> None:
     envs.environment_variables.update(_ILU_ENV_ALIASES)
     envs.environment_variables.update(_ILU_CANONICAL_ONLY_ENV_VARS)
     envs.environment_variables.update(_ILU_GUARD_ENV_VARS)
+    envs.environment_variables.update(_ILU_DEPRECATED_ENV_VARS)
     # vLLM hashes registered readers for both AOT and Inductor caches.
     envs.environment_variables["IXFORMER_USE_TORCH_OPS"] = ixformer_torch_ops_enabled
     envs.environment_variables["IXFORMER_KERNEL_BACKEND"] = _ixformer_kernel_backend
@@ -1433,9 +1651,11 @@ def apply() -> None:
     _applied = True
     logger.debug(
         "ILU envs: registered %d canonical + %d legacy-alias + "
-        "%d canonical-only + %d guard env vars (getattr → vllm.envs)",
+        "%d canonical-only + %d guard + %d deprecated "
+        "(getattr → vllm.envs)",
         len(_ILU_ENV_VARS),
         len(_ILU_ENV_ALIASES),
         len(_ILU_CANONICAL_ONLY_ENV_VARS),
         len(_ILU_GUARD_ENV_VARS),
+        len(_ILU_DEPRECATED_ENV_VARS),
     )

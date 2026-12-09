@@ -199,7 +199,7 @@ def _load_hyv4_fp8_kv_scale_table(path: str) -> dict[str, float]:
         raw = json.load(f)
     if not isinstance(raw, dict):
         raise ValueError(
-            f"VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH={path!r}: expected a JSON "
+            f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: expected a JSON "
             f"object of layer -> {{'kv': float}}, got {type(raw).__name__}"
         )
     out: dict[str, float] = {}
@@ -210,19 +210,20 @@ def _load_hyv4_fp8_kv_scale_table(path: str) -> dict[str, float]:
             out[key] = float(val)
         else:
             raise ValueError(
-                f"VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH={path!r}: entry "
+                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: entry "
                 f"{key!r} must be {{'kv': float}} or a float, got {val!r}"
             )
-    logger.info("Loaded %d HYV4 DSA fp8 KV scales from %s", len(out), path)
+    logger.info("Loaded %d DSA fp8 KV scales from %s", len(out), path)
     return out
 
 
 def _resolve_hyv4_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
-    scale_env = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE
+    # Shared with GLM DSA; HYV4 OS names still feed via envs synonym.
+    scale_env = ilu_envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE
     if scale_env:
-        return float(scale_env), "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE"
+        return float(scale_env), "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
 
-    path = ilu_envs.VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH
+    path = ilu_envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
     if path:
         table = _load_hyv4_fp8_kv_scale_table(path)
         candidates = [
@@ -234,7 +235,7 @@ def _resolve_hyv4_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
             if candidate in table:
                 return table[candidate], f"{path}:{candidate}"
         logger.warning(
-            "VLLM_ILU_HYV4_DSA_FP8_KV_SCALE_PATH=%r has no entry for %r "
+            "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH=%r has no entry for %r "
             "(tried %s); falling back to online amax/448 calibration",
             path,
             prefix,

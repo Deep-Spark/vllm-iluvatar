@@ -59,6 +59,79 @@ def test_protected_request_rows_survive_in_a_mixed_batch():
     np.testing.assert_array_equal(floors, [128, 0, 0])
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    ("cpu_decode_lens", "device_decode_lens", "draft_caps", "query_bound"),
+    [
+        ([1], [1], None, None),
+        ([2], [2], [1], None),
+        ([2, 2], [1, 3], [2, 2], 256),
+    ],
+    ids=["decode", "fixed-drafts", "redistributed-drafts"],
+)
+def test_mixed_replay_keeps_verification_rows_and_boundaries(
+    device, cpu_decode_lens, device_decode_lens, draft_caps, query_bound
+):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("GPU unavailable")
+    window, prompt = 128, 256
+    n = len(cpu_decode_lens) + 1
+    decode_rows = sum(device_decode_lens)
+    total = decode_rows + prompt
+    device = torch.device(device)
+    batch = InputBatch.make_dummy(n, total, InputBuffers(n, total, device))
+    batch.query_start_loc_np = np.cumsum([0, *cpu_decode_lens, prompt], dtype=np.int32)
+    batch.query_start_loc = torch.tensor(
+        [0, *device_decode_lens, prompt], device=device
+    ).cumsum(0, dtype=torch.int32)
+    batch.num_scheduled_tokens = np.diff(batch.query_start_loc_np)
+    batch.is_prefilling_np[:] = False
+    batch.is_prefilling_np[-1] = True
+    batch.has_prefill = True
+    batch.prefill_len_np[-1] = prompt
+    batch.seq_lens_cpu_upper_bound = torch.tensor([32] * (n - 1) + [prompt])
+    batch.max_query_len = query_bound
+    batch.num_draft_tokens = decode_rows - len(device_decode_lens)
+    if draft_caps is not None:
+        batch.num_draft_tokens_per_req = np.array([*draft_caps, 0], dtype=np.int32)
+        batch.num_scheduled_tokens[:-1] = 1 + np.asarray(draft_caps)
+    positions = torch.cat([torch.arange(32 - k, 32) for k in device_decode_lens])
+    batch.positions.copy_(torch.cat([positions, torch.arange(prompt)]))
+    batch.is_padding.zero_()
+    slots = torch.arange(total, device=device)[None, :]
+    state = SimpleNamespace(
+        device=device, _replay_start=torch.zeros(n, dtype=torch.int32, device=device)
+    )
+    replay = PrefillReplay(20, window, "swa20", {"swa20"})
+    replay.groups = []
+
+    with patch.object(DefaultModelState, "prepare_attn", return_value={}) as build:
+        kept = replay.prepare(
+            state, batch, (), slots, [], SimpleNamespace(kv_cache_groups=[])
+        )
+    assert kept is not None
+    small, kept_slots = build.call_args.args[1], build.call_args.args[4]
+    rows = torch.tensor(
+        [*range(decode_rows), *range(total - window, total)], device=device
+    )
+    torch.testing.assert_close(kept.rows, rows)
+    torch.testing.assert_close(kept_slots, slots[:, rows])
+    torch.testing.assert_close(small.positions, batch.positions[rows])
+    np.testing.assert_array_equal(
+        small.query_start_loc_np, np.cumsum([0, *cpu_decode_lens, window])
+    )
+    assert (
+        small.query_start_loc.tolist()
+        == np.cumsum([0, *device_decode_lens, window]).tolist()
+    )
+    assert small.max_query_len == (query_bound or window)
+    floors = build.call_args.kwargs["model_specific_attn_metadata"].replay_start
+    assert floors.tolist() == [0] * (n - 1) + [prompt - window]
+    # The sampler uses original batch indices after the model restores hidden states.
+    logits_rows = torch.tensor([*range(decode_rows), total - 1], device=device)
+    torch.testing.assert_close(kept.restore(rows, total)[logits_rows], logits_rows)
+
+
 def test_nonfinal_chunk_can_keep_one_row_for_an_eligible_long_prompt():
     _, rows, floors = tail_layout(
         np.array([0, 512]), np.array([512]), 128, tail_start=np.array([8192 - 256])

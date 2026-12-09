@@ -728,16 +728,18 @@ class IluDeepseekV41Indexer(nn.Module):
         self,
         qr: QueryActivation,
         latent: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb,
         qr_scale: torch.Tensor | None = None,
+        *,
+        cache_only: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Publish this layer's index keys, then prepare the index query.
 
         Returns the prepared query, its scale (none in this layout) and the
-        per-head weights, or three Nones when the short-context bypass filled
-        the top-k outright and there is nothing to score.
+        per-head weights. Cache-only calls and the short-context bypass return
+        three Nones because no scoring is needed.
         """
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
@@ -768,6 +770,10 @@ class IluDeepseekV41Indexer(nn.Module):
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(latent, positions, rotary_emb)
+
+        if cache_only:
+            return None, None, None
+        assert indexer_weights is not None
 
         # fused_wqb_rope_fp8 supports both BF16 and FP8 per-channel weights.
         wq_b_w = self.wq_b.weight
@@ -1671,8 +1677,9 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
+        swa = self._terminal_prefill_metadata() if cache_only else None
         qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
-            hidden_states
+            hidden_states, need_index_weights=swa is None
         )
         qr, kv = self._split_qkv_and_norm(qr_kv)
         attn_out = None
@@ -1692,6 +1699,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             positions,
             attn_out,
             cache_only=cache_only,
+            terminal_swa=swa,
         )
         if cache_only:
             # No consumer uses this hidden state: the producer ends here and
@@ -1773,8 +1781,28 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and hasattr(self.wo_a, "prefill_bmm_b_fp8")
         )
 
+    def _terminal_prefill_metadata(self) -> DeepseekSparseSWAMetadata | None:
+        if self.kv_cache_dtype != "fp8_e4m3" or not hasattr(
+            ixfops, "kv_rope_fp8_pt_insert"
+        ):
+            return None
+        metadata = get_forward_context().attn_metadata
+        swa = (
+            metadata.get(self.swa_cache_layer.prefix)
+            if isinstance(metadata, dict)
+            else None
+        )
+        if (
+            swa is not None
+            and swa.num_decode_tokens == 0
+            and swa.num_prefill_tokens > 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return swa
+        return None
+
     def _run_parallel_input_projections(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, need_index_weights: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """The layer's input GEMMs over the same hidden state.
 
@@ -1798,7 +1826,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 format="TN",
             )
 
-        if self.indexer is not None:
+        if need_index_weights and self.indexer is not None:
             # ReplicatedLinear returns (output, bias); bias is None.
             indexer_weights, _ = self.indexer.weights_proj(hidden_states)
 
@@ -1939,6 +1967,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         out: torch.Tensor | None,
         *,
         cache_only: bool = False,
+        terminal_swa: DeepseekSparseSWAMetadata | None = None,
     ) -> GroupedInt8AttentionOutput | PrefillFp8Projection | None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -1969,10 +1998,23 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 row_out=self.main_kv_rows if self.is_kv_sender else None,
             )
 
-        q = self._wq_b_proj(qr)
-        self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
-
-        index_q, index_weights_out = None, None
+        # A truncated Prefill producer publishes this layer's cache. Its query
+        # and scores have no consumer. Keep mixed batches and graph paths intact.
+        q = None
+        if terminal_swa is not None:
+            self._prefill_q_source = None
+            ixfops.kv_rope_fp8_pt_insert(
+                self.swa_cache_layer.kv_cache,
+                kv,
+                self._padded_insert_slots(terminal_swa.slot_mapping, kv.shape[0]),
+                positions,
+                self.cos_sin,
+                kv_scale=self.kv_scale,
+                backend="ixformer_native",
+            )
+        else:
+            q = self._wq_b_proj(qr)
+            self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         if indexer is not None:
             index_q, _, index_weights_out = indexer(
@@ -1981,6 +2023,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 indexer_weights,
                 positions,
                 self.indexer_rotary_emb,
+                cache_only=terminal_swa is not None,
             )
 
         # Caches for this layer are written. The producer counts one call per
@@ -1992,7 +2035,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
 
         if cache_only:
             return None
-        assert out is not None
+        assert out is not None and q is not None
         return self._sparse_indexer_and_attn(
             hidden_states,
             index_q,

@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,21 @@ _TRUE_VALS = ("1", "true", "yes", "on")
 
 def _bool_reader(name: str, default: str) -> Callable[[], bool]:
     return lambda: os.environ.get(name, default).strip().lower() in _TRUE_VALS
+
+
+@cache
+def moe_decode_impl() -> str:
+    """Select the decode implementation once, before communicators and graphs are built."""
+    mode = os.environ.get("VLLM_ILU_MOE_DECODE_IMPL", "legacy").strip().lower()
+    if mode not in ("legacy", "routed"):
+        raise ValueError(f"Unsupported VLLM_ILU_MOE_DECODE_IMPL={mode!r}")
+    if os.environ.get("VLLM_ILU_MOE_IXMM_FUSION", "0").strip().lower() not in _TRUE_VALS:
+        return "legacy"
+    return mode
+
+
+def moe_decode_routed_enabled() -> bool:
+    return moe_decode_impl() != "legacy"
 
 
 def _int_reader(
@@ -151,7 +167,9 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_ROUND_ROBIN_LB_FILE: str = ""
     VLLM_ILU_DP_ENABLE_SYNC_PREFILLS: bool = False
     VLLM_ILU_DP_SYNC_READY_REPLAY: bool = False
+    VLLM_ILU_MOE_DECODE_IMPL: str = "legacy"
     VLLM_ILU_MOE_IXMM_FUSION: bool = False
+    VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE: bool = True
     VLLM_ILU_DP_PREFILL_REARM: bool = False
     VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS: int = 8
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
@@ -349,7 +367,11 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_DP_SYNC_READY_REPLAY",
         "0",
     ),
+    "VLLM_ILU_MOE_DECODE_IMPL": moe_decode_impl,
     "VLLM_ILU_MOE_IXMM_FUSION": _bool_reader("VLLM_ILU_MOE_IXMM_FUSION", "0"),
+    "VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE": _bool_reader(
+        "VLLM_ILU_MOE_COMPACT_MAPPED_REDUCE", "1"
+    ),
     "VLLM_ILU_DP_PREFILL_REARM": _bool_reader("VLLM_ILU_DP_PREFILL_REARM", "0"),
     "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS": lambda: max(
         0,

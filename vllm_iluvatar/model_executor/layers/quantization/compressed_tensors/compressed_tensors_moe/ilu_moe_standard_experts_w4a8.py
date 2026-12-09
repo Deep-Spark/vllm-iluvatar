@@ -19,13 +19,13 @@ from typing import Literal
 import ixformer.inference.functions as ixff
 import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
 )
 
+from vllm_iluvatar.model_executor.layers.fused_moe import linear_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
     ixmm_moe,
 )
@@ -126,14 +126,10 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
             )
         assert self.local_num_experts is not None
 
-        ep_rank = get_ep_group().rank
-        local_num_experts = self.local_num_experts
         topk = topk_ids.shape[-1]
 
-        start_eid = ep_rank * local_num_experts
-        end_eid = min(
-            (ep_rank + 1) * local_num_experts,
-            global_num_experts,
+        start_eid, end_eid = linear_expert_range(
+            global_num_experts, self.moe_config.ep_size, self.moe_config.ep_rank
         )
 
         dtype = hidden_states.dtype

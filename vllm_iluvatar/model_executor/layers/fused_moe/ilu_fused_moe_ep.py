@@ -41,6 +41,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 
+from vllm_iluvatar.envs import moe_decode_impl
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
     _gathered_router_padding,
 )
@@ -201,6 +202,7 @@ class IluFusedMoEEP:
         max_tokens_per_rank: int,
         topk: int,
         dispatch_quant_kwargs: dict[str, object],
+        decode_options: dict[str, object] | None = None,
     ) -> tuple:
         quant_items = tuple(sorted(dispatch_quant_kwargs.items(), key=lambda kv: kv[0]))
         return (
@@ -211,10 +213,13 @@ class IluFusedMoEEP:
             all_to_all_args["max_num_tokens_per_dp_rank"],
             max_tokens_per_rank,
             quant_items,
+            tuple(sorted((decode_options or {}).items())),
         )
 
     def _get_forward_dp_ep_ll_all2all(self):
         from vllm_iluvatar.distributed.device_communicators.all2all import (
+            DISABLE_DEEPEP,
+            BufferWrapper,
             DeepEPLLAll2AllManager,
         )
 
@@ -229,6 +234,14 @@ class IluFusedMoEEP:
         ll_manager = IluFusedMoEEP._dp_ep_ll_all2all_manager
 
         moe_config = self.experts.moe_config
+        routed_experts = self.experts.routed_experts
+        if (
+            moe_config.ep_size == 24
+            and DISABLE_DEEPEP
+            and routed_experts.expert_placement_strategy != "linear"
+        ):
+            raise ValueError("TP2 EP24 NVSM requires linear expert placement")
+
         max_tokens_per_rank = _nvsm_ll_max_tokens_per_rank()
         # Size the BufferWrapper cache key by the NVSM token budget, not
         # moe_config.max_num_tokens (prefill-scale), so handle.buffer matches
@@ -238,19 +251,40 @@ class IluFusedMoEEP:
             token_hidden_size=moe_config.hidden_dim,
             num_ep_ranks=ll_manager.world_size,
             num_global_experts=moe_config.num_experts,
-            num_local_experts=moe_config.num_experts // ll_manager.world_size,
+            num_local_experts=moe_config.num_local_experts,
         )
 
         dispatch_quant_kwargs = self._nvsm_dispatch_quant_kwargs()
+        decode_options = {}
+        requested = moe_decode_impl()
+        if (
+            requested != "legacy" and moe_config.num_experts == 384
+            and getattr(routed_experts, "_ixmm_fused_weights", None) is not None
+        ):
+            if DISABLE_DEEPEP:
+                from ixformer.distributed import nvsm_ep
+
+                if hasattr(nvsm_ep, "nvsm_comm_is_routed"):
+                    dispatch_quant_kwargs["unique_topk"] = True
+                    decode_options["decode_impl"] = requested
+                else:
+                    logger.warning_once("MoE decode %s fell back to legacy: ixformer NVSM protocol unavailable", requested)
+            else:
+                logger.warning_once("MoE decode %s fell back to legacy: configured backend is DeepEP", requested)
         cache_key = self._dp_ep_ll_handle_key(
             all_to_all_args,
             max_tokens_per_rank,
             moe_config.experts_per_token,
             dispatch_quant_kwargs,
+            decode_options,
         )
         handle = IluFusedMoEEP._dp_ep_ll_handles.get(cache_key)
         if handle is None:
             handle = ll_manager.get_handle(all_to_all_args)
+            if decode_options:
+                # The manager's BufferWrapper key predates the native protocol.
+                # Keep buffers for different protocols separate.
+                handle = BufferWrapper(group=handle.group)
             IluFusedMoEEP._dp_ep_ll_handles[cache_key] = handle
 
         if hasattr(handle, "buffer") and handle.buffer is None:
@@ -266,6 +300,7 @@ class IluFusedMoEEP:
                 group=handle.group,
                 tp_size=tp_size,
                 **dispatch_quant_kwargs,
+                **decode_options,
             )
         return ll_manager, handle
 
@@ -473,12 +508,21 @@ class IluFusedMoEEP:
         with sequence_parallel_ctx:
             router_input_ids = input_ids if runner._ilu_router_reads_input_ids else None
             topk_indices_dtype = moe_kernel.prepare_finalize.topk_indices_dtype()
-            topk_weights, topk_ids = runner.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=topk_indices_dtype,
-                input_ids=router_input_ids,
-            )
+            prepare_finalize = moe_kernel.prepare_finalize
+            is_routed = getattr(prepare_finalize, "uses_routed_protocol", lambda: False)
+            if is_routed():
+                from vllm_iluvatar._custom_ops import fused_topk_padding
+
+                padding_context = fused_topk_padding()
+            else:
+                padding_context = nullcontext()
+            with padding_context:
+                topk_weights, topk_ids = runner.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=topk_indices_dtype,
+                    input_ids=router_input_ids,
+                )
 
             final_hidden_states = self._forward_dp_ep_flatten(
                 hidden_states=hidden_states,
@@ -836,7 +880,15 @@ class IluFusedMoEEP:
             output = torch.empty_like(hidden_states)
 
         # do combine
+        can_finalize_with_shared = getattr(
+            prepare_finalize, "can_finalize_with_shared", lambda *_: False
+        )
+        fused_shared_in_combine = (
+            tp_size == 1 and tp_chunk_sizes is None and shared_output is not None
+            and can_finalize_with_shared(output, shared_output)
+        )
         weight_and_reduce_impl = fused_experts.finalize_weight_and_reduce_impl()
+        finalize_kwargs = {"shared_x": shared_output} if fused_shared_in_combine else {}
         finalize_ret = prepare_finalize.finalize_async(
             output,
             fused_output,
@@ -844,6 +896,7 @@ class IluFusedMoEEP:
             topk_ids,
             apply_router_weight_on_input,
             weight_and_reduce_impl,
+            **finalize_kwargs,
         )
         finalize_hook, finalize_receiver = (
             finalize_ret if isinstance(finalize_ret, tuple) else (None, finalize_ret)
@@ -851,6 +904,8 @@ class IluFusedMoEEP:
         if finalize_hook is not None:
             finalize_hook()
         finalize_receiver()
+        if fused_shared_in_combine:
+            return output
 
         # do all gather
         if tp_chunk_sizes is not None:

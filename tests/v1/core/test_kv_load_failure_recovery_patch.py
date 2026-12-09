@@ -74,3 +74,76 @@ def test_patch_kv_xfer_finished_source_drops_late_call():
 def test_patch_kv_xfer_finished_source_rejects_drift():
     with pytest.raises(RuntimeError, match="re-sync"):
         patch.patch_kv_xfer_finished_source("def _update_from_kv_xfer_finished(self):\n    return\n")
+
+
+def test_fully_failed_async_prefills_release_their_block_reservations():
+    import torch
+
+    from vllm import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.request import Request, RequestStatus
+
+    patch._apply()
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    config = KVCacheConfig(32, [], [KVCacheGroupSpec(["layer"], spec)])
+    manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=16,
+                             hash_block_size=16, enable_caching=False)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.kv_cache_manager = manager
+    scheduler.num_spec_tokens = scheduler.prefix_replay_tokens = 0
+    scheduler.max_model_len = 1024
+    scheduler.recompute_kv_load_failures = True
+    scheduler.connector = object()
+    scheduler._inflight_prefills = set()
+    scheduler.failed_recving_kv_req_ids = set()
+    scheduler.requests = {
+        rid: Request(rid, list(range(320)), SamplingParams(max_tokens=8), None)
+        for rid in ("a", "b")
+    }
+    scheduler.finished_recving_kv_req_ids = set(scheduler.requests)
+    initial_free = manager.block_pool.get_num_free_blocks()
+    for request in scheduler.requests.values():
+        assert manager.allocate_slots(request, 0, num_external_computed_tokens=64,
+                                      delay_cache_blocks=True) is not None
+        request.num_computed_tokens = 64
+        request.num_preemptions = 1
+        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler._inflight_prefills.add(request)
+
+    assert manager.block_pool.get_num_free_blocks() == initial_free - 8
+    scheduler._handle_failed_recving(set(scheduler.requests))
+    for request in scheduler.requests.values():
+        assert scheduler._try_promote_blocked_waiting_request(request)
+        assert request.status == RequestStatus.PREEMPTED
+    assert manager.block_pool.get_num_free_blocks() == initial_free
+    reserved = scheduler._inflight_prefill_reserved_blocks()
+    assert manager.allocate_slots(scheduler.requests["a"], 0, num_external_computed_tokens=64,
+                                  delay_cache_blocks=True, reserved_blocks=reserved) is not None
+    assert reserved == 0
+
+
+@pytest.mark.parametrize("failed,computed", [(False, 64), (False, 0), (True, 32)])
+def test_retained_remote_prefill_keeps_its_reservation(failed, computed):
+    from unittest.mock import Mock
+
+    from vllm import SamplingParams
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import Request, RequestStatus
+
+    patch._apply()
+    request = Request("held", list(range(192)), SamplingParams(max_tokens=8), None)
+    request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    request.num_computed_tokens = computed
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.connector = object()
+    scheduler.kv_cache_manager = Mock()
+    scheduler.prefix_replay_tokens = 0
+    scheduler.needs_kv_cache_zeroing = False
+    scheduler._inflight_prefills = {request}
+    scheduler.finished_recving_kv_req_ids = {request.request_id}
+    scheduler.failed_recving_kv_req_ids = {request.request_id} if failed else set()
+    assert scheduler._try_promote_blocked_waiting_request(request)
+    assert scheduler._inflight_prefills == {request}
+    scheduler.kv_cache_manager.free.assert_not_called()

@@ -59,6 +59,28 @@ def register() -> None:
     )
 
 
+def _resolve_prefix_replay_alignment(connector: Any) -> int | None:
+    """Resolve ``prefix_replay_alignment`` directly or across MultiConnector children."""
+    seen: set[int] = set()
+    stack = [connector]
+    alignments: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        align = getattr(cur, "prefix_replay_alignment", None)
+        if isinstance(align, int) and not isinstance(align, bool):
+            alignments.add(align)
+        children = (
+            getattr(cur, "sub_connectors", None)
+            or getattr(cur, "_connectors", None)
+        )
+        if children:
+            stack.extend(children)
+    return next(iter(alignments)) if len(alignments) == 1 else None
+
+
 def align_prefix_replay_ext_tokens(
     scheduler: Any,
     request: Any,
@@ -76,7 +98,7 @@ def align_prefix_replay_ext_tokens(
 
     alignment = scheduler.block_size
     connector = scheduler.connector
-    remote_alignment = getattr(connector, "prefix_replay_alignment", None)
+    remote_alignment = _resolve_prefix_replay_alignment(connector)
     params = request.kv_transfer_params or {}
     if (
         load_kv_async

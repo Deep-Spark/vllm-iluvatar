@@ -19,6 +19,7 @@ import os
 from vllm_iluvatar.v1.core.sched import prefill_supply_lmcache
 
 _MIN_SHORT_WORK_CHUNKS = 4
+_SCHEDULABLE_WAITING = ("WAITING", "PREEMPTED")
 
 
 class SupplyState:
@@ -31,10 +32,12 @@ class SupplyState:
         self.resolved_hits = {}
         self.local_hits = {}
         self.first_seen = {}
+        self.preempt_gen = {}
         self.b_cap_skips = 0
         self.b_async_cap_skips = 0
         self.a_promotions = 0
         self.a_starve_promotions = 0
+        self.dest_wait_skips = 0
 
     def key(self, request, budget, replay):
         # Only a prefix covering the required boundary can make this request
@@ -58,6 +61,7 @@ class SupplyState:
             self.resolved_hits.pop(rid, None)
             self.local_hits.pop(rid, None)
             self.first_seen.pop(rid, None)
+            self.preempt_gen.pop(rid, None)
 
 
 class BudgetPlan:
@@ -170,7 +174,7 @@ def plan(scheduler, budget):
                 # Retain the original completion fence and cache bookkeeping.
                 scheduler._try_promote_blocked_waiting_request(request)
                 status = request.status.name
-            if status != "WAITING" or request.has_encoder_inputs:
+            if status not in _SCHEDULABLE_WAITING or request.has_encoder_inputs:
                 continue
             if request.num_computed_tokens:
                 count = remaining(request)
@@ -221,4 +225,6 @@ def finish(scheduler, request):
                 st.ultra_ids.discard(rid)
                 st.submitted.discard(rid)
                 st.resolved_hits.pop(rid, None)
+                st.local_hits.pop(rid, None)
                 st.first_seen.pop(rid, None)
+                st.preempt_gen.pop(rid, None)

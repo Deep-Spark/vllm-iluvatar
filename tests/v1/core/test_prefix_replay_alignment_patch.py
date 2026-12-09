@@ -66,6 +66,21 @@ def test_even_alignment_keeps_complete_remote_prompt():
     assert (ext, async_load) == (130, True)
 
 
+def test_even_alignment_propagates_through_decode_multiconnector():
+    """Decode MultiConnector(OptNixlConnector, LMCacheMPConnector(write_only)) preserves alignment=2."""
+    nixl_child = SimpleNamespace(prefix_replay_alignment=2)
+    lmcache_wo_child = SimpleNamespace(_write_only=True)
+    multi = SimpleNamespace(sub_connectors=[nixl_child, lmcache_wo_child])
+    ext, async_load = patch.align_prefix_replay_ext_tokens(
+        _scheduler(connector=multi),
+        _request(do_remote_prefill=True, transfer_id="tx-1"),
+        130,
+        True,
+        0,
+    )
+    assert (ext, async_load) == (130, True)
+
+
 def test_block_alignment_without_connector_validation():
     cases = [
         _scheduler(connector=SimpleNamespace()),

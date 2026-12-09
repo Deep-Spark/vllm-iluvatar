@@ -13,6 +13,9 @@ The patch_custom_ops.py patch layer splats these into vllm._custom_ops.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 
 import ixformer.inference.functions as ixf_ops  # type: ignore[import]
 import torch
@@ -483,6 +486,27 @@ def vocab_parallel_embedding(
     return out
 
 
+_fused_padding = ContextVar("ilu_fused_topk_padding", default=False)
+
+
+@contextmanager
+def fused_topk_padding():
+    token = _fused_padding.set(True)
+    try:
+        yield
+    finally:
+        _fused_padding.reset(token)
+
+
+@lru_cache(maxsize=1)
+def _topk_padding_mask_available():
+    try:
+        from ixformer.inference.functions.router import topk_hash_softplus_sqrt_mask_available
+    except ImportError:
+        return False
+    return topk_hash_softplus_sqrt_mask_available()
+
+
 def topk_hash_softplus_sqrt(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -538,7 +562,18 @@ def topk_hash_softplus_sqrt(
     if hash_indices_table is not None and hash_indices_table.dtype != torch.int32:
         hash_indices_table = hash_indices_table.to(dtype=torch.int32)
 
-    ixf_ops.topk_hash_softplus_sqrt(
+    fused_mask = (
+        _fused_padding.get()
+        and is_padding is not None
+        and is_padding.is_cuda
+        and is_padding.device == gating_output.device
+        and is_padding.dtype == torch.bool
+        and is_padding.is_contiguous()
+        and is_padding.ndim == 1
+        and is_padding.numel() >= gating_output.shape[0]
+        and _topk_padding_mask_available()
+    )
+    ixf_kwargs = dict(
         topk_weights=topk_weights,
         topk_indices=topk_indices,
         token_expert_indices=token_expert_indices,
@@ -553,7 +588,11 @@ def topk_hash_softplus_sqrt(
         bias_vl=bias_vl if image_sentinel_lo > 0 else None,
         image_sentinel_lo=image_sentinel_lo if bias_vl is not None else 0,
     )
-    _mask_topk_padding(topk_weights, topk_indices, is_padding)
+    if fused_mask:
+        ixf_kwargs["is_padding"] = is_padding
+    ixf_ops.topk_hash_softplus_sqrt(**ixf_kwargs)
+    if not fused_mask:
+        _mask_topk_padding(topk_weights, topk_indices, is_padding)
     if topk_indices is not orig_topk_indices:
         orig_topk_indices.copy_(topk_indices)
     if token_expert_indices is not orig_token_expert_indices:

@@ -367,7 +367,12 @@ class IluWorker(Worker):
                 self.prefix_state.start()
             from vllm_iluvatar.ilu_util.sdc import register_worker_device
 
-            self._sdc_registration = register_worker_device(self.device, physical_gpu)
+            registration = register_worker_device(self.device, physical_gpu)
+            if registration is not None:
+                previous_registration = getattr(self, "_sdc_registration", None)
+                self._sdc_registration = registration
+                if previous_registration is not None:
+                    previous_registration.unregister()
             return result
         except Exception:
             monitor.free()
@@ -428,7 +433,7 @@ class IluWorker(Worker):
             parent_shutdown_complete = True
             registration = getattr(self, "_sdc_registration", None)
             if registration is not None:
-                registration.unlink(missing_ok=True)
+                registration.unregister()
                 self._sdc_registration = None
         finally:
             # Any parent error may precede transport drain, including a failure

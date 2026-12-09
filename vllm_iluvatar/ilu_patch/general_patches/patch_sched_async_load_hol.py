@@ -138,7 +138,7 @@ def has_finished_inflight_load(scheduler: Any) -> bool:
 
     done = scheduler.finished_recving_kv_req_ids
     return any(
-        req.status == RequestStatus.WAITING
+        req.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
         or (
             req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             and req.request_id in done

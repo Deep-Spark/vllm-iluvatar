@@ -468,7 +468,7 @@ class NixlConnectorScheduler:
         self._ownership_states.pop(req_id, None)
 
     @staticmethod
-    def _request_generation(req_id: ReqId, params: dict[str, Any]) -> str:
+    def _expected_request_generation(req_id: ReqId, params: dict[str, Any]) -> str:
         if generation := params.get("_opt_nixl_generation"):
             return str(generation)
         identity = str(
@@ -476,12 +476,59 @@ class NixlConnectorScheduler:
             or params.get("remote_request_id")
             or req_id
         )
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    @classmethod
+    def _request_generation(cls, req_id: ReqId, params: dict[str, Any]) -> str:
+        if generation := params.get("_opt_nixl_generation"):
+            return str(generation)
         # Router request IDs contain host:port pairs. Keep the generation
         # delimiter-safe for the native notification wire while preserving
         # the request ID's UUID-level uniqueness on both P and D.
-        generation = hashlib.sha256(identity.encode()).hexdigest()
+        generation = cls._expected_request_generation(req_id, params)
         params["_opt_nixl_generation"] = generation
         return generation
+
+    def consumer_remote_engine_id(self, request: "Request") -> str | None:
+        """Return target Decode DP engine_id for an overlap PD request on P."""
+        if self.is_consumer:
+            return None
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict):
+            return None
+        if "do_remote_decode" not in params:
+            return None
+        remote_id = params.get("remote_engine_id")
+        if not remote_id:
+            return None
+        return str(remote_id)
+
+    def has_consumer_destination(self, request: "Request") -> bool:
+        """Whether the target Decode DP engine has already allocated & sent block_ids."""
+        if self.is_consumer:
+            return True
+        remote_id = self.consumer_remote_engine_id(request)
+        if remote_id is None:
+            return True
+        req_id = request.request_id
+        if self._ownership_states.get(req_id) is not RequestOwnershipState.ACCEPTED:
+            return False
+        params = getattr(request, "kv_transfer_params", None)
+        current_gen = self._ownership_generations.get(req_id)
+        if isinstance(params, dict) and current_gen is not None:
+            if current_gen != self._expected_request_generation(req_id, params):
+                return False
+        return True
+
+    def unjoined_inflight_send_count(self) -> int:
+        """Count completed prefills holding producer HBM while awaiting Decode block_ids."""
+        if self.is_consumer:
+            return 0
+        return sum(
+            1
+            for rid in self._pending_worker_sends
+            if self._ownership_states.get(rid) is not RequestOwnershipState.ACCEPTED
+        )
 
     def _queue_peer_command(
         self, remote_engine_id: str, command: tuple[str, Any]

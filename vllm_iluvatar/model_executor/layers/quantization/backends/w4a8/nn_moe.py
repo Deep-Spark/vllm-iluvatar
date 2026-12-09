@@ -303,10 +303,26 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         quantized = x
         if not fuse_quant and input_scale is None:
             quantized, input_scale = ixfops.scaled_int8_quant(x)
+        alloc_rows = rows
+        if (
+            layer.expert_map is not None
+            and rows > 32768
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            alloc_rows = int(valid_rows.item())
+            if alloc_rows == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.to(dtype)
+                return torch.zeros(
+                    (x.shape[0], self.gemm2_info.get_n()),
+                    dtype=dtype,
+                    device=x.device,
+                )
+
         act = torch.empty(
-            (rows, self.gemm1_info.pad_k), dtype=torch.int8, device=x.device
+            (alloc_rows, self.gemm1_info.pad_k), dtype=torch.int8, device=x.device
         )
-        a_scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
+        a_scale = torch.empty((alloc_rows,), dtype=torch.float32, device=x.device)
         if fuse_quant:
             ixfops.moe_expand_input_ep_dynamic_scaled_int8(
                 x, src_to_dst, act, a_scale, topk=layer.top_k
@@ -315,7 +331,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             ixfops.moe_expand_input_ep(
                 hidden_states=quantized,
                 src_to_expert_row=src_to_dst,
-                expand_tokens=rows,
+                expand_tokens=alloc_rows,
                 topk=layer.top_k,
                 output=act,
                 output_scale=a_scale,
@@ -329,7 +345,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             layer.w13_weight,
             layer.w13_weight_scale,
             group_layout,
-            rows,
+            alloc_rows,
             dtype,
         )
         act, a_scale = self._activation_and_quant(
@@ -347,17 +363,17 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             layer.w2_weight,
             layer.w2_weight_scale,
             group_layout,
-            rows,
+            alloc_rows,
             dtype,
         )
         out = unpad_tensor(out, self.gemm2_info.get_n(), contiguous=False)
         return ixfops.moe_output_reduce_sum_ep(
             input=out,
             token_row_offsets=row_offsets,
-            weights=weights_packed,
+            weights=weights_packed[:alloc_rows],
             scaling_factor=_get_ilu_output_scale(layer),
             extra_residual=shared_experts_input,
-            packed_to_expert_row=packed_to_expert_row,
+            packed_to_expert_row=packed_to_expert_row[:alloc_rows],
         )
 
     def _group_gemm(
@@ -394,3 +410,35 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             output=output,
             backend="ixmm",
         )
+
+
+def make_w4a8_nn_method(
+    layer: RoutedExperts, *, pack_version: int = 1
+) -> IluW4A8NNMoEMethod:
+    """Build the ivcore30 W4A8 NN routed-expert method for mixed FP8 checkpoints."""
+    from compressed_tensors.quantization import (
+        QuantizationArgs,
+        QuantizationStrategy,
+        QuantizationType,
+    )
+
+    weight_quant = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        dynamic=False,
+    )
+    input_quant = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.TOKEN,
+        symmetric=True,
+        dynamic=True,
+    )
+    return IluW4A8NNMoEMethod(
+        weight_quant,
+        input_quant,
+        layer.moe_config,
+        ilu_params={"gemm_format": "NN", "pack_version": pack_version},
+    )

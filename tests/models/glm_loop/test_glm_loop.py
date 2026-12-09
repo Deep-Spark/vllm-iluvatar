@@ -604,7 +604,11 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
         query_start_loc=torch.tensor([0, 1]),
         seq_lens=torch.tensor([3]),
     )
-    monkeypatch.setattr(window, "_insert", lambda *args: None)
+    monkeypatch.setattr(
+        window,
+        "_insert_and_pack_local",
+        lambda q_nope, q_pe, raw_c, pe, md_, step_, **kw: (None, None, q_pe),
+    )
 
     def paged_indices(
         req_ids, table, logical, *, BLOCK_SIZE, BLOCK_STRIDE_ROWS, **kwargs
@@ -615,7 +619,7 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
 
     calls = []
 
-    def attend(q, rows, ids, lengths, scale, *, return_lse):
+    def attend(q, rows, ids, lengths, scale, *, return_lse, q_scale=None, kv_scale=None):
         calls.append(rows[ids[0, : lengths[0]], 0].tolist())
         return q.new_zeros((*q.shape[:2], config.kv_lora_rank)), q.new_zeros(
             (q.size(1), q.size(0))
@@ -626,10 +630,11 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
     )
     monkeypatch.setattr(attention, "_attend_ixattn", attend)
     step = attention.GlmLoopAttentionStep(None)
-    q = torch.zeros(1, 16, width)
-    window._forward_cuda(q, None, None, md, {"source": md}, step)
+    q_nope = torch.zeros(1, 16, config.kv_lora_rank)
+    q_pe = torch.zeros(1, 16, config.qk_rope_head_dim)
+    window._forward_cuda(q_nope, q_pe, None, None, md, {"source": md}, step)
     assert calls == [[0, 12 * width], [8 * width, width]]
-    assert set(step.indices[id(buffer)]) == {(id(md), 6)}
+    assert set(step.indices[id(buffer)]) == {(id(md), 6, 1)}
     assert set(step.window_indices) == {(id(md), 4)}
 
 
@@ -709,3 +714,131 @@ def test_nn_expert_checkpoint_loads_target_and_mtp(tiny_engine_config, monkeypat
             assert param.shape == dims
             for tensor, value in zip(param.chunk(len(expected), dim=-1), expected):
                 assert tensor.eq(value).all()
+
+
+def test_mixed_fp8_dense_and_w4a8_nn_experts(
+    registration, tiny_engine_config, monkeypatch
+):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import (
+        IluFp8LinearMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import nn_moe
+    from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
+        IluFp8Config,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setattr(nn_moe.registry, "available_backends", lambda op: ["ixmm"])
+    runtime = tiny_engine_config
+    draft_config = runtime.speculative_config.draft_model_config.hf_text_config
+    for config in (runtime.model_config.hf_text_config, draft_config):
+        config.hidden_size = 256
+        config.intermediate_size = 256
+        config.moe_intermediate_size = 256
+        config.q_lora_rank = 128
+        config.kv_lora_rank = 128
+        config.qk_nope_head_dim = 64
+        config.qk_rope_head_dim = 64
+        config.v_head_dim = 64
+        config.num_attention_heads = 4
+        config.index_n_heads = 2
+        config.index_head_dim = 128
+    # Coda physical layer 3 lives at logical slot 5 (2 prelude/cycle + 2 loop*2 + 1 coda).
+    draft_config.loop_coda_layers += 78 - draft_config.num_hidden_layers
+    draft_config.num_hidden_layers = 78
+
+    mixed_qc = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "weight_block_size": [128, 128],
+        "store_dtype": "w4a8_nn",
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.1.self_attn.indexer.weights_proj",
+            "model.language_model.layers.3.self_attn.indexer.weights_proj",
+            "model.language_model.layers.78.self_attn.indexer.weights_proj",
+            "model.language_model.layers.78.eh_proj",
+            "visual",
+        ],
+    }
+    runtime.quant_config = IluFp8Config.from_config(mixed_qc)
+    with set_default_torch_dtype(torch.bfloat16):
+        target = GlmLoopForConditionalGeneration(vllm_config=runtime)
+        draft = GlmLoopMTPModel(vllm_config=runtime, prefix="draft")
+
+    text = target.language_model
+    # Layer 0 (dense prelude)
+    l0 = text.model.layers[0]
+    assert isinstance(l0.self_attn.fused_qkv_a_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.q_b_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.kv_b_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.o_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.indexer.wq_b.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.indexer.wk.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod)
+    assert isinstance(l0.mlp.gate_up_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l0.mlp.down_proj.quant_method, IluFp8LinearMethod)
+
+    # Layer 1 (MoE Cycle 0) & Layer 5 (Coda physical 3)
+    l1 = text.model.layers[1]
+    assert isinstance(l1.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod)
+    assert isinstance(l1.mlp.shared_experts.gate_up_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(l1.mlp.shared_experts.down_proj.quant_method, IluFp8LinearMethod)
+    l_coda = text.model.layers[5]
+    if l_coda.self_attn.indexer is not None:
+        assert isinstance(
+            l_coda.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+        )
+
+    # MTP layer 78
+    draft_l = draft.model.layers["78"]
+    assert isinstance(draft_l.eh_proj.quant_method, UnquantizedLinearMethod)
+    assert isinstance(draft_l.self_attn.fused_qkv_a_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(
+        draft_l.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+    )
+    assert isinstance(
+        draft_l.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod
+    )
+
+    # Verify loading fused_qkv_a_proj block-FP8 weights + weight_scale_inv + kv_b_proj absorb
+    fp8_weights = {
+        "model.language_model.layers.0.self_attn.q_a_proj.weight": torch.zeros(
+            (128, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.q_a_proj.weight_scale_inv": torch.full(
+            (1, 2), 0.25, dtype=torch.float32
+        ),
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": torch.zeros(
+            (192, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale_inv": torch.full(
+            (2, 2), 0.5, dtype=torch.float32
+        ),
+        "model.language_model.layers.0.self_attn.kv_b_proj.weight": torch.ones(
+            (512, 128), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.kv_b_proj.weight_scale_inv": torch.full(
+            (4, 1), 0.125, dtype=torch.float32
+        ),
+    }
+    loaded = target.load_weights(fp8_weights.items())
+    assert "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight" in loaded
+    assert "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight_scale_inv" in loaded
+    assert l0.self_attn.fused_qkv_a_proj.weight_scale_inv.shape == (3, 2)
+    assert torch.allclose(
+        l0.self_attn.fused_qkv_a_proj.weight_scale_inv[0], torch.full((2,), 0.25)
+    )
+    assert torch.allclose(
+        l0.self_attn.fused_qkv_a_proj.weight_scale_inv[1:], torch.full((2, 2), 0.5)
+    )
+    l0.self_attn.prepare_absorbed_weights()
+    assert hasattr(l0.self_attn.kv_b_proj, "W_UK_T")
+    assert not hasattr(l0.self_attn.kv_b_proj, "weight")
+    assert not hasattr(l0.self_attn.kv_b_proj, "weight_scale_inv")

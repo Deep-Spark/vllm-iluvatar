@@ -178,6 +178,10 @@ class IluDeepseekV32IndexerBackend(AttentionBackend):
     def supports_pcp(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_dcp(cls) -> bool:
+        return True
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V32_INDEXER"
@@ -331,6 +335,9 @@ class IluDeepseekV32IndexerMetadata:
     max_query_len: int = None
     positions: torch.Tensor | None = None
     pcp_world_size: int = 1
+    dcp_world_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
     block_table: torch.Tensor | None = None
     token_to_req_indices: torch.Tensor | None = None
     query_start_loc: torch.Tensor = None
@@ -454,11 +461,33 @@ def _prefill_context_lower_bound(
 
 
 # TODO (zyongye) optimize this, this is now vibe coded
+def _dcp_local_lengths(
+    lengths: torch.Tensor,
+    dcp_world_size: int,
+    dcp_rank: int,
+    cp_interleave: int = 1,
+) -> torch.Tensor:
+    """Map global token counts to the number of tokens owned by ``dcp_rank``."""
+    if dcp_world_size <= 1:
+        return lengths
+    if cp_interleave == 1:
+        return (
+            (lengths + (dcp_world_size - 1 - dcp_rank)) // dcp_world_size
+        ).clamp_min(0)
+    group = dcp_world_size * cp_interleave
+    full = (lengths // group) * cp_interleave
+    rem = (lengths % group) - dcp_rank * cp_interleave
+    return (full + rem.clamp(min=0, max=cp_interleave)).clamp_min(0)
+
+
 def kv_spans_from_batches(
     start_seq_loc: torch.Tensor,
     seq_len_per_batch: torch.Tensor,
     device: torch.device,
     compress_ratio: int = 1,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    cp_interleave: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Args:
@@ -507,6 +536,8 @@ def kv_spans_from_batches(
     # Compressed seq_len per batch — what dsa_indexer_mqa_logits_with_kvcache
     # sees in cu_seqlens_kv / kv_cache.shape[1] domain.
     L_comp = L_uncomp // compress_ratio if compress_ratio > 1 else L_uncomp
+    if dcp_world_size > 1:
+        L_comp = _dcp_local_lengths(L_comp, dcp_world_size, dcp_rank, cp_interleave)
 
     # KV start offsets per batch in the concatenated *compressed* KV cache.
     kv_starts_per_batch = torch.cumsum(L_comp, dim=0) - L_comp  # [B]
@@ -528,6 +559,10 @@ def kv_spans_from_batches(
         local_pos = (L_uncomp_expand - m_expand + pos_within) // compress_ratio
     else:
         local_pos = L_uncomp_expand - m_expand + pos_within
+    if dcp_world_size > 1:
+        local_pos = _dcp_local_lengths(
+            local_pos, dcp_world_size, dcp_rank, cp_interleave
+        )
     end_location = start_tensor + local_pos  # exclusive end
 
     # Pin before uploading: a plain ``.to(device)`` from pageable memory is a
@@ -546,6 +581,9 @@ def kv_spans_from_batches_device(
     token_arange_p1: torch.Tensor,
     num_tokens: int,
     compress_ratio: int = 1,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    cp_interleave: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Device-side ``kv_spans_from_batches`` for the decode path.
 
@@ -586,6 +624,10 @@ def kv_spans_from_batches_device(
     seq_lens_comp = (
         seq_len_per_batch // compress_ratio if compress_ratio > 1 else seq_len_per_batch
     )
+    if dcp_world_size > 1:
+        seq_lens_comp = _dcp_local_lengths(
+            seq_lens_comp, dcp_world_size, dcp_rank, cp_interleave
+        )
     kv_starts_per_batch = torch.cumsum(seq_lens_comp, dim=0, dtype=torch.int32)
     kv_starts_per_batch -= seq_lens_comp
 
@@ -599,6 +641,10 @@ def kv_spans_from_batches_device(
     local_pos = (seq_len_per_batch - q_end)[batch_id] + positions
     if compress_ratio > 1:
         local_pos //= compress_ratio
+    if dcp_world_size > 1:
+        local_pos = _dcp_local_lengths(
+            local_pos, dcp_world_size, dcp_rank, cp_interleave
+        ).to(torch.int32)
 
     return start_tensor, start_tensor + local_pos
 
@@ -639,6 +685,23 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.pcp_world_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
         )
+        self.cp_kv_cache_interleave_size = (
+            self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        )
+        dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
+        if dcp_size > 1 and getattr(self.kv_cache_spec, "dcp_sharded", True):
+            from vllm.distributed.parallel_state import get_dcp_group
+
+            try:
+                dcp_group = get_dcp_group()
+                self.dcp_world_size = dcp_group.world_size
+                self.dcp_rank = dcp_group.rank_in_group
+            except AssertionError:
+                self.dcp_world_size = 1
+                self.dcp_rank = 0
+        else:
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
         scheduler_config = self.vllm_config.scheduler_config
         # NOTE(Chen):an estimated max size of flattened_kv. Need to double check.
         self.max_prefill_buffer_size = get_max_prefill_buffer_size(self.vllm_config)
@@ -660,9 +723,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
             assert isinstance(self.kv_cache_spec.tokens_per_state, int)
             self.compress_ratio = self.kv_cache_spec.tokens_per_state
-        if self.pcp_world_size > 1 and self.compress_ratio != 1:
+        if (self.pcp_world_size > 1 or self.dcp_world_size > 1) and self.compress_ratio != 1:
             raise NotImplementedError(
-                "Iluvatar PCP requires an uncompressed indexer cache"
+                "Iluvatar PCP/DCP requires an uncompressed indexer cache"
             )
         self._fused_glm5next_decode_metadata = (
             self.device.type == "cuda"
@@ -674,9 +737,11 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             in ("glm5_next", "glm5_next_text", "glm5next")
             and self.compress_ratio == 4
+            and self.dcp_world_size == 1
         )
-        self.max_decode_context_len = get_max_decode_context_len(
-            self.vllm_config, self.compress_ratio
+        self.max_decode_context_len = cdiv(
+            get_max_decode_context_len(self.vllm_config, self.compress_ratio),
+            self.dcp_world_size,
         )
 
         # Pre-allocate compressed slot_mapping buffer for CUDA graph address
@@ -864,6 +929,13 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_cpu_chunk_comp = seq_lens_cpu[req_slice] // compress_ratio
         else:
             seq_lens_cpu_chunk_comp = seq_lens_cpu[req_slice]
+        if self.dcp_world_size > 1:
+            seq_lens_cpu_chunk_comp = _dcp_local_lengths(
+                seq_lens_cpu_chunk_comp,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            )
 
         prefill_query_start_loc = (
             query_start_loc_cpu[req_slice.start : req_slice.stop + 1]
@@ -874,6 +946,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_cpu[req_slice],
             self.device,
             compress_ratio=compress_ratio,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_interleave=self.cp_kv_cache_interleave_size,
         )
         token_start = query_start_loc_cpu[req_slice.start].item()
         total_seq_lens = seq_lens_cpu_chunk_comp.sum()
@@ -938,7 +1013,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Avoid extra CPU work for the large-M path or short contexts. These
         # are prefill-only exact lengths, not optimistic decode upper bounds.
         if (
-            max_context_len >= 8192
+            self.dcp_world_size == 1
+            and max_context_len >= 8192
             and max_q_len > 8
             and sub_m == num_reqs * max_q_len
             and cdiv(max_q_len, 8) * num_reqs <= 10
@@ -1165,7 +1241,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # spec-decode proposer invalidates every draft step, so it would cost a
         # blocking D2H per step.
         use_cuda_spans = (
-            self.compress_ratio in (1, 2)
+            self.dcp_world_size == 1
+            and self.compress_ratio in (1, 2)
             and 1 <= num_decodes <= 8
             and 1 <= num_decode_tokens <= 64
             and not requires_padding
@@ -1193,6 +1270,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 self.decode_token_arange_p1_buffer,
                 num_real_decode_tokens,
                 compress_ratio=self.compress_ratio,
+                dcp_world_size=self.dcp_world_size,
+                dcp_rank=self.dcp_rank,
+                cp_interleave=self.cp_kv_cache_interleave_size,
             )
             assert cu_seqlen_ks_tmp.shape[0] == num_real_decode_tokens
             self.cu_seqlen_ks_buffer[:num_real_decode_tokens] = cu_seqlen_ks_tmp
@@ -1215,7 +1295,16 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # K-cache itself live in the **compressed** domain when the indexer
         # cache uses compression (V4: compress_ratio == 4), while vLLM tracks
         # the token domain.
-        if self.compress_ratio > 1:
+        if self.dcp_world_size > 1:
+            local_decode = _dcp_local_lengths(
+                common_attn_metadata.seq_lens[:num_decodes],
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            ).to(torch.int32)
+            self.decode_compressed_seq_lens_buffer[:num_decodes].copy_(local_decode)
+            decode_seq_lens = self.decode_compressed_seq_lens_buffer[:num_decodes]
+        elif self.compress_ratio > 1:
             torch.div(
                 common_attn_metadata.seq_lens[:num_decodes],
                 self.compress_ratio,
@@ -1459,13 +1548,21 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             # Logits width is compressed-domain for V4; budget M*N with
             # uncompressed N over-splits and inflates kernel launch count.
+            # Under DCP, budget with rank-invariant ceil(N / dcp_world_size)
+            # so every DCP rank produces the exact same chunk schedule for
+            # collective top-k merge.
             compressed_seq_lens_cpu = (
                 seq_lens_cpu // self.compress_ratio
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
+            chunk_budget_seq_lens_cpu = compressed_seq_lens_cpu[num_decodes:]
+            if self.dcp_world_size > 1:
+                chunk_budget_seq_lens_cpu = (
+                    chunk_budget_seq_lens_cpu + self.dcp_world_size - 1
+                ) // self.dcp_world_size
             chunk_specs = split_indexer_prefill_chunks(
-                compressed_seq_lens_cpu[num_decodes:],
+                chunk_budget_seq_lens_cpu,
                 prefill_query_lens_cpu,
                 self.max_prefill_buffer_size,
                 max_logits_bytes,
@@ -1569,6 +1666,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill=prefill_metadata,
             decode=decode_metadata,
             pcp_world_size=self.pcp_world_size,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
 
         return attn_metadata
@@ -1602,6 +1702,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             max_context_len = self.vllm_config.model_config.max_model_len
             if self.compress_ratio > 1:
                 max_context_len = max_context_len // self.compress_ratio
+            if self.dcp_world_size > 1:
+                max_context_len = cdiv(max_context_len, self.dcp_world_size)
             attn_metadata.decode.max_context_len = max_context_len
             attn_metadata.decode.max_kv_len = max_context_len
         return attn_metadata
@@ -1617,6 +1719,10 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 class IluDeepseekV4IndexerBackend(IluDeepseekV32IndexerBackend):
     @classmethod
     def supports_pcp(cls) -> bool:
+        return False
+
+    @classmethod
+    def supports_dcp(cls) -> bool:
         return False
 
     @staticmethod

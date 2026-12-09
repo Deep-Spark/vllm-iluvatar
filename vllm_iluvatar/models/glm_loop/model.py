@@ -28,6 +28,7 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsMRoP
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     set_max_num_seqs_from_config,
 )
@@ -39,22 +40,35 @@ from .attention import (
     GlmLoopRotaryEmbedding,
     unquantized_linear,
 )
+from .kernels import GlmLoopStepProfiler, enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
 
 
 class GlmLoopMLP(nn.Module):
-    def __init__(self, hidden_size, intermediate_size, *, reduce_results: bool = True):
+    def __init__(
+        self,
+        hidden_size,
+        intermediate_size,
+        *,
+        reduce_results: bool = True,
+        quant_config=None,
+        prefix: str = "",
+    ):
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size, intermediate_size],
             bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj" if prefix else "",
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
             bias=False,
             reduce_results=reduce_results,
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj" if prefix else "",
         )
         self.act_fn = SiluAndMul()
 
@@ -69,8 +83,9 @@ class GlmLoopMLP(nn.Module):
 
 
 class GlmLoopMoE(nn.Module):
-    def __init__(self, vllm_config, config, prefix):
+    def __init__(self, vllm_config, config, prefix, *, quant_prefix=None):
         super().__init__()
+        qprefix = quant_prefix or prefix
         self.gate = GateLinear(
             config.hidden_size,
             config.n_routed_experts,
@@ -86,6 +101,8 @@ class GlmLoopMoE(nn.Module):
                 config.hidden_size,
                 config.moe_intermediate_size * config.n_shared_experts,
                 reduce_results=False,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{qprefix}.shared_experts",
             )
             if config.n_shared_experts
             else None
@@ -100,7 +117,7 @@ class GlmLoopMoE(nn.Module):
             num_expert_group=config.n_group,
             topk_group=config.topk_group,
             quant_config=vllm_config.quant_config,
-            prefix=f"{prefix}.experts",
+            prefix=f"{qprefix}.experts",
             scoring_func=config.scoring_func,
             routed_scaling_factor=config.routed_scaling_factor,
             e_score_correction_bias=self.gate.e_score_correction_bias,
@@ -141,14 +158,26 @@ class GlmLoopMoE(nn.Module):
 
 
 class GlmLoopDecoderLayer(nn.Module):
-    def __init__(self, vllm_config, config, prefix, buffer, *, full_indexer, physical):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        prefix,
+        buffer,
+        *,
+        full_indexer,
+        physical,
+        quant_prefix=None,
+    ):
         super().__init__()
+        qprefix = quant_prefix or prefix
         self.self_attn = GlmLoopAttention(
             vllm_config,
             config,
             f"{prefix}.self_attn",
             buffer,
             full_indexer=full_indexer,
+            quant_prefix=f"{qprefix}.self_attn",
         )
         self.input_layernorm = GlmLoopRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -156,21 +185,46 @@ class GlmLoopDecoderLayer(nn.Module):
         self.post_attention_layernorm = GlmLoopRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        self.is_moe = physical >= config.first_k_dense_replace
         self.mlp = (
-            GlmLoopMLP(config.hidden_size, config.intermediate_size)
-            if physical < config.first_k_dense_replace
-            else GlmLoopMoE(vllm_config, config, f"{prefix}.mlp")
+            GlmLoopMLP(
+                config.hidden_size,
+                config.intermediate_size,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{qprefix}.mlp",
+            )
+            if not self.is_moe
+            else GlmLoopMoE(
+                vllm_config,
+                config,
+                f"{prefix}.mlp",
+                quant_prefix=f"{qprefix}.mlp",
+            )
         )
 
     def forward(self, hidden, residual, step):
+        prof = step.profiler
+        ev = prof.start() if prof is not None else None
         if residual is None:
             residual = hidden
             hidden = self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
+        if prof is not None:
+            prof.stop("norms_and_gates", ev)
+
         hidden = self.self_attn(hidden, step)
+
+        ev2 = prof.start() if prof is not None else None
         hidden, residual = self.post_attention_layernorm(hidden, residual)
-        return self.mlp(hidden), residual
+        if prof is not None:
+            prof.stop("norms_and_gates", ev2)
+
+        ev3 = prof.start() if prof is not None else None
+        hidden = self.mlp(hidden)
+        if prof is not None:
+            prof.stop("moe_total" if self.is_moe else "mlp_dense", ev3)
+        return hidden, residual
 
 
 class GlmLoopLaterCycleDecoderLayer(GlmLoopDecoderLayer):
@@ -179,6 +233,7 @@ class GlmLoopLaterCycleDecoderLayer(GlmLoopDecoderLayer):
         self.input_layernorm = source.input_layernorm
         self.post_attention_layernorm = source.post_attention_layernorm
         self.mlp = source.mlp
+        self.is_moe = source.is_moe
         self.self_attn = GlmLoopAttention(
             vllm_config,
             config,
@@ -196,6 +251,20 @@ class GlmLoopRegionState:
 
 
 def _enter_region(hidden, residual, state, gate):
+    if hidden.is_cuda:
+        need_gate = gate is not None
+        out, cyc_out, norm_out = enter_region_fused(
+            hidden,
+            residual,
+            state.cycle_input,
+            state.beta,
+            need_gate=need_gate,
+        )
+        if need_gate:
+            state.beta = torch.sigmoid(gate(norm_out))
+            state.cycle_input = cyc_out
+        return out
+
     if residual is not None:
         hidden = hidden + residual
     if state.cycle_input is not None:
@@ -231,6 +300,9 @@ class GlmLoopModel(nn.Module):
         self.loop_damp_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
         )
+        self._profiler = (
+            GlmLoopStepProfiler() if ilu_envs.VLLM_ILU_GLM_LOOP_PROFILE else None
+        )
 
         anchors = layout.index_anchors(config.indexer_types)
         retained = set(anchors[layout.first_loop_end : layout.first_coda_slot])
@@ -256,20 +328,44 @@ class GlmLoopModel(nn.Module):
                     retained_buffers.get(anchor, common_buffer),
                     full_indexer=(slot == anchor),
                     physical=physical,
+                    quant_prefix=f"{prefix}.layers.{physical}",
                 )
             self.layers.append(layer)
+
+    def _make_step(
+        self, positions: torch.Tensor, hidden: torch.Tensor, prof: GlmLoopStepProfiler | None
+    ) -> GlmLoopAttentionStep:
+        if hidden.is_cuda:
+            cos_sin = self.rotary_emb(positions, dtype=hidden.dtype)
+            token_pos = self.rotary_emb.get_token_pos(hidden.shape[0], hidden.device)
+            return GlmLoopAttentionStep(
+                cos_sin, cos_sin=cos_sin, token_pos=token_pos, profiler=prof
+            )
+        return GlmLoopAttentionStep(self.rotary_emb(positions), profiler=prof)
 
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
     ):
+        prof = self._profiler
+        num_tokens = (
+            input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
+        )
+        if prof is not None and not prof.begin_step(num_tokens):
+            prof = None
+
+        ev_emb = prof.start() if prof is not None else None
         hidden = (
             self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         )
         residual = None
-        step = GlmLoopAttentionStep(self.rotary_emb(positions))
+        step = self._make_step(positions, hidden, prof)
+        if prof is not None:
+            prof.stop("embed_and_rope", ev_emb)
+
         state = GlmLoopRegionState()
         for slot, layer in enumerate(self.layers):
             if (region := self.layout.region_boundary_index(slot)) is not None:
+                ev_r = prof.start() if prof is not None else None
                 gate = (
                     self.loop_damp_gates[region]
                     if region < self.layout.cycles
@@ -277,12 +373,20 @@ class GlmLoopModel(nn.Module):
                 )
                 hidden = _enter_region(hidden, residual, state, gate)
                 residual = None
+                if prof is not None:
+                    prof.stop("norms_and_gates", ev_r)
             hidden, residual = layer(hidden, residual, step)
 
+        ev_end = prof.start() if prof is not None else None
         if self.layout.first_coda_slot == self.layout.effective_layers:
             hidden = _enter_region(hidden, residual, state, None)
-            return self.norm(hidden)
-        return self.norm(hidden, residual)[0]
+            out = self.norm(hidden)
+        else:
+            out = self.norm(hidden, residual)[0]
+        if prof is not None:
+            prof.stop("norms_and_gates", ev_end)
+            prof.end_step()
+        return out
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_decoder_weights(self, weights, self.config.n_routed_experts)

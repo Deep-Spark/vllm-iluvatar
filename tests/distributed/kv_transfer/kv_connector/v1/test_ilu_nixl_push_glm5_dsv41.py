@@ -3344,9 +3344,9 @@ class _ResettableTcpProxy:
 
         self._target_port = target_port
         self._stop = threading.Event()
-        self._allow_accept = threading.Event()
-        self._allow_accept.set()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._paused = False
         self._pairs: list[tuple[socket.socket, socket.socket]] = []
         self.accept_count = 0
 
@@ -3358,6 +3358,19 @@ class _ResettableTcpProxy:
         self.port = int(self._srv.getsockname()[1])
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _rst_close(sock) -> None:
+        import socket
+        import struct
+
+        linger_rst = struct.pack("ii", 1, 0)
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_rst)
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
 
     @staticmethod
     def _pipe(src, dst) -> None:
@@ -3377,15 +3390,21 @@ class _ResettableTcpProxy:
         import socket
 
         while not self._stop.is_set():
-            if not self._allow_accept.is_set():
-                time.sleep(0.05)
-                continue
+            with self._cond:
+                while self._paused and not self._stop.is_set():
+                    self._cond.wait()
+                if self._stop.is_set():
+                    break
             try:
                 client, _ = self._srv.accept()
             except TimeoutError:
                 continue
             except OSError:
                 break
+            with self._cond:
+                if self._stop.is_set() or self._paused:
+                    self._rst_close(client)
+                    continue
             try:
                 upstream = socket.create_connection(
                     ("127.0.0.1", self._target_port), timeout=2.0
@@ -3393,7 +3412,13 @@ class _ResettableTcpProxy:
             except OSError:
                 client.close()
                 continue
-            with self._lock:
+            client.settimeout(None)
+            upstream.settimeout(None)
+            with self._cond:
+                if self._stop.is_set() or self._paused:
+                    self._rst_close(client)
+                    self._rst_close(upstream)
+                    continue
                 self._pairs.append((client, upstream))
                 self.accept_count += 1
             threading.Thread(
@@ -3404,30 +3429,25 @@ class _ResettableTcpProxy:
             ).start()
 
     def reset_active(self, *, pause_reconnect: bool = False) -> None:
-        import socket
-        import struct
-
-        if pause_reconnect:
-            self._allow_accept.clear()
-        with self._lock:
+        with self._cond:
+            if pause_reconnect:
+                self._paused = True
             pairs = list(self._pairs)
             self._pairs.clear()
-        linger_rst = struct.pack("ii", 1, 0)
         for c, u in pairs:
-            for sock in (c, u):
-                with contextlib.suppress(OSError):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger_rst)
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-                with contextlib.suppress(OSError):
-                    sock.close()
+            self._rst_close(c)
+            self._rst_close(u)
 
     def resume_accept(self) -> None:
-        self._allow_accept.set()
+        with self._cond:
+            self._paused = False
+            self._cond.notify_all()
 
     def close(self) -> None:
-        self._stop.set()
-        self._allow_accept.set()
+        with self._cond:
+            self._stop.set()
+            self._paused = False
+            self._cond.notify_all()
         self.reset_active()
         with contextlib.suppress(OSError):
             self._srv.close()
@@ -3587,6 +3607,126 @@ def test_worker_ctrl_channel_recovers_after_tcp_reset_and_completes_teardown(
             ctx.destroy(linger=0)
 
         assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
+    finally:
+        proxy.close()
+        for w in workers:
+            w._ctrl_listener_stop.set()
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+        for w in workers:
+            if w._ctrl_listener_thread is not None:
+                w._ctrl_listener_thread.join(timeout=2.0)
+            if w._push_writer_thread is not None:
+                w._push_writer_thread.join(timeout=2.0)
+        stop.set()
+        listener.join(timeout=2.0)
+
+
+def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
+    """Cached teardown ACK is replayed on disconnect retry if initial REQ report drops."""
+    import socket
+
+    import msgspec
+    import zmq
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        sched_port = int(s.getsockname()[1])
+
+    dead_eid = "eng-dead-ack-drop"
+    teardown_id = 204
+
+    sched = object.__new__(IluNixlPushConnectorScheduler)
+    sched.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, tensor_parallel_size=2
+        )
+    )
+    sched._init_proxy_registration()
+    sched._teardown_timeout = 5.0
+    sched._teardown_retry_interval_s = 0.25
+    sched._proxy_meta_cache[dead_eid] = {"tp_size": 1}
+
+    ready = threading.Event()
+    stop = threading.Event()
+    encoded_data = {(0, 0): b"m0", (0, 1): b"m1"}
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=(encoded_data, ready, stop, "127.0.0.1", sched_port),
+        daemon=True,
+    )
+    listener.start()
+    assert ready.wait(timeout=2.0)
+
+    proxy = _ResettableTcpProxy(sched_port)
+    workers: list[IluNixlPushConnectorWorker] = []
+    cleaned: list[tuple[int, str]] = []
+    first_report_done = threading.Event()
+    report_calls: list[tuple[str, int, int, int, str]] = []
+    try:
+        workers.append(
+            _make_idle_ctrl_worker(
+                0, f"tcp://127.0.0.1:{sched_port}", dead_eid, cleaned
+            )
+        )
+        w1 = _make_idle_ctrl_worker(
+            1, f"tcp://127.0.0.1:{proxy.port}", dead_eid, cleaned
+        )
+        w1._teardown_report_max_attempts = 2
+        w1._teardown_report_timeout_ms = 120
+        w1._teardown_report_retry_delay_s = 0.02
+
+        orig_cleanup = w1._cleanup_remote_engine
+
+        def _cleanup_then_drop_link(eid, log_eviction=False):
+            orig_cleanup(eid, log_eviction=log_eviction)
+            # Sever the link right after cleanup finishes so the first ACK fails.
+            proxy.reset_active(pause_reconnect=True)
+
+        w1._cleanup_remote_engine = _cleanup_then_drop_link
+
+        orig_send_report = w1._send_teardown_report_req
+
+        def _spy_send_report(ctx, report):
+            orig_send_report(ctx, report)
+            report_calls.append(report)
+            first_report_done.set()
+
+        w1._send_teardown_report_req = _spy_send_report
+        workers.append(w1)
+
+        deadline = time.monotonic() + 2.0
+        while proxy.accept_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert proxy.accept_count >= 1
+        time.sleep(0.35)
+
+        ctx = zmq.Context()
+        router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
+        router_sock.setsockopt(zmq.RCVTIMEO, 5000)
+        router_sock.connect(f"tcp://127.0.0.1:{sched_port}")
+        try:
+            router_sock.send(
+                msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
+            )
+            assert first_report_done.wait(timeout=3.0)
+            assert (0, dead_eid) in cleaned
+            assert (1, dead_eid) in cleaned
+            assert w1._acked_teardown_ids.get(teardown_id) == dead_eid
+            # Initial ACK was dropped while link was paused, so teardown is still pending.
+            with pytest.raises(zmq.Again):
+                router_sock.recv(zmq.NOBLOCK)
+
+            proxy.resume_accept()
+            assert router_sock.recv() == b"teardown_complete"
+        finally:
+            router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+
+        assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
+        assert len(report_calls) >= 2
+        assert report_calls[0] == report_calls[-1]
     finally:
         proxy.close()
         for w in workers:

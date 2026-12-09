@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import queue
 import threading
@@ -339,6 +340,7 @@ class IluNixlPushConnectorWorkerMixin(
         self._handshake_future_gens: dict[str, int] = {}
         self._disconnect_inbox: queue.Queue[tuple[str, int]] = queue.Queue()
         self._acked_teardown_ids: dict[int, str] = {}
+        self._acked_teardown_reports: dict[int, tuple[str, int, int, int, str]] = {}
         self._teardown_report_outbox: queue.Queue[tuple[str, int, int, int, str]] = (
             queue.Queue()
         )
@@ -600,24 +602,31 @@ class IluNixlPushConnectorWorkerMixin(
             )
         )
         addr = self._scheduler_side_channel_addr
-        for attempt in range(5):
+        max_attempts = max(1, int(getattr(self, "_teardown_report_max_attempts", 5)))
+        timeout_ms = max(1, int(getattr(self, "_teardown_report_timeout_ms", 3000)))
+        retry_delay_s = max(
+            0.0, float(getattr(self, "_teardown_report_retry_delay_s", 0.2))
+        )
+        for attempt in range(max_attempts):
             sock = ctx.socket(zmq.REQ)
             try:
                 sock.setsockopt(zmq.LINGER, 0)
-                sock.setsockopt(zmq.SNDTIMEO, 3000)
-                sock.setsockopt(zmq.RCVTIMEO, 3000)
+                sock.setsockopt(zmq.SNDTIMEO, timeout_ms)
+                sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
                 sock.connect(addr)
                 sock.send(payload)
                 sock.recv()
                 return
             except Exception as exc:
                 logger.warning(
-                    "NIXL push teardown report retry %d/5 failed for %s: %s",
+                    "NIXL push teardown report retry %d/%d failed for %s: %s",
                     attempt + 1,
+                    max_attempts,
                     engine_id,
                     exc,
                 )
-                time.sleep(0.2 * (attempt + 1))
+                if retry_delay_s > 0.0:
+                    time.sleep(retry_delay_s * (attempt + 1))
             finally:
                 sock.close(linger=0)
         logger.error(
@@ -631,7 +640,8 @@ class IluNixlPushConnectorWorkerMixin(
         addr = self._scheduler_side_channel_addr
         worker_rank = int(getattr(self, "_worker_global_rank", 0))
         engine_id = str(getattr(self, "engine_id", "") or "")
-        routing_id = f"worker-ctrl-{engine_id[:192]}-{worker_rank}".encode()
+        engine_digest = hashlib.sha256(engine_id.encode("utf-8")).hexdigest()[:32]
+        routing_id = f"worker-ctrl-{engine_digest}-{worker_rank}".encode("ascii")
         ctx = zmq.Context()
         dealer = ctx.socket(zmq.DEALER)
         monitor: zmq.Socket | None = None
@@ -948,16 +958,30 @@ class IluNixlPushConnectorWorkerMixin(
                 len(release_now),
             )
 
-    def _remember_acked_teardown(self, engine_id: str, teardown_id: int | None) -> None:
+    def _remember_acked_teardown(
+        self,
+        engine_id: str,
+        teardown_id: int | None,
+        report: tuple[str, int, int, int, str] | None = None,
+    ) -> None:
         if not teardown_id:
             return
+        tid = int(teardown_id)
         acked = getattr(self, "_acked_teardown_ids", None)
         if not isinstance(acked, dict):
             acked = {}
             self._acked_teardown_ids = acked
-        acked[int(teardown_id)] = engine_id
+        acked[tid] = engine_id
         if len(acked) > 4096:
             acked.pop(next(iter(acked)))
+        if report is not None:
+            reports = getattr(self, "_acked_teardown_reports", None)
+            if not isinstance(reports, dict):
+                reports = {}
+                self._acked_teardown_reports = reports
+            reports[tid] = report
+            if len(reports) > 4096:
+                reports.pop(next(iter(reports)))
 
     def _report_teardown(self, session: RemoteEngineSession, status: str) -> None:
         if session.teardown_id is None:
@@ -965,18 +989,19 @@ class IluNixlPushConnectorWorkerMixin(
         if session.reported_teardown_id == session.teardown_id:
             return
         session.reported_teardown_id = session.teardown_id
-        self._remember_acked_teardown(session.engine_id, session.teardown_id)
+        report = (
+            session.engine_id,
+            session.generation,
+            session.teardown_id,
+            int(getattr(self, "_worker_global_rank", 0)),
+            status,
+        )
+        self._remember_acked_teardown(
+            session.engine_id, session.teardown_id, report=report
+        )
         outbox = getattr(self, "_teardown_report_outbox", None)
         if outbox is not None:
-            outbox.put(
-                (
-                    session.engine_id,
-                    session.generation,
-                    session.teardown_id,
-                    int(getattr(self, "_worker_global_rank", 0)),
-                    status,
-                )
-            )
+            outbox.put(report)
 
     def _finalize_closed_session(self, session: RemoteEngineSession) -> None:
         engine_id = session.engine_id
@@ -1018,10 +1043,20 @@ class IluNixlPushConnectorWorkerMixin(
             else getattr(self, "_producer_disconnect_drain_timeout", 300.0)
         )
         # Ignore stale metadata / proxy retries for an already-ACKed teardown so
-        # a reconnected ACTIVE generation is not drained again.
+        # a reconnected ACTIVE generation is not drained again, but replay the
+        # cached completion report in case the initial ACK was lost in transit.
         if teardown_id:
+            tid_int = int(teardown_id)
             acked = getattr(self, "_acked_teardown_ids", None)
-            if isinstance(acked, dict) and acked.get(int(teardown_id)) == engine_id:
+            if isinstance(acked, dict) and acked.get(tid_int) == engine_id:
+                reports = getattr(self, "_acked_teardown_reports", None)
+                cached_report = (
+                    reports.get(tid_int) if isinstance(reports, dict) else None
+                )
+                if cached_report is not None and cached_report[0] == engine_id:
+                    outbox = getattr(self, "_teardown_report_outbox", None)
+                    if outbox is not None:
+                        outbox.put(cached_report)
                 return
 
         def _transition() -> tuple[RemoteEngineSession, bool]:

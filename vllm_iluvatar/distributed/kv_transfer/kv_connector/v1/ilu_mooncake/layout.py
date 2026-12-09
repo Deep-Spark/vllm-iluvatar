@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from vllm.distributed import get_pp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
@@ -39,7 +40,6 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
 from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_GROUP_PP_OWNERS_ATTR as STORE_GROUP_PP_OWNERS_ATTR,
 )
-from vllm_iluvatar.v1.core.kv_cache_utils import MOONCAKE_PP_GROUPS_ATTR
 
 from .protocol import TailKeyBoundary
 
@@ -238,13 +238,65 @@ def _mooncake_indexer_kv_dtype(vllm_config: Any) -> str:
     return indexer_kv_dtype_for_config(vllm_config)
 
 
+def _single_spec_sig(
+    spec: KVCacheSpec,
+    vllm_config: Any,
+    tp_size: int,
+    extra_namespace: str,
+    *,
+    include_state_shapes: bool,
+) -> dict[str, Any]:
+    page_bytes = int(spec.page_size_bytes)
+    if (
+        extra_namespace
+        and tp_size > 1
+        and isinstance(spec, FullAttentionSpec)
+        and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+        and "store_format:tp_shared_mqa" not in extra_namespace
+    ):
+        model_cfg = getattr(vllm_config, "model_config", None)
+        get_total_heads = getattr(model_cfg, "get_total_num_kv_heads", None)
+        local_heads = spec.num_kv_heads
+        head_shards = tp_size
+        if callable(get_total_heads) and local_heads:
+            total_heads = int(get_total_heads())
+            if total_heads >= local_heads and total_heads % local_heads == 0:
+                head_shards = total_heads // local_heads
+        page_bytes *= head_shards
+    dtypes = getattr(spec, "dtypes", None)
+    sig = {
+        "bs": int(spec.block_size),
+        "ps": page_bytes,
+        "dt": [str(d) for d in dtypes]
+        if dtypes is not None
+        else str(getattr(spec, "dtype", "")),
+        "tps": str(getattr(spec, "tokens_per_state", 1)),
+    }
+    if include_state_shapes and isinstance(spec, MambaSpec):
+        # GLM KDA conv/tail views can change while the padded page stays fixed.
+        sig["shapes"] = spec.shapes
+    return sig
+
+
+def _json_digest(value: Any) -> bytes:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+
+
+def _gather_pp_layout_digests(digest: bytes, pp_size: int) -> list[str]:
+    local = torch.tensor(list(digest), dtype=torch.uint8, device="cpu")
+    stages = [torch.empty_like(local) for _ in range(pp_size)]
+    torch.distributed.all_gather(stages, local, group=get_pp_group().cpu_group)
+    return [bytes(stage.tolist()).hex() for stage in stages]
+
+
 def compute_store_topology_namespace(
     vllm_config: Any,
     kv_cache_config: KVCacheConfig,
     *,
     hash_block_size: int,
     extra_namespace: str = "",
-    groups: Sequence[KVCacheGroupSpec] | None = None,
 ) -> str:
     """Compute a deterministic, process-invariant topology & KV-format namespace.
 
@@ -274,48 +326,45 @@ def compute_store_topology_namespace(
         resolved = cache_cfg.get_resolved_kv_cache_layout()
         layout_name = getattr(resolved, "name", str(resolved))
 
-    group_specs_sig: list[dict[str, Any]] = []
-    for group in kv_cache_config.prefix_cacheable_groups if groups is None else groups:
-        raw_spec = group.kv_cache_spec
-        inner_spec = (
-            next(iter(raw_spec.kv_cache_specs.values()))
-            if isinstance(raw_spec, UniformTypeKVCacheSpecs) and raw_spec.kv_cache_specs
-            else raw_spec
+    # The upstream planner preserves group types even on a stage with no
+    # local members. Every rank in the PP group takes the same branch.
+    has_uniform = any(
+        isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+        for group in kv_cache_config.kv_cache_groups
+    )
+
+    def single_spec_sig(spec: KVCacheSpec) -> dict[str, Any]:
+        return _single_spec_sig(
+            spec,
+            vllm_config,
+            tp_size,
+            extra_namespace,
+            include_state_shapes=has_uniform,
         )
-        dtypes_attr = getattr(inner_spec, "dtypes", None)
-        if dtypes_attr is not None:
-            dtype_sig: Any = [str(d) for d in dtypes_attr]
-        else:
-            dtype_sig = str(getattr(inner_spec, "dtype", ""))
-        tps = getattr(inner_spec, "tokens_per_state", 1)
-        page_size_bytes = int(getattr(raw_spec, "page_size_bytes", 0))
-        if (
-            extra_namespace
-            and tp_size > 1
-            and isinstance(inner_spec, FullAttentionSpec)
-            and not isinstance(inner_spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-            and "store_format:tp_shared_mqa" not in extra_namespace
-        ):
-            model_cfg = getattr(vllm_config, "model_config", None)
-            get_total_kv_heads = getattr(model_cfg, "get_total_num_kv_heads", None)
-            local_kv_heads = getattr(inner_spec, "num_kv_heads", None)
-            if callable(get_total_kv_heads) and local_kv_heads:
-                total_kv_heads = int(get_total_kv_heads())
-                if (
-                    total_kv_heads >= local_kv_heads
-                    and total_kv_heads % local_kv_heads == 0
-                ):
-                    page_size_bytes *= total_kv_heads // local_kv_heads
-                else:
-                    page_size_bytes *= tp_size
-            else:
-                page_size_bytes *= tp_size
+
+    group_specs_sig: list[dict[str, Any]] = []
+    for group in kv_cache_config.prefix_cacheable_groups:
+        spec = group.kv_cache_spec
+        if not isinstance(spec, UniformTypeKVCacheSpecs):
+            group_specs_sig.append(single_spec_sig(spec))
+            continue
+        # Store packs members in layer_names order. On an empty stage the
+        # upstream projection retains the global spec but owns no payload.
+        members = {
+            name: json.dumps(
+                single_spec_sig(spec.kv_cache_specs[name]),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            for name in group.layer_names
+        }
+        formats = sorted(set(members.values()))
+        format_ids = {fmt: i for i, fmt in enumerate(formats)}
         group_specs_sig.append(
             {
-                "bs": int(raw_spec.block_size),
-                "ps": page_size_bytes,
-                "dt": dtype_sig,
-                "tps": str(tps),
+                "bs": int(spec.block_size),
+                "uniform_specs": formats,
+                "layers": [(name, format_ids[fmt]) for name, fmt in members.items()],
             }
         )
     pp_bounds = _resolve_pp_layer_bounds(vllm_config)
@@ -343,32 +392,18 @@ def compute_store_topology_namespace(
         "ilu": ilu_kv_factors,
         "extra": extra_namespace,
     }
-    digest = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:16]
+    # Joining the actual projections also distinguishes an extra same-spec MTP
+    # layer on the last stage. Only a SHA-256 per stage crosses the PP group
+    # once at worker startup; lookup and transfer need no communication here.
+    if pp_size > 1 and has_uniform:
+        local_digest = _json_digest(group_specs_sig)
+        stage_digests = _gather_pp_layout_digests(local_digest, pp_size)
+        if any(stage != local_digest.hex() for stage in stage_digests):
+            identity["group_specs"] = {"pp_stages": stage_digests}
+    digest = _json_digest(identity).hex()[:16]
     if extra_namespace:
         return f"{extra_namespace}@ilu_mc_v1:{digest}"
     return f"@ilu_mc_v1:{digest}"
-
-
-def compute_lookup_namespaces(
-    vllm_config: Any,
-    kv_cache_config: KVCacheConfig,
-    *,
-    hash_block_size: int,
-    extra_namespace: str = "",
-) -> tuple[str, ...]:
-    """Rebuild the namespace each PP stage used when it published its pages."""
-    return tuple(
-        compute_store_topology_namespace(
-            vllm_config,
-            kv_cache_config,
-            hash_block_size=hash_block_size,
-            extra_namespace=extra_namespace,
-            groups=groups,
-        )
-        for groups in getattr(kv_cache_config, MOONCAKE_PP_GROUPS_ATTR, ())
-    )
 
 
 def _extract_layer_id(layer_name: str) -> int | None:
@@ -456,7 +491,6 @@ class KeyMetadata:
     group_id: int = 0
     cache_prefix: str = ""
     store_namespace: str = ""
-    lookup_namespaces: tuple[str, ...] = ()
 
 
 def build_pool_key_prefix(
@@ -468,13 +502,10 @@ def build_pool_key_prefix(
     pp_rank: int | None = None,
 ) -> str:
     prefix = f"{key_metadata.cache_prefix}@" if key_metadata.cache_prefix else ""
-    namespace = key_metadata.store_namespace
-    if pp_rank is not None and key_metadata.lookup_namespaces:
-        namespace = key_metadata.lookup_namespaces[pp_rank]
     return (
         f"{prefix}"
         f"{key_metadata.model_name}"
-        f"{namespace}"
+        f"{key_metadata.store_namespace}"
         f"@tp_rank:{key_metadata.tp_rank if tp_rank is None else tp_rank}"
         f"@pcp{key_metadata.pcp_rank if pcp_rank is None else pcp_rank}"
         f"@dcp{key_metadata.dcp_rank if dcp_rank is None else dcp_rank}"

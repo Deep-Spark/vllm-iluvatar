@@ -22,7 +22,9 @@ import hashlib
 import json
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -36,7 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import BlockHash, _project_kv_cache_groups_to_worker
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -55,6 +57,9 @@ from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registration
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     IluMooncakeStoreConnector,
     IluMooncakeStoreKVEvents,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+    layout as mooncake_layout,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
     MOONCAKE_SLAB_SIZE_BYTES,
@@ -84,6 +89,9 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.protocol
     decode_lookup_response,
     encode_lookup_response,
     get_zmq_rpc_path_lookup,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.transfer_threads import (
+    _make_mooncake_group_id,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     _SKIP_LAYERS,
@@ -668,9 +676,12 @@ def test_deterministic_topology_namespace(monkeypatch) -> None:
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "2,3,3,3,3,2,3,21")
     monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
     monkeypatch.setenv("VLLM_ILU_DS41_INDEXER_KV_LAYOUT", "split")
+    monkeypatch.delenv("VLLM_ILU_V41_INDEXER_KV_DTYPE", raising=False)
     monkeypatch.setenv("VLLM_ILU_DS4_INDEXER_KV_DTYPE", "int8")
 
     ns_p1 = compute_store_topology_namespace(mk_cfg(), kv_cfg, hash_block_size=64)
+    # Existing non-Uniform objects published by the pre-fix connector.
+    assert ns_p1 == "@ilu_mc_v1:d64883d0ea9ad96c"
     assert ns_p1 == compute_store_topology_namespace(
         mk_cfg(), kv_cfg, hash_block_size=64
     )
@@ -785,15 +796,37 @@ def test_dsv41_paired_layout_and_skip_layers(fmt_name: str, groups: int) -> None
         _idx_state.release()
 
 
+def _run_with_pp_groups(monkeypatch, pp_size, pcp_size, run):
+    """Run one Gloo PP group per PCP coordinate without initializing accelerators."""
+    dist = torch.distributed
+    stores = [dist.HashStore() for _ in range(pcp_size)]
+    local = threading.local()
+    monkeypatch.setattr(
+        mooncake_layout, "get_pp_group", lambda: local.group, raising=False
+    )
+
+    def run_rank(rank):
+        pp, pcp = divmod(rank, pcp_size)
+        cpu_group = dist.ProcessGroupGloo(
+            stores[pcp], pp, pp_size, timedelta(seconds=30)
+        )
+        local.group = SimpleNamespace(cpu_group=cpu_group)
+        return run(rank)
+
+    with ThreadPoolExecutor(max_workers=pp_size * pcp_size) as pool:
+        return list(pool.map(run_rank, range(pp_size * pcp_size)))
+
+
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_lookup_matches_each_pp_publishers_projected_namespace(
     tmp_path, monkeypatch, pcp_size
 ):
     _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,2")
-    spec = MLAAttentionSpec(
+    mla = MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
     )
+    indexer = replace(mla, dtype=torch.uint8, head_size=16, tokens_per_state=4)
     stage_layers = (
         ["model.layers.0.attn"],
         ["model.layers.1.attn", "model.layers.2.attn"],
@@ -807,17 +840,25 @@ def test_lookup_matches_each_pp_publishers_projected_namespace(
         )
         for rank in range(len(coordinates))
     ]
+    for config in cfg:
+        config.kv_transfer_config.kv_connector_extra_config[
+            "enable_group_semantics"
+        ] = True
     projections = []
     for pp, _ in coordinates:
-        layers = stage_layers[pp]
-        group = UniformTypeKVCacheSpecs(
-            block_size=16, kv_cache_specs={name: spec for name in layers}
-        )
+        entries = [
+            entry
+            for name in stage_layers[pp]
+            for entry in ((name, mla), (name + ".indexer.k_cache", indexer))
+        ]
+        if pp:
+            entries.reverse()
+        group = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=dict(entries))
         projections.append(
             KVCacheConfig(
                 num_blocks=8,
                 kv_cache_tensors=[],
-                kv_cache_groups=[KVCacheGroupSpec(layers, group)],
+                kv_cache_groups=[KVCacheGroupSpec(list(group.kv_cache_specs), group)],
             )
         )
     caches = make_get_kv_cache_configs(lambda *_: projections)(
@@ -825,19 +866,30 @@ def test_lookup_matches_each_pp_publishers_projected_namespace(
     )
     workers = []
     try:
-        for rank in range(len(cfg)):
-            workers.append(
-                IluMooncakeStoreConnector(
-                    cfg[rank], KVConnectorRole.WORKER, caches[rank]
-                )
-            )
+        workers = _run_with_pp_groups(
+            monkeypatch,
+            len(stage_layers),
+            pcp_size,
+            lambda rank: IluMooncakeStoreConnector(
+                cfg[rank], KVConnectorRole.WORKER, caches[rank]
+            ),
+        )
         publishers = [c.connector_worker for c in workers]
         assert [(w.pp_rank, w.pcp_rank) for w in publishers] == coordinates
         chunk_hash = BlockHash(b"example")
         published = [w.token_dbs[0].key_for(chunk_hash) for w in publishers]
         namespaces = [key.split("@tp_rank")[0] for key in published]
-        assert namespaces[0] != namespaces[pcp_size]
+        assert len(set(namespaces)) == 1
         assert len(set(published)) == len(coordinates)
+        assert (
+            len(
+                {
+                    _make_mooncake_group_id(w.token_dbs[0].metadata, chunk_hash.hex())
+                    for w in publishers
+                }
+            )
+            == 1
+        )
         looked_up = [
             prefix + "@" + chunk_hash.hex()
             for prefix in publishers[0]._lookup_key_prefixes[0]
@@ -846,6 +898,60 @@ def test_lookup_matches_each_pp_publishers_projected_namespace(
     finally:
         for worker in workers:
             worker.shutdown()
+
+
+def test_uniform_pp_separates_incompatible_layouts(monkeypatch) -> None:
+    # Stage 0 owns MLA, stage 1 owns the indexer, and stage 2 is empty
+    # until a same-format MTP layer is added. Use the real worker projection.
+    mla = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    indexer = replace(
+        mla, head_size=16, tokens_per_state=4, dtype=torch.uint8, page_size_padded=128
+    )
+    state = MambaSpec(
+        block_size=16, shapes=((4, 8),), dtypes=(torch.float32,), page_size_padded=512
+    )
+    cfg = _make_vllm_cfg("glm", pp_size=3)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,1,1")
+
+    def run(rank):
+        def namespace(idx=indexer, kda=state, draft=False, reverse_mapping=False):
+            layers = {"mla": mla, "indexer": idx}
+            if draft:
+                layers["draft.mla"] = mla
+            order = list(layers)
+            if reverse_mapping:
+                layers = dict(reversed(layers.items()))
+            groups = [
+                KVCacheGroupSpec(
+                    order, UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layers)
+                ),
+                KVCacheGroupSpec(["kda"], kda),
+            ]
+            owned = ({"mla": mla, "kda": kda}, {"indexer": idx}, {"draft.mla": mla})[
+                rank
+            ]
+            projected = _project_kv_cache_groups_to_worker(groups, owned)
+            cache = KVCacheConfig(
+                num_blocks=8, kv_cache_tensors=[], kv_cache_groups=projected
+            )
+            return compute_store_topology_namespace(cfg, cache, hash_block_size=16)
+
+        baseline = namespace()
+        assert namespace(reverse_mapping=True) == baseline
+        return (
+            baseline,
+            namespace(idx=replace(indexer, dtype=torch.int8)),
+            namespace(idx=replace(indexer, tokens_per_state=8)),
+            namespace(idx=replace(indexer, page_size_padded=256)),
+            namespace(kda=replace(state, shapes=((8, 8),))),
+            namespace(draft=True),
+        )
+
+    stage_results = _run_with_pp_groups(monkeypatch, 3, 1, run)
+    assert stage_results[0] == stage_results[1] == stage_results[2]
+    assert len(set(stage_results[0])) == len(stage_results[0])
 
 
 def test_nonuniform_pp_owners_tp_sharding_and_mamba() -> None:

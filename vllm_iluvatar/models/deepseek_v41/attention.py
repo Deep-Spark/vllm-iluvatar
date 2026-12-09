@@ -280,7 +280,7 @@ def _replace_layer_index(prefix: str, layer_id: int) -> str:
 # failed on a dtype mismatch.
 #
 # Resolve before constructing any indexer cache, independently of main MLA.
-# ``VLLM_ILU_V41_INDEXER_KV_DTYPE``; unset stays fp8.
+# Reads ``VLLM_ILU_INDEXER_KV_DTYPE`` (via indexer_kv_dtype); unset stays fp8.
 _INDEXER_KV_DTYPE = indexer_kv_dtype()
 
 # Legacy packed pages reserve a power-of-two row width to satisfy common-page

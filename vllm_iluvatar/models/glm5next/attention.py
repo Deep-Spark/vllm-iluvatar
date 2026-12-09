@@ -62,16 +62,14 @@ def resolve_glm5next_indexer_kv_dtype(
 ) -> str:
     """GLM5Next indexer KV dtype: explicit knob, else ivcore30+FP8 → fp8, else bf16.
 
-    ``VLLM_ILU_INDEXER_KV_DTYPE`` is the GLM5Next-facing override; when set it
-    must be ``bf16`` / ``fp8`` / ``int8``. Non-GLM5Next paths that also honour
-    this knob (when set) live in ``indexer_kv_dtype()``.
+    Only the global ``VLLM_ILU_INDEXER_KV_DTYPE`` OS key counts (unset/blank →
+    ``\"\"``); V41/DS4 synonym keys do not override GLM5Next. Must be
+    ``bf16`` / ``fp8`` / ``int8`` when set. Non-GLM5Next paths use
+    ``indexer_kv_dtype()`` (merged env, default ``fp8``).
     """
-    if ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE"):
-        dtype = ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
-    elif is_ivcore30() and isinstance(quant_config, IluFp8Config):
-        dtype = "fp8"
-    else:
-        dtype = "bf16"
+    dtype = ilu_envs.indexer_kv_dtype_global_override() or (
+        "fp8" if is_ivcore30() and isinstance(quant_config, IluFp8Config) else "bf16"
+    )
     if dtype not in ("bf16", "fp8", "int8"):
         raise ValueError(
             f"VLLM_ILU_INDEXER_KV_DTYPE must be bf16, fp8, or int8, got {dtype!r}"

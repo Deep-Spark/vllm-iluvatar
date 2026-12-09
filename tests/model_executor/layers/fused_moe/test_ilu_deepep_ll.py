@@ -505,6 +505,7 @@ def test_glm_ll_shared_dispatch_overlap_env(monkeypatch, value, expected):
     from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
 
     name = "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP"
+    monkeypatch.delenv("VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", raising=False)
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:
@@ -513,15 +514,22 @@ def test_glm_ll_shared_dispatch_overlap_env(monkeypatch, value, expected):
 
 
 @pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-def test_ll_shared_dispatch_overlap_env(monkeypatch, value, expected):
-    from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS
+def test_v41_ll_shared_dispatch_overlap_feeds_glm(monkeypatch, value, expected):
+    """V41 OS key still feeds the GLM canonical reader."""
+    from vllm_iluvatar.envs import (
+        _ILU_CANONICAL_ONLY_ENV_VARS,
+        _ILU_DEPRECATED_ENV_VARS,
+    )
 
-    name = "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP"
+    glm = "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP"
+    v41 = "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP"
+    monkeypatch.delenv(glm, raising=False)
     if value is None:
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(v41, raising=False)
     else:
-        monkeypatch.setenv(name, value)
-    assert _ILU_CANONICAL_ONLY_ENV_VARS[name]() is expected
+        monkeypatch.setenv(v41, value)
+    assert _ILU_CANONICAL_ONLY_ENV_VARS[glm]() is expected
+    assert _ILU_DEPRECATED_ENV_VARS[v41]() is (False if value is None else expected)
 
 
 def test_moe_disables_ll_shared_dispatch_overlap_by_default(monkeypatch):
@@ -529,11 +537,18 @@ def test_moe_disables_ll_shared_dispatch_overlap_by_default(monkeypatch):
         _ll_shared_dispatch_overlap_enabled,
     )
 
+    monkeypatch.delenv("VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", raising=False)
     monkeypatch.delenv("VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", raising=False)
     assert _ll_shared_dispatch_overlap_enabled() is False
-    monkeypatch.setenv("VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0")
+    monkeypatch.setenv("VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0")
     assert _ll_shared_dispatch_overlap_enabled() is False
+    monkeypatch.setenv("VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "1")
+    assert _ll_shared_dispatch_overlap_enabled() is True
+    monkeypatch.setenv("VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0")
     monkeypatch.setenv("VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "1")
+    # First non-blank wins: GLM=0 outranks V41=1.
+    assert _ll_shared_dispatch_overlap_enabled() is False
+    monkeypatch.delenv("VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", raising=False)
     assert _ll_shared_dispatch_overlap_enabled() is True
 
 

@@ -84,8 +84,12 @@ logger = init_logger(f"vllm.{__name__}")
 
 
 def _ll_shared_dispatch_overlap_enabled() -> bool:
-    """Decode NVSM/LL: overlap shared MLP on the auxiliary stream. Default off."""
-    return ilu_envs.VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP
+    """Decode NVSM/LL: overlap shared MLP on the auxiliary stream. Default off.
+
+    Shared with GLM via ``VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`` (V41 OS
+    name still feeds through the envs synonym).
+    """
+    return ilu_envs.VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP
 
 
 def _allreduce_mhc_post_supported(config, tp_size: int) -> bool:

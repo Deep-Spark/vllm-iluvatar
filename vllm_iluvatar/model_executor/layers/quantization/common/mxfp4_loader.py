@@ -5,6 +5,7 @@ This module owns source interpretation, TP slicing and bounded load-time staging
 Expert compute sees only MoEWeights and never imports these loaders.
 """
 
+import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -29,6 +30,7 @@ class Mxfp4LoadSpec:
     w2_k_padded: int | None = None
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
+    quant_method: str = "legacy"
 
     @property
     def source_intermediate(self):
@@ -211,6 +213,11 @@ class Mxfp4ToW4A8Loader(Mxfp4WeightLoader):
             target,
             target_scale,
             weight_format=self.weight_format,
+            **(
+                {"quant_method": self.load_spec.quant_method}
+                if self.load_spec.quant_method != "legacy"
+                else {}
+            ),
             backend="ixformer_native",
         )
 
@@ -246,6 +253,31 @@ class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
         from ixformer.inference import functions as ops
 
         ops.pack_mxfp4_for_ixmm(weight, scale, target, target_scale)
+
+
+def validate_mxfp4_quant_method(weight_spec, quant_method):
+    if quant_method != "legacy" and weight_spec.format_id != "ixinfer_w4a8_nn_v2":
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={quant_method!r} requires ixinfer_w4a8_nn_v2, "
+            f"got {weight_spec.format_id}"
+        )
+
+
+def _require_quant_method_converter():
+    converter = _native_converter("mxfp4_to_w4a8")
+    try:
+        parameter = inspect.signature(converter).parameters.get("quant_method")
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is None or parameter.kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        raise RuntimeError(
+            "MXFP4 non-legacy quantization requires an ixformer "
+            "mxfp4_to_w4a8 converter with a quant_method keyword; "
+            "upgrade ixformer before loading weights"
+        )
 
 
 def make_mxfp4_loader(weight_spec, load_spec):
@@ -292,6 +324,9 @@ def make_mxfp4_loader(weight_spec, load_spec):
     entry = contracts.get(weight_spec.format_id)
     if entry is None or entry[1] != weight_spec:
         raise ValueError(f"No MXFP4 loader for weight contract {weight_spec}")
+    validate_mxfp4_quant_method(weight_spec, load_spec.quant_method)
+    if load_spec.quant_method != "legacy":
+        _require_quant_method_converter()
     converter, _ = entry
     if isinstance(converter, str):
         return Mxfp4ToW4A8Loader(weight_spec, load_spec, converter)

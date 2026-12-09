@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import sys
 from typing import Any
 
 import torch
@@ -14,6 +16,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.config.ilu_compute import moe_compute_options
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
@@ -175,45 +178,37 @@ class IluFp8Config(Fp8Config):
         if (
             isinstance(layer, RoutedExperts)
             and self.is_checkpoint_fp8_serialized
-            and self.store_dtype == "mxfp4"
             and not self._is_layer_skipped(prefix)
         ):
-            from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
-                make_mxfp4_method,
-            )
+            if self.store_dtype == "mxfp4":
+                from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+                    make_mxfp4_method,
+                )
 
-            return make_mxfp4_method(layer), "quantized"
+                return make_mxfp4_method(layer), "quantized"
 
-        if (
-            isinstance(layer, RoutedExperts)
-            and self.is_checkpoint_fp8_serialized
-            and self.store_dtype == "w4a8_nn"
-            and not self._is_layer_skipped(prefix)
-        ):
-            from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
-                make_w4a8_nn_method,
-            )
+            if self.store_dtype == "w4a8_nn":
+                with contextlib.suppress(AssertionError):
+                    moe_compute_options(source="w4a8_nn")
+                from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+                    make_w4a8_nn_method,
+                )
 
-            return make_w4a8_nn_method(layer), "quantized"
+                return make_w4a8_nn_method(layer), "quantized"
 
-        if (
-            isinstance(layer, RoutedExperts)
-            and self.is_checkpoint_fp8_serialized
-            and self.weight_block_size is not None
-            and self.store_dtype not in ("mxfp4", "w4a8_nn")
-            and not self._is_layer_skipped(prefix)
-        ):
-            if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE:
-                from vllm_iluvatar.config import ilu_compute
-
-                # Honor explicit additional_config.ilu_compute.moe.mode over the
-                # env-var default (Doc 2 §6.1); let compute_options validate the
-                # ilu_compute schema before taking the native FP8 shortcut.
-                try:
-                    moe_mode = ilu_compute.compute_options("moe").get("mode", "auto")
-                except AssertionError:
-                    moe_mode = "auto"
-                if moe_mode == "auto":
+            # Per-tensor FP8 delegates to community below, which cannot
+            # validate an Iluvatar-only quant_method. Check both FP8 routes
+            # here, before constructing a Method or allocating any weights.
+            try:
+                moe_opts = moe_compute_options(
+                    source="block-FP8" if self.weight_block_size is not None else "FP8"
+                )
+            except AssertionError:
+                moe_opts = {}
+            if self.weight_block_size is not None:
+                if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE and (
+                    moe_opts.get("mode", "auto") == "auto"
+                ):
                     from vllm_iluvatar.ilu_util.arch import is_ivcore30
                     from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
                         IluFp8BlockScaledMoEMethod,
@@ -224,7 +219,7 @@ class IluFp8Config(Fp8Config):
                             "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
                         )
                     return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
-            return IluFp8MoEMethod(self, layer), "quantized"
+                return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 
     # [ILU override] Fp8Config.get_quant_method — delta: first preserve the
@@ -253,11 +248,21 @@ class IluFp8Config(Fp8Config):
             IluFp8MoEMethod,
             select_fp8_method,
         )
-        from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
-            IluFp8BlockScaledMoEMethod,
-        )
 
-        if isinstance(original_method, (IluFp8MoEMethod, IluFp8BlockScaledMoEMethod)):
+        block_scaled_mod = sys.modules.get(
+            "vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe"
+        )
+        block_scaled_cls = (
+            getattr(block_scaled_mod, "IluFp8BlockScaledMoEMethod", None)
+            if block_scaled_mod is not None
+            else None
+        )
+        fp8_types: type | tuple[type, ...] = (
+            (IluFp8MoEMethod, block_scaled_cls)
+            if isinstance(block_scaled_cls, type)
+            else IluFp8MoEMethod
+        )
+        if isinstance(original_method, fp8_types):
             return select_fp8_method(original_method, runtime_method)
         return runtime_method if runtime_method is not None else original_method
 

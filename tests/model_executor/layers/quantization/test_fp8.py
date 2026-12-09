@@ -110,7 +110,7 @@ def test_ilu_fp8_inherits_checkpoint_detection(monkeypatch):
     assert config.get_name() == "fp8"
 
 
-def test_get_quant_method_routes_block_routed_experts(monkeypatch):
+def test_get_quant_method_routes_block_routed_experts(monkeypatch, default_vllm_config):
     mod = _load_ilu_fp8(monkeypatch)
 
     sentinel = object()
@@ -126,7 +126,7 @@ def test_get_quant_method_routes_block_routed_experts(monkeypatch):
     assert method is sentinel
 
 
-def test_get_quant_method_delegates_per_tensor_fp8(monkeypatch):
+def test_get_quant_method_delegates_per_tensor_fp8(monkeypatch, default_vllm_config):
     """Per-tensor FP8 (no ``weight_block_size``) must not hit our branch."""
     mod = _load_ilu_fp8(monkeypatch)
 

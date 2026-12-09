@@ -53,7 +53,12 @@ class GlmLoopMTPLayer(GlmLoopDecoderLayer):
         self.enorm = GlmLoopRMSNorm(hidden, eps=config.rms_norm_eps)
         self.hnorm = GlmLoopRMSNorm(hidden, eps=config.rms_norm_eps)
         self.eh_proj = ReplicatedLinear(
-            2 * hidden, hidden, bias=False, return_bias=False
+            2 * hidden,
+            hidden,
+            bias=False,
+            return_bias=False,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.eh_proj",
         )
         self.shared_head = GlmLoopMTPHead(config)
 
@@ -118,7 +123,16 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
-        step = GlmLoopAttentionStep(self.rotary_emb(positions))
+        if hidden_states.is_cuda:
+            cos_sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
+            token_pos = self.rotary_emb.get_token_pos(
+                hidden_states.shape[0], hidden_states.device
+            )
+            step = GlmLoopAttentionStep(
+                cos_sin, cos_sin=cos_sin, token_pos=token_pos
+            )
+        else:
+            step = GlmLoopAttentionStep(self.rotary_emb(positions))
         hidden = self._layer(spec_step_idx).predict(
             inputs_embeds, hidden_states, positions, step
         )

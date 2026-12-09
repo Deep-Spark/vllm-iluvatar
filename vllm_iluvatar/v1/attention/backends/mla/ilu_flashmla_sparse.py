@@ -188,6 +188,9 @@ class IluFlashMLASparseMetadata(AttentionMetadata):
     c128a_global_topk_indices: torch.Tensor | None = None  # [num_actual, W] int32
     c128a_topk_lens: torch.Tensor | None = None  # [num_actual] int32
     pcp_world_size: int = 1
+    dcp_world_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
 
 
 _C128A_TOPK_ALIGNMENT = 128
@@ -211,11 +214,28 @@ class IluFlashMLASparseMetadataBuilder(
         self.model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        dcp_size = parallel_config.decode_context_parallel_size
+        if dcp_size > 1 and getattr(kv_cache_spec, "dcp_sharded", True):
+            try:
+                dcp_group = get_dcp_group()
+                self.dcp_world_size = dcp_group.world_size
+                self.dcp_rank = dcp_group.rank_in_group
+            except AssertionError:
+                self.dcp_world_size = 1
+                self.dcp_rank = 0
+        else:
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
         self.device = device
 
         # Treat requests with query length <= 1 as decodes to match the
         # DeepGEMM indexer constraint (fp8_paged_mqa_logits only supports next_n <= 2)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self._init_reorder_batch_threshold(
+            1,
+            supports_spec_as_decode=True,
+            supports_dcp_with_varlen=(self.cp_kv_cache_interleave_size == 1),
+        )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         self.mla_dims = get_mla_dims(self.model_config)
@@ -499,6 +519,9 @@ class IluFlashMLASparseMetadataBuilder(
             topk_tokens=self.topk_tokens,
             compress_ratio=self.compress_ratio,
             pcp_world_size=self.pcp_world_size,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             **c128a_fields,
         )
 

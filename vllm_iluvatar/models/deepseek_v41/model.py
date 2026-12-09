@@ -1276,25 +1276,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 lookback_token_ids,
             )
 
-    def _snapshot_replay_kv(self, num_tokens: int) -> dict[str, torch.Tensor]:
-        """Preserve full-width PP records before the compact pass reuses them."""
-        buffers = (
-            ("main_kv", self.main_kv_rows),
-            ("main_kv_scales", self.main_kv_scale_rows),
-            ("indexer_kv", self.indexer_kv_rows),
-        )
-        return {
-            name: rows[:num_tokens].clone()
-            for name, rows in buffers
-            if rows is not None
-        }
-
-    def _compact_replay_selections(self, rows: torch.Tensor) -> None:
-        # Remote paged KV is already installed. Only query-indexed selections move.
-        for buffer in (self.topk_indices_buffer, self.candidate_idxs_buffer):
-            if buffer is not None:
-                buffer[: rows.numel()].copy_(buffer.index_select(0, rows))
-
     def _forward_full(
         self,
         input_ids: torch.Tensor,
@@ -1348,8 +1329,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             if replay is None
             else replay.context(get_forward_context(), self.parallel_config, full_size)
         )
-        original_ids = input_ids
-        wire_kv = {}
         with ExitStack() as stack:
             for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer), self.start_layer
@@ -1358,23 +1337,16 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     if batch is not None:
                         # Write this source's KV for the whole chunk before narrowing
                         # the attention queries, delayed mHC state, and routing IDs.
-                        if replay.writes_source:
-                            layer(
-                                hidden_states,
-                                positions,
-                                input_ids,
-                                pre_mix,
-                                post_mix,
-                                res_mix,
-                                residual,
-                                cache_only=True,
-                            )
-                            # The compact second pass reuses the sender buffers.
-                            # Keep the source records for every input row on the wire.
-                            if self.pp_plan.sends_kv:
-                                wire_kv = self._snapshot_replay_kv(full_size)
-                        else:
-                            self._compact_replay_selections(batch.rows)
+                        layer(
+                            hidden_states,
+                            positions,
+                            input_ids,
+                            pre_mix,
+                            post_mix,
+                            res_mix,
+                            residual,
+                            cache_only=True,
+                        )
                         (
                             hidden_states,
                             positions,
@@ -1432,12 +1404,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = full_size
-            if batch is not None:
-                tensors = {
-                    key: batch.restore(value, full_size)
-                    for key, value in tensors.items()
-                }
-                input_ids = original_ids
             if senders := envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS:
                 from ._prefill_pp_codec import maybe_encode_hidden_states
 
@@ -1461,13 +1427,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # designated sender.
                 assert self.candidate_idxs_buffer is not None
                 tensors["candidates"] = self.candidate_idxs_buffer[:num_tokens]
-            if batch is not None:
-                tensors.update(wire_kv)
-                for key in ("topk", "candidates"):
-                    if key in tensors:
-                        tensors[key] = batch.restore(
-                            tensors[key][: batch.rows.numel()], full_size
-                        )
             if input_ids is None:
                 raise ValueError(
                     "DeepSeek V4.1 pipeline stage has no input_ids to forward."

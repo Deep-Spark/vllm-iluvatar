@@ -700,6 +700,10 @@ def _mqa_logits(*args, **kwargs):
     kwargs["packed_queries"] = packed_queries
     if envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS:
         kwargs.setdefault("backend", "ixformer_native")
+    # Top-k and DCP candidate packing strictly bound reads by valid_lens;
+    # skipping -inf tail writes avoids touching up to 250K unused columns/row.
+    if kwargs.get("valid_lens") is not None:
+        kwargs.setdefault("mask_invalid", False)
     return ixfops.dsa_indexer_mqa_logits_with_kvcache(*args, **kwargs)
 
 

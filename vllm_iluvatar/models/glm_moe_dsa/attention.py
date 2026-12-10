@@ -1826,33 +1826,48 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             hisparse=hisparse,
         )
 
-    def _dcp_sparse_attention(self, q_nope, q_pe, kv_cache, metadata):
+    def _dcp_sparse_attention(
+        self,
+        q_nope,
+        q_pe,
+        kv_cache,
+        metadata,
+        prepared_dcp_payload: torch.Tensor | None = None,
+    ):
         from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
 
         group = self.dcp_group
+        num_tokens = q_nope.shape[0]
+        local_heads = q_nope.shape[1]
         q_scale = None
         packed_q = (
             self.use_fp8_attn
             and envs.VLLM_ILU_GLM_DCP_PACKED_Q
-            and q_nope.shape[0] >= 4
+            and num_tokens >= 4
         )
         if packed_q:
-            payload = ixf_ops.dcp_pack_fp8_q(q_nope, q_pe)
+            payload = (
+                prepared_dcp_payload
+                if prepared_dcp_payload is not None
+                else ixf_ops.dcp_pack_fp8_q(q_nope, q_pe)
+            )
             gathered = group.all_gather(payload, dim=0)
             query, q_scale = ixf_ops.dcp_unpack_fp8_q(
-                gathered, q_nope.shape[0], q_nope.shape[1], group.world_size
+                gathered, num_tokens, local_heads, group.world_size
             )
-            logger.info_once("GLM DCP local FP8 Q pack + combined payload AllGather")
+            logger.info_once(
+                "GLM DCP local FP8 Q pack + combined payload AllGather"
+            )
         else:
             query = group.all_gather(
                 torch.cat((q_nope, q_pe), dim=-1).contiguous(), dim=1
             )
         heads = query.shape[1]
-        indices, lengths = self._global_topk(query.shape[0], metadata)
+        indices, lengths = self._global_topk(num_tokens, metadata)
         if self.use_fp8_attn:
             if not packed_q:
                 packed = torch.empty(
-                    (query.shape[0], heads, _GLM_DSA_FP8_ROW_BYTES),
+                    (num_tokens, heads, _GLM_DSA_FP8_ROW_BYTES),
                     dtype=torch.uint8,
                     device=query.device,
                 )
@@ -1868,6 +1883,12 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             )
         else:
             cache = kv_cache.view(-1, 1, self.head_size)
+        use_fused_lse = (
+            envs.VLLM_ILU_GLM_DCP_FUSED_LSE
+            and self.kv_lora_rank == 512
+            and group.world_size <= 8
+            and hasattr(ixf_ops, "dcp_lse_scale_transpose_bf16")
+        )
         out, lse = ixf_ops.dsa_sparse_attention_with_lse(
             query,
             cache,
@@ -1876,9 +1897,23 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             lengths,
             q_scale=q_scale,
             kv_scale=self._k_scale if self.use_fp8_attn else None,
+            raw_lse_ht=use_fused_lse,
         )
+        if use_fused_lse and out.dtype == torch.bfloat16:
+            gathered_lse = group.all_gather(lse.contiguous(), dim=0)
+            rs_in = ixf_ops.dcp_lse_scale_transpose_bf16(
+                out,
+                gathered_lse,
+                group.rank_in_group,
+                group.world_size,
+                lse_head_major=True,
+            )
+            logger.info_once(
+                "GLM DCP fused local log2-LSE scale+transpose (head-major) + ReduceScatter path"
+            )
+            return group.reduce_scatter(rs_in, dim=0).squeeze(0)
         result = cp_lse_ag_out_rs(out, lse, group, is_lse_base_on_e=False)
-        globally_empty = (self.topk_indices_buffer[: query.shape[0]] < 0).all(dim=1)
+        globally_empty = (self.topk_indices_buffer[:num_tokens] < 0).all(dim=1)
         result.masked_fill_(globally_empty[:, None, None], 0)
         logger.info_once("GLM DCP local sparse attention + log2-LSE merge path")
         return result
@@ -2312,10 +2347,17 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             and num_write_rows == num_actual_toks
             and (targets is None or len(targets) == 1)
         )
+        is_dcp = getattr(self, "dcp_world_size", 1) > 1
+        dcp_packed_q_eligible = (
+            is_dcp
+            and self.use_fp8_attn
+            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
+            and num_actual_toks >= 4
+        )
         use_decode_prepare = (
             self._decode_prepare_enabled
             and is_ivcore30()
-            and getattr(self, "dcp_world_size", 1) == 1
+            and (not is_dcp or dcp_packed_q_eligible)
             and kv_rms_weight is not None
             and q.dtype == torch.bfloat16
             and 0 < num_actual_toks <= 65535
@@ -2325,6 +2367,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         )
         prepared_q = None
         prepared_q_bf16 = None
+        prepared_dcp_payload = None
         use_int8_kv = getattr(self, "use_int8_kv", False)
         use_int8_prepare = (
             getattr(self, "use_int8_prepare_fusion", False)
@@ -2438,25 +2481,65 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                         # BF16 absorbed einsum can return head-major storage.
                         if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
                             q_nope = q_nope.contiguous()
-                        # Negative slots only rotate Q/K and pack Q. The regular
-                        # insert below writes the already-normalized prefill KV.
-                        prepared_q = ixf_ops.glm_dsa_prepare(
-                            q_nope,
-                            q_pe,
-                            cache_k_pe.squeeze(1),
-                            kv_c_normed,
-                            kv_rms_weight
-                            if use_decode_prepare
-                            else prefill_q_pack_weight,
-                            write_kv,
-                            write_slots
-                            if use_decode_prepare
-                            else self._prefill_q_pack_no_kv_slots[:num_actual_toks],
-                            positions,
-                            cos_sin,
-                            self._k_scale,
-                            **({"eps": kv_rms_eps} if use_decode_prepare else {}),
-                        )
+                        if use_decode_prepare and is_dcp:
+                            rows = num_write_rows * self.num_heads
+                            prepared_dcp_payload = torch.empty(
+                                rows * 161,
+                                device=q_nope.device,
+                                dtype=torch.int32,
+                            )
+                            q_packed_view = (
+                                prepared_dcp_payload[: rows * 160]
+                                .view(torch.uint8)
+                                .view(
+                                    num_write_rows,
+                                    self.num_heads,
+                                    _GLM_DSA_FP8_ROW_BYTES,
+                                )
+                            )
+                            q_scale_view = (
+                                prepared_dcp_payload[rows * 160 :]
+                                .view(torch.float32)
+                                .view(num_write_rows, self.num_heads)
+                            )
+                            logger.info_once(
+                                "GLM DCP decode glm_dsa_prepare fused Q-pack path"
+                            )
+                            ixf_ops.glm_dsa_prepare(
+                                q_nope[:num_write_rows],
+                                q_pe[:num_write_rows],
+                                cache_k_pe.squeeze(1),
+                                kv_c[:num_write_rows],
+                                kv_rms_weight,
+                                write_kv,
+                                write_slots,
+                                positions[:num_write_rows],
+                                cos_sin,
+                                self._k_scale,
+                                q_packed_view,
+                                q_scale_view,
+                                eps=kv_rms_eps,
+                            )
+                        else:
+                            # Negative slots only rotate Q/K and pack Q. The regular
+                            # insert below writes the already-normalized prefill KV.
+                            prepared_q = ixf_ops.glm_dsa_prepare(
+                                q_nope,
+                                q_pe,
+                                cache_k_pe.squeeze(1),
+                                kv_c_normed,
+                                kv_rms_weight
+                                if use_decode_prepare
+                                else prefill_q_pack_weight,
+                                write_kv,
+                                write_slots
+                                if use_decode_prepare
+                                else self._prefill_q_pack_no_kv_slots[:num_actual_toks],
+                                positions,
+                                cos_sin,
+                                self._k_scale,
+                                **({"eps": kv_rms_eps} if use_decode_prepare else {}),
+                            )
                     else:
                         ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
                             q_pe,
@@ -2566,9 +2649,13 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         if num_actual_toks == 0:
             return q.new_zeros((num_tokens, self.num_heads * self.v_head_dim))
 
-        if getattr(self, "dcp_world_size", 1) > 1:
+        if is_dcp:
             attn_out = self._dcp_sparse_attention(
-                q_nope, q_pe, attn_kv, attn_metadata
+                q_nope,
+                q_pe,
+                attn_kv,
+                attn_metadata,
+                prepared_dcp_payload=prepared_dcp_payload,
             )
         else:
             attn_out = self._sparse_attend(

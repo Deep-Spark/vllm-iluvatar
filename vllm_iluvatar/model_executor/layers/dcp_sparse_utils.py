@@ -87,6 +87,26 @@ def merge_topk(logits, indices, valid_lens, group, interleave):
         )
         # Flat rank-major gather avoids the communicator's dim=1 layout copy.
         gathered = group.all_gather(payload, dim=0)
+        if (
+            envs.VLLM_ILU_GLM_DCP_FUSED_TOPK
+            and group.world_size in (4, 8)
+            and indices.shape[1] == 2048
+            and indices.dtype == torch.int32
+            and hasattr(ops, "dcp_unpack_radix_topk_bf16")
+        ):
+            logger.info_once(
+                "GLM DCP fused zero-atomic Radix Top-2048 unpack + select"
+            )
+            if indices.is_contiguous():
+                ops.dcp_unpack_radix_topk_bf16(
+                    gathered, indices.shape[0], group.world_size, out=indices
+                )
+            else:
+                out = ops.dcp_unpack_radix_topk_bf16(
+                    gathered, indices.shape[0], group.world_size
+                )
+                indices.copy_(out)
+            return
         scores, global_ids = ops.dcp_unpack_topk_candidates(
             gathered,
             indices.shape[0],

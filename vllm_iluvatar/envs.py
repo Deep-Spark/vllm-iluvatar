@@ -678,6 +678,7 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_DCP_PACKED_Q: bool = False
     VLLM_ILU_GLM_DCP_LOCAL_LOGITS: bool = True
     VLLM_ILU_GLM_DCP_FUSED_TOPK: bool = False
+    VLLM_ILU_GLM_DCP_FUSED_LSE: bool = True
     # Cap num_cpus passed to ray.init() for fresh local cluster starts, so the
     # raylet does not pre-start host-count workers and thrash the driver connect
     # in containers without a cgroup CPU quota. See
@@ -1450,6 +1451,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_GLM_DCP_FUSED_TOPK": _bool_reader(
         "VLLM_ILU_GLM_DCP_FUSED_TOPK", "0"
+    ),
+    "VLLM_ILU_GLM_DCP_FUSED_LSE": _bool_reader(
+        "VLLM_ILU_GLM_DCP_FUSED_LSE", "1"
     ),
     # Unset/blank → None (auto-scale in patch_message_queue). Explicit 0 keeps
     # the community default of 10 and disables ILU auto-scale.

@@ -97,6 +97,63 @@ def _split_disk_offload_load_batches(
     return batches, None
 
 
+MOONCAKE_ERROR_LEASE_EXPIRED = -707
+DEFAULT_MAX_LOAD_BATCH_KEYS = 512
+DEFAULT_MAX_LOAD_BATCH_BYTES = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_MAX_LOAD_RETRIES = 1
+
+
+def batch_probe_no_lease(
+    store: Any,
+    keys: list[str],
+    *,
+    use_probe_without_lease: bool = True,
+) -> list[int]:
+    """Query key existence without extending read leases when supported."""
+    if use_probe_without_lease:
+        probe_fn = getattr(store, "batch_probe_key", None)
+        if callable(probe_fn):
+            return probe_fn(keys, "none")
+    return store.batch_is_exist(keys)
+
+
+def _split_load_batches_by_limits(
+    keys: list[str],
+    addrs: list[list[int]],
+    sizes: list[list[int]],
+    block_ids: list[int],
+    max_keys: int,
+    max_bytes: int,
+) -> list[tuple[list[str], list[list[int]], list[list[int]], list[int]]]:
+    if not keys or (max_keys <= 0 and max_bytes <= 0):
+        return [(keys, addrs, sizes, block_ids)]
+
+    batches: list[tuple[list[str], list[list[int]], list[list[int]], list[int]]] = []
+    cur_keys: list[str] = []
+    cur_addrs: list[list[int]] = []
+    cur_sizes: list[list[int]] = []
+    cur_bids: list[int] = []
+    cur_bytes = 0
+
+    for key, addr, size, bid in zip(keys, addrs, sizes, block_ids, strict=True):
+        key_bytes = sum(size)
+        exceeds_keys = max_keys > 0 and len(cur_keys) >= max_keys
+        exceeds_bytes = max_bytes > 0 and cur_keys and cur_bytes + key_bytes > max_bytes
+        if exceeds_keys or exceeds_bytes:
+            batches.append((cur_keys, cur_addrs, cur_sizes, cur_bids))
+            cur_keys, cur_addrs, cur_sizes, cur_bids = [], [], [], []
+            cur_bytes = 0
+        cur_keys.append(key)
+        cur_addrs.append(addr)
+        cur_sizes.append(size)
+        cur_bids.append(bid)
+        cur_bytes += key_bytes
+
+    if cur_keys:
+        batches.append((cur_keys, cur_addrs, cur_sizes, cur_bids))
+    return batches
+
+
 def _make_mooncake_group_id(metadata: KeyMetadata, chunk_hash: str) -> str:
     prefix = f"{metadata.cache_prefix}@" if metadata.cache_prefix else ""
     return (
@@ -255,6 +312,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         supports_group_ids: bool = False,
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
+        probe_without_lease: bool = True,
     ) -> None:
         super().__init__(
             store,
@@ -280,10 +338,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.replicate_config = replicate_config
         self.enable_group_semantics = enable_group_semantics
         self.supports_group_ids = supports_group_ids
+        self.probe_without_lease = probe_without_lease
 
         self._store_pressure_active = False
         self._skip_store_requests: set[str] = set()
         self._saved_offset: dict[str, int] = {}
+        self._attempted_save_reqs: set[str] = set()
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
     def add_request(self, request: ReqMeta) -> None:
@@ -307,6 +367,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.stored_requests.pop(req_id, None)
             self._skip_store_requests.discard(req_id)
             self._saved_offset.pop(req_id, None)
+            self._attempted_save_reqs.discard(req_id)
             self._retry_token_ids.pop(req_id, None)
 
     def finish_store_job(self, req_meta: ReqMeta) -> None:
@@ -383,6 +444,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def reset_tracking_state(self) -> None:
         with self.done_task_lock:
             self._saved_offset.clear()
+            self._attempted_save_reqs.clear()
             self._skip_store_requests.clear()
             self._store_pressure_active = False
             self._retry_token_ids.clear()
@@ -486,7 +548,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         req_id = req_meta.req_id
         exists_start = time.perf_counter()
         try:
-            exists_states = self.store.batch_is_exist(keys)
+            exists_states = batch_probe_no_lease(
+                self.store,
+                keys,
+                use_probe_without_lease=self.probe_without_lease,
+            )
         except Exception as exc:
             self._record_operation(
                 "save_exists",
@@ -711,6 +777,22 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self._should_skip_request(req_id):
                 return
 
+            save_start = 0
+            if token_len > 0:
+                with self.done_task_lock:
+                    if req_meta.store_job_id not in self.stored_requests.get(
+                        req_id, ()
+                    ):
+                        return
+                    if req_id in self._saved_offset:
+                        save_start = self._saved_offset[req_id]
+                    elif req_id in self._attempted_save_reqs:
+                        save_start = 0
+                    elif token_ids_start > 0:
+                        save_start = token_ids_start // lcm_block_size * lcm_block_size
+                        self._saved_offset[req_id] = save_start
+                    self._attempted_save_reqs.add(req_id)
+
             if req_meta.boundary_state_offloads is not None and not (
                 self._maybe_offload_boundary_states(req_meta)
             ):
@@ -718,9 +800,6 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             if token_len == 0:
                 return
-
-            with self.done_task_lock:
-                save_start = self._saved_offset.get(req_id, 0)
 
             (
                 starts,
@@ -880,6 +959,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         request_queue: queue.Queue[Any] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        max_load_batch_keys: int = DEFAULT_MAX_LOAD_BATCH_KEYS,
+        max_load_batch_bytes: int = DEFAULT_MAX_LOAD_BATCH_BYTES,
+        max_load_retries: int = DEFAULT_MAX_LOAD_RETRIES,
     ) -> None:
         super().__init__(
             store,
@@ -904,6 +986,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._invalid_block_ids: set[int] = set()
         self._is_hma_required = is_hma_required
         self._failed_requests: set[str] = set()
+        self.max_load_batch_keys = max(0, int(max_load_batch_keys))
+        self.max_load_batch_bytes = max(0, int(max_load_batch_bytes))
+        self.max_load_retries = max(0, int(max_load_retries))
         self.disk_offload_buffer_budget_bytes = disk_offload_buffer_budget_bytes
         self.usable_disk_offload_buffer_budget_bytes = (
             None
@@ -1097,6 +1182,23 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         )
                         offset = next_off
 
+            if self.max_load_batch_keys > 0 or self.max_load_batch_bytes > 0:
+                bounded_batches: list[
+                    tuple[list[str], list[list[int]], list[list[int]], list[int]]
+                ] = []
+                for b_keys, b_addrs, b_sizes, b_bids in load_batches:
+                    bounded_batches.extend(
+                        _split_load_batches_by_limits(
+                            b_keys,
+                            b_addrs,
+                            b_sizes,
+                            b_bids,
+                            self.max_load_batch_keys,
+                            self.max_load_batch_bytes,
+                        )
+                    )
+                load_batches = bounded_batches
+
             current_batch_keys = key_list_c
             current_batch_block_ids = block_id_list_c
             batch_bytes = 0
@@ -1108,36 +1210,64 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     batch_sizes,
                     batch_block_ids,
                 ) in enumerate(load_batches):
-                    current_batch_keys = batch_keys
-                    current_batch_block_ids = [
+                    unloaded_tail = [
                         bid
-                        for _, _, _, b_ids in load_batches[batch_idx:]
+                        for _, _, _, b_ids in load_batches[batch_idx + 1 :]
                         for bid in b_ids
                     ]
-                    batch_bytes = _sum_batch_bytes(batch_sizes)
-                    load_get_start = time.perf_counter()
-                    res = self._batch_get(batch_keys, batch_addrs, batch_sizes)
-                    failed = [
-                        (key, val, bid)
-                        for key, val, bid in zip(
-                            batch_keys, res, batch_block_ids, strict=True
+                    attempt_keys = batch_keys
+                    attempt_addrs = batch_addrs
+                    attempt_sizes = batch_sizes
+                    attempt_bids = batch_block_ids
+                    failed: list[tuple[str, int, int]] = []
+                    for attempt in range(self.max_load_retries + 1):
+                        current_batch_keys = attempt_keys
+                        current_batch_block_ids = attempt_bids + unloaded_tail
+                        batch_bytes = _sum_batch_bytes(attempt_sizes)
+                        load_get_start = time.perf_counter()
+                        res = self._batch_get(
+                            attempt_keys, attempt_addrs, attempt_sizes
                         )
-                        if val < 0
-                    ]
-                    self._record_operation(
-                        "load_get",
-                        load_get_start,
-                        len(batch_keys),
-                        num_bytes=batch_bytes,
-                        status="partial_failure" if failed else "ok",
-                        num_failed_keys=len(failed),
-                    )
-                    if failed:
-                        unloaded_tail = [
-                            bid
-                            for _, _, _, b_ids in load_batches[batch_idx + 1 :]
-                            for bid in b_ids
+                        failed = [
+                            (key, val, bid)
+                            for key, val, bid in zip(
+                                attempt_keys, res, attempt_bids, strict=True
+                            )
+                            if val < 0
                         ]
+                        self._record_operation(
+                            "load_get",
+                            load_get_start,
+                            len(attempt_keys),
+                            num_bytes=batch_bytes,
+                            status="partial_failure" if failed else "ok",
+                            num_failed_keys=len(failed),
+                        )
+                        if not failed:
+                            break
+                        if attempt >= self.max_load_retries:
+                            break
+                        retry_indices = [
+                            i
+                            for i, val in enumerate(res)
+                            if val == MOONCAKE_ERROR_LEASE_EXPIRED
+                        ]
+                        if not retry_indices or len(retry_indices) != len(failed):
+                            break
+                        logger.warning(
+                            "Mooncake batch_get hit LEASE_EXPIRED (-707) on %d/%d keys "
+                            "(req=%s); retrying failed subset (%d/%d)",
+                            len(retry_indices),
+                            len(attempt_keys),
+                            req_id,
+                            attempt + 1,
+                            self.max_load_retries,
+                        )
+                        attempt_keys = [attempt_keys[i] for i in retry_indices]
+                        attempt_addrs = [attempt_addrs[i] for i in retry_indices]
+                        attempt_sizes = [attempt_sizes[i] for i in retry_indices]
+                        attempt_bids = [attempt_bids[i] for i in retry_indices]
+                    if failed:
                         if self._report_load_error(
                             req_id,
                             [bid for _, _, bid in failed] + unloaded_tail,

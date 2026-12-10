@@ -632,13 +632,50 @@ def _resize_wire_config(compute_config: KVCacheConfig) -> None:
 
 
 KV_CACHE_GROUP_PP_OWNERS_ATTR = "_ilu_kv_cache_group_pp_owners"
+KV_CACHE_PP_BYTES_PER_TOKEN_ATTR = "_ilu_kv_cache_pp_bytes_per_token"
+
+
+def _stage_store_bytes_per_token(cfg: KVCacheConfig) -> float:
+    """Compute exact prefix-cacheable KV bytes per token owned by one PP stage."""
+    groups = getattr(cfg, "kv_cache_groups", ())
+    group_ids = getattr(cfg, "prefix_cacheable_group_ids", None)
+    if group_ids is None:
+        group_ids = range(len(groups))
+    total = 0.0
+    for gid in group_ids:
+        group = groups[gid]
+        if not group.layer_names:
+            continue
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            # UniformTypeKVCacheSpecs.page_size_bytes sums its member layers;
+            # sum only layers owned by this worker in case spec was not narrowed.
+            matched = [
+                float(getattr(spec.kv_cache_specs[name], "page_size_bytes", 0) or 0)
+                for name in group.layer_names
+                if name in spec.kv_cache_specs
+            ]
+            page_bytes = (
+                sum(matched)
+                if matched
+                else float(getattr(spec, "page_size_bytes", 0) or 0)
+            )
+        else:
+            page_bytes = float(getattr(spec, "page_size_bytes", 0) or 0) * len(
+                group.layer_names
+            )
+        block_size = float(max(1, getattr(spec, "block_size", 1) or 1))
+        total += (
+            page_bytes / block_size if page_bytes > 0 else float(len(group.layer_names))
+        )
+    return total
 
 
 def _attach_group_pp_owners(
     vllm_config: Any,
     configs: list[KVCacheConfig],
 ) -> None:
-    """Propagate per-group owning PP stages onto every worker's KVCacheConfig."""
+    """Propagate per-group owning PP stages and per-stage weights onto configs."""
     parallel = getattr(vllm_config, "parallel_config", None)
     pp_size = int(getattr(parallel, "pipeline_parallel_size", 1))
     tp_size = max(1, int(getattr(parallel, "tensor_parallel_size", 1)))
@@ -653,6 +690,7 @@ def _attach_group_pp_owners(
     ranks_per_pp_stage = pcp_size * tp_size
     num_groups = len(groups)
     owners_by_group: list[list[int]] = [[] for _ in range(num_groups)]
+    stage_bytes_per_token: list[float] = [0.0] * pp_size
     for worker_idx, cfg in enumerate(configs):
         pp_rank = (worker_idx // ranks_per_pp_stage) % pp_size
         worker_groups = getattr(cfg, "kv_cache_groups", ())
@@ -661,10 +699,15 @@ def _attach_group_pp_owners(
         for gid, group in enumerate(worker_groups):
             if group.layer_names and pp_rank not in owners_by_group[gid]:
                 owners_by_group[gid].append(pp_rank)
+        stage_bytes = _stage_store_bytes_per_token(cfg)
+        if stage_bytes > stage_bytes_per_token[pp_rank]:
+            stage_bytes_per_token[pp_rank] = stage_bytes
 
     propagated = tuple(tuple(sorted(stages)) for stages in owners_by_group)
+    propagated_weights = tuple(stage_bytes_per_token)
     for cfg in configs:
         setattr(cfg, KV_CACHE_GROUP_PP_OWNERS_ATTR, propagated)
+        setattr(cfg, KV_CACHE_PP_BYTES_PER_TOKEN_ATTR, propagated_weights)
 
 
 def make_get_kv_cache_configs(

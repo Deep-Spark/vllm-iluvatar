@@ -270,6 +270,9 @@ class IluMooncakeStoreConfig:
         participating_ranks: int,
         contribute_memory: bool,
         pool_dram_bytes: int | None = None,
+        rank_weight: float | None = None,
+        total_weight: float | None = None,
+        min_weight: float | None = None,
     ) -> int:
         """Compute the DRAM segment bytes this worker rank mounts."""
         if not contribute_memory or self.mode == "standalone-store":
@@ -278,18 +281,39 @@ class IluMooncakeStoreConfig:
             if pool_dram_bytes <= 0:
                 raise ValueError(f"pool_dram_bytes must be > 0, got {pool_dram_bytes}")
             divisor = max(1, participating_ranks)
-            per_rank = (
+            uniform_per_rank = (
                 (pool_dram_bytes // divisor)
                 // MOONCAKE_SLAB_SIZE_BYTES
                 * MOONCAKE_SLAB_SIZE_BYTES
             )
-            if per_rank < MOONCAKE_SLAB_SIZE_BYTES:
+            if uniform_per_rank < MOONCAKE_SLAB_SIZE_BYTES:
                 raise ValueError(
                     f"pool_dram_bytes ({pool_dram_bytes}) divided across "
                     f"{divisor} participating rank(s) is smaller than one "
                     f"Mooncake 16 MiB slab ({MOONCAKE_SLAB_SIZE_BYTES} bytes)."
                 )
-            return per_rank
+            if (
+                rank_weight is not None
+                and total_weight is not None
+                and rank_weight > 0
+                and total_weight > 0
+            ):
+                effective_min = (
+                    rank_weight if min_weight is None else min(min_weight, rank_weight)
+                )
+                if effective_min > 0:
+                    min_weighted = (
+                        int(pool_dram_bytes * (effective_min / total_weight))
+                        // MOONCAKE_SLAB_SIZE_BYTES
+                        * MOONCAKE_SLAB_SIZE_BYTES
+                    )
+                    if min_weighted >= MOONCAKE_SLAB_SIZE_BYTES:
+                        return (
+                            int(pool_dram_bytes * (rank_weight / total_weight))
+                            // MOONCAKE_SLAB_SIZE_BYTES
+                            * MOONCAKE_SLAB_SIZE_BYTES
+                        )
+            return uniform_per_rank
         return self.global_segment_size
 
     @classmethod

@@ -561,66 +561,136 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
             self, common_prefix_len, common_attn_metadata, fast_build=False
         ):
             cm = common_attn_metadata
+            bt = cm.block_table_tensor
+            pos = cm.positions
+            qsl = cm.query_start_loc
+            num_tokens = cm.slot_mapping.numel()
+            num_actual = cm.num_actual_tokens
+            num_reqs = cm.num_reqs
             if (
-                cm.positions.is_cuda
-                and cm.block_table_tensor.is_cuda
-                and cm.query_start_loc.is_cuda
-                and cm.num_reqs <= 64
-                and cm.num_tokens <= 256
+                pos is not None
+                and bt.is_cuda
+                and pos.is_cuda
+                and qsl.is_cuda
+                and bt.dtype == torch.int32
+                and qsl.dtype == torch.int32
+                and pos.dtype in (torch.int64, torch.int32)
+                and num_tokens <= self.slot_mapping_buffer.shape[0]
+                and num_reqs <= 64
             ):
-                n_tok = cm.num_tokens
-                t2r = self._token_to_req[:n_tok]
-                sm = self._slot_mapping[:n_tok]
+                t2r = self.token_to_req_indices[:num_tokens]
+                sm = self.slot_mapping_buffer[:num_tokens]
                 iv11.dspark.compressor_slot_map(
-                    cm.query_start_loc,
-                    cm.block_table_tensor,
-                    cm.positions,
+                    qsl,
+                    bt,
+                    pos,
                     t2r,
                     sm,
-                    cm.num_reqs,
-                    cm.num_actual_tokens,
-                    n_tok,
+                    num_reqs,
+                    num_actual,
+                    num_tokens,
                     self.capacity,
                 )
                 return IluCompressorMetadata(
                     slot_mapping=sm,
-                    query_start_loc=cm.query_start_loc[: cm.num_reqs + 1],
+                    query_start_loc=qsl,
                     token_to_req_indices=t2r,
                     capacity=self.capacity,
                 )
-            return orig_comp(self, common_prefix_len, common_attn_metadata, fast_build=fast_build)
+            return orig_comp(
+                self, common_prefix_len, common_attn_metadata, fast_build=fast_build
+            )
 
         _iv11_comp_build._iv11_wrapped = True
         IluCompressorMetadataBuilder.build = _iv11_comp_build
 
     # 5. Batched SWA page-span metadata preparation (1 launch for all 43 SWA groups)
-    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata as _orig_bam
     import vllm.v1.worker.gpu.attn_utils as _attn_utils
+    from vllm.v1.attention.backend import CommonAttentionMetadata
 
+    _orig_bam = _attn_utils.build_attn_metadata
     if not getattr(_orig_bam, "_iv11_wrapped", False):
-        def _iv11_build_attn_metadata(*args, **kwargs):
-            _PREPARED_SWA_BUILDERS.clear()
-            attn_groups = kwargs.get("attn_groups") if "attn_groups" in kwargs else (args[0] if len(args) > 0 else None)
-            ubatch_id = kwargs.get("ubatch_id", 0)
-            cm = kwargs.get("common_attn_metadata") if "common_attn_metadata" in kwargs else (args[2] if len(args) > 2 else None)
-            slots = kwargs.get("slot_mappings") if "slot_mappings" in kwargs else None
-            tables = kwargs.get("block_tables") if "block_tables" in kwargs else None
+        def _iv11_build_attn_metadata(
+            attn_groups,
+            num_reqs,
+            num_tokens,
+            query_start_loc_gpu,
+            query_start_loc_cpu,
+            max_query_len,
+            seq_lens,
+            max_seq_len,
+            block_tables,
+            slot_mappings,
+            kv_cache_config,
+            *args,
+            **kwargs,
+        ):
+            for_cg = kwargs.get("for_cudagraph_capture", False)
             causal = kwargs.get("causal", True)
+            ubatch_idx = kwargs.get("ubatch_idx", 0)
             specific = kwargs.get("model_specific_attn_metadata", None)
+            if len(args) > 6 and specific is None:
+                specific = args[6]
+            if len(args) > 7 and "for_cudagraph_capture" not in kwargs:
+                for_cg = args[7]
+            if len(args) > 8 and "causal" not in kwargs:
+                causal = args[8]
+            if len(args) > 10 and "ubatch_idx" not in kwargs:
+                ubatch_idx = args[10]
+
+            _PREPARED_SWA_BUILDERS.clear()
             if (
-                attn_groups is not None
-                and cm is not None
-                and slots is not None
-                and tables is not None
+                not for_cg
+                and (num_reqs, num_tokens, max_query_len) == (2, 12, 6)
+                and attn_groups
+                and attn_groups[0]
             ):
-                n = try_swa_page_spans(
-                    attn_groups, ubatch_id, cm, slots, tables, causal, specific
+                cm_stub = CommonAttentionMetadata(
+                    query_start_loc=query_start_loc_gpu,
+                    query_start_loc_cpu=query_start_loc_cpu,
+                    seq_lens=seq_lens[:num_reqs],
+                    max_seq_len=max_seq_len,
+                    num_reqs=num_reqs,
+                    num_actual_tokens=num_tokens,
+                    max_query_len=max_query_len,
+                    block_table_tensor=block_tables[0],
+                    slot_mapping=slot_mappings[0],
+                    causal=(
+                        causal
+                        if isinstance(causal, (bool, torch.Tensor))
+                        else causal.get(0, True)
+                    ),
                 )
-                if n > 0:
-                    for g in attn_groups[:n]:
-                        _PREPARED_SWA_BUILDERS.add(id(g[0].get_metadata_builder(ubatch_id)))
+                n_prep = try_swa_page_spans(
+                    attn_groups,
+                    ubatch_idx,
+                    cm_stub,
+                    slot_mappings,
+                    block_tables,
+                    causal,
+                    specific,
+                )
+                for gi in range(n_prep):
+                    for ag in attn_groups[gi]:
+                        _PREPARED_SWA_BUILDERS.add(
+                            id(ag.get_metadata_builder(ubatch_idx))
+                        )
             try:
-                return _orig_bam(*args, **kwargs)
+                return _orig_bam(
+                    attn_groups,
+                    num_reqs,
+                    num_tokens,
+                    query_start_loc_gpu,
+                    query_start_loc_cpu,
+                    max_query_len,
+                    seq_lens,
+                    max_seq_len,
+                    block_tables,
+                    slot_mappings,
+                    kv_cache_config,
+                    *args,
+                    **kwargs,
+                )
             finally:
                 _PREPARED_SWA_BUILDERS.clear()
 

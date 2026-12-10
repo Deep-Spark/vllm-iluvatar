@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
-from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     idle_dummy_batch_scope,
     was_idle_dummy_short_circuited,
@@ -156,11 +156,29 @@ class IluWorker(Worker):
             and getattr(runner, "ubatch_runner", None) is None
         )
 
+    def _ivcore30_eager_pp_producer_enabled(self) -> bool:
+        if not is_ivcore30():
+            return False
+        if not is_ilu_dsv41_model_config(
+            getattr(self.vllm_config, "model_config", None)
+        ):
+            return False
+        if getattr(self.parallel_config, "pipeline_parallel_size", 1) <= 1:
+            return False
+        from vllm_iluvatar import envs as ilu_envs
+
+        if not ilu_envs.VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30:
+            return False
+        kv = getattr(self.vllm_config, "kv_transfer_config", None)
+        return bool(kv is not None and kv.is_kv_producer and not kv.is_kv_consumer)
+
     def _configure_eager_pp_exchange(self) -> None:
         self._pp_send_schema = None
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
-        if not self._eager_pp_direct_input_supported() or not is_ivcore11():
+        if not self._eager_pp_direct_input_supported() or not (
+            is_ivcore11() or self._ivcore30_eager_pp_producer_enabled()
+        ):
             return
         if getattr(self.device, "type", None) != "cuda":
             return
@@ -212,6 +230,17 @@ class IluWorker(Worker):
                         t.untyped_storage().data_ptr() not in persistent_ptrs
                         for t in out.tensors.values()
                     )
+                    if not captured["fresh_alloc"]:
+                        bad_keys = [
+                            k
+                            for k, t in out.tensors.items()
+                            if t.untyped_storage().data_ptr() in persistent_ptrs
+                        ]
+                        logger.info(
+                            "ILU eager PP rank %d non-fresh output keys: %s",
+                            pp.rank_in_group,
+                            bad_keys,
+                        )
 
         hook_handle = model.register_forward_hook(_capture_output)
         try:
@@ -270,6 +299,18 @@ class IluWorker(Worker):
             for h in range(pp.world_size - 1)
         )
         if not schemas_match:
+            if pp.is_first_rank:
+                logger.warning(
+                    "ILU eager PP schema mismatch, falling back: %s",
+                    [
+                        (
+                            h,
+                            gathered[h]["send_schema"],
+                            gathered[h + 1]["recv_schema"],
+                        )
+                        for h in range(pp.world_size - 1)
+                    ],
+                )
             return
 
         max_tokens = getattr(
@@ -930,6 +971,9 @@ class IluWorker(Worker):
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None
         drain_pp_send_wait(self)
+        self._pp_send_schema = None
+        self._pp_recv_schema = None
+        self._pp_defer_send_wait = False
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
         orig_cls = self._try_replace_model_runner_class()

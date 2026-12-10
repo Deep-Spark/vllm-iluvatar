@@ -767,6 +767,20 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         # Flipped at the end of load_weights. The listener is up before that,
         # and it refuses a snapshot until this is set.
         self._weights_ready = False
+        _kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        _pp_size = getattr(
+            getattr(vllm_config, "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
+        )
+        self._eager_pp_fresh_send = bool(
+            is_ivcore30()
+            and _pp_size > 1
+            and ilu_envs.VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30
+            and _kv_cfg is not None
+            and _kv_cfg.is_kv_producer
+            and not _kv_cfg.is_kv_consumer
+        )
 
     # ---- construction -----------------------------------------------------
 
@@ -1404,6 +1418,16 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = full_size
+            fresh_send = getattr(self, "_eager_pp_fresh_send", False)
+            if input_ids is None:
+                raise ValueError(
+                    "DeepSeek V4.1 pipeline stage has no input_ids to forward."
+                )
+            if input_ids.dtype != torch.int32:
+                input_ids = input_ids.to(torch.int32)
+            elif fresh_send:
+                input_ids = input_ids.clone()
+            tensors["input_ids"] = input_ids
             if senders := envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS:
                 from ._prefill_pp_codec import maybe_encode_hidden_states
 
@@ -1411,29 +1435,29 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             if self.pp_plan.sends_kv:
                 assert self.main_kv_rows is not None
                 assert self.indexer_kv_rows is not None
-                tensors["main_kv"] = self.main_kv_rows[:num_tokens]
+                main_kv = self.main_kv_rows[:num_tokens]
+                tensors["main_kv"] = main_kv.clone() if fresh_send else main_kv
                 if self.main_kv_scale_width:
                     assert self.main_kv_scale_rows is not None
-                    tensors["main_kv_scales"] = self.main_kv_scale_rows[:num_tokens]
-                tensors["indexer_kv"] = self.indexer_kv_rows[:num_tokens]
+                    main_kv_scales = self.main_kv_scale_rows[:num_tokens]
+                    tensors["main_kv_scales"] = (
+                        main_kv_scales.clone() if fresh_send else main_kv_scales
+                    )
+                indexer_kv = self.indexer_kv_rows[:num_tokens]
+                tensors["indexer_kv"] = indexer_kv.clone() if fresh_send else indexer_kv
             if self.pp_plan.sends_topk:
                 # No designated sender: every index source rewrites this
                 # buffer, so at the end of the rank it already holds the
                 # latest selection -- this rank's, or the one it took over.
-                tensors["topk"] = self.topk_indices_buffer[:num_tokens]
+                topk = self.topk_indices_buffer[:num_tokens]
+                tensors["topk"] = topk.clone() if fresh_send else topk
             if self.pp_plan.sends_candidates:
                 # Same story as the top-k: whichever rank last wrote the
                 # shortlist left it in this buffer, so the send needs no
                 # designated sender.
                 assert self.candidate_idxs_buffer is not None
-                tensors["candidates"] = self.candidate_idxs_buffer[:num_tokens]
-            if input_ids is None:
-                raise ValueError(
-                    "DeepSeek V4.1 pipeline stage has no input_ids to forward."
-                )
-            if input_ids.dtype != torch.int32:
-                input_ids = input_ids.to(torch.int32)
-            tensors["input_ids"] = input_ids
+                cands = self.candidate_idxs_buffer[:num_tokens]
+                tensors["candidates"] = cands.clone() if fresh_send else cands
             tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
             return IntermediateTensors(tensors)
         hidden_states = mhc.hc_pre(hidden_states, pre_mix)

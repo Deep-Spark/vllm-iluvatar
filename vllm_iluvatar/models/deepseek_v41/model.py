@@ -341,6 +341,22 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.producer_kv_only = producer_kv_only_layer(vllm_config) == self.layer_id
         tp_size = get_tensor_model_parallel_world_size()
         self._fuse_attn_allreduce_post = _allreduce_mhc_post_supported(config, tp_size)
+        self._iv11_direct_post = None
+        if (
+            self._fuse_attn_allreduce_post
+            and tp_size == 2
+            and self.hidden_size == 5120
+            and 0 <= self.layer_id < 40
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                prepare_direct_wob_post,
+            )
+
+            self._iv11_direct_post = prepare_direct_wob_post(
+                get_tp_group().device_group
+            )
         self.attn = IluDeepseekV41Attention(
             vllm_config,
             prefix=f"{prefix}.attn",
@@ -350,6 +366,8 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             kv_source_override=kv_source_override,
             defer_o_proj_reduce=self._fuse_attn_allreduce_post,
         )
+        if self._iv11_direct_post is not None and not self.producer_kv_only:
+            self.attn.wo_b._iv11_direct_post = (self._iv11_direct_post, self.layer_id)
         self.ffn = (
             PPMissingLayer()
             if self.producer_kv_only
@@ -547,11 +565,17 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # The fused_wqa_wkv fp8 GEMM reads this exact normed ``h``; hand it the
         # per-token quant the pre-norm kernel already produced so it skips its own.
         if valid_prefix is None:
+            if self._iv11_direct_post is not None:
+                self._iv11_direct_post.begin(
+                    self.layer_id, residual, attn_post, attn_comb
+                )
             if h_fp8 is not None:
                 register_activation_prequant(h, h_fp8, h_scale)
             try:
                 h = self.attn(positions, h, None)
             finally:
+                if self._iv11_direct_post is not None:
+                    self._iv11_direct_post.enabled_layer = None
                 if h_fp8 is not None:
                     clear_activation_prequant()
         else:
@@ -584,7 +608,14 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
             return self.ffn(hidden, input_ids), residual, post, comb, pre
 
-        if self._fuse_attn_allreduce_post:
+        if (
+            self._iv11_direct_post is not None
+            and self._iv11_direct_post.pending_layer is not None
+        ):
+            residual, attn_sqrsum = self._iv11_direct_post.consume(
+                h, residual, attn_post, attn_comb, self.layer_id
+            )
+        elif self._fuse_attn_allreduce_post:
             residual, attn_sqrsum = mhc.allreduce_hc_post(
                 h,
                 residual,

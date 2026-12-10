@@ -225,10 +225,19 @@ class IxInferW4A8Backend(MoEComputeBackend):
         dense=None,
         output=None,
     ):
+        weight = getattr(weights, prefix + "_weight")
+        if prefix == "w13":
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import (
+                is_v4_weight,
+                v4_to_nn,
+            )
+
+            if is_v4_weight(weight):
+                weight = v4_to_nn(weight)
         args = dict(
             input=x,
             i_scales=scale,
-            weight=getattr(weights, prefix + "_weight"),
+            weight=weight,
             w_scales=getattr(weights, prefix + "_weight_scale"),
             output_dtype=dtype,
             tokens_per_experts=counts,
@@ -361,16 +370,31 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 source, packed_scale_offset, inverse, rows, topk_ids.shape[-1]
             )
         selected_counts = counts if decode else host_counts
-        intermediate = self.gemm(
-            weights,
-            q,
-            scale,
-            "w13",
-            selected_counts,
-            output_dtype,
-            decode=decode,
-            dense=dense,
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import (
+            eager_v4_fc1,
+            is_v4_weight,
         )
+
+        if (
+            not decode
+            and output_dtype == torch.bfloat16
+            and is_v4_weight(weights.w13_weight)
+            and q.ndim == 2
+            and q.is_contiguous()
+            and q.shape[0] == rows
+        ):
+            intermediate = eager_v4_fc1(weights, q, scale, counts, output_dtype)
+        else:
+            intermediate = self.gemm(
+                weights,
+                q,
+                scale,
+                "w13",
+                selected_counts,
+                output_dtype,
+                decode=decode,
+                dense=dense,
+            )
         del q, scale
         workspace.release("input", "input_scale")
         q, scale = self._activation_quant(intermediate, order, decode, workspace)

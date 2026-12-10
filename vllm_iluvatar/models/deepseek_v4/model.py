@@ -364,6 +364,13 @@ class IluDeepseekV4Fp8MLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # ``down_proj`` has ``reduce_results=False`` -- the MoE runner owns the
         # single EP/TP all-reduce.
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.shared_expert import (
+            forward_shared_panel,
+        )
+
+        fast = forward_shared_panel(self, x)
+        if fast is not None:
+            return fast
         gate_up, _ = self.gate_up_proj(x)
         act = self.act_fn(gate_up)
         out, _ = self.down_proj(act)

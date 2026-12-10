@@ -112,9 +112,20 @@ class PairedMoEWeightLoader:
                 (False, "weight", shapes[0], self.weight_spec.weight_dtype),
                 (True, "weight_scale", shapes[1], self.weight_spec.scale_dtype),
             ):
-                param = torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
-                )
+                if not is_scale:
+                    from vllm_iluvatar import envs as _ilu_envs
+
+                    if _ilu_envs.VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN:
+                        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.replica import (
+                            allocate_weight,
+                        )
+
+                        tensor = allocate_weight(layer, group, shape, dtype)
+                    else:
+                        tensor = torch.empty(shape, dtype=dtype)
+                else:
+                    tensor = torch.empty(shape, dtype=dtype)
+                param = torch.nn.Parameter(tensor, requires_grad=False)
                 set_weight_attrs(
                     param, {**attrs, "weight_loader": self._callback(group, is_scale)}
                 )
@@ -137,8 +148,21 @@ class PairedMoEWeightLoader:
 
     @torch.no_grad()
     def _write(self, group, expert, shard, weight, scale):
-        target = getattr(self._layer, group + "_weight")[expert]
+        full_weight = getattr(self._layer, group + "_weight")
+        target = full_weight[expert]
         scales = getattr(self._layer, group + "_" + self.scale_parameter_name)[expert]
+        v4_slot = None
+        if group == "w13":
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import (
+                is_v4_weight,
+                nn_to_v4,
+                v4_to_nn,
+            )
+
+            if is_v4_weight(full_weight):
+                v4_slot = target
+                logical = v4_to_nn(v4_slot.unsqueeze(0))[0]
+                target = logical
         if group == "w13":
             n = self.w13_half_n
             offset = n if shard == "w3" else 0
@@ -150,6 +174,8 @@ class PairedMoEWeightLoader:
                 target = target.narrow(-1, offset // 2, n // 2)
             scales = scales.narrow(-1, offset, n)
         self.convert_shard(weight, scale, target, scales)
+        if v4_slot is not None:
+            v4_slot.copy_(nn_to_v4(logical.unsqueeze(0))[0])
 
     def finalize(self) -> MoEWeights:
         if self._layer is None or self._finalized or self._failed:

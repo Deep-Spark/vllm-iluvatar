@@ -645,11 +645,19 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
 
         # w8a8 call
         if x_q.dim() == 2:
-            out = torch.empty(
-                (x_q.shape[0], self.gemm_info.get_pad_n()),
-                dtype=out_dtype,
-                device=x_q.device,
-            )
+            direct = getattr(layer, "_iv11_direct_post", None)
+            out = None
+            if direct is not None:
+                handle, layer_id = direct
+                out = handle.output_for(
+                    layer_id, x_q, out_dtype, self.gemm_info.get_pad_n()
+                )
+            if out is None:
+                out = torch.empty(
+                    (x_q.shape[0], self.gemm_info.get_pad_n()),
+                    dtype=out_dtype,
+                    device=x_q.device,
+                )
         elif x_q.dim() == 3:
             out = torch.empty(
                 (*x_q.shape[:-1], self.gemm_info.get_pad_n()),

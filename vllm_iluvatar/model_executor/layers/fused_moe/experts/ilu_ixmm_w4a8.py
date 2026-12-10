@@ -119,23 +119,55 @@ def _run_ixmm_fc1_act_quant(
     if fc1_gemm is None:
         fc1_gemm = _load_ixmm_graph_group_gemm()
         backend._ixmm_fc1_gemm = fc1_gemm
-    fc1_gemm(
-        x,
-        weights.w13_weight,
-        scale_x,
-        weights.w13_weight_scale,
-        group_layout,
-        fc1_out,
-        backend="cpp",
+    from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import (
+        is_v4_weight,
+        v4_fc1,
     )
-    ops.moe_group_gemm_swiglu_quant(
-        fc1_out,
-        i8_output=act_out,
-        output_scales=act_scale_out,
-        limit=backend.limit,
-        group_layout=group_layout,
-        backend="ixformer_native",
-    )
+
+    if is_v4_weight(weights.w13_weight):
+        v4_fc1(
+            x,
+            weights.w13_weight,
+            scale_x,
+            weights.w13_weight_scale,
+            group_layout,
+            fc1_out,
+        )
+    else:
+        fc1_gemm(
+            x,
+            weights.w13_weight,
+            scale_x,
+            weights.w13_weight_scale,
+            group_layout,
+            fc1_out,
+            backend="cpp",
+        )
+    _ixmm_sq = getattr(backend, "_ixmm_swiglu_quant", None)
+    if _ixmm_sq is None:
+        try:
+            from ixmm._C import swiglu_quant as _ixmm_sq
+        except ImportError:
+            _ixmm_sq = False
+        backend._ixmm_swiglu_quant = _ixmm_sq
+    if _ixmm_sq and group_layout.ndim == 2 and group_layout.shape[1] in (2, 3):
+        _ixmm_sq(
+            fc1_out,
+            group_layout,
+            act_out,
+            act_scale_out,
+            0,
+            float(backend.limit) if backend.limit is not None else -1.0,
+        )
+    else:
+        ops.moe_group_gemm_swiglu_quant(
+            fc1_out,
+            i8_output=act_out,
+            output_scales=act_scale_out,
+            limit=backend.limit,
+            group_layout=group_layout,
+            backend="ixformer_native",
+        )
     return act_out, act_scale_out
 
 
@@ -215,6 +247,24 @@ class IxMMW4A8Backend(MoEComputeBackend):
         return self.selection.arch == "ivcore30"
 
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):
+        weight = getattr(weights, prefix + "_weight")
+        if prefix == "w13":
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import (
+                is_v4_weight,
+                v4_fc1,
+            )
+
+            if is_v4_weight(weight):
+                w_scale = getattr(weights, prefix + "_weight_scale").flatten(1)
+                if output is None:
+                    output = torch.empty(
+                        (x.shape[0], w_scale.shape[-1]),
+                        device=x.device,
+                        dtype=torch.bfloat16,
+                    )
+                return v4_fc1(
+                    x, weight, scale.reshape(-1).contiguous(), w_scale, layout, output
+                )
         return ops.moe_w4a8_group_gemm_ixmm(
             a=x,
             scale_a=scale.reshape(-1).contiguous(),

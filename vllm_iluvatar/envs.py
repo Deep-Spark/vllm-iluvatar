@@ -50,7 +50,7 @@ import os
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 
 logger = logging.getLogger(__name__)
 
@@ -432,6 +432,22 @@ if TYPE_CHECKING:
     VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8: bool = False
     VLLM_ILU_DSV41_PERF: bool = False
     VLLM_ILU_DSV41_ONLINE_EPLB: bool = True
+    VLLM_ILU_DSV41_IVCORE11_BS2: bool = False
+    VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST: bool = True
+    VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP: bool = True
+    VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN: str = ""
+    VLLM_ILU_DSV41_ROUTER_CORE_MIN_K: int = 6
+    VLLM_ILU_DSV41_ROUTER_CORE_THRESH: float = 0.0
+    VLLM_ILU_DSV41_ROUTER_CORE_LO: int = 6
+    VLLM_ILU_DSV41_ROUTER_CORE_HI: int = 33
+    VLLM_ILU_DSV41_ROUTER_DEEP_MIN_K: int = 6
+    VLLM_ILU_DSV41_ROUTER_DEEP_THRESH: float = 0.0
+    VLLM_ILU_DSV41_ROUTER_DEEP_LO: int = 4
+    VLLM_ILU_DSV41_ROUTER_DEEP_HI: int = 35
+    VLLM_ILU_DSV41_ROUTER_MID_MIN_K: int = 6
+    VLLM_ILU_DSV41_ROUTER_MID_THRESH: float = 0.0
+    VLLM_ILU_DSV41_ROUTER_MID_LO: int = 2
+    VLLM_ILU_DSV41_ROUTER_MID_HI: int = 36
     VLLM_ILU_DS41_WOA_INPUT_MODE: str = "reader_int8"
     VLLM_ILU_DS41_PRODUCER_TAIL_FFN: bool = False
     VLLM_ILU_DS4_CANDIDATE_FILTER: bool = False
@@ -482,6 +498,8 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
+    VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK: bool = True
+    VLLM_ILU_V41_IXMM_W13_V4: bool = True
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -863,6 +881,7 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
 
 
 _dsv41_perf_requested = _bool_reader("VLLM_ILU_DSV41_PERF", "0")
+_dsv41_ivcore11_bs2_requested = _bool_reader("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
 
 
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
@@ -1008,6 +1027,54 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_DSV41_PERF": lambda: _dsv41_perf_requested() and is_ivcore30(),
     "VLLM_ILU_DSV41_ONLINE_EPLB": _bool_reader("VLLM_ILU_DSV41_ONLINE_EPLB", "1"),
+    "VLLM_ILU_DSV41_IVCORE11_BS2": lambda: (
+        _dsv41_ivcore11_bs2_requested() and is_ivcore11()
+    ),
+    "VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST": _bool_reader(
+        "VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST", "1"
+    ),
+    "VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP": _bool_reader(
+        "VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP", "1"
+    ),
+    "VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN": _str_reader(
+        "VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN", ""
+    ),
+    "VLLM_ILU_DSV41_ROUTER_CORE_MIN_K": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_CORE_MIN_K", 6, minimum=1
+    ),
+    "VLLM_ILU_DSV41_ROUTER_CORE_THRESH": _float_reader(
+        "VLLM_ILU_DSV41_ROUTER_CORE_THRESH", 0.0, minimum=0.0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_CORE_LO": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_CORE_LO", 6, minimum=0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_CORE_HI": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_CORE_HI", 33, minimum=0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_DEEP_MIN_K": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_DEEP_MIN_K", 6, minimum=1
+    ),
+    "VLLM_ILU_DSV41_ROUTER_DEEP_THRESH": _float_reader(
+        "VLLM_ILU_DSV41_ROUTER_DEEP_THRESH", 0.0, minimum=0.0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_DEEP_LO": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_DEEP_LO", 4, minimum=0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_DEEP_HI": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_DEEP_HI", 35, minimum=0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_MID_MIN_K": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_MID_MIN_K", 6, minimum=1
+    ),
+    "VLLM_ILU_DSV41_ROUTER_MID_THRESH": _float_reader(
+        "VLLM_ILU_DSV41_ROUTER_MID_THRESH", 0.0, minimum=0.0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_MID_LO": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_MID_LO", 2, minimum=0
+    ),
+    "VLLM_ILU_DSV41_ROUTER_MID_HI": _int_reader(
+        "VLLM_ILU_DSV41_ROUTER_MID_HI", 36, minimum=0
+    ),
     "VLLM_ILU_DS41_WOA_INPUT_MODE": _str_reader(
         "VLLM_ILU_DS41_WOA_INPUT_MODE", "reader_int8"
     ),
@@ -1133,6 +1200,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
     "VLLM_ILU_V41_IXMM_LL_DECODE": _bool_reader("VLLM_ILU_V41_IXMM_LL_DECODE", "0"),
+    "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK": _bool_reader(
+        "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1"
+    ),
+    "VLLM_ILU_V41_IXMM_W13_V4": _bool_reader("VLLM_ILU_V41_IXMM_W13_V4", "1"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),

@@ -25,7 +25,10 @@ def register() -> None:
     p.register_once(
         __name__,
         _apply,
-        detail="preserve DeepSeek-V4/V4.1 DSML content when tools are omitted",
+        detail=(
+            "preserve DeepSeek-V4/V4.1 DSML content without tools and "
+            "stream V4.1 tool-call argument deltas"
+        ),
     )
 
 
@@ -37,9 +40,10 @@ def _patch_parser_config(
     parser_cls: type,
     *,
     tool_start_variants: tuple[str, ...] = (),
-) -> None:
+    disable_arg_structural_chars: bool = False,
+) -> Callable[..., Any]:
     if parser_cls.__dict__.get(_CONFIG_PATCH_MARKER, False):
-        return
+        return parser_cls.parser_config
 
     from vllm.parser.engine.events import EventType
     from vllm.parser.engine.parser_engine_config import ParserState, Transition
@@ -77,10 +81,21 @@ def _patch_parser_config(
         transitions[(ParserState.TOOL_BETWEEN, "DSML_PREFIX")] = Transition(
             ParserState.TOOL_BETWEEN,
         )
-        return replace(config, terminals=terminals, transitions=transitions)
+        overrides: dict[str, Any] = {
+            "terminals": terminals,
+            "transitions": transitions,
+        }
+        if disable_arg_structural_chars:
+            # V4.1 inherits arg_structural_chars=frozenset(">") from V4 via
+            # dataclasses.replace, withholding ordinary argument tokens until
+            # flush. Disable it so string tool-call argument deltas stream
+            # incrementally (matching upstream vLLM PR #58822).
+            overrides["arg_structural_chars"] = None
+        return replace(config, **overrides)
 
     parser_cls.parser_config = staticmethod(patched)
     setattr(parser_cls, _CONFIG_PATCH_MARKER, True)
+    return patched
 
 
 def _wrap_adjust_request(original: Callable) -> Callable:
@@ -129,6 +144,7 @@ def _wrap_extract_tool_calls_streaming(original: Callable) -> Callable:
 
 
 def _apply() -> None:
+    import vllm.parser.deepseek_v41 as deepseek_v41_mod
     from vllm.parser.deepseek_v4 import DeepSeekV4Parser
     from vllm.parser.deepseek_v41 import DeepSeekV41Parser
 
@@ -140,9 +156,15 @@ def _apply() -> None:
     )
 
     _patch_parser_config(DeepSeekV4Parser)
-    _patch_parser_config(
+    patched_v41_config = _patch_parser_config(
         DeepSeekV41Parser,
         tool_start_variants=_V41_TOOL_START_VARIANTS,
+        disable_arg_structural_chars=True,
+    )
+    p.rebind_module_func(
+        deepseek_v41_mod,
+        "deepseek_v41_config",
+        patched_v41_config,
     )
 
     for adapter_cls in (DeepSeekV4ParserToolAdapter, DeepSeekV41ParserToolAdapter):

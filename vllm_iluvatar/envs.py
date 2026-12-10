@@ -155,6 +155,10 @@ def _bool_reader(
     return read
 
 
+DSV41_PERF_150_ENV = "ILUVATAR_DSV41_PERF_150"
+dsv41_perf_150_enabled = _bool_reader(DSV41_PERF_150_ENV, "0")
+
+
 def _bool_reader_names(
     *names: str,
     default: str | None | Callable[[], str | None] = "0",

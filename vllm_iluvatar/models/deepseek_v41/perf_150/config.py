@@ -1,0 +1,749 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unified role, hardware, topology, and operator-contract selection for BI150 DeepSeek V4.1."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from vllm.logger import init_logger
+
+from vllm_iluvatar.envs import DSV41_PERF_150_ENV, _bool_reader, dsv41_perf_150_enabled
+
+logger = init_logger(__name__)
+
+# All 9 perf_150 sub-switches live inside perf_150/config.py so vllm_iluvatar/envs.py
+# exposes only the top-level ILUVATAR_DSV41_PERF_150 gate and keeps default
+# compile_factors() identical to origin/main when perf_150 is disabled.
+DSV41_DECODE_MOE_44_ENV = "ILUVATAR_DSV41_DECODE_MOE_44"
+dsv41_decode_moe_44_enabled = _bool_reader(DSV41_DECODE_MOE_44_ENV, "1")
+
+DSV41_DECODE_INDEXER_OPT_ENV = "ILUVATAR_DSV41_DECODE_INDEXER_OPT"
+dsv41_decode_indexer_opt_enabled = _bool_reader(DSV41_DECODE_INDEXER_OPT_ENV, "1")
+
+DSV41_DECODE_ATTN_OPT_ENV = "ILUVATAR_DSV41_DECODE_ATTN_OPT"
+dsv41_decode_attn_opt_enabled = _bool_reader(DSV41_DECODE_ATTN_OPT_ENV, "1")
+
+DSV41_DECODE_MHC_OPT_ENV = "ILUVATAR_DSV41_DECODE_MHC_OPT"
+dsv41_decode_mhc_opt_enabled = _bool_reader(DSV41_DECODE_MHC_OPT_ENV, "1")
+
+DSV41_PREFILL_MOE_OPT_ENV = "ILUVATAR_DSV41_PREFILL_MOE_OPT"
+dsv41_prefill_moe_opt_enabled = _bool_reader(DSV41_PREFILL_MOE_OPT_ENV, "1")
+
+DSV41_PREFILL_ATTN_OPT_ENV = "ILUVATAR_DSV41_PREFILL_ATTN_OPT"
+dsv41_prefill_attn_opt_enabled = _bool_reader(DSV41_PREFILL_ATTN_OPT_ENV, "1")
+
+DSV41_PREFILL_INDEXER_OPT_ENV = "ILUVATAR_DSV41_PREFILL_INDEXER_OPT"
+dsv41_prefill_indexer_opt_enabled = _bool_reader(DSV41_PREFILL_INDEXER_OPT_ENV, "1")
+
+DSV41_MOE_COMPACT_REDUCE_ENV = "ILUVATAR_DSV41_MOE_COMPACT_REDUCE"
+dsv41_moe_compact_reduce_enabled = _bool_reader(DSV41_MOE_COMPACT_REDUCE_ENV, "1")
+
+DSV41_DECODE_KVMEM_CAL_ENV = "ILUVATAR_DSV41_DECODE_KVMEM_CAL"
+dsv41_decode_kvmem_cal_enabled = _bool_reader(DSV41_DECODE_KVMEM_CAL_ENV, "1")
+
+_IGNORED_MHC_SCOPES: list[dict] = []
+
+PREFILL_TARGET_TOPOLOGIES_501: tuple[tuple[int, int, int], ...] = ((1, 8, 1),)
+DECODE_TARGET_TOPOLOGIES_501: tuple[tuple[int, int, int], ...] = (
+    (1, 1, 16),
+    (2, 1, 8),
+)
+
+
+def _topology_tuple(config) -> tuple[int, int, int] | None:
+    parallel = getattr(config, "parallel_config", None)
+    if parallel is None:
+        return None
+    return (
+        parallel.tensor_parallel_size,
+        parallel.pipeline_parallel_size,
+        parallel.data_parallel_size,
+    )
+
+
+def _is_v41_backbone_hf_config(hf_cfg) -> bool:
+    if hf_cfg is None:
+        return False
+    return bool(
+        getattr(hf_cfg, "n_routed_experts", None) == 384
+        and getattr(hf_cfg, "num_experts_per_tok", None) == 6
+        and getattr(hf_cfg, "hidden_size", None) == 5120
+        and getattr(hf_cfg, "moe_intermediate_size", None) == 2304
+        and getattr(hf_cfg, "n_shared_experts", None) == 1
+        and getattr(hf_cfg, "swiglu_limit", None) == 10
+    )
+
+
+def _record_ignored_mhc_scope(
+    *,
+    prefix: str,
+    role: str | None,
+    topo: tuple[int, int, int] | None,
+    n_routed_experts: int | None,
+    hc_mult: int | None,
+    layer_idx: int | None,
+) -> None:
+    if not os.environ.get("ILUVATAR_DSV41_DECODE_MHC_ATTEST_DIR", "").strip():
+        return
+    if len(_IGNORED_MHC_SCOPES) < 64:
+        _IGNORED_MHC_SCOPES.append(
+            {
+                "prefix": prefix,
+                "role": role,
+                "topology": list(topo) if topo is not None else None,
+                "n_routed_experts": n_routed_experts,
+                "hc_mult": hc_mult,
+                "layer_idx": layer_idx,
+            }
+        )
+
+
+def is_producer(config) -> bool:
+    transfer = getattr(config, "kv_transfer_config", None)
+    return transfer is not None and transfer.kv_role == "kv_producer"
+
+
+def is_prefill_target_501_config(
+    config,
+    *,
+    topologies: tuple[tuple[int, int, int], ...] = PREFILL_TARGET_TOPOLOGIES_501,
+) -> bool:
+    """Return True iff ``config`` is BI150 V4.1 target kv_producer on TP1xPP8."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    transfer = getattr(config, "kv_transfer_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        transfer is None
+        or parallel is None
+        or transfer.kv_role != "kv_producer"
+        or not getattr(parallel, "enable_expert_parallel", False)
+        or getattr(parallel, "use_ubatching", False)
+        or getattr(parallel, "enable_eplb", False)
+    ):
+        return False
+    topo = _topology_tuple(config)
+    if topo not in topologies or not is_ivcore11():
+        return False
+    model_cfg = getattr(config, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    return _is_v41_backbone_hf_config(hf_cfg)
+
+
+def is_decode_target_501_config(
+    config,
+    *,
+    topologies: tuple[tuple[int, int, int], ...] = DECODE_TARGET_TOPOLOGIES_501,
+) -> bool:
+    """Return True iff ``config`` is BI150 V4.1 target kv_consumer on an enabled EP16 topology."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    transfer = getattr(config, "kv_transfer_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        transfer is None
+        or parallel is None
+        or transfer.kv_role != "kv_consumer"
+        or not getattr(parallel, "enable_expert_parallel", False)
+        or getattr(parallel, "use_ubatching", False)
+        or getattr(parallel, "enable_eplb", False)
+    ):
+        return False
+    topo = _topology_tuple(config)
+    if topo not in topologies or not is_ivcore11():
+        return False
+    model_cfg = getattr(config, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    return _is_v41_backbone_hf_config(hf_cfg)
+
+
+def is_decode_moe_44_target_config(config) -> bool:
+    """Return True iff ``config`` is BI150 TP1xDP16 or TP2xDP8 EP16 V4.1 target kv_consumer."""
+    return is_decode_target_501_config(config)
+
+
+def decode_ll_requested(all2all_backend) -> bool:
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        _DECODE_EP_BACKEND,
+    )
+
+    return (_DECODE_EP_BACKEND or all2all_backend) == "deepep_low_latency"
+
+
+def decode_ll_uses_nvsm() -> bool:
+    from vllm_iluvatar.distributed.device_communicators.all2all import DISABLE_DEEPEP
+
+    return DISABLE_DEEPEP
+
+
+def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_DECODE_MOE_44 before importing any new MoE modules."""
+
+    if not dsv41_decode_moe_44_enabled():
+        return False
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        is_target_backbone_moe_layer,
+    )
+
+    if (
+        not is_decode_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not is_target_backbone_moe_layer(prefix, hf_config)
+    ):
+        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+        topo = _topology_tuple(config)
+        logger.info_once(
+            "Ignoring %s on non-target MoE scope (role=%s, topology=%s, "
+            "n_routed_experts=%s, prefix=%s); keeping existing path without "
+            "loading 4.4 Decode MoE implementation.",
+            DSV41_DECODE_MOE_44_ENV,
+            role,
+            topo,
+            getattr(hf_config, "n_routed_experts", None),
+            prefix,
+        )
+        return False
+    backend = getattr(config.parallel_config, "all2all_backend", None)
+    return getattr(hf_config, "scoring_func", "sqrtsoftplus") == "sqrtsoftplus" and (
+        not decode_ll_requested(backend) or decode_ll_uses_nvsm()
+    )
+
+
+def should_bind_decode_indexer_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_DECODE_INDEXER_OPT strictly to target Decode backbone."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_decode_indexer_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+
+    if (
+        not is_decode_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not (0 <= layer_idx < num_layers)
+    ):
+        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+        topo = _topology_tuple(config)
+        logger.info_once(
+            "Ignoring %s on non-target Indexer scope (role=%s, topology=%s, "
+            "n_routed_experts=%s, prefix=%s); keeping existing Indexer path.",
+            DSV41_DECODE_INDEXER_OPT_ENV,
+            role,
+            topo,
+            getattr(hf_config, "n_routed_experts", None),
+            prefix,
+        )
+        return False
+    return True
+
+
+def is_decode_consumer_501_config(
+    config,
+    *,
+    topologies: tuple[tuple[int, int, int], ...] = DECODE_TARGET_TOPOLOGIES_501,
+) -> bool:
+    """Return True iff ``config`` is BI150 EP16 V4.1 kv_consumer (target or DSpark draft)."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    transfer = getattr(config, "kv_transfer_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        transfer is None
+        or parallel is None
+        or transfer.kv_role != "kv_consumer"
+        or not getattr(parallel, "enable_expert_parallel", False)
+        or getattr(parallel, "use_ubatching", False)
+        or getattr(parallel, "enable_eplb", False)
+    ):
+        return False
+    topo = _topology_tuple(config)
+    if topo not in topologies or not is_ivcore11():
+        return False
+    model_cfg = getattr(config, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    if hf_cfg is None:
+        return False
+    allowed_experts = {384}
+    draft_experts = getattr(hf_cfg, "dspark_n_routed_experts", None)
+    if draft_experts is not None:
+        allowed_experts.add(int(draft_experts))
+    return bool(
+        getattr(hf_cfg, "n_routed_experts", None) in allowed_experts
+        and getattr(hf_cfg, "hidden_size", None) == 5120
+        and getattr(hf_cfg, "moe_intermediate_size", None) == 2304
+        and getattr(hf_cfg, "n_shared_experts", None) == 1
+        and getattr(hf_cfg, "swiglu_limit", None) == 10
+    )
+
+
+def should_bind_decode_attn_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_DECODE_ATTN_OPT strictly to target Decode backbone."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_decode_attn_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+
+    num_dspark = int(getattr(hf_config, "num_nextn_predict_layers", 0) or 0)
+    if (
+        not is_decode_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not (0 <= layer_idx < num_layers)
+    ):
+        if is_decode_consumer_501_config(config) and (
+            num_layers <= layer_idx < num_layers + num_dspark
+        ):
+            logger.info_once(
+                "Enabled CoreX 5.0.1 DSpark draft small-M wq_b optimization (keeping 5.0.1 pure-SWA window reader)."
+            )
+            return False
+        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+        topo = _topology_tuple(config)
+        logger.info_once(
+            "Ignoring %s on non-target Attention scope (role=%s, topology=%s, "
+            "n_routed_experts=%s, prefix=%s); keeping existing Attention path.",
+            DSV41_DECODE_ATTN_OPT_ENV,
+            role,
+            topo,
+            getattr(hf_config, "n_routed_experts", None),
+            prefix,
+        )
+        return False
+    logger.info_once(
+        "Enabled CoreX 5.0.1 target Decode Attention optimization (dsv41_ops Reader + Restore + small-M wq_b)."
+    )
+    return True
+
+
+def should_bind_decode_wqb_501(config, prefix: str, hf_config) -> bool:
+    """Gate dsv41_ops small-M wq_b projection to kv_consumer (target + DSpark draft)."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_decode_attn_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+    num_dspark = int(getattr(hf_config, "num_nextn_predict_layers", 0) or 0)
+    return bool(
+        is_decode_consumer_501_config(config)
+        and (0 <= layer_idx < num_layers + num_dspark)
+    )
+
+
+def should_bind_decode_mhc_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_DECODE_MHC_OPT strictly to target Decode backbone layers."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_decode_mhc_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+    n_routed = getattr(hf_config, "n_routed_experts", None)
+    hc_mult = getattr(hf_config, "hc_mult", None)
+
+    if (
+        not is_decode_target_501_config(config)
+        or n_routed != 384
+        or hc_mult != 4
+        or not (0 <= layer_idx < num_layers)
+    ):
+        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+        topo = _topology_tuple(config)
+        _record_ignored_mhc_scope(
+            prefix=prefix,
+            role=role,
+            topo=topo,
+            n_routed_experts=n_routed,
+            hc_mult=hc_mult,
+            layer_idx=layer_idx,
+        )
+        logger.info_once(
+            "Ignoring %s on non-target mHC scope (role=%s, topology=%s, "
+            "n_routed_experts=%s, hc_mult=%s, prefix=%s); keeping IxFormer mHC path.",
+            DSV41_DECODE_MHC_OPT_ENV,
+            role,
+            topo,
+            n_routed,
+            hc_mult,
+            prefix,
+        )
+        return False
+    logger.info_once(
+        "Enabled CoreX 5.0.1 target Decode mHC optimization (dsv41_kernels.ivcore11.mhc)."
+    )
+    return True
+
+
+def should_bind_decode_mhc_501_model(config, hf_config, prefix: str = "") -> bool:
+    """Gate model-level hc_post/hc_pre strictly to target Decode backbone."""
+
+    if not dsv41_decode_mhc_opt_enabled():
+        return False
+
+    n_routed = getattr(hf_config, "n_routed_experts", None)
+    hc_mult = getattr(hf_config, "hc_mult", None)
+    if not is_decode_target_501_config(config) or n_routed != 384 or hc_mult != 4:
+        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+        topo = _topology_tuple(config)
+        _record_ignored_mhc_scope(
+            prefix=prefix or "model",
+            role=role,
+            topo=topo,
+            n_routed_experts=n_routed,
+            hc_mult=hc_mult,
+            layer_idx=None,
+        )
+        logger.info_once(
+            "Ignoring %s on non-target model mHC scope (role=%s, topology=%s, "
+            "n_routed_experts=%s, hc_mult=%s, prefix=%s); keeping IxFormer mHC path.",
+            DSV41_DECODE_MHC_OPT_ENV,
+            role,
+            topo,
+            n_routed,
+            hc_mult,
+            prefix or "model",
+        )
+        return False
+    return True
+
+
+def should_bind_prefill_moe_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_PREFILL_MOE_OPT strictly to target Prefill backbone."""
+
+    if not dsv41_prefill_moe_opt_enabled():
+        return False
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        is_target_backbone_moe_layer,
+    )
+
+    if (
+        not is_prefill_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not is_target_backbone_moe_layer(prefix, hf_config)
+    ):
+        if os.environ.get(DSV41_PREFILL_MOE_OPT_ENV) is not None:
+            role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+            topo = _topology_tuple(config)
+            logger.info_once(
+                "Ignoring %s=1 on non-target Prefill MoE scope (role=%s, topology=%s, "
+                "n_routed_experts=%s, prefix=%s); keeping existing MoE path.",
+                DSV41_PREFILL_MOE_OPT_ENV,
+                role,
+                topo,
+                getattr(hf_config, "n_routed_experts", None),
+                prefix,
+            )
+        return False
+    return True
+
+
+def resolve_moe_role_backend(config, prefix: str, hf_config) -> str:
+    """Unified MoE backend dispatcher across kv_producer and kv_consumer.
+
+    Target kv_producer TP1xPP8 uses ``prefill_moe_501`` by default (falling back
+    to ``ixinfer_w4a8_tn_v2`` when ``ILUVATAR_DSV41_PREFILL_MOE_OPT=0``), while
+    target kv_consumer uses ``decode_moe_501``.
+    """
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        is_target_backbone_moe_layer,
+    )
+
+    if should_bind_decode_moe_44(config, prefix, hf_config):
+        return "decode_moe_501"
+    if should_bind_prefill_moe_501(config, prefix, hf_config):
+        return "prefill_moe_501"
+    if (
+        is_prefill_target_501_config(config)
+        and getattr(hf_config, "n_routed_experts", None) == 384
+        and is_target_backbone_moe_layer(prefix, hf_config)
+    ):
+        return "ixinfer_w4a8_tn_v2"
+    return "default_moe"
+
+
+def should_bind_prefill_indexer_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_PREFILL_INDEXER_OPT strictly to target Prefill backbone."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_prefill_indexer_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+
+    if (
+        not is_prefill_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not (0 <= layer_idx < num_layers)
+    ):
+        if os.environ.get(DSV41_PREFILL_INDEXER_OPT_ENV) is not None:
+            role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+            topo = _topology_tuple(config)
+            logger.info_once(
+                "Ignoring %s=1 on non-target Prefill Indexer scope (role=%s, "
+                "topology=%s, n_routed_experts=%s, prefix=%s); keeping existing "
+                "Indexer path.",
+                DSV41_PREFILL_INDEXER_OPT_ENV,
+                role,
+                topo,
+                getattr(hf_config, "n_routed_experts", None),
+                prefix,
+            )
+        return False
+    logger.info_once(
+        "Enabled CoreX 5.0.1 target Prefill Indexer optimization "
+        "(shape-dispatched dsv41_kernels.ivcore11.sparse_indexer)."
+    )
+    return True
+
+
+def resolve_indexer_role_backend(config, prefix: str, hf_config) -> str:
+    """Unified Sparse Indexer backend dispatcher across kv_producer and kv_consumer."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if should_bind_decode_indexer_501(config, prefix, hf_config):
+        return "decode_indexer_501"
+    if should_bind_prefill_indexer_501(config, prefix, hf_config):
+        return "prefill_indexer_501"
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+    if is_prefill_target_501_config(config) and (0 <= layer_idx < num_layers):
+        return "ixformer_split_int8"
+    return "ixformer_split_int8"
+
+
+def should_bind_prefill_attn_501(config, prefix: str, hf_config) -> bool:
+    """Gate ILUVATAR_DSV41_PREFILL_ATTN_OPT strictly to target Prefill backbone."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    if not dsv41_prefill_attn_opt_enabled():
+        return False
+
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+
+    if (
+        not is_prefill_target_501_config(config)
+        or getattr(hf_config, "n_routed_experts", None) != 384
+        or not (0 <= layer_idx < num_layers)
+    ):
+        if os.environ.get(DSV41_PREFILL_ATTN_OPT_ENV) is not None:
+            role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+            topo = _topology_tuple(config)
+            logger.info_once(
+                "Ignoring %s=1 on non-target Prefill Attention scope (role=%s, "
+                "topology=%s, n_routed_experts=%s, prefix=%s); keeping existing "
+                "Attention path.",
+                DSV41_PREFILL_ATTN_OPT_ENV,
+                role,
+                topo,
+                getattr(hf_config, "n_routed_experts", None),
+                prefix,
+            )
+        return False
+    logger.info_once(
+        "Enabled CoreX 5.0.1 target Prefill Attention optimization "
+        "(dsv41_ops Compact/Restore + 32-bit shared-word MLA Prefill Reader)."
+    )
+    return True
+
+
+def resolve_attn_role_backend(config, prefix: str, hf_config) -> tuple[str, bool]:
+    """Unified Attention backend dispatcher returning ``(reader_mode, use_dsv_wqb)``."""
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    use_decode_attn = should_bind_decode_attn_501(config, prefix, hf_config)
+    use_wqb = should_bind_decode_wqb_501(config, prefix, hf_config)
+    if use_decode_attn:
+        return "decode_attn_501", use_wqb
+    if should_bind_prefill_attn_501(config, prefix, hf_config):
+        return "prefill_attn_501", False
+    try:
+        layer_idx = extract_layer_index(prefix)
+    except Exception:
+        layer_idx = -1
+    num_layers = int(getattr(hf_config, "num_hidden_layers", 0) or 0)
+    if is_prefill_target_501_config(config) and (0 <= layer_idx < num_layers):
+        return "ixformer_compact_mla", False
+    return "ixformer_mla", use_wqb
+
+
+def resolve_mhc_role_backend(
+    config,
+    prefix: str,
+    hf_config,
+    *,
+    model_level: bool = False,
+) -> str:
+    """Unified mHC backend dispatcher across kv_producer and kv_consumer."""
+    if model_level:
+        if should_bind_decode_mhc_501_model(config, hf_config, prefix=prefix):
+            return "decode_mhc_501"
+    elif should_bind_decode_mhc_501(config, prefix, hf_config):
+        return "decode_mhc_501"
+    return "ixformer_mhc"
+
+
+def log_role_backend_summary(config, hf_config, prefix: str = "language_model") -> dict:
+    """Log unified role/topology/backend resolution once per worker at model init."""
+    role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
+    topo = _topology_tuple(config)
+    sample_moe_prefix = f"{prefix}.model.layers.1.ffn"
+    sample_attn_prefix = f"{prefix}.model.layers.1.attn"
+    sample_layer_prefix = f"{prefix}.model.layers.1"
+    moe_mode = resolve_moe_role_backend(config, sample_moe_prefix, hf_config)
+    attn_mode, wqb_opt = resolve_attn_role_backend(
+        config, sample_attn_prefix, hf_config
+    )
+    idx_mode = resolve_indexer_role_backend(config, sample_attn_prefix, hf_config)
+    mhc_mode = resolve_mhc_role_backend(config, sample_layer_prefix, hf_config)
+    summary = {
+        "pid": os.getpid(),
+        "role": role,
+        "topology": list(topo) if topo is not None else None,
+        "moe_backend": moe_mode,
+        "attn_backend": attn_mode,
+        "wqb_small_m_opt": wqb_opt,
+        "indexer_backend": idx_mode,
+        "mhc_backend": mhc_mode,
+    }
+    logger.info_once(
+        "DeepSeek V4.1 perf_150 unified dispatch: role=%s, topology=%s, "
+        "moe=%s, attn=%s (wqb_opt=%s), indexer=%s, mhc=%s",
+        role,
+        topo,
+        moe_mode,
+        attn_mode,
+        wqb_opt,
+        idx_mode,
+        mhc_mode,
+    )
+    attest_dir = os.environ.get("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", "").strip()
+    if attest_dir:
+        out_dir = Path(attest_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"role-dispatch-pid{os.getpid()}.json"
+        out_file.write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def register_compile_factor(config=None) -> None:
+    # The registry is process-wide. Add the cache factor only in workers that
+    # construct this target or draft, before either model compiles its graphs.
+    # Register all target Decode sub-switch readers (whether True or False) so
+    # unset == "=1" shares the exact same cache key while any "=0" override
+    # produces a distinct compile-cache hash across all 16 switch combinations.
+    from vllm import envs
+
+    envs.environment_variables[DSV41_PERF_150_ENV] = dsv41_perf_150_enabled
+    if os.environ.get(DSV41_PREFILL_MOE_OPT_ENV) is not None and (
+        config is None or is_prefill_target_501_config(config)
+    ):
+        envs.environment_variables[DSV41_PREFILL_MOE_OPT_ENV] = (
+            dsv41_prefill_moe_opt_enabled
+        )
+    if os.environ.get(DSV41_PREFILL_ATTN_OPT_ENV) is not None and (
+        config is None or is_prefill_target_501_config(config)
+    ):
+        envs.environment_variables[DSV41_PREFILL_ATTN_OPT_ENV] = (
+            dsv41_prefill_attn_opt_enabled
+        )
+    if os.environ.get(DSV41_PREFILL_INDEXER_OPT_ENV) is not None and (
+        config is None or is_prefill_target_501_config(config)
+    ):
+        envs.environment_variables[DSV41_PREFILL_INDEXER_OPT_ENV] = (
+            dsv41_prefill_indexer_opt_enabled
+        )
+    if config is None or is_decode_moe_44_target_config(config):
+        envs.environment_variables[DSV41_DECODE_MOE_44_ENV] = (
+            dsv41_decode_moe_44_enabled
+        )
+    if config is None or is_decode_target_501_config(config):
+        envs.environment_variables[DSV41_DECODE_INDEXER_OPT_ENV] = (
+            dsv41_decode_indexer_opt_enabled
+        )
+        if config is None or (
+            getattr(config.model_config.hf_config, "hc_mult", None) == 4
+        ):
+            envs.environment_variables[DSV41_DECODE_MHC_OPT_ENV] = (
+                dsv41_decode_mhc_opt_enabled
+            )
+    if config is None or is_decode_consumer_501_config(config):
+        envs.environment_variables[DSV41_DECODE_ATTN_OPT_ENV] = (
+            dsv41_decode_attn_opt_enabled
+        )
+
+
+def validate_target(config) -> None:
+    transfer = config.kv_transfer_config
+    parallel = config.parallel_config
+    topology = (
+        parallel.tensor_parallel_size,
+        parallel.pipeline_parallel_size,
+        parallel.data_parallel_size,
+    )
+    expected = ((1, 8, 1),) if is_producer(config) else ((1, 1, 16), (2, 1, 8))
+    if (
+        transfer is None
+        or transfer.kv_role not in ("kv_producer", "kv_consumer")
+        or topology not in expected
+        or not parallel.enable_expert_parallel
+    ):
+        raise ValueError(
+            f"DeepSeek V4.1 perf_150 requires PP8 prefill or EP16 decode, got {topology}"
+        )
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import main_kv_format
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import indexer_kv_dtype
+
+    worker_format = main_kv_format()
+    if (
+        worker_format is None
+        or worker_format.name != compressed_format().name
+        or indexer_kv_layout() != "split"
+        or indexer_kv_dtype() != "int8"
+    ):
+        raise ValueError(
+            "DeepSeek V4.1 perf_150 requires the worker and connector to use I4G32 main KV and split INT8 indexer KV"
+        )
+    if config.cache_config.cache_dtype != "bfloat16":
+        raise ValueError("DeepSeek V4.1 perf_150 requires BF16 KV cache")
+
+
+def compressed_format():
+    from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
+        resolve_quant_format,
+    )
+
+    return resolve_quant_format("i4g32")

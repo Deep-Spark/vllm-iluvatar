@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -1235,7 +1236,17 @@ class Qwen4ExpForConditionalGeneration(
         return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
 
-from .mtp import Qwen4ExpMTP  # noqa: E402
+if TYPE_CHECKING:
+    from .mtp import Qwen4ExpMTP
+
+
+def __getattr__(name: str):
+    # Keep the registry export lazy: mtp imports the decoder classes above.
+    if name == "Qwen4ExpMTP":
+        from .mtp import Qwen4ExpMTP
+
+        return Qwen4ExpMTP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register_model() -> None:

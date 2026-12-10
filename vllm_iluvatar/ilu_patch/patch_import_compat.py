@@ -62,6 +62,7 @@ Env injection (``ilu_envs.apply()``) is intentionally NOT done here; it needs
 ``vllm.envs`` and is handled by ``register_platform()`` instead.
 """
 
+import logging
 import os
 import sys
 import types
@@ -176,11 +177,19 @@ def _patch_stream_tls() -> None:
     from functools import wraps
 
     import torch
-    import torch_iluvatar
+
+    try:
+        import torch_iluvatar
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch_iluvatar":
+            raise
+        return
 
     from vllm_iluvatar.ilu_patch import import_hook
 
-    prev_ilu_set = torch_iluvatar.set_stream
+    prev_ilu_set = getattr(torch_iluvatar, "set_stream", None)
+    if not callable(prev_ilu_set):
+        return
 
     def _patched_iluvatar_set_stream(stream):
         if stream is not None:
@@ -450,7 +459,6 @@ def apply() -> None:
 
             register()
         _patch_torch()
-        _patch_stream_tls()
         # Real symm_mem import before stub so half-loaded ops get completed.
         _ensure_symm_mem_ops_registered()
         _stub_symmetric_memory()
@@ -460,6 +468,10 @@ def apply() -> None:
         _register_import_hooks()
         _load_native_torch_ops()
         _define_missing_torch_c_compile_schema_ops()
+        try:
+            _patch_stream_tls()
+        except Exception:
+            logging.getLogger(__name__).exception("CoreX stream TLS patch failed")
     except Exception:
         # Compat shims must never break interpreter / vLLM startup.
         pass

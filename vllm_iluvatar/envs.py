@@ -432,6 +432,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8: bool = False
     VLLM_ILU_DSV41_PERF: bool = False
     VLLM_ILU_DSV41_ONLINE_EPLB: bool = True
+    VLLM_ILU_DSV41_PD_DSPARK_FLEX_K: bool = True
     VLLM_ILU_DS41_WOA_INPUT_MODE: str = "reader_int8"
     VLLM_ILU_DS41_PRODUCER_TAIL_FFN: bool = False
     VLLM_ILU_DS4_CANDIDATE_FILTER: bool = False
@@ -1020,6 +1021,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_DSV41_PERF": lambda: _dsv41_perf_requested() and is_ivcore30(),
     "VLLM_ILU_DSV41_ONLINE_EPLB": _bool_reader("VLLM_ILU_DSV41_ONLINE_EPLB", "1"),
+    "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K": _bool_reader(
+        "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K", "1"
+    ),
     "VLLM_ILU_DS41_WOA_INPUT_MODE": _str_reader(
         "VLLM_ILU_DS41_WOA_INPUT_MODE", "reader_int8"
     ),

@@ -1,6 +1,61 @@
 """Explicitly selected CQ implementation for the V4.1 Flash text model."""
 
+from __future__ import annotations
+
+from typing import Any, Literal
+
 from vllm import envs
+
+from vllm_iluvatar import envs as ilu_envs
+
+
+def is_tg300_push_pd_role(
+    vllm_config: Any | None,
+    *,
+    role: Literal["producer", "consumer"],
+) -> bool:
+    """Return True iff ``vllm_config`` is a TG300 DeepSeek-V4.1 Push-PD worker.
+
+    Uses :func:`iter_configured_kv_connectors` to inspect nested
+    ``MultiConnector`` trees so unrelated connectors (for example pure
+    ``IluMooncakeStoreConnector`` or ``OptNixlConnector``) are rejected.
+    """
+    if vllm_config is None or role not in ("producer", "consumer"):
+        return False
+    from vllm_iluvatar.distributed.kv_transfer import iter_configured_kv_connectors
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        return False
+    if not is_ilu_dsv41_model_config(getattr(vllm_config, "model_config", None)):
+        return False
+    kv = getattr(vllm_config, "kv_transfer_config", None)
+    if kv is None:
+        return False
+    is_prod = bool(getattr(kv, "is_kv_producer", False))
+    is_cons = bool(getattr(kv, "is_kv_consumer", False))
+    if role == "producer":
+        if not (is_prod and not is_cons):
+            return False
+        expected_role = "kv_producer"
+    else:
+        if not (is_cons and not is_prod):
+            return False
+        expected_role = "kv_consumer"
+    for conn_name, _extra, eff_role in iter_configured_kv_connectors(kv):
+        if conn_name == "IluNixlPushConnector" and (
+            eff_role is None or eff_role == expected_role
+        ):
+            return True
+    return False
+
+
+def cq_pd_consumer_dspark_flex_k_eligible(vllm_config: Any | None) -> bool:
+    """Allow DSpark k in (4, 5) on TG300 Push-PD ``kv_consumer`` unless opted out."""
+    if vllm_config is None or not bool(ilu_envs.VLLM_ILU_DSV41_PD_DSPARK_FLEX_K):
+        return False
+    return is_tg300_push_pd_role(vllm_config, role="consumer")
 
 
 def cq_decoder_layer(vllm_config):
@@ -47,7 +102,18 @@ def cq_decoder_layer(vllm_config):
             "V4.1 CQ requires fixed linear expert placement and AllGather/ReduceScatter"
         )
     spec = vllm_config.speculative_config
-    if spec is None or (spec.method, spec.num_speculative_tokens) != ("dspark", 5):
+    flex_k = cq_pd_consumer_dspark_flex_k_eligible(vllm_config)
+    allowed_k = (4, 5) if flex_k else (5,)
+    if (
+        spec is None
+        or spec.method != "dspark"
+        or spec.num_speculative_tokens not in allowed_k
+    ):
+        if flex_k:
+            raise ValueError(
+                "V4.1 CQ performance mode requires four- or five-token DSpark "
+                "for TG300 Push-PD kv_consumer"
+            )
         raise ValueError("V4.1 CQ performance mode requires five-token DSpark")
     if vllm_config.cache_config.cache_dtype != "fp8_e4m3":
         raise ValueError("V4.1 CQ performance mode requires FP8 E4M3 KV cache")

@@ -47,11 +47,17 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_iluvatar.v1.core.kv_cache_utils import (
+    KV_CACHE_PP_BYTES_PER_TOKEN_ATTR as STORE_PP_BYTES_PER_TOKEN_ATTR,
+)
+
 from .config import (
+    MOONCAKE_SLAB_SIZE_BYTES,
     ConnectorRolePolicy,
     IluMooncakeStoreConfig,
     get_requester_local_hostname,
     parse_bool,
+    parse_byte_size,
     resolve_pool_dram_bytes,
     setup_ilu_mooncake_store,
 )
@@ -76,10 +82,14 @@ from .lookup_rpc import LookupKeyClient, LookupKeyServer
 from .metrics import MooncakeStoreConnectorStats
 from .protocol import MooncakeLookupResult, TailKeyBoundary
 from .transfer_threads import (
+    DEFAULT_MAX_LOAD_BATCH_BYTES,
+    DEFAULT_MAX_LOAD_BATCH_KEYS,
+    DEFAULT_MAX_LOAD_RETRIES,
     DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    batch_probe_no_lease,
 )
 
 logger = init_logger(__name__)
@@ -246,6 +256,7 @@ class IluMooncakeStoreWorker:
         active_pp_ranks = {
             stage for owners in self._group_pp_owners for stage in owners
         }
+        pp_dram_weights = self._compute_pp_dram_weights(kv_cache_config)
 
         store_config = IluMooncakeStoreConfig.load(extra_config)
         self.store_config = store_config
@@ -255,6 +266,7 @@ class IluMooncakeStoreWorker:
             extra_config=extra_config,
             store_config=store_config,
             active_pp_ranks=active_pp_ranks,
+            pp_dram_weights=pp_dram_weights,
             store_factory=store_factory,
             replicate_config_factory=replicate_config_factory,
         )
@@ -281,6 +293,50 @@ class IluMooncakeStoreWorker:
                 )
             ),
         )
+        self.max_load_batch_keys = max(
+            0,
+            int(extra_config.get("max_load_batch_keys", DEFAULT_MAX_LOAD_BATCH_KEYS)),
+        )
+        self.max_load_batch_bytes = max(
+            0,
+            parse_byte_size(
+                extra_config.get("max_load_batch_bytes", DEFAULT_MAX_LOAD_BATCH_BYTES),
+                field_name="max_load_batch_bytes",
+            ),
+        )
+        self.max_load_retries = max(
+            0,
+            int(extra_config.get("max_load_retries", DEFAULT_MAX_LOAD_RETRIES)),
+        )
+        load_failure_policy = (
+            getattr(vllm_config.kv_transfer_config, "kv_load_failure_policy", "fail")
+            or "fail"
+        )
+        explicit_probe = extra_config.get("probe_without_lease")
+        explicit_lookup_probe = extra_config.get("lookup_probe_without_lease")
+        self.probe_without_lease = parse_bool(explicit_probe, default=True)
+        default_lookup_probe = load_failure_policy == "recompute"
+        if explicit_lookup_probe is not None:
+            self.lookup_probe_without_lease = parse_bool(
+                explicit_lookup_probe, default=default_lookup_probe
+            )
+        elif explicit_probe is not None:
+            self.lookup_probe_without_lease = self.probe_without_lease
+        else:
+            self.lookup_probe_without_lease = default_lookup_probe
+        if (
+            self.lookup_probe_without_lease
+            and load_failure_policy != "recompute"
+            and policy.enable_lookup
+            and self.rank == 0
+        ):
+            logger.warning(
+                "Mooncake lookup_exists no-lease probe is enabled while "
+                "kv_load_failure_policy=%r; concurrent eviction between lookup "
+                "and BatchGet may fail requests with OBJECT_NOT_FOUND (-704) "
+                "instead of recomputing.",
+                load_failure_policy,
+            )
         self.recv_request_queue: queue.Queue[Any] = queue.Queue()
         self.finished_store_req: set[str] = set()
         self._registered_buffer_addrs: list[int] = []
@@ -306,6 +362,50 @@ class IluMooncakeStoreWorker:
             extra_config=extra_config,
         )
 
+    def _compute_pp_dram_weights(
+        self, kv_cache_config: KVCacheConfig
+    ) -> dict[int, float]:
+        """Compute deterministic KV bytes-per-token weight for each owning PP stage."""
+        weights: dict[int, float] = {}
+        if self._capacity_only or self.pp_size <= 1 or not self._group_pp_owners:
+            return weights
+
+        active_pp_ranks = {
+            stage for owners in self._group_pp_owners for stage in owners
+        }
+        propagated = getattr(kv_cache_config, STORE_PP_BYTES_PER_TOKEN_ATTR, None)
+        if (
+            propagated is not None
+            and len(propagated) == self.pp_size
+            and all(
+                0 <= stage < self.pp_size and float(propagated[stage]) > 0
+                for stage in active_pp_ranks
+            )
+        ):
+            return {stage: float(propagated[stage]) for stage in active_pp_ranks}
+
+        # Fallback for configs constructed outside make_get_kv_cache_configs:
+        # UniformTypeKVCacheSpecs is projected per worker, so local page_size_bytes
+        # cannot produce cross-rank-consistent weights; fall back to uniform sizing.
+        for gid in self._store_group_ids:
+            if isinstance(
+                kv_cache_config.kv_cache_groups[gid].kv_cache_spec,
+                UniformTypeKVCacheSpecs,
+            ):
+                return {}
+
+        for gid, owners in zip(
+            self._store_group_ids, self._group_pp_owners, strict=True
+        ):
+            group = kv_cache_config.kv_cache_groups[gid]
+            spec = group.kv_cache_spec
+            page_bytes = float(getattr(spec, "page_size_bytes", 0) or 0)
+            block_size = float(max(1, getattr(spec, "block_size", 1) or 1))
+            group_weight = page_bytes / block_size if page_bytes > 0 else 1.0
+            for stage in owners:
+                weights[stage] = weights.get(stage, 0.0) + group_weight
+        return weights
+
     def _init_mooncake_store(
         self,
         *,
@@ -313,6 +413,7 @@ class IluMooncakeStoreWorker:
         extra_config: Mapping[str, Any],
         store_config: IluMooncakeStoreConfig,
         active_pp_ranks: set[int],
+        pp_dram_weights: Mapping[int, float],
         store_factory: Callable[[], Any],
         replicate_config_factory: Callable[[], Any],
     ) -> int:
@@ -324,11 +425,29 @@ class IluMooncakeStoreWorker:
             extra_config.get("contribute_memory_on_empty_rank", False),
             default=False,
         )
+        weighted_pp_alloc = parse_bool(
+            extra_config.get("weighted_pp_segment_allocation", True),
+            default=True,
+        )
+        rank_weight: float | None = None
+        total_weight: float | None = None
+        min_weight: float | None = None
         if not self._capacity_only and self.pp_size > 1 and active_pp_ranks:
             rank_owns_store_kv = self.pp_rank in active_pp_ranks or contribute_on_empty
             participating_ranks = (
                 max(1, len(active_pp_ranks)) * self.tp_size * self.pcp_size
             )
+            if (
+                weighted_pp_alloc
+                and not contribute_on_empty
+                and pp_dram_weights
+                and self.pp_rank in pp_dram_weights
+            ):
+                rank_weight = pp_dram_weights[self.pp_rank]
+                total_weight = (
+                    sum(pp_dram_weights.values()) * self.tp_size * self.pcp_size
+                )
+                min_weight = min(pp_dram_weights.values())
         else:
             rank_owns_store_kv = True
             participating_ranks = self.world_size
@@ -338,6 +457,9 @@ class IluMooncakeStoreWorker:
             participating_ranks=participating_ranks,
             contribute_memory=contribute_memory and rank_owns_store_kv,
             pool_dram_bytes=pool_dram_bytes,
+            rank_weight=rank_weight,
+            total_weight=total_weight,
+            min_weight=min_weight,
         )
         effective_local_buf = (
             store_config.local_buffer_size
@@ -405,10 +527,24 @@ class IluMooncakeStoreWorker:
         ):
             self.store_replicate_config.prefer_alloc_in_same_node = True
 
+        used_weighted = (
+            effective_global_seg > 0
+            and pool_dram_bytes is not None
+            and rank_weight is not None
+            and total_weight is not None
+            and min_weight is not None
+            and (
+                int(pool_dram_bytes * (min(min_weight, rank_weight) / total_weight))
+                // MOONCAKE_SLAB_SIZE_BYTES
+                * MOONCAKE_SLAB_SIZE_BYTES
+            )
+            >= MOONCAKE_SLAB_SIZE_BYTES
+        )
+        weight_str = f"{rank_weight:g}/{total_weight:g}" if used_weighted else "uniform"
         logger.info(
             "Initialized IluMooncakeStoreWorker rank=%d/%d (pp=%d/%d, tp=%d/%d): "
-            "mode=%s protocol=%s device=%r master=%s segment=%dB local_buf=%dB "
-            "prefer_same_node=%s",
+            "mode=%s protocol=%s device=%r master=%s segment=%dB (weight=%s) "
+            "local_buf=%dB prefer_same_node=%s",
             self.rank,
             self.world_size,
             self.pp_rank,
@@ -420,6 +556,7 @@ class IluMooncakeStoreWorker:
             store_config.device_name,
             store_config.master_server_address,
             effective_global_seg,
+            weight_str,
             effective_local_buf,
             store_config.prefer_alloc_in_same_node,
         )
@@ -817,6 +954,7 @@ class IluMooncakeStoreWorker:
                 supports_group_ids=self._supports_group_ids,
                 record_operation=self._record_kv_connector_operation,
                 group_participates=group_participates,
+                probe_without_lease=self.probe_without_lease,
             )
             self.kv_send_thread.start()
             ready_send.wait()
@@ -839,6 +977,9 @@ class IluMooncakeStoreWorker:
                 request_queue=self.recv_request_queue,
                 group_participates=group_participates,
                 is_hma_required=self._is_hma_required,
+                max_load_batch_keys=self.max_load_batch_keys,
+                max_load_batch_bytes=self.max_load_batch_bytes,
+                max_load_retries=self.max_load_retries,
             )
             t.name = f"KVCacheStoreRecvingThread-{idx}"
             t.start()
@@ -1039,7 +1180,11 @@ class IluMooncakeStoreWorker:
 
         lookup_start = time.perf_counter()
         try:
-            res = self.store.batch_is_exist(candidate_keys)
+            res = batch_probe_no_lease(
+                self.store,
+                candidate_keys,
+                use_probe_without_lease=self.lookup_probe_without_lease,
+            )
             self._record_kv_connector_operation(
                 "lookup_exists",
                 time.perf_counter() - lookup_start,
@@ -1053,7 +1198,7 @@ class IluMooncakeStoreWorker:
                 status="error",
                 num_failed_keys=len(candidate_keys),
             )
-            logger.error("Mooncake lookup batch_is_exist failed: %s", exc)
+            logger.error("Mooncake lookup probe failed: %s", exc)
             return MooncakeLookupResult(0)
 
         exists_set: set[tuple[int, bytes]] = set()

@@ -302,9 +302,6 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ============================================================
 
-    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
-        self._kv_cache_manager = kv_cache_manager
-
     def _max_loadable_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> int | None:

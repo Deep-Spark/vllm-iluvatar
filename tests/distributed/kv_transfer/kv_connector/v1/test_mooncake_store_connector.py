@@ -2672,3 +2672,1072 @@ def test_b8_misc_bug_fixes(monkeypatch, tmp_path) -> None:
         hashes, 64, ExternalCachedBlockPool(16, exists), apply_eagle=True
     )
     assert hit == 32
+
+
+def test_weighted_pp_segment_allocation() -> None:
+    """Layer/byte-weighted PP DRAM allocation gives heavier stages proportional quota."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
+        IluMooncakeStoreConfig,
+    )
+
+    cfg = IluMooncakeStoreConfig(mode="embedded")
+    pool_16g = 16 * 1024**3
+    # DSV4.1-like PP8: PP1..PP6 weight=1 each, PP7 weight=2 (total=8).
+    light = cfg.resolve_rank_segment_size(
+        participating_ranks=7,
+        contribute_memory=True,
+        pool_dram_bytes=pool_16g,
+        rank_weight=1.0,
+        total_weight=8.0,
+        min_weight=1.0,
+    )
+    heavy = cfg.resolve_rank_segment_size(
+        participating_ranks=7,
+        contribute_memory=True,
+        pool_dram_bytes=pool_16g,
+        rank_weight=2.0,
+        total_weight=8.0,
+        min_weight=1.0,
+    )
+    assert light == 2 * 1024**3
+    assert heavy == 4 * 1024**3
+    assert 6 * light + heavy == pool_16g
+
+    # When the lightest rank falls below one 16 MiB slab, ALL ranks fall back
+    # uniformly so total mounted DRAM never exceeds pool_dram_bytes.
+    pool_112m = 112 * 1024**2
+    dsv_weights = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0]
+    dsv_segs = [
+        cfg.resolve_rank_segment_size(
+            participating_ranks=len(dsv_weights),
+            contribute_memory=True,
+            pool_dram_bytes=pool_112m,
+            rank_weight=w,
+            total_weight=sum(dsv_weights),
+            min_weight=min(dsv_weights),
+        )
+        for w in dsv_weights
+    ]
+    assert dsv_segs == [16 * 1024**2] * 7
+    assert sum(dsv_segs) <= pool_112m
+
+    pool_144m = 144 * 1024**2
+    skew_weights = [1.0, 1.0, 8.0]
+    skew_segs = [
+        cfg.resolve_rank_segment_size(
+            participating_ranks=len(skew_weights),
+            contribute_memory=True,
+            pool_dram_bytes=pool_144m,
+            rank_weight=w,
+            total_weight=sum(skew_weights),
+            min_weight=min(skew_weights),
+        )
+        for w in skew_weights
+    ]
+    assert skew_segs == [48 * 1024**2] * 3
+    assert sum(skew_segs) <= pool_144m
+
+
+def test_worker_pp_dram_weights_uniform_and_multilayer(monkeypatch, tmp_path) -> None:
+    """Worker PP DRAM weighting stays cross-rank consistent under UniformTypeKVCacheSpecs and multi-layer stages."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.v1.core.kv_cache_utils import make_get_kv_cache_configs
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+
+    # Case 1: UniformTypeKVCacheSpecs + Mamba hybrid across 2 PP stages.
+    # Stage 0 owns 1 MLA layer + 1 Mamba layer; Stage 1 owns 5 MLA layers.
+    mla = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((4, 8),),
+        dtypes=(torch.float32,),
+        page_size_padded=256,
+        mamba_cache_mode="align",
+    )
+    assert mla.page_size_bytes == 1024
+    assert mamba.page_size_bytes == 256
+    # Stage 0: 1024 + 256 = 1280 B/block (80 B/tok); Stage 1: 5 * 1024 = 5120 B/block (320 B/tok).
+    global_layers = {f"model.layers.{i}.attn": mla for i in range(6)}
+    global_groups = [
+        KVCacheGroupSpec(
+            list(global_layers),
+            UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=global_layers),
+        ),
+        KVCacheGroupSpec(["model.layers.0.mamba"], mamba),
+    ]
+    owned_per_stage = [
+        {"model.layers.0.attn": mla, "model.layers.0.mamba": mamba},
+        {f"model.layers.{i}.attn": mla for i in range(1, 6)},
+    ]
+    pool_bytes = 512 * 1024**2
+    cfgs = [
+        _make_vllm_cfg(
+            "pp-uniform-weights",
+            use_mla=True,
+            rank=pp,
+            pp_size=2,
+            extra_config={
+                "master_server_address": "127.0.0.1:50051",
+                "metadata_server": "P2PHANDSHAKE",
+                "protocol": "rdma",
+                "device_name": "mlx5_2",
+                "cpu_bytes_to_use": pool_bytes,
+            },
+        )
+        for pp in range(2)
+    ]
+    raw_projections = [
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=_project_kv_cache_groups_to_worker(
+                global_groups, owned_per_stage[pp]
+            ),
+        )
+        for pp in range(2)
+    ]
+    planned_caches = make_get_kv_cache_configs(lambda *_: raw_projections)(
+        cfgs[0], [{}] * 2, [1] * 2
+    )
+    mounted_segments: dict[int, int] = {}
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        worker as worker_mod,
+    )
+
+    orig_setup = worker_mod.setup_ilu_mooncake_store
+
+    def spy_setup(store, store_cfg, host, *, global_segment_size, **kwargs):
+        mounted_segments[id(store)] = global_segment_size
+        return orig_setup(
+            store,
+            store_cfg,
+            host,
+            global_segment_size=global_segment_size,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(worker_mod, "setup_ilu_mooncake_store", spy_setup)
+
+    workers = []
+    try:
+        workers = _run_with_pp_groups(
+            monkeypatch,
+            2,
+            1,
+            lambda rank: IluMooncakeStoreConnector(
+                cfgs[rank], KVConnectorRole.WORKER, planned_caches[rank]
+            ),
+        )
+        w0 = workers[0].connector_worker
+        w1 = workers[1].connector_worker
+        assert w0 is not None and w1 is not None
+        weights0 = w0._compute_pp_dram_weights(planned_caches[0])
+        weights1 = w1._compute_pp_dram_weights(planned_caches[1])
+        assert weights0 == weights1 == {0: 80.0, 1: 320.0}
+        seg0 = mounted_segments[id(w0.store)]
+        seg1 = mounted_segments[id(w1.store)]
+        # Heavier stage 1 (320/400 = 80%) gets 4x stage 0 (80/400 = 20%) and never exceeds budget.
+        assert seg1 > seg0
+        assert seg0 + seg1 <= pool_bytes
+
+        # Without controller-propagated weights, UniformTypeKVCacheSpecs must not compute
+        # rank-local inconsistent weights (returns {} -> uniform fallback).
+        unplanned_cache0 = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=_project_kv_cache_groups_to_worker(
+                global_groups, owned_per_stage[0]
+            ),
+        )
+        assert w0._compute_pp_dram_weights(unplanned_cache0) == {}
+    finally:
+        for w in workers:
+            w.shutdown()
+
+    # Case 2: Non-uniform multi-layer single-spec group (DSV4.1 PP2/PP4 holding 2 layers of r2).
+    r2_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    r1_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    dsv_global_groups = [
+        KVCacheGroupSpec(
+            [
+                "model.layers.2.attn",
+                "model.layers.6.attn",
+                "model.layers.8.attn",
+                "model.layers.19.attn",
+            ],
+            r2_spec,
+        ),
+        KVCacheGroupSpec(["model.layers.20.attn"], r1_spec),
+    ]
+    dsv_owned = [
+        {"model.layers.2.attn": r2_spec},  # PP0: 1x r2 (1024 B/block)
+        {
+            "model.layers.6.attn": r2_spec,
+            "model.layers.8.attn": r2_spec,
+        },  # PP1: 2x r2 (2048 B/block)
+        {
+            "model.layers.19.attn": r2_spec,
+            "model.layers.20.attn": r1_spec,
+        },  # PP2: 1x r2 + 1x r1 (3072 B/block)
+    ]
+    dsv_cfgs = [
+        _make_vllm_cfg(
+            "pp-dsv-multilayer",
+            use_mla=True,
+            rank=pp,
+            pp_size=3,
+            extra_config={
+                "master_server_address": "127.0.0.1:50051",
+                "metadata_server": "P2PHANDSHAKE",
+                "protocol": "rdma",
+                "device_name": "mlx5_2",
+                "cpu_bytes_to_use": 384 * 1024**2,
+            },
+        )
+        for pp in range(3)
+    ]
+    dsv_raw = [
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=_project_kv_cache_groups_to_worker(
+                dsv_global_groups, dsv_owned[pp]
+            ),
+        )
+        for pp in range(3)
+    ]
+    dsv_caches = make_get_kv_cache_configs(lambda *_: dsv_raw)(
+        dsv_cfgs[0], [{}] * 3, [1] * 3
+    )
+    mounted_segments.clear()
+    dsv_workers = []
+    try:
+        dsv_workers = _run_with_pp_groups(
+            monkeypatch,
+            3,
+            1,
+            lambda rank: IluMooncakeStoreConnector(
+                dsv_cfgs[rank], KVConnectorRole.WORKER, dsv_caches[rank]
+            ),
+        )
+        all_w = [
+            w.connector_worker._compute_pp_dram_weights(dsv_caches[i])
+            for i, w in enumerate(dsv_workers)
+            if w.connector_worker is not None
+        ]
+        assert all_w[0] == all_w[1] == all_w[2]
+        assert all_w[0][1] == 2 * all_w[0][0]
+        assert all_w[0][2] == 3 * all_w[0][0]
+        dsv_segs = [
+            mounted_segments[id(w.connector_worker.store)]
+            for w in dsv_workers
+            if w.connector_worker is not None
+        ]
+        assert dsv_segs == [64 * 1024**2, 128 * 1024**2, 192 * 1024**2]
+        assert sum(dsv_segs) == 384 * 1024**2
+    finally:
+        for w in dsv_workers:
+            w.shutdown()
+
+
+def test_batch_probe_no_lease_for_lookup_and_save_exists(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    """save_exists always prefers no-lease probe; lookup_exists defaults to no-lease only under recompute."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        ReqMeta,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+
+    def _run_case(
+        engine_id: str,
+        *,
+        load_failure_policy: str,
+        extra_overrides: dict[str, Any] | None = None,
+        expose_probe_fn: bool = True,
+    ) -> tuple[list[tuple[list[str], str]], list[list[str]]]:
+        vllm_cfg, kv_cfg, caches = _build_standard_setup(engine_id)
+        vllm_cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
+        if extra_overrides:
+            vllm_cfg.kv_transfer_config.kv_connector_extra_config.update(
+                extra_overrides
+            )
+        worker_conn = IluMooncakeStoreConnector(
+            vllm_cfg, KVConnectorRole.WORKER, kv_cfg
+        )
+        try:
+            worker_conn.register_kv_caches(caches)
+            cw = worker_conn.connector_worker
+            assert cw is not None and cw.kv_send_thread is not None
+
+            probe_calls: list[tuple[list[str], str]] = []
+            exist_calls: list[list[str]] = []
+
+            def fake_probe(keys: list[str], policy: str = "none") -> list[int]:
+                probe_calls.append((list(keys), policy))
+                with cluster.lock:
+                    return [1 if k in cluster.objects else 0 for k in keys]
+
+            def fake_exist(keys: list[str]) -> list[int]:
+                exist_calls.append(list(keys))
+                with cluster.lock:
+                    return [1 if k in cluster.objects else 0 for k in keys]
+
+            if expose_probe_fn:
+                monkeypatch.setattr(
+                    cw.store, "batch_probe_key", fake_probe, raising=False
+                )
+            elif hasattr(cw.store, "batch_probe_key"):
+                monkeypatch.delattr(cw.store, "batch_probe_key")
+            monkeypatch.setattr(cw.store, "batch_is_exist", fake_exist)
+
+            tokens = list(range(32))
+            hashes = _make_hashes(tokens, 16)
+            req_meta = ReqMeta(
+                req_id=f"req-{engine_id}",
+                token_len_chunk=32,
+                block_ids=([1, 2],),
+                block_hashes=hashes,
+                can_save=True,
+                store_job_id=0,
+                num_prompt_tokens=32,
+            )
+            with cw.kv_send_thread.done_task_lock:
+                cw.kv_send_thread.stored_requests[req_meta.req_id] = {0}
+            cw.kv_send_thread._handle_request(req_meta)
+            res = cw.lookup(33, hashes)
+            assert res.hit_length == 32
+            return probe_calls, exist_calls
+        finally:
+            worker_conn.shutdown()
+
+    # 1. Default policy="fail": save_exists uses no-lease probe, lookup_exists keeps lease protection.
+    probe_fail, exist_fail = _run_case("probe-fail-default", load_failure_policy="fail")
+    assert len(probe_fail) == 1 and probe_fail[0][1] == "none"
+    assert len(exist_fail) == 1
+
+    # 2. Policy="recompute": both save_exists and lookup_exists use batch_probe_key(..., "none").
+    probe_recomp, exist_recomp = _run_case(
+        "probe-recompute-default", load_failure_policy="recompute"
+    )
+    assert len(probe_recomp) >= 2
+    assert all(policy == "none" for _, policy in probe_recomp)
+    assert exist_recomp == []
+
+    # 3. Policy="fail" + explicit probe_without_lease=True: both use no-lease probe with warning.
+    caplog.clear()
+    probe_explicit, exist_explicit = _run_case(
+        "probe-fail-explicit",
+        load_failure_policy="fail",
+        extra_overrides={"probe_without_lease": True},
+    )
+    assert len(probe_explicit) >= 2 and exist_explicit == []
+    assert any("OBJECT_NOT_FOUND (-704)" in rec.message for rec in caplog.records)
+
+    # 4. Explicit probe_without_lease=False disables no-lease probe for both paths.
+    probe_off, exist_off = _run_case(
+        "probe-disabled",
+        load_failure_policy="recompute",
+        extra_overrides={"probe_without_lease": False},
+    )
+    assert probe_off == [] and len(exist_off) >= 2
+
+    # 5. Older Mooncake wheel without batch_probe_key falls back seamlessly to batch_is_exist.
+    probe_legacy, exist_legacy = _run_case(
+        "probe-legacy-store",
+        load_failure_policy="recompute",
+        expose_probe_fn=False,
+    )
+    assert probe_legacy == [] and len(exist_legacy) >= 2
+
+    # 6. No warning on enable_lookup=False (capacity-only) or non-rank-0 workers.
+    for case_id, rank_id, extra in (
+        (
+            "probe-warn-no-lookup",
+            0,
+            {"probe_without_lease": True, "enable_lookup": False},
+        ),
+        ("probe-warn-rank1", 1, {"probe_without_lease": True}),
+    ):
+        vllm_cfg, kv_cfg, _ = _build_standard_setup(case_id)
+        vllm_cfg.parallel_config.rank = rank_id
+        vllm_cfg.kv_transfer_config.kv_load_failure_policy = "fail"
+        vllm_cfg.kv_transfer_config.kv_connector_extra_config.update(extra)
+        caplog.clear()
+        conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+        try:
+            assert not any(
+                "OBJECT_NOT_FOUND (-704)" in rec.message for rec in caplog.records
+            )
+        finally:
+            conn.shutdown()
+
+
+def test_saved_offset_skips_hit_prefix_rescan(monkeypatch, tmp_path) -> None:
+    """Hit prefix skips [0, token_ids_start) rescan, while failed cold chunk (incl. boundary offload) retries from 0."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        ReqMeta,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, caches = _build_standard_setup("skip-hit-rescan")
+    worker_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker_conn.register_kv_caches(caches)
+        cw = worker_conn.connector_worker
+        assert cw is not None and cw.kv_send_thread is not None
+
+        checked_counts: list[int] = []
+
+        def spy_exist(keys: list[str]) -> list[int]:
+            checked_counts.append(len(keys))
+            return [0] * len(keys)
+
+        monkeypatch.setattr(cw.store, "batch_is_exist", spy_exist)
+        tokens = list(range(64))
+        hashes = _make_hashes(tokens, 16)
+        req_meta = ReqMeta(
+            req_id="req-hit-save",
+            token_len_chunk=64,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            can_save=True,
+            token_ids_start=32,
+            store_job_id=0,
+            num_prompt_tokens=64,
+        )
+        with cw.kv_send_thread.done_task_lock:
+            cw.kv_send_thread.stored_requests["req-hit-save"] = {0}
+        cw.kv_send_thread._handle_request(req_meta)
+        # Only the 2 newly computed blocks [32, 64) should be checked/saved, not all 4 blocks.
+        assert checked_counts == [2]
+
+        # Regression: cold chunked-prefill chunk 1 failing in boundary_state_offloads
+        # must still mark req_id as attempted so chunk 2 (token_ids_start=32) retries from 0.
+        checked_counts.clear()
+        seen_saved_offset_in_boundary: list[int] = []
+
+        def fail_boundary_once(meta: ReqMeta) -> bool:
+            with cw.kv_send_thread.done_task_lock:
+                seen_saved_offset_in_boundary.append(
+                    cw.kv_send_thread._saved_offset.get(meta.req_id, -1)
+                )
+            return False
+
+        monkeypatch.setattr(
+            cw.kv_send_thread, "_maybe_offload_boundary_states", fail_boundary_once
+        )
+        cold_chunk1 = ReqMeta(
+            req_id="req-cold-boundary-fail",
+            token_len_chunk=32,
+            block_ids=([1, 2],),
+            block_hashes=hashes[:2],
+            can_save=True,
+            token_ids_start=0,
+            store_job_id=1,
+            num_prompt_tokens=64,
+            boundary_state_offloads=[(0, 2, 32)],
+        )
+        cold_chunk2 = ReqMeta(
+            req_id="req-cold-boundary-fail",
+            token_len_chunk=64,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            can_save=True,
+            token_ids_start=32,
+            store_job_id=2,
+            num_prompt_tokens=64,
+        )
+        with cw.kv_send_thread.done_task_lock:
+            cw.kv_send_thread.stored_requests["req-cold-boundary-fail"] = {1, 2}
+        cw.kv_send_thread._handle_request(cold_chunk1)
+        assert checked_counts == []
+        cw.kv_send_thread._handle_request(cold_chunk2)
+        # Chunk 2 must scan/save all 4 blocks [0, 64), NOT skip [0, 32).
+        assert checked_counts == [4]
+
+        # Warm hit chunk with boundary offload initializes _saved_offset BEFORE
+        # _maybe_offload_boundary_states runs (so _sub_block_tail_puts sees 32, not 0).
+        seen_saved_offset_in_boundary.clear()
+        warm_boundary = ReqMeta(
+            req_id="req-warm-boundary",
+            token_len_chunk=64,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            can_save=True,
+            token_ids_start=32,
+            store_job_id=3,
+            num_prompt_tokens=64,
+            boundary_state_offloads=[(0, 4, 64)],
+        )
+        with cw.kv_send_thread.done_task_lock:
+            cw.kv_send_thread.stored_requests["req-warm-boundary"] = {3}
+        cw.kv_send_thread._handle_request(warm_boundary)
+        assert seen_saved_offset_in_boundary == [32]
+
+        # Preemption race: if delete_finished_stored_request clears the request between
+        # is_live_store_job and entering done_task_lock, _handle_request must NOT write
+        # stale _saved_offset or leak _attempted_save_reqs.
+        orig_should_skip = cw.kv_send_thread._should_skip_request
+
+        def preempt_mid_flight(rid: str) -> bool:
+            if rid == "req-preempt-race":
+                cw.kv_send_thread.delete_finished_stored_request(rid)
+            return orig_should_skip(rid)
+
+        monkeypatch.setattr(
+            cw.kv_send_thread, "_should_skip_request", preempt_mid_flight
+        )
+        preempted_meta = ReqMeta(
+            req_id="req-preempt-race",
+            token_len_chunk=64,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            can_save=True,
+            token_ids_start=32,
+            store_job_id=4,
+            num_prompt_tokens=64,
+        )
+        with cw.kv_send_thread.done_task_lock:
+            cw.kv_send_thread.stored_requests["req-preempt-race"] = {4}
+        cw.kv_send_thread._handle_request(preempted_meta)
+        with cw.kv_send_thread.done_task_lock:
+            assert "req-preempt-race" not in cw.kv_send_thread._saved_offset
+            assert "req-preempt-race" not in cw.kv_send_thread._attempted_save_reqs
+    finally:
+        worker_conn.shutdown()
+
+
+def test_load_sub_batch_splitting_and_lease_expired_retry(
+    monkeypatch, tmp_path
+) -> None:
+    """RecvingThread splits oversized loads by keys/bytes, retries -707 subsets, and handles mixed/exception failures."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        LoadSpec,
+        MooncakeStoreConnectorMetadata,
+        ReqMeta,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.transfer_threads import (
+        MOONCAKE_ERROR_LEASE_EXPIRED,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, caches = _build_standard_setup("subbatch-retry", load_async=True)
+    vllm_cfg.kv_transfer_config.kv_connector_extra_config.update(
+        {
+            "max_load_batch_keys": 2,
+            "max_load_batch_bytes": 0,
+            "max_load_retries": 1,
+        }
+    )
+    worker_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker_conn.register_kv_caches(caches)
+        cw = worker_conn.connector_worker
+        assert cw is not None and cw.kv_recv_threads
+        recv_t = cw.kv_recv_threads[0]
+        recv_t._is_hma_required = True
+
+        calls: list[list[str]] = []
+
+        def flaky_batch_get(keys: list[str], addrs, sizes) -> list[int]:
+            calls.append(list(keys))
+            # Fail second key of the first sub-batch once with LEASE_EXPIRED (-707).
+            if len(calls) == 1:
+                return [128, MOONCAKE_ERROR_LEASE_EXPIRED]
+            return [128] * len(keys)
+
+        monkeypatch.setattr(recv_t, "_batch_get", flaky_batch_get)
+        tokens = list(range(64))
+        hashes = _make_hashes(tokens, 16)
+        req_meta = ReqMeta(
+            req_id="req-retry-ok",
+            token_len_chunk=0,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=64,
+                can_load=True,
+                token_len=64,
+            ),
+        )
+        recv_t._handle_request(req_meta)
+        xfer = cw.get_transfer_results(
+            set(), MooncakeStoreConnectorMetadata(set(), set())
+        )
+        assert "req-retry-ok" in xfer.finished_recving
+        assert not xfer.failed_recving
+        # Sub-batch 1 (2 keys) -> retry only the 1 failed key -> Sub-batch 2 (2 keys)
+        assert [len(c) for c in calls] == [2, 1, 2]
+        assert calls[1] == [calls[0][1]]
+
+        # Mixed error codes (-707 + -704) must NOT retry and must fail closed immediately.
+        calls.clear()
+
+        def mixed_err_batch_get(keys: list[str], addrs, sizes) -> list[int]:
+            calls.append(list(keys))
+            return [MOONCAKE_ERROR_LEASE_EXPIRED, -704]
+
+        monkeypatch.setattr(recv_t, "_batch_get", mixed_err_batch_get)
+        req_mixed = ReqMeta(
+            req_id="req-mixed-err",
+            token_len_chunk=0,
+            block_ids=([1, 2],),
+            block_hashes=hashes[:2],
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=32,
+                can_load=True,
+                token_len=32,
+            ),
+        )
+        recv_t._handle_request(req_mixed)
+        xfer_mixed = cw.get_transfer_results(
+            set(), MooncakeStoreConnectorMetadata(set(), set())
+        )
+        assert [len(c) for c in calls] == [2]
+        assert "req-mixed-err" in xfer_mixed.failed_recving
+
+        # Persistent -707 beyond max_load_retries must still fail closed via failed_recving.
+        calls.clear()
+        monkeypatch.setattr(
+            recv_t,
+            "_batch_get",
+            lambda keys, addrs, sizes: [MOONCAKE_ERROR_LEASE_EXPIRED] * len(keys),
+        )
+        req_meta2 = ReqMeta(
+            req_id="req-retry-exhausted",
+            token_len_chunk=0,
+            block_ids=([1, 2],),
+            block_hashes=hashes[:2],
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=32,
+                can_load=True,
+                token_len=32,
+            ),
+        )
+        recv_t._handle_request(req_meta2)
+        xfer2 = cw.get_transfer_results(
+            set(), MooncakeStoreConnectorMetadata(set(), set())
+        )
+        assert "req-retry-exhausted" in xfer2.finished_recving
+        assert "req-retry-exhausted" in xfer2.failed_recving
+
+        # Non-HMA retry exception must only invalidate the retried subset + unloaded tail
+        # (not already-loaded blocks in the same sub-batch) and report matching key counts.
+        recv_t._is_hma_required = False
+        recorded_ops: list[tuple[str, int, int, str, int]] = []
+        orig_record = recv_t._record_operation
+
+        def spy_record(
+            op_name,
+            start_ts,
+            num_keys,
+            *,
+            num_bytes=0,
+            status="ok",
+            num_failed_keys=0,
+        ):
+            recorded_ops.append((op_name, num_keys, num_bytes, status, num_failed_keys))
+            return orig_record(
+                op_name,
+                start_ts,
+                num_keys,
+                num_bytes=num_bytes,
+                status=status,
+                num_failed_keys=num_failed_keys,
+            )
+
+        monkeypatch.setattr(recv_t, "_record_operation", spy_record)
+        retry_calls = 0
+
+        def fail_on_retry_exc(keys: list[str], addrs, sizes) -> list[int]:
+            nonlocal retry_calls
+            retry_calls += 1
+            if retry_calls == 1:
+                return [128, MOONCAKE_ERROR_LEASE_EXPIRED]
+            raise RuntimeError("transient rpc error on retry")
+
+        monkeypatch.setattr(recv_t, "_batch_get", fail_on_retry_exc)
+        req_retry_exc = ReqMeta(
+            req_id="req-retry-exc",
+            token_len_chunk=0,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=64,
+                can_load=True,
+                token_len=64,
+            ),
+        )
+        recv_t._handle_request(req_retry_exc)
+        cw.get_transfer_results(set(), MooncakeStoreConnectorMetadata(set(), set()))
+        # Block 1 succeeded on attempt 0; only block 2 + unloaded tail [3, 4] are invalid.
+        assert cw.get_block_ids_with_load_errors() == {2, 3, 4}
+        err_ops = [op for op in recorded_ops if op[3] == "error"]
+        assert len(err_ops) == 1
+        assert err_ops[0][1] == 1  # num_keys == retry subset size (1), not 2
+        assert err_ops[0][4] == 1  # num_failed_keys == 1
+        single_key_bytes = err_ops[0][2]
+        assert single_key_bytes > 0
+
+        # Byte-budget splitting (max_load_batch_bytes > 0, max_load_batch_keys = 0).
+        recv_t.max_load_batch_keys = 0
+        recv_t.max_load_batch_bytes = single_key_bytes * 2
+        calls.clear()
+
+        def ok_batch_get(keys: list[str], addrs, sizes) -> list[int]:
+            calls.append(list(keys))
+            return [128] * len(keys)
+
+        monkeypatch.setattr(recv_t, "_batch_get", ok_batch_get)
+        req_bytes = ReqMeta(
+            req_id="req-byte-split",
+            token_len_chunk=0,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=64,
+                can_load=True,
+                token_len=64,
+            ),
+        )
+        recv_t._handle_request(req_bytes)
+        assert [len(c) for c in calls] == [2, 2]
+    finally:
+        worker_conn.shutdown()
+
+
+def test_scheduler_resets_tracker_and_binds_gpu_block_pool(
+    monkeypatch, tmp_path
+) -> None:
+    """failed_recving fully resets tracker; invalid_block_ids truncates in place for sync RUNNING recompute."""
+    from vllm.v1.outputs import KVConnectorOutput
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        LoadSpec,
+        MooncakeStoreConnectorMetadata,
+        RequestTracker,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, _ = _build_standard_setup("sched-reset", load_async=False)
+    sched_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        sched = sched_conn.connector_scheduler
+        assert sched is not None
+
+        class DummyBlockPool:
+            def __init__(self) -> None:
+                self.blocks = {bid: f"blk-{bid}" for bid in range(64)}
+                self.touched: list[list[str]] = []
+                self.freed: list[list[str]] = []
+
+            def touch(self, blocks) -> None:
+                self.touched.append(list(blocks))
+
+            def free_blocks(self, blocks) -> None:
+                self.freed.append(list(blocks))
+
+        class DummyKVCacheManager:
+            def __init__(self) -> None:
+                self.block_pool = DummyBlockPool()
+
+        mgr = DummyKVCacheManager()
+        sched_conn.bind_kv_cache_manager(mgr)  # type: ignore[arg-type]
+        assert sched_conn._kv_cache_manager is mgr
+        assert sched._gpu_block_pool is mgr.block_pool
+
+        # 1. HMA async load failure via failed_recving -> full tracker reset.
+        sched._request_trackers["req-hma-fail"] = RequestTracker(
+            req_id="req-hma-fail",
+            token_len=64,
+            allocated_block_ids=([1, 2, 3, 4],),
+            num_saved_tokens=64,
+            token_ids=list(range(64)),
+            prefill_end_tokens=64,
+        )
+        sched.load_specs["req-hma-fail"] = LoadSpec(0, 64, True, 64)
+
+        # 2. Non-HMA sync load failure via invalid_block_ids={10} (index 1 of [9, 10]):
+        #    request stays RUNNING and re-enters scheduled_cached_reqs (is_resumed=False).
+        #    Upstream Scheduler._handle_invalid_blocks updates req.num_computed_tokens=16
+        #    before calling update_connector_output.
+        tokens = list(range(32))
+        hashes = _make_hashes(tokens, 16)
+        req_obj = _mock_req("req-inv-blk", tokens, hashes)
+        req_obj.num_computed_tokens = 16
+        sched._unfinished_requests["req-inv-blk"] = (req_obj, ([9, 10],))
+        sched._unfinished_request_ids.add("req-inv-blk")
+        sched._request_trackers["req-inv-blk"] = RequestTracker(
+            req_id="req-inv-blk",
+            token_len=32,
+            allocated_block_ids=([9, 10],),
+            num_saved_tokens=32,
+            token_ids=list(tokens),
+            prefill_end_tokens=32,
+        )
+        sched.load_specs["req-inv-blk"] = LoadSpec(0, 32, True, 32)
+
+        sched.update_connector_output(
+            KVConnectorOutput(
+                failed_recving={"req-hma-fail"},
+                invalid_block_ids={10},
+            )
+        )
+        # failed_recving -> full reset
+        hma_tracker = sched._request_trackers["req-hma-fail"]
+        assert hma_tracker.num_saved_tokens == 0
+        assert hma_tracker.token_len == 0
+        assert hma_tracker.allocated_block_ids == ()
+        assert hma_tracker.prefill_end_tokens == 0
+        assert "req-hma-fail" not in sched.load_specs
+
+        # invalid_block_ids={10} (idx=1, block_size=16) -> truncated to 16 tokens in place,
+        # preserving allocated_block_ids and prefill_end_tokens.
+        inv_tracker = sched._request_trackers["req-inv-blk"]
+        assert "req-inv-blk" not in sched.load_specs
+        assert inv_tracker.token_len == 16
+        assert inv_tracker.num_saved_tokens == 16
+        assert inv_tracker.token_ids == list(range(16))
+        assert inv_tracker.allocated_block_ids == ([9, 10],)
+        assert inv_tracker.prefill_end_tokens == 32
+
+        # Next scheduler step: sync RUNNING request recomputes tokens [16, 32)
+        # under default save_decode_cache=False (offload_prompt_only=True).
+        assert sched.save_decode_cache is False
+        out = _sched_output(num_scheduled_tokens={"req-inv-blk": 16})
+        out.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["req-inv-blk"],
+            resumed_req_ids=set(),
+            new_token_ids=[],
+            all_token_ids={},
+            new_block_ids=[None],
+            num_computed_tokens=[16],
+            num_output_tokens=[0],
+        )
+        meta = sched.build_connector_meta(out)
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        save_metas = [m for m in meta.requests if m.req_id == "req-inv-blk"]
+        assert len(save_metas) == 1
+        assert save_metas[0].can_save is True
+        assert save_metas[0].token_ids_start == 16
+        assert save_metas[0].token_len_chunk == 32
+        assert save_metas[0].block_ids == ([9, 10],)
+        assert mgr.block_pool.touched[-1] == ["blk-9", "blk-10"]
+
+        # Also verify save_decode_cache=True + new_block_ids does not raise Group count mismatch.
+        sched.save_decode_cache = True
+        tokens_ext = list(range(48))
+        hashes_ext = _make_hashes(tokens_ext, 16)
+        req_ext = _mock_req("req-inv-decode", tokens_ext, hashes_ext)
+        sched._unfinished_requests["req-inv-decode"] = (req_ext, ([20, 21],))
+        sched._unfinished_request_ids.add("req-inv-decode")
+        sched._request_trackers["req-inv-decode"] = RequestTracker(
+            req_id="req-inv-decode",
+            token_len=32,
+            allocated_block_ids=([20, 21],),
+            num_saved_tokens=32,
+            token_ids=list(tokens_ext[:32]),
+            prefill_end_tokens=48,
+        )
+        sched.update_connector_output(KVConnectorOutput(invalid_block_ids={20}))
+        dec_tracker = sched._request_trackers["req-inv-decode"]
+        assert dec_tracker.token_len == 0
+        assert dec_tracker.num_saved_tokens == 0
+        assert dec_tracker.allocated_block_ids == ([20, 21],)
+        assert dec_tracker.prefill_end_tokens == 48
+
+        out2 = _sched_output(num_scheduled_tokens={"req-inv-decode": 48})
+        out2.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["req-inv-decode"],
+            resumed_req_ids=set(),
+            new_token_ids=[],
+            all_token_ids={},
+            new_block_ids=[([22],)],
+            num_computed_tokens=[0],
+            num_output_tokens=[0],
+        )
+        meta2 = sched.build_connector_meta(out2)
+        assert isinstance(meta2, MooncakeStoreConnectorMetadata)
+        save_metas2 = [m for m in meta2.requests if m.req_id == "req-inv-decode"]
+        assert len(save_metas2) == 1
+        assert save_metas2[0].can_save is True
+        assert save_metas2[0].token_ids_start == 0
+        assert save_metas2[0].token_len_chunk == 48
+        assert save_metas2[0].block_ids == ([20, 21, 22],)
+    finally:
+        sched_conn.shutdown()
+
+
+def test_scheduler_shared_invalid_block_ids_keeps_peer_in_sync(
+    monkeypatch, tmp_path
+) -> None:
+    """When two requests share an invalid block, only vLLM-truncated tokens shrink in RequestTracker."""
+    from vllm.v1.outputs import KVConnectorOutput
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        IluMooncakeStoreConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        LoadSpec,
+        MooncakeStoreConnectorMetadata,
+        RequestTracker,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, _ = _build_standard_setup("sched-shared-inv", load_async=False)
+    sched_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        sched = sched_conn.connector_scheduler
+        assert sched is not None
+
+        tokens = list(range(100, 164))
+        hashes = _make_hashes(tokens, 16)
+
+        # Two concurrent sync-load requests share prefix blocks [30, 31, 32] (48 cached
+        # tokens) and scheduled [48, 64) on blocks 33 / 34. Upstream _handle_invalid_blocks
+        # truncates only req-1 to 16 (idx=1 * 16) and reverts req-2 to 48 (waiting on req-1).
+        req1 = _mock_req("req-shared-1", tokens, hashes)
+        req1.num_computed_tokens = 16
+        req2 = _mock_req("req-shared-2", tokens, hashes)
+        req2.num_computed_tokens = 48
+        # Third shared request with no scheduled tokens (num_computed == tracker.token_len == 48)
+        # must keep its tracker and load_spec untouched.
+        req3 = _mock_req("req-shared-unchanged", tokens, hashes)
+        req3.num_computed_tokens = 48
+
+        sched._unfinished_requests["req-shared-1"] = (req1, ([30, 31, 32, 33],))
+        sched._unfinished_requests["req-shared-2"] = (req2, ([30, 31, 32, 34],))
+        sched._unfinished_requests["req-shared-unchanged"] = (req3, ([30, 31, 32],))
+        sched._unfinished_request_ids.update(
+            {"req-shared-1", "req-shared-2", "req-shared-unchanged"}
+        )
+
+        sched._request_trackers["req-shared-1"] = RequestTracker(
+            req_id="req-shared-1",
+            token_len=64,
+            allocated_block_ids=([30, 31, 32, 33],),
+            num_saved_tokens=48,
+            token_ids=list(tokens),
+            prefill_end_tokens=64,
+        )
+        sched._request_trackers["req-shared-2"] = RequestTracker(
+            req_id="req-shared-2",
+            token_len=64,
+            allocated_block_ids=([30, 31, 32, 34],),
+            num_saved_tokens=48,
+            token_ids=list(tokens),
+            prefill_end_tokens=64,
+        )
+        sched._request_trackers["req-shared-unchanged"] = RequestTracker(
+            req_id="req-shared-unchanged",
+            token_len=48,
+            allocated_block_ids=([30, 31, 32],),
+            num_saved_tokens=48,
+            token_ids=list(tokens[:48]),
+            prefill_end_tokens=64,
+        )
+        # Fourth tracker missing from _unfinished_requests falls back to first_invalid_idx * block_size.
+        sched._request_trackers["req-fallback"] = RequestTracker(
+            req_id="req-fallback",
+            token_len=48,
+            allocated_block_ids=([30, 31, 32],),
+            num_saved_tokens=48,
+            token_ids=list(tokens[:48]),
+            prefill_end_tokens=48,
+        )
+        for rid in (
+            "req-shared-1",
+            "req-shared-2",
+            "req-shared-unchanged",
+            "req-fallback",
+        ):
+            sched.load_specs[rid] = LoadSpec(0, 48, True, 48)
+
+        sched.update_connector_output(KVConnectorOutput(invalid_block_ids={31, 32}))
+
+        t1 = sched._request_trackers["req-shared-1"]
+        assert t1.token_len == 16
+        assert t1.num_saved_tokens == 16
+        assert t1.token_ids == tokens[:16]
+        assert "req-shared-1" not in sched.load_specs
+
+        t2 = sched._request_trackers["req-shared-2"]
+        assert t2.token_len == 48
+        assert t2.num_saved_tokens == 48
+        assert t2.token_ids == tokens[:48]
+        assert "req-shared-2" not in sched.load_specs
+
+        t3 = sched._request_trackers["req-shared-unchanged"]
+        assert t3.token_len == 48
+        assert t3.num_saved_tokens == 48
+        assert t3.token_ids == tokens[:48]
+        assert "req-shared-unchanged" in sched.load_specs
+
+        tf = sched._request_trackers["req-fallback"]
+        assert tf.token_len == 16
+        assert tf.num_saved_tokens == 16
+        assert tf.token_ids == tokens[:16]
+        assert "req-fallback" not in sched.load_specs
+
+        # Next scheduler step: req-shared-1 recomputes [16, 64), req-shared-2 computes [48, 64).
+        # Verify saved offsets and KV-event token slices stay aligned with vLLM for both requests.
+        out = _sched_output(
+            num_scheduled_tokens={"req-shared-1": 48, "req-shared-2": 16}
+        )
+        out.scheduled_cached_reqs = CachedRequestData(
+            req_ids=["req-shared-1", "req-shared-2"],
+            resumed_req_ids=set(),
+            new_token_ids=[],
+            all_token_ids={},
+            new_block_ids=[None, None],
+            num_computed_tokens=[16, 48],
+            num_output_tokens=[0, 0],
+        )
+        meta = sched.build_connector_meta(out)
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        metas_by_id = {m.req_id: m for m in meta.requests}
+        assert metas_by_id["req-shared-1"].can_save is True
+        assert metas_by_id["req-shared-1"].token_ids_start == 16
+        assert metas_by_id["req-shared-1"].token_len_chunk == 64
+        assert metas_by_id["req-shared-1"].token_ids == tokens[16:64]
+
+        assert metas_by_id["req-shared-2"].can_save is True
+        assert metas_by_id["req-shared-2"].token_ids_start == 48
+        assert metas_by_id["req-shared-2"].token_len_chunk == 64
+        assert metas_by_id["req-shared-2"].token_ids == tokens[48:64]
+    finally:
+        sched_conn.shutdown()

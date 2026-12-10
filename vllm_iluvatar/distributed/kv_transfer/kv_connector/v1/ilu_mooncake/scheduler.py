@@ -604,7 +604,48 @@ class IluMooncakeStoreScheduler:
                 )
             )
 
+    def _reset_failed_load_trackers(self, connector_output: KVConnectorOutput) -> None:
+        for req_id in connector_output.failed_recving or ():
+            self.load_specs.pop(req_id, None)
+            if tracker := self._request_trackers.get(req_id):
+                tracker.reset()
+
+        invalid_blocks = set(connector_output.invalid_block_ids or ())
+        if not invalid_blocks:
+            return
+        for req_id, tracker in self._request_trackers.items():
+            if not tracker.allocated_block_ids:
+                continue
+            first_invalid_idx: int | None = None
+            for group_bids in tracker.allocated_block_ids:
+                for idx, bid in enumerate(group_bids):
+                    if bid in invalid_blocks:
+                        if first_invalid_idx is None or idx < first_invalid_idx:
+                            first_invalid_idx = idx
+                        break
+            if first_invalid_idx is None:
+                continue
+            req_tuple = self._unfinished_requests.get(req_id)
+            req_computed = (
+                getattr(req_tuple[0], "num_computed_tokens", None)
+                if req_tuple is not None
+                else None
+            )
+            valid_tokens = (
+                max(0, int(req_computed))
+                if req_computed is not None
+                else first_invalid_idx * self._block_size
+            )
+            if valid_tokens >= tracker.token_len:
+                continue
+            self.load_specs.pop(req_id, None)
+            tracker.token_len = valid_tokens
+            tracker.num_saved_tokens = min(tracker.num_saved_tokens, valid_tokens)
+            if tracker.token_ids is not None:
+                del tracker.token_ids[tracker.token_len :]
+
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        self._reset_failed_load_trackers(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return

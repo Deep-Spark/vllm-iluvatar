@@ -56,11 +56,28 @@ DSV41_P21_CACHE_RECLAIM_ENV = "ILUVATAR_DSV41_P21_CACHE_RECLAIM"
 DSV41_P21_RECLAIM_COOLDOWN_ENV = "ILUVATAR_DSV41_P21_RECLAIM_COOLDOWN"
 DSV41_P21_PRODUCER_FULL_L20_ENV = "ILUVATAR_DSV41_P21_PRODUCER_FULL_L20"
 DSV41_P21_STEP_KV_ONLY_ENV = "ILUVATAR_DSV41_P21_STEP_KV_ONLY"
+DSV41_P21_DEBUG_GO_JSON_ENV = "ILUVATAR_DSV41_P21_DEBUG_GO_JSON"
+DSV41_P21_SHARED_DEADLINE_ENV = "ILUVATAR_DSV41_P21_SHARED_DEADLINE"
+DSV41_P21_PER_ENDPOINT_RECEIVER_ENV = "ILUVATAR_DSV41_P21_PER_ENDPOINT_RECEIVER"
+DSV41_P21_ENDPOINT_COOLDOWN_MS_ENV = "ILUVATAR_DSV41_P21_ENDPOINT_COOLDOWN_MS"
+DSV41_P21_WAIT_WINDOW_SIZE_ENV = "ILUVATAR_DSV41_P21_WAIT_WINDOW_SIZE"
+DSV41_P21_ALLOW_RUN_UUID_ROTATION_ENV = "ILUVATAR_DSV41_P21_ALLOW_RUN_UUID_ROTATION"
+DSV41_P21_PREFETCH_POLL_MS_ENV = "ILUVATAR_DSV41_P21_PREFETCH_POLL_MS"
+DSV41_P21_ENDPOINT_IDLE_SEC_ENV = "ILUVATAR_DSV41_P21_ENDPOINT_IDLE_SEC"
+DSV41_P21_UNAVAILABLE_MAX_ENV = "ILUVATAR_DSV41_P21_UNAVAILABLE_MAX"
 
 dsv41_p21_early_veto_enabled = _bool_reader(DSV41_P21_EARLY_VETO_ENV, "1")
 dsv41_p21_cache_reclaim_enabled = _bool_reader(DSV41_P21_CACHE_RECLAIM_ENV, "1")
 dsv41_p21_producer_full_l20_enabled = _bool_reader(DSV41_P21_PRODUCER_FULL_L20_ENV, "1")
 dsv41_p21_step_kv_only_enabled = _bool_reader(DSV41_P21_STEP_KV_ONLY_ENV, "1")
+dsv41_p21_debug_go_json_enabled = _bool_reader(DSV41_P21_DEBUG_GO_JSON_ENV, "0")
+dsv41_p21_shared_deadline_enabled = _bool_reader(DSV41_P21_SHARED_DEADLINE_ENV, "1")
+dsv41_p21_per_endpoint_receiver_enabled = _bool_reader(
+    DSV41_P21_PER_ENDPOINT_RECEIVER_ENV, "1"
+)
+dsv41_p21_allow_run_uuid_rotation_enabled = _bool_reader(
+    DSV41_P21_ALLOW_RUN_UUID_ROTATION_ENV, "1"
+)
 
 
 def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
@@ -109,6 +126,26 @@ def dsv41_p21_wait_ms() -> int:
 
 def dsv41_p21_reclaim_cooldown() -> int:
     return _int_env(DSV41_P21_RECLAIM_COOLDOWN_ENV, 64, minimum=1)
+
+
+def dsv41_p21_endpoint_cooldown_ms() -> int:
+    return _int_env(DSV41_P21_ENDPOINT_COOLDOWN_MS_ENV, 500, minimum=0)
+
+
+def dsv41_p21_wait_window_size() -> int:
+    return _int_env(DSV41_P21_WAIT_WINDOW_SIZE_ENV, 4096, minimum=64)
+
+
+def dsv41_p21_prefetch_poll_ms() -> int:
+    return _int_env(DSV41_P21_PREFETCH_POLL_MS_ENV, 20, minimum=0)
+
+
+def dsv41_p21_endpoint_idle_sec() -> int:
+    return _int_env(DSV41_P21_ENDPOINT_IDLE_SEC_ENV, 300, minimum=0)
+
+
+def dsv41_p21_unavailable_max() -> int:
+    return _int_env(DSV41_P21_UNAVAILABLE_MAX_ENV, 4096, minimum=64)
 
 
 def should_offload_decode_vision(vllm_config) -> bool:

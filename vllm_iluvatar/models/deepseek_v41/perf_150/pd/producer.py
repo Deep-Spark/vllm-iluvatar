@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -30,7 +31,9 @@ logger = init_logger(__name__)
 
 
 def save(path, value):
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
+    )
     tmp.write_text(json.dumps(value) + "\n")
     tmp.replace(path)
 
@@ -60,7 +63,17 @@ class ProducerPrefixState(PrefixRuntime):
         self._src_free = deque()
         self._src_generations = {}
         self._src_batch = None
-        self._src_counts = dict(admitted=0, full=0, partial=0, capacity=0, aborted=0)
+        self._src_counts = dict(
+            admitted=0,
+            full=0,
+            partial=0,
+            capacity=0,
+            aborted=0,
+            initial_computed_gt_s=0,
+            export_count=0,
+            export_ms_sum=0.0,
+            export_ms_max=0.0,
+        )
 
     @property
     def states(self):
@@ -110,6 +123,8 @@ class ProducerPrefixState(PrefixRuntime):
             )
             self._src_active[req_id] = state
             self._src_counts["admitted"] += 1
+            if eligible and int(request.num_computed_tokens) > start:
+                self._src_counts["initial_computed_gt_s"] += 1
             if eligible and pool is None:
                 self._src_counts["capacity"] += 1
         directory = request_dir(self._src_result, req_id)
@@ -557,6 +572,13 @@ class ProducerPrefixState(PrefixRuntime):
                         self._src_counts["aborted"] += 1
                     else:
                         self._src_counts["partial"] += 1
+                    export_ms = (time.monotonic_ns() - meta["export_mono_ns"]) / 1e6
+                    self._src_counts["export_count"] += 1
+                    self._src_counts["export_ms_sum"] = round(
+                        self._src_counts["export_ms_sum"] + export_ms, 3
+                    )
+                    if export_ms > self._src_counts["export_ms_max"]:
+                        self._src_counts["export_ms_max"] = round(export_ms, 3)
                     save(directory / f"auto_{self._src_rank}.json", meta)
                 except Exception as error:
                     save(

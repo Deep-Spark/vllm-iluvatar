@@ -762,8 +762,13 @@ class IluDSparkV41DraftModel(nn.Module):
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from . import use_perf_150_model
+
+    target = (
+        f"{__package__}.perf_150.dspark:IluDSparkV41DraftModel"
+        if use_perf_150_model()
+        else f"{__package__}.dspark:IluDSparkV41DraftModel"
+    )
+
     for arch in ("DSparkV41DraftModel", "IluDSparkV41DraftModel"):
-        ModelRegistry.register_model(
-            arch,
-            "vllm_iluvatar.models.deepseek_v41.dspark:IluDSparkV41DraftModel",
-        )
+        ModelRegistry.register_model(arch, target)

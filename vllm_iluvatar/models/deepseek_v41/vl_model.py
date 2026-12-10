@@ -395,6 +395,14 @@ class IluDeepseekV41VLForCausalLM(
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from . import use_perf_150_model
+
+    target = (
+        f"{__package__}.perf_150.target:DeepseekV41Target"
+        if use_perf_150_model()
+        else f"{__package__}.vl_model:IluDeepseekV41VLForCausalLM"
+    )
+
     # Both released arch names land here, not on the text model, following
     # community: upstream maps ``DeepseekV41ForCausalLM`` to its vision wrapper
     # as well and lets a text-only checkpoint degrade (``vision_n_layers == 0``
@@ -407,7 +415,4 @@ def register_model() -> None:
         "IluDeepseekV41ForCausalLM",
         "IluDeepseekV41VLForCausalLM",
     ):
-        ModelRegistry.register_model(
-            arch,
-            "vllm_iluvatar.models.deepseek_v41.vl_model:IluDeepseekV41VLForCausalLM",
-        )
+        ModelRegistry.register_model(arch, target)

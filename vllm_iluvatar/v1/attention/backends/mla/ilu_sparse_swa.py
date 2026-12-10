@@ -351,10 +351,7 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         if num_decode_tokens > 0:
             skip_first_decode = (
                 swa_fast_meta
-                and (
-                    _skip_decode_swa_kernel
-                    or envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
-                )
+                and (_skip_decode_swa_kernel or envs.VLLM_ILU_DS4_PREFILL_AS_DECODE)
                 and common_attn_metadata.causal
                 and num_prefill_tokens > 0
             )
@@ -451,16 +448,12 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
                     )
                     q_lens_np = qsl_np[1:] - qsl_np[:-1]
                     sl_np = (
-                        seq_lens_cpu[pfx_sl:pfx_el]
-                        .numpy()
-                        .astype(np.int64, copy=False)
+                        seq_lens_cpu[pfx_sl:pfx_el].numpy().astype(np.int64, copy=False)
                     )
                     prefix_np = sl_np - q_lens_np
                     if rs_cpu is not None:
                         rs_np = (
-                            rs_cpu[pfx_sl:pfx_el]
-                            .numpy()
-                            .astype(np.int64, copy=False)
+                            rs_cpu[pfx_sl:pfx_el].numpy().astype(np.int64, copy=False)
                         )
                         vis_np = np.maximum(prefix_np - rs_np, 0)
                     else:

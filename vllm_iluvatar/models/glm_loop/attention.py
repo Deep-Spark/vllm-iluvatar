@@ -536,7 +536,7 @@ class GlmLoopIndexer(nn.Module):
                 self.k_norm.bias.float(),
                 self.k_norm.eps,
             ).to(k.dtype)
-        cos_sin = step.cos_sin
+        cos_sin = step.cos_sin_fp32 if step.cos_sin_fp32 is not None else step.cos_sin
         if cos_sin is not None and k.device.type == "cuda":
             triton_glm_mrope(q[:, :, : self.rope_dim], cos_sin, inplace=True)
             triton_glm_mrope(k[:, : self.rope_dim].unsqueeze(1), cos_sin, inplace=True)

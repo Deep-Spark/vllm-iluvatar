@@ -350,8 +350,8 @@ class IluWorker(Worker):
             from vllm_iluvatar import envs as ilu_envs
 
             if ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK:
-                drafter = getattr(self.model_runner, "drafter", None)
-                dmodel = getattr(drafter, "model", None) if drafter is not None else None
+                spec = getattr(self.model_runner, "speculator", None)
+                dmodel = getattr(spec, "model", None) if spec is not None else None
                 if dmodel is not None:
                     prepare_model_decode(dmodel, get_ep_group(), get_tp_group())
             if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:

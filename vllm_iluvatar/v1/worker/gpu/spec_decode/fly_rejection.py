@@ -50,6 +50,7 @@ def rejection_sample(
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
     fly_min_target_probability: float = 0.0,
+    lane_keys: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         not math.isfinite(fly_min_target_probability)
@@ -211,7 +212,20 @@ def rejection_sample(
         resample_num_blocks,
         dtype=torch.float64 if use_fp64 else torch.float32,
     )
-    _resample_kernel[(num_reqs, resample_num_blocks)](
+    lane_path = lane_keys is not None and not (
+        watermark or use_fp64 or use_block_verification
+    )
+    if lane_path:
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.corrected_recovery import (
+            _resample_kernel as _lane_resample_kernel,
+        )
+
+        kernel = _lane_resample_kernel
+        lane_arg = {"lane_keys_ptr": lane_keys}
+    else:
+        kernel = _resample_kernel
+        lane_arg = {}
+    kernel[(num_reqs, resample_num_blocks)](
         resampled_local_argmax,
         resampled_local_argmax.stride(0),
         resampled_local_max,
@@ -243,6 +257,7 @@ def rejection_sample(
         USE_BLOCK_VERIFICATION=use_block_verification,
         CONTEXT_WIDTH=context_width,
         WATERMARK=watermark,
+        **lane_arg,
     )
 
     # Insert the resampled tokens into the output sampled.

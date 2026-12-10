@@ -35,8 +35,10 @@ _CUR_SORTED_INDICES: torch.Tensor | None = None
 _CUR_LOGITS_INDICES: torch.Tensor | None = None
 
 _TARGET_BUFS: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
+_ENGRAM_BUFS: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
 _S8_DRAFT_BUFS: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
 _PREPARED_SWA_BUILDERS: set[int] = set()
+_MODEL_RUNNER: Any = None
 
 
 def ensure_groups(capture_stream: torch.cuda.Stream | None = None) -> None:
@@ -276,7 +278,7 @@ def _run_socket8_markov(
             i,
         )
 
-    if num_reqs == 2 and getattr(speculator, "_iv11_batch_sharder_active", False):
+    if num_reqs == 2 and getattr(_MODEL_RUNNER, "batch_sharder", None) is not None:
         iv11.dspark.dspark_socket8_pack_req_ids(
             idx_map_flat, bufs["l_rids"], num_reqs, n_spec
         )
@@ -320,12 +322,16 @@ def _run_socket8_markov(
 
 def install_ivcore11_runtime(model_runner: Any = None) -> None:
     """Install BI-V150S runtime fastpaths scoped to ``VLLM_ILU_DSV41_IVCORE11_BS2=1``."""
-    global _INSTALLED
+    global _INSTALLED, _MODEL_RUNNER
+    if model_runner is not None:
+        _MODEL_RUNNER = model_runner
     if _INSTALLED or not ivcore11_bs2_enabled():
         return
     iv11 = load_ivcore11_kernels()
     if iv11 is None:
         return
+
+    import sys
 
     from vllm.config.compilation import CUDAGraphMode
     from vllm.distributed import (
@@ -342,16 +348,9 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
         IluCompressorMetadata,
         IluCompressorMetadataBuilder,
     )
+    from vllm_iluvatar.models.deepseek_v41.engram import IluEngram
     from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as ilu_spec
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
-
-    has_batch_sharder = (
-        getattr(model_runner, "batch_sharder", None) is not None
-        if model_runner is not None
-        else False
-    )
-    if model_runner is not None and getattr(model_runner, "speculator", None) is not None:
-        model_runner.speculator._iv11_batch_sharder_active = has_batch_sharder
 
     # 1. Scope CUDAGraph capture for Target (G=4 LM head) and DSpark (Socket-8 Markov)
     orig_capture = CudaGraphManager.capture
@@ -700,5 +699,73 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
         _iv11_build_attn_metadata._iv11_wrapped = True
         _attn_utils.build_attn_metadata = _iv11_build_attn_metadata
+        for mod in list(sys.modules.values()):
+            if mod is not None and getattr(mod, "build_attn_metadata", None) is _orig_bam:
+                try:
+                    setattr(mod, "build_attn_metadata", _iv11_build_attn_metadata)
+                except Exception:
+                    pass
+
+    # 6. Engram G=4 intra-socket Cross-DP projection
+    orig_engram = IluEngram.apply
+    if not getattr(orig_engram, "_iv11_wrapped", False):
+        def _iv11_engram_apply(self, hidden_states: torch.Tensor, rows: torch.Tensor):
+            if (
+                self.wkv_scale is None
+                and _GROUPS_INIT
+                and _IN_TARGET_CG_T > 0
+                and rows.shape[0] == _IN_TARGET_CG_T
+                and rows.dtype == torch.bfloat16
+                and self.wkv_weight is not None
+                and self.wkv_weight.dtype == torch.bfloat16
+                and self.wkv_weight.shape[0] % _G4_SIZE == 0
+            ):
+                x = rows.flatten(-2)
+                if not x.is_contiguous():
+                    x = x.contiguous()
+                t, k = x.shape
+                n = self.wkv_weight.shape[0]
+                shard = n // _G4_SIZE
+                w_shard = self.wkv_weight.narrow(0, _G4_RANK * shard, shard)
+                ekey = (self.layer_id, t, k, n, x.dtype)
+                ebufs = _ENGRAM_BUFS.get(ekey)
+                if ebufs is None:
+                    ebufs = {
+                        "g_in": torch.empty((_G4_SIZE * t, k), dtype=x.dtype, device=x.device),
+                        "g_part": torch.empty((_G4_SIZE * t, shard), dtype=x.dtype, device=x.device),
+                        "g_recv": torch.empty((_G4_SIZE * t, shard), dtype=x.dtype, device=x.device),
+                        "out": torch.empty((t, n), dtype=x.dtype, device=x.device),
+                    }
+                    _ENGRAM_BUFS[ekey] = ebufs
+                dist.all_gather_into_tensor(ebufs["g_in"], x, group=_G4_GROUP)
+                torch.mm(ebufs["g_in"], w_shard.t(), out=ebufs["g_part"])
+                dist.all_to_all_single(ebufs["g_recv"], ebufs["g_part"], group=_G4_GROUP)
+                ebufs["out"].copy_(
+                    ebufs["g_recv"].view(_G4_SIZE, t, shard).transpose(0, 1).reshape(t, n)
+                )
+                return self._gate(hidden_states, ebufs["out"])
+            return orig_engram(self, hidden_states, rows)
+
+        _iv11_engram_apply._iv11_wrapped = True
+        IluEngram.apply = _iv11_engram_apply
+
+    # 7. Candidate Gumbel with pre-computed lane keys for DSpark + FLy recovery
+    import vllm.v1.worker.gpu.spec_decode.dspark.speculator as _sp_mod
+    from .candidate_gumbel import gumbel_sample as _cand_gumbel
+
+    if not getattr(_sp_mod.gumbel_sample, "_iv11_wrapped", False):
+        _lane_cache: dict[torch.device, torch.Tensor] = {}
+
+        def _iv11_gumbel_sample(logits, *args, **kwargs):
+            dev = logits.device
+            lanes = _lane_cache.get(dev)
+            if lanes is None:
+                lanes = torch.arange(64, dtype=torch.int32, device=dev)
+                _lane_cache[dev] = lanes
+            kwargs.setdefault("lane_keys", lanes)
+            return _cand_gumbel(logits, *args, **kwargs)
+
+        _iv11_gumbel_sample._iv11_wrapped = True
+        _sp_mod.gumbel_sample = _iv11_gumbel_sample
 
     _INSTALLED = True

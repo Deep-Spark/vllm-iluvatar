@@ -89,6 +89,7 @@ from .compressor import (
 )
 from .config import (
     compressed_format,
+    dsv41_p21_producer_full_l20_enabled,
     is_producer,
     resolve_attn_role_backend,
     resolve_indexer_role_backend,
@@ -583,6 +584,42 @@ class IluDeepseekV41Indexer(nn.Module):
                         positions,
                         self.compress_ratio,
                     )
+                    cand_buf = getattr(self.indexer_op, "candidate_blocks", None)
+                    cand_bs = int(
+                        getattr(self.indexer_op, "candidate_block_size", 0) or 0
+                    )
+                    if (
+                        cand_buf is not None
+                        and getattr(self.indexer_op, "candidate_write", False)
+                        and cand_bs > 0
+                        and dsv41_p21_producer_full_l20_enabled()
+                    ):
+                        # Short prompts (128 <= N <= topk_tokens) bypass
+                        # indexer_op on Producer, yet Decode may later run
+                        # their tail inside a mixed batch with max_seq_len >
+                        # topk_tokens. Populate valid causal candidate blocks
+                        # [0..ceil(visible/block_size)-1] with -1 padding so
+                        # exported candidates20 is never stale or all -1.
+                        cand = cand_buf[:num_tokens]
+                        nblocks = min(
+                            cand.shape[1],
+                            (self.topk_tokens + cand_bs - 1) // cand_bs,
+                        )
+                        visible = (
+                            positions[:num_tokens].to(torch.int64)
+                            // self.compress_ratio
+                        ) + 1
+                        nb_row = (visible + (cand_bs - 1)) // cand_bs
+                        cols = torch.arange(
+                            nblocks, device=cand.device, dtype=torch.int32
+                        )
+                        cand[:, :nblocks] = torch.where(
+                            cols.unsqueeze(0) < nb_row.unsqueeze(1),
+                            cols.unsqueeze(0),
+                            cand.new_full((), -1),
+                        )
+                        if nblocks < cand.shape[1]:
+                            cand[:, nblocks:] = -1
                 return None, None, None
 
         if self.owns_k:

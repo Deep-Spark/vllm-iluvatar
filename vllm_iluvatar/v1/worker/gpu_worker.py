@@ -625,6 +625,15 @@ class IluWorker(Worker):
                 compressed_kv_profiling,
             )
 
+            calibrate = (
+                getattr(
+                    self.model_runner.model_state,
+                    "calibrate_available_memory",
+                    None,
+                )
+                if self.vllm_config.use_v2_model_runner
+                else None
+            )
             with (
                 compressed_kv_profiling(
                     self.model_runner,
@@ -634,7 +643,15 @@ class IluWorker(Worker):
                 ),
                 self._decode_ep_memory_profile(),
             ):
-                available = super().determine_available_memory()
+                if calibrate is not None:
+                    available = calibrate(
+                        self,
+                        super().determine_available_memory,
+                        fmt=fmt,
+                        prefill_producer=prefill_producer,
+                    )
+                else:
+                    available = super().determine_available_memory()
             self._fix_cudagraph_peak_activation_double_count()
             budget = CacheBudget.create(
                 available,

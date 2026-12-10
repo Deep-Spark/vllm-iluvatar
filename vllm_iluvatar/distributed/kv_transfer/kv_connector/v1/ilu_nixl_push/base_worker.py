@@ -560,6 +560,16 @@ class IluNixlPushWorkerMixin:
         if not selected_remote_region_ids:
             return np.empty((0, 3), dtype=np.uint64)
         assert self.transfer_topo is not None and self._conv_decomp is not None
+        local_conv_bytes = self._mamba_ssm_size[0]
+        remote_conv_bytes = nixl_agent_meta.ssm_sizes[0]
+        if local_conv_bytes * self.world_size != remote_conv_bytes * remote_tp_size:
+            raise ValueError(
+                f"Incompatible Push conv state: local {local_conv_bytes} bytes "
+                f"per TP rank at TP={self.world_size}, remote {remote_conv_bytes} "
+                f"bytes per TP rank at TP={remote_tp_size}. Both endpoints must "
+                "reserve the same conv history per channel. For GLM5Next, set "
+                "mamba_conv_speculative_tokens on the Push connector."
+            )
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
         local_offset = self.tp_rank % max(tp_ratio, 1)
         conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)

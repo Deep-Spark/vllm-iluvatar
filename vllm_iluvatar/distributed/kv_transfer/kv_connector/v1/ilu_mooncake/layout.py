@@ -272,9 +272,12 @@ def _single_spec_sig(
         else str(getattr(spec, "dtype", "")),
         "tps": str(getattr(spec, "tokens_per_state", 1)),
     }
-    if include_state_shapes and isinstance(spec, MambaSpec):
-        # GLM KDA conv/tail views can change while the padded page stays fixed.
-        sig["shapes"] = spec.shapes
+    if isinstance(spec, MambaSpec):
+        from vllm_iluvatar.models.glm5next.attention import is_glm5next_config
+
+        if include_state_shapes or is_glm5next_config(vllm_config):
+            # Page padding can hide a different KDA convolution row stride.
+            sig["shapes"] = spec.shapes
     return sig
 
 

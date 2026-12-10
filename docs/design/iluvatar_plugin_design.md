@@ -146,6 +146,14 @@ Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请�
 
 注册函数放在 `distributed.kv_transfer` 包内，由 `register_general()` 的第三步 `apply_kv_transfer_registrations()` 调用。它集中使用 vLLM 官方 `KVConnectorFactory.register_connector` 注册 pull / push connector 名称，使 `--kv-transfer-config '{"kv_connector":"IluNixlConnector", ...}'`、`IluNixlPullConnector` 或 `IluNixlPushConnector` 都能解析到插件实现。各 connector 包内不再保留单独的 `nixl_patch.py` 注册入口，避免重复注册。
 
+#### GLM5Next 的跨机卷积状态
+
+GLM-5.3-Flash 的 KDA 卷积在每个 Q、K、V 通道保存最近 3 个值。DS 布局将这些值与为草稿保留的空间连续存放。P 关闭 MTP 时通道间距为 3，D 开 MTP5 时为 8。TP1 的旧 P 上每层卷积状态长 147,456 字节，TP2 的 D 每个 rank 需 196,608 字节。旧 Push 注册逻辑用 P 的间距推算远端地址，把 Q、K、V 写到 0、24,576、49,152 字节处。D 实际从 0、65,536、131,072 字节处读取。RDMA 写入可以正常完成，D 却从错误的通道恢复卷积历史，首个生成 token 就可能不同。
+
+GLM5Next 的 D 开启 MTP5、P 关闭 MTP 时，在 P 的 Push 子 connector 的 `kv_connector_extra_config` 中设置 `{"mamba_conv_speculative_tokens":5,"kpool_tail_speculative_tokens":5}`。P 会为每通道 KDA 卷积状态分配 8 格，为 KPool 尾环分配 16 格，D 继续按本地 speculative 配置执行草稿计算。若还需要传输第 45 层的草稿 KV，应在 P 开启同样的 MTP 配置，让 P 的最后一个 PP 阶段计算并注册该层。不同 MTP 深度应使用两端约定的存储宽度。Push 握手会校验已选择的卷积状态按 TP 还原后的字节数。Mooncake Store 对 GLM5Next 的 KDA 页按实际状态形状区分缓存键，两个相同配置的 P 可复用彼此发布的前缀。
+
+TX10/11 使用相同 token ID、同一个 TP2 Decode rank 和实际跨机 Push 做了定点对照。P 保持 MTP 关闭，单独对齐卷积间距后，7 道 GSM8K 的前 8 个输出 token 共 56 个与 D 直连逐个一致。旧间距的对照组 7 道题的首个 token 均与 D 直连不同。KPool 尾环另行配置。4,100 和 4,112 token 的两个长输入在对齐卷积和尾环后仍从第 6 个输出 token 出现分叉，启用 P 的 MTP5 时这两个样本的前 16 个 token 与 D 一致。仅凭这两条输入还无法区分草稿层和其他随 MTP 启用而改变的执行行为。
+
 ---
 
 ## 3. WheelWithStartupPatch 设计逻辑

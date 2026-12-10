@@ -10,13 +10,13 @@ from vllm.config.compilation import CUDAGraphMode
 
 from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
-from vllm_iluvatar.models.deepseek_v41.perf.model_state import CQModelState
+from vllm_iluvatar.models.deepseek_v41.perf_300.model_state import CQModelState
 
 
 @pytest.fixture
 def decode(monkeypatch):
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import swa_groups
+    from vllm_iluvatar.models.deepseek_v41.perf_300 import swa_groups
 
     batch = SimpleNamespace(
         num_reqs=2,
@@ -119,7 +119,7 @@ def test_mixed_window_groups_cache_hit_and_replay():
     pytest.importorskip("dsv41_kernels.ivcore30")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for NativeRefresh replay")
-    from vllm_iluvatar.models.deepseek_v41.perf import swa_groups
+    from vllm_iluvatar.models.deepseek_v41.perf_300 import swa_groups
 
     dev = torch.device("cuda")
 

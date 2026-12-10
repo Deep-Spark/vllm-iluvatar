@@ -7,7 +7,7 @@ import torch
 from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41ForCausalLM
 from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
-from vllm_iluvatar.models.deepseek_v41.perf.model_state import (
+from vllm_iluvatar.models.deepseek_v41.perf_300.model_state import (
     CQModelState,
     RejectionSampler,
     Sampler,
@@ -30,7 +30,7 @@ def make_runner():
 
 
 def test_model_state_is_scoped_to_registered_class():
-    from vllm_iluvatar.models.deepseek_v41.perf.target import CQForCausalLM
+    from vllm_iluvatar.models.deepseek_v41.perf_300.target import CQForCausalLM
 
     assert CQForCausalLM.get_model_state_cls() is CQModelState
     assert IluDeepseekV41ForCausalLM.get_model_state_cls() is IluDeepseekV41ModelState
@@ -43,7 +43,7 @@ def test_model_state_is_scoped_to_registered_class():
 )
 def test_instance_sampling(monkeypatch, requests, rows):
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import target_greedy as module
+    from vllm_iluvatar.models.deepseek_v41.perf_300 import target_greedy as module
 
     runner, other = make_runner(), make_runner()
     original = runner.sample
@@ -104,7 +104,7 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
     from vllm_iluvatar.model_executor.layers.logits_processor import (
         IluLogitsProcessor,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf.target_greedy import (
+    from vllm_iluvatar.models.deepseek_v41.perf_300.target_greedy import (
         can_use_target_greedy_fastpath,
     )
 
@@ -179,7 +179,9 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
 def test_dense_target_buffer_reserved_once_and_scoped():
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf.target_greedy import _TargetGreedyState
+    from vllm_iluvatar.models.deepseek_v41.perf_300.target_greedy import (
+        _TargetGreedyState,
+    )
 
     device = torch.device("cuda", torch.cuda.current_device())
     first, second = _TargetGreedyState(), _TargetGreedyState()

@@ -317,7 +317,9 @@ class IluWorker(Worker):
         if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
             self.vllm_config.model_config
         ):
-            from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
+            from vllm_iluvatar.models.deepseek_v41.perf_300.online_eplb import (
+                CQWorkerState,
+            )
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
@@ -425,7 +427,7 @@ class IluWorker(Worker):
             from vllm.config import set_current_vllm_config
             from vllm.v1.worker.workspace import use_workspace_lane
 
-            from vllm_iluvatar.models.deepseek_v41.perf.dspark import (
+            from vllm_iluvatar.models.deepseek_v41.perf_300.dspark import (
                 refresh_draft_sampling,
             )
 

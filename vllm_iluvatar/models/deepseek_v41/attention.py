@@ -1877,18 +1877,43 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and hasattr(self, "_q_fp8_pt")
                 and hasattr(self, "_q_scale_pt")
             )
-            ixfops.qkv_rope_fp8_pt_insert(
-                q,
-                self.swa_cache_layer.kv_cache,
-                kv,
-                self._padded_insert_slots(swa_metadata.slot_mapping, n),
-                positions,
-                self.cos_sin,
-                kv_scale=self.kv_scale,
-                q_fp8=self._q_fp8_pt[:n] if fuse_q else None,
-                q_scale=self._q_scale_pt[:n] if fuse_q else None,
-                backend="ixformer_native",
-            )
+            slots = self._padded_insert_slots(swa_metadata.slot_mapping, n)
+            q_fp8_buf = self._q_fp8_pt[:n] if fuse_q else None
+            q_scale_buf = self._q_scale_pt[:n] if fuse_q else None
+            qwrite_done = False
+            if (
+                fuse_q
+                and swa_metadata.num_decode_tokens == 0
+                and swa_metadata.num_prefills > 0
+            ):
+                from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
+                    maybe_prefill_qwrite,
+                )
+
+                qwrite_done = maybe_prefill_qwrite(
+                    q,
+                    kv,
+                    self.swa_cache_layer.kv_cache,
+                    self.kv_scale,
+                    slots,
+                    positions,
+                    self.cos_sin,
+                    q_fp8_buf,
+                    q_scale_buf,
+                )
+            if not qwrite_done:
+                ixfops.qkv_rope_fp8_pt_insert(
+                    q,
+                    self.swa_cache_layer.kv_cache,
+                    kv,
+                    slots,
+                    positions,
+                    self.cos_sin,
+                    kv_scale=self.kv_scale,
+                    q_fp8=q_fp8_buf,
+                    q_scale=q_scale_buf,
+                    backend="ixformer_native",
+                )
             if fuse_q:
                 self._prefill_q_source = (
                     q.data_ptr(),
@@ -2892,6 +2917,30 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and not use_fmhadsa
             and hasattr(ixfops, "sparse_mla_fp8_pt_inv_rope")
         )
+        swa_idx_tiled = self._tile_window(swa_indices)
+        extra_idx_tiled = (
+            None if extra_indices is None else _tiled_index_rows(extra_indices)
+        )
+        if use_fmhadsa and not apply_inverse_rope:
+            from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
+                maybe_prefill_fmha,
+            )
+
+            if maybe_prefill_fmha(
+                q_fp8,
+                q_scale,
+                self.swa_cache_layer.kv_cache,
+                swa_idx_tiled,
+                output,
+                self.scale,
+                self.kv_scale,
+                swa_lens,
+                self.attn_sink,
+                extra_cache,
+                extra_idx_tiled,
+                extra_lens,
+            ):
+                return False
         if apply_inverse_rope:
             sparse_op = ixfops.sparse_mla_fp8_pt_inv_rope
             kwargs = {"positions": positions, "cos_sin_cache": cos_sin_cache}
@@ -2902,14 +2951,14 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             q_fp8,
             q_scale,
             self.swa_cache_layer.kv_cache,
-            self._tile_window(swa_indices),
+            swa_idx_tiled,
             output,
             self.scale,
             self.kv_scale,
             swa_lens,
             self.attn_sink,
             extra_cache,
-            None if extra_indices is None else _tiled_index_rows(extra_indices),
+            extra_idx_tiled,
             extra_lens,
             **kwargs,
         )

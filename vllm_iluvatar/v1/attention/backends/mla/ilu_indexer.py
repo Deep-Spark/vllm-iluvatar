@@ -120,17 +120,49 @@ def _prepare_uniform_decode_kernel(
     tl.store(decode_lens_ptr + idx, 1)
 
 
+_PREFILL_INDEXER_HOOK: Callable[..., bool] | None = None
+_PREFILL_INDEXER_OPT_512M_ACTIVE: bool = False
+
+
+def register_prefill_indexer_hook(
+    hook: Callable[..., bool] | None,
+    *,
+    opt_512m: bool = False,
+) -> None:
+    """Register or clear the optional fused FP8 prefill indexer hook.
+
+    Model-agnostic extension point so neither ``ilu_indexer`` nor
+    ``sparse_attn_indexer`` imports any model-specific module.
+    """
+    global _PREFILL_INDEXER_HOOK, _PREFILL_INDEXER_OPT_512M_ACTIVE
+    _PREFILL_INDEXER_HOOK = hook
+    _PREFILL_INDEXER_OPT_512M_ACTIVE = bool(opt_512m and hook is not None)
+
+
+def get_prefill_indexer_hook() -> Callable[..., bool] | None:
+    """Return the currently registered prefill indexer hook, if any."""
+    return _PREFILL_INDEXER_HOOK
+
+
+def prefill_indexer_opt_512m_active() -> bool:
+    """Return True iff the active prefill indexer supports Opt-512MiB chunking."""
+    return _PREFILL_INDEXER_OPT_512M_ACTIVE
+
+
 def split_indexer_prefill_chunks(
     seq_lens_cpu: torch.Tensor,
     query_lens_cpu: torch.Tensor,
     workspace_size: int,
     max_logits_bytes: int,
     request_offset: int = 0,
+    *,
+    use_opt_512m: bool = False,
 ) -> list[tuple[slice, slice]]:
     """
     Split prefill requests into chunks for the sparse indexer, respecting:
     - N constraint: total_seq_lens <= workspace_size (existing O(N) workspace)
-    - Logits constraint: M * N * 4 <= max_logits_bytes
+    - Logits constraint: M * N * 4 <= max_logits_bytes (or Opt-512MiB BF16
+      budget when ``use_opt_512m=True`` is explicitly requested by the caller)
 
     When a single request-level chunk still exceeds the logits budget,
     sub-chunks on the query dimension (M) to bound peak memory.
@@ -139,7 +171,10 @@ def split_indexer_prefill_chunks(
     """
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    max_logits_elems = max_logits_bytes // 4
+    # Opt-512MiB uses BF16 logits (2B/elem) and internal sub-batching for single requests.
+    max_logits_elems = (
+        (480 * 1024 * 1024) // 2 if use_opt_512m else max_logits_bytes // 4
+    )
     end = 0
 
     while end < n:
@@ -165,6 +200,14 @@ def split_indexer_prefill_chunks(
         if chunk_m == 0:
             continue
         req_slice = slice(start + request_offset, end + request_offset)
+        if (
+            use_opt_512m
+            and (end - start) == 1
+            and chunk_m <= 8192
+            and chunk_n <= 131072
+        ):
+            chunks.append((req_slice, slice(0, chunk_m)))
+            continue
         max_q = max(1, max_logits_elems // chunk_n) if chunk_n > 0 else chunk_m
         for q_off in range(0, chunk_m, max_q):
             sub_m = min(max_q, chunk_m - q_off)
@@ -1464,12 +1507,21 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
+            prefill_comp_lens = compressed_seq_lens_cpu[num_decodes:]
+            use_opt_512m = bool(
+                prefill_indexer_opt_512m_active()
+                and indexer_kv_dtype() == "fp8"
+                and int(prefill_query_lens_cpu.sum().item()) >= 256
+                and prefill_comp_lens.numel() > 0
+                and int(prefill_comp_lens.max().item()) <= 131072
+            )
             chunk_specs = split_indexer_prefill_chunks(
-                compressed_seq_lens_cpu[num_decodes:],
+                prefill_comp_lens,
                 prefill_query_lens_cpu,
                 self.max_prefill_buffer_size,
                 max_logits_bytes,
                 request_offset=num_decodes,
+                use_opt_512m=use_opt_512m,
             )
             chunks = [
                 self.build_one_prefill_chunk(

@@ -482,46 +482,79 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # residual it just wrote, so the pre can stream instead of reducing it
         # again. sqrsum stays None wherever that chain is broken: the first
         # layer has no post, and engram rewrites the residual after one.
-        sqrsum = None
-        if residual is None:
-            residual = x
-        else:
-            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
-
         try:
             valid_prefix = get_forward_context().additional_kwargs.get(
                 "prefix_decode_tokens"
             )
         except AssertionError:
             valid_prefix = None
-        if self.engram is not None and self.engram._rows is not None:
-            if valid_prefix is None:
-                residual, sqrsum = self.engram(
-                    residual, self.engram._hash_ids, self.engram._token_mask
-                )
-            elif valid_prefix:
-                mask = self.engram._token_mask
-                prefix_residual, _ = self.engram(
-                    residual[:valid_prefix],
-                    self.engram._hash_ids[:valid_prefix],
-                    mask[:valid_prefix] if mask is not None else None,
-                )
-                residual[:valid_prefix].copy_(prefix_residual)
-                sqrsum = None
-            else:
-                sqrsum = None
+        has_active_engram = self.engram is not None and self.engram._rows is not None
+        want_attn_fp8 = self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn
+        fused_attn_mhc = None
+        if (
+            residual is not None
+            and not has_active_engram
+            and valid_prefix is None
+            and self.hc_mult == 4
+            and self.attn_norm is not None
+        ):
+            from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
+                maybe_prefill_mhc_post_pre,
+            )
 
-        attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
-            residual,
-            "attn",
-            self.hc_attn_fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
-            pre_mix,
-            sqrsum,
-            self.attn_norm,
-            want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
-        )
+            fused_attn_mhc = maybe_prefill_mhc_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self._hc_weights("attn", self.hc_attn_fn, x.dtype),
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.attn_norm.weight,
+                norm_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                post_mult=self.hc_post_alpha,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+                want_fp8=want_attn_fp8 and bool(envs.VLLM_ILU_V41_FUSE_FP8_NORM),
+            )
+        if fused_attn_mhc is not None:
+            residual, attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = fused_attn_mhc
+        else:
+            sqrsum = None
+            if residual is None:
+                residual = x
+            else:
+                residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
+
+            if has_active_engram:
+                if valid_prefix is None:
+                    residual, sqrsum = self.engram(
+                        residual, self.engram._hash_ids, self.engram._token_mask
+                    )
+                elif valid_prefix:
+                    mask = self.engram._token_mask
+                    prefix_residual, _ = self.engram(
+                        residual[:valid_prefix],
+                        self.engram._hash_ids[:valid_prefix],
+                        mask[:valid_prefix] if mask is not None else None,
+                    )
+                    residual[:valid_prefix].copy_(prefix_residual)
+                    sqrsum = None
+                else:
+                    sqrsum = None
+
+            attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
+                residual,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                pre_mix,
+                sqrsum,
+                self.attn_norm,
+                want_fp8=want_attn_fp8,
+            )
         if cache_only or getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
             # the delayed-post contract so PP/sampling/connector completion is
@@ -585,33 +618,65 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
             return self.ffn(hidden, input_ids), residual, post, comb, pre
 
-        if self._fuse_attn_allreduce_post:
-            residual, attn_sqrsum = mhc.allreduce_hc_post(
+        reuse_ffn_quant = (
+            getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
+        )
+        fused_ffn_mhc = None
+        if (
+            not self._fuse_attn_allreduce_post
+            and not reuse_ffn_quant
+            and valid_prefix is None
+            and ffn_rows is None
+            and self.hc_mult == 4
+            and self.ffn_norm is not None
+        ):
+            from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
+                maybe_prefill_mhc_post_pre,
+            )
+
+            fused_ffn_mhc = maybe_prefill_mhc_post_pre(
                 h,
                 residual,
                 attn_post,
                 attn_comb,
-                group=get_tp_group().device_group,
+                attn_pre,
+                self._hc_weights("ffn", self.hc_ffn_fn, h.dtype),
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.ffn_norm.weight,
+                norm_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                post_mult=self.hc_post_alpha,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+                want_fp8=False,
             )
+        if fused_ffn_mhc is not None:
+            residual, ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = fused_ffn_mhc
         else:
-            residual, attn_sqrsum = mhc.hc_post_sqrsum(
-                h, residual, attn_post, attn_comb
-            )
+            if self._fuse_attn_allreduce_post:
+                residual, attn_sqrsum = mhc.allreduce_hc_post(
+                    h,
+                    residual,
+                    attn_post,
+                    attn_comb,
+                    group=get_tp_group().device_group,
+                )
+            else:
+                residual, attn_sqrsum = mhc.hc_post_sqrsum(
+                    h, residual, attn_post, attn_comb
+                )
 
-        reuse_ffn_quant = (
-            getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
-        )
-        ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
-            residual,
-            "ffn",
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-            attn_sqrsum,
-            self.ffn_norm,
-            want_int8=reuse_ffn_quant,
-        )
+            ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
+                residual,
+                "ffn",
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+                attn_sqrsum,
+                self.ffn_norm,
+                want_int8=reuse_ffn_quant,
+            )
         if ffn_rows is None:
             h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
         else:

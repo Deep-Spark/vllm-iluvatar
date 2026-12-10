@@ -13,6 +13,7 @@ IluWorker — subclass of the community Worker with following overrides:
 
 from __future__ import annotations
 
+import sys
 import time
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -362,6 +363,12 @@ class IluWorker(Worker):
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
+        if is_ivcore30() and is_ilu_dsv41_model_config(self.vllm_config.model_config):
+            from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
+                activate_for_worker as activate_prefill_ops_300,
+            )
+
+            activate_prefill_ops_300(self.vllm_config, device=self.device)
         if not self.vllm_config.use_v2_model_runner:
             from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
 
@@ -974,6 +981,11 @@ class IluWorker(Worker):
         self._pp_send_schema = None
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
+        prefill_ops_mod = sys.modules.get(
+            "vllm_iluvatar.models.deepseek_v41.prefill_ops_300"
+        )
+        if prefill_ops_mod is not None:
+            prefill_ops_mod.deactivate_for_worker()
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
         orig_cls = self._try_replace_model_runner_class()

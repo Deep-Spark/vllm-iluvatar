@@ -350,32 +350,40 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
         model_runner.speculator._iv11_batch_sharder_active = has_batch_sharder
 
     # 1. Scope CUDAGraph capture for Target (G=4 LM head) and DSpark (Socket-8 Markov)
-    orig_capture = CudaGraphManager.capture_graph
+    orig_capture = CudaGraphManager.capture
     if not getattr(orig_capture, "_iv11_wrapped", False):
-        def _iv11_capture(self, batch_desc, *args, **kwargs):
-            global _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
-            prev_t, prev_d = _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
-            mname = type(self).__name__
-            if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                ensure_groups(
-                    self._capture_stream(batch_desc)
-                    if hasattr(self, "_capture_stream")
-                    else None
-                )
-                if mname == "ModelCudaGraphManager" and batch_desc.num_tokens in (6, 12, 18, 24):
-                    _IN_TARGET_CG_T = batch_desc.num_tokens
-                elif (
-                    mname == "DFlashCudaGraphManager"
-                    and batch_desc.num_reqs in (1, 2, 3, 4)
-                ):
-                    _IN_DSPARK_CG_REQS = batch_desc.num_reqs
-            try:
-                return orig_capture(self, batch_desc, *args, **kwargs)
-            finally:
-                _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS = prev_t, prev_d
+        def _iv11_capture(self, create_forward_fn, *args, **kwargs):
+            def _wrapped_create(desc, warmup=False):
+                if desc.cg_mode == CUDAGraphMode.FULL:
+                    cap_st = (
+                        self._capture_stream(desc)
+                        if hasattr(self, "_capture_stream")
+                        else None
+                    )
+                    ensure_groups(cap_st)
+                orig_fn = create_forward_fn(desc, warmup=warmup)
+                if desc.cg_mode != CUDAGraphMode.FULL:
+                    return orig_fn
+                mname = type(self).__name__
+
+                def _run_scoped(cg_mode):
+                    global _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
+                    prev_t, prev_d = _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
+                    if mname == "ModelCudaGraphManager" and desc.num_tokens in (6, 12, 18, 24):
+                        _IN_TARGET_CG_T = desc.num_tokens
+                    elif mname == "DFlashCudaGraphManager" and desc.num_reqs in (1, 2, 3, 4):
+                        _IN_DSPARK_CG_REQS = desc.num_reqs
+                    try:
+                        return orig_fn(cg_mode)
+                    finally:
+                        _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS = prev_t, prev_d
+
+                return _run_scoped
+
+            return orig_capture(self, _wrapped_create, *args, **kwargs)
 
         _iv11_capture._iv11_wrapped = True
-        CudaGraphManager.capture_graph = _iv11_capture
+        CudaGraphManager.capture = _iv11_capture
 
     # 2. Target LM head replay & BatchSharder lifecycle (+ same-parity Owner A2A guard)
     orig_shard = BatchSharder.shard_sampler_inputs

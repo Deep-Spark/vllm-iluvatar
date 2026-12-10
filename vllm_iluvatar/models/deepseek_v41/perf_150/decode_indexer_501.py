@@ -342,16 +342,16 @@ def ilu_dsv41_decode_indexer_501(
     # 2. Target-Decode steady/mixed decode batch (6/12/18/24 graph rows or ragged eager)
     if md.num_decodes > 0 and md.decode is not None:
         dec = md.decode
-        nd = md.num_decode_tokens
+        num_decode_tokens = md.num_decode_tokens
         if dec.max_context_len == 0:
-            topk_indices_buffer[:nd].fill_(-1)
+            topk_indices_buffer[:num_decode_tokens].fill_(-1)
             if candidate_blocks is not None and candidate_write:
-                candidate_blocks[:nd].fill_(-1)
+                candidate_blocks[:num_decode_tokens].fill_(-1)
             return topk_indices_buffer
 
-        q_dec = q[:nd]
-        w_dec = weights[:nd]
-        out_dec = topk_indices_buffer[:nd]
+        q_dec = q[:num_decode_tokens]
+        w_dec = weights[:num_decode_tokens]
+        out_dec = topk_indices_buffer[:num_decode_tokens]
         if not _can_use_501_split_int8(
             q_dec, kv_cache, kv_scales, w_dec, topk_tokens, out_dec
         ):
@@ -382,7 +382,7 @@ def ilu_dsv41_decode_indexer_501(
             and candidate_blocks.shape[1] == 2048
         ):
             use_prealloc = (
-                nd <= scratch["hybrid_logits"].shape[0]
+                num_decode_tokens <= scratch["hybrid_logits"].shape[0]
                 and dec.cu_seqlens_q.numel() <= scratch["dense_ck"].numel()
             )
             dsv41_idx.dsa_hybrid_consumer_topk(
@@ -394,7 +394,7 @@ def ilu_dsv41_decode_indexer_501(
                 dec.block_table,
                 w_dec,
                 dec.valid_lens,
-                candidate_blocks[:nd],
+                candidate_blocks[:num_decode_tokens],
                 out_dec,
                 max_q_len=dec.max_q_len,
                 max_kv_len=dec.max_kv_len,
@@ -411,8 +411,8 @@ def ilu_dsv41_decode_indexer_501(
             logits_buf = owned_logits
             if logits_buf is None:
                 lbuf = getattr(cache_layer, "logits_buffer", None)
-                if lbuf is not None and nd <= lbuf.shape[0]:
-                    logits_buf = lbuf[:nd, : dec.max_context_len]
+                if lbuf is not None and num_decode_tokens <= lbuf.shape[0]:
+                    logits_buf = lbuf[:num_decode_tokens, : dec.max_context_len]
             logits = dsv41_idx.dsa_indexer_mqa_logits_split(
                 q_dec,
                 dec.cu_seqlens_q,
@@ -434,7 +434,7 @@ def ilu_dsv41_decode_indexer_501(
                 else (dec.cu_seqlen_ke - dec.cu_seqlen_ks)
             )
             _select_candidate_blocks_501(
-                logits, row_ke, candidate_blocks[:nd], scratch=scratch
+                logits, row_ke, candidate_blocks[:num_decode_tokens], scratch=scratch
             )
             dsv41_idx.dsa_update_topk_indices(
                 logits, dec.cu_seqlen_ks, dec.cu_seqlen_ke, topk_tokens, out_dec
@@ -443,8 +443,8 @@ def ilu_dsv41_decode_indexer_501(
             logits_buf = owned_logits
             if logits_buf is None:
                 lbuf = getattr(cache_layer, "logits_buffer", None)
-                if lbuf is not None and nd <= lbuf.shape[0]:
-                    logits_buf = lbuf[:nd, : dec.max_context_len]
+                if lbuf is not None and num_decode_tokens <= lbuf.shape[0]:
+                    logits_buf = lbuf[:num_decode_tokens, : dec.max_context_len]
             logits = dsv41_idx.dsa_indexer_mqa_logits_split(
                 q_dec,
                 dec.cu_seqlens_q,

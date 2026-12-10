@@ -1268,4 +1268,4 @@ def prepare_model_decode(model, ep_group, tp_group):
     if envs.VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN and len(layers) >= 40:
         from vllm_iluvatar.models.deepseek_v41.perf_ivcore11 import replica
 
-        replica.attach(layers, ep_group, get_layer_state, _ByteView)
+        replica.attach(layers, ep_group, get_layer_state)

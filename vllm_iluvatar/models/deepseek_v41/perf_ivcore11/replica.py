@@ -75,8 +75,19 @@ def _pack_pair_routes(
     return padded
 
 
+class _ByteView:
+    def __init__(self, address: int, size: int) -> None:
+        self.__cuda_array_interface__ = {
+            "shape": (size,),
+            "strides": None,
+            "typestr": "|u1",
+            "data": (address, False),
+            "version": 3,
+        }
+
+
 class ReplicaArena:
-    def __init__(self, group: Any, device: torch.device, view: Any) -> None:
+    def __init__(self, group: Any, device: torch.device, view: Any = _ByteView) -> None:
         from ixmm import comm
         from ixmm._C import swiglu_quant as _ixmm_sq
         from ixmm.comm import dispatch_low_latency_v2 as dispatch
@@ -215,7 +226,7 @@ class ReplicaArena:
         return self.out
 
 
-def attach(layers: dict[str, Any], ep: Any, lookup: Any, view: Any) -> None:
+def attach(layers: dict[str, Any], ep: Any, lookup: Any, view: Any = _ByteView) -> None:
     global _ARENA
     plan = _ensure_plan()
     if plan is None or _ARENA is not None:

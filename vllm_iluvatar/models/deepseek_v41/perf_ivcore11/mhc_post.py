@@ -140,26 +140,19 @@ class MhcCollapseBoundary:
 
     def start(
         self,
+        project_fn,
         x: torch.Tensor,
-        hc_fn_io: torch.Tensor,
-        hc_scale: torch.Tensor,
-        hc_base: torch.Tensor,
         pre_mix_in: torch.Tensor,
         sqrsum: torch.Tensor,
         norm_weight: torch.Tensor,
-        *,
         rms_eps: float,
-        hc_eps: float,
-        post_mult: float,
-        sinkhorn_iters: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         if (
             not torch.cuda.is_current_stream_capturing()
             or x.shape != (12, 4, 5120)
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
-            or sqrsum.numel() != 12
-            or not sqrsum.is_contiguous()
+            or sqrsum is None
             or pre_mix_in.numel() != 48
             or not pre_mix_in.is_contiguous()
             or norm_weight.numel() != 5120
@@ -180,36 +173,21 @@ class MhcCollapseBoundary:
         fork = parent.record_event()
         side.wait_event(fork)
 
-        # Main stream: collapse + RMSNorm immediately so Attention/FFN starts right away!
+        # Main stream (7.5 us): collapse + RMSNorm immediately so Attn/FFN starts now!
         h = torch.empty((12, 5120), device=dev, dtype=torch.bfloat16)
         iv11.mhc.mhc_collapse_bf16(x, pre_mix_in, norm_weight, h, float(rms_eps))
 
-        # Sibling stream: compute next-subblock Sinkhorn coefficients in parallel!
+        # Sibling stream (28.8 us, hidden behind Attn/FFN): stock ixformer split-K GEMM + Sinkhorn!
+        x.record_stream(side)
+        pre_mix_in.record_stream(side)
+        if isinstance(sqrsum, torch.Tensor):
+            sqrsum.record_stream(side)
         with torch.cuda.stream(side):
-            w_mat = hc_fn_io if hc_fn_io.shape[0] == 20480 else hc_fn_io.t()
-            mixes = torch.mm(x.view(12, 20480), w_mat)
-            pre_out = torch.empty((12, 4), device=dev, dtype=torch.float32)
-            post_out = torch.empty((12, 4), device=dev, dtype=torch.float32)
-            comb_out = torch.empty((12, 4, 4), device=dev, dtype=torch.float32)
-            iv11.mhc.mhc_pre_coeff_bf16(
-                mixes,
-                sqrsum.reshape(12),
-                hc_scale,
-                hc_base,
-                pre_out,
-                post_out,
-                comb_out,
-                5120,
-                float(rms_eps),
-                0.0,
-                float(hc_eps),
-                float(post_mult),
-                int(sinkhorn_iters),
-            )
+            values = project_fn()
             self._done = side.record_event()
         self._parent = parent
         self._side = side
-        return post_out, comb_out, h, pre_out
+        return values[0], values[1], h, values[3]
 
     def join(self) -> None:
         if self._done is not None and self._parent is not None:

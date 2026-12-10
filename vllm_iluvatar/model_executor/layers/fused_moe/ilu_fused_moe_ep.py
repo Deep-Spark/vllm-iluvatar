@@ -632,6 +632,9 @@ class IluFusedMoEEP:
             )
             side = get_shared_side_stream(hidden_states.device)
             side.wait_stream(torch.cuda.current_stream(hidden_states.device))
+            for tensor in (s_in if isinstance(s_in, tuple) else (s_in,)):
+                if isinstance(tensor, torch.Tensor):
+                    tensor.record_stream(side)
             with torch.cuda.stream(side):
                 s_out = runner.shared_experts._layer(s_in)
             pending_shared = (s_out, side)
@@ -648,7 +651,15 @@ class IluFusedMoEEP:
                 gate_mod,
                 runner.router,
                 ctx,
-                getattr(runner.routed_experts, "layer_name", ""),
+                getattr(
+                    runner,
+                    "layer_name",
+                    getattr(
+                        self,
+                        "layer_name",
+                        getattr(runner.routed_experts, "layer_name", ""),
+                    ),
+                ),
             )
 
         with sequence_parallel_ctx:

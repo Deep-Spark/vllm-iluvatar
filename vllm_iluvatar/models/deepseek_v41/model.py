@@ -283,10 +283,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 )
                 and self.shared_experts is not None
             ):
-                enable_ixmm_ll_decode(
-                    routed_experts,
-                    decode_graph_token_capacities(vllm_config, tp_size),
-                )
+                _caps = decode_graph_token_capacities(vllm_config, tp_size)
+                if not is_target_backbone_moe_layer(prefix, config):
+                    _caps = tuple(sorted(set(_caps) | {1, 2, 3, 4, 6}))
+                enable_ixmm_ll_decode(routed_experts, _caps)
 
     def _uses_forward_dp_ep(self) -> bool:
         return not self._use_moe_runner and self._should_use_forward_dp_ep()

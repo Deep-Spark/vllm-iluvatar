@@ -17,7 +17,7 @@ from .ilu_compute_backend import (
 )
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
-_IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
+_IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
 
 
 def _load_ixmm_graph_group_gemm():

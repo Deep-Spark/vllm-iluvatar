@@ -84,6 +84,15 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         self.prefix_state = context
         return context
 
+    def calibrate_available_memory(
+        self, worker, measure_fn, *, fmt, prefill_producer: bool
+    ) -> int:
+        from .kvmem_calibration import calibrate_decode_available_memory
+
+        return calibrate_decode_available_memory(
+            worker, measure_fn, fmt=fmt, prefill_producer=prefill_producer
+        )
+
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
         if self.prefix_state is not None:

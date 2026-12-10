@@ -543,13 +543,30 @@ class IluWorker(Worker):
                 compressed_kv_profiling,
             )
 
+            calibrate = (
+                getattr(
+                    self.model_runner.model_state,
+                    "calibrate_available_memory",
+                    None,
+                )
+                if self.vllm_config.use_v2_model_runner
+                else None
+            )
             with compressed_kv_profiling(
                 self.model_runner,
                 fmt,
                 workspace_bytes=workspace_bytes - retained_mapper_bytes,
                 prefill_producer=prefill_producer,
             ):
-                available = super().determine_available_memory()
+                if calibrate is not None:
+                    available = calibrate(
+                        self,
+                        super().determine_available_memory,
+                        fmt=fmt,
+                        prefill_producer=prefill_producer,
+                    )
+                else:
+                    available = super().determine_available_memory()
             budget = CacheBudget.create(
                 available,
                 fmt,

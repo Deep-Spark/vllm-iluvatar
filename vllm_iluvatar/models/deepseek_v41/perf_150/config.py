@@ -43,6 +43,95 @@ dsv41_moe_compact_reduce_enabled = _bool_reader(DSV41_MOE_COMPACT_REDUCE_ENV, "1
 DSV41_DECODE_KVMEM_CAL_ENV = "ILUVATAR_DSV41_DECODE_KVMEM_CAL"
 dsv41_decode_kvmem_cal_enabled = _bool_reader(DSV41_DECODE_KVMEM_CAL_ENV, "1")
 
+DSV41_DECODE_STUB_VISION_ENV = "ILUVATAR_DSV41_DECODE_STUB_VISION"
+dsv41_decode_stub_vision_enabled = _bool_reader(DSV41_DECODE_STUB_VISION_ENV, "1")
+
+DSV41_P21_HEADROOM_MIB_ENV = "ILUVATAR_DSV41_P21_HEADROOM_MIB"
+DSV41_P21_MIN_KV_MIB_ENV = "ILUVATAR_DSV41_P21_MIN_KV_MIB"
+DSV41_P21_FIRST_FREE_MIB_ENV = "ILUVATAR_DSV41_P21_FIRST_FREE_MIB"
+DSV41_P21_WARMED_FREE_MIB_ENV = "ILUVATAR_DSV41_P21_WARMED_FREE_MIB"
+DSV41_P21_WAIT_MS_ENV = "ILUVATAR_DSV41_P21_WAIT_MS"
+DSV41_P21_EARLY_VETO_ENV = "ILUVATAR_DSV41_P21_EARLY_VETO"
+DSV41_P21_CACHE_RECLAIM_ENV = "ILUVATAR_DSV41_P21_CACHE_RECLAIM"
+DSV41_P21_RECLAIM_COOLDOWN_ENV = "ILUVATAR_DSV41_P21_RECLAIM_COOLDOWN"
+DSV41_P21_PRODUCER_FULL_L20_ENV = "ILUVATAR_DSV41_P21_PRODUCER_FULL_L20"
+DSV41_P21_STEP_KV_ONLY_ENV = "ILUVATAR_DSV41_P21_STEP_KV_ONLY"
+
+dsv41_p21_early_veto_enabled = _bool_reader(DSV41_P21_EARLY_VETO_ENV, "1")
+dsv41_p21_cache_reclaim_enabled = _bool_reader(DSV41_P21_CACHE_RECLAIM_ENV, "1")
+dsv41_p21_producer_full_l20_enabled = _bool_reader(DSV41_P21_PRODUCER_FULL_L20_ENV, "1")
+dsv41_p21_step_kv_only_enabled = _bool_reader(DSV41_P21_STEP_KV_ONLY_ENV, "1")
+
+
+def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid integer for %s=%r; using default %d", name, raw, default
+        )
+        return default
+    return max(minimum, value)
+
+
+def dsv41_p21_headroom_mib(tp_size: int = 1) -> int:
+    """Return P21 HBM headroom reservation (MiB) for kv_consumer calibration.
+
+    TP1 defaults to 896 MiB (gives >=1.47M min KV tokens > baseline 1.40M with
+    zero preemptions while holding ~1.84 GiB post-ready / ~1.47 GiB inflight
+    free HBM for >95% P21 GO). TP>=2 defaults to 1024 MiB (abundant KV capacity
+    >=6.3M tokens while tripling post-ready free HBM to eliminate XID 47).
+    Explicit ``ILUVATAR_DSV41_P21_HEADROOM_MIB`` (including ``0`` for rollback)
+    overrides both defaults.
+    """
+    default = 896 if int(tp_size) <= 1 else 1024
+    return _int_env(DSV41_P21_HEADROOM_MIB_ENV, default, minimum=0)
+
+
+def dsv41_p21_min_kv_mib() -> int:
+    return _int_env(DSV41_P21_MIN_KV_MIB_ENV, 1640, minimum=0)
+
+
+def dsv41_p21_first_free_mib() -> int:
+    return _int_env(DSV41_P21_FIRST_FREE_MIB_ENV, 1536, minimum=0)
+
+
+def dsv41_p21_warmed_free_mib() -> int:
+    return _int_env(DSV41_P21_WARMED_FREE_MIB_ENV, 1024, minimum=0)
+
+
+def dsv41_p21_wait_ms() -> int:
+    return _int_env(DSV41_P21_WAIT_MS_ENV, 120, minimum=0)
+
+
+def dsv41_p21_reclaim_cooldown() -> int:
+    return _int_env(DSV41_P21_RECLAIM_COOLDOWN_ENV, 64, minimum=1)
+
+
+def should_offload_decode_vision(vllm_config) -> bool:
+    """Return True iff kv_consumer should offload the vision tower to CPU RAM.
+
+    Keeps full multimodal support (including SWA bounded replay of images like
+    hato.jpg and startup encoder profiling) while freeing ~974.5 MiB/card of
+    idle GPU HBM on TP1 (~487 MiB/card on TP2) when
+    ``mm_encoder_on_prefill_only=true`` and ``ILUVATAR_DSV41_DECODE_STUB_VISION=1``.
+    """
+    if not dsv41_decode_stub_vision_enabled():
+        return False
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is None or getattr(transfer, "kv_role", None) != "kv_consumer":
+        return False
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if extra.get("mm_encoder_on_prefill_only", False) is not True:
+        return False
+    model_cfg = getattr(vllm_config, "model_config", None)
+    mm_cfg = getattr(model_cfg, "multimodal_config", None)
+    return not (mm_cfg is not None and mm_cfg.get_limit_per_prompt("image") == 0)
+
+
 _IGNORED_MHC_SCOPES: list[dict] = []
 
 PREFILL_TARGET_TOPOLOGIES_501: tuple[tuple[int, int, int], ...] = ((1, 8, 1),)

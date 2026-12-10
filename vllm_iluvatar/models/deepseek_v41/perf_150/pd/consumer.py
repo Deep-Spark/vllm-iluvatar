@@ -1,5 +1,6 @@
 """Import current producer states and execute the remaining mixed batch."""
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -49,6 +50,7 @@ class ConsumerPrefixState(PrefixRuntime):
         self._p21_wire, self._p21_nonce = session_paths(self.vllm_config)
         self._p21_result = self._p21_wire / "decode"
         self._p21_lock = threading.Lock()
+        self._p21_obs_lock = threading.Lock()
         self._p21_stop = threading.Event()
         self._p21_wake = threading.Event()
         self._p21_thread = None
@@ -68,6 +70,26 @@ class ConsumerPrefixState(PrefixRuntime):
         self._p21_dummy = False
         self._p21_eager_warmed = False
         self._p21_raw_tables = self._p21_raw_slots = None
+        from ..config import (
+            dsv41_p21_cache_reclaim_enabled,
+            dsv41_p21_early_veto_enabled,
+            dsv41_p21_first_free_mib,
+            dsv41_p21_reclaim_cooldown,
+            dsv41_p21_wait_ms,
+            dsv41_p21_warmed_free_mib,
+        )
+
+        self._p21_first_free_mib = dsv41_p21_first_free_mib()
+        self._p21_warmed_free_mib = dsv41_p21_warmed_free_mib()
+        self._p21_wait_s = dsv41_p21_wait_ms() / 1000.0
+        self._p21_early_veto = dsv41_p21_early_veto_enabled()
+        self._p21_reclaim_enabled = dsv41_p21_cache_reclaim_enabled()
+        self._p21_reclaim_cooldown = dsv41_p21_reclaim_cooldown()
+        self._p21_last_reclaim_step = -self._p21_reclaim_cooldown
+        self._p21_wait_samples_ms = []
+        self._p21_step_veto_reasons = {}
+        self._p21_min_free_mib = None
+        self._p21_last_free_mib = None
         self._p21_counters = {
             "NONE": 0,
             "GO": 0,
@@ -77,6 +99,9 @@ class ConsumerPrefixState(PrefixRuntime):
             "tail129_requests": 0,
             "ready_packets": 0,
             "source_unavailable": 0,
+            "early_skip_wait": 0,
+            "cache_reclaim_attempts": 0,
+            "cache_reclaim_success": 0,
         }
         self._p21_target = model
         assert (model.start_layer, model.end_layer) == (
@@ -456,14 +481,7 @@ class ConsumerPrefixState(PrefixRuntime):
                             dict(request_id=rid, error=repr(error)),
                         )
                 if time.monotonic() - report_time >= 1:
-                    save(
-                        self._p21_result / f"counters_{self._p21_rank}.json",
-                        self._p21_counters,
-                    )
-                    save(
-                        self._p21_result / f"reasons_{self._p21_rank}.json",
-                        self._p21_reasons,
-                    )
+                    self._p21_save_observability()
                     report_time = time.monotonic()
                 self._p21_wake.wait(0.001)
                 self._p21_wake.clear()
@@ -472,12 +490,91 @@ class ConsumerPrefixState(PrefixRuntime):
                 sock.close()
             context.term()
 
+    def _p21_build_summary(self):
+        with self._p21_obs_lock:
+            counters = dict(self._p21_counters)
+            step_vetos = dict(self._p21_step_veto_reasons)
+            tail_reasons = dict(self._p21_reasons)
+            waits = list(self._p21_wait_samples_ms)
+            min_free = self._p21_min_free_mib
+            last_free = self._p21_last_free_mib
+        none_steps = int(counters.get("NONE", 0))
+        go_steps = int(counters.get("GO", 0))
+        if waits:
+            arr = np.asarray(waits, dtype=np.float64)
+            wait_stats = {
+                "count": int(arr.size),
+                "mean_ms": round(float(arr.mean()), 3),
+                "p50_ms": round(float(np.percentile(arr, 50)), 3),
+                "p95_ms": round(float(np.percentile(arr, 95)), 3),
+                "p99_ms": round(float(np.percentile(arr, 99)), 3),
+                "max_ms": round(float(arr.max()), 3),
+            }
+        else:
+            wait_stats = {
+                "count": 0,
+                "mean_ms": 0.0,
+                "p50_ms": 0.0,
+                "p95_ms": 0.0,
+                "p99_ms": 0.0,
+                "max_ms": 0.0,
+            }
+        return {
+            "rank": self._p21_rank,
+            "dp": self._p21_dp,
+            "tp": self._p21_tp,
+            "go_steps": go_steps,
+            "none_steps": none_steps,
+            "fallback_steps": int(counters.get("fallback", 0)),
+            "go_rate": round(go_steps / none_steps, 4) if none_steps else 0.0,
+            "early_skip_wait": int(counters.get("early_skip_wait", 0)),
+            "cache_reclaim_attempts": int(counters.get("cache_reclaim_attempts", 0)),
+            "cache_reclaim_success": int(counters.get("cache_reclaim_success", 0)),
+            "step_veto_reasons": step_vetos,
+            "tail_reasons": tail_reasons,
+            "wait_ms": wait_stats,
+            "min_free_mib_seen": min_free,
+            "last_free_mib": last_free,
+            "config": {
+                "first_free_mib": self._p21_first_free_mib,
+                "warmed_free_mib": self._p21_warmed_free_mib,
+                "wait_ms": round(self._p21_wait_s * 1000.0, 1),
+                "early_veto": self._p21_early_veto,
+                "cache_reclaim": self._p21_reclaim_enabled,
+                "reclaim_cooldown": self._p21_reclaim_cooldown,
+            },
+        }
+
+    def _p21_save_observability(self):
+        summary = self._p21_build_summary()
+        with self._p21_obs_lock:
+            counters = dict(self._p21_counters)
+            reasons = dict(self._p21_reasons)
+            save(self._p21_result / f"counters_{self._p21_rank}.json", counters)
+            save(self._p21_result / f"reasons_{self._p21_rank}.json", reasons)
+            save(self._p21_result / f"summary_{self._p21_rank}.json", summary)
+
+    def _p21_can_reclaim_now(self):
+        return self._p21_reclaim_enabled and (
+            self._p21_counters["NONE"] - self._p21_last_reclaim_step
+            >= self._p21_reclaim_cooldown
+        )
+
+    def _p21_record_step_veto(self, key):
+        with self._p21_obs_lock:
+            self._p21_step_veto_reasons[key] = (
+                self._p21_step_veto_reasons.get(key, 0) + 1
+            )
+
     def shutdown(self):
         self._p21_ready = False
         if hasattr(self, "_p21_stop"):
             self._p21_stop.set()
         if getattr(self, "_p21_thread", None) is not None:
             self._p21_thread.join()
+        if hasattr(self, "_p21_obs_lock") and getattr(self, "_p21_result", None):
+            with contextlib.suppress(Exception):
+                self._p21_save_observability()
 
     def forward(
         self,
@@ -549,20 +646,84 @@ class ConsumerPrefixState(PrefixRuntime):
             )
             and not torch.cuda.is_current_stream_capturing()
         )
+        required_free_mib = (
+            self._p21_warmed_free_mib
+            if self._p21_eager_warmed
+            else self._p21_first_free_mib
+        )
+        should_wait_zmq = bool(tail_indices)
+        early_veto_reason = None
+        if should_wait_zmq and self._p21_early_veto:
+            if not eligible:
+                should_wait_zmq = False
+                early_veto_reason = "static_ineligible"
+            else:
+                static_tails_ok = True
+                with self._p21_lock:
+                    for i in tail_indices:
+                        rid = batch.req_ids[i]
+                        state = self._p21_states.get(rid)
+                        N = int(batch.prefill_len_np[i])
+                        c = int(batch.num_computed_tokens_np[i])
+                        _, S, rows = replay_layout(N) if N >= 128 else (N, 0, 0)
+                        if (
+                            state is None
+                            or not state["eligible"]
+                            or N < 128
+                            or c != S
+                            or int(q[i + 1] - q[i]) != rows
+                        ):
+                            static_tails_ok = False
+                            break
+                if not static_tails_ok:
+                    should_wait_zmq = False
+                    early_veto_reason = "tail_ineligible"
+                else:
+                    free_pre, _ = torch.cuda.mem_get_info()
+                    free_pre_mib = free_pre / 2**20
+                    if free_pre_mib < required_free_mib:
+                        reclaimable_pre_mib = (
+                            max(
+                                0,
+                                torch.cuda.memory_reserved(self.device)
+                                - torch.cuda.memory_allocated(self.device),
+                            )
+                            / 2**20
+                        )
+                        if not (
+                            self._p21_can_reclaim_now()
+                            and free_pre_mib + reclaimable_pre_mib
+                            >= required_free_mib + 64.0
+                        ):
+                            should_wait_zmq = False
+                            early_veto_reason = "mem_veto_early"
+            if not should_wait_zmq:
+                self._p21_counters["early_skip_wait"] += 1
+
         # Bounded source wait happens only on the selected local tail owner.
         # Other ranks wait at the same fixed CPU gate; P never waits for D.
-        for i in tail_indices:
-            rid = batch.req_ids[i]
-            if self._p21_recv_metadata.get(rid, {}).get("source_endpoint") is not None:
-                deadline = time.monotonic() + 0.120
-                while time.monotonic() < deadline:
-                    with self._p21_lock:
-                        pending = self._p21_packets.get(rid)
-                        ready = pending is not None or rid in self._p21_unavailable
-                    if ready:
-                        break
-                    time.sleep(0.0005)
+        if should_wait_zmq:
+            for i in tail_indices:
+                rid = batch.req_ids[i]
+                if (
+                    self._p21_recv_metadata.get(rid, {}).get("source_endpoint")
+                    is not None
+                ):
+                    t_wait0 = time.monotonic()
+                    deadline = t_wait0 + self._p21_wait_s
+                    while time.monotonic() < deadline:
+                        with self._p21_lock:
+                            pending = self._p21_packets.get(rid)
+                            ready = pending is not None or rid in self._p21_unavailable
+                        if ready:
+                            break
+                        time.sleep(0.0005)
+                    waited_ms = (time.monotonic() - t_wait0) * 1000.0
+                    with self._p21_obs_lock:
+                        if len(self._p21_wait_samples_ms) < 4096:
+                            self._p21_wait_samples_ms.append(waited_ms)
         diagnosis = []
+        tail_step_reasons = []
         with self._p21_lock:
             for i in tail_indices:
                 rid = batch.req_ids[i]
@@ -728,7 +889,11 @@ class ConsumerPrefixState(PrefixRuntime):
                     if good
                     else "no_state"
                     if state is None
-                    else "no_packet"
+                    else (
+                        "mem_veto_early"
+                        if early_veto_reason == "mem_veto_early"
+                        else "no_packet"
+                    )
                     if packet is None
                     else "no_original_recv"
                     if recv is None
@@ -736,8 +901,12 @@ class ConsumerPrefixState(PrefixRuntime):
                     if full_ready is None
                     else "identity_shape_ready_or_current_pages"
                 )
-                self._p21_reasons[reason] = self._p21_reasons.get(reason, 0) + 1
+                with self._p21_obs_lock:
+                    self._p21_reasons[reason] = self._p21_reasons.get(reason, 0) + 1
+                if reason != "eligible":
+                    tail_step_reasons.append(reason)
             # Validate every live SWA/ring destination before any common GO/cache write.
+            cache_dest_ok = True
             for _, state, packet, _ in tails:
                 for source in self._p21_cache_sources:
                     blocks = state["blocks"][source["group"]]
@@ -745,12 +914,12 @@ class ConsumerPrefixState(PrefixRuntime):
                     if source["kind"] == "SWA":
                         lo = packet["metadata"]["S"] // cache.shape[1]
                         hi = (state["N"] - 1) // cache.shape[1]
-                        eligible &= len(blocks) > hi and all(
+                        cache_dest_ok &= len(blocks) > hi and all(
                             0 < int(blocks[j]) < cache.shape[0]
                             for j in range(lo, min(hi + 1, len(blocks)))
                         )
                     elif source["kind"] == "ring":
-                        eligible &= (
+                        cache_dest_ok &= (
                             len(blocks) == 1 and 0 < int(blocks[0]) < cache.shape[0]
                         )
                     elif state["N"] % 2:
@@ -759,14 +928,14 @@ class ConsumerPrefixState(PrefixRuntime):
                             len(blocks) > logical
                             and 0 < int(blocks[logical]) < cache.shape[0]
                         )
-                        eligible &= valid
+                        cache_dest_ok &= valid
                         if valid and source["kind"] == "indexer_tail":
                             field = next(
                                 f
                                 for f in packet["metadata"]["fields"]
                                 if f["kind"] == "indexer_tail"
                             )
-                            eligible &= (
+                            cache_dest_ok &= (
                                 sum(
                                     v.numel()
                                     for v in indexer_row_views(
@@ -784,28 +953,84 @@ class ConsumerPrefixState(PrefixRuntime):
                                 for f in packet["metadata"]["fields"]
                                 if f["kind"] == source["kind"]
                             )
-                            eligible &= (
+                            cache_dest_ok &= (
                                 str(cache.dtype) in DTYPES
                                 and DTYPES[str(cache.dtype)][0]
                                 == DTYPES[field["dtype"]][0]
                                 and tuple(field["shape"]) == (1, cache.shape[-1])
                             )
+            eligible &= cache_dest_ok
+        static_and_packet_ok = bool(eligible)
         free, _ = torch.cuda.mem_get_info()
-        required_free_mib = 1024 if self._p21_eager_warmed else 1900
-        eligible &= free / 2**20 >= required_free_mib
+        free_mib = free / 2**20
+        free_mib_rounded = round(free_mib, 2)
+        self._p21_last_free_mib = free_mib_rounded
+        if self._p21_min_free_mib is None or free_mib_rounded < self._p21_min_free_mib:
+            self._p21_min_free_mib = free_mib_rounded
+        mem_ok = free_mib >= required_free_mib
+        reclaimable_mib = (
+            max(
+                0,
+                torch.cuda.memory_reserved(self.device)
+                - torch.cuda.memory_allocated(self.device),
+            )
+            / 2**20
+        )
+        can_reclaim = (
+            (not mem_ok)
+            and self._p21_can_reclaim_now()
+            and (free_mib + reclaimable_mib >= required_free_mib + 64.0)
+        )
+        eligible = static_and_packet_ok and mem_ok
         decision = torch.tensor(
-            [int(eligible), decode, len(tails), capacity, ndecode], dtype=torch.int64
+            [
+                int(eligible),
+                decode,
+                len(tails),
+                capacity,
+                ndecode,
+                int(static_and_packet_ok),
+                int(mem_ok),
+                int(can_reclaim),
+            ],
+            dtype=torch.int64,
         )
         votes = [torch.empty_like(decision) for _ in range(get_ep_group().world_size)]
         torch.distributed.all_gather(votes, decision, group=get_ep_group().cpu_group)
         prefix_tokens = (
             (max(int(v[1]) for v in votes) + tp_size - 1) // tp_size * tp_size
         )
-        go = (
-            all(int(v[0]) == 1 for v in votes)
-            and any(int(v[2]) for v in votes)
-            and prefix_tokens <= min(int(v[3]) for v in votes)
-        )
+        has_any_tail = any(int(v[2]) for v in votes)
+        cap_ok = prefix_tokens <= min(int(v[3]) for v in votes)
+        go = all(int(v[0]) == 1 for v in votes) and has_any_tail and cap_ok
+        reclaim_attempted = False
+        if (
+            not go
+            and has_any_tail
+            and cap_ok
+            and all(int(v[5]) == 1 for v in votes)
+            and any(int(v[6]) == 0 for v in votes)
+            and all(int(v[6]) == 1 or int(v[7]) == 1 for v in votes)
+        ):
+            reclaim_attempted = True
+            self._p21_counters["cache_reclaim_attempts"] += 1
+            self._p21_last_reclaim_step = self._p21_counters["NONE"]
+            if not mem_ok or reclaimable_mib >= 256.0:
+                torch.cuda.empty_cache()
+            free, _ = torch.cuda.mem_get_info()
+            free_mib = free / 2**20
+            self._p21_last_free_mib = round(free_mib, 2)
+            mem_ok = free_mib >= required_free_mib
+            eligible = static_and_packet_ok and mem_ok
+            decision[0] = int(eligible)
+            decision[6] = int(mem_ok)
+            decision[7] = 0
+            torch.distributed.all_gather(
+                votes, decision, group=get_ep_group().cpu_group
+            )
+            go = all(int(v[0]) == 1 for v in votes) and has_any_tail and cap_ok
+            if go:
+                self._p21_counters["cache_reclaim_success"] += 1
         if self._p21_counters["NONE"] <= 12:
             save(
                 self._p21_result
@@ -816,22 +1041,57 @@ class ConsumerPrefixState(PrefixRuntime):
                     "ndecode": ndecode,
                     "decode": decode,
                     "eligible": bool(eligible),
+                    "static_and_packet_ok": static_and_packet_ok,
+                    "mem_ok": bool(mem_ok),
+                    "reclaim_attempted": reclaim_attempted,
+                    "reclaimable_MiB": round(reclaimable_mib, 2),
                     "go": go,
                     "details": diagnosis,
                     "votes": [v.tolist() for v in votes],
                     "prefix_tokens": prefix_tokens,
-                    "free_MiB": free / 2**20,
+                    "free_MiB": free_mib,
                     "eager_warmed": self._p21_eager_warmed,
                     "required_free_MiB": required_free_mib,
                     "ctx_metadata_type": type(ctx.attn_metadata).__name__,
                 },
             )
         if not go:
-            if eligible:
-                self._p21_reasons["peer_veto"] = (
-                    self._p21_reasons.get("peer_veto", 0) + 1
-                )
+            if not static_and_packet_ok:
+                if ndecode > self._p21_max_reqs or decode > capacity:
+                    self._p21_record_step_veto("capacity")
+                elif tail_step_reasons:
+                    first_r = tail_step_reasons[0]
+                    mapped = (
+                        "page_mismatch"
+                        if first_r == "identity_shape_ready_or_current_pages"
+                        else first_r
+                    )
+                    self._p21_record_step_veto(mapped)
+                elif not cache_dest_ok:
+                    self._p21_record_step_veto("page_mismatch")
+                else:
+                    self._p21_record_step_veto("static_ineligible")
+            elif not mem_ok:
+                self._p21_record_step_veto("mem_veto")
+                with self._p21_obs_lock:
+                    self._p21_reasons["mem_veto"] = (
+                        self._p21_reasons.get("mem_veto", 0) + 1
+                    )
+            elif not has_any_tail:
+                self._p21_record_step_veto("no_tail_any_rank")
+            elif not cap_ok:
+                self._p21_record_step_veto("capacity")
+            else:
+                self._p21_record_step_veto("peer_veto")
+                with self._p21_obs_lock:
+                    self._p21_reasons["peer_veto"] = (
+                        self._p21_reasons.get("peer_veto", 0) + 1
+                    )
             self._p21_counters["fallback"] += 1
+            if self._p21_counters["NONE"] in (1, 10, 50) or (
+                self._p21_counters["NONE"] % 50 == 0
+            ):
+                self._p21_save_observability()
             result = original(
                 input_ids,
                 positions,
@@ -1109,6 +1369,10 @@ class ConsumerPrefixState(PrefixRuntime):
         self._p21_counters["skipped_tail_rows"] += sum(replay_rows)
         for rows in replay_rows:
             self._p21_counters[f"tail{rows}_requests"] += 1
+        if self._p21_counters["NONE"] in (1, 10, 50) or (
+            self._p21_counters["NONE"] % 50 == 0
+        ):
+            self._p21_save_observability()
         save(
             self._p21_result / f"go_{self._p21_rank}.json",
             {

@@ -58,12 +58,19 @@ from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8Model,
     _make_fp8_weights_mapper,
 )
-from vllm_iluvatar.v1.worker.prefill_state.configuration import config_pipeline_bounds
+from vllm_iluvatar.v1.worker.prefill_state.configuration import (
+    config_pipeline_bounds,
+)
+from vllm_iluvatar.v1.worker.prefill_state.configuration import (
+    enabled as prefix_state_enabled,
+)
 
 from . import mhc
 from .attention import IluDeepseekV41Attention
 from .config import (
     decode_ll_uses_nvsm,
+    dsv41_p21_producer_full_l20_enabled,
+    dsv41_p21_step_kv_only_enabled,
     is_producer,
     resolve_mhc_role_backend,
     resolve_moe_role_backend,
@@ -330,7 +337,13 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
         self.layer_id = extract_layer_index(prefix)
-        self.producer_kv_only = producer_kv_only_layer(vllm_config) == self.layer_id
+        kv_only_layer = producer_kv_only_layer(vllm_config)
+        p21_full_terminal = (
+            kv_only_layer == self.layer_id
+            and dsv41_p21_producer_full_l20_enabled()
+            and prefix_state_enabled(vllm_config)
+        )
+        self.producer_kv_only = kv_only_layer == self.layer_id and not p21_full_terminal
         tp_size = get_tensor_model_parallel_world_size()
         self._fuse_attn_allreduce_post = _allreduce_mhc_post_supported(config, tp_size)
         self.attn = IluDeepseekV41Attention(
@@ -353,6 +366,14 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                 "index selection, attention output and FFN are skipped; "
                 "FFN weights are not allocated",
                 self.layer_id,
+            )
+        elif p21_full_terminal:
+            logger.info(
+                "DeepSeek V4.1 PD terminal layer %s retains full attention, "
+                "indexer (topk20/candidates20), and tail FFN for P21 "
+                "prefix-state reuse (step_kv_only=%s)",
+                self.layer_id,
+                dsv41_p21_step_kv_only_enabled(),
             )
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -505,11 +526,18 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             sqrsum,
             self.attn_norm,
         )
-        if getattr(self, "producer_kv_only", False):
-            # Only a discarded producer token consumes this placeholder. Keep
-            # the delayed-post contract so PP/sampling/connector completion is
-            # unchanged, without executing the terminal layer's FFN. Padded
-            # ranks still skip cache writes for rows that have no local request.
+        step_kv_only = getattr(self, "producer_kv_only", False) or (
+            ffn_rows is not None
+            and len(ffn_rows) == 0
+            and dsv41_p21_step_kv_only_enabled()
+        )
+        if step_kv_only:
+            # Only a discarded producer token consumes this placeholder (either
+            # static producer_kv_only without P21, or a non-tail P21 chunk whose
+            # rows all precede S and are never captured). Keep the delayed-post
+            # contract so PP/sampling/connector completion is unchanged, while
+            # writing all main/SWA/indexer caches and skipping unused indexer
+            # scoring, attention output, and FFN.
             if valid_prefix is None:
                 h = self.attn(positions, h, None, cache_only=True)
             elif valid_prefix:

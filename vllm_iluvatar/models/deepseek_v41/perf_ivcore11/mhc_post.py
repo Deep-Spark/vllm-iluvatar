@@ -121,3 +121,97 @@ def prepare_direct_wob_post(tp_group) -> DirectWobPost | None:
         inst = DirectWobPost(tp_group)
         _DIRECT_POST_INSTANCES[key] = inst
     return inst
+
+
+_MHC_SIDE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+class MhcCollapseBoundary:
+    """Overlap mHC Sinkhorn coefficient GEMM+kernel on a sibling stream with Attn/FFN.
+
+    Uses ``dsv41_kernels.ivcore11.mhc.{mhc_collapse_bf16, mhc_pre_coeff_bf16}``
+    directly with zero ``LD_PRELOAD`` interposition.
+    """
+
+    def __init__(self) -> None:
+        self._done: torch.cuda.Event | None = None
+        self._parent: torch.cuda.Stream | None = None
+        self._side: torch.cuda.Stream | None = None
+
+    def start(
+        self,
+        x: torch.Tensor,
+        hc_fn_io: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_mix_in: torch.Tensor,
+        sqrsum: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        rms_eps: float,
+        hc_eps: float,
+        post_mult: float,
+        sinkhorn_iters: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            or x.shape != (12, 4, 5120)
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or sqrsum.numel() != 12
+            or not sqrsum.is_contiguous()
+            or pre_mix_in.numel() != 48
+            or not pre_mix_in.is_contiguous()
+            or norm_weight.numel() != 5120
+            or norm_weight.dtype != torch.bfloat16
+            or not norm_weight.is_contiguous()
+        ):
+            return None
+        iv11 = load_ivcore11_kernels()
+        if iv11 is None:
+            return None
+        dev = x.device
+        parent = torch.cuda.current_stream(dev)
+        side = _MHC_SIDE_STREAMS.get(dev.index)
+        if side is None:
+            side = torch.cuda.Stream(device=dev)
+            _MHC_SIDE_STREAMS[dev.index] = side
+
+        fork = parent.record_event()
+        side.wait_event(fork)
+
+        # Main stream: collapse + RMSNorm immediately so Attention/FFN starts right away!
+        h = torch.empty((12, 5120), device=dev, dtype=torch.bfloat16)
+        iv11.mhc.mhc_collapse_bf16(x, pre_mix_in, norm_weight, h, float(rms_eps))
+
+        # Sibling stream: compute next-subblock Sinkhorn coefficients in parallel!
+        with torch.cuda.stream(side):
+            w_mat = hc_fn_io if hc_fn_io.shape[0] == 20480 else hc_fn_io.t()
+            mixes = torch.mm(x.view(12, 20480), w_mat)
+            pre_out = torch.empty((12, 4), device=dev, dtype=torch.float32)
+            post_out = torch.empty((12, 4), device=dev, dtype=torch.float32)
+            comb_out = torch.empty((12, 4, 4), device=dev, dtype=torch.float32)
+            iv11.mhc.mhc_pre_coeff_bf16(
+                mixes,
+                sqrsum.reshape(12),
+                hc_scale,
+                hc_base,
+                pre_out,
+                post_out,
+                comb_out,
+                5120,
+                float(rms_eps),
+                0.0,
+                float(hc_eps),
+                float(post_mult),
+                int(sinkhorn_iters),
+            )
+            self._done = side.record_event()
+        self._parent = parent
+        self._side = side
+        return post_out, comb_out, h, pre_out
+
+    def join(self) -> None:
+        if self._done is not None and self._parent is not None:
+            self._parent.wait_event(self._done)
+            self._done = self._parent = self._side = None

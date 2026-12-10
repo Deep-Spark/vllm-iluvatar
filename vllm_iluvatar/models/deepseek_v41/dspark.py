@@ -197,6 +197,14 @@ class IluDSparkV41Model(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mappings: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+            try_dspark_context_kv,
+        )
+
+        if try_dspark_context_kv(
+            self, main_x, context_positions, context_slot_mappings
+        ):
+            return
         from vllm import envs
 
         grouped = (
@@ -323,6 +331,15 @@ class IluDSparkV41Model(nn.Module):
                 res_mix,
                 residual,
             )
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+            try_mhc_final_collapse,
+        )
+
+        collapsed = try_mhc_final_collapse(
+            hidden_states, residual, post_mix, res_mix, pre_mix, None, self.rms_norm_eps
+        )
+        if collapsed is not None:
+            return collapsed[0]
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         return mhc.hc_pre(hidden_states, pre_mix)
 

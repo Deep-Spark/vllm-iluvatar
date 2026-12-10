@@ -82,6 +82,10 @@ def ensure_groups(capture_stream: torch.cuda.Stream | None = None) -> None:
             dist.all_to_all_single(r4, g4, group=_G4_GROUP)
             dist.all_gather_into_tensor(g8, x8, group=_SOCKET8_GROUP)
     torch.cuda.synchronize()
+    from .mhc_post import _MHC_SIDE_STREAMS
+
+    if dev not in _MHC_SIDE_STREAMS:
+        _MHC_SIDE_STREAMS[dev] = torch.cuda.Stream(device=dev)
     _GROUPS_INIT = True
 
 

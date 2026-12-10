@@ -442,6 +442,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         norm: torch.nn.Module | None = None,
         want_fp8: bool = False,
         want_int8: bool = False,
+        dependency: Any = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -452,6 +453,30 @@ class IluDeepseekV41DecoderLayer(nn.Module):
     ]:
         cached = self._hc_weights(name, hc_fn, x.dtype)
         can_fold = norm is not None and sqrsum is not None and not want_int8
+        if (
+            dependency is not None
+            and can_fold
+            and not want_fp8
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and sqrsum is not None
+            and sqrsum.ndim == 1
+        ):
+            started = dependency.start(
+                x,
+                cached,
+                hc_scale,
+                hc_base,
+                pre_mix_in,
+                sqrsum,
+                norm.weight,
+                rms_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                post_mult=self.hc_post_alpha,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+            if started is not None:
+                post, comb, h, pre = started
+                return post, comb, h, pre, None, None
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
             hc_fn,
@@ -528,6 +553,18 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             else:
                 sqrsum = None
 
+        attn_dep = None
+        if (
+            ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and valid_prefix is None
+            and not getattr(self, "producer_kv_only", False)
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                MhcCollapseBoundary,
+            )
+
+            attn_dep = MhcCollapseBoundary()
+
         attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
             residual,
             "attn",
@@ -538,6 +575,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             sqrsum,
             self.attn_norm,
             want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
+            dependency=attn_dep,
         )
         if getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
@@ -564,28 +602,32 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             return h, residual, attn_post, attn_comb, attn_pre
         # The fused_wqa_wkv fp8 GEMM reads this exact normed ``h``; hand it the
         # per-token quant the pre-norm kernel already produced so it skips its own.
-        if valid_prefix is None:
-            if self._iv11_direct_post is not None:
-                self._iv11_direct_post.begin(
-                    self.layer_id, residual, attn_post, attn_comb
-                )
-            if h_fp8 is not None:
-                register_activation_prequant(h, h_fp8, h_scale)
-            try:
-                h = self.attn(positions, h, None)
-            finally:
+        try:
+            if valid_prefix is None:
                 if self._iv11_direct_post is not None:
-                    self._iv11_direct_post.enabled_layer = None
+                    self._iv11_direct_post.begin(
+                        self.layer_id, residual, attn_post, attn_comb
+                    )
                 if h_fp8 is not None:
-                    clear_activation_prequant()
-        else:
-            # Padded ranks still participate in MoE collectives, but never issue
-            # attention/cache writes for rows that have no local request.
-            if valid_prefix:
-                h[:valid_prefix].copy_(
-                    self.attn(positions[:valid_prefix], h[:valid_prefix], None)
-                )
-            h[valid_prefix:].zero_()
+                    register_activation_prequant(h, h_fp8, h_scale)
+                try:
+                    h = self.attn(positions, h, None)
+                finally:
+                    if self._iv11_direct_post is not None:
+                        self._iv11_direct_post.enabled_layer = None
+                    if h_fp8 is not None:
+                        clear_activation_prequant()
+            else:
+                # Padded ranks still participate in MoE collectives, but never issue
+                # attention/cache writes for rows that have no local request.
+                if valid_prefix:
+                    h[:valid_prefix].copy_(
+                        self.attn(positions[:valid_prefix], h[:valid_prefix], None)
+                    )
+                h[valid_prefix:].zero_()
+        finally:
+            if attn_dep is not None:
+                attn_dep.join()
         if (
             self._fuse_ffn_post_pre
             and valid_prefix is None
@@ -631,6 +673,13 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         reuse_ffn_quant = (
             getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
         )
+        ffn_dep = None
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2 and ffn_rows is None and not reuse_ffn_quant:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                MhcCollapseBoundary,
+            )
+
+            ffn_dep = MhcCollapseBoundary()
         ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
             residual,
             "ffn",
@@ -641,11 +690,16 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             attn_sqrsum,
             self.ffn_norm,
             want_int8=reuse_ffn_quant,
+            dependency=ffn_dep,
         )
-        if ffn_rows is None:
-            h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
-        else:
-            h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        try:
+            if ffn_rows is None:
+                h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
+            else:
+                h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        finally:
+            if ffn_dep is not None:
+                ffn_dep.join()
         return h, residual, ffn_post, ffn_comb, ffn_pre
 
     def _forward_tail_ffn(self, h, input_ids, rows):
@@ -1380,14 +1434,49 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # hc stream, so folding it is what the next layer would do first.
                 # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                 # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                aux_hidden_states.append(
-                    mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
+                from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+                    try_hc_post_mean,
                 )
+
+                fast_aux = try_hc_post_mean(
+                    hidden_states, residual, post_mix, res_mix
+                )
+                aux_hidden_states.append(
+                    fast_aux
+                    if fast_aux is not None
+                    else mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
+                        dim=1
+                    )
+                )
+
+        pp_group = get_pp_group()
+        if pp_group.is_last_rank and self.producer_prefix_state is None:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+                try_mhc_final_collapse,
+            )
+
+            collapsed = try_mhc_final_collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+            )
+            if collapsed is not None:
+                hidden_states = collapsed[0]
+                aux_hidden_states = (
+                    self.collect_remote_aux_hidden_states(intermediate_tensors)
+                    + aux_hidden_states
+                )
+                if aux_hidden_states:
+                    return hidden_states, aux_hidden_states
+                return hidden_states
 
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
-        pp_group = get_pp_group()
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = positions.shape[0]

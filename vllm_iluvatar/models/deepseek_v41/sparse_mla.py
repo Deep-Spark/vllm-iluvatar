@@ -125,10 +125,15 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
     ):
         cm = common_attn_metadata
         slots = self._valid_slots[: cm.slot_mapping.numel()]
-        slots.copy_(cm.slot_mapping)
-        # Capture dummy slots may name the reserved null page. Never publish
-        # dummy/padded KV there: masked FP8 readers rely on its zero payload.
-        slots.masked_fill_(slots < self.block_size, -1)
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+            _PREPARED_SWA_BUILDERS,
+        )
+
+        if id(self) not in _PREPARED_SWA_BUILDERS:
+            slots.copy_(cm.slot_mapping)
+            # Capture dummy slots may name the reserved null page. Never publish
+            # dummy/padded KV there: masked FP8 readers rely on its zero payload.
+            slots.masked_fill_(slots < self.block_size, -1)
         cm.slot_mapping = slots
         causal = cm.causal
         try:

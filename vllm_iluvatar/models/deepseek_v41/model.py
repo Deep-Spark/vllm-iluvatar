@@ -1471,13 +1471,46 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         lookback_token_ids: torch.Tensor | None = None,
         raw_input_ids: torch.Tensor | None = None,
     ):
-        return self.model(
+        out = self.model(
             input_ids if input_ids is not None else raw_input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2 and isinstance(out, torch.Tensor):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                run_ingraph_target_lm_head,
+            )
+
+            run_ingraph_target_lm_head(self, out)
+        return out
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                consume_precomputed_target_local_logits,
+            )
+
+            pre = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=False
+            )
+            if pre is not None:
+                return pre
+        return super().compute_logits(hidden_states)
+
+    def compute_local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                consume_precomputed_target_local_logits,
+            )
+
+            pre = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=True
+            )
+            if pre is not None:
+                return pre
+        return super().compute_local_logits(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Keep only the text target weights for migration step one."""

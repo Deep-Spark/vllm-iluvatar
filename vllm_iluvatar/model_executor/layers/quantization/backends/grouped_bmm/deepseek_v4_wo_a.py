@@ -224,6 +224,22 @@ class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
         )
         if activations.shape[1] == 0:
             return projected
+        if (
+            self.gemm_format == "NN"
+            and output_dtype == torch.bfloat16
+            and groups == 4
+            and width == 4096
+            and layer.bmm_geom.o_lora_rank == 1024
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention import (
+                try_woa_tp2,
+            )
+
+            fast = try_woa_tp2(
+                activations, scales, layer.W_int8_grouped, layer.W_int8_scales
+            )
+            if fast is not None:
+                return fast.view(activations.shape[1], groups, layer.bmm_geom.o_lora_rank)
         ixf_ops.w8a8(
             activations,
             layer.W_int8_grouped,

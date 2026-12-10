@@ -253,9 +253,7 @@ def make_fused_staged_writer_overrides(buffer_utils: Any) -> dict[str, Any]:
             else:
                 chunks.append(t._staged_write_contents)
                 total_len += len(t._staged_write_contents)
-            cu_lens.extend(
-                content_base + cu_len for cu_len in t._staged_write_cu_lens
-            )
+            cu_lens.extend(content_base + cu_len for cu_len in t._staged_write_cu_lens)
 
         if not group_ids:
             return

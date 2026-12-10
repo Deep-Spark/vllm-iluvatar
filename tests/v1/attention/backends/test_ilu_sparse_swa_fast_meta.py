@@ -158,7 +158,9 @@ def test_swa_fast_meta_matches_gpu_kernel_and_shares_across_groups(
 
     # Second group must have reused the first group's GPU gather/cu_seqlens buffers,
     # while gathering its own distinct block_table.
-    assert meta_f0.prefill_gather_lens.data_ptr() == meta_f1.prefill_gather_lens.data_ptr()
+    assert (
+        meta_f0.prefill_gather_lens.data_ptr() == meta_f1.prefill_gather_lens.data_ptr()
+    )
     assert not torch.equal(
         meta_f0.prefill_swa_block_table.cpu(), meta_f1.prefill_swa_block_table.cpu()
     )

@@ -1215,12 +1215,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_INDEXER_FAST_META": _bool_reader(
         "VLLM_ILU_V41_INDEXER_FAST_META", "1"
     ),
-    "VLLM_ILU_V41_SWA_FAST_META": _bool_reader(
-        "VLLM_ILU_V41_SWA_FAST_META", "1"
-    ),
-    "VLLM_ILU_V41_STAGED_WRITE_OPT": _bool_reader(
-        "VLLM_ILU_V41_STAGED_WRITE_OPT", "1"
-    ),
+    "VLLM_ILU_V41_SWA_FAST_META": _bool_reader("VLLM_ILU_V41_SWA_FAST_META", "1"),
+    "VLLM_ILU_V41_STAGED_WRITE_OPT": _bool_reader("VLLM_ILU_V41_STAGED_WRITE_OPT", "1"),
     # Mooncake / KV-event (was getenv-only; register for validate_environ).
     "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS": _bool_reader(
         "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS", "1"

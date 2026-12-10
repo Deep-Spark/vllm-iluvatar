@@ -1040,9 +1040,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 q_np = qsl_np[rs : re + 1] - qsl_np[rs]
                 L_uncomp_np = sl_np[rs:re]
                 L_comp_np = (
-                    L_uncomp_np // compress_ratio
-                    if compress_ratio > 1
-                    else L_uncomp_np
+                    L_uncomp_np // compress_ratio if compress_ratio > 1 else L_uncomp_np
                 )
                 total_seq_lens = int(L_comp_np.sum())
                 assert total_seq_lens <= self.max_prefill_buffer_size

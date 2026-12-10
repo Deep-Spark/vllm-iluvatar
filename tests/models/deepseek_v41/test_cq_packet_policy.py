@@ -12,7 +12,7 @@ from tests.conftest import COREX30_AVAILABLE
 if not COREX30_AVAILABLE:
     pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
-from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, moe
+from vllm_iluvatar.models.deepseek_v41.perf_300 import ep_p2p, moe
 
 
 @pytest.mark.parametrize("top_k", [3, 6])
@@ -193,7 +193,7 @@ def test_joint_draft_gate_shared(monkeypatch, rows, overlap, use_joint):
 def test_n32_swizzled_routed_panels_and_unswizzle_on_gpu():
     from dsv41_kernels.ivcore30 import routed_expert
 
-    from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import _nn_weight
+    from vllm_iluvatar.models.deepseek_v41.perf_300.routed_experts import _nn_weight
 
     rng = torch.Generator().manual_seed(9100)
     experts = 8
@@ -231,7 +231,7 @@ def test_draft_packet_reenables_smex_fastpath_and_falls_back_on_16b_packet(monke
     """Verify C1: _draft_packet passes row_routes=None on 64B packet and header=False on 16B packet."""
     from dsv41_kernels.ivcore30 import routed_expert
 
-    from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
+    from vllm_iluvatar.models.deepseek_v41.perf_300 import routed_experts as re_mod
 
     method = re_mod.CQOnlineW4A8.__new__(re_mod.CQOnlineW4A8)
     tokens, local_experts = 160, 8

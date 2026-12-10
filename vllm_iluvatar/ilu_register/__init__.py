@@ -133,7 +133,7 @@ def _register_models() -> None:
     from vllm import envs
 
     if envs.VLLM_ILU_DSV41_PERF:
-        from vllm_iluvatar.models.deepseek_v41.perf import register_model
+        from vllm_iluvatar.models.deepseek_v41.perf_300 import register_model
 
         register_model()
 

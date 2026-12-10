@@ -9,7 +9,7 @@ from tests.conftest import COREX30_AVAILABLE
 if not COREX30_AVAILABLE:
     pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
-from vllm_iluvatar.models.deepseek_v41.perf import dspark
+from vllm_iluvatar.models.deepseek_v41.perf_300 import dspark
 
 
 def speculator():
@@ -81,7 +81,7 @@ def test_sharded_vocab_accepts_oot_ilu_logits_processor_and_rejects_subclass(
     from vllm_iluvatar.model_executor.layers.logits_processor import (
         IluLogitsProcessor,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf import sharded_vocab
+    from vllm_iluvatar.models.deepseek_v41.perf_300 import sharded_vocab
 
     assert type(LogitsProcessor(128)) is IluLogitsProcessor
 
@@ -234,11 +234,11 @@ def test_draft_weight_update_keeps_markov_graph_and_exact_shard_current(
         record_metadata_for_reloading,
     )
 
-    from vllm_iluvatar.models.deepseek_v41.perf.markov import (
+    from vllm_iluvatar.models.deepseek_v41.perf_300.markov import (
         BoundedGreedyMarkov,
         GreedyMarkov,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf.sharded_vocab import ExactShard
+    from vllm_iluvatar.models.deepseek_v41.perf_300.sharded_vocab import ExactShard
     from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
 
     vocab, depth = 129280, 256
@@ -383,7 +383,7 @@ def test_out_of_bound_draft_weight_update_recaptures_on_draft_workspace(
     )
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
-    from vllm_iluvatar.models.deepseek_v41.perf.markov import (
+    from vllm_iluvatar.models.deepseek_v41.perf_300.markov import (
         BoundedGreedyMarkov,
         GreedyMarkov,
     )
@@ -591,7 +591,7 @@ def test_out_of_bound_draft_weight_update_recaptures_on_draft_workspace(
 def test_markov_out_of_bound_update_cannot_replay_old_graphs(
     monkeypatch, refresh_fails
 ):
-    from vllm_iluvatar.models.deepseek_v41.perf.markov import BoundedGreedyMarkov
+    from vllm_iluvatar.models.deepseek_v41.perf_300.markov import BoundedGreedyMarkov
 
     manager = SimpleNamespace(_graphs_captured=True, graphs={"old": object()})
     weight = torch.full((4, 2), 1e20, dtype=torch.bfloat16)
@@ -635,7 +635,7 @@ def test_markov_out_of_bound_update_cannot_replay_old_graphs(
 
 def test_bounded_markov_requires_5_steps_and_fast_gather_guards():
     """Verify C5: BoundedGreedyMarkov rejects steps != 5 and _can_fast_gather checks device & length."""
-    from vllm_iluvatar.models.deepseek_v41.perf.markov import BoundedGreedyMarkov
+    from vllm_iluvatar.models.deepseek_v41.perf_300.markov import BoundedGreedyMarkov
 
     dense = SimpleNamespace(ids=torch.zeros(4, dtype=torch.int64))
     w = torch.zeros((64, 256), dtype=torch.bfloat16)

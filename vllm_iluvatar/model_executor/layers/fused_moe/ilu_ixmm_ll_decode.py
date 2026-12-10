@@ -53,6 +53,8 @@ _MAX_ROUTER_HIDDEN_SIZE = 8388576
 _INT32_MAX = (1 << 31) - 1
 _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+_AR_NORM_WORLD_PAIRS_ENV = "IXMM_FUSED_TP_AR_RESADD_NORM_WORLD_PAIRS"
+_ACTIVE_TP_AR_NORM: tuple[Any, torch.Tensor, int, int, int] | None = None
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
@@ -641,6 +643,10 @@ class IxmmLLRuntime:
         self.router_weights: torch.Tensor | None = None
         self.router_ids: torch.Tensor | None = None
         self.router_max_tokens = 0
+        self.tp_ar_norm_workspace_bytes = 0
+        self.tp_ar_norm_workspace: torch.Tensor | None = None
+        self.tp_ar_norm_max_tokens = 0
+        self.tp_ar_norm_tp_size = 1
         self.sizes: dict[int, tuple[int, int]] = {}
         for tokens in valid_caps:
             dispatch_bytes = int(
@@ -667,6 +673,7 @@ class IxmmLLRuntime:
 
     def close(self) -> None:
         """Drop borrowed PyTorch views before freeing symmetric heap blocks."""
+        global _ACTIVE_TP_AR_NORM
         self.closed = True
         self.buffers.clear()
         self.tp_workspace = None
@@ -676,6 +683,14 @@ class IxmmLLRuntime:
         self.router_weights = None
         self.router_ids = None
         self.router_max_tokens = 0
+
+        if (
+            _ACTIVE_TP_AR_NORM is not None
+            and self.tp_ar_norm_workspace is not None
+            and _ACTIVE_TP_AR_NORM[1] is self.tp_ar_norm_workspace
+        ):
+            _ACTIVE_TP_AR_NORM = None
+        self.tp_ar_norm_workspace = None
 
     @property
     def has_fused_tp1_shared(self) -> bool:
@@ -737,6 +752,31 @@ class IxmmLLRuntime:
         if tp_bytes <= 0:
             raise ValueError("IXMM returned an empty TP join workspace")
         self.tp_workspace_bytes = tp_bytes
+
+        if envs.VLLM_ILU_FUSED_TP_AR_NORM:
+            try:
+                from ixmm.comm.fused_tp_ar_resadd_norm import (
+                    fused_tp_ar_resadd_norm_quant_i8_bf16,
+                    fused_tp_ar_resadd_norm_workspace_size,
+                )
+            except ImportError:
+                fused_tp_ar_resadd_norm_quant_i8_bf16 = None
+                fused_tp_ar_resadd_norm_workspace_size = None
+            if (
+                fused_tp_ar_resadd_norm_quant_i8_bf16 is not None
+                and fused_tp_ar_resadd_norm_workspace_size is not None
+            ):
+                ar_max_tokens = max(max(self.capacities) * size, 64)
+                ar_bytes = int(
+                    fused_tp_ar_resadd_norm_workspace_size(
+                        ar_max_tokens, self.spec.hidden_size, size
+                    )
+                )
+                if ar_bytes > 0:
+                    self.ops.tp_ar_norm_quant = fused_tp_ar_resadd_norm_quant_i8_bf16
+                    self.tp_ar_norm_workspace_bytes = ar_bytes
+                    self.tp_ar_norm_max_tokens = ar_max_tokens
+                    self.tp_ar_norm_tp_size = size
 
     def capacity_for(self, local_tokens: int) -> int | None:
         if getattr(self, "closed", False):
@@ -1074,6 +1114,41 @@ class IxmmLLRuntime:
                         lambda: torch.cuda.current_stream(dev).synchronize(),
                     )
 
+        if self.tp_ar_norm_workspace_bytes:
+            global _ACTIVE_TP_AR_NORM
+            os.environ.setdefault(_AR_NORM_WORLD_PAIRS_ENV, "1")
+            ar_alloc_bytes = self.tp_ar_norm_workspace_bytes + 255
+            ar_addr, ar_storage = self._cache.alloc_symmetric_bytes(
+                group, ar_alloc_bytes, dev
+            )
+
+            def init_ar_norm():
+                offset = (-ar_addr) % 256
+                self.tp_ar_norm_workspace = ar_storage.narrow(
+                    0, offset, self.tp_ar_norm_workspace_bytes
+                )
+                self.tp_ar_norm_workspace.zero_()
+                if is_cuda:
+                    torch.cuda.current_stream(dev).synchronize()
+
+            _group_stage(group, "TP AR+norm workspace", init_ar_norm, local=True)
+            if is_cuda and self.tp_ar_norm_workspace is not None:
+                _ACTIVE_TP_AR_NORM = (
+                    self.ops.tp_ar_norm_quant,
+                    self.tp_ar_norm_workspace,
+                    self.tp_ar_norm_tp_size,
+                    self.spec.hidden_size,
+                    self.tp_ar_norm_max_tokens,
+                )
+                logger.info_once(
+                    "IXMM fused TP AR+ResAdd+RMSNorm+INT8 enabled "
+                    "(tp=%d, hidden=%d, max_tokens=%d, ws=%d bytes)",
+                    self.tp_ar_norm_tp_size,
+                    self.spec.hidden_size,
+                    self.tp_ar_norm_max_tokens,
+                    self.tp_ar_norm_workspace_bytes,
+                )
+
         dist.barrier(group=group.cpu_group)
 
     def _initialize_bucket(self, tokens, dev, is_cuda, group, local_ws):
@@ -1142,9 +1217,22 @@ class IxmmLLRuntime:
             )
         self.buffers[tokens] = buf
 
-    def dispatch_send(self, x: torch.Tensor, ids: torch.Tensor) -> IxmmLLShapeBuffers:
+    def dispatch_send(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        quant_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> IxmmLLShapeBuffers:
         buf = self.buffers[x.shape[0]]
-        self.ops.dispatch_send(x, buf.scale, ids, buf.dispatch, self.spec.local_experts)
+        if quant_input is not None:
+            q, scale = quant_input
+            self.ops.dispatch_send(
+                q, scale, ids, buf.dispatch, self.spec.local_experts
+            )
+        else:
+            self.ops.dispatch_send(
+                x, buf.scale, ids, buf.dispatch, self.spec.local_experts
+            )
         return buf
 
     def dispatch_recv(self, buf: IxmmLLShapeBuffers) -> None:
@@ -1791,6 +1879,7 @@ def run_routed_experts(
     shared_x: torch.Tensor | None = None,
     router_scale: float = 1.0,
     shared_scale: float = 1.0,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Delegate FC1 + SwiGLU quant to W4A8 compute; run fused FC2 + combine."""
     act, act_scale = state.compute.run_ixmm_fc1_act_quant(
@@ -1802,8 +1891,11 @@ def run_routed_experts(
         act_out=buf.act,
         act_scale_out=buf.act_scale,
     )
+    out_buf = buf.out if out is None else out
     extra: dict[str, Any] = {}
-    if shared_x is not None:
+    if getattr(state.runtime.ops, "combine_supports_shared_x", False) and (
+        shared_x is not None or router_scale != 1.0 or shared_scale != 1.0
+    ):
         extra["shared_x"] = shared_x
         extra["router_scale"] = float(router_scale)
         extra["shared_scale"] = float(shared_scale)
@@ -1816,11 +1908,11 @@ def run_routed_experts(
         buf.routes,
         ids,
         topk_weights,
-        buf.out,
+        out_buf,
         buf.combine,
         **extra,
     )
-    return buf.out
+    return out_buf
 
 
 def _all_gather_tp_shards(
@@ -1874,6 +1966,7 @@ def forward(
     tp_group: Any,
     *,
     use_fused_ag_ar: bool = True,
+    dispatch_quant_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Overlap shared-expert compute with IXMM transit, then combine TP outputs."""
     runtime = state.runtime
@@ -1885,21 +1978,33 @@ def forward(
         hidden = torch.nn.functional.pad(hidden, (0, 0, 0, padding))
         ids = torch.nn.functional.pad(ids, (0, 0, 0, padding), value=-1)
         weights = torch.nn.functional.pad(weights, (0, 0, 0, padding))
+        if dispatch_quant_input is not None:
+            q_in, s_in = dispatch_quant_input
+            dispatch_quant_input = (
+                torch.nn.functional.pad(q_in, (0, 0, 0, padding)),
+                torch.nn.functional.pad(s_in, (0, padding), value=1.0),
+            )
 
     tp_world = int(tp_group.world_size)
-    # TP1 exact-bucket fused path (matches ixmm bench_dp_ep.py):
-    # dynamic_int8_quant -> fused_dispatch_send_shared_fc1 -> swiglu_quant
-    # -> fused_dispatch_recv_shared_fc2 -> V4 FC1 -> swiglu_quant
-    # -> combine_v1(hot_first, shared_x=shared_out).
+    # TP1 exact-bucket fused path (matches ixmm pipeline_dp_ep.py):
+    # [reuse pre-quantized INT8 or dynamic_int8_quant]
+    # -> fused_dispatch_send_shared_fc1 -> ixmm.fused.swiglu_quant
+    # -> fused_dispatch_recv_shared_fc2 -> FC1 -> swiglu_quant
+    # -> combine(shared_x=buf.shared_out).
     if (
         tp_chunk_sizes is None
         and tp_world == 1
         and padding == 0
         and getattr(runtime, "has_fused_tp1_shared", False)
-        and isinstance(shared_input, torch.Tensor)
-        and shared_input.data_ptr() == hidden.data_ptr()
-        and shared_input.shape == hidden.shape
-        and shared_input.stride() == hidden.stride()
+        and (
+            dispatch_quant_input is not None
+            or (
+                isinstance(shared_input, torch.Tensor)
+                and shared_input.data_ptr() == hidden.data_ptr()
+                and shared_input.shape == hidden.shape
+                and shared_input.stride() == hidden.stride()
+            )
+        )
     ):
         shared_params = _extract_w8a8_shared_params(
             shared_layer,
@@ -1917,13 +2022,21 @@ def forward(
                 and buf.shared_layout is not None
             ):
                 w_s13, s_s13, w_s2, s_s2, shared_limit = shared_params
-                hidden_contig = (
-                    hidden if hidden.is_contiguous() else hidden.contiguous()
-                )
-                ixf_ops.dynamic_scaled_int8_quant(buf.quant_a, hidden_contig, buf.scale)
+                if dispatch_quant_input is not None:
+                    q_in, s_in = dispatch_quant_input
+                    q_in = q_in if q_in.is_contiguous() else q_in.contiguous()
+                    s_in = s_in if s_in.is_contiguous() else s_in.contiguous()
+                else:
+                    hidden_contig = (
+                        hidden if hidden.is_contiguous() else hidden.contiguous()
+                    )
+                    ixf_ops.dynamic_scaled_int8_quant(
+                        buf.quant_a, hidden_contig, buf.scale
+                    )
+                    q_in, s_in = buf.quant_a, buf.scale
                 runtime.ops.fused_dispatch_send_fc1(
-                    buf.quant_a,
-                    buf.scale,
+                    q_in,
+                    s_in,
                     ids,
                     w_s13,
                     s_s13,
@@ -1963,25 +2076,29 @@ def forward(
                     shared_scale=1.0,
                 )
 
-    buffers = runtime.dispatch_send(hidden, ids)
+    buffers = runtime.dispatch_send(hidden, ids, quant_input=dispatch_quant_input)
     shared = shared_layer(shared_input)
     runtime.dispatch_recv(buffers)
 
     if (
         tp_chunk_sizes is None
         and tp_world == 1
-        and padding == 0
         and getattr(runtime.ops, "combine_supports_shared_x", False)
     ):
-        return run_routed_experts(
-            buffers,
-            state,
-            ids,
-            weights,
-            shared_x=shared.contiguous(),
-            router_scale=routed_scale,
-            shared_scale=1.0,
+        if padding == 0:
+            return run_routed_experts(
+                buffers,
+                state,
+                ids,
+                weights,
+                shared_x=shared.contiguous(),
+                router_scale=routed_scale,
+                shared_scale=1.0,
+            )
+        routed = run_routed_experts(
+            buffers, state, ids, weights, router_scale=float(routed_scale)
         )
+        return shared + routed[: shared.shape[0]]
 
     routed = run_routed_experts(buffers, state, ids, weights)
 
@@ -2043,9 +2160,15 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
         state is None
         or getattr(owner.experts, "shared_experts", None) is None
         or hidden.dtype != torch.bfloat16
-        or not torch.cuda.is_current_stream_capturing()
         or not owner._is_all_ranks_decode_only()
     ):
+        return None
+    # Capture-only left MTP step0/tail on NVSM. NVSM dispatch only accepts
+    # BF16 and re-quantizes, so fuse_norm INT8 could not feed send outside
+    # the graph. Eager IXMM reuses the same capacity buffers +
+    # ``dispatch_quant_input`` path when VLLM_ILU_IXMM_LL_EAGER=1 (default).
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and not envs.VLLM_ILU_IXMM_LL_EAGER:
         return None
     capacity = state.runtime.capacity_for(local_tokens)
     if capacity is None:
@@ -2054,33 +2177,40 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
         state.runtime.logged_capture_sizes.add(capacity)
         if get_ep_group().rank_in_group == 0:
             logger.info(
-                "Selected IXMM LL decode for graph capture (local capacity=%d)",
+                "Selected IXMM LL decode for %s (local capacity=%d)",
+                "graph capture" if capturing else "eager decode",
                 capacity,
             )
     return state, capacity
 
 
-def prepare_model_decode(model, ep_group, tp_group):
+def prepare_model_decode(model, ep_group, tp_group, *, extra_models=()):
     """Agree the target layer list before any rank enters per-layer collectives."""
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
-    for name, owner in model.named_modules():
-        if not isinstance(owner, IluFusedMoEEP):
+    for idx, mod in enumerate((model, *extra_models)):
+        if mod is None:
             continue
-        runner = getattr(owner, "experts", None)
-        routed = getattr(runner, "routed_experts", None)
-        if not getattr(routed, _CAPACITIES_ATTR, ()):
-            continue
-        if getattr(runner, "shared_experts", None) is None:
-            continue
-        if runner.moe_config.in_dtype != torch.bfloat16:
-            continue
-        method = getattr(runner._quant_method, "old_quant_method", runner._quant_method)
-        compute = getattr(method, "_compute", None)
-        weights = getattr(method, "_runtime_weights", None)
-        if compute is not None and weights is not None:
-            layers[name] = (routed, compute, weights)
+        key_prefix = "" if idx == 0 else f"extra{idx}."
+        for name, owner in mod.named_modules():
+            if not isinstance(owner, IluFusedMoEEP):
+                continue
+            runner = getattr(owner, "experts", None)
+            routed = getattr(runner, "routed_experts", None)
+            if not getattr(routed, _CAPACITIES_ATTR, ()):
+                continue
+            if getattr(runner, "shared_experts", None) is None:
+                continue
+            if runner.moe_config.in_dtype != torch.bfloat16:
+                continue
+            method = getattr(
+                runner._quant_method, "old_quant_method", runner._quant_method
+            )
+            compute = getattr(method, "_compute", None)
+            weights = getattr(method, "_runtime_weights", None)
+            if compute is not None and weights is not None:
+                layers[f"{key_prefix}{name}"] = (routed, compute, weights)
 
     enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
@@ -2104,3 +2234,45 @@ def prepare_model_decode(model, ep_group, tp_group):
         return
     for name in vote[1]:
         maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)
+
+
+def can_use_ixmm_fused_tp_ar_resadd_norm(num_tokens: int, hidden_size: int) -> bool:
+    """Return True when the active IXMM TP AR+ResAdd+RMSNorm+INT8 workspace fits."""
+    active = _ACTIVE_TP_AR_NORM
+    if active is None:
+        return False
+    _, _, _, active_hidden, max_tokens = active
+    return 0 < num_tokens <= max_tokens and hidden_size == active_hidden
+
+
+def run_ixmm_fused_tp_ar_resadd_norm_quant(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    return_normed: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Run fused TP AllReduce + ResidualAdd + RMSNorm + per-token INT8 quant."""
+    active = _ACTIVE_TP_AR_NORM
+    assert active is not None
+    op_fn, workspace, tp_size, _, _ = active
+    x = input_ if input_.is_contiguous() else input_.contiguous()
+    res = residual if residual.is_contiguous() else residual.contiguous()
+    t, h = x.shape
+    q_out = torch.empty((t, h), dtype=torch.int8, device=x.device)
+    scales = torch.empty((t,), dtype=torch.float32, device=x.device)
+    norm_out = torch.empty_like(x) if return_normed else None
+    op_fn(
+        x,
+        res,
+        weight,
+        float(eps),
+        res,
+        q_out,
+        scales,
+        norm_out,
+        tp_size=tp_size,
+        workspace=workspace,
+        team=0,
+    )
+    return q_out, norm_out, res, scales

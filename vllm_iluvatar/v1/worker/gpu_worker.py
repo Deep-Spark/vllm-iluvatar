@@ -414,7 +414,8 @@ class IluWorker(Worker):
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
         _hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
-        _is_glm_loop = getattr(_hf_cfg, "model_type", None) in (
+        _model_type = getattr(_hf_cfg, "model_type", None)
+        _is_glm_loop = _model_type in (
             "glm_loop",
             "glm_moe_dsa_loop",
         ) or any(
@@ -427,15 +428,24 @@ class IluWorker(Worker):
             if (
                 is_ilu_dsv41_model_config(self.vllm_config.model_config)
                 or _is_glm_loop
+                or _model_type == "glm_moe_dsa"
                 or (use_ll_decode is not None and use_ll_decode())
             ):
                 from vllm.distributed import get_ep_group, get_tp_group
-
                 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (  # noqa: E501
                     prepare_model_decode,
                 )
 
-                prepare_model_decode(model, get_ep_group(), get_tp_group())
+                speculator = getattr(self.model_runner, "speculator", None)
+                draft_model = (
+                    getattr(speculator, "model", None)
+                    if _model_type == "glm_moe_dsa"
+                    else None
+                )
+                extra_models = (draft_model,) if draft_model is not None else ()
+                prepare_model_decode(
+                    model, get_ep_group(), get_tp_group(), extra_models=extra_models
+                )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

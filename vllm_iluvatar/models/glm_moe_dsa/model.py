@@ -48,7 +48,11 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import ParallelConfig, VllmConfig
+from vllm.config import (
+    ParallelConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -93,13 +97,16 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
     supports_fp8_linear_input,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    _DECODE_EP_BACKEND,
     IluFusedMoEEP,
     decode_graph_token_capacities,
     set_max_num_seqs_from_config,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    can_use_ixmm_fused_tp_ar_resadd_norm,
     enable_ixmm_ll_decode,
     is_target_backbone_moe_layer,
+    run_ixmm_fused_tp_ar_resadd_norm_quant,
     select_ixmm_ll_decode,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
@@ -358,6 +365,59 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
             router_logits_dtype=self.gate.out_dtype,
         )
         self.init_ep()
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        vllm_config = get_current_vllm_config_or_none()
+        if routed_experts is not None and vllm_config is not None:
+            moe_cfg = self.experts.moe_config
+            if (
+                self._should_use_forward_dp_ep()
+                and ilu_envs.VLLM_ILU_DISABLE_DEEPEP
+                and (
+                    _DECODE_EP_BACKEND == "deepep_low_latency"
+                    or (
+                        _DECODE_EP_BACKEND is None
+                        and moe_cfg.moe_parallel_config.all2all_backend
+                        == "deepep_low_latency"
+                    )
+                )
+                and parallel_config.enable_expert_parallel
+                and moe_cfg.ep_size in (2, 4, 8, 16)
+                and moe_cfg.pcp_size == 1
+                and parallel_config.expert_placement_strategy == "linear"
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_eplb
+                and self.shared_experts is not None
+            ):
+                caps = set(decode_graph_token_capacities(vllm_config, self.tp_size))
+                spec_cfg = getattr(vllm_config, "speculative_config", None)
+                if (
+                    caps
+                    and spec_cfg is not None
+                    and not getattr(spec_cfg, "enforce_eager", False)
+                ):
+                    from vllm_iluvatar.model_executor.layers.fused_moe.prepare_finalize.ilu_deepep_ll import (  # noqa: E501
+                        VLLM_ILU_DEEPEP_USE_SCATTER,
+                        VLLM_ILU_LL_FUSED_AG_AR,
+                    )
+
+                    shards = (
+                        self.tp_size
+                        if VLLM_ILU_DEEPEP_USE_SCATTER or VLLM_ILU_LL_FUSED_AG_AR
+                        else 1
+                    )
+                    max_seqs = int(vllm_config.scheduler_config.max_num_seqs)
+                    draft_sizes = {
+                        int(n)
+                        for n in (
+                            vllm_config.compilation_config.cudagraph_capture_sizes or ()
+                        )
+                        if 0 < int(n) <= max_seqs
+                    }
+                    draft_sizes.add(max_seqs)
+                    draft_sizes.add(1)
+                    caps.update((n + shards - 1) // shards for n in draft_sizes)
+                if caps:
+                    enable_ixmm_ll_decode(routed_experts, sorted(caps))
 
     def forward(
         self,
@@ -542,6 +602,12 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        o_proj = self.self_attn.o_proj
+        self._o_proj_fusable = bool(
+            getattr(o_proj, "input_is_parallel", False)
+            and getattr(o_proj, "reduce_results", False)
+            and getattr(o_proj, "tp_size", 1) in (2, 4, 8)
+        )
 
     def _pack_norm_quant_for_w8a8(
         self,
@@ -594,21 +660,51 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-        hidden_states = self.self_attn(positions, hidden_states)
+        use_fused_ar_norm = (
+            self._o_proj_fusable
+            and self.fuse_norm_quant_int8
+            and residual is not None
+            and residual.dtype == torch.bfloat16
+            and residual.ndim == 2
+            and can_use_ixmm_fused_tp_ar_resadd_norm(
+                residual.shape[0], residual.shape[1]
+            )
+        )
+
+        hidden_states = self.self_attn(
+            positions,
+            hidden_states,
+            skip_o_proj_allreduce=use_fused_ar_norm,
+        )
 
         # --- post-attn layernorm (+ fused INT8 for dense/MoE) ---
         out_dtype = residual.dtype
-        fused = (
-            _residual_rms_norm_with_quant(
+        if use_fused_ar_norm:
+            logger.info_once(
+                "GLM-5.3: using IXMM fused TP AR+ResAdd+RMSNorm+INT8 "
+                "on post_attention_layernorm (T=%d, H=%d)",
+                residual.shape[0],
+                residual.shape[1],
+            )
+            fused = run_ixmm_fused_tp_ar_resadd_norm_quant(
                 hidden_states,
                 residual,
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.variance_epsilon,
                 return_normed=self.is_moe_layer,
             )
-            if self.fuse_norm_quant_int8
-            else None
-        )
+        else:
+            fused = (
+                _residual_rms_norm_with_quant(
+                    hidden_states,
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    return_normed=self.is_moe_layer,
+                )
+                if self.fuse_norm_quant_int8
+                else None
+            )
 
         if fused is not None:
             q, normed, residual, scales = fused

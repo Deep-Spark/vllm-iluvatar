@@ -2887,6 +2887,7 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        skip_o_proj_allreduce: bool = False,
     ) -> torch.Tensor:
         # Unpack fused norm-quant tuple: W8A8 gemm wants (q,s,dtype);
         # indexer wk is BF16 and needs the normed activation.
@@ -2984,4 +2985,11 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
                 positions,
                 **mla_kwargs,
             )
+        if skip_o_proj_allreduce:
+            bias_ = (
+                None
+                if (self.o_proj.tp_rank > 0 or self.o_proj.skip_bias_add)
+                else self.o_proj.bias
+            )
+            return self.o_proj.quant_method.apply(self.o_proj, attn_out, bias_)
         return self.o_proj(attn_out)[0]

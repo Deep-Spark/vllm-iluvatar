@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for native 128x128 block-scaled FP8 MoE (3D-batched CUDA-graph path)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn as nn
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+from vllm_iluvatar.ilu_util import arch
+from vllm_iluvatar.model_executor.layers.quantization.backends.fp8 import (
+    block_scaled_moe as bsm,
+)
+
+_requires_cuda_ivcore30 = pytest.mark.skipif(
+    not (torch.cuda.is_available() and arch.is_ivcore30()),
+    reason="requires CUDA on ivcore30 (ixmm fp8_block_scaled_mm)",
+)
+
+
+class _DummyBlockFp8MoELayer(nn.Module):
+    def __init__(
+        self,
+        *,
+        num_local_experts: int = 4,
+        num_global_experts: int = 16,
+        hidden_size: int = 256,
+        inter_size: int = 256,
+        device: str = "cpu",
+        with_map: bool = True,
+        swiglu_limit: float | None = None,
+        out_scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.moe_config = None
+        self.apply_router_weight_on_input = False
+        self.swiglu_limit = swiglu_limit
+        self._ilu_output_scale = out_scale
+
+        def _make_bq(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+            w = torch.randn(num_local_experts, n, k, device=device, dtype=torch.bfloat16) * 0.05
+            wb = w.float().view(num_local_experts, n // 128, 128, k // 128, 128)
+            amax = wb.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-4)
+            sf = amax / 448.0
+            wq = (wb / sf).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return (
+                wq.view(num_local_experts, n, k).contiguous(),
+                sf.view(num_local_experts, n // 128, k // 128).contiguous(),
+            )
+
+        w13_q, w13_s = _make_bq(2 * inter_size, hidden_size)
+        w2_q, w2_s = _make_bq(hidden_size, inter_size)
+        self.w13_weight = nn.Parameter(w13_q, requires_grad=False)
+        self.w13_weight_scale_inv = nn.Parameter(w13_s, requires_grad=False)
+        self.w2_weight = nn.Parameter(w2_q, requires_grad=False)
+        self.w2_weight_scale_inv = nn.Parameter(w2_s, requires_grad=False)
+
+        if with_map:
+            emap = torch.full((num_global_experts,), -1, dtype=torch.int32, device=device)
+            emap[4 : 4 + num_local_experts] = torch.arange(
+                num_local_experts, dtype=torch.int32, device=device
+            )
+            self.expert_map = emap
+        else:
+            self.expert_map = None
+
+
+def test_block_scaled_moe_rejects_non_128_block_size() -> None:
+    layer = _DummyBlockFp8MoELayer()
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[64, 64])
+    with pytest.raises(ValueError, match="weight_block_size"):
+        bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+
+@pytest.mark.parametrize("e8m0", ["0", "1"])
+def test_block_scaled_moe_process_weights_transposes_scales(
+    monkeypatch: pytest.MonkeyPatch, e8m0: str
+) -> None:
+    monkeypatch.setenv("VLLM_ILU_FP8_E8M0", e8m0)
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=4, hidden_size=512, inter_size=256, device="cpu"
+    )
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    assert tuple(layer.w13_weight_scale_inv.shape) == (4, 4, 4)
+    assert tuple(layer.w2_weight_scale_inv.shape) == (4, 2, 4)
+    assert layer.w13_weight_scale_inv.is_contiguous()
+    assert layer.w2_weight_scale_inv.is_contiguous()
+    if e8m0 == "1":
+        log2_s = torch.log2(layer.w13_weight_scale_inv)
+        assert torch.allclose(log2_s, torch.round(log2_s))
+
+
+@pytest.mark.parametrize("fp32_red", ["0", "1"])
+def test_block_scaled_moe_empty_tokens(
+    monkeypatch: pytest.MonkeyPatch, fp32_red: str
+) -> None:
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", fp32_red)
+    layer = _DummyBlockFp8MoELayer(device="cpu")
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+    x = torch.empty((0, 256), dtype=torch.bfloat16)
+    topk_w = torch.empty((0, 4), dtype=torch.float32)
+    topk_ids = torch.empty((0, 4), dtype=torch.int32)
+    out = method.apply(layer, x, topk_w, topk_ids)
+    expected_dtype = torch.float32 if fp32_red == "1" else torch.bfloat16
+    assert out.shape == (0, 256)
+    assert out.dtype == expected_dtype
+
+
+@_requires_cuda_ivcore30
+@pytest.mark.parametrize("e8m0", ["0", "1"])
+@pytest.mark.parametrize("fp32_red", ["0", "1"])
+def test_block_scaled_moe_3d_batched_parity(
+    monkeypatch: pytest.MonkeyPatch, e8m0: str, fp32_red: str
+) -> None:
+    monkeypatch.setenv("VLLM_ILU_FP8_E8M0", e8m0)
+    monkeypatch.setenv("VLLM_ILU_FP8_ACT_UE8M0", e8m0)
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", fp32_red)
+    torch.manual_seed(123)
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=8,
+        num_global_experts=32,
+        hidden_size=512,
+        inter_size=256,
+        device="cuda",
+        with_map=True,
+        swiglu_limit=7.0,
+        out_scale=0.5,
+    )
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    for num_tokens in (1, 2, 10, 32):
+        x = torch.randn(num_tokens, 512, device="cuda", dtype=torch.bfloat16) * 0.5
+        probs = torch.rand(num_tokens, 32, device="cuda")
+        probs[:, 4:12] *= 3.0
+        if num_tokens >= 2:
+            probs[0, 4:12] = 0.0
+        vals, ids = torch.topk(probs, k=4, dim=-1)
+        weights = (vals / vals.sum(dim=-1, keepdim=True)).to(torch.float32)
+        ids = ids.to(torch.int32)
+        sh = torch.randn(
+            num_tokens,
+            512,
+            device="cuda",
+            dtype=torch.float32 if fp32_red == "1" else torch.bfloat16,
+        ) * 0.2
+
+        monkeypatch.setattr(bsm, "_BATCHED_GRAPH_MAX_TOKENS", -1)
+        y_ref = method.apply(layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh)
+        monkeypatch.setattr(bsm, "_BATCHED_GRAPH_MAX_TOKENS", 256)
+        y_new = method.apply(layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh)
+
+        assert y_new.shape == y_ref.shape
+        assert y_new.dtype == y_ref.dtype
+        max_abs = float((y_ref.float() - y_new.float()).abs().max().item())
+        tol = 1e-4 if (e8m0 == "1" and fp32_red == "1") else 5e-3
+        assert max_abs <= tol, f"T={num_tokens} e8m0={e8m0} fp32={fp32_red} max_abs={max_abs}"
+
+
+@_requires_cuda_ivcore30
+def test_block_scaled_moe_3d_batched_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_ILU_FP8_E8M0", "1")
+    monkeypatch.setenv("VLLM_ILU_FP8_ACT_UE8M0", "1")
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "0")
+    torch.manual_seed(7)
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=8,
+        num_global_experts=32,
+        hidden_size=512,
+        inter_size=256,
+        device="cuda",
+        with_map=True,
+    )
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    x = torch.randn(10, 512, device="cuda", dtype=torch.bfloat16) * 0.5
+    probs = torch.rand(10, 32, device="cuda")
+    probs[:, 4:12] *= 3.0
+    vals, ids = torch.topk(probs, k=4, dim=-1)
+    weights = (vals / vals.sum(dim=-1, keepdim=True)).to(torch.float32)
+    ids = ids.to(torch.int32)
+    sh = torch.randn(10, 512, device="cuda", dtype=torch.bfloat16) * 0.2
+    sh_mod = object()
+
+    for _ in range(3):
+        method.apply(layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y_graph = method.apply(
+            layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh
+        )
+    torch.cuda.synchronize()
+
+    x.copy_(torch.randn_like(x) * 0.5)
+    sh.copy_(torch.randn_like(sh) * 0.2)
+    y_eager = method.apply(layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(y_graph, y_eager)

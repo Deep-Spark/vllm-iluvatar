@@ -108,7 +108,42 @@ class IluWorker(Worker):
         )
 
         report_worker_malloc_tail_pad_status()
-        super().init_device()
+        import vllm.v1.worker.gpu_worker as _gw
+
+        pre_dist_free: list[int] = []
+        orig_init_dist = getattr(_gw, "init_worker_distributed_environment", None)
+        if callable(orig_init_dist):
+
+            def _wrapped_init_dist(*args, **kwargs):
+                dev = getattr(self, "device", None)
+                if getattr(dev, "type", None) == "cuda":
+                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    pre_dist_free.append(int(free_b))
+                return orig_init_dist(*args, **kwargs)
+
+            _gw.init_worker_distributed_environment = _wrapped_init_dist
+        try:
+            super().init_device()
+        finally:
+            if callable(orig_init_dist):
+                _gw.init_worker_distributed_environment = orig_init_dist
+        self._ilu_dist_init_memory_bytes = 0
+        init_snapshot = getattr(self, "init_snapshot", None)
+        if (
+            pre_dist_free
+            and init_snapshot is not None
+            and hasattr(self, "requested_memory")
+        ):
+            dist_init = max(0, pre_dist_free[0] - int(init_snapshot.free_memory))
+            self._ilu_dist_init_memory_bytes = dist_init
+            if dist_init > 0:
+                self.requested_memory = max(0, int(self.requested_memory) - dist_init)
+                logger.info(
+                    "Adjusted requested GPU memory by -%.2f MiB for distributed "
+                    "init overhead (effective requested=%.2f GiB)",
+                    dist_init / (1024 * 1024),
+                    self.requested_memory / (1024**3),
+                )
         import vllm.envs as envs
 
         # None / unset leave PyTorch's default alone; 0 is rejected by the reader.
@@ -518,6 +553,48 @@ class IluWorker(Worker):
             self.model_runner.__class__ = IluvatarGPUModelRunner
         return orig_cls
 
+    def _reconcile_memory_profile(self, available: int) -> int:
+        """Deduct persistent CUDAGraph-phase init and fix CG double-counting.
+
+        ``Worker.determine_available_memory`` measures ``total_consumed`` before
+        ``profile_cudagraph_memory()``, so persistent lazy allocations triggered
+        on the first decode graph batch (e.g. NVSM EP comm buffers) are missing
+        from ``total_consumed``. It also folds
+        ``cudagraph_memory_estimate_applied`` into ``self.peak_activation_memory``,
+        which ``compile_or_warm_up_model`` later adds to actual
+        ``cuda_graph_memory_bytes``, double-counting CUDAGraph memory in the
+        logged ``--kv-cache-memory`` recommendation.
+        """
+        cache_cfg = getattr(self, "cache_config", None)
+        if getattr(cache_cfg, "kv_cache_memory_bytes", None) is not None:
+            return available
+
+        persistent_cg_init = max(
+            0,
+            int(getattr(self.model_runner, "_ilu_persistent_cg_init_bytes", 0) or 0),
+        )
+        if persistent_cg_init > 0:
+            available = max(0, int(available) - persistent_cg_init)
+            if hasattr(self, "total_consumed"):
+                self.total_consumed += persistent_cg_init
+            if hasattr(self, "available_kv_cache_memory_bytes"):
+                self.available_kv_cache_memory_bytes = available
+
+        if hasattr(self, "peak_activation_memory"):
+            import vllm.envs as vllm_envs
+
+            cg_est = int(getattr(self, "cudagraph_memory_estimate", 0) or 0)
+            cg_applied = (
+                cg_est
+                if getattr(vllm_envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True)
+                else 0
+            )
+            if cg_applied > 0:
+                self.peak_activation_memory = max(
+                    0, int(self.peak_activation_memory) - cg_applied
+                )
+        return available
+
     def determine_available_memory(self) -> int:
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CacheBudget,
@@ -540,14 +617,21 @@ class IluWorker(Worker):
             from vllm_iluvatar.v1.worker.gpu.compressed_kv_profiling import (
                 compressed_kv_profiling,
             )
+            from vllm_iluvatar.v1.worker.gpu.cudagraph_profiling import (
+                cudagraph_memory_profiling_scope,
+            )
 
-            with compressed_kv_profiling(
-                self.model_runner,
-                fmt,
-                workspace_bytes=workspace_bytes - retained_mapper_bytes,
-                prefill_producer=prefill_producer,
+            with (
+                cudagraph_memory_profiling_scope(self.model_runner),
+                compressed_kv_profiling(
+                    self.model_runner,
+                    fmt,
+                    workspace_bytes=workspace_bytes - retained_mapper_bytes,
+                    prefill_producer=prefill_producer,
+                ),
             ):
                 available = super().determine_available_memory()
+            available = self._reconcile_memory_profile(available)
             budget = CacheBudget.create(
                 available,
                 fmt,
@@ -595,8 +679,18 @@ class IluWorker(Worker):
                 if self._cq_worker_state is not None
                 else nullcontext()
             )
-            with profiling, self._pcp_memory_profile(), cq_profile:
+            from vllm_iluvatar.v1.worker.gpu.cudagraph_profiling import (
+                cudagraph_memory_profiling_scope,
+            )
+
+            with (
+                cudagraph_memory_profiling_scope(self.model_runner),
+                profiling,
+                self._pcp_memory_profile(),
+                cq_profile,
+            ):
                 available = super().determine_available_memory()
+            available = self._reconcile_memory_profile(available)
             if self._cq_worker_state is not None:
                 deduction = self._cq_worker_state.reserve_memory(
                     self.model_runner, available

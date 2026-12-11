@@ -2,7 +2,7 @@
 """Target-Decode-only mHC path backed by ``dsv41_kernels.ivcore11.mhc``.
 
 Imported lazily ONLY when ``should_bind_decode_mhc_501`` or
-``should_bind_decode_mhc_501_model`` returns True (``ILUVATAR_DSV41_DECODE_MHC_OPT=1``
+``should_bind_decode_mhc_501_model`` returns True (``VLLM_ILU_DSV41_DECODE_MHC_OPT=1``
 on BI150 ``kv_consumer`` TP1xDP16 / TP2xDP8 EP16 DeepSeek-V4.1 target backbone).
 Prefill (64), vision, and DSpark draft never import this module.
 """
@@ -44,7 +44,7 @@ def _mapped_dsv41_so_info() -> tuple[str | None, str | None]:
 
 
 class _MhcAttestRecorder:
-    """Opt-in attestation recorder enabled ONLY when ILUVATAR_DSV41_DECODE_MHC_ATTEST_DIR is set."""
+    """Opt-in attestation recorder enabled ONLY when VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR is set."""
 
     def __init__(self, attest_dir: Path, vllm_config) -> None:
         self.attest_dir = attest_dir
@@ -419,7 +419,7 @@ def get_decode_mhc_501_ops(
 ) -> DecodeMhc501Ops:
     global _SINGLETON
     if _SINGLETON is None:
-        attest_env = os.environ.get("ILUVATAR_DSV41_DECODE_MHC_ATTEST_DIR", "").strip()
+        attest_env = os.environ.get("VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR", "").strip()
         attest = (
             _MhcAttestRecorder(Path(attest_env), vllm_config) if attest_env else None
         )

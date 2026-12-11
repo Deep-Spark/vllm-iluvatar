@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unified role, hardware, topology, and operator-contract selection for BI150 DeepSeek V4.1."""
+"""Unified role, hardware, topology, and operator-contract selection for ivcore11 DeepSeek V4.1."""
 
 from __future__ import annotations
 
@@ -9,62 +9,62 @@ from pathlib import Path
 
 from vllm.logger import init_logger
 
-from vllm_iluvatar.envs import DSV41_PERF_150_ENV, _bool_reader, dsv41_perf_150_enabled
+from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS, _bool_reader
 
 logger = init_logger(__name__)
 
-# All 9 perf_150 sub-switches live inside perf_150/config.py so vllm_iluvatar/envs.py
-# exposes only the top-level ILUVATAR_DSV41_PERF_150 gate and keeps default
-# compile_factors() identical to origin/main when perf_150 is disabled.
-DSV41_DECODE_MOE_44_ENV = "ILUVATAR_DSV41_DECODE_MOE_44"
+# Feature sub-switches stay scoped to this module so vllm_iluvatar/envs.py
+# exposes only the unified VLLM_ILU_DSV41_PERF gate and keeps default
+# compile_factors() identical to origin/main when perf mode is disabled.
+DSV41_DECODE_MOE_44_ENV = "VLLM_ILU_DSV41_DECODE_MOE_44"
 dsv41_decode_moe_44_enabled = _bool_reader(DSV41_DECODE_MOE_44_ENV, "1")
 
-DSV41_DECODE_INDEXER_OPT_ENV = "ILUVATAR_DSV41_DECODE_INDEXER_OPT"
+DSV41_DECODE_INDEXER_OPT_ENV = "VLLM_ILU_DSV41_DECODE_INDEXER_OPT"
 dsv41_decode_indexer_opt_enabled = _bool_reader(DSV41_DECODE_INDEXER_OPT_ENV, "1")
 
-DSV41_DECODE_ATTN_OPT_ENV = "ILUVATAR_DSV41_DECODE_ATTN_OPT"
+DSV41_DECODE_ATTN_OPT_ENV = "VLLM_ILU_DSV41_DECODE_ATTN_OPT"
 dsv41_decode_attn_opt_enabled = _bool_reader(DSV41_DECODE_ATTN_OPT_ENV, "1")
 
-DSV41_DECODE_MHC_OPT_ENV = "ILUVATAR_DSV41_DECODE_MHC_OPT"
+DSV41_DECODE_MHC_OPT_ENV = "VLLM_ILU_DSV41_DECODE_MHC_OPT"
 dsv41_decode_mhc_opt_enabled = _bool_reader(DSV41_DECODE_MHC_OPT_ENV, "1")
 
-DSV41_PREFILL_MOE_OPT_ENV = "ILUVATAR_DSV41_PREFILL_MOE_OPT"
+DSV41_PREFILL_MOE_OPT_ENV = "VLLM_ILU_DSV41_PREFILL_MOE_OPT"
 dsv41_prefill_moe_opt_enabled = _bool_reader(DSV41_PREFILL_MOE_OPT_ENV, "1")
 
-DSV41_PREFILL_ATTN_OPT_ENV = "ILUVATAR_DSV41_PREFILL_ATTN_OPT"
+DSV41_PREFILL_ATTN_OPT_ENV = "VLLM_ILU_DSV41_PREFILL_ATTN_OPT"
 dsv41_prefill_attn_opt_enabled = _bool_reader(DSV41_PREFILL_ATTN_OPT_ENV, "1")
 
-DSV41_PREFILL_INDEXER_OPT_ENV = "ILUVATAR_DSV41_PREFILL_INDEXER_OPT"
+DSV41_PREFILL_INDEXER_OPT_ENV = "VLLM_ILU_DSV41_PREFILL_INDEXER_OPT"
 dsv41_prefill_indexer_opt_enabled = _bool_reader(DSV41_PREFILL_INDEXER_OPT_ENV, "1")
 
-DSV41_MOE_COMPACT_REDUCE_ENV = "ILUVATAR_DSV41_MOE_COMPACT_REDUCE"
+DSV41_MOE_COMPACT_REDUCE_ENV = "VLLM_ILU_DSV41_MOE_COMPACT_REDUCE"
 dsv41_moe_compact_reduce_enabled = _bool_reader(DSV41_MOE_COMPACT_REDUCE_ENV, "1")
 
-DSV41_DECODE_KVMEM_CAL_ENV = "ILUVATAR_DSV41_DECODE_KVMEM_CAL"
+DSV41_DECODE_KVMEM_CAL_ENV = "VLLM_ILU_DSV41_DECODE_KVMEM_CAL"
 dsv41_decode_kvmem_cal_enabled = _bool_reader(DSV41_DECODE_KVMEM_CAL_ENV, "1")
 
-DSV41_DECODE_STUB_VISION_ENV = "ILUVATAR_DSV41_DECODE_STUB_VISION"
+DSV41_DECODE_STUB_VISION_ENV = "VLLM_ILU_DSV41_DECODE_STUB_VISION"
 dsv41_decode_stub_vision_enabled = _bool_reader(DSV41_DECODE_STUB_VISION_ENV, "1")
 
-DSV41_P21_HEADROOM_MIB_ENV = "ILUVATAR_DSV41_P21_HEADROOM_MIB"
-DSV41_P21_MIN_KV_MIB_ENV = "ILUVATAR_DSV41_P21_MIN_KV_MIB"
-DSV41_P21_FIRST_FREE_MIB_ENV = "ILUVATAR_DSV41_P21_FIRST_FREE_MIB"
-DSV41_P21_WARMED_FREE_MIB_ENV = "ILUVATAR_DSV41_P21_WARMED_FREE_MIB"
-DSV41_P21_WAIT_MS_ENV = "ILUVATAR_DSV41_P21_WAIT_MS"
-DSV41_P21_EARLY_VETO_ENV = "ILUVATAR_DSV41_P21_EARLY_VETO"
-DSV41_P21_CACHE_RECLAIM_ENV = "ILUVATAR_DSV41_P21_CACHE_RECLAIM"
-DSV41_P21_RECLAIM_COOLDOWN_ENV = "ILUVATAR_DSV41_P21_RECLAIM_COOLDOWN"
-DSV41_P21_PRODUCER_FULL_L20_ENV = "ILUVATAR_DSV41_P21_PRODUCER_FULL_L20"
-DSV41_P21_STEP_KV_ONLY_ENV = "ILUVATAR_DSV41_P21_STEP_KV_ONLY"
-DSV41_P21_DEBUG_GO_JSON_ENV = "ILUVATAR_DSV41_P21_DEBUG_GO_JSON"
-DSV41_P21_SHARED_DEADLINE_ENV = "ILUVATAR_DSV41_P21_SHARED_DEADLINE"
-DSV41_P21_PER_ENDPOINT_RECEIVER_ENV = "ILUVATAR_DSV41_P21_PER_ENDPOINT_RECEIVER"
-DSV41_P21_ENDPOINT_COOLDOWN_MS_ENV = "ILUVATAR_DSV41_P21_ENDPOINT_COOLDOWN_MS"
-DSV41_P21_WAIT_WINDOW_SIZE_ENV = "ILUVATAR_DSV41_P21_WAIT_WINDOW_SIZE"
-DSV41_P21_ALLOW_RUN_UUID_ROTATION_ENV = "ILUVATAR_DSV41_P21_ALLOW_RUN_UUID_ROTATION"
-DSV41_P21_PREFETCH_POLL_MS_ENV = "ILUVATAR_DSV41_P21_PREFETCH_POLL_MS"
-DSV41_P21_ENDPOINT_IDLE_SEC_ENV = "ILUVATAR_DSV41_P21_ENDPOINT_IDLE_SEC"
-DSV41_P21_UNAVAILABLE_MAX_ENV = "ILUVATAR_DSV41_P21_UNAVAILABLE_MAX"
+DSV41_P21_HEADROOM_MIB_ENV = "VLLM_ILU_DSV41_P21_HEADROOM_MIB"
+DSV41_P21_MIN_KV_MIB_ENV = "VLLM_ILU_DSV41_P21_MIN_KV_MIB"
+DSV41_P21_FIRST_FREE_MIB_ENV = "VLLM_ILU_DSV41_P21_FIRST_FREE_MIB"
+DSV41_P21_WARMED_FREE_MIB_ENV = "VLLM_ILU_DSV41_P21_WARMED_FREE_MIB"
+DSV41_P21_WAIT_MS_ENV = "VLLM_ILU_DSV41_P21_WAIT_MS"
+DSV41_P21_EARLY_VETO_ENV = "VLLM_ILU_DSV41_P21_EARLY_VETO"
+DSV41_P21_CACHE_RECLAIM_ENV = "VLLM_ILU_DSV41_P21_CACHE_RECLAIM"
+DSV41_P21_RECLAIM_COOLDOWN_ENV = "VLLM_ILU_DSV41_P21_RECLAIM_COOLDOWN"
+DSV41_P21_PRODUCER_FULL_L20_ENV = "VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20"
+DSV41_P21_STEP_KV_ONLY_ENV = "VLLM_ILU_DSV41_P21_STEP_KV_ONLY"
+DSV41_P21_DEBUG_GO_JSON_ENV = "VLLM_ILU_DSV41_P21_DEBUG_GO_JSON"
+DSV41_P21_SHARED_DEADLINE_ENV = "VLLM_ILU_DSV41_P21_SHARED_DEADLINE"
+DSV41_P21_PER_ENDPOINT_RECEIVER_ENV = "VLLM_ILU_DSV41_P21_PER_ENDPOINT_RECEIVER"
+DSV41_P21_ENDPOINT_COOLDOWN_MS_ENV = "VLLM_ILU_DSV41_P21_ENDPOINT_COOLDOWN_MS"
+DSV41_P21_WAIT_WINDOW_SIZE_ENV = "VLLM_ILU_DSV41_P21_WAIT_WINDOW_SIZE"
+DSV41_P21_ALLOW_RUN_UUID_ROTATION_ENV = "VLLM_ILU_DSV41_P21_ALLOW_RUN_UUID_ROTATION"
+DSV41_P21_PREFETCH_POLL_MS_ENV = "VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS"
+DSV41_P21_ENDPOINT_IDLE_SEC_ENV = "VLLM_ILU_DSV41_P21_ENDPOINT_IDLE_SEC"
+DSV41_P21_UNAVAILABLE_MAX_ENV = "VLLM_ILU_DSV41_P21_UNAVAILABLE_MAX"
 
 dsv41_p21_early_veto_enabled = _bool_reader(DSV41_P21_EARLY_VETO_ENV, "1")
 dsv41_p21_cache_reclaim_enabled = _bool_reader(DSV41_P21_CACHE_RECLAIM_ENV, "1")
@@ -101,7 +101,7 @@ def dsv41_p21_headroom_mib(tp_size: int = 1) -> int:
     zero preemptions while holding ~1.84 GiB post-ready / ~1.47 GiB inflight
     free HBM for >95% P21 GO). TP>=2 defaults to 1024 MiB (abundant KV capacity
     >=6.3M tokens while tripling post-ready free HBM to eliminate XID 47).
-    Explicit ``ILUVATAR_DSV41_P21_HEADROOM_MIB`` (including ``0`` for rollback)
+    Explicit ``VLLM_ILU_DSV41_P21_HEADROOM_MIB`` (including ``0`` for rollback)
     overrides both defaults.
     """
     default = 896 if int(tp_size) <= 1 else 1024
@@ -154,7 +154,7 @@ def should_offload_decode_vision(vllm_config) -> bool:
     Keeps full multimodal support (including SWA bounded replay of images like
     hato.jpg and startup encoder profiling) while freeing ~974.5 MiB/card of
     idle GPU HBM on TP1 (~487 MiB/card on TP2) when
-    ``mm_encoder_on_prefill_only=true`` and ``ILUVATAR_DSV41_DECODE_STUB_VISION=1``.
+    ``mm_encoder_on_prefill_only=true`` and ``VLLM_ILU_DSV41_DECODE_STUB_VISION=1``.
     """
     if not dsv41_decode_stub_vision_enabled():
         return False
@@ -211,7 +211,7 @@ def _record_ignored_mhc_scope(
     hc_mult: int | None,
     layer_idx: int | None,
 ) -> None:
-    if not os.environ.get("ILUVATAR_DSV41_DECODE_MHC_ATTEST_DIR", "").strip():
+    if not os.environ.get("VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR", "").strip():
         return
     if len(_IGNORED_MHC_SCOPES) < 64:
         _IGNORED_MHC_SCOPES.append(
@@ -236,7 +236,7 @@ def is_prefill_target_501_config(
     *,
     topologies: tuple[tuple[int, int, int], ...] = PREFILL_TARGET_TOPOLOGIES_501,
 ) -> bool:
-    """Return True iff ``config`` is BI150 V4.1 target kv_producer on TP1xPP8."""
+    """Return True iff ``config`` is an ivcore11 V4.1 target kv_producer on TP1xPP8."""
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
     transfer = getattr(config, "kv_transfer_config", None)
@@ -263,7 +263,7 @@ def is_decode_target_501_config(
     *,
     topologies: tuple[tuple[int, int, int], ...] = DECODE_TARGET_TOPOLOGIES_501,
 ) -> bool:
-    """Return True iff ``config`` is BI150 V4.1 target kv_consumer on an enabled EP16 topology."""
+    """Return True iff ``config`` is an ivcore11 V4.1 target kv_consumer on an enabled EP16 topology."""
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
     transfer = getattr(config, "kv_transfer_config", None)
@@ -286,7 +286,7 @@ def is_decode_target_501_config(
 
 
 def is_decode_moe_44_target_config(config) -> bool:
-    """Return True iff ``config`` is BI150 TP1xDP16 or TP2xDP8 EP16 V4.1 target kv_consumer."""
+    """Return True iff ``config`` is an ivcore11 TP1xDP16 or TP2xDP8 EP16 V4.1 target kv_consumer."""
     return is_decode_target_501_config(config)
 
 
@@ -308,7 +308,7 @@ DECODE_MOE_501_MAX_LL_TOKENS = 24
 
 
 def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_DECODE_MOE_44 before importing any new MoE modules."""
+    """Gate VLLM_ILU_DSV41_DECODE_MOE_44 before importing any new MoE modules."""
 
     if not dsv41_decode_moe_44_enabled():
         return False
@@ -399,7 +399,7 @@ def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
 
 
 def should_bind_decode_indexer_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_DECODE_INDEXER_OPT strictly to target Decode backbone."""
+    """Gate VLLM_ILU_DSV41_DECODE_INDEXER_OPT strictly to target Decode backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
     if not dsv41_decode_indexer_opt_enabled():
@@ -436,7 +436,7 @@ def is_decode_consumer_501_config(
     *,
     topologies: tuple[tuple[int, int, int], ...] = DECODE_TARGET_TOPOLOGIES_501,
 ) -> bool:
-    """Return True iff ``config`` is BI150 EP16 V4.1 kv_consumer (target or DSpark draft)."""
+    """Return True iff ``config`` is an ivcore11 EP16 V4.1 kv_consumer (target or DSpark draft)."""
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
     transfer = getattr(config, "kv_transfer_config", None)
@@ -471,7 +471,7 @@ def is_decode_consumer_501_config(
 
 
 def should_bind_decode_attn_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_DECODE_ATTN_OPT strictly to target Decode backbone."""
+    """Gate VLLM_ILU_DSV41_DECODE_ATTN_OPT strictly to target Decode backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
     if not dsv41_decode_attn_opt_enabled():
@@ -534,7 +534,7 @@ def should_bind_decode_wqb_501(config, prefix: str, hf_config) -> bool:
 
 
 def should_bind_decode_mhc_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_DECODE_MHC_OPT strictly to target Decode backbone layers."""
+    """Gate VLLM_ILU_DSV41_DECODE_MHC_OPT strictly to target Decode backbone layers."""
     from vllm.model_executor.models.utils import extract_layer_index
 
     if not dsv41_decode_mhc_opt_enabled():
@@ -615,7 +615,7 @@ def should_bind_decode_mhc_501_model(config, hf_config, prefix: str = "") -> boo
 
 
 def should_bind_prefill_moe_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_PREFILL_MOE_OPT strictly to target Prefill backbone."""
+    """Gate VLLM_ILU_DSV41_PREFILL_MOE_OPT strictly to target Prefill backbone."""
 
     if not dsv41_prefill_moe_opt_enabled():
         return False
@@ -649,7 +649,7 @@ def resolve_moe_role_backend(config, prefix: str, hf_config) -> str:
     """Unified MoE backend dispatcher across kv_producer and kv_consumer.
 
     Target kv_producer TP1xPP8 uses ``prefill_moe_501`` by default (falling back
-    to ``ixinfer_w4a8_tn_v2`` when ``ILUVATAR_DSV41_PREFILL_MOE_OPT=0``), while
+    to ``ixinfer_w4a8_tn_v2`` when ``VLLM_ILU_DSV41_PREFILL_MOE_OPT=0``), while
     target kv_consumer uses ``decode_moe_501``.
     """
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
@@ -670,7 +670,7 @@ def resolve_moe_role_backend(config, prefix: str, hf_config) -> str:
 
 
 def should_bind_prefill_indexer_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_PREFILL_INDEXER_OPT strictly to target Prefill backbone."""
+    """Gate VLLM_ILU_DSV41_PREFILL_INDEXER_OPT strictly to target Prefill backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
     if not dsv41_prefill_indexer_opt_enabled():
@@ -727,7 +727,7 @@ def resolve_indexer_role_backend(config, prefix: str, hf_config) -> str:
 
 
 def should_bind_prefill_attn_501(config, prefix: str, hf_config) -> bool:
-    """Gate ILUVATAR_DSV41_PREFILL_ATTN_OPT strictly to target Prefill backbone."""
+    """Gate VLLM_ILU_DSV41_PREFILL_ATTN_OPT strictly to target Prefill backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
     if not dsv41_prefill_attn_opt_enabled():
@@ -825,7 +825,7 @@ def log_role_backend_summary(config, hf_config, prefix: str = "language_model") 
         "mhc_backend": mhc_mode,
     }
     logger.info_once(
-        "DeepSeek V4.1 perf_150 unified dispatch: role=%s, topology=%s, "
+        "DeepSeek V4.1 ivcore11 dispatch: role=%s, topology=%s, "
         "moe=%s, attn=%s (wqb_opt=%s), indexer=%s, mhc=%s",
         role,
         topo,
@@ -835,7 +835,7 @@ def log_role_backend_summary(config, hf_config, prefix: str = "language_model") 
         idx_mode,
         mhc_mode,
     )
-    attest_dir = os.environ.get("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", "").strip()
+    attest_dir = os.environ.get("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", "").strip()
     if attest_dir:
         out_dir = Path(attest_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -852,7 +852,10 @@ def register_compile_factor(config=None) -> None:
     # produces a distinct compile-cache hash across all 16 switch combinations.
     from vllm import envs
 
-    envs.environment_variables[DSV41_PERF_150_ENV] = dsv41_perf_150_enabled
+    envs.environment_variables.setdefault(
+        "VLLM_ILU_DSV41_PERF",
+        _ILU_CANONICAL_ONLY_ENV_VARS["VLLM_ILU_DSV41_PERF"],
+    )
     if os.environ.get(DSV41_PREFILL_MOE_OPT_ENV) is not None and (
         config is None or is_prefill_target_501_config(config)
     ):
@@ -907,7 +910,7 @@ def validate_target(config) -> None:
         or not parallel.enable_expert_parallel
     ):
         raise ValueError(
-            f"DeepSeek V4.1 perf_150 requires PP8 prefill or EP16 decode, got {topology}"
+            f"DeepSeek V4.1 ivcore11 performance mode requires PP8 prefill or EP16 decode, got {topology}"
         )
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import main_kv_format
     from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout
@@ -921,10 +924,12 @@ def validate_target(config) -> None:
         or indexer_kv_dtype() != "int8"
     ):
         raise ValueError(
-            "DeepSeek V4.1 perf_150 requires the worker and connector to use I4G32 main KV and split INT8 indexer KV"
+            "DeepSeek V4.1 ivcore11 performance mode requires I4G32 main KV and split INT8 indexer KV"
         )
     if config.cache_config.cache_dtype != "bfloat16":
-        raise ValueError("DeepSeek V4.1 perf_150 requires BF16 KV cache")
+        raise ValueError(
+            "DeepSeek V4.1 ivcore11 performance mode requires BF16 KV cache"
+        )
 
 
 def compressed_format():

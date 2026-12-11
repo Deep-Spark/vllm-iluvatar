@@ -29,7 +29,7 @@ from vllm_iluvatar.models.deepseek_v41.dspark import (
     nn,
 )
 
-from ..dspark import _insert_context_kv
+from ...dspark import _insert_context_kv
 from . import ep_p2p
 from .markov import BoundedGreedyMarkov
 from .sharded_vocab import sample as sample_sharded_vocab

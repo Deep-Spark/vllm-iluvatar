@@ -22,15 +22,14 @@ def _has_dsv41_indexer() -> bool:
 
 
 def test_prefill_indexer_role_dispatch_and_shape_windows(monkeypatch):
-    from vllm_iluvatar.envs import DSV41_PERF_150_ENV
     from vllm_iluvatar.ilu_util import arch
-    from vllm_iluvatar.models.deepseek_v41.perf_150.config import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
         DSV41_PREFILL_INDEXER_OPT_ENV,
         resolve_indexer_role_backend,
     )
 
     monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
-    monkeypatch.setenv(DSV41_PERF_150_ENV, "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     monkeypatch.delenv(DSV41_PREFILL_INDEXER_OPT_ENV, raising=False)
 
     hf_cfg = SimpleNamespace(
@@ -79,7 +78,7 @@ def test_prefill_indexer_501_gpu_chains_and_multi_chunk(monkeypatch, tmp_path):
     from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
         ilu_sparse_attn_indexer,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150.prefill_indexer_501 import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.prefill_indexer_501 import (
         _should_use_dsv41_plain_prefill,
         ilu_dsv41_prefill_indexer_501,
     )
@@ -97,7 +96,7 @@ def test_prefill_indexer_501_gpu_chains_and_multi_chunk(monkeypatch, tmp_path):
     assert _should_use_dsv41_plain_prefill(768, 81920) is False
     assert _should_use_dsv41_plain_prefill(384, 163840) is True
 
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
     monkeypatch.setenv("VLLM_ILU_V41_INDEXER_KV_DTYPE", "int8")
 
     H, D, TOPK, BS = 32, 128, 512, 64

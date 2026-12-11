@@ -64,18 +64,18 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import IluDeepseekV4SWACache
 
-from ..common.ops.fused_compress_quant_cache import move_rows_to_paged_cache
-from ..common.ops.indexer_k_store import indexer_k_norm_rope_store
-from ..compressor import (
+from ...common.ops.fused_compress_quant_cache import move_rows_to_paged_cache
+from ...common.ops.indexer_k_store import indexer_k_norm_rope_store
+from ...compressor import (
     IluDeepseekCompressor,
 )
-from ..query_quant import (
+from ...query_quant import (
     QueryActivation,
     can_fuse_query_quant,
     fused_query_norm,
     query_inputs_are_compatible,
 )
-from ..rope import apply_rope
+from ...rope import apply_rope
 from .compressed_kv_restore import (
     CompressedFamilySelection,
     TensorLayoutKey,
@@ -196,7 +196,7 @@ _INDEXER_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 _ATTN_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 
 _ATTN_ATTEST_DIR = (
-    os.environ.get("ILUVATAR_DSV41_DECODE_ATTN_ATTEST_DIR", "").strip() or None
+    os.environ.get("VLLM_ILU_DSV41_DECODE_ATTN_ATTEST_DIR", "").strip() or None
 )
 _ATTN_BRANCH_HITS: Counter[str] = Counter()
 _ATTN_ATTEST_REGISTERED = False
@@ -880,7 +880,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         self._use_dsv41_decode_attn_opt = self._attn_role_backend == "decode_attn_501"
         self._use_dsv41_prefill_attn_opt = self._attn_role_backend == "prefill_attn_501"
         self._prefill_attn_attest_dir = (
-            os.environ.get("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", "").strip() or None
+            os.environ.get("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", "").strip() or None
         )
         self._prefill_attn_attested = False
         self.topk_indices_buffer = topk_indices_buffer

@@ -10,7 +10,7 @@ from tests.conftest import COREX30_AVAILABLE
 if not COREX30_AVAILABLE:
     pytest.skip("requires a CoreX30 device", allow_module_level=True)
 pytest.importorskip("dsv41_kernels.ivcore30")
-from vllm_iluvatar.models.deepseek_v41.perf_300.attention import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import (
     CQAttention,
     _index_rows,
 )
@@ -96,7 +96,7 @@ def test_fused_int8_reader(rows, dual):
     ],
 )
 def test_local_reader_gate(monkeypatch, rows, causal, prefills, use_local):
-    from vllm_iluvatar.models.deepseek_v41.perf_300.attention_forward import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention_forward import (
         CQAttentionForward,
     )
 
@@ -197,7 +197,7 @@ def test_fused_local_request_pages(rows, ratio):
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_query_projection_contract(monkeypatch, fused, prequantized):
-    from vllm_iluvatar.models.deepseek_v41.perf_300 import attention
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import attention
 
     obj = CQAttention.__new__(CQAttention)
     torch.nn.Module.__init__(obj)
@@ -266,7 +266,7 @@ def test_query_projection_contract(monkeypatch, fused, prequantized):
 
 
 def test_deferred_query_reuses_only_contiguous_rows_from_current_projection():
-    from vllm_iluvatar.models.deepseek_v41.perf_300.query_insert import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.query_insert import (
         is_deferred_query,
     )
 

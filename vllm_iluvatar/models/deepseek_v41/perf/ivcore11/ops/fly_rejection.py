@@ -71,9 +71,7 @@ def rejection_sample(
     num_logits, vocab_size = target_logits.shape
 
     if contexts is not None or watermarking is not None or watermark_key is not None:
-        raise ValueError(
-            "DeepSeek V4.1 perf_150 FLy sampling requires watermarking disabled"
-        )
+        raise ValueError("DeepSeek V4.1 FLy sampling requires watermarking disabled")
     draft_logits_stride_0 = 0
     draft_logits_stride_1 = 0
     if has_draft_logits := draft_logits is not None:

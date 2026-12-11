@@ -7,7 +7,7 @@ from vllm.models.deepseek_v41.nvidia.model_state import ReplayAttnMetadata
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-from ..model_state import IluDeepseekV41ModelState
+from ...model_state import IluDeepseekV41ModelState
 
 logger = init_logger(__name__)
 
@@ -61,7 +61,7 @@ class CQModelState(IluDeepseekV41ModelState):
             or torch.cuda.is_current_stream_capturing()
         ):
             return build(attn_groups)
-        from ..sparse_mla import (
+        from ...sparse_mla import (
             IluDeepseekSparseSWAFlashMLAMetadataBuilder,
             IluDeepseekV41SparseSWAMetadataBuilder,
         )

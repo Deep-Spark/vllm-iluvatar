@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for Stage 1 TPOT<20ms optimizations in perf_150:
-- 1A: kv_consumer vision tower CPU offload & rollback (ILUVATAR_DSV41_DECODE_STUB_VISION)
-- 1B: auto KV calibration P21 headroom reservation & safety floor (ILUVATAR_DSV41_P21_HEADROOM_MIB)
+"""Unit tests for Stage 1 TPOT<20ms optimizations on the ivcore11 performance path:
+- 1A: kv_consumer vision tower CPU offload & rollback (VLLM_ILU_DSV41_DECODE_STUB_VISION)
+- 1B: auto KV calibration P21 headroom reservation & safety floor (VLLM_ILU_DSV41_P21_HEADROOM_MIB)
 - 1C: ConsumerPrefixState early-veto, parameterized thresholds, collective cache-pool reclaim, and full observability.
 """
 
@@ -21,7 +21,7 @@ from tests.models.deepseek_v41.test_decode_moe_501_isolation import _make_stub_c
 
 class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
     def test_should_offload_decode_vision_role_and_rollback(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.config import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
             should_offload_decode_vision,
         )
 
@@ -43,7 +43,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
             )
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ILUVATAR_DSV41_DECODE_STUB_VISION", None)
+            os.environ.pop("VLLM_ILU_DSV41_DECODE_STUB_VISION", None)
             self.assertTrue(
                 should_offload_decode_vision(_cfg("kv_consumer", True, 100))
             )
@@ -56,14 +56,14 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
             self.assertFalse(should_offload_decode_vision(_cfg("kv_consumer", True, 0)))
 
             with patch.dict(
-                os.environ, {"ILUVATAR_DSV41_DECODE_STUB_VISION": "0"}, clear=False
+                os.environ, {"VLLM_ILU_DSV41_DECODE_STUB_VISION": "0"}, clear=False
             ):
                 self.assertFalse(
                     should_offload_decode_vision(_cfg("kv_consumer", True, 100))
                 )
 
     def test_wrap_cpu_offload_module_runs_cpu_weights_bit_exact(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.target import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import (
             _wrap_cpu_offload_module,
         )
 
@@ -99,7 +99,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
                 self.assertEqual(p.device.type, "cpu")
 
     def test_apply_calibration_p21_headroom_floor_and_rollback(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             apply_decode_kvmem_calibration,
         )
 
@@ -122,7 +122,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
             with (
                 patch("vllm.distributed.get_ep_group", return_value=fake_ep),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration.dist.all_gather_object",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration.dist.all_gather_object",
                     side_effect=_fake_all_gather,
                 ),
                 patch("vllm.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True),
@@ -137,7 +137,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
 
         # Default TP1 reserves 896 MiB (preserving >baseline KV while leaving >1.8 GiB free)
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ILUVATAR_DSV41_P21_HEADROOM_MIB", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_HEADROOM_MIB", None)
             cal_tp1_def, info_tp1_def = _run_cal(2700, {})
             self.assertEqual(cal_tp1_def, (2700 - 896) * mib)
             self.assertEqual(info_tp1_def["p21_headroom_bytes"], 896 * mib)
@@ -153,7 +153,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
         with (
             patch("vllm.distributed.get_ep_group", return_value=fake_ep),
             patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration.dist.all_gather_object",
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration.dist.all_gather_object",
                 side_effect=_fake_all_gather,
             ),
             patch("vllm.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True),
@@ -163,7 +163,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
             ),
             patch.dict(os.environ, {}, clear=False),
         ):
-            os.environ.pop("ILUVATAR_DSV41_P21_HEADROOM_MIB", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_HEADROOM_MIB", None)
             cal_tp2 = apply_decode_kvmem_calibration(worker_tp2, 8200 * mib)
         self.assertEqual(cal_tp2, (8200 - 1024) * mib)
         self.assertEqual(
@@ -171,7 +171,7 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
         )
 
         # Explicit env override works cleanly on TP1
-        cal, info = _run_cal(2700, {"ILUVATAR_DSV41_P21_HEADROOM_MIB": "1024"})
+        cal, info = _run_cal(2700, {"VLLM_ILU_DSV41_P21_HEADROOM_MIB": "1024"})
         self.assertEqual(cal, (2700 - 1024) * mib)
         self.assertEqual(info["p21_headroom_bytes"], 1024 * mib)
 
@@ -179,21 +179,21 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
         cal_floor, info_floor = _run_cal(
             2000,
             {
-                "ILUVATAR_DSV41_P21_HEADROOM_MIB": "1024",
-                "ILUVATAR_DSV41_P21_MIN_KV_MIB": "1640",
+                "VLLM_ILU_DSV41_P21_HEADROOM_MIB": "1024",
+                "VLLM_ILU_DSV41_P21_MIN_KV_MIB": "1640",
             },
         )
         self.assertEqual(cal_floor, 1640 * mib)
         self.assertEqual(info_floor["p21_headroom_bytes"], (2000 - 1640) * mib)
 
-        # Rollback: ILUVATAR_DSV41_P21_HEADROOM_MIB=0 disables deduction
-        cal_off, info_off = _run_cal(2700, {"ILUVATAR_DSV41_P21_HEADROOM_MIB": "0"})
+        # Rollback: VLLM_ILU_DSV41_P21_HEADROOM_MIB=0 disables deduction
+        cal_off, info_off = _run_cal(2700, {"VLLM_ILU_DSV41_P21_HEADROOM_MIB": "0"})
         self.assertEqual(cal_off, 2700 * mib)
         self.assertEqual(info_off["p21_headroom_bytes"], 0)
 
         # When P21 prefix state is disabled, no headroom is deducted
         cal_nop21, info_nop21 = _run_cal(
-            2700, {"ILUVATAR_DSV41_P21_HEADROOM_MIB": "1024"}, p21_on=False
+            2700, {"VLLM_ILU_DSV41_P21_HEADROOM_MIB": "1024"}, p21_on=False
         )
         self.assertEqual(cal_nop21, 2700 * mib)
         self.assertEqual(info_nop21["p21_headroom_bytes"], 0)
@@ -203,7 +203,7 @@ class TestStage1ConsumerP21Hardening(unittest.TestCase):
     def _make_consumer(self, tmp_dir):
         import threading
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.pd.consumer import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.consumer import (
             ConsumerPrefixState,
         )
 
@@ -452,7 +452,7 @@ class TestStage1ConsumerP21Hardening(unittest.TestCase):
 
 class TestProducerP21TerminalLayerFix(unittest.TestCase):
     def test_p21_step_kv_only_on_non_tail_chunks_and_rollback(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.model import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model import (
             IluDeepseekV41DecoderLayer,
         )
 
@@ -507,12 +507,12 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
 
         with (
             patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.model.get_forward_context",
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.get_forward_context",
                 return_value=ctx,
             ),
             patch.dict(os.environ, {}, clear=False),
         ):
-            os.environ.pop("ILUVATAR_DSV41_P21_STEP_KV_ONLY", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_STEP_KV_ONLY", None)
             # 1) Non-tail chunk (ffn_rows == ()) -> dynamic cache_only=True, FFN skipped
             attn_calls.clear()
             ffn_calls.clear()
@@ -527,9 +527,9 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
             self.assertEqual(attn_calls, [False])
             self.assertEqual(ffn_calls, [2])
 
-            # 3) Rollback: ILUVATAR_DSV41_P21_STEP_KV_ONLY=0 disables dynamic cache_only
+            # 3) Rollback: VLLM_ILU_DSV41_P21_STEP_KV_ONLY=0 disables dynamic cache_only
             with patch.dict(
-                os.environ, {"ILUVATAR_DSV41_P21_STEP_KV_ONLY": "0"}, clear=False
+                os.environ, {"VLLM_ILU_DSV41_P21_STEP_KV_ONLY": "0"}, clear=False
             ):
                 attn_calls.clear()
                 ffn_calls.clear()
@@ -538,7 +538,7 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
                 self.assertEqual(ffn_calls, [])
 
     def test_short_context_bypass_populates_candidate_blocks_and_rollback(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.attention import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention import (
             IluDeepseekV41Indexer,
         )
 
@@ -568,16 +568,16 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
 
         with (
             patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.attention.get_forward_context",
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention.get_forward_context",
                 return_value=ctx,
             ),
             patch("torch.cuda.is_current_stream_capturing", return_value=False),
             patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.attention.ixfops.fill_short_context_topk"
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention.ixfops.fill_short_context_topk"
             ),
             patch.dict(os.environ, {}, clear=False),
         ):
-            os.environ.pop("ILUVATAR_DSV41_P21_PRODUCER_FULL_L20", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20", None)
             out = idx.forward(None, None, None, positions, None)
             self.assertEqual(out, (None, None, None))
             # pos=0 -> 1 block [0], pos=7 -> 1 block [0], pos=8 -> 2 blocks [0,1], pos=25 -> 4 blocks [0,1,2,3]
@@ -592,17 +592,17 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
             # Rollback switch skips short-context candidate write
             cand.fill_(777)
             with patch.dict(
-                os.environ, {"ILUVATAR_DSV41_P21_PRODUCER_FULL_L20": "0"}, clear=False
+                os.environ, {"VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20": "0"}, clear=False
             ):
                 out = idx.forward(None, None, None, positions, None)
                 self.assertEqual(out, (None, None, None))
                 self.assertTrue(torch.all(cand == 777))
 
     def test_p21_producer_full_l20_switch_disables_static_kv_only(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.config import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
             dsv41_p21_producer_full_l20_enabled,
         )
-        from vllm_iluvatar.models.deepseek_v41.perf_150.model import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model import (
             IluDeepseekV41DecoderLayer,
         )
 
@@ -617,31 +617,31 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
         def _build_l20(p21_on: bool, env_override: dict[str, str]):
             with (
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.producer_kv_only_layer",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.producer_kv_only_layer",
                     return_value=20,
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.prefix_state_enabled",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.prefix_state_enabled",
                     return_value=p21_on,
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.get_tensor_model_parallel_world_size",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.get_tensor_model_parallel_world_size",
                     return_value=1,
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.IluDeepseekV41Attention",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.IluDeepseekV41Attention",
                     return_value=nn.Identity(),
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.IluDeepseekV41MoE",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.IluDeepseekV41MoE",
                     return_value=nn.Linear(4, 4),
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.RMSNorm",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.RMSNorm",
                     return_value=nn.Identity(),
                 ),
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.model.resolve_mhc_role_backend",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model.resolve_mhc_role_backend",
                     return_value="stock",
                 ),
                 patch.dict(os.environ, env_override, clear=False),
@@ -649,7 +649,7 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
                 return IluDeepseekV41DecoderLayer(vllm_cfg, prefix="model.layers.20")
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ILUVATAR_DSV41_P21_PRODUCER_FULL_L20", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20", None)
             self.assertTrue(dsv41_p21_producer_full_l20_enabled())
             # P21 on -> Layer 20 keeps real MoE FFN and producer_kv_only=False
             l_p21 = _build_l20(True, {})
@@ -660,7 +660,7 @@ class TestProducerP21TerminalLayerFix(unittest.TestCase):
             self.assertTrue(l_nop21.producer_kv_only)
             self.assertNotIsInstance(l_nop21.ffn, nn.Linear)
             # Rollback env=0 -> reverts to static producer_kv_only=True
-            l_rb = _build_l20(True, {"ILUVATAR_DSV41_P21_PRODUCER_FULL_L20": "0"})
+            l_rb = _build_l20(True, {"VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20": "0"})
             self.assertTrue(l_rb.producer_kv_only)
             self.assertNotIsInstance(l_rb.ffn, nn.Linear)
 
@@ -670,7 +670,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
         import threading
         from collections import deque
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.pd.consumer import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.consumer import (
             ConsumerPrefixState,
         )
 
@@ -1035,7 +1035,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
             t0 = time.monotonic()
             with (
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.pd.consumer.fetch_state",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.consumer.fetch_state",
                     side_effect=fake_fetch,
                 ),
                 patch("torch.frombuffer", return_value=_FakeTensor()),
@@ -1097,7 +1097,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.config import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
             dsv41_p21_debug_go_json_enabled,
         )
 
@@ -1125,10 +1125,10 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
             self.assertTrue(summary["wait_windows"][2].get("open"))
             # Default debug_go_json is False
             with patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("ILUVATAR_DSV41_P21_DEBUG_GO_JSON", None)
+                os.environ.pop("VLLM_ILU_DSV41_P21_DEBUG_GO_JSON", None)
                 self.assertFalse(dsv41_p21_debug_go_json_enabled())
                 with patch.dict(
-                    os.environ, {"ILUVATAR_DSV41_P21_DEBUG_GO_JSON": "1"}, clear=False
+                    os.environ, {"VLLM_ILU_DSV41_P21_DEBUG_GO_JSON": "1"}, clear=False
                 ):
                     self.assertTrue(dsv41_p21_debug_go_json_enabled())
 
@@ -1136,14 +1136,14 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.config import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
             dsv41_p21_prefetch_poll_ms,
         )
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ILUVATAR_DSV41_P21_PREFETCH_POLL_MS", None)
+            os.environ.pop("VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS", None)
             self.assertEqual(dsv41_p21_prefetch_poll_ms(), 20)
-            with patch.dict(os.environ, {"ILUVATAR_DSV41_P21_PREFETCH_POLL_MS": "0"}):
+            with patch.dict(os.environ, {"VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS": "0"}):
                 self.assertEqual(dsv41_p21_prefetch_poll_ms(), 0)
 
         with tempfile.TemporaryDirectory() as td:
@@ -1174,7 +1174,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
                 )
             )
             with patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.pd.consumer.fetch_state",
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.consumer.fetch_state",
                 return_value=({"status": "PENDING"}, b""),
             ):
                 # Pending prefetch sets next_poll_ts backoff; admitted stays immediate
@@ -1301,7 +1301,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
 
             with (
                 patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf_150.pd.consumer.fetch_state",
+                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.consumer.fetch_state",
                     return_value=(
                         {
                             "status": "READY",
@@ -1350,7 +1350,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
 
             # 5) _p21_save_observability performs save() strictly outside _p21_obs_lock
             save_saw_obs_locked = []
-            from vllm_iluvatar.models.deepseek_v41.perf_150.pd import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd import (
                 consumer as consumer_mod,
             )
 

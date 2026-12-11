@@ -21,7 +21,7 @@ from .draft_tokens import gather_draft_sampled, get_num_sampled_and_rejected
 from .fly_rejection import rejection_sample
 
 
-class Perf150FlySampler(CommunityRejectionSampler):
+class FlyRejectionSampler(CommunityRejectionSampler):
     """Keep upstream chunking/logprobs and override only FLy verification."""
 
     def __init__(

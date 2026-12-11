@@ -28,7 +28,7 @@ def test_bind_prefill_moe_501_hooks_offloaded_quant_method_and_guards_layout():
         MoEComputeSelection,
         MoEWeightSpec,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150.prefill_moe_501 import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.prefill_moe_501 import (
         _supported_tn_v2_contract,
         bind_prefill_moe_501,
     )
@@ -94,11 +94,11 @@ def test_prefill_moe_501_gpu_bitwise_and_edge_cases(monkeypatch, tmp_path):
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixinfer_w4a8 import (
         IxInferW4A8Backend,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150.prefill_moe_501 import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.prefill_moe_501 import (
         _install_prefill_run_standard,
     )
 
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
 
     E, H, INTER, TOPK = 384, 5120, 2304, 6
     cfg = MoEComputeConfig(

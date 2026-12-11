@@ -124,7 +124,7 @@ class CQModel(IluDeepseekV41Model):
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = positions.shape[0]
             if senders := envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS:
-                from .._prefill_pp_codec import maybe_encode_hidden_states
+                from ..._prefill_pp_codec import maybe_encode_hidden_states
 
                 maybe_encode_hidden_states(tensors, senders, pp_group)
             if self.pp_plan.sends_kv:

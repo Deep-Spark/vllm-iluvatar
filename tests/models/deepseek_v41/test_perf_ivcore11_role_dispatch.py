@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for unified P/D role, hardware, topology, and contract selection in perf_150."""
+"""Unit tests for unified P/D role, hardware, topology, and contract selection on ivcore11."""
 
 from types import SimpleNamespace
 
@@ -64,16 +64,16 @@ def _make_config(
 
 def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_path):
     from vllm_iluvatar.ilu_util import arch
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import config as pcfg
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config as pcfg
 
     monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
     monkeypatch.setattr(pcfg, "decode_ll_uses_nvsm", lambda: True)
-    monkeypatch.setenv("ILUVATAR_DSV41_PERF_150", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_DECODE_MOE_44", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_DECODE_INDEXER_OPT", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_DECODE_ATTN_OPT", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_DECODE_MHC_OPT", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_MOE_44", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_INDEXER_OPT", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_ATTN_OPT", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_MHC_OPT", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
 
     # 1. kv_producer TP1xPP8 -> resolves to Stage 0/1 producer backends without touching Decode 501 paths
     p_cfg, p_hf = _make_config(role="kv_producer", tp=1, pp=8, dp=1)
@@ -88,14 +88,14 @@ def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_pat
     assert p_sum["mhc_backend"] == "ixformer_mhc"
     assert len(list(tmp_path.glob("role-dispatch-pid*.json"))) == 1
 
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTN_OPT", "0")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTN_OPT", "0")
     assert pcfg.resolve_attn_role_backend(
         p_cfg, "language_model.model.layers.1.attn", p_hf
     ) == ("ixformer_compact_mla", False)
-    monkeypatch.delenv("ILUVATAR_DSV41_PREFILL_ATTN_OPT", raising=False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_PREFILL_ATTN_OPT", raising=False)
 
     # Backbone layers 0..39 resolve to prefill_moe_501 by default, fall back to
-    # ixinfer_w4a8_tn_v2 when ILUVATAR_DSV41_PREFILL_MOE_OPT=0, while DSpark draft layer 40 stays default_moe
+    # ixinfer_w4a8_tn_v2 when VLLM_ILU_DSV41_PREFILL_MOE_OPT=0, while DSpark draft layer 40 stays default_moe
     assert (
         pcfg.resolve_moe_role_backend(p_cfg, "language_model.model.layers.0.ffn", p_hf)
         == "prefill_moe_501"
@@ -104,12 +104,12 @@ def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_pat
         pcfg.resolve_moe_role_backend(p_cfg, "language_model.model.layers.40.ffn", p_hf)
         == "default_moe"
     )
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_MOE_OPT", "0")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_MOE_OPT", "0")
     assert (
         pcfg.resolve_moe_role_backend(p_cfg, "language_model.model.layers.0.ffn", p_hf)
         == "ixinfer_w4a8_tn_v2"
     )
-    monkeypatch.delenv("ILUVATAR_DSV41_PREFILL_MOE_OPT", raising=False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_PREFILL_MOE_OPT", raising=False)
 
     # 2. kv_consumer TP1xDP16 -> resolves to Decode 501 backends (and wqb_opt on draft L40..42)
     d1_cfg, d1_hf = _make_config(role="kv_consumer", tp=1, pp=1, dp=16)
@@ -149,11 +149,11 @@ def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_pat
 @pytest.mark.parametrize("ivcore11", [False])
 def test_non_ivcore11_never_selects_501_backends(monkeypatch, ivcore11):
     from vllm_iluvatar.ilu_util import arch
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import config as pcfg
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config as pcfg
 
     monkeypatch.setattr(arch, "is_ivcore11", lambda: ivcore11)
-    monkeypatch.setenv("ILUVATAR_DSV41_PERF_150", "1")
-    monkeypatch.setenv("ILUVATAR_DSV41_DECODE_MOE_44", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_MOE_44", "1")
     p_cfg, p_hf = _make_config(role="kv_producer", tp=1, pp=8, dp=1)
     d_cfg, d_hf = _make_config(role="kv_consumer", tp=1, pp=1, dp=16)
     assert pcfg.is_prefill_target_501_config(p_cfg) is False
@@ -288,7 +288,7 @@ def test_decode_moe_backend_contract(
 
     from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.model_executor.layers.fused_moe import ilu_fused_moe_ep
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import config
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config
 
     cfg, hf = _make_config(
         role="kv_consumer",
@@ -345,10 +345,10 @@ def test_decode_moe_padding_respects_skip_padding_and_p21_prefix(monkeypatch):
     from vllm import envs
 
     _ensure_stub_dsv41_kernels(monkeypatch)
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
         decode_moe_501 as moe,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
         moe_tensors,
     )
 
@@ -409,7 +409,7 @@ def test_decode_moe_transport_cached_and_pure_uses_global_dp_max(monkeypatch):
     import torch
 
     _ensure_stub_dsv41_kernels(monkeypatch)
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import decode_moe_501 as moe
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import decode_moe_501 as moe
 
     moe._TRANSPORTS.clear()
     barriers = []
@@ -498,19 +498,21 @@ def test_prefill_indexer_isolated_from_decode_and_attest_includes_mode(
 
     _ensure_stub_dsv41_kernels(monkeypatch)
     sys.modules.pop(
-        "vllm_iluvatar.models.deepseek_v41.perf_150.prefill_indexer_501", None
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.prefill_indexer_501", None
     )
     sys.modules.pop(
-        "vllm_iluvatar.models.deepseek_v41.perf_150.decode_indexer_501", None
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_indexer_501", None
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import prefill_indexer_501 as p501
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        prefill_indexer_501 as p501,
+    )
 
     assert (
-        "vllm_iluvatar.models.deepseek_v41.perf_150.decode_indexer_501"
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_indexer_501"
         not in sys.modules
     )
     p501._ATTESTED_KEYS.clear()
-    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
     p501._maybe_attest_prefill_indexer(
         prefix="layer.20",
         op_name="dsv41_split",
@@ -538,7 +540,7 @@ def test_direct_w2_rejects_foreign_handle_before_touching_weights(monkeypatch, n
     from unittest.mock import Mock
 
     _ensure_stub_dsv41_kernels(monkeypatch)
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import decode_moe_501 as moe
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import decode_moe_501 as moe
 
     routed = Mock()
     ffn = SimpleNamespace(

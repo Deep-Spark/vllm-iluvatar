@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Use the main Vision implementation with the BI150 text backbone."""
+"""Use the main Vision implementation with the ivcore11 text backbone."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -85,7 +85,7 @@ class DeepseekV41Target(IluDeepseekV41VLForCausalLM):
             prefix=maybe_prefix(prefix, "language_model"),
         )
         logger.info_once(
-            "DeepSeek V4.1 perf_150 target loaded for %s, TP=%d, PP=%d, DP=%d",
+            "DeepSeek V4.1 ivcore11 target loaded for %s, TP=%d, PP=%d, DP=%d",
             vllm_config.kv_transfer_config.kv_role,
             vllm_config.parallel_config.tensor_parallel_size,
             vllm_config.parallel_config.pipeline_parallel_size,
@@ -128,8 +128,8 @@ class DeepseekV41Target(IluDeepseekV41VLForCausalLM):
         ):
             self._install_cpu_vision_wrappers()
             logger.info_once(
-                "DeepSeek V4.1 perf_150 Decode vision tower offloaded to CPU RAM "
-                "(ILUVATAR_DSV41_DECODE_STUB_VISION=1, mm_encoder_on_prefill_only=True); "
+                "DeepSeek V4.1 ivcore11 Decode vision tower offloaded to CPU RAM "
+                "(VLLM_ILU_DSV41_DECODE_STUB_VISION=1, mm_encoder_on_prefill_only=True); "
                 "multimodal requests stream layer-by-layer on demand."
             )
 

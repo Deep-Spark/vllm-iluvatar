@@ -86,7 +86,7 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
     w2_pad_args = {"output_padding": w2_pad} if w2_pad else {}
     needs_w2_crop = compute.config.w2_n != compute.hidden
 
-    attest_env = os.environ.get("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", "").strip()
+    attest_env = os.environ.get("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", "").strip()
     attest_dir = Path(attest_env) if attest_env else None
     attested_once = False
 

@@ -49,9 +49,9 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         spec = self.vllm_config.speculative_config
         if spec is None or spec.rejection_sample_method != "fly":
             return super().custom_sampler(sampler)
-        from .ops.fly_sampler import Perf150FlySampler
+        from .ops.fly_sampler import FlyRejectionSampler
 
-        return sampler, Perf150FlySampler(sampler, spec, self.device)
+        return sampler, FlyRejectionSampler(sampler, spec, self.device)
 
     def configure_prefix_reuse(self, runner):
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled

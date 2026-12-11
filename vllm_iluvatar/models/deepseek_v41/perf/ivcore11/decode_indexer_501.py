@@ -2,7 +2,7 @@
 """Target-Decode-only Sparse Attention Indexer path backed by dsv41_kernels.ivcore11.sparse_indexer.
 
 Imported lazily ONLY when ``should_bind_decode_indexer_501`` is True
-(``ILUVATAR_DSV41_DECODE_INDEXER_OPT=1`` on BI150 ``kv_consumer`` TP1xDP16/EP16
+(``VLLM_ILU_DSV41_DECODE_INDEXER_OPT=1`` on BI150 ``kv_consumer`` TP1xDP16/EP16
 DeepSeek-V4.1 target backbone). Prefill (64), vision, and DSpark draft never
 import this module.
 """
@@ -482,7 +482,7 @@ class DecodeTargetSparseAttnIndexer501(IluSparseAttnIndexer):
             )
         logger.info_once(
             "Enabled CoreX 5.0.1 target Decode Indexer optimization "
-            "(ILUVATAR_DSV41_DECODE_INDEXER_OPT=1, hybrid crossover=%d).",
+            "(VLLM_ILU_DSV41_DECODE_INDEXER_OPT=1, hybrid crossover=%d).",
             dsv41_idx.DECODE_HYBRID_CROSSOVER,
         )
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""BI150 FLy draft token selection and accepted/rejected row counts."""
+"""FLy draft token selection and accepted/rejected row counts."""
 
 import torch
 from vllm.triton_utils import tl, triton

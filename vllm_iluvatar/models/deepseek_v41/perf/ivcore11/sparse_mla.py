@@ -40,10 +40,10 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
     build_dspark_noncausal_swa_indices,
 )
 
-from ..sparse_mla import (
+from ...sparse_mla import (
     IluDeepseekV41SparseSWAMetadataBuilder as _BaseIluDeepseekV41SparseSWAMetadataBuilder,
 )
-from ..sparse_mla import (
+from ...sparse_mla import (
     _spec_compress_ratio,
     _spec_compressed_block_size,
 )
@@ -53,7 +53,7 @@ from .config import compressed_format
 class IluDeepseekV41SparseSWAMetadataBuilder(
     _BaseIluDeepseekV41SparseSWAMetadataBuilder
 ):
-    """perf_150 SWA metadata builder adding batched pre-masked slot preparation."""
+    """SWA metadata builder adding batched pre-masked slot preparation."""
 
     def _build_with_prepared_valid_tokens(
         self,

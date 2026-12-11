@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for DeepSeek V4.1 Decode per-card KV & CUDAGraph calibration (converged in perf_150)."""
+"""Unit tests for DeepSeek V4.1 ivcore11 Decode per-card KV & CUDAGraph calibration."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
     def test_exact_full_cudagraph_sampling_restores_and_stops_extrapolation(self):
         import vllm.v1.worker.gpu.cudagraph_utils as cgu
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             _exact_full_cudagraph_sampling,
         )
 
@@ -45,7 +45,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
         self.assertIs(cgu._extrapolate_full_graph_memory, orig_fn)
 
     def test_should_calibrate_scope_and_fallback_switch(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             should_calibrate_decode_kvmem,
         )
 
@@ -58,11 +58,11 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
             patch("vllm_iluvatar.ilu_util.arch.is_ivcore11", return_value=True),
             patch.dict(
                 os.environ,
-                {"ILUVATAR_DSV41_PERF_150": "1"},
+                {"VLLM_ILU_DSV41_PERF": "1"},
                 clear=False,
             ),
         ):
-            os.environ.pop("ILUVATAR_DSV41_DECODE_KVMEM_CAL", None)
+            os.environ.pop("VLLM_ILU_DSV41_DECODE_KVMEM_CAL", None)
             self.assertTrue(should_calibrate_decode_kvmem(worker))
 
             # TP2xDP8 target consumer is also enabled
@@ -73,7 +73,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
 
             # Explicit =0 fallback disables calibration
             with patch.dict(
-                os.environ, {"ILUVATAR_DSV41_DECODE_KVMEM_CAL": "0"}, clear=False
+                os.environ, {"VLLM_ILU_DSV41_DECODE_KVMEM_CAL": "0"}, clear=False
             ):
                 self.assertFalse(should_calibrate_decode_kvmem(worker))
 
@@ -92,7 +92,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
             self.assertFalse(should_calibrate_decode_kvmem(worker))
 
     def test_apply_calibration_no_double_count_of_cudagraph_estimate(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             apply_decode_kvmem_calibration,
         )
 
@@ -113,7 +113,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
         with (
             patch("vllm.distributed.get_ep_group", return_value=fake_ep),
             patch(
-                "vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration.dist.all_gather_object",
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration.dist.all_gather_object",
                 side_effect=_fake_all_gather,
             ),
             patch("vllm.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True),
@@ -130,7 +130,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
         )
 
     def test_profile_run_scope_forces_zero_then_random_under_randomize_env(self):
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             decode_profile_run_scope,
         )
 
@@ -189,7 +189,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
             ProfilingRunner,
         )
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import plan_scale_layout
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             _align_decode_profiling_kv_config,
         )
 
@@ -226,7 +226,7 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
     ):
         import torch
 
-        from vllm_iluvatar.models.deepseek_v41.perf_150.kvmem_calibration import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.kvmem_calibration import (
             decode_cudagraph_calibration_scope,
         )
         from vllm_iluvatar.v1.worker.gpu.compressed_kv_profiling import (
@@ -300,17 +300,17 @@ class TestDecodeKvmemCalibration(unittest.TestCase):
             runner._ilu_cg_profile_detail["non_torch_delta_bytes"], -146 * mib
         )
 
-    def test_model_state_protocol_hook_only_on_perf_150(self):
+    def test_model_state_protocol_hook_only_on_ivcore11_perf(self):
         from vllm_iluvatar.models.deepseek_v41.model_state import (
             IluDeepseekV41ModelState as StockModelState,
         )
-        from vllm_iluvatar.models.deepseek_v41.perf_150.model_state import (
-            IluDeepseekV41ModelState as Perf150ModelState,
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model_state import (
+            IluDeepseekV41ModelState as Ivcore11ModelState,
         )
 
         self.assertIsNone(getattr(StockModelState, "calibrate_available_memory", None))
         self.assertTrue(
-            callable(getattr(Perf150ModelState, "calibrate_available_memory", None))
+            callable(getattr(Ivcore11ModelState, "calibrate_available_memory", None))
         )
 
 

@@ -2,7 +2,7 @@
 """Target-Prefill Sparse Attention Indexer path backed by shape-dispatched dsv41_kernels.ivcore11.sparse_indexer.
 
 Imported lazily ONLY when ``should_bind_prefill_indexer_501`` is True
-(``ILUVATAR_DSV41_PREFILL_INDEXER_OPT=1`` on BI150 ``kv_producer`` TP1xPP8
+(``VLLM_ILU_DSV41_PREFILL_INDEXER_OPT=1`` on BI150 ``kv_producer`` TP1xPP8
 DeepSeek-V4.1 target backbone). Keeps ``IluDeepseekV41Indexer.forward``'s
 short-context bypass (``max_seq_len // compress_ratio <= 512``) and fast
 ``ds4_fused_indexer_q_rope_int8_quant`` query preparation, while dispatching
@@ -68,7 +68,7 @@ def _maybe_attest_prefill_indexer(
     max_kv_len: int,
     candidate_mode: str,
 ) -> None:
-    attest_dir = os.environ.get("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", "").strip()
+    attest_dir = os.environ.get("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", "").strip()
     if not attest_dir:
         return
     pid = os.getpid()
@@ -410,7 +410,7 @@ class PrefillTargetSparseAttnIndexer501(IluSparseAttnIndexer):
         super().__init__(*args, **kwargs)
         logger.info_once(
             "Enabled CoreX 5.0.1 target Prefill Indexer optimization "
-            "(ILUVATAR_DSV41_PREFILL_INDEXER_OPT=1, consumer_dense_crossover=%d).",
+            "(VLLM_ILU_DSV41_PREFILL_INDEXER_OPT=1, consumer_dense_crossover=%d).",
             PREFILL_CONSUMER_DENSE_CROSSOVER,
         )
 

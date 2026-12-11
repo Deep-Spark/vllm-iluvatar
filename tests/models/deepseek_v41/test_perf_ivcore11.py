@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the BI150 opt-in model registration and cache path."""
+"""Regression tests for the ivcore11 DeepSeek-V4.1 performance path and arch dispatch."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,13 +9,19 @@ import torch
 
 
 @pytest.mark.parametrize(
-    "enabled,ivcore11", [(False, True), (True, False), (True, True)]
+    "enabled,architecture",
+    [
+        (False, "ivcore11"),
+        (True, "ivcore10"),
+        (True, None),
+        (True, "ivcore11"),
+    ],
 )
-def test_model_override_is_scoped(monkeypatch, enabled, ivcore11):
-    from vllm import ModelRegistry, envs
+def test_model_override_is_scoped(monkeypatch, enabled, architecture):
+    from vllm import ModelRegistry
 
+    from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar import ilu_register
-    from vllm_iluvatar.envs import DSV41_PERF_150_ENV
     from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.models.deepseek_v41 import dspark, vl_model
 
@@ -26,14 +32,12 @@ def test_model_override_is_scoped(monkeypatch, enabled, ivcore11):
     monkeypatch.setattr(
         ilu_register, "_iter_package_modules", lambda pkg: [ordinary, dspark, vl_model]
     )
-    monkeypatch.setenv(DSV41_PERF_150_ENV, "1" if enabled else "0")
-    monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", False, raising=False)
-    monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
-    envs.environment_variables.pop(DSV41_PERF_150_ENV, None)
-    monkeypatch.setattr(arch, "is_ivcore11", lambda: ivcore11)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1" if enabled else "0")
+    monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+    ilu_envs.disable_envs_cache()
+    ilu_envs.apply()
     monkeypatch.setattr(ModelRegistry, "register_model", models.__setitem__)
     ilu_register._register_models()
-    assert DSV41_PERF_150_ENV not in envs.environment_variables
     assert models.pop("OtherModel") == "main"
     assert set(models) == {
         "DeepseekV41ForCausalLM",
@@ -48,10 +52,13 @@ def test_model_override_is_scoped(monkeypatch, enabled, ivcore11):
         "IluDeepseekV41VLForCausalLM",
     )
     draft_archs = ("DSparkV41DraftModel", "IluDSparkV41DraftModel")
-    if enabled and ivcore11:
-        exp_main = "vllm_iluvatar.models.deepseek_v41.perf_150.target:DeepseekV41Target"
+    if enabled and architecture == "ivcore11":
+        exp_main = (
+            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target:DeepseekV41Target"
+        )
         exp_draft = (
-            "vllm_iluvatar.models.deepseek_v41.perf_150.dspark:IluDSparkV41DraftModel"
+            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.dspark:"
+            "IluDSparkV41DraftModel"
         )
     else:
         exp_main = (
@@ -65,13 +72,13 @@ def test_model_override_is_scoped(monkeypatch, enabled, ivcore11):
 
 
 def test_registration_three_state_contract_and_gpu_worker_decoupling(monkeypatch):
-    """Explicitly assert all 3 DeepSeek-V4.1 registration modes and zero PERF_150 leakage in gpu_worker."""
+    """Explicitly assert unified VLLM_ILU_DSV41_PERF arch dispatch and gpu_worker decoupling."""
     from pathlib import Path
 
-    from vllm import ModelRegistry, envs
+    from vllm import ModelRegistry
 
+    from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar import ilu_register
-    from vllm_iluvatar.envs import DSV41_PERF_150_ENV
     from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.models.deepseek_v41 import dspark, vl_model
 
@@ -82,36 +89,35 @@ def test_registration_three_state_contract_and_gpu_worker_decoupling(monkeypatch
     )
     draft_archs = ("DSparkV41DraftModel", "IluDSparkV41DraftModel")
 
-    def run_register(
-        *, perf_150: bool, perf_300: bool, ivcore11: bool
-    ) -> dict[str, str]:
+    def run_register(*, perf: bool, architecture: str | None) -> dict[str, str]:
         registered: dict[str, str] = {}
         monkeypatch.setattr(ilu_register, "_OOT_MODEL_PACKAGES", ["ordinary"])
         monkeypatch.setattr(
             ilu_register, "_iter_package_modules", lambda pkg: [dspark, vl_model]
         )
-        monkeypatch.setenv(DSV41_PERF_150_ENV, "1" if perf_150 else "0")
-        monkeypatch.setattr(envs, "VLLM_ILU_DSV41_PERF", perf_300, raising=False)
-        monkeypatch.setattr(arch, "is_ivcore11", lambda: ivcore11)
+        monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1" if perf else "0")
+        monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+        ilu_envs.disable_envs_cache()
+        ilu_envs.apply()
         monkeypatch.setattr(ModelRegistry, "register_model", registered.__setitem__)
         ilu_register._register_models()
         return registered
 
-    # State 1: PERF_150=1 && ivcore11 (PERF_300=0) -> perf_150.*
-    s1 = run_register(perf_150=True, perf_300=False, ivcore11=True)
+    # State 1: VLLM_ILU_DSV41_PERF=1 on ivcore11 -> perf.ivcore11.*
+    s1 = run_register(perf=True, architecture="ivcore11")
     for a in main_archs:
         assert (
             s1[a]
-            == "vllm_iluvatar.models.deepseek_v41.perf_150.target:DeepseekV41Target"
+            == "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target:DeepseekV41Target"
         )
     for a in draft_archs:
         assert (
             s1[a]
-            == "vllm_iluvatar.models.deepseek_v41.perf_150.dspark:IluDSparkV41DraftModel"
+            == "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.dspark:IluDSparkV41DraftModel"
         )
 
-    # State 2: PERF_150=0 (PERF_300=0) -> base vl_model / dspark (not perf_300)
-    s2 = run_register(perf_150=False, perf_300=False, ivcore11=True)
+    # State 2: VLLM_ILU_DSV41_PERF=0 -> base vl_model / dspark
+    s2 = run_register(perf=False, architecture="ivcore11")
     for a in main_archs:
         assert (
             s2[a]
@@ -122,16 +128,20 @@ def test_registration_three_state_contract_and_gpu_worker_decoupling(monkeypatch
             s2[a] == "vllm_iluvatar.models.deepseek_v41.dspark:IluDSparkV41DraftModel"
         )
 
-    # State 3: VLLM_ILU_DSV41_PERF=1 -> perf_300.*
-    s3 = run_register(perf_150=False, perf_300=True, ivcore11=False)
+    # State 3: VLLM_ILU_DSV41_PERF=1 on ivcore30 -> perf.ivcore30.*
+    s3 = run_register(perf=True, architecture="ivcore30")
     for a in main_archs:
         assert (
-            s3[a] == "vllm_iluvatar.models.deepseek_v41.perf_300.target:CQForCausalLM"
+            s3[a]
+            == "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.target:CQForCausalLM"
         )
     for a in draft_archs:
-        assert s3[a] == "vllm_iluvatar.models.deepseek_v41.perf_300.dspark:CQDraftModel"
+        assert (
+            s3[a]
+            == "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark:CQDraftModel"
+        )
 
-    # Decoupling check: gpu_worker.py must remain pure duck-typed with zero PERF_150 references.
+    # Decoupling check: gpu_worker.py must remain pure duck-typed with zero ivcore11 perf references.
     import vllm_iluvatar
 
     gpu_worker_src = (
@@ -140,15 +150,17 @@ def test_registration_three_state_contract_and_gpu_worker_decoupling(monkeypatch
         / "worker"
         / "gpu_worker.py"
     ).read_text(encoding="utf-8")
-    assert "PERF_150" not in gpu_worker_src
-    assert "perf_150" not in gpu_worker_src
+    assert "perf.ivcore11" not in gpu_worker_src
+    assert "VLLM_ILU_DSV41_DECODE_" not in gpu_worker_src
+    assert "VLLM_ILU_DSV41_PREFILL_" not in gpu_worker_src
+    assert "VLLM_ILU_DSV41_P21_" not in gpu_worker_src
 
 
 def test_vision_and_model_state_binding():
-    from vllm_iluvatar.models.deepseek_v41.perf_150.model_state import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model_state import (
         IluDeepseekV41ModelState,
     )
-    from vllm_iluvatar.models.deepseek_v41.perf_150.target import DeepseekV41Target
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import DeepseekV41Target
     from vllm_iluvatar.models.deepseek_v41.vl_model import IluDeepseekV41VLForCausalLM
 
     assert DeepseekV41Target.forward is IluDeepseekV41VLForCausalLM.forward
@@ -161,7 +173,7 @@ def test_vision_and_model_state_binding():
 
 
 def test_index_selection_invalidates_restored_kv_before_attention():
-    from vllm_iluvatar.models.deepseek_v41.perf_150.attention import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention import (
         IluDeepseekV41Attention,
     )
 
@@ -187,7 +199,7 @@ def test_compressed_slots_keep_replayed_and_padded_rows():
         get_compressed_slot_mapping as main_slots,
     )
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import indexer, sparse_mla
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import indexer, sparse_mla
 
     assert sparse_mla.get_compressed_slot_mapping is main_slots
     assert indexer.get_compressed_slot_mapping is main_slots
@@ -204,12 +216,12 @@ def test_compressed_slots_keep_replayed_and_padded_rows():
 
 
 @pytest.mark.parametrize("prepared_swa_slots", [False, True])
-def test_perf150_sparse_mla_populates_prefill_swa_as_decode_by_default(
+def test_ivcore11_sparse_mla_populates_prefill_swa_as_decode_by_default(
     monkeypatch, prepared_swa_slots
 ):
     from vllm import envs
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.sparse_mla import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.sparse_mla import (
         IluDeepseekSparseSWAFlashMLAMetadataBuilder,
     )
     from vllm_iluvatar.v1.attention.backends.mla import ilu_sparse_swa
@@ -246,7 +258,7 @@ def test_wq_b_proj_skips_dynamic_quant_when_w8a8_unsupported(monkeypatch):
 
     from vllm import _custom_ops as vllm_ops
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.attention import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention import (
         IluDeepseekV41Attention,
     )
 
@@ -303,7 +315,7 @@ def test_wq_b_proj_skips_dynamic_quant_when_w8a8_unsupported(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an Iluvatar GPU")
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 def test_fly_sampler_matches_frozen_seed_and_position(temperature):
-    from vllm_iluvatar.models.deepseek_v41.perf_150.ops.fly_rejection import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.ops.fly_rejection import (
         rejection_sample,
     )
     from vllm_iluvatar.v1.worker.gpu.spec_decode.fly_rejection import (
@@ -355,7 +367,7 @@ def test_model_state_fly_sampler_matches_frozen_runner_boundary():
     import numpy as np
     from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.model_state import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model_state import (
         IluDeepseekV41ModelState,
     )
 
@@ -406,7 +418,7 @@ def test_model_state_fly_sampler_matches_frozen_runner_boundary():
     selected, candidate = IluDeepseekV41ModelState.custom_sampler(state, sampler)
     from vllm_iluvatar.v1.worker.gpu.spec_decode.fly_sampler import RejectionSampler
 
-    assert selected is sampler and ".perf_150." in type(candidate).__module__
+    assert selected is sampler and ".perf.ivcore11." in type(candidate).__module__
     vocab = 67
     logits = (torch.arange(8 * vocab, device=device) * 0.09).cos().reshape(8, vocab)
     draft = (torch.arange(6 * vocab, device=device) * 0.13).sin().reshape(2, 3, vocab)
@@ -424,7 +436,9 @@ def test_model_state_fly_sampler_matches_frozen_runner_boundary():
 def test_model_plan_uses_connector_layer_boundaries(monkeypatch, partition):
     from dataclasses import asdict
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.pd.pp_plan import build_rank_plan
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.pd.pp_plan import (
+        build_rank_plan,
+    )
     from vllm_iluvatar.models.deepseek_v41.pp_plan import build_rank_plan as main_plan
     from vllm_iluvatar.v1.worker.prefill_state.configuration import (
         config_pipeline_bounds,
@@ -454,8 +468,8 @@ def test_model_plan_uses_connector_layer_boundaries(monkeypatch, partition):
 def test_compile_factor_is_added_on_model_construction(monkeypatch, kind):
     from vllm import envs
 
-    from vllm_iluvatar.envs import DSV41_PERF_150_ENV
-    from vllm_iluvatar.models.deepseek_v41.perf_150 import dspark, target
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import dspark, target
 
     class BeforeWeights(Exception):
         pass
@@ -470,9 +484,10 @@ def test_compile_factor_is_added_on_model_construction(monkeypatch, kind):
         def model_config(self):
             raise BeforeWeights
 
-    monkeypatch.setenv(DSV41_PERF_150_ENV, "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
     monkeypatch.setattr(envs, "environment_variables", dict(envs.environment_variables))
-    envs.environment_variables.pop(DSV41_PERF_150_ENV, None)
+    envs.environment_variables.pop("VLLM_ILU_DSV41_PERF", None)
     if kind == "target":
         monkeypatch.setattr(target, "validate_target", lambda config: None)
         cls = target.DeepseekV41Target
@@ -485,7 +500,55 @@ def test_compile_factor_is_added_on_model_construction(monkeypatch, kind):
             Mock(side_effect=BeforeWeights),
         )
         cls = dspark.IluDSparkV41DraftModel
-    assert DSV41_PERF_150_ENV not in envs.environment_variables
+    assert "VLLM_ILU_DSV41_PERF" not in envs.environment_variables
     with pytest.raises(BeforeWeights):
         cls(vllm_config=Config())
-    assert envs.environment_variables[DSV41_PERF_150_ENV]() is True
+    assert envs.environment_variables["VLLM_ILU_DSV41_PERF"]() is True
+
+
+def test_ivcore11_env_vars_use_vllm_ilu_prefix_and_pass_validate_environ(monkeypatch):
+    import re
+    from pathlib import Path
+
+    from vllm import envs as community_envs
+
+    from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config as iv11_config
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    perf_dir = Path(iv11_config.__file__).resolve().parent
+    env_constants = {
+        value
+        for name, value in vars(iv11_config).items()
+        if name.endswith("_ENV") and isinstance(value, str)
+    }
+    assert env_constants
+    for key in env_constants:
+        assert key.startswith("VLLM_ILU_"), key
+        assert key in ilu_envs._ILU_SCOPED_ENV_VARS, key
+
+    # Every VLLM_ILU_DSV41_* / VLLM_ILU_DS41_* literal under perf/ivcore11 must
+    # be registered so IluPlatform.validate_environ never warns or fails on it.
+    monkeypatch.setattr(
+        community_envs,
+        "environment_variables",
+        dict(community_envs.environment_variables),
+    )
+    ilu_envs.apply()
+    known = set(community_envs.environment_variables) | set(
+        ilu_envs._ILU_SCOPED_ENV_VARS
+    )
+    referenced: set[str] = set()
+    for py_file in perf_dir.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert "ILUVATAR_DSV41_" not in text, py_file
+        referenced.update(re.findall(r"VLLM_ILU_DSV?41_[A-Z0-9_]+", text))
+    assert referenced <= known, sorted(referenced - known)
+
+    for key in sorted(referenced):
+        monkeypatch.setenv(key, "1")
+    IluPlatform.validate_environ(hard_fail=True)
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_UNKNOWN_TEST_KEY", "1")
+    with pytest.raises(ValueError, match="VLLM_ILU_DSV41_UNKNOWN_TEST_KEY"):
+        IluPlatform.validate_environ(hard_fail=True)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import sys
 import types
 from typing import TYPE_CHECKING
@@ -567,6 +568,25 @@ def _make_iluvatar_platform():
 
             logger.info_once("Using %s attention backend.", backend.name)
             return backend.get_path()
+
+        @classmethod
+        def validate_environ(cls, hard_fail: bool) -> None:
+            from vllm import envs as community_envs
+
+            known = community_envs.environment_variables
+            for env in os.environ:
+                if (
+                    env.startswith("VLLM_")
+                    and env not in known
+                    and env not in envs._ILU_SCOPED_ENV_VARS
+                ):
+                    if hard_fail:
+                        raise ValueError(
+                            f"Unknown vLLM environment variable detected: {env}"
+                        )
+                    logger.warning(
+                        "Unknown vLLM environment variable detected: %s", env
+                    )
 
     IluPlatform.__name__ = "IluPlatform"
     IluPlatform.__qualname__ = "IluPlatform"

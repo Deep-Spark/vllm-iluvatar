@@ -313,7 +313,7 @@ class Binding501:
             dist.all_gather_object(votes, vote, group=self.ep.cpu_group)
             if any(v != vote for v in votes):
                 raise RuntimeError(
-                    f"Inconsistent ILUVATAR_DSV41_DECODE_MOE_44 binding across 16 D ranks: {votes}"
+                    f"Inconsistent VLLM_ILU_DSV41_DECODE_MOE_44 binding across 16 D ranks: {votes}"
                 )
             logger.info_once(
                 "Bound CoreX 5.0.1 Decode MoE (4.4 tensor path) on all 16 EP ranks "
@@ -653,8 +653,8 @@ def bind_decode_moe_501(ffn, vllm_config, *, layer_id: int) -> None:
     role = getattr(vllm_config.kv_transfer_config, "kv_role", None)
     bound: Binding501 | None = None
     original = ffn.forward
-    diag_env = os.environ.get("ILUVATAR_DSV41_DECODE_MOE_44_DIAG_DIR", "").strip()
-    attest_env = os.environ.get("ILUVATAR_DSV41_DECODE_MOE_44_ATTEST_DIR", "").strip()
+    diag_env = os.environ.get("VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_DIR", "").strip()
+    attest_env = os.environ.get("VLLM_ILU_DSV41_DECODE_MOE_44_ATTEST_DIR", "").strip()
     diag_dir = Path(diag_env) if (diag_env and layer_id == 0) else None
     attest_dir = Path(attest_env) if attest_env else diag_dir
     if diag_dir is not None:
@@ -664,7 +664,7 @@ def bind_decode_moe_501(ffn, vllm_config, *, layer_id: int) -> None:
 
     diag_step = 0
     diag_max_steps = int(
-        os.environ.get("ILUVATAR_DSV41_DECODE_MOE_44_DIAG_MAX_STEPS", "96")
+        os.environ.get("VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_MAX_STEPS", "96")
     )
 
     def forward(

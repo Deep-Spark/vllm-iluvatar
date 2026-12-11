@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""BI-150 DeepSeek V4.1 Decode per-card KV cache & CUDAGraph memory calibration.
+"""DeepSeek V4.1 ivcore11 Decode per-card KV cache & CUDAGraph memory calibration.
 
 Converges all Decode KV profiling alignment, exact full-CUDAGraph sampling,
 non-Torch capture-init accounting, [False, True] dual-pass profile_run, and
-EP-wide transient peak equalization inside ``perf_150/``, wrapping the
-unmodified shared ``compressed_kv_profiling`` helper.
+EP-wide transient peak equalization for the ivcore11 performance path, wrapping
+the unmodified shared ``compressed_kv_profiling`` helper.
 """
 
 from __future__ import annotations
@@ -143,9 +143,9 @@ def _align_decode_profiling_kv_config(runner, config, fmt, free_entry: int) -> N
 
 def should_calibrate_decode_kvmem(worker) -> bool:
     """Return True iff Decode per-rank KV & CUDAGraph calibration applies."""
-    from vllm_iluvatar.envs import dsv41_perf_150_enabled
+    from vllm_iluvatar import envs as ilu_envs
 
-    if not dsv41_perf_150_enabled() or not dsv41_decode_kvmem_cal_enabled():
+    if not ilu_envs.VLLM_ILU_DSV41_PERF or not dsv41_decode_kvmem_cal_enabled():
         return False
     cache_cfg = getattr(worker, "cache_config", None)
     if cache_cfg is None:

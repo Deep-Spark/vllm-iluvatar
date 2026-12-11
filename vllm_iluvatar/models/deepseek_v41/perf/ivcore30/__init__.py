@@ -7,7 +7,7 @@ def cq_decoder_layer(vllm_config):
     from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
     if not is_ivcore30():
-        raise ValueError("VLLM_ILU_DSV41_PERF=1 requires an ivcore30 GPU")
+        raise ValueError("V4.1 CQ performance mode requires an ivcore30 GPU")
     model = vllm_config.model_config
     if model.supports_multimodal_inputs:
         raise ValueError(

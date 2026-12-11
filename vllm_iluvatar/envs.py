@@ -155,10 +155,6 @@ def _bool_reader(
     return read
 
 
-DSV41_PERF_150_ENV = "ILUVATAR_DSV41_PERF_150"
-dsv41_perf_150_enabled = _bool_reader(DSV41_PERF_150_ENV, "0")
-
-
 def _bool_reader_names(
     *names: str,
     default: str | None | Callable[[], str | None] = "0",
@@ -869,6 +865,12 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
 _dsv41_perf_requested = _bool_reader("VLLM_ILU_DSV41_PERF", "0")
 
 
+def _dsv41_perf_enabled() -> bool:
+    from vllm_iluvatar.ilu_util import arch
+
+    return bool(_dsv41_perf_requested()) and (arch.is_ivcore30() or arch.is_ivcore11())
+
+
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_LINEAR_FP8": _bool_reader("VLLM_ILU_LINEAR_FP8", "0"),
     "VLLM_ILU_LINEAR_FP8_GEMM_MIN_M": _int_reader(
@@ -1010,7 +1012,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8": _bool_reader(
         "VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8", "0"
     ),
-    "VLLM_ILU_DSV41_PERF": lambda: _dsv41_perf_requested() and is_ivcore30(),
+    "VLLM_ILU_DSV41_PERF": _dsv41_perf_enabled,
     "VLLM_ILU_DSV41_ONLINE_EPLB": _bool_reader("VLLM_ILU_DSV41_ONLINE_EPLB", "1"),
     "VLLM_ILU_DS41_WOA_INPUT_MODE": _str_reader(
         "VLLM_ILU_DS41_WOA_INPUT_MODE", "reader_int8"
@@ -1282,6 +1284,54 @@ _ILU_GUARD_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", "0"
     ),
 }
+
+# Scoped DeepSeek V4.1 ivcore11 env vars (feature sub-switches, P21 runtime
+# knobs, and opt-in diagnostic/attestation paths).  Kept out of global
+# vllm.envs.environment_variables so default compile_factors() is unchanged
+# when VLLM_ILU_DSV41_PERF=0 and runtime/diag knobs never bust torch.compile
+# caches; target roles opt compile-affecting sub-switches in via
+# register_compile_factor().  Listed here so IluPlatform.validate_environ
+# accepts them without warning or failing.
+_ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "VLLM_ILU_DS41_ROUTER_SPLITK",
+        "VLLM_ILU_DSV41_DECODE_MOE_44",
+        "VLLM_ILU_DSV41_DECODE_MOE_44_ATTEST_DIR",
+        "VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_DIR",
+        "VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_MAX_STEPS",
+        "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
+        "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
+        "VLLM_ILU_DSV41_DECODE_ATTN_ATTEST_DIR",
+        "VLLM_ILU_DSV41_DECODE_MHC_OPT",
+        "VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR",
+        "VLLM_ILU_DSV41_PREFILL_MOE_OPT",
+        "VLLM_ILU_DSV41_PREFILL_ATTN_OPT",
+        "VLLM_ILU_DSV41_PREFILL_INDEXER_OPT",
+        "VLLM_ILU_DSV41_PREFILL_ATTEST_DIR",
+        "VLLM_ILU_DSV41_MOE_COMPACT_REDUCE",
+        "VLLM_ILU_DSV41_DECODE_KVMEM_CAL",
+        "VLLM_ILU_DSV41_DECODE_STUB_VISION",
+        "VLLM_ILU_DSV41_P21_HEADROOM_MIB",
+        "VLLM_ILU_DSV41_P21_MIN_KV_MIB",
+        "VLLM_ILU_DSV41_P21_FIRST_FREE_MIB",
+        "VLLM_ILU_DSV41_P21_WARMED_FREE_MIB",
+        "VLLM_ILU_DSV41_P21_WAIT_MS",
+        "VLLM_ILU_DSV41_P21_EARLY_VETO",
+        "VLLM_ILU_DSV41_P21_CACHE_RECLAIM",
+        "VLLM_ILU_DSV41_P21_RECLAIM_COOLDOWN",
+        "VLLM_ILU_DSV41_P21_PRODUCER_FULL_L20",
+        "VLLM_ILU_DSV41_P21_STEP_KV_ONLY",
+        "VLLM_ILU_DSV41_P21_DEBUG_GO_JSON",
+        "VLLM_ILU_DSV41_P21_SHARED_DEADLINE",
+        "VLLM_ILU_DSV41_P21_PER_ENDPOINT_RECEIVER",
+        "VLLM_ILU_DSV41_P21_ENDPOINT_COOLDOWN_MS",
+        "VLLM_ILU_DSV41_P21_WAIT_WINDOW_SIZE",
+        "VLLM_ILU_DSV41_P21_ALLOW_RUN_UUID_ROTATION",
+        "VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS",
+        "VLLM_ILU_DSV41_P21_ENDPOINT_IDLE_SEC",
+        "VLLM_ILU_DSV41_P21_UNAVAILABLE_MAX",
+    }
+)
 
 
 # After apply(), attribute access goes through vllm.envs so community

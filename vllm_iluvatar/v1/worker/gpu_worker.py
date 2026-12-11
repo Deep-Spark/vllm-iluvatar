@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
-from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     idle_dummy_batch_scope,
     was_idle_dummy_short_circuited,
@@ -314,10 +314,12 @@ class IluWorker(Worker):
     def _load_model_with_ilu_config(self, *args, **kwargs):
         import vllm.envs as envs
 
-        if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
-            self.vllm_config.model_config
+        if (
+            getattr(envs, "VLLM_ILU_DSV41_PERF", False)
+            and is_ivcore30()
+            and is_ilu_dsv41_model_config(self.vllm_config.model_config)
         ):
-            from vllm_iluvatar.models.deepseek_v41.perf_300.online_eplb import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.online_eplb import (
                 CQWorkerState,
             )
 
@@ -427,7 +429,7 @@ class IluWorker(Worker):
             from vllm.config import set_current_vllm_config
             from vllm.v1.worker.workspace import use_workspace_lane
 
-            from vllm_iluvatar.models.deepseek_v41.perf_300.dspark import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark import (
                 refresh_draft_sampling,
             )
 

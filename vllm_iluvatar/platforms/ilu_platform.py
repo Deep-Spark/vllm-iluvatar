@@ -536,6 +536,20 @@ def _make_iluvatar_platform():
                     "ILU: %s has no vision tower; set language_model_only=True",
                     archs,
                 )
+            from vllm_iluvatar.distributed.kv_transfer import (
+                is_kv_consumer_mm_encoder_on_prefill_only,
+            )
+
+            if (
+                mm_config is not None
+                and not mm_config.skip_mm_profiling
+                and is_kv_consumer_mm_encoder_on_prefill_only(vllm_config)
+            ):
+                mm_config.skip_mm_profiling = True
+                logger.info(
+                    "ILU: kv_consumer with mm_encoder_on_prefill_only=True; "
+                    "set skip_mm_profiling=True"
+                )
 
         @classmethod
         def get_attn_backend_cls(

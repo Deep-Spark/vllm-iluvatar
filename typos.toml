@@ -38,3 +38,7 @@ agrs = "agrs"
 
 # Iluvatar Streaming Matrix Engine (SME) / ``sl_sme_load_*`` ISA mnemonic.
 sme = "sme"
+# CUDA / PyTorch device property ``shared_memory_per_block_optin`` and NVIDIA
+# ``cudaDevAttrMaxSharedMemoryPerBlockOptin``; ``optin`` is not a typo of
+# ``option``.
+optin = "optin"

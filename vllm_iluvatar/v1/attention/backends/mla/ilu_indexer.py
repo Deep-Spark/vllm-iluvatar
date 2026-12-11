@@ -186,7 +186,15 @@ class IluDeepseekV32IndexerBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
     ) -> list[int | MultipleOf]:
-        return [1 if current_platform.is_rocm() else 64]
+        # 64 default (1 on ROCm); 128 only when model index_kpool>=4.
+        from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+            sparse_mla_supported_kernel_block_sizes,
+        )
+
+        base = 1 if current_platform.is_rocm() else 64
+        return sparse_mla_supported_kernel_block_sizes(
+            base=base, kv_cache_spec=kv_cache_spec
+        )
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:

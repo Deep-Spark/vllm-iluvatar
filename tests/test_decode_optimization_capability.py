@@ -260,9 +260,9 @@ class PreparationSelectionTest(unittest.TestCase):
                 "attn_metadata": SimpleNamespace(
                     block_size=32 if reason == "block" else 64
                 ),
-                "kv_cache": SimpleNamespace(
-                    numel=lambda reason=reason: 0 if reason == "cache" else 128
-                ),
+                # Forward binds ``kv_bound = attn_kv.numel() > 0`` before this
+                # predicate; AST eval needs the same name.
+                "kv_bound": reason != "cache",
                 "torch": SimpleNamespace(
                     bfloat16="bf16",
                     cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),
@@ -309,7 +309,7 @@ class PreparationSelectionTest(unittest.TestCase):
                 num_decode_tokens=1,
                 slot_mapping=SimpleNamespace(numel=lambda: 2),
             ),
-            "kv_cache": SimpleNamespace(numel=lambda: 40960),
+            "kv_bound": True,
             "torch": SimpleNamespace(
                 bfloat16="bf16",
                 cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),

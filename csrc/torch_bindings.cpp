@@ -10,6 +10,7 @@
 #include <torch/library.h>
 
 #include "build_info.h"
+#include "community/cuda_utils.h"
 #include "community/ops.h"
 #include "core/registration.h"
 #include "plugin/ops.h"
@@ -83,6 +84,16 @@ TORCH_LIBRARY_FRAGMENT_EXPAND(_C_cache_ops, ops) {
       "bool is_src_access_order_any=False) -> ()");
 }
 
+// Community vLLM registers these under _C_cuda_utils (cudaDeviceGetAttribute).
+// CoreX often leaves that namespace empty; FRAGMENT merges identical schemas if
+// a CoreX/vLLM build already defined them (does not use TORCH_LIBRARY, which
+// would conflict on a second def).
+TORCH_LIBRARY_FRAGMENT_EXPAND(_C_cuda_utils, ops) {
+  ops.def("get_device_attribute(int attribute, int device_id) -> int");
+  ops.def(
+      "get_max_shared_memory_per_block_device_attribute(int device_id) -> int");
+}
+
 TORCH_LIBRARY_IMPL_EXPAND(_C, CUDA, ops) {
   ops.impl("rms_norm", &vllm_iluvatar::rms_norm);
   ops.impl("rotary_embedding", &vllm_iluvatar::rotary_embedding);
@@ -111,6 +122,13 @@ TORCH_LIBRARY_IMPL_EXPAND(_C, CPU, ops) {
 
 TORCH_LIBRARY_IMPL_EXPAND(_C_cache_ops, CPU, ops) {
   ops.impl("swap_blocks_batch", &vllm_iluvatar::swap_blocks_batch);
+}
+
+// Host-only queries (same dispatch key as upstream).
+TORCH_LIBRARY_IMPL_EXPAND(_C_cuda_utils, CompositeExplicitAutograd, ops) {
+  ops.impl("get_device_attribute", &vllm_iluvatar::get_device_attribute);
+  ops.impl("get_max_shared_memory_per_block_device_attribute",
+           &vllm_iluvatar::get_max_shared_memory_per_block_device_attribute);
 }
 
 TORCH_LIBRARY_IMPL_EXPAND(_C, Meta, ops) {

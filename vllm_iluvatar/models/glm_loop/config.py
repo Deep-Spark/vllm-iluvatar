@@ -126,7 +126,8 @@ class GlmLoopTextConfig(PreTrainedConfig):
             ]
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         self.head_dim = self.qk_rope_head_dim
-        self.layer_types = ["indexed_attention"] * self.num_hidden_layers
+        if self.layer_types is None:
+            self.layer_types = ["indexed_attention"] * self.num_hidden_layers
         super().__post_init__(**kwargs)
 
     def validate_layer_type(self):

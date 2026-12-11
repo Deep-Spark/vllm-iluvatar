@@ -203,3 +203,53 @@ def test_fused_router_gate_topk_gpu_parity(monkeypatch):
 
     assert torch.equal(ti.long(), ref_ids)
     assert torch.allclose(tw, ref_w, atol=2e-3, rtol=2e-3)
+
+
+def test_fused_router_rejects_hash_indices_table(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+    router = object.__new__(FusedTopKBiasRouter)
+    router.scoring_func = "sigmoid"
+    router.top_k = 8
+    router._hash_indices_table = torch.zeros((4,), dtype=torch.int32)
+
+    runner = object.__new__(IluMoERunner)
+    runner.gate = SimpleNamespace(
+        weight=torch.zeros((16, 64), dtype=torch.bfloat16), bias=None
+    )
+    runner._fse_fuse_gate = False
+    runner.routed_experts = SimpleNamespace(custom_routing_function=None)
+    runner.router = router
+
+    x = torch.zeros((2, 64), dtype=torch.bfloat16)
+    assert runner._try_fused_router_gate_topk(x, topk_indices_dtype=torch.int32) is None
+
+
+def test_deferred_shared_add_rejects_zero_expert_router():
+    from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+        ZeroExpertRouter,
+    )
+
+    runner = object.__new__(IluMoERunner)
+    runner._ilu_defer_shared_add = True
+    runner._ilu_deferred_shared_output = None
+    runner.routed_output_transform = None
+    runner._is_unquantized_fused_moe_method = lambda: False
+    runner.router = object.__new__(ZeroExpertRouter)
+    runner.moe_config = SimpleNamespace(
+        in_dtype=torch.bfloat16,
+        tp_size=1,
+        dp_size=16,
+        ep_size=16,
+        moe_parallel_config=SimpleNamespace(use_ep=True),
+    )
+
+    shared = torch.ones((2, 8), dtype=torch.bfloat16)
+    routed = torch.zeros((2, 8), dtype=torch.bfloat16)
+    out_shared, out_routed = runner._maybe_apply_routed_scale_to_output(shared, routed)
+    assert out_shared is shared
+    assert out_routed is routed
+    assert runner._ilu_deferred_shared_output is None

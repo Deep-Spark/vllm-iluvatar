@@ -496,13 +496,25 @@ def _should_use_fused_fp8_mqa_topk(topk_tokens: int, tile_prefill_scores: bool) 
 
 
 def _fp8_mqa_supports_skip_exterior() -> bool:
-    """True when installed ixformer accepts empty int32[0] previous_extent sentinel."""
+    """True when installed ixformer accepts empty int32[0] previous_extent sentinel.
+
+    Fails closed (returns ``False``) when the op is absent or capability
+    metadata/docstrings are unavailable (e.g. ``python -OO`` with older ixformer),
+    so callers safely fall back to ``previous_extent=None`` instead of triggering
+    a runtime ``TORCH_CHECK`` failure.
+    """
+    explicit = getattr(ixfops, "FP8_INDEXER_SUPPORTS_SKIP_EXTERIOR", None)
+    if explicit is not None:
+        return bool(explicit)
     fn = getattr(ixfops, "dsa_indexer_mqa_logits_with_kvcache_fp8", None)
     if fn is None:
-        return True
+        return False
+    fn_flag = getattr(fn, "_supports_skip_exterior", None)
+    if fn_flag is not None:
+        return bool(fn_flag)
     doc = getattr(fn, "__doc__", None)
     if not doc:
-        return True
+        return False
     return "skip-exterior" in doc
 
 
@@ -541,11 +553,12 @@ def _indexer_logits_and_topk(
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
-    When ``VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK=1`` is explicitly opted in and
-    the fp8 KV cache has no candidate-block stage, scoring and top-k go through
-    the fused ``indexer_mqa_topk_fp8`` entry. It is disabled by default because
-    the fused SMEM kernel is non-deterministic on BF16 ties and regresses decode
-    latency vs the two-step ``ixformer_native`` path.
+    Under default ``VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK="auto"``, models with
+    ``topk_tokens <= 512`` (e.g. DeepSeek-V4.1) or tiled prefill keep the fused
+    ``indexer_mqa_topk_fp8`` entry when no candidate-block stage is active, while
+    large-topk models (e.g. GLM-5.4 ``topk=2048``) use the faster, deterministic
+    two-step ``ixformer_native`` path. Explicit ``1`` / ``0`` overrides force
+    the fused path on or off.
     Supported FP8 shapes apply the candidate mask during scoring. Other
     shapes apply it before top-k in a separate step.
     """

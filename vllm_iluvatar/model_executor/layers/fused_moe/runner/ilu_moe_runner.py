@@ -712,7 +712,7 @@ class IluMoERunner(MoERunner):
             getattr(router, "eplb_state", None) is not None
             or getattr(router, "capture_fn", None) is not None
             or getattr(router, "num_fused_shared_experts", 0) != 0
-            or getattr(router, "hash_indices_table", None) is not None
+            or getattr(router, "_hash_indices_table", None) is not None
             or getattr(router, "bias_vl", None) is not None
         ):
             return None
@@ -1102,8 +1102,7 @@ class IluMoERunner(MoERunner):
                 or self.moe_config.ep_size == self.moe_config.dp_size
             )
             and not self._has_routed_output_transform()
-            and not getattr(self.moe_config, "zero_expert_num", 0)
-            and not getattr(self, "zero_expert_num", 0)
+            and not isinstance(getattr(self, "router", None), ZeroExpertRouter)
             and shared_output.shape == fused_output.shape
             and shared_output.dtype == fused_output.dtype
             and shared_output.is_contiguous()

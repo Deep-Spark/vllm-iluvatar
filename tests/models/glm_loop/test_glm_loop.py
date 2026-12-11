@@ -228,10 +228,78 @@ def test_dual_bank_math(dtype, atol):
     _metric(f"dual bank {dtype}", actual, torch.stack(expected), atol)
 
 
+def _build_tiny_glm_loop_config() -> dict:
+    from vllm_iluvatar.models.glm_loop.config import (
+        GlmLoopTextConfig,
+        GlmLoopVisionConfig,
+    )
+
+    text = GlmLoopTextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=16,
+        vocab_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        q_lora_rank=16,
+        kv_lora_rank=12,
+        qk_rope_head_dim=8,
+        qk_nope_head_dim=4,
+        v_head_dim=4,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        mlp_layer_types=["dense", "sparse", "sparse", "sparse"],
+        index_n_heads=2,
+        index_head_dim=16,
+        index_topk=3,
+        indexer_types=["full", "full", "shared", "full"],
+        loop_prelude_layers=1,
+        loop_layers=2,
+        loop_cycles=2,
+        loop_coda_layers=1,
+        loop_swa_window=2,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "mrope_section": [1, 2, 1],
+        },
+        max_position_embeddings=128,
+        pad_token_id=0,
+    )
+    vision = GlmLoopVisionConfig(
+        depth=2,
+        hidden_size=32,
+        num_heads=4,
+        intermediate_size=48,
+        patch_size=2,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        out_hidden_size=32,
+        projection_intermediate_size=48,
+        image_size=8,
+    )
+    cfg = GlmLoopConfig(
+        text_config=text,
+        vision_config=vision,
+        image_token_id=50,
+        video_token_id=51,
+        image_start_token_id=52,
+        image_end_token_id=53,
+        video_start_token_id=54,
+        video_end_token_id=55,
+        vocab_size=64,
+    )
+    data = cfg.to_dict()
+    data["architectures"] = ["GlmLoopForConditionalGeneration"]
+    return data
+
+
 @pytest.fixture
-def tiny_engine_config(tmp_path, hf_reference, registration):
-    config = dict(hf_reference["config"])
-    config["architectures"] = ["GlmLoopForConditionalGeneration"]
+def tiny_engine_config(tmp_path, registration):
+    config = _build_tiny_glm_loop_config()
     (tmp_path / "config.json").write_text(json.dumps(config))
     model = ModelConfig(
         model=str(tmp_path),

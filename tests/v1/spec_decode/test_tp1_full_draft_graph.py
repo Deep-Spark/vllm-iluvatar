@@ -211,16 +211,19 @@ def test_ilu_platform_uniform_decode_capture_sizes_large_max_num_seqs(monkeypatc
     monkeypatch.setattr(
         CudaPlatformBase, "check_and_update_config", classmethod(lambda cls, cfg: None)
     )
+    default_128 = [1, 2, 4] + list(range(8, 129, 8))
     cfg = SimpleNamespace(
         speculative_config=None,
         use_v2_model_runner=True,
         model_config=None,
         cache_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto"),
         uniform_decode_query_len=6,
         scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
         compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64, 128],
+            cudagraph_capture_sizes=list(default_128),
             max_cudagraph_capture_size=128,
+            pass_config=SimpleNamespace(enable_sp=False),
         ),
     )
     IluPlatform.check_and_update_config(cfg)
@@ -230,16 +233,19 @@ def test_ilu_platform_uniform_decode_capture_sizes_large_max_num_seqs(monkeypatc
     assert cfg.compilation_config.max_cudagraph_capture_size == 128
 
     # Explicit smaller cap must not be raised.
+    default_32 = [1, 2, 4, 8, 16, 24, 32]
     cfg_capped = SimpleNamespace(
         speculative_config=None,
         use_v2_model_runner=True,
         model_config=None,
         cache_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto"),
         uniform_decode_query_len=6,
         scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
         compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
+            cudagraph_capture_sizes=list(default_32),
             max_cudagraph_capture_size=32,
+            pass_config=SimpleNamespace(enable_sp=False),
         ),
     )
     IluPlatform.check_and_update_config(cfg_capped)
@@ -249,6 +255,94 @@ def test_ilu_platform_uniform_decode_capture_sizes_large_max_num_seqs(monkeypatc
         n * 6 in cfg_capped.compilation_config.cudagraph_capture_sizes
         for n in range(1, 6)
     )
+
+    # Sequence parallelism (TP=4, enable_sp=True): injected sizes must remain TP-divisible.
+    sp_default = [s for s in default_128 if s % 4 == 0]
+    cfg_sp = SimpleNamespace(
+        speculative_config=None,
+        use_v2_model_runner=True,
+        model_config=None,
+        cache_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=4, worker_cls="auto"),
+        uniform_decode_query_len=6,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=list(sp_default),
+            max_cudagraph_capture_size=128,
+            pass_config=SimpleNamespace(enable_sp=True),
+        ),
+    )
+    IluPlatform.check_and_update_config(cfg_sp)
+    assert all(s % 4 == 0 for s in cfg_sp.compilation_config.cudagraph_capture_sizes)
+    assert 12 in cfg_sp.compilation_config.cudagraph_capture_sizes
+    assert 6 not in cfg_sp.compilation_config.cudagraph_capture_sizes
+
+    # Explicit user sparse capture list must not be overwritten.
+    cfg_sparse = SimpleNamespace(
+        speculative_config=None,
+        use_v2_model_runner=True,
+        model_config=None,
+        cache_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto"),
+        uniform_decode_query_len=6,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[4, 8, 16, 32, 64],
+            max_cudagraph_capture_size=64,
+            pass_config=SimpleNamespace(enable_sp=False),
+        ),
+    )
+    IluPlatform.check_and_update_config(cfg_sparse)
+    assert cfg_sparse.compilation_config.cudagraph_capture_sizes == [4, 8, 16, 32, 64]
+
+    # max_cudagraph_capture_size == 0 must not expand.
+    cfg_zero = SimpleNamespace(
+        speculative_config=None,
+        use_v2_model_runner=True,
+        model_config=None,
+        cache_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto"),
+        uniform_decode_query_len=6,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1],
+            max_cudagraph_capture_size=0,
+            pass_config=SimpleNamespace(enable_sp=False),
+        ),
+    )
+    IluPlatform.check_and_update_config(cfg_zero)
+    assert cfg_zero.compilation_config.cudagraph_capture_sizes == [1]
+
+    # VLLM_ILU_FP8_MOE_NATIVE clamps capture sizes to 3D graphable limit upfront.
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1")
+    cfg_native = SimpleNamespace(
+        speculative_config=None,
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(
+            architectures=["GlmLoopForConditionalGeneration"],
+            hf_text_config=SimpleNamespace(n_routed_experts=256),
+            hf_config=None,
+            quantization="fp8",
+            tokenizer_mode="auto",
+        ),
+        cache_config=None,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=16,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            worker_cls="auto",
+        ),
+        uniform_decode_query_len=6,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=list(default_128),
+            max_cudagraph_capture_size=128,
+            pass_config=SimpleNamespace(enable_sp=False),
+        ),
+    )
+    IluPlatform.check_and_update_config(cfg_native)
+    assert max(cfg_native.compilation_config.cudagraph_capture_sizes) == 64
+    assert cfg_native.compilation_config.max_cudagraph_capture_size == 64
 
 
 def test_spec_decode_and_mtp_env_knobs_registered(monkeypatch):
@@ -264,3 +358,34 @@ def test_spec_decode_and_mtp_env_knobs_registered(monkeypatch):
         assert getattr(ilu_envs, key) is True
         monkeypatch.setenv(key, "0")
         assert getattr(ilu_envs, key) is False
+
+
+def test_dcp_max_local_len_interleaved_exact():
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import _dcp_max_local_len
+
+    # L=10000, dcp=4, cp_interleave=64 -> group=256, 39*64 + min(16, 64) = 2512 (> cdiv 2500).
+    assert _dcp_max_local_len(10000, 4, 64) == 2512
+    assert _dcp_max_local_len(10000, 4, 1) == 2500
+    assert _dcp_max_local_len(10000, 1, 64) == 10000
+
+
+def test_tp1_full_draft_graph_ivcore11_and_missing_fused_attr(monkeypatch):
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import speculator
+
+    monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: False)
+    s = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto")
+        )
+    )
+    assert speculator._use_tp1_full_draft_graph(s) is False
+
+    # Missing use_fused_multi_step_decode must not raise AttributeError.
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
+    called = []
+    wrapped_capture = speculator.make_capture(
+        lambda self, *a, **k: called.append("orig")
+    )
+    wrapped_capture(s)
+    assert called == ["orig"]

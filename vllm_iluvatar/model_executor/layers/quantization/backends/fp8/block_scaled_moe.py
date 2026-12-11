@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.utils import replace_parameter
-from vllm.triton_utils import tl, triton
 
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
     _act_ue8m0_enabled,
@@ -28,177 +29,201 @@ logger = init_logger(__name__)
 # ixmm path. Covers all decode / CUDA-graph batch sizes while keeping long
 # prefills (e.g. 4K-16K tokens) on the exact per-expert dynamic path.
 _BATCHED_GRAPH_MAX_TOKENS = 256
-# Bound dense [E_local, T, H] 3D workspace (covers E_local=16, T<=256 -> 4096).
-_BATCHED_GRAPH_MAX_EXPERT_TOKENS = 4096
+# Bound dense [E_local, T, H] 3D workspace (~450 MiB worst case for GLM-5.4):
+# supports E_local=16 up to T=256 (4096) and E_local=256 up to T=64 (16384).
+_BATCHED_GRAPH_MAX_EXPERT_TOKENS = 16384
 
 
-@triton.jit
-def _moe_route_pack_meta_kernel(
-    topk_ids_ptr,
-    topk_ids_stride_t,
-    expert_map_ptr,
-    num_global_experts,
-    slot_tok_ptr,
-    tok_slot_ptr,
-    T,
-    M_slot,
-    TOP_K: tl.constexpr,
-    HAS_MAP: tl.constexpr,
-):
-    """Build deterministic per-expert token slots on GPU with zero D2H sync."""
-    e = tl.program_id(0)
-    cnt = 0
-    for t in range(T):
-        for k in range(TOP_K):
-            gid = tl.load(topk_ids_ptr + t * topk_ids_stride_t + k).to(tl.int32)
-            if HAS_MAP:
-                valid_gid = (gid >= 0) & (gid < num_global_experts)
-                loc = tl.load(expert_map_ptr + gid, mask=valid_gid, other=-1).to(
-                    tl.int32
-                )
-            else:
-                loc = gid
-            if loc == e and cnt < M_slot:
-                em = e * M_slot + cnt
-                tl.store(slot_tok_ptr + em, t)
-                tl.store(tok_slot_ptr + t * TOP_K + k, em)
-                cnt += 1
-    for m in range(cnt, M_slot):
-        tl.store(slot_tok_ptr + e * M_slot + m, -1)
+def max_batched_graph_tokens(num_local_experts: int) -> int:
+    """Maximum token batch size supported by the zero-sync 3D CUDA-graphable path."""
+    return min(
+        _BATCHED_GRAPH_MAX_TOKENS,
+        _BATCHED_GRAPH_MAX_EXPERT_TOKENS // max(int(num_local_experts), 1),
+    )
 
 
-@triton.jit
-def _moe_gather_fp8_3d_kernel(
-    x_fp8_ptr,
-    x_fp8_stride_t,
-    x_s_ptr,
-    x_s_stride_g,
-    slot_tok_ptr,
-    a_fp8_ptr,
-    a_s_ptr,
-    M_slot,
-    G,
-    K,
-    BLOCK: tl.constexpr,
-):
-    """Gather quantized [T, K] FP8 activations into [E, M_slot, K] & [E, G, M_slot]."""
-    em = tl.program_id(0)
-    g = tl.program_id(1)
-    e = em // M_slot
-    m = em % M_slot
-    t = tl.load(slot_tok_ptr + em).to(tl.int32)
-    cols = tl.arange(0, BLOCK)
-    dst_q = a_fp8_ptr + em.to(tl.int64) * K + g.to(tl.int64) * BLOCK + cols
-    dst_s = a_s_ptr + (e.to(tl.int64) * G + g.to(tl.int64)) * M_slot + m
-    if t >= 0:
-        q = tl.load(
-            x_fp8_ptr + t.to(tl.int64) * x_fp8_stride_t + g.to(tl.int64) * BLOCK + cols
-        )
-        s = tl.load(x_s_ptr + g.to(tl.int64) * x_s_stride_g + t)
+@functools.lru_cache(maxsize=1)
+def _get_triton_kernels():
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _moe_route_pack_meta_kernel(
+        topk_ids_ptr,
+        topk_ids_stride_t,
+        expert_map_ptr,
+        num_global_experts,
+        slot_tok_ptr,
+        tok_slot_ptr,
+        T,
+        M_slot,
+        TOP_K: tl.constexpr,
+        HAS_MAP: tl.constexpr,
+    ):
+        """Build deterministic per-expert token slots on GPU with zero D2H sync."""
+        e = tl.program_id(0)
+        cnt = 0
+        for t in range(T):
+            for k in range(TOP_K):
+                gid = tl.load(topk_ids_ptr + t * topk_ids_stride_t + k).to(tl.int32)
+                if HAS_MAP:
+                    valid_gid = (gid >= 0) & (gid < num_global_experts)
+                    loc = tl.load(expert_map_ptr + gid, mask=valid_gid, other=-1).to(
+                        tl.int32
+                    )
+                else:
+                    loc = gid
+                if loc == e and cnt < M_slot:
+                    em = e * M_slot + cnt
+                    tl.store(slot_tok_ptr + em, t)
+                    tl.store(tok_slot_ptr + t * TOP_K + k, em)
+                    cnt += 1
+        for m in range(cnt, M_slot):
+            tl.store(slot_tok_ptr + e * M_slot + m, -1)
+
+    @triton.jit
+    def _moe_gather_fp8_3d_kernel(
+        x_fp8_ptr,
+        x_fp8_stride_t,
+        x_s_ptr,
+        x_s_stride_g,
+        slot_tok_ptr,
+        a_fp8_ptr,
+        a_s_ptr,
+        M_slot,
+        G,
+        K,
+        BLOCK: tl.constexpr,
+    ):
+        """Gather quantized [T, K] FP8 activations into [E, M_slot, K] & [E, G, M_slot]."""
+        em = tl.program_id(0)
+        g = tl.program_id(1)
+        e = em // M_slot
+        m = em % M_slot
+        t = tl.load(slot_tok_ptr + em).to(tl.int32)
+        cols = tl.arange(0, BLOCK)
+        dst_q = a_fp8_ptr + em.to(tl.int64) * K + g.to(tl.int64) * BLOCK + cols
+        dst_s = a_s_ptr + (e.to(tl.int64) * G + g.to(tl.int64)) * M_slot + m
+        if t >= 0:
+            q = tl.load(
+                x_fp8_ptr
+                + t.to(tl.int64) * x_fp8_stride_t
+                + g.to(tl.int64) * BLOCK
+                + cols
+            )
+            s = tl.load(x_s_ptr + g.to(tl.int64) * x_s_stride_g + t)
+            tl.store(dst_q, q)
+            tl.store(dst_s, s)
+        else:
+            z = tl.zeros((BLOCK,), dtype=a_fp8_ptr.dtype.element_ty)
+            tl.store(dst_q, z)
+            tl.store(dst_s, 1.0)
+
+    @triton.jit
+    def _moe_swiglu_quant_1x128_3d_kernel(
+        h13_ptr,
+        slot_tok_ptr,
+        act_fp8_ptr,
+        act_s_ptr,
+        M_slot,
+        G2,
+        INTER,
+        HAS_CLAMP: tl.constexpr,
+        CLAMP_LIM: tl.constexpr,
+        USE_UE8M0: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Fused FP32 SwiGLU + 1x128 FP8 quant on [E, M_slot, 2*INTER] -> [E, M_slot, INTER]."""
+        em = tl.program_id(0)
+        g = tl.program_id(1)
+        e = em // M_slot
+        m = em % M_slot
+        t = tl.load(slot_tok_ptr + em).to(tl.int32)
+        cols = tl.arange(0, BLOCK)
+        dst_q = act_fp8_ptr + em.to(tl.int64) * INTER + g.to(tl.int64) * BLOCK + cols
+        dst_s = act_s_ptr + (e.to(tl.int64) * G2 + g.to(tl.int64)) * M_slot + m
+        if t < 0:
+            z = tl.zeros((BLOCK,), dtype=act_fp8_ptr.dtype.element_ty)
+            tl.store(dst_q, z)
+            tl.store(dst_s, 1.0)
+            return
+
+        row_base = em.to(tl.int64) * (2 * INTER) + g.to(tl.int64) * BLOCK
+        gate = tl.load(h13_ptr + row_base + cols).to(tl.float32)
+        up = tl.load(h13_ptr + row_base + INTER + cols).to(tl.float32)
+        gate_act = gate * tl.sigmoid(gate)
+        if HAS_CLAMP:
+            gate_act = tl.minimum(gate_act, CLAMP_LIM)
+            up = tl.clamp(up, -CLAMP_LIM, CLAMP_LIM)
+        # Match BF16 intermediate before FP8 quant for exact parity with reference path.
+        val = (gate_act * up).to(tl.bfloat16).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(val)), 1e-10)
+        scale_raw = amax * (1.0 / 448.0)
+        s = tl.math.exp2(tl.ceil(tl.log2(scale_raw))) if USE_UE8M0 else scale_raw
+        q = tl.clamp(val / s, -448.0, 448.0).to(act_fp8_ptr.dtype.element_ty)
         tl.store(dst_q, q)
         tl.store(dst_s, s)
-    else:
-        z = tl.zeros((BLOCK,), dtype=a_fp8_ptr.dtype.element_ty)
-        tl.store(dst_q, z)
-        tl.store(dst_s, 1.0)
 
-
-@triton.jit
-def _moe_swiglu_quant_1x128_3d_kernel(
-    h13_ptr,
-    slot_tok_ptr,
-    act_fp8_ptr,
-    act_s_ptr,
-    M_slot,
-    G2,
-    INTER,
-    HAS_CLAMP: tl.constexpr,
-    CLAMP_LIM: tl.constexpr,
-    USE_UE8M0: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Fused FP32 SwiGLU + 1x128 FP8 quant on [E, M_slot, 2*INTER] -> [E, M_slot, INTER]."""
-    em = tl.program_id(0)
-    g = tl.program_id(1)
-    e = em // M_slot
-    m = em % M_slot
-    t = tl.load(slot_tok_ptr + em).to(tl.int32)
-    cols = tl.arange(0, BLOCK)
-    dst_q = act_fp8_ptr + em.to(tl.int64) * INTER + g.to(tl.int64) * BLOCK + cols
-    dst_s = act_s_ptr + (e.to(tl.int64) * G2 + g.to(tl.int64)) * M_slot + m
-    if t < 0:
-        z = tl.zeros((BLOCK,), dtype=act_fp8_ptr.dtype.element_ty)
-        tl.store(dst_q, z)
-        tl.store(dst_s, 1.0)
-        return
-
-    row_base = em.to(tl.int64) * (2 * INTER) + g.to(tl.int64) * BLOCK
-    gate = tl.load(h13_ptr + row_base + cols).to(tl.float32)
-    up = tl.load(h13_ptr + row_base + INTER + cols).to(tl.float32)
-    if HAS_CLAMP:
-        gate = tl.minimum(gate, CLAMP_LIM)
-        up = tl.clamp(up, -CLAMP_LIM, CLAMP_LIM)
-    # Match BF16 intermediate before FP8 quant for exact parity with reference path.
-    val = (gate * tl.sigmoid(gate) * up).to(tl.bfloat16).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(val)), 1e-10)
-    scale_raw = amax * (1.0 / 448.0)
-    s = tl.math.exp2(tl.ceil(tl.log2(scale_raw))) if USE_UE8M0 else scale_raw
-    q = tl.clamp(val / s, -448.0, 448.0).to(act_fp8_ptr.dtype.element_ty)
-    tl.store(dst_q, q)
-    tl.store(dst_s, s)
-
-
-@triton.jit
-def _moe_weighted_combine_kernel(
-    h2_ptr,
-    tok_slot_ptr,
-    topk_w_ptr,
-    topk_w_stride_t,
-    shared_ptr,
-    shared_stride_t,
-    out_ptr,
-    out_stride_t,
-    H,
-    output_scale,
-    TOP_K: tl.constexpr,
-    HAS_SHARED: tl.constexpr,
-    OUT_FP32: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-):
-    """Deterministic FP32 weighted combine over local routed slots + optional shared expert."""
-    t = tl.program_id(0)
-    pid_d = tl.program_id(1)
-    d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    d_mask = d_offs < H
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    for k in range(TOP_K):
-        s_idx = tl.load(tok_slot_ptr + t * TOP_K + k).to(tl.int32)
-        if s_idx >= 0:
-            w = tl.load(topk_w_ptr + t * topk_w_stride_t + k).to(tl.float32)
-            v = tl.load(
-                h2_ptr + s_idx.to(tl.int64) * H + d_offs, mask=d_mask, other=0.0
+    @triton.jit
+    def _moe_weighted_combine_kernel(
+        h2_ptr,
+        tok_slot_ptr,
+        topk_w_ptr,
+        topk_w_stride_t,
+        shared_ptr,
+        shared_stride_t,
+        out_ptr,
+        out_stride_t,
+        H,
+        output_scale,
+        TOP_K: tl.constexpr,
+        HAS_SHARED: tl.constexpr,
+        OUT_FP32: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Deterministic FP32 weighted combine over local routed slots + optional shared expert."""
+        t = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        d_offs = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_mask = d_offs < H
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for k in range(TOP_K):
+            s_idx = tl.load(tok_slot_ptr + t * TOP_K + k).to(tl.int32)
+            if s_idx >= 0:
+                w = tl.load(topk_w_ptr + t * topk_w_stride_t + k).to(tl.float32)
+                v = tl.load(
+                    h2_ptr + s_idx.to(tl.int64) * H + d_offs, mask=d_mask, other=0.0
+                ).to(tl.float32)
+                acc += v * w
+        if output_scale != 1.0:
+            acc *= output_scale
+        if HAS_SHARED:
+            sh = tl.load(
+                shared_ptr + t.to(tl.int64) * shared_stride_t + d_offs,
+                mask=d_mask,
+                other=0.0,
             ).to(tl.float32)
-            acc += v * w
-    if output_scale != 1.0:
-        acc *= output_scale
-    if HAS_SHARED:
-        sh = tl.load(
-            shared_ptr + t.to(tl.int64) * shared_stride_t + d_offs,
-            mask=d_mask,
-            other=0.0,
-        ).to(tl.float32)
+            if OUT_FP32:
+                acc = acc + sh
+            else:
+                acc = acc.to(tl.bfloat16).to(tl.float32) + sh.to(tl.bfloat16).to(
+                    tl.float32
+                )
         if OUT_FP32:
-            acc = acc + sh
+            tl.store(out_ptr + t.to(tl.int64) * out_stride_t + d_offs, acc, mask=d_mask)
         else:
-            acc = acc.to(tl.bfloat16).to(tl.float32) + sh.to(tl.bfloat16).to(tl.float32)
-    if OUT_FP32:
-        tl.store(out_ptr + t.to(tl.int64) * out_stride_t + d_offs, acc, mask=d_mask)
-    else:
-        tl.store(
-            out_ptr + t.to(tl.int64) * out_stride_t + d_offs,
-            acc.to(out_ptr.dtype.element_ty),
-            mask=d_mask,
-        )
+            tl.store(
+                out_ptr + t.to(tl.int64) * out_stride_t + d_offs,
+                acc.to(out_ptr.dtype.element_ty),
+                mask=d_mask,
+            )
+
+    return (
+        triton,
+        _moe_route_pack_meta_kernel,
+        _moe_gather_fp8_3d_kernel,
+        _moe_swiglu_quant_1x128_3d_kernel,
+        _moe_weighted_combine_kernel,
+    )
 
 
 class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
@@ -227,9 +252,10 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
             raise NotImplementedError(
                 "IluFp8BlockScaledMoEMethod requires gated act-and-mul activation"
             )
-        activation = getattr(layer, "activation", None) or getattr(
-            layer.moe_config, "activation", "silu"
-        )
+        activation = getattr(layer, "activation", None)
+        if activation is None:
+            activation = getattr(layer.moe_config, "activation", "silu")
+        activation = getattr(activation, "value", activation)
         if activation not in ("silu", "swiglustep"):
             raise NotImplementedError(
                 "IluFp8BlockScaledMoEMethod supports only silu/swiglustep, "
@@ -314,6 +340,14 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
     ) -> torch.Tensor:
         """Zero-sync, CUDA-graphable 3D batched block-FP8 MoE path (T <= 256)."""
         import ixformer.inference.functions as ixfops
+
+        (
+            triton,
+            _moe_route_pack_meta_kernel,
+            _moe_gather_fp8_3d_kernel,
+            _moe_swiglu_quant_1x128_3d_kernel,
+            _moe_weighted_combine_kernel,
+        ) = _get_triton_kernels()
 
         num_tokens, hidden_size = int(x.shape[0]), int(x.shape[1])
         out_dtype = x.dtype
@@ -485,10 +519,10 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         apply_weight_on_input = bool(
             getattr(layer, "apply_router_weight_on_input", False)
         )
+        graph_max_tokens = max_batched_graph_tokens(num_local_experts)
         if (
             x.is_cuda
-            and num_tokens <= _BATCHED_GRAPH_MAX_TOKENS
-            and num_local_experts * num_tokens <= _BATCHED_GRAPH_MAX_EXPERT_TOKENS
+            and num_tokens <= graph_max_tokens
             and not apply_weight_on_input
             and x.dtype == torch.bfloat16
         ):
@@ -499,8 +533,7 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
             raise RuntimeError(
                 "IluFp8BlockScaledMoEMethod dynamic fallback cannot run inside CUDA graph "
                 f"capture (num_tokens={num_tokens}, num_local_experts={num_local_experts}; "
-                f"3D graphable limit: T <= {_BATCHED_GRAPH_MAX_TOKENS} and "
-                f"E_local * T <= {_BATCHED_GRAPH_MAX_EXPERT_TOKENS}). "
+                f"3D graphable limit: T <= {graph_max_tokens}). "
                 "Lower max_cudagraph_capture_size or use eager mode."
             )
 
@@ -510,18 +543,23 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         gid = topk_ids.long()
         if layer.expert_map is not None:
             num_global = int(layer.expert_map.shape[0])
-            valid_gid = (gid >= 0) & (gid < num_global)
-            safe_gid = gid.clamp(0, max(num_global - 1, 0))
-            local_ids = torch.where(
-                valid_gid,
-                layer.expert_map[safe_gid].long(),
-                torch.full_like(gid, -1),
-            )
+            if num_global == 0:
+                local_ids = torch.full_like(gid, -1)
+            else:
+                valid_gid = (gid >= 0) & (gid < num_global)
+                safe_gid = gid.clamp(0, num_global - 1)
+                local_ids = torch.where(
+                    valid_gid,
+                    layer.expert_map[safe_gid].long(),
+                    torch.full_like(gid, -1),
+                )
         else:
             local_ids = gid
 
         flat_e = local_ids.reshape(-1)
-        valid_pos = torch.nonzero(flat_e >= 0, as_tuple=False).squeeze(-1)
+        valid_pos = torch.nonzero(
+            (flat_e >= 0) & (flat_e < num_local_experts), as_tuple=False
+        ).squeeze(-1)
 
         acc = torch.zeros(
             (num_tokens, hidden_size), dtype=torch.float32, device=x.device
@@ -551,13 +589,13 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                     x_e, w13[e], w13_s[e], out_dtype=out_dtype
                 )
                 gate, up = h13.chunk(2, dim=-1)
-                gate_f = gate.float()
+                gate_act = F.silu(gate.float())
                 up_f = up.float()
                 if clamp_limit is not None:
                     lim = float(clamp_limit)
-                    gate_f = gate_f.clamp(max=lim)
+                    gate_act = gate_act.clamp(max=lim)
                     up_f = up_f.clamp(min=-lim, max=lim)
-                act = (F.silu(gate_f) * up_f).to(out_dtype)
+                act = (gate_act * up_f).to(out_dtype)
                 h2_val = fp8_block_scaled_linear(
                     act, w2[e], w2_s[e], out_dtype=out_dtype
                 ).float()

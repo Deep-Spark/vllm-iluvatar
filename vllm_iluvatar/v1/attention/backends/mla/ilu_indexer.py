@@ -461,6 +461,20 @@ def _prefill_context_lower_bound(
 
 
 # TODO (zyongye) optimize this, this is now vibe coded
+def _dcp_max_local_len(
+    length: int,
+    dcp_world_size: int,
+    cp_interleave: int = 1,
+) -> int:
+    """Exact maximum (Rank 0) local context length under interleaved DCP."""
+    if dcp_world_size <= 1:
+        return length
+    if cp_interleave <= 1:
+        return cdiv(length, dcp_world_size)
+    group = dcp_world_size * cp_interleave
+    return (length // group) * cp_interleave + min(length % group, cp_interleave)
+
+
 def _dcp_local_lengths(
     lengths: torch.Tensor,
     dcp_world_size: int,
@@ -735,11 +749,18 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             raise NotImplementedError(
                 "Iluvatar PCP/DCP requires an uncompressed indexer cache"
             )
-        _model_type = getattr(
-            getattr(self.vllm_config.model_config, "hf_config", None),
-            "model_type",
-            None,
-        )
+        _model_types = {
+            getattr(
+                getattr(self.vllm_config.model_config, "hf_config", None),
+                "model_type",
+                None,
+            ),
+            getattr(
+                getattr(self.vllm_config.model_config, "hf_text_config", None),
+                "model_type",
+                None,
+            ),
+        }
         self._fused_glm5next_decode_metadata = (
             self.device.type == "cuda"
             and getattr(torch, "corex_arch", None) == "ivcore30"
@@ -747,11 +768,11 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and self.pcp_world_size == 1
             and (
                 (
-                    _model_type in ("glm5_next", "glm5_next_text", "glm5next")
+                    bool(_model_types & {"glm5_next", "glm5_next_text", "glm5next"})
                     and self.compress_ratio == 4
                 )
                 or (
-                    _model_type in ("glm_loop", "glm_loop_text", "glm_loop_mtp")
+                    bool(_model_types & {"glm_loop", "glm_loop_text", "glm_loop_mtp"})
                     and self.compress_ratio == 1
                     and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META
                 )
@@ -763,9 +784,10 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and self.dcp_world_size == 1
             and self.pcp_world_size == 1
         )
-        self.max_decode_context_len = cdiv(
+        self.max_decode_context_len = _dcp_max_local_len(
             get_max_decode_context_len(self.vllm_config, self.compress_ratio),
             self.dcp_world_size,
+            self.cp_kv_cache_interleave_size,
         )
 
         # Pre-allocate compressed slot_mapping buffer for CUDA graph address
@@ -1586,9 +1608,12 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             chunk_budget_seq_lens_cpu = compressed_seq_lens_cpu[num_decodes:]
             if self.dcp_world_size > 1:
-                chunk_budget_seq_lens_cpu = (
-                    chunk_budget_seq_lens_cpu + self.dcp_world_size - 1
-                ) // self.dcp_world_size
+                chunk_budget_seq_lens_cpu = _dcp_local_lengths(
+                    chunk_budget_seq_lens_cpu,
+                    self.dcp_world_size,
+                    0,
+                    self.cp_kv_cache_interleave_size,
+                )
             chunk_specs = split_indexer_prefill_chunks(
                 chunk_budget_seq_lens_cpu,
                 prefill_query_lens_cpu,
@@ -1755,7 +1780,11 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if self.compress_ratio > 1:
                 max_context_len = max_context_len // self.compress_ratio
             if self.dcp_world_size > 1:
-                max_context_len = cdiv(max_context_len, self.dcp_world_size)
+                max_context_len = _dcp_max_local_len(
+                    max_context_len,
+                    self.dcp_world_size,
+                    self.cp_kv_cache_interleave_size,
+                )
             attn_metadata.decode.max_context_len = max_context_len
             attn_metadata.decode.max_kv_len = max_context_len
         return attn_metadata

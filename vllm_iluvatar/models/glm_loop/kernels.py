@@ -121,9 +121,9 @@ def _glm_interleaved_rope_kernel(
     HALF_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    t = tl.program_id(0)
-    h = tl.program_id(1)
-    offs = tl.arange(0, BLOCK_D)
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     mask = offs < HALF_DIM
     cs_base = cos_sin_ptr + t * cs_stride_t
     c = tl.load(cs_base + offs, mask=mask, other=0.0).to(tl.float32)
@@ -199,19 +199,22 @@ def _neutralize_empty_rows_fast_kernel(
     has_empty = tl.max(tl.where(m & (ls <= 0), 1, 0), axis=0)
     if has_empty == 0:
         return
-    offs = tl.arange(0, BLOCK_D)
+    offs = tl.arange(0, BLOCK_D).to(tl.int64)
     dmask = offs < D
     z = tl.zeros((BLOCK_D,), dtype=out_ptr.dtype.element_ty)
     for dt in range(BLOCK_T):
         t = t0 + dt
         if t < T:  # noqa: SIM102 (Triton does not short-circuit and)
-            if tl.load(lengths_ptr + t) <= 0:
+            t64 = t.to(tl.int64)
+            if tl.load(lengths_ptr + t64) <= 0:
                 for h in range(H):
+                    h64 = tl.full((), h, tl.int64)
                     tl.store(
-                        lse_ptr + h * lse_stride_h + t * lse_stride_t, -float("inf")
+                        lse_ptr + h64 * lse_stride_h + t64 * lse_stride_t,
+                        -float("inf"),
                     )
                     tl.store(
-                        out_ptr + t * out_stride_t + h * out_stride_h + offs,
+                        out_ptr + t64 * out_stride_t + h64 * out_stride_h + offs,
                         z,
                         mask=dmask,
                     )
@@ -317,14 +320,15 @@ def _merge_rows_2d_kernel(
     d_offs = tl.arange(0, BLOCK_D)[None, :]
     dm = d_offs < D
     mask = rm[:, None] & dm
+    d_offs64 = d_offs.to(tl.int64)
     if IS_CONTIG:
-        oa_offs = rs[:, None] * D + d_offs
+        oa_offs = rs.to(tl.int64)[:, None] * D + d_offs64
         ob_offs = oa_offs
     else:
-        ts = rs // H
-        hs = rs - ts * H
-        oa_offs = ts[:, None] * oa_stride_t + hs[:, None] * oa_stride_h + d_offs
-        ob_offs = ts[:, None] * ob_stride_t + hs[:, None] * ob_stride_h + d_offs
+        ts = (rs // H).to(tl.int64)
+        hs = (rs - (rs // H) * H).to(tl.int64)
+        oa_offs = ts[:, None] * oa_stride_t + hs[:, None] * oa_stride_h + d_offs64
+        ob_offs = ts[:, None] * ob_stride_t + hs[:, None] * ob_stride_h + d_offs64
     va = tl.load(oa_ptr + oa_offs, mask=mask, other=0.0).to(tl.float32)
     vb = tl.load(ob_ptr + ob_offs, mask=mask, other=0.0).to(tl.float32)
     merged = tl.where(wa == 0.0, 0.0, va * wa) + tl.where(wb == 0.0, 0.0, vb * wb)
@@ -484,12 +488,13 @@ def _scale_rows_2d_kernel(
     d_offs = tl.arange(0, BLOCK_D)[None, :]
     dm = d_offs < D
     mask = rm[:, None] & dm
+    d_offs64 = d_offs.to(tl.int64)
     if IS_CONTIG:
-        offs = rs[:, None] * D + d_offs
+        offs = rs.to(tl.int64)[:, None] * D + d_offs64
     else:
-        ts = rs // H
-        hs = rs - ts * H
-        offs = ts[:, None] * out_stride_t + hs[:, None] * out_stride_h + d_offs
+        ts = (rs // H).to(tl.int64)
+        hs = (rs - (rs // H) * H).to(tl.int64)
+        offs = ts[:, None] * out_stride_t + hs[:, None] * out_stride_h + d_offs64
     val = tl.load(out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     scaled = tl.where(f == 0.0, 0.0, val * f)
     tl.store(out_ptr + offs, scaled.to(out_ptr.dtype.element_ty), mask=mask)
@@ -575,7 +580,7 @@ def _enter_region_fused_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     beta = tl.load(beta_ptr + t * b_stride_t).to(tl.float32) if HAS_CYC else 0.0
 
     # Pass 1: combine & accumulate sum of squares (only when norm is requested).

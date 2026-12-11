@@ -155,7 +155,7 @@ def make_hf_config_override(
                 }
             )
             if getattr(hf_config, "quantization_config", None) is not None:
-                text.quantization_config = hf_config.quantization_config
+                text.quantization_config = deepcopy(hf_config.quantization_config)
             return text
         # Official BF16 keeps model_type qwen4_moe / qwen4_moe_text. The
         # community override only rewrites qwen4_exp*, so alias those names

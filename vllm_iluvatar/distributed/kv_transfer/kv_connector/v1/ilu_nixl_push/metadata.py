@@ -160,6 +160,7 @@ class ReqMeta(NixlReqMeta):
 
 @dataclass
 class IluNixlPushHandshakePayload(NixlHandshakePayload):
+    agent_metadata_bytes: bytes | tuple[int, bytes]
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"
 

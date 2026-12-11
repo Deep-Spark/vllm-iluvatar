@@ -45,6 +45,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.dsv41
     is_dsv41_config,
     prefix_replay_alignment_for_specs,
 )
+from vllm_iluvatar.models.glm5next.state_layout import decode_state_metadata
 from vllm_iluvatar.v1.worker.prefill_state.configuration import (
     config_pipeline_bounds,
 )
@@ -412,7 +413,10 @@ class NixlConnectorScheduler:
                     "handshake metadata."
                 )
             nixl_meta: NixlAgentMetadata = decoder.decode(
-                rank_metadata.agent_metadata_bytes
+                decode_state_metadata(
+                    getattr(self, "vllm_config", None),
+                    rank_metadata.agent_metadata_bytes,
+                )
             )
             # Our workers register scheduler blocks, so a kernel block lives
             # inside a registered block and block ids travel unmodified.

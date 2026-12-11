@@ -11,6 +11,8 @@ from typing import Any
 import msgspec
 import numpy as np
 
+from vllm_iluvatar.models.glm5next.state_layout import StateLayout
+
 
 @dataclass(frozen=True)
 class RegionPairing:
@@ -54,6 +56,7 @@ class SemanticTransferRegion:
     block_tokens: int = 0
     num_blocks: int = 0
     identity_groups: dict[str, list[int]] | None = None
+    state_layouts: dict[str, StateLayout] | None = None
 
 
 def encode_block_ids_rle(

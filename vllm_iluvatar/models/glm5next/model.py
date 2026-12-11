@@ -897,6 +897,12 @@ class IluGlm5NextForCausalLM(Glm5NextForCausalLM, SupportsEagle3):
     packed_modules_mapping = _GLM5_PACKED_MODULES_MAPPING
     supports_replayssm = True
 
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        from .pd_state import mamba_state_shape_from_config
+
+        return mamba_state_shape_from_config(vllm_config)
+
     def get_model_state_cls(self):
         if getattr(self, "_recoverssm_resources", None) is not None:
             from vllm_iluvatar.v1.worker.gpu.model_states.glm5next import (
@@ -982,6 +988,10 @@ class IluGlm5NextForConditionalGeneration(
 ):
     packed_modules_mapping = _GLM5_PACKED_MODULES_MAPPING
     supports_replayssm = True
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        return IluGlm5NextForCausalLM.get_mamba_state_shape_from_config(vllm_config)
 
     def get_model_state_cls(self):
         if getattr(self, "_recoverssm_resources", None) is not None:

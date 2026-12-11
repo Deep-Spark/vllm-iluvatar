@@ -115,6 +115,7 @@ class IluMooncakeStoreScheduler:
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
+        self._pending_worker_resets: set[str] = set()
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -144,12 +145,20 @@ class IluMooncakeStoreScheduler:
             return 0, False
 
         align = self._hit_alignment
-        max_total_tokens = request.num_tokens
+        keyed_tokens = len(request.block_hashes) * self._hash_block_size
+        if keyed_tokens <= num_computed_tokens:
+            self.client.discard(request.request_id)
+            return 0, False
+        max_total_tokens = min(
+            request.num_tokens,
+            keyed_tokens + self._hash_block_size - 1,
+        )
         if max_num_new_tokens is not None:
             max_total_tokens = min(
                 max_total_tokens, num_computed_tokens + max_num_new_tokens + 1
             )
         if max_total_tokens < align:
+            self.client.discard(request.request_id)
             return 0, False
 
         lookup_result = self.client.lookup(
@@ -267,6 +276,7 @@ class IluMooncakeStoreScheduler:
             load_spec=load_spec,
             skip_save=skip_save,
             block_hashes=block_hashes,
+            hash_block_size=self._hash_block_size,
         )
         if req_meta is not None:
             meta.add_request(req_meta)
@@ -297,9 +307,16 @@ class IluMooncakeStoreScheduler:
                 request_tracker.reset()
             self._unfinished_requests.pop(req_id, None)
 
+        worker_resets = self._pending_worker_resets
+        if worker_resets:
+            self._pending_worker_resets = set()
+            meta_preempted_ids = preempted_ids | worker_resets
+        else:
+            meta_preempted_ids = preempted_ids
+
         meta = MooncakeStoreConnectorMetadata(
             self._unfinished_request_ids,
-            preempted_ids,
+            meta_preempted_ids,
         )
 
         # 1. Newly scheduled (or MRV2 resumed) requests
@@ -385,7 +402,16 @@ class IluMooncakeStoreScheduler:
                     num_computed_token = cached_reqs.num_computed_tokens[i]
                     prefill_end = request_tracker.prefill_end_tokens
                     is_decode = num_computed_token >= prefill_end
-                    if is_decode and not self.save_decode_cache:
+                    has_unsaved_prompt = (
+                        not skip_prefill_save
+                        and request_tracker.num_saved_tokens
+                        < prefill_end // self._block_size * self._block_size
+                    )
+                    if (
+                        is_decode
+                        and not self.save_decode_cache
+                        and not has_unsaved_prompt
+                    ):
                         continue
 
                     num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
@@ -404,7 +430,11 @@ class IluMooncakeStoreScheduler:
                         request_tracker.token_ids.extend(new_token_ids)
                     if new_block_ids:
                         request_tracker.update(new_block_ids)
-                    if is_consumer and not is_decode and not self.consumer_is_to_put:
+                    if (
+                        is_consumer
+                        and (not is_decode or not self.save_decode_cache)
+                        and not self.consumer_is_to_put
+                    ):
                         continue
 
                     req_meta = ReqMeta.from_request_tracker(
@@ -413,6 +443,12 @@ class IluMooncakeStoreScheduler:
                         load_spec=None,
                         skip_save=False,
                         block_hashes=unfinished_req.block_hashes,
+                        hash_block_size=self._hash_block_size,
+                        max_tokens_to_save=(
+                            prefill_end
+                            if (is_decode and not self.save_decode_cache)
+                            else None
+                        ),
                     )
                     if req_meta is not None:
                         meta.add_request(req_meta)
@@ -528,7 +564,8 @@ class IluMooncakeStoreScheduler:
                 "Partial-tail offloads for one request must share a boundary"
             )
         boundary_tokens = next(iter(boundaries))
-        if boundary_tokens > tracker.prefill_end_tokens:
+        keyed_tokens = len(request.block_hashes) * self._hash_block_size
+        if boundary_tokens > min(tracker.prefill_end_tokens, keyed_tokens):
             return False
 
         pinned_block_ids: list[int] = []
@@ -577,8 +614,10 @@ class IluMooncakeStoreScheduler:
             if tracker is None or req_tuple is None:
                 continue
             accepted: list[tuple[int, int, int]] = []
+            keyed_tokens = len(req_tuple[0].block_hashes) * self._hash_block_size
+            max_boundary = min(tracker.prefill_end_tokens, keyed_tokens)
             for group_id, block_id, boundary_tokens in entries:
-                if boundary_tokens > tracker.prefill_end_tokens:
+                if boundary_tokens > max_boundary:
                     continue
                 if block_id == NULL_BLOCK_ID:
                     continue
@@ -666,6 +705,33 @@ class IluMooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+
+    def release_streaming_turn(self, req_id: str, valid: int = 0) -> None:
+        """Reset per-turn scheduler/worker state on streaming readmission.
+
+        A streaming turn can replace the right neighbour of the last previously
+        keyed page and frees the session's local blocks without going through
+        finished/preempted lists. Already-running async saves keep their GPU
+        blocks pinned in ``BlockPool`` via ``_pinned_saves`` until workers
+        finish reading them, while ``_pending_worker_resets`` clears worker-side
+        tracking (cancelling unstarted queued Turn-1 saves and resetting
+        ``_saved_offset``) before the next turn saves.
+        """
+        del valid
+        if self.client is not None:
+            self.client.discard(req_id)
+        self.load_specs.pop(req_id, None)
+        self._request_trackers.pop(req_id, None)
+        self._unfinished_requests.pop(req_id, None)
+        stale_tail = self._finished_partial_tail_metas.pop(req_id, None)
+        if stale_tail is not None and stale_tail.store_job_id is not None:
+            pinned = self._pinned_saves.pop(stale_tail.store_job_id, None)
+            if pinned is not None and self._gpu_block_pool is not None:
+                block_ids, _ = pinned
+                self._gpu_block_pool.free_blocks(
+                    self._gpu_block_pool.blocks[bid] for bid in reversed(block_ids)
+                )
+        self._pending_worker_resets.add(req_id)
 
     def has_pending_push_work(self) -> bool:
         return bool(self._pinned_saves)

@@ -760,7 +760,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
         token_ids_start = req_meta.token_ids_start
         try:
             lcm_block_size = self.coord.lcm_block_size
-            token_len = req_meta.token_len_chunk // lcm_block_size * lcm_block_size
+            keyed_tokens = len(req_meta.block_hashes) * self.coord.hash_block_size
+            token_len = (
+                min(req_meta.token_len_chunk, keyed_tokens)
+                // lcm_block_size
+                * lcm_block_size
+            )
             block_ids_per_group = req_meta.block_ids
 
             if not self.is_live_store_job(req_meta):

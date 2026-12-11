@@ -130,6 +130,8 @@ def _sparse_mla_stub(*, num_heads: int, use_fp8: bool, prefix: str):
     mla.head_size = 576
     mla.use_fp8_attn = use_fp8
     mla.kv_cache_dtype = "fp8" if use_fp8 else "bfloat16"
+    mla.is_index_group_leader = False
+    mla.hisparse_cache = None
     mla._fp8_q_heads = (
         attn_mod._GLM_DSA_FP8_Q_HEADS
         if num_heads > 32
@@ -483,7 +485,11 @@ def test_tp1_kv_fusion_forward_and_graph(monkeypatch, cuda_device):
     mla._v_up_proj = lambda x: x[..., :256]
     mla._sparse_mla_kernel_fp8 = lambda q, *a: q
     metadata = SimpleNamespace(
-        num_actual_tokens=tokens, slot_mapping=slots, block_size=4, pcp_world_size=1
+        num_actual_tokens=tokens,
+        num_decode_tokens=0,
+        slot_mapping=slots,
+        block_size=4,
+        pcp_world_size=1,
     )
     monkeypatch.setattr(
         attn_mod,

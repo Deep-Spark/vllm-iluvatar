@@ -31,25 +31,38 @@ import math
 from typing import ClassVar
 
 import torch
+from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
+from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    IluHiSparseMixin,
+    hisparse_attend_segments,
+)
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluFlashMLASparseBackend,
     IluFlashMLASparseImpl,
     IluFlashMLASparseMetadata,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    GLM_DSA_FP8_ROW_BYTES as _HYV4_DSA_FP8_ROW_BYTES,
+)
+from vllm_iluvatar.v1.attention.backends.mla.index_group import (
+    hisparse_register_layout,
+    refuse_hisparse_with_pcp,
 )
 
 from .topk_index_cache import HYV4TopkIndexCache
 
 logger = init_logger(__name__)
 
-_HYV4_DSA_FP8_ROW_BYTES = 640
 _HYV4_DSA_FP8_E4M3_MAX = 448.0
 
 
@@ -70,7 +83,7 @@ def _supports_ixf_mla_remap_valid_counts() -> bool:
         return False
 
 
-class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
+class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
     """Iluvatar sparse MLA that forwards HY V4's per-head learnable sink."""
 
     # ``IluFlashMLASparseImpl.__init__`` does not chain to
@@ -89,7 +102,8 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         # ``MLAAttention`` passes the sink through the impl kwargs as ``sinks``;
         # pop it so the base ``**mla_args`` stays exactly what it expects. The
         # top-k cache and the "this layer shares another layer's indices" flag
-        # ride the same channel.
+        # ride the same channel. Index-group registration is HYV4-owned (not
+        # the shared IluFlashMLASparseImpl base).
         sinks = kwargs.pop("sinks", None)
         self.use_fp8_attn = bool(kwargs.pop("hyv4_use_fp8_attn", False))
         self._fp8_kv_scale_frozen = bool(kwargs.pop("hyv4_fp8_kv_scale_frozen", False))
@@ -98,6 +112,7 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
             "topk_index_cache", None
         )
         self._reuses_topk_indices: bool = bool(kwargs.pop("reuses_topk_indices", False))
+        index_group_builder = kwargs.pop("index_group_builder", None)
         super().__init__(*args, **kwargs)
         # Resolved eagerly (the base leaves ``dcp_world_size`` on a -1 sentinel
         # it only fills in during forward) because the community layer reads both
@@ -135,6 +150,27 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
                     f"after padding ({expected_sink_heads}), got {sinks.numel()}."
                 )
         self.attn_sink = sinks
+        vllm_config = get_current_vllm_config()
+        refuse_hisparse_with_pcp(vllm_config, model_label="HYV4")
+        # Register into the shared index group so MLAAttention can attach
+        # per-layer hisparse_cache handles. Must finish inside this ctor
+        # (before MLAAttention reads impl.index_group). Fail closed: do not
+        # invent a per-layer builder. Packed fp8 rows are physical uint8[640]
+        # (facade MLAAttention still reports head_size=576 / auto).
+        row_head_size, row_kv_dtype = hisparse_register_layout(
+            use_fp8_packed=self.use_fp8_attn,
+            head_size=self.head_size,
+            kv_cache_dtype=self.kv_cache_dtype,
+        )
+        self.init_hisparse_index_group(
+            vllm_config=vllm_config,
+            index_group_builder=index_group_builder,
+            topk_indices_buffer=self.topk_indices_buffer,
+            is_index_producing_layer=self._indexer is not None,
+            head_size=row_head_size,
+            kv_cache_dtype=row_kv_dtype,
+            strict_shared_builder=True,
+        )
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         # HYV4MLAAttentionLayer uses the community MLA forward, which owns
@@ -379,6 +415,10 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         layer,
         kv_cache_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.hisparse_read_enabled():
+            return self._forward_mqa_hisparse(
+                q, kv_c_and_k_pe_cache, attn_metadata, layer, kv_cache_scale
+            ), None
         if not self.use_fp8_attn:
             return super().forward_mqa(
                 q, kv_c_and_k_pe_cache, attn_metadata, layer, kv_cache_scale
@@ -401,6 +441,119 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
             layer._k_scale,
         )
         return output, None
+
+    def _hisparse_prefill(
+        self,
+        *,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q_nope: torch.Tensor | None,
+        q_pe: torch.Tensor | None,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        layer,
+        topk_indices: torch.Tensor,
+        num_decode: int,
+    ) -> torch.Tensor:
+        """Prefill read: all-resident fast path or host staging gather."""
+        prefill_topk = topk_indices[num_decode:]
+        kv, physical_topk, topk_length = self._hisparse_prefill_kv_topk(
+            attn_metadata,
+            topk_offset=num_decode,
+            num_tokens=prefill_topk.shape[0],
+            num_decode_tokens=attn_metadata.num_decode_tokens,
+            host_kv=kv_c_and_k_pe_cache,
+            logical_topk=prefill_topk,
+        )
+        if self.use_fp8_attn:
+            assert q_nope is not None and q_pe is not None
+            return self._fp8_flash_mla_kernel(
+                q_nope[num_decode:],
+                q_pe[num_decode:],
+                kv,
+                physical_topk,
+                topk_length,
+                layer._k_scale,
+            )
+        assert not isinstance(q, tuple)
+        return self._bf16_flash_mla_kernel(
+            q[num_decode:], kv, physical_topk, topk_length
+        )
+
+    def _forward_mqa_hisparse(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        layer,
+        kv_cache_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """HiSparse read: decode → decode; prefill → prefill (fast path inside)."""
+        assert isinstance(self.index_group, HiSparseMLAIndexGroup)
+        assert self.topk_indices_buffer is not None
+        if self.use_fp8_attn:
+            if not isinstance(q, tuple):
+                raise ValueError(
+                    "HYV4 FP8 sparse MLA requires separate NoPE and RoPE Q"
+                )
+            q_nope, q_pe = q
+            num_tokens = q_nope.shape[0]
+        else:
+            # Reuse workspace buffer (same as IluFlashMLASparseImpl.forward_mqa);
+            # avoid allocating a fresh concat every step (Perf-3).
+            if isinstance(q, tuple):
+                ql_nope, q_pe = q
+                q = self.q_concat_buffer[: ql_nope.shape[0]]
+                ops.concat_mla_q(ql_nope, q_pe, q)
+            num_tokens = q.shape[0]
+            q_nope = q_pe = None
+
+        topk_indices = self.topk_indices_buffer[:num_tokens]
+        parts: list[torch.Tensor] = []
+        for start, end, mode in hisparse_attend_segments(
+            num_tokens, attn_metadata.num_decode_tokens, hisparse=True
+        ):
+            if mode == "decode":
+                hot_kv, decode_topk, decode_len = self._hisparse_decode_kv_topk(
+                    attn_metadata, topk_offset=start, num_tokens=end - start
+                )
+                if self.use_fp8_attn:
+                    assert q_nope is not None and q_pe is not None
+                    parts.append(
+                        self._fp8_flash_mla_kernel(
+                            q_nope[start:end],
+                            q_pe[start:end],
+                            hot_kv,
+                            decode_topk,
+                            decode_len,
+                            layer._k_scale,
+                        )
+                    )
+                else:
+                    parts.append(
+                        self._bf16_flash_mla_kernel(
+                            q[start:end], hot_kv, decode_topk, decode_len
+                        )
+                    )
+            else:
+                parts.append(
+                    self._hisparse_prefill(
+                        q=q,
+                        q_nope=q_nope,
+                        q_pe=q_pe,
+                        kv_c_and_k_pe_cache=kv_c_and_k_pe_cache,
+                        attn_metadata=attn_metadata,
+                        layer=layer,
+                        topk_indices=topk_indices,
+                        num_decode=start,
+                    )
+                )
+
+        if not parts:
+            if self.use_fp8_attn:
+                assert q_nope is not None
+                return q_nope.new_empty((0, self.num_heads, 512))
+            return q.new_empty((0, q.shape[1], 512))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
 class HYV4FlashMLASparseBackend(IluFlashMLASparseBackend):

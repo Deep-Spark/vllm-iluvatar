@@ -63,6 +63,9 @@ from vllm.sequence import IntermediateTensors
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
 )
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    make_hisparse_index_group_builder,
+)
 
 logger = init_logger(__name__)
 
@@ -100,6 +103,9 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
+        index_group_builder = make_hisparse_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
         # The ilu self-contained decoder layer (MLA + DSA indexer + MoE). Passing
         # the layer prefix (ending in the numeric MTP layer index) keeps
         # ``int(prefix.split('.')[-1])`` == the MTP layer id (>= num_hidden_layers).
@@ -107,6 +113,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             vllm_config=vllm_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
     def forward(

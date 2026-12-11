@@ -7,6 +7,8 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,10 +24,16 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 
+from vllm_iluvatar.models.glm5next.state_layout import (
+    decode_state_metadata,
+    is_glm5next_config,
+)
+
 from ..ilu_nixl_common.dsv41 import validate_wire_format_tags, wire_dsv41_layout
+from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
 from ..ilu_nixl_common.semantic_pairing import pp_layer_range
 from ..ilu_nixl_common.types import encode_push_reg_wire
-from .lifecycle import RemoteEngineSession, RemoteSessionState
+from .lifecycle import PEER_ROUTE_TABLES, RemoteEngineSession, RemoteSessionState
 from .metadata import (
     IluNixlPushAgentMetadata,
     IluNixlPushHandshakePayload,
@@ -48,6 +56,101 @@ class _HandshakeInstallTask:
     fetched_ranks: list[tuple[int, int, int, IluNixlPushAgentMetadata]]
     done_future: Future[dict[int, str]]
     generation: int = 0
+
+
+class _PeerInstall:
+    """Undo one single-writer install, including allocations made by its failing rank."""
+
+    # Tables touched by add_remote_agent before the rank map is published.
+    engine_tables = (
+        *PEER_ROUTE_TABLES,
+        "dst_xfer_side_handles",
+        "kv_caches_base_addr",
+        "dst_num_blocks",
+        "dst_region_num_blocks",
+        "dst_region_group_ids",
+        "dst_uses_region_group_mapping",
+        "dst_region_mem_types",
+        "tp_mappings",
+    )
+
+    def __init__(self, worker, engine_id):
+        self.worker = worker
+        self.engine_id = engine_id
+        self.before = {}
+        for name in self.engine_tables:
+            table = getattr(worker, name, {})
+            if engine_id in table:
+                entry = table[engine_id]
+                self.before[name] = (
+                    copy(entry) if isinstance(entry, (dict, set)) else entry
+                )
+        self.source_block_sizes = set(
+            getattr(worker, "src_xfer_handles_by_block_size", {})
+        )
+        self.source_splits = set(getattr(worker, "src_xfer_handles_by_tp_ratio", {}))
+        self.dram_block_sizes = set(
+            getattr(worker, "_dram_src_handles_by_block_size", {})
+        )
+        self.source_metadata_keys = {
+            name: set(getattr(worker, name, {}))
+            for name in (
+                "src_blocks_data_by_block_size",
+                "_desc_is_dram_by_block_size",
+                "_desc_pos_by_block_size",
+            )
+        }
+        self.installed_peers = set()
+        self.published_peers = {
+            peer for ranks in worker._remote_agents.values() for peer in ranks.values()
+        }
+        self.had_topology = False
+        topology = getattr(worker, "transfer_topo", None)
+        if topology is not None:
+            try:
+                topology.get_engine_info(engine_id)
+                self.had_topology = True
+            except KeyError:
+                pass
+
+    def rollback(self):
+        w = self.worker
+        engine_id = self.engine_id
+        with ExitStack() as cleanup:
+            # Run all dlist releases before removing peers, even when one release fails.
+            for peer in self.installed_peers - self.published_peers:
+                cleanup.callback(w.nixl_wrapper.remove_remote_agent, peer)
+            old_dst = set(self.before.get("dst_xfer_side_handles", {}).values())
+            for handle in (
+                getattr(w, "dst_xfer_side_handles", {}).get(engine_id, {}).values()
+            ):
+                if handle not in old_dst and handle is not None:
+                    cleanup.callback(w.nixl_wrapper.release_dlist_handle, handle)
+            # Local handles are shared across engines. This single writer can only
+            # remove keys created during its own install. A split may be half built.
+            splits = getattr(w, "src_xfer_handles_by_tp_ratio", {})
+            for key in splits.keys() - self.source_splits:
+                for handle in splits.pop(key):
+                    cleanup.callback(w.nixl_wrapper.release_dlist_handle, handle)
+            blocks = getattr(w, "src_xfer_handles_by_block_size", {})
+            for key in blocks.keys() - self.source_block_sizes:
+                cleanup.callback(w.nixl_wrapper.release_dlist_handle, blocks.pop(key))
+            dram = getattr(w, "_dram_src_handles_by_block_size", {})
+            for key in dram.keys() - self.dram_block_sizes:
+                cleanup.callback(w.nixl_wrapper.release_dlist_handle, dram.pop(key))
+            for name, previous_keys in self.source_metadata_keys.items():
+                table = getattr(w, name, {})
+                for key in table.keys() - previous_keys:
+                    del table[key]
+            for name in self.engine_tables:
+                table = getattr(w, name, None)
+                if table is not None:
+                    if name in self.before:
+                        table[engine_id] = self.before[name]
+                    else:
+                        table.pop(engine_id, None)
+            if not self.had_topology and getattr(w, "transfer_topo", None) is not None:
+                w.transfer_topo.unregister_remote_engine(engine_id)
 
 
 class HandshakeMixin:
@@ -372,7 +475,9 @@ class HandshakeMixin:
 
                     try:
                         metadata = metadata_decoder.decode(
-                            handshake_payload.agent_metadata_bytes
+                            decode_state_metadata(
+                                self.vllm_config, handshake_payload.agent_metadata_bytes
+                            )
                         )
                     except (msgspec.DecodeError, msgspec.ValidationError) as e:
                         raise RuntimeError(
@@ -438,31 +543,51 @@ class HandshakeMixin:
                         f"(generation={generation}); peer disconnected during handshake."
                     )
 
-        remote_rank_to_agent_name: dict[int, str] = {}
-        for (
-            remote_key,
-            remote_pp_rank,
-            remote_tp_rank,
-            metadata,
-        ) in fetched_ranks:
-            if notif_agents_only:
-                remote_agent_name = self._add_notif_only_remote_agent(
-                    metadata,
-                    remote_tp_size,
-                    getattr(metadata, "dcp_size", 1),
+        # Rank-local state layouts can differ even when the envelope agrees.
+        # Preflight the complete batch before any rank installs a native peer.
+        if (
+            is_glm5next_config(getattr(self, "vllm_config", None))
+            and not notif_agents_only
+            and not getattr(self, "_empty_producer_rank", False)
+        ):
+            expected_blocks = getattr(self, "dst_num_blocks", {}).get(engine_id)
+            for _, pp_rank, _, metadata in fetched_ranks:
+                expected_blocks = validate_remote_num_blocks(
+                    expected_blocks, metadata.num_blocks
                 )
-            else:
-                remote_agent_name = self.add_remote_agent(
-                    metadata,
-                    remote_tp_rank,
-                    remote_tp_size,
-                    remote_pp_rank,
-                    remote_pp_size,
-                )
-            remote_rank_to_agent_name[remote_key] = remote_agent_name
+                self._preflight_glm_peer_regions(metadata, pp_rank, remote_tp_size)
+
+        install = _PeerInstall(self, engine_id)
+        existing = self._remote_agents.get(engine_id, {})
+        remote_rank_to_agent_name = {}
+        try:
+            for remote_key, remote_pp_rank, remote_tp_rank, metadata in fetched_ranks:
+                if remote_key in existing:
+                    remote_rank_to_agent_name[remote_key] = existing[remote_key]
+                    continue
+                if notif_agents_only:
+                    name = self._add_notif_only_remote_agent(
+                        metadata,
+                        remote_tp_size,
+                        getattr(metadata, "dcp_size", 1),
+                    )
+                else:
+                    name = self.add_remote_agent(
+                        metadata,
+                        remote_tp_rank,
+                        remote_tp_size,
+                        remote_pp_rank,
+                        remote_pp_size,
+                        install.installed_peers.add,
+                    )
+                install.installed_peers.add(name)
+                remote_rank_to_agent_name[remote_key] = name
+        except Exception:
+            install.rollback()
+            raise
 
         with self._handshake_lock:
-            self._remote_agents[engine_id] = remote_rank_to_agent_name
+            self._remote_agents[engine_id] = {**existing, **remote_rank_to_agent_name}
             self._engine_last_active[engine_id] = time.perf_counter()
             self._track_remote_engine_replacement(
                 engine_id,

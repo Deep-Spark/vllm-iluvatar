@@ -27,6 +27,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
+
 from ..ilu_nixl_common.dsv41 import (
     resolve_indexer_kv_layout_name,
     resolve_main_kv_format_name,
@@ -204,7 +206,9 @@ class RegistrationMixin:
         assert self.compat_hash is not None
         self.xfer_handshake_metadata = IluNixlPushHandshakePayload(
             compatibility_hash=self.compat_hash,
-            agent_metadata_bytes=msgspec.msgpack.encode(agent_metadata),
+            agent_metadata_bytes=encode_state_metadata(
+                self.vllm_config, msgspec.msgpack.encode(agent_metadata)
+            ),
             main_kv_format=main_kv_fmt,
             indexer_kv_layout=idx_kv_layout,
         )

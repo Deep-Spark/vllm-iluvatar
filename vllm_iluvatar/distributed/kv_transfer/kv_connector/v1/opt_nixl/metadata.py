@@ -15,6 +15,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 
+from vllm_iluvatar.models.glm5next.state_layout import StateLayout
+
 logger = init_logger("vllm." + __name__)
 
 ReqId = str
@@ -141,6 +143,7 @@ class NixlAgentMetadata:
     tp_rank: int
     # Engine-wide setting, including ranks with no registered main KV views.
     main_kv_format: str = "none"
+    state_layouts: dict[str, StateLayout] | None = None
 
 
 @dataclass
@@ -158,7 +161,7 @@ class NixlHandshakePayload(KVConnectorHandshakeMetadata):
     """
 
     compatibility_hash: str
-    agent_metadata_bytes: bytes  # NixlAgentMetadata encoded
+    agent_metadata_bytes: bytes | tuple[int, bytes]  # NixlAgentMetadata encoded
     # Defaults preserve decoding of old, unquantized handshakes.
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"

@@ -58,6 +58,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
+    KpoolTailSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -69,6 +70,13 @@ from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.addrs import (
     require_proxy_zmq_path,
     resolve_scheduler_addr,
+)
+from vllm_iluvatar.models.glm5next.state_layout import (
+    StateLayout,
+    decode_state_metadata,
+    encode_state_metadata,
+    is_glm5next_config,
+    registered_layout,
 )
 from vllm_iluvatar.v1.worker.prefill_state.configuration import config_pipeline_bounds
 
@@ -415,6 +423,7 @@ class NixlConnectorWorker:
         self.layer_kernel_blocks_mapping = defaultdict(list[int])
         self.layer_block_tokens_mapping = defaultdict(list[int])
         self.layer_backend_mapping: dict[str, str] = {}
+        self.state_layouts: dict[str, StateLayout] = {}
         # Layers the model asked to leave unregistered (see skip_layers).
         self._skipped_layers: set[str] = set()
         # device kv caches
@@ -782,6 +791,7 @@ class NixlConnectorWorker:
         self.layer_kernel_blocks_mapping = defaultdict(list[int])
         self.layer_block_tokens_mapping = defaultdict(list[int])
         self.layer_backend_mapping: dict[str, str] = {}
+        self.state_layouts: dict[str, StateLayout] = {}
         self._skipped_layers = set()
 
     def _record_registered_kv_region(
@@ -847,7 +857,9 @@ class NixlConnectorWorker:
         """
 
         ((offset, payload),) = registration.payload_segments
-        if not self._has_mamba or isinstance(layer_spec, MLAAttentionSpec):
+        if not self._has_mamba or isinstance(
+            layer_spec, (MLAAttentionSpec, KpoolTailSpec)
+        ):
             return [(offset, payload)]
         whole = registration.block_stride - offset
         if isinstance(layer_spec, MambaSpec):
@@ -919,6 +931,16 @@ class NixlConnectorWorker:
                 # UniformTypeKVCacheSpecs merges kv_cache_specs
                 layer_spec = layer_spec.kv_cache_specs[layer_name]
 
+            layout = registered_layout(
+                self.vllm_config,
+                layer_name,
+                layer_spec,
+                cache_or_caches,
+                self.tp_world_size,
+                self._conv_decomp,
+            )
+            if layout is not None:
+                self.state_layouts[layer_name] = layout
             for cache in self.transfer_topo.get_transfer_cache_regions(
                 cache_or_caches, layer_spec
             ):
@@ -1121,6 +1143,7 @@ class NixlConnectorWorker:
             layer_kernel_blocks_mapping=self.layer_kernel_blocks_mapping,
             layer_block_tokens_mapping=self.layer_block_tokens_mapping,
             layer_backend_mapping=self.layer_backend_mapping,
+            state_layouts=self.state_layouts,
             global_rank=self.global_rank,
             tp_rank=self.tp_rank,
             pp_rank=self.pp_rank,
@@ -1131,7 +1154,9 @@ class NixlConnectorWorker:
         encoder = msgspec.msgpack.Encoder()
         self.xfer_handshake_metadata = NixlHandshakePayload(
             compatibility_hash=self.compat_hash,
-            agent_metadata_bytes=encoder.encode(agent_metadata),
+            agent_metadata_bytes=encode_state_metadata(
+                self.vllm_config, encoder.encode(agent_metadata)
+            ),
             main_kv_format=agent_metadata.main_kv_format,
             indexer_kv_layout=ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT,
         )
@@ -1235,7 +1260,9 @@ class NixlConnectorWorker:
             dp_rank=remote_dp_rank,
             total_num_kv_heads=self.total_num_kv_heads,
             use_mla=tuple(
-                isinstance(kv_spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                isinstance(
+                    kv_spec, (MLAAttentionSpec, SlidingWindowMLASpec, KpoolTailSpec)
+                )
                 for kv_spec in kv_specs
             ),
             is_mamba=tuple(isinstance(kv_spec, MambaSpec) for kv_spec in kv_specs),
@@ -1318,7 +1345,9 @@ class NixlConnectorWorker:
             enforce=self.enforce_handshake_compat or requires_compat,
         )
         metadata: NixlAgentMetadata = decoder.decode(
-            handshake_payload.agent_metadata_bytes
+            decode_state_metadata(
+                self.vllm_config, handshake_payload.agent_metadata_bytes
+            )
         )
         if metadata.main_kv_format != handshake_payload.main_kv_format:
             raise RuntimeError(
@@ -1417,7 +1446,8 @@ class NixlConnectorWorker:
         if self.tp_world_size != remote_tp_size:
             for pointer in pointers:
                 if pointer.kernel_blocks > 1 and not isinstance(
-                    pointer.spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                    pointer.spec,
+                    (MLAAttentionSpec, SlidingWindowMLASpec, KpoolTailSpec),
                 ):
                     # A scheduler block of r kernel blocks interleaves r head
                     # layouts; head slicing would need r segments per block.
@@ -1575,6 +1605,7 @@ class NixlConnectorWorker:
                 kernel_blocks=self.layer_kernel_blocks_mapping,
                 block_tokens=self.layer_block_tokens_mapping,
                 backend=self.layer_backend_mapping,
+                state_layouts=self.state_layouts,
             ),
             layer_specs=self._layer_specs,
             layer_global_index=self._layer_global_index,
@@ -1582,6 +1613,7 @@ class NixlConnectorWorker:
             num_layers=self.num_layers,
             local_tp_size=self.tp_world_size,
             has_mamba=self._has_mamba,
+            require_glm_state=is_glm5next_config(self.vllm_config),
         )
         decoder = msgspec.msgpack.Decoder(NixlAgentMetadata)
         handshake_decoder = msgspec.msgpack.Decoder(NixlHandshakePayload)

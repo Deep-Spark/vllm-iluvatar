@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from math import prod
 from typing import TYPE_CHECKING
 
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KpoolTailSpec, MambaSpec, MLAAttentionSpec
+
+from vllm_iluvatar.models.glm5next.state_layout import StateLayout, validate_state_pair
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -47,6 +50,7 @@ class RegistrationView:
     kernel_blocks: dict[str, list[int]]
     block_tokens: dict[str, list[int]]
     backend: dict[str, str]
+    state_layouts: dict[str, StateLayout] | None = None
 
     @classmethod
     def from_agent_metadata(cls, metadata: NixlAgentMetadata) -> RegistrationView:
@@ -59,6 +63,7 @@ class RegistrationView:
             kernel_blocks=metadata.layer_kernel_blocks_mapping,
             block_tokens=metadata.layer_block_tokens_mapping,
             backend=metadata.layer_backend_mapping,
+            state_layouts=metadata.state_layouts,
         )
 
 
@@ -103,6 +108,7 @@ class LayerMappingPlanner:
         num_layers: int,
         local_tp_size: int,
         has_mamba: bool,
+        require_glm_state: bool = False,
     ) -> None:
         self.local = local
         self.layer_specs = layer_specs
@@ -111,6 +117,7 @@ class LayerMappingPlanner:
         self.num_layers = num_layers
         self.local_tp_size = local_tp_size
         self.has_mamba = has_mamba
+        self.require_glm_state = require_glm_state
 
     def select(
         self,
@@ -183,7 +190,8 @@ class LayerMappingPlanner:
             )
         spec = self.layer_specs[kv_name]
         split_mamba = self.has_mamba and (
-            isinstance(spec, MambaSpec) or not isinstance(spec, MLAAttentionSpec)
+            isinstance(spec, MambaSpec)
+            or not isinstance(spec, (MLAAttentionSpec, KpoolTailSpec))
         )
         if split_mamba and len(local_ptrs) != 1:
             raise ValueError(
@@ -215,6 +223,41 @@ class LayerMappingPlanner:
             # Registration keeps both the split segments (conv/ssm or K/V
             # halves) and a trailing whole-block segment: same TP moves the
             # whole block, heterogeneous TP needs the split segments.
+            if self.require_glm_state and isinstance(spec, (MambaSpec, KpoolTailSpec)):
+                layout = (self.local.state_layouts or {}).get(kv_name)
+                peer = (remote.state_layouts or {}).get(kv_name)
+                validate_state_pair(kv_name, layout, peer)
+                assert layout is not None
+                if isinstance(spec, KpoolTailSpec):
+                    payload = prod(layout.shapes[0]) * layout.item_sizes[0]
+                    if any(
+                        len(desc) != 1 or desc[0][1] != payload
+                        for desc in (local_desc, remote_desc)
+                    ):
+                        raise ValueError(
+                            f"{kv_name}: ring descriptor differs from logical payload"
+                        )
+                if isinstance(spec, MambaSpec):
+                    for desc, tp, stride in (
+                        (
+                            local_desc,
+                            self.local_tp_size,
+                            self.local.block_stride[kv_name][index],
+                        ),
+                        (
+                            remote_desc,
+                            remote_tp_size,
+                            remote.block_stride[kv_name][index],
+                        ),
+                    ):
+                        expected = layout.kda_segments(tp)
+                        if (
+                            desc != [*expected, (0, stride)]
+                            or sum(size for _, size in expected) > stride
+                        ):
+                            raise ValueError(
+                                f"{kv_name}: KDA descriptors disagree with state layout"
+                            )
             if split_mamba:
                 if self.local_tp_size == remote_tp_size:
                     local_desc, remote_desc = local_desc[-1:], remote_desc[-1:]

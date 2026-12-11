@@ -22,7 +22,10 @@ from vllm_iluvatar import register_general, register_platform
 from vllm_iluvatar.models.glm_loop.attention import (
     GlmLoopRotaryEmbedding,
     _attend_ixattn,
+    _attend_ixattn_dual,
     _attend_torch,
+    _can_use_fused_dual_ixattn,
+    _ixattn_extra_pool_supported,
     _pad_query_heads,
     apply_glm_mrope,
     build_window_indices,
@@ -382,6 +385,227 @@ def test_native_dual_bank(heads):
         actual.float() - expected.float()
     ).norm() / expected.float().norm().clamp_min(1e-12)
     assert rel_l2.item() < 5e-3, f"native dual bank rel_l2={rel_l2.item():.6f}"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
+)
+@pytest.mark.parametrize("heads", [4, 8, 16, 32, 64])
+@torch.inference_mode()
+def test_native_fused_dual_bank_bf16(heads):
+    if not _ixattn_extra_pool_supported():
+        pytest.skip("ixattn extra_kv support not installed")
+    torch.manual_seed(812)
+    q = (torch.randn(5, heads, 576) * 0.5).bfloat16().cuda()
+    a = (torch.randn(64, 576) * 0.5).bfloat16().cuda()
+    b = (torch.randn(32, 576) * 0.5).bfloat16().cuda()
+    # Row 0: empty A, non-empty B; Row 1: non-empty A, empty B;
+    # Row 2: both empty; Row 3-4: both non-empty (non-64-aligned topk).
+    indices_a = torch.tensor(
+        [[-1, -1], [4, -1], [-1, -1], [7, 1], [15, 3]], dtype=torch.int32
+    ).cuda()
+    indices_b = torch.tensor(
+        [[1, -1], [-1, -1], [-1, -1], [4, 2], [9, 6]], dtype=torch.int32
+    ).cuda()
+    counts_a = (indices_a >= 0).sum(-1).int()
+    counts_b = (indices_b >= 0).sum(-1).int()
+    padded = _pad_query_heads(q)
+    assert _can_use_fused_dual_ixattn(padded, a, b, 1 / 16)
+
+    fused = _attend_ixattn_dual(
+        padded, a, indices_a, counts_a, b, indices_b, counts_b, 1 / 16
+    )
+    actual = fused[:, :heads].cpu()
+
+    ref_a = _attend_torch(
+        q.cpu(), a.cpu(), indices_a.cpu(), counts_a.cpu(), 1 / 16, 512
+    )
+    ref_b = _attend_torch(
+        q.cpu(), b.cpu(), indices_b.cpu(), counts_b.cpu(), 1 / 16, 512
+    )
+    expected = merge_banks(*ref_a, *ref_b)
+    assert torch.isfinite(actual).all()
+    assert (actual[2] == 0).all()
+    _metric("fused dual bank bf16", actual, expected, 0.016)
+    rel_l2 = (
+        actual.float() - expected.float()
+    ).norm() / expected.float().norm().clamp_min(1e-12)
+    assert rel_l2.item() < 5e-3, f"fused dual bank bf16 rel_l2={rel_l2.item():.6f}"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
+)
+@pytest.mark.parametrize("heads", [4, 16, 32, 64])
+@pytest.mark.parametrize("scale_ratio", [1.0, 2.75, 0.35])
+@torch.inference_mode()
+def test_native_fused_dual_bank_fp8(heads, scale_ratio):
+    if not _ixattn_extra_pool_supported():
+        pytest.skip("ixattn extra_kv support not installed")
+    torch.manual_seed(813 + heads + int(scale_ratio * 100))
+    s_q, s_a, s_b, topk_a, topk_b = 6, 512, 192, 256, 128
+
+    q_c = torch.randn(s_q, heads, 512) / (512**0.5)
+    q_r = torch.randn(s_q, heads, 64).bfloat16()
+    h_pad = _pad_query_heads(q_c).shape[1]
+    q_c_pad = torch.nn.functional.pad(q_c, (0, 0, 0, h_pad - heads))
+    q_r_pad = torch.nn.functional.pad(q_r, (0, 0, 0, h_pad - heads))
+    q_scale = (q_c_pad.abs().amax(-1).clamp(min=1e-6) / 448.0).float().contiguous()
+    q_fp8 = (q_c_pad / q_scale[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    q_packed = torch.cat(
+        [q_fp8.view(torch.uint8), q_r_pad.view(torch.uint8)], dim=-1
+    ).cuda()
+
+    kv_a_c = torch.randn(s_a, 512)
+    kv_a_r = torch.randn(s_a, 64).bfloat16()
+    kv_b_c = torch.randn(s_b, 512) * scale_ratio
+    kv_b_r = torch.randn(s_b, 64).bfloat16()
+    max_base = max(kv_a_c.abs().max().item(), kv_b_c.abs().max().item() / scale_ratio)
+    kv_scale_a = torch.tensor([max_base / 448.0], dtype=torch.float32)
+    kv_scale_b = kv_scale_a * scale_ratio
+    kv_a_fp8 = (kv_a_c / kv_scale_a).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    kv_b_fp8 = (kv_b_c / kv_scale_b).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    kv_a_packed = torch.cat(
+        [kv_a_fp8.view(torch.uint8), kv_a_r.view(torch.uint8)], dim=-1
+    ).cuda()
+    kv_b_packed = torch.cat(
+        [kv_b_fp8.view(torch.uint8), kv_b_r.view(torch.uint8)], dim=-1
+    ).cuda()
+
+    indices_a = torch.randint(0, s_a, (s_q, topk_a), dtype=torch.int32).cuda()
+    indices_b = torch.randint(0, s_b, (s_q, topk_b), dtype=torch.int32).cuda()
+    counts_a = torch.tensor([0, topk_a, 0, 17, topk_a, 64], dtype=torch.int32).cuda()
+    counts_b = torch.tensor([64, 0, 0, topk_b, topk_b, 33], dtype=torch.int32).cuda()
+
+    qs_cuda = q_scale.cuda()
+    ksa_cuda = kv_scale_a.cuda()
+    ksb_cuda = kv_scale_b.cuda()
+    assert _can_use_fused_dual_ixattn(
+        q_packed,
+        kv_a_packed,
+        kv_b_packed,
+        1 / 16,
+        q_scale=qs_cuda,
+        kv_scale_a=ksa_cuda,
+        kv_scale_b=ksb_cuda,
+    )
+
+    fused = _attend_ixattn_dual(
+        q_packed,
+        kv_a_packed,
+        indices_a,
+        counts_a,
+        kv_b_packed,
+        indices_b,
+        counts_b,
+        1 / 16,
+        q_scale=qs_cuda,
+        kv_scale_a=ksa_cuda,
+        kv_scale_b=ksb_cuda,
+    )
+    actual = fused[:, :heads].cpu()
+
+    q_ref = torch.cat(
+        [(q_fp8[:, :heads].float() * q_scale[:, :heads, None]), q_r.float()], dim=-1
+    )
+    kv_a_ref = torch.cat([kv_a_fp8.float() * kv_scale_a, kv_a_r.float()], dim=-1)
+    kv_b_ref = torch.cat([kv_b_fp8.float() * kv_scale_b, kv_b_r.float()], dim=-1)
+    ref_a = _attend_torch(q_ref, kv_a_ref, indices_a.cpu(), counts_a.cpu(), 1 / 16, 512)
+    ref_b = _attend_torch(q_ref, kv_b_ref, indices_b.cpu(), counts_b.cpu(), 1 / 16, 512)
+    expected = merge_banks(*ref_a, *ref_b).bfloat16()
+    assert torch.isfinite(actual).all()
+    assert (actual[2] == 0).all()
+    cos = torch.nn.functional.cosine_similarity(
+        actual.float().reshape(-1), expected.float().reshape(-1), dim=0
+    ).item()
+    assert cos > 0.999, f"fused dual bank fp8 cos={cos:.6f}"
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.12, atol=0.12)
+
+
+def test_later_cycle_fused_dual_bank_routing(monkeypatch):
+    from vllm_iluvatar.models.glm_loop import attention
+
+    runtime = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=2),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    config = SimpleNamespace(
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        loop_kv_cache_swa=True,
+        loop_swa_window=2,
+    )
+    buffer = torch.tensor([[0, 2, -1]], dtype=torch.int32)
+    source = attention.GlmLoopSparseMLA(runtime, config, "source_route", buffer)
+    window = attention.GlmLoopLaterCycleSparseMLA(runtime, config, "window_route", source)
+    width = source.head_size
+    source.bind_kv_cache(torch.zeros(3, 2, width))
+    window.bind_kv_cache(torch.zeros(3, 2, width))
+    md = SimpleNamespace(
+        block_size=2,
+        num_actual_tokens=1,
+        req_id_per_token=torch.zeros(1, dtype=torch.int32),
+        block_table=torch.tensor([[0, 2]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1]),
+        seq_lens=torch.tensor([3]),
+    )
+    monkeypatch.setattr(
+        window,
+        "_insert_and_pack_local",
+        lambda q_nope, q_pe, raw_c, pe, md_, step_, **kw: (None, None, q_pe),
+    )
+
+    def paged_indices(
+        req_ids, table, logical, *, BLOCK_SIZE, BLOCK_STRIDE_ROWS, **kwargs
+    ):
+        pages = table[req_ids[:, None], logical.clamp_min(0) // BLOCK_SIZE]
+        indices = pages * BLOCK_STRIDE_ROWS + logical % BLOCK_SIZE
+        return indices.masked_fill(logical < 0, -1), (logical >= 0).sum(-1)
+
+    fused_calls = []
+    single_calls = []
+    monkeypatch.setattr(
+        attention, "triton_convert_req_index_to_global_index", paged_indices
+    )
+    monkeypatch.setattr(
+        attention,
+        "_attend_ixattn_dual",
+        lambda q, kv_a, idx_a, len_a, kv_b, idx_b, len_b, scale, **kw: (
+            fused_calls.append((tuple(idx_a.shape), tuple(idx_b.shape))),
+            q.new_zeros((*q.shape[:2], config.kv_lora_rank)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        attention,
+        "_attend_ixattn",
+        lambda *a, **kw: (
+            single_calls.append(1),
+            (
+                a[0].new_zeros((*a[0].shape[:2], config.kv_lora_rank)),
+                a[0].new_zeros((a[0].size(1), a[0].size(0))),
+            ),
+        )[1],
+    )
+
+    q_nope = torch.zeros(1, 16, config.kv_lora_rank)
+    q_pe = torch.zeros(1, 16, config.qk_rope_head_dim)
+
+    # 1) When fused dual-pool ixattn is eligible -> single fused call, zero single-pool calls.
+    monkeypatch.setattr(attention, "_can_use_fused_dual_ixattn", lambda *a, **kw: True)
+    window._forward_cuda(
+        q_nope, q_pe, None, None, md, {"source_route": md}, attention.GlmLoopAttentionStep(None)
+    )
+    assert len(fused_calls) == 1
+    assert len(single_calls) == 0
+
+    # 2) When disabled (or CPU / older ixattn) -> cleanly falls back to 2 single-pool calls + merge_banks.
+    monkeypatch.setattr(attention, "_can_use_fused_dual_ixattn", lambda *a, **kw: False)
+    window._forward_cuda(
+        q_nope, q_pe, None, None, md, {"source_route": md}, attention.GlmLoopAttentionStep(None)
+    )
+    assert len(fused_calls) == 1
+    assert len(single_calls) == 2
 
 
 def test_expert_only_nn_quantization(registration, monkeypatch):

@@ -146,12 +146,14 @@ def make_hf_config_override(
 
             text = deepcopy(hf_config.get_text_config())
             physical_layers = GlmLoopLayout.from_config(text).physical_layers
-            text.update({
-                "model_type": "glm_loop_mtp",
-                "architectures": ["GlmLoopMTPModel"],
-                "num_hidden_layers": physical_layers,
-                "n_predict": text.num_nextn_predict_layers,
-            })
+            text.update(
+                {
+                    "model_type": "glm_loop_mtp",
+                    "architectures": ["GlmLoopMTPModel"],
+                    "num_hidden_layers": physical_layers,
+                    "n_predict": text.num_nextn_predict_layers,
+                }
+            )
             if getattr(hf_config, "quantization_config", None) is not None:
                 text.quantization_config = hf_config.quantization_config
             return text

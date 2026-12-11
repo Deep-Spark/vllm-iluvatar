@@ -37,7 +37,6 @@ from .model import (
     set_glm_loop_moe_layers,
 )
 
-
 logger = init_logger(__name__)
 
 
@@ -46,6 +45,7 @@ class _Fp8DraftLMHeadProxy:
 
     def __init__(self, head: torch.nn.Module, quant_config) -> None:
         import ixformer.inference.functions as ixf_ops
+
         from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.native_to_fp8 import (
             IluFp8PerChannelOnlineLinearMethod,
         )
@@ -115,7 +115,9 @@ class GlmLoopMTPLayer(GlmLoopDecoderLayer):
             import ixformer.inference.functions as ixf_ops
 
             if is_ivcore30() and hasattr(ixf_ops, "mtp_enorm_hnorm_cat"):
-                logger.info_once("GlmLoopMTPLayer: using 1-kernel fused mtp_enorm_hnorm_cat")
+                logger.info_once(
+                    "GlmLoopMTPLayer: using 1-kernel fused mtp_enorm_hnorm_cat"
+                )
                 eh_in = ixf_ops.mtp_enorm_hnorm_cat(
                     embeddings,
                     previous,
@@ -272,6 +274,8 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
     def load_weights(self, weights):
         def draft_weights():
             lm_head = None
+            base_embed = None
+            has_separate_embed = False
             separate_heads = set()
             for name, weight in weights:
                 name = name.replace("model.language_model.", "model.", 1)
@@ -281,7 +285,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                 if name == "lm_head.weight":
                     lm_head = weight
                 elif name == "model.embed_tokens.weight":
-                    yield name, weight
+                    base_embed = weight
                 elif name.startswith("model.layers."):
                     layer = name.split(".", 3)[2]
                     if layer in self.model.layers:
@@ -289,8 +293,11 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                         if name.endswith(".shared_head.head.weight"):
                             separate_heads.add(layer)
                         if name.endswith(".embed_tokens.weight"):
+                            has_separate_embed = True
                             name = "model.embed_tokens.weight"
                         yield name, weight
+            if base_embed is not None and not has_separate_embed:
+                yield "model.embed_tokens.weight", base_embed
             if lm_head is not None:
                 for layer in self.model.layers.keys() - separate_heads:
                     yield f"model.layers.{layer}.shared_head.head.weight", lm_head
@@ -301,4 +308,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 def register_model():
     from vllm import ModelRegistry
 
-    ModelRegistry.register_model("GlmLoopMTPModel", GlmLoopMTPModel)
+    ModelRegistry.register_model(
+        "GlmLoopMTPModel",
+        "vllm_iluvatar.models.glm_loop.mtp:GlmLoopMTPModel",
+    )

@@ -10,12 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+
 from vllm_iluvatar.models.glm_loop.attention import (
     GlmLoopLaterCycleSparseMLA,
     GlmLoopSparseMLA,
-    merge_banks,
     merge_banks_with_lse,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
@@ -65,7 +64,9 @@ def test_glm_loop_kv_cache_specs_fp8_swa_dcp(cache_dtype, use_swa, dcp_size):
     buf = torch.full((16, 64), -1, dtype=torch.int32)
 
     src = GlmLoopSparseMLA(vcfg, tcfg, "model.layers.26.self_attn.attn", buf)
-    later = GlmLoopLaterCycleSparseMLA(vcfg, tcfg, "model.layers.54.self_attn.attn", src)
+    later = GlmLoopLaterCycleSparseMLA(
+        vcfg, tcfg, "model.layers.54.self_attn.attn", src
+    )
 
     src_spec = src.get_kv_cache_spec(vcfg)
     later_spec = later.get_kv_cache_spec(vcfg)
@@ -108,7 +109,9 @@ def test_merge_banks_with_lse_exact_and_empty_edges():
 
     out_a, lse_a = _ref(k_a, v_a)
     out_b, lse_b = _ref(k_b, v_b)
-    out_full, lse_full = _ref(torch.cat([k_a, k_b], dim=1), torch.cat([v_a, v_b], dim=1))
+    out_full, lse_full = _ref(
+        torch.cat([k_a, k_b], dim=1), torch.cat([v_a, v_b], dim=1)
+    )
 
     out_m, lse_m = merge_banks_with_lse(out_a, lse_a, out_b, lse_b)
     assert torch.allclose(out_m.float(), out_full.float(), atol=2e-2, rtol=2e-2)
@@ -138,8 +141,6 @@ def test_dcp_local_lengths_and_kv_spans_exact(dcp_size, interleave):
 
     # Verify MTP next_n=4 decode per-token causal sums across DCP ranks
     qsl = torch.tensor([0, 4, 8, 9], dtype=torch.int32)
-    seq_lens = torch.tensor([1, 17, 65], dtype=torch.int32)
-    # Wait: first req has len 1 -> q_len must <= seq_len; use valid lens [4, 17, 65]
     seq_lens = torch.tensor([4, 17, 65], dtype=torch.int32)
     arange_p1 = torch.arange(1, 32, dtype=torch.int32)
 

@@ -81,39 +81,20 @@ logger = init_logger(__name__)
 GATHER_BEFORE_GATE_DEFAULT = False
 GATHER_BEFORE_GATE_MAX_TOKENS_DEFAULT = 32
 
-_IXMM_ROUTER_GATE_TOPK_WS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _IXMM_ROUTER_SCORING_FUNCS = ("sigmoid", "softmax", "sqrtsoftplus")
 
 
-def _get_ixmm_router_gate_topk_workspace(
+def _alloc_ixmm_router_gate_topk_workspace(
     device: torch.device, m: int, num_experts: int, hidden_size: int
 ) -> torch.Tensor | None:
     import ixmm
 
-    key = (device, num_experts, hidden_size)
-    ws = _IXMM_ROUTER_GATE_TOPK_WS.get(key)
     with torch.cuda.device(device):
         need = int(ixmm.router_gate_topk_workspace_size(m, num_experts, hidden_size))
-        if ws is None:
-            # Workspace size is non-monotonic in M (split-K changes by bucket),
-            # so pre-size to the maximum across M in [1, 1024] for stable
-            # CUDA-graph reuse.
-            max_bytes = need
-            for probe_m in range(1, 1025):
-                b = int(
-                    ixmm.router_gate_topk_workspace_size(
-                        probe_m, num_experts, hidden_size
-                    )
-                )
-                if b > max_bytes:
-                    max_bytes = b
-            if max_bytes > 0:
-                ws = torch.empty((max_bytes,), dtype=torch.uint8, device=device)
-                _IXMM_ROUTER_GATE_TOPK_WS[key] = ws
-    if need == 0:
+    if need <= 0:
         return None
-    if ws is not None and ws.numel() >= need:
-        return ws
+    # Per-call caching-allocator buffer: zero persistent cross-layer GPU cache
+    # and safe under CUDA-graph private memory pools.
     return torch.empty((need,), dtype=torch.uint8, device=device)
 
 
@@ -293,8 +274,7 @@ class IluMoERunner(MoERunner):
             )
 
         _fp32_shared_unfused = (
-            ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
-            and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
+            ilu_envs.VLLM_ILU_TP16_FP32_REDUCE and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
         )
         can_fused_shared_output = (
             experts_order == SharedExpertsOrder.NO_OVERLAP
@@ -778,25 +758,24 @@ class IluMoERunner(MoERunner):
             return None
 
         align = 64 if getattr(ixmm, "__cuda_arch__", "") == "ivcore11" else 16
-        if (
-            (hidden_states.data_ptr() % align) != 0
-            or (weight.data_ptr() % align) != 0
-        ):
+        if (hidden_states.data_ptr() % align) != 0 or (weight.data_ptr() % align) != 0:
             return None
 
         is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             pad_buf = get_forward_context().is_padding
             if pad_buf is not None:
-                is_padding = pad_buf[:m]
                 if (
-                    not is_padding.is_cuda
-                    or not is_padding.is_contiguous()
-                    or is_padding.dtype not in (torch.bool, torch.uint8)
+                    pad_buf.ndim != 1
+                    or pad_buf.shape[0] < m
+                    or not pad_buf.is_cuda
+                    or not pad_buf.is_contiguous()
+                    or pad_buf.dtype not in (torch.bool, torch.uint8)
                 ):
                     return None
+                is_padding = pad_buf[:m]
 
-        ws = _get_ixmm_router_gate_topk_workspace(
+        ws = _alloc_ixmm_router_gate_topk_workspace(
             hidden_states.device, m, num_experts, k
         )
         topk_weights = torch.empty(
@@ -835,7 +814,7 @@ class IluMoERunner(MoERunner):
             lookup_moe_post_ln_pack,
             register_activation_prequant,
         )
-        from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (  # noqa: E501
+        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (  # noqa: E501
             ROUTED_PACKED_TAG,
         )
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fp8_packed_dispatch import (
@@ -858,7 +837,10 @@ class IluMoERunner(MoERunner):
             if router_top_k > 0 and hasattr(ixfops, "moe_ep_pack_fp8_meta_only")
             else None
         )
-        if pre_pack is not None and pre_pack[0].shape[1] < hidden_size + 16 + 8 * router_top_k:
+        if (
+            pre_pack is not None
+            and pre_pack[0].shape[1] < hidden_size + 16 + 8 * router_top_k
+        ):
             pre_pack = None
 
         with self._sequence_parallel_context():
@@ -881,9 +863,7 @@ class IluMoERunner(MoERunner):
             )
             if fused_route is not None:
                 local_tw, local_ti = fused_route
-                logger.info_once(
-                    "MoERunner fused router_gate_topk=True (ixmm)"
-                )
+                logger.info_once("MoERunner fused router_gate_topk=True (ixmm)")
             else:
                 local_logits, _ = self.gate(hidden_states)
                 local_tw, local_ti = self.router.select_experts(
@@ -894,7 +874,10 @@ class IluMoERunner(MoERunner):
                 )
             top_k = int(local_ti.shape[1])
 
-            if pre_pack is not None and pack_local.shape[1] >= hidden_size + 16 + 8 * top_k:
+            if (
+                pre_pack is not None
+                and pack_local.shape[1] >= hidden_size + 16 + 8 * top_k
+            ):
                 ixfops.moe_ep_pack_fp8_meta_only(
                     pack_local, local_tw, local_ti, hidden_size
                 )
@@ -1127,12 +1110,14 @@ class IluMoERunner(MoERunner):
             and fused_output.is_contiguous()
         ):
             self._ilu_deferred_shared_output = shared_output
-            logger.info_once("IluMoERunner: deferring shared_output add into next layer fused_add_rms_norm_fp8_quant")
+            logger.info_once(
+                "IluMoERunner: deferring shared_output add into next layer fused_add_rms_norm_fp8_quant"
+            )
             return None, fused_output
         return shared_output, fused_output
 
     def _has_routed_output_transform(self) -> bool:
-        return getattr(self, "_routed_output_transform", None) is not None
+        return getattr(self, "routed_output_transform", None) is not None
 
     # [ILU override] do_naive_dispatch_combine — delta: drop the
     # supports_internal_mk check; Iluvatar kernels do not yet implement

@@ -689,10 +689,12 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.pcp_world_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
         )
-        self.cp_kv_cache_interleave_size = (
-            self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        self.cp_kv_cache_interleave_size = getattr(
+            self.vllm_config.parallel_config, "cp_kv_cache_interleave_size", 1
         )
-        dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
+        dcp_size = getattr(
+            self.vllm_config.parallel_config, "decode_context_parallel_size", 1
+        )
         if dcp_size > 1 and getattr(self.kv_cache_spec, "dcp_sharded", True):
             from vllm.distributed.parallel_state import get_dcp_group
 
@@ -727,7 +729,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
             assert isinstance(self.kv_cache_spec.tokens_per_state, int)
             self.compress_ratio = self.kv_cache_spec.tokens_per_state
-        if (self.pcp_world_size > 1 or self.dcp_world_size > 1) and self.compress_ratio != 1:
+        if (
+            self.pcp_world_size > 1 or self.dcp_world_size > 1
+        ) and self.compress_ratio != 1:
             raise NotImplementedError(
                 "Iluvatar PCP/DCP requires an uncompressed indexer cache"
             )
@@ -747,7 +751,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     and self.compress_ratio == 4
                 )
                 or (
-                    _model_type == "glm_loop"
+                    _model_type in ("glm_loop", "glm_loop_text", "glm_loop_mtp")
                     and self.compress_ratio == 1
                     and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META
                 )
@@ -836,7 +840,11 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else cdiv(
                 self.vllm_config.model_config.max_model_len,
                 self.kv_cache_spec.block_size
-                * self.vllm_config.parallel_config.decode_context_parallel_size,
+                * getattr(
+                    self.vllm_config.parallel_config,
+                    "decode_context_parallel_size",
+                    1,
+                ),
             )
         )
         self.cu_seqlens_q_buffer = torch.empty(

@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-import importlib.util
 import json
 import os
 import subprocess
@@ -18,6 +17,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar import register_general, register_platform
 from vllm_iluvatar.models.glm_loop.attention import (
     GlmLoopRotaryEmbedding,
@@ -41,8 +41,21 @@ from vllm_iluvatar.models.glm_loop.model import GlmLoopRegionState, _enter_regio
 from vllm_iluvatar.models.glm_loop.mtp import GlmLoopMTPModel
 from vllm_iluvatar.models.glm_loop.multimodal import GlmLoopForConditionalGeneration
 
-CHECKPOINT = Path(os.getenv("GLM_LOOP_CHECKPOINT", "/data/models/GLM-5.4-FP8"))
-REFERENCE = Path(os.getenv("GLM_LOOP_REFERENCE", "/data/ref/vllm_ref"))
+
+def _write_synthetic_checkpoint_config(tmp_path: Path) -> Path:
+    """Create a self-contained GLM-5.4 config.json fixture with no external weights."""
+    cfg = GlmLoopConfig()
+    data = cfg.to_dict()
+    data["architectures"] = ["GlmLoopForConditionalGeneration"]
+    cfg_dir = tmp_path / "glm_loop_cfg"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(json.dumps(data))
+    return cfg_dir
+
+
+@pytest.fixture(scope="module")
+def synthetic_checkpoint(tmp_path_factory) -> Path:
+    return _write_synthetic_checkpoint_config(tmp_path_factory.mktemp("glm_loop_ckpt"))
 
 
 @pytest.fixture(scope="module")
@@ -55,9 +68,16 @@ def registration():
 def hf_reference(tmp_path_factory):
     if fixture_path := os.environ.get("GLM_LOOP_REFERENCE_DATA"):
         return torch.load(fixture_path, weights_only=True)
+    ref_env = os.environ.get("GLM_LOOP_REFERENCE")
+    if not ref_env:
+        pytest.skip(
+            "Set GLM_LOOP_REFERENCE_DATA or GLM_LOOP_REFERENCE for HF parity tests"
+        )
+    source = Path(ref_env) / "transformers/src"
+    if not source.is_dir():
+        pytest.skip(f"GLM_LOOP_REFERENCE transformers source not found at {source}")
     result = tmp_path_factory.mktemp("glm_loop_reference") / "tensors.pt"
     env = os.environ.copy()
-    source = REFERENCE / "transformers/src"
     env["PYTHONPATH"] = os.pathsep.join(
         filter(
             None,
@@ -79,15 +99,14 @@ def hf_reference(tmp_path_factory):
 
 def _metric(name, actual, expected, threshold):
     error = (actual.float() - expected.float()).abs().max().item()
-    print(f"{name} max_abs_error={error:.9g} threshold={threshold:.9g}")
-    assert error < threshold
+    assert error < threshold, f"{name} max_abs_error={error:.9g} >= {threshold:.9g}"
 
 
-def test_checkpoint_registration(registration):
-    model = ModelConfig(model=str(CHECKPOINT), skip_tokenizer_init=True)
+def test_checkpoint_registration(registration, synthetic_checkpoint):
+    model = ModelConfig(model=str(synthetic_checkpoint), skip_tokenizer_init=True)
     main = model.hf_text_config
     draft_model = ModelConfig(
-        model=str(CHECKPOINT),
+        model=str(synthetic_checkpoint),
         runner="draft",
         skip_tokenizer_init=True,
         hf_overrides=SpeculativeConfig.hf_config_override,
@@ -108,52 +127,24 @@ def test_checkpoint_registration(registration):
     assert draft.architectures == ["GlmLoopMTPModel"]
     assert draft.model_type == "glm_loop_mtp"
     assert not main.loop_kv_cache_swa
-    print(
-        f"physical={draft.num_hidden_layers} slots={main.num_hidden_layers} mla={model.is_deepseek_mla} head_size={model.get_head_size()}"
-    )
 
 
 def test_checkpoint_layout():
-    config = GlmLoopConfig.from_dict(
-        json.loads((CHECKPOINT / "config.json").read_text())
-    )
+    config = GlmLoopConfig()
     text = config.text_config
-    path = REFERENCE / "vllm/vllm/models/glm_loop/common/layout.py"
-    spec = importlib.util.spec_from_file_location("glm_loop_layout_reference", path)
-    reference = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = reference
-    spec.loader.exec_module(reference)
-    # Each reference mutation uses its own physical config instance.
-    ref_config = GlmLoopConfig.from_dict(
-        json.loads((CHECKPOINT / "config.json").read_text())
-    ).text_config
-    expected = reference.expand_glm_loop_config(ref_config)
     actual = expand_glm_loop_config(config)
     slots = tuple(actual.slot_to_physical(i) for i in range(actual.effective_layers))
-    assert slots == expected.effective_to_physical
-    assert actual.region_boundaries == expected.region_boundaries == (26, 54, 82)
+    expected_slots = tuple(range(26)) + tuple(range(26, 54)) * 2 + tuple(range(54, 78))
+    assert slots == expected_slots
+    assert actual.region_boundaries == (26, 54, 82)
     for physical in range(78):
         assert actual.physical_to_slots(physical) == tuple(
             slot for slot, src in enumerate(slots) if physical == src
         )
     actual_anchors = actual.index_anchors(text.indexer_types)
-    ref_anchors = []
-    current = None
-    for slot, kind in enumerate(ref_config.index_topk_pattern):
-        if slot in dict(expected.alias_pairs):
-            ref_anchors.append(ref_anchors[dict(expected.alias_pairs)[slot]])
-        else:
-            if kind == "F":
-                current = slot
-            ref_anchors.append(current)
-    assert actual_anchors == tuple(ref_anchors)
     retained = sorted(set(actual_anchors[54:82]))
     assert retained == [26, 30, 34, 38, 42, 46, 50]
     assert text.indexer_types.count("full") == 21
-    print(
-        "slot, physical, boundary, index-share mappings match reference; retained anchors",
-        retained,
-    )
 
 
 def test_mrope(hf_reference):
@@ -350,9 +341,7 @@ def test_multimodal_and_draft(hf_reference, tiny_engine_config, converted_gates,
     )
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
-)
+@requires_corex30
 @pytest.mark.parametrize("heads", [8, 16, 32, 64])
 @torch.inference_mode()
 def test_native_dual_bank(heads):
@@ -387,14 +376,11 @@ def test_native_dual_bank(heads):
     assert rel_l2.item() < 5e-3, f"native dual bank rel_l2={rel_l2.item():.6f}"
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
-)
+@requires_corex30
 @pytest.mark.parametrize("heads", [4, 8, 16, 32, 64])
 @torch.inference_mode()
 def test_native_fused_dual_bank_bf16(heads):
-    if not _ixattn_extra_pool_supported():
-        pytest.skip("ixattn extra_kv support not installed")
+    assert _ixattn_extra_pool_supported()
     torch.manual_seed(812)
     q = (torch.randn(5, heads, 576) * 0.5).bfloat16().cuda()
     a = (torch.randn(64, 576) * 0.5).bfloat16().cuda()
@@ -433,15 +419,12 @@ def test_native_fused_dual_bank_bf16(heads):
     assert rel_l2.item() < 5e-3, f"fused dual bank bf16 rel_l2={rel_l2.item():.6f}"
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GPU_RUN_JOB_ID"), reason="requires a gpu-run allocation"
-)
+@requires_corex30
 @pytest.mark.parametrize("heads", [4, 16, 32, 64])
 @pytest.mark.parametrize("scale_ratio", [1.0, 2.75, 0.35])
 @torch.inference_mode()
 def test_native_fused_dual_bank_fp8(heads, scale_ratio):
-    if not _ixattn_extra_pool_supported():
-        pytest.skip("ixattn extra_kv support not installed")
+    assert _ixattn_extra_pool_supported()
     torch.manual_seed(813 + heads + int(scale_ratio * 100))
     s_q, s_a, s_b, topk_a, topk_b = 6, 512, 192, 256, 128
 
@@ -538,7 +521,9 @@ def test_later_cycle_fused_dual_bank_routing(monkeypatch):
     )
     buffer = torch.tensor([[0, 2, -1]], dtype=torch.int32)
     source = attention.GlmLoopSparseMLA(runtime, config, "source_route", buffer)
-    window = attention.GlmLoopLaterCycleSparseMLA(runtime, config, "window_route", source)
+    window = attention.GlmLoopLaterCycleSparseMLA(
+        runtime, config, "window_route", source
+    )
     width = source.head_size
     source.bind_kv_cache(torch.zeros(3, 2, width))
     window.bind_kv_cache(torch.zeros(3, 2, width))
@@ -594,7 +579,13 @@ def test_later_cycle_fused_dual_bank_routing(monkeypatch):
     # 1) When fused dual-pool ixattn is eligible -> single fused call, zero single-pool calls.
     monkeypatch.setattr(attention, "_can_use_fused_dual_ixattn", lambda *a, **kw: True)
     window._forward_cuda(
-        q_nope, q_pe, None, None, md, {"source_route": md}, attention.GlmLoopAttentionStep(None)
+        q_nope,
+        q_pe,
+        None,
+        None,
+        md,
+        {"source_route": md},
+        attention.GlmLoopAttentionStep(None),
     )
     assert len(fused_calls) == 1
     assert len(single_calls) == 0
@@ -602,7 +593,13 @@ def test_later_cycle_fused_dual_bank_routing(monkeypatch):
     # 2) When disabled (or CPU / older ixattn) -> cleanly falls back to 2 single-pool calls + merge_banks.
     monkeypatch.setattr(attention, "_can_use_fused_dual_ixattn", lambda *a, **kw: False)
     window._forward_cuda(
-        q_nope, q_pe, None, None, md, {"source_route": md}, attention.GlmLoopAttentionStep(None)
+        q_nope,
+        q_pe,
+        None,
+        None,
+        md,
+        {"source_route": md},
+        attention.GlmLoopAttentionStep(None),
     )
     assert len(fused_calls) == 1
     assert len(single_calls) == 2
@@ -681,12 +678,12 @@ def test_vision_bf16(hf_reference, tiny_engine_config):
     _metric("vision BF16", actual, ref["vision_embeds_bf16"], 1e-2)
 
 
-def test_mrv2_pcp_validation(registration):
+def test_mrv2_pcp_validation(registration, synthetic_checkpoint):
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
     model = ModelConfig(
-        model=str(CHECKPOINT), skip_tokenizer_init=True, enforce_eager=True
+        model=str(synthetic_checkpoint), skip_tokenizer_init=True, enforce_eager=True
     )
     cfg = SimpleNamespace(
         model_config=model,
@@ -843,7 +840,9 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
 
     calls = []
 
-    def attend(q, rows, ids, lengths, scale, *, return_lse, q_scale=None, kv_scale=None):
+    def attend(
+        q, rows, ids, lengths, scale, *, return_lse, q_scale=None, kv_scale=None
+    ):
         calls.append(rows[ids[0, : lengths[0]], 0].tolist())
         return q.new_zeros((*q.shape[:2], config.kv_lora_rank)), q.new_zeros(
             (q.size(1), q.size(0))
@@ -1005,14 +1004,20 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
     assert isinstance(l0.self_attn.o_proj.quant_method, IluFp8LinearMethod)
     assert isinstance(l0.self_attn.indexer.wq_b.quant_method, IluFp8LinearMethod)
     assert isinstance(l0.self_attn.indexer.wk.quant_method, IluFp8LinearMethod)
-    assert isinstance(l0.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod)
+    assert isinstance(
+        l0.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+    )
     assert isinstance(l0.mlp.gate_up_proj.quant_method, IluFp8LinearMethod)
     assert isinstance(l0.mlp.down_proj.quant_method, IluFp8LinearMethod)
 
     # Layer 1 (MoE Cycle 0) & Layer 5 (Coda physical 3)
     l1 = text.model.layers[1]
-    assert isinstance(l1.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod)
-    assert isinstance(l1.mlp.shared_experts.gate_up_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(
+        l1.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod
+    )
+    assert isinstance(
+        l1.mlp.shared_experts.gate_up_proj.quant_method, IluFp8LinearMethod
+    )
     assert isinstance(l1.mlp.shared_experts.down_proj.quant_method, IluFp8LinearMethod)
     l_coda = text.model.layers[5]
     if l_coda.self_attn.indexer is not None:
@@ -1023,7 +1028,9 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
     # MTP layer 78
     draft_l = draft.model.layers["78"]
     assert isinstance(draft_l.eh_proj.quant_method, UnquantizedLinearMethod)
-    assert isinstance(draft_l.self_attn.fused_qkv_a_proj.quant_method, IluFp8LinearMethod)
+    assert isinstance(
+        draft_l.self_attn.fused_qkv_a_proj.quant_method, IluFp8LinearMethod
+    )
     assert isinstance(
         draft_l.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
     )
@@ -1054,7 +1061,10 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
     }
     loaded = target.load_weights(fp8_weights.items())
     assert "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight" in loaded
-    assert "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight_scale_inv" in loaded
+    assert (
+        "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight_scale_inv"
+        in loaded
+    )
     assert l0.self_attn.fused_qkv_a_proj.weight_scale_inv.shape == (3, 2)
     assert torch.allclose(
         l0.self_attn.fused_qkv_a_proj.weight_scale_inv[0], torch.full((2,), 0.25)

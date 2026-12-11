@@ -12,7 +12,7 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
 )
 
 
-def test_activation_prequant_and_nt_v2_and_moe_pack_caches():
+def test_activation_prequant_and_moe_pack_caches():
     fp8_mm.clear_activation_prequant()
     fp8_mm.clear_moe_post_ln_pack()
 
@@ -28,23 +28,13 @@ def test_activation_prequant_and_nt_v2_and_moe_pack_caches():
     fp8_mm.unregister_activation_prequant(a)
     assert fp8_mm.lookup_activation_prequant(a) is None
 
-    # nt_v2 cache lifecycle
-    q_pack = torch.empty((4, 128), dtype=torch.float8_e4m3fn)
-    s_pack = torch.ones((4,), dtype=torch.float32)
-    fp8_mm.register_activation_prequant_nt_v2(a, q_pack, s_pack, 4)
-    hit_v2 = fp8_mm._lookup_activation_prequant_nt_v2(a)
-    assert hit_v2 is not None and hit_v2 == (q_pack, s_pack, 4)
-    assert fp8_mm._lookup_activation_prequant_nt_v2(a[:2]) is None
-    fp8_mm.clear_activation_prequant()
-    assert fp8_mm._lookup_activation_prequant_nt_v2(a) is None
-
-    # moe_post_ln_pack cache lifecycle
+    # moe_post_ln_pack cache lifecycle + clear_activation_prequant clears both tables
     pack = torch.empty((4, 256), dtype=torch.int8)
     fp8_mm.register_moe_post_ln_pack(a, pack, q, s)
     hit_pack = fp8_mm.lookup_moe_post_ln_pack(a)
     assert hit_pack is not None and hit_pack == (pack, q, s)
     assert fp8_mm.lookup_moe_post_ln_pack(a[:2]) is None
-    fp8_mm.unregister_moe_post_ln_pack(a)
+    fp8_mm.clear_activation_prequant()
     assert fp8_mm.lookup_moe_post_ln_pack(a) is None
 
 
@@ -96,16 +86,11 @@ def test_small_m_fp8_dispatch_gates(monkeypatch):
         is None
     )
 
-    # 3) Cached nt_v2 skips quant and invokes fp8_per_channel_gemv directly (even at M=6).
-    q_cached = torch.zeros((8, 2048), dtype=torch.float8_e4m3fn)
-    s_cached = torch.ones((8,), dtype=torch.float32)
-    fp8_mm.register_activation_prequant_nt_v2(a_m6, q_cached, s_cached, 6)
-    try:
-        out = fp8_mm._apply_fp8_per_channel_gemv_nt_v2(
-            a_m6, b_m6, bs_m6, out_dtype=torch.bfloat16, ixfops=fake_ixf
-        )
-    finally:
-        fp8_mm.unregister_activation_prequant_nt_v2(a_m6)
-    assert out is not None and out.shape == (6, 1024)
-    assert len(quant_calls) == 0
+    # 3) Standard small-M (M == 4, K <= 8192) runs nt_v2 quant + TN_V2 gemv.
+    a_m4 = torch.zeros((4, 2048), dtype=torch.bfloat16)
+    out = fp8_mm._apply_fp8_per_channel_gemv_nt_v2(
+        a_m4, b_m6, bs_m6, out_dtype=torch.bfloat16, ixfops=fake_ixf
+    )
+    assert out is not None and out.shape == (4, 1024)
+    assert len(quant_calls) == 1
     assert len(gemv_calls) == 1

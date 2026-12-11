@@ -36,6 +36,7 @@ def _make_speculator(tp_size: int | None, *, fused_multi_step: bool = True):
 
 
 def test_tp1_capture_preserves_fused_multi_step_and_skips_option_b(monkeypatch):
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
     sp = _make_speculator(tp_size=1, fused_multi_step=True)
     observed = {}
@@ -54,10 +55,13 @@ def test_tp1_capture_preserves_fused_multi_step_and_skips_option_b(monkeypatch):
     assert sp.use_fused_multi_step_decode is True
 
 
-@pytest.mark.parametrize("tp_size,env_val", [(2, "1"), (16, "1"), (1, "0"), (None, "1")])
+@pytest.mark.parametrize(
+    "tp_size,env_val", [(2, "1"), (16, "1"), (1, "0"), (None, "1")]
+)
 def test_tp_gt1_or_disabled_option_b_disables_fused_multi_step(
     monkeypatch, tp_size, env_val
 ):
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", env_val)
     sp = _make_speculator(tp_size=tp_size, fused_multi_step=True)
     observed = {}
@@ -80,6 +84,7 @@ def test_tp_gt1_or_disabled_option_b_disables_fused_multi_step(
 
 
 def test_multi_step_decode_tp1_vs_tp2(monkeypatch):
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
     tail_calls = []
 
@@ -119,18 +124,50 @@ def test_glm_loop_indexer_draft_decode_metadata_update_and_env(monkeypatch):
         IluFlashMLASparseMetadataBuilder,
     )
 
-    # 1. IluFlashMLASparseMetadataBuilder supports_draft_decode_metadata_update
-    sparse_builder = object.__new__(IluFlashMLASparseMetadataBuilder)
-    sparse_builder.compress_ratio = 1
-    sparse_builder.dcp_world_size = 1
-    sparse_builder.pcp_world_size = 1
-    sparse_builder.is_deepseek_v4 = False
-    assert (
-        sparse_builder.compress_ratio == 1
-        and sparse_builder.dcp_world_size == 1
-        and sparse_builder.pcp_world_size == 1
-        and not sparse_builder.is_deepseek_v4
+    # 1. IluDeepseekV32IndexerMetadataBuilder sets supports_draft_decode_metadata_update
+    #    for glm_loop, glm_loop_text, and glm_loop_mtp on ivcore30.
+    monkeypatch.setattr(torch, "corex_arch", "ivcore30", raising=False)
+    monkeypatch.setattr(ilu_indexer, "num_compute_units", lambda idx: 64)
+    monkeypatch.setattr(ilu_indexer, "get_max_prefill_buffer_size", lambda cfg: 1024)
+    monkeypatch.setattr(ilu_indexer, "get_max_decode_context_len", lambda cfg, r: 4096)
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META", "1")
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
+    orig_arange = torch.arange
+    monkeypatch.setattr(
+        torch, "empty", lambda *a, device=None, **kw: orig_empty(*a, device="cpu", **kw)
     )
+    monkeypatch.setattr(
+        torch, "zeros", lambda *a, device=None, **kw: orig_zeros(*a, device="cpu", **kw)
+    )
+    monkeypatch.setattr(
+        torch,
+        "arange",
+        lambda *a, device=None, **kw: orig_arange(*a, device="cpu", **kw),
+    )
+    for mtype in ("glm_loop", "glm_loop_text", "glm_loop_mtp"):
+        vcfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=64, max_num_seqs=16
+            ),
+            speculative_config=None,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=mtype),
+                max_model_len=4096,
+            ),
+            cache_config=SimpleNamespace(block_size=64),
+        )
+        builder = ilu_indexer.IluDeepseekV32IndexerMetadataBuilder(
+            kv_cache_spec=SimpleNamespace(block_size=64),
+            layer_names=["l0"],
+            vllm_config=vcfg,
+            device=torch.device("cuda", 0),
+            block_table_width=64,
+        )
+        assert builder.supports_draft_decode_metadata_update is True
+
+    sparse_builder = object.__new__(IluFlashMLASparseMetadataBuilder)
     assert sparse_builder.update_draft_decode_metadata(None) is None
 
     # 2. IluDeepseekV32IndexerMetadataBuilder update_draft_decode_metadata delegates cleanly
@@ -138,7 +175,9 @@ def test_glm_loop_indexer_draft_decode_metadata_update_and_env(monkeypatch):
     monkeypatch.setattr(
         ilu_indexer,
         "build_indexer_decode_metadata",
-        lambda qsl, sl, **kw: called.append((qsl.tolist(), sl.tolist(), kw["compress_ratio"], kw["flatten_decode_lens"])),
+        lambda qsl, sl, **kw: called.append(
+            (qsl.tolist(), sl.tolist(), kw["compress_ratio"], kw["flatten_decode_lens"])
+        ),
     )
     idx_builder = object.__new__(ilu_indexer.IluDeepseekV32IndexerMetadataBuilder)
     idx_builder.compress_ratio = 1
@@ -178,19 +217,38 @@ def test_ilu_platform_uniform_decode_capture_sizes_large_max_num_seqs(monkeypatc
         model_config=None,
         cache_config=None,
         uniform_decode_query_len=6,
-        scheduler_config=SimpleNamespace(
-            max_num_seqs=64, max_num_batched_tokens=2048
-        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
         compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
-            max_cudagraph_capture_size=32,
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64, 128],
+            max_cudagraph_capture_size=128,
         ),
     )
     IluPlatform.check_and_update_config(cfg)
     sizes = cfg.compilation_config.cudagraph_capture_sizes
     for n in range(1, 17):
         assert n * 6 in sizes
-    assert cfg.compilation_config.max_cudagraph_capture_size == 96
+    assert cfg.compilation_config.max_cudagraph_capture_size == 128
+
+    # Explicit smaller cap must not be raised.
+    cfg_capped = SimpleNamespace(
+        speculative_config=None,
+        use_v2_model_runner=True,
+        model_config=None,
+        cache_config=None,
+        uniform_decode_query_len=6,
+        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32],
+            max_cudagraph_capture_size=32,
+        ),
+    )
+    IluPlatform.check_and_update_config(cfg_capped)
+    assert cfg_capped.compilation_config.max_cudagraph_capture_size == 32
+    assert max(cfg_capped.compilation_config.cudagraph_capture_sizes) == 32
+    assert all(
+        n * 6 in cfg_capped.compilation_config.cudagraph_capture_sizes
+        for n in range(1, 6)
+    )
 
 
 def test_spec_decode_and_mtp_env_knobs_registered(monkeypatch):

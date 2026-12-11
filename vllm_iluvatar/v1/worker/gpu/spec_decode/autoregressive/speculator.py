@@ -37,16 +37,21 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 logger = init_logger(__name__)
 
+# Module-level arch predicate so CPU unit tests can monkeypatch it.
+_is_ivcore30_fn = is_ivcore30
+
 
 def _use_tp1_full_draft_graph(speculator: Any) -> bool:
-    """True when TP=1 can capture the full draft routine without Option B."""
+    """True when TP=1 on ivcore30 can capture the full draft routine without Option B."""
     vllm_config = getattr(speculator, "vllm_config", None)
     parallel_config = getattr(vllm_config, "parallel_config", None)
     return (
         getattr(parallel_config, "tensor_parallel_size", None) == 1
+        and _is_ivcore30_fn()
         and ilu_envs.VLLM_ILU_TP1_FULL_DRAFT_GRAPH
     )
 
@@ -83,17 +88,18 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
         # Under TP=1, compute_logits performs no ixfd TP all_gather, so the full
         # _generate_draft / _generate_fused_drafts routine (including sample_draft
         # + update_draft_inputs) is 100% CUDA-graph-safe with zero eager tail.
+        fused_multi_step = getattr(self, "use_fused_multi_step_decode", False)
         if _use_tp1_full_draft_graph(self):
             logger.info_once(
                 "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active (fused_multi_step=%s)",
-                self.use_fused_multi_step_decode,
+                fused_multi_step,
             )
             return orig_capture(self)
         # Option B runs sample_draft + update_draft_inputs eagerly after each
         # per-step decode graph replay (_multi_step_decode). Fused multi-step
         # decode would loop _generate_draft_graph_part inside one graph without
         # sampling or updating draft_tokens[:, 1:]. Disable it for TP>1 Option B.
-        if self.use_fused_multi_step_decode:
+        if fused_multi_step:
             logger.info_once(
                 "AutoRegressiveSpeculator: disabling fused multi-step draft decode under TP>1 Option B"
             )

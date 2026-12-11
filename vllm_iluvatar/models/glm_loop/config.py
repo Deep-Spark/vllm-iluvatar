@@ -308,3 +308,7 @@ def register_configs() -> None:
         MODEL_ARCH_CONFIG_CONVERTORS[model_type] = GlmLoopArchConfigConvertor
     for architecture in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration"):
         MODELS_CONFIG_MAP[architecture] = GlmLoopModelConfig
+
+
+def register_model() -> None:
+    register_configs()

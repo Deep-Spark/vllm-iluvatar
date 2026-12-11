@@ -9,8 +9,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util import arch
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
     IxMMFP4FP8Backend,
 )
@@ -77,6 +77,21 @@ def test_deferred_shared_output_guard(tp_size, ep_size, dp_size, use_ep, expect_
     assert ret_shared2 is shared
 
 
+def test_deferred_shared_output_disabled_when_routed_output_transform_present():
+    runner = _make_stub_runner(tp_size=1, ep_size=16, dp_size=16, use_ep=True)
+    runner.routed_output_transform = lambda x: x * 2
+    assert runner._has_routed_output_transform() is True
+
+    shared = torch.ones((4, 32), dtype=torch.bfloat16)
+    fused = torch.full((4, 32), 2.0, dtype=torch.bfloat16)
+    runner.begin_deferred_shared_add()
+    ret_shared, ret_fused = runner._maybe_apply_routed_scale_to_output(shared, fused)
+    deferred = runner.end_deferred_shared_add()
+    assert ret_shared is shared
+    assert ret_fused is fused
+    assert deferred is None
+
+
 def test_ixmm_fp4fp8_glm54_decode_mode1(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "0")
     monkeypatch.setenv("VLLM_ILU_GLM_DECODE_MOE_MODE1", "1")
@@ -102,7 +117,16 @@ def test_moe_compute_binding_propagates_routed_packed_tag():
             return SimpleNamespace(allocate=lambda dev: None)
 
         def run_standard(
-            self, x, weights, topk_weights, topk_ids, expert_map, *, quantized_input=None, output=None, **kw
+            self,
+            x,
+            weights,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            *,
+            quantized_input=None,
+            output=None,
+            **kw,
         ):
             seen["quantized_input"] = quantized_input
             seen["output_shape"] = tuple(output.shape)
@@ -120,7 +144,9 @@ def test_moe_compute_binding_propagates_routed_packed_tag():
     packed = torch.zeros((4, 256), dtype=torch.float8_e4m3fn)
     tw = torch.ones((4, 8), dtype=torch.float32)
     ti = torch.zeros((4, 8), dtype=torch.int32)
-    out = mixin.apply(layer, (packed, 128, torch.bfloat16, ROUTED_PACKED_TAG), tw, ti, None, None)
+    out = mixin.apply(
+        layer, (packed, 128, torch.bfloat16, ROUTED_PACKED_TAG), tw, ti, None, None
+    )
 
     assert out.shape == (4, 128)
     assert seen["quantized_input"] == (packed, 128, ROUTED_PACKED_TAG)
@@ -130,19 +156,15 @@ def test_moe_compute_binding_propagates_routed_packed_tag():
 def test_fused_router_gate_topk_env_disable(monkeypatch):
     runner = object.__new__(IluMoERunner)
     monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "0")
-    assert runner._try_fused_router_gate_topk(torch.zeros((4, 128), dtype=torch.bfloat16)) is None
+    assert (
+        runner._try_fused_router_gate_topk(torch.zeros((4, 128), dtype=torch.bfloat16))
+        is None
+    )
     assert ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK is False
 
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and arch.is_ivcore30()),
-    reason="requires CUDA on ivcore30",
-)
+@requires_corex30
 def test_fused_router_gate_topk_gpu_parity(monkeypatch):
-    ixmm = pytest.importorskip("ixmm")
-    if not hasattr(ixmm, "router_gate_topk"):
-        pytest.skip("ixmm.router_gate_topk unavailable")
-
     from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
         GroupedTopKRouter,
     )

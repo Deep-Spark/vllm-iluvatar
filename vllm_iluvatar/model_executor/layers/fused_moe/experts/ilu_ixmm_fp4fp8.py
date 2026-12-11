@@ -1,17 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 """FP4/FP8 local experts using IxFormer primitives, with device-only routing."""
 
+import inspect
+
 import ixformer.inference.functions as ops
 import torch
 from vllm.logger import init_logger
 
-from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+from .ilu_compute_backend import (
     ROUTED_PACKED_TAG,
+    MoEComputeBackend,
+    MoEWeightSpec,
+    register_moe_backend,
 )
 
-from .ilu_compute_backend import MoEComputeBackend, MoEWeightSpec, register_moe_backend
-
 logger = init_logger(__name__)
+
+_SWIGLUSTEP_ZERO_INVALID_SUPPORTED: bool | None = None
+
+
+def _swiglustep_supports_zero_invalid() -> bool:
+    global _SWIGLUSTEP_ZERO_INVALID_SUPPORTED
+    if _SWIGLUSTEP_ZERO_INVALID_SUPPORTED is None:
+        fn = getattr(ops, "swiglustep_dynamic_scaled_fp8", None)
+        try:
+            _SWIGLUSTEP_ZERO_INVALID_SUPPORTED = (
+                fn is not None and "zero_invalid" in inspect.signature(fn).parameters
+            )
+        except (TypeError, ValueError):
+            _SWIGLUSTEP_ZERO_INVALID_SUPPORTED = False
+    return _SWIGLUSTEP_ZERO_INVALID_SUPPORTED
+
 
 # MiniMax-M3 stores gate and up as packed halves and names the activation after
 # that layout; the ixformer op reads the same packing, so no interleave step
@@ -107,12 +126,14 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         if self.config.activation == "swiglustep" or self.limit is None:
             # group_gemm_fp4 only reads active [start, end) rows where dst_to_src >= 0;
             # skipping dead-row zero fill avoids writing ~93.75% unused tail at EP=16.
+            kwargs: dict[str, object] = {"fp8_output": fp8_output}
+            if _swiglustep_supports_zero_invalid():
+                kwargs["zero_invalid"] = False
             return ops.swiglustep_dynamic_scaled_fp8(
                 intermediate,
                 order,
                 float(self.limit or 0.0),
-                fp8_output=fp8_output,
-                zero_invalid=False,
+                **kwargs,
             )
         return ops.swiglu_limit_dynamic_scaled_fp8(
             intermediate, order, float(self.limit), fp8_output=fp8_output
@@ -156,7 +177,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             source, source_scale, _ = quantized_input
             q = workspace.get("input")
             scale = workspace.get("input_scale").reshape(-1)
-            logger.info_once("IxMMFP4FP8Backend: using 2-kernel moe_ep_unpack_index_expand_fp8")
+            logger.info_once(
+                "IxMMFP4FP8Backend: using 2-kernel moe_ep_unpack_index_expand_fp8"
+            )
             topk_weights, inverse, order, layout, q, scale = (
                 ops.moe_ep_unpack_index_expand_fp8(
                     source.view(torch.int8),
@@ -184,7 +207,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     x, order, topk_ids.shape[-1]
                 )
             elif type(quantized_input[1]) is int or (
-                quantized_input[0].is_contiguous() and quantized_input[1].is_contiguous()
+                quantized_input[0].is_contiguous()
+                and quantized_input[1].is_contiguous()
             ):
                 # The native byte copy visits only local routes, preserving either
                 # the routed packet's inline scale or separate gathered FP8 scales.
@@ -198,7 +222,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     and (source.shape[1] % 16) == 0
                     and hasattr(ops, "moe_ep_expand_packed_fp8_persistent")
                 ):
-                    logger.info_once("IxMMFP4FP8Backend: using moe_ep_expand_packed_fp8_persistent")
+                    logger.info_once(
+                        "IxMMFP4FP8Backend: using moe_ep_expand_packed_fp8_persistent"
+                    )
                     ops.moe_ep_expand_packed_fp8_persistent(
                         source.view(torch.int8),
                         order,

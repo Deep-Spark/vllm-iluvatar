@@ -204,10 +204,15 @@ class IluFp8Config(Fp8Config):
             and not self._is_layer_skipped(prefix)
         ):
             if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE:
+                from vllm_iluvatar.ilu_util.arch import is_ivcore30
                 from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
                     IluFp8BlockScaledMoEMethod,
                 )
 
+                if not is_ivcore30():
+                    raise RuntimeError(
+                        "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
+                    )
                 return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
             return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
@@ -238,8 +243,11 @@ class IluFp8Config(Fp8Config):
             IluFp8MoEMethod,
             select_fp8_method,
         )
+        from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+            IluFp8BlockScaledMoEMethod,
+        )
 
-        if isinstance(original_method, IluFp8MoEMethod):
+        if isinstance(original_method, (IluFp8MoEMethod, IluFp8BlockScaledMoEMethod)):
             return select_fp8_method(original_method, runtime_method)
         return runtime_method if runtime_method is not None else original_method
 

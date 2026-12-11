@@ -33,7 +33,6 @@ from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks imp
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
     _dcp_local_lengths,
-    indexer_kv_dtype,
 )
 
 logger = init_logger(__name__)
@@ -171,7 +170,9 @@ def _merge_dcp_topk_global_ilu(
     )
 
 
-def _pad_dim0_indexer(t: torch.Tensor, target: int, value: float | int = 0) -> torch.Tensor:
+def _pad_dim0_indexer(
+    t: torch.Tensor, target: int, value: float | int = 0
+) -> torch.Tensor:
     if t.shape[0] == target:
         return t.contiguous()
     pad = (0, 0) * (t.ndim - 1) + (0, target - t.shape[0])
@@ -273,7 +274,9 @@ def _run_pcp_dcp_prefill_indexer(
             seg_valid = valid_all[q_cursor:seg_end]
             seg_max_kv = int(seg_valid.max().item())
             if seg_max_kv == 0:
-                packed_all[q_cursor:seg_end, :, 0].view(torch.float32).fill_(-float("inf"))
+                packed_all[q_cursor:seg_end, :, 0].view(torch.float32).fill_(
+                    -float("inf")
+                )
                 packed_all[q_cursor:seg_end, :, 1].fill_(-1)
                 q_cursor = seg_end
                 continue
@@ -301,7 +304,9 @@ def _run_pcp_dcp_prefill_indexer(
                     packed_queries=True,
                 )
                 sub_ks = torch.zeros((sub_m,), dtype=torch.int32, device=device)
-                sub_topk = torch.empty((sub_m, topk_tokens), dtype=torch.int32, device=device)
+                sub_topk = torch.empty(
+                    (sub_m, topk_tokens), dtype=torch.int32, device=device
+                )
                 ixfops.dsa_update_topk_indices(
                     logits_sub, sub_ks, sub_valid, topk_tokens, sub_topk
                 )
@@ -478,6 +483,29 @@ def _two_level_filter(
 _EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
 
 
+def _should_use_fused_fp8_mqa_topk(topk_tokens: int, tile_prefill_scores: bool) -> bool:
+    mode = ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512 / tiled prefill),
+    # while routing large-topk models (e.g. GLM-5.4 topk=2048) to the faster,
+    # deterministic 2-step ixformer_native path.
+    return tile_prefill_scores or topk_tokens <= 512
+
+
+def _fp8_mqa_supports_skip_exterior() -> bool:
+    """True when installed ixformer accepts empty int32[0] previous_extent sentinel."""
+    fn = getattr(ixfops, "dsa_indexer_mqa_logits_with_kvcache_fp8", None)
+    if fn is None:
+        return True
+    doc = getattr(fn, "__doc__", None)
+    if not doc:
+        return True
+    return "skip-exterior" in doc
+
+
 def _indexer_logits_and_topk(
     *,
     candidate_blocks: torch.Tensor | None,
@@ -522,11 +550,11 @@ def _indexer_logits_and_topk(
     shapes apply it before top-k in a separate step.
     """
     if (
-        ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
+        _should_use_fused_fp8_mqa_topk(topk_tokens, tile_prefill_scores)
         and dcp_world_size == 1
         and candidate_blocks is None
         and kv_cache.dtype == torch.uint8
-        and (q.dtype == torch.float8_e4m3fn or indexer_kv_dtype() == "fp8")
+        and q.dtype == torch.float8_e4m3fn
     ):
         score = indexer_mqa_topk_fp8
         if tile_prefill_scores:
@@ -691,14 +719,19 @@ def _indexer_logits_and_topk(
             and candidate_blocks is None
             and dcp_world_size == 1
             and kv_cache.dtype == torch.uint8
-            and (q.dtype == torch.float8_e4m3fn or indexer_kv_dtype() == "fp8")
+            and q.dtype == torch.float8_e4m3fn
             and ilu_envs.VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL
+            and _fp8_mqa_supports_skip_exterior()
         ):
             eff_previous_extent = _EMPTY_PREVIOUS_EXTENT_BY_DEVICE.get(q.device)
             if eff_previous_extent is None:
-                eff_previous_extent = torch.empty((0,), dtype=torch.int32, device=q.device)
+                eff_previous_extent = torch.empty(
+                    (0,), dtype=torch.int32, device=q.device
+                )
                 _EMPTY_PREVIOUS_EXTENT_BY_DEVICE[q.device] = eff_previous_extent
-            logger.info_once("FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)")
+            logger.info_once(
+                "FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)"
+            )
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,
@@ -844,7 +877,10 @@ def ilu_sparse_attn_indexer(
                 kv_scales=kv_scales,
             )
             has_prefill = False
-        elif attn_metadata.pcp_world_size > 1 and dcp_world_size > attn_metadata.pcp_world_size:
+        elif (
+            attn_metadata.pcp_world_size > 1
+            and dcp_world_size > attn_metadata.pcp_world_size
+        ):
             raise NotImplementedError(
                 f"IluSparseAttnIndexer PCP+DCP requires dcp_size <= pcp_size "
                 f"(got pcp={attn_metadata.pcp_world_size}, dcp={dcp_world_size})"

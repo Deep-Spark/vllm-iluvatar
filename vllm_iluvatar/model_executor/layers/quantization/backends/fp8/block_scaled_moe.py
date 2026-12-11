@@ -20,6 +20,7 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
     quant_act_1x128_fp8,
     requant_weight_ue8m0_inplace_fast,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 
 logger = init_logger(__name__)
 
@@ -27,6 +28,8 @@ logger = init_logger(__name__)
 # ixmm path. Covers all decode / CUDA-graph batch sizes while keeping long
 # prefills (e.g. 4K-16K tokens) on the exact per-expert dynamic path.
 _BATCHED_GRAPH_MAX_TOKENS = 256
+# Bound dense [E_local, T, H] 3D workspace (covers E_local=16, T<=256 -> 4096).
+_BATCHED_GRAPH_MAX_EXPERT_TOKENS = 4096
 
 
 @triton.jit
@@ -34,6 +37,7 @@ def _moe_route_pack_meta_kernel(
     topk_ids_ptr,
     topk_ids_stride_t,
     expert_map_ptr,
+    num_global_experts,
     slot_tok_ptr,
     tok_slot_ptr,
     T,
@@ -47,7 +51,13 @@ def _moe_route_pack_meta_kernel(
     for t in range(T):
         for k in range(TOP_K):
             gid = tl.load(topk_ids_ptr + t * topk_ids_stride_t + k).to(tl.int32)
-            loc = tl.load(expert_map_ptr + gid).to(tl.int32) if HAS_MAP else gid
+            if HAS_MAP:
+                valid_gid = (gid >= 0) & (gid < num_global_experts)
+                loc = tl.load(expert_map_ptr + gid, mask=valid_gid, other=-1).to(
+                    tl.int32
+                )
+            else:
+                loc = gid
             if loc == e and cnt < M_slot:
                 em = e * M_slot + cnt
                 tl.store(slot_tok_ptr + em, t)
@@ -81,7 +91,9 @@ def _moe_gather_fp8_3d_kernel(
     dst_q = a_fp8_ptr + em.to(tl.int64) * K + g.to(tl.int64) * BLOCK + cols
     dst_s = a_s_ptr + (e.to(tl.int64) * G + g.to(tl.int64)) * M_slot + m
     if t >= 0:
-        q = tl.load(x_fp8_ptr + t.to(tl.int64) * x_fp8_stride_t + g.to(tl.int64) * BLOCK + cols)
+        q = tl.load(
+            x_fp8_ptr + t.to(tl.int64) * x_fp8_stride_t + g.to(tl.int64) * BLOCK + cols
+        )
         s = tl.load(x_s_ptr + g.to(tl.int64) * x_s_stride_g + t)
         tl.store(dst_q, q)
         tl.store(dst_s, s)
@@ -202,14 +214,28 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         FusedMoEMethodBase.__init__(self, layer.moe_config)
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
-        if (
-            self.weight_block_size is None
-            or list(self.weight_block_size) != [128, 128]
-        ):
+        if self.weight_block_size is None or list(self.weight_block_size) != [128, 128]:
             raise ValueError(
                 "IluFp8BlockScaledMoEMethod requires weight_block_size=[128, 128], "
                 f"got {self.weight_block_size!r}"
             )
+        if getattr(layer.moe_config, "has_bias", False):
+            raise NotImplementedError(
+                "IluFp8BlockScaledMoEMethod does not support expert biases"
+            )
+        if not getattr(layer.moe_config, "is_act_and_mul", True):
+            raise NotImplementedError(
+                "IluFp8BlockScaledMoEMethod requires gated act-and-mul activation"
+            )
+        activation = getattr(layer, "activation", None) or getattr(
+            layer.moe_config, "activation", "silu"
+        )
+        if activation not in ("silu", "swiglustep"):
+            raise NotImplementedError(
+                "IluFp8BlockScaledMoEMethod supports only silu/swiglustep, "
+                f"got activation={activation!r}"
+            )
+        self.activation = activation
         self.block_quant = True
         self.weight_scale_name = "weight_scale_inv"
         self.moe_block_shape = list(self.weight_block_size)
@@ -304,14 +330,18 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         dev = x.device
 
         # 1. Deterministic zero-sync expert slot packing on GPU.
-        slot_tok = torch.empty((num_local_experts, m_slot), dtype=torch.int32, device=dev)
+        slot_tok = torch.empty(
+            (num_local_experts, m_slot), dtype=torch.int32, device=dev
+        )
         tok_slot = torch.full((num_tokens, top_k), -1, dtype=torch.int32, device=dev)
         has_map = layer.expert_map is not None
         expert_map = layer.expert_map if has_map else slot_tok
+        num_global_experts = int(layer.expert_map.numel()) if has_map else 0
         _moe_route_pack_meta_kernel[(num_local_experts,)](
             topk_ids,
             topk_ids.stride(0),
             expert_map,
+            num_global_experts,
             slot_tok,
             tok_slot,
             num_tokens,
@@ -324,8 +354,14 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         # 2. Quantize x once [T, K] -> gather into [E, M_slot, K] + [E, G1, M_slot].
         use_ue8m0 = _act_ue8m0_enabled()
         x_fp8, x_s = quant_act_1x128_fp8(x, use_ue8m0=use_ue8m0)
-        a_fp8 = torch.empty((num_local_experts, m_slot, hidden_size), dtype=torch.float8_e4m3fn, device=dev)
-        a_s = torch.empty((num_local_experts, g1, m_slot), dtype=torch.float32, device=dev)
+        a_fp8 = torch.empty(
+            (num_local_experts, m_slot, hidden_size),
+            dtype=torch.float8_e4m3fn,
+            device=dev,
+        )
+        a_s = torch.empty(
+            (num_local_experts, g1, m_slot), dtype=torch.float32, device=dev
+        )
         _moe_gather_fp8_3d_kernel[(num_local_experts * m_slot, g1)](
             x_fp8,
             x_fp8.stride(0),
@@ -347,11 +383,17 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         )
 
         # 4. Fused FP32 SwiGLU + 1x128 FP8 quant into [E, M_slot, INTER] + [E, G2, M_slot].
-        clamp_limit = getattr(layer, "swiglu_limit", None)
+        clamp_limit = self._resolve_clamp_limit(layer)
         has_clamp = clamp_limit is not None
         clamp_val = float(clamp_limit) if has_clamp else 0.0
-        act_fp8 = torch.empty((num_local_experts, m_slot, inter_size), dtype=torch.float8_e4m3fn, device=dev)
-        act_s = torch.empty((num_local_experts, g2, m_slot), dtype=torch.float32, device=dev)
+        act_fp8 = torch.empty(
+            (num_local_experts, m_slot, inter_size),
+            dtype=torch.float8_e4m3fn,
+            device=dev,
+        )
+        act_s = torch.empty(
+            (num_local_experts, g2, m_slot), dtype=torch.float32, device=dev
+        )
         _moe_swiglu_quant_1x128_3d_kernel[(num_local_experts * m_slot, g2)](
             h13,
             slot_tok,
@@ -403,6 +445,12 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         )
         return out
 
+    def _resolve_clamp_limit(self, layer: RoutedExperts) -> float | None:
+        raw = getattr(layer, "swiglu_limit", None)
+        if self.activation == "swiglustep":
+            return swiglustep_limit(raw)
+        return float(raw) if raw is not None else None
+
     def apply(
         self,
         layer: RoutedExperts,
@@ -426,37 +474,58 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                 and isinstance(shared_experts_input, torch.Tensor)
                 and shared_experts_input.shape == out.shape
             ):
-                out = out + shared_experts_input
+                out = out + shared_experts_input.to(ret_dtype)
             return out
-
-        apply_weight_on_input = bool(getattr(layer, "apply_router_weight_on_input", False))
-        if (
-            x.is_cuda
-            and num_tokens <= _BATCHED_GRAPH_MAX_TOKENS
-            and not apply_weight_on_input
-            and x.dtype == torch.bfloat16
-        ):
-            return self._apply_batched_3d_graphable(
-                layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
-            )
 
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         w13_s = layer.w13_weight_scale_inv
         w2_s = layer.w2_weight_scale_inv
         num_local_experts = int(w13.shape[0])
-        top_k = int(topk_ids.shape[1])
-        clamp_limit = getattr(layer, "swiglu_limit", None)
+        apply_weight_on_input = bool(
+            getattr(layer, "apply_router_weight_on_input", False)
+        )
+        if (
+            x.is_cuda
+            and num_tokens <= _BATCHED_GRAPH_MAX_TOKENS
+            and num_local_experts * num_tokens <= _BATCHED_GRAPH_MAX_EXPERT_TOKENS
+            and not apply_weight_on_input
+            and x.dtype == torch.bfloat16
+        ):
+            return self._apply_batched_3d_graphable(
+                layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            )
+        if x.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "IluFp8BlockScaledMoEMethod dynamic fallback cannot run inside CUDA graph "
+                f"capture (num_tokens={num_tokens}, num_local_experts={num_local_experts}; "
+                f"3D graphable limit: T <= {_BATCHED_GRAPH_MAX_TOKENS} and "
+                f"E_local * T <= {_BATCHED_GRAPH_MAX_EXPERT_TOKENS}). "
+                "Lower max_cudagraph_capture_size or use eager mode."
+            )
 
+        top_k = int(topk_ids.shape[1])
+        clamp_limit = self._resolve_clamp_limit(layer)
+
+        gid = topk_ids.long()
         if layer.expert_map is not None:
-            local_ids = layer.expert_map[topk_ids.long()]
+            num_global = int(layer.expert_map.shape[0])
+            valid_gid = (gid >= 0) & (gid < num_global)
+            safe_gid = gid.clamp(0, max(num_global - 1, 0))
+            local_ids = torch.where(
+                valid_gid,
+                layer.expert_map[safe_gid].long(),
+                torch.full_like(gid, -1),
+            )
         else:
-            local_ids = topk_ids.long()
+            local_ids = gid
 
         flat_e = local_ids.reshape(-1)
         valid_pos = torch.nonzero(flat_e >= 0, as_tuple=False).squeeze(-1)
 
-        acc = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=x.device)
+        acc = torch.zeros(
+            (num_tokens, hidden_size), dtype=torch.float32, device=x.device
+        )
         if valid_pos.numel() > 0:
             valid_e = flat_e.index_select(0, valid_pos)
             counts_list = torch.bincount(valid_e, minlength=num_local_experts).tolist()
@@ -478,7 +547,9 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                 if apply_weight_on_input:
                     x_e = (x_e.float() * w_e.unsqueeze(-1)).to(out_dtype)
 
-                h13 = fp8_block_scaled_linear(x_e, w13[e], w13_s[e], out_dtype=out_dtype)
+                h13 = fp8_block_scaled_linear(
+                    x_e, w13[e], w13_s[e], out_dtype=out_dtype
+                )
                 gate, up = h13.chunk(2, dim=-1)
                 gate_f = gate.float()
                 up_f = up.float()
@@ -487,7 +558,9 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                     gate_f = gate_f.clamp(max=lim)
                     up_f = up_f.clamp(min=-lim, max=lim)
                 act = (F.silu(gate_f) * up_f).to(out_dtype)
-                h2_val = fp8_block_scaled_linear(act, w2[e], w2_s[e], out_dtype=out_dtype).float()
+                h2_val = fp8_block_scaled_linear(
+                    act, w2[e], w2_s[e], out_dtype=out_dtype
+                ).float()
                 if apply_weight_on_input:
                     acc.index_add_(0, tok_e, h2_val)
                 else:

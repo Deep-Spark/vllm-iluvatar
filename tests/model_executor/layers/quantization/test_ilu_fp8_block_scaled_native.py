@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util import arch
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
@@ -38,7 +39,9 @@ def test_fp8_native_env_vars_registered_with_defaults(monkeypatch):
 def test_fp8_config_selects_native_block_scaled_moe(monkeypatch):
     from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-    from vllm_iluvatar.model_executor.layers.quantization.configs import fp8 as fp8_cfg_mod
+    from vllm_iluvatar.model_executor.layers.quantization.configs import (
+        fp8 as fp8_cfg_mod,
+    )
 
     class _StubFp8MoE:
         def __init__(self, quant_config, layer):
@@ -46,13 +49,16 @@ def test_fp8_config_selects_native_block_scaled_moe(monkeypatch):
             self.layer = layer
 
     monkeypatch.setattr(fp8_cfg_mod, "IluFp8MoEMethod", _StubFp8MoE)
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
 
     cfg = IluFp8Config(
         is_checkpoint_fp8_serialized=True,
         weight_block_size=[128, 128],
     )
     layer = object.__new__(RoutedExperts)
-    layer.moe_config = None
+    layer.moe_config = SimpleNamespace(
+        has_bias=False, is_act_and_mul=True, activation="silu"
+    )
     layer.apply_router_weight_on_input = False
 
     monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "0")
@@ -68,6 +74,24 @@ def test_fp8_config_selects_native_block_scaled_moe(monkeypatch):
     )
     assert kind_native == "quantized"
     assert isinstance(method_native, IluFp8BlockScaledMoEMethod)
+
+    # Non-ivcore30 must fail fast when VLLM_ILU_FP8_MOE_NATIVE=1.
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: False)
+    with pytest.raises(RuntimeError, match="ivcore30"):
+        cfg._get_original_method_and_disposition(layer, "model.layers.3.mlp.experts")
+
+    # Explicit ilu_quant + non-auto ilu_compute.moe override must still fail with conflict.
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(
+        fp8_cfg_mod, "resolve_ilu_runtime_method", lambda **kw: object()
+    )
+    from vllm_iluvatar.config import ilu_compute
+
+    monkeypatch.setattr(
+        ilu_compute, "compute_options", lambda domain: {"mode": "w4a8_nn"}
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        cfg.get_quant_method(layer, "model.layers.3.mlp.experts")
 
 
 @pytest.mark.parametrize("shape", [(192, 256), (2, 256, 256)])
@@ -100,7 +124,9 @@ def test_quant_act_1x128_fp8_ue8m0_cpu():
     assert float((x_dq - x.float()).abs().max()) < 0.08
 
     with pytest.raises(ValueError, match="K % 128"):
-        fp8_mm.quant_act_1x128_fp8(torch.randn(2, 64, dtype=torch.bfloat16), use_ue8m0=True)
+        fp8_mm.quant_act_1x128_fp8(
+            torch.randn(2, 64, dtype=torch.bfloat16), use_ue8m0=True
+        )
 
 
 def test_fp8_block_scaled_linear_fp32_parity_and_empty():
@@ -108,7 +134,8 @@ def test_fp8_block_scaled_linear_fp32_parity_and_empty():
     m, k, n = 4, 256, 192
     a = torch.randn(m, k, dtype=torch.bfloat16) * 0.25
     b = (torch.randn(n, k) * 0.5).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    bs_kn = torch.full((k // 128, (n + 127) // 128), 0.125, dtype=torch.float32)
+    # Non-constant asymmetric 2D block scales catch transpose errors.
+    bs_kn = torch.tensor([[0.125, 0.5], [0.25, 1.0]], dtype=torch.float32)
 
     out = fp8_mm.fp8_block_scaled_linear_fp32(a, b, bs_kn, use_ue8m0=True)
     assert out.shape == (m, n)
@@ -116,7 +143,9 @@ def test_fp8_block_scaled_linear_fp32_parity_and_empty():
 
     a_q, a_s = fp8_mm.quant_act_1x128_fp8(a, use_ue8m0=True)
     a_dq = (a_q.view(m, 2, 128).float() * a_s.t().unsqueeze(-1)).view(m, k)
-    w_dq = b.float() * 0.125
+    row_blk = torch.arange(n) // 128
+    col_blk = torch.arange(k) // 128
+    w_dq = b.float() * bs_kn.t()[row_blk[:, None], col_blk[None, :]]
     ref = a_dq @ w_dq.t()
     assert torch.allclose(out, ref, atol=1e-5, rtol=1e-5)
 
@@ -129,6 +158,10 @@ def test_row_parallel_fp8_block_scaled_fp32_helper(monkeypatch):
     proj_2d = SimpleNamespace(
         weight=torch.ones(128, 128, dtype=torch.float8_e4m3fn),
         weight_scale_inv=torch.ones(1, 1, dtype=torch.float32),
+        _ilu_block_scale_kn_transposed=True,
+        bias=None,
+        skip_bias_add=False,
+        input_is_parallel=True,
         reduce_results=True,
         tp_size=2,
     )
@@ -142,9 +175,19 @@ def test_row_parallel_fp8_block_scaled_fp32_helper(monkeypatch):
 
     # Disabled env or CPU tensor -> None
     monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "0")
-    assert fp8_mm.row_parallel_fp8_block_scaled_fp32(proj_2d, x_cpu, out_dtype=torch.bfloat16) is None
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_2d, x_cpu, out_dtype=torch.bfloat16
+        )
+        is None
+    )
     monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "1")
-    assert fp8_mm.row_parallel_fp8_block_scaled_fp32(proj_2d, x_cpu, out_dtype=torch.bfloat16) is None
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_2d, x_cpu, out_dtype=torch.bfloat16
+        )
+        is None
+    )
 
     # Fake CUDA tensor to test TP all-reduce & reduce_results=False contract on CPU.
     class _FakeCudaTensor(torch.Tensor):
@@ -153,7 +196,12 @@ def test_row_parallel_fp8_block_scaled_fp32_helper(monkeypatch):
             return True
 
     fake_x = x_cpu.as_subclass(_FakeCudaTensor)
-    assert fp8_mm.row_parallel_fp8_block_scaled_fp32(proj_1d, fake_x, out_dtype=torch.bfloat16) is None
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_1d, fake_x, out_dtype=torch.bfloat16
+        )
+        is None
+    )
 
     reduced_calls = []
     monkeypatch.setattr(
@@ -168,7 +216,9 @@ def test_row_parallel_fp8_block_scaled_fp32_helper(monkeypatch):
         "tensor_model_parallel_all_reduce",
         lambda t: (reduced_calls.append(t.dtype), t * 2.0)[1],
     )
-    out = fp8_mm.row_parallel_fp8_block_scaled_fp32(proj_2d, fake_x, out_dtype=torch.bfloat16)
+    out = fp8_mm.row_parallel_fp8_block_scaled_fp32(
+        proj_2d, fake_x, out_dtype=torch.bfloat16
+    )
     assert reduced_calls == [torch.float32]
     assert out is not None and out.dtype == torch.bfloat16
     assert torch.equal(out, torch.full((2, 128), 6.0, dtype=torch.bfloat16))
@@ -182,11 +232,32 @@ def test_row_parallel_fp8_block_scaled_fp32_helper(monkeypatch):
     assert out_unreduced is not None and out_unreduced.dtype == torch.float32
     assert torch.equal(out_unreduced, torch.full((2, 128), 3.0, dtype=torch.float32))
 
+    # Guard rejections: untransposed 2D scale, non-None bias, non-2D input -> None.
+    proj_2d._ilu_block_scale_kn_transposed = False
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_2d, fake_x, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    proj_2d._ilu_block_scale_kn_transposed = True
+    proj_2d.bias = torch.zeros(128, dtype=torch.bfloat16)
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_2d, fake_x, out_dtype=torch.bfloat16
+        )
+        is None
+    )
+    proj_2d.bias = None
+    assert (
+        fp8_mm.row_parallel_fp8_block_scaled_fp32(
+            proj_2d, fake_x.view(1, 2, 128), out_dtype=torch.bfloat16
+        )
+        is None
+    )
 
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and arch.is_ivcore30()),
-    reason="requires CUDA on ivcore30",
-)
+
+@requires_corex30
 def test_quant_act_1x128_fp8_triton_matches_torch_ue8m0():
     torch.manual_seed(7)
     x = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16) * 0.7

@@ -55,10 +55,14 @@ def _apply() -> None:
     from vllm_iluvatar.v1.attention.backends.mla.index_group import (
         ilu_hisparse_register_layer,
     )
-    from vllm_iluvatar.v1.hisparse.runtime import IluHiSparseRuntime
+    from vllm_iluvatar.v1.hisparse.runtime import (
+        IluHiSparseCacheHandle,
+        IluHiSparseRuntime,
+    )
 
     # create_hisparse_cache_handle looks up HiSparseRuntime in this module.
     p.rebind_module_func(hisparse_rt, "HiSparseRuntime", IluHiSparseRuntime)
+    p.rebind_module_func(hisparse_rt, "HiSparseCacheHandle", IluHiSparseCacheHandle)
     HiSparseMLAIndexGroup.register_layer = ilu_hisparse_register_layer  # type: ignore[method-assign]
     _patch_hisparse_connector_in_step(HiSparseConnectorWorker)
 

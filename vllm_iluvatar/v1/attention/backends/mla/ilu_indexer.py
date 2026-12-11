@@ -248,6 +248,19 @@ class IluKpoolTailBackend(IluDeepseekV32IndexerBackend):
         return IluKpoolTailMetadataBuilder
 
 
+class IluHiSparsePooledIndexerBackend(IluDeepseekV32IndexerBackend):
+    @staticmethod
+    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
+        # The HiSparse resolver has already selected the physical MQA page.
+        return [MultipleOf(1)]
+
+
+class IluHiSparseKpoolTailBackend(IluKpoolTailBackend):
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+
+
 @dataclass
 class IluDeepseekV32IndexerPrefillChunkMetadata:
     block_table: torch.Tensor

@@ -611,10 +611,7 @@ class IluFlashMLASparseImpl(
         indexer: "Indexer | None" = None,
         **mla_args,
     ) -> None:
-        # Drop so unexpected kwargs do not leak into mla_args; HYV4 owns
-        # registration in HYV4FlashMLASparseImpl (DSv3.2 / GLM DSA register
-        # in their attention modules, not here).
-        mla_args.pop("index_group_builder", None)
+        index_group_builder = mla_args.pop("index_group_builder", None)
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -632,9 +629,17 @@ class IluFlashMLASparseImpl(
         self._indexer = indexer
         self.softmax_scale = scale
         self.init_topk_indices_buffer(indexer, topk_indices_buffer)
-        # Sentinel only; HiSparse-capable subclasses overwrite after register.
         self.index_group = None
         self.index_group_index = 0
+        if index_group_builder is not None:
+            self.index_group, self.index_group_index = (
+                index_group_builder.register_layer(
+                    indexer is not None,
+                    get_current_vllm_config(),
+                    head_size=self.head_size,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+            )
         # Prefill BF16 kernel requires 64 on Hopper, 128 on Blackwell
         self.prefill_padding = (
             128 if current_platform.is_device_capability_family(100) else 64
@@ -905,49 +910,115 @@ class IluFlashMLASparseImpl(
                 q_nope = self._k_up_proj(q_nope)
                 q_nope = q_nope.view(-1, self.num_heads, self.kv_lora_rank)
                 q = torch.cat([q_nope, q_pe], dim=-1)
-            if kv_cache.numel() > 0:
-                if self.use_int8_mla:
-                    # block_num, block_size, 2 = kv_cache_scale.shape
-                    nope_scale_cache, rope_scale_cache = kv_cache_scale.unbind(2)
-                    nope_scale_cache = nope_scale_cache.unsqueeze(-1)
-                    rope_scale_cache = rope_scale_cache.unsqueeze(-1)
-                    nope_i8, nope_scale = ixf_ops.scaled_int8_quant_for_attn(
-                        k_c_normed.unsqueeze(1), 2
-                    )
-                    rope_i8, rope_scale = ixf_ops.scaled_int8_quant_for_attn(k_pe, 2)
-                    kv_i8 = torch.cat([nope_i8, rope_i8], dim=-1).squeeze(1)
-                    kv_cache_scale = (nope_scale_cache, rope_scale_cache)
-                    ixf_ops.concat_and_cache_dsa_int8(
-                        kv_i8,
-                        nope_scale,
-                        rope_scale,
-                        kv_cache,
-                        nope_scale_cache,
-                        rope_scale_cache,
-                        attn_metadata.slot_mapping.flatten(),
-                    )
-                else:
-                    ixf_ops.concat_and_cache_mla(
-                        k_c_normed,
-                        k_pe,
-                        kv_cache,
-                        attn_metadata.slot_mapping.flatten(),
-                        kv_cache_dtype=self.kv_cache_dtype,
-                        scale=layer._k_scale,
-                    )
-            attn_out = self.forward_mqa(
-                q,
-                kv_cache,
-                attn_metadata,
-                self,
-                kv_cache_scale,
-                **({"positions": positions} if self.use_ixattn_compact_pools else {}),
-                **({"backend": backend} if backend is not None else {}),
-            )
+            if getattr(layer, "hisparse_cache", None) is not None:
+                if self.use_int8_mla or kv_cache.dtype != torch.bfloat16:
+                    raise NotImplementedError("Iluvatar HiSparse MLA requires BF16 KV")
+                layer.prepare_kv_cache_update(attn_metadata)
+                layer.update_kv_cache(
+                    k_c_normed,
+                    k_pe,
+                    kv_cache,
+                    attn_metadata.slot_mapping.flatten(),
+                    attn_metadata,
+                    self.kv_cache_dtype,
+                    layer._k_scale,
+                )
+                layer.hisparse_cache.finish_kv_update()
+                attn_out = self._forward_hisparse_bf16(
+                    q, kv_cache, attn_metadata, backend
+                )
+            else:
+                if kv_cache.numel() > 0:
+                    if self.use_int8_mla:
+                        # block_num, block_size, 2 = kv_cache_scale.shape
+                        nope_scale_cache, rope_scale_cache = kv_cache_scale.unbind(2)
+                        nope_scale_cache = nope_scale_cache.unsqueeze(-1)
+                        rope_scale_cache = rope_scale_cache.unsqueeze(-1)
+                        nope_i8, nope_scale = ixf_ops.scaled_int8_quant_for_attn(
+                            k_c_normed.unsqueeze(1), 2
+                        )
+                        rope_i8, rope_scale = ixf_ops.scaled_int8_quant_for_attn(
+                            k_pe, 2
+                        )
+                        kv_i8 = torch.cat([nope_i8, rope_i8], dim=-1).squeeze(1)
+                        kv_cache_scale = (nope_scale_cache, rope_scale_cache)
+                        ixf_ops.concat_and_cache_dsa_int8(
+                            kv_i8,
+                            nope_scale,
+                            rope_scale,
+                            kv_cache,
+                            nope_scale_cache,
+                            rope_scale_cache,
+                            attn_metadata.slot_mapping.flatten(),
+                        )
+                    else:
+                        ixf_ops.concat_and_cache_mla(
+                            k_c_normed,
+                            k_pe,
+                            kv_cache,
+                            attn_metadata.slot_mapping.flatten(),
+                            kv_cache_dtype=self.kv_cache_dtype,
+                            scale=layer._k_scale,
+                        )
+                attn_out = self.forward_mqa(
+                    q,
+                    kv_cache,
+                    attn_metadata,
+                    self,
+                    kv_cache_scale,
+                    **(
+                        {"positions": positions}
+                        if self.use_ixattn_compact_pools
+                        else {}
+                    ),
+                    **({"backend": backend} if backend is not None else {}),
+                )
             output_view = output.view(-1, self.num_heads, self.v_head_dim)
             self._v_up_proj(attn_out, out=output_view[:num_actual_toks])
 
         return output.view(output.shape[0], self.v_head_dim * self.num_heads)
+
+    def record_logical_topk_ready(self) -> None:
+        if self.index_group is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+
+    def _forward_hisparse_bf16(self, q, host_cache, metadata, backend):
+        from .hisparse_helper import (
+            hisparse_decode_kv_and_topk,
+            hisparse_prefill_kv_and_topk,
+        )
+
+        group = self.index_group
+        assert isinstance(group, HiSparseMLAIndexGroup)
+        layer_index = self.index_group_index
+        logical = self.topk_indices_buffer[: q.shape[0]]
+        decode_rows = min(metadata.num_decode_tokens, q.shape[0])
+        parts = []
+        if decode_rows:
+            kv, indices, lengths = hisparse_decode_kv_and_topk(
+                group, layer_index, logical[:decode_rows], metadata
+            )
+            parts.append(
+                self._bf16_flash_mla_kernel(
+                    q[:decode_rows], kv, indices, lengths, backend=backend
+                )
+            )
+        if decode_rows < q.shape[0]:
+            kv, indices, lengths = hisparse_prefill_kv_and_topk(
+                group,
+                layer_index,
+                logical[decode_rows:],
+                metadata,
+                host_kv=host_cache,
+                layer_cache=group.cache(layer_index),
+                num_decode_tokens=decode_rows,
+            )
+            parts.append(
+                self._bf16_flash_mla_kernel(
+                    q[decode_rows:], kv, indices, lengths, backend=backend
+                )
+            )
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def _forward_bf16_kv(
         self,

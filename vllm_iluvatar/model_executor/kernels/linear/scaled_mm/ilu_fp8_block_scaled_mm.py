@@ -285,7 +285,7 @@ def _apply_fp8_per_channel_gemv_nt_v2(
     # Wide-N, small-M shapes (e.g. q_b_proj [16384, 2048], dense_gu [24576, 6144]):
     # single-kernel bf16xFP8 gemv beats nt_v2 by 3-21 us for M <= 6.
     if (
-        m <= 6
+        1 <= m <= 6
         and n >= 16384
         and k <= 6144
         and n % 32 == 0
@@ -626,12 +626,18 @@ def uses_fp8_activation_prequant(proj: torch.nn.Module) -> bool:
     """True iff ``proj`` consumes ``_PREQUANT_LOCAL`` entries on forward."""
     if ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE:
         return False
+    if not getattr(proj, "input_is_parallel", True):
+        return False
     qm = getattr(proj, "quant_method", None)
     if qm is None or getattr(qm, "int8_scheme", None) is not None:
         return False
     if getattr(qm, "block_quant", False):
         fp8_linear = getattr(qm, "fp8_linear", None)
-        kernel = getattr(fp8_linear, "kernel", None) if fp8_linear is not None else None
+        kernel = (
+            fp8_linear
+            if isinstance(fp8_linear, IluFp8BlockScaledMMKernel)
+            else getattr(fp8_linear, "kernel", None)
+        )
         if not isinstance(kernel, IluFp8BlockScaledMMKernel):
             return False
     else:

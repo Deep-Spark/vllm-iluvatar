@@ -146,10 +146,12 @@ def test_has_per_channel_fp8_weight(monkeypatch):
         IluFp8BlockScaledMMKernel,
     )
 
+    # Real Fp8LinearMethod stores the IluFp8BlockScaledMMKernel instance directly on
+    # ``quant_method.fp8_linear`` (no nested ``.kernel`` attribute).
     valid_qm = SimpleNamespace(
         block_quant=True,
         int8_scheme=None,
-        fp8_linear=SimpleNamespace(kernel=object.__new__(IluFp8BlockScaledMMKernel)),
+        fp8_linear=object.__new__(IluFp8BlockScaledMMKernel),
     )
     proj_1d = SimpleNamespace(
         quant_method=valid_qm,
@@ -175,6 +177,13 @@ def test_has_per_channel_fp8_weight(monkeypatch):
     assert _has_per_channel_fp8_weight(proj_2d) is False
     assert _has_per_channel_fp8_weight(proj_no_qm) is False
     assert _has_per_channel_fp8_weight(proj_int8_scheme) is False
+    proj_non_parallel = SimpleNamespace(
+        input_is_parallel=False,
+        quant_method=valid_qm,
+        weight=torch.zeros((64, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.ones((64,), dtype=torch.float32),
+    )
+    assert _has_per_channel_fp8_weight(proj_non_parallel) is False
     monkeypatch.setenv("VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", "1")
     assert _has_per_channel_fp8_weight(proj_1d) is False
 
@@ -252,3 +261,96 @@ def test_mtp_load_weights_preserves_separate_embed_tokens_regardless_of_shard_or
     # When no separate MTP embed_tokens exists, falls back to base model.embed_tokens.weight.
     m.load_weights([("model.embed_tokens.weight", base_emb)])
     assert seen["model.embed_tokens.weight"] is base_emb
+
+
+def test_glm_loop_text_config_rejects_explicit_invalid_layer_types():
+    from vllm_iluvatar.models.glm_loop.config import GlmLoopTextConfig
+
+    with pytest.raises(Exception, match="indexed attention"):
+        GlmLoopTextConfig(
+            num_hidden_layers=4,
+            first_k_dense_replace=1,
+            loop_prelude_layers=1,
+            loop_layers=2,
+            loop_cycles=2,
+            loop_coda_layers=1,
+            layer_types=["full_attention"] * 4,
+        )
+
+
+def test_indexer_partial_reload_avoids_double_swap_and_clears_caches():
+    from vllm_iluvatar.models.glm_loop.model import load_decoder_weights
+
+    class _FakeIndexer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_b = torch.nn.Linear(4, 4, bias=False)
+            self.wk = torch.nn.Linear(4, 4, bias=False)
+            self.k_norm = torch.nn.LayerNorm(4)
+            self.weights_proj = torch.nn.Linear(4, 2, bias=False)
+            self._swapped_wq_b = True
+            self._swapped_wk = True
+            self._swapped_k_norm = True
+            self._indexer_weights_prepared = True
+            self._k_norm_w_fp32 = torch.ones(4)
+            self._k_norm_b_fp32 = torch.zeros(4)
+            self._k_norm_w_bf16 = torch.ones(4, dtype=torch.bfloat16)
+            self._k_norm_b_bf16 = torch.zeros(4, dtype=torch.bfloat16)
+            self._wk_wp_weight = torch.ones((6, 4), dtype=torch.bfloat16)
+
+        invalidate_weight_caches = glm_attn.GlmLoopIndexer.invalidate_weight_caches
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.other = torch.nn.Parameter(torch.zeros(4))
+            self.idx = _FakeIndexer()
+
+    m = _FakeModel()
+    # Reloading unrelated weight must not reset indexer swap flags or caches.
+    load_decoder_weights(m, [("other", torch.ones(4))], num_experts=1)
+    assert m.idx._swapped_wq_b is True
+    assert m.idx._swapped_wk is True
+    assert m.idx._swapped_k_norm is True
+    assert m.idx._indexer_weights_prepared is True
+    assert m.idx._wk_wp_weight is not None
+
+    # Reloading only weights_proj clears _wk_wp_weight without unswapping wq_b/wk/k_norm.
+    load_decoder_weights(
+        m, [("idx.weights_proj.weight", torch.zeros((2, 4)))], num_experts=1
+    )
+    assert m.idx._swapped_wq_b is True
+    assert m.idx._swapped_wk is True
+    assert m.idx._swapped_k_norm is True
+    assert m.idx._wk_wp_weight is None
+    assert m.idx._indexer_weights_prepared is False
+
+    # Reloading k_norm resets only k_norm swap flag and clears both fp32 & bf16 caches.
+    load_decoder_weights(m, [("idx.k_norm.weight", torch.ones(4))], num_experts=1)
+    assert m.idx._swapped_wq_b is True
+    assert m.idx._swapped_wk is True
+    assert m.idx._swapped_k_norm is False
+    assert m.idx._k_norm_w_fp32 is None
+    assert m.idx._k_norm_w_bf16 is None
+
+
+def test_ixattn_extra_pool_supported_inspects_public_ixf_ops(monkeypatch):
+    import ixformer.inference.functions as ixf_ops
+    from ixformer.inference import ixattn_backend
+
+    def _public_with_extra(q, kv, indices, scale, *, extra_kv=None):
+        return q
+
+    def _public_without_extra(q, kv, indices, scale):
+        return q
+
+    monkeypatch.setattr(
+        ixattn_backend, "ixattn_sparse_extra_pool_available", lambda: True
+    )
+    monkeypatch.setattr(ixf_ops, "flash_mla_sparse_fwd", _public_with_extra)
+    monkeypatch.setattr(glm_attn, "_IXATTN_EXTRA_POOL_OK", None)
+    assert glm_attn._ixattn_extra_pool_supported() is True
+
+    monkeypatch.setattr(ixf_ops, "flash_mla_sparse_fwd", _public_without_extra)
+    monkeypatch.setattr(glm_attn, "_IXATTN_EXTRA_POOL_OK", None)
+    assert glm_attn._ixattn_extra_pool_supported() is False

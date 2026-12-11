@@ -242,9 +242,7 @@ def _ixattn_extra_pool_supported() -> bool:
         try:
             import inspect
 
-            from ixformer.inference.functions.ops.attn.flash_mla_sparse.common.ixattn_sparse import (
-                flash_mla_sparse_fwd_ixattn,
-            )
+            import ixformer.inference.functions as ixf_ops
             from ixformer.inference.ixattn_backend import (
                 ixattn_sparse_extra_pool_available,
             )
@@ -252,7 +250,7 @@ def _ixattn_extra_pool_supported() -> bool:
             _IXATTN_EXTRA_POOL_OK = (
                 bool(ixattn_sparse_extra_pool_available())
                 and "extra_kv"
-                in inspect.signature(flash_mla_sparse_fwd_ixattn).parameters
+                in inspect.signature(ixf_ops.flash_mla_sparse_fwd).parameters
             )
         except Exception:
             _IXATTN_EXTRA_POOL_OK = False
@@ -469,7 +467,7 @@ def _attend_ixattn_dual(
     kv_scale_a: torch.Tensor | None = None,
     kv_scale_b: torch.Tensor | None = None,
 ):
-    """Fused dual-KV-pool sparse MLA via ``ixformer`` ``flash_mla_sparse_fwd_ixattn``."""
+    """Fused dual-KV-pool sparse MLA via ``ixformer`` ``flash_mla_sparse_fwd(..., backend="ixattn")``."""
     return _run_ixattn_sparse(
         q,
         kv_rows_a,
@@ -634,12 +632,39 @@ class GlmLoopIndexer(nn.Module):
             get_max_prefill_buffer_size(vllm_config),
             buffer,
         )
-        self._tail_rope_swapped = False
+        self._swapped_wq_b = False
+        self._swapped_wk = False
+        self._swapped_k_norm = False
+        self._indexer_weights_prepared = False
         self._k_norm_w_fp32: torch.Tensor | None = None
         self._k_norm_b_fp32: torch.Tensor | None = None
         self._k_norm_w_bf16: torch.Tensor | None = None
         self._k_norm_b_bf16: torch.Tensor | None = None
         self._wk_wp_weight: torch.Tensor | None = None
+
+    @property
+    def _tail_rope_swapped(self) -> bool:
+        return self._swapped_wq_b and self._swapped_wk and self._swapped_k_norm
+
+    def invalidate_weight_caches(self, loaded_suffixes: set[str]) -> None:
+        """Reset only swap flags and derived caches for reloaded indexer params."""
+        if any(s.startswith("wq_b.") for s in loaded_suffixes):
+            self._swapped_wq_b = False
+            self._indexer_weights_prepared = False
+        if any(s.startswith("wk.") for s in loaded_suffixes):
+            self._swapped_wk = False
+            self._wk_wp_weight = None
+            self._indexer_weights_prepared = False
+        if any(s.startswith("k_norm.") for s in loaded_suffixes):
+            self._swapped_k_norm = False
+            self._k_norm_w_fp32 = None
+            self._k_norm_b_fp32 = None
+            self._k_norm_w_bf16 = None
+            self._k_norm_b_bf16 = None
+            self._indexer_weights_prepared = False
+        if any(s.startswith("weights_proj.") for s in loaded_suffixes):
+            self._wk_wp_weight = None
+            self._indexer_weights_prepared = False
 
     def prepare_indexer_weights(self) -> None:
         """Permute [0:64] <-> [64:128] once at load time to unlock tail-RoPE FP8 kernels.
@@ -650,13 +675,18 @@ class GlmLoopIndexer(nn.Module):
         all CUDA layers use ``fused_indexer_q_rope_quant`` and
         ``hy4_indexer_k_norm_rope_fp8_insert`` with zero runtime transpose.
         """
-        if self._tail_rope_swapped:
+        if self._indexer_weights_prepared:
             return
         if not self.use_fp8_indexer or not self.k_norm.weight.is_cuda:
             return
         if self.width != 128 or self.rope_dim != 64:
             return
-        for proj in (self.wq_b, self.wk):
+        projs_to_swap = []
+        if not self._swapped_wq_b:
+            projs_to_swap.append(("wq_b", self.wq_b))
+        if not self._swapped_wk:
+            projs_to_swap.append(("wk", self.wk))
+        for _name, proj in projs_to_swap:
             w = getattr(proj, "weight", None)
             if w is None or not w.is_floating_point():
                 raise NotImplementedError(
@@ -678,7 +708,7 @@ class GlmLoopIndexer(nn.Module):
                         )
 
         with torch.no_grad():
-            for proj in (self.wq_b, self.wk):
+            for name, proj in projs_to_swap:
                 _swap_halves_rows_inplace(proj.weight.data, group_rows=self.width)
                 for scale_attr in ("weight_scale_inv", "weight_scale"):
                     s = getattr(proj, scale_attr, None)
@@ -690,8 +720,13 @@ class GlmLoopIndexer(nn.Module):
                         _swap_halves_rows_inplace(s.data, group_rows=self.width)
                     # Note: 2D [N/128, K/128] block scales span the full 128-dim
                     # head and are already invariant under the [0:64]<->[64:128] swap.
-            _swap_halves_rows_inplace(self.k_norm.weight.data, group_rows=self.width)
-            _swap_halves_rows_inplace(self.k_norm.bias.data, group_rows=self.width)
+                setattr(self, f"_swapped_{name}", True)
+            if not self._swapped_k_norm:
+                _swap_halves_rows_inplace(
+                    self.k_norm.weight.data, group_rows=self.width
+                )
+                _swap_halves_rows_inplace(self.k_norm.bias.data, group_rows=self.width)
+                self._swapped_k_norm = True
 
         self._k_norm_w_fp32 = self.k_norm.weight.detach().float().contiguous()
         self._k_norm_b_fp32 = self.k_norm.bias.detach().float().contiguous()
@@ -739,15 +774,18 @@ class GlmLoopIndexer(nn.Module):
                     (wk_bf16, self.weights_proj.weight.data), dim=0
                 ).contiguous()
 
-        self._tail_rope_swapped = True
+        self._indexer_weights_prepared = True
 
     def _forward_cuda_fp8(
         self, hidden: torch.Tensor, qr: torch.Tensor, step: GlmLoopAttentionStep
     ) -> None:
         import ixformer.inference.functions as ixf_ops
 
-        if not self._tail_rope_swapped:
-            self.prepare_indexer_weights()
+        if not self._indexer_weights_prepared:
+            raise RuntimeError(
+                "GlmLoopIndexer.prepare_indexer_weights() must be called after "
+                "loading weights before CUDA FP8 forward"
+            )
 
         q = unquantized_linear(self.wq_b, qr).view(-1, self.heads, self.width)
         if (

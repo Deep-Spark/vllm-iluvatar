@@ -10,14 +10,9 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
-from vllm_iluvatar.ilu_util import arch
+from tests.conftest import requires_corex30
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp8 import (
     block_scaled_moe as bsm,
-)
-
-_requires_cuda_ivcore30 = pytest.mark.skipif(
-    not (torch.cuda.is_available() and arch.is_ivcore30()),
-    reason="requires CUDA on ivcore30 (ixmm fp8_block_scaled_mm)",
 )
 
 
@@ -188,7 +183,7 @@ def test_block_scaled_moe_ignores_negative_padding_topk_ids(monkeypatch) -> None
     assert torch.equal(out, torch.zeros_like(x))
 
 
-@_requires_cuda_ivcore30
+@requires_corex30
 @pytest.mark.parametrize("e8m0", ["0", "1"])
 @pytest.mark.parametrize("fp32_red", ["0", "1"])
 def test_block_scaled_moe_3d_batched_parity(
@@ -249,7 +244,7 @@ def test_block_scaled_moe_3d_batched_parity(
         )
 
 
-@_requires_cuda_ivcore30
+@requires_corex30
 def test_block_scaled_moe_3d_batched_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_ILU_FP8_E8M0", "1")
     monkeypatch.setenv("VLLM_ILU_FP8_ACT_UE8M0", "1")
@@ -298,3 +293,172 @@ def test_block_scaled_moe_3d_batched_cudagraph(monkeypatch: pytest.MonkeyPatch) 
     torch.cuda.synchronize()
 
     assert torch.equal(y_graph, y_eager)
+
+
+def test_block_scaled_moe_accepts_real_moe_activation_enum() -> None:
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    for act, expected in (
+        (MoEActivation.SILU, "silu"),
+        (MoEActivation.SWIGLUSTEP, "swiglustep"),
+    ):
+        layer = _DummyBlockFp8MoELayer()
+        layer.activation = act
+        layer.moe_config = SimpleNamespace(
+            has_bias=False, is_act_and_mul=True, activation=act
+        )
+        method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+        assert method.activation == expected
+
+    bad_layer = _DummyBlockFp8MoELayer()
+    bad_layer.activation = MoEActivation.GELU
+    bad_layer.moe_config = SimpleNamespace(
+        has_bias=False, is_act_and_mul=True, activation=MoEActivation.GELU
+    )
+    with pytest.raises(NotImplementedError, match="silu/swiglustep"):
+        bsm.IluFp8BlockScaledMoEMethod(cfg, bad_layer)
+
+
+def test_block_scaled_moe_swiglustep_independent_fp32_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify clamp(silu(gate), max=limit) * clamp(up, -limit, limit) contract."""
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "1")
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=1,
+        num_global_experts=1,
+        hidden_size=128,
+        inter_size=128,
+        device="cpu",
+        with_map=False,
+        swiglu_limit=1.0,
+    )
+    layer.activation = MoEActivation.SWIGLUSTEP
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    # First linear returns gate=10.0, up=1.0 (contract: clamp(silu(10), max=1) * 1 = 1.0,
+    # whereas buggy silu(clamp(10, max=1)) * 1 would give silu(1) ~= 0.7311).
+    call_idx = {"n": 0}
+
+    def _controlled_linear(a, w, bs_kn, *, out_dtype):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            gate = torch.full((a.shape[0], 128), 10.0, dtype=out_dtype)
+            up = torch.full((a.shape[0], 128), 1.0, dtype=out_dtype)
+            return torch.cat([gate, up], dim=-1)
+        return a.to(out_dtype)
+
+    monkeypatch.setattr(bsm, "fp8_block_scaled_linear", _controlled_linear)
+    x = torch.ones((2, 128), dtype=torch.bfloat16)
+    topk_w = torch.ones((2, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((2, 1), dtype=torch.int32)
+    out = method.apply(layer, x, topk_w, topk_ids)
+
+    expected_gate = F.silu(torch.tensor(10.0)).clamp(max=1.0)
+    expected = torch.full((2, 128), float(expected_gate * 1.0), dtype=torch.float32)
+    assert torch.allclose(out, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_block_scaled_moe_oob_and_empty_expert_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager path safely ignores OOB/negative topk_ids and empty expert_map."""
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    for emap in (
+        None,
+        torch.empty((0,), dtype=torch.int32),
+    ):
+        layer = _DummyBlockFp8MoELayer(
+            num_local_experts=2,
+            num_global_experts=8,
+            hidden_size=128,
+            inter_size=128,
+            device="cpu",
+            with_map=False,
+        )
+        layer.expert_map = emap
+        method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+        method.process_weights_after_loading(layer)
+        x = torch.randn((3, 128), dtype=torch.bfloat16)
+        topk_w = torch.ones((3, 2), dtype=torch.float32)
+        topk_ids = torch.tensor([[-1, 99], [2, -5], [100, 3]], dtype=torch.int32)
+        out = method.apply(layer, x, topk_w, topk_ids)
+        assert torch.equal(out, torch.zeros_like(x))
+
+
+def test_block_scaled_moe_max_batched_graph_tokens_bounds() -> None:
+    assert bsm.max_batched_graph_tokens(16) == 256
+    assert bsm.max_batched_graph_tokens(64) == 256
+    assert bsm.max_batched_graph_tokens(256) == 64
+
+
+@requires_corex30
+def test_block_scaled_moe_swiglustep_triton_independent_fp32_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GPU 3D Triton swiglustep matches independent FP32 contract (not just eager self-parity)."""
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    monkeypatch.setenv("VLLM_ILU_FP8_E8M0", "0")
+    monkeypatch.setenv("VLLM_ILU_FP8_ACT_UE8M0", "0")
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "1")
+    torch.manual_seed(99)
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=2,
+        num_global_experts=4,
+        hidden_size=256,
+        inter_size=128,
+        device="cuda",
+        with_map=False,
+        swiglu_limit=1.0,
+    )
+    layer.activation = MoEActivation.SWIGLUSTEP
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+    # Deterministic positive weights so gate >> limit=1.0 and up >= 1.0:
+    # contract clamp(silu(gate), max=1) * clamp(up, -1, 1) == 1.0,
+    # whereas buggy silu(clamp(gate, max=1)) * clamp(up, -1, 1) ~= 0.731 (>25% error).
+    layer.w13_weight.data.fill_(1.0)
+    layer.w13_weight_scale_inv.data.fill_(0.0625)
+    layer.w2_weight.data.fill_(1.0)
+    layer.w2_weight_scale_inv.data.fill_(0.0625)
+    w13_fp32 = torch.full((2, 256, 256), 0.0625, device="cuda", dtype=torch.float32)
+    w2_fp32 = torch.full((2, 256, 128), 0.0625, device="cuda", dtype=torch.float32)
+    method.process_weights_after_loading(layer)
+
+    x = torch.ones((4, 256), device="cuda", dtype=torch.bfloat16)
+    topk_w = torch.tensor([[0.6, 0.4]] * 4, device="cuda", dtype=torch.float32)
+    topk_ids = torch.tensor(
+        [[0, 1], [1, 0], [-1, 0], [1, 99]], device="cuda", dtype=torch.int32
+    )
+
+    y_3d = method.apply(layer, x, topk_w, topk_ids)
+
+    # Independent pure-PyTorch FP32 reference (and wrong-order baseline check).
+    ref = torch.zeros((4, 256), device="cuda", dtype=torch.float32)
+    wrong_ref = torch.zeros((4, 256), device="cuda", dtype=torch.float32)
+    for t in range(4):
+        for k in range(2):
+            e = int(topk_ids[t, k].item())
+            if 0 <= e < 2:
+                h13 = x[t : t + 1].float() @ w13_fp32[e].T
+                g, u = h13.chunk(2, dim=-1)
+                act = F.silu(g).clamp(max=1.0) * u.clamp(min=-1.0, max=1.0)
+                wrong_act = F.silu(g.clamp(max=1.0)) * u.clamp(min=-1.0, max=1.0)
+                ref[t] += topk_w[t, k] * (act @ w2_fp32[e].T).squeeze(0)
+                wrong_ref[t] += topk_w[t, k] * (wrong_act @ w2_fp32[e].T).squeeze(0)
+
+    rel_err = (y_3d - ref).norm() / ref.norm().clamp(min=1e-6)
+    wrong_err = (y_3d - wrong_ref).norm() / wrong_ref.norm().clamp(min=1e-6)
+    assert rel_err.item() < 0.02, f"3D Triton swiglustep rel_err={rel_err.item():.4f}"
+    assert wrong_err.item() > 0.20, (
+        f"expected >20% gap vs buggy clamp order, got {wrong_err.item():.4f}"
+    )

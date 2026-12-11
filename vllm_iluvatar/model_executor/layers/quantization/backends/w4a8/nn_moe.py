@@ -370,10 +370,16 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         return ixfops.moe_output_reduce_sum_ep(
             input=out,
             token_row_offsets=row_offsets,
-            weights=weights_packed[:alloc_rows],
+            weights=(
+                weights_packed[:alloc_rows] if alloc_rows != rows else weights_packed
+            ),
             scaling_factor=_get_ilu_output_scale(layer),
             extra_residual=shared_experts_input,
-            packed_to_expert_row=packed_to_expert_row[:alloc_rows],
+            packed_to_expert_row=(
+                packed_to_expert_row[:alloc_rows]
+                if alloc_rows != rows
+                else packed_to_expert_row
+            ),
         )
 
     def _group_gemm(

@@ -597,9 +597,6 @@ _PACKED = {
 
 
 def load_decoder_weights(module, weights, num_experts):
-    for submodule in module.modules():
-        if hasattr(submodule, "_tail_rope_swapped"):
-            submodule._tail_rope_swapped = False
     params = dict(module.named_parameters())
     expert_mapping = {
         weight_part.removeprefix("experts.").removesuffix("."): (
@@ -672,6 +669,16 @@ def load_decoder_weights(module, weights, num_experts):
                 break
         else:
             raise KeyError(name)
+    for mod_name, submodule in module.named_modules():
+        invalidate = getattr(submodule, "invalidate_weight_caches", None)
+        if invalidate is None:
+            continue
+        prefix = f"{mod_name}." if mod_name else ""
+        rel_loaded = {
+            n[len(prefix) :] for n in loaded if not prefix or n.startswith(prefix)
+        }
+        if rel_loaded:
+            invalidate(rel_loaded)
     return loaded
 
 

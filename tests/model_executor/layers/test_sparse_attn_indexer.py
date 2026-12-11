@@ -302,6 +302,16 @@ def test_indexer_logits_and_topk_skips_fused_mqa_topk_by_default(monkeypatch):
     monkeypatch.delenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", raising=False)
     monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1")
 
+    def _modern_fp8_mqa(*a, **kw):
+        """FP8 MQA logits supporting empty int32[0] skip-exterior sentinel."""
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        _modern_fp8_mqa,
+        raising=False,
+    )
+
     fused_calls = []
     mqa_calls = []
     topk_calls = []
@@ -387,6 +397,25 @@ def test_indexer_logits_and_topk_skips_fused_mqa_topk_by_default(monkeypatch):
     )
     sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
     assert mqa_calls[3]["previous_extent"] is None
+
+    # Stripped docstring (e.g. python -OO) and missing op must fail CLOSED.
+    def _nodoc_fp8_mqa(*a, **kw):
+        pass
+
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        _nodoc_fp8_mqa,
+        raising=False,
+    )
+    assert sparse_attn_indexer._fp8_mqa_supports_skip_exterior() is False
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_indexer_mqa_logits_with_kvcache_fp8",
+        None,
+        raising=False,
+    )
+    assert sparse_attn_indexer._fp8_mqa_supports_skip_exterior() is False
 
     # Explicit opt-in enables fused indexer_mqa_topk_fp8 even for topk=2048.
     monkeypatch.setenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", "1")

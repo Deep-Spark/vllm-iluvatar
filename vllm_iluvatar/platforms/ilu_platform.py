@@ -403,29 +403,106 @@ def _make_iluvatar_platform():
                 decode_query_len = getattr(vllm_config, "uniform_decode_query_len", 1)
                 max_num_seqs = getattr(scheduler_config, "max_num_seqs", 0)
                 max_tokens = getattr(scheduler_config, "max_num_batched_tokens", 0)
-                if decode_query_len > 1 and max_num_seqs >= 1:
+                existing_cap = getattr(
+                    compilation_config, "max_cudagraph_capture_size", None
+                )
+                upper = (
+                    min(max_tokens, int(existing_cap))
+                    if existing_cap is not None
+                    else max_tokens
+                )
+                parallel_config = getattr(vllm_config, "parallel_config", None)
+                tp_size = (
+                    int(getattr(parallel_config, "tensor_parallel_size", 1))
+                    if parallel_config is not None
+                    else 1
+                )
+                sp_enabled = tp_size > 1 and bool(
+                    getattr(
+                        getattr(compilation_config, "pass_config", None),
+                        "enable_sp",
+                        False,
+                    )
+                )
+                current_sizes = set(compilation_config.cudagraph_capture_sizes)
+                # Only augment vLLM's default auto-generated capture ladder;
+                # leave explicit sparse user lists (e.g. [4, 8, 16, 32, 64]) untouched.
+                expected_default = [
+                    s
+                    for s in (1, 2, 4)
+                    if s <= upper and (not sp_enabled or s % tp_size == 0)
+                ] + [
+                    s
+                    for s in range(8, min(upper + 1, 256), 8)
+                    if not sp_enabled or s % tp_size == 0
+                ]
+                is_default_ladder = (
+                    upper > 0
+                    and bool(expected_default)
+                    and all(s in current_sizes for s in expected_default)
+                )
+                if decode_query_len > 1 and max_num_seqs >= 1 and is_default_ladder:
                     # Ensure uniform decode batch sizes (1..min(max_num_seqs, 16))
                     # are captured so e.g. MTP=5 1-req (M=6) or 3-req (M=18)
                     # does not pad up to M=8 or M=24 even when max_num_seqs=64.
-                    # Never exceed an explicit max_cudagraph_capture_size cap.
-                    existing_cap = getattr(
-                        compilation_config, "max_cudagraph_capture_size", None
-                    )
-                    upper = (
-                        min(max_tokens, int(existing_cap))
-                        if existing_cap
-                        else max_tokens
-                    )
                     extra_sizes = [
                         n * decode_query_len
                         for n in range(1, min(max_num_seqs, 16) + 1)
                         if n * decode_query_len <= upper
+                        and (not sp_enabled or (n * decode_query_len) % tp_size == 0)
                     ]
-                    merged = sorted(
-                        set(compilation_config.cudagraph_capture_sizes)
-                        | set(extra_sizes)
+                    compilation_config.cudagraph_capture_sizes = sorted(
+                        current_sizes | set(extra_sizes)
                     )
-                    compilation_config.cudagraph_capture_sizes = merged
+
+                # Native 128x128 block-FP8 MoE 3D graphable path caps batch size
+                # by local expert count; filter oversized capture sizes upfront so
+                # large batches run cleanly in eager mode instead of failing capture.
+                from vllm_iluvatar import envs as ilu_envs
+
+                if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE and model_config is not None:
+                    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                        max_batched_graph_tokens,
+                    )
+
+                    hf_text = getattr(model_config, "hf_text_config", None) or getattr(
+                        model_config, "hf_config", None
+                    )
+                    n_routed = int(
+                        getattr(hf_text, "n_routed_experts", None)
+                        or getattr(hf_text, "num_experts", None)
+                        or 0
+                    )
+                    if n_routed > 0:
+                        use_ep = bool(
+                            getattr(parallel_config, "enable_expert_parallel", False)
+                        )
+                        dp_size = (
+                            int(getattr(parallel_config, "data_parallel_size", 1))
+                            if parallel_config is not None
+                            else 1
+                        )
+                        ep_world = tp_size * dp_size if use_ep else 1
+                        n_local = max(1, (n_routed + ep_world - 1) // ep_world)
+                        moe_cap = max_batched_graph_tokens(n_local)
+                        filtered = [
+                            s
+                            for s in compilation_config.cudagraph_capture_sizes
+                            if s <= moe_cap
+                        ]
+                        if len(filtered) != len(
+                            compilation_config.cudagraph_capture_sizes
+                        ):
+                            logger.info(
+                                "IluPlatform: clamping cudagraph_capture_sizes to <= %d "
+                                "for VLLM_ILU_FP8_MOE_NATIVE (n_local_experts=%d)",
+                                moe_cap,
+                                n_local,
+                            )
+                            compilation_config.cudagraph_capture_sizes = filtered
+                            compilation_config.max_cudagraph_capture_size = (
+                                filtered[-1] if filtered else 0
+                            )
             is_glm5next = False
             if model_config is not None and cache_config is not None:
                 try:

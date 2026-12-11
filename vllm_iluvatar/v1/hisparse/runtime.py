@@ -26,9 +26,17 @@ when upstream changes resolve/swap control flow — re-sync
 from __future__ import annotations
 
 import torch
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
+
+
+class IluHiSparseCacheHandle(HiSparseCacheHandle):
+    def finish_kv_update(self) -> None:
+        # Capture forwards have attention metadata but no scheduled KV transfer.
+        if has_kv_transfer_group() and get_kv_transfer_group().has_connector_metadata():
+            super().finish_kv_update()
 
 
 class IluHiSparseRuntime(HiSparseRuntime):

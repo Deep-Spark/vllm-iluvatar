@@ -1390,13 +1390,22 @@ class ReqMeta:
         load_spec: LoadSpec | None = None,
         skip_save: bool | None = False,
         block_hashes: Sequence[BlockHash] | None = None,
+        *,
+        hash_block_size: int | None = None,
+        max_tokens_to_save: int | None = None,
     ) -> ReqMeta | None:
         resolved_hashes = list(block_hashes) if block_hashes is not None else []
         input_token_len = tracker.token_len
+        if max_tokens_to_save is not None:
+            input_token_len = min(input_token_len, max_tokens_to_save)
+        effective_hash_block_size = hash_block_size or block_size
+        keyed_tokens = len(resolved_hashes) * effective_hash_block_size
 
         token_ids_start = tracker.num_saved_tokens
         chunk_boundary = cdiv(token_ids_start + 1, block_size) * block_size
-        num_tokens_to_save = input_token_len // block_size * block_size
+        num_tokens_to_save = (
+            min(input_token_len, keyed_tokens) // block_size * block_size
+        )
 
         skip_save = bool(skip_save) or num_tokens_to_save < chunk_boundary
         effective_load = (

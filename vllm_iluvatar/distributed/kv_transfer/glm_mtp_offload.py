@@ -41,6 +41,15 @@ def install_offload_fence(
                 require_draft_confirmation=require_draft_confirmation,
             )
         ]
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.connector import (
+        IluMooncakeStoreConnector,
+    )
+
+    if isinstance(connector, IluMooncakeStoreConnector):
+        mooncake = connector.connector_scheduler
+        if mooncake is None:
+            return []
+        return [mooncake.release_streaming_turn]
     if not isinstance(connector, OffloadingConnector):
         return []
     offload = connector.connector_scheduler

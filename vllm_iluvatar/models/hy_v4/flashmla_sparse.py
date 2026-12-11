@@ -248,7 +248,19 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         abs_kv = kv_c.detach().float().abs()
         abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
         amax = float(abs_kv.amax())
-        if not math.isfinite(amax) or amax <= 0.0:
+        if not math.isfinite(amax):
+            # A NaN/Inf in a slotted row cannot calibrate, and returning here
+            # would let the caller insert the whole batch at the initial
+            # scale=1.0 while a later batch freezes amax/448, so those rows
+            # would be read back at the wrong scale. Fail before the insert.
+            raise RuntimeError(
+                f"HYV4 DSA fp8 KV calibration for {self.prefix} saw a "
+                f"non-finite activation (amax={amax}); refusing to write the "
+                "KV cache at an uncalibrated scale."
+            )
+        if amax <= 0.0:
+            # All-zero rows are scale-invariant, so leave the layer unfrozen
+            # and let a later batch with real activations set the scale.
             return
         scale = amax / _HYV4_DSA_FP8_E4M3_MAX
         k_scale.fill_(scale)

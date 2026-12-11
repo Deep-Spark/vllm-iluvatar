@@ -25,6 +25,7 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
+import vllm_iluvatar.v1.worker.fp8_kv_calibration as fp8_kv_calibration
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
@@ -766,6 +767,9 @@ class IluWorker(Worker):
         finally:
             for target, enabled in calibration_states:
                 target._fp8_kv_scale_calibration_enabled = enabled
+            # Graphs are captured by now, so a layer that is still unfrozen
+            # will calibrate on real traffic. Hold dispatch eager until then.
+            fp8_kv_calibration.arm(target for target, _ in calibration_states)
 
     def sample_tokens(self, grammar_output):
         controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)

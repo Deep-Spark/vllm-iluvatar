@@ -91,10 +91,18 @@ class HYV4KVScaleCPU(unittest.TestCase):
         self.assertTrue(self.layer._fp8_kv_scale_frozen)
         torch.testing.assert_close(self.scale, torch.tensor(4.0 / 448.0))
 
-    def test_zero_and_nonfinite_valid_rows_do_not_freeze(self):
-        for value in (0.0, float("nan"), float("inf")):
+    def test_real_zero_does_not_freeze(self):
+        self.calibrate([0.0], [0])
+        self.assertFalse(self.layer._fp8_kv_scale_frozen)
+        self.assertEqual(self.scale.item(), 1.0)
+
+    def test_nonfinite_valid_row_raises_before_insert(self):
+        for value in (float("nan"), float("inf")):
             with self.subTest(value=value):
-                self.calibrate([value], [0])
+                self.layer._fp8_kv_scale_frozen = False
+                self.scale.fill_(1.0)
+                with self.assertRaises(RuntimeError):
+                    self.calibrate([value], [0])
                 self.assertFalse(self.layer._fp8_kv_scale_frozen)
                 self.assertEqual(self.scale.item(), 1.0)
 
@@ -156,6 +164,65 @@ class HYV4KVScaleCPU(unittest.TestCase):
                 self.scale,
             )
         self.assertEqual(calls, [64])
+
+    def test_nonfinite_update_does_not_insert(self):
+        kv = torch.tensor([float("nan"), 4.0]).reshape(-1, 1).expand(-1, 512)
+        slots = torch.tensor([[5], [6]])
+        calls = []
+
+        def insert(*args):
+            calls.append(args)
+
+        modules = {
+            name: ModuleType(name)
+            for name in (
+                "ixformer",
+                "ixformer.inference",
+                "ixformer.inference.functions",
+            )
+        }
+        modules["ixformer.inference.functions"].glm_dsa_fp8_kv_insert = insert
+        update = load_method("do_kv_cache_update")
+        with patch.dict(sys.modules, modules):
+            with self.assertRaises(RuntimeError):
+                update(
+                    self.layer,
+                    kv,
+                    torch.zeros(2, 64),
+                    torch.empty(1, 64, 640, dtype=torch.uint8),
+                    slots,
+                    "fp8",
+                    self.scale,
+                )
+        self.assertEqual(calls, [])
+        self.assertFalse(self.layer._fp8_kv_scale_frozen)
+
+    def read_back(self, written, write_scale):
+        """What the attention kernel yields for bytes stored at write_scale."""
+        return written / write_scale * self.scale.item()
+
+    def test_b_arriving_mid_decode_cannot_change_how_a_is_read(self):
+        # Request A's first write is eager because the calibration gate holds
+        # dispatch there, so it freezes the scale before B's longer prompt
+        # arrives with a larger amax.
+        self.calibrate([2.0], [0])
+        a_write_scale = self.scale.item()
+        self.assertTrue(self.layer._fp8_kv_scale_frozen)
+
+        self.calibrate([2.0], [1])
+        self.calibrate([7.0, 7.0, 7.0], [2, 3, 4])
+
+        self.assertEqual(self.scale.item(), a_write_scale)
+        self.assertEqual(self.read_back(2.0, a_write_scale), 2.0)
+
+    def test_replaying_a_before_calibration_misreads_its_history(self):
+        # The same interleaving with A's first write skipped, which is what a
+        # replayed decode graph does: it never re-enters this Python path.
+        a_write_scale = self.scale.item()
+        self.calibrate([7.0, 7.0, 7.0], [2, 3, 4])
+
+        self.assertNotEqual(self.scale.item(), a_write_scale)
+        self.assertNotEqual(self.read_back(2.0, a_write_scale), 2.0)
 
 
 if __name__ == "__main__":

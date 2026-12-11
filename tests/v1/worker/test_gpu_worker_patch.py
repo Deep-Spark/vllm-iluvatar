@@ -343,6 +343,28 @@ def test_warmup_temporarily_disables_impl_and_draft_calibration(
     assert draft_active_impl._fp8_kv_scale_calibration_enabled is True
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_warmup_arms_the_eager_gate_for_unfrozen_layers(monkeypatch, frozen):
+    from vllm_iluvatar.v1.worker import fp8_kv_calibration as calib
+
+    calib.reset()
+    impl = SimpleNamespace(
+        _fp8_kv_scale_calibration_enabled=True,
+        _fp8_kv_scale_frozen=frozen,
+    )
+    runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: [impl]))
+    worker = _make_worker(runner)
+    base = sys.modules["vllm.v1.worker.gpu_worker"].Worker
+    monkeypatch.setattr(base, "compile_or_warm_up_model", lambda self: "base")
+
+    try:
+        assert worker.compile_or_warm_up_model() == "base"
+        # A layer that a static scale already froze must not gate dispatch.
+        assert calib.calibration_pending() is not frozen
+    finally:
+        calib.reset()
+
+
 @pytest.mark.parametrize(
     "limit,pp,eager,expected",
     [(20, 8, True, 21), (20, 1, True, 20), (20, 8, False, 20), (32, 8, True, 32)],

@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for MoE decode optimizations: deferred shared add, router_gate_topk, mode1, routed_packed."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util import arch
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+    IxMMFP4FP8Backend,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
+    IluMoERunner,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    ROUTED_PACKED_TAG,
+    MoEComputeBindingMixin,
+)
+
+
+def _make_stub_runner(*, tp_size: int, ep_size: int, dp_size: int, use_ep: bool):
+    runner = object.__new__(IluMoERunner)
+    runner.moe_config = SimpleNamespace(
+        in_dtype=torch.bfloat16,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        dp_size=dp_size,
+        moe_parallel_config=SimpleNamespace(use_ep=use_ep),
+        zero_expert_num=0,
+    )
+    runner.shared_experts_scaling_factor = 1.0
+    runner.routed_experts = SimpleNamespace(_ilu_output_scale=1.0)
+    runner._is_unquantized_fused_moe_method = lambda: False
+    runner._ilu_defer_shared_add = False
+    runner._ilu_deferred_shared_output = None
+    return runner
+
+
+@pytest.mark.parametrize(
+    "tp_size,ep_size,dp_size,use_ep,expect_defer",
+    [
+        # TP1/DP16/EP16: attention TP == 1 -> safe to defer shared_output add.
+        (1, 16, 16, True, True),
+        # Pure single-rank (no EP, TP=1) -> safe to defer.
+        (1, 1, 1, False, True),
+        # TP2/DP8/EP16: expert tp_size=1 under EP, but attention TP=2 (ep != dp) -> MUST NOT defer!
+        (1, 16, 8, True, False),
+        # Explicit TP > 1 -> MUST NOT defer.
+        (2, 1, 1, False, False),
+    ],
+)
+def test_deferred_shared_output_guard(tp_size, ep_size, dp_size, use_ep, expect_defer):
+    runner = _make_stub_runner(
+        tp_size=tp_size, ep_size=ep_size, dp_size=dp_size, use_ep=use_ep
+    )
+    shared = torch.ones((4, 32), dtype=torch.bfloat16)
+    fused = torch.full((4, 32), 2.0, dtype=torch.bfloat16)
+
+    runner.begin_deferred_shared_add()
+    ret_shared, ret_fused = runner._maybe_apply_routed_scale_to_output(shared, fused)
+    deferred = runner.end_deferred_shared_add()
+
+    assert ret_fused is fused
+    if expect_defer:
+        assert ret_shared is None
+        assert deferred is shared
+    else:
+        assert ret_shared is shared
+        assert deferred is None
+    # Subsequent call after end_deferred_shared_add must not defer.
+    ret_shared2, _ = runner._maybe_apply_routed_scale_to_output(shared, fused)
+    assert ret_shared2 is shared
+
+
+def test_ixmm_fp4fp8_glm54_decode_mode1(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "0")
+    monkeypatch.setenv("VLLM_ILU_GLM_DECODE_MOE_MODE1", "1")
+    assert IxMMFP4FP8Backend._decode_mode(rows=64, hidden=6144, top_k=8) == 1
+    assert IxMMFP4FP8Backend._decode_mode(rows=8192, hidden=6144, top_k=8) == 1
+    assert IxMMFP4FP8Backend._decode_mode(rows=8193, hidden=6144, top_k=8) is None
+    assert IxMMFP4FP8Backend._decode_mode(rows=64, hidden=4096, top_k=8) is None
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DECODE_MOE_MODE1", "0")
+    assert IxMMFP4FP8Backend._decode_mode(rows=64, hidden=6144, top_k=8) is None
+
+
+def test_moe_compute_binding_propagates_routed_packed_tag():
+    seen = {}
+
+    class _FakeCompute:
+        hidden = 128
+        supports_prequantized_fp8 = True
+        supports_prequantized_int8 = False
+        supports_packed_int8_prefill = False
+
+        def workspace_spec(self, *args, **kwargs):
+            return SimpleNamespace(allocate=lambda dev: None)
+
+        def run_standard(
+            self, x, weights, topk_weights, topk_ids, expert_map, *, quantized_input=None, output=None, **kw
+        ):
+            seen["quantized_input"] = quantized_input
+            seen["output_shape"] = tuple(output.shape)
+            seen["output_dtype"] = output.dtype
+            return output
+
+    mixin = object.__new__(MoEComputeBindingMixin)
+    mixin._compute = _FakeCompute()
+    mixin._runtime_weights = None
+    mixin.compute_source = "fp8"
+    mixin._decode_workspace = lambda *a, **kw: None
+    mixin._skip_sort = lambda *a, **kw: False
+
+    layer = SimpleNamespace(expert_map=None)
+    packed = torch.zeros((4, 256), dtype=torch.float8_e4m3fn)
+    tw = torch.ones((4, 8), dtype=torch.float32)
+    ti = torch.zeros((4, 8), dtype=torch.int32)
+    out = mixin.apply(layer, (packed, 128, torch.bfloat16, ROUTED_PACKED_TAG), tw, ti, None, None)
+
+    assert out.shape == (4, 128)
+    assert seen["quantized_input"] == (packed, 128, ROUTED_PACKED_TAG)
+    assert seen["output_dtype"] == torch.bfloat16
+
+
+def test_fused_router_gate_topk_env_disable(monkeypatch):
+    runner = object.__new__(IluMoERunner)
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "0")
+    assert runner._try_fused_router_gate_topk(torch.zeros((4, 128), dtype=torch.bfloat16)) is None
+    assert ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK is False
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and arch.is_ivcore30()),
+    reason="requires CUDA on ivcore30",
+)
+def test_fused_router_gate_topk_gpu_parity(monkeypatch):
+    ixmm = pytest.importorskip("ixmm")
+    if not hasattr(ixmm, "router_gate_topk"):
+        pytest.skip("ixmm.router_gate_topk unavailable")
+
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        GroupedTopKRouter,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+    torch.manual_seed(11)
+    m, k, num_experts, top_k = 12, 512, 256, 8
+    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.2
+    w = torch.randn((num_experts, k), device="cuda", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn((num_experts,), device="cuda", dtype=torch.float32) * 0.05
+
+    router = object.__new__(GroupedTopKRouter)
+    router.num_expert_group = 1
+    router.topk_group = 1
+    router.scoring_func = "sigmoid"
+    router.top_k = top_k
+    router.e_score_correction_bias = torch.nn.Parameter(bias, requires_grad=False)
+    router.routed_scaling_factor = 2.5
+    router.renormalize = True
+
+    runner = object.__new__(IluMoERunner)
+    runner.gate = SimpleNamespace(weight=w, bias=None)
+    runner._fse_fuse_gate = False
+    runner.routed_experts = SimpleNamespace(custom_routing_function=None)
+    runner.router = router
+
+    res = runner._try_fused_router_gate_topk(x, topk_indices_dtype=torch.int32)
+    assert res is not None
+    tw, ti = res
+
+    logits = F.linear(x.float(), w.float())
+    scores = logits.sigmoid()
+    ref_ids = (scores + bias).topk(top_k, dim=-1).indices
+    ref_w = scores.gather(1, ref_ids)
+    ref_w = (ref_w / ref_w.sum(dim=-1, keepdim=True)) * 2.5
+
+    assert torch.equal(ti.long(), ref_ids)
+    assert torch.allclose(tw, ref_w, atol=2e-3, rtol=2e-3)

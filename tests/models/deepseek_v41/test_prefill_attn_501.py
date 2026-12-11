@@ -80,7 +80,7 @@ def test_prefill_attn_501_compact_and_restore_family_bitwise():
         quantized_sparse_mla_prefill as ixf_prefill,
     )
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.compressed_kv_restore import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.compressed_kv_restore import (
         CompressedFamilySelection,
         compact_owner_capacity,
     )

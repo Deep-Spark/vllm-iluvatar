@@ -15,11 +15,11 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.perf.prefill import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.prefill import (
     load_kernels,
     producer_enabled,
 )
-from vllm_iluvatar.models.deepseek_v41.perf.producer.indexer import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer.indexer import (
     ProducerIndexerBuilder,
     _indexer_mqa_topk_fp8_budget_safe,
     bind_indexer,
@@ -306,7 +306,7 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(
     vlen = ke - ks
     topk_buf = torch.full((T, 512), -1, dtype=torch.int32)
 
-    from vllm_iluvatar.models.deepseek_v41.perf.producer import indexer
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import indexer
 
     chunk = SimpleNamespace(
         token_start=0,
@@ -625,7 +625,7 @@ def test_pr7_qwrite_contract_through_producer(prefill_300, monkeypatch, invalid)
     """Real facade preflight, CPU storage and a native launch sentinel."""
     from unittest.mock import Mock
 
-    from vllm_iluvatar.models.deepseek_v41.perf.producer import attention
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import attention
 
     monkeypatch.setattr(prefill_300, "_on_device", lambda *args: True)
     monkeypatch.setitem(vars(attention.envs), "VLLM_ILU_V41_FUSED_Q_QUANT", True)

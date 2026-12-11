@@ -20,8 +20,8 @@ from vllm.model_executor.model_loader.reload import (
 from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
     IluV4W8A8BMMLinearMethod,
 )
-from vllm_iluvatar.models.deepseek_v41.perf_300.attention import CQAttention
-from vllm_iluvatar.models.deepseek_v41.perf_300.shared_expert import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import CQAttention
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.shared_expert import (
     CQSharedMLP,
     prepare_n32_weights,
 )

@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.models.deepseek_v41.perf import settings
-from vllm_iluvatar.models.deepseek_v41.perf.prefill import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import settings
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.prefill import (
     eager_requested,
     producer_enabled,
 )
@@ -92,7 +92,9 @@ def test_eager_pp_sends_fresh_buffers_in_receiver_order(monkeypatch):
     from vllm.sequence import IntermediateTensors
 
     from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41Model
-    from vllm_iluvatar.models.deepseek_v41.perf.producer.model import ProducerModel
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer.model import (
+        ProducerModel,
+    )
 
     stage = ProducerModel.__new__(ProducerModel)
     torch.nn.Module.__init__(stage)
@@ -127,7 +129,7 @@ def test_pp_schema_failure_preserves_receive_buffer(monkeypatch):
     from vllm import distributed
     from vllm.sequence import IntermediateTensors
 
-    from vllm_iluvatar.models.deepseek_v41.perf.producer import worker
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import worker
 
     cfg = _make_config()
     cfg.parallel_config.tensor_parallel_size = 1

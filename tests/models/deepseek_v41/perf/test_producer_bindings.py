@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.perf import prefill, settings
-from vllm_iluvatar.models.deepseek_v41.perf.producer import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import prefill, settings
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import (
     attention,
     decoder,
     engram,

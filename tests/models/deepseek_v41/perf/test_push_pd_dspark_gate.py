@@ -8,12 +8,12 @@ from unittest.mock import patch
 
 import pytest
 
-from vllm_iluvatar.models.deepseek_v41.perf import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
     cq_decoder_layer,
     cq_pd_consumer_dspark_flex_k_eligible,
     is_tg300_push_pd_role,
 )
-from vllm_iluvatar.models.deepseek_v41.perf.text_consumer import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.text_consumer import (
     make_resolve_mm_embedding_inputs,
 )
 
@@ -219,8 +219,10 @@ def test_text_only_pd_consumer_compat_patch(arch) -> None:
 
 
 def test_worker_config_and_cq_state():
-    from vllm_iluvatar.models.deepseek_v41.perf import settings, wiring
-    from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import settings, wiring
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.online_eplb import (
+        CQWorkerState,
+    )
 
     default = "vllm_iluvatar.v1.worker.gpu_worker.IluWorker"
     with (
@@ -234,7 +236,7 @@ def test_worker_config_and_cq_state():
             wiring.select_worker(cfg)
             if role == "kv_producer":
                 assert cfg.parallel_config.worker_cls.endswith(
-                    ".perf.producer.worker.ProducerWorker"
+                    ".perf.ivcore30.producer.worker.ProducerWorker"
                 )
                 assert CQWorkerState(cfg) is None
             else:
@@ -263,7 +265,7 @@ def test_perf_registration_once_and_scoped(monkeypatch):
 
     from vllm_iluvatar import ilu_register
     from vllm_iluvatar.ilu_patch import general_patch
-    from vllm_iluvatar.models.deepseek_v41.perf import settings
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import settings
 
     calls = []
 
@@ -278,7 +280,10 @@ def test_perf_registration_once_and_scoped(monkeypatch):
     monkeypatch.setattr(ilu_register, "_OOT_MODEL_PACKAGES", [])
     monkeypatch.setattr(envs, "environment_variables", {})
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", False)
-    with patch("vllm.ModelRegistry", create=True) as registry:
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch("vllm.ModelRegistry", create=True) as registry,
+    ):
         ilu_register._register_models()
         registry.register_model.assert_not_called()
         assert Config._resolve_mm_embedding_inputs is original
@@ -324,8 +329,8 @@ def test_target_model_and_state_are_selected_per_instance(monkeypatch):
 
     import torch
 
-    from vllm_iluvatar.models.deepseek_v41.perf import target
-    from vllm_iluvatar.models.deepseek_v41.perf.producer import model
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import target
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import model
 
     wrapper = target.CQForCausalLM
     for name in (

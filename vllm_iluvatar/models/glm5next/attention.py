@@ -39,6 +39,10 @@ from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig
 from vllm.utils.deep_gemm import PAGED_MQA_PAGE_SIZES
 from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 from vllm.v1.kv_cache_interface import (
     KpoolTailSpec,
     MLAAttentionSpec,
@@ -113,7 +117,20 @@ def _scale_to_bf16(weights: torch.Tensor, scale: float) -> torch.Tensor:
     return out
 
 
+def glm5next_index_group_builder(vllm_config, topk_indices_buffer):
+    if (
+        topk_indices_buffer is None
+        or vllm_config.attention_config.hisparse_config is None
+    ):
+        return None
+    return SparseMLAIndexGroupBuilder(
+        topk_indices_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+    )
+
+
 def glm5next_uses_compact_pool_indices(vllm_config: VllmConfig, kpool: int) -> bool:
+    if vllm_config.attention_config.hisparse_config is not None:
+        return False
     if kpool == 4 and glm5next_fp8_attn_enabled_for_config(vllm_config):
         return True
     if not (
@@ -463,8 +480,10 @@ class IluGlm5NextIndexerCache(DeepseekV32IndexerCache):
         prefix: str,
         cache_config,
         index_kpool: int,
+        hisparse: bool = False,
         scale_fmt: str,
     ):
+        self._hisparse = hisparse
         super().__init__(
             head_dim=head_dim, dtype=dtype, prefix=prefix, cache_config=cache_config
         )
@@ -516,9 +535,14 @@ class IluGlm5NextIndexerCache(DeepseekV32IndexerCache):
     def get_attn_backend(self):
         from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
             IluDeepseekV32IndexerBackend,
+            IluHiSparsePooledIndexerBackend,
         )
 
-        return IluDeepseekV32IndexerBackend
+        return (
+            IluHiSparsePooledIndexerBackend
+            if self._hisparse
+            else IluDeepseekV32IndexerBackend
+        )
 
 
 class IluGlm5NextTailCache(DeepseekV32IndexerCache):
@@ -530,7 +554,9 @@ class IluGlm5NextTailCache(DeepseekV32IndexerCache):
         prefix: str,
         cache_config,
         index_kpool: int,
+        hisparse: bool = False,
     ):
+        self._hisparse = hisparse
         super().__init__(
             head_dim=head_dim, dtype=dtype, prefix=prefix, cache_config=cache_config
         )
@@ -556,10 +582,11 @@ class IluGlm5NextTailCache(DeepseekV32IndexerCache):
 
     def get_attn_backend(self):
         from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+            IluHiSparseKpoolTailBackend,
             IluKpoolTailBackend,
         )
 
-        return IluKpoolTailBackend
+        return IluHiSparseKpoolTailBackend if self._hisparse else IluKpoolTailBackend
 
 
 class IluIndexer(nn.Module):
@@ -643,6 +670,7 @@ class IluIndexer(nn.Module):
             cache_config=cache_config,
             index_kpool=self.index_kpool,
             scale_fmt=self.scale_fmt,
+            hisparse=vllm_config.attention_config.hisparse_config is not None,
         )
         self.tail_cache = IluGlm5NextTailCache(
             head_dim=self.head_dim,
@@ -650,6 +678,7 @@ class IluIndexer(nn.Module):
             prefix=f"{prefix}.tail_cache",
             cache_config=cache_config,
             index_kpool=self.index_kpool,
+            hisparse=vllm_config.attention_config.hisparse_config is not None,
         )
         self.max_pool_len = vllm_config.model_config.max_model_len // self.index_kpool
         self.prefix = prefix
@@ -807,6 +836,7 @@ class IluGlm5NextMLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         input_size: int | None = None,
         skip_rope: bool | None = False,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -958,6 +988,7 @@ class IluGlm5NextMLAAttention(nn.Module):
             indexer=self.indexer,
             indexer_rotary_emb=self.indexer_rope_emb,
             is_sparse=self.is_v32,
+            index_group_builder=index_group_builder,
             topk_indices_buffer=topk_indices_buffer,
         )
 
@@ -981,6 +1012,10 @@ class IluGlm5NextMLAAttention(nn.Module):
         self.fp8_attn = self.is_v32 and glm5next_fp8_attn_enabled(
             self.qk_rope_head_dim, vllm_config
         )
+        if index_group_builder is not None and (
+            self.fp8_attn or ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        ):
+            raise NotImplementedError("GLM5Next HiSparse requires BF16 MLA KV")
         if self.fp8_attn:
             assert topk_indices_buffer is not None
             install_glm5next_fp8_mla(self.mla_attn.mla_attn, vllm_config)

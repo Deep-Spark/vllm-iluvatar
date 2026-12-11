@@ -28,6 +28,7 @@ from vllm_iluvatar import envs
 
 from .attention import (
     IluGlm5NextMLAAttention,
+    glm5next_index_group_builder,
     glm5next_topk_buffer_width,
     prepare_indexer_projection_weights,
 )
@@ -99,6 +100,9 @@ class IluGlm5NextMultiTokenPredictorLayer(Glm5NextMultiTokenPredictorLayer):
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
+            index_group_builder=glm5next_index_group_builder(
+                vllm_config, topk_indices_buffer
+            ),
         )
         self.eh_proj = IluGlm5NextEhProj(self.eh_proj)
 

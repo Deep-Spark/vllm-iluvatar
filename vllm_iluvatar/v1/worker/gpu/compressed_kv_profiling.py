@@ -25,6 +25,89 @@ def _override_runner_attribute(runner, name, value):
             setattr(runner, name, previous)
 
 
+def _align_profiling_kv_config(runner, config, fmt) -> None:
+    """Expand temporary decode profiling blocks past the affine restore threshold.
+
+    Upstream ``_init_minimal_kv_cache_for_profiling`` allocates only
+    ``min(max_num_reqs, max_cudagraph_capture_size)`` blocks (e.g. 4 on TP1).
+    When ``compressed_capacity <= max_capture_tokens * index_topk``,
+    ``make_quantized_sparse_mla_restore_plan`` falls back to ``mode=1``
+    (non-affine BF16 reader) during profiling while formal capture runs
+    ``mode=0`` (affine INT8 reader). Expanding the temporary profiling config
+    just past that threshold aligns both captures on the same kernel path.
+    """
+    if (
+        fmt is None
+        or getattr(config, "num_blocks", 0) <= 0
+        or not getattr(config, "kv_cache_groups", None)
+        or not getattr(config, "kv_cache_tensors", None)
+    ):
+        return
+    vllm_config = getattr(runner, "vllm_config", None)
+    cache_config = getattr(runner, "cache_config", None)
+    comp_cfg = getattr(runner, "compilation_config", None)
+    device = getattr(runner, "device", None)
+    if (
+        vllm_config is None
+        or cache_config is None
+        or comp_cfg is None
+        or getattr(device, "type", None) != "cuda"
+    ):
+        return
+
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import plan_scale_layout
+
+    base_layout = plan_scale_layout(config, fmt)
+    if not base_layout.placements:
+        return
+    min_rows_per_block = min(
+        p.blocks_per_page * p.rows for p in base_layout.placements.values()
+    )
+    if min_rows_per_block <= 0:
+        return
+
+    max_cg_size = int(getattr(comp_cfg, "max_cudagraph_capture_size", 0) or 0)
+    capture_sizes = getattr(comp_cfg, "cudagraph_capture_sizes", None) or ()
+    max_cfg_capture = max((int(s) for s in capture_sizes), default=0)
+    decode_q_len = max(1, int(getattr(runner, "decode_query_len", 1) or 1))
+    max_num_reqs = max(1, int(getattr(runner, "max_num_reqs", 1) or 1))
+    max_decode_tokens = max_num_reqs * decode_q_len
+    if max_cg_size > 0:
+        max_capture_tokens = min(max(max_decode_tokens, max_cfg_capture), max_cg_size)
+    else:
+        max_capture_tokens = max(max_decode_tokens, max_cfg_capture)
+    max_capture_tokens = max(1, max_capture_tokens)
+
+    model_cfg = getattr(vllm_config, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_text_config", getattr(model_cfg, "hf_config", None))
+    index_topk = max(1, int(getattr(hf_cfg, "index_topk", 512) or 512))
+    required_blocks = (max_capture_tokens * index_topk // min_rows_per_block) + 2
+    if config.num_blocks >= required_blocks:
+        return
+
+    import torch
+
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    per_block_bytes = (
+        base_layout.payload_bytes + base_layout.scale_bytes
+    ) // config.num_blocks
+    if free_bytes > 0 and required_blocks * max(per_block_bytes, 1) > free_bytes // 4:
+        return
+
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
+
+    saved_override = getattr(cache_config, "num_gpu_blocks_override", None)
+    cache_config.num_gpu_blocks_override = required_blocks
+    try:
+        aligned = get_kv_cache_config_from_groups(
+            vllm_config, config.kv_cache_groups, available_memory=0
+        )
+    finally:
+        cache_config.num_gpu_blocks_override = saved_override
+    config.num_blocks = aligned.num_blocks
+    config.kv_cache_tensors = aligned.kv_cache_tensors
+
+
 @contextmanager
 def compressed_kv_profiling(
     runner, fmt, *, workspace_bytes: int, prefill_producer: bool
@@ -71,6 +154,8 @@ def compressed_kv_profiling(
                     raise RuntimeError(
                         "Profiling cannot replace a live compressed KV cache"
                     )
+                if fmt is not None and not prefill_producer:
+                    _align_profiling_kv_config(runner, config, fmt)
                 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
                     IndexerScaleState,
                     plan_indexer_scales,

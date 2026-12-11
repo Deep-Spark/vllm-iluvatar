@@ -121,16 +121,135 @@ def unregister_activation_prequant(a: torch.Tensor) -> None:
         table.pop(a.data_ptr(), None)
 
 
+def _moe_post_ln_pack_table() -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]]:
+    table = getattr(_PREQUANT_LOCAL, "moe_pack_entries", None)
+    if table is None:
+        table = {}
+        _PREQUANT_LOCAL.moe_pack_entries = table
+    return table
+
+
+def register_moe_post_ln_pack(
+    hidden: torch.Tensor,
+    pack_local: torch.Tensor,
+    q_shared: torch.Tensor,
+    s_shared: torch.Tensor,
+) -> None:
+    """Hand ``IluMoERunner`` pre-quantized FP8 pack + shared prequant from post_attention_layernorm."""
+    if hidden.is_contiguous() and hidden.dtype == torch.bfloat16 and hidden.ndim == 2:
+        _moe_post_ln_pack_table()[hidden.data_ptr()] = (
+            pack_local,
+            q_shared,
+            s_shared,
+            (int(hidden.shape[0]), int(hidden.shape[1])),
+        )
+
+
+def unregister_moe_post_ln_pack(hidden: torch.Tensor) -> None:
+    table = getattr(_PREQUANT_LOCAL, "moe_pack_entries", None)
+    if table:
+        table.pop(hidden.data_ptr(), None)
+
+
+def lookup_moe_post_ln_pack(
+    hidden: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return ``(pack_local, q_shared, s_shared)`` registered for ``hidden``, if valid."""
+    if not (hidden.is_contiguous() and hidden.dtype == torch.bfloat16 and hidden.ndim == 2):
+        return None
+    table = getattr(_PREQUANT_LOCAL, "moe_pack_entries", None)
+    hit = table.get(hidden.data_ptr()) if table else None
+    if hit is None:
+        return None
+    pack_local, q_shared, s_shared, orig_shape = hit
+    if (
+        orig_shape != (int(hidden.shape[0]), int(hidden.shape[1]))
+        or pack_local.device != hidden.device
+        or q_shared.device != hidden.device
+        or s_shared.device != hidden.device
+    ):
+        return None
+    return (pack_local, q_shared, s_shared)
+
+
+def clear_moe_post_ln_pack() -> None:
+    """Drop all registered post-LN MoE pack entries on the current thread."""
+    table = getattr(_PREQUANT_LOCAL, "moe_pack_entries", None)
+    if table:
+        table.clear()
+
+
+_lookup_moe_post_ln_pack = lookup_moe_post_ln_pack
+
+
+def _prequant_nt_v2_table() -> dict[int, tuple[torch.Tensor, torch.Tensor, int, tuple[int, int]]]:
+    table = getattr(_PREQUANT_LOCAL, "nt_v2_entries", None)
+    if table is None:
+        table = {}
+        _PREQUANT_LOCAL.nt_v2_entries = table
+    return table
+
+
+def register_activation_prequant_nt_v2(
+    a: torch.Tensor,
+    a_fp8_packed: torch.Tensor,
+    a_scale: torch.Tensor,
+    logical_m: int,
+) -> None:
+    """Hand ``_apply_fp8_per_channel_gemv_nt_v2`` a ready nt_v2 packed quant."""
+    if a.is_contiguous() and a.dtype == torch.bfloat16 and a.ndim == 2:
+        _prequant_nt_v2_table()[a.data_ptr()] = (
+            a_fp8_packed,
+            a_scale,
+            int(logical_m),
+            (int(a.shape[0]), int(a.shape[1])),
+        )
+
+
+def unregister_activation_prequant_nt_v2(a: torch.Tensor) -> None:
+    """Drop a single registered nt_v2 pre-quant entry keyed by ``a``."""
+    table = getattr(_PREQUANT_LOCAL, "nt_v2_entries", None)
+    if table:
+        table.pop(a.data_ptr(), None)
+
+
+def _lookup_activation_prequant_nt_v2(
+    A: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    if not (A.is_contiguous() and A.dtype == torch.bfloat16 and A.ndim == 2):
+        return None
+    table = getattr(_PREQUANT_LOCAL, "nt_v2_entries", None)
+    hit = table.get(A.data_ptr()) if table else None
+    if hit is None:
+        return None
+    a_fp8, a_scale, logical_m, orig_shape = hit
+    if (
+        orig_shape != (int(A.shape[0]), int(A.shape[1]))
+        or a_fp8.device != A.device
+        or a_scale.device != A.device
+    ):
+        return None
+    if A.is_cuda and not torch.cuda.is_current_stream_capturing():
+        stream = torch.cuda.current_stream(A.device)
+        a_fp8.record_stream(stream)
+        a_scale.record_stream(stream)
+    return (a_fp8, a_scale, logical_m)
+
+
 def clear_activation_prequant() -> None:
     """Drop all registered pre-quants (call once the consumers have run)."""
     table = getattr(_PREQUANT_LOCAL, "entries", None)
     if table:
         table.clear()
+    nt_v2_table = getattr(_PREQUANT_LOCAL, "nt_v2_entries", None)
+    if nt_v2_table:
+        nt_v2_table.clear()
 
 
-def _lookup_activation_prequant(
+def lookup_activation_prequant(
     A: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(a_fp8, a_scale)`` registered for ``A``, if shape and device match."""
     if not (A.is_contiguous() and A.dtype == torch.bfloat16):
         return None
     table = getattr(_PREQUANT_LOCAL, "entries", None)
@@ -149,6 +268,10 @@ def _lookup_activation_prequant(
         a_fp8.record_stream(stream)
         a_scale.record_stream(stream)
     return (a_fp8, a_scale)
+
+
+# Back-compat alias for pre-existing callers importing the private helper name.
+_lookup_activation_prequant = lookup_activation_prequant
 
 
 def _nt_v2_gemv_ready(ixfops) -> bool:
@@ -198,11 +321,45 @@ def _apply_fp8_per_channel_gemv_nt_v2(
         and B.stride(0) % 64 == 0
     ):
         return None
+
+    # reuse registered nt_v2 quant+pack when shared across projections (e.g. q_b_proj + indexer.wq_b)
+    cached_nt_v2 = _lookup_activation_prequant_nt_v2(A)
+    if cached_nt_v2 is None:
+        # Large-K shapes (e.g. o_proj K=16384, dense_down/eh_proj K=12288):
+        # fp8_per_token_dynamic_scaled + fp8_per_channel_mm beats nt_v2 by 4-13 us at M=1..16.
+        if k > 8192:
+            return None
+        # Wide-N, small-M shapes (e.g. q_b_proj [16384, 2048], dense_gu [24576, 6144]):
+        # single-kernel bf16xFP8 gemv beats nt_v2 by 3-21 us for M <= 6.
+        if (
+            m <= 6
+            and n >= 16384
+            and k <= 6144
+            and n % 32 == 0
+            and A.is_cuda
+            and A.dtype == torch.bfloat16
+            and A.stride(1) == 1
+            and A.stride(0) % 8 == 0
+            and B.stride(1) == 1
+            and Bs.is_contiguous()
+            and A.data_ptr() % 16 == 0
+            and B.data_ptr() % 16 == 0
+            and hasattr(ixfops, "per_channel_gemv_bf16_fp8_bf16")
+        ):
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=A.device)
+            ixfops.per_channel_gemv_bf16_fp8_bf16(A, B, Bs, out)
+            return out.to(out_dtype)
+        # At M=6 (e.g. MTP=5 single-request decode), nt_v2 pads M to 8 and loses to q+mm.
+        if m == 6:
+            return None
+
     if not _nt_v2_gemv_ready(ixfops):
         return None
 
-    # fused quant+pack
-    a_fp8, a_scale, logical_m = ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
+    if cached_nt_v2 is not None:
+        a_fp8, a_scale, logical_m = cached_nt_v2
+    else:
+        a_fp8, a_scale, logical_m = ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
     out = torch.empty(
         (a_fp8.shape[0], n),
         dtype=torch.bfloat16,
@@ -240,8 +397,6 @@ def sliced_activation_prequant(
             register_activation_prequant(a, a_fp8, a_scale)
         else:
             unregister_activation_prequant(sub)
-
-
 
 
 def _native_block_scaled_enabled() -> bool:

@@ -3,6 +3,7 @@
 """Push scheduler with PP topology, Write-Once chunked-bulk, and hybrid Mamba split-cadence push."""
 
 import time
+from typing import Any
 
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
@@ -210,6 +211,9 @@ class IluNixlPushConnectorScheduler(
         self._requantize_pending: dict[str, tuple[tuple[int, ...], ...]] = {}
         self._hit_prefix: dict[str, tuple[int, ...]] = {}
         self._immediate_failed_recv_reqs: set[str] = set()
+        self._aborted_recv_reqs: set[str] = set()
+        self._aborted_chunk_send_reqs: set[str] = set()
+        self._aborted_chunk_send_inflight: set[str] = set()
         self._init_proxy_registration()
 
     def on_new_request(self, request) -> None:
@@ -231,9 +235,13 @@ class IluNixlPushConnectorScheduler(
         super().shutdown()
 
     def _stage_release_only_registration(
-        self, request_id: str, params: dict | None
+        self,
+        request_id: str,
+        params: dict | None,
+        *,
+        cancel_active_recv: bool = False,
     ) -> None:
-        """Stage a release-only PUSH_REG when D needs 0 external blocks (full hit or abort)."""
+        """Stage a release-only or cancel PUSH_REG to P."""
         if not params:
             return
         remote_engine_id = params.get("remote_engine_id")
@@ -248,7 +256,7 @@ class IluNixlPushConnectorScheduler(
         ):
             return
         decode_pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
-        self._push_pending_registrations[request_id] = {
+        reg: dict[str, Any] = {
             "request_id": request_id,
             "decode_engine_id": self.engine_id,
             "decode_host": self.side_channel_host,
@@ -269,6 +277,9 @@ class IluNixlPushConnectorScheduler(
             "remote_pp_size": int(params.get("pp_size", 1)),
             "remote_pp_split": params.get("pp_split", "") or "",
         }
+        if cancel_active_recv:
+            reg["cancel_active_recv"] = True
+        self._push_pending_registrations[request_id] = reg
         staged_map = getattr(self, "_pending_reg_staged_at", None)
         if not isinstance(staged_map, dict):
             staged_map = {}
@@ -766,6 +777,14 @@ class IluNixlPushConnectorScheduler(
             self._chunk_candidates.pop(request_id, None)
             self._chunk_blocks.pop(request_id, None)
 
+    def has_pending_push_work(self) -> bool:
+        return bool(
+            super().has_pending_push_work()
+            or getattr(self, "_aborted_chunk_send_reqs", None)
+            or getattr(self, "_aborted_chunk_send_inflight", None)
+            or getattr(self, "_aborted_recv_reqs", None)
+        )
+
     def update_connector_output(self, connector_output) -> None:
         super().update_connector_output(connector_output)
         staged_map = getattr(self, "_pending_reg_staged_at", None)
@@ -774,6 +793,10 @@ class IluNixlPushConnectorScheduler(
             self._push_pending_registrations.pop(req_id, None)
             if isinstance(staged_map, dict):
                 staged_map.pop(req_id, None)
+        inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
+        if isinstance(inflight_chunks, set):
+            for req_id in getattr(connector_output, "finished_sending", None) or ():
+                inflight_chunks.discard(req_id)
 
     def build_connector_meta(self, scheduler_output):
         prev_deadlines = set(self._push_registration_deadlines)
@@ -795,6 +818,16 @@ class IluNixlPushConnectorScheduler(
             if hasattr(meta, "failed_recv_reqs"):
                 meta.failed_recv_reqs = tuple(sorted(immediate_failed))
             immediate_failed.clear()
+        aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+        if isinstance(aborted_recv, set) and aborted_recv:
+            if hasattr(meta, "aborted_recv_reqs"):
+                meta.aborted_recv_reqs = tuple(sorted(aborted_recv))
+            aborted_recv.clear()
+        aborted_chunks = getattr(self, "_aborted_chunk_send_reqs", None)
+        if isinstance(aborted_chunks, set) and aborted_chunks:
+            if hasattr(meta, "aborted_chunk_send_reqs"):
+                meta.aborted_chunk_send_reqs = tuple(sorted(aborted_chunks))
+            aborted_chunks.clear()
         if not self._chunk_candidates:
             return meta
 
@@ -834,14 +867,58 @@ class IluNixlPushConnectorScheduler(
         return meta
 
     def request_finished(self, request, block_ids):
+        from vllm.v1.request import RequestStatus
+
         req_params = request.kv_transfer_params
+        is_p_node = bool(req_params and req_params.get("do_remote_decode"))
         was_unallocated_remote_prefill = bool(
             req_params and req_params.get("do_remote_prefill")
         )
+        was_awaiting_remote_kv = (
+            not is_p_node and request.request_id in self._push_registration_deadlines
+        )
+        was_chunk_committed = request.request_id in self._chunk_committed
         delay_free_blocks, params = super().request_finished(request, block_ids)
         if was_unallocated_remote_prefill:
             self._reqs_need_recv.pop(request.request_id, None)
             self._stage_release_only_registration(request.request_id, req_params)
+        elif was_awaiting_remote_kv and request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+            if not isinstance(aborted_recv, set):
+                aborted_recv = set()
+                self._aborted_recv_reqs = aborted_recv
+            aborted_recv.add(request.request_id)
+            self._stage_release_only_registration(
+                request.request_id, req_params, cancel_active_recv=True
+            )
+        if (
+            is_p_node
+            and not delay_free_blocks
+            and was_chunk_committed
+            and any(len(group) > 0 for group in block_ids)
+        ):
+            # At least one prefill chunk was already handed to workers and may
+            # have an in-flight RDMA WRITE reading these source blocks. Hold
+            # block reclamation until workers confirm all active handles left
+            # the NIC/UCX layer (mirrors opt_nixl commit c0558773).
+            self._reqs_not_processed.discard(request.request_id)
+            self._reqs_need_send[request.request_id] = (
+                time.perf_counter() + self._kv_lease_duration
+            )
+            aborted_chunks = getattr(self, "_aborted_chunk_send_reqs", None)
+            if not isinstance(aborted_chunks, set):
+                aborted_chunks = set()
+                self._aborted_chunk_send_reqs = aborted_chunks
+            aborted_chunks.add(request.request_id)
+            inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
+            if not isinstance(inflight_chunks, set):
+                inflight_chunks = set()
+                self._aborted_chunk_send_inflight = inflight_chunks
+            inflight_chunks.add(request.request_id)
+            delay_free_blocks = True
         if params is not None:
             params["pp_size"] = self.vllm_config.parallel_config.pipeline_parallel_size
             params["pp_split"] = self._pp_split

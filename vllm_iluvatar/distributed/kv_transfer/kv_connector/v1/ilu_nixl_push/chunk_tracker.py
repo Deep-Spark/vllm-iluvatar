@@ -27,6 +27,14 @@ logger = init_logger(__name__)
 _CHUNK_PROGRESS_PREFIX = "__ilu_chunk_progress__:"
 
 
+def canonical_base_req_id(request_id: str) -> str:
+    """Canonical base request ID stripping random suffix and optional ``chatcmpl-``."""
+    base = get_base_request_id(request_id)
+    if base.startswith("chatcmpl-"):
+        return base[len("chatcmpl-") :]
+    return base
+
+
 def request_id_match_keys(request_id: str) -> tuple[str, ...]:
     """Canonical match keys (exact + base + stripped ``chatcmpl-``) in O(1)."""
     base = get_base_request_id(request_id)
@@ -177,7 +185,9 @@ class ChunkTrackerMixin:
 
     @staticmethod
     def _request_ids_match(left: str, right: str) -> bool:
-        return left == right or get_base_request_id(left) == get_base_request_id(right)
+        return left == right or canonical_base_req_id(left) == canonical_base_req_id(
+            right
+        )
 
     def _chunk_matches_any(self, request_id: str, live: set[str]) -> bool:
         if request_id in live:
@@ -302,11 +312,41 @@ class ChunkTrackerMixin:
             return
 
         base_rid = get_base_request_id(rid)
+        cancel_key = canonical_base_req_id(rid)
+        if reg_data.get("cancel_active_recv"):
+            cancel_fn = getattr(self, "_handle_d_cancel_active_recv_on_writer", None)
+            if callable(cancel_fn):
+                cancel_fn(rid, reg_data)
+            return
+        if not reg_data.get("notify_release_only"):
+            cancelled_fn = getattr(self, "_is_cancelled_d_reg", None)
+            if callable(cancelled_fn) and cancelled_fn(cancel_key):
+                self._push_obs_stats().skipped_redundant_push_regs += 1
+                return
+            tombstone_fn = getattr(self, "_consume_aborted_req_tombstone", None)
+            if callable(tombstone_fn):
+                tombstone_res = tombstone_fn(cancel_key)
+                if len(tombstone_res) == 3:
+                    hit, should_notify, use_cancel_quorum = tombstone_res
+                else:
+                    hit, should_notify = tombstone_res
+                    use_cancel_quorum = False
+                if hit:
+                    if should_notify:
+                        if use_cancel_quorum and callable(
+                            getattr(self, "_emit_cancel_ack_on_writer", None)
+                        ):
+                            self._emit_cancel_ack_on_writer(rid, reg=reg_data)
+                        else:
+                            self._emit_abort_err_on_writer(rid, reg=reg_data)
+                    else:
+                        self._push_obs_stats().skipped_redundant_push_regs += 1
+                    return
         decode_eid = reg_data.get("decode_engine_id")
         if decode_eid:
             if not hasattr(self, "_req_peer_targets"):
                 self._req_peer_targets = {}
-            self._req_peer_targets[base_rid] = (str(decode_eid), rid)
+            self._req_peer_targets[cancel_key] = (str(decode_eid), rid)
         with self._chunk_lock:
             # Drop duplicate PUSH_REGs from sibling D TP/PP ranks in O(1).
             if base_rid in self._consumed_reg_bases:
@@ -570,6 +610,18 @@ class ChunkTrackerMixin:
 
         for plan_key in pending_keys:
             req_id = plan_key[0]
+            cancel_key = canonical_base_req_id(req_id)
+            is_cancelled_fn = getattr(self, "_is_cancelled_d_reg", None)
+            is_aborted_fn = getattr(self, "_is_aborted_req_tombstone", None)
+            if (callable(is_cancelled_fn) and is_cancelled_fn(cancel_key)) or (
+                callable(is_aborted_fn) and is_aborted_fn(cancel_key)
+            ):
+                self._clear_aborted_chunk_pending_state(req_id)
+                with self._sending_transfers_lock:
+                    has_inflight = bool(self._sending_transfers.get(req_id))
+                if not has_inflight and hasattr(self, "_writer_done_sending"):
+                    self._writer_done_sending.put((req_id, False))
+                continue
             with self._chunk_lock:
                 chunk_meta = self._chunk_pending.get(plan_key)
                 match = self._find_matching_registration(req_id)
@@ -755,6 +807,47 @@ class ChunkTrackerMixin:
                 )
         self._chunk_deferred = still_deferred
 
+    def _clear_aborted_chunk_pending_state(self, rid: str) -> None:
+        """Drop unstarted chunk plans and unmark ``_chunk_open`` for an aborted send.
+
+        Leaves ``_sending_transfers`` and ``_inflight_send_targets`` intact so
+        in-flight RDMA WRITE handles can drain cleanly and emit fast ``:ERR`` on
+        completion.
+        """
+        self._ensure_req_indices()
+        with self._chunk_lock:
+            all_plan_keys = (
+                set(self._chunk_pending)
+                | set(self._chunk_plans)
+                | set(self._chunk_expected_layers)
+            )
+            for plan_key in [
+                key for key in all_plan_keys if self._request_ids_match(key[0], rid)
+            ]:
+                if self._chunk_pending.pop(plan_key, None) is not None:
+                    self._chunk_dec_pending_locked(plan_key[0])
+                if self._chunk_plans.pop(plan_key, None) is not None:
+                    self._chunk_dec_live_locked(plan_key[0])
+                self._chunk_expected_layers.pop(plan_key, None)
+                self._chunk_meta.pop(plan_key, None)
+                if hasattr(self, "_chunk_armed_at"):
+                    self._chunk_armed_at.pop(plan_key, None)
+        if hasattr(self, "_tail_chunk_ready_at"):
+            self._tail_chunk_ready_at.pop(rid, None)
+        self._chunk_deferred = [
+            task
+            for task in self._chunk_deferred
+            if not self._request_ids_match(task.request_id, rid)
+        ]
+        with self._sending_transfers_lock:
+            open_ids = [
+                open_id
+                for open_id in list(self._chunk_open)
+                if self._request_ids_match(open_id, rid)
+            ]
+            for open_id in open_ids:
+                self._unmark_chunk_open_locked(open_id)
+
     def _evict_finished_request(self, rid: str) -> None:
         self._ensure_req_indices()
         pending_lock = getattr(self, "_send_done_pending_lock", None)
@@ -778,6 +871,7 @@ class ChunkTrackerMixin:
             }
         peer_targets = getattr(self, "_req_peer_targets", None)
         if isinstance(peer_targets, dict):
+            peer_targets.pop(canonical_base_req_id(rid), None)
             peer_targets.pop(base_id, None)
             if len(peer_targets) > 4096:
                 # Drop oldest entries while keeping map bounded.

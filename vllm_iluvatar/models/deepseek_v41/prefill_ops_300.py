@@ -15,6 +15,7 @@ hooks, and release the 512 MiB indexer scratch and KV scale caches.
 from __future__ import annotations
 
 import ctypes as ct
+import importlib.util
 from pathlib import Path
 
 import ixformer.inference.functions as ixfshared
@@ -39,110 +40,91 @@ _F32 = ct.c_float
 
 _INDEXER_BUDGET_BYTES = 512 * (1 << 20)
 _INDEXER_MAX_CONTEXT = 131072
-_INDEXER_MAX_PREFILL_M = 8192
 
-_LAYER1_ACTIVE: bool = False
-_FMHA_ACTIVE: bool = False
-_INDEXER_ACTIVE: bool = False
-_MOE_B1_ACTIVE: bool = False
-_QWRITE_ACTIVE: bool = False
-_MHC_ACTIVE: bool = False
-_ENGRAM_ACTIVE: bool = False
-_ENGRAM_CTAS: int = 48
+_PREFILL_SIGNATURES = {
+    "prefill_fmha.so": {
+        "fmhadsa_run": (
+            [_I, _I, _I, _P, _P, _I, _I, _P, _P, _P]
+            + [_P, _U, _I, _I, _I, _P, _I, _P, _U, _P] * 2
+            + [_P, _P, _I, _P]
+        )
+    },
+    "prefill_indexer.so": {
+        "indexer_fused_run": [_I] + [_P] * 12 + [_I] * 5 + [_I64] + [_I] * 7 + [_P]
+    },
+    "prefill_moe_b1.so": {"moe_reuse_run": [_I] + [_P] * 7 + [_I] * 4 + [_P]},
+    "prefill_qwrite.so": {
+        "qwrite_run": (
+            [_I]
+            + [_P] * 3
+            + [_I64] * 2
+            + [_I, _F32, _P, _I, _P, _I, _P]
+            + [_I64] * 2
+            + [_I, _P, _P, _I, _P]
+        )
+    },
+    "prefill_mhc.so": {
+        "prefill_mhc_post_collapse_norm_run": [_P] * 11 + [_I, _I, _F32, _P],
+        "prefill_mhc_sinkhorn_run": [_P] * 7 + [_I, _F32, _F32, _F32, _F32, _I, _P],
+    },
+    "prefill_engram.so": {
+        "prefill_engram_lookup_run": [_P] * 4 + [_I64, _I64] + [_I] * 5 + [_P]
+    },
+}
 
-_LIB_FMHA = None
 _FN_FMHA = None
-_LIB_INDEXER = None
 _FN_INDEXER = None
-_LIB_MOE_B1 = None
 _FN_MOE_B1 = None
-_LIB_QWRITE = None
 _FN_QWRITE = None
-_LIB_MHC = None
 _FN_MHC_K1 = None
 _FN_MHC_K2 = None
-_LIB_ENGRAM = None
 _FN_ENGRAM = None
+_ENGRAM_CTAS = 48
 
 _KV_SCALE_DEV_CACHE: dict[tuple[int, float], torch.Tensor] = {}
 _INDEXER_SCRATCH_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def layer1_active() -> bool:
-    return _LAYER1_ACTIVE
+    return fmha_active() or indexer_active() or moe_b1_active() or qwrite_active()
 
 
 def fmha_active() -> bool:
-    return _FMHA_ACTIVE
+    return _FN_FMHA is not None
 
 
 def indexer_active() -> bool:
-    return _INDEXER_ACTIVE
+    return _FN_INDEXER is not None
 
 
 def moe_b1_active() -> bool:
-    return _MOE_B1_ACTIVE
+    return _FN_MOE_B1 is not None
 
 
 def qwrite_active() -> bool:
-    return _QWRITE_ACTIVE
+    return _FN_QWRITE is not None
 
 
 def mhc_active() -> bool:
-    return _MHC_ACTIVE
+    return _FN_MHC_K1 is not None and _FN_MHC_K2 is not None
 
 
 def engram_active() -> bool:
-    return _ENGRAM_ACTIVE
+    return _FN_ENGRAM is not None
 
 
 def deactivate_for_worker() -> None:
     """Reset all worker-scoped activation flags, hooks, and GPU scratch caches."""
-    global _LAYER1_ACTIVE, _FMHA_ACTIVE, _INDEXER_ACTIVE, _MOE_B1_ACTIVE, _QWRITE_ACTIVE
-    global _MHC_ACTIVE, _ENGRAM_ACTIVE, _ENGRAM_CTAS
-    global _LIB_FMHA, _FN_FMHA, _LIB_INDEXER, _FN_INDEXER
-    global _LIB_MOE_B1, _FN_MOE_B1, _LIB_QWRITE, _FN_QWRITE
-    global _LIB_MHC, _FN_MHC_K1, _FN_MHC_K2, _LIB_ENGRAM, _FN_ENGRAM
+    global _FN_FMHA, _FN_INDEXER, _FN_MOE_B1, _FN_QWRITE
+    global _FN_MHC_K1, _FN_MHC_K2, _FN_ENGRAM, _ENGRAM_CTAS
 
-    _LAYER1_ACTIVE = False
-    _FMHA_ACTIVE = False
-    _INDEXER_ACTIVE = False
-    _MOE_B1_ACTIVE = False
-    _QWRITE_ACTIVE = False
-    _MHC_ACTIVE = False
-    _ENGRAM_ACTIVE = False
+    _FN_FMHA = _FN_INDEXER = _FN_MOE_B1 = _FN_QWRITE = None
+    _FN_MHC_K1 = _FN_MHC_K2 = _FN_ENGRAM = None
     _ENGRAM_CTAS = 48
-
-    _LIB_FMHA = None
-    _FN_FMHA = None
-    _LIB_INDEXER = None
-    _FN_INDEXER = None
-    _LIB_MOE_B1 = None
-    _FN_MOE_B1 = None
-    _LIB_QWRITE = None
-    _FN_QWRITE = None
-    _LIB_MHC = None
-    _FN_MHC_K1 = None
-    _FN_MHC_K2 = None
-    _LIB_ENGRAM = None
-    _FN_ENGRAM = None
-
     _KV_SCALE_DEV_CACHE.clear()
     _INDEXER_SCRATCH_CACHE.clear()
     register_moe_expand_fp8_hook(None)
     register_prefill_indexer_hook(None, opt_512m=False)
-
-
-def _resolve_prefill_lib_dir(override: str) -> Path | None:
-    """Discover the directory containing ``prefill_*.so`` libraries."""
-    if override:
-        return Path(override)
-    try:
-        from dsv41_kernels.ivcore30 import prefill as prefill_pkg
-
-        return Path(prefill_pkg.PREFILL_LIB_DIR)
-    except Exception:
-        return None
 
 
 def _get_kv_scale_dev(
@@ -180,6 +162,23 @@ def _get_indexer_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tens
     return pair
 
 
+def _load_with_ixformer(path: Path) -> ct.CDLL:
+    resolved = str(path.resolve())
+    try:
+        return ct.CDLL(resolved)
+    except OSError as exc:
+        if not str(exc).startswith(
+            "libixformer_kernels.so: cannot open shared object file:"
+        ):
+            raise
+        spec = importlib.util.find_spec("ixformer")
+        if spec is None or not spec.origin:
+            raise
+        dependency = Path(spec.origin).resolve().with_name("libixformer_kernels.so")
+        ct.CDLL(str(dependency), mode=ct.RTLD_GLOBAL)
+    return ct.CDLL(resolved)
+
+
 def activate_for_worker(vllm_config, device: torch.device | None = None) -> None:
     """Activate TG300 prefill-only custom ops for Push-PD ``kv_producer`` workers.
 
@@ -189,11 +188,8 @@ def activate_for_worker(vllm_config, device: torch.device | None = None) -> None
     libraries degrade cleanly to the default path unless
     ``VLLM_ILU_PREFILL_OPS_300_STRICT=1`` is set.
     """
-    global _LAYER1_ACTIVE, _FMHA_ACTIVE, _INDEXER_ACTIVE, _MOE_B1_ACTIVE, _QWRITE_ACTIVE
-    global _MHC_ACTIVE, _ENGRAM_ACTIVE, _ENGRAM_CTAS
-    global _LIB_FMHA, _FN_FMHA, _LIB_INDEXER, _FN_INDEXER
-    global _LIB_MOE_B1, _FN_MOE_B1, _LIB_QWRITE, _FN_QWRITE
-    global _LIB_MHC, _FN_MHC_K1, _FN_MHC_K2, _LIB_ENGRAM, _FN_ENGRAM
+    global _FN_FMHA, _FN_INDEXER, _FN_MOE_B1, _FN_QWRITE
+    global _FN_MHC_K1, _FN_MHC_K2, _FN_ENGRAM, _ENGRAM_CTAS
 
     deactivate_for_worker()
 
@@ -209,127 +205,92 @@ def activate_for_worker(vllm_config, device: torch.device | None = None) -> None
         return
 
     strict = bool(ilu_envs.VLLM_ILU_PREFILL_OPS_300_STRICT)
-    lib_dir = _resolve_prefill_lib_dir(ilu_envs.VLLM_ILU_PREFILL_OPS_300_LIB_DIR)
-    if lib_dir is None or not lib_dir.is_dir():
-        msg = (
-            "TG300 prefill ops requested but dsv41_kernels.ivcore30.prefill "
-            f"library directory was not found (lib_dir={lib_dir})"
-        )
-        if strict:
-            raise FileNotFoundError(msg)
-        logger.info("%s; falling back to default prefill operators", msg)
-        return
+    override = ilu_envs.VLLM_ILU_PREFILL_OPS_300_LIB_DIR
+    if override:
+        # Standalone directories must also work without the ivcore30 package.
+        lib_dir = Path(override)
+        prefill_pkg = None
+    else:
+        try:
+            from dsv41_kernels.ivcore30 import prefill as prefill_pkg
 
-    missing: list[str] = []
-    activated: list[str] = []
+            lib_dir = Path(prefill_pkg.PREFILL_LIB_DIR)
+        except Exception as exc:
+            if strict:
+                raise FileNotFoundError(
+                    "TG300 prefill library directory unavailable"
+                ) from exc
+            logger.warning("TG300 prefill package unavailable: %s", exc)
+            return
 
+    requested = []
     if want_l1:
-        fmha_so = lib_dir / "prefill_fmha.so"
-        if fmha_so.is_file():
-            _LIB_FMHA = ct.CDLL(str(fmha_so))
-            _FN_FMHA = _LIB_FMHA.fmhadsa_run
-            _FN_FMHA.argtypes = (
-                [_I, _I, _I, _P, _P, _I, _I, _P, _P, _P]
-                + [_P, _U, _I, _I, _I, _P, _I, _P, _U, _P] * 2
-                + [_P, _P, _I, _P]
+        requested.extend(
+            (
+                "prefill_fmha.so",
+                "prefill_indexer.so",
+                "prefill_moe_b1.so",
+                "prefill_qwrite.so",
             )
-            _FN_FMHA.restype = _I
-            _FMHA_ACTIVE = True
-            activated.append("prefill_fmha.so")
-        else:
-            missing.append(str(fmha_so))
-
-        idx_so = lib_dir / "prefill_indexer.so"
-        if idx_so.is_file():
-            _LIB_INDEXER = ct.CDLL(str(idx_so))
-            _FN_INDEXER = _LIB_INDEXER.indexer_fused_run
-            _FN_INDEXER.argtypes = (
-                [_I] + [_P] * 12 + [_I] * 5 + [_I64] + [_I] * 7 + [_P]
-            )
-            _FN_INDEXER.restype = _I
-            if device is not None and getattr(device, "type", None) == "cuda":
-                _get_indexer_scratch(device)
-            _INDEXER_ACTIVE = True
-            register_prefill_indexer_hook(maybe_prefill_indexer, opt_512m=True)
-            activated.append("prefill_indexer.so")
-        else:
-            missing.append(str(idx_so))
-
-        moe_so = lib_dir / "prefill_moe_b1.so"
-        if moe_so.is_file():
-            _LIB_MOE_B1 = ct.CDLL(str(moe_so))
-            _FN_MOE_B1 = _LIB_MOE_B1.moe_reuse_run
-            _FN_MOE_B1.argtypes = [_I] + [_P] * 7 + [_I] * 4 + [_P]
-            _FN_MOE_B1.restype = _I
-            _MOE_B1_ACTIVE = True
-            register_moe_expand_fp8_hook(maybe_prefill_moe_expand_fp8)
-            activated.append("prefill_moe_b1.so")
-        else:
-            missing.append(str(moe_so))
-
-        qw_so = lib_dir / "prefill_qwrite.so"
-        if qw_so.is_file():
-            _LIB_QWRITE = ct.CDLL(str(qw_so))
-            _FN_QWRITE = _LIB_QWRITE.qwrite_run
-            _FN_QWRITE.argtypes = (
-                [_I]
-                + [_P] * 3
-                + [_I64] * 2
-                + [_I, _F32, _P, _I, _P, _I, _P]
-                + [_I64] * 2
-                + [_I, _P, _P, _I, _P]
-            )
-            _FN_QWRITE.restype = _I
-            _QWRITE_ACTIVE = True
-            activated.append("prefill_qwrite.so")
-        else:
-            missing.append(str(qw_so))
-
-        _LAYER1_ACTIVE = (
-            _FMHA_ACTIVE or _INDEXER_ACTIVE or _MOE_B1_ACTIVE or _QWRITE_ACTIVE
         )
-
     if want_mhc:
-        mhc_so = lib_dir / "prefill_mhc.so"
-        if mhc_so.is_file():
-            _LIB_MHC = ct.CDLL(str(mhc_so))
-            _FN_MHC_K1 = _LIB_MHC.prefill_mhc_post_collapse_norm_run
-            _FN_MHC_K1.argtypes = [_P] * 11 + [_I, _I, _F32, _P]
-            _FN_MHC_K1.restype = _I
-
-            _FN_MHC_K2 = _LIB_MHC.prefill_mhc_sinkhorn_run
-            _FN_MHC_K2.argtypes = [_P] * 7 + [_I, _F32, _F32, _F32, _F32, _I, _P]
-            _FN_MHC_K2.restype = _I
-
-            _MHC_ACTIVE = True
-            activated.append("prefill_mhc.so")
-        else:
-            missing.append(str(mhc_so))
-
+        requested.append("prefill_mhc.so")
     if want_engram:
-        eng_so = lib_dir / "prefill_engram.so"
-        if eng_so.is_file():
-            _LIB_ENGRAM = ct.CDLL(str(eng_so))
-            _FN_ENGRAM = _LIB_ENGRAM.prefill_engram_lookup_run
-            _FN_ENGRAM.argtypes = [_P] * 4 + [_I64, _I64] + [_I] * 5 + [_P]
-            _FN_ENGRAM.restype = _I
-            _ENGRAM_CTAS = int(ilu_envs.VLLM_ILU_PREFILL_ENGRAM_CTAS)
-            _ENGRAM_ACTIVE = True
-            activated.append("prefill_engram.so")
-        else:
-            missing.append(str(eng_so))
+        requested.append("prefill_engram.so")
 
-    if missing:
-        if strict:
-            deactivate_for_worker()
-            raise FileNotFoundError(
-                f"VLLM_ILU_PREFILL_OPS_300_STRICT=1 but missing prefill libraries: {missing}"
+    functions = {}
+    activated = []
+    for name in requested:
+        path = lib_dir / name
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing prefill library: {path}")
+            lib = (
+                prefill_pkg.load_library(name, lib_dir=lib_dir)
+                if prefill_pkg is not None
+                else _load_with_ixformer(path)
             )
-        logger.info(
-            "TG300 Prefill ops missing optional libraries in %s (graceful fallback): %s",
-            lib_dir,
-            [Path(p).name for p in missing],
-        )
+            bound = {}
+            for symbol, argtypes in _PREFILL_SIGNATURES[name].items():
+                fn = getattr(lib, symbol)
+                fn.argtypes = argtypes
+                fn.restype = _I
+                bound[symbol] = fn
+        except (OSError, AttributeError) as exc:
+            if strict:
+                logger.error(
+                    "Failed to activate TG300 prefill library %s: %s", path, exc
+                )
+                raise
+            logger.warning("Skipping TG300 prefill library %s: %s", path, exc)
+            continue
+        functions.update(bound)
+        activated.append(name)
+
+    # Finish fallible setup before publishing any entry points or hooks.
+    engram_ctas = (
+        int(ilu_envs.VLLM_ILU_PREFILL_ENGRAM_CTAS)
+        if "prefill_engram.so" in activated
+        else 48
+    )
+    if (
+        "indexer_fused_run" in functions
+        and device is not None
+        and device.type == "cuda"
+    ):
+        _get_indexer_scratch(device)
+    _FN_FMHA = functions.get("fmhadsa_run")
+    _FN_INDEXER = functions.get("indexer_fused_run")
+    _FN_MOE_B1 = functions.get("moe_reuse_run")
+    _FN_QWRITE = functions.get("qwrite_run")
+    _FN_MHC_K1 = functions.get("prefill_mhc_post_collapse_norm_run")
+    _FN_MHC_K2 = functions.get("prefill_mhc_sinkhorn_run")
+    _FN_ENGRAM = functions.get("prefill_engram_lookup_run")
+    _ENGRAM_CTAS = engram_ctas
+    if indexer_active():
+        register_prefill_indexer_hook(maybe_prefill_indexer, opt_512m=True)
+    if moe_b1_active():
+        register_moe_expand_fp8_hook(maybe_prefill_moe_expand_fp8)
 
     if activated:
         logger.info(
@@ -354,7 +315,7 @@ def maybe_prefill_fmha(
     extra_idx: torch.Tensor | None,
     extra_lens: torch.Tensor | None,
 ) -> bool:
-    if not _FMHA_ACTIVE or _FN_FMHA is None:
+    if _FN_FMHA is None:
         return False
     if (
         q_fp8.ndim != 3
@@ -504,7 +465,7 @@ def maybe_prefill_indexer(
     previous_extent: torch.Tensor | None,
     is_prefill: bool,
 ) -> bool:
-    if not _INDEXER_ACTIVE or _FN_INDEXER is None:
+    if _FN_INDEXER is None:
         return False
     if not is_prefill or previous_extent is not None or valid_lens is None:
         return False
@@ -529,6 +490,7 @@ def maybe_prefill_indexer(
         return False
     if (
         kv_cache.ndim != 3
+        or kv_cache.shape[1] not in (64, 128, 256)
         or kv_cache.dtype != torch.uint8
         or kv_cache.shape[2] != 132
         or kv_cache.stride(2) != 1
@@ -554,7 +516,11 @@ def maybe_prefill_indexer(
         or not cu_seqlens_q.is_contiguous()
         or not cu_seqlens_kv.is_contiguous()
         or block_table.ndim != 2
+        or block_table.shape[0] != batch
         or block_table.stride(1) != 1
+        or valid_lens.numel() != T
+        or cu_seqlen_ks.numel() != T
+        or cu_seqlen_ke.numel() != T
         or not valid_lens.is_contiguous()
         or not cu_seqlen_ks.is_contiguous()
         or not cu_seqlen_ke.is_contiguous()
@@ -622,7 +588,7 @@ def maybe_prefill_moe_expand_fp8(
     top_k: int,
     expert_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if not _MOE_B1_ACTIVE or _FN_MOE_B1 is None:
+    if _FN_MOE_B1 is None:
         return None
     if expert_map is not None or top_k != 6:
         return None
@@ -683,7 +649,7 @@ def maybe_prefill_qwrite(
     q_fp8: torch.Tensor,
     q_scale: torch.Tensor,
 ) -> bool:
-    if not _QWRITE_ACTIVE or _FN_QWRITE is None:
+    if _FN_QWRITE is None:
         return False
     n = q.shape[0]
     if (
@@ -790,7 +756,7 @@ def maybe_prefill_mhc_post_pre(
     ]
     | None
 ):
-    if not _MHC_ACTIVE or _FN_MHC_K1 is None or _FN_MHC_K2 is None:
+    if _FN_MHC_K1 is None or _FN_MHC_K2 is None:
         return None
     T = x.shape[0]
     if (
@@ -898,7 +864,7 @@ def maybe_prefill_engram_lookup(
     head_start: int,
     local_cols: int,
 ) -> bool:
-    if not _ENGRAM_ACTIVE or _FN_ENGRAM is None:
+    if _FN_ENGRAM is None:
         return False
     if hashes.ndim != 2 or hashes.shape[0] < 256:
         return False

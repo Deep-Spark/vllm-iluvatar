@@ -220,7 +220,10 @@ def _indexer_mqa_topk_fp8_budget_safe(
         kvs, kve = cu_kv_cpu[b], cu_kv_cpu[b + 1]
         q_len = qe - qs
         kv_len = kve - kvs
-        if q_len <= 0 or kv_len <= 0:
+        if q_len <= 0:
+            continue
+        if kv_len <= 0:
+            topk_indices_buffer[qs:qe].fill_(-1)
             continue
         req_max_q = max(1, max_elems // kv_len)
         sub_bt = block_table[b : b + 1]

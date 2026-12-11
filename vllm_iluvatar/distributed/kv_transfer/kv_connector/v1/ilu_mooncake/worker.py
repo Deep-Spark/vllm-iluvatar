@@ -1005,6 +1005,10 @@ class IluMooncakeStoreWorker:
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only or not self.can_put:
             return
+        if metadata.preempted_req_ids and not getattr(
+            metadata, "_preemptions_handled", False
+        ):
+            self.handle_preemptions(metadata)
         current_event = None
         if self._has_device_regions and torch.cuda.is_available():
             for request in metadata.requests:
@@ -1131,7 +1135,8 @@ class IluMooncakeStoreWorker:
         if self._capacity_only or self.store is None:
             return MooncakeLookupResult(0)
 
-        token_len = self.coord.align_lookup_length(num_tokens)
+        keyed_tokens = len(block_hashes) * self.hash_block_size
+        token_len = self.coord.align_lookup_length(min(num_tokens, keyed_tokens))
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
 

@@ -52,6 +52,7 @@ from ..ilu_nixl_common.virtual_packed_reg import (
     layer_to_groups,
     metadata_uses_virtual_packed_regions,
 )
+from .chunk_tracker import canonical_base_req_id
 from .metadata import (
     HmaTransferRoute,
     IluNixlPushAgentMetadata,
@@ -1182,6 +1183,7 @@ class IluNixlPushWorkerMixin:
             return
 
         recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
         notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
         pre_recvs = getattr(self, "pre_recvs", None)
         failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
@@ -1209,6 +1211,8 @@ class IluNixlPushWorkerMixin:
                 count_key = f"recv:{get_base_request_id(key)}"
                 if isinstance(recv_bitsets, dict):
                     recv_bitsets.pop(count_key, None)
+                if isinstance(cancel_bitsets, dict):
+                    cancel_bitsets.pop(count_key, None)
                 if isinstance(notif_counts, dict):
                     notif_counts.pop(count_key, None)
                 if isinstance(pre_recvs, set):
@@ -1267,9 +1271,13 @@ class IluNixlPushWorkerMixin:
         recving_engine_by_req = getattr(self, "_recving_engine_by_req", None)
         disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
         recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
+        cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
         notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
         pre_recvs = getattr(self, "pre_recvs", None)
         failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
+        aborted_recv = getattr(self, "_aborted_recv_reqs", None)
+        settled_bases = getattr(self, "_settled_recv_bases", None)
+        settled_now = time.perf_counter() if done_recving else 0.0
         num_kv_groups = len(
             getattr(getattr(self, "kv_cache_config", None), "kv_cache_groups", ())
         )
@@ -1277,6 +1285,11 @@ class IluNixlPushWorkerMixin:
         for req_id in done_recving:
             if isinstance(recv_deadlines, dict):
                 recv_deadlines.pop(req_id, None)
+            was_aborted_recv = isinstance(aborted_recv, set) and req_id in aborted_recv
+            if was_aborted_recv:
+                aborted_recv.discard(req_id)
+            if isinstance(settled_bases, dict):
+                settled_bases[canonical_base_req_id(req_id)] = settled_now
             if isinstance(recving_engine_by_req, dict):
                 if recv_state_lock is not None:
                     with recv_state_lock:
@@ -1304,7 +1317,7 @@ class IluNixlPushWorkerMixin:
             assert meta is not None, f"{req_id} not found in recving_metadata list"
             if req_id in failed_recv_reqs:
                 self._pending_recv_notifs.pop(req_id, None)
-                if was_disconnect_failed:
+                if was_disconnect_failed or was_aborted_recv:
                     candidate_keys = [req_id]
                     remote = getattr(meta, "remote", None)
                     remote_req_id = (
@@ -1318,6 +1331,8 @@ class IluNixlPushWorkerMixin:
                         count_key = f"recv:{get_base_request_id(key)}"
                         if isinstance(recv_bitsets, dict):
                             recv_bitsets.pop(count_key, None)
+                        if isinstance(cancel_bitsets, dict):
+                            cancel_bitsets.pop(count_key, None)
                         if isinstance(notif_counts, dict):
                             notif_counts.pop(count_key, None)
                         if isinstance(pre_recvs, set):
@@ -1325,20 +1340,35 @@ class IluNixlPushWorkerMixin:
                         if isinstance(failed_pre_recvs, set):
                             failed_pre_recvs.discard(key)
                 if (
-                    not self._is_hma_required
+                    not was_aborted_recv
+                    and not self._is_hma_required
                     and num_kv_groups <= 1
                     and meta.local_block_ids
                 ):
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
-                logger.warning(
-                    "Skipping KV post-processing for failed request %s",
-                    req_id,
-                )
+                if was_aborted_recv:
+                    logger.info(
+                        "Skipping KV post-processing for aborted request %s",
+                        req_id,
+                    )
+                else:
+                    logger.warning(
+                        "Skipping KV post-processing for failed request %s",
+                        req_id,
+                    )
                 continue
             self._send_pending_recv_notifs(req_id)
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
             direct_device_recving.add(req_id)
+
+        if isinstance(settled_bases, dict) and len(settled_bases) > 4096:
+            cutoff = settled_now - 120.0
+            pruned = {k: ts for k, ts in settled_bases.items() if ts > cutoff}
+            if len(pruned) > 4096:
+                for stale_k in list(pruned)[: len(pruned) - 2048]:
+                    pruned.pop(stale_k, None)
+            self._settled_recv_bases = pruned
 
         self._sync_device_after_direct_recv(direct_device_recving)
         self._reap_expired_send_leases(done_sending)

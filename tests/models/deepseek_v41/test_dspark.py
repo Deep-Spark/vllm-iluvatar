@@ -121,7 +121,7 @@ def test_cq_vocab_projection_warmup(monkeypatch, dp, tp, mode, expected_rows):
     pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_iluvatar.models.deepseek_v41.perf import dspark
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dspark
     from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark.speculator import make_capture
 
     parallel = SimpleNamespace(

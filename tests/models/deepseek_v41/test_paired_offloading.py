@@ -142,8 +142,12 @@ def test_offload_geometry_and_roundtrip_include_only_real_paired_pages(
 def test_reject_scale_view_bound_to_the_wrong_manager_offset():
     config, caches, context, states = paired_cache(I4G32, False)
     try:
-        context["main"].kv_cache_scales = context["main"].kv_cache_scales[1:]
-        with pytest.raises((AssertionError, ValueError), match="planned|page|^$"):
+        scales = context["main"].kv_cache_scales
+        # Preserve page count and stride so only the manager offset is invalid.
+        context["main"].kv_cache_scales = scales.as_strided(
+            scales.shape, scales.stride(), scales.storage_offset() + scales.stride(0)
+        )
+        with pytest.raises(ValueError, match="differs from planned pages"):
             canonical_paired_pages(config, caches, context)
     finally:
         for state in reversed(states):

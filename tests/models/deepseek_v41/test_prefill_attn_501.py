@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: Apache-2.0
+"""BI-V150S GPU contract & bitwise equivalence tests for Stage 3 Prefill Attention Reader (prefill_attn_501)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+
+def _has_dsv41_mla() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        from dsv41_kernels.ivcore11 import quantized_sparse_mla  # noqa: F401
+        from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common import (
+            quantized_sparse_mla_compact,  # noqa: F401
+            quantized_sparse_mla_prefill,  # noqa: F401
+        )
+
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(
+    not _has_dsv41_mla(), reason="Requires BI-V150S CUDA + dsv41_ops + ixformer"
+)
+@torch.inference_mode()
+def test_prefill_attn_501_compact_and_restore_family_bitwise():
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        make_quantized_sparse_mla_compact_plan as dsv_make_compact,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        make_quantized_sparse_mla_restore_plan as dsv_make_restore,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        prepare_quantized_sparse_mla_compact_plan as dsv_prep_compact,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        prepare_quantized_sparse_mla_restore_plan as dsv_prep_restore,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        quantized_sparse_mla_compact_prepare_scratch_bytes as dsv_comp_prep_bytes,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        quantized_sparse_mla_compact_scratch_bytes as dsv_comp_scratch_bytes,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        quantized_sparse_mla_prefill as dsv_prefill,
+    )
+    from dsv41_kernels.ivcore11.quantized_sparse_mla import (
+        quantized_sparse_mla_scratch_bytes as dsv_scratch_bytes,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
+        resolve_quant_format,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla import (
+        make_quantized_sparse_mla_restore_plan as ixf_make_restore,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla import (
+        prepare_quantized_sparse_mla_restore_plan as ixf_prep_restore,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla import (
+        quantized_sparse_mla_scratch_bytes as ixf_scratch_bytes,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_compact import (
+        make_quantized_sparse_mla_compact_plan as ixf_make_compact,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_compact import (
+        prepare_quantized_sparse_mla_compact_plan as ixf_prep_compact,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_compact import (
+        quantized_sparse_mla_compact_prepare_scratch_bytes as ixf_comp_prep_bytes,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_compact import (
+        quantized_sparse_mla_compact_scratch_bytes as ixf_comp_scratch_bytes,
+    )
+    from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_prefill import (
+        quantized_sparse_mla_prefill as ixf_prefill,
+    )
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.compressed_kv_restore import (
+        CompressedFamilySelection,
+        compact_owner_capacity,
+    )
+
+    fmt = resolve_quant_format("i4g32")
+    D, H, K_TOPK, W_COLS = 512, 64, 512, 256
+    sm_scale = D**-0.5
+    rng = np.random.default_rng(20261206)
+
+    num_pages = 256
+    rows_per_page = fmt.rows_per_page(D)
+    payload_bytes = fmt.payload_bytes(D)
+    scale_groups = fmt.scale_groups(D)
+    cap = num_pages * rows_per_page
+
+    comp_cache = torch.from_numpy(
+        rng.integers(
+            0, 256, size=(num_pages, rows_per_page, payload_bytes), dtype=np.uint8
+        )
+    ).cuda()
+    comp_scales = (
+        torch.from_numpy(
+            rng.random((num_pages, rows_per_page, scale_groups), dtype=np.float32)
+        )
+        .cuda()
+        .to(torch.float16)
+        * 0.02
+        + 0.002
+    ).contiguous()
+    swa_cache = torch.randn((128, 64, 1, D), device="cuda", dtype=torch.bfloat16)
+    attn_sink = torch.linspace(-2.5, -0.5, H, device="cuda", dtype=torch.float32)
+
+    # RoPE cos/sin cache [max_pos, 64] FP32
+    angles = torch.arange(8192, device="cuda", dtype=torch.float32)[:, None] * (
+        10000.0
+        ** (-torch.arange(0, 64, 2, device="cuda", dtype=torch.float32)[None, :] / 64.0)
+    )
+    cos_sin = torch.cat([angles.cos(), angles.sin()], dim=-1).contiguous()
+
+    raw_ws_ref = torch.empty(192 * 1024 * 1024 + 256, device="cuda", dtype=torch.uint8)
+    raw_ws_cnd = torch.empty(192 * 1024 * 1024 + 256, device="cuda", dtype=torch.uint8)
+    off_r = (-raw_ws_ref.data_ptr()) % 256
+    off_c = (-raw_ws_cnd.data_ptr()) % 256
+    ws_ref = raw_ws_ref[off_r : off_r + 128 * 1024 * 1024]
+    ws_cnd = raw_ws_cnd[off_c : off_c + 128 * 1024 * 1024]
+
+    # Case A: CompactPlan path (e.g. T=512 with tight 48 MiB lease forcing compact preparation)
+    T_comp = 512
+    q_c = torch.randn((T_comp, 1, H, D), device="cuda", dtype=torch.bfloat16)
+    pos_c = torch.arange(1024, 1024 + T_comp, device="cuda", dtype=torch.int64)
+    swa_idx_c = torch.randint(
+        64, 128 * 64, (T_comp, 1, W_COLS), device="cuda", dtype=torch.int32
+    )
+    swa_idx_c[:, :, 128:] = -1
+    swa_lens_c = torch.full((T_comp,), 128, device="cuda", dtype=torch.int32)
+    cmp_idx_c = torch.randint(
+        rows_per_page, cap, (T_comp, 1, K_TOPK), device="cuda", dtype=torch.int32
+    )
+    cmp_idx_c[-4:] = -1
+    cmp_idx_c[0, 0, 200:] = -1
+    cmp_lens_c = torch.full((T_comp,), K_TOPK, device="cuda", dtype=torch.int32)
+    cmp_lens_c[-4:] = 0
+    cmp_lens_c[0] = 200
+
+    ws_ref_48 = ws_ref[: 48 * 1024 * 1024]
+    ws_cnd_48 = ws_cnd[: 48 * 1024 * 1024]
+    owners = compact_owner_capacity(cmp_idx_c.numel(), cap)
+    assert owners is not None
+
+    out_ref_c = torch.empty_like(q_c)
+    out_cnd_c = torch.empty_like(q_c)
+
+    sb_ref = ixf_scratch_bytes(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        format=fmt,
+        output=out_ref_c,
+    )
+    sb_cnd = dsv_scratch_bytes(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        format=fmt.name,
+        output=out_cnd_c,
+    )
+    pb_ref = ixf_comp_prep_bytes(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, D, format=fmt
+    )
+    pb_cnd = dsv_comp_prep_bytes(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, D, format=fmt.name
+    )
+
+    plan_ref_c = ixf_make_compact(
+        ws_ref_48,
+        cmp_idx_c,
+        D,
+        compressed_capacity=cap,
+        owner_capacity=owners,
+        owner_kind="hash",
+        prepare_scratch_bytes=pb_ref,
+        scratch_bytes=sb_ref,
+    )
+    need_r = ixf_comp_scratch_bytes(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        format=fmt,
+        workspace=plan_ref_c.view(),
+        output=out_ref_c,
+    )
+    if need_r > plan_ref_c.scratch.numel():
+        plan_ref_c = ixf_make_compact(
+            ws_ref_48,
+            cmp_idx_c,
+            D,
+            compressed_capacity=cap,
+            owner_capacity=owners,
+            owner_kind="hash",
+            prepare_scratch_bytes=pb_ref,
+            scratch_bytes=max(sb_ref, need_r),
+        )
+    ixf_prep_compact(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, plan_ref_c, format=fmt
+    )
+
+    plan_cnd_c = dsv_make_compact(
+        ws_cnd_48,
+        cmp_idx_c,
+        D,
+        compressed_capacity=cap,
+        owner_capacity=owners,
+        owner_kind="hash",
+        prepare_scratch_bytes=pb_cnd,
+        scratch_bytes=sb_cnd,
+    )
+    need_d = dsv_comp_scratch_bytes(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        format=fmt.name,
+        workspace=plan_cnd_c.view(),
+        output=out_cnd_c,
+    )
+    if need_d > plan_cnd_c.scratch.numel():
+        plan_cnd_c = dsv_make_compact(
+            ws_cnd_48,
+            cmp_idx_c,
+            D,
+            compressed_capacity=cap,
+            owner_capacity=owners,
+            owner_kind="hash",
+            prepare_scratch_bytes=pb_cnd,
+            scratch_bytes=max(sb_cnd, need_d),
+        )
+    dsv_prep_compact(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, plan_cnd_c, format=fmt.name
+    )
+
+    sel_ref_c = CompressedFamilySelection(
+        cmp_idx_c.squeeze(1),
+        cmp_lens_c,
+        None,
+        plan_ref_c.scratch.numel(),
+        compact_plan=plan_ref_c,
+    )
+    sel_cnd_c = CompressedFamilySelection(
+        cmp_idx_c.squeeze(1),
+        cmp_lens_c,
+        None,
+        plan_cnd_c.scratch.numel(),
+        compact_plan=plan_cnd_c,
+    )
+    _, _, view_ref_c = sel_ref_c.for_queries(slice(0, T_comp))
+    _, _, view_cnd_c = sel_cnd_c.for_queries(slice(0, T_comp))
+
+    ixf_prefill(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        swa_lens_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        cmp_lens_c,
+        sm_scale,
+        format=fmt,
+        attn_sink=attn_sink,
+        output=out_ref_c,
+        positions=pos_c,
+        cos_sin_cache=cos_sin,
+        workspace=view_ref_c,
+    )
+    dsv_prefill(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        swa_lens_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        cmp_lens_c,
+        sm_scale,
+        format=fmt.name,
+        attn_sink=attn_sink,
+        output=out_cnd_c,
+        positions=pos_c,
+        cos_sin_cache=cos_sin,
+        workspace=view_cnd_c,
+    )
+    assert torch.isfinite(out_cnd_c).all()
+    assert torch.equal(out_cnd_c.view(torch.int16), out_ref_c.view(torch.int16))
+
+    # Case B: Short prefill RestorePlan -> affine view path (T=32 inside 128 MiB lease)
+    T_short = 32
+    q_s = q_c[:T_short].contiguous()
+    pos_s = pos_c[:T_short].contiguous()
+    swa_idx_s = swa_idx_c[:T_short].contiguous()
+    swa_lens_s = swa_lens_c[:T_short].contiguous()
+    cmp_idx_s = cmp_idx_c[:T_short].contiguous()
+    cmp_lens_s = cmp_lens_c[:T_short].contiguous()
+    out_ref_s = torch.empty_like(q_s)
+    out_cnd_s = torch.empty_like(q_s)
+
+    sb_rs = ixf_scratch_bytes(
+        q_s,
+        swa_cache,
+        swa_idx_s,
+        comp_cache,
+        comp_scales,
+        cmp_idx_s,
+        format=fmt,
+        output=out_ref_s,
+    )
+    sb_cs = dsv_scratch_bytes(
+        q_s,
+        swa_cache,
+        swa_idx_s,
+        comp_cache,
+        comp_scales,
+        cmp_idx_s,
+        format=fmt.name,
+        output=out_cnd_s,
+    )
+    rplan_ref = ixf_make_restore(
+        ws_ref,
+        cmp_idx_s,
+        D,
+        scratch_bytes=sb_rs,
+        restore_start=0,
+        restore_tokens=T_short,
+        owner="layers.1.attn",
+        index_source_layer_id=1,
+        compressed_capacity=cap,
+    )
+    rplan_cnd = dsv_make_restore(
+        ws_cnd,
+        cmp_idx_s,
+        D,
+        scratch_bytes=sb_cs,
+        restore_start=0,
+        restore_tokens=T_short,
+        owner="layers.1.attn",
+        index_source_layer_id=1,
+        compressed_capacity=cap,
+    )
+    ixf_prep_restore(
+        comp_cache, comp_scales, cmp_idx_s, cmp_lens_s, rplan_ref, format=fmt
+    )
+    dsv_prep_restore(
+        comp_cache, comp_scales, cmp_idx_s, cmp_lens_s, rplan_cnd, format=fmt.name
+    )
+
+    sel_ref_s = CompressedFamilySelection(
+        cmp_idx_s.squeeze(1), cmp_lens_s, rplan_ref, sb_rs
+    )
+    sel_cnd_s = CompressedFamilySelection(
+        cmp_idx_s.squeeze(1), cmp_lens_s, rplan_cnd, sb_cs
+    )
+    _, _, view_ref_s = sel_ref_s.for_queries(slice(0, T_short))
+    _, _, view_cnd_s = sel_cnd_s.for_queries(slice(0, T_short))
+
+    ixf_prefill(
+        q_s,
+        swa_cache,
+        swa_idx_s,
+        swa_lens_s,
+        comp_cache,
+        comp_scales,
+        cmp_idx_s,
+        cmp_lens_s,
+        sm_scale,
+        format=fmt,
+        attn_sink=attn_sink,
+        output=out_ref_s,
+        positions=pos_s,
+        cos_sin_cache=cos_sin,
+        workspace=view_ref_s,
+    )
+    dsv_prefill(
+        q_s,
+        swa_cache,
+        swa_idx_s,
+        swa_lens_s,
+        comp_cache,
+        comp_scales,
+        cmp_idx_s,
+        cmp_lens_s,
+        sm_scale,
+        format=fmt.name,
+        attn_sink=attn_sink,
+        output=out_cnd_s,
+        positions=pos_s,
+        cos_sin_cache=cos_sin,
+        workspace=view_cnd_s,
+    )
+    assert torch.isfinite(out_cnd_s).all()
+    assert torch.equal(out_cnd_s.view(torch.int16), out_ref_s.view(torch.int16))

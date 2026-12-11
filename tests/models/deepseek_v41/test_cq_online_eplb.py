@@ -65,7 +65,7 @@ def _make_vllm_config(
 @requires_corex30
 def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf.routed_experts import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.routed_experts import (
         _prepare_eplb_packet,
     )
 
@@ -103,7 +103,7 @@ def test_prepare_eplb_packet_normalizes_transposed_and_detached_views():
 @pytest.mark.parametrize("prep_arity,grouped_arity", [(6, 10), (5, 9)])
 def test_draft_packet_eplb_current_and_legacy_schemas(prep_arity, grouped_arity):
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
 
     tokens, eplb_slots = 8, 16
     rows = tokens * 3
@@ -232,7 +232,7 @@ def test_process_weights_registration_gated_by_eligibility(
     import vllm.envs as envs
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
 
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
     vllm_cfg = _make_vllm_config(getattr(CUDAGraphMode, cg_mode_name))
@@ -302,7 +302,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
     p2p_ns_kind,
 ):
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import routed_experts as re_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
 
     tokens = 4
     raw = torch.zeros((tokens * 5184 + 64,), dtype=torch.int8)
@@ -380,7 +380,7 @@ def test_target_static_fallback_skips_missing_or_incompatible_prepare_moe_eplb(
 @pytest.mark.parametrize("capturing", [False, True])
 def test_p2p_owner_path_gates_eplb_hist_by_graph_capture(capturing):
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import moe as moe_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import moe as moe_mod
 
     rows = 30
     sizes = [rows] * 16
@@ -437,7 +437,7 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
     import vllm.envs as envs
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import cq_online_eplb_eligible
 
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
     monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
@@ -500,7 +500,7 @@ def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
     from vllm import envs
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
     from vllm_iluvatar.v1.worker import gpu_worker
 
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
@@ -541,7 +541,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(
 ):
     from vllm.v1.worker.gpu_worker import Worker
 
-    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
     from vllm_iluvatar.v1.worker import gpu_worker
 
     calls = []
@@ -682,7 +682,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(
 def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
     monkeypatch, rank_disagrees, require_dsv41_kernels
 ):
-    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     fake_layer = SimpleNamespace(_eplb_meta="m")
     worker, group = _mock_eplb_worker(monkeypatch, layers=[fake_layer], draft_layers=[])
@@ -711,7 +711,7 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
 @requires_corex30
 def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
     pytest.importorskip("dsv41_kernels.ivcore30")
-    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     online_eplb.reset_eplb_state()
     fake_layer = SimpleNamespace(
@@ -779,7 +779,7 @@ def test_online_eplb_ignores_drain_tail_and_amortizes_periodic_rebalance():
 
 
 def test_varlen_target_reserves_only_draft_replicas(monkeypatch, require_dsv41_kernels):
-    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     draft_layer = SimpleNamespace()
     worker, group = _mock_eplb_worker(
@@ -814,7 +814,7 @@ def test_varlen_target_reserves_only_draft_replicas(monkeypatch, require_dsv41_k
 def test_failed_eplb_initialization_restores_compact_weights(
     monkeypatch, require_dsv41_kernels, fault
 ):
-    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     class DraftLayer(torch.nn.Module):
         def __init__(self, index):
@@ -886,7 +886,7 @@ def test_failed_eplb_initialization_restores_compact_weights(
 
 
 def test_histogram_reads_unsigned_counter(monkeypatch, require_dsv41_kernels):
-    from vllm_iluvatar.models.deepseek_v41.perf import online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     layer = SimpleNamespace(_eplb_hist=torch.tensor([-1, -(2**31)], dtype=torch.int32))
     monkeypatch.setattr(online_eplb, "_MY_RANK", 0)

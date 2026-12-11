@@ -6,7 +6,7 @@ import torch
 
 
 def test_context_ownership_retry_and_teardown(monkeypatch, require_dsv41_kernels):
-    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p, online_eplb
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
 
     group_a = SimpleNamespace(cpu_group=object())
     group_b = SimpleNamespace(cpu_group=object())
@@ -51,7 +51,7 @@ def test_context_ownership_retry_and_teardown(monkeypatch, require_dsv41_kernels
 
 
 def test_invalid_world_size_never_allocates(monkeypatch, require_dsv41_kernels):
-    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
 
     ops = Mock()
     monkeypatch.setattr(ep_p2p, "load_ep_p2p_ops", lambda: ops)
@@ -73,7 +73,7 @@ def test_peer_init_faults_release_each_resource_once(
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext
 
-    from vllm_iluvatar.models.deepseek_v41.perf import ep_p2p
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
 
     local = threading.local()
     size = 3

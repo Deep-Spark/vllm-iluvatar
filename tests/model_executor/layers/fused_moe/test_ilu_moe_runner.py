@@ -371,7 +371,7 @@ class TestForward:
     @pytest.mark.parametrize("defer,tp", [(False, 1), (True, 1), (True, 2)])
     def test_prequantized_expert_sum(self, defer, tp):
         pytest.importorskip("dsv41_kernels.ivcore30")
-        from vllm_iluvatar.models.deepseek_v41.perf.moe import CQMoERunner
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.moe import CQMoERunner
 
         runner = _make_stub_runner()
         runner.__class__ = CQMoERunner
@@ -389,7 +389,7 @@ class TestForward:
         runner._maybe_apply_routed_scale_to_output = lambda s, r: (s, r)
         runner._maybe_reduce_final_output = MagicMock(side_effect=lambda x, _: x)
         runner._maybe_add_zero_expert_output = lambda x: x
-        module = "vllm_iluvatar.models.deepseek_v41.perf.moe"
+        module = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.moe"
         with patch(module + ".get_tp_group", return_value=MagicMock(world_size=tp)):
             result = runner.forward(
                 (shared.to(torch.int8), torch.ones(2, 1), shared),

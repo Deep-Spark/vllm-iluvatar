@@ -194,7 +194,9 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
                 )
             from vllm.config import get_current_vllm_config
 
-            from vllm_iluvatar.models.deepseek_v41.perf import cq_online_eplb_eligible
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+                cq_online_eplb_eligible,
+            )
 
             try:
                 cur_cfg = get_current_vllm_config()

@@ -1,141 +1,15 @@
-"""Explicitly selected CQ implementation for the V4.1 Flash text model."""
-
-from vllm import envs
-
-
-def cq_decoder_layer(vllm_config):
-    from vllm_iluvatar.ilu_util.arch import is_ivcore30
-
-    if not is_ivcore30():
-        raise ValueError("VLLM_ILU_DSV41_PERF=1 requires an ivcore30 GPU")
-    model = vllm_config.model_config
-    if model.supports_multimodal_inputs:
-        raise ValueError(
-            "V4.1 CQ performance mode requires text inputs; use --language-model-only"
-        )
-    config = model.hf_text_config
-    if (
-        config.num_hidden_layers,
-        config.hidden_size,
-        config.hc_mult,
-        config.hc_sinkhorn_iters,
-        config.hc_eps,
-    ) != (40, 5120, 4, 20, 1e-6):
-        raise ValueError(
-            "V4.1 CQ performance mode requires the 40-layer Flash checkpoint"
-        )
-    parallel = vllm_config.parallel_config
-    if (
-        parallel.tensor_parallel_size,
-        parallel.pipeline_parallel_size,
-        parallel.data_parallel_size,
-        parallel.enable_expert_parallel,
-    ) not in ((1, 1, 8, True), (1, 1, 16, True)):
-        raise ValueError(
-            "V4.1 CQ performance mode requires TP1, PP1, DP8 or DP16, and expert parallelism"
-        )
-    if (
-        parallel.all2all_backend not in ("allgather_reducescatter", "ag-rs", "ag_rs")
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.enable_elastic_ep
-        or parallel.enable_eplb
-        or parallel.expert_placement_strategy != "linear"
-        or envs.VLLM_ILU_DECODE_EP_BACKEND is not None
-    ):
-        raise ValueError(
-            "V4.1 CQ requires fixed linear expert placement and AllGather/ReduceScatter"
-        )
-    spec = vllm_config.speculative_config
-    if spec is None or (spec.method, spec.num_speculative_tokens) != ("dspark", 5):
-        raise ValueError("V4.1 CQ performance mode requires five-token DSpark")
-    if vllm_config.cache_config.cache_dtype != "fp8_e4m3":
-        raise ValueError("V4.1 CQ performance mode requires FP8 E4M3 KV cache")
-    try:
-        from .layer import CQDecoderLayer
-    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
-        raise RuntimeError(
-            "V4.1 CQ performance mode requires a loadable dsv41-kernels installation"
-        ) from exc
-    return CQDecoderLayer
+# SPDX-License-Identifier: Apache-2.0
+"""Architecture-dispatched DeepSeek-V4.1 performance implementations."""
 
 
-def cq_online_eplb_eligible(vllm_config) -> bool:
-    """Return True iff vllm_config matches the supported EP16 CQ online EPLB setup."""
-    import os
+def register_model() -> None:
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 
-    if (
-        vllm_config is None
-        or os.environ.get("VLLM_ILU_DSV41_ONLINE_EPLB", "1") == "0"
-        or not getattr(envs, "VLLM_ILU_DSV41_PERF", False)
-        or getattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False)
-    ):
-        return False
-    from vllm.config.compilation import CUDAGraphMode
+    if is_ivcore30():
+        from . import ivcore30
 
-    parallel = getattr(vllm_config, "parallel_config", None)
-    comp = getattr(vllm_config, "compilation_config", None)
-    model_cfg = getattr(vllm_config, "model_config", None)
-    cache_cfg = getattr(vllm_config, "cache_config", None)
-    offload_cfg = getattr(vllm_config, "offload_config", None)
-    if (
-        parallel is None
-        or comp is None
-        or model_cfg is None
-        or not getattr(vllm_config, "use_v2_model_runner", False)
-        or getattr(parallel, "data_parallel_size", None) != 16
-        or getattr(parallel, "tensor_parallel_size", None) != 1
-        or getattr(parallel, "pipeline_parallel_size", None) != 1
-        or not getattr(parallel, "enable_expert_parallel", False)
-        or getattr(parallel, "enable_elastic_ep", False)
-        or getattr(parallel, "enable_eplb", False)
-        or getattr(parallel, "use_ubatching", False)
-        or getattr(comp, "cudagraph_mode", None) != CUDAGraphMode.FULL_DECODE_ONLY
-        or getattr(model_cfg, "enable_sleep_mode", False)
-        or getattr(model_cfg, "enable_cumem_allocator", False)
-        or getattr(vllm_config, "weight_transfer_config", None) is not None
-        or (
-            cache_cfg is not None
-            and (
-                getattr(cache_cfg, "cache_dtype", "fp8_e4m3") != "fp8_e4m3"
-                or int(getattr(cache_cfg, "kv_cache_memory_bytes", 0) or 0) > 0
-                or getattr(cache_cfg, "num_gpu_blocks_override", None) is not None
-                or float(getattr(cache_cfg, "cpu_offload_gb", 0) or 0) > 0
-            )
-        )
-        or (
-            offload_cfg is not None
-            and (
-                int(
-                    getattr(
-                        getattr(offload_cfg, "prefetch", None), "offload_group_size", 0
-                    )
-                    or 0
-                )
-                > 0
-                or float(
-                    getattr(getattr(offload_cfg, "uva", None), "cpu_offload_gb", 0) or 0
-                )
-                > 0
-            )
-        )
-    ):
-        return False
-    hf_cfg = getattr(model_cfg, "hf_text_config", getattr(model_cfg, "hf_config", None))
-    return getattr(hf_cfg, "model_type", None) in (
-        "deepseek_v41",
-        "deepseek_v41_text",
-    )
+        ivcore30.register_model()
+    elif is_ivcore11():
+        from . import ivcore11
 
-
-def register_model():
-    from vllm import ModelRegistry
-
-    for arch in (
-        "DeepseekV41ForCausalLM",
-        "IluDeepseekV41ForCausalLM",
-        "IluDeepseekV41VLForCausalLM",
-    ):
-        ModelRegistry.register_model(arch, __name__ + ".target:CQForCausalLM")
-    for arch in ("DSparkV41DraftModel", "IluDSparkV41DraftModel"):
-        ModelRegistry.register_model(arch, __name__ + ".dspark:CQDraftModel")
+        ivcore11.register_model()

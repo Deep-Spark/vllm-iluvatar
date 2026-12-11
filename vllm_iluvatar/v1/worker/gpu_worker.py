@@ -26,7 +26,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker
 
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
-from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     idle_dummy_batch_scope,
     was_idle_dummy_short_circuited,
@@ -314,10 +314,14 @@ class IluWorker(Worker):
     def _load_model_with_ilu_config(self, *args, **kwargs):
         import vllm.envs as envs
 
-        if getattr(envs, "VLLM_ILU_DSV41_PERF", False) and is_ilu_dsv41_model_config(
-            self.vllm_config.model_config
+        if (
+            getattr(envs, "VLLM_ILU_DSV41_PERF", False)
+            and is_ivcore30()
+            and is_ilu_dsv41_model_config(self.vllm_config.model_config)
         ):
-            from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.online_eplb import (
+                CQWorkerState,
+            )
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
@@ -425,7 +429,7 @@ class IluWorker(Worker):
             from vllm.config import set_current_vllm_config
             from vllm.v1.worker.workspace import use_workspace_lane
 
-            from vllm_iluvatar.models.deepseek_v41.perf.dspark import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark import (
                 refresh_draft_sampling,
             )
 
@@ -541,13 +545,30 @@ class IluWorker(Worker):
                 compressed_kv_profiling,
             )
 
+            calibrate = (
+                getattr(
+                    self.model_runner.model_state,
+                    "calibrate_available_memory",
+                    None,
+                )
+                if self.vllm_config.use_v2_model_runner
+                else None
+            )
             with compressed_kv_profiling(
                 self.model_runner,
                 fmt,
                 workspace_bytes=workspace_bytes - retained_mapper_bytes,
                 prefill_producer=prefill_producer,
             ):
-                available = super().determine_available_memory()
+                if calibrate is not None:
+                    available = calibrate(
+                        self,
+                        super().determine_available_memory,
+                        fmt=fmt,
+                        prefill_producer=prefill_producer,
+                    )
+                else:
+                    available = super().determine_available_memory()
             budget = CacheBudget.create(
                 available,
                 fmt,

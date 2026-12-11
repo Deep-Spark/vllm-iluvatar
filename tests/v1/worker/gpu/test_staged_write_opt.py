@@ -4,7 +4,12 @@ prefix-cached NewRequestData token slicing."""
 
 from __future__ import annotations
 
+import hashlib
 import pickle
+import tempfile
+import threading
+from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +18,7 @@ import torch
 
 from vllm_iluvatar.ilu_patch.general_patches import patch_staged_write_opt
 from vllm_iluvatar.v1.worker.gpu.staged_write_opt import SlicedPrefillTokens
+from vllm_iluvatar.v1.worker.prefill_state.runtime import PrefixRuntime
 
 
 def _make_fake_request(
@@ -201,3 +207,114 @@ def test_new_request_data_skips_slicing_when_unsafe_or_disabled(monkeypatch):
     )
     assert isinstance(nrd_cold.prefill_token_ids, list)
     assert nrd_cold.prompt_token_ids is not None
+
+
+def test_sliced_prefill_tokens_not_subscriptable():
+    """Prefix-state reuse hashes tokens[:prompt_len]; the wrapper cannot do that."""
+    sliced = SlicedPrefillTokens(
+        tokens=np.arange(8, dtype=np.int32),
+        offset=100,
+        total_len=108,
+    )
+    with pytest.raises(TypeError, match="not subscriptable"):
+        _ = sliced[:108]
+
+
+def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
+    """Prefix hit → NewRequestData → prefix_state.add_request keeps full prompt hash.
+
+    When PD prefix-state reuse is enabled, token-tail slicing must be skipped so
+    producer/consumer can hash ``prefill_token_ids[:prompt_len]`` and admit the
+    request. UVA staged-write pools remain independent of this gate.
+    """
+    patch_staged_write_opt.register()
+    from vllm.v1.core.sched.output import NewRequestData
+
+    from vllm_iluvatar.v1.worker.prefill_state.consumer import ConsumerPrefixState
+    from vllm_iluvatar.v1.worker.prefill_state.producer import ProducerPrefixState
+
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    monkeypatch.setattr(
+        "vllm_iluvatar.v1.worker.gpu.staged_write_opt._prefix_state_reuse_enabled",
+        lambda: True,
+    )
+
+    # Same scale as the PR description: long prompt + long prefix hit.
+    prompt_len = 131072
+    req = _make_fake_request(
+        prompt_len=prompt_len,
+        num_computed_tokens=126976,
+        replay_start=126464,
+    )
+    full_prompt = list(req.prompt_token_ids)
+    expected_hash = hashlib.sha256(
+        np.asarray(full_prompt, dtype=np.int32).tobytes()
+    ).hexdigest()
+
+    nrd = NewRequestData.from_request(
+        req, block_ids=([0, 1],), prefill_token_ids=full_prompt
+    )
+    assert isinstance(nrd.prefill_token_ids, list)
+    assert nrd.prompt_token_ids == full_prompt
+    assert nrd.prompt_len == prompt_len
+    assert nrd.prefill_token_ids == full_prompt
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = _StubProducerPrefixState(Path(tmp))
+        # GPUModelRunner.add_requests → model_state.add_request → prefix_state.
+        ProducerPrefixState.add_request(src, 0, nrd)
+        assert nrd.req_id in src._src_active
+        assert src._src_active[nrd.req_id]["token_sha256"] == expected_hash
+        assert src._src_counts["admitted"] == 1
+
+        dst = _StubConsumerPrefixState()
+        ConsumerPrefixState.add_request(dst, 0, nrd)
+        assert nrd.req_id in dst._p21_states
+        assert dst._p21_states[nrd.req_id]["token_sha256"] == expected_hash
+        assert dst._p21_states[nrd.req_id]["eligible"] is True
+
+
+class _StubProducerPrefixState:
+    """Minimal stand-in so ProducerPrefixState.add_request can run without NCCL."""
+
+    _src_ready = True
+
+    def __init__(self, result_dir: Path):
+        self._admission = 0
+        self._src_generations = {}
+        self._src_lock = threading.Lock()
+        self._src_free = deque()
+        self._src_nonce = "test-nonce"
+        self._src_engine = "test-engine"
+        self._src_active = {}
+        self._src_counts = dict(admitted=0, full=0, partial=0, capacity=0, aborted=0)
+        self._src_result = result_dir
+        self._src_rank = 0
+
+    request_eligible = staticmethod(PrefixRuntime.request_eligible)
+
+    def initial_blocks(self, request):
+        return []
+
+    def _scalar(self, state):
+        return {
+            "id": state["id"],
+            "N": state["N"],
+            "token_sha256": state["token_sha256"],
+        }
+
+
+class _StubConsumerPrefixState:
+    """Minimal stand-in so ConsumerPrefixState.add_request can hash tokens."""
+
+    def __init__(self):
+        self._p21_generation = {}
+        self._p21_lock = threading.Lock()
+        self._p21_states = {}
+        self._p21_packets = {}
+        self._p21_wake = threading.Event()
+
+    request_eligible = staticmethod(PrefixRuntime.request_eligible)
+
+    def initial_blocks(self, request):
+        return []

@@ -19,6 +19,12 @@ Eliminates two host-side bottlenecks observed during long-context prefill
    ``SlicedPrefillTokens`` reduces per-request token transfer by ~30x while
    preserving ``len(all_token_ids)`` and ``NewRequestData.prompt_len`` without
    modifying ``GPUModelRunner.add_requests`` or ``RequestState.add_request``.
+
+Token slicing is skipped when DeepSeek-V4.1 PD prefix-state reuse is
+enabled: producer/consumer ``add_request()`` hashes
+``prefill_token_ids[:prompt_len]``, and a sliced wrapper cannot recover
+the omitted prefix (and is not subscriptable). Persistent UVA pools stay
+active in that path.
 """
 
 from __future__ import annotations
@@ -285,6 +291,21 @@ def make_fused_staged_writer_overrides(buffer_utils: Any) -> dict[str, Any]:
     }
 
 
+def _prefix_state_reuse_enabled() -> bool:
+    """True when DeepSeek-V4.1 PD producer/consumer prefix-state reuse is on.
+
+    That path hashes ``prefill_token_ids[:prompt_len]`` in
+    ``prefill_state/{producer,consumer}.py``, so token-tail slicing must not
+    drop the omitted prefix.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
+
+    cfg = get_current_vllm_config_or_none()
+    return cfg is not None and enabled(cfg)
+
+
 def _is_safe_for_prefix_token_slicing(
     request: Any, prefill_token_ids: Any, uses_mrope: bool
 ) -> bool:
@@ -295,6 +316,7 @@ def _is_safe_for_prefix_token_slicing(
         or request.mm_features
         or request.prompt_embeds is not None
         or uses_mrope
+        or _prefix_state_reuse_enabled()
     ):
         return False
     sp = request.sampling_params

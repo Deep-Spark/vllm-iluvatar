@@ -18,6 +18,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "vllm_iluvatar/models/glm_moe_dsa/attention.py"
+HELPER = "vllm_iluvatar/v1/attention/backends/mla/hisparse_helper.py"
 FP8 = "vllm_iluvatar/models/glm_moe_dsa/fp8_attention.py"
 ABSORB = "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP"
 PREPARE = "VLLM_ILU_GLM_DSA_PREPARE_FUSION"
@@ -153,6 +154,49 @@ class PrepareLayoutCPU(unittest.TestCase):
 
         obj.rotary_emb = Rotary()
         obj._maybe_init_fp8_kv_scale = lambda *a: None
+        # forward is AST-extracted onto a stub; bind helpers it now calls.
+        # Write helpers live on IluHiSparseMixin (not SparseMLA) after P0/P1.
+        obj.hisparse_cache = None
+        namespace["hisparse_attend_segments"] = (
+            lambda num_tokens, num_decode_tokens, *, hisparse: [(0, num_tokens, None)]
+        )
+        # begin_hisparse_kv_write returns this dataclass; extract from helper.
+        from dataclasses import dataclass as _dataclass
+
+        helper_tree = ast.parse((ROOT / HELPER).read_text())
+        ctx_node = next(
+            n
+            for n in helper_tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "HiSparseKvWriteCtx"
+        )
+        namespace["dataclass"] = _dataclass
+        exec(
+            compile(
+                ast.Module(body=[ctx_node], type_ignores=[]),
+                HELPER,
+                "exec",
+                flags=__future__.annotations.compiler_flag,
+            ),
+            namespace,
+        )
+        for name in (
+            "_kv_write_targets",
+            "begin_hisparse_kv_write",
+            "end_hisparse_kv_write",
+            "hisparse_read_enabled",
+        ):
+            setattr(
+                obj,
+                name,
+                MethodType(
+                    method(HELPER, "IluHiSparseMixin", name, namespace),
+                    obj,
+                ),
+            )
+        obj._sparse_attend = MethodType(
+            method(BASE, "IluGlmMoeDsaSparseMLA", "_sparse_attend", namespace),
+            obj,
+        )
 
         def sparse(q_nope, q_pe, cache, meta, prepared=None):
             self.assertEqual(prepared is not None, prepare_enabled)

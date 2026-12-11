@@ -120,6 +120,7 @@ class HYV4MTPDecoderLayer(HYV4DecoderLayer):
         vllm_config: VllmConfig,
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
+        index_group_builder=None,
     ) -> None:
         assert vllm_config.speculative_config is not None
         config = copy.copy(vllm_config.speculative_config.draft_model_config.hf_config)
@@ -132,6 +133,8 @@ class HYV4MTPDecoderLayer(HYV4DecoderLayer):
         config.layer_types = list(config.layer_types) + ["sparse_attention"]
         config.mlp_layer_types = list(config.mlp_layer_types) + ["moe"]
 
+        # ``index_group_builder`` comes from IluGlmMoeDsaMultiTokenPredictorLayer
+        # (capped physical-topk workspace); must accept it or HYV4+MTP TypeErrors.
         super().__init__(
             config=config,
             vllm_config=vllm_config,
@@ -139,6 +142,7 @@ class HYV4MTPDecoderLayer(HYV4DecoderLayer):
             quant_config=vllm_config.quant_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
         )
 
 

@@ -304,6 +304,9 @@ def decode_ll_uses_nvsm() -> bool:
     return DISABLE_DEEPEP
 
 
+DECODE_MOE_501_MAX_LL_TOKENS = 24
+
+
 def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
     """Gate ILUVATAR_DSV41_DECODE_MOE_44 before importing any new MoE modules."""
 
@@ -332,10 +335,67 @@ def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
             prefix,
         )
         return False
+    if getattr(hf_config, "scoring_func", "sqrtsoftplus") != "sqrtsoftplus":
+        return False
     backend = getattr(config.parallel_config, "all2all_backend", None)
-    return getattr(hf_config, "scoring_func", "sqrtsoftplus") == "sqrtsoftplus" and (
-        not decode_ll_requested(backend) or decode_ll_uses_nvsm()
+    if decode_ll_requested(backend):
+        if not decode_ll_uses_nvsm():
+            return False
+        # expert_comm.py hardcodes NVSM dispatch slots <= 144 (6 * max_ll_tokens <= 144).
+        scheduler_cfg = getattr(config, "scheduler_config", None)
+        max_num_seqs = getattr(scheduler_cfg, "max_num_seqs", None)
+        if max_num_seqs is not None:
+            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+                VLLM_ILU_DEEPEP_USE_SCATTER,
+                VLLM_ILU_LL_FUSED_AG_AR,
+            )
+
+            spec_cfg = getattr(config, "speculative_config", None)
+            num_spec = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+            tp_size = int(
+                getattr(config.parallel_config, "tensor_parallel_size", 1) or 1
+            )
+            shards = (
+                tp_size
+                if (VLLM_ILU_LL_FUSED_AG_AR or VLLM_ILU_DEEPEP_USE_SCATTER)
+                else 1
+            )
+            max_ll_tokens = (int(max_num_seqs) * (1 + num_spec) + shards - 1) // shards
+            if max_ll_tokens <= 0 or max_ll_tokens > DECODE_MOE_501_MAX_LL_TOKENS:
+                logger.warning_once(
+                    "Disabling %s: max_ll_tokens=%d exceeds NVSM slot limit %d "
+                    "(max_num_seqs=%d, num_spec_tokens=%d, shards=%d).",
+                    DSV41_DECODE_MOE_44_ENV,
+                    max_ll_tokens,
+                    DECODE_MOE_501_MAX_LL_TOKENS,
+                    max_num_seqs,
+                    num_spec,
+                    shards,
+                )
+                return False
+        return True
+
+    # Without NVSM low-latency dispatch, Binding501 routes decode through
+    # mixed_experts(), which calls router.moe_compute_token_index_ep() + D2H
+    # cpu.tolist() and therefore fails during CUDA Graph capture.
+    model_cfg = getattr(config, "model_config", None)
+    if getattr(model_cfg, "enforce_eager", False):
+        return True
+    comp_cfg = getattr(config, "compilation_config", None)
+    if comp_cfg is not None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if getattr(comp_cfg, "cudagraph_mode", None) == CUDAGraphMode.NONE:
+            return True
+    logger.warning_once(
+        "Disabling %s for non-LL backend=%r with CUDA graphs enabled; "
+        "mixed_experts() performs D2H sync during graph capture. "
+        "Enable NVSM low-latency decode EP or set enforce_eager=True / "
+        "cudagraph_mode=NONE.",
+        DSV41_DECODE_MOE_44_ENV,
+        backend,
     )
+    return False
 
 
 def should_bind_decode_indexer_501(config, prefix: str, hf_config) -> bool:

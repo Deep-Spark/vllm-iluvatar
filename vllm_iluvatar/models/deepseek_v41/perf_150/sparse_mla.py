@@ -8,7 +8,6 @@ from typing import Any, ClassVar
 import ixformer.inference.functions as ixf_shared_ops
 import torch
 import vllm.envs as envs
-from ixformer.inference.functions.models import deepseek_v41 as ixfops
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.platforms.interface import DeviceCapability
@@ -19,6 +18,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
@@ -37,97 +37,23 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
     IluDeepseekSparseSWABackend,
-    IluDeepseekSparseSWAMetadataBuilder,
     build_dspark_noncausal_swa_indices,
 )
 
+from ..sparse_mla import (
+    IluDeepseekV41SparseSWAMetadataBuilder as _BaseIluDeepseekV41SparseSWAMetadataBuilder,
+)
+from ..sparse_mla import (
+    _spec_compress_ratio,
+    _spec_compressed_block_size,
+)
 from .config import compressed_format
-from .ops.compressed_slot_mapping import get_compressed_slot_mapping
-
-# v4.1 per-layer compress ratios: 0 = pure sliding window, 1 = full-length
-# compressed cache, 2 = ratio-2 compressed cache. Ratio-1 and ratio-2 layers
-# both attend over indexer topk indices into a shared compressed cache but
-# differ in compressed page block size (block_size // ratio).
-_LAYER_TYPE_SWAONLY = "swaonly"
-_LAYER_TYPE_C1A = "c1a"
-_LAYER_TYPE_C2A = "c2a"
-
-_V41_LAYER_TYPES: dict[int, str] = {
-    0: _LAYER_TYPE_SWAONLY,
-    1: _LAYER_TYPE_C1A,
-    2: _LAYER_TYPE_C2A,
-}
 
 
-def deepseek_layer_type(compress_ratio: int) -> str:
-    layer_type = _V41_LAYER_TYPES.get(compress_ratio)
-    if layer_type is None:
-        raise ValueError(
-            f"Unsupported DeepSeek V4.1 compress_ratio={compress_ratio}; "
-            "expected 0, 1, or 2."
-        )
-    return layer_type
-
-
-def _spec_compress_ratio(kv_cache_spec: AttentionSpec) -> int:
-    """Read the compressed-cache ratio from this tree's MLA spec.
-
-    Named ``compress_ratio`` up to 0.27.1, ``tokens_per_state`` from 0.30.1.
-    """
-    return int(getattr(kv_cache_spec, "tokens_per_state", 1))
-
-
-def _spec_compressed_block_size(
-    kv_cache_spec: AttentionSpec, compress_ratio: int
-) -> int:
-    """Compressed-domain page size (official ``num_states``).
-
-    Up to 0.27.1 this was the ``storage_block_size`` property. In 0.30.1 that
-    name became an optional override field defaulting to None, and the
-    computed value moved to ``num_states``.
-    """
-    if hasattr(kv_cache_spec, "num_states"):
-        return int(kv_cache_spec.num_states)
-    return int(kv_cache_spec.block_size // compress_ratio)
-
-
-class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder):
-    """SWA metadata builder base for v4.1.
-
-    The shared builder classifies decode layer types by the v4.0 ratios
-    (1 = SWA-only, 4, 128). v4.1 uses 0 / 1 / 2, so recompute the set of
-    tile-scheduler plans from the v4.1 topology.
-    """
-
-    _compute_swa_decode_indices_and_lens = staticmethod(
-        ixfops.compute_swa_decode_indices_and_lens
-    )
-    _compute_swa_prefill_gather_lens = staticmethod(
-        ixfops.compute_swa_prefill_gather_lens
-    )
-
-    def __init__(self, *args, **kwargs):
-        from vllm.config import get_current_vllm_config
-
-        hf_config = get_current_vllm_config().model_config.hf_config
-        saved = getattr(hf_config, "compress_ratios", None)
-        if saved is not None:
-            hf_config.compress_ratios = [0]
-        try:
-            super().__init__(*args, **kwargs)
-        finally:
-            if saved is not None:
-                hf_config.compress_ratios = saved
-        self._valid_slots = torch.full(
-            (self.vllm_config.scheduler_config.max_num_batched_tokens,),
-            -1,
-            dtype=torch.int64,
-            device=self.device,
-        )
-        compress_ratios = saved or [0]
-        self._layer_types = {
-            deepseek_layer_type(int(ratio)) for ratio in compress_ratios
-        }
+class IluDeepseekV41SparseSWAMetadataBuilder(
+    _BaseIluDeepseekV41SparseSWAMetadataBuilder
+):
+    """perf_150 SWA metadata builder adding batched pre-masked slot preparation."""
 
     def _build_with_prepared_valid_tokens(
         self,
@@ -284,28 +210,28 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
         replay_start: torch.Tensor | None = None,
         prepared_swa_slots: bool = False,
     ):
+        if not prepared_swa_slots:
+            return super().build(
+                common_prefix_len,
+                common_attn_metadata,
+                fast_build,
+                replay_start=replay_start,
+            )
         cm = common_attn_metadata
         slots = self._valid_slots[: cm.slot_mapping.numel()]
-        if not prepared_swa_slots:
-            slots.copy_(cm.slot_mapping)
-            # Dummy slots may name the reserved null page. Keep it untouched.
-            slots.masked_fill_(slots < self.block_size, -1)
         cm.slot_mapping = slots
         causal = cm.causal
         try:
-            if prepared_swa_slots:
-                metadata = self._build_with_prepared_valid_tokens(
-                    cm,
-                    replay_start=replay_start,
-                    is_valid_token=self.is_valid_token[: slots.numel()],
-                )
-            else:
-                metadata = super().build(
-                    common_prefix_len, cm, fast_build, replay_start=replay_start
-                )
+            metadata = self._build_with_prepared_valid_tokens(
+                cm,
+                replay_start=replay_start,
+                is_valid_token=self.is_valid_token[: slots.numel()],
+            )
         finally:
             cm.causal = causal
         metadata.causal = causal
+        if causal and not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE:
+            self._populate_prefill_swa_as_decode(metadata)
         return metadata
 
 

@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 from dsv41_kernels.ivcore11 import decode_expert
+from vllm import envs
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -29,6 +31,38 @@ from .moe_tensors import Weights, forward_dp_ep, mixed_experts, route, shared
 logger = init_logger(__name__)
 
 _SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_TRANSPORTS: dict[tuple[int, int], NvsmTransport] = {}
+
+
+def _p21_prefix_padding_active(ctx) -> bool:
+    extra = getattr(ctx, "additional_kwargs", None)
+    return bool(extra and "prefix_decode_tokens" in extra)
+
+
+@contextmanager
+def _gather_p21_prefix_padding(ctx, dist_group, sizes: list[int]):
+    """Gather explicit P21 prefix padding masks when VLLM_MOE_SKIP_PADDING=0."""
+    local_padding = ctx.is_padding
+    if local_padding is None or getattr(ctx, "_ilu_is_padding_gathered", False):
+        yield
+        return
+    cache = getattr(ctx, "_ilu_gathered_router_padding", None)
+    if cache is None:
+        cache = {}
+        ctx._ilu_gathered_router_padding = cache
+    key = (id(dist_group), tuple(sizes), local_padding.data_ptr())
+    if key not in cache:
+        local_size = sizes[dist_group.rank_in_group]
+        mask = local_padding[:local_size].to(torch.int8)
+        cache[key] = dist_group.all_gatherv(mask, dim=0, sizes=sizes).bool()
+    prev_gathered = getattr(ctx, "_ilu_is_padding_gathered", False)
+    ctx.is_padding = cache[key]
+    ctx._ilu_is_padding_gathered = True
+    try:
+        yield
+    finally:
+        ctx.is_padding = local_padding
+        ctx._ilu_is_padding_gathered = prev_gathered
 
 
 def _linear_weights(layer, *, keep_original: bool) -> tuple:
@@ -241,6 +275,11 @@ class Binding501:
             self.d_chunk * int(run.moe_config.experts_per_token),
             16384,
         )
+        if self.ll_enabled:
+            # Eagerly bind the process-wide cached NVSM transport for every
+            # layer during init so L1..L39 never invoke dist.barrier lazily
+            # inside forward() and always have the true TP-sharded max_ll_tokens.
+            _ = self.transport
         self.fixed_reserve_rows = (
             routed.local_num_experts * self.ep.world_size * self.max_ll_tokens
             if self.ll_enabled
@@ -250,14 +289,11 @@ class Binding501:
 
         if layer_id == 0:
             self.workspace(self.mixed_reserve_rows)
-            fixed_rows = 0
+            fixed_rows = self.fixed_reserve_rows
             if self.ll_enabled:
-                # Initialize the actual handle during profiling, before KV sizing.
+                # Preallocate fixed-slot workspace & segment buffers during
+                # profiling, before KV sizing.
                 transport = self.transport
-                fixed_rows = (
-                    routed.local_num_experts * self.ep.world_size * self.max_ll_tokens
-                )
-                self.fixed_reserve_rows = fixed_rows
                 self.workspace(fixed_rows, fixed=True)
                 transport.segment_buffers(w13_fq.device, fixed_rows)
 
@@ -307,10 +343,21 @@ class Binding501:
         return self.dp.all_gatherv(x, dim=0, sizes=sizes), None
 
     def gathered_padding(self, sizes: list[int]):
-        return _gathered_router_padding(get_forward_context(), self.dp, sizes)
+        ctx = get_forward_context()
+        if envs.VLLM_MOE_SKIP_PADDING:
+            return _gathered_router_padding(ctx, self.dp, sizes)
+        if _p21_prefix_padding_active(ctx) and ctx.is_padding is not None:
+            return _gather_p21_prefix_padding(ctx, self.dp, sizes)
+        return nullcontext()
 
     def padding(self) -> torch.Tensor | None:
-        return get_forward_context().is_padding
+        ctx = get_forward_context()
+        # Upstream vLLM leaves input_buffers.is_padding filled with True during
+        # CUDA graph capture and only resets it when VLLM_MOE_SKIP_PADDING=1.
+        # P21 prefix steps explicitly attach a valid mask with prefix_decode_tokens.
+        if not envs.VLLM_MOE_SKIP_PADDING and not _p21_prefix_padding_active(ctx):
+            return None
+        return ctx.is_padding
 
     def reduce(self, x: torch.Tensor) -> torch.Tensor:
         return self.ep.all_reduce(x)
@@ -330,13 +377,17 @@ class Binding501:
     @property
     def transport(self) -> NvsmTransport:
         if self._transport is None:
-            # Serialize JIT load on rank 0 first if uncached so 16 ranks do not race.
-            if self.rank == 0:
-                tr = NvsmTransport(self._comm, expected_rank=0)
-                dist.barrier(group=self.ep.cpu_group)
-            else:
-                dist.barrier(group=self.ep.cpu_group)
-                tr = NvsmTransport(self._comm, expected_rank=self.rank)
+            key = (id(self._comm), self.rank)
+            tr = _TRANSPORTS.get(key)
+            if tr is None or tr.comm is not self._comm:
+                # Serialize JIT load on rank 0 first if uncached so 16 ranks do not race.
+                if self.rank == 0:
+                    tr = NvsmTransport(self._comm, expected_rank=0)
+                    dist.barrier(group=self.ep.cpu_group)
+                else:
+                    dist.barrier(group=self.ep.cpu_group)
+                    tr = NvsmTransport(self._comm, expected_rank=self.rank)
+                _TRANSPORTS[key] = tr
             self.max_ll_tokens = int(tr.max_num_tokens)
             self._transport = tr
         return self._transport
@@ -504,8 +555,8 @@ def _run_diagnostic_verify(
         else:
             orig_vl_out = orig_raw_out
     finally:
-        ctx.ilu_v41_image_token_pred = None
-        ctx.ilu_v41_has_image_tokens = raw_local_img_flag
+        ctx.ilu_v41_image_token_pred = saved_pred
+        ctx.ilu_v41_has_image_tokens = saved_has_img
         bound.weights.w13.data.copy_(bound._foldq_routed_cpu[0], non_blocking=False)
         bound.weights.w2.data.copy_(bound._foldq_routed_cpu[1], non_blocking=False)
 
@@ -537,14 +588,18 @@ def _run_diagnostic_verify(
         expert_partial_m = _pair_metrics(partial_c, partial_o_vl)
     elif valid_n > 0:
         logits_o, _ = gate_mod(x)
-        ctx.ilu_v41_image_token_pred = None
-        ctx.ilu_v41_has_image_tokens = raw_local_img_flag
-        sc_o, sel_o = runner.router.select_experts(
-            hidden_states=x,
-            router_logits=logits_o,
-            topk_indices_dtype=torch.int32,
-            input_ids=ids_flat,
-        )
+        try:
+            ctx.ilu_v41_image_token_pred = None
+            ctx.ilu_v41_has_image_tokens = raw_local_img_flag
+            sc_o, sel_o = runner.router.select_experts(
+                hidden_states=x,
+                router_logits=logits_o,
+                topk_indices_dtype=torch.int32,
+                input_ids=ids_flat,
+            )
+        finally:
+            ctx.ilu_v41_image_token_pred = saved_pred
+            ctx.ilu_v41_has_image_tokens = saved_has_img
         topk_eq = bool(torch.equal(sel_c[:valid_n], sel_o[:valid_n].to(torch.int32)))
         topk_w_m = _pair_metrics(sc_c[:valid_n], sc_o[:valid_n])
         raw_topk_eq = topk_eq
@@ -669,17 +724,22 @@ def bind_decode_moe_501(ffn, vllm_config, *, layer_id: int) -> None:
         ids = (
             ffn._flatten_input_ids_for_moe(input_ids, shape) if bound.read_ids else None
         )
-        shard_rows = (x.shape[0] + bound.tp_size - 1) // bound.tp_size
+        # Decide pure vs mixed using the DP-global max row count so all 16 EP
+        # ranks always enter the exact same collective path (NVSM vs NCCL).
+        ctx = get_forward_context()
+        dp_meta = getattr(ctx, "dp_metadata", None)
+        counts = (
+            getattr(dp_meta, "num_tokens_across_dp_cpu", None)
+            if dp_meta is not None
+            else None
+        )
+        max_dp_rows = int(counts.max()) if counts is not None else int(x.shape[0])
+        max_shard_rows = (max_dp_rows + bound.tp_size - 1) // bound.tp_size
         pure = bool(
             bound.ll_enabled
             and ffn._is_all_ranks_decode_only()
-            and shard_rows <= bound.max_ll_tokens
+            and max_shard_rows <= bound.max_ll_tokens
         )
-        if pure and bound._transport is None:
-            # Ensure NVSM transport is initialized before entering pure-decode execution.
-            _ = bound.transport
-            shard_rows = (x.shape[0] + bound.tp_size - 1) // bound.tp_size
-            pure = bool(pure and shard_rows <= bound.max_ll_tokens)
 
         def candidate() -> torch.Tensor:
             if not pure and ffn.experts._encode_layer_name() == "from_forward_context":
@@ -690,20 +750,22 @@ def bind_decode_moe_501(ffn, vllm_config, *, layer_id: int) -> None:
             diag_dir is not None
             and diag_step < diag_max_steps
             and not torch.cuda.is_current_stream_capturing()
-            and (diag_dir / "ACTIVE").is_file()
         ):
-            diag_step += 1
-            return _run_diagnostic_verify(
-                diag_dir=diag_dir,
-                step_idx=diag_step,
-                candidate_fn=candidate,
-                original_fn=original,
-                hidden_states=hidden_states,
-                input_ids=input_ids,
-                ids_flat=ids,
-                bound=bound,
-                pure=pure,
-            )
+            active = [(diag_dir / "ACTIVE").is_file() if bound.rank == 0 else False]
+            dist.broadcast_object_list(active, src=0, group=bound.ep.cpu_group)
+            if active[0]:
+                diag_step += 1
+                return _run_diagnostic_verify(
+                    diag_dir=diag_dir,
+                    step_idx=diag_step,
+                    candidate_fn=candidate,
+                    original_fn=original,
+                    hidden_states=hidden_states,
+                    input_ids=input_ids,
+                    ids_flat=ids,
+                    bound=bound,
+                    pure=pure,
+                )
         return candidate()
 
     ffn.forward = forward

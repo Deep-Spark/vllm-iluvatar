@@ -717,8 +717,7 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
         obj._p21_generation = {}
         obj._p21_packets = {}
         obj._p21_host_inflight = []
-        obj._p21_unavailable = set()
-        obj._p21_unavailable_order = deque()
+        obj._p21_unavailable = {}
         obj._p21_next_poll_ts = {}
         obj._p21_prefetch_poll_s = 0.020
         obj._p21_endpoint_idle_s = 300.0
@@ -1042,13 +1041,18 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
                 patch("torch.frombuffer", return_value=_FakeTensor()),
             ):
                 c.start()
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    with c._p21_lock:
-                        if "req_good" in c._p21_packets and "req_bad" in c._p21_packets:
-                            break
-                    time.sleep(0.005)
-                c.shutdown()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        with c._p21_lock:
+                            if (
+                                "req_good" in c._p21_packets
+                                and "req_bad" in c._p21_packets
+                            ):
+                                break
+                        time.sleep(0.005)
+                finally:
+                    c.shutdown()
 
             self.assertIn("req_good", c._p21_packets)
             # Healthy endpoint completed well before bad endpoint's 180ms timeout finished!
@@ -1323,13 +1327,26 @@ class TestP02ConsumerC1ConcurrencyAndHardening(unittest.TestCase):
                 )
             self.assertNotIn("r_pref", c._p21_packets)
 
-            # 4) _p21_unavailable bounded capacity
+            # 4) _p21_unavailable bounded capacity & terminal cleanup (no aux deque leak)
             with c._p21_lock:
                 for i in range(10):
                     c._p21_mark_unavailable_locked(f"u-{i}")
             self.assertEqual(len(c._p21_unavailable), 4)
-            self.assertIn("u-9", c._p21_unavailable)
-            self.assertNotIn("u-0", c._p21_unavailable)
+            self.assertEqual(
+                list(c._p21_unavailable.keys()), ["u-6", "u-7", "u-8", "u-9"]
+            )
+            self.assertFalse(hasattr(c, "_p21_unavailable_order"))
+            with c._p21_lock:
+                self.assertTrue(c._p21_cleanup_terminal_locked("u-6"))
+                self.assertFalse(c._p21_cleanup_terminal_locked("u-6"))
+            c.remove_request("u-7")
+            self.assertEqual(list(c._p21_unavailable.keys()), ["u-8", "u-9"])
+            with c._p21_lock:
+                for i in range(10, 14):
+                    c._p21_mark_unavailable_locked(f"u-{i}")
+            self.assertEqual(
+                list(c._p21_unavailable.keys()), ["u-10", "u-11", "u-12", "u-13"]
+            )
 
             # 5) _p21_save_observability performs save() strictly outside _p21_obs_lock
             save_saw_obs_locked = []

@@ -34,7 +34,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
 )
 
-from .decode_indexer_501 import _can_use_501_split_int8, _select_candidate_blocks_501
+from .indexer_501_common import _can_use_501_split_int8, _select_candidate_blocks_501
 
 logger = init_logger(__name__)
 
@@ -43,7 +43,7 @@ logger = init_logger(__name__)
 # > 32768 KV states (40K..160K+): group8 hybrid candidate scoring is 24~71% faster.
 PREFILL_CONSUMER_DENSE_CROSSOVER = 32768
 
-_ATTESTED_KEYS: set[tuple[int, str, str]] = set()
+_ATTESTED_KEYS: set[tuple[int, str, str, str]] = set()
 
 
 def _should_use_dsv41_plain_prefill(rows: int, max_kv_len: int) -> bool:
@@ -72,7 +72,7 @@ def _maybe_attest_prefill_indexer(
     if not attest_dir:
         return
     pid = os.getpid()
-    key = (pid, prefix, op_name)
+    key = (pid, prefix, op_name, candidate_mode)
     if key in _ATTESTED_KEYS:
         return
     _ATTESTED_KEYS.add(key)

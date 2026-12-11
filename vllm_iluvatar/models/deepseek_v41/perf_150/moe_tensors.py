@@ -43,6 +43,7 @@ def route(x, ids, mask, w):
         w.sentinel if w.vision_bias is not None else 0,
     )
     if mask is not None:
+        assert mask.shape[0] >= x.shape[0], (mask.shape, x.shape)
         padded = mask[: x.shape[0]].view(-1, 1).bool()
         scores.masked_fill_(padded, 0.0)
         selected.masked_fill_(padded, -1)

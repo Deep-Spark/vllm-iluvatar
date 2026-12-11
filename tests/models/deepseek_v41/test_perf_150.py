@@ -187,22 +187,117 @@ def test_compressed_slots_keep_replayed_and_padded_rows():
         get_compressed_slot_mapping as main_slots,
     )
 
-    from vllm_iluvatar.models.deepseek_v41.perf_150.ops.compressed_slot_mapping import (
-        get_compressed_slot_mapping,
-    )
+    from vllm_iluvatar.models.deepseek_v41.perf_150 import indexer, sparse_mla
+
+    assert sparse_mla.get_compressed_slot_mapping is main_slots
+    assert indexer.get_compressed_slot_mapping is main_slots
 
     slots = torch.tensor([0, 1, 2, -1, 20, 21], device="cuda")
     starts = torch.tensor([0, 4, 6], dtype=torch.int32, device="cuda")
     lengths = torch.tensor([4, 6], dtype=torch.int32, device="cuda")
     table = torch.tensor([[1], [2]], dtype=torch.int32, device="cuda")
     args = (6, slots, starts, lengths, table, 64, 2)
-    expected = torch.zeros(10, dtype=torch.int64, device="cuda")
-    result = torch.zeros_like(expected)
-    main_slots(*args, out=expected)
-    returned = get_compressed_slot_mapping(*args, out=result)
+    result = torch.zeros(10, dtype=torch.int64, device="cuda")
+    returned = sparse_mla.get_compressed_slot_mapping(*args, out=result)
     assert returned.data_ptr() == result.data_ptr()
-    assert torch.equal(result, expected)
     assert result.tolist() == [-1, 64, -1, -1, -1, 130, -1, -1, -1, -1]
+
+
+@pytest.mark.parametrize("prepared_swa_slots", [False, True])
+def test_perf150_sparse_mla_populates_prefill_swa_as_decode_by_default(
+    monkeypatch, prepared_swa_slots
+):
+    from vllm import envs
+
+    from vllm_iluvatar.models.deepseek_v41.perf_150.sparse_mla import (
+        IluDeepseekSparseSWAFlashMLAMetadataBuilder,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_sparse_swa
+
+    monkeypatch.setenv("VLLM_ILU_DS4_PREFILL_AS_DECODE", "0")
+    assert not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
+
+    populated = []
+    meta = SimpleNamespace(causal=True, num_prefills=1)
+    builder = object.__new__(IluDeepseekSparseSWAFlashMLAMetadataBuilder)
+    builder._valid_slots = torch.zeros(8, dtype=torch.int64)
+    builder.is_valid_token = torch.ones(8, dtype=torch.bool)
+    builder.block_size = 64
+    builder._populate_prefill_swa_as_decode = lambda m: populated.append(m)
+    builder._build_with_prepared_valid_tokens = lambda *a, **kw: meta
+    monkeypatch.setattr(
+        ilu_sparse_swa.IluDeepseekSparseSWAMetadataBuilder,
+        "build",
+        lambda self, *a, **kw: meta,
+    )
+
+    cm = SimpleNamespace(
+        slot_mapping=torch.arange(64, 68, dtype=torch.int64),
+        causal=True,
+    )
+    out = builder.build(0, cm, prepared_swa_slots=prepared_swa_slots)
+    assert out is meta
+    assert populated == [meta]
+
+
+def test_wq_b_proj_skips_dynamic_quant_when_w8a8_unsupported(monkeypatch):
+    import sys
+    import types
+
+    from vllm import _custom_ops as vllm_ops
+
+    from vllm_iluvatar.models.deepseek_v41.perf_150.attention import (
+        IluDeepseekV41Attention,
+    )
+
+    quant_calls = []
+    monkeypatch.setattr(
+        vllm_ops,
+        "scaled_int8_quant",
+        lambda *a, **kw: quant_calls.append((a, kw)),
+    )
+    fake_shared = types.ModuleType("dsv41_kernels.ivcore11.shared_expert")
+    fake_shared.supports_attention_w8a8 = lambda n, k, m, fmt: False
+    fake_shared.w8a8_attention_linear = Mock(
+        side_effect=AssertionError("must not call w8a8_attention_linear")
+    )
+    fake_ivcore = types.ModuleType("dsv41_kernels.ivcore11")
+    fake_ivcore.shared_expert = fake_shared
+    fake_pkg = types.ModuleType("dsv41_kernels")
+    fake_pkg.ivcore11 = fake_ivcore
+    monkeypatch.setitem(sys.modules, "dsv41_kernels", fake_pkg)
+    monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore11", fake_ivcore)
+    monkeypatch.setitem(
+        sys.modules, "dsv41_kernels.ivcore11.shared_expert", fake_shared
+    )
+
+    fallback_out = torch.zeros((32, 4 * 8), dtype=torch.bfloat16)
+    wq_b = SimpleNamespace(
+        weight=torch.zeros((32, 16), dtype=torch.int8),
+        weight_scale=torch.ones((32, 1), dtype=torch.float32),
+        bias=None,
+        scheme=SimpleNamespace(
+            gemm_info=SimpleNamespace(
+                format_str="NN", n=32, pad_k=16, get_pad_n=lambda: 32
+            )
+        ),
+    )
+    attn = object.__new__(IluDeepseekV41Attention)
+    attn._use_dsv41_wqb_small_m = True
+    attn.layer_id = 1
+    attn.n_local_heads = 4
+    attn.head_dim = 8
+    attn.wq_b = Mock(return_value=fallback_out)
+    attn.wq_b.weight = wq_b.weight
+    attn.wq_b.weight_scale = wq_b.weight_scale
+    attn.wq_b.bias = None
+    attn.wq_b.scheme = wq_b.scheme
+
+    qr = torch.zeros((32, 16), dtype=torch.bfloat16)
+    res = attn._wq_b_proj(qr)
+    assert tuple(res.shape) == (32, 4, 8)
+    assert quant_calls == []
+    attn.wq_b.assert_called_once_with(qr)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an Iluvatar GPU")

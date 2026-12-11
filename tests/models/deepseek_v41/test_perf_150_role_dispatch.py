@@ -17,6 +17,11 @@ def _make_config(
     num_layers: int = 40,
     num_nextn: int = 3,
     hc_mult: int = 4,
+    all2all_backend: str | None = None,
+    enforce_eager: bool = False,
+    cudagraph_mode=None,
+    max_num_seqs: int | None = None,
+    num_speculative_tokens: int = 5,
 ):
     hf_cfg = SimpleNamespace(
         n_routed_experts=n_routed_experts,
@@ -31,22 +36,30 @@ def _make_config(
         hc_mult=hc_mult,
         first_k_dense_replace=1,
     )
-    return (
-        SimpleNamespace(
-            kv_transfer_config=SimpleNamespace(kv_role=role),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=tp,
-                pipeline_parallel_size=pp,
-                data_parallel_size=dp,
-                enable_expert_parallel=ep,
-                use_ubatching=False,
-                enable_eplb=False,
-            ),
-            model_config=SimpleNamespace(hf_config=hf_cfg),
-            cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+    if all2all_backend is None and role == "kv_consumer":
+        all2all_backend = "deepep_low_latency"
+    cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            data_parallel_size=dp,
+            enable_expert_parallel=ep,
+            use_ubatching=False,
+            enable_eplb=False,
+            all2all_backend=all2all_backend,
         ),
-        hf_cfg,
+        model_config=SimpleNamespace(hf_config=hf_cfg, enforce_eager=enforce_eager),
+        cache_config=SimpleNamespace(cache_dtype="bfloat16"),
     )
+    if cudagraph_mode is not None:
+        cfg.compilation_config = SimpleNamespace(cudagraph_mode=cudagraph_mode)
+    if max_num_seqs is not None:
+        cfg.scheduler_config = SimpleNamespace(max_num_seqs=max_num_seqs)
+        cfg.speculative_config = SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens
+        )
+    return cfg, hf_cfg
 
 
 def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_path):
@@ -54,6 +67,7 @@ def test_unified_role_dispatch_prefill_vs_decode_tp1_vs_tp2(monkeypatch, tmp_pat
     from vllm_iluvatar.models.deepseek_v41.perf_150 import config as pcfg
 
     monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(pcfg, "decode_ll_uses_nvsm", lambda: True)
     monkeypatch.setenv("ILUVATAR_DSV41_PERF_150", "1")
     monkeypatch.setenv("ILUVATAR_DSV41_DECODE_MOE_44", "1")
     monkeypatch.setenv("ILUVATAR_DSV41_DECODE_INDEXER_OPT", "1")
@@ -155,21 +169,138 @@ def test_non_ivcore11_never_selects_501_backends(monkeypatch, ivcore11):
 
 
 @pytest.mark.parametrize(
-    "backend,nvsm,scoring,expected",
+    "backend,nvsm,scoring,enforce_eager,cg_none,tp,dp,max_num_seqs,expected",
     [
-        ("deepep_low_latency", False, "sqrtsoftplus", "default_moe"),
-        ("deepep_low_latency", True, "sqrtsoftplus", "decode_moe_501"),
-        ("allgather_reducescatter", False, "sqrtsoftplus", "decode_moe_501"),
-        ("allgather_reducescatter", True, "softmax", "default_moe"),
+        (
+            "deepep_low_latency",
+            False,
+            "sqrtsoftplus",
+            False,
+            False,
+            1,
+            16,
+            4,
+            "default_moe",
+        ),
+        (
+            "deepep_low_latency",
+            True,
+            "sqrtsoftplus",
+            False,
+            False,
+            1,
+            16,
+            4,
+            "decode_moe_501",
+        ),
+        (
+            "deepep_low_latency",
+            True,
+            "sqrtsoftplus",
+            False,
+            False,
+            1,
+            16,
+            5,
+            "default_moe",
+        ),
+        (
+            "deepep_low_latency",
+            True,
+            "sqrtsoftplus",
+            False,
+            False,
+            2,
+            8,
+            8,
+            "decode_moe_501",
+        ),
+        (
+            "deepep_low_latency",
+            True,
+            "sqrtsoftplus",
+            False,
+            False,
+            2,
+            8,
+            9,
+            "default_moe",
+        ),
+        (
+            "allgather_reducescatter",
+            False,
+            "sqrtsoftplus",
+            False,
+            False,
+            1,
+            16,
+            4,
+            "default_moe",
+        ),
+        (
+            "allgather_reducescatter",
+            False,
+            "sqrtsoftplus",
+            True,
+            False,
+            1,
+            16,
+            4,
+            "decode_moe_501",
+        ),
+        (
+            "allgather_reducescatter",
+            False,
+            "sqrtsoftplus",
+            False,
+            True,
+            1,
+            16,
+            4,
+            "decode_moe_501",
+        ),
+        (
+            "allgather_reducescatter",
+            True,
+            "softmax",
+            True,
+            False,
+            1,
+            16,
+            4,
+            "default_moe",
+        ),
     ],
 )
-def test_decode_moe_backend_contract(monkeypatch, backend, nvsm, scoring, expected):
+def test_decode_moe_backend_contract(
+    monkeypatch,
+    backend,
+    nvsm,
+    scoring,
+    enforce_eager,
+    cg_none,
+    tp,
+    dp,
+    max_num_seqs,
+    expected,
+):
+    from vllm.config.compilation import CUDAGraphMode
+
     from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.model_executor.layers.fused_moe import ilu_fused_moe_ep
     from vllm_iluvatar.models.deepseek_v41.perf_150 import config
 
-    cfg, hf = _make_config(role="kv_consumer", tp=1, pp=1, dp=16)
-    cfg.parallel_config.all2all_backend = backend
+    cfg, hf = _make_config(
+        role="kv_consumer",
+        tp=tp,
+        pp=1,
+        dp=dp,
+        all2all_backend=backend,
+        enforce_eager=enforce_eager,
+        cudagraph_mode=CUDAGraphMode.NONE if cg_none else CUDAGraphMode.FULL,
+        max_num_seqs=max_num_seqs,
+        num_speculative_tokens=5,
+    )
     hf.scoring_func = scoring
     monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
     monkeypatch.setattr(ilu_fused_moe_ep, "_DECODE_EP_BACKEND", None)
@@ -177,11 +308,236 @@ def test_decode_moe_backend_contract(monkeypatch, backend, nvsm, scoring, expect
     assert config.resolve_moe_role_backend(cfg, "model.layers.1.ffn", hf) == expected
 
 
+def _ensure_stub_dsv41_kernels(monkeypatch):
+    import sys
+    import types
+
+    if "dsv41_kernels.ivcore11" in sys.modules:
+        return
+    try:
+        import dsv41_kernels.ivcore11  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    pkg = types.ModuleType("dsv41_kernels")
+    ivcore = types.ModuleType("dsv41_kernels.ivcore11")
+    for sub in (
+        "decode_expert",
+        "ep_comm",
+        "routed_expert",
+        "router",
+        "shared_expert",
+        "sparse_indexer",
+    ):
+        mod = types.ModuleType(f"dsv41_kernels.ivcore11.{sub}")
+        setattr(ivcore, sub, mod)
+        monkeypatch.setitem(sys.modules, f"dsv41_kernels.ivcore11.{sub}", mod)
+    ivcore.sparse_indexer.DECODE_HYBRID_CROSSOVER = 16384
+    ivcore.sparse_indexer.EAGER_PREFILL_DENSE_CROSSOVER = 32768
+    pkg.ivcore11 = ivcore
+    monkeypatch.setitem(sys.modules, "dsv41_kernels", pkg)
+    monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore11", ivcore)
+
+
+def test_decode_moe_padding_respects_skip_padding_and_p21_prefix(monkeypatch):
+    import torch
+    from vllm import envs
+
+    _ensure_stub_dsv41_kernels(monkeypatch)
+    from vllm_iluvatar.models.deepseek_v41.perf_150 import (
+        decode_moe_501 as moe,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf_150 import (
+        moe_tensors,
+    )
+
+    all_true = torch.ones((6,), dtype=torch.bool)
+    ctx = SimpleNamespace(is_padding=all_true, additional_kwargs={})
+    bound = object.__new__(moe.Binding501)
+    bound.dp = SimpleNamespace(
+        rank_in_group=0,
+        all_gatherv=lambda t, dim=0, sizes=None: torch.cat([t, t], dim=0),
+    )
+    monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
+
+    # Default VLLM_MOE_SKIP_PADDING=0: stale graph-capture all-True mask must be ignored.
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    assert not envs.VLLM_MOE_SKIP_PADDING
+    assert bound.padding() is None
+
+    # P21 prefix explicitly tags prefix_decode_tokens -> mask must be honored & gathered.
+    ctx.additional_kwargs = {"prefix_decode_tokens": 2}
+    assert bound.padding() is all_true
+    with bound.gathered_padding([6, 6]):
+        assert bound.padding().shape == (12,)
+    assert bound.padding() is all_true
+
+    # Explicit VLLM_MOE_SKIP_PADDING=1: honors ctx.is_padding everywhere.
+    ctx.additional_kwargs = {}
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
+    assert bound.padding() is all_true
+
+    # moe_tensors.route guards against short padding mask broadcasting.
+    monkeypatch.setattr(
+        moe_tensors.router,
+        "gemm_bf16_bf16_fp32",
+        lambda x, gate, format="TN": torch.zeros((x.shape[0], 384)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        moe_tensors.router,
+        "topk_hash_softplus_sqrt",
+        lambda *a, **kw: None,
+        raising=False,
+    )
+    w = SimpleNamespace(
+        gate=torch.zeros((384, 4)),
+        normalize=False,
+        route_scale=1.0,
+        bias=torch.zeros((384,)),
+        vision_bias=None,
+        sentinel=0,
+    )
+    with pytest.raises(AssertionError):
+        moe_tensors.route(
+            torch.zeros((4, 4)), None, torch.ones((1,), dtype=torch.bool), w
+        )
+
+
+def test_decode_moe_transport_cached_and_pure_uses_global_dp_max(monkeypatch):
+    import torch
+
+    _ensure_stub_dsv41_kernels(monkeypatch)
+    from vllm_iluvatar.models.deepseek_v41.perf_150 import decode_moe_501 as moe
+
+    moe._TRANSPORTS.clear()
+    barriers = []
+    created = []
+    fake_comm = object()
+
+    class _FakeTransport:
+        def __init__(self, comm, expected_rank=None):
+            self.comm = comm
+            self.max_num_tokens = 24
+            created.append((comm, expected_rank))
+
+    monkeypatch.setattr(moe, "NvsmTransport", _FakeTransport)
+    monkeypatch.setattr(moe.dist, "barrier", lambda group=None: barriers.append(group))
+
+    b0 = object.__new__(moe.Binding501)
+    b0._transport = None
+    b0._comm = fake_comm
+    b0.rank = 0
+    b0.ep = SimpleNamespace(cpu_group="ep_cpu")
+    b1 = object.__new__(moe.Binding501)
+    b1._transport = None
+    b1._comm = fake_comm
+    b1.rank = 0
+    b1.ep = SimpleNamespace(cpu_group="ep_cpu")
+
+    tr0 = b0.transport
+    tr1 = b1.transport
+    assert tr0 is tr1
+    assert len(created) == 1
+    assert len(barriers) == 1
+    assert b0.max_ll_tokens == 24
+    assert b1.max_ll_tokens == 24
+    moe._TRANSPORTS.clear()
+
+    # Global DP max > max_ll_tokens must force pure=False even if local rank has 1 row.
+    seen_pure = []
+    monkeypatch.setattr(
+        moe,
+        "Binding501",
+        lambda *a, **kw: SimpleNamespace(
+            rank=0,
+            tp_size=1,
+            ll_enabled=True,
+            max_ll_tokens=24,
+            read_ids=False,
+            weights=None,
+            ep=SimpleNamespace(cpu_group="ep_cpu"),
+            fixed_reserve_rows=0,
+            mixed_reserve_rows=0,
+            source_weight_format="x",
+        ),
+    )
+    monkeypatch.setattr(
+        moe,
+        "forward_dp_ep",
+        lambda x, ids, w, bound, pure: (seen_pure.append(pure) or x),
+    )
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor([1, 30], dtype=torch.int32)
+        )
+    )
+    monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
+    ffn = SimpleNamespace(
+        forward=lambda *a, **kw: None,
+        _is_all_ranks_decode_only=lambda: True,
+        experts=SimpleNamespace(_encode_layer_name=lambda: "layer0"),
+    )
+    stub_vllm_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer")
+    )
+    moe.bind_decode_moe_501(ffn, vllm_config=stub_vllm_cfg, layer_id=1)
+    ffn.forward(torch.zeros((1, 4)))
+    assert seen_pure == [False]
+    # Global DP max <= max_ll_tokens -> pure=True.
+    ctx.dp_metadata.num_tokens_across_dp_cpu = torch.tensor([1, 24], dtype=torch.int32)
+    ffn.forward(torch.zeros((1, 4)))
+    assert seen_pure == [False, True]
+
+
+def test_prefill_indexer_isolated_from_decode_and_attest_includes_mode(
+    monkeypatch, tmp_path
+):
+    import sys
+
+    _ensure_stub_dsv41_kernels(monkeypatch)
+    sys.modules.pop(
+        "vllm_iluvatar.models.deepseek_v41.perf_150.prefill_indexer_501", None
+    )
+    sys.modules.pop(
+        "vllm_iluvatar.models.deepseek_v41.perf_150.decode_indexer_501", None
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf_150 import prefill_indexer_501 as p501
+
+    assert (
+        "vllm_iluvatar.models.deepseek_v41.perf_150.decode_indexer_501"
+        not in sys.modules
+    )
+    p501._ATTESTED_KEYS.clear()
+    monkeypatch.setenv("ILUVATAR_DSV41_PREFILL_ATTEST_DIR", str(tmp_path))
+    p501._maybe_attest_prefill_indexer(
+        prefix="layer.20",
+        op_name="dsv41_split",
+        rows=128,
+        max_kv_len=4096,
+        candidate_mode="write",
+    )
+    p501._maybe_attest_prefill_indexer(
+        prefix="layer.20",
+        op_name="dsv41_split",
+        rows=128,
+        max_kv_len=4096,
+        candidate_mode="consumer",
+    )
+    files = sorted(p.name for p in tmp_path.glob("prefill-indexer-*.json"))
+    assert len(files) == 2
+    assert any("write" in f for f in files)
+    assert any("consumer" in f for f in files)
+    p501._ATTESTED_KEYS.clear()
+
+
 @pytest.mark.parametrize("nvsm", [False, True])
 def test_direct_w2_rejects_foreign_handle_before_touching_weights(monkeypatch, nvsm):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    _ensure_stub_dsv41_kernels(monkeypatch)
     from vllm_iluvatar.models.deepseek_v41.perf_150 import decode_moe_501 as moe
 
     routed = Mock()

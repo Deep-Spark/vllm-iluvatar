@@ -24,125 +24,59 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
 )
 
+from .indexer_501_common import (
+    _can_use_501_split_int8,
+    _select_candidate_blocks_501,
+)
+
 logger = init_logger(__name__)
 
-_TOPK_SHORTLIST_CHUNK = 128
-_DEVICE_SCRATCH: dict[tuple[int, int, int], dict[str, torch.Tensor]] = {}
+_DEVICE_SCRATCH: dict[tuple[int, int, int, int], dict[str, torch.Tensor]] = {}
+_DEVICE_SCRATCH_CONFIG: dict[int, tuple[int, int, int]] = {}
 
 
 def _get_device_scratch(
-    device: torch.device, max_decode_rows: int = 24, max_nblocks: int = 131072
+    device: torch.device,
+    max_decode_rows: int | None = None,
+    max_nblocks: int | None = None,
+    max_seqs: int | None = None,
 ) -> dict[str, torch.Tensor]:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, max_decode_rows, max_nblocks)
+    cfg_rows, cfg_nblocks, cfg_seqs = _DEVICE_SCRATCH_CONFIG.get(
+        dev_idx, (24, 131072, 8)
+    )
+    rows = max(cfg_rows, max_decode_rows or 24)
+    nblocks = max(cfg_nblocks, max_nblocks or 131072)
+    seqs = max(cfg_seqs, max_seqs or 8)
+    _DEVICE_SCRATCH_CONFIG[dev_idx] = (rows, nblocks, seqs)
+    key = (dev_idx, rows, nblocks, seqs)
     scratch = _DEVICE_SCRATCH.get(key)
     if scratch is None:
         stride_hybrid = (dsv41_idx.DECODE_HYBRID_CROSSOVER + 31) // 32 * 32
         stride_nb = max(
-            (max_nblocks + 31) // 32 * 32,
+            (nblocks + 31) // 32 * 32,
             stride_hybrid,
         )
         shared_bf16 = torch.empty(
-            (max_decode_rows * stride_nb,), dtype=torch.bfloat16, device=device
+            (rows * stride_nb,), dtype=torch.bfloat16, device=device
         )
         scratch = {
-            "hybrid_logits": shared_bf16[: max_decode_rows * stride_hybrid].view(
-                max_decode_rows, stride_hybrid
+            "hybrid_logits": shared_bf16[: rows * stride_hybrid].view(
+                rows, stride_hybrid
             )[:, : dsv41_idx.DECODE_HYBRID_CROSSOVER],
-            "metadata_flat": torch.empty(
-                (6 * max_decode_rows,), dtype=torch.int32, device=device
-            ),
-            "dense_ck": torch.empty((9,), dtype=torch.int32, device=device),
-            "selected": torch.empty(
-                (max_decode_rows, 512), dtype=torch.int32, device=device
-            ),
+            "metadata_flat": torch.empty((6 * rows,), dtype=torch.int32, device=device),
+            "dense_ck": torch.empty((seqs + 1,), dtype=torch.int32, device=device),
+            "selected": torch.empty((rows, 512), dtype=torch.int32, device=device),
             "topk_workspace": torch.empty(
-                (2 * max_decode_rows * 8 * 256,), dtype=torch.int32, device=device
+                (2 * rows * 8 * 256,), dtype=torch.int32, device=device
             ),
-            "l20_scores": shared_bf16.view(max_decode_rows, stride_nb)[:, :max_nblocks],
+            "l20_scores": shared_bf16.view(rows, stride_nb)[:, :nblocks],
             "l20_bounds_flat": torch.empty(
-                (2 * max_decode_rows,), dtype=torch.int32, device=device
+                (2 * rows,), dtype=torch.int32, device=device
             ),
         }
         _DEVICE_SCRATCH[key] = scratch
     return scratch
-
-
-def _select_candidate_blocks_501(
-    logits: torch.Tensor,
-    row_ke: torch.Tensor,
-    out: torch.Tensor,
-    scratch: dict[str, torch.Tensor] | None = None,
-) -> None:
-    rows, width = logits.shape
-    if rows == 0:
-        return
-    if width == 0:
-        out.fill_(-1)
-        return
-    nblocks = (width + 7) // 8
-    if nblocks < 2048:
-        dsv41_idx.v41_fill_all_candidate_blocks(row_ke, 8, 1, out)
-        return
-    if (
-        scratch is not None
-        and rows <= scratch["l20_scores"].shape[0]
-        and nblocks <= scratch["l20_scores"].shape[1]
-        and 2 * rows <= scratch["l20_bounds_flat"].numel()
-    ):
-        scores = scratch["l20_scores"][:rows, :nblocks]
-        bounds = scratch["l20_bounds_flat"][: 2 * rows].view(2, rows)
-        dsv41_idx.v41_candidate_block_scores_bounded(
-            logits, None, row_ke, 8, 1, scores, bounds
-        )
-        dsv41_idx.dsa_update_topk_indices(scores, bounds[0], bounds[1], 2048, out)
-        dsv41_idx.v41_finalize_bounded_candidates(scores, bounds, out)
-        return
-
-    stride = (nblocks + 31) // 32 * 32
-    for r0 in range(0, rows, _TOPK_SHORTLIST_CHUNK):
-        r1 = min(rows, r0 + _TOPK_SHORTLIST_CHUNK)
-        scores = logits.new_empty((r1 - r0, stride))[:, :nblocks]
-        bounds = torch.empty((2, r1 - r0), dtype=torch.int32, device=logits.device)
-        dsv41_idx.v41_candidate_block_scores_bounded(
-            logits[r0:r1], None, row_ke[r0:r1], 8, 1, scores, bounds
-        )
-        dsv41_idx.dsa_update_topk_indices(
-            scores, bounds[0], bounds[1], 2048, out[r0:r1]
-        )
-        dsv41_idx.v41_finalize_bounded_candidates(scores, bounds, out[r0:r1])
-
-
-def _can_use_501_split_int8(
-    q: torch.Tensor,
-    kv_cache: torch.Tensor,
-    kv_scales: torch.Tensor | None,
-    weights: torch.Tensor,
-    topk_tokens: int,
-    out: torch.Tensor,
-) -> bool:
-    rows = q.shape[0]
-    return bool(
-        0 < rows <= 65535
-        and q.dtype is torch.int8
-        and q.ndim == 3
-        and q.shape[1:] == (32, 128)
-        and q.is_contiguous()
-        and q.data_ptr() % 64 == 0
-        and kv_scales is not None
-        and kv_cache.dtype is torch.uint8
-        and kv_cache.ndim == 3
-        and kv_cache.shape[1] in (64, 256)
-        and kv_cache.shape[2] == 128
-        and kv_cache.data_ptr() % 64 == 0
-        and weights.dtype is torch.float32
-        and weights.shape == (rows, 32)
-        and weights.is_contiguous()
-        and topk_tokens == 512
-        and out.shape == (rows, 512)
-        and out.dtype is torch.int32
-        and out.is_contiguous()
-    )
 
 
 def ilu_dsv41_decode_indexer_501(
@@ -533,7 +467,19 @@ class DecodeTargetSparseAttnIndexer501(IluSparseAttnIndexer):
         # Preallocate shared device scratch outside graph-capture stream so
         # neither CUDA Graph capture nor eager mixed steps allocate per step.
         if self.topk_indices_buffer is not None and self.topk_indices_buffer.is_cuda:
-            _get_device_scratch(self.topk_indices_buffer.device)
+            max_seqs = max(8, int(kwargs.get("max_num_decode_seqs", 0) or 0))
+            max_decode_rows = max(
+                24,
+                int(kwargs.get("max_num_decode_seqs", 0) or 0) * 6,
+                max(self._owned_decode_tokens, default=0),
+            )
+            max_nblocks = max(131072, (int(self.max_model_len) + 7) // 8)
+            _get_device_scratch(
+                self.topk_indices_buffer.device,
+                max_decode_rows=max_decode_rows,
+                max_nblocks=max_nblocks,
+                max_seqs=max_seqs,
+            )
         logger.info_once(
             "Enabled CoreX 5.0.1 target Decode Indexer optimization "
             "(ILUVATAR_DSV41_DECODE_INDEXER_OPT=1, hybrid crossover=%d).",

@@ -47,6 +47,7 @@ _ILU_KV_CONNECTOR_MAP: dict[str, tuple[str, str]] = {
 __all__ = [
     "apply_kv_transfer_registrations",
     "configure_kv_transfer",
+    "is_kv_consumer_mm_encoder_on_prefill_only",
     "iter_configured_kv_connectors",
 ]
 
@@ -94,6 +95,38 @@ def iter_configured_kv_connectors(
         dict(extra) if isinstance(extra, Mapping) else {},
         effective_role,
     )
+
+
+def is_kv_consumer_mm_encoder_on_prefill_only(vllm_config: Any) -> bool:
+    """Return True when a KV consumer opts into prefill-only MM encoding."""
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return False
+    seen = False
+    for _, extra_cfg, kv_role in iter_configured_kv_connectors(kv_cfg):
+        seen = True
+        if (
+            kv_role == "kv_consumer"
+            and extra_cfg.get("mm_encoder_on_prefill_only") is True
+        ):
+            return True
+    if not seen:
+        role = (
+            kv_cfg.get("kv_role")
+            if isinstance(kv_cfg, Mapping)
+            else getattr(kv_cfg, "kv_role", None)
+        )
+        extra = (
+            kv_cfg.get("kv_connector_extra_config")
+            if isinstance(kv_cfg, Mapping)
+            else getattr(kv_cfg, "kv_connector_extra_config", None)
+        )
+        return (
+            role == "kv_consumer"
+            and isinstance(extra, Mapping)
+            and extra.get("mm_encoder_on_prefill_only") is True
+        )
+    return False
 
 
 def _resolve_connector_class(connector_name: str) -> type[Any] | None:

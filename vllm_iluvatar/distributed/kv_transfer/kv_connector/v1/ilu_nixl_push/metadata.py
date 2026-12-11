@@ -271,6 +271,8 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.disconnected_engines: tuple[tuple[str, int], ...] = ()
         self.expired_recv_reqs: tuple[str, ...] = ()
         self.failed_recv_reqs: tuple[str, ...] = ()
+        self.aborted_recv_reqs: tuple[str, ...] = ()
+        self.aborted_chunk_send_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
 

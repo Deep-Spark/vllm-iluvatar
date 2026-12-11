@@ -68,6 +68,7 @@ from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel impo
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 # Module-level zero-arg arch predicate, resolved as a module global at call time
@@ -241,6 +242,274 @@ def sliced_activation_prequant(
             unregister_activation_prequant(sub)
 
 
+
+
+def _native_block_scaled_enabled() -> bool:
+    return bool(ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE)
+
+
+def _fp8_e8m0_enabled() -> bool:
+    return bool(ilu_envs.VLLM_ILU_FP8_E8M0)
+
+
+def _act_ue8m0_enabled() -> bool:
+    return _fp8_e8m0_enabled() or bool(ilu_envs.VLLM_ILU_FP8_ACT_UE8M0)
+
+
+def requant_weight_ue8m0_inplace_fast(
+    weight: torch.Tensor,
+    scale_nk: torch.Tensor,
+    block_size: tuple[int, int] = (128, 128),
+) -> None:
+    """In-place UE8M0 weight requant matching vLLM DeepGEMM Blackwell behavior.
+
+    Exact match to vllm.model_executor.layers.quantization.utils.fp8_utils
+    ``requant_weight_ue8m0_inplace`` + ``per_block_cast_to_fp8(..., use_ue8m0=True)``.
+    Supports 2D ``[N, K]`` or 3D ``[E, N, K]`` weights with ``scale_nk`` shaped
+    ``[..., ceil(N/bn), ceil(K/bk)]`` float32.
+    """
+    if weight.numel() == 0:
+        return
+    bn, bk = int(block_size[0]), int(block_size[1])
+    is_2d = weight.ndim == 2
+    w3 = weight.unsqueeze(0) if is_2d else weight
+    s3 = scale_nk.unsqueeze(0) if is_2d else scale_nk
+    E, N, K = int(w3.shape[0]), int(w3.shape[1]), int(w3.shape[2])
+    nb = (N + bn - 1) // bn
+    kb = (K + bk - 1) // bk
+    pad_n = nb * bn - N
+    pad_k = kb * bk - K
+    chunk = 4
+    for start in range(0, E, chunk):
+        end = min(start + chunk, E)
+        wc = w3[start:end]
+        sc = s3[start:end].float()
+        if pad_n or pad_k:
+            wc_pad = torch.nn.functional.pad(wc, (0, pad_k, 0, pad_n))
+        else:
+            wc_pad = wc
+        w_blk = wc_pad.view(end - start, nb, bn, kb, bk).float()
+        w_dq = w_blk * sc[:, :, None, :, None]
+        amax = w_dq.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-4)
+        sf = torch.pow(2.0, torch.ceil(torch.log2(amax / 448.0)))
+        w_new = (w_dq * (1.0 / sf)).to(torch.float8_e4m3fn)
+        w_new = w_new.view(end - start, nb * bn, kb * bk)[:, :N, :K]
+        w3[start:end].copy_(w_new)
+        s3[start:end].copy_(sf.view(end - start, nb, kb))
+
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _quant_1x128_ue8m0_kernel(
+        x_ptr,
+        x_row_stride,
+        q_ptr,
+        q_row_stride,
+        s_ptr,
+        s_col_stride,
+        G,
+        eps: tl.constexpr,
+        fp8_min: tl.constexpr,
+        fp8_max: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        row = pid // G
+        g = pid % G
+        cols = tl.arange(0, BLOCK)
+        x = tl.load(
+            x_ptr + row.to(tl.int64) * x_row_stride + g.to(tl.int64) * BLOCK + cols
+        ).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(x)), eps)
+        scale_raw = amax * (1.0 / fp8_max)
+        s = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
+        q = tl.clamp(x / s, fp8_min, fp8_max).to(q_ptr.dtype.element_ty)
+        tl.store(
+            q_ptr + row.to(tl.int64) * q_row_stride + g.to(tl.int64) * BLOCK + cols,
+            q,
+        )
+        tl.store(s_ptr + g.to(tl.int64) * s_col_stride + row, s)
+
+    _HAS_TRITON_QUANT = True
+except Exception:
+    _HAS_TRITON_QUANT = False
+
+
+def quant_act_1x128_fp8(
+    A: torch.Tensor,
+    *,
+    use_ue8m0: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [M, K] activation into 1x128 FP8 (e4m3fn) + [K//128, M] fp32 scale."""
+    if not A.is_contiguous():
+        A = A.contiguous()
+    M, K = int(A.shape[0]), int(A.shape[1])
+    if K % 128 != 0:
+        raise ValueError(f"quant_act_1x128_fp8 requires K % 128 == 0, got K={K}")
+    G = K // 128
+    if use_ue8m0 is None:
+        use_ue8m0 = _act_ue8m0_enabled()
+    if use_ue8m0:
+        if _HAS_TRITON_QUANT and A.is_cuda:
+            a_fp8 = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=A.device)
+            a_scale = torch.empty((G, M), dtype=torch.float32, device=A.device)
+            _quant_1x128_ue8m0_kernel[(M * G,)](
+                A,
+                A.stride(0),
+                a_fp8,
+                a_fp8.stride(0),
+                a_scale,
+                a_scale.stride(0),
+                G,
+                eps=1e-10,
+                fp8_min=-448.0,
+                fp8_max=448.0,
+                BLOCK=128,
+                num_warps=4,
+            )
+            return a_fp8, a_scale
+        xf = A.float().view(M, G, 128)
+        amax = xf.abs().amax(dim=-1).clamp(min=1e-10)
+        scale_raw = amax * (1.0 / 448.0)
+        scale = torch.pow(2.0, torch.ceil(torch.log2(scale_raw)))
+        a_fp8 = (
+            (xf / scale.unsqueeze(-1))
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .view(M, K)
+            .contiguous()
+        )
+        return a_fp8, scale.t().clone(memory_format=torch.contiguous_format)
+    import ixformer.inference.functions as ixfops
+
+    a_fp8_flat, s_flat = ixfops.fp8_per_token_dynamic_scaled(A.reshape(M * G, 128))
+    return a_fp8_flat.view(M, K), s_flat.view(M, G).t().clone(memory_format=torch.contiguous_format)
+
+
+def fp8_block_scaled_linear(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    Bs_kn: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    use_ue8m0: bool | None = None,
+) -> torch.Tensor:
+    """Native 128x128 block-scaled FP8 GEMM via ixformer ixmm backend.
+
+    Args:
+        A:     [M, K] bf16/fp16 activation (K % 128 == 0)
+        B:     [N, K] float8_e4m3fn weight (K-contiguous)
+        Bs_kn: [K//128, ceil(N/128)] float32 weight block scale (contiguous)
+    """
+    M = int(A.shape[0])
+    N = int(B.shape[0])
+    if M == 0:
+        return torch.empty((0, N), dtype=out_dtype, device=A.device)
+    pad_one = M == 1
+    A_in = torch.cat([A, A], dim=0) if pad_one else A
+    a_fp8, a_scale = quant_act_1x128_fp8(A_in, use_ue8m0=use_ue8m0)
+    import ixformer.inference.functions as ixfops
+
+    out = ixfops.fp8_block_scaled_mm(
+        a_fp8,
+        B,
+        a_scale,
+        Bs_kn,
+        block_size=(128, 128),
+        backend="ixmm",
+    )
+    if pad_one:
+        out = out[:1]
+    return out if out.dtype == out_dtype else out.to(out_dtype)
+
+
+def _tp16_fp32_reduce_enabled() -> bool:
+    return bool(ilu_envs.VLLM_ILU_TP16_FP32_REDUCE)
+
+
+def fp8_block_scaled_linear_fp32(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    Bs_kn: torch.Tensor,
+    *,
+    use_ue8m0: bool | None = None,
+) -> torch.Tensor:
+    """Exact FP32 partial GEMM for TP-sharded RowParallelLinear (e.g. o_proj/down_proj).
+
+    Avoids BF16 rounding before TP=16 all-reduce so TP=16 matches TP=1 FP32 accumulation.
+    """
+    M, K = int(A.shape[0]), int(A.shape[1])
+    N = int(B.shape[0])
+    if M == 0:
+        return torch.empty((0, N), dtype=torch.float32, device=A.device)
+    G = K // 128
+    nb = (N + 127) // 128
+    bs_nk = Bs_kn.t()
+    if N % 128 == 0:
+        w_dq = (
+            B.view(nb, 128, G, 128).float() * bs_nk[:, None, :, None]
+        ).view(N, K)
+    else:
+        b_pad = torch.nn.functional.pad(B, (0, 0, 0, nb * 128 - N))
+        w_dq = (
+            b_pad.view(nb, 128, G, 128).float() * bs_nk[:, None, :, None]
+        ).view(nb * 128, K)[:N, :]
+    if M <= 8192:
+        a_fp8, a_scale_gm = quant_act_1x128_fp8(A, use_ue8m0=use_ue8m0)
+        a_dq = (
+            a_fp8.view(M, G, 128).float() * a_scale_gm.t().unsqueeze(-1)
+        ).view(M, K)
+        return torch.mm(a_dq, w_dq.t())
+    out = torch.empty((M, N), dtype=torch.float32, device=A.device)
+    w_dq_t = w_dq.t()
+    for start in range(0, M, 8192):
+        end = min(start + 8192, M)
+        mc = end - start
+        a_fp8, a_scale_gm = quant_act_1x128_fp8(A[start:end], use_ue8m0=use_ue8m0)
+        a_dq = (
+            a_fp8.view(mc, G, 128).float() * a_scale_gm.t().unsqueeze(-1)
+        ).view(mc, K)
+        torch.mm(a_dq, w_dq_t, out=out[start:end])
+    return out
+
+
+def row_parallel_fp8_block_scaled_fp32(
+    proj: torch.nn.Module,
+    x: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """Run TP-sharded RowParallelLinear in FP32 partial GEMM + FP32 all-reduce.
+
+    Returns ``None`` when ``VLLM_ILU_TP16_FP32_REDUCE`` is disabled or ``proj``
+    does not carry a 2D block-scaled FP8 weight. When ``proj.reduce_results`` is
+    False (e.g. MoE shared experts reduced downstream), returns the unreduced
+    FP32 partial tensor; otherwise all-reduces in FP32 and casts to ``out_dtype``.
+    """
+    if not (x.is_cuda and _tp16_fp32_reduce_enabled()):
+        return None
+    weight = getattr(proj, "weight", None)
+    scale_inv = getattr(proj, "weight_scale_inv", None)
+    if (
+        weight is None
+        or weight.dtype != torch.float8_e4m3fn
+        or scale_inv is None
+        or scale_inv.dim() != 2
+    ):
+        return None
+    out_f32 = fp8_block_scaled_linear_fp32(x, weight, scale_inv)
+    if getattr(proj, "reduce_results", True):
+        if getattr(proj, "tp_size", 1) > 1:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            out_f32 = tensor_model_parallel_all_reduce(out_f32)
+        return out_f32.to(out_dtype)
+    return out_f32
+
+
 def _e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
     """Torch-equivalent decode of an E8M0 (exponent-only) scale to fp32.
 
@@ -325,6 +594,19 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         # Parameter, so an in-place ``copy_`` never trips the leaf-requires-grad
         # guard regardless of the Parameter's ``requires_grad``.
         gn, gk = int(self.weight_group_shape[0]), int(self.weight_group_shape[1])
+        if _native_block_scaled_enabled() and not is_bmm and gn == 128 and gk == 128 and K % 128 == 0:
+            bs_raw = block_scale.data
+            if bs_raw.dtype == torch.float8_e8m0fnu:
+                bs_raw = _e8m0_to_fp32(bs_raw)
+            else:
+                bs_raw = bs_raw.to(torch.float32)
+                if _fp8_e8m0_enabled():
+                    requant_weight_ue8m0_inplace_fast(weight.data, bs_raw, (gn, gk))
+            bs_kn = bs_raw.transpose(0, 1).clone(memory_format=torch.contiguous_format)
+            replace_parameter(layer, scale_attr_name, bs_kn)
+            layer._ilu_block_scale_kn_transposed = True
+            return
+
         _b_fp8, bs = ixfops.fp8_weight_block_to_channel_requant(
             weight.data, block_scale.data, gn, gk, fp8_output=weight.data
         )
@@ -393,6 +675,16 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         # A layer skipped by ``process_weights_after_loading`` still carries a
         # 2-D block scale here; feeding that to ``fp8_per_channel_mm`` (which
         # wants ``[N]``) would be silently wrong rather than an error.
+        if Bs.dim() == 2 and _native_block_scaled_enabled():
+            expected_shape = (int(A.shape[1]) // 128, (int(B.shape[0]) + 127) // 128)
+            if tuple(Bs.shape) != expected_shape:
+                raise RuntimeError(
+                    "IluFp8BlockScaledMMKernel native block-scaled path expects "
+                    f"transposed Bs shape {expected_shape}, got {tuple(Bs.shape)}."
+                )
+            return fp8_block_scaled_linear(
+                A, B, Bs, out_dtype=self.config.out_dtype
+            )
         if Bs.dim() != 1:
             raise RuntimeError(
                 "IluFp8BlockScaledMMKernel.apply_block_scaled_mm expects a "

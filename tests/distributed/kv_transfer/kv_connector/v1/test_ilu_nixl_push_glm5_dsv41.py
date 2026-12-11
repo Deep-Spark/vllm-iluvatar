@@ -2191,6 +2191,8 @@ def test_expired_lease_is_never_retained_and_evicts_stuck_chunks():
 
 def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     """Verify node_info teardown version, string port coercion, and disconnect ACK."""
+    import socket
+
     import msgspec
     import zmq
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -2267,7 +2269,9 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     sched.vllm_config.parallel_config.tensor_parallel_size = 1
     ready = threading.Event()
     stop = threading.Event()
-    port = 39455
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
     t = threading.Thread(
         target=sched._nixl_handshake_listener,
         args=({}, ready, stop, "127.0.0.1", port),
@@ -2279,14 +2283,17 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
         ctx = zmq.Context()
         router_sock = ctx.socket(zmq.REQ)
         router_sock.connect(f"tcp://127.0.0.1:{port}")
-        router_sock.setsockopt(zmq.RCVTIMEO, 2000)
+        router_sock.setsockopt(zmq.RCVTIMEO, 5000)
         router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
+        # Wait until disconnect is pending before synthetic ACKs; otherwise an
+        # early ACK is dropped and the router receive times out (zmq.Again).
+        assert sched._disconnected_peer_engines.get(timeout=2.0)[0] == "eng-p1"
 
         # Send ACKs for all expected_workers (2) via side-channel socket.
         for rank in range(2):
             ack_sock = ctx.socket(zmq.REQ)
             ack_sock.setsockopt(zmq.LINGER, 0)
-            ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+            ack_sock.setsockopt(zmq.RCVTIMEO, 5000)
             ack_sock.connect(f"tcp://127.0.0.1:{port}")
             ack_sock.send(
                 msgspec.msgpack.encode(
@@ -4004,6 +4011,8 @@ def test_push_scheduler_teardown_timeout_and_stuck_ack_return_failed():
 
 def test_disconnect_completed_teardown_replay_skips_side_effects():
     """Proxy retry of completed (E, T) must not re-queue disconnect side effects."""
+    import socket
+
     import msgspec
     import zmq
 
@@ -4025,7 +4034,9 @@ def test_disconnect_completed_teardown_replay_skips_side_effects():
 
     ready = threading.Event()
     stop = threading.Event()
-    port = 39457
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
     t = threading.Thread(
         target=sched._nixl_handshake_listener,
         args=({}, ready, stop, "127.0.0.1", port),
@@ -4038,20 +4049,20 @@ def test_disconnect_completed_teardown_replay_skips_side_effects():
         # First disconnect + ACK completes teardown 77.
         r = ctx.socket(zmq.REQ)
         r.setsockopt(zmq.LINGER, 0)
-        r.setsockopt(zmq.RCVTIMEO, 2000)
+        r.setsockopt(zmq.RCVTIMEO, 5000)
         r.connect(f"tcp://127.0.0.1:{port}")
         r.send(msgspec.msgpack.encode(("disconnect", ["eng-p", 77])))
+        # Ensure pending teardown exists before synthetic ACK (avoids zmq.Again).
+        assert sched._disconnected_peer_engines.get(timeout=2.0)[0] == "eng-p"
         a = ctx.socket(zmq.REQ)
         a.setsockopt(zmq.LINGER, 0)
-        a.setsockopt(zmq.RCVTIMEO, 2000)
+        a.setsockopt(zmq.RCVTIMEO, 5000)
         a.connect(f"tcp://127.0.0.1:{port}")
         a.send(
             msgspec.msgpack.encode(("teardown_complete", ("eng-p", 1, 77, 0, "closed")))
         )
         assert a.recv() == b""
         assert r.recv() == b"teardown_complete"
-        # Drain the first disconnect side-effect.
-        assert sched._disconnected_peer_engines.get(timeout=1.0)[0] == "eng-p"
         sched._proxy_meta_cache["eng-p"] = {"tp_size": 1}
 
         # Replay completed teardown: must ACK history without new side effects.

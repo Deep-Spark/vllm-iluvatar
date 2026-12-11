@@ -12,6 +12,7 @@ all nested config and runtime-method registrars in dependency order.
 from .backends.grouped_bmm import deepseek_v4_wo_a as _deepseek_v4_wo_a
 from .backends.grouped_bmm import glm_kv_b_proj as _glm_kv_b_proj
 from .backends.fp4 import fp8_moe as _fp8_moe
+from .backends.fp8 import block_scaled_moe as _fp8_block_scaled_moe
 from .backends.fp8 import linear as _fp8_linear
 from .backends.mxfp8 import linear as _mxfp8_linear
 from .backends.mxfp8 import moe as _mxfp8_moe

@@ -21,6 +21,9 @@ from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a8_moe_quant_con
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+    ROUTED_PACKED_TAG as ROUTED_PACKED_TAG,
+)
 
 logger = init_logger(__name__)
 
@@ -141,9 +144,6 @@ def pad_online_w4a8_config(config, unpadded, selection):
         w13_k_padded=w13.pad_k,
         w2_n_padded=w2.pad_n,
     )
-
-
-ROUTED_PACKED_TAG = "routed_packed"
 
 
 class MoEComputeBindingMixin:
@@ -316,7 +316,9 @@ class MoEComputeBindingMixin:
         if isinstance(x, tuple) and (
             len(x) not in (3, 4) or not isinstance(x[0], torch.Tensor)
         ):
-            raise ValueError("Prequantized input must be (tensor, scale, output_dtype[, tag])")
+            raise ValueError(
+                "Prequantized input must be (tensor, scale, output_dtype[, tag])"
+            )
         output_dtype = x.dtype if isinstance(x, torch.Tensor) else x[2]
         routed_packed_tag = x[3] if isinstance(x, tuple) and len(x) == 4 else None
         if isinstance(x, tuple):

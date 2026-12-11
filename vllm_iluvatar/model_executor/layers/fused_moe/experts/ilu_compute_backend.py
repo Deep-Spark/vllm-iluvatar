@@ -10,6 +10,9 @@ from typing import ClassVar
 
 import torch
 
+# Tag carried by pre-packed EP FP8 tuples handed from IluMoERunner to compute backends.
+ROUTED_PACKED_TAG = "routed_packed"
+
 
 @dataclass(frozen=True)
 class MoEWeightSpec:

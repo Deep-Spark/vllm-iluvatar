@@ -365,5 +365,6 @@ def register_model():
     from vllm import ModelRegistry
 
     ModelRegistry.register_model(
-        "GlmLoopForConditionalGeneration", GlmLoopForConditionalGeneration
+        "GlmLoopForConditionalGeneration",
+        "vllm_iluvatar.models.glm_loop.multimodal:GlmLoopForConditionalGeneration",
     )

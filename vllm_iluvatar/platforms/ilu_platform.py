@@ -407,18 +407,25 @@ def _make_iluvatar_platform():
                     # Ensure uniform decode batch sizes (1..min(max_num_seqs, 16))
                     # are captured so e.g. MTP=5 1-req (M=6) or 3-req (M=18)
                     # does not pad up to M=8 or M=24 even when max_num_seqs=64.
+                    # Never exceed an explicit max_cudagraph_capture_size cap.
+                    existing_cap = getattr(
+                        compilation_config, "max_cudagraph_capture_size", None
+                    )
+                    upper = (
+                        min(max_tokens, int(existing_cap))
+                        if existing_cap
+                        else max_tokens
+                    )
                     extra_sizes = [
                         n * decode_query_len
                         for n in range(1, min(max_num_seqs, 16) + 1)
-                        if n * decode_query_len <= max_tokens
+                        if n * decode_query_len <= upper
                     ]
                     merged = sorted(
                         set(compilation_config.cudagraph_capture_sizes)
                         | set(extra_sizes)
                     )
                     compilation_config.cudagraph_capture_sizes = merged
-                    if merged:
-                        compilation_config.max_cudagraph_capture_size = merged[-1]
             is_glm5next = False
             if model_config is not None and cache_config is not None:
                 try:

@@ -37,6 +37,7 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
     row_parallel_fp8_block_scaled_fp32,
     unregister_activation_prequant,
     unregister_moe_post_ln_pack,
+    uses_fp8_activation_prequant,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     set_max_num_seqs_from_config,
@@ -50,22 +51,14 @@ from .attention import (
     ensure_driver_free_vram,
     unquantized_linear,
 )
-from .kernels import GlmLoopStepProfiler, enter_region_fused
+from .kernels import enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
 
 logger = init_logger(__name__)
 
 
 def _has_per_channel_fp8_weight(proj) -> bool:
-    if ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE:
-        return False
-    w = getattr(proj, "weight", None)
-    if w is None or w.dtype != torch.float8_e4m3fn:
-        return False
-    s = getattr(proj, "weight_scale_inv", None)
-    if s is None:
-        s = getattr(proj, "weight_scale", None)
-    return s is not None and s.dim() == 1 and int(s.shape[0]) == int(w.shape[0])
+    return uses_fp8_activation_prequant(proj)
 
 
 class GlmLoopMLP(nn.Module):
@@ -267,8 +260,6 @@ class GlmLoopDecoderLayer(nn.Module):
         )
 
     def forward(self, hidden, residual, step, extra_add=None):
-        prof = step.profiler
-        ev = prof.start() if prof is not None else None
         h_fp8_registered = False
         h_prequant_refs = None
         if (
@@ -339,8 +330,6 @@ class GlmLoopDecoderLayer(nn.Module):
                 hidden = self.input_layernorm(hidden)
             else:
                 hidden, residual = self.input_layernorm(hidden, residual)
-        if prof is not None:
-            prof.stop("norms_and_gates", ev)
 
         try:
             hidden = self.self_attn(hidden, step)
@@ -349,7 +338,6 @@ class GlmLoopDecoderLayer(nn.Module):
                 unregister_activation_prequant(h_prequant_refs[0])
                 del h_prequant_refs
 
-        ev2 = prof.start() if prof is not None else None
         moe_pack_registered = False
         moe_pack_refs = None
         if (
@@ -372,7 +360,6 @@ class GlmLoopDecoderLayer(nn.Module):
             if hasattr(ixf_ops, "moe_ep_pack_fp8_meta_only") and hasattr(
                 ixf_ops, "fused_add_rms_norm_fp8_quant"
             ):
-
                 top_k = int(getattr(self.mlp, "top_k", 8))
                 h_dim = int(hidden.shape[1])
                 pack_row_bytes = ((h_dim + 16 + 8 * top_k + 63) // 64) * 64
@@ -398,18 +385,13 @@ class GlmLoopDecoderLayer(nn.Module):
                 )
         if not moe_pack_registered:
             hidden, residual = self.post_attention_layernorm(hidden, residual)
-        if prof is not None:
-            prof.stop("norms_and_gates", ev2)
 
-        ev3 = prof.start() if prof is not None else None
         try:
             hidden = self.mlp(hidden)
         finally:
             if moe_pack_registered:
                 unregister_moe_post_ln_pack(moe_pack_refs[0])
                 del moe_pack_refs
-        if prof is not None:
-            prof.stop("moe_total" if self.is_moe else "mlp_dense", ev3)
         return hidden, residual
 
 
@@ -456,7 +438,9 @@ def _enter_region(hidden, residual, state, gate):
     if state.cycle_input is not None:
         hidden = state.cycle_input + state.beta * (hidden - state.cycle_input)
     if gate is not None:
-        state.beta = torch.sigmoid(gate(F.rms_norm(hidden, (hidden.size(-1),))))
+        state.beta = torch.sigmoid(
+            gate(F.rms_norm(hidden, (hidden.size(-1),), eps=1e-6))
+        )
         state.cycle_input = hidden.clone()
     return hidden
 
@@ -485,9 +469,6 @@ class GlmLoopModel(nn.Module):
         )
         self.loop_damp_gates = nn.ModuleList(
             nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
-        )
-        self._profiler = (
-            GlmLoopStepProfiler() if ilu_envs.VLLM_ILU_GLM_LOOP_PROFILE else None
         )
 
         anchors = layout.index_anchors(config.indexer_types)
@@ -519,7 +500,7 @@ class GlmLoopModel(nn.Module):
             self.layers.append(layer)
 
     def _make_step(
-        self, positions: torch.Tensor, hidden: torch.Tensor, prof: GlmLoopStepProfiler | None
+        self, positions: torch.Tensor, hidden: torch.Tensor
     ) -> GlmLoopAttentionStep:
         if hidden.is_cuda:
             cos_sin = self.rotary_emb(positions, dtype=hidden.dtype)
@@ -534,14 +515,12 @@ class GlmLoopModel(nn.Module):
                 cos_sin=cos_sin,
                 cos_sin_fp32=cos_sin_fp32,
                 token_pos=token_pos,
-                profiler=prof,
             )
-        return GlmLoopAttentionStep(self.rotary_emb(positions), profiler=prof)
+        return GlmLoopAttentionStep(self.rotary_emb(positions))
 
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
     ):
-        prof = self._profiler
         num_tokens = (
             input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
         )
@@ -552,17 +531,12 @@ class GlmLoopModel(nn.Module):
                 1024 * 1024 * 1024,
                 min_cached_unused_bytes=512 * 1024 * 1024,
             )
-        if prof is not None and not prof.begin_step(num_tokens):
-            prof = None
 
-        ev_emb = prof.start() if prof is not None else None
         hidden = (
             self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         )
         residual = None
-        step = self._make_step(positions, hidden, prof)
-        if prof is not None:
-            prof.stop("embed_and_rope", ev_emb)
+        step = self._make_step(positions, hidden)
 
         state = GlmLoopRegionState()
         pending_extra = None
@@ -572,7 +546,6 @@ class GlmLoopModel(nn.Module):
                 if pending_extra is not None:
                     hidden = hidden + pending_extra
                     pending_extra = None
-                ev_r = prof.start() if prof is not None else None
                 gate = (
                     self.loop_damp_gates[region]
                     if region < self.layout.cycles
@@ -580,8 +553,6 @@ class GlmLoopModel(nn.Module):
                 )
                 hidden = _enter_region(hidden, residual, state, gate)
                 residual = None
-                if prof is not None:
-                    prof.stop("norms_and_gates", ev_r)
             defer_shared = (
                 layer.is_moe
                 and hidden.is_cuda
@@ -596,7 +567,9 @@ class GlmLoopModel(nn.Module):
             if can_defer:
                 moe_runner.begin_deferred_shared_add()
             try:
-                hidden, residual = layer(hidden, residual, step, extra_add=pending_extra)
+                hidden, residual = layer(
+                    hidden, residual, step, extra_add=pending_extra
+                )
             finally:
                 pending_extra = (
                     moe_runner.end_deferred_shared_add() if can_defer else None
@@ -606,15 +579,11 @@ class GlmLoopModel(nn.Module):
             hidden = hidden + pending_extra
             pending_extra = None
 
-        ev_end = prof.start() if prof is not None else None
         if self.layout.first_coda_slot == self.layout.effective_layers:
             hidden = _enter_region(hidden, residual, state, None)
             out = self.norm(hidden)
         else:
             out = self.norm(hidden, residual)[0]
-        if prof is not None:
-            prof.stop("norms_and_gates", ev_end)
-            prof.end_step()
         return out
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -628,6 +597,9 @@ _PACKED = {
 
 
 def load_decoder_weights(module, weights, num_experts):
+    for submodule in module.modules():
+        if hasattr(submodule, "_tail_rope_swapped"):
+            submodule._tail_rope_swapped = False
     params = dict(module.named_parameters())
     expert_mapping = {
         weight_part.removeprefix("experts.").removesuffix("."): (
@@ -809,4 +781,7 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 def register_model():
     from vllm import ModelRegistry
 
-    ModelRegistry.register_model("GlmLoopForCausalLM", GlmLoopForCausalLM)
+    ModelRegistry.register_model(
+        "GlmLoopForCausalLM",
+        "vllm_iluvatar.models.glm_loop.model:GlmLoopForCausalLM",
+    )

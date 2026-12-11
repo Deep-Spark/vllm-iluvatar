@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -39,7 +41,12 @@ class _DummyBlockFp8MoELayer(nn.Module):
         self._ilu_output_scale = out_scale
 
         def _make_bq(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-            w = torch.randn(num_local_experts, n, k, device=device, dtype=torch.bfloat16) * 0.05
+            w = (
+                torch.randn(
+                    num_local_experts, n, k, device=device, dtype=torch.bfloat16
+                )
+                * 0.05
+            )
             wb = w.float().view(num_local_experts, n // 128, 128, k // 128, 128)
             amax = wb.abs().amax(dim=(2, 4), keepdim=True).clamp(min=1e-4)
             sf = amax / 448.0
@@ -57,7 +64,9 @@ class _DummyBlockFp8MoELayer(nn.Module):
         self.w2_weight_scale_inv = nn.Parameter(w2_s, requires_grad=False)
 
         if with_map:
-            emap = torch.full((num_global_experts,), -1, dtype=torch.int32, device=device)
+            emap = torch.full(
+                (num_global_experts,), -1, dtype=torch.int32, device=device
+            )
             emap[4 : 4 + num_local_experts] = torch.arange(
                 num_local_experts, dtype=torch.int32, device=device
             )
@@ -111,6 +120,73 @@ def test_block_scaled_moe_empty_tokens(
     assert out.shape == (0, 256)
     assert out.dtype == expected_dtype
 
+    # Empty tokens with mismatched shared_experts_input dtype casts to ret_dtype.
+    sh_in = torch.empty(
+        (0, 256), dtype=torch.float32 if fp32_red == "0" else torch.bfloat16
+    )
+    out_sh = method.apply(
+        layer, x, topk_w, topk_ids, shared_experts=object(), shared_experts_input=sh_in
+    )
+    assert out_sh.dtype == expected_dtype
+
+
+def test_block_scaled_moe_rejects_bias_and_unsupported_activation() -> None:
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    layer = _DummyBlockFp8MoELayer(device="cpu")
+    layer.moe_config = SimpleNamespace(
+        has_bias=True, is_act_and_mul=True, activation="silu"
+    )
+    with pytest.raises(NotImplementedError, match="bias"):
+        bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+    layer.moe_config = SimpleNamespace(
+        has_bias=False, is_act_and_mul=True, activation="swigluoai_uninterleave"
+    )
+    with pytest.raises(NotImplementedError, match="activation"):
+        bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+    # SwiGLUStep defaults clamp limit to 7.0 when swiglu_limit is None.
+    layer.moe_config = SimpleNamespace(
+        has_bias=False, is_act_and_mul=True, activation="swiglustep"
+    )
+    layer.swiglu_limit = None
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    assert method._resolve_clamp_limit(layer) == 7.0
+
+
+def test_block_scaled_moe_ignores_negative_padding_topk_ids(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "0")
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=4,
+        num_global_experts=16,
+        hidden_size=256,
+        inter_size=128,
+        device="cpu",
+        with_map=True,
+    )
+    # Map last global expert (index 15) to local expert 0 so a buggy expert_map[-1]
+    # lookup would route gid == -1 to local expert 0 and yield non-zero output.
+    layer.expert_map[-1] = 0
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as fp8_mm,
+    )
+
+    def _ref_linear(a, w, bs_kn, *, out_dtype):
+        return fp8_mm.fp8_block_scaled_linear_fp32(a, w, bs_kn, use_ue8m0=False).to(
+            out_dtype
+        )
+
+    monkeypatch.setattr(bsm, "fp8_block_scaled_linear", _ref_linear)
+    x = torch.randn(3, 256, dtype=torch.bfloat16)
+    topk_w = torch.ones((3, 2), dtype=torch.float32)
+    topk_ids = torch.full((3, 2), -1, dtype=torch.int32)
+    out = method.apply(layer, x, topk_w, topk_ids)
+    assert torch.equal(out, torch.zeros_like(x))
+
 
 @_requires_cuda_ivcore30
 @pytest.mark.parametrize("e8m0", ["0", "1"])
@@ -145,23 +221,32 @@ def test_block_scaled_moe_3d_batched_parity(
         vals, ids = torch.topk(probs, k=4, dim=-1)
         weights = (vals / vals.sum(dim=-1, keepdim=True)).to(torch.float32)
         ids = ids.to(torch.int32)
-        sh = torch.randn(
-            num_tokens,
-            512,
-            device="cuda",
-            dtype=torch.float32 if fp32_red == "1" else torch.bfloat16,
-        ) * 0.2
+        sh = (
+            torch.randn(
+                num_tokens,
+                512,
+                device="cuda",
+                dtype=torch.float32 if fp32_red == "1" else torch.bfloat16,
+            )
+            * 0.2
+        )
 
         monkeypatch.setattr(bsm, "_BATCHED_GRAPH_MAX_TOKENS", -1)
-        y_ref = method.apply(layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh)
+        y_ref = method.apply(
+            layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh
+        )
         monkeypatch.setattr(bsm, "_BATCHED_GRAPH_MAX_TOKENS", 256)
-        y_new = method.apply(layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh)
+        y_new = method.apply(
+            layer, x, weights, ids, shared_experts=object(), shared_experts_input=sh
+        )
 
         assert y_new.shape == y_ref.shape
         assert y_new.dtype == y_ref.dtype
         max_abs = float((y_ref.float() - y_new.float()).abs().max().item())
         tol = 1e-4 if (e8m0 == "1" and fp32_red == "1") else 5e-3
-        assert max_abs <= tol, f"T={num_tokens} e8m0={e8m0} fp32={fp32_red} max_abs={max_abs}"
+        assert max_abs <= tol, (
+            f"T={num_tokens} e8m0={e8m0} fp32={fp32_red} max_abs={max_abs}"
+        )
 
 
 @_requires_cuda_ivcore30
@@ -192,7 +277,9 @@ def test_block_scaled_moe_3d_batched_cudagraph(monkeypatch: pytest.MonkeyPatch) 
     sh_mod = object()
 
     for _ in range(3):
-        method.apply(layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh)
+        method.apply(
+            layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh
+        )
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
@@ -204,7 +291,9 @@ def test_block_scaled_moe_3d_batched_cudagraph(monkeypatch: pytest.MonkeyPatch) 
 
     x.copy_(torch.randn_like(x) * 0.5)
     sh.copy_(torch.randn_like(sh) * 0.2)
-    y_eager = method.apply(layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh)
+    y_eager = method.apply(
+        layer, x, weights, ids, shared_experts=sh_mod, shared_experts_input=sh
+    )
     graph.replay()
     torch.cuda.synchronize()
 

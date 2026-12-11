@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from vllm.entrypoints import chat_utils
 
+from vllm_iluvatar.ilu_patch import general_patch
 from vllm_iluvatar.ilu_patch.general_patches import patch_tokenize_reasoning_content
 
 
@@ -16,10 +17,11 @@ def test_aliases_reasoning_content_without_mutating_caller(monkeypatch):
         return message
 
     monkeypatch.setattr(chat_utils, "_parse_chat_message_content", fake_parse)
-    patch_tokenize_reasoning_content._apply()
-    # Calling _apply twice must be idempotent (no double-wrapping).
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    patch_tokenize_reasoning_content.register()
+    # Calling register() twice must be idempotent via register_once (no double-wrapping).
     wrapped_once = chat_utils._parse_chat_message_content
-    patch_tokenize_reasoning_content._apply()
+    patch_tokenize_reasoning_content.register()
     assert chat_utils._parse_chat_message_content is wrapped_once
 
     raw = {"role": "assistant", "content": "hi", "reasoning_content": "think"}

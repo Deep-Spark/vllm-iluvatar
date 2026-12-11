@@ -73,6 +73,16 @@ def test_returns_true_for_hy_v4_mtp_without_delegating():
     assert calls == []
 
 
+def test_returns_true_for_glm_loop_mtp_without_delegating():
+    calls = []
+    wrapped = make_model_returns_tuple(_orig(calls, ret=False))
+
+    self_ = _fake_proposer("mtp", ["GlmLoopMTPModel"])
+
+    assert wrapped(self_) is True
+    assert calls == []
+
+
 # --- factory: delegation ----------------------------------------------------
 
 

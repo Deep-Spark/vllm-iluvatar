@@ -1,18 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused Triton kernels and optional step profiler for GLM-5.4 on ivcore30."""
+"""Fused Triton kernels for GLM-5.4 on ivcore30."""
 
 from __future__ import annotations
 
-import math
-import time
-from collections import defaultdict
-
 import torch
-from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
-
-logger = init_logger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # 1. Fused 1D / 2D M-RoPE cos||sin table builder (once per forward step)
@@ -155,7 +147,11 @@ def triton_glm_mrope(
     """Apply interleaved rotary embedding to ``[T, H, D]`` in a single Triton pass."""
     tokens, heads, dim = x.shape
     half_dim = dim // 2
-    out = x if inplace else torch.empty((tokens, heads, dim), dtype=x.dtype, device=x.device)
+    out = (
+        x
+        if inplace
+        else torch.empty((tokens, heads, dim), dtype=x.dtype, device=x.device)
+    )
     if tokens == 0 or heads == 0:
         return out
     block_d = triton.next_power_of_2(half_dim)
@@ -208,10 +204,12 @@ def _neutralize_empty_rows_fast_kernel(
     z = tl.zeros((BLOCK_D,), dtype=out_ptr.dtype.element_ty)
     for dt in range(BLOCK_T):
         t = t0 + dt
-        if t < T:
+        if t < T:  # noqa: SIM102 (Triton does not short-circuit and)
             if tl.load(lengths_ptr + t) <= 0:
                 for h in range(H):
-                    tl.store(lse_ptr + h * lse_stride_h + t * lse_stride_t, -float("inf"))
+                    tl.store(
+                        lse_ptr + h * lse_stride_h + t * lse_stride_t, -float("inf")
+                    )
                     tl.store(
                         out_ptr + t * out_stride_t + h * out_stride_h + offs,
                         z,
@@ -462,9 +460,7 @@ def _dcp_lse_factors_kernel(
 
     self_empty = (lse_self == -float("inf")) | all_empty
     factor = tl.where(self_empty, 0.0, tl.exp2(lse_self - lse_merged))
-    tl.store(
-        factor_ptr + t * factor_stride_t + h * factor_stride_h, factor, mask=m
-    )
+    tl.store(factor_ptr + t * factor_stride_t + h * factor_stride_h, factor, mask=m)
 
 
 @triton.jit
@@ -587,11 +583,17 @@ def _enter_region_fused_kernel(
     for start in range(0, D, BLOCK_D):
         offs = start + tl.arange(0, BLOCK_D)
         mask = offs < D
-        h = tl.load(hidden_ptr + t * h_stride_t + offs, mask=mask, other=0.0).to(tl.float32)
+        h = tl.load(hidden_ptr + t * h_stride_t + offs, mask=mask, other=0.0).to(
+            tl.float32
+        )
         if HAS_RES:
-            h += tl.load(res_ptr + t * r_stride_t + offs, mask=mask, other=0.0).to(tl.float32)
+            h += tl.load(res_ptr + t * r_stride_t + offs, mask=mask, other=0.0).to(
+                tl.float32
+            )
         if HAS_CYC:
-            c = tl.load(cyc_ptr + t * c_stride_t + offs, mask=mask, other=0.0).to(tl.float32)
+            c = tl.load(cyc_ptr + t * c_stride_t + offs, mask=mask, other=0.0).to(
+                tl.float32
+            )
             h = c + beta * (h - c)
         h_out = h.to(out_ptr.dtype.element_ty)
         tl.store(out_ptr + t * o_stride_t + offs, h_out, mask=mask)
@@ -605,7 +607,9 @@ def _enter_region_fused_kernel(
         for start in range(0, D, BLOCK_D):
             offs = start + tl.arange(0, BLOCK_D)
             mask = offs < D
-            h_f = tl.load(out_ptr + t * o_stride_t + offs, mask=mask, other=0.0).to(tl.float32)
+            h_f = tl.load(out_ptr + t * o_stride_t + offs, mask=mask, other=0.0).to(
+                tl.float32
+            )
             tl.store(
                 norm_out_ptr + t * no_stride_t + offs,
                 (h_f * inv_rms).to(norm_out_ptr.dtype.element_ty),
@@ -651,93 +655,3 @@ def enter_region_fused(
         BLOCK_D=1024,
     )
     return out, cyc_out, norm_out
-
-
-# ---------------------------------------------------------------------------
-# 5. Zero-overhead-when-disabled CUDA-event per-module step profiler
-# ---------------------------------------------------------------------------
-
-
-class GlmLoopStepProfiler:
-    """Per-module CUDA-event timing collector for eager GLM-5.4 steps.
-
-    Active only when ``VLLM_ILU_GLM_LOOP_PROFILE=1`` and never records during
-    CUDA-graph capture. Logs a rank-0 breakdown every ``report_every`` steps.
-    """
-
-    def __init__(self, *, report_every: int = 8) -> None:
-        self.report_every = max(1, report_every)
-        self._events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] = []
-        self._totals: dict[str, dict[str, float]] = defaultdict(
-            lambda: defaultdict(float)
-        )
-        self._counts: dict[str, int] = defaultdict(int)
-        self._active_bucket: str | None = None
-        self._wall_t0: float = 0.0
-
-    def begin_step(self, num_tokens: int) -> bool:
-        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
-            self._active_bucket = None
-            return False
-        self._events.clear()
-        self._active_bucket = f"prefill(T={num_tokens})" if num_tokens > 256 else f"decode(T={num_tokens})"
-        self._wall_t0 = time.perf_counter()
-        return True
-
-    def start(self) -> torch.cuda.Event | None:
-        if self._active_bucket is None:
-            return None
-        ev = torch.cuda.Event(enable_timing=True)
-        ev.record()
-        return ev
-
-    def stop(self, name: str, start_ev: torch.cuda.Event | None) -> None:
-        if start_ev is None or self._active_bucket is None:
-            return
-        end_ev = torch.cuda.Event(enable_timing=True)
-        end_ev.record()
-        self._events.append((name, start_ev, end_ev))
-
-    def end_step(self) -> None:
-        bucket = self._active_bucket
-        if bucket is None:
-            return
-        self._active_bucket = None
-        if not self._events:
-            return
-        torch.cuda.synchronize()
-        wall_ms = (time.perf_counter() - self._wall_t0) * 1000.0
-        totals = self._totals[bucket]
-        step_sum = 0.0
-        for name, s, e in self._events:
-            ms = s.elapsed_time(e)
-            totals[name] += ms
-            step_sum += ms
-        totals["__step_total__"] += step_sum
-        totals["__wall_total__"] += wall_ms
-        self._counts[bucket] += 1
-        cnt = self._counts[bucket]
-        if cnt == 1 or cnt % self.report_every == 0:
-            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                total_avg = totals["__step_total__"] / cnt
-                wall_avg = totals["__wall_total__"] / cnt
-                items = [
-                    (k, v / cnt)
-                    for k, v in totals.items()
-                    if not k.startswith("__")
-                ]
-                items.sort(key=lambda kv: -kv[1])
-                parts = [
-                    f"{k}={avg_ms:.2f}ms({(avg_ms / total_avg * 100.0) if total_avg > 0 else 0.0:.1f}%)"
-                    for k, avg_ms in items
-                ]
-                logger.info(
-                    "[GLM_LOOP_PROFILE] %s steps=%d wall=%.2fms gpu=%.2fms | %s",
-                    bucket,
-                    cnt,
-                    wall_avg,
-                    total_avg,
-                    " ".join(parts),
-                )
-        self._events.clear()
-

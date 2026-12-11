@@ -45,7 +45,9 @@ def test_ensure_driver_free_vram_policy(monkeypatch):
     calls = []
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(1))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (100 * 1024 * 1024, 1 << 34))
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda dev: (100 * 1024 * 1024, 1 << 34)
+    )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev: 1024 * 1024 * 1024)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev: 256 * 1024 * 1024)
 
@@ -85,9 +87,7 @@ def test_can_use_fused_dual_ixattn_toggle_and_contract(monkeypatch):
 
 
 def test_attend_ixattn_dual_delegates_to_ixformer_with_chunking(monkeypatch):
-    from ixformer.inference.functions.ops.attn.flash_mla_sparse.common import (
-        ixattn_sparse,
-    )
+    import ixformer.inference.functions as ixf_ops
 
     class _FakeCudaTensor(torch.Tensor):
         @property
@@ -100,16 +100,18 @@ def test_attend_ixattn_dual_delegates_to_ixformer_with_chunking(monkeypatch):
 
     calls = []
 
-    def fake_fwd(op, q, kv, indices, scale, **kw):
+    def fake_fwd(q, kv, indices, scale, **kw):
         calls.append(
             (
-                op,
+                kw.get("backend"),
                 tuple(q.shape),
                 tuple(kv.shape),
                 tuple(indices.shape),
                 tuple(kw["extra_kv"].shape),
                 tuple(kw["extra_indices"].shape),
-                kw["extra_topk_length"].tolist() if kw["extra_topk_length"] is not None else None,
+                kw["extra_topk_length"].tolist()
+                if kw["extra_topk_length"] is not None
+                else None,
             )
         )
         out = kw["output"]
@@ -118,7 +120,7 @@ def test_attend_ixattn_dual_delegates_to_ixformer_with_chunking(monkeypatch):
             return out, torch.zeros((q.shape[1], q.shape[0]), dtype=torch.float32)
         return out
 
-    monkeypatch.setattr(ixattn_sparse, "flash_mla_sparse_fwd_ixattn", fake_fwd)
+    monkeypatch.setattr(ixf_ops, "flash_mla_sparse_fwd", fake_fwd)
     monkeypatch.setenv("VLLM_ILU_IXATTN_MAX_Q_CHUNK", "2")
 
     q = torch.zeros((5, 16, 576), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
@@ -134,21 +136,119 @@ def test_attend_ixattn_dual_delegates_to_ixformer_with_chunking(monkeypatch):
     )
     assert out.shape == (5, 16, 512)
     assert lse.shape == (16, 5)
+    assert all(c[0] == "ixattn" for c in calls)
     assert [c[1][0] for c in calls] == [2, 2, 1]
     assert [c[6] for c in calls] == [[1, 2], [3, 4], [5]]
 
 
 def test_has_per_channel_fp8_weight(monkeypatch):
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+        IluFp8BlockScaledMMKernel,
+    )
+
+    valid_qm = SimpleNamespace(
+        block_quant=True,
+        int8_scheme=None,
+        fp8_linear=SimpleNamespace(kernel=object.__new__(IluFp8BlockScaledMMKernel)),
+    )
     proj_1d = SimpleNamespace(
+        quant_method=valid_qm,
         weight=torch.zeros((64, 128), dtype=torch.float8_e4m3fn),
         weight_scale_inv=torch.ones((64,), dtype=torch.float32),
     )
     proj_2d = SimpleNamespace(
+        quant_method=valid_qm,
         weight=torch.zeros((128, 128), dtype=torch.float8_e4m3fn),
         weight_scale_inv=torch.ones((1, 1), dtype=torch.float32),
+    )
+    proj_no_qm = SimpleNamespace(
+        weight=torch.zeros((64, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.ones((64,), dtype=torch.float32),
+    )
+    proj_int8_scheme = SimpleNamespace(
+        quant_method=SimpleNamespace(block_quant=False, int8_scheme=object()),
+        weight=torch.zeros((64, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.ones((64,), dtype=torch.float32),
     )
     monkeypatch.setenv("VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", "0")
     assert _has_per_channel_fp8_weight(proj_1d) is True
     assert _has_per_channel_fp8_weight(proj_2d) is False
+    assert _has_per_channel_fp8_weight(proj_no_qm) is False
+    assert _has_per_channel_fp8_weight(proj_int8_scheme) is False
     monkeypatch.setenv("VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", "1")
     assert _has_per_channel_fp8_weight(proj_1d) is False
+
+
+def test_dequantize_kv_b_block_fp8_non_multiple_of_128_and_e8m0():
+    # n=192 with block_size=(128, 128): rows 0..127 use scale[0], rows 128..191 use scale[1].
+    w = torch.ones((192, 256), dtype=torch.float8_e4m3fn)
+    s = torch.tensor([[2.0, 4.0], [8.0, 16.0]], dtype=torch.float32)
+    dq = glm_attn._dequantize_kv_b_block_fp8(w, s, block_size=(128, 128))
+    assert torch.equal(dq[:128, :128], torch.full((128, 128), 2.0))
+    assert torch.equal(dq[:128, 128:], torch.full((128, 128), 4.0))
+    assert torch.equal(dq[128:, :128], torch.full((64, 128), 8.0))
+    assert torch.equal(dq[128:, 128:], torch.full((64, 128), 16.0))
+
+    # E8M0 scale decode parity (exponents 128 -> 2.0, 129 -> 4.0, 130 -> 8.0, 131 -> 16.0)
+    s_e8m0 = torch.tensor([[128, 129], [130, 131]], dtype=torch.uint8).view(
+        torch.float8_e8m0fnu
+    )
+    dq_e8m0 = glm_attn._dequantize_kv_b_block_fp8(w, s_e8m0, block_size=(128, 128))
+    assert torch.equal(dq_e8m0, dq)
+
+
+def test_prepare_absorbed_weights_rejects_int8_kv_b_proj():
+    attn = object.__new__(glm_attn.GlmLoopAttention)
+    attn.heads = 2
+    attn.nope = 128
+    attn.value = 128
+    attn.kv_rank = 512
+    attn.indexer = None
+    attn.kv_b_proj = SimpleNamespace(weight=torch.zeros((512, 512), dtype=torch.int8))
+    with pytest.raises(NotImplementedError, match="non-floating-point"):
+        attn.prepare_absorbed_weights()
+
+
+def test_glm_loop_config_strict_validator_rejects_invalid():
+    from huggingface_hub.errors import StrictDataclassClassValidationError
+
+    from vllm_iluvatar.models.glm_loop.config import GlmLoopConfig
+
+    GlmLoopConfig()
+    with pytest.raises(StrictDataclassClassValidationError, match="loop_swa_window"):
+        GlmLoopConfig(text_config={"loop_swa_window": 0})
+
+
+def test_mtp_load_weights_preserves_separate_embed_tokens_regardless_of_shard_order(
+    monkeypatch,
+):
+    from vllm_iluvatar.models.glm_loop import mtp as glm_mtp
+
+    seen = {}
+
+    def fake_load_decoder_weights(module, weights, num_experts):
+        for name, tensor in weights:
+            seen[name] = tensor
+        return set(seen)
+
+    monkeypatch.setattr(glm_mtp, "load_decoder_weights", fake_load_decoder_weights)
+    m = object.__new__(glm_mtp.GlmLoopMTPModel)
+    m.model = SimpleNamespace(layers={"78": object()})
+    m.config = SimpleNamespace(n_routed_experts=16)
+
+    sep_emb = torch.full((4, 8), 9.0)
+    base_emb = torch.full((4, 8), 1.0)
+    # Even when base model.embed_tokens.weight arrives AFTER separate MTP embed_tokens,
+    # separate MTP embed_tokens must NOT be overwritten.
+    m.load_weights(
+        [
+            ("model.layers.78.embed_tokens.weight", sep_emb),
+            ("model.embed_tokens.weight", base_emb),
+        ]
+    )
+    assert seen["model.embed_tokens.weight"] is sep_emb
+
+    seen.clear()
+    # When no separate MTP embed_tokens exists, falls back to base model.embed_tokens.weight.
+    m.load_weights([("model.embed_tokens.weight", base_emb)])
+    assert seen["model.embed_tokens.weight"] is base_emb

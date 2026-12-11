@@ -529,6 +529,14 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_DECODE_MOE_MODE1: bool = True
     VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN: bool = True
     VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND: bool = True
+    # GLM-Loop & spec-decode fusion knobs.
+    VLLM_ILU_GLM_LOOP_FUSED_SWA: bool = True
+    VLLM_ILU_FUSE_INDEXER_WK_WP: bool = True
+    VLLM_ILU_GLM_LOOP_1K_PREPARE: bool = True
+    VLLM_ILU_GLM_DSA_FUSED_KV_UP: bool = True
+    VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8: bool = True
+    VLLM_ILU_GLM_FUSED_INPUT_LN_FP8: bool = True
+    VLLM_ILU_GLM_FUSED_POST_LN_PACK: bool = True
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
@@ -1227,6 +1235,20 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND": _bool_reader(
         "VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND", "1"
+    ),
+    # GLM-Loop & spec-decode fusion knobs.
+    "VLLM_ILU_GLM_LOOP_FUSED_SWA": _bool_reader("VLLM_ILU_GLM_LOOP_FUSED_SWA", "1"),
+    "VLLM_ILU_FUSE_INDEXER_WK_WP": _bool_reader("VLLM_ILU_FUSE_INDEXER_WK_WP", "1"),
+    "VLLM_ILU_GLM_LOOP_1K_PREPARE": _bool_reader("VLLM_ILU_GLM_LOOP_1K_PREPARE", "1"),
+    "VLLM_ILU_GLM_DSA_FUSED_KV_UP": _bool_reader("VLLM_ILU_GLM_DSA_FUSED_KV_UP", "1"),
+    "VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_INPUT_LN_FP8": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_INPUT_LN_FP8", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_POST_LN_PACK": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_POST_LN_PACK", "1"
     ),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(

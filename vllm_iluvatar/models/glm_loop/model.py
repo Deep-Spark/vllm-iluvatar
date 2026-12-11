@@ -4,11 +4,11 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-
 import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe.layer import (
     FusedMoEFactory,
@@ -30,8 +30,13 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    register_activation_prequant,
+    register_moe_post_ln_pack,
     row_parallel_fp8_block_scaled_fp32,
+    unregister_activation_prequant,
+    unregister_moe_post_ln_pack,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     set_max_num_seqs_from_config,
@@ -47,6 +52,20 @@ from .attention import (
 )
 from .kernels import GlmLoopStepProfiler, enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
+
+logger = init_logger(__name__)
+
+
+def _has_per_channel_fp8_weight(proj) -> bool:
+    if ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE:
+        return False
+    w = getattr(proj, "weight", None)
+    if w is None or w.dtype != torch.float8_e4m3fn:
+        return False
+    s = getattr(proj, "weight_scale_inv", None)
+    if s is None:
+        s = getattr(proj, "weight_scale", None)
+    return s is not None and s.dim() == 1 and int(s.shape[0]) == int(w.shape[0])
 
 
 class GlmLoopMLP(nn.Module):
@@ -80,6 +99,36 @@ class GlmLoopMLP(nn.Module):
     def forward(self, hidden):
         gate_up = unquantized_linear(self.gate_up_proj, hidden)
         fp32_red = hidden.is_cuda and ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+        if (
+            hidden.is_cuda
+            and not fp32_red
+            and ilu_envs.VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8
+            and is_ivcore30()
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and (gate_up.shape[1] % 16) == 0
+            and (gate_up.shape[1] // 2) <= 16384
+            and _has_per_channel_fp8_weight(self.down_proj)
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            logger.info_once(
+                "GlmLoopMLP: using fused activation_dynamic_scaled_fp8(swiglu) + down_proj prequant"
+            )
+            tokens = gate_up.shape[0]
+            inter = gate_up.shape[1] // 2
+            q_act, s_act = ixf_ops.activation_dynamic_scaled_fp8(
+                gate_up, act_type="swiglu"
+            )
+            act_key = gate_up.view(-1)[: tokens * inter].view(tokens, inter)
+            register_activation_prequant(act_key, q_act, s_act)
+            try:
+                return unquantized_linear(self.down_proj, act_key)
+            finally:
+                unregister_activation_prequant(act_key)
+
         if hidden.device.type == "cpu":
             gate, up = gate_up.chunk(2, dim=-1)
             activated = F.silu(gate) * up
@@ -217,26 +266,148 @@ class GlmLoopDecoderLayer(nn.Module):
             )
         )
 
-    def forward(self, hidden, residual, step):
+    def forward(self, hidden, residual, step, extra_add=None):
         prof = step.profiler
         ev = prof.start() if prof is not None else None
-        if residual is None:
-            residual = hidden
-            hidden = self.input_layernorm(hidden)
+        h_fp8_registered = False
+        h_prequant_refs = None
+        if (
+            hidden.is_cuda
+            and ilu_envs.VLLM_ILU_GLM_FUSED_INPUT_LN_FP8
+            and is_ivcore30()
+            and hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and hidden.shape[0] > 0
+            and hidden.is_contiguous()
+            and (hidden.shape[1] % 8) == 0
+            and (
+                residual is None
+                or (
+                    residual.is_contiguous()
+                    and residual.dtype == torch.bfloat16
+                    and residual.shape == hidden.shape
+                )
+            )
+            and (
+                extra_add is None
+                or (
+                    extra_add.is_contiguous()
+                    and extra_add.dtype == torch.bfloat16
+                    and extra_add.shape == hidden.shape
+                )
+            )
+            and _has_per_channel_fp8_weight(self.self_attn.fused_qkv_a_proj)
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            logger.info_once(
+                "GlmLoopDecoderLayer: using fused_add_rms_norm_fp8_quant (extra_add=%s)",
+                extra_add is not None,
+            )
+
+            if residual is None:
+                if extra_add is not None:
+                    hidden = hidden + extra_add
+                    extra_add = None
+                residual = hidden
+                norm_out = torch.empty_like(hidden)
+                hidden, _, h_fp8, h_scale = ixf_ops.fused_add_rms_norm_fp8_quant(
+                    hidden,
+                    self.input_layernorm.weight.data,
+                    float(self.input_layernorm.variance_epsilon),
+                    residual=None,
+                    extra_add=None,
+                    norm_out=norm_out,
+                )
+            else:
+                hidden, residual, h_fp8, h_scale = ixf_ops.fused_add_rms_norm_fp8_quant(
+                    hidden,
+                    self.input_layernorm.weight.data,
+                    float(self.input_layernorm.variance_epsilon),
+                    residual=residual,
+                    extra_add=extra_add,
+                    norm_out=hidden,
+                )
+            register_activation_prequant(hidden, h_fp8, h_scale)
+            h_fp8_registered = True
+            h_prequant_refs = (hidden, h_fp8, h_scale)
         else:
-            hidden, residual = self.input_layernorm(hidden, residual)
+            if extra_add is not None:
+                hidden = hidden + extra_add
+            if residual is None:
+                residual = hidden
+                hidden = self.input_layernorm(hidden)
+            else:
+                hidden, residual = self.input_layernorm(hidden, residual)
         if prof is not None:
             prof.stop("norms_and_gates", ev)
 
-        hidden = self.self_attn(hidden, step)
+        try:
+            hidden = self.self_attn(hidden, step)
+        finally:
+            if h_fp8_registered:
+                unregister_activation_prequant(h_prequant_refs[0])
+                del h_prequant_refs
 
         ev2 = prof.start() if prof is not None else None
-        hidden, residual = self.post_attention_layernorm(hidden, residual)
+        moe_pack_registered = False
+        moe_pack_refs = None
+        if (
+            self.is_moe
+            and hidden.is_cuda
+            and residual is not None
+            and hidden.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and 1 <= hidden.shape[0] <= 64
+            and hidden.is_contiguous()
+            and residual.is_contiguous()
+            and residual.shape == hidden.shape
+            and (hidden.shape[1] % 16) == 0
+            and is_ivcore30()
+            and ilu_envs.VLLM_ILU_GLM_FUSED_POST_LN_PACK
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            if hasattr(ixf_ops, "moe_ep_pack_fp8_meta_only") and hasattr(
+                ixf_ops, "fused_add_rms_norm_fp8_quant"
+            ):
+
+                top_k = int(getattr(self.mlp, "top_k", 8))
+                h_dim = int(hidden.shape[1])
+                pack_row_bytes = ((h_dim + 16 + 8 * top_k + 63) // 64) * 64
+                pack_local = torch.empty(
+                    (int(hidden.shape[0]), pack_row_bytes),
+                    dtype=torch.int8,
+                    device=hidden.device,
+                )
+                hidden, residual, q_sh, s_sh = ixf_ops.fused_add_rms_norm_fp8_quant(
+                    hidden,
+                    self.post_attention_layernorm.weight.data,
+                    float(self.post_attention_layernorm.variance_epsilon),
+                    residual=residual,
+                    extra_add=None,
+                    norm_out=hidden,
+                    pack_out=pack_local,
+                )
+                register_moe_post_ln_pack(hidden, pack_local, q_sh, s_sh)
+                moe_pack_registered = True
+                moe_pack_refs = (hidden, pack_local, q_sh, s_sh)
+                logger.info_once(
+                    "GlmLoopDecoderLayer: fused post_attention_layernorm + FP8 pack_local + shared_prequant active"
+                )
+        if not moe_pack_registered:
+            hidden, residual = self.post_attention_layernorm(hidden, residual)
         if prof is not None:
             prof.stop("norms_and_gates", ev2)
 
         ev3 = prof.start() if prof is not None else None
-        hidden = self.mlp(hidden)
+        try:
+            hidden = self.mlp(hidden)
+        finally:
+            if moe_pack_registered:
+                unregister_moe_post_ln_pack(moe_pack_refs[0])
+                del moe_pack_refs
         if prof is not None:
             prof.stop("moe_total" if self.is_moe else "mlp_dense", ev3)
         return hidden, residual
@@ -394,8 +565,13 @@ class GlmLoopModel(nn.Module):
             prof.stop("embed_and_rope", ev_emb)
 
         state = GlmLoopRegionState()
+        pending_extra = None
+        num_slots = len(self.layers)
         for slot, layer in enumerate(self.layers):
             if (region := self.layout.region_boundary_index(slot)) is not None:
+                if pending_extra is not None:
+                    hidden = hidden + pending_extra
+                    pending_extra = None
                 ev_r = prof.start() if prof is not None else None
                 gate = (
                     self.loop_damp_gates[region]
@@ -406,7 +582,29 @@ class GlmLoopModel(nn.Module):
                 residual = None
                 if prof is not None:
                     prof.stop("norms_and_gates", ev_r)
-            hidden, residual = layer(hidden, residual, step)
+            defer_shared = (
+                layer.is_moe
+                and hidden.is_cuda
+                and hidden.dtype == torch.bfloat16
+                and (slot + 1) < num_slots
+                and self.layout.region_boundary_index(slot + 1) is None
+            )
+            moe_runner = getattr(layer.mlp, "experts", None) if defer_shared else None
+            can_defer = moe_runner is not None and hasattr(
+                moe_runner, "begin_deferred_shared_add"
+            )
+            if can_defer:
+                moe_runner.begin_deferred_shared_add()
+            try:
+                hidden, residual = layer(hidden, residual, step, extra_add=pending_extra)
+            finally:
+                pending_extra = (
+                    moe_runner.end_deferred_shared_add() if can_defer else None
+                )
+
+        if pending_extra is not None:
+            hidden = hidden + pending_extra
+            pending_extra = None
 
         ev_end = prof.start() if prof is not None else None
         if self.layout.first_coda_slot == self.layout.effective_layers:
@@ -551,6 +749,10 @@ def set_glm_loop_moe_layers(model, layers):
     unique = dict.fromkeys(
         layer.mlp for layer in layers if isinstance(layer.mlp, GlmLoopMoE)
     )
+    for mlp in unique:
+        routed = getattr(mlp.experts, "routed_experts", None)
+        if routed is not None:
+            routed._ilu_v41_skip_sort_supported = True
     model._set_moe_parameters(model.config, [mlp.experts for mlp in unique])
 
 

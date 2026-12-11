@@ -36,9 +36,12 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    lookup_activation_prequant,
     register_activation_prequant,
+    register_activation_prequant_nt_v2,
     row_parallel_fp8_block_scaled_fp32,
     unregister_activation_prequant,
+    unregister_activation_prequant_nt_v2,
 )
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import IluSparseAttnIndexer
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
@@ -112,8 +115,22 @@ class GlmLoopRMSNorm(RMSNorm):
         if residual is None:
             import ixformer.inference.functions as ixf_ops
 
+            if x.is_contiguous():
+                return ixf_ops.rms_norm(
+                    x,
+                    self.weight.data,
+                    float(self.variance_epsilon),
+                )
+            if x.ndim == 2 and x.stride(-1) == 1:
+                out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+                return ixf_ops.rms_norm(
+                    x,
+                    self.weight.data,
+                    float(self.variance_epsilon),
+                    output=out,
+                )
             return ixf_ops.rms_norm(
-                x if x.is_contiguous() else x.contiguous(),
+                x.contiguous(),
                 self.weight.data,
                 float(self.variance_epsilon),
             )
@@ -211,6 +228,79 @@ def _attend_torch(q, kv, indices, lengths, scale, value_width):
 
 _IXATTN_MIN_DRIVER_FREE_BYTES = 512 * 1024 * 1024
 _IXATTN_MAX_GRID_Q = 65535
+_IXATTN_EXTRA_POOL_OK: bool | None = None
+
+
+def _ixattn_extra_pool_supported() -> bool:
+    """True when ``ixformer`` exposes dual-KV-pool ``extra_kv`` via ``ixattn``."""
+    global _IXATTN_EXTRA_POOL_OK
+    if _IXATTN_EXTRA_POOL_OK is None:
+        try:
+            import inspect
+
+            from ixformer.inference.functions.ops.attn.flash_mla_sparse.common.ixattn_sparse import (
+                flash_mla_sparse_fwd_ixattn,
+            )
+            from ixformer.inference.ixattn_backend import (
+                ixattn_sparse_extra_pool_available,
+            )
+
+            _IXATTN_EXTRA_POOL_OK = (
+                bool(ixattn_sparse_extra_pool_available())
+                and "extra_kv"
+                in inspect.signature(flash_mla_sparse_fwd_ixattn).parameters
+            )
+        except Exception:
+            _IXATTN_EXTRA_POOL_OK = False
+    return _IXATTN_EXTRA_POOL_OK
+
+
+def _can_use_fused_dual_ixattn(
+    q: torch.Tensor,
+    kv_a: torch.Tensor,
+    kv_b: torch.Tensor,
+    scale: float,
+    *,
+    q_scale: torch.Tensor | None = None,
+    kv_scale_a: torch.Tensor | None = None,
+    kv_scale_b: torch.Tensor | None = None,
+) -> bool:
+    """True when both banks can run in one fused ``ixformer`` dual-KV-pool pass."""
+    if not ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_SWA or not _ixattn_extra_pool_supported():
+        return False
+    if not (q.is_cuda and kv_a.is_cuda and kv_b.is_cuda):
+        return False
+    if q.ndim != 3 or kv_a.ndim != 2 or kv_b.ndim != 2:
+        return False
+    _, h_q, row = q.shape
+    if (
+        h_q not in (16, 32, 64)
+        or row not in (576, _GLM_DSA_FP8_ROW_BYTES)
+        or kv_a.shape[0] < 1
+        or kv_b.shape[0] < 1
+        or kv_a.shape[1] != row
+        or kv_b.shape[1] != row
+    ):
+        return False
+    fixed_scale = 1.0 / 16.0
+    if abs(float(scale) - fixed_scale) > 1e-6 * fixed_scale:
+        return False
+    if row == 576:
+        return (
+            q.dtype == torch.bfloat16
+            and kv_a.dtype == torch.bfloat16
+            and kv_b.dtype == torch.bfloat16
+            and q_scale is None
+            and kv_scale_a is None
+            and kv_scale_b is None
+        )
+    return (
+        q.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and kv_a.dtype == q.dtype
+        and kv_b.dtype == q.dtype
+        and q_scale is not None
+        and kv_scale_a is not None
+    )
 
 
 def ensure_driver_free_vram(
@@ -219,7 +309,14 @@ def ensure_driver_free_vram(
     *,
     min_cached_unused_bytes: int = 256 * 1024 * 1024,
 ) -> None:
-    """Release unused PyTorch cached segments when raw driver VRAM is tight."""
+    """Release unused PyTorch cached segments when raw driver VRAM is tight.
+
+    CoreX UMD allocates per-CTA local/spill memory for kernels with non-zero
+    local memory directly from driver VRAM (outside PyTorch caching allocator).
+    If PyTorch caches multi-GB prefill segments leaving raw driver free VRAM
+    below the kernel's slab size, ixLaunchKernel silently drops the launch
+    without reporting an error.
+    """
     if torch.cuda.is_current_stream_capturing():
         return
     free_b, _ = torch.cuda.mem_get_info(device)
@@ -234,16 +331,20 @@ def ensure_driver_free_vram(
 _ensure_driver_free_vram = ensure_driver_free_vram
 
 
-def _attend_ixattn(
-    q,
-    kv_rows,
-    indices,
-    lengths,
-    scale,
+def _run_ixattn_sparse(
+    q: torch.Tensor,
+    kv_rows: torch.Tensor,
+    indices: torch.Tensor,
+    lengths: torch.Tensor | None,
+    scale: float,
     *,
-    return_lse,
-    q_scale=None,
-    kv_scale=None,
+    return_lse: bool,
+    q_scale: torch.Tensor | None = None,
+    kv_scale: torch.Tensor | None = None,
+    extra_kv_rows: torch.Tensor | None = None,
+    extra_indices: torch.Tensor | None = None,
+    extra_lengths: torch.Tensor | None = None,
+    extra_kv_scale: torch.Tensor | None = None,
 ):
     from ixformer.inference.functions.ops.attn.flash_mla_sparse.common.ixattn_sparse import (
         flash_mla_sparse_fwd_ixattn,
@@ -251,6 +352,7 @@ def _attend_ixattn(
 
     s_q = q.shape[0]
     kv_3d = kv_rows.unsqueeze(1)
+    extra_kv_3d = extra_kv_rows.unsqueeze(1) if extra_kv_rows is not None else None
     if q.is_cuda and s_q >= 2048:
         ensure_driver_free_vram(q.device, _IXATTN_MIN_DRIVER_FREE_BYTES)
 
@@ -259,6 +361,16 @@ def _attend_ixattn(
         min(max_q_chunk, _IXATTN_MAX_GRID_Q)
         if max_q_chunk > 0
         else _IXATTN_MAX_GRID_Q
+    )
+    extra_kwargs = (
+        {
+            "extra_kv": extra_kv_3d,
+            "extra_indices": extra_indices,
+            "extra_topk_length": extra_lengths,
+            "extra_kv_scale": extra_kv_scale,
+        }
+        if extra_kv_3d is not None
+        else {}
     )
     if not (q.is_cuda and s_q > chunk):
         return flash_mla_sparse_fwd_ixattn(
@@ -272,8 +384,11 @@ def _attend_ixattn(
             topk_length=lengths,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            **extra_kwargs,
         )
 
+    # Chunk along query rows (bit-exact, row-independent) so sparseMla's
+    # CoreX UMD per-CTA local-memory slab stays <= 32 MiB instead of 128+ MiB.
     is_fp8 = (
         q.dtype in (torch.uint8, torch.float8_e4m3fn)
         or q.shape[-1] == _GLM_DSA_FP8_ROW_BYTES
@@ -283,6 +398,18 @@ def _attend_ixattn(
     lse_chunks = [] if return_lse else None
     for start in range(0, s_q, chunk):
         end = min(start + chunk, s_q)
+        chunk_extra = (
+            {
+                "extra_kv": extra_kv_3d,
+                "extra_indices": extra_indices[start:end],
+                "extra_topk_length": (
+                    extra_lengths[start:end] if extra_lengths is not None else None
+                ),
+                "extra_kv_scale": extra_kv_scale,
+            }
+            if extra_kv_3d is not None
+            else {}
+        )
         ret = flash_mla_sparse_fwd_ixattn(
             "glm_loop",
             q[start:end],
@@ -295,12 +422,68 @@ def _attend_ixattn(
             output=out[start:end],
             q_scale=q_scale[start:end] if q_scale is not None else None,
             kv_scale=kv_scale,
+            **chunk_extra,
         )
         if return_lse:
             lse_chunks.append(ret[1])
     if return_lse:
         return out, torch.cat(lse_chunks, dim=1)
     return out
+
+
+def _attend_ixattn(
+    q,
+    kv_rows,
+    indices,
+    lengths,
+    scale,
+    *,
+    return_lse,
+    q_scale=None,
+    kv_scale=None,
+):
+    return _run_ixattn_sparse(
+        q,
+        kv_rows,
+        indices,
+        lengths,
+        scale,
+        return_lse=return_lse,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+    )
+
+
+def _attend_ixattn_dual(
+    q: torch.Tensor,
+    kv_rows_a: torch.Tensor,
+    indices_a: torch.Tensor,
+    lengths_a: torch.Tensor | None,
+    kv_rows_b: torch.Tensor,
+    indices_b: torch.Tensor,
+    lengths_b: torch.Tensor | None,
+    scale: float,
+    *,
+    return_lse: bool = False,
+    q_scale: torch.Tensor | None = None,
+    kv_scale_a: torch.Tensor | None = None,
+    kv_scale_b: torch.Tensor | None = None,
+):
+    """Fused dual-KV-pool sparse MLA via ``ixformer`` ``flash_mla_sparse_fwd_ixattn``."""
+    return _run_ixattn_sparse(
+        q,
+        kv_rows_a,
+        indices_a,
+        lengths_a,
+        scale,
+        return_lse=return_lse,
+        q_scale=q_scale,
+        kv_scale=kv_scale_a,
+        extra_kv_rows=kv_rows_b,
+        extra_indices=indices_b,
+        extra_lengths=lengths_b,
+        extra_kv_scale=kv_scale_b,
+    )
 
 
 def merge_banks(out_a, lse_a, out_b, lse_b):
@@ -364,12 +547,19 @@ class GlmLoopIndexerCache(IluGlmMoeDsaIndexerCache):
         # stride(0) directly and never calls flat_kv_row_view, so it requires
         # zero BLNHC row-stride alignment padding.
         align = None if self.dtype == torch.uint8 else self.head_dim * self.dtype.itemsize
+        use_swa_cache = bool(
+            getattr(vllm_config.model_config.hf_text_config, "loop_kv_cache_swa", False)
+        )
+        dcp_sharded = (
+            vllm_config.parallel_config.decode_context_parallel_size > 1
+            or use_swa_cache
+        )
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
-            dcp_sharded=True,
+            dcp_sharded=dcp_sharded,
             block_stride_alignment=align,
         )
 
@@ -451,6 +641,7 @@ class GlmLoopIndexer(nn.Module):
         self._k_norm_b_fp32: torch.Tensor | None = None
         self._k_norm_w_bf16: torch.Tensor | None = None
         self._k_norm_b_bf16: torch.Tensor | None = None
+        self._wk_wp_weight: torch.Tensor | None = None
 
     def prepare_indexer_weights(self) -> None:
         """Permute [0:64] <-> [64:128] once at load time to unlock tail-RoPE FP8 kernels.
@@ -484,6 +675,46 @@ class GlmLoopIndexer(nn.Module):
         self._k_norm_b_fp32 = self.k_norm.bias.detach().float().contiguous()
         self._k_norm_w_bf16 = self.k_norm.weight.detach().to(torch.bfloat16).contiguous()
         self._k_norm_b_bf16 = self.k_norm.bias.detach().to(torch.bfloat16).contiguous()
+
+        # Fuse wk (128) + weights_proj (64) into one BF16 [192, K] GEMM so
+        # ixmm gemm_f16 (PR #311) computes both in a single call (~11.7us)
+        # without re-quantizing hidden for FP8 wk. Skip in native 2D block-FP8
+        # accuracy verifier mode.
+        self._wk_wp_weight = None
+        if (
+            ilu_envs.VLLM_ILU_FUSE_INDEXER_WK_WP
+            and not ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE
+            and getattr(self.wk, "bias", None) is None
+            and getattr(self.weights_proj, "bias", None) is None
+            and self.weights_proj.weight.dtype == torch.bfloat16
+            and self.weights_proj.weight.is_cuda
+        ):
+            wk_w = self.wk.weight.data
+            wk_bf16 = None
+            if wk_w.dtype == torch.bfloat16:
+                wk_bf16 = wk_w
+            elif wk_w.dtype == _FP8_DTYPE:
+                wk_s = getattr(self.wk, "weight_scale_inv", None)
+                if wk_s is None:
+                    wk_s = getattr(self.wk, "weight_scale", None)
+                if (
+                    wk_s is not None
+                    and wk_s.dim() == 1
+                    and int(wk_s.shape[0]) == int(wk_w.shape[0])
+                ):
+                    wk_bf16 = (wk_w.float() * wk_s.data.float().unsqueeze(1)).to(
+                        torch.bfloat16
+                    )
+            if (
+                wk_bf16 is not None
+                and int(wk_bf16.shape[0]) == self.width
+                and int(self.weights_proj.weight.shape[0]) == self.heads
+                and int(wk_bf16.shape[1]) == int(self.weights_proj.weight.shape[1])
+            ):
+                self._wk_wp_weight = torch.cat(
+                    (wk_bf16, self.weights_proj.weight.data), dim=0
+                ).contiguous()
+
         self._tail_rope_swapped = True
 
     def _forward_cuda_fp8(
@@ -498,8 +729,16 @@ class GlmLoopIndexer(nn.Module):
             self.prepare_indexer_weights()
 
         q = unquantized_linear(self.wq_b, qr).view(-1, self.heads, self.width)
-        k = unquantized_linear(self.wk, hidden)
-        weights_raw = ixf_ops.linear(hidden, self.weights_proj.weight)
+        if (
+            self._wk_wp_weight is not None
+            and hidden.is_cuda
+            and hidden.dtype == torch.bfloat16
+        ):
+            wk_wp = ixf_ops.linear(hidden, self._wk_wp_weight)
+            k, weights_raw = wk_wp.split((self.width, self.heads), dim=-1)
+        else:
+            k = unquantized_linear(self.wk, hidden)
+            weights_raw = ixf_ops.linear(hidden, self.weights_proj.weight)
 
         cos_sin = step.cos_sin_fp32 if step.cos_sin_fp32 is not None else step.cos_sin
         token_pos = step.token_pos
@@ -758,6 +997,37 @@ def _global_indices(
     )
 
 
+_GLM_DSA_PREPARE_STRIDED_OK: bool | None = None
+
+
+def _glm_dsa_prepare_supports_strided() -> bool:
+    global _GLM_DSA_PREPARE_STRIDED_OK
+    if _GLM_DSA_PREPARE_STRIDED_OK is not None:
+        return _GLM_DSA_PREPARE_STRIDED_OK
+    try:
+        import ixformer.inference.functions as ixf_ops
+
+        dev = torch.device("meta")
+        q_nope = torch.empty((1, 16, 512), dtype=torch.bfloat16, device=dev)
+        q_pe = torch.empty((1, 16, 64), dtype=torch.bfloat16, device=dev)
+        k_pe = torch.empty((1, 64), dtype=torch.bfloat16, device=dev)
+        raw_c = torch.empty((1, 512), dtype=torch.bfloat16, device=dev)
+        rms_w = torch.empty((512,), dtype=torch.bfloat16, device=dev)
+        # Strided BLNHC view: [2 blocks, 2 layers, 64, 640][:, 0]
+        kv_strided = torch.empty((2, 2, 64, 640), dtype=torch.uint8, device=dev)[:, 0]
+        slots = torch.empty((1,), dtype=torch.int64, device=dev)
+        pos = torch.empty((1,), dtype=torch.int64, device=dev)
+        cos_sin = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
+        k_scale = torch.empty((1,), dtype=torch.float32, device=dev)
+        ixf_ops.glm_dsa_prepare(
+            q_nope, q_pe, k_pe, raw_c, rms_w, kv_strided, slots, pos, cos_sin, k_scale, eps=1e-5
+        )
+        _GLM_DSA_PREPARE_STRIDED_OK = True
+    except Exception:
+        _GLM_DSA_PREPARE_STRIDED_OK = False
+    return _GLM_DSA_PREPARE_STRIDED_OK
+
+
 def _pack_fp8_query(q_nope: torch.Tensor, q_pe: torch.Tensor):
     import ixformer.inference.functions as ixf_ops
 
@@ -943,11 +1213,25 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
             k_pe_act = pe[:tokens]
             raw_c_act = raw_or_norm_c[:tokens]
 
-            # 1-kernel path when KV cache block dim is contiguous (e.g. non-BLNHC).
-            if self.kv_cache.is_contiguous() and tokens <= 65535:
+            # 1-kernel path for contiguous (LBNHC) and strided (BLNHC) kv_cache.
+            kv_1k_ok = (
+                tokens <= 65535
+                and ilu_envs.VLLM_ILU_GLM_LOOP_1K_PREPARE
+                and self.kv_cache.ndim == 3
+                and self.kv_cache.stride(2) == 1
+                and self.kv_cache.stride(1) == _GLM_DSA_FP8_ROW_BYTES
+                and self.kv_cache.stride(0) >= 64 * _GLM_DSA_FP8_ROW_BYTES
+                and self.kv_cache.stride(0) % 2 == 0
+                and (
+                    self.kv_cache.is_contiguous()
+                    or _glm_dsa_prepare_supports_strided()
+                )
+            )
+            if kv_1k_ok:
                 k_pe_2d = k_pe_act.squeeze(1) if k_pe_act.ndim == 3 else k_pe_act
                 if not q_nope_act.is_contiguous():
                     q_nope_act = q_nope_act.contiguous()
+                logger.info_once("GLM-Loop decode 1-kernel glm_dsa_prepare path active")
                 q_packed_loc, q_scale_loc = ixf_ops.glm_dsa_prepare(
                     q_nope_act,
                     q_pe_act,
@@ -1480,16 +1764,94 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
         kv_scale_a = source._k_scale if self.use_fp8_kv else None
         kv_scale_b = self._k_scale if self.use_fp8_kv else None
 
-        # --- Bank A: Prefix Bank (reuses Cycle 0 KV cache, possibly DCP-sharded) ---
+        # --- Fast path (dcp_size == 1): single fused dual-KV-pool pass via ixattn ---
+        if dcp_size == 1:
+            if tokens == 0:
+                return q_nope.new_zeros((total_tokens, h_local, self.rank))
+            q_loc, qs_loc = self._prepare_local_query(
+                q_nope[:tokens], q_pe_rot, q_packed_loc, q_scale_loc
+            )
+            kv_b, stride_b = flat_kv_row_view(self.kv_cache, md.block_size)
+            if _can_use_fused_dual_ixattn(
+                q_loc,
+                kv_a,
+                kv_b,
+                self.scale,
+                q_scale=qs_loc,
+                kv_scale_a=kv_scale_a,
+                kv_scale_b=kv_scale_b,
+            ):
+                ev_fused = prof.start() if prof is not None else None
+                indices_a, lengths_a = source._prefix_indices(
+                    source_md, tokens, step, stride_a
+                )
+                indices_b, lengths_b = self._window_indices(md, tokens, step, stride_b)
+                logger.info_once("GLM-Loop later-cycle fused dual-bank SWA active (ixattn extra_kv)")
+                out = _attend_ixattn_dual(
+                    q_loc,
+                    kv_a,
+                    indices_a,
+                    lengths_a,
+                    kv_b,
+                    indices_b,
+                    lengths_b,
+                    self.scale,
+                    q_scale=qs_loc,
+                    kv_scale_a=kv_scale_a,
+                    kv_scale_b=kv_scale_b,
+                )
+                if prof is not None:
+                    prof.stop("attn_sparse_mla_fused", ev_fused)
+                return _pad_output(out[:, :h_local], total_tokens)
+
+            ev_a = prof.start() if prof is not None else None
+            indices_a, lengths_a = source._prefix_indices(source_md, tokens, step, stride_a)
+            out_prefix, lse_prefix = _attend_ixattn(
+                q_loc,
+                kv_a,
+                indices_a,
+                lengths_a,
+                self.scale,
+                return_lse=True,
+                q_scale=qs_loc,
+                kv_scale=kv_scale_a,
+            )
+            out_prefix, lse_prefix = neutralize_empty_rows(
+                out_prefix[:, :h_local], lse_prefix[:h_local], lengths_a
+            )
+            if prof is not None:
+                prof.stop("attn_sparse_mla_prefix", ev_a)
+
+            ev_b = prof.start() if prof is not None else None
+            indices_b, lengths_b = self._window_indices(md, tokens, step, stride_b)
+            out_b, lse_b = _attend_ixattn(
+                q_loc,
+                kv_b,
+                indices_b,
+                lengths_b,
+                self.scale,
+                return_lse=True,
+                q_scale=qs_loc,
+                kv_scale=kv_scale_b,
+            )
+            out_b, lse_b = neutralize_empty_rows(
+                out_b[:, :h_local], lse_b[:h_local], lengths_b
+            )
+            out = merge_banks(out_prefix, lse_prefix, out_b, lse_b)
+            if prof is not None:
+                prof.stop("attn_sparse_mla_window", ev_b)
+            return _pad_output(out, total_tokens)
+
+        # --- Bank A: Prefix Bank (reuses Cycle 0 KV cache, DCP-sharded) ---
         ev_a = prof.start() if prof is not None else None
-        if dcp_size > 1 and pcp_size > 1:
+        if pcp_size > 1:
             q_loc, qs_loc = self._prepare_local_query(
                 q_nope[:tokens], q_pe_rot, q_packed_loc, q_scale_loc
             )
             out_prefix, lse_prefix = self._attend_prefix_pcp_dcp(
                 q_loc, qs_loc, h_local, tokens, source_md, kv_a, stride_a, kv_scale_a, step, return_lse=True
             )
-        elif dcp_size > 1:
+        else:
             q_in, q_scale, h_valid, q_loc, qs_loc = self._gather_dcp_heads_query(
                 q_nope[:tokens], q_pe_rot, dcp_size, q_packed_loc, q_scale_loc
             )
@@ -1517,24 +1879,6 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
                 q_loc, qs_loc = self._prepare_local_query(
                     q_nope[:tokens], q_pe_rot, None, None
                 )
-        else:
-            q_loc, qs_loc = self._prepare_local_query(
-                q_nope[:tokens], q_pe_rot, q_packed_loc, q_scale_loc
-            )
-            indices_a, lengths_a = source._prefix_indices(source_md, tokens, step, stride_a)
-            out_prefix, lse_prefix = _attend_ixattn(
-                q_loc,
-                kv_a,
-                indices_a,
-                lengths_a,
-                self.scale,
-                return_lse=True,
-                q_scale=qs_loc,
-                kv_scale=kv_scale_a,
-            )
-            out_prefix, lse_prefix = neutralize_empty_rows(
-                out_prefix[:, :h_local], lse_prefix[:h_local], lengths_a
-            )
         if prof is not None:
             prof.stop("attn_sparse_mla_prefix", ev_a)
 
@@ -1620,6 +1964,8 @@ class GlmLoopAttention(nn.Module):
         )
         self._fp8_qa_prequant_ok: bool | None = None
         self._fp8_h_prequant_ok: bool | None = None
+        self.skip_topk: bool = False
+        self.topk_indices_buffer = buffer
 
         if source is not None:
             self.fused_qkv_a_proj = source.fused_qkv_a_proj
@@ -1722,6 +2068,11 @@ class GlmLoopAttention(nn.Module):
                 proj.register_buffer("W_UK_S", w_uk_s, persistent=False)
                 proj.register_buffer("W_UV_FP8", w_uv, persistent=False)
                 proj.register_buffer("W_UV_S", w_uv_s, persistent=False)
+                logger.info_once(
+                    "GLM-Loop DSA absorbed up-proj: fp8 (W_UK %s, W_UV %s)",
+                    tuple(w_uk.shape),
+                    tuple(w_uv.shape),
+                )
             else:
                 if scale_t.dim() == 2:
                     if getattr(proj, "_ilu_block_scale_kn_transposed", False):
@@ -1786,11 +2137,32 @@ class GlmLoopAttention(nn.Module):
         )
         self._fp8_h_prequant_ok = is_ivcore30() and fq_fp8 and wk_fp8
 
+    @staticmethod
+    def _can_use_fused_kv_up(x: torch.Tensor, w: torch.Tensor) -> bool:
+        return (
+            ilu_envs.VLLM_ILU_GLM_DSA_FUSED_KV_UP
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and 1 <= x.shape[0] <= 48
+            and x.stride(2) == 1
+            and (x.stride(0) & 7) == 0
+            and (x.stride(1) & 7) == 0
+            and (x.shape[2] & 63) == 0
+            and x.shape[2] <= 512
+            and (w.shape[1] & 15) == 0
+            and is_ivcore30()
+        )
+
     def _k_up_proj(self, q_nope: torch.Tensor) -> torch.Tensor:
         proj = self.kv_b_proj
         if hasattr(proj, "W_UK_FP8"):
             import ixformer.inference.functions as ixf_ops
 
+            if self._can_use_fused_kv_up(q_nope, proj.W_UK_FP8) and hasattr(
+                ixf_ops, "hy4_kv_up_gate"
+            ):
+                logger.info_once("GLM-Loop DSA fused hy4_kv_up_gate active (T<=48)")
+                return ixf_ops.hy4_kv_up_gate(q_nope, proj.W_UK_FP8, proj.W_UK_S)
             a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, self.heads)
             return ixf_ops.fp8_per_channel_einsum(a, proj.W_UK_FP8, a_s, proj.W_UK_S)
         # Write directly into token-major contiguous layout (zero copy downstream).
@@ -1803,6 +2175,11 @@ class GlmLoopAttention(nn.Module):
         if hasattr(proj, "W_UV_FP8"):
             import ixformer.inference.functions as ixf_ops
 
+            if self._can_use_fused_kv_up(latent, proj.W_UV_FP8) and hasattr(
+                ixf_ops, "hy4_kv_up_gate"
+            ):
+                logger.info_once("GLM-Loop DSA fused hy4_kv_up_gate V_UP active (T<=48)")
+                return ixf_ops.hy4_kv_up_gate(latent, proj.W_UV_FP8, proj.W_UV_S)
             a, a_s = ixf_ops.fp8_grouped_per_token_quant(latent, self.heads)
             return ixf_ops.fp8_per_channel_einsum(a, proj.W_UV_FP8, a_s, proj.W_UV_S)
         # Write directly into token-major contiguous [T, H, V] (zero copy for o_proj!).
@@ -1820,6 +2197,7 @@ class GlmLoopAttention(nn.Module):
         ev_qkv = prof.start() if prof is not None else None
         h_registered = False
         qr_key = None
+        qr_nt_v2_key = None
         try:
             if (
                 use_cuda
@@ -1827,6 +2205,7 @@ class GlmLoopAttention(nn.Module):
                 and tokens >= _PREQUANT_MIN_M
                 and hidden.is_contiguous()
                 and hidden.dtype == torch.bfloat16
+                and lookup_activation_prequant(hidden) is None
             ):
                 import ixformer.inference.functions as ixf_ops
 
@@ -1840,7 +2219,7 @@ class GlmLoopAttention(nn.Module):
             if (
                 use_cuda
                 and self._fp8_qa_prequant_ok
-                and tokens >= _PREQUANT_MIN_M
+                and tokens >= 1
                 and qr_raw.dtype == torch.bfloat16
                 and qr_raw.stride(-1) == 1
             ):
@@ -1856,6 +2235,26 @@ class GlmLoopAttention(nn.Module):
                 qr_in = qr_key
             else:
                 qr_in = self.q_a_layernorm(qr_raw)
+                if (
+                    use_cuda
+                    and self.indexer is not None
+                    and not self.skip_topk
+                    and self._fp8_qa_prequant_ok
+                    and 1 <= tokens < _PREQUANT_MIN_M
+                    and qr_in.is_contiguous()
+                    and qr_in.dtype == torch.bfloat16
+                    and (self.q_rank % 64) == 0
+                ):
+                    import ixformer.inference.functions as ixf_ops
+
+                    if hasattr(ixf_ops, "fp8_per_token_dynamic_scaled_nt_v2"):
+                        qr_fp8_v2, qr_s_v2, qr_lm = (
+                            ixf_ops.fp8_per_token_dynamic_scaled_nt_v2(qr_in)
+                        )
+                        register_activation_prequant_nt_v2(
+                            qr_in, qr_fp8_v2, qr_s_v2, qr_lm
+                        )
+                        qr_nt_v2_key = qr_in
 
             q = unquantized_linear(self.q_b_proj, qr_in).view(
                 tokens, self.heads, self.nope + self.rope
@@ -1864,10 +2263,12 @@ class GlmLoopAttention(nn.Module):
             if prof is not None:
                 prof.stop("attn_qkv_proj", ev_qkv)
 
-            if self.indexer is not None:
+            if self.indexer is not None and not self.skip_topk:
                 self.indexer(hidden, qr_in, step)
                 step.indices.pop(id(self.indexer.topk_indices), None)
         finally:
+            if qr_nt_v2_key is not None:
+                unregister_activation_prequant_nt_v2(qr_nt_v2_key)
             if qr_key is not None:
                 unregister_activation_prequant(qr_key)
             if h_registered:

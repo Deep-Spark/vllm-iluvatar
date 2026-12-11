@@ -143,6 +143,9 @@ def pad_online_w4a8_config(config, unpadded, selection):
     )
 
 
+ROUTED_PACKED_TAG = "routed_packed"
+
+
 class MoEComputeBindingMixin:
     """Select a backend, bind the converted weights, run them."""
 
@@ -310,11 +313,14 @@ class MoEComputeBindingMixin:
         if self._compute is None:
             raise RuntimeError(f"{self.compute_source} weights have not been finalized")
         compute_kwargs = {}
-        if isinstance(x, tuple) and (len(x) != 3 or not isinstance(x[0], torch.Tensor)):
-            raise ValueError("Prequantized input must be (tensor, scale, output_dtype)")
+        if isinstance(x, tuple) and (
+            len(x) not in (3, 4) or not isinstance(x[0], torch.Tensor)
+        ):
+            raise ValueError("Prequantized input must be (tensor, scale, output_dtype[, tag])")
         output_dtype = x.dtype if isinstance(x, torch.Tensor) else x[2]
+        routed_packed_tag = x[3] if isinstance(x, tuple) and len(x) == 4 else None
         if isinstance(x, tuple):
-            q, scale, _ = x
+            q, scale = x[0], x[1]
             packed = type(scale) is int
             packed_int8_prefill = (
                 packed
@@ -355,7 +361,11 @@ class MoEComputeBindingMixin:
             else:
                 scale = scale.reshape(-1)
             x = q
-            compute_kwargs["quantized_input"] = (q, scale)
+            compute_kwargs["quantized_input"] = (
+                (q, scale, routed_packed_tag)
+                if routed_packed_tag is not None
+                else (q, scale)
+            )
             compute_kwargs["output"] = torch.empty(
                 (q.shape[0], self._compute.hidden), device=q.device, dtype=output_dtype
             )

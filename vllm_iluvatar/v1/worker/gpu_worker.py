@@ -992,6 +992,45 @@ def _resolve_active_kv_connector(model_runner):
     return get_kv_transfer_group() if has_kv_transfer_group() else None
 
 
+def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
+    """Bind empty metadata on sub-connectors that require it during dummy poll.
+
+    ``IluWorker.execute_dummy_batch`` invokes ``get_transfer_results(set())``
+    without a preceding ``SchedulerOutput``, so ``_connector_metadata`` is
+    ``None``. ``OffloadingConnector.get_finished`` asserts
+    ``isinstance(self._connector_metadata, OffloadingConnectorMetadata)`` even
+    though ``OffloadingConnectorWorker.get_finished`` does not read it.
+    Temporarily bind an empty ``OffloadingConnectorMetadata`` (including inside
+    a ``MultiConnector``) and return the bound connectors so the caller clears
+    them in ``finally``.
+    """
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            OffloadingConnectorMetadata,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
+    except ImportError:
+        return []
+
+    bound: list = []
+
+    def _visit(conn) -> None:
+        if isinstance(conn, OffloadingConnector):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(
+                    OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+                )
+                bound.append(conn)
+            return
+        for child in getattr(conn, "_connectors", ()) or ():
+            _visit(child)
+
+    _visit(kv_connector)
+    return bound
+
+
 def _poll_kv_connector_output_after_dummy(model_runner):
     kv_connector = _resolve_active_kv_connector(model_runner)
     if kv_connector is None:
@@ -999,18 +1038,23 @@ def _poll_kv_connector_output_after_dummy(model_runner):
     import torch
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-    with torch.inference_mode():
-        transfer_results = kv_connector.get_transfer_results(set())
-        invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
-    kv_output = KVConnectorOutput(
-        finished_sending=transfer_results.finished_sending or None,
-        finished_recving=transfer_results.finished_recving or None,
-        failed_recving=transfer_results.failed_recving,
-        invalid_block_ids=invalid_block_ids,
-        kv_connector_stats=kv_connector.get_kv_connector_stats(),
-        kv_cache_events=kv_connector.get_kv_connector_kv_cache_events(),
-        kv_connector_worker_meta=kv_connector.build_connector_worker_meta(),
-    )
+    bound = _bind_empty_dummy_connector_metadata(kv_connector)
+    try:
+        with torch.inference_mode():
+            transfer_results = kv_connector.get_transfer_results(set())
+            invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
+        kv_output = KVConnectorOutput(
+            finished_sending=transfer_results.finished_sending or None,
+            finished_recving=transfer_results.finished_recving or None,
+            failed_recving=transfer_results.failed_recving,
+            invalid_block_ids=invalid_block_ids,
+            kv_connector_stats=kv_connector.get_kv_connector_stats(),
+            kv_cache_events=kv_connector.get_kv_connector_kv_cache_events(),
+            kv_connector_worker_meta=kv_connector.build_connector_worker_meta(),
+        )
+    finally:
+        for conn in bound:
+            conn.clear_connector_metadata()
     return ModelRunnerOutput.with_kv_conn_output_only(kv_output)
 
 

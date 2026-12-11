@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Next-token predictor for GLM-5.4 speculative decoding."""
 
+import copy
+
 import torch
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -14,6 +17,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
 from .attention import (
     GlmLoopAttentionStep,
@@ -32,6 +36,32 @@ from .model import (
     load_decoder_weights,
     set_glm_loop_moe_layers,
 )
+
+
+logger = init_logger(__name__)
+
+
+class _Fp8DraftLMHeadProxy:
+    """Draft-only FP8 per-channel LM head proxy (aligned with GLM-5.2 FP8 MTP)."""
+
+    def __init__(self, head: torch.nn.Module, quant_config) -> None:
+        import ixformer.inference.functions as ixf_ops
+        from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.native_to_fp8 import (
+            IluFp8PerChannelOnlineLinearMethod,
+        )
+
+        self.tp_size = head.tp_size
+        self.shard_indices = head.shard_indices
+        self.output_size_per_partition, self.input_size_per_partition = (
+            head.weight.shape
+        )
+        self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(head.weight.data)
+        self.weight_scale = scale.reshape(-1)
+        self._can_use_gemm = self.tp_size > 1
+        method_config = copy.copy(quant_config)
+        method_config.weight_block_size = None
+        method_config.gemm_format = "TN"
+        self.quant_method = IluFp8PerChannelOnlineLinearMethod(method_config)
 
 
 class GlmLoopMTPHead(nn.Module):
@@ -66,13 +96,57 @@ class GlmLoopMTPLayer(GlmLoopDecoderLayer):
 
     def predict(self, embeddings, previous, positions, step):
         text_positions = positions[0] if positions.ndim == 2 else positions
-        embeddings = embeddings.masked_fill(text_positions.unsqueeze(-1) == 0, 0)
-        hidden = unquantized_linear(
-            self.eh_proj,
-            torch.cat((self.enorm(embeddings), self.hnorm(previous)), dim=-1),
-        )
+        eh_in = None
+        if (
+            embeddings.is_cuda
+            and previous.is_cuda
+            and embeddings.dtype in (torch.bfloat16, torch.float16)
+            and previous.dtype == embeddings.dtype
+            and embeddings.ndim == 2
+            and previous.shape == embeddings.shape
+            and embeddings.shape[0] > 0
+            and (embeddings.shape[1] % 8) == 0
+            and embeddings.is_contiguous()
+            and previous.is_contiguous()
+            and text_positions.dtype in (torch.int32, torch.int64)
+            and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
+            and ilu_envs.VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            if is_ivcore30() and hasattr(ixf_ops, "mtp_enorm_hnorm_cat"):
+                logger.info_once("GlmLoopMTPLayer: using 1-kernel fused mtp_enorm_hnorm_cat")
+                eh_in = ixf_ops.mtp_enorm_hnorm_cat(
+                    embeddings,
+                    previous,
+                    text_positions.contiguous(),
+                    self.enorm.weight.data,
+                    self.hnorm.weight.data,
+                    float(self.enorm.variance_epsilon),
+                )
+        if eh_in is None:
+            embeddings = embeddings.masked_fill(text_positions.unsqueeze(-1) == 0, 0)
+            eh_in = torch.cat((self.enorm(embeddings), self.hnorm(previous)), dim=-1)
+        hidden = unquantized_linear(self.eh_proj, eh_in)
         hidden, residual = self(hidden, None, step)
         return self.shared_head.norm(hidden, residual)[0]
+
+
+class _GlmLoopMTPInnerModel(nn.Module):
+    def set_skip_topk(self, skip: bool) -> None:
+        for layer in self.layers.values():
+            self_attn = getattr(layer, "self_attn", None)
+            if self_attn is not None and hasattr(self_attn, "skip_topk"):
+                self_attn.skip_topk = skip
+
+    def compact_topk_indices(self, slot_ids: torch.Tensor) -> None:
+        num_slots = slot_ids.numel()
+        for layer in self.layers.values():
+            self_attn = getattr(layer, "self_attn", None)
+            if self_attn is not None:
+                buf = getattr(self_attn, "topk_indices_buffer", None)
+                if buf is not None:
+                    buf[:num_slots] = buf[slot_ids]
 
 
 class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
@@ -81,9 +155,10 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         draft = vllm_config.speculative_config.draft_model_config
+        self.quant_config = vllm_config.quant_config
         self.config = config = draft.hf_text_config
         self.physical_layers = GlmLoopLayout.from_config(config).physical_layers
-        self.model = nn.Module()
+        self.model = _GlmLoopMTPInnerModel()
         self.model.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )
@@ -149,15 +224,50 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         return hidden, hidden
 
     def compute_logits(self, hidden_states, spec_step_idx=0):
+        layer = self._layer(spec_step_idx)
+        proxy = getattr(layer, "_fp8_head_proxy", None)
+        if (
+            proxy is not None
+            and hidden_states.is_cuda
+            and self.logits_processor.head_dtype in (None, hidden_states.dtype)
+        ):
+            return _compute_logits(self.logits_processor, proxy, hidden_states)
         return _compute_logits(
             self.logits_processor,
-            self._layer(spec_step_idx).shared_head.head,
+            layer.shared_head.head,
             hidden_states,
         )
 
     def process_weights_after_loading(self):
         for layer in self.model.layers.values():
             layer.self_attn.prepare_absorbed_weights()
+        from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
+            IluFp8Config,
+        )
+
+        if (
+            ilu_envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD
+            and is_ivcore30()
+            and isinstance(self.quant_config, IluFp8Config)
+        ):
+            for layer in self.model.layers.values():
+                head = layer.shared_head.head
+                weight = getattr(head, "weight", None)
+                if (
+                    weight is not None
+                    and weight.is_cuda
+                    and weight.dtype in (torch.bfloat16, torch.float16)
+                    and weight.ndim == 2
+                    and weight.shape[0] % 32 == 0
+                    and weight.shape[1] % 64 == 0
+                ):
+                    layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(
+                        head, self.quant_config
+                    )
+                    logger.info_once(
+                        "GLM-Loop FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
+                        tuple(weight.shape),
+                    )
 
     def load_weights(self, weights):
         def draft_weights():

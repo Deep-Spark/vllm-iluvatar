@@ -514,6 +514,12 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_ALLREDUCE_MHC_POST: bool = True
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
     VLLM_ILU_GLM_LOOP_PROFILE: bool = False
+    # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
+    VLLM_ILU_FP8_BLOCK_SCALED_NATIVE: bool = False
+    VLLM_ILU_FP8_E8M0: bool = False
+    VLLM_ILU_FP8_ACT_UE8M0: bool = False
+    VLLM_ILU_FP8_MOE_NATIVE: bool = False
+    VLLM_ILU_TP16_FP32_REDUCE: bool = False
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
@@ -1182,6 +1188,14 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION", "1"
     ),
     "VLLM_ILU_GLM_LOOP_PROFILE": _bool_reader("VLLM_ILU_GLM_LOOP_PROFILE", "0"),
+    # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
+    "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE": _bool_reader(
+        "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", "0"
+    ),
+    "VLLM_ILU_FP8_E8M0": _bool_reader("VLLM_ILU_FP8_E8M0", "0"),
+    "VLLM_ILU_FP8_ACT_UE8M0": _bool_reader("VLLM_ILU_FP8_ACT_UE8M0", "0"),
+    "VLLM_ILU_FP8_MOE_NATIVE": _bool_reader("VLLM_ILU_FP8_MOE_NATIVE", "0"),
+    "VLLM_ILU_TP16_FP32_REDUCE": _bool_reader("VLLM_ILU_TP16_FP32_REDUCE", "0"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"

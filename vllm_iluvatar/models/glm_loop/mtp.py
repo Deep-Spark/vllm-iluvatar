@@ -13,6 +13,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar import envs as ilu_envs
+
 from .attention import (
     GlmLoopAttentionStep,
     GlmLoopRMSNorm,
@@ -125,11 +127,19 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
             inputs_embeds = self.embed_input_ids(input_ids)
         if hidden_states.is_cuda:
             cos_sin = self.rotary_emb(positions, dtype=hidden_states.dtype)
+            cos_sin_fp32 = (
+                self.rotary_emb(positions, dtype=torch.float32)
+                if ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+                else None
+            )
             token_pos = self.rotary_emb.get_token_pos(
                 hidden_states.shape[0], hidden_states.device
             )
             step = GlmLoopAttentionStep(
-                cos_sin, cos_sin=cos_sin, token_pos=token_pos
+                cos_sin,
+                cos_sin=cos_sin,
+                cos_sin_fp32=cos_sin_fp32,
+                token_pos=token_pos,
             )
         else:
             step = GlmLoopAttentionStep(self.rotary_emb(positions))

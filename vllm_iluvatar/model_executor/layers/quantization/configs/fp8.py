@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
@@ -202,6 +203,12 @@ class IluFp8Config(Fp8Config):
             and self.store_dtype not in ("mxfp4", "w4a8_nn")
             and not self._is_layer_skipped(prefix)
         ):
+            if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE:
+                from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                    IluFp8BlockScaledMoEMethod,
+                )
+
+                return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
             return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 

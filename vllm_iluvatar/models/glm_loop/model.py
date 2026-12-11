@@ -4,6 +4,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -29,6 +30,9 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    row_parallel_fp8_block_scaled_fp32,
+)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     set_max_num_seqs_from_config,
 )
@@ -74,11 +78,20 @@ class GlmLoopMLP(nn.Module):
 
     def forward(self, hidden):
         gate_up = unquantized_linear(self.gate_up_proj, hidden)
+        fp32_red = hidden.is_cuda and ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
         if hidden.device.type == "cpu":
             gate, up = gate_up.chunk(2, dim=-1)
             activated = F.silu(gate) * up
+        elif fp32_red:
+            gate, up = gate_up.chunk(2, dim=-1)
+            activated = (F.silu(gate.float()) * up.float()).to(gate_up.dtype)
         else:
             activated = self.act_fn(gate_up)
+        out = row_parallel_fp8_block_scaled_fp32(
+            self.down_proj, activated, out_dtype=hidden.dtype
+        )
+        if out is not None:
+            return out
         return unquantized_linear(self.down_proj, activated)
 
 
@@ -131,7 +144,8 @@ class GlmLoopMoE(nn.Module):
     def forward(self, hidden):
         if hidden.device.type == "cpu":
             return self._forward_cpu(hidden)
-        return self.experts(hidden_states=hidden, router_logits=hidden)
+        out = self.experts(hidden_states=hidden, router_logits=hidden)
+        return out if out.dtype == hidden.dtype else out.to(hidden.dtype)
 
     def _forward_cpu(self, hidden):
         # The reference CPU path uses the same loaded, unquantized expert weights.
@@ -337,9 +351,18 @@ class GlmLoopModel(nn.Module):
     ) -> GlmLoopAttentionStep:
         if hidden.is_cuda:
             cos_sin = self.rotary_emb(positions, dtype=hidden.dtype)
+            cos_sin_fp32 = (
+                self.rotary_emb(positions, dtype=torch.float32)
+                if ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+                else None
+            )
             token_pos = self.rotary_emb.get_token_pos(hidden.shape[0], hidden.device)
             return GlmLoopAttentionStep(
-                cos_sin, cos_sin=cos_sin, token_pos=token_pos, profiler=prof
+                cos_sin,
+                cos_sin=cos_sin,
+                cos_sin_fp32=cos_sin_fp32,
+                token_pos=token_pos,
+                profiler=prof,
             )
         return GlmLoopAttentionStep(self.rotary_emb(positions), profiler=prof)
 

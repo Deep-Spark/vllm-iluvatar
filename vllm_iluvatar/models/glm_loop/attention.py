@@ -37,6 +37,7 @@ from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
     register_activation_prequant,
+    row_parallel_fp8_block_scaled_fp32,
     unregister_activation_prequant,
 )
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import IluSparseAttnIndexer
@@ -435,7 +436,7 @@ class GlmLoopIndexer(nn.Module):
         k = unquantized_linear(self.wk, hidden)
         weights_raw = ixf_ops.linear(hidden, self.weights_proj.weight)
 
-        cos_sin = step.cos_sin
+        cos_sin = step.cos_sin_fp32 if step.cos_sin_fp32 is not None else step.cos_sin
         token_pos = step.token_pos
         assert cos_sin is not None and token_pos is not None
 
@@ -631,11 +632,13 @@ class GlmLoopAttentionStep:
         rope,
         *,
         cos_sin: torch.Tensor | None = None,
+        cos_sin_fp32: torch.Tensor | None = None,
         token_pos: torch.Tensor | None = None,
         profiler: GlmLoopStepProfiler | None = None,
     ):
         self.rope = rope
         self.cos_sin = cos_sin
+        self.cos_sin_fp32 = cos_sin_fp32
         self.token_pos = token_pos
         self.profiler = profiler
         self.cpu_latents = {}
@@ -913,9 +916,10 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         )
         pe_3d = pe.unsqueeze(1) if pe.ndim == 2 else pe
         if apply_rope:
-            if step.cos_sin is not None:
-                q_pe_rot = triton_glm_mrope(q_pe, step.cos_sin, inplace=False)
-                pe_rot = triton_glm_mrope(pe_3d, step.cos_sin, inplace=False)
+            rope_cs = step.cos_sin_fp32 if step.cos_sin_fp32 is not None else step.cos_sin
+            if rope_cs is not None:
+                q_pe_rot = triton_glm_mrope(q_pe, rope_cs, inplace=False)
+                pe_rot = triton_glm_mrope(pe_3d, rope_cs, inplace=False)
             else:
                 q_pe_rot = apply_glm_mrope(q_pe, step.rope)
                 pe_rot = apply_glm_mrope(pe_3d, step.rope)
@@ -1646,6 +1650,8 @@ class GlmLoopAttention(nn.Module):
                 proj.register_buffer("W_UV_S", w_uv_s, persistent=False)
             else:
                 if scale_t.dim() == 2:
+                    if getattr(proj, "_ilu_block_scale_kn_transposed", False):
+                        scale_t = scale_t.t()
                     wd = _dequantize_kv_b_block_fp8(raw_weight, scale_t).to(
                         torch.bfloat16
                     )
@@ -1685,6 +1691,10 @@ class GlmLoopAttention(nn.Module):
 
     def _check_prequant_caps(self) -> None:
         if self._fp8_qa_prequant_ok is not None:
+            return
+        if ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE:
+            self._fp8_qa_prequant_ok = False
+            self._fp8_h_prequant_ok = False
             return
         qb_fp8 = getattr(getattr(self.q_b_proj, "weight", None), "dtype", None) == _FP8_DTYPE
         wqb_fp8 = (
@@ -1811,9 +1821,12 @@ class GlmLoopAttention(nn.Module):
             prof.stop("attn_k_up_v_up", ev_vup)
 
         ev_o = prof.start() if prof is not None else None
-        out = unquantized_linear(
-            self.o_proj, output.reshape(tokens, self.heads * self.value)
+        o_in = output.reshape(tokens, self.heads * self.value)
+        out = row_parallel_fp8_block_scaled_fp32(
+            self.o_proj, o_in, out_dtype=output.dtype
         )
+        if out is None:
+            out = unquantized_linear(self.o_proj, o_in)
         if prof is not None:
             prof.stop("attn_o_proj", ev_o)
         return out

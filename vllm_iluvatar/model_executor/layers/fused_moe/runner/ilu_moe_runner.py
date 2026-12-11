@@ -47,6 +47,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExpertsOrder,
 )
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
     _gathered_router_padding,
 )
@@ -230,12 +231,17 @@ class IluMoERunner(MoERunner):
                 shared_experts_input
             )
 
+        _fp32_shared_unfused = (
+            ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+            and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
+        )
         can_fused_shared_output = (
             experts_order == SharedExpertsOrder.NO_OVERLAP
             and self.moe_config.in_dtype != torch.float16
             and not self.do_naive_dispatch_combine
             # Routed tokens are gathered across PCP; shared experts stay local.
             and self.moe_config.pcp_size == 1
+            and not _fp32_shared_unfused
         )
         use_mk_internal_shared_experts = (
             experts_order == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
@@ -305,6 +311,7 @@ class IluMoERunner(MoERunner):
                 self.moe_config.in_dtype == torch.float16
                 or self.do_naive_dispatch_combine
                 or self.moe_config.pcp_size > 1
+                or _fp32_shared_unfused
             )
         )
 
@@ -821,7 +828,7 @@ class IluMoERunner(MoERunner):
         shared_output: torch.Tensor | None,
         fused_output: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        assert self.moe_config.in_dtype == fused_output.dtype
+        assert fused_output.dtype in (self.moe_config.in_dtype, torch.float32)
         if shared_output is not None and fused_output.dtype == torch.float16:
             shared_output = shared_output * self.shared_experts_scaling_factor
         if self._is_unquantized_fused_moe_method():

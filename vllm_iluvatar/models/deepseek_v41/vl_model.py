@@ -48,6 +48,9 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from vllm_iluvatar.distributed.kv_transfer import (
+    is_kv_consumer_mm_encoder_on_prefill_only,
+)
 from vllm_iluvatar.models.deepseek_v4.model import _make_fp8_weights_mapper
 from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41ForCausalLM
 
@@ -56,6 +59,41 @@ logger = init_logger(f"vllm.{__name__}")
 # The attribute the text model is registered under, i.e. the prefix the outer
 # mapper puts on every text-checkpoint name.
 _LM_PREFIX = "language_model."
+
+
+def _wrap_cpu_offload_module(module: nn.Module) -> None:
+    """Execute a CPU-resident vision submodule on the input CUDA device on demand.
+
+    Parameters stay in host CPU RAM (0 bytes resident GPU HBM during text
+    decode). Whenever a multimodal request invokes this submodule with CUDA
+    activations, its parameters and buffers are temporarily moved to the active
+    CUDA device for that forward pass and returned to CPU RAM in ``finally``.
+    """
+    orig_forward = module.forward
+
+    def _on_demand_forward(*args, **kwargs):
+        target_device = None
+        for arg in args:
+            if isinstance(arg, torch.Tensor):
+                target_device = arg.device
+                break
+        if target_device is None:
+            for val in kwargs.values():
+                if isinstance(val, torch.Tensor):
+                    target_device = val.device
+                    break
+        if target_device is None or target_device.type == "cpu":
+            return orig_forward(*args, **kwargs)
+
+        with torch.inference_mode(False), torch.no_grad():
+            module.to(device=target_device)
+        try:
+            return orig_forward(*args, **kwargs)
+        finally:
+            with torch.inference_mode(False), torch.no_grad():
+                module.to(device="cpu")
+
+    module.forward = _on_demand_forward  # type: ignore[method-assign]
 
 
 class DeepseekV4VLImagePixelInputs(TensorSchema):
@@ -146,11 +184,19 @@ class IluDeepseekV41VLForCausalLM(
         self.multimodal_config = model_config.multimodal_config
         assert self.multimodal_config is not None
 
+        self._decode_offload_vision = is_kv_consumer_mm_encoder_on_prefill_only(
+            vllm_config
+        )
+
         # The tower is always built; _mark_tower_model stubs it out
         # (StageMissingLayer, weights skipped) when the image limit is 0.
+        # On kv_consumer with mm_encoder_on_prefill_only=true, build the tower
+        # directly on CPU RAM so text decode pays 0 MiB GPU HBM while any
+        # multimodal fallback / replay executes layer-by-layer on demand.
         with (
             self._mark_tower_model(vllm_config, {"image"}),
             self._tower_on_first_pp_stage_only(vllm_config),
+            self._tower_offload_on_kv_consumer(vllm_config),
         ):
             self.use_data_parallel = is_vit_use_data_parallel(config.vision_n_heads)
             self.vision = DeepseekV4ViT(config)
@@ -166,6 +212,16 @@ class IluDeepseekV41VLForCausalLM(
             )
             self.vision.to(dtype=model_config.dtype)
             self.aligner.to(dtype=model_config.dtype)
+
+        if self._decode_offload_vision and not isinstance(
+            self.vision, StageMissingLayer
+        ):
+            self._install_cpu_vision_wrappers()
+            logger.info_once(
+                "ILU: DeepSeek V4.1 Decode vision tower offloaded to CPU RAM "
+                "(mm_encoder_on_prefill_only=True); multimodal fallback streams "
+                "layer-by-layer on demand."
+            )
 
         with self._mark_language_model(vllm_config):
             self.language_model = IluDeepseekV41ForCausalLM(
@@ -205,6 +261,22 @@ class IluDeepseekV41VLForCausalLM(
         with no_init_weights(self, lambda mod: StageMissingLayer("vision_tower", mod)):
             yield
 
+    @contextmanager
+    def _tower_offload_on_kv_consumer(self, vllm_config: VllmConfig) -> Iterator[None]:
+        if not self._decode_offload_vision:
+            yield
+            return
+        with torch.device("cpu"):
+            yield
+
+    def _install_cpu_vision_wrappers(self) -> None:
+        _wrap_cpu_offload_module(self.vision.patch_embed)
+        for block in self.vision.blocks:
+            _wrap_cpu_offload_module(block)
+        _wrap_cpu_offload_module(self.vision.norm)
+        _wrap_cpu_offload_module(self.aligner.w1)
+        _wrap_cpu_offload_module(self.aligner.w2)
+
     # ---- image encoding ---------------------------------------------------
 
     def _encode_image(
@@ -223,10 +295,13 @@ class IluDeepseekV41VLForCausalLM(
         delimiter vectors at IMAGE_START/IMAGE_NEW_LINE/IMAGE_END."""
         types = types.to(image_embeds.device)
         span = image_embeds.new_empty(types.numel(), image_embeds.shape[-1])
+        device = image_embeds.device
         dtype = image_embeds.dtype
-        span[types == IMAGE_START] = self.image_start.to(dtype)
-        span[types == IMAGE_END] = self.image_end.to(dtype)
-        span[types == IMAGE_NEW_LINE] = self.image_newline.to(dtype)
+        span[types == IMAGE_START] = self.image_start.to(device=device, dtype=dtype)
+        span[types == IMAGE_END] = self.image_end.to(device=device, dtype=dtype)
+        span[types == IMAGE_NEW_LINE] = self.image_newline.to(
+            device=device, dtype=dtype
+        )
         span[types == IMAGE] = image_embeds
         return span
 
@@ -289,7 +364,10 @@ class IluDeepseekV41VLForCausalLM(
         image_input = self._parse_and_validate_image_input(**kwargs)
         if image_input is None:
             return []
-        return self._process_image_input(image_input)
+        embeds = self._process_image_input(image_input)
+        if self._decode_offload_vision and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return embeds
 
     def embed_input_ids(
         self,

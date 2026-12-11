@@ -731,17 +731,33 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             raise NotImplementedError(
                 "Iluvatar PCP/DCP requires an uncompressed indexer cache"
             )
+        _model_type = getattr(
+            getattr(self.vllm_config.model_config, "hf_config", None),
+            "model_type",
+            None,
+        )
         self._fused_glm5next_decode_metadata = (
             self.device.type == "cuda"
             and getattr(torch, "corex_arch", None) == "ivcore30"
-            and getattr(
-                getattr(self.vllm_config.model_config, "hf_config", None),
-                "model_type",
-                None,
-            )
-            in ("glm5_next", "glm5_next_text", "glm5next")
-            and self.compress_ratio == 4
             and self.dcp_world_size == 1
+            and self.pcp_world_size == 1
+            and (
+                (
+                    _model_type in ("glm5_next", "glm5_next_text", "glm5next")
+                    and self.compress_ratio == 4
+                )
+                or (
+                    _model_type == "glm_loop"
+                    and self.compress_ratio == 1
+                    and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META
+                )
+            )
+        )
+        self.supports_draft_decode_metadata_update = (
+            self._fused_glm5next_decode_metadata
+            and self.compress_ratio == 1
+            and self.dcp_world_size == 1
+            and self.pcp_world_size == 1
         )
         self.max_decode_context_len = cdiv(
             get_max_decode_context_len(self.vllm_config, self.compress_ratio),
@@ -1676,6 +1692,30 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         return attn_metadata
+
+    def update_draft_decode_metadata(
+        self, metadata: IluDeepseekV32IndexerMetadata
+    ) -> None:
+        dec = metadata.decode
+        if dec is None or metadata.num_decodes <= 0:
+            return
+        num_decodes = metadata.num_decodes
+        assert dec.per_req_decode_lens is not None
+        build_indexer_decode_metadata(
+            metadata.query_start_loc[: num_decodes + 1],
+            metadata.seq_lens[:num_decodes],
+            compress_ratio=self.compress_ratio,
+            flatten_decode_lens=(dec.decode_lens.numel() != num_decodes),
+            cu_seqlens_q=dec.cu_seqlens_q,
+            cu_seqlens_kv=dec.cu_seqlens_kv,
+            per_req_decode_lens=dec.per_req_decode_lens,
+            compressed_seq_lens=dec.seq_lens,
+            decode_lens=dec.decode_lens,
+            cu_seqlen_ks=dec.cu_seqlen_ks,
+            cu_seqlen_ke=dec.cu_seqlen_ke,
+            valid_lens=dec.valid_lens,
+            token_to_req_indices=None,
+        )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

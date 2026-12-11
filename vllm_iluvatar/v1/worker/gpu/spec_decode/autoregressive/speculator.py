@@ -36,7 +36,19 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     update_draft_inputs,
 )
 
+from vllm_iluvatar import envs as ilu_envs
+
 logger = init_logger(__name__)
+
+
+def _use_tp1_full_draft_graph(speculator: Any) -> bool:
+    """True when TP=1 can capture the full draft routine without Option B."""
+    vllm_config = getattr(speculator, "vllm_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    return (
+        getattr(parallel_config, "tensor_parallel_size", None) == 1
+        and ilu_envs.VLLM_ILU_TP1_FULL_DRAFT_GRAPH
+    )
 
 
 def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
@@ -68,10 +80,27 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
 
     @functools.wraps(orig_capture)
     def capture(self):  # type: ignore[no-redef]
+        # Under TP=1, compute_logits performs no ixfd TP all_gather, so the full
+        # _generate_draft / _generate_fused_drafts routine (including sample_draft
+        # + update_draft_inputs) is 100% CUDA-graph-safe with zero eager tail.
+        if _use_tp1_full_draft_graph(self):
+            logger.info_once(
+                "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active (fused_multi_step=%s)",
+                self.use_fused_multi_step_decode,
+            )
+            return orig_capture(self)
+        # Option B runs sample_draft + update_draft_inputs eagerly after each
+        # per-step decode graph replay (_multi_step_decode). Fused multi-step
+        # decode would loop _generate_draft_graph_part inside one graph without
+        # sampling or updating draft_tokens[:, 1:]. Disable it for TP>1 Option B.
+        if self.use_fused_multi_step_decode:
+            logger.info_once(
+                "AutoRegressiveSpeculator: disabling fused multi-step draft decode under TP>1 Option B"
+            )
+            self.use_fused_multi_step_decode = False
         # Shadow the instance attribute so community capture's
         # `decode_fn = ... else self._generate_draft` resolves to the
-        # graph-safe part. Only affects the non-fused branch; the fused
-        # branch uses self._generate_fused_drafts (unaffected).
+        # graph-safe part.
         self.__dict__["_prefill"] = self._prefill_graph_part
         self.__dict__["_generate_draft"] = self._generate_draft_graph_part
         try:
@@ -125,6 +154,8 @@ def make_propose(orig_propose):
 
     @functools.wraps(orig_propose)
     def propose(self, input_batch, *args, **kwargs):
+        if _use_tp1_full_draft_graph(self):
+            return orig_propose(self, input_batch, *args, **kwargs)
         mgr = self.prefill_cudagraph_manager
         if mgr is None or mgr.cudagraph_mode == CUDAGraphMode.NONE:
             return orig_propose(self, input_batch, *args, **kwargs)
@@ -174,6 +205,15 @@ def make_multi_step_decode(
         num_tokens_across_dp,
         seq_lens_cpu_upper_bound,
     ):
+        if _use_tp1_full_draft_graph(self):
+            return orig_msd(
+                self,
+                num_reqs,
+                skip_attn,
+                batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+            )
         mgr = self.decode_cudagraph_manager
         orig_rfg = None if mgr is None else mgr.run_fullgraph
 

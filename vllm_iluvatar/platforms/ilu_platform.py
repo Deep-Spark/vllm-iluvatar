@@ -403,12 +403,13 @@ def _make_iluvatar_platform():
                 decode_query_len = getattr(vllm_config, "uniform_decode_query_len", 1)
                 max_num_seqs = getattr(scheduler_config, "max_num_seqs", 0)
                 max_tokens = getattr(scheduler_config, "max_num_batched_tokens", 0)
-                if decode_query_len > 1 and 1 <= max_num_seqs <= 16:
-                    # Ensure every uniform decode batch size (1..max_num_seqs)
-                    # is captured so 3-req (M=18) does not pad up to 4-req (M=24).
+                if decode_query_len > 1 and max_num_seqs >= 1:
+                    # Ensure uniform decode batch sizes (1..min(max_num_seqs, 16))
+                    # are captured so e.g. MTP=5 1-req (M=6) or 3-req (M=18)
+                    # does not pad up to M=8 or M=24 even when max_num_seqs=64.
                     extra_sizes = [
                         n * decode_query_len
-                        for n in range(1, max_num_seqs + 1)
+                        for n in range(1, min(max_num_seqs, 16) + 1)
                         if n * decode_query_len <= max_tokens
                     ]
                     merged = sorted(

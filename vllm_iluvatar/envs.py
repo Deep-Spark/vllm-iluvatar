@@ -524,6 +524,7 @@ if TYPE_CHECKING:
     VLLM_ILU_IXATTN_MAX_Q_CHUNK: int = 4096
     VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK: bool = False
     VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL: bool = True
+    VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META: bool = True
     # MoE fusion / decode knobs.
     VLLM_ILU_FUSED_ROUTER_GATE_TOPK: bool = True
     VLLM_ILU_GLM_DECODE_MOE_MODE1: bool = True
@@ -537,6 +538,8 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8: bool = True
     VLLM_ILU_GLM_FUSED_INPUT_LN_FP8: bool = True
     VLLM_ILU_GLM_FUSED_POST_LN_PACK: bool = True
+    VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN: bool = True
+    VLLM_ILU_TP1_FULL_DRAFT_GRAPH: bool = True
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
@@ -1223,6 +1226,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL": _bool_reader(
         "VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1"
     ),
+    "VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META": _bool_reader(
+        "VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META", "1"
+    ),
     # MoE fusion / decode knobs.
     "VLLM_ILU_FUSED_ROUTER_GATE_TOPK": _bool_reader(
         "VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1"
@@ -1249,6 +1255,12 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_GLM_FUSED_POST_LN_PACK": _bool_reader(
         "VLLM_ILU_GLM_FUSED_POST_LN_PACK", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN", "1"
+    ),
+    "VLLM_ILU_TP1_FULL_DRAFT_GRAPH": _bool_reader(
+        "VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1"
     ),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(

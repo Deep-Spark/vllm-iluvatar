@@ -335,6 +335,18 @@ class IluFlashMLASparseMetadataBuilder(
                 device=self.device,
             )
 
+        self.supports_draft_decode_metadata_update = (
+            self.compress_ratio == 1
+            and self.dcp_world_size == 1
+            and self.pcp_world_size == 1
+            and not self.is_deepseek_v4
+        )
+
+    def update_draft_decode_metadata(
+        self, _metadata: IluFlashMLASparseMetadata
+    ) -> None:
+        pass
+
     def _build_c128a_metadata(
         self,
         cm: CommonAttentionMetadata,

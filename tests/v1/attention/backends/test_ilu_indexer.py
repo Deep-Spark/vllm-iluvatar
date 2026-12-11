@@ -350,6 +350,9 @@ def test_pcp_single_token_prefill_is_not_a_replicated_decode(monkeypatch):
     builder.req_id_per_token_buffer = torch.empty(16, dtype=torch.int32)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
     monkeypatch.setattr(mod.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    # This case covers PCP decode/prefill classification, not fast-meta rings.
+    # object.__new__ skips __init__, so leave the legacy path enabled here.
+    monkeypatch.setattr(mod.ilu_envs, "VLLM_ILU_V41_INDEXER_FAST_META", False)
     cm = SimpleNamespace(
         num_reqs=1,
         num_actual_tokens=1,

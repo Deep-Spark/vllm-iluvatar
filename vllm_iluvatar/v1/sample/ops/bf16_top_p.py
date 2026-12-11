@@ -80,6 +80,16 @@ def apply_bf16_top_p(
     expanded_idx_mapping: torch.Tensor,
     idx_mapping_np: np.ndarray,
 ) -> torch.Tensor:
+    from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.sampling import (
+        try_bf16_smem_top_p,
+    )
+
+    smem_out = try_bf16_smem_top_p(sampler, logits, expanded_idx_mapping)
+    if smem_out is not None:
+        if not getattr(sampler, "_ilu_bf16_smem_top_p_logged", False):
+            logger.info("Using ivcore11 exact BF16 SMEM value-domain top-p")
+            sampler._ilu_bf16_smem_top_p_logged = True
+        return smem_out
     states = sampler.sampling_states
     processed = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
     sorted_logits = ixfops.sort_bf16_logits_hist(logits)

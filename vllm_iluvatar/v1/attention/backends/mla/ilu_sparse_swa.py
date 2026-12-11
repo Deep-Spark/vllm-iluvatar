@@ -302,7 +302,13 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         )
 
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
-        is_valid_token.copy_(slot_mapping >= 0)
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+            _PREPARED_SWA_BUILDERS,
+        )
+
+        iv11_swa_prepared = id(self) in _PREPARED_SWA_BUILDERS
+        if not iv11_swa_prepared:
+            is_valid_token.copy_(slot_mapping >= 0)
         if replay_start is None:
             replay_start = self.no_replay_start
         elif replay_start.shape[0] < seq_lens.shape[0]:
@@ -311,7 +317,7 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             replay_start = self._replay_start_buffer
 
         decode_swa_indices = self.decode_swa_indices
-        if num_decode_tokens > 0:
+        if num_decode_tokens > 0 and not iv11_swa_prepared:
             self.decode_swa_lens[num_decode_tokens:] = 0
             if not common_attn_metadata.causal:
                 assert self.is_dspark, (

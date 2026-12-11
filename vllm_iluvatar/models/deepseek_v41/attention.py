@@ -1662,10 +1662,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
-        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+        qr_or_qkv, kv_score, indexer_weights = self._run_parallel_input_projections(
             hidden_states
         )
-        qr, kv = self._split_qkv_and_norm(qr_kv)
+        if isinstance(qr_or_qkv, tuple):
+            qr, kv = qr_or_qkv
+        else:
+            qr, kv = self._split_qkv_and_norm(qr_or_qkv)
         attn_out = None
         if not cache_only:
             attn_out = self._attn_out[: hidden_states.shape[0]]
@@ -1790,6 +1793,14 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if self.indexer is not None:
             # ReplicatedLinear returns (output, bias); bias is None.
             indexer_weights, _ = self.indexer.weights_proj(hidden_states)
+
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+            try_query_project_norm,
+        )
+
+        fast_qkv = try_query_project_norm(self, hidden_states)
+        if fast_qkv is not None:
+            return fast_qkv, kv_score, indexer_weights
 
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv, kv_score, indexer_weights
@@ -1958,8 +1969,14 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 row_out=self.main_kv_rows if self.is_kv_sender else None,
             )
 
-        q = self._wq_b_proj(qr)
-        self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+            try_wqb_insert_bf16,
+        )
+
+        q = try_wqb_insert_bf16(self, qr, kv, positions, attn_metadata)
+        if q is None:
+            q = self._wq_b_proj(qr)
+            self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q, index_weights_out = None, None
 

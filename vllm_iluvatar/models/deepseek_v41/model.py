@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from copy import copy
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
@@ -277,13 +278,16 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and parallel_config.expert_placement_strategy == "linear"
                 and not parallel_config.use_ubatching
                 and not parallel_config.enable_eplb
-                and is_target_backbone_moe_layer(prefix, config)
+                and (
+                    is_target_backbone_moe_layer(prefix, config)
+                    or ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK
+                )
                 and self.shared_experts is not None
             ):
-                enable_ixmm_ll_decode(
-                    routed_experts,
-                    decode_graph_token_capacities(vllm_config, tp_size),
-                )
+                _caps = decode_graph_token_capacities(vllm_config, tp_size)
+                if not is_target_backbone_moe_layer(prefix, config):
+                    _caps = tuple(sorted(set(_caps) | {1, 2, 3, 4, 6}))
+                enable_ixmm_ll_decode(routed_experts, _caps)
 
     def _uses_forward_dp_ep(self) -> bool:
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
@@ -341,6 +345,22 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.producer_kv_only = producer_kv_only_layer(vllm_config) == self.layer_id
         tp_size = get_tensor_model_parallel_world_size()
         self._fuse_attn_allreduce_post = _allreduce_mhc_post_supported(config, tp_size)
+        self._iv11_direct_post = None
+        if (
+            self._fuse_attn_allreduce_post
+            and tp_size == 2
+            and self.hidden_size == 5120
+            and 0 <= self.layer_id < 40
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                prepare_direct_wob_post,
+            )
+
+            self._iv11_direct_post = prepare_direct_wob_post(
+                get_tp_group().device_group
+            )
         self.attn = IluDeepseekV41Attention(
             vllm_config,
             prefix=f"{prefix}.attn",
@@ -350,6 +370,8 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             kv_source_override=kv_source_override,
             defer_o_proj_reduce=self._fuse_attn_allreduce_post,
         )
+        if self._iv11_direct_post is not None and not self.producer_kv_only:
+            self.attn.wo_b._iv11_direct_post = (self._iv11_direct_post, self.layer_id)
         self.ffn = (
             PPMissingLayer()
             if self.producer_kv_only
@@ -424,6 +446,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         norm: torch.nn.Module | None = None,
         want_fp8: bool = False,
         want_int8: bool = False,
+        dependency: Any = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -434,6 +457,39 @@ class IluDeepseekV41DecoderLayer(nn.Module):
     ]:
         cached = self._hc_weights(name, hc_fn, x.dtype)
         can_fold = norm is not None and sqrsum is not None and not want_int8
+        if (
+            dependency is not None
+            and can_fold
+            and not want_fp8
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+        ):
+            started = dependency.start(
+                lambda: mhc.hc_pre_mixes(
+                    x,
+                    hc_fn,
+                    hc_scale,
+                    hc_base,
+                    pre_mix_in,
+                    norm_eps=self.rms_norm_eps,
+                    hc_mult=self.hc_mult,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                    hc_eps=self.hc_eps,
+                    post_mult=self.hc_post_alpha,
+                    hc_fn_io=cached,
+                    sqrsum=sqrsum,
+                    layer_norm_weight=norm.weight,
+                    layer_norm_eps=self.rms_norm_eps,
+                    want_fp8=False,
+                ),
+                x,
+                pre_mix_in,
+                sqrsum,
+                norm.weight,
+                self.rms_norm_eps,
+            )
+            if started is not None:
+                post, comb, h, pre = started
+                return post, comb, h, pre, None, None
         post, comb, h, pre, h_fp8, h_scale = mhc.hc_pre_mixes(
             x,
             hc_fn,
@@ -510,6 +566,18 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             else:
                 sqrsum = None
 
+        attn_dep = None
+        if (
+            ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and valid_prefix is None
+            and not getattr(self, "producer_kv_only", False)
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                MhcCollapseBoundary,
+            )
+
+            attn_dep = MhcCollapseBoundary()
+
         attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
             residual,
             "attn",
@@ -520,6 +588,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             sqrsum,
             self.attn_norm,
             want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
+            dependency=attn_dep,
         )
         if getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
@@ -546,22 +615,32 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             return h, residual, attn_post, attn_comb, attn_pre
         # The fused_wqa_wkv fp8 GEMM reads this exact normed ``h``; hand it the
         # per-token quant the pre-norm kernel already produced so it skips its own.
-        if valid_prefix is None:
-            if h_fp8 is not None:
-                register_activation_prequant(h, h_fp8, h_scale)
-            try:
-                h = self.attn(positions, h, None)
-            finally:
+        try:
+            if valid_prefix is None:
+                if self._iv11_direct_post is not None:
+                    self._iv11_direct_post.begin(
+                        self.layer_id, residual, attn_post, attn_comb
+                    )
                 if h_fp8 is not None:
-                    clear_activation_prequant()
-        else:
-            # Padded ranks still participate in MoE collectives, but never issue
-            # attention/cache writes for rows that have no local request.
-            if valid_prefix:
-                h[:valid_prefix].copy_(
-                    self.attn(positions[:valid_prefix], h[:valid_prefix], None)
-                )
-            h[valid_prefix:].zero_()
+                    register_activation_prequant(h, h_fp8, h_scale)
+                try:
+                    h = self.attn(positions, h, None)
+                finally:
+                    if self._iv11_direct_post is not None:
+                        self._iv11_direct_post.enabled_layer = None
+                    if h_fp8 is not None:
+                        clear_activation_prequant()
+            else:
+                # Padded ranks still participate in MoE collectives, but never issue
+                # attention/cache writes for rows that have no local request.
+                if valid_prefix:
+                    h[:valid_prefix].copy_(
+                        self.attn(positions[:valid_prefix], h[:valid_prefix], None)
+                    )
+                h[valid_prefix:].zero_()
+        finally:
+            if attn_dep is not None:
+                attn_dep.join()
         if (
             self._fuse_ffn_post_pre
             and valid_prefix is None
@@ -584,7 +663,14 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
             return self.ffn(hidden, input_ids), residual, post, comb, pre
 
-        if self._fuse_attn_allreduce_post:
+        if (
+            self._iv11_direct_post is not None
+            and self._iv11_direct_post.pending_layer is not None
+        ):
+            residual, attn_sqrsum = self._iv11_direct_post.consume(
+                h, residual, attn_post, attn_comb, self.layer_id
+            )
+        elif self._fuse_attn_allreduce_post:
             residual, attn_sqrsum = mhc.allreduce_hc_post(
                 h,
                 residual,
@@ -600,6 +686,17 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         reuse_ffn_quant = (
             getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
         )
+        ffn_dep = None
+        if (
+            ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and ffn_rows is None
+            and not reuse_ffn_quant
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
+                MhcCollapseBoundary,
+            )
+
+            ffn_dep = MhcCollapseBoundary()
         ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
             residual,
             "ffn",
@@ -610,11 +707,16 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             attn_sqrsum,
             self.ffn_norm,
             want_int8=reuse_ffn_quant,
+            dependency=ffn_dep,
         )
-        if ffn_rows is None:
-            h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
-        else:
-            h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        try:
+            if ffn_rows is None:
+                h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
+            else:
+                h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        finally:
+            if ffn_dep is not None:
+                ffn_dep.join()
         return h, residual, ffn_post, ffn_comb, ffn_pre
 
     def _forward_tail_ffn(self, h, input_ids, rows):
@@ -1349,14 +1451,47 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # hc stream, so folding it is what the next layer would do first.
                 # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                 # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                aux_hidden_states.append(
-                    mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
+                from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+                    try_hc_post_mean,
                 )
+
+                fast_aux = try_hc_post_mean(hidden_states, residual, post_mix, res_mix)
+                aux_hidden_states.append(
+                    fast_aux
+                    if fast_aux is not None
+                    else mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
+                        dim=1
+                    )
+                )
+
+        pp_group = get_pp_group()
+        if pp_group.is_last_rank and self.producer_prefix_state is None:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+                try_mhc_final_collapse,
+            )
+
+            collapsed = try_mhc_final_collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+            )
+            if collapsed is not None:
+                hidden_states = collapsed[0]
+                aux_hidden_states = (
+                    self.collect_remote_aux_hidden_states(intermediate_tensors)
+                    + aux_hidden_states
+                )
+                if aux_hidden_states:
+                    return hidden_states, aux_hidden_states
+                return hidden_states
 
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
-        pp_group = get_pp_group()
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = positions.shape[0]
@@ -1440,13 +1575,47 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         lookback_token_ids: torch.Tensor | None = None,
         raw_input_ids: torch.Tensor | None = None,
     ):
-        return self.model(
+        out = self.model(
             input_ids if input_ids is not None else raw_input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
+        hs = out[0] if isinstance(out, tuple) else out
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2 and isinstance(hs, torch.Tensor):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                run_ingraph_target_lm_head,
+            )
+
+            run_ingraph_target_lm_head(self, hs)
+        return out
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                consume_precomputed_target_local_logits,
+            )
+
+            pre = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=False
+            )
+            if pre is not None:
+                return pre
+        return super().compute_logits(hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                consume_precomputed_target_local_logits,
+            )
+
+            pre = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=True
+            )
+            if pre is not None:
+                return pre
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Keep only the text target weights for migration step one."""

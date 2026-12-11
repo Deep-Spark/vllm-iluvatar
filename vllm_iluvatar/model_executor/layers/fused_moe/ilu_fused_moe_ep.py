@@ -604,11 +604,6 @@ class IluFusedMoEEP:
                 )
         runner.routed_experts._ensure_moe_quant_config_init()
 
-        if runner.gate is not None:
-            router_logits, _ = runner.gate(hidden_states)
-        else:
-            router_logits, _ = self.gate(hidden_states)
-
         ctx = get_forward_context()
         sequence_parallel_ctx = (
             ctx.dp_metadata.sp_local_sizes(moe_config.sp_size)
@@ -616,19 +611,74 @@ class IluFusedMoEEP:
             else nullcontext()
         )
 
+        from vllm_iluvatar import envs as ilu_envs
+
+        pending_shared = None
+        if (
+            ixmm is not None
+            and runner.shared_experts is not None
+            and shared_experts_input is not None
+            and torch.cuda.is_current_stream_capturing()
+            and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+        ):
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.shared_expert import (
+                get_shared_side_stream,
+            )
+
+            s_in = (
+                shared_experts_input
+                if shared_gate_up_input is None
+                else shared_gate_up_input
+            )
+            side = get_shared_side_stream(hidden_states.device)
+            side.wait_stream(torch.cuda.current_stream(hidden_states.device))
+            for tensor in s_in if isinstance(s_in, tuple) else (s_in,):
+                if isinstance(tensor, torch.Tensor):
+                    tensor.record_stream(side)
+            with torch.cuda.stream(side):
+                s_out = runner.shared_experts._layer(s_in)
+            pending_shared = (s_out, side)
+
+        gate_mod = runner.gate if runner.gate is not None else self.gate
+        fused_route = None
+        if ixmm is not None and ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+            from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.router import (
+                try_fused_gate_route,
+            )
+
+            fused_route = try_fused_gate_route(
+                hidden_states,
+                gate_mod,
+                runner.router,
+                ctx,
+                getattr(
+                    runner,
+                    "layer_name",
+                    getattr(
+                        self,
+                        "layer_name",
+                        getattr(runner.routed_experts, "layer_name", ""),
+                    ),
+                ),
+            )
+
         with sequence_parallel_ctx:
-            router_input_ids = self._router_input_ids(runner, input_ids)
-            topk_indices_dtype = (
-                torch.int32
-                if ixmm is not None
-                else moe_kernel.prepare_finalize.topk_indices_dtype()
-            )
-            topk_weights, topk_ids = runner.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=topk_indices_dtype,
-                input_ids=router_input_ids,
-            )
+            if fused_route is not None:
+                topk_weights, topk_ids = fused_route
+            else:
+                router_logits, _ = gate_mod(hidden_states)
+                router_input_ids = self._router_input_ids(runner, input_ids)
+                topk_indices_dtype = (
+                    torch.int32
+                    if ixmm is not None
+                    else moe_kernel.prepare_finalize.topk_indices_dtype()
+                )
+                topk_weights, topk_ids = runner.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=topk_indices_dtype,
+                    input_ids=router_input_ids,
+                )
 
             final_hidden_states = self._forward_dp_ep_flatten(
                 hidden_states=hidden_states,
@@ -640,6 +690,7 @@ class IluFusedMoEEP:
                 enable_fused_ag_ar=enable_fused_ag_ar,
                 moe_kernel=moe_kernel,
                 ixmm=ixmm,
+                pending_shared=pending_shared,
             )
 
         assert runner.routed_output_transform is None, (
@@ -935,11 +986,13 @@ class IluFusedMoEEP:
         enable_fused_ag_ar: bool = True,
         moe_kernel=None,
         ixmm=None,
+        pending_shared=None,
     ) -> torch.Tensor:
         runner = self.experts
         routed_experts = runner.routed_experts
         # scatter
         orig_num_tokens = hidden_states.shape[0]
+        full_topk_ids = topk_ids
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
         tp_chunk_sizes = None
@@ -988,6 +1041,8 @@ class IluFusedMoEEP:
                     tp_chunk_sizes,
                     get_tp_group(),
                     use_fused_ag_ar=use_fused_ag_ar,
+                    full_topk_ids=full_topk_ids,
+                    pending_shared=pending_shared,
                 )
             if (
                 getattr(self, "_ll_shared_dispatch_overlap_enabled", False)

@@ -945,6 +945,10 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                 torch.div(
                     getattr(layer, name), divisor, out=getattr(nvsm_weights, name)
                 )
+    if envs.VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN:
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11 import replica
+
+        replica.refresh()
 
 
 def _layer_compatibility_error(
@@ -1020,6 +1024,14 @@ def maybe_prepare_layer(
     if runtime is None or ixmm_weights is None:
         return None
 
+    from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.w13_v4 import pack_inplace
+
+    pack_inplace(
+        ixmm_weights.w13_weight,
+        ixmm_weights.w13_weight_scale,
+        name=getattr(layer, "layer_name", ""),
+    )
+
     state = IxmmLLLayerState(
         runtime=runtime,
         compute=compute,
@@ -1050,7 +1062,7 @@ def run_routed_experts(
         act_scale,
         state.weights.w2_weight,
         state.weights.w2_weight_scale,
-        buf.natural,
+        buf.hot,
         buf.routes,
         ids,
         topk_weights,
@@ -1111,6 +1123,8 @@ def forward(
     tp_group: Any,
     *,
     use_fused_ag_ar: bool = True,
+    full_topk_ids: torch.Tensor | None = None,
+    pending_shared: tuple[torch.Tensor, torch.cuda.Stream] | None = None,
 ) -> torch.Tensor:
     """Overlap shared-expert compute with IXMM transit, then combine TP outputs."""
     runtime = state.runtime
@@ -1123,10 +1137,38 @@ def forward(
         ids = torch.nn.functional.pad(ids, (0, 0, 0, padding), value=-1)
         weights = torch.nn.functional.pad(weights, (0, 0, 0, padding))
 
-    buffers = runtime.dispatch_send(hidden, ids)
-    shared = shared_layer(shared_input)
-    runtime.dispatch_recv(buffers)
-    routed = run_routed_experts(buffers, state, ids, weights)
+    rep = None
+    if envs.VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN:
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11 import replica
+
+        rep = replica.active_entry(state, ids)
+
+    if rep is not None:
+        arena, entry = rep
+        chunks = (
+            (int(tp_chunk_sizes[0]), int(tp_chunk_sizes[1]))
+            if tp_chunk_sizes is not None and len(tp_chunk_sizes) == 2
+            else None
+        )
+        mapped = arena.plan(entry, ids, full_topk_ids, chunks)
+        arena.start(hidden, mapped)
+        shared = (
+            pending_shared[0]
+            if pending_shared is not None
+            else shared_layer(shared_input)
+        )
+        routed = arena.finish(entry, mapped, weights)
+    else:
+        buffers = runtime.dispatch_send(hidden, ids)
+        shared = (
+            pending_shared[0]
+            if pending_shared is not None
+            else shared_layer(shared_input)
+        )
+        runtime.dispatch_recv(buffers)
+        routed = run_routed_experts(buffers, state, ids, weights)
+    if pending_shared is not None:
+        torch.cuda.current_stream().wait_stream(pending_shared[1])
 
     if (
         tp_chunk_sizes is not None
@@ -1223,3 +1265,7 @@ def prepare_model_decode(model, ep_group, tp_group):
         return
     for name in vote[1]:
         maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)
+    if envs.VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN and len(layers) >= 40:
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11 import replica
+
+        replica.attach(layers, ep_group, get_layer_state)

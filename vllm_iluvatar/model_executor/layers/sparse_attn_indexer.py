@@ -526,6 +526,36 @@ def ilu_sparse_attn_indexer(
             topk_indices_buffer[:num_decode_tokens].fill_(-1)
             return topk_indices_buffer
 
+        from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.attention_indexer import (
+            try_candidate_mqa_split_topk,
+        )
+
+        if (
+            candidate_blocks is not None
+            and not candidate_write
+            and not has_prefill
+            and not decode_metadata.requires_padding
+            and try_candidate_mqa_split_topk(
+                q[:num_decode_tokens],
+                decode_metadata.cu_seqlens_q,
+                decode_metadata.cu_seqlens_kv,
+                kv_cache,
+                kv_scales,
+                decode_metadata.block_table,
+                weights[:num_decode_tokens],
+                decode_metadata.valid_lens,
+                decode_metadata.cu_seqlen_ks,
+                decode_metadata.cu_seqlen_ke,
+                candidate_blocks[:num_decode_tokens],
+                topk_indices_buffer[:num_decode_tokens],
+                max_q_len=decode_metadata.max_q_len,
+                max_kv_len=decode_metadata.max_kv_len,
+                group=candidate_block_size,
+                topk=topk_tokens,
+            )
+        ):
+            return topk_indices_buffer
+
         if (
             candidate_blocks is not None
             and not candidate_write

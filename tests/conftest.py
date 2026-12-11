@@ -73,9 +73,9 @@ def _compiled_cuda_arch() -> str | None:
 COMPILED_CUDA_ARCH = _compiled_cuda_arch()
 
 
-def _corex30_available() -> bool:
+def _detected_ivcore_arch() -> str | None:
     if not _cuda_available():
-        return False
+        return None
     import torch
     from ixformer.cuda import cuda_arch
 
@@ -90,13 +90,19 @@ def _corex30_available() -> bool:
             f"{name} requires {device_arch}; plugin build={COMPILED_CUDA_ARCH}, "
             f"ixformer build={cuda_arch}"
         )
-    return device_arch == "ivcore30"
+    return device_arch
 
 
-COREX30_AVAILABLE = _corex30_available()
+COREX30_AVAILABLE = _detected_ivcore_arch() == "ivcore30"
 requires_corex30 = pytest.mark.skipif(
     not COREX30_AVAILABLE,
     reason="requires a CoreX30 device",
+)
+
+COREX11_AVAILABLE = _detected_ivcore_arch() == "ivcore11"
+requires_corex11 = pytest.mark.skipif(
+    not COREX11_AVAILABLE,
+    reason="requires a CoreX11 (BI-V150S) device",
 )
 
 

@@ -347,6 +347,19 @@ class IluWorker(Worker):
             prepare_model_decode(
                 self.model_runner.get_model(), get_ep_group(), get_tp_group()
             )
+            from vllm_iluvatar import envs as ilu_envs
+
+            if ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK:
+                spec = getattr(self.model_runner, "speculator", None)
+                dmodel = getattr(spec, "model", None) if spec is not None else None
+                if dmodel is not None:
+                    prepare_model_decode(dmodel, get_ep_group(), get_tp_group())
+            if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
+                from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
+                    install_ivcore11_runtime,
+                )
+
+                install_ivcore11_runtime(self.model_runner)
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

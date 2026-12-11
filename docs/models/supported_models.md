@@ -27,3 +27,8 @@
 | 阿里 Qwen | Qwen3.8 | W8A8 |
 | 阶跃 StepFun | Step-3.5 | W4A8 |
 | 阶跃 StepFun | Step-3.7-Flash | W4A8 |
+
+## DeepSeek-V4.1-Flash BI-V150S（ivcore11）配套版本
+
+BI-V150S（CoreX 4.4.4.1，TP2×DP8 / EP16，BS2，DSpark 5 步）的配套算子提交为 `dsv41-kernels` `feat/ivcore11-bs2-kernels`（`9b93ad0`），Routed MoE（W13 V4、SwiGLU quant、combine v1、dispatch v2、fused AG/AR）直接消费未修改的上游 `ixmm origin/master`（`d4fd15e3`）与 `ixformer origin/master`。
+

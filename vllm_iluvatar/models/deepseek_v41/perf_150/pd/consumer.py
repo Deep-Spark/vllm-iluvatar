@@ -69,8 +69,7 @@ class ConsumerPrefixState(PrefixRuntime):
         self._p21_generation = {}
         self._p21_packets = {}
         self._p21_host_inflight = []
-        self._p21_unavailable = set()
-        self._p21_unavailable_order = deque()
+        self._p21_unavailable = {}
         self._p21_next_poll_ts = {}
         self._p21_remote_runs = {}
         self._p21_retired_runs = {}
@@ -198,17 +197,15 @@ class ConsumerPrefixState(PrefixRuntime):
             self._p21_counters[name] = self._p21_counters.get(name, 0) + delta
 
     def _p21_mark_unavailable_locked(self, rid) -> None:
-        if rid in self._p21_unavailable:
+        unavail = self._p21_unavailable
+        if not isinstance(unavail, dict):
+            unavail = self._p21_unavailable = dict.fromkeys(unavail)
+        if rid in unavail:
             return
-        self._p21_unavailable.add(rid)
-        order = getattr(self, "_p21_unavailable_order", None)
-        if order is None:
-            order = self._p21_unavailable_order = deque()
-        order.append(rid)
+        unavail[rid] = None
         cap = int(getattr(self, "_p21_unavailable_max", 4096) or 4096)
-        while cap > 0 and len(self._p21_unavailable) > cap and order:
-            oldest = order.popleft()
-            self._p21_unavailable.discard(oldest)
+        while cap > 0 and len(unavail) > cap:
+            unavail.pop(next(iter(unavail)), None)
 
     def _p21_cleanup_terminal_locked(self, rid) -> bool:
         """Idempotently clear all per-request P21 state for a definitively terminated request."""
@@ -227,7 +224,10 @@ class ConsumerPrefixState(PrefixRuntime):
         if poll_map is not None:
             poll_map.pop(rid, None)
         if rid in self._p21_unavailable:
-            self._p21_unavailable.discard(rid)
+            if isinstance(self._p21_unavailable, dict):
+                self._p21_unavailable.pop(rid, None)
+            else:
+                self._p21_unavailable.discard(rid)
             removed = True
         return removed
 
@@ -317,7 +317,10 @@ class ConsumerPrefixState(PrefixRuntime):
         with self._p21_lock:
             had_state = self._p21_states.pop(rid, None) is not None
             self._p21_packets.pop(rid, None)
-            self._p21_unavailable.discard(rid)
+            if isinstance(self._p21_unavailable, dict):
+                self._p21_unavailable.pop(rid, None)
+            else:
+                self._p21_unavailable.discard(rid)
             poll_map = getattr(self, "_p21_next_poll_ts", None)
             if poll_map is not None and had_state:
                 poll_map.pop(rid, None)
@@ -788,7 +791,7 @@ class ConsumerPrefixState(PrefixRuntime):
         except zmq.ZMQError:
             sock = sockets.pop(key, None)
             if sock is not None:
-                sock.close()
+                sock.close(linger=0)
             self._p21_inc_counter("zmq_errors")
             return "zmq_error"
         except (ValueError, KeyError, TypeError, AttributeError) as error:
@@ -883,7 +886,7 @@ class ConsumerPrefixState(PrefixRuntime):
         finally:
             worker_state["alive"] = False
             for sock in sockets.values():
-                sock.close()
+                sock.close(linger=0)
 
     def _p21_receiver(self):
         import zmq
@@ -900,6 +903,8 @@ class ConsumerPrefixState(PrefixRuntime):
         try:
             while not self._p21_stop.is_set():
                 now = time.monotonic()
+                pending = ()
+                next_wait_s = None
                 if per_endpoint:
                     self._p21_reap_host_inflight()
                     keys = self._p21_collect_active_endpoint_keys()
@@ -969,7 +974,14 @@ class ConsumerPrefixState(PrefixRuntime):
                         self._p21_reap_idle_endpoint_workers()
                     self._p21_save_observability()
                     report_time = time.monotonic()
-                idle_wait_s = 0.100 if per_endpoint else 0.001
+                if per_endpoint:
+                    idle_wait_s = 0.100
+                elif pending:
+                    idle_wait_s = 0.001
+                elif next_wait_s is not None:
+                    idle_wait_s = max(0.001, min(0.100, next_wait_s))
+                else:
+                    idle_wait_s = 0.100
                 self._p21_wake.wait(idle_wait_s)
                 self._p21_wake.clear()
         finally:
@@ -987,9 +999,9 @@ class ConsumerPrefixState(PrefixRuntime):
                 if t is not None and t.is_alive():
                     t.join(timeout=2.0)
             for sock in sockets.values():
-                sock.close()
+                sock.close(linger=0)
             self._p21_reap_host_inflight()
-            context.term()
+            context.destroy(linger=0)
 
     def _p21_record_wait_sample(self, waited_ms: float):
         window_size = int(getattr(self, "_p21_wait_window_size", 4096))

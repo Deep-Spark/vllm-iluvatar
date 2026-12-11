@@ -66,6 +66,9 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import IluDeepseekV4
 
 from ..common.ops.fused_compress_quant_cache import move_rows_to_paged_cache
 from ..common.ops.indexer_k_store import indexer_k_norm_rope_store
+from ..compressor import (
+    IluDeepseekCompressor,
+)
 from ..query_quant import (
     QueryActivation,
     can_fuse_query_quant,
@@ -83,9 +86,6 @@ from .compressed_kv_restore import (
     family_key,
     prefill_validity_family,
     union_validity,
-)
-from .compressor import (
-    IluDeepseekCompressor,
 )
 from .config import (
     compressed_format,
@@ -499,6 +499,12 @@ class IluDeepseekV41Indexer(nn.Module):
                 and 1 <= vllm_config.scheduler_config.max_num_seqs <= 5
                 and vllm_config.speculative_config is not None
                 and vllm_config.speculative_config.num_speculative_tokens == 5
+                and not (
+                    self._indexer_role_backend == "decode_indexer_501"
+                    and candidate_block_buffer is not None
+                    and not candidate_write
+                    and candidate_block_size == 8
+                )
             ),
             max_num_decode_seqs=vllm_config.scheduler_config.max_num_seqs,
         )
@@ -1552,23 +1558,24 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     w8a8_attention_linear,
                 )
 
-                if isinstance(qr, tuple):
-                    x_q, x_s, out_dtype = qr
-                else:
-                    from vllm import _custom_ops as vllm_ops
-
-                    out_dtype = qr.dtype
-                    x_q, x_s, _ = vllm_ops.scaled_int8_quant(
-                        qr.contiguous(), None, None, symmetric=True
-                    )
-                k = x_q.shape[-1]
-                m = x_q.numel() // k if k > 0 else 0
+                src = qr[0] if isinstance(qr, tuple) else qr
+                k = src.shape[-1]
+                m = src.numel() // k if k > 0 else 0
                 n = gemm_info.n
                 if (
                     k == gemm_info.pad_k
                     and n == gemm_info.get_pad_n()
                     and supports_attention_w8a8(n, k, m, "NN")
                 ):
+                    if isinstance(qr, tuple):
+                        x_q, x_s, out_dtype = qr
+                    else:
+                        from vllm import _custom_ops as vllm_ops
+
+                        out_dtype = qr.dtype
+                        x_q, x_s, _ = vllm_ops.scaled_int8_quant(
+                            qr.contiguous(), None, None, symmetric=True
+                        )
                     if _ATTN_ATTEST_DIR is not None:
                         _record_attn_hit(
                             "dsv41_wqb_draft_small_m"

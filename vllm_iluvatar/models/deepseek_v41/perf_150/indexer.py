@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import torch
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
@@ -22,7 +23,6 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 
 from .config import is_producer, resolve_indexer_role_backend
-from .ops.compressed_slot_mapping import get_compressed_slot_mapping
 
 
 class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):

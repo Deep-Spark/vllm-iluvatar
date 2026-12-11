@@ -54,8 +54,11 @@ def _make_stub_config(
             enable_expert_parallel=ep,
             use_ubatching=False,
             enable_eplb=False,
+            all2all_backend=(
+                "deepep_low_latency" if kv_role == "kv_consumer" else None
+            ),
         ),
-        model_config=SimpleNamespace(hf_config=hf_cfg),
+        model_config=SimpleNamespace(hf_config=hf_cfg, enforce_eager=False),
         cache_config=SimpleNamespace(cache_dtype="bfloat16"),
     )
 
@@ -152,7 +155,13 @@ elif mode == "non_150_arch":
 else:
     raise ValueError(mode)
 
-with patch("vllm_iluvatar.ilu_util.arch.is_ivcore11", return_value=arch_val):
+with (
+    patch("vllm_iluvatar.ilu_util.arch.is_ivcore11", return_value=arch_val),
+    patch(
+        "vllm_iluvatar.models.deepseek_v41.perf_150.config.decode_ll_uses_nvsm",
+        return_value=True,
+    ),
+):
     register_compile_factor(cfg)
     selected = should_bind_decode_moe_44(cfg, prefix, cfg.model_config.hf_config)
 
@@ -284,7 +293,13 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         cfg_tp2 = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
         saved_env_vars = dict(envs.environment_variables)
         try:
-            with patch("vllm_iluvatar.ilu_util.arch.is_ivcore11", return_value=True):
+            with (
+                patch("vllm_iluvatar.ilu_util.arch.is_ivcore11", return_value=True),
+                patch(
+                    "vllm_iluvatar.models.deepseek_v41.perf_150.config.decode_ll_uses_nvsm",
+                    return_value=True,
+                ),
+            ):
                 register_compile_factor(cfg_tp2)
                 seen_hashes = set()
                 keys = (

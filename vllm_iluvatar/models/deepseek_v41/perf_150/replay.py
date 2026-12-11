@@ -96,7 +96,9 @@ class DeepseekV41ModelState(DefaultModelState):
         self._replay_start = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
-        self._replay_start_staging = UvaBufferPool(self.max_num_reqs, torch.int32)
+        self._replay_start_staging = UvaBufferPool(
+            self.max_num_reqs, torch.int32, max_concurrency=4
+        )
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None

@@ -29,6 +29,17 @@
 namespace {
 
 constexpr int kWarpSize = 32;
+
+__device__ __forceinline__ unsigned ballot32(bool predicate) {
+#if defined(__IVCORE_ARCH__) && (__IVCORE_ARCH__ == 11 || __IVCORE_ARCH__ == 30)
+    // Each logical 32-lane group needs its own half of the 64-lane vote.
+    const unsigned long long lanes = __ivcorex_vote_ballot(predicate);
+    return static_cast<unsigned>(lanes >> (threadIdx.x & 32));
+#else
+    return __ballot_sync(0xffffffff, predicate);
+#endif
+}
+
 // Empty key in the shared open-addressing table of host rows.
 constexpr int32_t kHashEmpty = -1;
 constexpr int kResidencyCounters = 5;
@@ -594,8 +605,8 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
         int local_hit_off = 0;
         int local_evict_off = 0;
         if (has_valid_chunk) {
-            const unsigned int hit_mask = __ballot_sync(0xFFFFFFFF, is_hit);
-            const unsigned int evict_mask = __ballot_sync(0xFFFFFFFF, is_evictable);
+            const unsigned int hit_mask = ballot32(is_hit);
+            const unsigned int evict_mask = ballot32(is_evictable);
             local_hit_off = __popc(hit_mask & lanes_before);
             local_evict_off = __popc(evict_mask & lanes_before);
             if (lane_id == 0) {
@@ -678,7 +689,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
 
         int local_miss_off = 0;
         if (has_valid_chunk) {
-            const unsigned int miss_mask_bits = __ballot_sync(0xFFFFFFFF, is_miss);
+            const unsigned int miss_mask_bits = ballot32(is_miss);
             local_miss_off = __popc(miss_mask_bits & lanes_before);
             if (lane_id == 0) {
                 s_chunk_off[chunk_idx + 1] = __popc(miss_mask_bits);
@@ -737,7 +748,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
                     attention_block_stride, is_miss, entry_hits, entry_misses);
         }
         if (has_valid_chunk) {
-            const unsigned int done_bits = __ballot_sync(0xFFFFFFFF, resolved);
+            const unsigned int done_bits = ballot32(resolved);
             if (lane_id == 0) {
                 s_done[chunk_idx] = done_bits;
             }

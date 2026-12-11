@@ -191,6 +191,7 @@ class IluMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q = q_proj_layer(q_proj_input)[0]
         if run_indexer:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        if self.is_sparse:
             notify_logical_topk_ready_if_hisparse(self.mla_attn)
         if q_ready is not None:
             q_ready.wait(caller)

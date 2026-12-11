@@ -632,7 +632,7 @@ class IluFusedMoEEP:
             )
             side = get_shared_side_stream(hidden_states.device)
             side.wait_stream(torch.cuda.current_stream(hidden_states.device))
-            for tensor in (s_in if isinstance(s_in, tuple) else (s_in,)):
+            for tensor in s_in if isinstance(s_in, tuple) else (s_in,):
                 if isinstance(tensor, torch.Tensor):
                     tensor.record_stream(side)
             with torch.cuda.stream(side):

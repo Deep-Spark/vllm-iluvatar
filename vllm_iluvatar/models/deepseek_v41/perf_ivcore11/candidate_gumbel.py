@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
-
 from vllm.triton_utils import tl, triton
 
 # Smallest positive value produced by Triton's fp32 `tl.rand`. Used by the
@@ -252,7 +251,11 @@ def gumbel_block_argmax(
 
     seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req, other=0)
     pos = tl.load(pos_ptr + token_idx)
-    keys = block if lane_keys_ptr is None else (block & -64) + tl.load(lane_keys_ptr + (block & 63))
+    keys = (
+        block
+        if lane_keys_ptr is None
+        else (block & -64) + tl.load(lane_keys_ptr + (block & 63))
+    )
     return gumbel_noised_argmax(
         logits,
         keys,

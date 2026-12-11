@@ -52,9 +52,16 @@ def which_layer(name: str) -> int | None:
     return int(m.group(1)) if m and int(m.group(1)) in _SELECTED else None
 
 
-def allocate_weight(layer: Any, group: str, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+def allocate_weight(
+    layer: Any, group: str, shape: tuple[int, ...], dtype: torch.dtype
+) -> torch.Tensor:
     name = getattr(layer, "layer_name", "")
-    if which_layer(name) is None or len(shape) != 3 or shape[0] != 24 or group not in ("w13", "w2"):
+    if (
+        which_layer(name) is None
+        or len(shape) != 3
+        or shape[0] != 24
+        or group not in ("w13", "w2")
+    ):
         return torch.empty(shape, dtype=dtype)
     w = torch.empty((28, *shape[1:]), dtype=dtype)
     setattr(layer, "_iv11_replica_" + group, w)
@@ -65,7 +72,12 @@ def _pack_pair_routes(
     full_ids: torch.Tensor, chunks: tuple[int, int], padded: torch.Tensor
 ) -> torch.Tensor:
     left, right = chunks
-    if left == 6 and right == 6 and full_ids.dtype == torch.int32 and full_ids.is_contiguous():
+    if (
+        left == 6
+        and right == 6
+        and full_ids.dtype == torch.int32
+        and full_ids.is_contiguous()
+    ):
         return full_ids
     padded.fill_(-1)
     if left:
@@ -94,13 +106,17 @@ class ReplicaArena:
         from ixmm.comm._nvshmem_host import nvshmem_host
         from ixmm.comm.groupgemm_combine_token import (
             groupgemm_combine_token_w4i_a8i_bf16 as combine,
+        )
+        from ixmm.comm.groupgemm_combine_token import (
             groupgemm_combine_token_workspace_size as comb_size,
         )
         from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v4 as fc1_v4
 
         iv11 = load_ivcore11_kernels()
         if iv11 is None:
-            raise RuntimeError("EP16 hot-28 replica planner requires dsv41_kernels.ivcore11")
+            raise RuntimeError(
+                "EP16 hot-28 replica planner requires dsv41_kernels.ivcore11"
+            )
         if group.world_size != 16:
             raise RuntimeError(f"ReplicaArena requires EP=16, got {group.world_size}")
 
@@ -128,7 +144,7 @@ class ReplicaArena:
         wo = co + (cs + 4095) // 4096 * 4096
         self.dw = self.base[off : off + ds].view(torch.int8)
         self.cw = self.base[co : co + cs].view(torch.int8)
-        self.mail = self.base[wo : wo + 8192]
+        self.mail = self.base[wo : wo + 8192].view(torch.int32)
         self.mail.zero_()
 
         ptr = nvshmem_host().nvshmem_ptr
@@ -178,7 +194,9 @@ class ReplicaArena:
             owner = logical // 24
             remote = dist.get_global_rank(self.control, owner)
             take = torch.empty(buf.shape[1:], dtype=buf.dtype, device="cpu")
-            pending.append(dist.irecv(take, src=remote, group=self.control, tag=slot + 31))
+            pending.append(
+                dist.irecv(take, src=remote, group=self.control, tag=slot + 31)
+            )
             incoming.append(take)
         for receiver, copies in enumerate(destinations):
             for slot, logical in enumerate(copies):
@@ -187,7 +205,9 @@ class ReplicaArena:
                 give = buf[logical % 24].detach().contiguous().cpu()
                 outgoing.append(give)
                 remote = dist.get_global_rank(self.control, receiver)
-                pending.append(dist.isend(give, dst=remote, group=self.control, tag=slot + 31))
+                pending.append(
+                    dist.isend(give, dst=remote, group=self.control, tag=slot + 31)
+                )
         for work in pending:
             work.wait()
         for slot, value in enumerate(incoming):
@@ -201,27 +221,59 @@ class ReplicaArena:
         chunks: tuple[int, int] | None,
     ) -> torch.Tensor:
         inv = entry[0]
-        pair_mode = bool(self.use_pair_routes and full_ids is not None and chunks is not None)
-        source = _pack_pair_routes(full_ids, chunks, self.padded_routes) if pair_mode else ids
-        self.iv11.replica.replica_choose(
-            source, self.ids, inv, self.peers, self.mail, self.epoch, self.err, self.rank, pair_mode
+        pair_mode = bool(
+            self.use_pair_routes and full_ids is not None and chunks is not None
+        )
+        source = (
+            _pack_pair_routes(full_ids, chunks, self.padded_routes)
+            if pair_mode
+            else ids
+        )
+        self.iv11.ep_comm.replica_choose(
+            source,
+            self.ids,
+            inv,
+            self.peers,
+            self.mail,
+            self.epoch,
+            self.err,
+            self.rank,
+            pair_mode,
         )
         return self.ids
 
     def start(self, hidden: torch.Tensor, ids: torch.Tensor) -> None:
-        self.dispatch.dispatch_low_latency_v2_send_a8i(hidden, self.scale, ids, self.dw, 28)
+        self.dispatch.dispatch_low_latency_v2_send_a8i(
+            hidden, self.scale, ids, self.dw, 28
+        )
 
-    def finish(self, entry: tuple[Any, ...], ids: torch.Tensor, gates: torch.Tensor) -> torch.Tensor:
+    def finish(
+        self, entry: tuple[Any, ...], ids: torch.Tensor, gates: torch.Tensor
+    ) -> torch.Tensor:
         _, w, ws, v, vs = entry
         self.dispatch.dispatch_low_latency_v2_recv_a8i(
-            self.raw, self.ss, self.nat, self.route, self.dw, 6,
-            num_tokens_per_expert=self.count, hot_first_group_layout=self.hot,
+            self.raw,
+            self.ss,
+            self.nat,
+            self.route,
+            self.dw,
+            6,
+            num_tokens_per_expert=self.count,
+            hot_first_group_layout=self.hot,
         )
         self.fc1_v4(self.raw, w, self.ss, ws, self.hot, self.h)
         self.ixmm_swiglu(self.h, self.hot, self.act, self.sa, 0, 10.0)
         self.combine(
-            self.act, self.sa, v, vs, self.hot, self.route,
-            ids, gates, self.out, self.cw,
+            self.act,
+            self.sa,
+            v,
+            vs,
+            self.hot,
+            self.route,
+            ids,
+            gates,
+            self.out,
+            self.cw,
         )
         return self.out
 
@@ -250,17 +302,24 @@ def attach(layers: dict[str, Any], ep: Any, lookup: Any, view: Any = _ByteView) 
         inv = plan["plans"][str(i)]
         _ARENA.exchange(w, inv)
         _ARENA.exchange(v, inv)
-        pack_inplace(w, original.w13_weight_scale, name=getattr(layer, "layer_name", ""))
+        pack_inplace(
+            w, original.w13_weight_scale, name=getattr(layer, "layer_name", "")
+        )
 
-        def _scales(a: torch.Tensor) -> torch.Tensor:
+        def _scales(
+            a: torch.Tensor, arena: ReplicaArena = _ARENA, inv_map: dict[str, Any] = inv
+        ) -> torch.Tensor:
             dest = torch.empty((28, *a.shape[1:]), device=a.device, dtype=a.dtype)
             dest[:24].copy_(a)
-            _ARENA.exchange(dest, inv)
+            arena.exchange(dest, inv_map)
             return dest
 
         entry = (
             torch.tensor(inv["table"], dtype=torch.int32, device=w.device),
-            w, _scales(original.w13_weight_scale), v, _scales(original.w2_weight_scale),
+            w,
+            _scales(original.w13_weight_scale),
+            v,
+            _scales(original.w2_weight_scale),
         )
         _BINDINGS[id(state)] = (i, entry)
         _ORIGINALS[i] = original
@@ -277,12 +336,17 @@ def refresh() -> None:
         orig = _ORIGINALS[i]
         _ARENA.exchange(entry[1], inv)
         _ARENA.exchange(entry[3], inv)
-        for full, source in ((entry[2], orig.w13_weight_scale), (entry[4], orig.w2_weight_scale)):
+        for full, source in (
+            (entry[2], orig.w13_weight_scale),
+            (entry[4], orig.w2_weight_scale),
+        ):
             full[:24].copy_(source)
             _ARENA.exchange(full, inv)
 
 
-def active_entry(state: Any, ids: torch.Tensor) -> tuple[ReplicaArena, tuple[Any, ...]] | None:
+def active_entry(
+    state: Any, ids: torch.Tensor
+) -> tuple[ReplicaArena, tuple[Any, ...]] | None:
     if _ARENA is None or ids.shape != (6, 6) or id(state) not in _BINDINGS:
         return None
     _, entry = _BINDINGS[id(state)]

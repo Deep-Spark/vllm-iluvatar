@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import torch
-
 from vllm.triton_utils import tl, tldevice, triton
-from candidate_gumbel import gumbel_block_argmax
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_block_argmax
+
+from .candidate_gumbel import gumbel_block_argmax
 
 
 @triton.jit
@@ -232,7 +231,7 @@ def _resample_kernel(
             pos_ptr,
             vocab_size,
             USE_FP64=USE_FP64,
-                lane_keys_ptr=lane_keys_ptr,
+            lane_keys_ptr=lane_keys_ptr,
         )
     token_id = block_idx * BLOCK_SIZE + idx
     tl.store(
@@ -245,5 +244,3 @@ def _resample_kernel(
         resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
         value,
     )
-
-

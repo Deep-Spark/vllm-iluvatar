@@ -84,9 +84,7 @@ def forward_shared_panel(layer: Any, x: Any) -> torch.Tensor | None:
         t, sc, _ = ops.scaled_int8_quant(t, None, None, symmetric=True)
     wg, wd, parts, q, qs, z = buffers
     iv11.shared_expert.shared_gate_fold(
-        5, t, wg, sc, g.weight_scale, float(layer.act_fn.swiglu_limit), parts, q, qs
+        t, wg, sc, g.weight_scale, float(layer.act_fn.swiglu_limit), parts, q, qs
     )
-    iv11.shared_expert.shared_down_panel(
-        1152, 1, q, wd, qs, d.weight_scale, z, None
-    )
+    iv11.shared_expert.shared_down_panel(q, wd, qs, d.weight_scale, z)
     return z

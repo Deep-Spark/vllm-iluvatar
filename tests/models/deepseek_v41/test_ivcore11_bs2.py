@@ -44,12 +44,29 @@ def test_ivcore11_router_optin_3tier_pruning_protects_boundary_and_dspark(monkey
 
     # Early (L0, L1) and DSpark target/aux (L36..L39) stay 100% lossless top-6
     for lid in (0, 1, 36, 37, 38, 39):
-        assert _resolve_prune_params(f"language_model.model.layers.{lid}.ffn.experts") == (6, 0.0)
-    assert _resolve_prune_params("language_model.model.layers.2.ffn.experts") == (3, 0.18)
-    assert _resolve_prune_params("language_model.model.layers.4.ffn.experts") == (2, 0.22)
-    assert _resolve_prune_params("language_model.model.layers.15.ffn.experts") == (1, 0.21)
-    assert _resolve_prune_params("language_model.model.layers.34.ffn.experts") == (2, 0.22)
-    assert _resolve_prune_params("language_model.model.layers.35.ffn.experts") == (3, 0.18)
+        assert _resolve_prune_params(
+            f"language_model.model.layers.{lid}.ffn.experts"
+        ) == (6, 0.0)
+    assert _resolve_prune_params("language_model.model.layers.2.ffn.experts") == (
+        3,
+        0.18,
+    )
+    assert _resolve_prune_params("language_model.model.layers.4.ffn.experts") == (
+        2,
+        0.22,
+    )
+    assert _resolve_prune_params("language_model.model.layers.15.ffn.experts") == (
+        1,
+        0.21,
+    )
+    assert _resolve_prune_params("language_model.model.layers.34.ffn.experts") == (
+        2,
+        0.22,
+    )
+    assert _resolve_prune_params("language_model.model.layers.35.ffn.experts") == (
+        3,
+        0.18,
+    )
 
 
 @pytest.mark.parametrize("raw", [False, True])
@@ -76,7 +93,9 @@ def test_w13_v4_roundtrip_and_kernel_parity(require_dsv41_ivcore11_kernels):
     dev = torch.device("cuda:0")
     e, k, n = 8, 5120, 2304
     w_log = torch.randint(-8, 8, (e, k, n), dtype=torch.int8)
-    w_nn = torch.stack([preswizzle_w4a8_weight(w_log[i], panel_n=0) for i in range(e)]).to(dev)
+    w_nn = torch.stack(
+        [preswizzle_w4a8_weight(w_log[i], panel_n=0) for i in range(e)]
+    ).to(dev)
     w_v4_ref = pack_w4a8_tiled_weight(w_log.to(dev))
 
     w_v4 = nn_to_v4(w_nn)

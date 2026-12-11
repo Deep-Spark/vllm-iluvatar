@@ -239,7 +239,9 @@ class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
                 activations, scales, layer.W_int8_grouped, layer.W_int8_scales
             )
             if fast is not None:
-                return fast.view(activations.shape[1], groups, layer.bmm_geom.o_lora_rank)
+                return fast.view(
+                    activations.shape[1], groups, layer.bmm_geom.o_lora_rank
+                )
         ixf_ops.w8a8(
             activations,
             layer.W_int8_grouped,

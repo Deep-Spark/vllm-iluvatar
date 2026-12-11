@@ -28,16 +28,20 @@ def try_woa_tp2(
         or x.dtype != torch.int8
         or not x.is_cuda
         or not x.is_contiguous()
+        or x.data_ptr() % 64 != 0
     ):
         return None
-    if w.shape != (4, 4096, 1024) or w.dtype != torch.int8 or not w.is_contiguous():
+    if (
+        w.shape != (4, 4096, 1024)
+        or w.dtype != torch.int8
+        or not w.is_contiguous()
+        or w.data_ptr() % 64 != 0
+    ):
         return None
     iv11 = load_ivcore11_kernels()
     if iv11 is None:
         return None
-    out = torch.empty((x.shape[1], 4096), dtype=torch.bfloat16, device=x.device)
-    iv11.attention.woa_tp2(mode, x, w, sx, sw, out)
-    return out
+    return iv11.attention_reader.wo_a_wide(x, sx, w, sw)
 
 
 def try_swa_page_spans(
@@ -85,7 +89,12 @@ def try_swa_page_spans(
             return 0
         outputs = tuple(
             tuple(getattr(b, name) for b in builders)
-            for name in ("_valid_slots", "is_valid_token", "decode_swa_indices", "decode_swa_lens")
+            for name in (
+                "_valid_slots",
+                "is_valid_token",
+                "decode_swa_indices",
+                "decode_swa_lens",
+            )
         )
         plan = (groups, ubatch, outputs)
         first._iv11_swa_plan = plan
@@ -104,7 +113,7 @@ def try_swa_page_spans(
     if n < 2:
         return 0
     req = cm.token_to_req_indices(first.token_to_req_indices)
-    iv11.attention.swa_page_spans_(
+    iv11.attention_writer.swa_page_spans_(
         slots,
         cm.query_start_loc,
         cm.seq_lens,

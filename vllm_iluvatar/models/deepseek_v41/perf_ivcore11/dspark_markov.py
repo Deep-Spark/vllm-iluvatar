@@ -8,14 +8,12 @@ zero ``LD_PRELOAD``, and zero filesystem side effects. Installed explicitly from
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import timedelta
 from typing import Any
 
 import torch
 import torch.distributed as dist
-
-from vllm_iluvatar import envs
 
 from . import ivcore11_bs2_enabled, load_ivcore11_kernels
 from .attention import try_swa_page_spans
@@ -54,9 +52,7 @@ def ensure_groups(capture_stream: torch.cuda.Stream | None = None) -> None:
         tp_dp_ranks = [d * 2 + tp_i for d in range(8)]
         for begin in range(0, 8, _G4_SIZE):
             members = tp_dp_ranks[begin : begin + _G4_SIZE]
-            grp = dist.new_group(
-                members, backend="nccl", timeout=timedelta(seconds=90)
-            )
+            grp = dist.new_group(members, backend="nccl", timeout=timedelta(seconds=90))
             if rank in members:
                 _G4_GROUP = grp
                 _G4_RANK = members.index(rank)
@@ -73,7 +69,7 @@ def ensure_groups(capture_stream: torch.cuda.Stream | None = None) -> None:
     r4 = torch.zeros((16, 16), dtype=torch.bfloat16, device=dev)
     x8 = torch.zeros((8, 2), dtype=torch.float32, device=dev)
     g8 = torch.zeros((64, 2), dtype=torch.float32, device=dev)
-    for st in ([None, capture_stream] if capture_stream is not None else [None]):
+    for st in [None, capture_stream] if capture_stream is not None else [None]:
         ctx = (
             torch.cuda.stream(st)
             if st is not None
@@ -116,7 +112,7 @@ def run_ingraph_target_lm_head(causal_lm: Any, hs: torch.Tensor) -> None:
     if not ivcore11_bs2_enabled():
         return
     t = hs.shape[0]
-    if _IN_TARGET_CG_T != t or not _GROUPS_INIT:
+    if t != _IN_TARGET_CG_T or not _GROUPS_INIT:
         return
     if hs.ndim != 2 or hs.dtype != torch.bfloat16:
         return
@@ -141,7 +137,9 @@ def consume_precomputed_target_local_logits(
 ) -> torch.Tensor | None:
     global _TARGET_LOGITS_VALID_T
     t = _TARGET_LOGITS_VALID_T
-    idx = _CUR_SORTED_INDICES if _CUR_SORTED_INDICES is not None else _CUR_LOGITS_INDICES
+    idx = (
+        _CUR_SORTED_INDICES if _CUR_SORTED_INDICES is not None else _CUR_LOGITS_INDICES
+    )
     if t <= 0 or idx is None or hidden_states.shape[0] != idx.shape[0]:
         return None
     v_local, h = causal_lm.lm_head.weight.shape
@@ -193,12 +191,24 @@ def _run_socket8_markov(
         dev = normed.device
         bufs = {
             "g_in": torch.empty((total_sample, h), dtype=normed.dtype, device=dev),
-            "base_shard": torch.empty((total_sample, v_8), dtype=normed.dtype, device=dev),
-            "draft_shard": torch.empty((total_sample, v_8), dtype=normed.dtype, device=dev),
-            "recv_shard": torch.empty((total_sample, v_8), dtype=normed.dtype, device=dev),
-            "loc_tp_draft": torch.empty((num_reqs, n_spec, v_tp), dtype=normed.dtype, device=dev),
-            "l_pack": torch.empty((num_reqs * (3 + n_spec),), dtype=torch.int64, device=dev),
-            "g_pack": torch.empty((total_reqs * (3 + n_spec),), dtype=torch.int64, device=dev),
+            "base_shard": torch.empty(
+                (total_sample, v_8), dtype=normed.dtype, device=dev
+            ),
+            "draft_shard": torch.empty(
+                (total_sample, v_8), dtype=normed.dtype, device=dev
+            ),
+            "recv_shard": torch.empty(
+                (total_sample, v_8), dtype=normed.dtype, device=dev
+            ),
+            "loc_tp_draft": torch.empty(
+                (num_reqs, n_spec, v_tp), dtype=normed.dtype, device=dev
+            ),
+            "l_pack": torch.empty(
+                (num_reqs * (3 + n_spec),), dtype=torch.int64, device=dev
+            ),
+            "g_pack": torch.empty(
+                (total_reqs * (3 + n_spec),), dtype=torch.int64, device=dev
+            ),
             "g_temp": torch.empty((total_reqs,), dtype=torch.float32, device=dev),
             "g_seed": torch.empty((total_reqs,), dtype=torch.int64, device=dev),
             "prev_all": torch.empty((total_reqs,), dtype=torch.int64, device=dev),
@@ -208,7 +218,9 @@ def _run_socket8_markov(
             "bmax": torch.empty((total_reqs, 16), dtype=torch.float32, device=dev),
             "bidx": torch.empty((total_reqs, 16), dtype=torch.int32, device=dev),
             "pairs_loc": torch.empty((total_reqs, 2), dtype=torch.float32, device=dev),
-            "pairs_g8": torch.empty((8, total_reqs, 2), dtype=torch.float32, device=dev),
+            "pairs_g8": torch.empty(
+                (8, total_reqs, 2), dtype=torch.float32, device=dev
+            ),
             "l_rids": torch.empty((num_reqs,), dtype=torch.int32, device=dev),
             "g_rids": torch.empty((total_reqs,), dtype=torch.int32, device=dev),
             "send_s8": torch.empty((total_sample, v_8), dtype=normed.dtype, device=dev),
@@ -346,17 +358,19 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
     )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.sample.batch_shard import BatchSharder
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
     from vllm_iluvatar.models.deepseek_v41.compressor import (
         IluCompressorMetadata,
         IluCompressorMetadataBuilder,
     )
     from vllm_iluvatar.models.deepseek_v41.engram import IluEngram
     from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as ilu_spec
-    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     # 1. Scope CUDAGraph capture for Target (G=4 LM head) and DSpark (Socket-8 Markov)
     orig_capture = CudaGraphManager.capture
     if not getattr(orig_capture, "_iv11_wrapped", False):
+
         def _iv11_capture(self, create_forward_fn, *args, **kwargs):
             def _wrapped_create(desc, warmup=False):
                 if desc.cg_mode == CUDAGraphMode.FULL:
@@ -374,9 +388,19 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
                 def _run_scoped(cg_mode):
                     global _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
                     prev_t, prev_d = _IN_TARGET_CG_T, _IN_DSPARK_CG_REQS
-                    if mname == "ModelCudaGraphManager" and desc.num_tokens in (6, 12, 18, 24):
+                    if mname == "ModelCudaGraphManager" and desc.num_tokens in (
+                        6,
+                        12,
+                        18,
+                        24,
+                    ):
                         _IN_TARGET_CG_T = desc.num_tokens
-                    elif mname == "DFlashCudaGraphManager" and desc.num_reqs in (1, 2, 3, 4):
+                    elif mname == "DFlashCudaGraphManager" and desc.num_reqs in (
+                        1,
+                        2,
+                        3,
+                        4,
+                    ):
                         _IN_DSPARK_CG_REQS = desc.num_reqs
                     try:
                         return orig_fn(cg_mode)
@@ -393,6 +417,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
     # 2. Target LM head replay & BatchSharder lifecycle (+ same-parity Owner A2A guard)
     orig_shard = BatchSharder.shard_sampler_inputs
     if not getattr(orig_shard, "_iv11_wrapped", False):
+
         def _iv11_shard(self, input_batch, grammar_output):
             global _CUR_SORTED_INDICES
             res = orig_shard(self, input_batch, grammar_output)
@@ -404,6 +429,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
     orig_rfg = ModelCudaGraphManager.run_fullgraph
     if not getattr(orig_rfg, "_iv11_wrapped", False):
+
         def _iv11_rfg(self, batch_desc):
             global _TARGET_LOGITS_VALID_T
             out = orig_rfg(self, batch_desc)
@@ -420,6 +446,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
     orig_exec = GPUModelRunner.execute_model
     if not getattr(orig_exec, "_iv11_wrapped", False):
+
         def _iv11_exec(self, scheduler_output, *args, **kwargs):
             global _TARGET_LOGITS_VALID_T, _CUR_SORTED_INDICES, _CUR_LOGITS_INDICES
             _TARGET_LOGITS_VALID_T = 0
@@ -432,6 +459,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
     orig_sample = GPUModelRunner.sample
     if not getattr(orig_sample, "_iv11_wrapped", False):
+
         def _iv11_sample(self, hidden_states, input_batch, *args, **kwargs):
             global _CUR_LOGITS_INDICES, _TARGET_LOGITS_VALID_T, _CUR_SORTED_INDICES
             _CUR_LOGITS_INDICES = input_batch.logits_indices
@@ -465,7 +493,10 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
     # 3. Socket-8 L2-resident Markov + TP2 eager Markov via dsv41_kernels.ivcore11.dspark
     orig_seq = ilu_spec.sample_sequential
     if not getattr(orig_seq, "_iv11_wrapped", False):
-        def _iv11_sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+
+        def _iv11_sample_sequential(
+            self, num_reqs: int, head_hidden: torch.Tensor
+        ) -> None:
             if (
                 get_tensor_model_parallel_world_size() != 2
                 or self._draft_topk is not None
@@ -479,7 +510,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
             ):
                 return orig_seq(self, num_reqs, head_hidden)
 
-            if _IN_DSPARK_CG_REQS == num_reqs and _GROUPS_INIT:
+            if num_reqs == _IN_DSPARK_CG_REQS and _GROUPS_INIT:
                 return _run_socket8_markov(self, num_reqs, head_hidden, iv11)
 
             n_spec = self.num_speculative_steps
@@ -504,16 +535,26 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
                     "local_draft": torch.empty(
                         (num_reqs, n_spec, local_v), dtype=base_logits.dtype, device=dev
                     ),
-                    "block_max": torch.empty((num_reqs, 64), dtype=torch.float32, device=dev),
-                    "block_argmax": torch.empty((num_reqs, 64), dtype=torch.int32, device=dev),
-                    "local_pairs": torch.empty((num_reqs, 2), dtype=torch.float32, device=dev),
-                    "next_prev": torch.empty((num_reqs,), dtype=torch.int64, device=dev),
+                    "block_max": torch.empty(
+                        (num_reqs, 64), dtype=torch.float32, device=dev
+                    ),
+                    "block_argmax": torch.empty(
+                        (num_reqs, 64), dtype=torch.int32, device=dev
+                    ),
+                    "local_pairs": torch.empty(
+                        (num_reqs, 2), dtype=torch.float32, device=dev
+                    ),
+                    "next_prev": torch.empty(
+                        (num_reqs,), dtype=torch.int64, device=dev
+                    ),
                 }
                 buf_cache[key] = bufs
 
             idx_map_flat = self.sample_idx_mapping[:num_sample]
             sample_pos_flat = self.sample_pos[:num_sample]
-            bufs["next_prev"].copy_(self.input_buffers.input_ids[self._anchor_idx[:num_reqs]])
+            bufs["next_prev"].copy_(
+                self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            )
             for i in range(n_spec):
                 me = self.model.markov_embed(bufs["next_prev"])
                 bias = self.model.markov_bias_local(me)
@@ -562,6 +603,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
     # 4. Single-kernel fused IluCompressorMetadataBuilder.build
     orig_comp = IluCompressorMetadataBuilder.build
     if not getattr(orig_comp, "_iv11_wrapped", False):
+
         def _iv11_comp_build(
             self, common_prefix_len, common_attn_metadata, fast_build=False
         ):
@@ -615,6 +657,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
     _orig_bam = _attn_utils.build_attn_metadata
     if not getattr(_orig_bam, "_iv11_wrapped", False):
+
         def _iv11_build_attn_metadata(
             attn_groups,
             num_reqs,
@@ -633,7 +676,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
             for_cg = kwargs.get("for_cudagraph_capture", False)
             causal = kwargs.get("causal", True)
             ubatch_idx = kwargs.get("ubatch_idx", 0)
-            specific = kwargs.get("model_specific_attn_metadata", None)
+            specific = kwargs.get("model_specific_attn_metadata")
             if len(args) > 6 and specific is None:
                 specific = args[6]
             if len(args) > 7 and "for_cudagraph_capture" not in kwargs:
@@ -702,15 +745,17 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
         _iv11_build_attn_metadata._iv11_wrapped = True
         _attn_utils.build_attn_metadata = _iv11_build_attn_metadata
         for mod in list(sys.modules.values()):
-            if mod is not None and getattr(mod, "build_attn_metadata", None) is _orig_bam:
-                try:
-                    setattr(mod, "build_attn_metadata", _iv11_build_attn_metadata)
-                except Exception:
-                    pass
+            if (
+                mod is not None
+                and getattr(mod, "build_attn_metadata", None) is _orig_bam
+            ):
+                with suppress(Exception):
+                    mod.build_attn_metadata = _iv11_build_attn_metadata
 
     # 6. Engram G=4 intra-socket Cross-DP projection
     orig_engram = IluEngram.apply
     if not getattr(orig_engram, "_iv11_wrapped", False):
+
         def _iv11_engram_apply(self, hidden_states: torch.Tensor, rows: torch.Tensor):
             if (
                 self.wkv_scale is None
@@ -733,17 +778,28 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
                 ebufs = _ENGRAM_BUFS.get(ekey)
                 if ebufs is None:
                     ebufs = {
-                        "g_in": torch.empty((_G4_SIZE * t, k), dtype=x.dtype, device=x.device),
-                        "g_part": torch.empty((_G4_SIZE * t, shard), dtype=x.dtype, device=x.device),
-                        "g_recv": torch.empty((_G4_SIZE * t, shard), dtype=x.dtype, device=x.device),
+                        "g_in": torch.empty(
+                            (_G4_SIZE * t, k), dtype=x.dtype, device=x.device
+                        ),
+                        "g_part": torch.empty(
+                            (_G4_SIZE * t, shard), dtype=x.dtype, device=x.device
+                        ),
+                        "g_recv": torch.empty(
+                            (_G4_SIZE * t, shard), dtype=x.dtype, device=x.device
+                        ),
                         "out": torch.empty((t, n), dtype=x.dtype, device=x.device),
                     }
                     _ENGRAM_BUFS[ekey] = ebufs
                 dist.all_gather_into_tensor(ebufs["g_in"], x, group=_G4_GROUP)
                 torch.mm(ebufs["g_in"], w_shard.t(), out=ebufs["g_part"])
-                dist.all_to_all_single(ebufs["g_recv"], ebufs["g_part"], group=_G4_GROUP)
+                dist.all_to_all_single(
+                    ebufs["g_recv"], ebufs["g_part"], group=_G4_GROUP
+                )
                 ebufs["out"].copy_(
-                    ebufs["g_recv"].view(_G4_SIZE, t, shard).transpose(0, 1).reshape(t, n)
+                    ebufs["g_recv"]
+                    .view(_G4_SIZE, t, shard)
+                    .transpose(0, 1)
+                    .reshape(t, n)
                 )
                 return self._gate(hidden_states, ebufs["out"])
             return orig_engram(self, hidden_states, rows)
@@ -753,6 +809,7 @@ def install_ivcore11_runtime(model_runner: Any = None) -> None:
 
     # 7. Candidate Gumbel with pre-computed lane keys for DSpark + FLy recovery
     import vllm.v1.worker.gpu.spec_decode.dspark.speculator as _sp_mod
+
     from .candidate_gumbel import gumbel_sample as _cand_gumbel
 
     if not getattr(_sp_mod.gumbel_sample, "_iv11_wrapped", False):

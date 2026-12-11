@@ -99,7 +99,7 @@ def try_query_project_norm(
     a, scale, _ = vllm_ops.scaled_int8_quant(xc, None, None, symmetric=True)
     if a.data_ptr() % 64 != 0 or scale.data_ptr() % 4 != 0:
         return None
-    qr_q, qr_s, kv = iv11.attention.query_project_norm(
+    qr_q, qr_s, kv = iv11.attention_writer.query_project_norm(
         a, w, scale, ws, qn, kn, float(attn.eps)
     )
     return (qr_q, qr_s, x.dtype), kv
@@ -190,16 +190,11 @@ def try_wqb_insert_bf16(
         or angles.shape[0] * angles.stride(0) > (1 << 28)
     ):
         return None
-    if attn.n_local_heads == 32:
-        if tokens > 16 or slots.numel() != tokens:
-            return None
-        attn._prefill_q_source = None
-        return iv11.attention.wqb_tp2(
-            x, sx, w, sw, kv, cache, slots, positions, angles, 1
-        )
+    if attn.n_local_heads == 32 and (tokens > 16 or slots.numel() != tokens):
+        return None
     attn._prefill_q_source = None
-    return iv11.attention.wqb_insert_bf16(
-        x, sx, w, sw, kv, cache, slots, positions, angles, -1
+    return iv11.attention_writer.wqb_insert_bf16(
+        x, sx, w, sw, kv, cache, slots, positions, angles
     )
 
 
@@ -273,7 +268,12 @@ def try_candidate_mqa_split_topk(
         and visible.numel() == rows
         and starts.numel() == rows
         and ends.numel() == rows
-        and cq.dtype == ck.dtype == visible.dtype == starts.dtype == ends.dtype == torch.int32
+        and cq.dtype
+        == ck.dtype
+        == visible.dtype
+        == starts.dtype
+        == ends.dtype
+        == torch.int32
         and cq.is_contiguous()
         and ck.is_contiguous()
         and visible.is_contiguous()
@@ -283,12 +283,37 @@ def try_candidate_mqa_split_topk(
         and max_kv_len % 8 == 0
     ):
         return False
-    tensors = (q, cq, ck, values, scales, table, weights, visible, starts, ends, candidates, output)
+    tensors = (
+        q,
+        cq,
+        ck,
+        values,
+        scales,
+        table,
+        weights,
+        visible,
+        starts,
+        ends,
+        candidates,
+        output,
+    )
     if not all(t.is_cuda and t.device == q.device for t in tensors):
         return False
-    iv11.indexer.candidate_mqa_split_topk_out(
-        q, values, scales, weights, table, ck, visible, starts, ends, candidates,
-        output, max_q_len, max_kv_len, False,
+    iv11.sparse_indexer.candidate_mqa_split_topk_out(
+        q,
+        values,
+        scales,
+        weights,
+        table,
+        ck,
+        visible,
+        starts,
+        ends,
+        candidates,
+        output,
+        max_q_len,
+        max_kv_len,
+        False,
     )
     return True
 
@@ -322,13 +347,24 @@ def try_dspark_context_kv(
         return False
     t = main_x.shape[0]
     if isinstance(context_slot_mappings, list):
-        if len(context_slot_mappings) != num_layers or any(s is None for s in context_slot_mappings):
+        if len(context_slot_mappings) != num_layers or any(
+            s is None for s in context_slot_mappings
+        ):
             return False
-        slots_list = [s if s.is_contiguous() else s.contiguous() for s in context_slot_mappings]
+        slots_list = [
+            s if s.is_contiguous() else s.contiguous() for s in context_slot_mappings
+        ]
     else:
-        sm = context_slot_mappings if context_slot_mappings.is_contiguous() else context_slot_mappings.contiguous()
+        sm = (
+            context_slot_mappings
+            if context_slot_mappings.is_contiguous()
+            else context_slot_mappings.contiguous()
+        )
         slots_list = [sm] * num_layers
-    if any(not s.is_cuda or s.ndim != 1 or s.dtype not in (torch.int32, torch.int64) for s in slots_list):
+    if any(
+        not s.is_cuda or s.ndim != 1 or s.dtype not in (torch.int32, torch.int64)
+        for s in slots_list
+    ):
         return False
 
     pack = getattr(dspark_model, "_iv11_ctx_kv_pack", None)
@@ -393,7 +429,13 @@ def try_dspark_context_kv(
         caches.append(c)
 
     cos_sin = layers[0].attn.cos_sin
-    if cos_sin is None or cos_sin.dtype != torch.float32 or cos_sin.ndim != 2 or cos_sin.shape[1] < 64 or cos_sin.stride(1) != 1:
+    if (
+        cos_sin is None
+        or cos_sin.dtype != torch.float32
+        or cos_sin.ndim != 2
+        or cos_sin.shape[1] < 64
+        or cos_sin.stride(1) != 1
+    ):
         return False
 
     import ixformer.inference.functions as ixfops
@@ -402,16 +444,34 @@ def try_dspark_context_kv(
     xc = main_x if main_x.is_contiguous() else main_x.contiguous()
     pos_c = (
         context_positions
-        if (context_positions.is_contiguous() and context_positions.dtype in (torch.int32, torch.int64))
+        if (
+            context_positions.is_contiguous()
+            and context_positions.dtype in (torch.int32, torch.int64)
+        )
         else context_positions.to(torch.int32).contiguous()
     )
     x_q, x_s, _ = vllm_ops.scaled_int8_quant(xc, None, None, symmetric=True)
-    proj_out = torch.empty((t, 512 * num_layers), dtype=torch.bfloat16, device=xc.device)
-    ixfops.w8a8(
-        x_q, wkv_joined, x_s, ws_joined, None, format="NN", output=proj_out, out_dtype=torch.bfloat16
+    proj_out = torch.empty(
+        (t, 512 * num_layers), dtype=torch.bfloat16, device=xc.device
     )
-    iv11.attention.context_kv_bf16(
-        proj_out, norm_joined, pos_c, cos_sin, caches, slots_list, float(layers[0].attn.eps)
+    ixfops.w8a8(
+        x_q,
+        wkv_joined,
+        x_s,
+        ws_joined,
+        None,
+        format="NN",
+        output=proj_out,
+        out_dtype=torch.bfloat16,
+    )
+    iv11.attention_writer.context_kv_bf16(
+        proj_out,
+        norm_joined,
+        pos_c,
+        cos_sin,
+        caches,
+        slots_list,
+        float(layers[0].attn.eps),
     )
     return True
 
@@ -459,7 +519,13 @@ def try_mhc_final_collapse(
     *,
     want_aux: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
-    if not ivcore11_bs2_enabled() or residual is None or post is None or comb is None or pre is None:
+    if (
+        not ivcore11_bs2_enabled()
+        or residual is None
+        or post is None
+        or comb is None
+        or pre is None
+    ):
         return None
     iv11 = load_ivcore11_kernels()
     if iv11 is None:

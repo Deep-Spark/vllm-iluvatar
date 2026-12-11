@@ -32,8 +32,14 @@ def try_bf16_smem_top_p(
     key = (logits.device, rows)
     ws = _WORKSPACES.get(key)
     if ws is None:
-        ws = iv11.sampling.make_bf16_smem_top_p_workspace(rows, logits.device)
+        ws_map = iv11.dspark.make_bf16_smem_top_p_workspaces(rows, logits.device)
+        ws = (
+            ws_map["chunk_max"],
+            ws_map["cut_info"],
+            ws_map["chunk_ties"],
+            ws_map["hist65k"],
+        )
         _WORKSPACES[key] = ws
     out = torch.empty((rows, cols), dtype=torch.float32, device=logits.device)
-    iv11.sampling.bf16_smem_top_p(logits, out, idx, temps, top_ps, *ws)
+    iv11.dspark.bf16_smem_top_p(logits, out, idx, temps, top_ps, *ws)
     return out

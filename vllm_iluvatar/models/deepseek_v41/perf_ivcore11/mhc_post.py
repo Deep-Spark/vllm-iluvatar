@@ -37,7 +37,7 @@ class DirectWobPost:
         self.dev_idx = int(torch.cuda.current_device())
         device = torch.device("cuda", self.dev_idx)
 
-        self.local_ptr, self.output_addr, handle = iv11.mhc.direct_wob_alloc(
+        self.local_ptr, self.output_addr, handle = iv11.ep_comm.direct_wob_alloc(
             self.dev_idx
         )
         handles: list[bytes] = [b""] * 2
@@ -45,8 +45,8 @@ class DirectWobPost:
         peer_bytes = torch.tensor(
             list(handles[1 - self.rank]), dtype=torch.uint8, device="cpu"
         )
-        self.peer_ptr = iv11.mhc.direct_wob_open_peer(peer_bytes, self.dev_idx)
-        iv11.mhc.direct_wob_reset(self.local_ptr, 0, self.dev_idx)
+        self.peer_ptr = iv11.ep_comm.direct_wob_open_peer(peer_bytes, self.dev_idx)
+        iv11.ep_comm.direct_wob_reset(self.local_ptr, 0, self.dev_idx)
         torch.cuda.synchronize()
         dist.barrier(group=tp_group)
 
@@ -105,7 +105,7 @@ class DirectWobPost:
         assert self.pending_layer == layer and x.data_ptr() == self.output_addr
         out = torch.empty_like(residual)
         squares = torch.empty((12,), dtype=torch.float32, device=x.device)
-        self._iv11.mhc.direct_wob_post(
+        self._iv11.ep_comm.direct_wob_post(
             self.local_ptr, self.peer_ptr, residual, post, comb, out, squares
         )
         self.pending_layer = None
@@ -155,6 +155,7 @@ class MhcCollapseBoundary:
             or sqrsum is None
             or pre_mix_in.numel() != 48
             or not pre_mix_in.is_contiguous()
+            or pre_mix_in.data_ptr() % 16 != 0
             or norm_weight.numel() != 5120
             or norm_weight.dtype != torch.bfloat16
             or not norm_weight.is_contiguous()

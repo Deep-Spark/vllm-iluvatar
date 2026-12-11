@@ -133,19 +133,34 @@ def try_fused_gate_route(
 
     min_k, min_thresh = _resolve_prune_params(layer_name)
     iv11.router.router_gate_project_bs2(hidden_states, w, partials)
-    iv11.router.router_select_bs2(
-        partials,
-        bias_t,
-        wt,
-        ids,
-        tei,
-        pad_slice,
-        12,
-        0,
-        12,
-        1.5,
-        4,
-        min_k,
-        min_thresh,
-    )
+    if min_k < 6 and min_thresh > 0.0:
+        iv11.router.router_select_pruned_bs2(
+            partials,
+            bias_t,
+            wt,
+            ids,
+            tei,
+            pad_slice,
+            12,
+            0,
+            12,
+            1.5,
+            4,
+            min_k,
+            min_thresh,
+        )
+    else:
+        iv11.router.router_select_bs2(
+            partials,
+            bias_t,
+            wt,
+            ids,
+            tei,
+            pad_slice,
+            12,
+            0,
+            12,
+            1.5,
+            4,
+        )
     return wt, ids

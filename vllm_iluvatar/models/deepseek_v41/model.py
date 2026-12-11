@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from copy import copy
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
@@ -686,7 +687,11 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
         )
         ffn_dep = None
-        if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2 and ffn_rows is None and not reuse_ffn_quant:
+        if (
+            ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2
+            and ffn_rows is None
+            and not reuse_ffn_quant
+        ):
             from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.mhc_post import (
                 MhcCollapseBoundary,
             )
@@ -1450,9 +1455,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     try_hc_post_mean,
                 )
 
-                fast_aux = try_hc_post_mean(
-                    hidden_states, residual, post_mix, res_mix
-                )
+                fast_aux = try_hc_post_mean(hidden_states, residual, post_mix, res_mix)
                 aux_hidden_states.append(
                     fast_aux
                     if fast_aux is not None
@@ -1601,9 +1604,7 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
                 return pre
         return super().compute_logits(hidden_states)
 
-    def compute_logits_local(
-        self, hidden_states: torch.Tensor
-    ) -> torch.Tensor | None:
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if ilu_envs.VLLM_ILU_DSV41_IVCORE11_BS2:
             from vllm_iluvatar.models.deepseek_v41.perf_ivcore11.dspark_markov import (
                 consume_precomputed_target_local_logits,
@@ -1614,9 +1615,7 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
             )
             if pre is not None:
                 return pre
-        return self.logits_processor(
-            self.lm_head, hidden_states, skip_gather=True
-        )
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Keep only the text target weights for migration step one."""

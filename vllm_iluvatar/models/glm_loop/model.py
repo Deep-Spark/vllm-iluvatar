@@ -42,6 +42,7 @@ from .attention import (
     GlmLoopAttentionStep,
     GlmLoopRMSNorm,
     GlmLoopRotaryEmbedding,
+    ensure_driver_free_vram,
     unquantized_linear,
 )
 from .kernels import GlmLoopStepProfiler, enter_region_fused
@@ -373,6 +374,13 @@ class GlmLoopModel(nn.Module):
         num_tokens = (
             input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
         )
+        _dev_t = input_ids if inputs_embeds is None else inputs_embeds
+        if num_tokens >= 2048 and _dev_t.is_cuda:
+            ensure_driver_free_vram(
+                _dev_t.device,
+                1024 * 1024 * 1024,
+                min_cached_unused_bytes=512 * 1024 * 1024,
+            )
         if prof is not None and not prof.begin_step(num_tokens):
             prof = None
 

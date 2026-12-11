@@ -24,6 +24,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks import (
     apply_candidate_mask,
     apply_initialized_decode_candidate_mask,
@@ -474,6 +475,9 @@ def _two_level_filter(
         )
 
 
+_EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+
+
 def _indexer_logits_and_topk(
     *,
     candidate_blocks: torch.Tensor | None,
@@ -509,14 +513,17 @@ def _indexer_logits_and_topk(
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
-    When the fp8 KV cache has no candidate-block stage (the common V4.1 path),
-    scoring and top-k go through the fused ``indexer_mqa_topk_fp8`` entry,
-    which shares one logits buffer and leaves room for a single fused kernel.
+    When ``VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK=1`` is explicitly opted in and
+    the fp8 KV cache has no candidate-block stage, scoring and top-k go through
+    the fused ``indexer_mqa_topk_fp8`` entry. It is disabled by default because
+    the fused SMEM kernel is non-deterministic on BF16 ties and regresses decode
+    latency vs the two-step ``ixformer_native`` path.
     Supported FP8 shapes apply the candidate mask during scoring. Other
     shapes apply it before top-k in a separate step.
     """
     if (
-        dcp_world_size == 1
+        ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
+        and dcp_world_size == 1
         and candidate_blocks is None
         and kv_cache.dtype == torch.uint8
         and (q.dtype == torch.float8_e4m3fn or indexer_kv_dtype() == "fp8")
@@ -676,6 +683,22 @@ def _indexer_logits_and_topk(
             scope="process",
         )
     else:
+        eff_previous_extent = previous_extent
+        if (
+            eff_previous_extent is None
+            and owned_logits is None
+            and not is_prefill
+            and candidate_blocks is None
+            and dcp_world_size == 1
+            and kv_cache.dtype == torch.uint8
+            and (q.dtype == torch.float8_e4m3fn or indexer_kv_dtype() == "fp8")
+            and ilu_envs.VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL
+        ):
+            eff_previous_extent = _EMPTY_PREVIOUS_EXTENT_BY_DEVICE.get(q.device)
+            if eff_previous_extent is None:
+                eff_previous_extent = torch.empty((0,), dtype=torch.int32, device=q.device)
+                _EMPTY_PREVIOUS_EXTENT_BY_DEVICE[q.device] = eff_previous_extent
+            logger.info_once("FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)")
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,
@@ -690,7 +713,7 @@ def _indexer_logits_and_topk(
             max_context_len=max_context_len,
             valid_lens=valid_lens,
             owned_logits=owned_logits,
-            previous_extent=previous_extent,
+            previous_extent=eff_previous_extent,
             kv_scales=kv_scales,
             packed_queries=is_prefill or packed_queries,
         )

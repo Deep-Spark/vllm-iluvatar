@@ -670,6 +670,10 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     reorder_batch_threshold: int = 1
     natively_supported_next_n: list[int] = [1, 2]
     requires_block_table_width = True
+    # Defaults for lightweight test doubles constructed via object.__new__.
+    dcp_world_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
     # TODO (matt): integrate kernel with next_n = 4 support
 
     @classmethod

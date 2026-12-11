@@ -25,11 +25,21 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 
 
-def _dummy_vllm_config(cache_dtype: str = "fp8", block_size: int = 64):
-    return SimpleNamespace(
+def _dummy_vllm_config(
+    cache_dtype: str = "fp8",
+    block_size: int = 64,
+    dcp_size: int | None = None,
+    hf_text_config=None,
+):
+    ns = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype=cache_dtype, block_size=block_size),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
+    if dcp_size is not None:
+        ns.parallel_config = SimpleNamespace(decode_context_parallel_size=dcp_size)
+    if hf_text_config is not None:
+        ns.model_config = SimpleNamespace(hf_text_config=hf_text_config)
+    return ns
 
 
 def _dummy_text_config(loop_kv_cache_swa: bool = True, loop_swa_window: int = 128):
@@ -44,9 +54,14 @@ def _dummy_text_config(loop_kv_cache_swa: bool = True, loop_swa_window: int = 12
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize("use_swa", [False, True])
-def test_glm_loop_kv_cache_specs_fp8_swa_dcp(cache_dtype, use_swa):
-    vcfg = _dummy_vllm_config(cache_dtype=cache_dtype)
+@pytest.mark.parametrize("dcp_size", [None, 1, 2])
+def test_glm_loop_kv_cache_specs_fp8_swa_dcp(cache_dtype, use_swa, dcp_size):
     tcfg = _dummy_text_config(loop_kv_cache_swa=use_swa)
+    vcfg = _dummy_vllm_config(
+        cache_dtype=cache_dtype,
+        dcp_size=dcp_size,
+        hf_text_config=tcfg if dcp_size is not None else None,
+    )
     buf = torch.full((16, 64), -1, dtype=torch.int32)
 
     src = GlmLoopSparseMLA(vcfg, tcfg, "model.layers.26.self_attn.attn", buf)
@@ -57,11 +72,12 @@ def test_glm_loop_kv_cache_specs_fp8_swa_dcp(cache_dtype, use_swa):
 
     exp_head = 640 if cache_dtype == "fp8" else 576
     exp_dtype = torch.uint8 if cache_dtype == "fp8" else torch.bfloat16
+    exp_dcp_sharded = (dcp_size is not None and dcp_size > 1) or use_swa
 
     assert isinstance(src_spec, MLAAttentionSpec)
     assert src_spec.head_size == exp_head
     assert src_spec.dtype == exp_dtype
-    assert src_spec.dcp_sharded is True
+    assert src_spec.dcp_sharded is exp_dcp_sharded
 
     if use_swa:
         assert isinstance(later_spec, SlidingWindowMLASpec)

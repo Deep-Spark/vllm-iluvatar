@@ -295,3 +295,72 @@ def test_ilu_sparse_attn_indexer_forward_cuda_calls_registered_op(
     assert args[6:10] == (4, 8, 16, 32)
     assert args[10] is topk_indices_buffer
     assert args[11] is (constructor_skip or call_skip)
+
+
+def test_indexer_logits_and_topk_skips_fused_mqa_topk_by_default(monkeypatch):
+    sparse_attn_indexer = _load_sparse_attn_indexer(monkeypatch)
+    monkeypatch.delenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", raising=False)
+    monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1")
+
+    fused_calls = []
+    mqa_calls = []
+    topk_calls = []
+
+    monkeypatch.setattr(
+        sparse_attn_indexer,
+        "indexer_mqa_topk_fp8",
+        lambda *a, **kw: fused_calls.append(kw),
+    )
+    monkeypatch.setattr(
+        sparse_attn_indexer,
+        "_mqa_logits",
+        lambda *a, **kw: (mqa_calls.append(kw), torch.zeros((2, 4)))[1],
+    )
+    monkeypatch.setattr(
+        sparse_attn_indexer.ixfops,
+        "dsa_update_topk_indices",
+        lambda *a, **kw: topk_calls.append(kw),
+        raising=False,
+    )
+
+    kwargs = dict(
+        candidate_blocks=None,
+        candidate_block_size=8,
+        candidate_write=False,
+        q=torch.zeros((2, 4, 128), dtype=torch.float8_e4m3fn),
+        cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+        cu_seqlens_kv=torch.tensor([0, 4, 8], dtype=torch.int32),
+        kv_cache=torch.zeros((1, 64, 132), dtype=torch.uint8),
+        block_table=torch.zeros((2, 1), dtype=torch.int32),
+        weights=torch.ones((2, 4), dtype=torch.float32),
+        cu_seqlen_ks=torch.zeros((2,), dtype=torch.int32),
+        cu_seqlen_ke=torch.full((2,), 4, dtype=torch.int32),
+        topk_tokens=4,
+        topk_indices_buffer=torch.zeros((2, 4), dtype=torch.int32),
+        max_q_len=1,
+        max_kv_len=4,
+        max_context_len=4,
+        valid_lens=torch.full((2,), 4, dtype=torch.int32),
+        token_start=0,
+        token_end=2,
+        is_prefill=False,
+        dcp_world_size=1,
+    )
+
+    # Default: 2-step deterministic path + empty int32[0] previous_extent sentinel.
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert len(fused_calls) == 0
+    assert len(mqa_calls) == 1
+    assert len(topk_calls) == 1
+    pe = mqa_calls[0]["previous_extent"]
+    assert pe is not None and pe.numel() == 0 and pe.dtype == torch.int32
+
+    # Disabling skip-exterior passes previous_extent=None.
+    monkeypatch.setenv("VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "0")
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert mqa_calls[1]["previous_extent"] is None
+
+    # Explicit opt-in enables fused indexer_mqa_topk_fp8.
+    monkeypatch.setenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", "1")
+    sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
+    assert len(fused_calls) == 1

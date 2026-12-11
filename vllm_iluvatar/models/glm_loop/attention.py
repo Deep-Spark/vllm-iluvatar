@@ -209,6 +209,31 @@ def _attend_torch(q, kv, indices, lengths, scale, value_width):
     return output.to(q.dtype), (lse.T * math.log2(math.e)).contiguous()
 
 
+_IXATTN_MIN_DRIVER_FREE_BYTES = 512 * 1024 * 1024
+_IXATTN_MAX_GRID_Q = 65535
+
+
+def ensure_driver_free_vram(
+    device: torch.device,
+    min_free_bytes: int,
+    *,
+    min_cached_unused_bytes: int = 256 * 1024 * 1024,
+) -> None:
+    """Release unused PyTorch cached segments when raw driver VRAM is tight."""
+    if torch.cuda.is_current_stream_capturing():
+        return
+    free_b, _ = torch.cuda.mem_get_info(device)
+    if free_b < min_free_bytes:
+        cached_unused = (
+            torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        )
+        if cached_unused >= min_cached_unused_bytes:
+            torch.cuda.empty_cache()
+
+
+_ensure_driver_free_vram = ensure_driver_free_vram
+
+
 def _attend_ixattn(
     q,
     kv_rows,
@@ -224,18 +249,58 @@ def _attend_ixattn(
         flash_mla_sparse_fwd_ixattn,
     )
 
-    return flash_mla_sparse_fwd_ixattn(
-        "glm_loop",
-        q,
-        kv_rows.unsqueeze(1),
-        indices,
-        scale,
-        kpool=1,
-        return_lse=return_lse,
-        topk_length=lengths,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
+    s_q = q.shape[0]
+    kv_3d = kv_rows.unsqueeze(1)
+    if q.is_cuda and s_q >= 2048:
+        ensure_driver_free_vram(q.device, _IXATTN_MIN_DRIVER_FREE_BYTES)
+
+    max_q_chunk = ilu_envs.VLLM_ILU_IXATTN_MAX_Q_CHUNK
+    chunk = (
+        min(max_q_chunk, _IXATTN_MAX_GRID_Q)
+        if max_q_chunk > 0
+        else _IXATTN_MAX_GRID_Q
     )
+    if not (q.is_cuda and s_q > chunk):
+        return flash_mla_sparse_fwd_ixattn(
+            "glm_loop",
+            q,
+            kv_3d,
+            indices,
+            scale,
+            kpool=1,
+            return_lse=return_lse,
+            topk_length=lengths,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+        )
+
+    is_fp8 = (
+        q.dtype in (torch.uint8, torch.float8_e4m3fn)
+        or q.shape[-1] == _GLM_DSA_FP8_ROW_BYTES
+    )
+    out_dtype = torch.bfloat16 if is_fp8 else q.dtype
+    out = torch.empty((s_q, q.shape[1], 512), device=q.device, dtype=out_dtype)
+    lse_chunks = [] if return_lse else None
+    for start in range(0, s_q, chunk):
+        end = min(start + chunk, s_q)
+        ret = flash_mla_sparse_fwd_ixattn(
+            "glm_loop",
+            q[start:end],
+            kv_3d,
+            indices[start:end],
+            scale,
+            kpool=1,
+            return_lse=return_lse,
+            topk_length=lengths[start:end] if lengths is not None else None,
+            output=out[start:end],
+            q_scale=q_scale[start:end] if q_scale is not None else None,
+            kv_scale=kv_scale,
+        )
+        if return_lse:
+            lse_chunks.append(ret[1])
+    if return_lse:
+        return out, torch.cat(lse_chunks, dim=1)
+    return out
 
 
 def merge_banks(out_a, lse_a, out_b, lse_b):
@@ -723,6 +788,7 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         self.cache_config = vllm_config.cache_config
         self.rank = config.kv_lora_rank
         self.head_size = self.rank + config.qk_rope_head_dim
+        self._loop_kv_cache_swa = bool(getattr(config, "loop_kv_cache_swa", False))
         self.scale = (config.qk_nope_head_dim + config.qk_rope_head_dim) ** -0.5
         self.kv_cache = torch.empty(0)
 
@@ -760,6 +826,14 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         return GlmLoopIndexedMLABackend
 
     def get_kv_cache_spec(self, vllm_config):
+        model_config = getattr(vllm_config, "model_config", None)
+        hf_text_config = getattr(model_config, "hf_text_config", None)
+        use_swa_cache = bool(
+            getattr(hf_text_config, "loop_kv_cache_swa", self._loop_kv_cache_swa)
+        )
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        dcp_size = int(getattr(parallel_config, "decode_context_parallel_size", 1))
+        dcp_sharded = self.supports_dcp and (dcp_size > 1 or use_swa_cache)
         if self.use_fp8_kv:
             return MLAAttentionSpec(
                 block_size=self.cache_config.block_size,
@@ -767,7 +841,7 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
                 head_size=_GLM_DSA_FP8_ROW_BYTES,
                 dtype=torch.uint8,
                 cache_dtype_str="fp8",
-                dcp_sharded=self.supports_dcp,
+                dcp_sharded=dcp_sharded,
                 block_stride_alignment=_GLM_DSA_FP8_ROW_BYTES,
             )
         return MLAAttentionSpec(
@@ -775,7 +849,7 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
             num_kv_heads=1,
             head_size=self.head_size,
             dtype=torch.bfloat16,
-            dcp_sharded=self.supports_dcp,
+            dcp_sharded=dcp_sharded,
             block_stride_alignment=self.head_size * 2,
         )
 

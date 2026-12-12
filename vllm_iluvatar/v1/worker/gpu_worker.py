@@ -3,7 +3,8 @@
 
 IluWorker — subclass of the community Worker with following overrides:
 
-1. ``determine_available_memory`` for attention quantisation support.
+1. ``determine_available_memory`` for attention quantisation, hybrid
+   decode EP profiling, and CUDAGraph peak-activation accounting.
 2. ``initialize_from_config`` for attention quantisation support.
 3. ``shutdown`` for attention quantisation support.
 4. ``compile_or_warm_up_model`` to exclude simulated requests from KV calibration.
@@ -481,6 +482,87 @@ class IluWorker(Worker):
             else:
                 del runner._dummy_run
 
+    # [ILU override] Worker.determine_available_memory — delta: run one
+    # uniform-decode dummy batch inside memory_profiling() when hybrid EP uses
+    # deepep_low_latency for decode, so persistent decode MoE workspaces and
+    # shared-expert decode buffers are accounted for in total_consumed rather
+    # than leaking into profile_cudagraph_memory().
+    @contextmanager
+    def _decode_ep_memory_profile(self):
+        import vllm.envs as envs
+
+        runner = getattr(self, "model_runner", None)
+        parallel = getattr(self, "parallel_config", None)
+        cache_cfg = getattr(self, "cache_config", None)
+        if (
+            not getattr(self, "use_v2_model_runner", False)
+            or getattr(cache_cfg, "kv_cache_memory_bytes", None) is not None
+            or runner is None
+            or parallel is None
+            or not getattr(parallel, "enable_expert_parallel", False)
+            or getattr(parallel, "data_parallel_size", 1) <= 1
+            or getattr(envs, "VLLM_ILU_DECODE_EP_BACKEND", None) != "deepep_low_latency"
+            or getattr(parallel, "all2all_backend", None) == "deepep_low_latency"
+            or not callable(getattr(runner, "profile_run", None))
+            or not callable(getattr(runner, "_dummy_run", None))
+        ):
+            yield
+            return
+
+        original = runner.profile_run
+        had_override = "profile_run" in vars(runner)
+
+        def profile_run_with_decode_ep(randomize_inputs: bool = False):
+            original(randomize_inputs=randomize_inputs)
+            q_len = max(1, int(getattr(runner, "decode_query_len", 1)))
+            max_tokens = int(getattr(runner, "max_num_tokens", 0))
+            max_reqs = int(getattr(runner, "max_num_reqs", 0))
+            decode_tokens = (min(max_tokens, max_reqs * q_len) // q_len) * q_len
+            if decode_tokens <= 0:
+                return
+            logger.info(
+                "Hybrid decode EP memory profile: running uniform decode "
+                "dummy batch (decode_tokens=%d, decode_query_len=%d).",
+                decode_tokens,
+                q_len,
+            )
+            with torch.inference_mode():
+                outputs = runner._dummy_run(
+                    decode_tokens,
+                    uniform_decode=True,
+                    skip_attn=True,
+                    is_profile=True,
+                    randomize_inputs=randomize_inputs,
+                )
+                del outputs
+
+        runner.profile_run = profile_run_with_decode_ep
+        try:
+            yield
+        finally:
+            if had_override:
+                runner.profile_run = original
+            else:
+                del runner.profile_run
+
+    # [ILU override] Worker.determine_available_memory — delta: subtract
+    # cudagraph_memory_estimate from peak_activation_memory so
+    # compile_or_warm_up_model() does not double-count CUDAGraph memory in its
+    # startup usage report and --kv-cache-memory suggestion.
+    def _fix_cudagraph_peak_activation_double_count(self) -> None:
+        import vllm.envs as envs
+
+        cache_cfg = getattr(self, "cache_config", None)
+        if getattr(cache_cfg, "kv_cache_memory_bytes", None) is not None:
+            return
+        if not getattr(envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", False):
+            return
+        cg_estimate = getattr(self, "cudagraph_memory_estimate", 0)
+        if cg_estimate > 0 and hasattr(self, "peak_activation_memory"):
+            self.peak_activation_memory = max(
+                0, self.peak_activation_memory - cg_estimate
+            )
+
     def _try_replace_model_runner_class(self) -> type[object]:
         import vllm.envs as envs
 
@@ -541,13 +623,17 @@ class IluWorker(Worker):
                 compressed_kv_profiling,
             )
 
-            with compressed_kv_profiling(
-                self.model_runner,
-                fmt,
-                workspace_bytes=workspace_bytes - retained_mapper_bytes,
-                prefill_producer=prefill_producer,
+            with (
+                compressed_kv_profiling(
+                    self.model_runner,
+                    fmt,
+                    workspace_bytes=workspace_bytes - retained_mapper_bytes,
+                    prefill_producer=prefill_producer,
+                ),
+                self._decode_ep_memory_profile(),
             ):
                 available = super().determine_available_memory()
+            self._fix_cudagraph_peak_activation_double_count()
             budget = CacheBudget.create(
                 available,
                 fmt,
@@ -595,8 +681,14 @@ class IluWorker(Worker):
                 if self._cq_worker_state is not None
                 else nullcontext()
             )
-            with profiling, self._pcp_memory_profile(), cq_profile:
+            with (
+                profiling,
+                self._pcp_memory_profile(),
+                self._decode_ep_memory_profile(),
+                cq_profile,
+            ):
                 available = super().determine_available_memory()
+            self._fix_cudagraph_peak_activation_double_count()
             if self._cq_worker_state is not None:
                 deduction = self._cq_worker_state.reserve_memory(
                     self.model_runner, available

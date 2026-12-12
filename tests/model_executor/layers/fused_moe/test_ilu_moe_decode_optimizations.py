@@ -206,26 +206,77 @@ def test_fused_router_gate_topk_gpu_parity(monkeypatch):
 
 
 def test_fused_router_rejects_hash_indices_table(monkeypatch):
+    import sys
+    import types
+
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
         FusedTopKBiasRouter,
     )
 
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as runner_mod,
+    )
+
+    class _FakeCudaTensor:
+        """Minimal CUDA-like tensor shim so CPU tests exercise guards past L693."""
+
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.is_cuda = True
+            self.device = torch.device("cpu")
+
+        def is_contiguous(self):
+            return True
+
+        def data_ptr(self):
+            return 64
+
+    calls = []
+    fake_ixmm = types.ModuleType("ixmm")
+    fake_ixmm.__cuda_arch__ = "ivcore30"
+    fake_ixmm.router_gate_topk_workspace_size = lambda *a, **kw: 0
+
+    def _fake_router_gate_topk(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    fake_ixmm.router_gate_topk = _fake_router_gate_topk
+    monkeypatch.setitem(sys.modules, "ixmm", fake_ixmm)
+    monkeypatch.setattr(
+        runner_mod,
+        "_alloc_ixmm_router_gate_topk_workspace",
+        lambda device, m, num_experts, k: None,
+    )
     monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+
     router = object.__new__(FusedTopKBiasRouter)
     router.scoring_func = "sigmoid"
     router.top_k = 8
-    router._hash_indices_table = torch.zeros((4,), dtype=torch.int32)
+    router.routed_scaling_factor = 1.0
+    router.renormalize = True
+    router._hash_indices_table = None
 
     runner = object.__new__(IluMoERunner)
     runner.gate = SimpleNamespace(
-        weight=torch.zeros((16, 64), dtype=torch.bfloat16), bias=None
+        weight=_FakeCudaTensor((16, 64), torch.bfloat16), bias=None
     )
     runner._fse_fuse_gate = False
     runner.routed_experts = SimpleNamespace(custom_routing_function=None)
     runner.router = router
 
-    x = torch.zeros((2, 64), dtype=torch.bfloat16)
+    x = _FakeCudaTensor((2, 64), torch.bfloat16)
+
+    # Control: without _hash_indices_table, all earlier guards pass and ixmm is called.
+    out = runner._try_fused_router_gate_topk(x, topk_indices_dtype=torch.int32)
+    assert out is not None
+    assert len(calls) == 1
+
+    # With _hash_indices_table set, the guard specifically rejects the fused path.
+    calls.clear()
+    router._hash_indices_table = torch.zeros((4,), dtype=torch.int32)
     assert runner._try_fused_router_gate_topk(x, topk_indices_dtype=torch.int32) is None
+    assert len(calls) == 0
 
 
 def test_deferred_shared_add_rejects_zero_expert_router():

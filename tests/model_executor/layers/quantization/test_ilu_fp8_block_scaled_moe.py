@@ -462,3 +462,117 @@ def test_block_scaled_moe_swiglustep_triton_independent_fp32_ref(
     assert wrong_err.item() > 0.20, (
         f"expected >20% gap vs buggy clamp order, got {wrong_err.item():.4f}"
     )
+
+
+def test_block_scaled_moe_silu_swiglu_limit_clamp_before_silu_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify activation='silu' + swiglu_limit matches swiglu_clamp (clamp BEFORE silu)."""
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "1")
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=1,
+        num_global_experts=1,
+        hidden_size=128,
+        inter_size=128,
+        device="cpu",
+        with_map=False,
+        swiglu_limit=1.0,
+    )
+    layer.activation = MoEActivation.SILU
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+    method.process_weights_after_loading(layer)
+
+    # First linear returns gate=10.0, up=1.0:
+    # swiglu_clamp contract: silu(clamp(10, max=1)) * 1 = silu(1) ~= 0.7311,
+    # whereas swiglustep clamp-after-silu would return 1.0.
+    call_idx = {"n": 0}
+
+    def _controlled_linear(a, w, bs_kn, *, out_dtype):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            gate = torch.full((a.shape[0], 128), 10.0, dtype=out_dtype)
+            up = torch.full((a.shape[0], 128), 1.0, dtype=out_dtype)
+            return torch.cat([gate, up], dim=-1)
+        return a.to(out_dtype)
+
+    monkeypatch.setattr(bsm, "fp8_block_scaled_linear", _controlled_linear)
+    x = torch.ones((2, 128), dtype=torch.bfloat16)
+    topk_w = torch.ones((2, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((2, 1), dtype=torch.int32)
+    out = method.apply(layer, x, topk_w, topk_ids)
+
+    expected_gate = F.silu(torch.tensor(10.0).clamp(max=1.0))
+    expected = torch.full((2, 128), float(expected_gate * 1.0), dtype=torch.float32)
+    assert torch.allclose(out, expected, atol=1e-2, rtol=1e-2)
+
+    # Invalid swiglu_limit values must be rejected for activation='silu'.
+    for bad_lim in (0.0, -1.0, float("nan"), float("inf")):
+        layer.swiglu_limit = bad_lim
+        with pytest.raises(ValueError, match="finite and positive"):
+            method._resolve_clamp_limit(layer)
+
+
+@requires_corex30
+def test_block_scaled_moe_silu_swiglu_limit_triton_independent_fp32_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GPU 3D Triton silu+swiglu_limit matches swiglu_clamp (clamp BEFORE silu)."""
+    import torch.nn.functional as F
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    monkeypatch.setenv("VLLM_ILU_FP8_E8M0", "0")
+    monkeypatch.setenv("VLLM_ILU_FP8_ACT_UE8M0", "0")
+    monkeypatch.setenv("VLLM_ILU_TP16_FP32_REDUCE", "1")
+    torch.manual_seed(99)
+    layer = _DummyBlockFp8MoELayer(
+        num_local_experts=2,
+        num_global_experts=4,
+        hidden_size=256,
+        inter_size=128,
+        device="cuda",
+        with_map=False,
+        swiglu_limit=1.0,
+    )
+    layer.activation = MoEActivation.SILU
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    method = bsm.IluFp8BlockScaledMoEMethod(cfg, layer)
+
+    layer.w13_weight.data.fill_(1.0)
+    layer.w13_weight_scale_inv.data.fill_(0.0625)
+    layer.w2_weight.data.fill_(1.0)
+    layer.w2_weight_scale_inv.data.fill_(0.0625)
+    w13_fp32 = torch.full((2, 256, 256), 0.0625, device="cuda", dtype=torch.float32)
+    w2_fp32 = torch.full((2, 256, 128), 0.0625, device="cuda", dtype=torch.float32)
+    method.process_weights_after_loading(layer)
+
+    x = torch.ones((4, 256), device="cuda", dtype=torch.bfloat16)
+    topk_w = torch.tensor([[0.6, 0.4]] * 4, device="cuda", dtype=torch.float32)
+    topk_ids = torch.tensor(
+        [[0, 1], [1, 0], [-1, 0], [1, 99]], device="cuda", dtype=torch.int32
+    )
+
+    y_3d = method.apply(layer, x, topk_w, topk_ids)
+
+    ref = torch.zeros((4, 256), device="cuda", dtype=torch.float32)
+    wrong_ref = torch.zeros((4, 256), device="cuda", dtype=torch.float32)
+    for t in range(4):
+        for k in range(2):
+            e = int(topk_ids[t, k].item())
+            if 0 <= e < 2:
+                h13 = x[t : t + 1].float() @ w13_fp32[e].T
+                g, u = h13.chunk(2, dim=-1)
+                act = F.silu(g.clamp(max=1.0)) * u.clamp(min=-1.0, max=1.0)
+                wrong_act = F.silu(g).clamp(max=1.0) * u.clamp(min=-1.0, max=1.0)
+                ref[t] += topk_w[t, k] * (act @ w2_fp32[e].T).squeeze(0)
+                wrong_ref[t] += topk_w[t, k] * (wrong_act @ w2_fp32[e].T).squeeze(0)
+
+    rel_err = (y_3d - ref).norm() / ref.norm().clamp(min=1e-6)
+    wrong_err = (y_3d - wrong_ref).norm() / wrong_ref.norm().clamp(min=1e-6)
+    assert rel_err.item() < 0.02, f"3D Triton swiglu_clamp rel_err={rel_err.item():.4f}"
+    assert wrong_err.item() > 0.20, (
+        f"expected >20% gap vs clamp-after-silu order, got {wrong_err.item():.4f}"
+    )

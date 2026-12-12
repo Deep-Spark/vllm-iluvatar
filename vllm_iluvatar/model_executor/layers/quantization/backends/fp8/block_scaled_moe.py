@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import math
 
 import torch
 import torch.nn.functional as F
@@ -128,6 +129,7 @@ def _get_triton_kernels():
         G2,
         INTER,
         HAS_CLAMP: tl.constexpr,
+        CLAMP_AFTER_SILU: tl.constexpr,
         CLAMP_LIM: tl.constexpr,
         USE_UE8M0: tl.constexpr,
         BLOCK: tl.constexpr,
@@ -150,10 +152,15 @@ def _get_triton_kernels():
         row_base = em.to(tl.int64) * (2 * INTER) + g.to(tl.int64) * BLOCK
         gate = tl.load(h13_ptr + row_base + cols).to(tl.float32)
         up = tl.load(h13_ptr + row_base + INTER + cols).to(tl.float32)
-        gate_act = gate * tl.sigmoid(gate)
         if HAS_CLAMP:
-            gate_act = tl.minimum(gate_act, CLAMP_LIM)
+            if CLAMP_AFTER_SILU:
+                gate_act = tl.minimum(gate * tl.sigmoid(gate), CLAMP_LIM)
+            else:
+                gate_c = tl.minimum(gate, CLAMP_LIM)
+                gate_act = gate_c * tl.sigmoid(gate_c)
             up = tl.clamp(up, -CLAMP_LIM, CLAMP_LIM)
+        else:
+            gate_act = gate * tl.sigmoid(gate)
         # Match BF16 intermediate before FP8 quant for exact parity with reference path.
         val = (gate_act * up).to(tl.bfloat16).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(val)), 1e-10)
@@ -410,11 +417,13 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
             BLOCK=128,
             num_warps=2,
         )
+        del x_fp8, x_s
 
         # 3. Single 3D batched w13 GEMM across all local experts.
         h13 = ixfops.fp8_block_scaled_mm(
             a_fp8, w13, a_s, w13_s, block_size=(128, 128), backend="ixmm"
         )
+        del a_fp8, a_s
 
         # 4. Fused FP32 SwiGLU + 1x128 FP8 quant into [E, M_slot, INTER] + [E, G2, M_slot].
         clamp_limit = self._resolve_clamp_limit(layer)
@@ -437,16 +446,19 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
             g2,
             inter_size,
             HAS_CLAMP=has_clamp,
+            CLAMP_AFTER_SILU=(self.activation == "swiglustep"),
             CLAMP_LIM=clamp_val,
             USE_UE8M0=use_ue8m0,
             BLOCK=128,
             num_warps=4,
         )
+        del h13
 
         # 5. Single 3D batched w2 GEMM across all local experts.
         h2 = ixfops.fp8_block_scaled_mm(
             act_fp8, w2, act_s, w2_s, block_size=(128, 128), backend="ixmm"
         )
+        del act_fp8, act_s
 
         # 6. Deterministic FP32 weighted combine + optional shared expert fusion.
         fp32_out = _tp16_fp32_reduce_enabled()
@@ -483,7 +495,12 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         raw = getattr(layer, "swiglu_limit", None)
         if self.activation == "swiglustep":
             return swiglustep_limit(raw)
-        return float(raw) if raw is not None else None
+        if raw is None:
+            return None
+        lim = float(raw)
+        if not math.isfinite(lim) or lim <= 0.0:
+            raise ValueError(f"swiglu_limit must be finite and positive, got {raw!r}")
+        return lim
 
     def apply(
         self,
@@ -532,8 +549,10 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
         if x.is_cuda and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "IluFp8BlockScaledMoEMethod dynamic fallback cannot run inside CUDA graph "
-                f"capture (num_tokens={num_tokens}, num_local_experts={num_local_experts}; "
-                f"3D graphable limit: T <= {graph_max_tokens}). "
+                f"capture (num_tokens={num_tokens}, num_local_experts={num_local_experts}, "
+                f"dtype={x.dtype}, apply_weight_on_input={apply_weight_on_input}; "
+                f"3D graphable requires bfloat16, apply_weight_on_input=False, "
+                f"T <= {graph_max_tokens}). "
                 "Lower max_cudagraph_capture_size or use eager mode."
             )
 
@@ -589,12 +608,17 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                     x_e, w13[e], w13_s[e], out_dtype=out_dtype
                 )
                 gate, up = h13.chunk(2, dim=-1)
-                gate_act = F.silu(gate.float())
+                gate_f = gate.float()
                 up_f = up.float()
                 if clamp_limit is not None:
                     lim = float(clamp_limit)
-                    gate_act = gate_act.clamp(max=lim)
+                    if self.activation == "swiglustep":
+                        gate_act = F.silu(gate_f).clamp(max=lim)
+                    else:
+                        gate_act = F.silu(gate_f.clamp(max=lim))
                     up_f = up_f.clamp(min=-lim, max=lim)
+                else:
+                    gate_act = F.silu(gate_f)
                 act = (gate_act * up_f).to(out_dtype)
                 h2_val = fp8_block_scaled_linear(
                     act, w2[e], w2_s[e], out_dtype=out_dtype

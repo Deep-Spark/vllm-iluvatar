@@ -314,35 +314,105 @@ def test_ilu_platform_uniform_decode_capture_sizes_large_max_num_seqs(monkeypatc
     assert cfg_zero.compilation_config.cudagraph_capture_sizes == [1]
 
     # VLLM_ILU_FP8_MOE_NATIVE clamps capture sizes to 3D graphable limit upfront.
+    from vllm.config import CUDAGraphMode
+
     monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1")
-    cfg_native = SimpleNamespace(
-        speculative_config=None,
-        use_v2_model_runner=True,
-        model_config=SimpleNamespace(
-            architectures=["GlmLoopForConditionalGeneration"],
-            hf_text_config=SimpleNamespace(n_routed_experts=256),
-            hf_config=None,
-            quantization="fp8",
-            tokenizer_mode="auto",
-        ),
-        cache_config=None,
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=16,
-            data_parallel_size=1,
-            enable_expert_parallel=False,
-            worker_cls="auto",
-        ),
-        uniform_decode_query_len=6,
-        scheduler_config=SimpleNamespace(max_num_seqs=64, max_num_batched_tokens=2048),
-        compilation_config=SimpleNamespace(
-            cudagraph_capture_sizes=list(default_128),
-            max_cudagraph_capture_size=128,
-            pass_config=SimpleNamespace(enable_sp=False),
-        ),
-    )
+    block_fp8_qcfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+
+    def _make_native_cfg(
+        *,
+        n_experts_attr="n_routed_experts",
+        n_experts=256,
+        quant_cfg=block_fp8_qcfg,
+        quantization="fp8",
+        quant_config=None,
+        tp=16,
+        dp=1,
+        pcp=1,
+        use_ep=False,
+        compile_sizes=None,
+    ):
+        hf_text = SimpleNamespace(**{n_experts_attr: n_experts})
+        if quant_cfg is not None:
+            hf_text.quantization_config = quant_cfg
+        return SimpleNamespace(
+            speculative_config=None,
+            use_v2_model_runner=True,
+            quant_config=quant_config,
+            additional_config={},
+            load_config=SimpleNamespace(load_format="auto"),
+            model_config=SimpleNamespace(
+                architectures=["GlmLoopForConditionalGeneration"],
+                hf_text_config=hf_text,
+                hf_config=None,
+                quantization=quantization,
+                dtype=torch.bfloat16,
+                tokenizer_mode="auto",
+            ),
+            cache_config=None,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tp,
+                data_parallel_size=dp,
+                prefill_context_parallel_size=pcp,
+                enable_expert_parallel=use_ep,
+                worker_cls="auto",
+            ),
+            uniform_decode_query_len=6,
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=64, max_num_batched_tokens=2048
+            ),
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=list(default_128),
+                max_cudagraph_capture_size=128,
+                cudagraph_mode=CUDAGraphMode.FULL,
+                compile_sizes=list(compile_sizes) if compile_sizes is not None else [],
+                pass_config=SimpleNamespace(enable_sp=False),
+            ),
+        )
+
+    # TP=16, DP=1, no EP: n_local=256 -> moe_cap=64 -> per_rank=64.
+    cfg_native = _make_native_cfg(compile_sizes=default_128)
     IluPlatform.check_and_update_config(cfg_native)
     assert max(cfg_native.compilation_config.cudagraph_capture_sizes) == 64
     assert cfg_native.compilation_config.max_cudagraph_capture_size == 64
+    assert max(cfg_native.compilation_config.compile_sizes) == 64
+    assert cfg_native.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+
+    # TP=1, DP=16, EP=16: n_local=16 -> moe_cap=256 -> per_rank=256//16=16!
+    cfg_dp_ep = _make_native_cfg(tp=1, dp=16, use_ep=True, compile_sizes=default_128)
+    IluPlatform.check_and_update_config(cfg_dp_ep)
+    assert max(cfg_dp_ep.compilation_config.cudagraph_capture_sizes) == 16
+    assert cfg_dp_ep.compilation_config.max_cudagraph_capture_size == 16
+    assert max(cfg_dp_ep.compilation_config.compile_sizes) == 16
+
+    # TP=1, DP=16, PCP=2, EP=32: n_local=8 -> moe_cap=256 -> per_rank=256//32=8!
+    cfg_dp_pcp = _make_native_cfg(tp=1, dp=16, pcp=2, use_ep=True)
+    IluPlatform.check_and_update_config(cfg_dp_pcp)
+    assert max(cfg_dp_pcp.compilation_config.cudagraph_capture_sizes) == 8
+    assert cfg_dp_pcp.compilation_config.max_cudagraph_capture_size == 8
+
+    # Empty filtered list (DP=128, no EP -> moe_cap=64 -> per_rank=0) disables cudagraphs.
+    cfg_empty = _make_native_cfg(tp=1, dp=128, use_ep=False)
+    IluPlatform.check_and_update_config(cfg_empty)
+    assert cfg_empty.compilation_config.cudagraph_capture_sizes == []
+    assert cfg_empty.compilation_config.max_cudagraph_capture_size == 0
+    assert cfg_empty.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+    # Mixtral-style num_local_experts field is also recognized.
+    cfg_mixtral = _make_native_cfg(n_experts_attr="num_local_experts", n_experts=256)
+    IluPlatform.check_and_update_config(cfg_mixtral)
+    assert cfg_mixtral.compilation_config.max_cudagraph_capture_size == 64
+
+    # Non-block-FP8 models (BF16, per-tensor FP8, MXFP4) must NOT be clamped.
+    for qcfg, qname in (
+        (None, None),
+        ({"quant_method": "fp8", "activation_scheme": "dynamic"}, "fp8"),
+        ({"quant_method": "mxfp4"}, "mxfp4"),
+    ):
+        cfg_other = _make_native_cfg(quant_cfg=qcfg, quantization=qname)
+        IluPlatform.check_and_update_config(cfg_other)
+        assert cfg_other.compilation_config.max_cudagraph_capture_size == 128
+        assert max(cfg_other.compilation_config.cudagraph_capture_sizes) == 128
 
 
 def test_spec_decode_and_mtp_env_knobs_registered(monkeypatch):

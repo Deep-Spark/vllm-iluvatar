@@ -632,9 +632,7 @@ class GlmLoopIndexer(nn.Module):
             get_max_prefill_buffer_size(vllm_config),
             buffer,
         )
-        self._swapped_wq_b = False
-        self._swapped_wk = False
-        self._swapped_k_norm = False
+        self._swapped_params: set[str] = set()
         self._indexer_weights_prepared = False
         self._k_norm_w_fp32: torch.Tensor | None = None
         self._k_norm_b_fp32: torch.Tensor | None = None
@@ -644,19 +642,20 @@ class GlmLoopIndexer(nn.Module):
 
     @property
     def _tail_rope_swapped(self) -> bool:
-        return self._swapped_wq_b and self._swapped_wk and self._swapped_k_norm
+        required = {"wq_b.weight", "wk.weight", "k_norm.weight"}
+        if self.k_norm.bias is not None:
+            required.add("k_norm.bias")
+        return required.issubset(self._swapped_params)
 
     def invalidate_weight_caches(self, loaded_suffixes: set[str]) -> None:
-        """Reset only swap flags and derived caches for reloaded indexer params."""
+        """Reset per-parameter swap flags and derived caches for reloaded indexer params."""
+        self._swapped_params.difference_update(loaded_suffixes)
         if any(s.startswith("wq_b.") for s in loaded_suffixes):
-            self._swapped_wq_b = False
             self._indexer_weights_prepared = False
         if any(s.startswith("wk.") for s in loaded_suffixes):
-            self._swapped_wk = False
             self._wk_wp_weight = None
             self._indexer_weights_prepared = False
         if any(s.startswith("k_norm.") for s in loaded_suffixes):
-            self._swapped_k_norm = False
             self._k_norm_w_fp32 = None
             self._k_norm_b_fp32 = None
             self._k_norm_w_bf16 = None
@@ -681,12 +680,15 @@ class GlmLoopIndexer(nn.Module):
             return
         if self.width != 128 or self.rope_dim != 64:
             return
-        projs_to_swap = []
-        if not self._swapped_wq_b:
-            projs_to_swap.append(("wq_b", self.wq_b))
-        if not self._swapped_wk:
-            projs_to_swap.append(("wk", self.wk))
-        for _name, proj in projs_to_swap:
+        projs = (("wq_b", self.wq_b), ("wk", self.wk))
+        for name, proj in projs:
+            needs_check = f"{name}.weight" not in self._swapped_params or any(
+                getattr(proj, attr, None) is not None
+                and f"{name}.{attr}" not in self._swapped_params
+                for attr in ("weight_scale_inv", "weight_scale")
+            )
+            if not needs_check:
+                continue
             w = getattr(proj, "weight", None)
             if w is None or not w.is_floating_point():
                 raise NotImplementedError(
@@ -708,25 +710,35 @@ class GlmLoopIndexer(nn.Module):
                         )
 
         with torch.no_grad():
-            for name, proj in projs_to_swap:
-                _swap_halves_rows_inplace(proj.weight.data, group_rows=self.width)
+            for name, proj in projs:
+                w_key = f"{name}.weight"
+                if w_key not in self._swapped_params:
+                    _swap_halves_rows_inplace(proj.weight.data, group_rows=self.width)
+                    self._swapped_params.add(w_key)
                 for scale_attr in ("weight_scale_inv", "weight_scale"):
+                    s_key = f"{name}.{scale_attr}"
                     s = getattr(proj, scale_attr, None)
                     if (
                         s is not None
                         and s.dim() == 1
                         and s.shape[0] == proj.weight.shape[0]
+                        and s_key not in self._swapped_params
                     ):
                         _swap_halves_rows_inplace(s.data, group_rows=self.width)
+                        self._swapped_params.add(s_key)
                     # Note: 2D [N/128, K/128] block scales span the full 128-dim
                     # head and are already invariant under the [0:64]<->[64:128] swap.
-                setattr(self, f"_swapped_{name}", True)
-            if not self._swapped_k_norm:
+            if "k_norm.weight" not in self._swapped_params:
                 _swap_halves_rows_inplace(
                     self.k_norm.weight.data, group_rows=self.width
                 )
+                self._swapped_params.add("k_norm.weight")
+            if (
+                self.k_norm.bias is not None
+                and "k_norm.bias" not in self._swapped_params
+            ):
                 _swap_halves_rows_inplace(self.k_norm.bias.data, group_rows=self.width)
-                self._swapped_k_norm = True
+                self._swapped_params.add("k_norm.bias")
 
         self._k_norm_w_fp32 = self.k_norm.weight.detach().float().contiguous()
         self._k_norm_b_fp32 = self.k_norm.bias.detach().float().contiguous()

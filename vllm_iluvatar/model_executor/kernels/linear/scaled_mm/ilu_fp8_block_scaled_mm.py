@@ -57,6 +57,7 @@ viable block-FP8 dense path.
 
 from __future__ import annotations
 
+import functools
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -67,7 +68,6 @@ from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel impo
     Fp8BlockScaledMMLinearKernel,
 )
 from vllm.model_executor.utils import replace_parameter
-from vllm.triton_utils import tl, triton
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
@@ -271,7 +271,7 @@ def _apply_fp8_per_channel_gemv_nt_v2(
     n = int(B.shape[0])
     k = int(A.shape[1])
     if not (
-        m <= _IXMM_FP8_GEMV_MAX_M
+        1 <= m <= _IXMM_FP8_GEMV_MAX_M
         and n % 16 == 0
         and k % 64 == 0
         and B.stride(0) % 64 == 0
@@ -403,36 +403,42 @@ def requant_weight_ue8m0_inplace_fast(
         s3[start:end].copy_(sf.view(end - start, nb, kb))
 
 
-@triton.jit
-def _quant_1x128_ue8m0_kernel(
-    x_ptr,
-    x_row_stride,
-    q_ptr,
-    q_row_stride,
-    s_ptr,
-    s_col_stride,
-    G,
-    eps: tl.constexpr,
-    fp8_min: tl.constexpr,
-    fp8_max: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    row = pid // G
-    g = pid % G
-    cols = tl.arange(0, BLOCK)
-    x = tl.load(
-        x_ptr + row.to(tl.int64) * x_row_stride + g.to(tl.int64) * BLOCK + cols
-    ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x)), eps)
-    scale_raw = amax * (1.0 / fp8_max)
-    s = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
-    q = tl.clamp(x / s, fp8_min, fp8_max).to(q_ptr.dtype.element_ty)
-    tl.store(
-        q_ptr + row.to(tl.int64) * q_row_stride + g.to(tl.int64) * BLOCK + cols,
-        q,
-    )
-    tl.store(s_ptr + g.to(tl.int64) * s_col_stride + row, s)
+@functools.lru_cache(maxsize=1)
+def _get_quant_1x128_ue8m0_kernel():
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _quant_1x128_ue8m0_kernel(
+        x_ptr,
+        x_row_stride,
+        q_ptr,
+        q_row_stride,
+        s_ptr,
+        s_col_stride,
+        G,
+        eps: tl.constexpr,
+        fp8_min: tl.constexpr,
+        fp8_max: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        row = pid // G
+        g = pid % G
+        cols = tl.arange(0, BLOCK)
+        x = tl.load(
+            x_ptr + row.to(tl.int64) * x_row_stride + g.to(tl.int64) * BLOCK + cols
+        ).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(x)), eps)
+        scale_raw = amax * (1.0 / fp8_max)
+        s = tl.math.exp2(tl.ceil(tl.log2(scale_raw)))
+        q = tl.clamp(x / s, fp8_min, fp8_max).to(q_ptr.dtype.element_ty)
+        tl.store(
+            q_ptr + row.to(tl.int64) * q_row_stride + g.to(tl.int64) * BLOCK + cols,
+            q,
+        )
+        tl.store(s_ptr + g.to(tl.int64) * s_col_stride + row, s)
+
+    return _quant_1x128_ue8m0_kernel
 
 
 def quant_act_1x128_fp8(
@@ -458,7 +464,7 @@ def quant_act_1x128_fp8(
         if A.is_cuda:
             a_fp8 = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=A.device)
             a_scale = torch.empty((G, M), dtype=torch.float32, device=A.device)
-            _quant_1x128_ue8m0_kernel[(M * G,)](
+            _get_quant_1x128_ue8m0_kernel()[(M * G,)](
                 A,
                 A.stride(0),
                 a_fp8,

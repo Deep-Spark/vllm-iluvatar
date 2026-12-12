@@ -611,7 +611,15 @@ def test_real_prefill_gpu_chain(require_dsv41_kernels, monkeypatch, long):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["unaligned_q", "nan_scale", "short_page_stride", "native_error"]
+    "invalid",
+    [
+        "unaligned_q",
+        "nan_scale",
+        "f32_overflow",
+        "f32_underflow",
+        "short_page_stride",
+        "native_error",
+    ],
 )
 def test_pr7_qwrite_contract_through_producer(prefill_300, monkeypatch, invalid):
     """Real facade preflight, CPU storage and a native launch sentinel."""
@@ -640,7 +648,11 @@ def test_pr7_qwrite_contract_through_producer(prefill_300, monkeypatch, invalid)
     attn = SimpleNamespace(
         swa_cache_layer=SimpleNamespace(prefix="swa", kv_cache=cache),
         kv_cache_dtype="fp8_e4m3",
-        kv_scale=float("nan") if invalid == "nan_scale" else 1.0,
+        kv_scale={
+            "nan_scale": float("nan"),
+            "f32_overflow": 1e40,
+            "f32_underflow": 1e-50,
+        }.get(invalid, 1.0),
         _q_fp8_pt=torch.empty_like(q, dtype=torch.float8_e4m3fn),
         _q_scale_pt=torch.empty(n),
         cos_sin=torch.empty(n, 64),

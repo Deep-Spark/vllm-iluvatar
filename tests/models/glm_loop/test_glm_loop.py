@@ -18,7 +18,6 @@ from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from tests.conftest import requires_corex30
-from vllm_iluvatar import register_general, register_platform
 from vllm_iluvatar.models.glm_loop.attention import (
     GlmLoopRotaryEmbedding,
     _attend_ixattn,
@@ -60,8 +59,71 @@ def synthetic_checkpoint(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="module")
 def registration():
-    register_platform()
-    register_general()
+    from typing import Literal, get_args
+
+    import vllm.config.speculative as community_speculative
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        CompressedTensorsMoEMethod,
+    )
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    from vllm_iluvatar.config.speculative import make_hf_config_override
+    from vllm_iluvatar.envs import apply as apply_ilu_envs
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_routed_experts as _ilu_routed_experts,  # noqa: F401
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe import (
+        IluCompressedTensorsMoEMethod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        config as glm_config_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        model as glm_model_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        mtp as glm_mtp_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        multimodal as glm_mm_mod,
+    )
+    from vllm_iluvatar.v1.worker.gpu.pcp_manager import make_validate_config
+
+    apply_ilu_envs()
+    glm_config_mod.register_model()
+    glm_model_mod.register_model()
+    glm_mtp_mod.register_model()
+    glm_mm_mod.register_model()
+
+    # Use scoped monkeypatches instead of global register_general(), which
+    # irreversibly patches unrelated vLLM modules (e.g. kv_cache_utils) for
+    # subsequent tests in the same pytest process.
+    mp = pytest.MonkeyPatch()
+    mp.setattr(
+        SpeculativeConfig,
+        "hf_config_override",
+        staticmethod(make_hf_config_override(SpeculativeConfig.hf_config_override)),
+    )
+    if "glm_loop_mtp" not in get_args(community_speculative.MTPModelTypes):
+        mp.setattr(
+            community_speculative,
+            "MTPModelTypes",
+            Literal[(*get_args(community_speculative.MTPModelTypes), "glm_loop_mtp")],
+        )
+    mp.setattr(
+        PCPManager,
+        "validate_config",
+        staticmethod(make_validate_config(PCPManager.validate_config)),
+    )
+    mp.setattr(
+        CompressedTensorsMoEMethod,
+        "get_moe_method",
+        staticmethod(IluCompressedTensorsMoEMethod.get_moe_method),
+    )
+    try:
+        yield
+    finally:
+        mp.undo()
 
 
 @pytest.fixture(scope="module")

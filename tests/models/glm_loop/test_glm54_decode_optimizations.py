@@ -448,7 +448,10 @@ def test_ixattn_extra_pool_supported_inspects_public_ixf_ops(monkeypatch):
         return q
 
     monkeypatch.setattr(
-        ixattn_backend, "ixattn_sparse_extra_pool_available", lambda: True
+        ixattn_backend,
+        "ixattn_sparse_extra_pool_available",
+        lambda: True,
+        raising=False,
     )
     monkeypatch.setattr(ixf_ops, "flash_mla_sparse_fwd", _public_with_extra)
     monkeypatch.setattr(glm_attn, "_IXATTN_EXTRA_POOL_OK", None)

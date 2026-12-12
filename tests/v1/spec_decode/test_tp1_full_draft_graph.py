@@ -459,3 +459,138 @@ def test_tp1_full_draft_graph_ivcore11_and_missing_fused_attr(monkeypatch):
     )
     wrapped_capture(s)
     assert called == ["orig"]
+
+
+def test_fp8_moe_native_platform_mrv1_mtp_and_mode_dtype_guards(monkeypatch):
+    """Verify MRV1+MTP alignment downgrade through real resolve_cudagraph_mode_and_sizes,
+    explicit ilu_compute.moe.mode bypass, and FP16 upfront graph disable."""
+    from vllm.config import CompilationConfig, CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    monkeypatch.setattr(
+        IluPlatform.__mro__[1],
+        "check_and_update_config",
+        classmethod(lambda cls, cfg: None),
+    )
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1")
+    default_128 = [1, 2, 4, 8, 16, 32, 64, 128]
+
+    def _make_cfg(
+        *,
+        cg_mode: CUDAGraphMode,
+        use_v2_model_runner: bool = False,
+        tp: int = 1,
+        dp: int = 16,
+        use_ep: bool = False,
+        decode_query_len: int = 6,
+        dtype: torch.dtype = torch.bfloat16,
+        additional_config: dict | None = None,
+    ):
+        comp_cfg = CompilationConfig(
+            cudagraph_mode=cg_mode,
+            cudagraph_capture_sizes=list(default_128),
+            max_cudagraph_capture_size=128,
+            compile_sizes=list(default_128),
+        )
+        return SimpleNamespace(
+            speculative_config=None,
+            use_v2_model_runner=use_v2_model_runner,
+            additional_config=additional_config or {},
+            load_config=SimpleNamespace(load_format="auto"),
+            quant_config=None,
+            model_config=SimpleNamespace(
+                architectures=["GlmLoopForCausalLM"],
+                model="dummy-glm54",
+                hf_config=SimpleNamespace(
+                    quantization_config={
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                    n_routed_experts=256,
+                ),
+                hf_text_config=SimpleNamespace(n_routed_experts=256),
+                quantization="fp8",
+                dtype=dtype,
+                tokenizer_mode="auto",
+            ),
+            cache_config=None,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tp,
+                data_parallel_size=dp,
+                prefill_context_parallel_size=1,
+                enable_expert_parallel=use_ep,
+                worker_cls="auto",
+            ),
+            uniform_decode_query_len=decode_query_len,
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=64, max_num_batched_tokens=2048
+            ),
+            compilation_config=comp_cfg,
+        )
+
+    # Case 1 (MRV1 + FULL_DECODE_ONLY + MTP=5): 256 experts, TP=1, DP=16, EP=False ->
+    # per_rank_moe_cap=4 < uniform_decode_query_len=6. Must disable graphs cleanly so
+    # upstream resolve_cudagraph_mode_and_sizes() does NOT raise ValueError.
+    cfg_mrv1_full = _make_cfg(
+        cg_mode=CUDAGraphMode.FULL_DECODE_ONLY, use_v2_model_runner=False
+    )
+    IluPlatform.check_and_update_config(cfg_mrv1_full)
+    assert cfg_mrv1_full.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert cfg_mrv1_full.compilation_config.cudagraph_capture_sizes == []
+    assert cfg_mrv1_full.compilation_config.max_cudagraph_capture_size == 0
+    assert cfg_mrv1_full.compilation_config.compile_sizes == []
+    resolved = cfg_mrv1_full.compilation_config.resolve_cudagraph_mode_and_sizes(
+        min_cg_support=AttentionCGSupport.ALWAYS,
+        min_cg_attn_backend="FLASH_ATTN",
+        uniform_decode_query_len=6,
+        tensor_parallel_size=1,
+        use_v2_model_runner=False,
+    )
+    assert resolved == CUDAGraphMode.NONE
+
+    # Case 2 (MRV1 + FULL_AND_PIECEWISE + MTP=5): degrades to PIECEWISE keeping [1, 2, 4]
+    # and passes upstream resolve_cudagraph_mode_and_sizes() cleanly.
+    cfg_mrv1_pw = _make_cfg(
+        cg_mode=CUDAGraphMode.FULL_AND_PIECEWISE, use_v2_model_runner=False
+    )
+    IluPlatform.check_and_update_config(cfg_mrv1_pw)
+    assert cfg_mrv1_pw.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    assert cfg_mrv1_pw.compilation_config.cudagraph_capture_sizes == [1, 2, 4]
+    assert cfg_mrv1_pw.compilation_config.max_cudagraph_capture_size == 4
+    resolved_pw = cfg_mrv1_pw.compilation_config.resolve_cudagraph_mode_and_sizes(
+        min_cg_support=AttentionCGSupport.ALWAYS,
+        min_cg_attn_backend="FLASH_ATTN",
+        uniform_decode_query_len=6,
+        tensor_parallel_size=1,
+        use_v2_model_runner=False,
+        piecewise_capture_available=True,
+    )
+    assert resolved_pw == CUDAGraphMode.PIECEWISE
+
+    # Case 3 (explicit ilu_compute.moe.mode != auto): native FP8 MoE is bypassed, so
+    # platform must NOT clamp capture sizes.
+    cfg_explicit = _make_cfg(
+        cg_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        use_v2_model_runner=True,
+        additional_config={"ilu_compute": {"moe": {"mode": "ixmm_w4a8_nn"}}},
+    )
+    IluPlatform.check_and_update_config(cfg_explicit)
+    assert cfg_explicit.compilation_config.max_cudagraph_capture_size == 128
+    assert (
+        cfg_explicit.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+    # Case 4 (non-BF16 dtype with VLLM_ILU_FP8_MOE_NATIVE=1): disable CUDA graphs upfront
+    # so FP16 runs cleanly in eager mode instead of failing capture at T=1.
+    cfg_fp16 = _make_cfg(
+        cg_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        use_v2_model_runner=True,
+        dp=1,
+        dtype=torch.float16,
+    )
+    IluPlatform.check_and_update_config(cfg_fp16)
+    assert cfg_fp16.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert cfg_fp16.compilation_config.cudagraph_capture_sizes == []
+    assert cfg_fp16.compilation_config.max_cudagraph_capture_size == 0

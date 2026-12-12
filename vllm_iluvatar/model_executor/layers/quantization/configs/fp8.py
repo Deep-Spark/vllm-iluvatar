@@ -204,16 +204,26 @@ class IluFp8Config(Fp8Config):
             and not self._is_layer_skipped(prefix)
         ):
             if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE:
-                from vllm_iluvatar.ilu_util.arch import is_ivcore30
-                from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
-                    IluFp8BlockScaledMoEMethod,
-                )
+                from vllm_iluvatar.config import ilu_compute
 
-                if not is_ivcore30():
-                    raise RuntimeError(
-                        "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
+                # Honor explicit additional_config.ilu_compute.moe.mode over the
+                # env-var default (Doc 2 §6.1); let compute_options validate the
+                # ilu_compute schema before taking the native FP8 shortcut.
+                try:
+                    moe_mode = ilu_compute.compute_options("moe").get("mode", "auto")
+                except AssertionError:
+                    moe_mode = "auto"
+                if moe_mode == "auto":
+                    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+                    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                        IluFp8BlockScaledMoEMethod,
                     )
-                return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
+
+                    if not is_ivcore30():
+                        raise RuntimeError(
+                            "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
+                        )
+                    return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
             return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 

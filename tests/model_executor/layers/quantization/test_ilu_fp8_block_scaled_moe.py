@@ -576,3 +576,66 @@ def test_block_scaled_moe_silu_swiglu_limit_triton_independent_fp32_ref(
     assert wrong_err.item() > 0.20, (
         f"expected >20% gap vs clamp-after-silu order, got {wrong_err.item():.4f}"
     )
+
+
+def test_block_scaled_moe_capture_guard_single_token_dtype_and_input_weight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T=1 capture with FP16 or apply_router_weight_on_input=True raises clear eager-only hint."""
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    cfg = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    # Case 1: T=1, float16 -> must recommend eager mode, not lowering capture size.
+    layer_fp16 = _DummyBlockFp8MoELayer(
+        num_local_experts=2,
+        num_global_experts=2,
+        hidden_size=128,
+        inter_size=128,
+        device="cpu",
+        with_map=False,
+    )
+    method_fp16 = bsm.IluFp8BlockScaledMoEMethod(cfg, layer_fp16)
+    method_fp16.process_weights_after_loading(layer_fp16)
+    x_fp16 = torch.ones((1, 128), dtype=torch.float16).as_subclass(_FakeCudaTensor)
+    topk_w = torch.ones((1, 1), dtype=torch.float32)
+    topk_ids = torch.zeros((1, 1), dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="Use eager mode") as exc_fp16:
+        method_fp16.apply(layer_fp16, x_fp16, topk_w, topk_ids)
+    assert "dtype=torch.float16" in str(exc_fp16.value)
+    assert "Lower max_cudagraph_capture_size" not in str(exc_fp16.value)
+
+    # Case 2: T=1, bfloat16 + apply_router_weight_on_input=True -> eager-only hint.
+    layer_inw = _DummyBlockFp8MoELayer(
+        num_local_experts=2,
+        num_global_experts=2,
+        hidden_size=128,
+        inter_size=128,
+        device="cpu",
+        with_map=False,
+    )
+    layer_inw.apply_router_weight_on_input = True
+    method_inw = bsm.IluFp8BlockScaledMoEMethod(cfg, layer_inw)
+    method_inw.process_weights_after_loading(layer_inw)
+    x_bf16 = torch.ones((1, 128), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    with pytest.raises(RuntimeError, match="Use eager mode") as exc_inw:
+        method_inw.apply(layer_inw, x_bf16, topk_w, topk_ids)
+    assert "apply_weight_on_input=True" in str(exc_inw.value)
+    assert "Lower max_cudagraph_capture_size" not in str(exc_inw.value)
+
+    # Control: T > graph_max_tokens with bfloat16 & output weighting -> suggests lowering size.
+    monkeypatch.setattr(bsm, "max_batched_graph_tokens", lambda n: 2)
+    layer_inw.apply_router_weight_on_input = False
+    x_big = torch.ones((4, 128), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    with pytest.raises(RuntimeError, match="Lower max_cudagraph_capture_size"):
+        method_inw.apply(
+            layer_inw,
+            x_big,
+            torch.ones((4, 1), dtype=torch.float32),
+            torch.zeros((4, 1), dtype=torch.int32),
+        )

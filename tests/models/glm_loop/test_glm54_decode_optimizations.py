@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.models.glm_loop import attention as glm_attn
 from vllm_iluvatar.models.glm_loop.model import _has_per_channel_fp8_weight
@@ -285,12 +286,19 @@ def test_indexer_partial_reload_avoids_double_swap_and_clears_caches():
         def __init__(self):
             super().__init__()
             self.wq_b = torch.nn.Linear(4, 4, bias=False)
+            self.wq_b.weight_scale_inv = torch.nn.Parameter(
+                torch.ones(4), requires_grad=False
+            )
             self.wk = torch.nn.Linear(4, 4, bias=False)
             self.k_norm = torch.nn.LayerNorm(4)
             self.weights_proj = torch.nn.Linear(4, 2, bias=False)
-            self._swapped_wq_b = True
-            self._swapped_wk = True
-            self._swapped_k_norm = True
+            self._swapped_params = {
+                "wq_b.weight",
+                "wq_b.weight_scale_inv",
+                "wk.weight",
+                "k_norm.weight",
+                "k_norm.bias",
+            }
             self._indexer_weights_prepared = True
             self._k_norm_w_fp32 = torch.ones(4)
             self._k_norm_b_fp32 = torch.zeros(4)
@@ -298,6 +306,7 @@ def test_indexer_partial_reload_avoids_double_swap_and_clears_caches():
             self._k_norm_b_bf16 = torch.zeros(4, dtype=torch.bfloat16)
             self._wk_wp_weight = torch.ones((6, 4), dtype=torch.bfloat16)
 
+        _tail_rope_swapped = glm_attn.GlmLoopIndexer._tail_rope_swapped
         invalidate_weight_caches = glm_attn.GlmLoopIndexer.invalidate_weight_caches
 
     class _FakeModel(torch.nn.Module):
@@ -309,9 +318,7 @@ def test_indexer_partial_reload_avoids_double_swap_and_clears_caches():
     m = _FakeModel()
     # Reloading unrelated weight must not reset indexer swap flags or caches.
     load_decoder_weights(m, [("other", torch.ones(4))], num_experts=1)
-    assert m.idx._swapped_wq_b is True
-    assert m.idx._swapped_wk is True
-    assert m.idx._swapped_k_norm is True
+    assert m.idx._tail_rope_swapped is True
     assert m.idx._indexer_weights_prepared is True
     assert m.idx._wk_wp_weight is not None
 
@@ -319,19 +326,115 @@ def test_indexer_partial_reload_avoids_double_swap_and_clears_caches():
     load_decoder_weights(
         m, [("idx.weights_proj.weight", torch.zeros((2, 4)))], num_experts=1
     )
-    assert m.idx._swapped_wq_b is True
-    assert m.idx._swapped_wk is True
-    assert m.idx._swapped_k_norm is True
+    assert m.idx._tail_rope_swapped is True
     assert m.idx._wk_wp_weight is None
     assert m.idx._indexer_weights_prepared is False
 
-    # Reloading k_norm resets only k_norm swap flag and clears both fp32 & bf16 caches.
+    # Reloading ONLY k_norm.weight must discard only k_norm.weight (keeping k_norm.bias).
     load_decoder_weights(m, [("idx.k_norm.weight", torch.ones(4))], num_experts=1)
-    assert m.idx._swapped_wq_b is True
-    assert m.idx._swapped_wk is True
-    assert m.idx._swapped_k_norm is False
+    assert "k_norm.weight" not in m.idx._swapped_params
+    assert "k_norm.bias" in m.idx._swapped_params
+    assert "wq_b.weight" in m.idx._swapped_params
+    assert "wq_b.weight_scale_inv" in m.idx._swapped_params
+    assert "wk.weight" in m.idx._swapped_params
+    assert m.idx._tail_rope_swapped is False
     assert m.idx._k_norm_w_fp32 is None
     assert m.idx._k_norm_w_bf16 is None
+
+    # Reloading ONLY wq_b.weight keeps wq_b.weight_scale_inv marked swapped.
+    load_decoder_weights(m, [("idx.wq_b.weight", torch.zeros((4, 4)))], num_experts=1)
+    assert "wq_b.weight" not in m.idx._swapped_params
+    assert "wq_b.weight_scale_inv" in m.idx._swapped_params
+
+
+@requires_corex30
+def test_indexer_prepare_weights_partial_reload_no_double_swap_gpu():
+    from vllm_iluvatar.models.glm_loop.model import load_decoder_weights
+
+    class _CudaIndexer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.width = 128
+            self.rope_dim = 64
+            self.heads = 2
+            self.use_fp8_indexer = True
+            self.wq_b = torch.nn.Linear(
+                64, 256, bias=False, device="cuda", dtype=torch.bfloat16
+            )
+            self.wq_b.weight_scale_inv = torch.nn.Parameter(
+                torch.arange(256, device="cuda", dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.wk = torch.nn.Linear(
+                64, 128, bias=False, device="cuda", dtype=torch.bfloat16
+            )
+            self.k_norm = torch.nn.LayerNorm(128, device="cuda", dtype=torch.float32)
+            self.weights_proj = torch.nn.Linear(
+                64, 2, bias=False, device="cuda", dtype=torch.bfloat16
+            )
+            self._swapped_params: set[str] = set()
+            self._indexer_weights_prepared = False
+            self._k_norm_w_fp32 = None
+            self._k_norm_b_fp32 = None
+            self._k_norm_w_bf16 = None
+            self._k_norm_b_bf16 = None
+            self._wk_wp_weight = None
+
+        _tail_rope_swapped = glm_attn.GlmLoopIndexer._tail_rope_swapped
+        invalidate_weight_caches = glm_attn.GlmLoopIndexer.invalidate_weight_caches
+        prepare_indexer_weights = glm_attn.GlmLoopIndexer.prepare_indexer_weights
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.idx = _CudaIndexer()
+
+    m = _Model()
+    raw_128 = torch.arange(128, device="cuda", dtype=torch.float32)
+    swapped_128 = torch.cat([raw_128[64:], raw_128[:64]])
+    raw_wq_s = torch.arange(256, device="cuda", dtype=torch.float32)
+    swapped_wq_s = torch.cat(
+        [raw_wq_s[64:128], raw_wq_s[0:64], raw_wq_s[192:256], raw_wq_s[128:192]]
+    )
+    with torch.no_grad():
+        m.idx.k_norm.weight.copy_(raw_128)
+        m.idx.k_norm.bias.copy_(raw_128 + 1000.0)
+        m.idx.wq_b.weight.copy_(
+            torch.arange(256, device="cuda", dtype=torch.bfloat16)
+            .unsqueeze(1)
+            .expand(256, 64)
+        )
+        m.idx.wk.weight.copy_(
+            torch.arange(128, device="cuda", dtype=torch.bfloat16)
+            .unsqueeze(1)
+            .expand(128, 64)
+        )
+
+    m.idx.prepare_indexer_weights()
+    assert m.idx._tail_rope_swapped is True
+    assert torch.equal(m.idx.k_norm.weight, swapped_128)
+    assert torch.equal(m.idx.k_norm.bias, swapped_128 + 1000.0)
+    assert torch.equal(m.idx.wq_b.weight_scale_inv, swapped_wq_s)
+
+    # Partial reload of ONLY k_norm.weight -> re-prepare swaps k_norm.weight once,
+    # and MUST NOT double-swap k_norm.bias back to raw!
+    new_kw = raw_128 + 2000.0
+    load_decoder_weights(m, [("idx.k_norm.weight", new_kw)], num_experts=1)
+    m.idx.prepare_indexer_weights()
+    assert torch.equal(m.idx.k_norm.weight, swapped_128 + 2000.0)
+    assert torch.equal(m.idx.k_norm.bias, swapped_128 + 1000.0)
+
+    # Partial reload of ONLY wq_b.weight -> re-prepare swaps wq_b.weight once,
+    # and MUST NOT double-swap wq_b.weight_scale_inv back to raw!
+    new_wq_w = (
+        (torch.arange(256, device="cuda", dtype=torch.bfloat16) + 10.0)
+        .unsqueeze(1)
+        .expand(256, 64)
+    )
+    load_decoder_weights(m, [("idx.wq_b.weight", new_wq_w)], num_experts=1)
+    m.idx.prepare_indexer_weights()
+    assert torch.equal(m.idx.wq_b.weight[:, 0], swapped_wq_s.to(torch.bfloat16) + 10.0)
+    assert torch.equal(m.idx.wq_b.weight_scale_inv, swapped_wq_s)
 
 
 def test_ixattn_extra_pool_supported_inspects_public_ixf_ops(monkeypatch):

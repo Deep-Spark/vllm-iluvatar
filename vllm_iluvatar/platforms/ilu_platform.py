@@ -451,9 +451,15 @@ def _make_iluvatar_platform():
                         if n * decode_query_len <= upper
                         and (not sp_enabled or (n * decode_query_len) % tp_size == 0)
                     ]
-                    compilation_config.cudagraph_capture_sizes = sorted(
-                        current_sizes | set(extra_sizes)
-                    )
+                    new_sizes = sorted(current_sizes | set(extra_sizes))
+                    compile_sizes = getattr(compilation_config, "compile_sizes", None)
+                    if (
+                        isinstance(compile_sizes, list)
+                        and compile_sizes
+                        and set(compile_sizes) == current_sizes
+                    ):
+                        compilation_config.compile_sizes = list(new_sizes)
+                    compilation_config.cudagraph_capture_sizes = new_sizes
 
                 # Native 128x128 block-FP8 MoE 3D graphable path caps batch size
                 # by local expert count; filter oversized capture sizes upfront so
@@ -461,19 +467,59 @@ def _make_iluvatar_platform():
                 from vllm_iluvatar import envs as ilu_envs
 
                 if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE and model_config is not None:
-                    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
-                        max_batched_graph_tokens,
-                    )
+                    hf_config = getattr(model_config, "hf_config", None)
+                    hf_text = getattr(model_config, "hf_text_config", None) or hf_config
+                    quant_cfg = getattr(
+                        hf_config, "quantization_config", None
+                    ) or getattr(hf_text, "quantization_config", None)
+                    quant_config = getattr(vllm_config, "quant_config", None)
+                    if quant_cfg is not None:
+                        if isinstance(quant_cfg, dict):
+                            qmethod = str(quant_cfg.get("quant_method", "")).lower()
+                            wbs = quant_cfg.get("weight_block_size")
+                            store_dtype = str(
+                                quant_cfg.get("store_dtype")
+                                or quant_cfg.get("expert_dtype")
+                                or ""
+                            ).lower()
+                        else:
+                            qmethod = str(
+                                getattr(quant_cfg, "quant_method", "")
+                            ).lower()
+                            wbs = getattr(quant_cfg, "weight_block_size", None)
+                            store_dtype = str(
+                                getattr(quant_cfg, "store_dtype", None)
+                                or getattr(quant_cfg, "expert_dtype", None)
+                                or ""
+                            ).lower()
+                        is_block_fp8 = (
+                            "fp8" in qmethod
+                            and store_dtype not in ("mxfp4", "w4a8_nn")
+                            and bool(wbs)
+                        )
+                    elif quant_config is not None:
+                        is_block_fp8 = "fp8" in type(
+                            quant_config
+                        ).__name__.lower() and bool(
+                            getattr(quant_config, "weight_block_size", None)
+                        )
+                    else:
+                        q_name = getattr(model_config, "quantization", None)
+                        is_block_fp8 = (
+                            isinstance(q_name, str) and "fp8" in q_name.lower()
+                        )
 
-                    hf_text = getattr(model_config, "hf_text_config", None) or getattr(
-                        model_config, "hf_config", None
-                    )
                     n_routed = int(
                         getattr(hf_text, "n_routed_experts", None)
                         or getattr(hf_text, "num_experts", None)
+                        or getattr(hf_text, "num_local_experts", None)
                         or 0
                     )
-                    if n_routed > 0:
+                    if is_block_fp8 and n_routed > 0:
+                        from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                            max_batched_graph_tokens,
+                        )
+
                         use_ep = bool(
                             getattr(parallel_config, "enable_expert_parallel", False)
                         )
@@ -482,27 +528,52 @@ def _make_iluvatar_platform():
                             if parallel_config is not None
                             else 1
                         )
-                        ep_world = tp_size * dp_size if use_ep else 1
+                        pcp_size = (
+                            int(
+                                getattr(
+                                    parallel_config,
+                                    "prefill_context_parallel_size",
+                                    1,
+                                )
+                            )
+                            if parallel_config is not None
+                            else 1
+                        )
+                        ep_world = tp_size * dp_size * pcp_size if use_ep else 1
                         n_local = max(1, (n_routed + ep_world - 1) // ep_world)
                         moe_cap = max_batched_graph_tokens(n_local)
-                        filtered = [
-                            s
-                            for s in compilation_config.cudagraph_capture_sizes
-                            if s <= moe_cap
-                        ]
-                        if len(filtered) != len(
-                            compilation_config.cudagraph_capture_sizes
-                        ):
+                        # cudagraph_capture_sizes are per-DP/PCP-rank token counts;
+                        # MoE sees tokens after AllGather across DP x PCP ranks.
+                        per_rank_moe_cap = moe_cap // max(1, dp_size * pcp_size)
+                        old_sizes = compilation_config.cudagraph_capture_sizes
+                        filtered = [s for s in old_sizes if s <= per_rank_moe_cap]
+                        if len(filtered) != len(old_sizes):
+                            dropped = set(old_sizes) - set(filtered)
                             logger.info(
                                 "IluPlatform: clamping cudagraph_capture_sizes to <= %d "
-                                "for VLLM_ILU_FP8_MOE_NATIVE (n_local_experts=%d)",
+                                "for VLLM_ILU_FP8_MOE_NATIVE "
+                                "(moe_cap=%d, n_local_experts=%d, dp_size=%d, pcp_size=%d)",
+                                per_rank_moe_cap,
                                 moe_cap,
                                 n_local,
+                                dp_size,
+                                pcp_size,
                             )
                             compilation_config.cudagraph_capture_sizes = filtered
                             compilation_config.max_cudagraph_capture_size = (
                                 filtered[-1] if filtered else 0
                             )
+                            if not filtered:
+                                from vllm.config import CUDAGraphMode
+
+                                compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+                            compile_sizes = getattr(
+                                compilation_config, "compile_sizes", None
+                            )
+                            if isinstance(compile_sizes, list) and compile_sizes:
+                                compilation_config.compile_sizes = [
+                                    s for s in compile_sizes if s not in dropped
+                                ]
             is_glm5next = False
             if model_config is not None and cache_config is not None:
                 try:

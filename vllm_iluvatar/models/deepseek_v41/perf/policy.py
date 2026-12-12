@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Instance-level Push-PD routing, shared by model, worker and config."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from . import settings
+
+
+def is_tg300_push_pd_role(
+    vllm_config: Any | None,
+    *,
+    role: Literal["producer", "consumer"],
+) -> bool:
+    """Return True iff ``vllm_config`` is a TG300 DeepSeek-V4.1 Push-PD worker.
+
+    Uses :func:`iter_configured_kv_connectors` to inspect nested
+    ``MultiConnector`` trees so unrelated connectors (for example pure
+    ``IluMooncakeStoreConnector`` or ``OptNixlConnector``) are rejected.
+    """
+    if vllm_config is None or role not in ("producer", "consumer"):
+        return False
+    from vllm_iluvatar.distributed.kv_transfer import iter_configured_kv_connectors
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        return False
+    if not is_ilu_dsv41_model_config(getattr(vllm_config, "model_config", None)):
+        return False
+    kv = getattr(vllm_config, "kv_transfer_config", None)
+    if kv is None:
+        return False
+    is_prod = bool(getattr(kv, "is_kv_producer", False))
+    is_cons = bool(getattr(kv, "is_kv_consumer", False))
+    if role == "producer":
+        if not (is_prod and not is_cons):
+            return False
+        expected_role = "kv_producer"
+    else:
+        if not (is_cons and not is_prod):
+            return False
+        expected_role = "kv_consumer"
+    roles = [
+        eff_role
+        for name, _, eff_role in iter_configured_kv_connectors(kv)
+        if name == "IluNixlPushConnector"
+    ]
+    return bool(roles) and all(r in (None, expected_role) for r in roles)
+
+
+def cq_pd_consumer_dspark_flex_k_eligible(vllm_config: Any | None) -> bool:
+    """Allow DSpark k in (4, 5) on TG300 Push-PD ``kv_consumer`` unless opted out."""
+    if vllm_config is None or not bool(settings.VLLM_ILU_DSV41_PD_DSPARK_FLEX_K):
+        return False
+    return is_tg300_push_pd_role(vllm_config, role="consumer")
+
+
+def dspark_steps(config):
+    return (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)

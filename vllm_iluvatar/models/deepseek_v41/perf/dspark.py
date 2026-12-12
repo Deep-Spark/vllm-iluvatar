@@ -388,11 +388,14 @@ def install_draft_sampling(spec):
     sampler = spec.model.model.prepare_greedy_draft(spec, spec.model)
     if sampler is None:
         return
+    from .policy import dspark_steps
+
+    allowed_steps = dspark_steps(spec.vllm_config)
     if (
         parallel.enable_expert_parallel
         and parallel.tensor_parallel_size == 1
         and parallel.data_parallel_size in (8, 16)
-        and spec.num_speculative_steps == 5
+        and spec.num_speculative_steps in allowed_steps
         and spec.model.get_draft_vocab_shard() == (0, 0)
         and spec.model.lm_head.weight.dtype == torch.bfloat16
     ):

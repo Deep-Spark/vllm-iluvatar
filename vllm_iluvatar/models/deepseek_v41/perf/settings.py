@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Install only when the existing PERF registration was selected."""
+
+from vllm import envs
+
+from vllm_iluvatar.envs import _bool_reader, _int_reader, _str_reader
+
+_READERS = {
+    "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K": _bool_reader(
+        "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K", "1"
+    ),
+    "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30": _bool_reader(
+        "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30", "0"
+    ),
+    "VLLM_ILU_PREFILL_OPS_300": _bool_reader("VLLM_ILU_PREFILL_OPS_300", "0"),
+    "VLLM_ILU_PREFILL_OPS_300_STRICT": _bool_reader(
+        "VLLM_ILU_PREFILL_OPS_300_STRICT", "0"
+    ),
+    "VLLM_ILU_PREFILL_MHC_FUSE_300": _bool_reader("VLLM_ILU_PREFILL_MHC_FUSE_300", "0"),
+    "VLLM_ILU_PREFILL_ENGRAM_OPT_300": _bool_reader(
+        "VLLM_ILU_PREFILL_ENGRAM_OPT_300", "0"
+    ),
+    "VLLM_ILU_PREFILL_ENGRAM_CTAS": _int_reader(
+        "VLLM_ILU_PREFILL_ENGRAM_CTAS", 48, minimum=2
+    ),
+    "VLLM_ILU_PREFILL_OPS_300_LIB_DIR": _str_reader(
+        "VLLM_ILU_PREFILL_OPS_300_LIB_DIR", ""
+    ),
+}
+
+
+def register():
+    envs.environment_variables.update(_READERS)
+
+
+def __getattr__(name):
+    if name not in _READERS:
+        raise AttributeError(name)
+    if name in envs.environment_variables:
+        return getattr(envs, name)
+    return _READERS[name]()

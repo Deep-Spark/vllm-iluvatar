@@ -53,7 +53,16 @@ _REBALANCE_COUNT = 0
 _DRAFT_REBALANCE_COUNT = 0
 
 
-class CQWorkerState:
+def CQWorkerState(vllm_config):
+    """The platform requests this factory for every PERF worker, including PP."""
+    from .prefill import producer_enabled
+
+    if producer_enabled(vllm_config):
+        return None
+    return _CQWorkerState(vllm_config)
+
+
+class _CQWorkerState:
     """Own the CQ resources acquired across one worker's load and serve cycle."""
 
     def __init__(self, vllm_config):
@@ -215,7 +224,7 @@ class CQWorkerState:
                 "active; set VLLM_ILU_DSV41_ONLINE_EPLB=0 to keep static placement"
             )
 
-    def install_replay_hooks(self, runner) -> CQWorkerState | None:
+    def install_replay_hooks(self, runner) -> _CQWorkerState | None:
         """Install per-instance replay accounting after the runner's warmup."""
         if not self.active:
             return None

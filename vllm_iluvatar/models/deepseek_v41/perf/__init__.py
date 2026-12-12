@@ -1,6 +1,21 @@
-"""Explicitly selected CQ implementation for the V4.1 Flash text model."""
+# SPDX-License-Identifier: Apache-2.0
+"""Explicitly selected V4.1 producer and CQ implementations."""
 
 from vllm import envs
+
+from .policy import (
+    cq_pd_consumer_dspark_flex_k_eligible,
+    dspark_steps,
+    is_tg300_push_pd_role,
+)
+
+__all__ = [
+    "cq_decoder_layer",
+    "cq_online_eplb_eligible",
+    "cq_pd_consumer_dspark_flex_k_eligible",
+    "is_tg300_push_pd_role",
+    "register_model",
+]
 
 
 def cq_decoder_layer(vllm_config):
@@ -47,7 +62,17 @@ def cq_decoder_layer(vllm_config):
             "V4.1 CQ requires fixed linear expert placement and AllGather/ReduceScatter"
         )
     spec = vllm_config.speculative_config
-    if spec is None or (spec.method, spec.num_speculative_tokens) != ("dspark", 5):
+    allowed_k = dspark_steps(vllm_config)
+    if (
+        spec is None
+        or spec.method != "dspark"
+        or spec.num_speculative_tokens not in allowed_k
+    ):
+        if 4 in allowed_k:
+            raise ValueError(
+                "V4.1 CQ performance mode requires four- or five-token DSpark "
+                "for TG300 Push-PD kv_consumer"
+            )
         raise ValueError("V4.1 CQ performance mode requires five-token DSpark")
     if vllm_config.cache_config.cache_dtype != "fp8_e4m3":
         raise ValueError("V4.1 CQ performance mode requires FP8 E4M3 KV cache")
@@ -130,6 +155,12 @@ def cq_online_eplb_eligible(vllm_config) -> bool:
 
 def register_model():
     from vllm import ModelRegistry
+
+    from . import settings
+    from .wiring import register_config
+
+    settings.register()
+    register_config()
 
     for arch in (
         "DeepseekV41ForCausalLM",

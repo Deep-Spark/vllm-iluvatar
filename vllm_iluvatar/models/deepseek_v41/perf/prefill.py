@@ -3,9 +3,8 @@
 
 from vllm.logger import init_logger
 
-from vllm_iluvatar import envs
-
 from . import is_tg300_push_pd_role
+from . import settings as envs
 
 logger = init_logger(__name__)
 
@@ -19,13 +18,16 @@ def _kernels_requested():
 
 
 def producer_enabled(config):
-    eager = (
-        config.parallel_config.pipeline_parallel_size > 1
-        and envs.VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30
-    )
-    return bool(
-        (eager or _kernels_requested())
-        and is_tg300_push_pd_role(config, role="producer")
+    # PERF registration already selected this path. PP1 and disabling all
+    # optional kernels must still keep a producer out of the CQ decoder.
+    return is_tg300_push_pd_role(config, role="producer")
+
+
+def eager_requested(config):
+    return (
+        envs.VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30
+        and producer_enabled(config)
+        and config.parallel_config.pipeline_parallel_size > 1
     )
 
 

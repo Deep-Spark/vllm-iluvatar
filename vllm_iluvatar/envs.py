@@ -432,7 +432,6 @@ if TYPE_CHECKING:
     VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8: bool = False
     VLLM_ILU_DSV41_PERF: bool = False
     VLLM_ILU_DSV41_ONLINE_EPLB: bool = True
-    VLLM_ILU_DSV41_PD_DSPARK_FLEX_K: bool = True
     VLLM_ILU_DS41_WOA_INPUT_MODE: str = "reader_int8"
     VLLM_ILU_DS41_PRODUCER_TAIL_FFN: bool = False
     VLLM_ILU_DS4_CANDIDATE_FILTER: bool = False
@@ -540,13 +539,6 @@ if TYPE_CHECKING:
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P: bool = False
     VLLM_ILU_PP_SYNC_SENDRECV: bool = True
-    VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30: bool = False
-    VLLM_ILU_PREFILL_OPS_300: bool = False
-    VLLM_ILU_PREFILL_OPS_300_STRICT: bool = False
-    VLLM_ILU_PREFILL_MHC_FUSE_300: bool = False
-    VLLM_ILU_PREFILL_ENGRAM_OPT_300: bool = False
-    VLLM_ILU_PREFILL_ENGRAM_CTAS: int = 48
-    VLLM_ILU_PREFILL_OPS_300_LIB_DIR: str = ""
 
     VLLM_ILU_MOE_RUNTIME_LAYOUT: str | None = None
     VLLM_ILU_MOE_W4A8_GEMV_PERF: bool = False
@@ -1028,9 +1020,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_DSV41_PERF": lambda: _dsv41_perf_requested() and is_ivcore30(),
     "VLLM_ILU_DSV41_ONLINE_EPLB": _bool_reader("VLLM_ILU_DSV41_ONLINE_EPLB", "1"),
-    "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K": _bool_reader(
-        "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K", "1"
-    ),
     "VLLM_ILU_DS41_WOA_INPUT_MODE": _str_reader(
         "VLLM_ILU_DS41_WOA_INPUT_MODE", "reader_int8"
     ),
@@ -1126,23 +1115,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0"
     ),
     "VLLM_ILU_PP_SYNC_SENDRECV": _bool_reader("VLLM_ILU_PP_SYNC_SENDRECV", "1"),
-    "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30": _bool_reader(
-        "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30", "0"
-    ),
-    "VLLM_ILU_PREFILL_OPS_300": _bool_reader("VLLM_ILU_PREFILL_OPS_300", "0"),
-    "VLLM_ILU_PREFILL_OPS_300_STRICT": _bool_reader(
-        "VLLM_ILU_PREFILL_OPS_300_STRICT", "0"
-    ),
-    "VLLM_ILU_PREFILL_MHC_FUSE_300": _bool_reader("VLLM_ILU_PREFILL_MHC_FUSE_300", "0"),
-    "VLLM_ILU_PREFILL_ENGRAM_OPT_300": _bool_reader(
-        "VLLM_ILU_PREFILL_ENGRAM_OPT_300", "0"
-    ),
-    "VLLM_ILU_PREFILL_ENGRAM_CTAS": _int_reader(
-        "VLLM_ILU_PREFILL_ENGRAM_CTAS", 48, minimum=2
-    ),
-    "VLLM_ILU_PREFILL_OPS_300_LIB_DIR": _str_reader(
-        "VLLM_ILU_PREFILL_OPS_300_LIB_DIR", ""
-    ),
     "VLLM_ILU_MXFP4_MOE_BACKEND": _str_reader(
         "VLLM_ILU_MXFP4_MOE_BACKEND", "ixmm", lower=True
     ),

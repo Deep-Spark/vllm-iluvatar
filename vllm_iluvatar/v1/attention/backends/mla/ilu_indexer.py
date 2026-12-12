@@ -626,8 +626,6 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     requires_block_table_width = True
     # TODO (matt): integrate kernel with next_n = 4 support
 
-    split_prefill_chunks = staticmethod(split_indexer_prefill_chunks)
-
     @classmethod
     def get_cudagraph_support(
         cls,
@@ -1466,7 +1464,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
-            chunk_specs = self.split_prefill_chunks(
+            chunk_specs = split_indexer_prefill_chunks(
                 compressed_seq_lens_cpu[num_decodes:],
                 prefill_query_lens_cpu,
                 self.max_prefill_buffer_size,

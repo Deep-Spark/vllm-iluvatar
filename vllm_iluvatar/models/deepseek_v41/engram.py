@@ -358,8 +358,7 @@ class EngramEmbedding(nn.Module):
         return rows
 
     def _lookup(self, hashes, rows):
-        lookup = getattr(self, "prefill_lookup", ixfops.engram_lookup_out)
-        lookup(
+        ixfops.engram_lookup_out(
             hashes,
             self._dev_weight,
             self._dev_scale,

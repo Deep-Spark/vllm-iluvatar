@@ -486,9 +486,7 @@ class IluDeepseekV41IndexerCache(torch.nn.Module, AttentionLayerBase):
     def forward(self): ...
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return getattr(self, "prefill_backend", None) or indexer_backend_cls(
-            self.compress_ratio
-        )
+        return indexer_backend_cls(self.compress_ratio)
 
 
 class IluDeepseekV41Indexer(nn.Module):
@@ -1879,16 +1877,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and hasattr(self, "_q_fp8_pt")
                 and hasattr(self, "_q_scale_pt")
             )
-            insert = ixfops.qkv_rope_fp8_pt_insert
-            if (
-                fuse_q
-                and (prefill_insert := getattr(self, "prefill_qwrite", None))
-                is not None
-                and swa_metadata.num_decode_tokens == 0
-                and swa_metadata.num_prefills > 0
-            ):
-                insert = prefill_insert
-            insert(
+            ixfops.qkv_rope_fp8_pt_insert(
                 q,
                 self.swa_cache_layer.kv_cache,
                 kv,
@@ -2907,11 +2896,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             sparse_op = ixfops.sparse_mla_fp8_pt_inv_rope
             kwargs = {"positions": positions, "cos_sin_cache": cos_sin_cache}
         else:
-            sparse_op = (
-                getattr(self, "prefill_fmha", ixfops.fmhadsa)
-                if use_fmhadsa
-                else ixfops.sparse_mla_fp8_pt
-            )
+            sparse_op = ixfops.fmhadsa if use_fmhadsa else ixfops.sparse_mla_fp8_pt
             kwargs = {"backend": "ixformer_native"}
         sparse_op(
             q_fp8,

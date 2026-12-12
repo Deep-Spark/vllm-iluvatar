@@ -46,9 +46,16 @@ class CQForCausalLM(IluDeepseekV41VLForCausalLM):
             self.aligner.to(dtype=model_config.dtype)
 
         with self._mark_language_model(vllm_config):
-            from .model import CQTextModel
+            from .prefill import producer_enabled
 
-            self.language_model = CQTextModel(
+            if producer_enabled(vllm_config):
+                from .producer.model import ProducerTextModel as text_cls
+
+                self.get_model_state_cls = text_cls.get_model_state_cls
+            else:
+                from .model import CQTextModel as text_cls
+
+            self.language_model = text_cls(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )

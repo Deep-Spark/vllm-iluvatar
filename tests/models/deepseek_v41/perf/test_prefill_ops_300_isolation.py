@@ -9,31 +9,31 @@ import ast
 import ctypes
 import pathlib
 import sys
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from dsv41_kernels import prefill_300
 
-from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
-    _indexer_logits_and_topk,
-)
 from vllm_iluvatar.models.deepseek_v41.perf.prefill import (
     load_kernels,
     producer_enabled,
 )
-from vllm_iluvatar.models.deepseek_v41.perf.prefill_indexer import (
+from vllm_iluvatar.models.deepseek_v41.perf.producer.indexer import (
     ProducerIndexerBuilder,
     _indexer_mqa_topk_fp8_budget_safe,
-    score_prefill,
+    bind_indexer,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     split_indexer_prefill_chunks,
 )
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+@pytest.fixture
+def prefill_300():
+    return pytest.importorskip("dsv41_kernels.prefill_300")
 
 
 class _FakeFunc:
@@ -116,7 +116,7 @@ _SLIM_THREE = (
 )
 
 
-def test_instances_own_scratch_and_activation(tmp_path, monkeypatch):
+def test_instances_own_scratch_and_activation(prefill_300, tmp_path, monkeypatch):
     import weakref
 
     _touch_libs(tmp_path, _ALL_SIX)
@@ -134,7 +134,7 @@ def test_instances_own_scratch_and_activation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["missing_library", "missing_symbol", "bad_dso"])
-def test_strict_and_partial_libraries(tmp_path, monkeypatch, failure):
+def test_strict_and_partial_libraries(prefill_300, tmp_path, monkeypatch, failure):
     _touch_libs(tmp_path, _SLIM_THREE if failure == "missing_library" else _ALL_SIX)
     real_load = ctypes.CDLL
 
@@ -156,7 +156,9 @@ def test_strict_and_partial_libraries(tmp_path, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("page,metadata_rows", [(32, 256), (64, 255)])
-def test_indexer_declines_unsupported_metadata(monkeypatch, page, metadata_rows):
+def test_indexer_declines_unsupported_metadata(
+    prefill_300, monkeypatch, page, metadata_rows
+):
     p300 = prefill_300.PrefillKernels(())
     monkeypatch.setattr(p300, "_indexer", lambda *args: pytest.fail("native call"))
     rows = 256
@@ -239,8 +241,11 @@ def test_rejects_non_push_multiconnector(tmp_path, monkeypatch) -> None:
         assert producer_enabled(_make_cfg())
 
 
-def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> None:
-    # 1) Verify split_indexer_prefill_chunks obeys explicit use_opt_512m flag.
+@pytest.mark.parametrize("tiled", [False, True])
+def test_indexer_fallback_enforces_max_logits_bytes_subchunking(
+    monkeypatch, tiled
+) -> None:
+    # The main schedule remains budgeted, only the producer gets an extra one.
     seq_lens = torch.tensor([65536], dtype=torch.int32)
     q_lens = torch.tensor([2048], dtype=torch.int32)
     budget_bytes = 64 * 1024 * 1024  # 64 MiB -> 16M FP32 elems -> max_q = 256
@@ -301,47 +306,64 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> 
     vlen = ke - ks
     topk_buf = torch.full((T, 512), -1, dtype=torch.int32)
 
+    from vllm_iluvatar.models.deepseek_v41.perf.producer import indexer
+
+    chunk = SimpleNamespace(
+        token_start=0,
+        token_end=T,
+        max_q_len=T,
+        max_kv_len=ctx,
+        max_context_len=ctx,
+        cu_seqlens_q=cu_q,
+        cu_seq_lens=cu_kv,
+        block_table=bt,
+        cu_seqlen_ks=ks,
+        cu_seqlen_ke=ke,
+        valid_lens=vlen,
+    )
+    md = SimpleNamespace(
+        num_decodes=0,
+        num_prefills=1,
+        pcp_world_size=1,
+        prefill=SimpleNamespace(chunks=[], producer_chunks=[chunk]),
+    )
+    op = SimpleNamespace(
+        candidate_blocks=None,
+        skip_k_cache_insert=True,
+        k_cache=SimpleNamespace(
+            prefix="cache", kv_cache=kv_cache, tile_prefill_scores=tiled
+        ),
+        topk_indices_buffer=topk_buf,
+        topk_tokens=512,
+        forward=lambda *args: "baseline",
+    )
+    monkeypatch.setattr(
+        indexer,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={"cache": md}),
+    )
+    if tiled:
+        monkeypatch.setattr(
+            indexer.v41_ops,
+            "indexer_mqa_prefill_topk_fp8",
+            fake_indexer_mqa_topk_fp8,
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(indexer, "indexer_mqa_topk_fp8", fake_indexer_mqa_topk_fp8)
+    bind_indexer(op, SimpleNamespace(maybe_prefill_indexer=lambda *a: False))
     with (
-        patch(
-            "vllm_iluvatar.model_executor.layers.sparse_attn_indexer.indexer_kv_dtype",
-            return_value="fp8",
-        ),
-        patch(
-            "vllm_iluvatar.model_executor.layers.sparse_attn_indexer.indexer_mqa_topk_fp8",
-            side_effect=fake_indexer_mqa_topk_fp8,
-        ),
         patch("vllm.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 64, create=True),
         patch(
-            "vllm.envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND",
-            "ixformer_native",
-            create=True,
+            "vllm.envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND", "ixformer_native", create=True
         ),
     ):
-        _indexer_logits_and_topk(
-            candidate_blocks=None,
-            candidate_block_size=0,
-            candidate_write=False,
-            q=q,
-            cu_seqlens_q=cu_q,
-            cu_seqlens_kv=cu_kv,
-            kv_cache=kv_cache,
-            block_table=bt,
-            weights=weights,
-            cu_seqlen_ks=ks,
-            cu_seqlen_ke=ke,
-            topk_tokens=512,
-            topk_indices_buffer=topk_buf,
-            max_q_len=T,
-            max_kv_len=ctx,
-            max_context_len=ctx,
-            valid_lens=vlen,
-            token_start=0,
-            token_end=T,
-            is_prefill=True,
-            prefill_score=partial(
-                score_prefill, SimpleNamespace(maybe_prefill_indexer=lambda *a: False)
-            ),
-        )
+        assert op.forward(None, q, None, weights) is topk_buf
+        op.candidate_blocks = object()
+        assert op.forward(None, q, None, weights) == "baseline"
+        op.candidate_blocks = None
+        md.num_decodes = 1
+        assert op.forward(None, q, None, weights) == "baseline"
 
     assert len(recorded_calls) == 8
     assert sum(c[0] for c in recorded_calls) == T
@@ -350,6 +372,8 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> 
 
 def test_public_moe_and_indexer_layers_have_zero_reverse_model_imports() -> None:
     moe_files = [
+        _REPO_ROOT
+        / "vllm_iluvatar/model_executor/layers/quantization/common/moe_compute_binding.py",
         _REPO_ROOT
         / "vllm_iluvatar/model_executor/layers/fused_moe/experts/ilu_ixmm_fp4fp8.py",
         _REPO_ROOT
@@ -386,7 +410,7 @@ def test_public_moe_and_indexer_layers_have_zero_reverse_model_imports() -> None
 
 
 @pytest.mark.parametrize("present,strict", [(True, 1), (False, 0), (False, 1)])
-def test_standalone_dependency_in_new_process(tmp_path, present, strict):
+def test_standalone_dependency_in_new_process(prefill_300, tmp_path, present, strict):
     """Use the ELF loader in a fresh address space with no preloaded IxFormer."""
     import os
     import subprocess
@@ -482,10 +506,10 @@ def test_standalone_dependency_in_new_process(tmp_path, present, strict):
 
 
 @pytest.mark.parametrize("long", [False, True])
-def test_real_prefill_gpu_chain(monkeypatch, long):
+def test_real_prefill_gpu_chain(require_dsv41_kernels, monkeypatch, long):
     import os
 
-    from dsv41_kernels.ivcore30 import prefill
+    from dsv41_kernels import _prefill_libraries as prefill
 
     directory = pathlib.Path(
         os.getenv("DSV41_TEST_PREFILL_DIR", prefill.PREFILL_LIB_DIR)
@@ -584,3 +608,61 @@ def test_real_prefill_gpu_chain(monkeypatch, long):
         None,
     )
     torch.testing.assert_close(result, torch.ones_like(result), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["unaligned_q", "nan_scale", "short_page_stride", "native_error"]
+)
+def test_pr7_qwrite_contract_through_producer(prefill_300, monkeypatch, invalid):
+    """Real facade preflight, CPU storage and a native launch sentinel."""
+    from unittest.mock import Mock
+
+    from vllm_iluvatar.models.deepseek_v41.perf.producer import attention
+
+    monkeypatch.setattr(prefill_300, "_on_device", lambda *args: True)
+    monkeypatch.setitem(vars(attention.envs), "VLLM_ILU_V41_FUSED_Q_QUANT", True)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=0)
+    )
+    kernels = prefill_300.PrefillKernels(())
+    native = Mock(return_value=1)
+    monkeypatch.setattr(kernels, "_qwrite", native)
+    n = 512
+    offset = int(invalid == "unaligned_q")
+    q = torch.empty(n * 64 * 512 + offset, dtype=torch.bfloat16)[offset:].view(
+        n, 64, 512
+    )
+    cache = torch.empty((2, 128, 512), dtype=torch.float8_e4m3fn)
+    if invalid == "short_page_stride":
+        cache = cache.as_strided(cache.shape, (64 * 512, 512, 1))
+    pos = torch.arange(n, dtype=torch.int64)
+    meta = SimpleNamespace(num_prefills=1, num_decode_tokens=0, slot_mapping=pos)
+    attn = SimpleNamespace(
+        swa_cache_layer=SimpleNamespace(prefix="swa", kv_cache=cache),
+        kv_cache_dtype="fp8_e4m3",
+        kv_scale=float("nan") if invalid == "nan_scale" else 1.0,
+        _q_fp8_pt=torch.empty_like(q, dtype=torch.float8_e4m3fn),
+        _q_scale_pt=torch.empty(n),
+        cos_sin=torch.empty(n, 64),
+        _padded_insert_slots=lambda slots, n: slots,
+    )
+    original = Mock(return_value=q)
+    args = (
+        attn,
+        kernels,
+        original,
+        q,
+        torch.empty(n, 512, dtype=q.dtype),
+        pos,
+        {"swa": meta},
+    )
+    if invalid == "native_error":
+        with pytest.raises(RuntimeError, match="qwrite"):
+            attention._insert(*args)
+        native.assert_called_once()
+        original.assert_not_called()
+    else:
+        assert attention._insert(*args) is q
+        native.assert_not_called()
+        original.assert_called_once()
+    assert attn._prefill_q_source is None

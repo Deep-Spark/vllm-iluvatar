@@ -464,78 +464,6 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             h = norm(h)
         return post, comb, h, pre, h_fp8, h_scale
 
-    def _prepare_attn_mhc(self, x, residual, post_mix, res_mix, pre_mix, valid_prefix):
-        sqrsum = None
-        if residual is None:
-            residual = x
-        else:
-            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
-
-        if self.engram is not None and self.engram._rows is not None:
-            if valid_prefix is None:
-                residual, sqrsum = self.engram(
-                    residual, self.engram._hash_ids, self.engram._token_mask
-                )
-            elif valid_prefix:
-                mask = self.engram._token_mask
-                prefix_residual, _ = self.engram(
-                    residual[:valid_prefix],
-                    self.engram._hash_ids[:valid_prefix],
-                    mask[:valid_prefix] if mask is not None else None,
-                )
-                residual[:valid_prefix].copy_(prefix_residual)
-                sqrsum = None
-            else:
-                sqrsum = None
-
-        return residual, *self._hc_pre_mixes(
-            residual,
-            "attn",
-            self.hc_attn_fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
-            pre_mix,
-            sqrsum,
-            self.attn_norm,
-            want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
-        )
-
-    def _prepare_ffn_mhc(
-        self,
-        h,
-        residual,
-        attn_post,
-        attn_comb,
-        attn_pre,
-        reuse_ffn_quant,
-        valid_prefix,
-        ffn_rows,
-    ):
-        if self._fuse_attn_allreduce_post:
-            residual, attn_sqrsum = mhc.allreduce_hc_post(
-                h,
-                residual,
-                attn_post,
-                attn_comb,
-                group=get_tp_group().device_group,
-            )
-        else:
-            residual, attn_sqrsum = mhc.hc_post_sqrsum(
-                h, residual, attn_post, attn_comb
-            )
-
-        return residual, *self._hc_pre_mixes(
-            residual,
-            "ffn",
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-            attn_sqrsum,
-            self.ffn_norm,
-            want_int8=reuse_ffn_quant,
-        )
-
     def forward(
         self,
         x: torch.Tensor,
@@ -554,16 +482,45 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # residual it just wrote, so the pre can stream instead of reducing it
         # again. sqrsum stays None wherever that chain is broken: the first
         # layer has no post, and engram rewrites the residual after one.
+        sqrsum = None
+        if residual is None:
+            residual = x
+        else:
+            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
+
         try:
             valid_prefix = get_forward_context().additional_kwargs.get(
                 "prefix_decode_tokens"
             )
         except AssertionError:
             valid_prefix = None
-        residual, attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = (
-            self._prepare_attn_mhc(
-                x, residual, post_mix, res_mix, pre_mix, valid_prefix
-            )
+        if self.engram is not None and self.engram._rows is not None:
+            if valid_prefix is None:
+                residual, sqrsum = self.engram(
+                    residual, self.engram._hash_ids, self.engram._token_mask
+                )
+            elif valid_prefix:
+                mask = self.engram._token_mask
+                prefix_residual, _ = self.engram(
+                    residual[:valid_prefix],
+                    self.engram._hash_ids[:valid_prefix],
+                    mask[:valid_prefix] if mask is not None else None,
+                )
+                residual[:valid_prefix].copy_(prefix_residual)
+                sqrsum = None
+            else:
+                sqrsum = None
+
+        attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
+            residual,
+            "attn",
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            pre_mix,
+            sqrsum,
+            self.attn_norm,
+            want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
         )
         if cache_only or getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
@@ -628,20 +585,32 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             logger.info_once("Using fused BF16 attention post and FFN pre mHC.")
             return self.ffn(hidden, input_ids), residual, post, comb, pre
 
-        reuse_ffn_quant = (
-            getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
-        )
-        residual, ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = (
-            self._prepare_ffn_mhc(
+        if self._fuse_attn_allreduce_post:
+            residual, attn_sqrsum = mhc.allreduce_hc_post(
                 h,
                 residual,
                 attn_post,
                 attn_comb,
-                attn_pre,
-                reuse_ffn_quant,
-                valid_prefix,
-                ffn_rows,
+                group=get_tp_group().device_group,
             )
+        else:
+            residual, attn_sqrsum = mhc.hc_post_sqrsum(
+                h, residual, attn_post, attn_comb
+            )
+
+        reuse_ffn_quant = (
+            getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
+        )
+        ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
+            residual,
+            "ffn",
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            attn_pre,
+            attn_sqrsum,
+            self.ffn_norm,
+            want_int8=reuse_ffn_quant,
         )
         if ffn_rows is None:
             h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
@@ -1507,16 +1476,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
     # ``inputs_embeds``: both the MoE image routing and the engram hashing read
     # raw ids. ``IluDeepseekV41ModelState`` forwards them past the first PP rank.
     requires_raw_input_tokens = True
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        from .perf.prefill import producer_enabled
-
-        if self.model_cls is IluDeepseekV41Model and producer_enabled(vllm_config):
-            from .perf.producer import ProducerModel
-
-            self.model_cls = ProducerModel
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.eager_pp_exchange = getattr(self.model, "eager_pp_exchange", False)
 
     def forward(
         self,

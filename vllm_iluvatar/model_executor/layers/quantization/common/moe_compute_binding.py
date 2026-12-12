@@ -214,7 +214,6 @@ class MoEComputeBindingMixin:
         if self._compute is not None:
             raise RuntimeError(f"{self.compute_source} compute has already been bound")
         compute = make_moe_compute(self._compute_config(layer), self._select_compute())
-        compute.prefill_expand_fp8 = getattr(layer, "prefill_expand_fp8", None)
         if weights is None:
             weights = MoEWeights.from_layer(layer, compute.weight_spec)
         compute.validate_weights(weights)

@@ -3,8 +3,15 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
+from ixformer.inference.functions.models import deepseek_v41 as v41_ops
+from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
+    indexer_mqa_topk_fp8,
+)
 from vllm import envs
+from vllm.forward_context import get_forward_context
 
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV41IndexerBackend,
@@ -14,6 +21,33 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 
 
 class ProducerIndexerBuilder(IluDeepseekV41IndexerMetadataBuilder):
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        md = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # Keep the original budgeted schedule intact: a single cache can
+        # serve both producer FP8 scoring and ordinary candidate readers.
+        if md.num_decodes or not md.num_prefills or md.pcp_world_size != 1:
+            return md
+        ordinary = md.prefill.chunks
+        if len(ordinary) <= 1:
+            return md
+        common = common_attn_metadata
+        loc = common.query_start_loc_cpu[: md.num_prefills + 1]
+        seq = common.seq_lens_cpu_upper_bound[: md.num_prefills]
+        specs = self.split_prefill_chunks(
+            seq // self.compress_ratio if self.compress_ratio > 1 else seq,
+            torch.diff(loc),
+            self.max_prefill_buffer_size,
+            envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+        )
+        if len(specs) < len(ordinary):
+            md.prefill.producer_chunks = [
+                self.build_one_prefill_chunk(
+                    reqs, rows, loc, seq, md.block_table, skip_kv_gather=rows.start > 0
+                )
+                for reqs, rows in specs
+            ]
+        return md
+
     @staticmethod
     def split_prefill_chunks(
         seq_lens_cpu, query_lens_cpu, workspace_size, max_logits_bytes, request_offset=0
@@ -51,6 +85,70 @@ class ProducerIndexerBackend(IluDeepseekV41IndexerBackend):
     @staticmethod
     def get_builder_cls():
         return ProducerIndexerBuilder
+
+
+def _producer_backend():
+    return ProducerIndexerBackend
+
+
+def bind_indexer(op, ops):
+    if op.candidate_blocks is not None or not op.skip_k_cache_insert:
+        return
+    op.k_cache.get_attn_backend = _producer_backend
+    op.forward = partial(_score, op, ops, op.forward)
+
+
+def _score(
+    op, ops, original, hidden_states, q_quant, k, weights, skip_k_cache_insert=False
+):
+    metadata = get_forward_context().attn_metadata
+    cache = op.k_cache
+    md = metadata.get(cache.prefix) if isinstance(metadata, dict) else None
+    if (
+        md is None
+        or md.num_decodes
+        or not md.num_prefills
+        or md.pcp_world_size != 1
+        or op.candidate_blocks is not None
+        or k is not None
+        or not op.skip_k_cache_insert
+        or cache.kv_cache.dtype != torch.uint8
+        or isinstance(q_quant, tuple)
+    ):
+        return original(hidden_states, q_quant, k, weights, skip_k_cache_insert)
+    fallback = indexer_mqa_topk_fp8
+    if getattr(cache, "tile_prefill_scores", False):
+        fallback = getattr(v41_ops, "indexer_mqa_prefill_topk_fp8", fallback)
+    out = op.topk_indices_buffer
+    for chunk in getattr(md.prefill, "producer_chunks", md.prefill.chunks):
+        rows = slice(chunk.token_start, chunk.token_end)
+        if chunk.max_context_len == 0:
+            out[rows].fill_(-1)
+            continue
+        if chunk.token_start == chunk.token_end:
+            continue
+        score_prefill(
+            ops,
+            fallback,
+            q_quant[rows],
+            chunk.cu_seqlens_q,
+            chunk.cu_seq_lens,
+            cache.kv_cache,
+            chunk.block_table,
+            weights[rows],
+            chunk.cu_seqlen_ks,
+            chunk.cu_seqlen_ke,
+            op.topk_tokens,
+            out[rows],
+            max_q_len=chunk.max_q_len,
+            max_kv_len=chunk.max_kv_len,
+            max_context_len=chunk.max_context_len,
+            valid_lens=chunk.valid_lens,
+            previous_extent=None,
+            logits=None,
+            backend=envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND,
+        )
+    return out
 
 
 def score_prefill(

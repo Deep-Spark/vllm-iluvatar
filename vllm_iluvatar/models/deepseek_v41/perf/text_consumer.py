@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from functools import wraps
 
-from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_model_config
+from .policy import is_tg300_push_pd_role
 
 
 def _should_keep_text_only(cfg) -> bool:
@@ -10,7 +10,7 @@ def _should_keep_text_only(cfg) -> bool:
     kv = getattr(cfg, "kv_transfer_config", None)
     return bool(
         mm is not None
-        and is_ilu_dsv41_model_config(model)
+        and is_tg300_push_pd_role(cfg, role="consumer")
         and getattr(mm, "language_model_only", False)
         and not getattr(mm, "enable_mm_embeds", False)
         and getattr(cfg, "ec_transfer_config", None) is None

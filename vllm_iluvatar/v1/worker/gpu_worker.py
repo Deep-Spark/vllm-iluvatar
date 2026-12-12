@@ -160,11 +160,7 @@ class IluWorker(Worker):
         self._pp_send_schema = None
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
-        if not self._eager_pp_direct_input_supported():
-            return
-        model = getattr(self.model_runner, "model", None)
-        text_model = getattr(model, "language_model", model)
-        if not (is_ivcore11() or getattr(text_model, "eager_pp_exchange", False)):
+        if not self._eager_pp_direct_input_supported() or not is_ivcore11():
             return
         if getattr(self.device, "type", None) != "cuda":
             return
@@ -934,8 +930,6 @@ class IluWorker(Worker):
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None
         drain_pp_send_wait(self)
-        self._pp_send_schema = self._pp_recv_schema = None
-        self._pp_defer_send_wait = False
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
         orig_cls = self._try_replace_model_runner_class()

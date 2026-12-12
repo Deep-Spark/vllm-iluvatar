@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches.patch_dsv41_pd_text_consumer import (
-    make_resolve_mm_embedding_inputs,
-)
 from vllm_iluvatar.models.deepseek_v41.perf import (
     cq_decoder_layer,
     cq_pd_consumer_dspark_flex_k_eligible,
     is_tg300_push_pd_role,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.text_consumer import (
+    make_resolve_mm_embedding_inputs,
 )
 
 
@@ -176,7 +176,8 @@ def test_dspark_flex_k_gate_and_cq_decoder_layer_bounds(monkeypatch) -> None:
                 cq_decoder_layer(cfg)
 
 
-def test_text_only_pd_consumer_compat_patch() -> None:
+@patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True)
+def test_text_only_pd_consumer_compat_patch(arch) -> None:
     calls = []
 
     def fake_original(cfg):
@@ -201,6 +202,8 @@ def test_text_only_pd_consumer_compat_patch() -> None:
     # Other models, multimodal mode, EC transfer, or producers delegate to upstream.
     for cfg in (
         _make_vllm_config(model_type="qwen3", kv_role="kv_consumer"),
+        _make_vllm_config(kv_connector="OptNixlConnector"),
+        _make_vllm_config(enable_mm_embeds=True),
         _make_vllm_config(kv_role="kv_consumer", language_model_only=False),
         _make_vllm_config(kv_role="kv_consumer", ec_transfer_config=SimpleNamespace()),
         _make_vllm_config(kv_role="kv_producer"),
@@ -209,3 +212,173 @@ def test_text_only_pd_consumer_compat_patch() -> None:
         wrapped(cfg)
         assert len(calls) == before + 1
         assert cfg.model_config.multimodal_config.enable_mm_embeds is True
+
+    arch.return_value = False
+    wrapped(cfg_text_d)
+    assert calls[-1] is cfg_text_d
+
+
+def test_worker_config_and_cq_state():
+    from vllm_iluvatar.models.deepseek_v41.perf import settings, wiring
+    from vllm_iluvatar.models.deepseek_v41.perf.online_eplb import CQWorkerState
+
+    default = "vllm_iluvatar.v1.worker.gpu_worker.IluWorker"
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch.object(settings, "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30", True),
+    ):
+        for role in ("kv_producer", "kv_consumer", "kv_both"):
+            cfg = _make_vllm_config(kv_role=role)
+            cfg.parallel_config.pipeline_parallel_size = 4
+            cfg.parallel_config.worker_cls = default
+            wiring.select_worker(cfg)
+            if role == "kv_producer":
+                assert cfg.parallel_config.worker_cls.endswith(
+                    ".perf.producer.worker.ProducerWorker"
+                )
+                assert CQWorkerState(cfg) is None
+            else:
+                assert cfg.parallel_config.worker_cls == default
+            cfg.parallel_config.worker_cls = "my.worker.CustomWorker"
+            wiring.select_worker(cfg)
+            assert cfg.parallel_config.worker_cls == "my.worker.CustomWorker"
+
+
+def test_conflicting_push_roles_do_not_route():
+    cfg = _make_vllm_config(
+        kv_connector="MultiConnector",
+        kv_extra={
+            "connectors": [
+                {"kv_connector": "IluNixlPushConnector"},
+                {"kv_connector": "IluNixlPushConnector", "kv_role": "kv_producer"},
+            ]
+        },
+    )
+    with patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True):
+        assert not is_tg300_push_pd_role(cfg, role="consumer")
+
+
+def test_perf_registration_once_and_scoped(monkeypatch):
+    from vllm import config, envs
+
+    from vllm_iluvatar import ilu_register
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.models.deepseek_v41.perf import settings
+
+    calls = []
+
+    class Config:
+        def _resolve_mm_embedding_inputs(self):
+            calls.append(self)
+            return "upstream"
+
+    original = Config._resolve_mm_embedding_inputs
+    monkeypatch.setattr(config, "VllmConfig", Config)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(ilu_register, "_OOT_MODEL_PACKAGES", [])
+    monkeypatch.setattr(envs, "environment_variables", {})
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", False)
+    with patch("vllm.ModelRegistry", create=True) as registry:
+        ilu_register._register_models()
+        registry.register_model.assert_not_called()
+        assert Config._resolve_mm_embedding_inputs is original
+        assert not envs.environment_variables
+        monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+        ilu_register._register_models()
+        wrapped = Config._resolve_mm_embedding_inputs
+        assert wrapped is not original
+        assert len(registry.register_model.call_args_list) == 5
+        ilu_register._register_models()
+        assert Config._resolve_mm_embedding_inputs is wrapped
+        assert len(settings._READERS) == 8
+        assert envs.environment_variables == settings._READERS
+
+    default = "vllm_iluvatar.v1.worker.gpu_worker.IluWorker"
+    prod = _make_vllm_config(kv_role="kv_producer")
+    prod.parallel_config.pipeline_parallel_size = 4
+    consumer = _make_vllm_config()
+    other = _make_vllm_config(model_type="qwen3")
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch.object(settings, "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30", True),
+    ):
+        for cfg in (prod, consumer, other):
+            cfg.parallel_config.worker_cls = default
+        assert wrapped(prod) == "upstream"
+        assert wrapped(consumer) is None
+        assert wrapped(other) == "upstream"
+        assert calls == [prod, other]
+        assert prod.parallel_config.worker_cls.endswith(
+            ".producer.worker.ProducerWorker"
+        )
+        assert (
+            consumer.parallel_config.worker_cls
+            == other.parallel_config.worker_cls
+            == default
+        )
+
+
+def test_target_model_and_state_are_selected_per_instance(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+
+    import torch
+
+    from vllm_iluvatar.models.deepseek_v41.perf import target
+    from vllm_iluvatar.models.deepseek_v41.perf.producer import model
+
+    wrapper = target.CQForCausalLM
+    for name in (
+        "_mark_tower_model",
+        "_tower_on_first_pp_stage_only",
+        "_mark_language_model",
+    ):
+        monkeypatch.setattr(wrapper, name, lambda *a: nullcontext())
+    for name in ("DeepseekV4ViT", "DeepseekV4Aligner"):
+        monkeypatch.setattr(target, name, lambda cfg: torch.nn.Identity())
+    monkeypatch.setattr(target, "is_vit_use_data_parallel", lambda n: False)
+    monkeypatch.setattr(target, "_make_vl_weights_mapper", lambda: None)
+
+    class Producer:
+        def __init__(self, **kw):
+            self.make_empty_intermediate_tensors = object()
+
+        @staticmethod
+        def get_model_state_cls():
+            return "p-state"
+
+    class Consumer(Producer):
+        pass
+
+    monkeypatch.setattr(model, "ProducerTextModel", Producer)
+    monkeypatch.setitem(
+        sys.modules,
+        target.__package__ + ".model",
+        SimpleNamespace(CQTextModel=Consumer),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        target.__package__ + ".model_state",
+        SimpleNamespace(CQModelState="d-state"),
+    )
+
+    def make(role):
+        cfg = _make_vllm_config(kv_role=role)
+        cfg.model_config.hf_config.vision_n_heads = 1
+        cfg.model_config.dtype = torch.bfloat16
+        if role == "kv_producer":
+            cfg.parallel_config.pipeline_parallel_size = 4
+        return wrapper(vllm_config=cfg)
+
+    with patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True):
+        prod = make("kv_producer")
+        for other in ("kv_consumer", "kv_both"):
+            cq = make(other)
+            assert type(cq.language_model) is Consumer
+            assert cq.get_model_state_cls() == "d-state"
+        assert type(prod.language_model) is Producer
+        assert prod.get_model_state_cls() == "p-state"
+        assert (
+            prod.make_empty_intermediate_tensors
+            is prod.language_model.make_empty_intermediate_tensors
+        )

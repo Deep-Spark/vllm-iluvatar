@@ -388,11 +388,9 @@ def install_draft_sampling(spec):
     sampler = spec.model.model.prepare_greedy_draft(spec, spec.model)
     if sampler is None:
         return
-    from . import cq_pd_consumer_dspark_flex_k_eligible
+    from .policy import dspark_steps
 
-    allowed_steps = (
-        (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(spec.vllm_config) else (5,)
-    )
+    allowed_steps = dspark_steps(spec.vllm_config)
     if (
         parallel.enable_expert_parallel
         and parallel.tensor_parallel_size == 1

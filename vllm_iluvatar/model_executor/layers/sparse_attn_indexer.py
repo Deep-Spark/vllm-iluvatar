@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import ixformer.inference.functions as ixfops
 import torch
 from ixformer.cuda import cuda_arch
@@ -176,7 +174,6 @@ def _indexer_logits_and_topk(
     initialized_decode: bool = False,
     kv_scales: torch.Tensor | None = None,
     is_prefill: bool = False,
-    prefill_score=None,
     tile_prefill_scores: bool = False,
     packed_queries: bool = False,
 ) -> None:
@@ -196,8 +193,6 @@ def _indexer_logits_and_topk(
         score = indexer_mqa_topk_fp8
         if tile_prefill_scores:
             score = getattr(v41_ops, "indexer_mqa_prefill_topk_fp8", score)
-        if is_prefill and prefill_score is not None and logits is None:
-            score = partial(prefill_score, score)
         score(
             q,
             cu_seqlens_q,
@@ -502,7 +497,6 @@ def ilu_sparse_attn_indexer(
                     continue
             _indexer_logits_and_topk(
                 is_prefill=True,
-                prefill_score=getattr(cache_layer, "prefill_score", None),
                 tile_prefill_scores=getattr(cache_layer, "tile_prefill_scores", False),
                 candidate_blocks=candidate_blocks,
                 candidate_block_size=candidate_block_size,

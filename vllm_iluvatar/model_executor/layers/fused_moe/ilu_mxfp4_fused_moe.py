@@ -524,20 +524,9 @@ def _ilu_mxfp4_fused_experts_ixformer(
         )
         a1_fp8 = a1_fp8_i8.view(torch.float8_e4m3fn)
     else:
-        from .expand_hook import get_moe_expand_fp8_hook
-
-        expand_hook = get_moe_expand_fp8_hook()
-        fused_moe_in = (
-            expand_hook(hidden_states, src_to_dst, dst_to_src, top_k, expert_map)
-            if expand_hook is not None
-            else None
+        a1_fp8, a1_scale = ixfops.moe_expand_input_dynamic_scaled_fp8(
+            hidden_states, dst_to_src, top_k
         )
-        if fused_moe_in is not None:
-            a1_fp8, a1_scale = fused_moe_in
-        else:
-            a1_fp8, a1_scale = ixfops.moe_expand_input_dynamic_scaled_fp8(
-                hidden_states, dst_to_src, top_k
-            )
 
     # --- 3) GEMM1 (compact expert order, no fused swiglu: DSv4 needs clamp)
     gemm1_out = torch.empty(

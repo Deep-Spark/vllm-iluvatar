@@ -358,22 +358,8 @@ class EngramEmbedding(nn.Module):
         return rows
 
     def _lookup(self, hashes, rows):
-        from vllm_iluvatar.models.deepseek_v41.prefill_ops_300 import (
-            maybe_prefill_engram_lookup,
-        )
-
-        if maybe_prefill_engram_lookup(
-            hashes,
-            self._dev_weight,
-            self._dev_scale,
-            rows,
-            self.start_idx,
-            self.end_idx,
-            self.head_start,
-            self.local_cols,
-        ):
-            return
-        ixfops.engram_lookup_out(
+        lookup = getattr(self, "prefill_lookup", ixfops.engram_lookup_out)
+        lookup(
             hashes,
             self._dev_weight,
             self._dev_scale,

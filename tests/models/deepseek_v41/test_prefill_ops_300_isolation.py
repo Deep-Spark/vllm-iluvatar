@@ -6,28 +6,32 @@ degradation, Indexer fallback budget safety, and zero public-layer reverse deps.
 from __future__ import annotations
 
 import ast
+import ctypes
 import pathlib
 import sys
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+from dsv41_kernels import prefill_300
 
-import vllm_iluvatar.models.deepseek_v41.prefill_ops_300 as p300
-from vllm_iluvatar.model_executor.layers.fused_moe.expand_hook import (
-    get_moe_expand_fp8_hook,
-)
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     _indexer_logits_and_topk,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.prefill import (
+    load_kernels,
+    producer_enabled,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.prefill_indexer import (
+    ProducerIndexerBuilder,
     _indexer_mqa_topk_fp8_budget_safe,
+    score_prefill,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
-    get_prefill_indexer_hook,
-    prefill_indexer_opt_512m_active,
     split_indexer_prefill_chunks,
 )
-from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
@@ -84,7 +88,11 @@ def _make_cfg(
             is_kv_consumer=kv_role in ("kv_consumer", "kv_both"),
         )
     )
-    return SimpleNamespace(model_config=model_cfg, kv_transfer_config=kv_cfg)
+    return SimpleNamespace(
+        model_config=model_cfg,
+        kv_transfer_config=kv_cfg,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+    )
 
 
 def _touch_libs(lib_dir: pathlib.Path, names: tuple[str, ...]) -> None:
@@ -108,217 +116,49 @@ _SLIM_THREE = (
 )
 
 
-@pytest.fixture(autouse=True)
-def _reset_prefill_ops_state():
-    p300.deactivate_for_worker()
-    yield
-    p300.deactivate_for_worker()
+def test_instances_own_scratch_and_activation(tmp_path, monkeypatch):
+    import weakref
 
-
-def test_p_to_d_switch_resets_flags_hooks_and_caches(tmp_path, monkeypatch) -> None:
     _touch_libs(tmp_path, _ALL_SIX)
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_MHC_FUSE_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_ENGRAM_OPT_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_LIB_DIR", str(tmp_path))
-
-    cfg_p = _make_cfg(kv_role="kv_producer")
-    cfg_d = _make_cfg(kv_connector="IluNixlPushConnector", kv_role="kv_consumer")
-
-    with (
-        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
-        patch.object(p300.ct, "CDLL", _FakeCDLL),
-    ):
-        p300.activate_for_worker(cfg_p, device=None)
-        # Seed synthetic caches to verify reset clears them.
-        p300._INDEXER_SCRATCH_CACHE[0] = (torch.empty(1), torch.empty(1))
-        p300._KV_SCALE_DEV_CACHE[(0, 1.0)] = torch.empty(1)
-
-        assert p300.layer1_active() is True
-        assert p300.indexer_active() is True
-        assert p300.mhc_active() is True
-        assert p300.engram_active() is True
-        assert get_moe_expand_fp8_hook() is p300.maybe_prefill_moe_expand_fp8
-        assert get_prefill_indexer_hook() is p300.maybe_prefill_indexer
-        assert prefill_indexer_opt_512m_active() is True
-
-        # Switch same process to D worker -> everything must be cleared.
-        p300.activate_for_worker(cfg_d, device=None)
-        assert p300.layer1_active() is False
-        assert p300.fmha_active() is False
-        assert p300.indexer_active() is False
-        assert p300.moe_b1_active() is False
-        assert p300.qwrite_active() is False
-        assert p300.mhc_active() is False
-        assert p300.engram_active() is False
-        assert get_moe_expand_fp8_hook() is None
-        assert get_prefill_indexer_hook() is None
-        assert prefill_indexer_opt_512m_active() is False
-        assert p300._INDEXER_SCRATCH_CACHE == {}
-        assert p300._KV_SCALE_DEV_CACHE == {}
+    monkeypatch.setattr(ctypes, "CDLL", _FakeCDLL)
+    first = prefill_300.PrefillKernels(_ALL_SIX, lib_dir=tmp_path, strict=True)
+    second = prefill_300.PrefillKernels((), lib_dir=tmp_path)
+    scratch = torch.empty(1)
+    ref = weakref.ref(scratch)
+    first._indexer_scratch[0] = (scratch, scratch)
+    del scratch
+    assert first.indexer_active() and not second.indexer_active()
+    assert not second._indexer_scratch and not second._kv_scales
+    del first
+    assert ref() is None
 
 
-def test_p_to_other_model_via_worker_shutdown_cleans_up_and_skips_import(
-    tmp_path, monkeypatch
-) -> None:
-    _touch_libs(tmp_path, _ALL_SIX)
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_MHC_FUSE_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_ENGRAM_OPT_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_LIB_DIR", str(tmp_path))
-
-    cfg_p = _make_cfg(kv_role="kv_producer")
-    with (
-        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
-        patch.object(p300.ct, "CDLL", _FakeCDLL),
-    ):
-        p300.activate_for_worker(cfg_p, device=None)
-        p300._INDEXER_SCRATCH_CACHE[0] = (torch.empty(1), torch.empty(1))
-        p300._KV_SCALE_DEV_CACHE[(0, 1.0)] = torch.empty(1)
-        assert p300.layer1_active() is True
-
-    class _DummyRunner:
-        pass
-
-    # Build a minimal stub IluWorker and run shutdown() to emulate P -> other model.
-    worker = object.__new__(IluWorker)
-    worker._cq_worker_state = None
-    worker._cq_replay = None
-    worker._projection_backend_scope = None
-    worker._pp_send_schema = ("dummy",)
-    worker._pp_recv_schema = ("dummy",)
-    worker._pp_defer_send_wait = True
-    worker.prefix_state = None
-    worker.model_runner = _DummyRunner()
-    worker._try_replace_model_runner_class = lambda: _DummyRunner
-
-    with patch("vllm.v1.worker.gpu_worker.Worker.shutdown", return_value=None):
-        worker.shutdown()
-
-    assert p300.layer1_active() is False
-    assert p300.mhc_active() is False
-    assert p300.engram_active() is False
-    assert get_moe_expand_fp8_hook() is None
-    assert get_prefill_indexer_hook() is None
-    assert prefill_indexer_opt_512m_active() is False
-    assert p300._INDEXER_SCRATCH_CACHE == {}
-    assert p300._KV_SCALE_DEV_CACHE == {}
-    assert worker._pp_send_schema is None
-    assert worker._pp_recv_schema is None
-    assert worker._pp_defer_send_wait is False
-
-    # Verify non-DeepSeek-V4.1 model does NOT import prefill_ops_300 in load_model.
-    other_worker = object.__new__(IluWorker)
-    other_worker.device = torch.device("cpu")
-    other_worker.vllm_config = SimpleNamespace(
-        model_config=_make_cfg(model_type="qwen3", kv_connector=None).model_config,
-        parallel_config=SimpleNamespace(
-            enable_expert_parallel=False, data_parallel_size=1
-        ),
-        use_v2_model_runner=True,
-    )
-    other_worker.model_runner = SimpleNamespace(model_state=None)
-    saved_mod = sys.modules.pop(
-        "vllm_iluvatar.models.deepseek_v41.prefill_ops_300", None
-    )
-    try:
-        with (
-            patch("vllm.v1.worker.gpu_worker.Worker.load_model", return_value="ok"),
-            patch("vllm_iluvatar.v1.worker.gpu_worker.is_ivcore30", return_value=True),
-            patch("vllm.envs.VLLM_ILU_DSV41_PERF", False, create=True),
-            patch("vllm.envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, create=True),
-        ):
-            assert other_worker._load_model_with_ilu_config() == "ok"
-        assert "vllm_iluvatar.models.deepseek_v41.prefill_ops_300" not in sys.modules
-    finally:
-        if saved_mod is not None:
-            sys.modules["vllm_iluvatar.models.deepseek_v41.prefill_ops_300"] = saved_mod
-
-
-def test_slim_wheel_graceful_degradation_and_strict_mode(tmp_path, monkeypatch) -> None:
-    _touch_libs(tmp_path, _SLIM_THREE)
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_MHC_FUSE_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_ENGRAM_OPT_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_LIB_DIR", str(tmp_path))
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_STRICT", "0")
-
-    cfg_p = _make_cfg(kv_role="kv_producer")
-    with (
-        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
-        patch.object(p300.ct, "CDLL", _FakeCDLL),
-    ):
-        # Slim wheel: 3 self-contained ops activate; missing 3 degrade cleanly.
-        p300.activate_for_worker(cfg_p, device=None)
-        assert p300.fmha_active() is True
-        assert p300.mhc_active() is True
-        assert p300.engram_active() is True
-        assert p300.indexer_active() is False
-        assert p300.moe_b1_active() is False
-        assert p300.qwrite_active() is False
-        assert get_moe_expand_fp8_hook() is None
-        assert get_prefill_indexer_hook() is None
-        assert prefill_indexer_opt_512m_active() is False
-
-        # Strict mode: missing any requested library fails fast and leaves state clean.
-        monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_STRICT", "1")
-        with pytest.raises(FileNotFoundError, match="prefill_indexer.so"):
-            p300.activate_for_worker(cfg_p, device=None)
-        assert p300.layer1_active() is False
-        assert p300.mhc_active() is False
-        assert p300.engram_active() is False
-
-
-@pytest.mark.parametrize("failure", ["bad_dso", "missing_symbol"])
-def test_activation_with_unusable_library(tmp_path, monkeypatch, failure):
-    _touch_libs(tmp_path, _ALL_SIX)
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_MHC_FUSE_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_ENGRAM_OPT_300", "1")
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_LIB_DIR", str(tmp_path))
-    monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_STRICT", "0")
-
-    real_cdll = p300.ct.CDLL
-
-    class MissingSinkhorn(_FakeCDLL):
-        def __getattr__(self, name):
-            if name == "prefill_mhc_sinkhorn_run":
-                raise AttributeError(name)
-            return super().__getattr__(name)
+@pytest.mark.parametrize("failure", ["missing_library", "missing_symbol", "bad_dso"])
+def test_strict_and_partial_libraries(tmp_path, monkeypatch, failure):
+    _touch_libs(tmp_path, _SLIM_THREE if failure == "missing_library" else _ALL_SIX)
+    real_load = ctypes.CDLL
 
     def load(path):
-        if pathlib.Path(path).name == "prefill_mhc.so":
+        if pathlib.Path(path).name == "prefill_indexer.so":
+            if failure == "missing_symbol":
+                return object()
             if failure == "bad_dso":
-                return real_cdll(path)  # The fixture file is not a shared object.
-            return MissingSinkhorn(path)
+                return real_load(path)
         return _FakeCDLL(path)
 
-    monkeypatch.setattr(p300.ct, "CDLL", load)
-    with patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True):
-        cfg = _make_cfg()
-        p300.activate_for_worker(cfg)
-        assert not p300.mhc_active()
-        assert p300._FN_MHC_K1 is None
-        assert p300.engram_active()
-        assert get_prefill_indexer_hook() is p300.maybe_prefill_indexer
-        assert get_moe_expand_fp8_hook() is p300.maybe_prefill_moe_expand_fp8
-
-        monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_STRICT", "1")
-        error = OSError if failure == "bad_dso" else AttributeError
-        with pytest.raises(error):
-            p300.activate_for_worker(cfg)
-        assert not p300.layer1_active()
-        assert not p300.mhc_active()
-        assert not p300.engram_active()
-        assert get_prefill_indexer_hook() is None
-        assert get_moe_expand_fp8_hook() is None
-        assert not prefill_indexer_opt_512m_active()
-        assert not p300._INDEXER_SCRATCH_CACHE
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    ops = prefill_300.PrefillKernels(_ALL_SIX, lib_dir=tmp_path)
+    assert ops.mhc_active() and ops.engram_active() and ops.fmha_active()
+    assert not ops.indexer_active()
+    with pytest.raises((AttributeError, OSError)):
+        prefill_300.PrefillKernels(_ALL_SIX, lib_dir=tmp_path, strict=True)
+    assert ops.fmha_active()
 
 
 @pytest.mark.parametrize("page,metadata_rows", [(32, 256), (64, 255)])
 def test_indexer_declines_unsupported_metadata(monkeypatch, page, metadata_rows):
-    monkeypatch.setattr(p300, "_FN_INDEXER", lambda *args: pytest.fail("native call"))
+    p300 = prefill_300.PrefillKernels(())
+    monkeypatch.setattr(p300, "_indexer", lambda *args: pytest.fail("native call"))
     rows = 256
     span = torch.zeros(metadata_rows, dtype=torch.int32)
     offsets = torch.tensor([0, rows], dtype=torch.int32)
@@ -394,14 +234,9 @@ def test_rejects_non_push_multiconnector(tmp_path, monkeypatch) -> None:
             ]
         },
     )
-    with (
-        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
-        patch.object(p300.ct, "CDLL", _FakeCDLL),
-    ):
-        p300.activate_for_worker(cfg_non_push, device=None)
-        assert p300.layer1_active() is False
-        assert get_moe_expand_fp8_hook() is None
-        assert get_prefill_indexer_hook() is None
+    with patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True):
+        assert not producer_enabled(cfg_non_push)
+        assert producer_enabled(_make_cfg())
 
 
 def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> None:
@@ -415,12 +250,11 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> 
     )
     assert len(chunks_default) == 8  # 2048 / 256
 
-    chunks_opt = split_indexer_prefill_chunks(
+    chunks_opt = ProducerIndexerBuilder.split_prefill_chunks(
         seq_lens,
         q_lens,
         workspace_size=131072,
         max_logits_bytes=budget_bytes,
-        use_opt_512m=True,
     )
     assert len(chunks_opt) == 1  # unsplit single request for Opt-512MiB
 
@@ -473,10 +307,6 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> 
             return_value="fp8",
         ),
         patch(
-            "vllm_iluvatar.model_executor.layers.sparse_attn_indexer.get_prefill_indexer_hook",
-            return_value=lambda *a, **kw: False,
-        ),
-        patch(
             "vllm_iluvatar.model_executor.layers.sparse_attn_indexer.indexer_mqa_topk_fp8",
             side_effect=fake_indexer_mqa_topk_fp8,
         ),
@@ -508,6 +338,9 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> 
             token_start=0,
             token_end=T,
             is_prefill=True,
+            prefill_score=partial(
+                score_prefill, SimpleNamespace(maybe_prefill_indexer=lambda *a: False)
+            ),
         )
 
     assert len(recorded_calls) == 8
@@ -521,7 +354,6 @@ def test_public_moe_and_indexer_layers_have_zero_reverse_model_imports() -> None
         / "vllm_iluvatar/model_executor/layers/fused_moe/experts/ilu_ixmm_fp4fp8.py",
         _REPO_ROOT
         / "vllm_iluvatar/model_executor/layers/fused_moe/ilu_mxfp4_fused_moe.py",
-        _REPO_ROOT / "vllm_iluvatar/model_executor/layers/fused_moe/expand_hook.py",
     ]
     indexer_files = [
         _REPO_ROOT / "vllm_iluvatar/model_executor/layers/sparse_attn_indexer.py",
@@ -601,27 +433,9 @@ def test_standalone_dependency_in_new_process(tmp_path, present, strict):
         import ctypes, importlib.util, logging, pathlib, sys, types
         root, path, strict, present = sys.argv[1:]
         sys.path.insert(0, root)
-        hooks = {}
-        def module(name, **attrs):
-            mod = types.ModuleType(name)
-            mod.__dict__.update(attrs)
-            sys.modules[name] = mod
-            return mod
-        module("torch")
-        module("vllm.logger", init_logger=logging.getLogger)
-        env = types.SimpleNamespace(VLLM_ILU_PREFILL_OPS_300=True,
-            VLLM_ILU_PREFILL_MHC_FUSE_300=False,VLLM_ILU_PREFILL_ENGRAM_OPT_300=False,
-            VLLM_ILU_PREFILL_OPS_300_STRICT=int(strict),
-            VLLM_ILU_PREFILL_OPS_300_LIB_DIR=root+"/lib")
-        module("vllm_iluvatar",envs=env)
-        module("vllm_iluvatar.models.deepseek_v41.perf",is_tg300_push_pd_role=lambda *a,**kw:True)
-        module("vllm_iluvatar.model_executor.layers.fused_moe.expand_hook",
-            register_moe_expand_fp8_hook=lambda f:hooks.update(moe=f))
-        module("vllm_iluvatar.v1.attention.backends.mla.ilu_indexer",
-            register_prefill_indexer_hook=lambda f,**kw:hooks.update(indexer=f))
-        spec = importlib.util.spec_from_file_location("p300", path)
-        p = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(p)
+        sys.path.insert(0, str(pathlib.Path(path).resolve().parents[1]))
+        sys.modules["torch"] = types.ModuleType("torch")
+        from dsv41_kernels.prefill_300 import PrefillKernels
         try:
             ctypes.CDLL(root+"/lib/prefill_fmha.so")
         except OSError as e:
@@ -629,15 +443,13 @@ def test_standalone_dependency_in_new_process(tmp_path, present, strict):
         else:
             raise AssertionError("dependency unexpectedly resolved before activation")
         try:
-            p.activate_for_worker(None)
+            p = PrefillKernels(["prefill_"+n+".so" for n in ("fmha","indexer","moe_b1","qwrite")], lib_dir=root+"/lib", strict=bool(int(strict)))
         except OSError as e:
             assert present=="0" and strict=="1" and "libixformer_kernels.so" in str(e)
         else:
             assert present=="1" or strict=="0"
+            assert p.fmha_active()==p.moe_b1_active()==p.indexer_active()==p.qwrite_active()==(present=="1")
         enabled = present=="1"
-        assert p.fmha_active()==p.moe_b1_active()==p.indexer_active()==p.qwrite_active()==enabled
-        assert bool(hooks["indexer"]) == bool(hooks["moe"]) == enabled
-        assert not p._INDEXER_SCRATCH_CACHE and not p._KV_SCALE_DEV_CACHE
         maps = pathlib.Path("/proc/self/maps").read_text()
         assert ("libixformer_kernels.so" in maps)==enabled
         assert "libdsv41_ivcore30.so" not in maps
@@ -660,7 +472,7 @@ def test_standalone_dependency_in_new_process(tmp_path, present, strict):
             "-c",
             script,
             str(tmp_path),
-            p300.__file__,
+            prefill_300.__file__,
             str(strict),
             str(int(present)),
         ],
@@ -684,7 +496,8 @@ def test_real_prefill_gpu_chain(monkeypatch, long):
     monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300", "1")
     monkeypatch.setenv("VLLM_ILU_PREFILL_OPS_300_STRICT", "1")
     device = torch.device("cuda", 0)
-    p300.activate_for_worker(_make_cfg(), device)
+    assert producer_enabled(_make_cfg())
+    p300 = load_kernels(device)
     t = 1536 if long else 512
     ctx = 65536 if long else 256
     q = torch.zeros((t, 32, 128), dtype=torch.float8_e4m3fn, device=device)

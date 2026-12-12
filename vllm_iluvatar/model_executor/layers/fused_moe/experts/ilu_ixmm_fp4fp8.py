@@ -4,7 +4,6 @@
 import ixformer.inference.functions as ops
 import torch
 
-from ..expand_hook import get_moe_expand_fp8_hook
 from .ilu_compute_backend import MoEComputeBackend, MoEWeightSpec, register_moe_backend
 
 # MiniMax-M3 stores gate and up as packed halves and names the activation after
@@ -129,18 +128,19 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             group_layout=layout,
         )
         if quantized_input is None:
-            expand_hook = get_moe_expand_fp8_hook()
-            fused_moe_in = (
-                expand_hook(x, inverse, order, topk_ids.shape[-1], expert_map)
-                if expand_hook is not None
+            expand = getattr(self, "prefill_expand_fp8", None)
+            result = (
+                expand(x, inverse, order, topk_ids.shape[-1], expert_map)
+                if expand
                 else None
             )
-            if fused_moe_in is not None:
-                q, scale = fused_moe_in
-            else:
-                q, scale = ops.moe_expand_input_dynamic_scaled_fp8(
+            q, scale = (
+                result
+                if result is not None
+                else ops.moe_expand_input_dynamic_scaled_fp8(
                     x, order, topk_ids.shape[-1]
                 )
+            )
         elif type(quantized_input[1]) is int or (
             quantized_input[0].is_contiguous() and quantized_input[1].is_contiguous()
         ):

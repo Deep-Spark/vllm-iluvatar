@@ -34,6 +34,9 @@ from vllm_iluvatar.model_executor.layers.attention.mla_attention import (
     _get_mla_attn_metadata,
     install_ilu_mla_attention_overrides,
 )
+from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
+    notify_logical_topk_ready_if_hisparse,
+)
 
 logger = init_logger(__name__)
 
@@ -189,7 +192,7 @@ class IluMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if run_indexer:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
         if self.is_sparse:
-            self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+            notify_logical_topk_ready_if_hisparse(self.mla_attn)
         if q_ready is not None:
             q_ready.wait(caller)
         heads = self.num_heads

@@ -2,9 +2,9 @@
 #
 # Builds the vllm_iluvatar._C extension that registers vLLM-community-signature
 # torch.ops._C operators (rms_norm / weak_ref_tensor /
-# get_cuda_view_from_cpu_tensor). rms_norm calls ixformer::infer::rms_norm from
-# libixformer.so (linked via FindIXFORMER); the two tensor-view ops are
-# self-contained.
+# get_cuda_view_from_cpu_tensor) and torch.ops._C_cuda_utils device-attribute
+# queries. rms_norm calls ixformer::infer::rms_norm from libixformer.so (linked
+# via FindIXFORMER); the tensor-view and cuda_utils ops are self-contained.
 #
 # Patterns (torch detection, ivcore arch, MODULE target, PREFIX "") mirror the
 # reference vllm_iluvatar repo CMakeLists; only the source set and the ixformer

@@ -79,6 +79,7 @@ from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8C
 from . import mhc
 from .attention import (
     IluGlm5NextMLAAttention,
+    glm5next_index_group_builder,
     glm5next_topk_buffer_width,
     prepare_indexer_projection_weights,
 )
@@ -320,6 +321,7 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         is_mtp_layer: bool = False,
+        index_group_builder=None,
         **kwargs,
     ) -> None:
         super(Glm5NextDecoderLayer, self).__init__()
@@ -369,6 +371,7 @@ class IluGlm5NextDecoderLayer(Glm5NextDecoderLayer):
                 quant_config=mla_quant_config,
                 prefix=f"{prefix}.self_attn",
                 topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
                 skip_rope=config.mla_nope,
             )
 
@@ -699,6 +702,10 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        index_group_builder = glm5next_index_group_builder(
+            vllm_config, topk_indices_buffer
+        )
+
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
             return IluGlm5NextDecoderLayer(
@@ -707,6 +714,7 @@ class IluGlm5NextModel(Glm5NextModel, EagleModelMixin):
                 layer_idx=layer_idx,
                 prefix=prefix,
                 topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(

@@ -52,6 +52,8 @@ _ILU_MTP_ARCH_MAP = {
     "DeepseekV32ForCausalLM": "DeepseekV32MTPModel",
     "IluGlmMoeDsaForCausalLM": "IluGlmMoeDsaMTPModel",
     "GlmMoeDsaForCausalLM": "IluGlmMoeDsaFp8MTPModel",
+    "GlmLoopForCausalLM": "GlmLoopMTPModel",
+    "GlmLoopForConditionalGeneration": "GlmLoopMTPModel",
     "HYV4ForCausalLM": "HYV4MTPModel",
     "HYV4VLForConditionalGeneration": "HYV4MTPModel",
 }
@@ -137,6 +139,24 @@ def make_hf_config_override(
             from vllm_iluvatar.models.step5.config import Step5MTPConfig
 
             return Step5MTPConfig.from_target(hf_config)
+        if _ILU_MTP_ARCH_MAP.get(initial_architecture) == "GlmLoopMTPModel":
+            from copy import deepcopy
+
+            from vllm_iluvatar.models.glm_loop.layout import GlmLoopLayout
+
+            text = deepcopy(hf_config.get_text_config())
+            physical_layers = GlmLoopLayout.from_config(text).physical_layers
+            text.update(
+                {
+                    "model_type": "glm_loop_mtp",
+                    "architectures": ["GlmLoopMTPModel"],
+                    "num_hidden_layers": physical_layers,
+                    "n_predict": text.num_nextn_predict_layers,
+                }
+            )
+            if getattr(hf_config, "quantization_config", None) is not None:
+                text.quantization_config = deepcopy(hf_config.quantization_config)
+            return text
         # Official BF16 keeps model_type qwen4_moe / qwen4_moe_text. The
         # community override only rewrites qwen4_exp*, so alias those names
         # on this draft copy before that rewrite. The target config is a

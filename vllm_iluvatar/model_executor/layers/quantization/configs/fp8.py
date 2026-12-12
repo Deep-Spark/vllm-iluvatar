@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
@@ -122,10 +123,25 @@ class IluFp8Config(Fp8Config):
         still skip BF16 MTP layers (e.g. sliding-attn ``g_proj``).
         """
         prefixes = [prefix]
-        if prefix.startswith("model."):
-            prefixes.append(f"language_model.{prefix}")
-        elif prefix.startswith("language_model.model."):
-            prefixes.append(prefix[len("language_model.") :])
+        base = prefix
+        for head in ("draft.", "mtp."):
+            if base.startswith(head):
+                base = base[len(head) :]
+                prefixes.append(base)
+                break
+        if base.startswith("model.language_model."):
+            suffix = base[len("model.language_model.") :]
+            prefixes.extend((f"model.{suffix}", f"language_model.model.{suffix}"))
+        elif base.startswith("language_model.model."):
+            suffix = base[len("language_model.model.") :]
+            prefixes.extend((f"model.{suffix}", f"model.language_model.{suffix}"))
+        elif base.startswith("model."):
+            suffix = base[len("model.") :]
+            prefixes.extend(
+                (f"language_model.model.{suffix}", f"model.language_model.{suffix}")
+            )
+        elif base == "language_model.lm_head":
+            prefixes.append("lm_head")
 
         for candidate in prefixes:
             if is_layer_skipped(
@@ -171,10 +187,43 @@ class IluFp8Config(Fp8Config):
         if (
             isinstance(layer, RoutedExperts)
             and self.is_checkpoint_fp8_serialized
-            and self.weight_block_size is not None
-            and self.store_dtype != "mxfp4"
+            and self.store_dtype == "w4a8_nn"
             and not self._is_layer_skipped(prefix)
         ):
+            from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+                make_w4a8_nn_method,
+            )
+
+            return make_w4a8_nn_method(layer), "quantized"
+
+        if (
+            isinstance(layer, RoutedExperts)
+            and self.is_checkpoint_fp8_serialized
+            and self.weight_block_size is not None
+            and self.store_dtype not in ("mxfp4", "w4a8_nn")
+            and not self._is_layer_skipped(prefix)
+        ):
+            if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE:
+                from vllm_iluvatar.config import ilu_compute
+
+                # Honor explicit additional_config.ilu_compute.moe.mode over the
+                # env-var default (Doc 2 §6.1); let compute_options validate the
+                # ilu_compute schema before taking the native FP8 shortcut.
+                try:
+                    moe_mode = ilu_compute.compute_options("moe").get("mode", "auto")
+                except AssertionError:
+                    moe_mode = "auto"
+                if moe_mode == "auto":
+                    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+                    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+                        IluFp8BlockScaledMoEMethod,
+                    )
+
+                    if not is_ivcore30():
+                        raise RuntimeError(
+                            "VLLM_ILU_FP8_MOE_NATIVE requires Iluvatar ivcore30 hardware"
+                        )
+                    return IluFp8BlockScaledMoEMethod(self, layer), "quantized"
             return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"
 
@@ -204,8 +253,11 @@ class IluFp8Config(Fp8Config):
             IluFp8MoEMethod,
             select_fp8_method,
         )
+        from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
+            IluFp8BlockScaledMoEMethod,
+        )
 
-        if isinstance(original_method, IluFp8MoEMethod):
+        if isinstance(original_method, (IluFp8MoEMethod, IluFp8BlockScaledMoEMethod)):
             return select_fp8_method(original_method, runtime_method)
         return runtime_method if runtime_method is not None else original_method
 

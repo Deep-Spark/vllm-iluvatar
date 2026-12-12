@@ -513,6 +513,32 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_FUSE_FP8_NORM: bool = True
     VLLM_ILU_V41_ALLREDUCE_MHC_POST: bool = True
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
+    # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
+    VLLM_ILU_FP8_BLOCK_SCALED_NATIVE: bool = False
+    VLLM_ILU_FP8_E8M0: bool = False
+    VLLM_ILU_FP8_ACT_UE8M0: bool = False
+    VLLM_ILU_FP8_MOE_NATIVE: bool = False
+    VLLM_ILU_TP16_FP32_REDUCE: bool = False
+    # Sparse MLA / Indexer stability & decode fusion knobs.
+    VLLM_ILU_IXATTN_MAX_Q_CHUNK: int = 4096
+    VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK: str = "auto"
+    VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL: bool = True
+    VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META: bool = True
+    # MoE fusion / decode knobs.
+    VLLM_ILU_FUSED_ROUTER_GATE_TOPK: bool = True
+    VLLM_ILU_GLM_DECODE_MOE_MODE1: bool = True
+    VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN: bool = True
+    VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND: bool = True
+    # GLM-Loop & spec-decode fusion knobs.
+    VLLM_ILU_GLM_LOOP_FUSED_SWA: bool = True
+    VLLM_ILU_FUSE_INDEXER_WK_WP: bool = True
+    VLLM_ILU_GLM_LOOP_1K_PREPARE: bool = True
+    VLLM_ILU_GLM_DSA_FUSED_KV_UP: bool = True
+    VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8: bool = True
+    VLLM_ILU_GLM_FUSED_INPUT_LN_FP8: bool = True
+    VLLM_ILU_GLM_FUSED_POST_LN_PACK: bool = True
+    VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN: bool = True
+    VLLM_ILU_TP1_FULL_DRAFT_GRAPH: bool = True
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
@@ -1180,6 +1206,56 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION": _bool_reader(
         "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION", "1"
     ),
+    # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
+    "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE": _bool_reader(
+        "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", "0"
+    ),
+    "VLLM_ILU_FP8_E8M0": _bool_reader("VLLM_ILU_FP8_E8M0", "0"),
+    "VLLM_ILU_FP8_ACT_UE8M0": _bool_reader("VLLM_ILU_FP8_ACT_UE8M0", "0"),
+    "VLLM_ILU_FP8_MOE_NATIVE": _bool_reader("VLLM_ILU_FP8_MOE_NATIVE", "0"),
+    "VLLM_ILU_TP16_FP32_REDUCE": _bool_reader("VLLM_ILU_TP16_FP32_REDUCE", "0"),
+    # Sparse MLA / Indexer stability & decode fusion knobs.
+    "VLLM_ILU_IXATTN_MAX_Q_CHUNK": _int_reader(
+        "VLLM_ILU_IXATTN_MAX_Q_CHUNK", 4096, minimum=0
+    ),
+    "VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK": _str_reader(
+        "VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", "auto", lower=True
+    ),
+    "VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL": _bool_reader(
+        "VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL", "1"
+    ),
+    "VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META": _bool_reader(
+        "VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META", "1"
+    ),
+    # MoE fusion / decode knobs.
+    "VLLM_ILU_FUSED_ROUTER_GATE_TOPK": _bool_reader(
+        "VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1"
+    ),
+    "VLLM_ILU_GLM_DECODE_MOE_MODE1": _bool_reader("VLLM_ILU_GLM_DECODE_MOE_MODE1", "1"),
+    "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN": _bool_reader(
+        "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN", "1"
+    ),
+    "VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND": _bool_reader(
+        "VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND", "1"
+    ),
+    # GLM-Loop & spec-decode fusion knobs.
+    "VLLM_ILU_GLM_LOOP_FUSED_SWA": _bool_reader("VLLM_ILU_GLM_LOOP_FUSED_SWA", "1"),
+    "VLLM_ILU_FUSE_INDEXER_WK_WP": _bool_reader("VLLM_ILU_FUSE_INDEXER_WK_WP", "1"),
+    "VLLM_ILU_GLM_LOOP_1K_PREPARE": _bool_reader("VLLM_ILU_GLM_LOOP_1K_PREPARE", "1"),
+    "VLLM_ILU_GLM_DSA_FUSED_KV_UP": _bool_reader("VLLM_ILU_GLM_DSA_FUSED_KV_UP", "1"),
+    "VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_INPUT_LN_FP8": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_INPUT_LN_FP8", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_POST_LN_PACK": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_POST_LN_PACK", "1"
+    ),
+    "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN": _bool_reader(
+        "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN", "1"
+    ),
+    "VLLM_ILU_TP1_FULL_DRAFT_GRAPH": _bool_reader("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"

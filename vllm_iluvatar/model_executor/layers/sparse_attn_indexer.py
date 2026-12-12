@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import ixformer.inference.functions as ixfops
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from ixformer.cuda import cuda_arch
 from ixformer.inference.functions.models import deepseek_v41 as v41_ops
 from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
@@ -18,9 +20,11 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks import (
     apply_candidate_mask,
     apply_initialized_decode_candidate_mask,
@@ -28,10 +32,339 @@ from vllm_iluvatar.model_executor.kernels.attention.dsa.ilu_candidate_blocks imp
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
-    indexer_kv_dtype,
+    _dcp_local_lengths,
 )
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _pack_dcp_topk_candidates_kernel(
+    logits_ptr,
+    logits_stride,
+    topk_ptr,
+    topk_stride,
+    packed_ptr,
+    packed_stride,
+    topk,
+    dcp_rank,
+    dcp_world_size,
+    CP_INTERLEAVE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    local_idx = tl.load(topk_ptr + row * topk_stride + offs, mask=mask, other=-1)
+    valid = mask & (local_idx >= 0)
+    safe_idx = tl.where(valid, local_idx, 0)
+    score = tl.load(
+        logits_ptr + row * logits_stride + safe_idx,
+        mask=valid,
+        other=-float("inf"),
+    ).to(tl.float32)
+    if CP_INTERLEAVE == 1:
+        global_id = tl.where(valid, local_idx * dcp_world_size + dcp_rank, -1)
+    else:
+        group = dcp_world_size * CP_INTERLEAVE
+        global_id = tl.where(
+            valid,
+            (local_idx // CP_INTERLEAVE) * group
+            + dcp_rank * CP_INTERLEAVE
+            + (local_idx % CP_INTERLEAVE),
+            -1,
+        )
+    score_bits = score.to(tl.int32, bitcast=True)
+    out_base = packed_ptr + row * packed_stride + offs * 2
+    tl.store(out_base, score_bits, mask=mask)
+    tl.store(out_base + 1, global_id.to(tl.int32), mask=mask)
+
+
+@triton.jit
+def _gather_dcp_global_ids_kernel(
+    ids_all_ptr,
+    ids_stride,
+    sel_pos_ptr,
+    sel_stride,
+    out_ptr,
+    out_stride,
+    topk,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    pos = tl.load(sel_pos_ptr + row * sel_stride + offs, mask=mask, other=-1)
+    valid = mask & (pos >= 0)
+    safe_pos = tl.where(valid, pos, 0)
+    gid = tl.load(ids_all_ptr + row * ids_stride + safe_pos, mask=valid, other=-1)
+    tl.store(out_ptr + row * out_stride + offs, tl.where(valid, gid, -1), mask=mask)
+
+
+def _merge_dcp_topk_global_ilu(
+    logits: torch.Tensor | None,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int = 1,
+) -> None:
+    """Exact global top-K merge across DCP ranks without CuteDSL.
+
+    Packs each rank's local ``(score, global_id)`` candidates, exchanges them
+    with one ``all_gather``, runs ``ixfops.dsa_update_topk_indices`` on the
+    ``dcp_world_size * topk_tokens`` candidates, and writes global token ids
+    (``-1`` for padding) back into ``topk_indices`` in place.
+    """
+    if dcp_world_size <= 1:
+        return
+    num_tokens = topk_indices.shape[0]
+    if num_tokens == 0:
+        return
+
+    from vllm.distributed import get_dcp_group
+
+    device = topk_indices.device
+    packed = torch.empty((num_tokens, topk_tokens, 2), dtype=torch.int32, device=device)
+    block_k = 128
+    grid = (num_tokens, (topk_tokens + block_k - 1) // block_k)
+    if logits is None or logits.shape[1] == 0:
+        packed[..., 0].view(torch.float32).fill_(-float("inf"))
+        packed[..., 1].fill_(-1)
+    else:
+        _pack_dcp_topk_candidates_kernel[grid](
+            logits,
+            logits.stride(0),
+            topk_indices,
+            topk_indices.stride(0),
+            packed,
+            packed.stride(0),
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            CP_INTERLEAVE=cp_interleave,
+            BLOCK_K=block_k,
+        )
+
+    gathered = get_dcp_group().all_gather(packed, dim=1)
+    total_k = dcp_world_size * topk_tokens
+    scores_all = gathered[..., 0].contiguous().view(torch.float32)
+    ids_all = gathered[..., 1].contiguous()
+
+    zero_ks = torch.zeros((num_tokens,), dtype=torch.int32, device=device)
+    all_ke = torch.full((num_tokens,), total_k, dtype=torch.int32, device=device)
+    sel_pos = torch.empty((num_tokens, topk_tokens), dtype=torch.int32, device=device)
+    ixfops.dsa_update_topk_indices(scores_all, zero_ks, all_ke, topk_tokens, sel_pos)
+
+    _gather_dcp_global_ids_kernel[grid](
+        ids_all,
+        ids_all.stride(0),
+        sel_pos,
+        sel_pos.stride(0),
+        topk_indices,
+        topk_indices.stride(0),
+        topk_tokens,
+        BLOCK_K=block_k,
+    )
+
+
+def _pad_dim0_indexer(
+    t: torch.Tensor, target: int, value: float | int = 0
+) -> torch.Tensor:
+    if t.shape[0] == target:
+        return t.contiguous()
+    pad = (0, 0) * (t.ndim - 1) + (0, target - t.shape[0])
+    return F.pad(t, pad, value=value).contiguous()
+
+
+def _run_pcp_dcp_prefill_indexer(
+    *,
+    attn_metadata: IluDeepseekV32IndexerMetadata,
+    kv_cache: torch.Tensor,
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    topk_tokens: int,
+    topk_indices_buffer: torch.Tensor,
+    kv_scales: torch.Tensor | None,
+) -> None:
+    """Exact prefill indexer under PCP > 1 and 1 < DCP <= PCP.
+
+    Each rank in ``dcp_group`` owns a disjoint 1/DCP shard of the indexer
+    K-cache and a disjoint subset of prefill Q tokens. We gather prefill
+    ``(q, weights, causal_lens, seg_counts)`` along ``dim=0`` across
+    ``dcp_group``, score all gathered queries against this rank's local K-cache
+    shard, exchange only each rank's own query candidates via
+    ``all_to_all_single``, and merge into exact global top-K token ids.
+    """
+    from vllm.distributed import get_dcp_group
+
+    dcp_group = get_dcp_group()
+    dcp_size = attn_metadata.dcp_world_size
+    dcp_rank = attn_metadata.dcp_rank
+    pcp_size = attn_metadata.pcp_world_size
+    cp_interleave = attn_metadata.cp_kv_cache_interleave_size
+    num_decodes = attn_metadata.num_decodes
+    num_prefills = attn_metadata.num_prefills
+    num_decode_tokens = attn_metadata.num_decode_tokens
+    num_prefill_tokens = attn_metadata.num_prefill_tokens
+    device = q.device
+
+    local_slot_cap = attn_metadata.slot_mapping.shape[0] // pcp_size
+    t_pad = max(1, local_slot_cap - num_decode_tokens)
+    n_all = dcp_size * t_pad
+
+    q_loc = _pad_dim0_indexer(
+        q[num_decode_tokens : num_decode_tokens + num_prefill_tokens], t_pad, 0
+    )
+    w_loc = _pad_dim0_indexer(
+        weights[num_decode_tokens : num_decode_tokens + num_prefill_tokens], t_pad, 0
+    )
+
+    causal_loc = torch.zeros((t_pad,), dtype=torch.int32, device=device)
+    if num_prefill_tokens > 0:
+        tok_idx = torch.arange(
+            num_decode_tokens,
+            num_decode_tokens + num_prefill_tokens,
+            dtype=torch.int32,
+            device=device,
+        )
+        segs = attn_metadata.token_to_req_indices[
+            num_decode_tokens : num_decode_tokens + num_prefill_tokens
+        ].long()
+        ends = attn_metadata.query_start_loc[segs + 1].to(torch.int32)
+        seq_l = attn_metadata.seq_lens[segs].to(torch.int32)
+        causal_loc[:num_prefill_tokens] = (seq_l - (ends - 1 - tok_idx)).clamp_min(0)
+
+    qsl_pref = attn_metadata.query_start_loc[
+        num_decodes : num_decodes + num_prefills + 1
+    ].to(torch.int32)
+    seg_counts_loc = (qsl_pref[1:] - qsl_pref[:-1]).contiguous()
+    pad_tail = t_pad - num_prefill_tokens
+    if pad_tail > 0 and seg_counts_loc.numel() > 0:
+        seg_counts_loc = seg_counts_loc.clone()
+        seg_counts_loc[-1] += pad_tail
+
+    q_all = dcp_group.all_gather(q_loc, dim=0)
+    w_all = dcp_group.all_gather(w_loc, dim=0)
+    causal_all = dcp_group.all_gather(causal_loc, dim=0)
+    seg_counts_all = dcp_group.all_gather(seg_counts_loc, dim=0)
+
+    valid_all = _dcp_local_lengths(
+        causal_all.long(), dcp_size, dcp_rank, cp_interleave
+    ).to(torch.int32)
+    packed_all = torch.empty((n_all, topk_tokens, 2), dtype=torch.int32, device=device)
+    max_kv_local = int(valid_all.max().item()) if n_all > 0 else 0
+
+    block_k = 128
+    if max_kv_local == 0 or num_prefills == 0:
+        packed_all[..., 0].view(torch.float32).fill_(-float("inf"))
+        packed_all[..., 1].fill_(-1)
+    else:
+        bt_pref = attn_metadata.block_table[num_decodes : num_decodes + num_prefills]
+        counts_cpu = seg_counts_all.cpu().tolist()
+        max_logits_elems = (envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024) // 4
+        q_cursor = 0
+        for seg_global_idx, seg_len in enumerate(counts_cpu):
+            if seg_len <= 0:
+                continue
+            seg_end = q_cursor + seg_len
+            local_seg_id = seg_global_idx % num_prefills
+            seg_valid = valid_all[q_cursor:seg_end]
+            seg_max_kv = int(seg_valid.max().item())
+            if seg_max_kv == 0:
+                packed_all[q_cursor:seg_end, :, 0].view(torch.float32).fill_(
+                    -float("inf")
+                )
+                packed_all[q_cursor:seg_end, :, 1].fill_(-1)
+                q_cursor = seg_end
+                continue
+            bt_row = bt_pref[local_seg_id : local_seg_id + 1]
+            cu_kv_row = torch.tensor([0, seg_max_kv], dtype=torch.int32, device=device)
+            step_q = max(1, min(seg_len, max_logits_elems // max(1, seg_max_kv)))
+            for off in range(0, seg_len, step_q):
+                sub_s = q_cursor + off
+                sub_e = min(seg_end, sub_s + step_q)
+                sub_m = sub_e - sub_s
+                sub_valid = valid_all[sub_s:sub_e]
+                cu_q_sub = torch.tensor([0, sub_m], dtype=torch.int32, device=device)
+                logits_sub = _mqa_logits(
+                    q_all[sub_s:sub_e],
+                    cu_q_sub,
+                    cu_kv_row,
+                    kv_cache,
+                    bt_row,
+                    w_all[sub_s:sub_e],
+                    max_q_len=sub_m,
+                    max_kv_len=seg_max_kv,
+                    max_context_len=seg_max_kv,
+                    valid_lens=sub_valid,
+                    kv_scales=kv_scales,
+                    packed_queries=True,
+                )
+                sub_ks = torch.zeros((sub_m,), dtype=torch.int32, device=device)
+                sub_topk = torch.empty(
+                    (sub_m, topk_tokens), dtype=torch.int32, device=device
+                )
+                ixfops.dsa_update_topk_indices(
+                    logits_sub, sub_ks, sub_valid, topk_tokens, sub_topk
+                )
+                grid = (sub_m, (topk_tokens + block_k - 1) // block_k)
+                _pack_dcp_topk_candidates_kernel[grid](
+                    logits_sub,
+                    logits_sub.stride(0),
+                    sub_topk,
+                    sub_topk.stride(0),
+                    packed_all[sub_s:sub_e],
+                    packed_all.stride(0),
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_size,
+                    CP_INTERLEAVE=cp_interleave,
+                    BLOCK_K=block_k,
+                )
+            q_cursor = seg_end
+
+    # Each rank receives only its own t_pad queries' candidates from all dcp_size shards.
+    send_buf = packed_all.view(dcp_size, t_pad, topk_tokens, 2).contiguous()
+    recv_buf = torch.empty_like(send_buf)
+    dist.all_to_all_single(recv_buf, send_buf, group=dcp_group.device_group)
+
+    if num_prefill_tokens == 0:
+        return
+
+    # [dcp_size, num_prefill_tokens, topk, 2] -> [num_prefill_tokens, dcp_size * topk, 2]
+    local_cands = (
+        recv_buf[:, :num_prefill_tokens]
+        .permute(1, 0, 2, 3)
+        .reshape(num_prefill_tokens, dcp_size * topk_tokens, 2)
+        .contiguous()
+    )
+    scores_all = local_cands[..., 0].contiguous().view(torch.float32)
+    ids_all = local_cands[..., 1].contiguous()
+    zero_ks = torch.zeros((num_prefill_tokens,), dtype=torch.int32, device=device)
+    all_ke = torch.full(
+        (num_prefill_tokens,), dcp_size * topk_tokens, dtype=torch.int32, device=device
+    )
+    sel_pos = torch.empty(
+        (num_prefill_tokens, topk_tokens), dtype=torch.int32, device=device
+    )
+    ixfops.dsa_update_topk_indices(scores_all, zero_ks, all_ke, topk_tokens, sel_pos)
+    out_slice = topk_indices_buffer[
+        num_decode_tokens : num_decode_tokens + num_prefill_tokens
+    ]
+    grid_out = (num_prefill_tokens, (topk_tokens + block_k - 1) // block_k)
+    _gather_dcp_global_ids_kernel[grid_out](
+        ids_all,
+        ids_all.stride(0),
+        sel_pos,
+        sel_pos.stride(0),
+        out_slice,
+        out_slice.stride(0),
+        topk_tokens,
+        BLOCK_K=block_k,
+    )
 
 
 def _mqa_logits(*args, **kwargs):
@@ -147,6 +480,44 @@ def _two_level_filter(
         )
 
 
+_EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+
+
+def _should_use_fused_fp8_mqa_topk(topk_tokens: int, tile_prefill_scores: bool) -> bool:
+    mode = ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512 / tiled prefill),
+    # while routing large-topk models (e.g. GLM-5.4 topk=2048) to the faster,
+    # deterministic 2-step ixformer_native path.
+    return tile_prefill_scores or topk_tokens <= 512
+
+
+def _fp8_mqa_supports_skip_exterior() -> bool:
+    """True when installed ixformer accepts empty int32[0] previous_extent sentinel.
+
+    Fails closed (returns ``False``) when the op is absent or capability
+    metadata/docstrings are unavailable (e.g. ``python -OO`` with older ixformer),
+    so callers safely fall back to ``previous_extent=None`` instead of triggering
+    a runtime ``TORCH_CHECK`` failure.
+    """
+    explicit = getattr(ixfops, "FP8_INDEXER_SUPPORTS_SKIP_EXTERIOR", None)
+    if explicit is not None:
+        return bool(explicit)
+    fn = getattr(ixfops, "dsa_indexer_mqa_logits_with_kvcache_fp8", None)
+    if fn is None:
+        return False
+    fn_flag = getattr(fn, "_supports_skip_exterior", None)
+    if fn_flag is not None:
+        return bool(fn_flag)
+    doc = getattr(fn, "__doc__", None)
+    if not doc:
+        return False
+    return "skip-exterior" in doc
+
+
 def _indexer_logits_and_topk(
     *,
     candidate_blocks: torch.Tensor | None,
@@ -176,19 +547,27 @@ def _indexer_logits_and_topk(
     is_prefill: bool = False,
     tile_prefill_scores: bool = False,
     packed_queries: bool = False,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    cp_interleave: int = 1,
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
-    When the fp8 KV cache has no candidate-block stage (the common V4.1 path),
-    scoring and top-k go through the fused ``indexer_mqa_topk_fp8`` entry,
-    which shares one logits buffer and leaves room for a single fused kernel.
+    Under default ``VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK="auto"``, models with
+    ``topk_tokens <= 512`` (e.g. DeepSeek-V4.1) or tiled prefill keep the fused
+    ``indexer_mqa_topk_fp8`` entry when no candidate-block stage is active, while
+    large-topk models (e.g. GLM-5.4 ``topk=2048``) use the faster, deterministic
+    two-step ``ixformer_native`` path. Explicit ``1`` / ``0`` overrides force
+    the fused path on or off.
     Supported FP8 shapes apply the candidate mask during scoring. Other
     shapes apply it before top-k in a separate step.
     """
     if (
-        candidate_blocks is None
+        _should_use_fused_fp8_mqa_topk(topk_tokens, tile_prefill_scores)
+        and dcp_world_size == 1
+        and candidate_blocks is None
         and kv_cache.dtype == torch.uint8
-        and indexer_kv_dtype() == "fp8"
+        and q.dtype == torch.float8_e4m3fn
     ):
         score = indexer_mqa_topk_fp8
         if tile_prefill_scores:
@@ -345,6 +724,27 @@ def _indexer_logits_and_topk(
             scope="process",
         )
     else:
+        eff_previous_extent = previous_extent
+        if (
+            eff_previous_extent is None
+            and owned_logits is None
+            and not is_prefill
+            and candidate_blocks is None
+            and dcp_world_size == 1
+            and kv_cache.dtype == torch.uint8
+            and q.dtype == torch.float8_e4m3fn
+            and ilu_envs.VLLM_ILU_SKIP_FP8_INDEXER_EXTERIOR_FILL
+            and _fp8_mqa_supports_skip_exterior()
+        ):
+            eff_previous_extent = _EMPTY_PREVIOUS_EXTENT_BY_DEVICE.get(q.device)
+            if eff_previous_extent is None:
+                eff_previous_extent = torch.empty(
+                    (0,), dtype=torch.int32, device=q.device
+                )
+                _EMPTY_PREVIOUS_EXTENT_BY_DEVICE[q.device] = eff_previous_extent
+            logger.info_once(
+                "FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)"
+            )
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,
@@ -359,7 +759,7 @@ def _indexer_logits_and_topk(
             max_context_len=max_context_len,
             valid_lens=valid_lens,
             owned_logits=owned_logits,
-            previous_extent=previous_extent,
+            previous_extent=eff_previous_extent,
             kv_scales=kv_scales,
             packed_queries=is_prefill or packed_queries,
         )
@@ -381,6 +781,15 @@ def _indexer_logits_and_topk(
         topk_tokens,
         topk_indices_buffer,
     )
+    if dcp_world_size > 1:
+        _merge_dcp_topk_global_ilu(
+            logits,
+            topk_indices_buffer,
+            topk_tokens,
+            dcp_rank,
+            dcp_world_size,
+            cp_interleave,
+        )
 
 
 def ilu_sparse_attn_indexer(
@@ -446,6 +855,9 @@ def ilu_sparse_attn_indexer(
     has_decode = attn_metadata.num_decodes > 0
     has_prefill = attn_metadata.num_prefills > 0
     num_decode_tokens = attn_metadata.num_decode_tokens
+    dcp_world_size = attn_metadata.dcp_world_size
+    dcp_rank = attn_metadata.dcp_rank
+    cp_interleave = attn_metadata.cp_kv_cache_interleave_size
 
     # Grid follows slot_mapping's (CUDA-graph padded) length; truncate k if it
     # is longer. Padding rows carry slot_mapping == -1 and are skipped in the
@@ -463,10 +875,46 @@ def ilu_sparse_attn_indexer(
         ops.indexer_k_cache(k, kv_cache, slot_mapping)
 
     if has_prefill:
+        if (
+            attn_metadata.pcp_world_size > 1
+            and 1 < dcp_world_size <= attn_metadata.pcp_world_size
+            and candidate_blocks is None
+        ):
+            _run_pcp_dcp_prefill_indexer(
+                attn_metadata=attn_metadata,
+                kv_cache=kv_cache,
+                q=q,
+                weights=weights,
+                topk_tokens=topk_tokens,
+                topk_indices_buffer=topk_indices_buffer,
+                kv_scales=kv_scales,
+            )
+            has_prefill = False
+        elif (
+            attn_metadata.pcp_world_size > 1
+            and dcp_world_size > attn_metadata.pcp_world_size
+        ):
+            raise NotImplementedError(
+                f"IluSparseAttnIndexer PCP+DCP requires dcp_size <= pcp_size "
+                f"(got pcp={attn_metadata.pcp_world_size}, dcp={dcp_world_size})"
+            )
+
+    if has_prefill:
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
         for chunk in prefill_metadata.chunks:
-            if chunk.max_context_len == 0 or chunk.token_start == chunk.token_end:
+            if chunk.token_start == chunk.token_end:
+                continue
+            if chunk.max_context_len == 0:
+                if dcp_world_size > 1:
+                    _merge_dcp_topk_global_ilu(
+                        None,
+                        topk_indices_buffer[chunk.token_start : chunk.token_end],
+                        topk_tokens,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_interleave,
+                    )
                 continue
             if (
                 candidate_blocks is not None
@@ -520,6 +968,9 @@ def ilu_sparse_attn_indexer(
                 token_start=chunk.token_start,
                 token_end=chunk.token_end,
                 kv_scales=kv_scales,
+                dcp_world_size=dcp_world_size,
+                dcp_rank=dcp_rank,
+                cp_interleave=cp_interleave,
             )
 
     if has_decode:
@@ -528,8 +979,19 @@ def ilu_sparse_attn_indexer(
         if decode_metadata.max_context_len == 0:
             # Early decode steps can have no KV entries yet: no top-k
             # candidates, and the logits kernel cannot materialize a matrix
-            # with zero columns. Write -1 (no selection) and return.
-            topk_indices_buffer[:num_decode_tokens].fill_(-1)
+            # with zero columns. Under DCP, ranks with empty local shards must
+            # still join the collective merge so non-empty ranks never stall.
+            if dcp_world_size > 1:
+                _merge_dcp_topk_global_ilu(
+                    None,
+                    topk_indices_buffer[:num_decode_tokens],
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_interleave,
+                )
+            else:
+                topk_indices_buffer[:num_decode_tokens].fill_(-1)
             return topk_indices_buffer
 
         if (
@@ -623,6 +1085,9 @@ def ilu_sparse_attn_indexer(
             previous_extent=previous_extent if use_owned else None,
             initialized_decode=q.dtype == torch.int8,
             kv_scales=kv_scales,
+            dcp_world_size=dcp_world_size,
+            dcp_rank=dcp_rank,
+            cp_interleave=cp_interleave,
         )
 
     return topk_indices_buffer

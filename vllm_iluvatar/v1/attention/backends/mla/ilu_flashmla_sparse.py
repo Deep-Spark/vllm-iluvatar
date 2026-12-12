@@ -188,6 +188,9 @@ class IluFlashMLASparseMetadata(AttentionMetadata):
     c128a_global_topk_indices: torch.Tensor | None = None  # [num_actual, W] int32
     c128a_topk_lens: torch.Tensor | None = None  # [num_actual] int32
     pcp_world_size: int = 1
+    dcp_world_size: int = 1
+    dcp_rank: int = 0
+    cp_kv_cache_interleave_size: int = 1
 
 
 _C128A_TOPK_ALIGNMENT = 128
@@ -211,15 +214,32 @@ class IluFlashMLASparseMetadataBuilder(
         self.model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
+        self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        dcp_size = parallel_config.decode_context_parallel_size
+        if dcp_size > 1 and getattr(kv_cache_spec, "dcp_sharded", True):
+            try:
+                dcp_group = get_dcp_group()
+                self.dcp_world_size = dcp_group.world_size
+                self.dcp_rank = dcp_group.rank_in_group
+            except AssertionError:
+                self.dcp_world_size = 1
+                self.dcp_rank = 0
+        else:
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
         self.device = device
 
         # Treat requests with query length <= 1 as decodes to match the
         # DeepGEMM indexer constraint (fp8_paged_mqa_logits only supports next_n <= 2)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self._init_reorder_batch_threshold(
+            1,
+            supports_spec_as_decode=True,
+            supports_dcp_with_varlen=(self.cp_kv_cache_interleave_size == 1),
+        )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         self.mla_dims = get_mla_dims(self.model_config)
-        self.topk_tokens = vllm_config.model_config.hf_config.index_topk
+        self.topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         # Shape: [max_num_seqs], all elements = topk_tokens (constant for full-CG)
@@ -268,7 +288,7 @@ class IluFlashMLASparseMetadataBuilder(
         self._req_id_per_token_slot = 0
 
         # DeepSeek-V4 detection: hf_config carries compress_ratios for V4.
-        hf_config = vllm_config.model_config.hf_config
+        hf_config = vllm_config.model_config.hf_text_config
         self.is_deepseek_v4 = (
             hasattr(hf_config, "compress_ratios")
             and len(getattr(hf_config, "compress_ratios", []) or []) > 0
@@ -314,6 +334,18 @@ class IluFlashMLASparseMetadataBuilder(
                 dtype=torch.int32,
                 device=self.device,
             )
+
+        self.supports_draft_decode_metadata_update = (
+            self.compress_ratio == 1
+            and self.dcp_world_size == 1
+            and self.pcp_world_size == 1
+            and not self.is_deepseek_v4
+        )
+
+    def update_draft_decode_metadata(
+        self, _metadata: IluFlashMLASparseMetadata
+    ) -> None:
+        pass
 
     def _build_c128a_metadata(
         self,
@@ -499,6 +531,9 @@ class IluFlashMLASparseMetadataBuilder(
             topk_tokens=self.topk_tokens,
             compress_ratio=self.compress_ratio,
             pcp_world_size=self.pcp_world_size,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             **c128a_fields,
         )
 

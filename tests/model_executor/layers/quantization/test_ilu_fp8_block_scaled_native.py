@@ -39,11 +39,14 @@ def test_fp8_native_env_vars_registered_with_defaults(monkeypatch):
 def test_fp8_config_selects_native_block_scaled_moe(monkeypatch):
     from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
     from vllm_iluvatar.model_executor.layers.quantization.configs import (
         fp8 as fp8_cfg_mod,
     )
 
-    class _StubFp8MoE:
+    class _StubFp8MoE(IluFp8MoEMethod):
         def __init__(self, quant_config, layer):
             self.quant_config = quant_config
             self.layer = layer
@@ -265,3 +268,81 @@ def test_quant_act_1x128_fp8_triton_matches_torch_ue8m0():
     q_ref, s_ref = fp8_mm.quant_act_1x128_fp8(x.cpu(), use_ue8m0=True)
     assert torch.equal(s_triton.cpu(), s_ref)
     assert torch.equal(q_triton.cpu().view(torch.uint8), q_ref.view(torch.uint8))
+
+
+def test_fp8_config_explicit_ilu_compute_moe_mode_precedes_native_env(monkeypatch):
+    """Explicit additional_config.ilu_compute.moe.mode overrides VLLM_ILU_FP8_MOE_NATIVE=1."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    from vllm_iluvatar.config import ilu_compute
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs import (
+        fp8 as fp8_cfg_mod,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1")
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setattr(fp8_cfg_mod, "resolve_ilu_runtime_method", lambda **kw: None)
+
+    cfg = IluFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        weight_block_size=[128, 128],
+    )
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = SimpleNamespace(
+        has_bias=False,
+        is_act_and_mul=True,
+        activation="silu",
+        is_block_quantized=True,
+        use_fp8_w8a8=True,
+        hidden_dim=256,
+        intermediate_size_per_partition=256,
+        tp_size=1,
+        tp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        use_ep=False,
+        moe_backend="auto",
+    )
+    layer.apply_router_weight_on_input = False
+
+    def _set_additional(additional):
+        monkeypatch.setattr(
+            ilu_compute,
+            "get_current_vllm_config",
+            lambda: SimpleNamespace(additional_config=additional),
+        )
+
+    # Default / explicit auto -> native 128x128 block-FP8 method.
+    for additional in ({}, {"ilu_compute": {"moe": {"mode": "auto"}}}):
+        _set_additional(additional)
+        method = cfg.get_quant_method(layer, "model.layers.3.mlp.experts")
+        assert isinstance(method, IluFp8BlockScaledMoEMethod)
+
+    # Explicit valid modes must bypass native shortcut and resolve via _select_compute().
+    for mode, expected in (
+        ("ixmm_w4a8_nn", ("ixmm_w4a8", "NN")),
+        ("ixmm_fp4fp8", ("ixmm_fp4fp8", "fp4fp8")),
+    ):
+        _set_additional({"ilu_compute": {"moe": {"mode": mode}}})
+        method = cfg.get_quant_method(layer, "model.layers.3.mlp.experts")
+        assert isinstance(method, IluFp8MoEMethod)
+        assert not isinstance(method, IluFp8BlockScaledMoEMethod)
+        sel = method._select_compute()
+        assert (sel.name, sel.layout) == expected
+
+    # Invalid explicit mode must NOT silently fall into IluFp8BlockScaledMoEMethod.
+    _set_additional({"ilu_compute": {"moe": {"mode": "not_a_real_mode"}}})
+    method_bad = cfg.get_quant_method(layer, "model.layers.3.mlp.experts")
+    assert isinstance(method_bad, IluFp8MoEMethod)
+    assert not isinstance(method_bad, IluFp8BlockScaledMoEMethod)
+    with pytest.raises(ValueError, match="Unsupported block-FP8 mode"):
+        method_bad._select_compute()
+
+    # Malformed ilu_compute schema fails immediately during config dispatch.
+    _set_additional({"ilu_compute": {"moe": {"unknown_field": "x"}}})
+    with pytest.raises(ValueError, match="Invalid ilu_compute.moe"):
+        cfg.get_quant_method(layer, "model.layers.3.mlp.experts")

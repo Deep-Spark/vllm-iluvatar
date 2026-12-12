@@ -547,13 +547,17 @@ class IluFp8BlockScaledMoEMethod(Fp8MoEMethod):
                 layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
             )
         if x.is_cuda and torch.cuda.is_current_stream_capturing():
+            hint = (
+                "Lower max_cudagraph_capture_size or use eager mode."
+                if x.dtype == torch.bfloat16 and not apply_weight_on_input
+                else "Use eager mode (enforce_eager=True or cudagraph_mode=NONE)."
+            )
             raise RuntimeError(
                 "IluFp8BlockScaledMoEMethod dynamic fallback cannot run inside CUDA graph "
                 f"capture (num_tokens={num_tokens}, num_local_experts={num_local_experts}, "
                 f"dtype={x.dtype}, apply_weight_on_input={apply_weight_on_input}; "
                 f"3D graphable requires bfloat16, apply_weight_on_input=False, "
-                f"T <= {graph_max_tokens}). "
-                "Lower max_cudagraph_capture_size or use eager mode."
+                f"T <= {graph_max_tokens}). {hint}"
             )
 
         top_k = int(topk_ids.shape[1])

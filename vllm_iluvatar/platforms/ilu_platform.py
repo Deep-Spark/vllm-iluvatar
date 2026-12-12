@@ -466,7 +466,27 @@ def _make_iluvatar_platform():
                 # large batches run cleanly in eager mode instead of failing capture.
                 from vllm_iluvatar import envs as ilu_envs
 
-                if ilu_envs.VLLM_ILU_FP8_MOE_NATIVE and model_config is not None:
+                additional_config = getattr(vllm_config, "additional_config", None)
+                ilu_compute_cfg = (
+                    additional_config.get("ilu_compute")
+                    if isinstance(additional_config, dict)
+                    else None
+                )
+                moe_compute_cfg = (
+                    ilu_compute_cfg.get("moe")
+                    if isinstance(ilu_compute_cfg, dict)
+                    else None
+                )
+                explicit_moe_mode = (
+                    moe_compute_cfg.get("mode", "auto")
+                    if isinstance(moe_compute_cfg, dict)
+                    else "auto"
+                )
+                if (
+                    ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
+                    and explicit_moe_mode == "auto"
+                    and model_config is not None
+                ):
                     hf_config = getattr(model_config, "hf_config", None)
                     hf_text = getattr(model_config, "hf_text_config", None) or hf_config
                     quant_cfg = getattr(
@@ -516,6 +536,8 @@ def _make_iluvatar_platform():
                         or 0
                     )
                     if is_block_fp8 and n_routed > 0:
+                        import torch
+
                         from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe import (
                             max_batched_graph_tokens,
                         )
@@ -544,28 +566,99 @@ def _make_iluvatar_platform():
                         moe_cap = max_batched_graph_tokens(n_local)
                         # cudagraph_capture_sizes are per-DP/PCP-rank token counts;
                         # MoE sees tokens after AllGather across DP x PCP ranks.
-                        per_rank_moe_cap = moe_cap // max(1, dp_size * pcp_size)
+                        model_dtype = getattr(model_config, "dtype", None)
+                        unsupported_native_dtype = (
+                            isinstance(model_dtype, torch.dtype)
+                            and model_dtype != torch.bfloat16
+                        )
+                        per_rank_moe_cap = (
+                            0
+                            if unsupported_native_dtype
+                            else moe_cap // max(1, dp_size * pcp_size)
+                        )
                         old_sizes = compilation_config.cudagraph_capture_sizes
                         filtered = [s for s in old_sizes if s <= per_rank_moe_cap]
                         if len(filtered) != len(old_sizes):
-                            dropped = set(old_sizes) - set(filtered)
-                            logger.info(
-                                "IluPlatform: clamping cudagraph_capture_sizes to <= %d "
-                                "for VLLM_ILU_FP8_MOE_NATIVE "
-                                "(moe_cap=%d, n_local_experts=%d, dp_size=%d, pcp_size=%d)",
-                                per_rank_moe_cap,
-                                moe_cap,
-                                n_local,
-                                dp_size,
-                                pcp_size,
+                            from vllm.config import CUDAGraphMode
+
+                            if unsupported_native_dtype:
+                                logger.info(
+                                    "IluPlatform: disabling CUDA graphs for "
+                                    "VLLM_ILU_FP8_MOE_NATIVE with dtype=%s "
+                                    "(3D graphable path requires bfloat16)",
+                                    model_dtype,
+                                )
+                            else:
+                                logger.info(
+                                    "IluPlatform: clamping cudagraph_capture_sizes to <= %d "
+                                    "for VLLM_ILU_FP8_MOE_NATIVE "
+                                    "(moe_cap=%d, n_local_experts=%d, dp_size=%d, pcp_size=%d)",
+                                    per_rank_moe_cap,
+                                    moe_cap,
+                                    n_local,
+                                    dp_size,
+                                    pcp_size,
+                                )
+
+                            cg_mode = getattr(
+                                compilation_config, "cudagraph_mode", None
                             )
+                            use_v2_runner = bool(
+                                getattr(vllm_config, "use_v2_model_runner", True)
+                            )
+                            mrv1_multiple_of = (
+                                max(decode_query_len, tp_size)
+                                if sp_enabled
+                                else decode_query_len
+                            )
+                            mrv1_valid_multiple = (
+                                mrv1_multiple_of > 1
+                                and mrv1_multiple_of % decode_query_len == 0
+                                and (not sp_enabled or mrv1_multiple_of % tp_size == 0)
+                            )
+                            if (
+                                filtered
+                                and not use_v2_runner
+                                and cg_mode is not None
+                                and cg_mode.decode_mode() == CUDAGraphMode.FULL
+                                and mrv1_valid_multiple
+                                and max(filtered) < mrv1_multiple_of
+                            ):
+                                # MRV1 adjust_cudagraph_sizes_for_spec_decode() rounds
+                                # capture sizes up to a multiple of mrv1_multiple_of
+                                # and raises if none fits <= max_cudagraph_capture_size.
+                                if cg_mode.has_piecewise_cudagraphs():
+                                    logger.info(
+                                        "IluPlatform: downgrading cudagraph_mode %s -> "
+                                        "PIECEWISE for VLLM_ILU_FP8_MOE_NATIVE "
+                                        "(MRV1 max clamped size %d < decode multiple %d)",
+                                        cg_mode.name,
+                                        max(filtered),
+                                        mrv1_multiple_of,
+                                    )
+                                    compilation_config.cudagraph_mode = (
+                                        CUDAGraphMode.PIECEWISE
+                                    )
+                                else:
+                                    logger.info(
+                                        "IluPlatform: disabling CUDA graphs (%s -> NONE) "
+                                        "for VLLM_ILU_FP8_MOE_NATIVE "
+                                        "(MRV1 max clamped size %d < decode multiple %d)",
+                                        cg_mode.name,
+                                        max(filtered),
+                                        mrv1_multiple_of,
+                                    )
+                                    filtered = []
+                                    compilation_config.cudagraph_mode = (
+                                        CUDAGraphMode.NONE
+                                    )
+
+                            dropped = set(old_sizes) - set(filtered)
                             compilation_config.cudagraph_capture_sizes = filtered
                             compilation_config.max_cudagraph_capture_size = (
-                                filtered[-1] if filtered else 0
+                                max(filtered) if filtered else 0
                             )
                             if not filtered:
-                                from vllm.config import CUDAGraphMode
-
                                 compilation_config.cudagraph_mode = CUDAGraphMode.NONE
                             compile_sizes = getattr(
                                 compilation_config, "compile_sizes", None

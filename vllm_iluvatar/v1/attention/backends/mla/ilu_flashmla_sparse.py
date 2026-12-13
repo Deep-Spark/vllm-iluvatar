@@ -1018,6 +1018,11 @@ class IluFlashMLASparseImpl(
             self.index_group.set_logical_topk_ready(self.index_group_index)
 
     def _forward_hisparse_bf16(self, q, host_cache, metadata, backend):
+        return self._forward_hisparse(
+            q, host_cache, metadata, backend, self._bf16_flash_mla_kernel
+        )
+
+    def _forward_hisparse(self, q, host_cache, metadata, backend, attend):
         from .hisparse_helper import (
             hisparse_decode_kv_and_topk,
             hisparse_prefill_kv_and_topk,
@@ -1033,11 +1038,7 @@ class IluFlashMLASparseImpl(
             kv, indices, lengths = hisparse_decode_kv_and_topk(
                 group, layer_index, logical[:decode_rows], metadata
             )
-            parts.append(
-                self._bf16_flash_mla_kernel(
-                    q[:decode_rows], kv, indices, lengths, backend=backend
-                )
-            )
+            parts.append(attend(q[:decode_rows], kv, indices, lengths, backend=backend))
         if decode_rows < q.shape[0]:
             kv, indices, lengths = hisparse_prefill_kv_and_topk(
                 group,
@@ -1048,11 +1049,7 @@ class IluFlashMLASparseImpl(
                 layer_cache=group.cache(layer_index),
                 num_decode_tokens=decode_rows,
             )
-            parts.append(
-                self._bf16_flash_mla_kernel(
-                    q[decode_rows:], kv, indices, lengths, backend=backend
-                )
-            )
+            parts.append(attend(q[decode_rows:], kv, indices, lengths, backend=backend))
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
     def _forward_bf16_kv(

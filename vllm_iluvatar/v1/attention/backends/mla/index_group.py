@@ -85,6 +85,9 @@ def hisparse_row_layout(
     head_size: int,
     kv_cache_dtype: str,
 ) -> tuple[int, torch.dtype]:
+    if kv_cache_dtype == "fp8_e4m3" and head_size == 512:
+        # GLM5Next NoPE stores only E4M3 latent values.
+        return head_size, torch.float8_e4m3fn
     if _is_glm_packed_fp8(kv_cache_dtype, head_size):
         return head_size, torch.uint8
     if kv_cache_dtype == "fp8_ds_mla":

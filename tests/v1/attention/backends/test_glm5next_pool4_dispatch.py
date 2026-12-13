@@ -675,14 +675,14 @@ def test_glm5next_hisparse_mixed_batch_reads_matching_kv_and_indices(monkeypatch
 
     monkeypatch.setattr(hisparse_helper, "hisparse_decode_kv_and_topk", decode)
     monkeypatch.setattr(hisparse_helper, "hisparse_prefill_kv_and_topk", prefill)
-    impl = SimpleNamespace(
-        index_group=group,
-        index_group_index=0,
-        topk_indices_buffer=logical,
-        _bf16_flash_mla_kernel=lambda q, kv, idx, lens, *, backend: q + kv[idx],
+    impl = IluFlashMLASparseImpl.__new__(IluFlashMLASparseImpl)
+    impl.index_group = group
+    impl.index_group_index = 0
+    impl.topk_indices_buffer = logical
+    monkeypatch.setattr(
+        impl, "_bf16_flash_mla_kernel", lambda q, kv, idx, lens, *, backend: q + kv[idx]
     )
-    result = IluFlashMLASparseImpl._forward_hisparse_bf16(
-        impl,
+    result = impl._forward_hisparse_bf16(
         torch.tensor([0, 10, 20]),
         host,
         SimpleNamespace(num_decode_tokens=1),

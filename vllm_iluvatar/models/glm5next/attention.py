@@ -123,13 +123,26 @@ def _scale_to_bf16(weights: torch.Tensor, scale: float) -> torch.Tensor:
     return out
 
 
+class _FP8IndexGroupBuilder(SparseMLAIndexGroupBuilder):
+    def register_layer(self, *args, **kwargs):
+        # Registration precedes install_glm5next_fp8_mla, so cache_config
+        # may still say "auto" when the HiSparse handle is constructed.
+        kwargs["kv_cache_dtype"] = "fp8_e4m3"
+        return super().register_layer(*args, **kwargs)
+
+
 def glm5next_index_group_builder(vllm_config, topk_indices_buffer):
     if (
         topk_indices_buffer is None
         or vllm_config.attention_config.hisparse_config is None
     ):
         return None
-    return SparseMLAIndexGroupBuilder(
+    builder = (
+        _FP8IndexGroupBuilder
+        if glm5next_fp8_attn_enabled_for_config(vllm_config)
+        else SparseMLAIndexGroupBuilder
+    )
+    return builder(
         topk_indices_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
     )
 
@@ -309,6 +322,32 @@ def _fp8_mla_get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpe
     )
 
 
+@triton.jit
+def _pack_hisparse_fp8(
+    ids,
+    out,
+    starts,
+    row_stride,
+    width: tl.constexpr,
+    pools: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    idx = tl.load(ids + row * row_stride + col, mask=col < width, other=-1)
+    valid = idx >= 0
+    prefix = tl.cumsum(valid.to(tl.int32), 0)
+    count = tl.sum(valid.to(tl.int32), 0)
+    pool = tl.arange(0, block // 4)
+    tl.store(
+        starts + row * pools + pool,
+        tl.where(pool * 4 < count, row * width + pool * 4, -1),
+        mask=pool < pools,
+    )
+    # Compact holes before gathering the individual 512-byte rows.
+    tl.store(out + row * width + prefix - 1, idx, mask=valid)
+
+
 def _fp8_mla_forward_mqa(
     self,
     q: torch.Tensor,
@@ -334,6 +373,57 @@ def _fp8_mla_forward_mqa(
     q_scale = scratch["q_scale"][:num_tokens]
     ixfops.dynamic_scaled_fp8_quant(q_fp8, q, q_scale)
 
+    if getattr(layer, "hisparse_cache", None) is not None:
+
+        def attend(rows, kv, indices, lengths, *, backend):
+            offset = (rows.storage_offset() - q.storage_offset()) // q.stride(0)
+            # HiSparse may evict individual rows of a logical pool. Repack
+            # the resolved rows into contiguous groups for the pool4 kernel.
+            width = indices.shape[-1]
+            for start in range(0, rows.shape[0], 64):
+                out = rows[start : start + 64]
+                n = out.shape[0]
+                selected = indices[start : start + n].reshape(n, width)
+                pools = torch.empty(
+                    (n, 1, (width + 255) // 256 * 64),
+                    dtype=torch.int32,
+                    device=q.device,
+                )
+                ordered = torch.zeros_like(
+                    selected, memory_format=torch.contiguous_format
+                )
+                _pack_hisparse_fp8[(n,)](
+                    selected,
+                    ordered,
+                    pools,
+                    selected.stride(0),
+                    width,
+                    pools.size(-1),
+                    next_power_of_2(max(256, width)),
+                )
+                packed = (
+                    kv.view(torch.uint8)
+                    .reshape(-1, self.kv_lora_rank)
+                    .index_select(0, ordered.flatten())
+                )
+                pos = offset + start
+                ixfops.flash_mla_sparse_fwd(
+                    q=q_fp8[pos : pos + n],
+                    kv=packed.view(torch.float8_e4m3fn).view(-1, 1, self.kv_lora_rank),
+                    indices=pools,
+                    sm_scale=self.softmax_scale,
+                    topk_length=lengths[start : start + n],
+                    output=out,
+                    kpool=4,
+                    q_scale=q_scale[pos : pos + n],
+                    kv_scale=_resolve_fp8_kv_scale(layer, scratch),
+                    backend=backend or "ixattn",
+                )
+            return rows
+
+        return self._forward_hisparse(
+            q, kv_c_and_k_pe_cache, attn_metadata, backend, attend
+        )
     assert self.topk_indices_buffer is not None
     selected_pools = attn_metadata.topk_tokens // 4
     pool_ids = self.topk_indices_buffer[:num_tokens, :selected_pools]
@@ -409,7 +499,19 @@ def _fp8_mla_forward_full(
         scratch = self._fp8_mla_scratch
         ql_nope = q.new_empty((num_actual_toks, self.num_heads, self.kv_lora_rank))
         self._k_up_proj(q, out=ql_nope)
-        if kv_cache.numel() > 0:
+        if getattr(layer, "hisparse_cache", None) is not None:
+            layer.prepare_kv_cache_update(attn_metadata)
+            layer.update_kv_cache(
+                k_c_normed,
+                scratch["empty_pe"][:num_actual_toks],
+                kv_cache,
+                attn_metadata.slot_mapping.flatten(),
+                attn_metadata,
+                "fp8_e4m3",
+                _resolve_fp8_kv_scale(layer, scratch),
+            )
+            layer.hisparse_cache.finish_kv_update()
+        elif kv_cache.numel() > 0:
             ixfops.concat_and_cache_mla(
                 k_c_normed,
                 scratch["empty_pe"][:num_actual_toks],
@@ -434,12 +536,18 @@ def _fp8_mla_forward_full(
 def install_glm5next_fp8_mla(layer, vllm_config: VllmConfig) -> None:
     """Route one validated NoPE MLA layer onto ixattn's kpool=4 FP8 forward."""
     impl = layer.impl
+    logger.info_once(
+        "GLM5Next E4M3 MLA installed, heads=%d, hisparse=%s",
+        impl.num_heads,
+        getattr(layer, "hisparse_cache", None) is not None,
+    )
     assert (
         layer.head_size == layer.kv_lora_rank == 512
         and impl.num_heads in (16, 32, 64)
         and impl.softmax_scale == 1 / 16
         and (
             impl._indexer is None
+            or getattr(layer, "hisparse_cache", None) is not None
             or getattr(impl._indexer, "compact_pool_indices", False)
         )
     )
@@ -1002,10 +1110,11 @@ class IluGlm5NextMLAAttention(nn.Module):
         self.fp8_attn = self.is_v32 and glm5next_fp8_attn_enabled(
             self.qk_rope_head_dim, vllm_config
         )
-        if index_group_builder is not None and (
-            self.fp8_attn or ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        if (
+            index_group_builder is not None
+            and ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
         ):
-            raise NotImplementedError("GLM5Next HiSparse requires BF16 MLA KV")
+            raise NotImplementedError("GLM5Next HiSparse does not support INT8 MLA KV")
         if self.fp8_attn:
             assert topk_indices_buffer is not None
             install_glm5next_fp8_mla(self.mla_attn.mla_attn, vllm_config)

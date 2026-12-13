@@ -1582,11 +1582,15 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             -1, self.num_local_heads, self.qk_head_dim
         )
 
-        if self.indexer is not None and not self.skip_topk:
-            self.indexer(hidden_bf16, q_projection_input, positions, self.rotary_emb)
-            if self.topk_convert_cache is not None:
-                self.topk_convert_cache.invalidate()
-            # After invalidate so side-stream convert sees a fresh cache epoch.
+        if self.indexer is not None:
+            if not self.skip_topk:
+                self.indexer(
+                    hidden_bf16, q_projection_input, positions, self.rotary_emb
+                )
+                if self.topk_convert_cache is not None:
+                    self.topk_convert_cache.invalidate()
+            # Reused MTP indices are ready on this stream too. Record a fresh
+            # event so a captured draft step never waits on the previous graph.
             notify_logical_topk_ready_if_hisparse(self.mla_attn)
 
         if (

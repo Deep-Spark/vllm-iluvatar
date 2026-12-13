@@ -1673,9 +1673,7 @@ class HYV4MLAAttention(nn.Module):
                 # does not need the breakable in-place contract. Return the
                 # MLAAttention buffer directly, avoiding one [T,H*V] allocation and
                 # one full copy per layer.
-                if runs_indexer:
-                    self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
-                    notify_logical_topk_ready_if_hisparse(self.mla_attn)
+                self._prepare_logical_topk(hidden_states, q_c, positions)
                 if fused_gate:
                     self.mla_attn.gate_logits = None
                     self.mla_attn.gate_hidden_states = hidden_states
@@ -1730,6 +1728,18 @@ class HYV4MLAAttention(nn.Module):
         out, _ = self.o_proj(attn_out)
         return out
 
+    def _prepare_logical_topk(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> None:
+        if self.indexer is None or not self.is_sparse:
+            return
+        if not self.skip_topk:
+            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        notify_logical_topk_ready_if_hisparse(self.mla_attn)
+
     @eager_break_during_capture
     def _indexer_and_attn(
         self,
@@ -1748,9 +1758,7 @@ class HYV4MLAAttention(nn.Module):
         break each) also means the attention inputs never have to survive a
         capture-segment boundary.
         """
-        if self.indexer is not None and self.is_sparse and not self.skip_topk:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
-            notify_logical_topk_ready_if_hisparse(self.mla_attn)
+        self._prepare_logical_topk(hidden_states, q_c, positions)
         out.copy_(
             self.mla_attn(
                 q,

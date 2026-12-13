@@ -65,3 +65,70 @@ def test_mirror_only_with_scheduled_transfer(monkeypatch):
     connector.has_connector_metadata.return_value = True
     handle.finish_kv_update()
     mirror.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("has_indexer", "skip_topk", "expected"),
+    [
+        (True, False, ["indexer", "invalidate", "notify", "attention"]),
+        (True, True, ["notify", "attention"]),
+        (False, True, ["attention"]),
+    ],
+)
+@pytest.mark.parametrize("model", ["glm_dsa_fp8", "deepseek_v32", "hyv4"])
+def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model):
+    import torch
+
+    events = []
+    x = torch.zeros(1, 3)
+    mla = Mock(side_effect=lambda *args: events.append("attention"))
+    mla.use_rms_rope_fp8_kv_fusion = mla._decode_prepare_enabled = False
+    layer = SimpleNamespace(
+        fused_qkv_a_proj=lambda x: (x,),
+        q_lora_rank=1,
+        kv_lora_rank=1,
+        qk_rope_head_dim=1,
+        num_local_heads=1,
+        qk_head_dim=1,
+        q_a_layernorm=lambda x: x,
+        q_b_proj=lambda x: (x,),
+        indexer=(lambda *args: events.append("indexer")) if has_indexer else None,
+        skip_topk=skip_topk,
+        rotary_emb=None,
+        indexer_rope_emb=None,
+        is_sparse=True,
+        topk_convert_cache=SimpleNamespace(
+            invalidate=lambda: events.append("invalidate")
+        ),
+        mla_attn=mla,
+        kv_a_layernorm=lambda x: x,
+        o_proj=lambda x: (x,),
+    )
+    if model == "glm_dsa_fp8":
+        from vllm_iluvatar.models.glm_moe_dsa import attention
+        from vllm_iluvatar.models.glm_moe_dsa.fp8_attention import (
+            IluGlmMoeDsaFp8MLAAttention,
+        )
+
+        forward = IluGlmMoeDsaFp8MLAAttention.forward
+        monkeypatch.setattr(attention, "_fuse_q_a_norm_quant", lambda *args: None)
+    elif model == "deepseek_v32":
+        from vllm_iluvatar.models.deepseek_v32 import attention
+
+        forward = attention.IluDeepseekV32Attention.forward
+    else:
+        from vllm_iluvatar.models.hy_v4 import attention
+
+    monkeypatch.setattr(
+        attention,
+        "notify_logical_topk_ready_if_hisparse",
+        lambda _: events.append("notify"),
+    )
+    if model == "hyv4":
+        attention.HYV4MLAAttention._prepare_logical_topk(layer, x, x, torch.zeros(1))
+        assert events == [e for e in expected if e in ("indexer", "notify")]
+    else:
+        forward(layer, torch.zeros(1), x)
+        assert events == [
+            e for e in expected if model == "glm_dsa_fp8" or e != "invalidate"
+        ]

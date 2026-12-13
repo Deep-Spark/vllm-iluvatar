@@ -714,8 +714,9 @@ class IluDeepseekV32Attention(nn.Module):
         q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         kv_c_normed = self.kv_a_layernorm(kv_a)
 
-        if self.indexer is not None and not self.skip_topk:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        if self.indexer is not None:
+            if not self.skip_topk:
+                self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
             notify_logical_topk_ready_if_hisparse(self.mla_attn)
 
         attn_out = self.mla_attn(q, kv_c_normed, k_pe, positions)

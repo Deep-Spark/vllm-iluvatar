@@ -2287,7 +2287,11 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
         router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
         # Wait until disconnect is pending before synthetic ACKs; otherwise an
         # early ACK is dropped and the router receive times out (zmq.Again).
-        assert sched._disconnected_peer_engines.get(timeout=2.0)[0] == "eng-p1"
+        # Keep the queue item so build_connector_meta can still drop heartbeat
+        # state after teardown completes.
+        item = sched._disconnected_peer_engines.get(timeout=2.0)
+        assert item[0] == "eng-p1"
+        sched._disconnected_peer_engines.put(item)
 
         # Send ACKs for all expected_workers (2) via side-channel socket.
         for rank in range(2):

@@ -16,8 +16,12 @@ import numpy as np
 import pytest
 import torch
 
+from tests.conftest import requires_cuda
 from vllm_iluvatar.ilu_patch.general_patches import patch_staged_write_opt
-from vllm_iluvatar.v1.worker.gpu.staged_write_opt import SlicedPrefillTokens
+from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+    SlicedPrefillTokens,
+    slice_scheduler_output_new_reqs,
+)
 from vllm_iluvatar.v1.worker.prefill_state.runtime import PrefixRuntime
 
 
@@ -37,7 +41,7 @@ def _make_fake_request(
             frequency_penalty=0.0,
             presence_penalty=0.0,
             bad_words=None,
-            logits_processors=None,
+            thinking_token_budget=None,
             extra_args=None,
             max_tokens=16,
         )
@@ -55,12 +59,62 @@ def _make_fake_request(
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA / Corex GPU")
-def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch):
+def _make_fake_vllm_config(
+    *,
+    prefix_state_reuse: bool = False,
+    watermark_config=None,
+    logits_processors=None,
+):
+    kv_transfer_config = None
+    if prefix_state_reuse:
+        extra = {"enable_prefix_state_reuse": True}
+        kv_transfer_config = SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            kv_role="kv_producer",
+            engine_id="eng-p0",
+            kv_connector_extra_config=extra,
+            get_from_extra_config=lambda k, d=None: extra.get(k, d),
+        )
+    hf_cfg = SimpleNamespace(
+        model_type="deepseek_v41",
+        num_hidden_layers=40,
+        kv_source_layer_ids=[2, 8, 14, 20],
+        sliding_window=128,
+        index_head_dim=128,
+        candidate_topk_blocks=16,
+    )
+    return SimpleNamespace(
+        use_v2_model_runner=True,
+        kv_transfer_config=kv_transfer_config,
+        watermark_config=watermark_config,
+        cache_config=SimpleNamespace(swa_bounded_replay=True),
+        model_config=SimpleNamespace(
+            hf_config=hf_cfg,
+            hf_text_config=hf_cfg,
+            logits_processors=logits_processors,
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            tensor_parallel_size=1,
+        ),
+    )
+
+
+def _make_fake_scheduler(req, *, vllm_config=None, uses_mrope: bool = False):
+    return SimpleNamespace(
+        vllm_config=vllm_config or _make_fake_vllm_config(),
+        requests={req.request_id: req},
+        uses_mrope=uses_mrope,
+    )
+
+
+@requires_cuda
+def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch, cuda_device):
     patch_staged_write_opt.register()
     from vllm.v1.worker.gpu.buffer_utils import FusedStagedWriter, StagedWriteTensor
 
-    device = torch.device("cuda:0")
+    device = torch.device(cuda_device)
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
 
     # 1. StagedWriteTensor with uva_instead_of_gpu=False -> persistent UVA pool.
@@ -110,8 +164,45 @@ def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch):
     assert t1.gpu.cpu()[1, 8:11].tolist() == [21, 22, 23]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA / Corex GPU")
-def test_new_request_data_prefix_slicing_pickle_and_request_state(monkeypatch):
+@requires_cuda
+def test_stage_write_fallback_handles_sliced_prefill_tokens(monkeypatch, cuda_device):
+    """Disabled-opt fallback must not pass raw np.ndarray to orig_stage_write."""
+    patch_staged_write_opt.register()
+    from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
+
+    device = torch.device(cuda_device)
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "0")
+    swt = StagedWriteTensor((2, 32), dtype=torch.int32, device=device)
+    assert swt._staged_write_opt is False
+
+    # Multi-element ndarray (would raise ValueError on `if not x:`).
+    swt.stage_write(
+        0,
+        0,
+        SlicedPrefillTokens(
+            tokens=np.array([11, 12, 13], dtype=np.int32), offset=10, total_len=13
+        ),
+    )
+    # Single-element [0] ndarray (would be silently dropped by `if not np.array([0]):`).
+    swt.gpu[1, 5] = 99
+    swt.stage_write(
+        1,
+        0,
+        SlicedPrefillTokens(
+            tokens=np.array([0], dtype=np.int32), offset=5, total_len=6
+        ),
+    )
+    swt.apply_write()
+    torch.cuda.synchronize()
+    out = swt.gpu.cpu()
+    assert out[0, 10:13].tolist() == [11, 12, 13]
+    assert int(out[1, 5].item()) == 0
+
+
+@requires_cuda
+def test_new_request_data_prefix_slicing_pickle_and_request_state(
+    monkeypatch, cuda_device
+):
     patch_staged_write_opt.register()
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.states import RequestState
@@ -123,6 +214,14 @@ def test_new_request_data_prefix_slicing_pickle_and_request_state(monkeypatch):
     nrd = NewRequestData.from_request(
         req, block_ids=([0, 1],), prefill_token_ids=req.prompt_token_ids
     )
+    # Before post-connector slicing, NewRequestData keeps full lists so
+    # scheduler-side KV connectors (Mooncake / LMCache) can inspect them.
+    assert isinstance(nrd.prefill_token_ids, list)
+    assert nrd.prompt_token_ids is not None
+
+    sched_out = SimpleNamespace(scheduled_new_reqs=[nrd])
+    slice_scheduler_output_new_reqs(_make_fake_scheduler(req), sched_out)
+
     assert nrd.prompt_token_ids is None
     assert nrd.prompt_len == 4096
     assert isinstance(nrd.prefill_token_ids, SlicedPrefillTokens)
@@ -138,7 +237,7 @@ def test_new_request_data_prefix_slicing_pickle_and_request_state(monkeypatch):
     assert nrd_rt.prefill_token_ids.offset == 2560 - 64
 
     # Feed unmodified RequestState.add_request -> GPU all_token_ids matches tail!
-    device = torch.device("cuda:0")
+    device = torch.device(cuda_device)
     rs = RequestState(
         max_num_reqs=4,
         max_model_len=4096,
@@ -170,12 +269,20 @@ def test_new_request_data_skips_slicing_when_unsafe_or_disabled(monkeypatch):
     patch_staged_write_opt.register()
     from vllm.v1.core.sched.output import NewRequestData
 
+    def _run(req, *, vllm_config=None):
+        nrd = NewRequestData.from_request(
+            req, block_ids=([0],), prefill_token_ids=req.prompt_token_ids
+        )
+        slice_scheduler_output_new_reqs(
+            _make_fake_scheduler(req, vllm_config=vllm_config),
+            SimpleNamespace(scheduled_new_reqs=[nrd]),
+        )
+        return nrd
+
     # Disabled via env toggle.
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "0")
     req = _make_fake_request(prompt_len=512, num_computed_tokens=256, replay_start=0)
-    nrd = NewRequestData.from_request(
-        req, block_ids=([0],), prefill_token_ids=req.prompt_token_ids
-    )
+    nrd = _run(req)
     assert isinstance(nrd.prefill_token_ids, list)
     assert nrd.prompt_token_ids is not None
 
@@ -187,23 +294,59 @@ def test_new_request_data_skips_slicing_when_unsafe_or_disabled(monkeypatch):
         frequency_penalty=0.0,
         presence_penalty=0.0,
         bad_words=None,
-        logits_processors=None,
+        thinking_token_budget=None,
         extra_args=None,
         max_tokens=16,
     )
-    req_pen = _make_fake_request(
-        prompt_len=512, num_computed_tokens=256, replay_start=0, sampling_params=sp_pen
-    )
-    nrd_pen = NewRequestData.from_request(
-        req_pen, block_ids=([0],), prefill_token_ids=req_pen.prompt_token_ids
+    nrd_pen = _run(
+        _make_fake_request(
+            prompt_len=512,
+            num_computed_tokens=256,
+            replay_start=0,
+            sampling_params=sp_pen,
+        )
     )
     assert isinstance(nrd_pen.prefill_token_ids, list)
     assert nrd_pen.prompt_token_ids is not None
 
+    # ThinkingBudgetState (SamplingParams.thinking_token_budget) -> must NOT slice.
+    sp_think = SimpleNamespace(
+        prompt_logprobs=None,
+        repetition_penalty=1.0,
+        frequency_penalty=0.0,
+        presence_penalty=0.0,
+        bad_words=None,
+        thinking_token_budget=128,
+        extra_args=None,
+        max_tokens=16,
+    )
+    nrd_think = _run(
+        _make_fake_request(
+            prompt_len=512,
+            num_computed_tokens=256,
+            replay_start=0,
+            sampling_params=sp_think,
+        )
+    )
+    assert isinstance(nrd_think.prefill_token_ids, list)
+
+    # GPUWatermarkSampler (vllm_config.watermark_config) -> must NOT slice.
+    nrd_wm = _run(
+        _make_fake_request(prompt_len=512, num_computed_tokens=256, replay_start=0),
+        vllm_config=_make_fake_vllm_config(watermark_config=SimpleNamespace(seed=1)),
+    )
+    assert isinstance(nrd_wm.prefill_token_ids, list)
+
+    # Global custom V2 LogitsProcessor -> must NOT slice.
+    nrd_lp = _run(
+        _make_fake_request(prompt_len=512, num_computed_tokens=256, replay_start=0),
+        vllm_config=_make_fake_vllm_config(logits_processors=["my.pkg:Proc"]),
+    )
+    assert isinstance(nrd_lp.prefill_token_ids, list)
+
     # Cold prompt (num_computed_tokens=0) -> offset=0 -> must NOT slice.
-    req_cold = _make_fake_request(prompt_len=512, num_computed_tokens=0, replay_start=0)
-    nrd_cold = NewRequestData.from_request(
-        req_cold, block_ids=([0],), prefill_token_ids=req_cold.prompt_token_ids
+    nrd_cold = _run(
+        _make_fake_request(prompt_len=512, num_computed_tokens=0, replay_start=0)
     )
     assert isinstance(nrd_cold.prefill_token_ids, list)
     assert nrd_cold.prompt_token_ids is not None
@@ -221,11 +364,11 @@ def test_sliced_prefill_tokens_not_subscriptable():
 
 
 def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
-    """Prefix hit → NewRequestData → prefix_state.add_request keeps full prompt hash.
+    """Prefix hit → Scheduler.schedule → prefix_state.add_request keeps full hash.
 
-    When PD prefix-state reuse is enabled, token-tail slicing must be skipped so
-    producer/consumer can hash ``prefill_token_ids[:prompt_len]`` and admit the
-    request. UVA staged-write pools remain independent of this gate.
+    Uses real ``scheduler.vllm_config`` (no monkeypatch on prefix-state detection)
+    to confirm the scheduler path disables token-tail slicing when PD prefix-state
+    reuse is enabled.
     """
     patch_staged_write_opt.register()
     from vllm.v1.core.sched.output import NewRequestData
@@ -234,12 +377,7 @@ def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
     from vllm_iluvatar.v1.worker.prefill_state.producer import ProducerPrefixState
 
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
-    monkeypatch.setattr(
-        "vllm_iluvatar.v1.worker.gpu.staged_write_opt._prefix_state_reuse_enabled",
-        lambda: True,
-    )
 
-    # Same scale as the PR description: long prompt + long prefix hit.
     prompt_len = 131072
     req = _make_fake_request(
         prompt_len=prompt_len,
@@ -254,6 +392,11 @@ def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
     nrd = NewRequestData.from_request(
         req, block_ids=([0, 1],), prefill_token_ids=full_prompt
     )
+    sched = _make_fake_scheduler(
+        req, vllm_config=_make_fake_vllm_config(prefix_state_reuse=True)
+    )
+    slice_scheduler_output_new_reqs(sched, SimpleNamespace(scheduled_new_reqs=[nrd]))
+
     assert isinstance(nrd.prefill_token_ids, list)
     assert nrd.prompt_token_ids == full_prompt
     assert nrd.prompt_len == prompt_len
@@ -261,7 +404,6 @@ def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
 
     with tempfile.TemporaryDirectory() as tmp:
         src = _StubProducerPrefixState(Path(tmp))
-        # GPUModelRunner.add_requests → model_state.add_request → prefix_state.
         ProducerPrefixState.add_request(src, 0, nrd)
         assert nrd.req_id in src._src_active
         assert src._src_active[nrd.req_id]["token_sha256"] == expected_hash
@@ -272,6 +414,58 @@ def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
         assert nrd.req_id in dst._p21_states
         assert dst._p21_states[nrd.req_id]["token_sha256"] == expected_hash
         assert dst._p21_states[nrd.req_id]["eligible"] is True
+
+
+def test_scheduler_schedule_override_forwards_args(monkeypatch):
+    """Scheduler.schedule wrapper must forward positional and keyword args
+    (e.g. ``throttle_prefills`` passed by ``EngineCore.step_with_batch_queue``)."""
+    from vllm.v1.core.sched.output import NewRequestData
+
+    from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+        make_scheduler_schedule_override,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+
+    seen_args: list[bool] = []
+
+    class _DummyScheduler:
+        def __init__(self, req):
+            self.vllm_config = _make_fake_vllm_config()
+            self.requests = {req.request_id: req}
+            self.uses_mrope = False
+            self._req = req
+
+        def schedule(self, throttle_prefills: bool = False):
+            seen_args.append(throttle_prefills)
+            nrd = NewRequestData.from_request(
+                self._req,
+                block_ids=([0, 1],),
+                prefill_token_ids=list(self._req.prompt_token_ids),
+            )
+            return SimpleNamespace(scheduled_new_reqs=[nrd])
+
+    _DummyScheduler.schedule = make_scheduler_schedule_override(
+        _DummyScheduler.schedule
+    )
+
+    req = _make_fake_request(
+        prompt_len=256,
+        num_computed_tokens=192,
+        replay_start=160,
+    )
+    sched = _DummyScheduler(req)
+
+    out_default = sched.schedule()
+    out_pos = sched.schedule(True)
+    out_kw = sched.schedule(throttle_prefills=True)
+
+    assert seen_args == [False, True, True]
+    for out in (out_default, out_pos, out_kw):
+        nrd = out.scheduled_new_reqs[0]
+        assert isinstance(nrd.prefill_token_ids, SlicedPrefillTokens)
+        assert nrd.prompt_token_ids is None
+        assert nrd.prompt_len == 256
 
 
 class _StubProducerPrefixState:

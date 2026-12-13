@@ -1117,6 +1117,7 @@ def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
     a ``MultiConnector``) and return the bound connectors so the caller clears
     them in ``finally``.
     """
+    offloading_pair = None
     try:
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
             OffloadingConnectorMetadata,
@@ -1124,17 +1125,60 @@ def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
             OffloadingConnector,
         )
+
+        offloading_pair = (OffloadingConnector, OffloadingConnectorMetadata)
     except ImportError:
-        return []
+        pass
+
+    ilu_mooncake_pair = None
+    try:
+        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.connector import (
+            IluMooncakeStoreConnector,
+        )
+        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+            MooncakeStoreConnectorMetadata as IluMooncakeStoreConnectorMetadata,
+        )
+
+        ilu_mooncake_pair = (
+            IluMooncakeStoreConnector,
+            IluMooncakeStoreConnectorMetadata,
+        )
+    except ImportError:
+        pass
+
+    upstream_mooncake_pair = None
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
+            MooncakeStoreConnector,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+            MooncakeStoreConnectorMetadata as UpstreamMooncakeMetadata,
+        )
+
+        upstream_mooncake_pair = (MooncakeStoreConnector, UpstreamMooncakeMetadata)
+    except ImportError:
+        pass
 
     bound: list = []
 
     def _visit(conn) -> None:
-        if isinstance(conn, OffloadingConnector):
+        if offloading_pair is not None and isinstance(conn, offloading_pair[0]):
             if not conn.has_connector_metadata():
                 conn.bind_connector_metadata(
-                    OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+                    offloading_pair[1](load_jobs={}, store_jobs={})
                 )
+                bound.append(conn)
+            return
+        if ilu_mooncake_pair is not None and isinstance(conn, ilu_mooncake_pair[0]):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(ilu_mooncake_pair[1](set(), set()))
+                bound.append(conn)
+            return
+        if upstream_mooncake_pair is not None and isinstance(
+            conn, upstream_mooncake_pair[0]
+        ):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(upstream_mooncake_pair[1](set(), set()))
                 bound.append(conn)
             return
         for child in getattr(conn, "_connectors", ()) or ():
@@ -1176,5 +1220,8 @@ def _model_output_has_kv_events(model_output) -> bool:
     if kv_out is None:
         return False
     return bool(
-        kv_out.finished_recving or kv_out.finished_sending or kv_out.failed_recving
+        kv_out.finished_recving
+        or kv_out.finished_sending
+        or kv_out.failed_recving
+        or kv_out.kv_connector_worker_meta
     )

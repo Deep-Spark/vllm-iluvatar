@@ -690,6 +690,14 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     dcp_world_size: int = 1
     dcp_rank: int = 0
     cp_kv_cache_interleave_size: int = 1
+    # Class-level defaults for unit-test stubs built via ``object.__new__``.
+    _prefill_ring_size: int = 4
+    _prefill_ring_idx: int = 0
+    _prefill_pin_ring: (
+        list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
+        | None
+    ) = None
+    _empty_i32: torch.Tensor | None = None
     # TODO (matt): integrate kernel with next_n = 4 support
 
     @classmethod
@@ -934,12 +942,16 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 (self.num_sms + 1, 2), dtype=torch.int32, device=self.device
             )
 
-        # 4-slot pinned-CPU + GPU int32 staging ring for fast prefill metadata
-        # (lazily allocated on first prefill step; depth 4 >= async pipeline depth).
-        self._prefill_ring_size = 4
+        # Pinned-CPU + GPU int32 staging ring for fast prefill metadata
+        # (lazily allocated on first prefill step; sized above
+        # max_concurrent_batches with per-slot CUDA Event guards).
+        self._prefill_ring_size = max(
+            4, getattr(self.vllm_config, "max_concurrent_batches", 4) + 1
+        )
         self._prefill_ring_idx = 0
         self._prefill_pin_ring: (
-            list[tuple[torch.Tensor, np.ndarray, torch.Tensor]] | None
+            list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
+            | None
         ) = None
         self._empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
 
@@ -1110,27 +1122,32 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
     def _ensure_prefill_pin_ring(
         self, min_ints: int
-    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor]:
+    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]:
         use_pin = self.device.type == "cuda"
         if self._prefill_pin_ring is None:
             init_cap = max(16384, 1 << max(0, min_ints - 1).bit_length())
-            ring: list[tuple[torch.Tensor, np.ndarray, torch.Tensor]] = []
+            ring: list[
+                tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]
+            ] = []
             for _ in range(self._prefill_ring_size):
                 pin_cpu = torch.empty(init_cap, dtype=torch.int32, pin_memory=use_pin)
                 gpu_buf = torch.empty(init_cap, dtype=torch.int32, device=self.device)
-                ring.append((pin_cpu, pin_cpu.numpy(), gpu_buf))
+                ev = torch.cuda.Event() if use_pin else None
+                ring.append((pin_cpu, pin_cpu.numpy(), gpu_buf, ev))
             self._prefill_pin_ring = ring
 
         slot_idx = self._prefill_ring_idx
         self._prefill_ring_idx = (slot_idx + 1) % self._prefill_ring_size
-        pin_cpu, pin_np, gpu_buf = self._prefill_pin_ring[slot_idx]
+        pin_cpu, pin_np, gpu_buf, ev = self._prefill_pin_ring[slot_idx]
+        if ev is not None and not ev.query():
+            ev.synchronize()
         if min_ints > pin_cpu.numel():
             new_cap = 1 << (min_ints - 1).bit_length()
             pin_cpu = torch.empty(new_cap, dtype=torch.int32, pin_memory=use_pin)
             pin_np = pin_cpu.numpy()
             gpu_buf = torch.empty(new_cap, dtype=torch.int32, device=self.device)
-            self._prefill_pin_ring[slot_idx] = (pin_cpu, pin_np, gpu_buf)
-        return pin_cpu, pin_np, gpu_buf
+            self._prefill_pin_ring[slot_idx] = (pin_cpu, pin_np, gpu_buf, ev)
+        return pin_cpu, pin_np, gpu_buf, ev
 
     def _build_prefill_chunks_fast(
         self,
@@ -1147,6 +1164,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         per-chunk GPU ``chunk_ke - chunk_ks`` kernels with a single contiguous
         non-blocking H2D transfer from a persistent pinned ring buffer.
         """
+        if not chunk_specs:
+            return []
         compress_ratio = self.compress_ratio
         qsl_np = query_start_loc_cpu.numpy().astype(np.int64, copy=False)
         sl_np = seq_lens_cpu.numpy().astype(np.int64, copy=False)
@@ -1244,7 +1263,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 (rk, query_slice, is_full, sub_m, cu_q_np, cu_q_cpu, max_q_len)
             )
 
-        pin_cpu, pin_np, gpu_buf = self._ensure_prefill_pin_ring(total_ints)
+        pin_cpu, pin_np, gpu_buf, slot_ev = self._ensure_prefill_pin_ring(total_ints)
 
         off = 0
         for info in req_info.values():
@@ -1288,6 +1307,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert off == total_ints
         gpu_slice = gpu_buf[:total_ints]
         gpu_slice.copy_(pin_cpu[:total_ints], non_blocking=(self.device.type == "cuda"))
+        if slot_ev is not None:
+            slot_ev.record()
 
         chunks: list[IluDeepseekV32IndexerPrefillChunkMetadata] = []
         for (
@@ -1305,6 +1326,10 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 chunk_ke = gpu_slice[info["ke_off"] + qs : info["ke_off"] + qe]
                 valid_lens = gpu_slice[info["val_off"] + qs : info["val_off"] + qe]
             else:
+                if self._empty_i32 is None:
+                    self._empty_i32 = torch.empty(
+                        0, dtype=torch.int32, device=self.device
+                    )
                 chunk_ks = self._empty_i32
                 chunk_ke = self._empty_i32
                 valid_lens = self._empty_i32

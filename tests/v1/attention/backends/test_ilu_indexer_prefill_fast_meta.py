@@ -150,3 +150,118 @@ def test_attn_step_cache_scope_and_cross_group_block_table_swap():
             assert torch.all(c1.block_table == 99)
 
     assert get_attn_step_cache() is None
+
+
+def test_indexer_ring_growth_and_empty_chunks():
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    builder = _make_stub_builder(compress_ratio=1, device=device)
+
+    # Empty chunk_specs returns immediately without allocating the ring.
+    empty_qsl = torch.tensor([0], dtype=torch.int32)
+    empty_sl = torch.tensor([], dtype=torch.int32)
+    empty_bt = torch.empty((0, 4), dtype=torch.int32, device=device)
+    assert builder._build_prefill_chunks_fast([], empty_qsl, empty_sl, empty_bt) == []
+    assert builder._prefill_pin_ring is None
+
+    # First call allocates default 16384-int ring; second call exceeds it and
+    # triggers per-slot capacity growth.
+    qsl_small = torch.tensor([0, 64], dtype=torch.int32)
+    sl_small = torch.tensor([1024], dtype=torch.int32)
+    bt = torch.arange(64, dtype=torch.int32, device=device).view(1, 64)
+    specs_small = [(slice(0, 1), slice(0, 64))]
+    builder._build_prefill_chunks_fast(specs_small, qsl_small, sl_small, bt)
+    assert builder._prefill_pin_ring is not None
+    initial_cap = builder._prefill_pin_ring[0][0].numel()
+    assert initial_cap == 16384
+
+    # 12000 query tokens -> ~24000 ints (> 16384) forces growth on the next slot.
+    qsl_big = torch.tensor([0, 12000], dtype=torch.int32)
+    sl_big = torch.tensor([32768], dtype=torch.int32)
+    specs_big = [(slice(0, 1), slice(0, 12000))]
+    ref_big = [
+        builder.build_one_prefill_chunk(
+            slice(0, 1), slice(0, 12000), qsl_big, sl_big, bt, skip_kv_gather=False
+        )
+    ]
+    fast_big = builder._build_prefill_chunks_fast(specs_big, qsl_big, sl_big, bt)
+    _assert_chunks_equal(fast_big, ref_big)
+    assert builder._prefill_pin_ring[1][0].numel() > initial_cap
+
+
+def test_indexer_build_reuses_step_cache_across_groups(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as mod
+
+    device = torch.device("cpu")
+    b0 = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
+    b1 = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
+    for b in (b0, b1):
+        b.pcp_world_size = 1
+        b.compress_ratio = 1
+        b.use_flattening = False
+        b.max_prefill_buffer_size = 262144
+        b.device = device
+        b.req_id_per_token_buffer = torch.empty(128, dtype=torch.int32)
+        b.kv_cache_spec = SimpleNamespace(num_states=64)
+
+    monkeypatch.setattr(mod.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 64)
+    monkeypatch.setenv("VLLM_ILU_V41_INDEXER_FAST_META", "1")
+
+    qsl = torch.tensor([0, 32, 64], dtype=torch.int32)
+    sl = torch.tensor([1024, 2048], dtype=torch.int32)
+    bt0 = torch.full((2, 32), 3, dtype=torch.int32)
+    bt1 = torch.full((2, 32), 9, dtype=torch.int32)
+
+    def _cm(bt):
+        cm = SimpleNamespace(
+            num_reqs=2,
+            num_actual_tokens=64,
+            max_query_len=32,
+            max_seq_len=2048,
+            query_start_loc_cpu=qsl,
+            query_start_loc=qsl,
+            seq_lens_cpu_upper_bound=sl,
+            seq_lens=sl,
+            slot_mapping=torch.arange(64, dtype=torch.int64),
+            block_table_tensor=bt,
+            is_prefilling=torch.tensor([True, True]),
+        )
+        cm.token_to_req_indices = lambda buf: torch.cat(
+            [torch.zeros(32, dtype=torch.int32), torch.ones(32, dtype=torch.int32)]
+        )
+        return cm
+
+    with attn_metadata_step_scope():
+        m0 = b0.build(0, _cm(bt0))
+        m1 = b1.build(0, _cm(bt1))
+
+    assert m0.prefill is not None and m1.prefill is not None
+    assert (
+        m0.prefill.chunks[0].cu_seqlen_ks.data_ptr()
+        == m1.prefill.chunks[0].cu_seqlen_ks.data_ptr()
+    )
+    assert torch.all(m0.prefill.chunks[0].block_table == 3)
+    assert torch.all(m1.prefill.chunks[0].block_table == 9)
+
+
+def test_patch_dsv41_attn_step_cache_rebinds_from_imports():
+    """CPU-only propagation test for p.rebind_module_func (Plugin Design §13.3)."""
+    import sys
+    from types import ModuleType
+
+    from vllm.v1.worker.gpu import attn_utils
+
+    from vllm_iluvatar.ilu_patch import general_patch as p
+    from vllm_iluvatar.ilu_patch.general_patches import patch_dsv41_attn_step_cache
+
+    fake_mod_name = "vllm._test_dsv41_attn_step_cache_consumer"
+    fake_mod = ModuleType(fake_mod_name)
+    fake_mod.build_attn_metadata = attn_utils.build_attn_metadata
+    sys.modules[fake_mod_name] = fake_mod
+    try:
+        p._APPLIED.discard(patch_dsv41_attn_step_cache.__name__)
+        patch_dsv41_attn_step_cache.register()
+        assert fake_mod.build_attn_metadata is attn_utils.build_attn_metadata
+    finally:
+        sys.modules.pop(fake_mod_name, None)

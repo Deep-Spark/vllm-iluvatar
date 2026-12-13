@@ -241,6 +241,15 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
     the affected metadata computation to ixformer.
     """
 
+    # Class-level defaults for unit-test stubs built via ``object.__new__``.
+    _swa_ring_size: int = 4
+    _swa_ring_idx: int = 0
+    _swa_ring_init_cap: int = 512
+    _swa_pin_ring: (
+        list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
+        | None
+    ) = None
+
     # Model subclasses select their formal API without changing the shared
     # metadata layout or the operators used by other DeepSeek models.
     @staticmethod
@@ -279,36 +288,51 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             if self.is_dspark
             else None
         )
-        # 4-slot pinned-CPU + GPU staging ring for zero-sync SWA prefill metadata.
-        self._swa_ring_size = 4
+        # Pinned-CPU + GPU staging ring for zero-sync SWA prefill metadata
+        # (depth > max_concurrent_batches, pre-sized to max_num_seqs with
+        # per-slot CUDA Event synchronization).
+        self._swa_ring_size = max(
+            4, getattr(self.vllm_config, "max_concurrent_batches", 4) + 1
+        )
         self._swa_ring_idx = 0
+        self._swa_ring_init_cap = max(
+            512, 3 * self.vllm_config.scheduler_config.max_num_seqs + 2
+        )
         self._swa_pin_ring: (
-            list[tuple[torch.Tensor, np.ndarray, torch.Tensor]] | None
+            list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
+            | None
         ) = None
 
     def _get_swa_ring_slot(
         self, needed: int
-    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor]:
+    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]:
         use_pin = self.device.type == "cuda"
         if self._swa_pin_ring is None:
-            init_cap = max(512, 1 << max(0, needed - 1).bit_length())
-            ring: list[tuple[torch.Tensor, np.ndarray, torch.Tensor]] = []
+            init_cap = max(
+                self._swa_ring_init_cap, 1 << max(0, needed - 1).bit_length()
+            )
+            ring: list[
+                tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]
+            ] = []
             for _ in range(self._swa_ring_size):
                 pin_cpu = torch.empty(init_cap, dtype=torch.int32, pin_memory=use_pin)
                 gpu_buf = torch.empty(init_cap, dtype=torch.int32, device=self.device)
-                ring.append((pin_cpu, pin_cpu.numpy(), gpu_buf))
+                ev = torch.cuda.Event() if use_pin else None
+                ring.append((pin_cpu, pin_cpu.numpy(), gpu_buf, ev))
             self._swa_pin_ring = ring
 
         idx = self._swa_ring_idx
         self._swa_ring_idx = (idx + 1) % self._swa_ring_size
-        pin_cpu, pin_np, gpu_buf = self._swa_pin_ring[idx]
+        pin_cpu, pin_np, gpu_buf, ev = self._swa_pin_ring[idx]
+        if ev is not None and not ev.query():
+            ev.synchronize()
         if needed > pin_cpu.numel():
             new_cap = 1 << (needed - 1).bit_length()
             pin_cpu = torch.empty(new_cap, dtype=torch.int32, pin_memory=use_pin)
             pin_np = pin_cpu.numpy()
             gpu_buf = torch.empty(new_cap, dtype=torch.int32, device=self.device)
-            self._swa_pin_ring[idx] = (pin_cpu, pin_np, gpu_buf)
-        return pin_cpu, pin_np, gpu_buf
+            self._swa_pin_ring[idx] = (pin_cpu, pin_np, gpu_buf, ev)
+        return pin_cpu, pin_np, gpu_buf, ev
 
     def build(
         self,
@@ -426,6 +450,7 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             if rs_cpu is not None and rs_cpu.shape[0] < pfx_el:
                 rs_cpu = None
             if rs_is_zero or rs_cpu is not None:
+                ds4_prefill_opt = bool(envs.VLLM_ILU_DS4_PREFILL_OPT)
                 cache_key = (
                     "swa_shared",
                     self.window_size,
@@ -436,6 +461,8 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
                     0 if rs_is_zero else replay_start.data_ptr(),
                     query_start_loc_cpu.data_ptr(),
                     seq_lens_cpu.data_ptr(),
+                    seq_lens.data_ptr(),
+                    ds4_prefill_opt,
                 )
                 swa_shared_opt = (
                     step_cache.get(cache_key) if step_cache is not None else None
@@ -461,33 +488,59 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
                     gather_np = (
                         q_lens_np + np.minimum(vis_np, self.window_size - 1)
                     ).astype(np.int32)
-                    cu_k_np = np.empty(num_prefills + 1, dtype=np.int32)
-                    cu_k_np[0] = 0
-                    np.cumsum(gather_np, out=cu_k_np[1:])
-                    cu_q_np = (qsl_np - qsl_np[0]).astype(np.int32)
-                    max_q = int(q_lens_np.max())
-                    max_k = int(gather_np.max())
-                    max_blocks = (max_k + self.block_size - 1) // self.block_size
 
-                    total_i32 = num_prefills + (num_prefills + 1) + (num_prefills + 1)
-                    pin_cpu, pin_np, gpu_buf = self._get_swa_ring_slot(total_i32)
-                    o0 = 0
-                    o1 = o0 + num_prefills
-                    o2 = o1 + num_prefills + 1
-                    o3 = o2 + num_prefills + 1
-                    pin_np[o0:o1] = gather_np
-                    pin_np[o1:o2] = cu_k_np
-                    pin_np[o2:o3] = cu_q_np
-                    gpu_slice = gpu_buf[:o3]
-                    gpu_slice.copy_(
-                        pin_cpu[:o3], non_blocking=(self.device.type == "cuda")
-                    )
-                    pfx_gather_lens = gpu_slice[o0:o1]
-                    cu_seqlens_k = gpu_slice[o1:o2]
-                    cu_seqlens_q = gpu_slice[o2:o3]
+                    if ds4_prefill_opt:
+                        cu_k_np = np.empty(num_prefills + 1, dtype=np.int32)
+                        cu_k_np[0] = 0
+                        np.cumsum(gather_np, out=cu_k_np[1:])
+                        cu_q_np = (qsl_np - qsl_np[0]).astype(np.int32)
+                        max_q = int(q_lens_np.max())
+                        max_k = int(gather_np.max())
+                        max_blocks = (max_k + self.block_size - 1) // self.block_size
+
+                        total_i32 = (
+                            num_prefills + (num_prefills + 1) + (num_prefills + 1)
+                        )
+                        pin_cpu, pin_np, gpu_buf, slot_ev = self._get_swa_ring_slot(
+                            total_i32
+                        )
+                        o0 = 0
+                        o1 = o0 + num_prefills
+                        o2 = o1 + num_prefills + 1
+                        o3 = o2 + num_prefills + 1
+                        pin_np[o0:o1] = gather_np
+                        pin_np[o1:o2] = cu_k_np
+                        pin_np[o2:o3] = cu_q_np
+                        gpu_slice = gpu_buf[:o3]
+                        gpu_slice.copy_(
+                            pin_cpu[:o3], non_blocking=(self.device.type == "cuda")
+                        )
+                        if slot_ev is not None:
+                            slot_ev.record()
+                        pfx_gather_lens = gpu_slice[o0:o1]
+                        cu_seqlens_k = gpu_slice[o1:o2]
+                        cu_seqlens_q = gpu_slice[o2:o3]
+                    else:
+                        max_q = 0
+                        max_k = 0
+                        max_blocks = 0
+                        pin_cpu, pin_np, gpu_buf, slot_ev = self._get_swa_ring_slot(
+                            num_prefills
+                        )
+                        pin_np[:num_prefills] = gather_np
+                        gpu_slice = gpu_buf[:num_prefills]
+                        gpu_slice.copy_(
+                            pin_cpu[:num_prefills],
+                            non_blocking=(self.device.type == "cuda"),
+                        )
+                        if slot_ev is not None:
+                            slot_ev.record()
+                        pfx_gather_lens = gpu_slice
+                        cu_seqlens_k = None
+                        cu_seqlens_q = None
 
                     block_cols = None
-                    if envs.VLLM_ILU_DS4_PREFILL_OPT:
+                    if ds4_prefill_opt:
                         if max_blocks > 0:
                             replay_blocks_gpu = (
                                 replay_start[pfx_sl:pfx_el].to(torch.int64)

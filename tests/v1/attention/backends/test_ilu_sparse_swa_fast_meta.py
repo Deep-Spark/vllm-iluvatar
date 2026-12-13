@@ -7,6 +7,7 @@ import pytest
 import torch
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
+from tests.conftest import requires_cuda
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
     attn_metadata_step_scope,
@@ -90,7 +91,7 @@ def _make_common_meta(
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA / Corex GPU")
+@requires_cuda
 @pytest.mark.parametrize(
     "qsl,seq_lens,replay_starts",
     [
@@ -103,9 +104,9 @@ def _make_common_meta(
     ],
 )
 def test_swa_fast_meta_matches_gpu_kernel_and_shares_across_groups(
-    monkeypatch, qsl, seq_lens, replay_starts
+    monkeypatch, cuda_device, qsl, seq_lens, replay_starts
 ):
-    device = torch.device("cuda:0")
+    device = torch.device(cuda_device)
     b_ref = _make_stub_swa_builder(window_size=512, block_size=64, device=device)
     b_fast_g0 = _make_stub_swa_builder(window_size=512, block_size=64, device=device)
     b_fast_g1 = _make_stub_swa_builder(window_size=512, block_size=64, device=device)
@@ -138,9 +139,10 @@ def test_swa_fast_meta_matches_gpu_kernel_and_shares_across_groups(
     assert ilu_envs.VLLM_ILU_V41_SWA_FAST_META is True
     cm_fast0 = _make_common_meta(qsl, seq_lens, bt0, device)
     cm_fast1 = _make_common_meta(qsl, seq_lens, bt1, device)
-    # Mirror build_attn_metadata sharing the same CPU query/seq tensors.
+    # Mirror build_attn_metadata sharing the same query/seq tensors across groups.
     cm_fast1.query_start_loc_cpu = cm_fast0.query_start_loc_cpu
     cm_fast1.seq_lens_cpu_upper_bound = cm_fast0.seq_lens_cpu_upper_bound
+    cm_fast1.seq_lens = cm_fast0.seq_lens
 
     with attn_metadata_step_scope(), replay_start_cpu_scope(rs_cpu):
         meta_f0 = b_fast_g0.build(0, cm_fast0, replay_start=rs_gpu)
@@ -199,3 +201,72 @@ def test_skip_first_decode_swa_kernel_only_when_prefill_present(monkeypatch):
     assert calls == [2]
     b._populate_prefill_swa_as_decode(meta_dec)
     assert calls == [2]
+
+
+@requires_cuda
+@pytest.mark.parametrize("decode_threshold", [1, 2])
+def test_v41_swa_builder_e2e_matches_legacy_on_gpu(
+    monkeypatch, cuda_device, decode_threshold
+):
+    """End-to-end GPU check for IluDeepseekV41SparseSWAMetadataBuilder.build()."""
+    from vllm_iluvatar.models.deepseek_v41.sparse_mla import (
+        IluDeepseekV41SparseSWAMetadataBuilder,
+    )
+
+    device = torch.device(cuda_device)
+
+    def _make_v41_stub():
+        b = object.__new__(IluDeepseekV41SparseSWAMetadataBuilder)
+        b.device = device
+        b.window_size = 512
+        b.block_size = 64
+        b.max_model_len = 131072
+        b.max_num_batched_tokens = 4096
+        b.decode_threshold = decode_threshold
+        b.is_dspark = False
+        b.noncausal_index_width = 0
+        b._layer_types = set()
+        b.token_to_req_indices = torch.zeros(4096, dtype=torch.int32, device=device)
+        b.is_valid_token = torch.zeros(4096, dtype=torch.bool, device=device)
+        b.no_replay_start = torch.zeros(16, dtype=torch.int32, device=device)
+        b._replay_start_buffer = torch.zeros_like(b.no_replay_start)
+        b.decode_swa_indices = torch.zeros(
+            (4096, 1, 512), dtype=torch.int32, device=device
+        )
+        b.decode_swa_lens = torch.zeros(4096, dtype=torch.int32, device=device)
+        b.decode_swa_indices_noncausal = None
+        b.prefill_swa_indices = torch.zeros(
+            (4096, 1, 512), dtype=torch.int32, device=device
+        )
+        b.prefill_swa_lens = torch.zeros(4096, dtype=torch.int32, device=device)
+        b._valid_slots = torch.full((4096,), -1, dtype=torch.int64, device=device)
+        return b
+
+    # Mixed decode (1 or 2 tokens for MTP) + prefill (256 tokens with replay).
+    qsl = [0, decode_threshold, decode_threshold + 256]
+    seq_lens = [300, 4096]
+    rs_cpu = torch.tensor([0, 3584], dtype=torch.int32)
+    rs_gpu = rs_cpu.to(device)
+    bt = torch.arange(2 * 128, dtype=torch.int32, device=device).view(2, 128)
+
+    monkeypatch.setenv("VLLM_ILU_DS4_PREFILL_OPT", "0")
+    monkeypatch.setenv("VLLM_ILU_DS4_PREFILL_AS_DECODE", "0")
+
+    monkeypatch.setenv("VLLM_ILU_V41_SWA_FAST_META", "0")
+    m_ref = _make_v41_stub().build(
+        0, _make_common_meta(qsl, seq_lens, bt, device), replay_start=rs_gpu
+    )
+
+    monkeypatch.setenv("VLLM_ILU_V41_SWA_FAST_META", "1")
+    with attn_metadata_step_scope(), replay_start_cpu_scope(rs_cpu):
+        m_fast = _make_v41_stub().build(
+            0, _make_common_meta(qsl, seq_lens, bt, device), replay_start=rs_gpu
+        )
+
+    assert torch.equal(
+        m_fast.prefill_gather_lens.cpu(), m_ref.prefill_gather_lens.cpu()
+    )
+    assert torch.equal(m_fast.decode_swa_lens.cpu(), m_ref.decode_swa_lens.cpu())
+    assert torch.equal(m_fast.decode_swa_indices.cpu(), m_ref.decode_swa_indices.cpu())
+    assert m_fast.num_decodes == m_ref.num_decodes == 1
+    assert m_fast.num_prefills == m_ref.num_prefills == 1

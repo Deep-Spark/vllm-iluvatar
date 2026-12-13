@@ -126,6 +126,8 @@ def make_staged_write_tensor_overrides(buffer_utils: Any) -> dict[str, Any]:
             start += x.offset
             x = x.tokens
         if not getattr(self, "_staged_write_opt", False):
+            if isinstance(x, np.ndarray):
+                x = x.tolist()
             orig_stage_write(self, index, start, x)
             return
         assert index >= 0
@@ -291,19 +293,34 @@ def make_fused_staged_writer_overrides(buffer_utils: Any) -> dict[str, Any]:
     }
 
 
-def _prefix_state_reuse_enabled() -> bool:
-    """True when DeepSeek-V4.1 PD producer/consumer prefix-state reuse is on.
+_LOGITS_PROC_EP_CACHED: bool | None = None
 
-    That path hashes ``prefill_token_ids[:prompt_len]`` in
-    ``prefill_state/{producer,consumer}.py``, so token-tail slicing must not
-    drop the omitted prefix.
-    """
-    from vllm.config import get_current_vllm_config_or_none
 
+def _has_custom_v2_logits_processors(vllm_config: Any) -> bool:
+    """True if global custom V2 LogitsProcessors are configured or installed."""
+    global _LOGITS_PROC_EP_CACHED
+    model_cfg = getattr(vllm_config, "model_config", None)
+    if getattr(model_cfg, "logits_processors", None):
+        return True
+    if _LOGITS_PROC_EP_CACHED is None:
+        from importlib.metadata import entry_points
+
+        _LOGITS_PROC_EP_CACHED = bool(entry_points(group="vllm.logits_processors"))
+    return _LOGITS_PROC_EP_CACHED
+
+
+def _vllm_config_allows_prefix_token_slicing(vllm_config: Any) -> bool:
+    """Check engine-level features that read all_token_ids[req_idx, 0:total_len]
+    or full NewRequestData.prefill_token_ids on the worker."""
+    if vllm_config is None:
+        return True
     from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
 
-    cfg = get_current_vllm_config_or_none()
-    return cfg is not None and enabled(cfg)
+    if enabled(vllm_config):
+        return False
+    if getattr(vllm_config, "watermark_config", None) is not None:
+        return False
+    return not _has_custom_v2_logits_processors(vllm_config)
 
 
 def _is_safe_for_prefix_token_slicing(
@@ -316,7 +333,6 @@ def _is_safe_for_prefix_token_slicing(
         or request.mm_features
         or request.prompt_embeds is not None
         or uses_mrope
-        or _prefix_state_reuse_enabled()
     ):
         return False
     sp = request.sampling_params
@@ -328,49 +344,55 @@ def _is_safe_for_prefix_token_slicing(
         and sp.frequency_penalty == 0.0
         and sp.presence_penalty == 0.0
         and not getattr(sp, "bad_words", None)
-        and not getattr(sp, "logits_processors", None)
+        and getattr(sp, "thinking_token_budget", None) is None
         and not getattr(sp, "extra_args", None)
     )
 
 
-def make_new_request_data_overrides(sched_output: Any) -> dict[str, Any]:
-    """Build overrides for ``vllm.v1.core.sched.output.NewRequestData``."""
-    NewRequestData = sched_output.NewRequestData
-    orig_from_request = NewRequestData.from_request.__func__
-    orig_prompt_len = NewRequestData.prompt_len
+def slice_scheduler_output_new_reqs(scheduler: Any, scheduler_output: Any) -> None:
+    """Apply prefix-cached token tail slicing after connector metadata is built.
 
-    def from_request(
-        cls: Any,
-        request: Any,
-        block_ids: tuple[list[int], ...],
-        prefill_token_ids: list[int] | None = None,
-        uses_mrope: bool = False,
-    ) -> Any:
-        data = orig_from_request(
-            cls,
-            request,
-            block_ids,
-            prefill_token_ids=prefill_token_ids,
-            uses_mrope=uses_mrope,
-        )
-        if not ilu_envs.VLLM_ILU_V41_STAGED_WRITE_OPT:
-            return data
+    Running here (at the end of ``Scheduler.schedule()``) guarantees:
+    1. Scheduler-side KV connectors (e.g. ``IluMooncakeStoreConnector``,
+       ``LMCacheConnectorV1``) observe full ``prefill_token_ids`` and
+       ``prompt_token_ids`` during ``build_connector_meta()``.
+    2. Real ``scheduler.vllm_config`` is available to gate PD prefix-state
+       reuse, watermarking, and custom V2 logits processors.
+    """
+    if not ilu_envs.VLLM_ILU_V41_STAGED_WRITE_OPT:
+        return
+    new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+    if not new_reqs:
+        return
+    vllm_config = getattr(scheduler, "vllm_config", None)
+    if not _vllm_config_allows_prefix_token_slicing(vllm_config):
+        return
+    requests_map = getattr(scheduler, "requests", None)
+    if not isinstance(requests_map, dict):
+        return
+    uses_mrope = bool(getattr(scheduler, "uses_mrope", False))
+
+    for data in new_reqs:
+        request = requests_map.get(data.req_id)
+        if request is None:
+            continue
+        prefill_token_ids = data.prefill_token_ids
         if not _is_safe_for_prefix_token_slicing(
             request, prefill_token_ids, uses_mrope
         ):
-            return data
+            continue
 
-        ncomp = request.num_computed_tokens
+        ncomp = data.num_computed_tokens
         rstart = getattr(request, "replay_start", 0)
         anchor = min(ncomp, rstart) if rstart > 0 else ncomp
         offset = max(0, anchor - _PREFIX_SLICE_LOOKBACK_MARGIN)
         if offset <= 0:
-            return data
+            continue
 
         assert prefill_token_ids is not None
         total_len = len(prefill_token_ids)
         if offset >= total_len:
-            return data
+            continue
 
         data.prefill_token_ids = SlicedPrefillTokens(
             tokens=np.asarray(prefill_token_ids[offset:], dtype=np.int32),
@@ -380,7 +402,11 @@ def make_new_request_data_overrides(sched_output: Any) -> dict[str, Any]:
         if data.prompt_token_ids is not None:
             data._ilu_prompt_len_override = len(data.prompt_token_ids)
             data.prompt_token_ids = None
-        return data
+
+
+def make_new_request_data_overrides(sched_output: Any) -> dict[str, Any]:
+    """Build overrides for ``vllm.v1.core.sched.output.NewRequestData``."""
+    orig_prompt_len = sched_output.NewRequestData.prompt_len
 
     def _prompt_len(self: Any) -> int:
         override = getattr(self, "_ilu_prompt_len_override", None)
@@ -389,6 +415,18 @@ def make_new_request_data_overrides(sched_output: Any) -> dict[str, Any]:
         return orig_prompt_len.fget(self)
 
     return {
-        "from_request": classmethod(from_request),
         "prompt_len": property(_prompt_len),
     }
+
+
+def make_scheduler_schedule_override(orig_schedule: Any) -> Any:
+    """Wrap ``Scheduler.schedule`` to slice prefix-cached new_reqs post-connector."""
+    import functools
+
+    @functools.wraps(orig_schedule)
+    def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
+        scheduler_output = orig_schedule(self, *args, **kwargs)
+        slice_scheduler_output_new_reqs(self, scheduler_output)
+        return scheduler_output
+
+    return schedule

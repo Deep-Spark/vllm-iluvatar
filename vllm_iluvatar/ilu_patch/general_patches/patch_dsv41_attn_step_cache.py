@@ -6,7 +6,7 @@ Corresponds to:
   - vllm/v1/worker/gpu/attn_utils.py
   - vllm/models/deepseek_v41/nvidia/model_state.py
 
-Targets  : build_attn_metadata, DeepseekV41ModelState.prepare_attn
+Target   : build_attn_metadata, DeepseekV41ModelState.prepare_attn
 Baseline : v0.31.0 (db9527a468)
 Why      : Models with multiple KV-cache groups (e.g. DeepSeek-V4.1 indexer
            and SWA groups) invoke ``AttentionMetadataBuilder.build()``
@@ -17,16 +17,17 @@ Why      : Models with multiple KV-cache groups (e.g. DeepSeek-V4.1 indexer
            and ``prefill_max_seqlen_k`` on CPU without blocking ``.item()``
            D2H synchronizations.
 How      : Wrap ``attn_utils.build_attn_metadata`` in
-           ``attn_metadata_step_scope()``, and wrap
-           ``DeepseekV41ModelState.prepare_attn`` in
+           ``attn_metadata_step_scope()`` via ``p.rebind_module_func``, and
+           wrap ``DeepseekV41ModelState.prepare_attn`` in
            ``replay_start_cpu_scope(...)`` without copying either body.
-Scope    : V1 GPU model runner attention metadata build.
+Scope    : V2 GPU model runner attention metadata build.
+Remove   : Once upstream vLLM exposes a step-scoped attention metadata cache
+           and host-side ``replay_start`` in ``DeepseekV41ModelState``.
 """
 
 from __future__ import annotations
 
 import functools
-from types import SimpleNamespace
 from typing import Any
 
 from vllm_iluvatar.ilu_patch import general_patch as p
@@ -59,13 +60,7 @@ def _apply() -> None:
         with attn_metadata_step_scope():
             return orig_build(*args, **kwargs)
 
-    p.check_signatures(
-        attn_utils,
-        SimpleNamespace(build_attn_metadata=build_attn_metadata),
-        ["build_attn_metadata"],
-        strict=True,
-    )
-    attn_utils.build_attn_metadata = build_attn_metadata  # type: ignore[assignment]
+    p.rebind_module_func(attn_utils, "build_attn_metadata", build_attn_metadata)
 
     try:
         from vllm.models.deepseek_v41.nvidia.model_state import (
@@ -84,22 +79,21 @@ def _apply() -> None:
         **kwargs: Any,
     ) -> Any:
         replay_start_cpu = None
+        replay_info = getattr(self, "_replay", None)
         replay_start_np_table = getattr(self, "_replay_start_np", None)
-        if replay_start_np_table is not None:
+        if replay_start_np_table is not None and not (
+            replay_info is not None and replay_info[0] == 0
+        ):
             num_reqs = input_batch.num_reqs
-            replay_start_np = np.where(
-                input_batch.is_prefilling_np[:num_reqs],
-                replay_start_np_table[input_batch.idx_mapping_np[:num_reqs]],
-                0,
-            ).astype(np.int32)
-            replay_start_cpu = torch.from_numpy(replay_start_np)
+            is_prefilling = input_batch.is_prefilling_np[:num_reqs]
+            if is_prefilling.any():
+                replay_start_np = np.where(
+                    is_prefilling,
+                    replay_start_np_table[input_batch.idx_mapping_np[:num_reqs]],
+                    0,
+                ).astype(np.int32)
+                replay_start_cpu = torch.from_numpy(replay_start_np)
         with replay_start_cpu_scope(replay_start_cpu):
             return orig_prepare_attn(self, input_batch, *args, **kwargs)
 
-    p.check_signatures(
-        DeepseekV41ModelState,
-        SimpleNamespace(prepare_attn=prepare_attn),
-        ["prepare_attn"],
-        strict=True,
-    )
     DeepseekV41ModelState.prepare_attn = prepare_attn  # type: ignore[method-assign]

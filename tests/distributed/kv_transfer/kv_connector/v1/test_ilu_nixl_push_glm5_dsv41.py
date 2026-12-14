@@ -574,10 +574,9 @@ def test_dsv41_packed_multi_ratio_registration_and_paired_scales(
     assert w.xfer_handshake_metadata.indexer_kv_layout == "split"
 
 
-def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
-    monkeypatch, mock_nixl_bindings
-):
-    """Verify V4.1 PP stage with all layers skipped (e.g. stage [3,6) in 3,3,3,3,2,2,2,22)."""
+@pytest.fixture
+def empty_push_producer(monkeypatch, mock_nixl_bindings):
+    """V4.1 PP stage with all local layers skipped."""
     swa_only = "model.layers.3.attn.swa_cache"
     monkeypatch.setattr(skip_layers, "_SKIP_LAYERS", {swa_only})
     monkeypatch.delenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", raising=False)
@@ -658,6 +657,13 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
     )
 
     p_worker.register_kv_caches({swa_only: torch.zeros((8, 64, 16), dtype=torch.uint8)})
+    return p_worker, notifs
+
+
+def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
+    empty_push_producer, mock_nixl_bindings
+):
+    p_worker, notifs = empty_push_producer
     assert p_worker._empty_producer_rank is True
     assert p_worker.num_regions == 0
     assert p_worker.block_len_per_layer == []
@@ -724,6 +730,81 @@ def test_dsv41_empty_producer_rank_handshakes_and_completes_notif_only(
     assert notifs == []
     assert p_worker._writer_done_sending.get_nowait() == ("req-1", False)
     assert p_worker._effective_pp_producers_for_remote("decode", 0) == 4
+
+
+def test_push_non_mtp_speculation_has_zero_mtp_depth(empty_push_producer):
+    worker, _ = empty_push_producer
+    worker.vllm_config.speculative_config = SimpleNamespace(
+        method="ngram", num_speculative_tokens=5
+    )
+    worker._set_push_handshake_metadata()
+    assert worker.xfer_handshake_metadata.mtp_depth == 0
+
+
+@pytest.mark.parametrize("enforce_hash", [True, False])
+@pytest.mark.parametrize(
+    "local,remote", [(0, 0), (5, 5), (0, 5), (5, 0), (3, 5), (0, None)]
+)
+def test_push_mtp_depth_before_peer_install(
+    empty_push_producer, monkeypatch, local, remote, enforce_hash
+):
+    import msgspec
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake,
+    )
+
+    worker, _ = empty_push_producer
+    if local:
+        worker.vllm_config.speculative_config = SimpleNamespace(
+            method="mtp", num_speculative_tokens=local
+        )
+        worker._set_push_handshake_metadata()
+
+    # The first TP rank matches. A failure on the second must reject both,
+    # even when heterogeneous PP allows the compatibility hash to differ.
+    wire = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(worker.xfer_handshake_metadata)
+    )
+    agent = msgspec.msgpack.decode(wire["agent_metadata_bytes"])
+    agent.update(engine_id="decode", pp_split="40", pp_rank=0)
+    wire["compatibility_hash"] = "different"
+
+    def reply(rank, depth):
+        payload = dict(wire)
+        payload["agent_metadata_bytes"] = msgspec.msgpack.encode(
+            dict(agent, tp_rank=rank)
+        )
+        if depth is None:
+            payload.pop("mtp_depth", None)
+        else:
+            payload["mtp_depth"] = depth
+        return msgspec.msgpack.encode(payload)
+
+    sock = MagicMock()
+    sock.recv.side_effect = [reply(0, local), reply(1, remote)]
+    monkeypatch.setattr(handshake, "zmq_ctx", lambda *_: contextlib.nullcontext(sock))
+    worker.use_host_buffer = True
+    worker.pcp_size = worker.dcp_size = 1
+    worker._handshake_uses_pp_tuple_protocol = False
+    worker.enforce_compat_hash = enforce_hash
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.handshake_target_ranks.return_value = [0, 1]
+    worker._install_fetched_handshake = MagicMock()
+    if local == remote:
+        worker._nixl_handshake("localhost", 1234, 2, "decode", remote_pp_split="40")
+        worker._install_fetched_handshake.assert_called_once()
+        assert wire["mtp_depth"] == local
+    else:
+        error = (
+            "mtp_depth"
+            if remote is None
+            else (f"MTP depth mismatch: local={local}, remote={remote}")
+        )
+        with pytest.raises(RuntimeError, match=error):
+            worker._nixl_handshake("localhost", 1234, 2, "decode", remote_pp_split="40")
+        worker._install_fetched_handshake.assert_not_called()
+    assert sock.recv.call_count == 2
 
 
 def test_native_nixl_vram_v41_push_write_end_to_end(monkeypatch):

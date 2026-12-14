@@ -298,6 +298,8 @@ class HandshakeMixin:
 
         fetched: list[tuple[int, int, int, IluNixlPushAgentMetadata]] = []
         path = make_zmq_path("tcp", host, port)
+        assert isinstance(self.xfer_handshake_metadata, IluNixlPushHandshakePayload)
+        local_depth = self.xfer_handshake_metadata.mtp_depth
         handshake_decoder = msgspec.msgpack.Decoder(IluNixlPushHandshakePayload)
         metadata_decoder = msgspec.msgpack.Decoder(IluNixlPushAgentMetadata)
 
@@ -333,6 +335,16 @@ class HandshakeMixin:
                             "likely indicates an incompatible connector version. "
                             f"Error: {e}"
                         ) from e
+
+                    # Heterogeneous PP may bypass the hash, never the MTP check.
+                    if handshake_payload.mtp_depth != local_depth:
+                        raise RuntimeError(
+                            f"IluNixlPush MTP depth mismatch: local={local_depth}, "
+                            f"remote={handshake_payload.mtp_depth} "
+                            f"(engine={expected_engine_id}, pp={remote_pp_rank}, "
+                            f"tp={remote_tp_rank}). Set the same MTP depth on "
+                            "prefill and decode (0 means disabled)."
+                        )
 
                     requires_compat = validate_wire_format_tags(
                         wire_dsv41_layout(

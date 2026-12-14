@@ -160,6 +160,8 @@ class ReqMeta(NixlReqMeta):
 
 @dataclass
 class IluNixlPushHandshakePayload(NixlHandshakePayload):
+    # Required on every PP rank, even when no local layer owns MTP state.
+    mtp_depth: int
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"
 

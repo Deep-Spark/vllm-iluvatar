@@ -1623,9 +1623,7 @@ class IluNixlPushConnectorWorkerMixin(
                 rid
                 for rid in done_req_ids
                 if rid not in terminating_inflight
-                and (
-                    rid in open_req_ids or self._chunk_matches_any(rid, open_req_ids)
-                )
+                and (rid in open_req_ids or self._chunk_matches_any(rid, open_req_ids))
             }
             # Intermediate chunks complete before the final chunk is submitted;
             # suppress per-chunk completion here and let the terminal chunk emit

@@ -1612,10 +1612,20 @@ class IluNixlPushConnectorWorkerMixin(
             done_req_ids, failed_req_ids = raw_result, set()
 
         if open_req_ids:
+            aborted_inflight = getattr(self, "_aborted_inflight_sends", None)
+            cancel_ack_inflight = getattr(self, "_cancel_ack_inflight_sends", None)
+            terminating_inflight: set[str] = set()
+            if isinstance(aborted_inflight, set):
+                terminating_inflight.update(aborted_inflight)
+            if isinstance(cancel_ack_inflight, set):
+                terminating_inflight.update(cancel_ack_inflight)
             premature_done = {
                 rid
                 for rid in done_req_ids
-                if rid in open_req_ids or self._chunk_matches_any(rid, open_req_ids)
+                if rid not in terminating_inflight
+                and (
+                    rid in open_req_ids or self._chunk_matches_any(rid, open_req_ids)
+                )
             }
             # Intermediate chunks complete before the final chunk is submitted;
             # suppress per-chunk completion here and let the terminal chunk emit
@@ -2369,9 +2379,9 @@ class IluNixlPushConnectorWorkerMixin(
                 raise RuntimeError(f"Unsupported KV transfer role: {kv_role}")
 
             if is_d_recv:
-                recv_count_key = f"recv:{get_base_request_id(req_id)}"
                 base_req_id = get_base_request_id(req_id)
                 cancel_key = canonical_base_req_id(req_id)
+                recv_count_key = f"recv:{cancel_key}"
                 if parsed.status == "CANCEL":
                     recv_req_id = self._resolve_recving_req_id(req_id)
                     if cancel_key in errored_in_batch or (
@@ -2459,6 +2469,7 @@ class IluNixlPushConnectorWorkerMixin(
                 )
                 expected_notifications = producers_per_consumer * parsed.pp_producers
                 if expected_notifications <= 0:
+                    self._recv_cancel_bitsets.pop(recv_count_key, None)
                     self._recv_notif_bitsets.pop(recv_count_key, None)
                     self.consumer_notification_counts_by_req.pop(recv_count_key, None)
                     recv_req_id = self._resolve_recving_req_id(req_id)
@@ -2493,6 +2504,7 @@ class IluNixlPushConnectorWorkerMixin(
                         expected_notifications,
                     )
                     continue
+                self._recv_cancel_bitsets.pop(recv_count_key, None)
                 self._recv_notif_bitsets.pop(recv_count_key, None)
                 self.consumer_notification_counts_by_req.pop(recv_count_key, None)
                 recv_req_id = self._resolve_recving_req_id(req_id)
@@ -2894,9 +2906,30 @@ class IluNixlPushConnectorWorkerMixin(
             return
 
         fin = self._pop_matching_finished_blocks(rid)
+        done_rids: list[str] = []
         if fin is not None:
-            self._writer_done_sending.put((fin[0], False))
+            done_rids.append(fin[0])
+        chunk_rids: set[str] = set()
+        with self._chunk_lock:
+            for plan_key in self._chunk_pending:
+                if canonical_base_req_id(plan_key[0]) == cancel_key:
+                    chunk_rids.add(plan_key[0])
+            for plan_key in self._chunk_plans:
+                if canonical_base_req_id(plan_key[0]) == cancel_key:
+                    chunk_rids.add(plan_key[0])
+            for chunk_id in getattr(self, "_chunk_registrations", ()):
+                if canonical_base_req_id(chunk_id) == cancel_key:
+                    chunk_rids.add(chunk_id)
+        with self._sending_transfers_lock:
+            for open_id in self._chunk_open:
+                if canonical_base_req_id(open_id) == cancel_key:
+                    chunk_rids.add(open_id)
+        for chunk_rid in sorted(chunk_rids):
+            if chunk_rid not in done_rids:
+                done_rids.append(chunk_rid)
         self._evict_finished_request(rid)
+        for done_rid in done_rids:
+            self._writer_done_sending.put((done_rid, False))
 
         dst_eid = reg_data.get("decode_engine_id")
         rem_req_id = reg_data.get("request_id") or rid

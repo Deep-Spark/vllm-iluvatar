@@ -1208,7 +1208,7 @@ class IluNixlPushWorkerMixin:
                 candidate_keys.append(remote_req_id)
 
             for key in candidate_keys:
-                count_key = f"recv:{get_base_request_id(key)}"
+                count_key = f"recv:{canonical_base_req_id(key)}"
                 if isinstance(recv_bitsets, dict):
                     recv_bitsets.pop(count_key, None)
                 if isinstance(cancel_bitsets, dict):
@@ -1328,7 +1328,7 @@ class IluNixlPushWorkerMixin:
                     if remote_req_id and remote_req_id != req_id:
                         candidate_keys.append(remote_req_id)
                     for key in candidate_keys:
-                        count_key = f"recv:{get_base_request_id(key)}"
+                        count_key = f"recv:{canonical_base_req_id(key)}"
                         if isinstance(recv_bitsets, dict):
                             recv_bitsets.pop(count_key, None)
                         if isinstance(cancel_bitsets, dict):

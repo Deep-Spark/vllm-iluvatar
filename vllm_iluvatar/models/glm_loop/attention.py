@@ -1473,7 +1473,7 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
             _pad_query_heads(dcp_group.all_gather(q_cat, dim=1)),
             None,
             h_all,
-            q_cat,
+            _pad_query_heads(q_cat),
             None,
         )
 

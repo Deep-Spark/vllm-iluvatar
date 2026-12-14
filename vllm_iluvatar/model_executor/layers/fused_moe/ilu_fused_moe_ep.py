@@ -591,6 +591,7 @@ class IluFusedMoEEP:
         ixmm = None
         if (
             moe_kernel is None
+            and runner.shared_experts is not None
             and not runner.routed_experts.apply_router_weight_on_input
         ):
             ixmm = select_ixmm_ll_decode(self, hidden_states, chunk)
@@ -604,11 +605,7 @@ class IluFusedMoEEP:
                 )
         runner.routed_experts._ensure_moe_quant_config_init()
 
-        if runner.gate is not None:
-            router_logits, _ = runner.gate(hidden_states)
-        else:
-            router_logits, _ = self.gate(hidden_states)
-
+        gate_mod = runner.gate if runner.gate is not None else self.gate
         ctx = get_forward_context()
         sequence_parallel_ctx = (
             ctx.dp_metadata.sp_local_sizes(moe_config.sp_size)
@@ -618,17 +615,34 @@ class IluFusedMoEEP:
 
         with sequence_parallel_ctx:
             router_input_ids = self._router_input_ids(runner, input_ids)
-            topk_indices_dtype = (
-                torch.int32
-                if ixmm is not None
-                else moe_kernel.prepare_finalize.topk_indices_dtype()
-            )
-            topk_weights, topk_ids = runner.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=topk_indices_dtype,
-                input_ids=router_input_ids,
-            )
+            fused_route = None
+            if ixmm is not None:
+                from .ilu_ixmm_ll_decode import try_fused_router_gate_topk
+
+                fused_route = try_fused_router_gate_topk(
+                    ixmm[0],
+                    hidden_states,
+                    gate_mod,
+                    runner.router,
+                    router_input_ids,
+                    ctx,
+                    runner=runner,
+                )
+            if fused_route is not None:
+                topk_weights, topk_ids = fused_route
+            else:
+                router_logits, _ = gate_mod(hidden_states)
+                topk_indices_dtype = (
+                    torch.int32
+                    if ixmm is not None
+                    else moe_kernel.prepare_finalize.topk_indices_dtype()
+                )
+                topk_weights, topk_ids = runner.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=topk_indices_dtype,
+                    input_ids=router_input_ids,
+                )
 
             final_hidden_states = self._forward_dp_ep_flatten(
                 hidden_states=hidden_states,

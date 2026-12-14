@@ -784,6 +784,10 @@ def test_w4a8_compute_backend_owns_scales_fc1_and_swiglu_quant(monkeypatch):
         lambda: fc1_mock,
     )
     monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_swiglu_quant",
+        lambda: None,
+    )
+    monkeypatch.setattr(
         "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
         fake_swiglu,
     )
@@ -858,7 +862,7 @@ def test_w4a8_compute_backend_owns_scales_fc1_and_swiglu_quant(monkeypatch):
         buf.act_scale,
         state.weights.w2_weight,
         state.weights.w2_weight_scale,
-        buf.natural,
+        buf.hot,
         buf.routes,
         ids,
         topk_weights,
@@ -1000,6 +1004,7 @@ def _gloo_missing_swiglu_symbol_worker(rank: int, port: int) -> None:
             mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
             mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", lambda self, *_a: True)
             mp_ctx.setattr(w4a8_mod, "_load_ixmm_graph_group_gemm", lambda: Mock())
+            mp_ctx.setattr(w4a8_mod, "_load_ixmm_swiglu_quant", lambda: None)
 
             # Case 1: only rank 1 lacks ops.moe_group_gemm_swiglu_quant (AttributeError).
             if rank == 1:
@@ -2171,3 +2176,1080 @@ def test_kernel_format_reload_refreshes_both_ixmm_scales_in_place(monkeypatch):
         bound.w13_weight_scale.data_ptr(),
         bound.w2_weight_scale.data_ptr(),
     ] == addresses
+
+
+def test_v4_w13_layout_bijection_and_dispatch(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    def ref_preswizzle(w_log: torch.Tensor) -> torch.Tensor:
+        e, k, n = w_log.shape
+        x = w_log.reshape(e, k // 32, 32, n // 32, 32).clone()
+        tr, bl = x[:, :, :16, :, 16:].clone(), x[:, :, 16:, :, :16].clone()
+        x[:, :, :16, :, 16:], x[:, :, 16:, :, :16] = bl, tr
+        j = torch.arange(32)
+        perm = j // 2 + (j & 1) * 16
+        col = torch.arange(n)
+        idx = (col // 32) * 32 + perm[col % 32]
+        sw = x.reshape(e, k, n).index_select(-1, idx)
+        lo = sw[..., 0::2].to(torch.uint8) & 0x0F
+        hi = sw[..., 1::2].to(torch.uint8) & 0x0F
+        return (lo | (hi << 4)).view(torch.int8).contiguous()
+
+    def ref_pack_v4(w_log: torch.Tensor) -> torch.Tensor:
+        e, k, n = w_log.shape
+        x = w_log.reshape(e, k // 32, 2, 4, 4, n // 64, 4, 16)
+        lo = x[:, :, 0].to(torch.uint8) & 0x0F
+        hi = x[:, :, 1].to(torch.uint8) & 0x0F
+        return (
+            (lo | (hi << 4))
+            .permute(0, 1, 4, 5, 2, 6, 3)
+            .contiguous()
+            .view(torch.int8)
+            .reshape(e, k, n // 2)
+        )
+
+    torch.manual_seed(7)
+    w_log = torch.randint(-8, 8, (2, 256, 256), dtype=torch.int8)
+    w_nn = ref_preswizzle(w_log)
+    assert torch.equal(w4a8._nn_to_logical(w_nn), w_log)
+    w_v4 = ref_pack_v4(w_log)
+    assert torch.equal(w4a8._v4_to_logical(w_v4), w_log)
+    assert torch.equal(w4a8.v4_to_nn(w_v4), w_nn)
+
+    v4_gemm_mock = Mock()
+    ixmm_swiglu_mock = Mock()
+    monkeypatch.setattr(w4a8, "_load_ixmm_v4_ops", lambda: (v4_gemm_mock, ref_pack_v4))
+    monkeypatch.setattr(w4a8, "_load_ixmm_swiglu_quant", lambda: ixmm_swiglu_mock)
+    monkeypatch.setattr(w4a8, "_V4_WEIGHT_REGISTRY", {})
+
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=256,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+            limit=10.0,
+        ),
+        MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
+    )
+    scale = torch.ones((2, 512), dtype=torch.float32)
+    w13 = w_v4.clone()
+    w4a8._V4_WEIGHT_REGISTRY[w13.data_ptr()] = (
+        w4a8.weakref.ref(w13),
+        scale,
+        w13._version,
+        w4a8._v4_weight_fingerprint(w13),
+    )
+    assert w4a8.is_v4_weight(w13)
+
+    weights = MoEWeights(
+        compute.weight_spec,
+        w13,
+        scale,
+        torch.zeros((2, 256, 128), dtype=torch.int8),
+        torch.ones((2, 256), dtype=torch.float32),
+    )
+    x = torch.zeros((4, 256), dtype=torch.int8)
+    sx = torch.ones(4, dtype=torch.float32)
+    layout = torch.tensor([[0, 2, 0], [2, 4, 1]], dtype=torch.int32)
+    fc1_out = torch.zeros((4, 512), dtype=torch.bfloat16)
+    act_out = torch.zeros((4, 256), dtype=torch.int8)
+    act_scale = torch.zeros(4, dtype=torch.float32)
+    compute.run_ixmm_fc1_act_quant(
+        x,
+        sx,
+        weights,
+        layout,
+        fc1_out=fc1_out,
+        act_out=act_out,
+        act_scale_out=act_scale,
+    )
+    v4_gemm_mock.assert_called_once_with(x, w13, sx, scale, layout, fc1_out)
+    ixmm_swiglu_mock.assert_called_once_with(
+        fc1_out, layout, act_out, act_scale, 0, 10.0
+    )
+
+
+def test_tp1_fused_dispatch_shared_and_combine_shared_x(monkeypatch):
+    capacity, hidden, inter = 4, 512, 256
+    buf = decode.IxmmLLShapeBuffers(
+        dispatch=torch.zeros(8, dtype=torch.int8),
+        combine=torch.zeros(8, dtype=torch.int8),
+        scale=torch.zeros(capacity, dtype=torch.float32),
+        recv=torch.zeros((16, hidden), dtype=torch.int8),
+        recv_scale=torch.ones(16, dtype=torch.float32),
+        natural=torch.tensor([[0, 2, 0], [2, 4, 1]], dtype=torch.int32),
+        hot=torch.tensor([[2, 4, 1], [0, 2, 0]], dtype=torch.int32),
+        routes=torch.full((16,), -1, dtype=torch.int32),
+        fc1=torch.zeros((16, 2 * inter), dtype=torch.bfloat16),
+        act=torch.zeros((16, inter), dtype=torch.int8),
+        act_scale=torch.zeros(16, dtype=torch.float32),
+        out=torch.zeros((capacity, hidden), dtype=torch.bfloat16),
+        quant_a=torch.zeros((capacity, hidden), dtype=torch.int8),
+        shared_fc1=torch.zeros((capacity, 2 * inter), dtype=torch.bfloat16),
+        shared_act=torch.zeros((capacity, inter), dtype=torch.int8),
+        shared_scale=torch.zeros(capacity, dtype=torch.float32),
+        shared_out=torch.full((capacity, hidden), 3.0, dtype=torch.bfloat16),
+        shared_layout=torch.tensor([[0, capacity]], dtype=torch.int32),
+    )
+    events = []
+    send_fc1 = Mock(side_effect=lambda *a, **kw: events.append("send_fc1"))
+    swiglu = Mock(side_effect=lambda *a, **kw: events.append("swiglu"))
+    recv_fc2 = Mock(side_effect=lambda *a, **kw: events.append("recv_fc2"))
+    combine_calls = []
+
+    def fake_combine(*args, **kwargs):
+        events.append("combine")
+        combine_calls.append((args, kwargs))
+
+    runtime = SimpleNamespace(
+        spec=decode.IxmmLLShapeSpec(2, 2, hidden, inter, 2),
+        buffers={capacity: buf},
+        has_fused_tp1_shared=True,
+        ops=SimpleNamespace(
+            fused_dispatch_send_fc1=send_fc1,
+            fused_dispatch_recv_fc2=recv_fc2,
+            swiglu_quant=swiglu,
+            combine=fake_combine,
+            combine_supports_shared_x=True,
+        ),
+    )
+    compute = SimpleNamespace(
+        run_ixmm_fc1_act_quant=Mock(
+            side_effect=lambda *a, **kw: (
+                events.append("fc1"),
+                (buf.act, buf.act_scale),
+            )[1]
+        )
+    )
+    weights = MoEWeights(
+        MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
+        torch.zeros(1, dtype=torch.int8),
+        torch.ones(1),
+        torch.zeros(1, dtype=torch.int8),
+        torch.ones(1),
+    )
+    state = decode.IxmmLLLayerState(runtime=runtime, compute=compute, weights=weights)  # type: ignore[arg-type]
+
+    w_s13 = torch.zeros((hidden, 2 * inter), dtype=torch.int8)
+    s_s13 = torch.ones(2 * inter, dtype=torch.float32)
+    w_s2 = torch.zeros((inter, hidden), dtype=torch.int8)
+    s_s2 = torch.ones(hidden, dtype=torch.float32)
+    monkeypatch.setattr(
+        decode,
+        "_extract_w8a8_shared_params",
+        lambda *_a: (w_s13, s_s13, w_s2, s_s2, 10.0),
+    )
+    monkeypatch.setattr(
+        decode.ixf_ops,
+        "dynamic_scaled_int8_quant",
+        lambda q, x, s: (events.append("quant"), (q, s))[1],
+    )
+    shared_layer = Mock(side_effect=AssertionError("eager shared_layer must not run"))
+    hidden_in = torch.ones((capacity, hidden), dtype=torch.bfloat16)
+    ids = torch.zeros((capacity, 2), dtype=torch.int32)
+    topk_w = torch.ones((capacity, 2), dtype=torch.float32)
+    tp_group = SimpleNamespace(world_size=1, rank_in_group=0)
+
+    out = decode.forward(
+        state,
+        capacity,
+        hidden_in,
+        ids,
+        topk_w,
+        shared_layer,
+        hidden_in,
+        1.5,
+        None,
+        tp_group,
+    )
+    assert out is buf.out
+    assert events == ["quant", "send_fc1", "swiglu", "recv_fc2", "fc1", "combine"]
+    assert len(combine_calls) == 1
+    assert combine_calls[0][1] == {
+        "shared_x": buf.shared_out,
+        "router_scale": 1.5,
+        "shared_scale": 1.0,
+    }
+
+
+def test_tp_join_uses_preallocated_out_and_tp_team(monkeypatch):
+    full = torch.arange(1, 5, dtype=torch.bfloat16)[:, None].expand(4, 512).contiguous()
+    hidden = full[:2]
+    tp_out = torch.empty((4, 512), dtype=torch.bfloat16)
+    captured = {}
+
+    def tp_join(
+        local, shared, counts, out, workspace, *, router_scale, shared_scale, team
+    ):
+        captured["out"] = out
+        captured["team"] = team
+        out.copy_(shared)
+
+    runtime = SimpleNamespace(
+        dispatch_send=lambda x, ids: x,
+        dispatch_recv=Mock(),
+        ops=SimpleNamespace(tp_join=Mock(side_effect=tp_join)),
+        tp_workspace=object(),
+        tp_out=tp_out,
+        tp_team=7,
+    )
+    weights = MoEWeights(
+        MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
+        torch.ones(1, dtype=torch.int8),
+        torch.ones(1),
+        torch.ones(1, dtype=torch.int8),
+        torch.ones(1),
+    )
+    state = decode.IxmmLLLayerState(
+        runtime=runtime,  # type: ignore[arg-type]
+        compute=SimpleNamespace(),  # type: ignore[arg-type]
+        weights=weights,
+    )
+    monkeypatch.setattr(decode, "run_routed_experts", lambda x, *_: x.clone())
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=0)
+    out = decode.forward(
+        state,
+        2,
+        hidden,
+        torch.zeros((2, 2), dtype=torch.int32),
+        torch.ones((2, 2), dtype=torch.float32),
+        lambda x: x,
+        full,
+        1.0,
+        [2, 2],
+        tp_group,
+        use_fused_ag_ar=True,
+    )
+    assert out.data_ptr() == tp_out.data_ptr()
+    assert captured["out"].data_ptr() == tp_out.data_ptr()
+    assert captured["team"] == 7
+
+
+def test_prepare_model_decode_discovers_perf_ivcore11_moe(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    class _PerfMoE(torch.nn.Module, IluFusedMoEEP):
+        def __init__(self, *, with_shared: bool = True):
+            super().__init__()
+            routed = torch.nn.Module()
+            decode.enable_ixmm_ll_decode(routed, (4,))
+            method = SimpleNamespace(_compute=object(), _runtime_weights=object())
+            self.experts = SimpleNamespace(
+                routed_experts=routed,
+                shared_experts=object() if with_shared else None,
+                moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+                _quant_method=method,
+            )
+
+    model = torch.nn.Module()
+    model.add_module("layer0_ffn", _PerfMoE(with_shared=True))
+    model.add_module("layer1_no_shared", _PerfMoE(with_shared=False))
+    ep_group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out, vote, **_kw: out.__setitem__(slice(None), [vote] * len(out)),
+    )
+    prepared = []
+    monkeypatch.setattr(
+        decode,
+        "maybe_prepare_layer",
+        lambda routed, compute, weights, **kw: prepared.append((routed, kw)),
+    )
+    decode.prepare_model_decode(model, ep_group, tp_group)
+    assert len(prepared) == 1
+    assert prepared[0][1] == {"ep_group": ep_group, "tp_group": tp_group}
+
+
+def test_ensure_shmem_defaults_intra_node_nvshmem_env(monkeypatch):
+    monkeypatch.delenv("NVSHMEM_REMOTE_TRANSPORT", raising=False)
+    monkeypatch.delenv("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME", raising=False)
+    seen: dict[str, str | None] = {}
+
+    def _get_uid():
+        seen["uid_transport"] = os.environ.get("NVSHMEM_REMOTE_TRANSPORT")
+        seen["uid_ifname"] = os.environ.get("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME")
+        return b"x" * 64
+
+    def _init(rank, world, uid):
+        seen["init_transport"] = os.environ.get("NVSHMEM_REMOTE_TRANSPORT")
+        seen["init_ifname"] = os.environ.get("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME")
+
+    ops = SimpleNamespace(shmem_get_uid=_get_uid, shmem_init=_init, uid_size=64)
+    cache = decode._IxmmLLGroupCache(ops=ops)
+    group = SimpleNamespace(rank_in_group=0, world_size=16, cpu_group=object())
+    monkeypatch.setattr(decode.dist, "get_global_rank", lambda _g, r: r)
+    monkeypatch.setattr(
+        decode.dist, "broadcast_object_list", lambda payload, **_kw: None
+    )
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: False)
+    assert cache.ensure_shmem(group) is True
+    assert seen == {
+        "uid_transport": "none",
+        "uid_ifname": "lo",
+        "init_transport": "none",
+        "init_ifname": "lo",
+    }
+
+    # Explicit caller overrides must be preserved.
+    monkeypatch.setenv("NVSHMEM_REMOTE_TRANSPORT", "ibrc")
+    monkeypatch.setenv("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME", "eth0")
+    cache2 = decode._IxmmLLGroupCache(ops=ops)
+    assert cache2.ensure_shmem(group) is True
+    assert seen["uid_transport"] == "ibrc"
+    assert seen["uid_ifname"] == "eth0"
+
+    # Multi-node EP (detected via cpu_group hostnames) must return False
+    # cleanly without touching NVSHMEM env vars or attempting loopback UID.
+    monkeypatch.delenv("NVSHMEM_REMOTE_TRANSPORT", raising=False)
+    monkeypatch.delenv("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME", raising=False)
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(
+            slice(None), ["node-a"] * 8 + ["node-b"] * 8
+        ),
+    )
+    multi_ops = SimpleNamespace(
+        shmem_get_uid=Mock(side_effect=AssertionError("must not call shmem_get_uid")),
+        shmem_init=Mock(side_effect=AssertionError("must not call shmem_init")),
+        uid_size=64,
+    )
+    cache3 = decode._IxmmLLGroupCache(ops=multi_ops)
+    assert cache3.ensure_shmem(group) is False
+    assert cache3.shmem_failed is True
+    assert "NVSHMEM_REMOTE_TRANSPORT" not in os.environ
+    assert "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME" not in os.environ
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: False)
+
+    # Failed shmem_init / UID must restore added env vars so fallback stays clean.
+    bad_ops = SimpleNamespace(
+        shmem_get_uid=Mock(side_effect=RuntimeError("no uid")),
+        shmem_init=Mock(),
+        uid_size=64,
+    )
+    cache4 = decode._IxmmLLGroupCache(ops=bad_ops)
+    assert cache4.ensure_shmem(group) is False
+    assert "NVSHMEM_REMOTE_TRANSPORT" not in os.environ
+    assert "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME" not in os.environ
+
+    init_fail_ops = SimpleNamespace(
+        shmem_get_uid=lambda: b"x" * 64,
+        shmem_init=Mock(side_effect=RuntimeError("init boom")),
+        uid_size=64,
+    )
+    cache5 = decode._IxmmLLGroupCache(ops=init_fail_ops)
+    with pytest.raises(decode._WorkspaceUnavailable):
+        cache5.ensure_shmem(group)
+    assert "NVSHMEM_REMOTE_TRANSPORT" not in os.environ
+    assert "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME" not in os.environ
+
+
+def test_extract_w8a8_shared_params_handles_real_activations():
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_iluvatar.model_executor.layers.activation import (
+        IluSiluAndMul,
+        IluSiluAndMulWithClamp,
+        IluSwigluStepAndMul,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        assert (
+            decode._extract_shared_swiglu_limit(
+                IluSiluAndMulWithClamp(swiglu_limit=7.0)
+            )
+            == 7.0
+        )
+        assert (
+            decode._extract_shared_swiglu_limit(
+                IluSiluAndMulWithClamp(swiglu_limit=7.0, alpha=2.0)
+            )
+            is None
+        )
+        assert (
+            decode._extract_shared_swiglu_limit(
+                IluSiluAndMulWithClamp(swiglu_limit=7.0, beta=0.5)
+            )
+            is None
+        )
+        assert decode._extract_shared_swiglu_limit(IluSiluAndMul()) == -1.0
+        assert (
+            decode._extract_shared_swiglu_limit(IluSwigluStepAndMul(limit=7.0)) is None
+        )
+
+
+def test_try_fused_router_gate_topk_respects_disable_env(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "0")
+    router_fn = Mock()
+    runtime = SimpleNamespace(
+        ops=SimpleNamespace(router_gate_topk=router_fn),
+        router_workspace=torch.empty(16, dtype=torch.uint8),
+        router_weights=torch.empty((2, 2), dtype=torch.float32),
+        router_ids=torch.empty((2, 2), dtype=torch.int32),
+        router_max_tokens=2,
+        spec=SimpleNamespace(local_experts=2, ep_size=2, hidden_size=64, top_k=2),
+    )
+    state = decode.IxmmLLLayerState(runtime, SimpleNamespace(), SimpleNamespace())
+    hidden = torch.zeros((2, 64), dtype=torch.bfloat16)
+    result = decode.try_fused_router_gate_topk(
+        state, hidden, SimpleNamespace(), SimpleNamespace(), None, None
+    )
+    assert result is None
+    router_fn.assert_not_called()
+
+
+def test_refresh_model_decode_scales_repacks_v4_only_when_w13_overwritten(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as ixmm_w4a8,
+    )
+
+    pack_calls = []
+
+    def fake_pack_op(logical: torch.Tensor) -> torch.Tensor:
+        pack_calls.append(logical.shape)
+        e, k, n = logical.shape
+        # Deterministic reversible stand-in: pack with +1 offset on first byte
+        # so NN and V4 bytes have distinct positional fingerprints.
+        u = logical.to(torch.uint8)
+        packed = ((u[..., 0::2] & 0x0F) | ((u[..., 1::2] & 0x0F) << 4)).view(torch.int8)
+        packed = packed.clone()
+        packed[:, 0, 0] = (packed[:, 0, 0].to(torch.int16) ^ 0x3A).to(torch.int8)
+        return packed
+
+    monkeypatch.setattr(ixmm_w4a8, "_load_ixmm_v4_ops", lambda: (Mock(), fake_pack_op))
+    monkeypatch.setattr(
+        ixmm_w4a8, "_nn_to_logical", lambda w: torch.cat([w, w], dim=-1)
+    )
+
+    # Allow CPU tensor in pack_w13_v4_inplace for unit testing without GPU.
+    orig_pack = ixmm_w4a8.pack_w13_v4_inplace
+
+    def cpu_pack(w, scale, *, chunk=4):
+        orig_is_cuda = torch.Tensor.is_cuda
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _s: True))
+        try:
+            return orig_pack(w, scale, chunk=chunk)
+        finally:
+            monkeypatch.setattr(torch.Tensor, "is_cuda", orig_is_cuda)
+
+    monkeypatch.setattr(ixmm_w4a8, "pack_w13_v4_inplace", cpu_pack)
+
+    layer = torch.nn.Module()
+    w13 = torch.nn.Parameter(
+        torch.randint(-7, 7, (2, 256, 128), dtype=torch.int8), requires_grad=False
+    )
+    w2 = torch.nn.Parameter(
+        torch.zeros((2, 256, 128), dtype=torch.int8), requires_grad=False
+    )
+    w13_scale = torch.nn.Parameter(torch.ones((2, 1, 256)), requires_grad=False)
+    w2_scale = torch.nn.Parameter(torch.ones((2, 1, 256)), requires_grad=False)
+    layer.w13_weight = w13
+    layer.w2_weight = w2
+    layer.w13_weight_scale = w13_scale
+    layer.w2_weight_scale = w2_scale
+    bound = MoEWeights(
+        MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
+        w13,
+        w13_scale.reshape(2, 256).clone(),
+        w2,
+        w2_scale.reshape(2, 256).clone(),
+    )
+    compute = SimpleNamespace(
+        weight_spec=MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)
+    )
+    assert cpu_pack(w13, bound.w13_weight_scale) is True
+    assert len(pack_calls) == 1
+    layer._ilu_ixmm_ll_state = decode.IxmmLLLayerState(
+        SimpleNamespace(closed=False), compute, bound, v4_packed=True
+    )
+
+    try:
+        # 1) Scale-only refresh must NOT re-pack w13_weight.
+        layer.w13_weight_scale.fill_(3.0)
+        decode.refresh_model_decode_scales(layer)
+        assert len(pack_calls) == 1
+        assert torch.all(bound.w13_weight_scale == 3.0)
+
+        # 2) In-place w13 overwrite via copy_() triggers V4 re-pack.
+        new_nn = torch.randint(-7, 7, (2, 256, 128), dtype=torch.int8)
+        with torch.no_grad():
+            layer.w13_weight.copy_(new_nn)
+        decode.refresh_model_decode_scales(layer)
+        assert len(pack_calls) == 2
+
+        # 3) Raw w13.data.copy_() (no _version bump) is caught by fingerprint.
+        new_nn2 = torch.randint(-7, 7, (2, 256, 128), dtype=torch.int8)
+        layer.w13_weight.data.copy_(new_nn2)
+        decode.refresh_model_decode_scales(layer)
+        assert len(pack_calls) == 3
+    finally:
+        ixmm_w4a8.invalidate_v4_weight(w13)
+
+
+def test_get_or_create_tp_team_uses_group_stage_without_barrier_deadlock(monkeypatch):
+    # Case 1: Asymmetric nvshmem_host across ranks -> consistent None fallback.
+    lib = SimpleNamespace(
+        nvshmem_team_split_strided=Mock(return_value=0),
+        nvshmemx_init_status=lambda: 2,
+    )
+    ops = SimpleNamespace(nvshmem_host=lambda: lib)
+    cache = decode._IxmmLLGroupCache(ops=ops)
+    group = SimpleNamespace(rank_in_group=0, world_size=4, cpu_group=object())
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), [True, False, True, True]),
+    )
+    assert cache.get_or_create_tp_team(group, tp_size=2, is_cuda=True) is None
+    lib.nvshmem_team_split_strided.assert_not_called()
+
+    # Case 2: Partial-rank failure inside split raises _InconsistentCollective
+    # (no barrier deadlock).
+    def _fail_split(*_args):
+        return -1
+
+    lib_fail = SimpleNamespace(
+        nvshmem_team_split_strided=_fail_split,
+        nvshmemx_init_status=lambda: 2,
+    )
+    cache2 = decode._IxmmLLGroupCache(
+        ops=SimpleNamespace(nvshmem_host=lambda: lib_fail)
+    )
+    votes_seq = iter(
+        [
+            [True, True, True, True],
+            [
+                "nvshmem_team_split_strided(first=0, size=2) returned -1",
+                None,
+                None,
+                None,
+            ],
+        ]
+    )
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), next(votes_seq)),
+    )
+    with pytest.raises(decode._InconsistentCollective):
+        cache2.get_or_create_tp_team(group, tp_size=2, is_cuda=True)
+
+    # Case 3: All-rank failure on round 0 raises _WorkspaceUnavailable so
+    # initialize() rolls back cleanly.
+    votes_all_fail = iter(
+        [
+            [True, True, True, True],
+            ["err", "err", "err", "err"],
+        ]
+    )
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), next(votes_all_fail)),
+    )
+    with pytest.raises(decode._WorkspaceUnavailable):
+        cache2.get_or_create_tp_team(group, tp_size=2, is_cuda=True)
+
+    # Case 4: Failure on round > 0 (after round 0 created a team) raises
+    # _InconsistentCollective and stops before entering further rounds.
+    calls: list[int] = []
+
+    def _split_second_fails(_world, start_pe, _stride, _size, _cfg, _mask, out_team):
+        calls.append(start_pe)
+        if start_pe == 0:
+            out_team._obj.value = 7
+            return 0
+        return -1
+
+    lib_r2 = SimpleNamespace(
+        nvshmem_team_split_strided=_split_second_fails,
+        nvshmemx_init_status=lambda: 2,
+    )
+    cache3 = decode._IxmmLLGroupCache(ops=SimpleNamespace(nvshmem_host=lambda: lib_r2))
+    votes_r2 = iter(
+        [
+            [True, True, True, True],
+            [None, None, None, None],
+            ["err", "err", "err", "err"],
+        ]
+    )
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(slice(None), next(votes_r2)),
+    )
+    with pytest.raises(decode._InconsistentCollective):
+        cache3.get_or_create_tp_team(group, tp_size=2, is_cuda=True)
+    assert calls == [0, 2]
+
+
+def test_initialize_symmetric_warms_up_tp_join_before_capture(monkeypatch):
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=2, ep_size=4, hidden_size=512, intermediate_size=256, top_k=2
+    )
+    join_calls = []
+
+    def _fake_tp_join(routed, shared, chunks, out, ws, **kwargs):
+        join_calls.append(
+            (
+                tuple(routed.shape),
+                tuple(shared.shape),
+                list(chunks),
+                tuple(out.shape),
+                kwargs,
+            )
+        )
+
+    ops = _mock_ixmm_ops()
+    ops.tp_join = Mock(side_effect=_fake_tp_join)
+    cache = decode._IxmmLLGroupCache(ops=ops, shmem_initialized=True)
+    monkeypatch.setattr(cache, "get_or_create_tp_team", lambda *_a, **_kw: 5)
+    runtime = decode.IxmmLLRuntime(cache, spec, (4,))
+    runtime.tp_size = 2
+    runtime.tp_workspace_bytes = 4096
+    group = SimpleNamespace(rank_in_group=0, world_size=4, cpu_group=object())
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(decode.dist, "barrier", lambda **_kw: None)
+    assert runtime.initialize(torch.device("cpu"), group) is True
+    assert len(join_calls) == 1
+    assert join_calls[0] == (
+        (1, 512),
+        (2, 512),
+        [1, 1],
+        (2, 512),
+        {"router_scale": 1.0, "shared_scale": 1.0, "team": 5},
+    )
+
+
+def test_ixinfer_run_batched_uses_direct_v4_fc1_without_v4_to_nn(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixinfer_w4a8 as ixinfer_mod,
+    )
+
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=256, intermediate=256, local_num_experts=2, global_num_experts=4
+        ),
+        MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
+    )
+    w13 = torch.zeros((2, 256, 256), dtype=torch.int8)
+    w13_s = torch.ones((2, 512), dtype=torch.float32)
+    w2 = torch.zeros((2, 256, 128), dtype=torch.int8)
+    w2_s = torch.ones((2, 1, 256), dtype=torch.float32)
+    weights = MoEWeights(compute.weight_spec, w13, w13_s, w2, w2_s)
+
+    v4_calls = []
+    monkeypatch.setattr(ixinfer_mod, "is_v4_weight", lambda w: w is w13)
+    monkeypatch.setattr(ixinfer_mod, "get_v4_weight_scale", lambda _w: w13_s)
+    monkeypatch.setattr(
+        ixinfer_mod,
+        "v4_to_nn",
+        Mock(side_effect=AssertionError("v4_to_nn must not be called in run_batched")),
+    )
+    monkeypatch.setattr(
+        ixinfer_mod,
+        "v4_fc1",
+        lambda x, w, sx, sw, layout, out: (v4_calls.append(layout.tolist()), out)[1],
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_make_padded_dense_tokens_per_experts",
+        lambda counts, cap: torch.zeros((5,), dtype=torch.uint32),
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_group_gemv_swiglu_quant",
+        lambda input, **_kw: (
+            torch.zeros((input.shape[0], 256), dtype=torch.int8),
+            torch.ones((input.shape[0],), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setattr(compute, "gemm", lambda *_a, **_kw: None)
+
+    x = torch.zeros((2, 4, 256), dtype=torch.int8)
+    scale = torch.ones((2, 4), dtype=torch.float32)
+    counts = torch.tensor([2, 1], dtype=torch.int32)
+    out = torch.zeros((2, 4, 256), dtype=torch.bfloat16)
+    ws = SimpleNamespace(release=Mock(), get=Mock())
+    compute.run_batched(x, weights, scale, counts, output=out, workspace=ws)
+    assert v4_calls == [[[0, 2], [4, 5]]]
+
+
+def test_try_fused_router_gate_topk_guards_alignment_router_and_scale(monkeypatch):
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        FusedTopKRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        GroupedTopKRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+        ZeroExpertRouter,
+    )
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype, *, ptr=64, device=None):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.is_cuda = True
+            self.device = torch.device("cpu") if device is None else device
+            self._ptr = ptr
+            self.data = self
+
+        def is_contiguous(self):
+            return True
+
+        def data_ptr(self):
+            return self._ptr
+
+        def numel(self):
+            n = 1
+            for s in self.shape:
+                n *= s
+            return n
+
+        def __getitem__(self, item):
+            return self
+
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+    router_fn = Mock()
+
+    def _make_state(cuda_arch="ivcore11", output_scale=1.0, top_k=2, hidden_size=64):
+        runtime = SimpleNamespace(
+            ops=SimpleNamespace(router_gate_topk=router_fn, cuda_arch=cuda_arch),
+            router_workspace=_FakeCudaTensor((256,), torch.uint8),
+            router_weights=_FakeCudaTensor((4, top_k), torch.float32),
+            router_ids=_FakeCudaTensor((4, top_k), torch.int32),
+            router_max_tokens=4,
+            spec=SimpleNamespace(
+                local_experts=4, ep_size=2, hidden_size=hidden_size, top_k=top_k
+            ),
+        )
+        return decode.IxmmLLLayerState(
+            runtime, SimpleNamespace(output_scale=output_scale), SimpleNamespace()
+        )
+
+    def _make_bias_router(**overrides):
+        r = object.__new__(FusedTopKBiasRouter)
+        r.top_k = 2
+        r.scoring_func = "sigmoid"
+        r.routed_scaling_factor = 1.0
+        r.renormalize = True
+        r.e_score_correction_bias = None
+        r.bias_vl = None
+        r.image_sentinel_lo = 0
+        r.eplb_state = None
+        r.capture_fn = None
+        r.num_fused_shared_experts = 0
+        r._hash_indices_table = None
+        for k, v in overrides.items():
+            setattr(r, k, v)
+        return r
+
+    hidden = _FakeCudaTensor((2, 64), torch.bfloat16, ptr=128)
+    gate = SimpleNamespace(
+        weight=_FakeCudaTensor((8, 64), torch.bfloat16, ptr=128), bias=None
+    )
+    runner = SimpleNamespace(
+        _fse_fuse_gate=False,
+        routed_experts=SimpleNamespace(custom_routing_function=None),
+    )
+
+    # Control: valid aligned ivcore11 call succeeds.
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(), hidden, gate, _make_bias_router(), None, None, runner=runner
+        )
+        is not None
+    )
+    assert router_fn.call_count == 1
+
+    # 16B-aligned but non-64B-aligned rejected on ivcore11, allowed on ivcore30.
+    router_fn.reset_mock()
+    misaligned = _FakeCudaTensor((2, 64), torch.bfloat16, ptr=16)
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(cuda_arch="ivcore11"),
+            misaligned,
+            gate,
+            _make_bias_router(),
+            None,
+            None,
+            runner=runner,
+        )
+        is None
+    )
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(cuda_arch="ivcore30"),
+            misaligned,
+            gate,
+            _make_bias_router(),
+            None,
+            None,
+            runner=runner,
+        )
+        is not None
+    )
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(cuda_arch="ivcore30"),
+            _FakeCudaTensor((2, 64), torch.bfloat16, ptr=2),
+            gate,
+            _make_bias_router(),
+            None,
+            None,
+            runner=runner,
+        )
+        is None
+    )
+
+    # GroupedTopKRouter with >1 groups rejected; degenerate (1, 1) allowed.
+    grouped = object.__new__(GroupedTopKRouter)
+    grouped.top_k = 2
+    grouped.num_expert_group = 8
+    grouped.topk_group = 2
+    grouped.scoring_func = "sigmoid"
+    grouped.routed_scaling_factor = 1.0
+    grouped.renormalize = True
+    grouped.e_score_correction_bias = None
+    grouped.eplb_state = None
+    grouped.capture_fn = None
+    grouped.num_fused_shared_experts = 0
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(), hidden, gate, grouped, None, None, runner=runner
+        )
+        is None
+    )
+    grouped.num_expert_group = 1
+    grouped.topk_group = 1
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(), hidden, gate, grouped, None, None, runner=runner
+        )
+        is not None
+    )
+
+    # FusedTopKRouter allowed; ZeroExpertRouter / custom / EPLB / FSE rejected.
+    plain = object.__new__(FusedTopKRouter)
+    plain.top_k = 2
+    plain.scoring_func = "softmax"
+    plain.renormalize = True
+    plain.eplb_state = None
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(), hidden, gate, plain, None, None, runner=runner
+        )
+        is not None
+    )
+    zero_r = object.__new__(ZeroExpertRouter)
+    zero_r.top_k = 2
+    zero_r.scoring_func = "softmax"
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(), hidden, gate, zero_r, None, None, runner=runner
+        )
+        is None
+    )
+    for bad_router in (
+        _make_bias_router(eplb_state=object()),
+        _make_bias_router(capture_fn=lambda *a: None),
+        _make_bias_router(num_fused_shared_experts=1),
+        _make_bias_router(top_k=4),
+        _make_bias_router(apply_routed_scale_to_output=True),
+    ):
+        assert (
+            decode.try_fused_router_gate_topk(
+                _make_state(), hidden, gate, bad_router, None, None, runner=runner
+            )
+            is None
+        )
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(),
+            hidden,
+            gate,
+            _make_bias_router(),
+            None,
+            None,
+            runner=SimpleNamespace(
+                _fse_fuse_gate=True,
+                routed_experts=SimpleNamespace(custom_routing_function=None),
+            ),
+        )
+        is None
+    )
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(),
+            hidden,
+            gate,
+            _make_bias_router(),
+            None,
+            None,
+            runner=SimpleNamespace(
+                _fse_fuse_gate=False,
+                routed_experts=SimpleNamespace(custom_routing_function=lambda *a: None),
+            ),
+        )
+        is None
+    )
+
+    # Double-scaling rejected; output-side-only scaling (router_scale == 1.0) allowed.
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(output_scale=2.5),
+            hidden,
+            gate,
+            _make_bias_router(routed_scaling_factor=2.5),
+            None,
+            None,
+            runner=runner,
+        )
+        is None
+    )
+    router_fn.reset_mock()
+    assert (
+        decode.try_fused_router_gate_topk(
+            _make_state(output_scale=2.5),
+            hidden,
+            gate,
+            _make_bias_router(routed_scaling_factor=1.0),
+            None,
+            None,
+            runner=runner,
+        )
+        is not None
+    )
+    assert router_fn.call_args.kwargs["routed_scaling_factor"] == 1.0
+
+
+def test_ensure_shmem_distinguishes_same_hostname_nodes_via_boot_id(monkeypatch):
+    monkeypatch.delenv("NVSHMEM_REMOTE_TRANSPORT", raising=False)
+    monkeypatch.delenv("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME", raising=False)
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        decode.dist,
+        "all_gather_object",
+        lambda out, val, **_kw: out.__setitem__(
+            slice(None),
+            [("boot-uuid-1", "powerone")] * 4 + [("boot-uuid-2", "powerone")] * 4,
+        ),
+    )
+    ops = SimpleNamespace(
+        shmem_get_uid=Mock(side_effect=AssertionError("must not call shmem_get_uid")),
+        shmem_init=Mock(side_effect=AssertionError("must not call shmem_init")),
+        uid_size=64,
+    )
+    cache = decode._IxmmLLGroupCache(ops=ops)
+    group = SimpleNamespace(rank_in_group=0, world_size=8, cpu_group=object())
+    assert cache.ensure_shmem(group) is False
+    assert cache.shmem_failed is True
+    assert "NVSHMEM_REMOTE_TRANSPORT" not in os.environ
+    assert "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME" not in os.environ
+
+    # Fallback when boot_id path cannot be read.
+    monkeypatch.setattr(decode, "_BOOT_ID_PATH", "/nonexistent/boot_id")
+    monkeypatch.setattr(decode.socket, "gethostname", lambda: "node-fallback")
+    assert decode._host_identity() == (None, "node-fallback")
+
+
+def test_select_ixmm_ll_decode_skips_when_shared_experts_missing(monkeypatch):
+    routed = SimpleNamespace()
+    state = decode.IxmmLLLayerState(
+        SimpleNamespace(capacity_for=lambda _n: 4, logged_capture_sizes=set()),
+        SimpleNamespace(),
+        SimpleNamespace(),
+    )
+    setattr(routed, decode._LAYER_STATE_ATTR, state)
+    owner = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=routed, shared_experts=None),
+        _is_all_ranks_decode_only=lambda: True,
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    hidden = torch.zeros((2, 64), dtype=torch.bfloat16)
+    assert decode.select_ixmm_ll_decode(owner, hidden, 2) is None
+
+
+def test_tp_join_falls_back_cleanly_when_world_pairs_disabled_without_tp_team(
+    monkeypatch,
+):
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=2, ep_size=4, hidden_size=512, intermediate_size=256, top_k=2
+    )
+    ops = _mock_ixmm_ops()
+    ops.nvshmem_host = lambda: None
+    ops.tp_join = Mock(side_effect=AssertionError("must not call tp_join"))
+    cache = decode._IxmmLLGroupCache(ops=ops, shmem_initialized=True)
+    monkeypatch.setattr(cache, "get_or_create_tp_team", lambda *_a, **_kw: None)
+    monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", "1")
+    monkeypatch.setenv("VLLM_ILU_LL_FUSED_AG_AR", "1")
+    monkeypatch.setenv(decode._WORLD_PAIRS_ENV, "0")
+
+    runtime = decode.IxmmLLRuntime(cache, spec, (4,))
+    ep_group = SimpleNamespace(
+        rank_in_group=0, world_size=4, ranks=[0, 1, 2, 3], cpu_group=object()
+    )
+    tp_group = SimpleNamespace(world_size=2, ranks=[0, 1])
+    runtime.plan_tp_join(ep_group, tp_group)
+    assert runtime.tp_workspace_bytes == 4096
+
+    monkeypatch.setattr(decode.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(decode.dist, "barrier", lambda **_kw: None)
+    assert runtime.initialize(torch.device("cpu"), ep_group) is True
+    assert runtime.tp_workspace is None
+    assert runtime.tp_workspace_bytes == 0
+    assert runtime.tp_out is None
+    ops.tp_join.assert_not_called()
+
+    # Without nvshmem_host and WORLD_PAIRS=0, plan_tp_join skips fused join
+    # directly rather than raising.
+    ops_no_host = _mock_ixmm_ops()
+    ops_no_host.nvshmem_host = None
+    runtime2 = decode.IxmmLLRuntime(
+        decode._IxmmLLGroupCache(ops=ops_no_host, shmem_initialized=True), spec, (4,)
+    )
+    runtime2.plan_tp_join(ep_group, tp_group)
+    assert runtime2.tp_workspace_bytes == 0
+
+
+def test_pack_w13_v4_inplace_rejects_upstream_upper_bounds(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    monkeypatch.setattr(w4a8, "_load_ixmm_v4_ops", lambda: (Mock(), Mock()))
+
+    class _FakeCudaWeight:
+        def __init__(self, shape):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = torch.int8
+            self.is_cuda = True
+
+        def is_contiguous(self):
+            return True
+
+    for bad_shape in (
+        (0, 256, 128),
+        (w4a8._V4_MAX_EXPERTS + 1, 256, 128),
+        (2, w4a8._V4_MAX_K + 64, 128),
+        (2, 256, 0),
+        (2, w4a8._V4_MAX_K, 65536),  # k * (n // 2) > UINT32_MAX
+    ):
+        assert w4a8.pack_w13_v4_inplace(_FakeCudaWeight(bad_shape), None) is False

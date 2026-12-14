@@ -2,6 +2,7 @@
 """IxMM INT4/INT8 experts; counts and expert ranges stay on device."""
 
 import inspect
+import weakref
 from dataclasses import replace
 
 import ixformer.inference.functions as ops
@@ -17,13 +18,211 @@ from .ilu_compute_backend import (
 )
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
-_IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
+_IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
+_IXFORMER_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
+_V4_MAX_EXPERTS = 4096
+_V4_MIN_K = 256
+_V4_MAX_K = 131008
+_UINT32_MAX = (1 << 32) - 1
+
+_V4_WEIGHT_REGISTRY: dict[
+    int, tuple[weakref.ref[torch.Tensor], torch.Tensor, int, tuple[int, int]]
+] = {}
 
 
 def _load_ixmm_graph_group_gemm():
     from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v1
 
     return gemm_i4_i8_fp16_graph_group_v1
+
+
+def _load_ixmm_v4_ops():
+    try:
+        from ixmm.gemm.i4_i8_fp16 import (
+            gemm_i4_i8_fp16_graph_group_v4,
+            pack_w4a8_tiled_weight,
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
+    return gemm_i4_i8_fp16_graph_group_v4, pack_w4a8_tiled_weight
+
+
+def _load_ixmm_swiglu_quant():
+    try:
+        from ixmm.fused.swiglu_quant import swiglu_quant
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return None
+    return swiglu_quant
+
+
+def _v4_weight_fingerprint(w: torch.Tensor) -> tuple[int, int]:
+    """Cheap positional checksum to detect in-place weight overwrites."""
+    if w.numel() == 0:
+        return (0, 0)
+    flat = w.detach().reshape(-1, w.shape[-1]).view(torch.uint8)
+    row_sums = flat.sum(dim=-1, dtype=torch.int64)
+    col_sums = flat.sum(dim=0, dtype=torch.int64)
+    row_idx = torch.arange(1, row_sums.numel() + 1, device=w.device, dtype=torch.int64)
+    col_idx = torch.arange(1, col_sums.numel() + 1, device=w.device, dtype=torch.int64)
+    return (
+        int((row_sums * row_idx).sum().item()),
+        int((col_sums * col_idx).sum().item()),
+    )
+
+
+def is_v4_weight(w: torch.Tensor | None) -> bool:
+    """Return True iff ``w`` was packed in-place into IXMM V4 1 KiB SME layout."""
+    if w is None or w.ndim != 3 or w.dtype != torch.int8:
+        return False
+    entry = _V4_WEIGHT_REGISTRY.get(w.data_ptr())
+    return entry is not None and entry[0]() is w
+
+
+def get_v4_weight_scale(w: torch.Tensor) -> torch.Tensor:
+    return _V4_WEIGHT_REGISTRY[w.data_ptr()][1]
+
+
+def update_v4_weight_scale(w: torch.Tensor, scale: torch.Tensor) -> None:
+    """Update the scale associated with an already V4-packed weight."""
+    ptr = w.data_ptr()
+    entry = _V4_WEIGHT_REGISTRY.get(ptr)
+    if entry is not None and entry[0]() is w:
+        _V4_WEIGHT_REGISTRY[ptr] = (entry[0], scale, entry[2], entry[3])
+
+
+def invalidate_v4_weight(w: torch.Tensor) -> None:
+    """Remove ``w`` from the V4 registry before re-packing overwritten NN bytes."""
+    ptr = w.data_ptr()
+    entry = _V4_WEIGHT_REGISTRY.get(ptr)
+    if entry is not None and entry[0]() is w:
+        _V4_WEIGHT_REGISTRY.pop(ptr, None)
+
+
+def is_v4_weight_stale(w: torch.Tensor) -> bool:
+    """Return True if a V4-registered weight was overwritten in-place."""
+    entry = _V4_WEIGHT_REGISTRY.get(w.data_ptr())
+    if entry is None or entry[0]() is not w:
+        return True
+    if w._version != entry[2]:
+        return True
+    return _v4_weight_fingerprint(w) != entry[3]
+
+
+def _nn_to_logical(w_nn: torch.Tensor) -> torch.Tensor:
+    """Invert ``ixmm.gemm.i4_i8_fp16.preswizzle_w4a8_weight(panel_n=0)``."""
+    e, k, n2 = w_nn.shape
+    n = n2 * 2
+    u = w_nn.view(torch.uint8)
+    lo = ((u & 0x0F).to(torch.int8) << 4) >> 4
+    hi = u.to(torch.int8) >> 4
+    sw = torch.stack((lo, hi), dim=-1).reshape(e, k, n)
+    x = sw.reshape(e, k // 32, 2, 16, n // 32, 16, 2).transpose(-2, -1).contiguous()
+    out = x.clone()
+    out[:, :, 0, :, :, 1, :] = x[:, :, 1, :, :, 0, :]
+    out[:, :, 1, :, :, 0, :] = x[:, :, 0, :, :, 1, :]
+    return out.reshape(e, k, n).contiguous()
+
+
+def _v4_to_logical(w_v4: torch.Tensor) -> torch.Tensor:
+    """Invert ``ixmm.gemm.i4_i8_fp16.pack_w4a8_tiled_weight``."""
+    e, k, n2 = w_v4.shape
+    n = n2 * 2
+    u = w_v4.view(torch.uint8).reshape(e, k // 32, n // 64, 4, 4, 16, 4)
+    lo = ((u & 0x0F).to(torch.int8) << 4) >> 4
+    hi = u.to(torch.int8) >> 4
+    lo = lo.permute(0, 1, 4, 6, 2, 3, 5)
+    hi = hi.permute(0, 1, 4, 6, 2, 3, 5)
+    return torch.stack((lo, hi), dim=2).reshape(e, k, n).contiguous()
+
+
+@torch.no_grad()
+def v4_to_nn(w_v4: torch.Tensor, *, chunk: int = 4) -> torch.Tensor:
+    """Convert V4 1 KiB SME-tiled ``[E, K, N/2]`` int8 back to canonical NN layout."""
+    e, k, n2 = w_v4.shape
+    n = n2 * 2
+    out = torch.empty_like(w_v4)
+    for i in range(0, e, chunk):
+        sl = w_v4[i : i + chunk]
+        ce = sl.shape[0]
+        w_log = _v4_to_logical(sl)
+        x = w_log.reshape(ce, k // 32, 2, 16, n // 32, 2, 16).clone()
+        tr = x[:, :, 0, :, :, 1, :].clone()
+        x[:, :, 0, :, :, 1, :] = x[:, :, 1, :, :, 0, :]
+        x[:, :, 1, :, :, 0, :] = tr
+        x = x.reshape(ce, k, n // 32, 2, 16).transpose(-2, -1).reshape(ce, k, n2, 2)
+        lo = x[..., 0].to(torch.uint8) & 0x0F
+        hi = x[..., 1].to(torch.uint8) & 0x0F
+        out[i : i + chunk].copy_((lo | (hi << 4)).view(torch.int8))
+    return out
+
+
+@torch.no_grad()
+def pack_w13_v4_inplace(
+    w: torch.Tensor, scale: torch.Tensor, *, chunk: int = 4
+) -> bool:
+    """Convert canonical NN ``[E, K, N/2]`` int8 to V4 layout in-place (idempotent)."""
+    v4_ops = _load_ixmm_v4_ops()
+    if v4_ops is None:
+        return False
+    _, pack_op = v4_ops
+    if (
+        not w.is_cuda
+        or not w.is_contiguous()
+        or w.ndim != 3
+        or w.dtype != torch.int8
+        or not (0 < w.shape[0] <= _V4_MAX_EXPERTS)
+        or not (_V4_MIN_K <= w.shape[1] <= _V4_MAX_K)
+        or w.shape[1] % 64 != 0
+        or w.shape[2] <= 0
+        or (w.shape[2] * 2) % 256 != 0
+        or w.shape[1] * w.shape[2] > _UINT32_MAX
+    ):
+        return False
+    ptr = w.data_ptr()
+    if is_v4_weight(w):
+        update_v4_weight_scale(w, scale)
+        return True
+    for i in range(0, w.shape[0], chunk):
+        w[i : i + chunk].copy_(pack_op(_nn_to_logical(w[i : i + chunk])))
+    _V4_WEIGHT_REGISTRY[ptr] = (
+        weakref.ref(w),
+        scale,
+        w._version,
+        _v4_weight_fingerprint(w),
+    )
+    return True
+
+
+def v4_fc1(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    scale_x: torch.Tensor,
+    scale_w: torch.Tensor,
+    group_layout: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    v4_ops = _load_ixmm_v4_ops()
+    assert v4_ops is not None, "IXMM V4 FC1 op unavailable for V4-packed weight"
+    v4_gemm, _ = v4_ops
+    v4_gemm(x, w, scale_x, scale_w, group_layout, out)
+    return out
+
+
+def eager_v4_fc1(
+    weights: MoEWeights,
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    device_counts: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Run eager/mixed FC1 directly on V4-packed W13 weights without unpacking."""
+    weight = weights.w13_weight
+    w_scale = get_v4_weight_scale(weight)
+    out_n = int(w_scale.shape[-1])
+    end = torch.cumsum(device_counts, dim=0, dtype=torch.int32)
+    layout = torch.stack((end - device_counts, end), dim=1).to(torch.int32)
+    out = torch.empty((x.shape[0], out_n), device=x.device, dtype=dtype)
+    return v4_fc1(x, weight, scale.reshape(-1).contiguous(), w_scale, layout, out)
 
 
 def _w4a8_nn_grouped_support_error(
@@ -45,10 +244,16 @@ def _w4a8_nn_grouped_support_error(
         or cfg.w2_k != cfg.intermediate
     ):
         return "padded MoE dimensions are not supported"
-    if cfg.intermediate not in _IXMM_GROUPED_SWIGLU_WIDTHS:
+    ixmm_swiglu = _load_ixmm_swiglu_quant()
+    allowed_widths = (
+        _IXMM_GROUPED_SWIGLU_WIDTHS
+        if ixmm_swiglu is not None
+        else _IXFORMER_GROUPED_SWIGLU_WIDTHS
+    )
+    if cfg.intermediate not in allowed_widths:
         return (
-            "moe_group_gemm_swiglu_quant requires intermediate in "
-            f"{_IXMM_GROUPED_SWIGLU_WIDTHS}, got {cfg.intermediate}"
+            "grouped swiglu_quant requires intermediate in "
+            f"{allowed_widths}, got {cfg.intermediate}"
         )
     expected_w13 = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
     expected_w2 = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
@@ -62,16 +267,16 @@ def _w4a8_nn_grouped_support_error(
             f"unexpected FC2 packed weight shape {tuple(weights.w2_weight.shape)}, "
             f"expected {expected_w2}"
         )
-    try:
-        params = inspect.signature(ops.moe_group_gemm_swiglu_quant).parameters
-    except (AttributeError, TypeError, ValueError) as exc:
-        return (
-            f"ixformer.moe_group_gemm_swiglu_quant unavailable or uninspectable ({exc})"
-        )
-    if "group_layout" not in params or "backend" not in params:
-        return (
-            "ixformer.moe_group_gemm_swiglu_quant lacks 3-column group_layout support"
-        )
+    if ixmm_swiglu is not None:
+        backend._ixmm_swiglu_quant = ixmm_swiglu
+    else:
+        backend._ixmm_swiglu_quant = None
+        try:
+            params = inspect.signature(ops.moe_group_gemm_swiglu_quant).parameters
+        except (AttributeError, TypeError, ValueError) as exc:
+            return f"ixformer.moe_group_gemm_swiglu_quant unavailable or uninspectable ({exc})"
+        if "group_layout" not in params or "backend" not in params:
+            return "ixformer.moe_group_gemm_swiglu_quant lacks 3-column group_layout support"
     try:
         backend._ixmm_fc1_gemm = _load_ixmm_graph_group_gemm()
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
@@ -115,27 +320,55 @@ def _run_ixmm_fc1_act_quant(
     act_out: torch.Tensor,
     act_scale_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    fc1_gemm = getattr(backend, "_ixmm_fc1_gemm", None)
-    if fc1_gemm is None:
-        fc1_gemm = _load_ixmm_graph_group_gemm()
-        backend._ixmm_fc1_gemm = fc1_gemm
-    fc1_gemm(
-        x,
-        weights.w13_weight,
-        scale_x,
-        weights.w13_weight_scale,
-        group_layout,
-        fc1_out,
-        backend="cpp",
-    )
-    ops.moe_group_gemm_swiglu_quant(
-        fc1_out,
-        i8_output=act_out,
-        output_scales=act_scale_out,
-        limit=backend.limit,
-        group_layout=group_layout,
-        backend="ixformer_native",
-    )
+    if is_v4_weight(weights.w13_weight):
+        v4_fc1(
+            x,
+            weights.w13_weight,
+            scale_x,
+            weights.w13_weight_scale,
+            group_layout,
+            fc1_out,
+        )
+    else:
+        fc1_gemm = getattr(backend, "_ixmm_fc1_gemm", None)
+        if fc1_gemm is None:
+            fc1_gemm = _load_ixmm_graph_group_gemm()
+            backend._ixmm_fc1_gemm = fc1_gemm
+        fc1_gemm(
+            x,
+            weights.w13_weight,
+            scale_x,
+            weights.w13_weight_scale,
+            group_layout,
+            fc1_out,
+            backend="cpp",
+        )
+    ixmm_swiglu = getattr(backend, "_ixmm_swiglu_quant", False)
+    if ixmm_swiglu is False:
+        ixmm_swiglu = _load_ixmm_swiglu_quant()
+        backend._ixmm_swiglu_quant = ixmm_swiglu
+    if (
+        ixmm_swiglu is not None
+        and group_layout.ndim == 2
+        and group_layout.shape[1] in (2, 3)
+    ):
+        ixmm_swiglu(
+            fc1_out,
+            group_layout,
+            act_out,
+            act_scale_out,
+            0,
+            -1.0 if backend.limit is None else float(backend.limit),
+        )
+    else:
+        ops.moe_group_gemm_swiglu_quant(
+            fc1_out,
+            i8_output=act_out,
+            output_scales=act_scale_out,
+            limit=backend.limit,
+            group_layout=group_layout,
+            backend="ixformer_native",
+        )
     return act_out, act_scale_out
 
 
@@ -215,10 +448,22 @@ class IxMMW4A8Backend(MoEComputeBackend):
         return self.selection.arch == "ivcore30"
 
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):
+        weight = getattr(weights, prefix + "_weight")
+        if prefix == "w13" and is_v4_weight(weight):
+            w_scale = getattr(weights, prefix + "_weight_scale").flatten(1)
+            if output is None:
+                output = torch.empty(
+                    (x.shape[0], w_scale.shape[-1]),
+                    device=x.device,
+                    dtype=torch.bfloat16,
+                )
+            return v4_fc1(
+                x, weight, scale.reshape(-1).contiguous(), w_scale, layout, output
+            )
         return ops.moe_w4a8_group_gemm_ixmm(
             a=x,
             scale_a=scale.reshape(-1).contiguous(),
-            weight=getattr(weights, prefix + "_weight"),
+            weight=weight,
             weight_scale=getattr(weights, prefix + "_weight_scale").flatten(1),
             group_layout=layout,
             output=output,

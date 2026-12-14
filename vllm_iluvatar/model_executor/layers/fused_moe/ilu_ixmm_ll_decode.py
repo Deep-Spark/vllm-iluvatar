@@ -3,20 +3,37 @@
 
 from __future__ import annotations
 
+import ctypes
+import inspect
+import math
 import os
+import socket
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import ixformer.distributed as ixfd
+import ixformer.inference.functions as ixf_ops
 import torch
 import torch.distributed as dist
+from vllm import envs as vllm_envs
 from vllm.distributed import get_ep_group, get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    FusedTopKBiasRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+    FusedTopKRouter,
+)
+from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+    GroupedTopKRouter,
+)
 
 from vllm_iluvatar import envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
 if TYPE_CHECKING:
     from .experts.ilu_compute_backend import MoEComputeBackend, MoEWeights
@@ -25,14 +42,17 @@ logger = init_logger(__name__)
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16)
 _SUPPORTED_TP_JOIN_SIZES = (2, 4, 8)
-# Intersect moe_group_gemm_swiglu_quant widths with Combine V1's K >= 256 rule.
-_SUPPORTED_SWIGLU_INTERMEDIATE_SIZES = (256, 512, 1024, 2048, 2304)
+# Intersect grouped swiglu_quant widths with Combine V1's K >= 256 rule.
+_SUPPORTED_SWIGLU_INTERMEDIATE_SIZES = (256, 288, 512, 576, 1024, 1152, 2048, 2304)
+_SUPPORTED_ROUTER_SCORING_FUNCS = ("sqrtsoftplus", "sigmoid", "softmax")
 _MAX_COMBINE_V1_TOKENS_PER_RANK = 128
 _MAX_COMBINE_V1_BLOCKS = 1024
 _MAX_GLOBAL_EXPERTS = 1024
 _MAX_TOPK = 32
+_MAX_ROUTER_HIDDEN_SIZE = 8388576
 _INT32_MAX = (1 << 31) - 1
 _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
+_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
@@ -128,6 +148,12 @@ class IxmmLLShapeBuffers:
     act: torch.Tensor
     act_scale: torch.Tensor
     out: torch.Tensor
+    quant_a: torch.Tensor | None = None
+    shared_fc1: torch.Tensor | None = None
+    shared_act: torch.Tensor | None = None
+    shared_scale: torch.Tensor | None = None
+    shared_out: torch.Tensor | None = None
+    shared_layout: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +163,7 @@ class IxmmLLLayerState:
     runtime: IxmmLLRuntime
     compute: MoEComputeBackend
     weights: MoEWeights
+    v4_packed: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +182,12 @@ class _BucketLocalScratch:
     out: torch.Tensor
     empty_ids: torch.Tensor
     empty_weights: torch.Tensor
+    quant_a: torch.Tensor | None = None
+    shared_fc1: torch.Tensor | None = None
+    shared_act: torch.Tensor | None = None
+    shared_scale: torch.Tensor | None = None
+    shared_out: torch.Tensor | None = None
+    shared_layout: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +197,12 @@ class _LocalWorkspace:
     warmup_w2: torch.Tensor
     warmup_w2_scale: torch.Tensor
     buckets: dict[int, _BucketLocalScratch]
+    tp_out: torch.Tensor | None = None
+    tp_warmup_shared: torch.Tensor | None = None
+    router_workspace: torch.Tensor | None = None
+    router_weights: torch.Tensor | None = None
+    router_ids: torch.Tensor | None = None
+    router_max_tokens: int = 0
 
 
 def _format_exception(exc: BaseException) -> str:
@@ -172,9 +211,18 @@ def _format_exception(exc: BaseException) -> str:
     return f"{name}: {detail}" if detail else name
 
 
+def _supports_keyword(fn: Any, keyword: str) -> bool:
+    try:
+        return keyword in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return f"{keyword}:" in (getattr(fn, "__doc__", "") or "")
+
+
 def _load_ixmm_ops() -> SimpleNamespace:
     """Import IXMM low-latency communication Python operators."""
+    import ixmm
     from ixmm import comm as ixmm_comm
+    from ixmm.comm import dispatch_low_latency_v2 as dispatch_mod
     from ixmm.comm.dispatch_low_latency_v2 import (
         dispatch_low_latency_v2_init,
         dispatch_low_latency_v2_recv_a8i,
@@ -190,18 +238,45 @@ def _load_ixmm_ops() -> SimpleNamespace:
     if uid_size <= 0:
         raise RuntimeError("ixmm was built without SHMEM host support")
 
+    try:
+        from ixmm.fused.swiglu_quant import swiglu_quant as ixmm_swiglu_quant
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        ixmm_swiglu_quant = None
+    try:
+        from ixmm.fused.router_gate_topk import (
+            router_gate_topk,
+            router_gate_topk_workspace_size,
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        router_gate_topk = None
+        router_gate_topk_workspace_size = None
+
     return SimpleNamespace(
+        cuda_arch=getattr(ixmm, "__cuda_arch__", ""),
         uid_size=uid_size,
         shmem_get_uid=ixmm_comm.shmem_get_uid,
         shmem_init=ixmm_comm.shmem_init,
         shmem_alloc=ixmm_comm.shmem_alloc,
         shmem_free=ixmm_comm.shmem_free,
+        nvshmem_host=getattr(ixmm_comm, "nvshmem_host", None),
         dispatch_workspace_size=dispatch_low_latency_v2_workspace_size,
         dispatch_init=dispatch_low_latency_v2_init,
         dispatch_send=dispatch_low_latency_v2_send_a8i,
         dispatch_recv=dispatch_low_latency_v2_recv_a8i,
+        fused_dispatch_send_fc1=getattr(
+            dispatch_mod, "fused_dispatch_token_send_shared_fc1", None
+        ),
+        fused_dispatch_recv_fc2=getattr(
+            dispatch_mod, "fused_dispatch_token_recv_shared_fc2", None
+        ),
         combine_workspace_size=groupgemm_combine_token_workspace_size,
         combine=groupgemm_combine_token_w4i_a8i_bf16,
+        combine_supports_shared_x=_supports_keyword(
+            groupgemm_combine_token_w4i_a8i_bf16, "shared_x"
+        ),
+        swiglu_quant=ixmm_swiglu_quant,
+        router_gate_topk=router_gate_topk,
+        router_gate_topk_workspace_size=router_gate_topk_workspace_size,
     )
 
 
@@ -235,6 +310,27 @@ def _group_stage(group, name, operation, *, local=False, recoverable=False):
     return result
 
 
+def _host_identity() -> tuple[str | None, str]:
+    """Return ``(boot_id, hostname)`` so same-hostname nodes stay distinct."""
+    hostname = socket.gethostname()
+    try:
+        boot_id = Path(_BOOT_ID_PATH).read_text(encoding="utf-8").strip()
+    except OSError:
+        boot_id = ""
+    return (boot_id or None, hostname)
+
+
+def _world_pairs_allowed() -> bool:
+    """Return whether WORLD_PAIRS fallback is unset or enabled (C++ atoi rule)."""
+    raw = os.environ.get(_WORLD_PAIRS_ENV)
+    if raw is None:
+        return True
+    try:
+        return int(raw.strip()) != 0
+    except ValueError:
+        return False
+
+
 @dataclass
 class _IxmmLLGroupCache:
     """EP-group-scoped SHMEM session and per-shape ``IxmmLLRuntime`` cache."""
@@ -245,6 +341,7 @@ class _IxmmLLGroupCache:
     shmem_failed: bool = False
     abort_session: bool = False
     allocated_ptrs: list[int] = field(default_factory=list)
+    tp_teams: dict[int, int] = field(default_factory=dict)
     devices: set[torch.device] = field(default_factory=set)
     runtimes: dict[tuple[Any, ...], IxmmLLRuntime] = field(default_factory=dict)
     warned_problems: set[str] = field(default_factory=set)
@@ -253,7 +350,46 @@ class _IxmmLLGroupCache:
         if self.shmem_initialized:
             return True
         assert self.ops is not None
+        # IXMM LL decode kernels require intra-node P2P (nvshmem_ptr). Verify
+        # all EP ranks share one host over the CPU control group so multi-node
+        # deployments (including vLLM multiproc DP, Ray, and nodes sharing a
+        # default hostname) fall back cleanly without injecting loopback
+        # NVSHMEM defaults.
+        world_size = int(group.world_size)
         rank = int(group.rank_in_group)
+        control = group.cpu_group
+        if control is not None and dist.is_initialized():
+            hosts: list[Any] = [None] * world_size
+            dist.all_gather_object(hosts, _host_identity(), group=control)
+            unique_hosts = {h for h in hosts if h is not None}
+            if len(unique_hosts) > 1:
+                self.shmem_failed = True
+                if rank == 0:
+                    logger.warning(
+                        "IXMM LL decode requires single-node P2P (found %d hosts); "
+                        "all %d EP ranks are using NVSM",
+                        len(unique_hosts),
+                        world_size,
+                    )
+                return False
+
+        # On single-node multi-NIC dual-NUMA servers, default remote transport
+        # to "none" and UID bootstrap to loopback so libnvshmem_host never
+        # attempts ibv_modify_qp across unconnected HCAs. Restore any added
+        # keys if SHMEM initialization fails so fallback paths stay unpolluted.
+        added_env: list[str] = []
+        for key, default_val in (
+            ("NVSHMEM_REMOTE_TRANSPORT", "none"),
+            ("NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME", "lo"),
+        ):
+            if key not in os.environ:
+                os.environ[key] = default_val
+                added_env.append(key)
+
+        def _restore_env() -> None:
+            for key in added_env:
+                os.environ.pop(key, None)
+
         payload: list[tuple[bytes | None, str | None]] = [(None, None)]
         if rank == 0:
             try:
@@ -266,12 +402,12 @@ class _IxmmLLGroupCache:
             except Exception as exc:  # noqa: BLE001
                 payload[0] = (None, str(exc))
 
-        control = group.cpu_group
         dist.broadcast_object_list(
             payload, group=control, src=dist.get_global_rank(control, 0)
         )
         uid, err = payload[0]
         if uid is None:
+            _restore_env()
             self.shmem_failed = True
             if rank == 0:
                 logger.warning(
@@ -279,12 +415,16 @@ class _IxmmLLGroupCache:
                     err,
                 )
             return False
-        _group_stage(
-            group,
-            "shmem_init",
-            lambda: self.ops.shmem_init(rank, int(group.world_size), uid),
-            recoverable=True,
-        )
+        try:
+            _group_stage(
+                group,
+                "shmem_init",
+                lambda: self.ops.shmem_init(rank, world_size, uid),
+                recoverable=True,
+            )
+        except BaseException:
+            _restore_env()
+            raise
         self.shmem_initialized = True
         return True
 
@@ -292,15 +432,20 @@ class _IxmmLLGroupCache:
         self, group: Any, size: int, device: torch.device | str
     ) -> tuple[int, torch.Tensor]:
         assert self.ops is not None
+        dev = torch.device(device)
 
         def allocate():
+            # nvshmem_alloc invokes nvshmemi_barrier_all on NVSHMEM's private
+            # stream. Drain PyTorch's stream first so two streams never run
+            # barriers on NVSHMEM_TEAM_WORLD concurrently.
+            if dev.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(dev)
             addr = int(self.ops.shmem_alloc(size))
             if not addr:
                 raise RuntimeError("ixmm.comm.shmem_alloc returned a null pointer")
             return addr
 
         addr = _group_stage(group, "shmem_alloc", allocate, recoverable=True)
-        dev = torch.device(device)
         self.allocated_ptrs.append(addr)
         self.devices.add(dev)
 
@@ -310,6 +455,112 @@ class _IxmmLLGroupCache:
             return torch.as_tensor(_SymmetricCudaBytes(addr, size), device=dev)
 
         return addr, _group_stage(group, "SHMEM tensor view", borrow, local=True)
+
+    def get_or_create_tp_team(
+        self, group: Any, tp_size: int, is_cuda: bool
+    ) -> int | None:
+        """Split a strided NVSHMEM TP sub-team from TEAM_WORLD when supported."""
+        ep_size = int(group.world_size)
+        if tp_size == ep_size:
+            return 0
+        if tp_size in self.tp_teams:
+            return self.tp_teams[tp_size]
+
+        split_fn = None
+        can_split = False
+        if is_cuda and self.ops is not None:
+            host_loader = getattr(self.ops, "nvshmem_host", None)
+            if host_loader is not None:
+                try:
+                    lib = host_loader()
+                    split_fn = lib.nvshmem_team_split_strided
+                    status_fn = lib.nvshmemx_init_status
+                    status_fn.restype = ctypes.c_int
+                    status_fn.argtypes = []
+                    can_split = status_fn() >= 2
+                except (AttributeError, OSError, RuntimeError):
+                    can_split = False
+
+        control = getattr(group, "cpu_group", None)
+        if control is not None and dist.is_initialized():
+            votes: list[bool | None] = [None] * ep_size
+            dist.all_gather_object(votes, can_split, group=control)
+            all_can_split = all(bool(v) for v in votes)
+        else:
+            all_can_split = can_split
+        if not all_can_split or split_fn is None:
+            return None
+
+        split_fn.restype = ctypes.c_int
+        split_fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_long,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        ep_rank = int(group.rank_in_group)
+        tp_start = (ep_rank // tp_size) * tp_size
+        for dev in self.devices:
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+
+        local_team: int | None = None
+        for first in range(0, ep_size, tp_size):
+
+            def _split_one(start_pe: int = first) -> int | None:
+                team = ctypes.c_int(-1)
+                rc = split_fn(0, start_pe, 1, tp_size, None, 0, ctypes.byref(team))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"nvshmem_team_split_strided(first={start_pe}, "
+                        f"size={tp_size}) returned {rc}"
+                    )
+                if start_pe == tp_start:
+                    if team.value <= 0:
+                        raise RuntimeError(
+                            "nvshmem_team_split_strided returned invalid team "
+                            f"{team.value}"
+                        )
+                    return int(team.value)
+                return None
+
+            # Vote after every TEAM_WORLD split round so no peer enters the next
+            # NVSHMEM collective when another rank fails; only a uniform failure
+            # on the very first round leaves zero created teams and is recoverable.
+            round_team = _group_stage(
+                group,
+                f"nvshmem_team_split_strided(first={first})",
+                _split_one,
+                recoverable=(first == 0),
+            )
+            if first == tp_start:
+                local_team = round_team
+
+        assert local_team is not None
+        self.tp_teams[tp_size] = int(local_team)
+        return int(local_team)
+
+    def _destroy_tp_teams(self) -> None:
+        if not self.tp_teams or self.abort_session or self.ops is None:
+            self.tp_teams.clear()
+            return
+        host_loader = getattr(self.ops, "nvshmem_host", None)
+        if host_loader is None:
+            self.tp_teams.clear()
+            return
+        try:
+            lib = host_loader()
+            destroy_fn = lib.nvshmem_team_destroy
+            destroy_fn.restype = None
+            destroy_fn.argtypes = [ctypes.c_int]
+            for team in reversed(list(self.tp_teams.values())):
+                if team > 0:
+                    destroy_fn(team)
+        finally:
+            self.tp_teams.clear()
 
     def free_allocations_from(self, start: int, group: Any | None) -> None:
         """Drain pending device work before collectively releasing this suffix."""
@@ -347,6 +598,7 @@ class _IxmmLLGroupCache:
             runtime.close()
         self.runtimes.clear()
         self.free_allocations_from(0, group)
+        self._destroy_tp_teams()
         self.devices.clear()
 
 
@@ -380,8 +632,15 @@ class IxmmLLRuntime:
         self.capacities = valid_caps
         self.closed = False
         self.logged_capture_sizes: set[int] = set()
+        self.tp_size = 1
+        self.tp_team: int | None = None
         self.tp_workspace_bytes = 0
         self.tp_workspace: torch.Tensor | None = None
+        self.tp_out: torch.Tensor | None = None
+        self.router_workspace: torch.Tensor | None = None
+        self.router_weights: torch.Tensor | None = None
+        self.router_ids: torch.Tensor | None = None
+        self.router_max_tokens = 0
         self.sizes: dict[int, tuple[int, int]] = {}
         for tokens in valid_caps:
             dispatch_bytes = int(
@@ -411,6 +670,22 @@ class IxmmLLRuntime:
         self.closed = True
         self.buffers.clear()
         self.tp_workspace = None
+        self.tp_out = None
+        self.tp_team = None
+        self.router_workspace = None
+        self.router_weights = None
+        self.router_ids = None
+        self.router_max_tokens = 0
+
+    @property
+    def has_fused_tp1_shared(self) -> bool:
+        return (
+            self.tp_size == 1
+            and getattr(self.ops, "fused_dispatch_send_fc1", None) is not None
+            and getattr(self.ops, "fused_dispatch_recv_fc2", None) is not None
+            and getattr(self.ops, "swiglu_quant", None) is not None
+            and bool(getattr(self.ops, "combine_supports_shared_x", False))
+        )
 
     @staticmethod
     def _fused_tp_join_requested(tp_size: int) -> bool:
@@ -422,6 +697,7 @@ class IxmmLLRuntime:
 
     def plan_tp_join(self, ep_group: Any, tp_group: Any) -> None:
         size = int(tp_group.world_size)
+        self.tp_size = size
         if not self._fused_tp_join_requested(size):
             return
         if size not in _SUPPORTED_TP_JOIN_SIZES or self.spec.ep_size % size != 0:
@@ -429,14 +705,19 @@ class IxmmLLRuntime:
                 f"IXMM fused TP join requires tp_size in {_SUPPORTED_TP_JOIN_SIZES} "
                 f"dividing ep_size={self.spec.ep_size}, got tp_size={size}"
             )
-        # WORLD_PAIRS addresses consecutive EP ranks in groups of TP size.
+        # Consecutive EP ranks form each TP group (matches both NVSHMEM strided
+        # TP sub-teams and WORLD_PAIRS fallback).
         start = (int(ep_group.rank_in_group) // size) * size
         if list(ep_group.ranks[start : start + size]) != list(tp_group.ranks):
             raise ValueError(
                 "IXMM TP join requires contiguous TP groups in EP rank order"
             )
-        if os.environ.get(_WORLD_PAIRS_ENV, "1") != "1":
-            raise ValueError(f"IXMM TP join requires {_WORLD_PAIRS_ENV}=1")
+        if (
+            size != self.spec.ep_size
+            and getattr(self.ops, "nvshmem_host", None) is None
+            and not _world_pairs_allowed()
+        ):
+            return
         if not hasattr(self.ops, "tp_join"):
             from ixmm.comm.fused_route_ag_shared_ar import (
                 fused_route_ag_shared_ar_bf16,
@@ -510,6 +791,67 @@ class IxmmLLRuntime:
         empty_weights = torch.zeros(
             (max_tokens, spec.top_k), dtype=torch.float32, device=dev
         )
+        tp_out: torch.Tensor | None = None
+        tp_warmup_shared: torch.Tensor | None = None
+        if self.tp_workspace_bytes:
+            tp_out = torch.empty(
+                (max_tokens * self.tp_size, spec.hidden_size),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            tp_warmup_shared = torch.zeros(
+                (self.tp_size, spec.hidden_size),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+        quant_a_base: torch.Tensor | None = None
+        shared_fc1_base: torch.Tensor | None = None
+        shared_act_base: torch.Tensor | None = None
+        shared_scale_base: torch.Tensor | None = None
+        shared_out_base: torch.Tensor | None = None
+        shared_layouts: torch.Tensor | None = None
+        if self.has_fused_tp1_shared:
+            quant_a_base = torch.empty(
+                (max_tokens, spec.hidden_size), dtype=torch.int8, device=dev
+            )
+            shared_fc1_base = torch.empty(
+                (max_tokens, 2 * spec.intermediate_size),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            shared_act_base = torch.empty(
+                (max_tokens, spec.intermediate_size), dtype=torch.int8, device=dev
+            )
+            shared_scale_base = torch.empty(max_tokens, dtype=torch.float32, device=dev)
+            shared_out_base = torch.empty(
+                (max_tokens, spec.hidden_size), dtype=torch.bfloat16, device=dev
+            )
+            lengths = torch.arange(max_tokens + 1, device=dev, dtype=torch.int32)
+            shared_layouts = torch.stack((torch.zeros_like(lengths), lengths), dim=1)
+
+        router_workspace: torch.Tensor | None = None
+        router_weights: torch.Tensor | None = None
+        router_ids: torch.Tensor | None = None
+        router_max_tokens = 0
+        router_fn = getattr(self.ops, "router_gate_topk", None)
+        router_ws_fn = getattr(self.ops, "router_gate_topk_workspace_size", None)
+        if router_fn is not None and router_ws_fn is not None:
+            router_max_tokens = max_tokens * self.tp_size
+            global_experts = spec.local_experts * spec.ep_size
+            router_bytes = max(
+                int(router_ws_fn(m, global_experts, spec.hidden_size))
+                for m in range(1, router_max_tokens + 1)
+            )
+            router_workspace = torch.empty(
+                max(16, router_bytes), dtype=torch.uint8, device=dev
+            )
+            router_weights = torch.empty(
+                (router_max_tokens, spec.top_k), dtype=torch.float32, device=dev
+            )
+            router_ids = torch.empty(
+                (router_max_tokens, spec.top_k), dtype=torch.int32, device=dev
+            )
+
         buckets: dict[int, _BucketLocalScratch] = {}
         for tokens in self.sizes:
             rows = spec.local_experts * spec.ep_size * tokens
@@ -534,6 +876,26 @@ class IxmmLLRuntime:
                 ),
                 empty_ids=empty_ids[:tokens],
                 empty_weights=empty_weights[:tokens],
+                quant_a=(quant_a_base[:tokens] if quant_a_base is not None else None),
+                shared_fc1=(
+                    shared_fc1_base[:tokens] if shared_fc1_base is not None else None
+                ),
+                shared_act=(
+                    shared_act_base[:tokens] if shared_act_base is not None else None
+                ),
+                shared_scale=(
+                    shared_scale_base[:tokens]
+                    if shared_scale_base is not None
+                    else None
+                ),
+                shared_out=(
+                    shared_out_base[:tokens] if shared_out_base is not None else None
+                ),
+                shared_layout=(
+                    shared_layouts[tokens : tokens + 1]
+                    if shared_layouts is not None
+                    else None
+                ),
             )
         if is_cuda:
             torch.cuda.current_stream(dev).synchronize()
@@ -541,6 +903,12 @@ class IxmmLLRuntime:
             warmup_w2=warmup_w2,
             warmup_w2_scale=warmup_w2_scale,
             buckets=buckets,
+            tp_out=tp_out,
+            tp_warmup_shared=tp_warmup_shared,
+            router_workspace=router_workspace,
+            router_weights=router_weights,
+            router_ids=router_ids,
+            router_max_tokens=router_max_tokens,
         )
 
     def initialize(
@@ -615,22 +983,96 @@ class IxmmLLRuntime:
         return True
 
     def _initialize_symmetric(self, dev, is_cuda, group, local_ws):
+        self.tp_out = local_ws.tp_out
+        self.router_workspace = local_ws.router_workspace
+        self.router_weights = local_ws.router_weights
+        self.router_ids = local_ws.router_ids
+        self.router_max_tokens = local_ws.router_max_tokens
         for tokens in self.sizes:
             self._initialize_bucket(tokens, dev, is_cuda, group, local_ws)
 
         if self.tp_workspace_bytes:
-            os.environ.setdefault(_WORLD_PAIRS_ENV, "1")
-            alloc_bytes = self.tp_workspace_bytes + 255
-            addr, storage = self._cache.alloc_symmetric_bytes(group, alloc_bytes, dev)
+            self.tp_team = self._cache.get_or_create_tp_team(
+                group, self.tp_size, is_cuda
+            )
+            use_tp_join = True
+            if self.tp_team is None:
+                # Without an explicit NVSHMEM TP sub-team, fused TP join slices
+                # TEAM_WORLD via WORLD_PAIRS. Honor an explicit user disable
+                # across all EP ranks (skipping fused TP join and falling back
+                # to standard TP AG/AR) instead of crashing inside warmup_join.
+                can_world_pairs = _world_pairs_allowed()
+                control = getattr(group, "cpu_group", None)
+                if control is not None and dist.is_initialized():
+                    votes: list[bool | None] = [None] * int(group.world_size)
+                    dist.all_gather_object(votes, can_world_pairs, group=control)
+                    use_tp_join = all(bool(v) for v in votes)
+                else:
+                    use_tp_join = can_world_pairs
+                if use_tp_join:
+                    os.environ.setdefault(_WORLD_PAIRS_ENV, "1")
+                else:
+                    self.tp_workspace_bytes = 0
+                    self.tp_out = None
+                    if int(group.rank_in_group) == 0:
+                        logger.warning(
+                            "IXMM fused TP join unavailable (%s=%r without "
+                            "NVSHMEM TP sub-team); falling back to TP "
+                            "AllGather/AllReduce",
+                            _WORLD_PAIRS_ENV,
+                            os.environ.get(_WORLD_PAIRS_ENV),
+                        )
 
-            def init_join():
-                offset = (-addr) % 256
-                self.tp_workspace = storage.narrow(0, offset, self.tp_workspace_bytes)
-                self.tp_workspace.zero_()
+            if use_tp_join:
+                alloc_bytes = self.tp_workspace_bytes + 255
+                addr, storage = self._cache.alloc_symmetric_bytes(
+                    group, alloc_bytes, dev
+                )
+
+                def init_join():
+                    offset = (-addr) % 256
+                    self.tp_workspace = storage.narrow(
+                        0, offset, self.tp_workspace_bytes
+                    )
+                    self.tp_workspace.zero_()
+                    if is_cuda:
+                        torch.cuda.current_stream(dev).synchronize()
+
+                _group_stage(group, "TP join workspace", init_join, local=True)
+
+                # Pre-warm tp_join outside CUDA Graph capture so
+                # CommEnsureStateReady (ring_topo H2D sync on CoreX 5.1+) and
+                # half_meta initialization complete before any captured graph
+                # runs.
+                first_buf = next(iter(self.buffers.values()))
+                warmup_tokens = [1] * self.tp_size
+                join_kwargs: dict[str, Any] = {
+                    "router_scale": 1.0,
+                    "shared_scale": 1.0,
+                }
+                if self.tp_team is not None:
+                    join_kwargs["team"] = self.tp_team
+
+                def warmup_join():
+                    assert self.tp_out is not None
+                    assert local_ws.tp_warmup_shared is not None
+                    assert self.tp_workspace is not None
+                    self.ops.tp_join(
+                        first_buf.out[:1].contiguous(),
+                        local_ws.tp_warmup_shared,
+                        warmup_tokens,
+                        self.tp_out[: self.tp_size],
+                        self.tp_workspace,
+                        **join_kwargs,
+                    )
+
+                _group_stage(group, "TP join warmup launch", warmup_join)
                 if is_cuda:
-                    torch.cuda.current_stream(dev).synchronize()
-
-            _group_stage(group, "TP join workspace", init_join, local=True)
+                    _group_stage(
+                        group,
+                        "TP join warmup completion",
+                        lambda: torch.cuda.current_stream(dev).synchronize(),
+                    )
 
         dist.barrier(group=group.cpu_group)
 
@@ -660,6 +1102,12 @@ class IxmmLLRuntime:
                 act=scratch.act,
                 act_scale=scratch.act_scale,
                 out=scratch.out,
+                quant_a=scratch.quant_a,
+                shared_fc1=scratch.shared_fc1,
+                shared_act=scratch.shared_act,
+                shared_scale=scratch.shared_scale,
+                shared_out=scratch.shared_out,
+                shared_layout=scratch.shared_layout,
             )
 
         buf = _group_stage(group, "bucket tensor views", make_buffers, local=True)
@@ -676,7 +1124,7 @@ class IxmmLLRuntime:
                 buf.act_scale,
                 local_ws.warmup_w2,
                 local_ws.warmup_w2_scale,
-                buf.natural,
+                buf.hot,
                 buf.routes,
                 scratch.empty_ids,
                 scratch.empty_weights,
@@ -926,7 +1374,14 @@ def get_layer_state(layer: Any) -> IxmmLLLayerState | None:
 
 @torch.inference_mode()
 def refresh_model_decode_scales(model: torch.nn.Module) -> None:
-    """Update converted scales at the addresses held by captured graphs."""
+    """Update converted scales and re-pack V4 W13 if overwritten in-place."""
+    from .experts.ilu_ixmm_w4a8 import (
+        invalidate_v4_weight,
+        is_v4_weight_stale,
+        pack_w13_v4_inplace,
+        update_v4_weight_scale,
+    )
+
     for layer in model.modules():
         state = get_layer_state(layer)
         nvsm_weights = getattr(layer, "_ilu_ixmm_ll_nvsm_weights", None)
@@ -939,6 +1394,13 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                     torch.mul(source, multiplier, out=target)
                 elif source.data_ptr() != target.data_ptr():
                     target.copy_(source)
+            if state.v4_packed:
+                w13 = state.weights.w13_weight
+                if is_v4_weight_stale(w13):
+                    invalidate_v4_weight(w13)
+                    pack_w13_v4_inplace(w13, state.weights.w13_weight_scale)
+                else:
+                    update_v4_weight_scale(w13, state.weights.w13_weight_scale)
         if nvsm_weights is not None:
             divisor = nvsm_weights.spec.code_multiplier
             for name in ("w13_weight_scale", "w2_weight_scale"):
@@ -1020,13 +1482,304 @@ def maybe_prepare_layer(
     if runtime is None or ixmm_weights is None:
         return None
 
+    from .experts.ilu_ixmm_w4a8 import pack_w13_v4_inplace
+
+    v4_packed = pack_w13_v4_inplace(
+        ixmm_weights.w13_weight, ixmm_weights.w13_weight_scale
+    )
+
     state = IxmmLLLayerState(
         runtime=runtime,
         compute=compute,
         weights=ixmm_weights,
+        v4_packed=v4_packed,
     )
     setattr(layer, _LAYER_STATE_ATTR, state)
     return state
+
+
+def _extract_w8a8_projection(
+    proj: Any, expected_k: int, expected_n: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return zero-copy ``(weight[k, n], scale[n])`` for a W8A8 shared linear."""
+    scheme = getattr(proj, "scheme", None)
+    get_params = getattr(scheme, "_get_layer_params", None)
+    if get_params is None or getattr(proj, "bias", None) is not None:
+        return None
+    weight, scale, static, zero, adjust = get_params(proj)
+    if static is not None or zero is not None or adjust is not None:
+        return None
+    info = getattr(scheme, "gemm_info", None)
+    if info is None or info.pad_k != info.k or info.get_pad_n() != info.get_n():
+        return None
+    fmt = info.format_str
+    if fmt == "NN":
+        w = weight
+    elif fmt == "TN":
+        w = weight.t()
+    else:
+        return None
+    if (
+        not isinstance(w, torch.Tensor)
+        or not w.is_cuda
+        or w.dtype != torch.int8
+        or tuple(w.shape) != (expected_k, expected_n)
+        or (w.data_ptr() & 63) != 0
+    ):
+        return None
+    if fmt == "NN":
+        if w.stride(1) != 1 or w.stride(0) < expected_n:
+            return None
+        leading_stride = w.stride(0)
+    else:
+        if w.stride(0) != 1 or w.stride(1) < expected_k:
+            return None
+        leading_stride = w.stride(1)
+    if leading_stride % 64 != 0 or leading_stride >= (1 << 20) or expected_n % 2 != 0:
+        return None
+    if (
+        not isinstance(scale, torch.Tensor)
+        or scale.dtype != torch.float32
+        or not scale.is_contiguous()
+        or scale.numel() != expected_n
+    ):
+        return None
+    return w, scale.view(-1)
+
+
+def _extract_shared_swiglu_limit(act_fn: Any) -> float | None:
+    """Return IXMM ``swiglu_quant`` limit for supported activations, else None."""
+    from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+
+    from vllm_iluvatar.model_executor.layers.activation import (
+        IluSiluAndMul,
+        IluSiluAndMulWithClamp,
+    )
+
+    if isinstance(act_fn, (SiluAndMulWithClamp, IluSiluAndMulWithClamp)):
+        if (
+            float(getattr(act_fn, "alpha", 1.0)) != 1.0
+            or float(getattr(act_fn, "beta", 0.0)) != 0.0
+        ):
+            return None
+        raw_limit = getattr(act_fn, "swiglu_limit", None)
+        if raw_limit is None:
+            return None
+        limit = float(raw_limit)
+        if not math.isfinite(limit) or limit < 0.0:
+            return None
+        return limit
+    if type(act_fn) in (SiluAndMul, IluSiluAndMul):
+        return -1.0
+    return None
+
+
+def _extract_w8a8_shared_params(
+    shared_layer: Any, hidden_size: int, intermediate_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(w13, s13, w2, s2, swiglu_limit)`` for fused TP1 shared dispatch."""
+    gate_up = getattr(shared_layer, "gate_up_proj", None)
+    down = getattr(shared_layer, "down_proj", None)
+    act_fn = getattr(shared_layer, "act_fn", None)
+    if gate_up is None or down is None or act_fn is None:
+        return None
+    if intermediate_size < 64 or intermediate_size % 64 != 0:
+        return None
+    limit = _extract_shared_swiglu_limit(act_fn)
+    if limit is None:
+        return None
+    up = _extract_w8a8_projection(gate_up, hidden_size, 2 * intermediate_size)
+    if up is None:
+        return None
+    dn = _extract_w8a8_projection(down, intermediate_size, hidden_size)
+    if dn is None:
+        return None
+    return up[0], up[1], dn[0], dn[1], limit
+
+
+def try_fused_router_gate_topk(
+    state: IxmmLLLayerState,
+    hidden: torch.Tensor,
+    gate_mod: Any,
+    router: Any,
+    input_ids: torch.Tensor | None,
+    ctx: Any,
+    *,
+    runner: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run ``ixmm.fused.router_gate_topk`` into preallocated runtime scratch."""
+    if not envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK:
+        return None
+    runtime = state.runtime
+    router_fn = getattr(runtime.ops, "router_gate_topk", None)
+    if (
+        router_fn is None
+        or runtime.router_workspace is None
+        or runtime.router_weights is None
+        or runtime.router_ids is None
+        or gate_mod is None
+        or router is None
+    ):
+        return None
+    if runner is not None and (
+        getattr(runner, "_fse_fuse_gate", False)
+        or getattr(
+            getattr(runner, "routed_experts", None), "custom_routing_function", None
+        )
+        is not None
+    ):
+        return None
+    if isinstance(router, GroupedTopKRouter):
+        if router.num_expert_group > 1 or router.topk_group > 1:
+            return None
+    elif not isinstance(router, (FusedTopKBiasRouter, FusedTopKRouter)):
+        return None
+    if (
+        getattr(router, "custom_routing_function", None) is not None
+        or getattr(router, "eplb_state", None) is not None
+        or getattr(router, "capture_fn", None) is not None
+        or getattr(router, "num_fused_shared_experts", 0) != 0
+        or getattr(router, "_hash_indices_table", None) is not None
+    ):
+        return None
+
+    router_scale = float(getattr(router, "routed_scaling_factor", 1.0))
+    if math.isnan(router_scale):
+        return None
+    output_scale = float(getattr(state.compute, "output_scale", 1.0))
+    if getattr(router, "apply_routed_scale_to_output", False) or (
+        output_scale != 1.0 and router_scale != 1.0
+    ):
+        return None
+
+    if (
+        hidden.ndim != 2
+        or hidden.dtype != torch.bfloat16
+        or not hidden.is_cuda
+        or not hidden.is_contiguous()
+    ):
+        return None
+    rows, k = int(hidden.shape[0]), int(hidden.shape[1])
+    global_experts = runtime.spec.local_experts * runtime.spec.ep_size
+    top_k = int(getattr(router, "top_k", 0))
+    if (
+        rows <= 0
+        or rows > runtime.router_max_tokens
+        or k != runtime.spec.hidden_size
+        or not (32 <= k <= _MAX_ROUTER_HIDDEN_SIZE)
+        or (k % 32) != 0
+        or not (1 <= global_experts <= _MAX_GLOBAL_EXPERTS)
+        or not (1 <= top_k <= _MAX_TOPK)
+        or top_k != runtime.spec.top_k
+        or top_k > global_experts
+    ):
+        return None
+
+    weight = getattr(gate_mod, "weight", None)
+    if (
+        weight is None
+        or getattr(gate_mod, "bias", None) is not None
+        or getattr(gate_mod, "tid2eid", None) is not None
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+        or weight.device != hidden.device
+        or not weight.is_contiguous()
+        or tuple(weight.shape) != (global_experts, k)
+    ):
+        return None
+    if (
+        runtime.router_workspace.device != hidden.device
+        or runtime.router_weights.device != hidden.device
+        or runtime.router_ids.device != hidden.device
+    ):
+        return None
+    cuda_arch = getattr(runtime.ops, "cuda_arch", None)
+    if cuda_arch is None:
+        cuda_arch = "ivcore11" if is_ivcore11() else ""
+    align = 64 if cuda_arch == "ivcore11" else 16
+    if (hidden.data_ptr() % align) != 0 or (weight.data_ptr() % align) != 0:
+        return None
+
+    scoring_func = getattr(router, "scoring_func", None)
+    if scoring_func not in _SUPPORTED_ROUTER_SCORING_FUNCS:
+        return None
+    bias = getattr(router, "e_score_correction_bias", None)
+    if bias is not None:
+        bias = bias.data
+        if (
+            bias.ndim != 1
+            or bias.dtype != torch.float32
+            or not bias.is_cuda
+            or bias.device != hidden.device
+            or not bias.is_contiguous()
+            or int(bias.shape[0]) != global_experts
+        ):
+            return None
+    bias_vl = getattr(router, "bias_vl", None)
+    sentinel_lo = int(getattr(router, "image_sentinel_lo", 0) or 0)
+    has_vl = bias_vl is not None and sentinel_lo > 0
+    if bias_vl is not None and not isinstance(router, FusedTopKBiasRouter):
+        return None
+    ids_in: torch.Tensor | None = None
+    if has_vl:
+        bias_vl = bias_vl.data
+        if (
+            input_ids is None
+            or input_ids.numel() != rows
+            or not input_ids.is_cuda
+            or input_ids.device != hidden.device
+            or input_ids.dtype not in (torch.int32, torch.int64)
+            or bias_vl.ndim != 1
+            or bias_vl.dtype != torch.float32
+            or not bias_vl.is_cuda
+            or bias_vl.device != hidden.device
+            or not bias_vl.is_contiguous()
+            or int(bias_vl.shape[0]) != global_experts
+        ):
+            return None
+        ids_flat = input_ids.reshape(-1)
+        ids_in = ids_flat if ids_flat.is_contiguous() else ids_flat.contiguous()
+    is_padding: torch.Tensor | None = None
+    raw_pad = getattr(ctx, "is_padding", None) if ctx is not None else None
+    if (
+        vllm_envs.VLLM_MOE_SKIP_PADDING
+        and raw_pad is not None
+        and (
+            not isinstance(router, GroupedTopKRouter)
+            or getattr(router, "skip_padding", False)
+        )
+    ):
+        if (
+            raw_pad.ndim != 1
+            or raw_pad.shape[0] < rows
+            or raw_pad.dtype not in (torch.bool, torch.uint8)
+            or not raw_pad.is_cuda
+            or raw_pad.device != hidden.device
+            or not raw_pad.is_contiguous()
+        ):
+            return None
+        is_padding = raw_pad[:rows]
+
+    topk_weights = runtime.router_weights[:rows]
+    topk_ids = runtime.router_ids[:rows]
+    router_fn(
+        hidden,
+        weight,
+        topk_weights,
+        topk_ids,
+        top_k,
+        bias=bias,
+        is_padding=is_padding,
+        bias_vl=bias_vl if has_vl else None,
+        input_tokens=ids_in,
+        workspace=runtime.router_workspace,
+        routed_scaling_factor=router_scale,
+        renormalize=bool(getattr(router, "renormalize", True)),
+        image_sentinel_lo=sentinel_lo if has_vl else 0,
+        scoring_func=scoring_func,
+    )
+    return topk_weights, topk_ids
 
 
 def run_routed_experts(
@@ -1034,6 +1787,10 @@ def run_routed_experts(
     state: IxmmLLLayerState,
     ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    *,
+    shared_x: torch.Tensor | None = None,
+    router_scale: float = 1.0,
+    shared_scale: float = 1.0,
 ) -> torch.Tensor:
     """Delegate FC1 + SwiGLU quant to W4A8 compute; run fused FC2 + combine."""
     act, act_scale = state.compute.run_ixmm_fc1_act_quant(
@@ -1045,17 +1802,23 @@ def run_routed_experts(
         act_out=buf.act,
         act_scale_out=buf.act_scale,
     )
+    extra: dict[str, Any] = {}
+    if shared_x is not None:
+        extra["shared_x"] = shared_x
+        extra["router_scale"] = float(router_scale)
+        extra["shared_scale"] = float(shared_scale)
     state.runtime.ops.combine(
         act,
         act_scale,
         state.weights.w2_weight,
         state.weights.w2_weight_scale,
-        buf.natural,
+        buf.hot,
         buf.routes,
         ids,
         topk_weights,
         buf.out,
         buf.combine,
+        **extra,
     )
     return buf.out
 
@@ -1123,9 +1886,103 @@ def forward(
         ids = torch.nn.functional.pad(ids, (0, 0, 0, padding), value=-1)
         weights = torch.nn.functional.pad(weights, (0, 0, 0, padding))
 
+    tp_world = int(tp_group.world_size)
+    # TP1 exact-bucket fused path (matches ixmm bench_dp_ep.py):
+    # dynamic_int8_quant -> fused_dispatch_send_shared_fc1 -> swiglu_quant
+    # -> fused_dispatch_recv_shared_fc2 -> V4 FC1 -> swiglu_quant
+    # -> combine_v1(hot_first, shared_x=shared_out).
+    if (
+        tp_chunk_sizes is None
+        and tp_world == 1
+        and padding == 0
+        and getattr(runtime, "has_fused_tp1_shared", False)
+        and isinstance(shared_input, torch.Tensor)
+        and shared_input.data_ptr() == hidden.data_ptr()
+        and shared_input.shape == hidden.shape
+        and shared_input.stride() == hidden.stride()
+    ):
+        shared_params = _extract_w8a8_shared_params(
+            shared_layer,
+            runtime.spec.hidden_size,
+            runtime.spec.intermediate_size,
+        )
+        if shared_params is not None:
+            buf = runtime.buffers[capacity]
+            if (
+                buf.quant_a is not None
+                and buf.shared_fc1 is not None
+                and buf.shared_act is not None
+                and buf.shared_scale is not None
+                and buf.shared_out is not None
+                and buf.shared_layout is not None
+            ):
+                w_s13, s_s13, w_s2, s_s2, shared_limit = shared_params
+                hidden_contig = (
+                    hidden if hidden.is_contiguous() else hidden.contiguous()
+                )
+                ixf_ops.dynamic_scaled_int8_quant(buf.quant_a, hidden_contig, buf.scale)
+                runtime.ops.fused_dispatch_send_fc1(
+                    buf.quant_a,
+                    buf.scale,
+                    ids,
+                    w_s13,
+                    s_s13,
+                    buf.shared_fc1,
+                    buf.dispatch,
+                    runtime.spec.local_experts,
+                )
+                runtime.ops.swiglu_quant(
+                    buf.shared_fc1,
+                    buf.shared_layout,
+                    buf.shared_act,
+                    buf.shared_scale,
+                    0,
+                    shared_limit,
+                )
+                runtime.ops.fused_dispatch_recv_fc2(
+                    buf.recv,
+                    buf.recv_scale,
+                    buf.natural,
+                    buf.routes,
+                    buf.shared_act,
+                    buf.shared_scale,
+                    w_s2,
+                    s_s2,
+                    buf.shared_out,
+                    buf.dispatch,
+                    runtime.spec.top_k,
+                    hot_first_group_layout=buf.hot,
+                )
+                return run_routed_experts(
+                    buf,
+                    state,
+                    ids,
+                    weights,
+                    shared_x=buf.shared_out,
+                    router_scale=routed_scale,
+                    shared_scale=1.0,
+                )
+
     buffers = runtime.dispatch_send(hidden, ids)
     shared = shared_layer(shared_input)
     runtime.dispatch_recv(buffers)
+
+    if (
+        tp_chunk_sizes is None
+        and tp_world == 1
+        and padding == 0
+        and getattr(runtime.ops, "combine_supports_shared_x", False)
+    ):
+        return run_routed_experts(
+            buffers,
+            state,
+            ids,
+            weights,
+            shared_x=shared.contiguous(),
+            router_scale=routed_scale,
+            shared_scale=1.0,
+        )
+
     routed = run_routed_experts(buffers, state, ids, weights)
 
     if (
@@ -1137,15 +1994,28 @@ def forward(
         # full token order with canonical-rank shared AllReduce + BF16 rounding.
         local_rows = int(tp_chunk_sizes[int(tp_group.rank_in_group)])
         shared_contig = shared.contiguous()
-        out = torch.empty_like(shared_contig)
+        tp_out = getattr(runtime, "tp_out", None)
+        out = (
+            tp_out[: shared_contig.shape[0]]
+            if tp_out is not None
+            and tp_out.shape[0] >= shared_contig.shape[0]
+            and tp_out.dtype == shared_contig.dtype
+            else torch.empty_like(shared_contig)
+        )
+        join_kwargs: dict[str, Any] = {
+            "router_scale": float(routed_scale),
+            "shared_scale": 1.0,
+        }
+        tp_team = getattr(runtime, "tp_team", None)
+        if tp_team is not None:
+            join_kwargs["team"] = tp_team
         runtime.ops.tp_join(
             routed[:local_rows].contiguous(),
             shared_contig,
             [int(n) for n in tp_chunk_sizes],
             out,
             runtime.tp_workspace,
-            router_scale=float(routed_scale),
-            shared_scale=1.0,
+            **join_kwargs,
         )
         return out
 
@@ -1155,14 +2025,14 @@ def forward(
         if routed_scale != 1.0:
             routed_shard.mul_(routed_scale)
         routed_full = _all_gather_tp_shards(routed_shard, tp_chunk_sizes, tp_group)
-        if int(tp_group.world_size) > 1:
+        if tp_world > 1:
             shared = tp_group.all_reduce(shared)
         return shared + routed_full[: shared.shape[0]]
 
     routed_local = routed[: shared.shape[0]]
     if routed_scale != 1.0:
         routed_local.mul_(routed_scale)
-    if int(tp_group.world_size) > 1:
+    if tp_world > 1:
         shared = tp_group.all_reduce(shared)
     return shared + routed_local
 
@@ -1171,6 +2041,7 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     state = get_layer_state(owner.experts.routed_experts)
     if (
         state is None
+        or getattr(owner.experts, "shared_experts", None) is None
         or hidden.dtype != torch.bfloat16
         or not torch.cuda.is_current_stream_capturing()
         or not owner._is_all_ranks_decode_only()
@@ -1191,15 +2062,17 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
 
 def prepare_model_decode(model, ep_group, tp_group):
     """Agree the target layer list before any rank enters per-layer collectives."""
-    from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41MoE
+    from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
     for name, owner in model.named_modules():
-        if not isinstance(owner, IluDeepseekV41MoE):
+        if not isinstance(owner, IluFusedMoEEP):
             continue
-        runner = owner.experts
+        runner = getattr(owner, "experts", None)
         routed = getattr(runner, "routed_experts", None)
         if not getattr(routed, _CAPACITIES_ATTR, ()):
+            continue
+        if getattr(runner, "shared_experts", None) is None:
             continue
         if runner.moe_config.in_dtype != torch.bfloat16:
             continue

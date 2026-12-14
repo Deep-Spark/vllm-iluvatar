@@ -26,6 +26,11 @@ from .ilu_ixmm_w4a8 import (
     _prepare_ixmm_nn_weights,
     _run_ixmm_fc1_act_quant,
     _w4a8_nn_grouped_support_error,
+    eager_v4_fc1,
+    get_v4_weight_scale,
+    is_v4_weight,
+    v4_fc1,
+    v4_to_nn,
 )
 
 # SwiGLU-OAI, in the two layouts a checkpoint can declare. The activation op is
@@ -225,10 +230,13 @@ class IxInferW4A8Backend(MoEComputeBackend):
         dense=None,
         output=None,
     ):
+        weight = getattr(weights, prefix + "_weight")
+        if prefix == "w13" and is_v4_weight(weight):
+            weight = v4_to_nn(weight)
         args = dict(
             input=x,
             i_scales=scale,
-            weight=getattr(weights, prefix + "_weight"),
+            weight=weight,
             w_scales=getattr(weights, prefix + "_weight_scale"),
             output_dtype=dtype,
             tokens_per_experts=counts,
@@ -342,6 +350,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
             rows = topk_ids.numel()
         elif host_counts.sum() == 0:
             return self.empty_standard_output(x, output, residual)
+        use_v4_w13 = output_dtype == torch.bfloat16 and is_v4_weight(weights.w13_weight)
         if quantized_input is None:
             padding = self.config.w13_k - x.shape[-1]
             padding_args = {"output_padding": padding} if padding else {}
@@ -351,7 +360,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 dst_tokens=rows,
                 topk=topk_ids.shape[-1],
                 src_to_dst=inverse,
-                output_format=int(gemv),
+                output_format=0 if use_v4_w13 else int(gemv),
                 check_valid=decode,
                 **padding_args,
             )
@@ -361,16 +370,19 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 source, packed_scale_offset, inverse, rows, topk_ids.shape[-1]
             )
         selected_counts = counts if decode else host_counts
-        intermediate = self.gemm(
-            weights,
-            q,
-            scale,
-            "w13",
-            selected_counts,
-            output_dtype,
-            decode=decode,
-            dense=dense,
-        )
+        if use_v4_w13 and q.ndim == 2 and q.is_contiguous() and q.shape[0] == rows:
+            intermediate = eager_v4_fc1(weights, q, scale, counts, output_dtype)
+        else:
+            intermediate = self.gemm(
+                weights,
+                q,
+                scale,
+                "w13",
+                selected_counts,
+                output_dtype,
+                decode=decode,
+                dense=dense,
+            )
         del q, scale
         workspace.release("input", "input_scale")
         q, scale = self._activation_quant(intermediate, order, decode, workspace)
@@ -417,16 +429,44 @@ class IxInferW4A8Backend(MoEComputeBackend):
             x, scale = ops.scaled_int8_quant(x)
         elif scale is None:
             raise ValueError("INT8 dispatched activations require scales")
-        q, scale, dense = ops.moe_group_gemv_reformat_input_fused_dense(
-            input=x,
-            input_scales=scale.reshape(-1).contiguous(),
-            expert_num_tokens=counts,
-            max_num_tokens_per_expert=capacity,
-        )
-        intermediate = self.gemm(
-            weights, q, scale, "w13", counts, output.dtype, decode=True, dense=dense
-        )
-        del q, scale
+        if output.dtype == torch.bfloat16 and is_v4_weight(weights.w13_weight):
+            starts = torch.arange(
+                0, x.shape[0], capacity, device=x.device, dtype=torch.int32
+            )
+            layout = torch.stack((starts, starts + counts), dim=1)
+            dense = ops.moe_make_padded_dense_tokens_per_experts(counts, capacity)
+            w_scale = get_v4_weight_scale(weights.w13_weight)
+            intermediate = torch.empty(
+                (x.shape[0], int(w_scale.shape[-1])),
+                device=x.device,
+                dtype=output.dtype,
+            )
+            v4_fc1(
+                x.contiguous(),
+                weights.w13_weight,
+                scale.reshape(-1).contiguous(),
+                w_scale,
+                layout,
+                intermediate,
+            )
+        else:
+            q, scale, dense = ops.moe_group_gemv_reformat_input_fused_dense(
+                input=x,
+                input_scales=scale.reshape(-1).contiguous(),
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+            )
+            intermediate = self.gemm(
+                weights,
+                q,
+                scale,
+                "w13",
+                counts,
+                output.dtype,
+                decode=True,
+                dense=dense,
+            )
+            del q, scale
         workspace.release("input", "input_scale")
         if self.config.w2_k != self.intermediate:
             # Grouped GEMV reorders INT8 columns during quantization. Pad the

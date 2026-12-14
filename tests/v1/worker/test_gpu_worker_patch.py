@@ -616,3 +616,118 @@ def test_configure_eager_pp_exchange_negotiation(
     assert (worker._pp_recv_schema is not None) is expected_active
     assert worker._pp_defer_send_wait is expected_defer
     assert worker.model_runner.intermediate_tensors.tensors["h"].shape[0] == 16
+
+
+@pytest.mark.parametrize("base_fails", [False, True])
+def test_shutdown_releases_health_resources(monkeypatch, base_fails):
+    class Runner:
+        pass
+
+    worker = _make_worker(Runner())
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+    worker._hbm_ecc_monitor.free = lambda: worker.base_calls.append("monitor")
+    worker._onchip_checker.free = lambda: worker.base_calls.append("checker")
+    if base_fails:
+        worker.base_shutdown_error = RuntimeError("base failed")
+        with pytest.raises(RuntimeError, match="base failed"):
+            worker.shutdown()
+    else:
+        worker.shutdown()
+        worker.shutdown()
+    assert worker.base_calls == ["monitor", "checker", "shutdown"] + (
+        [] if base_fails else ["shutdown"]
+    )
+
+
+def test_shutdown_before_warmup_does_not_create_monitors(monkeypatch):
+    class Runner:
+        pass
+
+    worker = _make_worker(Runner())
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+    del worker._onchip_checker, worker._hbm_ecc_monitor
+    worker.shutdown()
+    assert not hasattr(worker, "_onchip_checker")
+    assert not hasattr(worker, "_hbm_ecc_monitor")
+
+
+def test_health_cleanup_failure_does_not_skip_worker_shutdown(monkeypatch, caplog):
+    class Runner:
+        pass
+
+    def fail():
+        raise RuntimeError("monitor cleanup failed")
+
+    worker = _make_worker(Runner())
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+    worker._hbm_ecc_monitor.free = fail
+    worker._onchip_checker.free = lambda: worker.base_calls.append("checker")
+    worker.shutdown()
+    assert worker.base_calls == ["checker", "shutdown"]
+    assert "monitor cleanup failed" in caplog.text
+    assert worker._hbm_ecc_monitor.free is fail
+
+
+def test_warmup_error_preserved_and_cleanup_retried(monkeypatch):
+    attention = ModuleType("vllm_iluvatar.models.glm_moe_dsa.attention")
+    attention.IluGlmMoeDsaSparseMLA = type("GlmLayer", (), {})
+    monkeypatch.setitem(sys.modules, attention.__name__, attention)
+
+    class Runner:
+        model = SimpleNamespace(modules=lambda: [])
+
+    worker = _make_worker(Runner())
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+
+    def failed_start(**kwargs):
+        raise RuntimeError("monitor startup failed")
+
+    def release():
+        worker.base_calls.append("monitor")
+        if len(worker.base_calls) == 1:
+            raise RuntimeError("first release failed")
+
+    worker._hbm_ecc_monitor.start = failed_start
+    worker._hbm_ecc_monitor.free = release
+    worker._onchip_checker.free = lambda: worker.base_calls.append("checker")
+    with pytest.raises(RuntimeError, match="monitor startup failed"):
+        worker.compile_or_warm_up_model()
+    worker.shutdown()
+    assert worker.base_calls == ["monitor", "checker", "monitor", "shutdown"]
+
+
+def test_shutdown_stops_ecc_threads(monkeypatch):
+    from vllm_iluvatar.ilu_util.hbm_ecc_monitor import EccCounts, HbmEccMonitor
+
+    class Runner:
+        pass
+
+    envs = ModuleType("vllm.envs")
+    envs.VLLM_ILU_HBM_ECC_CHECK = True
+    envs.VLLM_ILU_HBM_ECC_POLL_INTERVAL_MS = 20
+    envs.VLLM_ILU_HBM_ECC_HEARTBEAT_TIMEOUT_MS = 5000
+    envs.VLLM_ILU_HBM_ECC_MAX_QUERY_FAILURES = 3
+    envs.VLLM_ILU_HBM_ECC_KMSG = False
+    envs.VLLM_ILU_HBM_ECC_KILL_PROCESS_GROUP = False
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    worker = _make_worker(Runner())
+    monkeypatch.setattr(worker, "_try_replace_model_runner_class", lambda: Runner)
+    backend = SimpleNamespace(
+        pci_bdf="",
+        uuid="",
+        initialize=lambda device: None,
+        query=lambda: EccCounts(0, 0),
+        shutdown=lambda: worker.base_calls.append("backend shutdown"),
+    )
+    monitor = HbmEccMonitor(backend_factory=lambda: backend)
+    worker._hbm_ecc_monitor = monitor
+    try:
+        monitor.start(physical_gpu=0)
+        threads = (monitor._poll_thread, monitor._watchdog_thread)
+        assert all(thread.is_alive() for thread in threads)
+        worker.shutdown()
+        assert not any(thread.is_alive() for thread in threads)
+        assert worker.base_calls == ["backend shutdown", "shutdown"]
+    finally:
+        monitor.free()

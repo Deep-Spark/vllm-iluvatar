@@ -367,3 +367,31 @@ def test_linear_fp8_gemm_min_m_env_reader(monkeypatch):
     assert reader() == 8
     monkeypatch.setenv(name, "0")
     assert reader() == 1
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "VLLM_ILU_MIX_QUANTIZATION_TYPE",
+        "VLLM_MIX_QUANTIZATION_TYPE",
+        "VLLM_ILU_DS4_MQA_QUANT_TYPE",
+        "VLLM_ILU_NIXL_HOST_DTYPE",
+        "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER",
+        "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER",
+    ],
+)
+def test_removed_envs_are_unknown(monkeypatch, name):
+    from vllm_iluvatar import envs
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    envs.apply()
+    assert name not in vllm_envs.environment_variables
+    assert not hasattr(envs, name)
+    for key in list(os.environ):
+        if key.startswith("VLLM_"):
+            monkeypatch.delenv(key)
+    IluPlatform.validate_environ(hard_fail=True)
+    monkeypatch.setenv(name, "1")
+    IluPlatform.validate_environ(hard_fail=False)
+    with pytest.raises(ValueError, match=name):
+        IluPlatform.validate_environ(hard_fail=True)

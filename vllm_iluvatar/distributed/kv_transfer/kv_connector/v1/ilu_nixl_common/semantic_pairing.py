@@ -907,40 +907,6 @@ def select_pp_regions_and_pairings(
     )
 
 
-def select_pp_regions(
-    *,
-    local_pp_split: str,
-    local_pp_rank: int,
-    local_layer_region_ids: dict[str, list[int]],
-    local_region_ids_by_group: list[list[int]] | list[np.ndarray],
-    remote_pp_split: str,
-    remote_pp_rank: int,
-    remote_layer_region_ids: dict[str, list[int]],
-    remote_region_ids_by_group: list[list[int]] | list[np.ndarray],
-    is_hma_required: bool = False,
-    local_transfer_regions: list[SemanticTransferRegion] | None = None,
-    remote_transfer_regions: list[SemanticTransferRegion] | None = None,
-    include_final_stage_extra_layers: bool = False,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[int], list[int]]:
-    local_groups, remote_groups, sel_local, sel_remote, _, _ = (
-        select_pp_regions_and_pairings(
-            local_pp_split=local_pp_split,
-            local_pp_rank=local_pp_rank,
-            local_layer_region_ids=local_layer_region_ids,
-            local_region_ids_by_group=local_region_ids_by_group,
-            remote_pp_split=remote_pp_split,
-            remote_pp_rank=remote_pp_rank,
-            remote_layer_region_ids=remote_layer_region_ids,
-            remote_region_ids_by_group=remote_region_ids_by_group,
-            is_hma_required=is_hma_required,
-            local_transfer_regions=local_transfer_regions,
-            remote_transfer_regions=remote_transfer_regions,
-            include_final_stage_extra_layers=include_final_stage_extra_layers,
-        )
-    )
-    return local_groups, remote_groups, sel_local, sel_remote
-
-
 def _divisible_span_ratio(larger: int, smaller: int) -> int | None:
     """How many ``smaller`` spans fit in ``larger``. ``None`` when not integral."""
     if larger <= 0 or smaller <= 0:

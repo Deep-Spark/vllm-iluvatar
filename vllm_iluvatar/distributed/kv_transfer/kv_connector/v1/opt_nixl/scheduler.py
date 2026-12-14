@@ -692,16 +692,6 @@ class NixlConnectorScheduler:
             if params.get("do_remote_decode"):
                 params["do_remote_decode"] = False
 
-    def update_prefill_req_chunk(
-        self,
-        meta: NixlConnectorMetadata,
-        request_id: ReqId,
-        num_scheduled_tokens: int,
-        num_computed_tokens: int,
-        new_block_ids: tuple[list[int], ...],
-    ):
-        pass
-
     def update_prefill_req(
         self,
         meta: NixlConnectorMetadata,

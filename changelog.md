@@ -37,6 +37,11 @@
 
 ### Removed
 
+- 移除已弃用且不再参与推理的环境变量 `VLLM_ILU_MIX_QUANTIZATION_TYPE`
+  （含旧名 `VLLM_MIX_QUANTIZATION_TYPE`）、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
+  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER` 和
+  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。请从启动脚本和部署配置中删除这些变量，
+  无需替代配置。继续设置会触发未知环境变量告警，开启严格环境校验时会导致启动失败。
 - 移除 `third_party/ixformer`、`third_party/vllm` 两个 submodule、`.gitmodules` 及仅用于驱动 submodule 构建的 `scripts/build_third_party.sh`;ixformer / vllm 的锁定 commit 改由根目录 `Dockerfile` 的构建参数(`IXFORMER_COMMIT` / `VLLM_COMMIT`)管理。
 
 ### Changed
@@ -71,10 +76,6 @@
 - 注册 Mooncake/KV-event 变量：`VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS`、
   `..._ENDPOINT`、`..._TOPIC`、`VLLM_ILU_KV_POOL_METRICS_URL`、
   `VLLM_ILU_KV_OFFLOAD_SHARED`。
-- 保留已无消费者的 deprecated 注册（避免 `validate_environ` 告警）：
-  `VLLM_ILU_MIX_QUANTIZATION_TYPE`、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
-  `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER`、
-  `VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER`。
 - 量化模块按职责重新组织:`configs/`(checkpoint 配置)、`backends/`(执行
   实现)、`ilu_runtime/`(runtime 配置驱动的加载期量化)、`conversions/`(格式转换)、`common/`。顶层
   `ilu_*.py` 不再逐个自动发现,改由 `_registration.py` 按依赖顺序显式导入。

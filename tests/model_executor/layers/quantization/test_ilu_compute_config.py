@@ -239,7 +239,7 @@ def test_runtime_compute_conflict(monkeypatch, source, options):
 
 
 @pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
-@pytest.mark.parametrize("source", ["native BF16/FP16", "block-FP8", "MXFP8", "NVFP4"])
+@pytest.mark.parametrize("source", ["native BF16/FP16", "NVFP4"])
 def test_quant_method_rejects_other_sources(monkeypatch, method, source):
     from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
         MoEComputeBindingMixin,
@@ -252,13 +252,55 @@ def test_quant_method_rejects_other_sources(monkeypatch, method, source):
             additional_config={"ilu_compute": {"moe": {"quant_method": method}}}
         ),
     )
-    with pytest.raises(ValueError, match="requires MXFP4 weights"):
+    with pytest.raises(ValueError, match="is not supported"):
         if source == "native BF16/FP16":
             ilu_compute.native_moe_compute()
         else:
             MoEComputeBindingMixin._select_compute(
                 SimpleNamespace(selection=None, compute_source=source)
             )
+
+
+@pytest.mark.parametrize("source", ["block-FP8", "MXFP8"])
+@pytest.mark.parametrize(
+    "device_arch,mode,method,allowed",
+    [
+        ("ivcore30", "ixmm_w4a8_nn", "humming", True),
+        ("ivcore30", "ixmm_w4a8_nn", "mse", True),
+        ("ivcore30", "ixmm_w4a8_nn", "mse_rescaled", False),
+        ("ivcore30", "auto", "mse", False),
+        ("ivcore11", "auto", "humming", True),
+        ("ivcore11", "auto", "mse", True),
+        ("ivcore11", "ixinfer_w4a8_tn_v2", "mse", True),
+        ("ivcore11", "ixinfer_w4a8_nn_v1", "mse", True),
+        ("ivcore11", "ixmm_w4a8_nn", "mse", True),
+        ("ivcore11", "auto", "mse_rescaled", False),
+    ],
+)
+def test_block_fp8_and_mxfp8_quant_method_matrix(
+    monkeypatch, source, device_arch, mode, method, allowed
+):
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
+    monkeypatch.setattr(
+        ilu_compute,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            additional_config={
+                "ilu_compute": {"moe": {"mode": mode, "quant_method": method}}
+            }
+        ),
+    )
+    holder = SimpleNamespace(selection=None, compute_source=source)
+    if allowed:
+        MoEComputeBindingMixin._select_compute(holder)
+        assert holder.quant_method == method
+    else:
+        with pytest.raises(ValueError, match="quant_method"):
+            MoEComputeBindingMixin._select_compute(holder)
 
 
 @pytest.mark.parametrize(

@@ -931,10 +931,11 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 显式 FP8 执行与 INT8 target 冲突时拒绝。旧 compressed-tensors checkpoint
 继续使用其已有入口。所有权重转换发生在加载阶段，不进入 forward/Graph replay。
 
-## MXFP4 专家权重的在线 W4A8 量化
+## MXFP4 / block-FP8 / MXFP8 专家权重的在线 W4A8 量化
 
-将 MXFP4 checkpoint 转为 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 时，
-可通过 `ilu_compute.moe.quant_method` 选择逐通道量化方法。
+本节适用于 ivcore11（BI150）与 ivcore30（TG-V300）：当 MXFP4、block-FP8 或
+MXFP8 checkpoint 在线转换为 W4A8 专家计算格式时，可通过 `ilu_compute.moe.quant_method`
+选择逐通道量化方法。
 此处使用 `ilu_compute`，与本文前面仅支持 ivcore30 的 `ilu_quant` 配置入口不同：
 
 | 方法 | 加载时的行为 |
@@ -947,15 +948,22 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 例如：
 
 ```bash
+# ivcore30: 原始 block-FP8 / MXFP8 专家权重在线 MSE 量化为 ixmm_w4a8_nn
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn","quant_method":"mse"}}}'
+
+# ivcore11: 原始 MXFP4 专家权重在线 MSE + rescale 量化为 ixinfer_w4a8_nn_v2
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
 ```
 
-同一个方法用于 FC1 的 gate/up 和 FC2 的 down 权重。`mse_rescaled` 同时影响
-量化码和保存的 scale，并非仅放大输出。转换只在权重加载时执行，不进入 forward / Graph replay。
-非 `legacy` 方法要求 ixformer 的 `mxfp4_to_w4a8` 支持 `quant_method` 参数；
-Loader 在分配权重前检查接口，不支持时明确报错。这些方法仅适用于 MXFP4 转
-`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn`；其他权重格式和计算后端不支持这些方法。
-FP8 或 NVFP4 专家配置会在 Config 分发入口拒绝非 `legacy` 方法，
+同一个方法用于 FC1 的 gate/up 和 FC2 的 down 权重。转换只在权重加载时执行，不进入 forward / Graph replay。
+支持矩阵按 `(源格式, 目标计算格式)` 校验：
+
+- `MXFP4` 转 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 支持 `legacy`、`humming`、`mse`、`mse_rescaled`（`mse_rescaled` 同时影响量化码和保存的 scale，并非仅放大输出）；
+- `block-FP8` 与 `MXFP8` 转 `ixmm_w4a8_nn`、`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixinfer_w4a8_nn_v1` 支持 `legacy`、`humming`、`mse`（不开放专用于 MXFP4 的 `mse_rescaled`）。
+
+非 `legacy` 方法要求对应 ixformer 算子（`mxfp4_to_w4a8` 或 `fp8_block_to_w4a8`）支持 `quant_method` 参数及对应目标格式；
+Loader 在分配权重前检查接口，不支持时明确报错。不支持的源格式或目标格式（如原生 block-FP8 `VLLM_ILU_FP8_MOE_NATIVE`、
+FP4FP8、per-tensor FP8、NVFP4 或原生 BF16/FP16）会在分发或计算绑定阶段明确拒绝非 `legacy` 方法，
 不会静默退回默认量化。checkpoint 明确排除的层仍保留原有处理方式。
 
 TP 切片发生在量化转换之前。`w1`/`w3`（gate/up）沿 N 切分，各 rank 保有完整 K；

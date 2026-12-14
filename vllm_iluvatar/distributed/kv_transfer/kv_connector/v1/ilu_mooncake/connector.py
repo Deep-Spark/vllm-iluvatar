@@ -465,20 +465,34 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         assert self.connector_worker is not None
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        # Dummy-batch / idle DP polls call this without bind_connector_metadata.
+        # Worker holds recv completions until metadata is bound so they stay
+        # paired with invalid_block_ids under async batch_queue overlap.
+        metadata: MooncakeStoreConnectorMetadata | None = None
+        if self.has_connector_metadata():
+            metadata = self._get_connector_metadata()
+            assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_finished(finished_req_ids, metadata)
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, MooncakeStoreConnectorMetadata)
+        # Dummy-batch / idle DP polls call this without bind_connector_metadata.
+        # Worker holds recv completions until metadata is bound so they stay
+        # paired with invalid_block_ids under async batch_queue overlap.
+        metadata: MooncakeStoreConnectorMetadata | None = None
+        if self.has_connector_metadata():
+            metadata = self._get_connector_metadata()
+            assert isinstance(metadata, MooncakeStoreConnectorMetadata)
         return self.connector_worker.get_transfer_results(finished_req_ids, metadata)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None
+        # Match idle get_transfer_results: keep load-error blocks with
+        # finished_recving until connector metadata is bound.
+        if not self.has_connector_metadata():
+            return set()
         return self.connector_worker.get_block_ids_with_load_errors()
 
     def get_kv_connector_kv_cache_events(

@@ -202,6 +202,16 @@ class IluMooncakeStoreConfig:
          ``MOONCAKE_METADATA_SERVER``, ``MOONCAKE_PROTOCOL``,
          ``MOONCAKE_DEVICE_NAME``, ``MOONCAKE_GLOBAL_SEGMENT_SIZE``,
          ``MOONCAKE_LOCAL_BUFFER_SIZE``, ``MOONCAKE_PREFER_ALLOC_IN_SAME_NODE``).
+
+    Additionally, when ``protocol == "rdma"``, each worker rank may override
+    ``device_name`` via ``VLLM_ILU_MOONCAKE_DEVICE_MAPPING`` (keyed by
+    process-local 0-based logical CUDA device index after
+    ``CUDA_VISIBLE_DEVICES`` remapping). This override is explicit opt-in and
+    does not fall back to ``VLLM_ILU_NIXL_DEVICE_MAPPING``; only enable it when
+    all mapped HCAs can reach each other over the RDMA fabric (not
+    rail-isolated subnets). Note that setting ``MC_MS_AUTO_DISC=1`` keeps
+    Mooncake TransferEngine in auto-discovery mode and ignores manual
+    ``device_name``.
     """
 
     metadata_server: str = DEFAULT_METADATA_SERVER

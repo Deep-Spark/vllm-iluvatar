@@ -12,6 +12,8 @@ from threading import Lock
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 from vllm.logger import init_logger
 
+from ..ilu_nixl_common.device_mapping import resolve_rank_nixl_devices
+
 logger = init_logger(__name__)
 
 _background_progress: ContextVar[bool | None] = ContextVar(
@@ -98,28 +100,42 @@ def _scoped_config(factory):
 def _scoped_agent(factory):
     @wraps(factory)
     def create(agent_name, config):
+        in_scope = _background_progress.get() is not None
         wake = _writer_wake.get()
-        if (
-            wake is None
-            or getattr(config, "backends", None) != ["UCX"]
-            or config.enable_listen
-            or not hasattr(os, "eventfd")
-        ):
+        if not in_scope and wake is None:
+            return factory(agent_name, config)
+
+        backends = getattr(config, "backends", None)
+        has_ucx = backends is not None and "UCX" in backends
+        device_list = resolve_rank_nixl_devices() if (in_scope and has_ucx) else None
+        use_wake = (
+            wake is not None
+            and backends == ["UCX"]
+            and not getattr(config, "enable_listen", False)
+            and hasattr(os, "eventfd")
+        )
+        if not use_wake and device_list is None:
             return factory(agent_name, config)
 
         deferred_config = copy(config)
-        deferred_config.backends = []
+        deferred_config.backends = [b for b in backends if b != "UCX"]
         agent = factory(agent_name, deferred_config)
-        options = {"num_threads": str(config.num_threads)} if config.num_threads else {}
+        num_threads = getattr(config, "num_threads", 0)
+        options = {"num_threads": str(num_threads)} if num_threads else {}
+        if device_list is not None:
+            options["device_list"] = device_list
         if "UCX" not in agent.get_plugin_list():
             logger.warning("Skipping backend registration because UCX is unavailable")
             return agent
-        if "notification_event_fd" in agent.get_plugin_params("UCX"):
+        wake_opened = False
+        if use_wake and "notification_event_fd" in agent.get_plugin_params("UCX"):
             options.update(wake.open())
+            wake_opened = True
         try:
             agent.create_backend("UCX", options)
         except BaseException:
-            wake.close()
+            if wake_opened:
+                wake.close()
             raise
         return agent
 

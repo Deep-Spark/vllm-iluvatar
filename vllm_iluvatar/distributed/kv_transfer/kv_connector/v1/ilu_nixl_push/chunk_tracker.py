@@ -832,6 +832,9 @@ class ChunkTrackerMixin:
                 self._chunk_meta.pop(plan_key, None)
                 if hasattr(self, "_chunk_armed_at"):
                     self._chunk_armed_at.pop(plan_key, None)
+            for chunk_id in list(getattr(self, "_chunk_registrations", ())):
+                if self._request_ids_match(chunk_id, rid):
+                    self._chunk_registrations.pop(chunk_id, None)
         if hasattr(self, "_tail_chunk_ready_at"):
             self._tail_chunk_ready_at.pop(rid, None)
         self._chunk_deferred = [

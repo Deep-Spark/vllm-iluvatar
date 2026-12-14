@@ -1036,3 +1036,236 @@ def test_cancelled_handshake_future_does_not_raise_in_abort_or_cancel_callbacks(
     assert fut_cancel.cancel() is True
     assert w._deferred_abort_err_inbox.empty()
     assert w._deferred_cancel_ack_inbox.empty()
+
+
+@pytest.mark.parametrize("pre_committed_plan", [False, True])
+def test_chunked_push_armed_before_write_d_cancel_releases_p_immediately(
+    pre_committed_plan: bool,
+):
+    """D cancel_active_recv while chunk is armed (not yet in _sending_transfers) frees P immediately."""
+    w = _make_p_worker()
+    sent_cancels: list[tuple[str, str, int]] = []
+    w._emit_cancel_ack_notif = lambda r, e, k: sent_cancels.append((r, e, k))
+    w._ordered_local_layers = lambda: ["layer0"]
+    w._pp_local_layer_range = lambda: (0, 1)
+    w._host_staging_producer = False
+
+    p_req_id = "cmpl-armcancel-1111aaaa"
+    d_req_id = "cmpl-armcancel-2222bbbb"
+    if pre_committed_plan:
+        # PUSH_REG arrived first so arming chunk 0 promotes straight into _chunk_plans + _chunk_registrations.
+        reg = _sample_push_reg(d_req_id)
+        w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg))
+
+    cm = ChunkPushReqMeta(
+        local_block_ids=((1, 2),),
+        decode_engine_id="eng-d0",
+        prefill_tokens=128,
+        block_offsets=(0,),
+        chunk_index=0,
+        is_last_chunk=True,
+    )
+    w._arm_one_chunk_request(p_req_id, cm)
+    if pre_committed_plan:
+        assert (p_req_id, 0) in w._chunk_plans
+        assert p_req_id in w._chunk_registrations
+    else:
+        assert (p_req_id, 0) in w._chunk_pending
+    assert p_req_id in w._chunk_open
+    assert not w._sending_transfers
+
+    cancel_reg = _sample_push_reg(d_req_id, notify_release_only=True)
+    cancel_reg["cancel_active_recv"] = True
+    w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel_reg))
+
+    assert sent_cancels == [(d_req_id, "eng-d0", 0), (d_req_id, "eng-d0", 1)]
+    assert not w._chunk_pending
+    assert not w._chunk_plans
+    assert not w._chunk_registrations
+    assert not w._chunk_open
+
+    # Scheduler finishes P request later and registers send lease -> must release immediately.
+    w._reqs_to_send[p_req_id] = 1e9
+    res = w.get_transfer_results()
+    assert res.finished_sending == {p_req_id}
+    assert w.xfer_stats.expired_count == 0
+
+
+def test_inflight_chunk_cancel_clears_registrations_and_bypasses_open_suppression(
+    monkeypatch,
+):
+    """Clearing aborted chunk state drops _chunk_registrations and lets Step 5 emit CANCEL ACK."""
+    w = _make_p_worker()
+    w._explicit_ucx_progress = False
+    w._cuda_device_id = 0
+    w._ordered_local_layers = lambda: ["layer0"]
+    w._pp_local_layer_range = lambda: (0, 1)
+    w._host_staging_producer = False
+    w._stock_pop_done_transfers_supports_kind = False
+    monkeypatch.setattr(push_worker, "current_platform", Mock())
+
+    sent_cancels: list[tuple[str, str, int]] = []
+    w._emit_cancel_ack_notif = lambda r, e, k: sent_cancels.append((r, e, k))
+
+    class _DoneWrapper:
+        def get_new_notifs(self):
+            return {}
+
+        def check_xfer_state(self, handle):
+            return "DONE"
+
+        def get_xfer_telemetry(self, handle):
+            return SimpleNamespace(xferDuration=10, totalBytes=64)
+
+        def release_xfer_handle(self, handle):
+            return None
+
+    w.nixl_wrapper = _DoneWrapper()
+    w.xfer_stats.record_transfer = lambda *args, **kwargs: None
+    w._drain_single_owner_inboxes = lambda: None
+    # Simulate Step 4b NOT running before Step 5 (main thread armed chunk 1 between Step 4b and Step 5).
+    w._activate_pending_chunks = lambda: None
+    w._drain_chunk_inbox = lambda: None
+    w._progress_remote_sessions = lambda now: None
+    w._has_draining_or_stuck_sessions = lambda: False
+
+    p_req_id = "cmpl-raceproc-1111aaaa"
+    d_req_id = "cmpl-raceproc-2222bbbb"
+    w._reqs_to_send[p_req_id] = 1e9
+    w._sending_transfers[p_req_id] = [501]
+    w._inflight_send_targets[p_req_id] = ("eng-d0", d_req_id, [0, 1])
+    w._chunk_registrations[p_req_id] = _sample_push_reg(d_req_id)
+
+    cancel_reg = _sample_push_reg(d_req_id, notify_release_only=True)
+    cancel_reg["cancel_active_recv"] = True
+    w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel_reg))
+
+    # _clear_aborted_chunk_pending_state must evict cached _chunk_registrations immediately.
+    assert p_req_id in w._cancel_ack_inflight_sends
+    assert p_req_id not in w._chunk_registrations
+
+    # Main thread concurrently arms chunk 1 before h0 drains: must NOT commit into _chunk_plans,
+    # and re-opening _chunk_open must NOT suppress h0 completion in _pop_done_transfers.
+    cm1 = ChunkPushReqMeta(
+        local_block_ids=((3, 4),),
+        decode_engine_id="eng-d0",
+        prefill_tokens=256,
+        block_offsets=(2,),
+        chunk_index=1,
+        is_last_chunk=True,
+    )
+    w._arm_one_chunk_request(p_req_id, cm1)
+    assert (p_req_id, 1) not in w._chunk_plans
+    assert (p_req_id, 1) in w._chunk_pending
+    assert p_req_id in w._chunk_open
+
+    thread = threading.Thread(target=w._push_writer_loop, daemon=True)
+    thread.start()
+    try:
+        w._push_writer_wake.set()
+        waiter = threading.Event()
+        for _ in range(200):
+            if (
+                sent_cancels
+                and p_req_id not in w._cancel_ack_inflight_sends
+                and not w._writer_done_sending.empty()
+            ):
+                break
+            waiter.wait(0.01)
+        assert sent_cancels == [(d_req_id, "eng-d0", 0), (d_req_id, "eng-d0", 1)]
+        assert p_req_id not in w._cancel_ack_inflight_sends
+        assert not w._chunk_open
+        assert not w._chunk_pending
+        res = w.get_transfer_results()
+        assert res.finished_sending == {p_req_id}
+    finally:
+        w._push_writer_stop.set()
+        w._push_writer_wake.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    # Also verify _aborted_inflight_sends bypasses premature_done suppression in _pop_done_transfers.
+    w2 = _make_p_worker()
+    w2._stock_pop_done_transfers_supports_kind = False
+    w2.nixl_wrapper = _DoneWrapper()
+    w2.xfer_stats.record_transfer = lambda *args, **kwargs: None
+    abort_rid = "cmpl-abortopen-3333cccc"
+    w2._sending_transfers[abort_rid] = [601]
+    w2._chunk_open.add(abort_rid)
+    w2._aborted_inflight_sends.add(abort_rid)
+    done_ids, failed_ids = w2._pop_done_transfers(w2._sending_transfers)
+    assert done_ids == {abort_rid}
+    assert failed_ids == set()
+
+
+def test_ok_quorum_clears_recv_cancel_bitsets_and_canonicalizes_chatcmpl_key():
+    """OK quorum settlement must pop _recv_cancel_bitsets and share canonical recv: keys."""
+    dw = _make_d_worker()
+
+    def _pop_empty_recvs(transfers):
+        done = {k for k, v in list(transfers.items()) if not v}
+        for k in done:
+            transfers.pop(k, None)
+        return done, set()
+
+    dw._pop_done_transfers = _pop_empty_recvs
+    first_id = "chatcmpl-okcancel-11112222"
+    dw._recving_metadata[first_id] = SimpleNamespace(
+        local_block_ids=((1, 2),), remote=None
+    )
+    dw._recv_meta_index.add(first_id)
+
+    # PP=2: rank 0 sends OK (with chatcmpl- prefix) then CANCEL (without chatcmpl- prefix).
+    dw._pending_completion_notifs.put(f"{first_id}:2:2@0,0,OK".encode())
+    dw._pending_completion_notifs.put(b"okcancel-11112222:2:2@0,0,CANCEL")
+    res_mid = dw.get_transfer_results()
+    assert res_mid.finished_recving == set()
+    assert dw._recv_notif_bitsets["recv:okcancel"] == {(0, 0)}
+    assert dw._recv_cancel_bitsets["recv:okcancel"] == {(0, 0)}
+
+    # Rank 1 finishes WRITE and sends OK (without chatcmpl-) -> reaches OK quorum (2/2).
+    dw._pending_completion_notifs.put(b"okcancel-11112222:2:2@1,0,OK")
+    res_ok = dw.get_transfer_results()
+    assert res_ok.finished_recving == {first_id}
+    assert res_ok.failed_recving == set()
+    assert "recv:okcancel" not in dw._recv_notif_bitsets
+    assert "recv:okcancel" not in dw._recv_cancel_bitsets
+
+    # Late CANCEL from rank 1 is ignored via _settled_recv_bases without re-populating bitsets.
+    dw._pending_completion_notifs.put(b"okcancel-11112222:2:2@1,0,CANCEL")
+    res_late = dw.get_transfer_results()
+    assert res_late.finished_recving == set()
+    assert "recv:okcancel" not in dw._recv_cancel_bitsets
+
+    # Retried request with same base ID must require full 2/2 CANCEL quorum (not 1/2).
+    retry_id = "chatcmpl-okcancel-33334444"
+    dw._recving_metadata[retry_id] = SimpleNamespace(
+        local_block_ids=((3, 4),), remote=None
+    )
+    dw._recv_meta_index.add(retry_id)
+    dw._pending_completion_notifs.put(f"{retry_id}:2:2@1,0,CANCEL".encode())
+    res_retry_half = dw.get_transfer_results()
+    assert res_retry_half.finished_recving == set()
+    assert dw._recv_cancel_bitsets["recv:okcancel"] == {(1, 0)}
+
+    dw._pending_completion_notifs.put(b"okcancel-33334444:2:2@0,0,CANCEL")
+    res_retry_done = dw.get_transfer_results()
+    assert res_retry_done.finished_recving == {retry_id}
+    assert res_retry_done.failed_recving == {retry_id}
+    assert "recv:okcancel" not in dw._recv_cancel_bitsets
+
+    # Disconnect/abort cleanup in base_worker must also clean canonical recv: key for chatcmpl-.
+    third_id = "chatcmpl-okcancel-55556666"
+    dw._recving_metadata[third_id] = SimpleNamespace(
+        local_block_ids=((5, 6),), remote=None
+    )
+    dw._recv_meta_index.add(third_id)
+    dw._aborted_recv_reqs.add(third_id)
+    dw._recv_notif_bitsets["recv:okcancel"].add((0, 0))
+    dw._recv_cancel_bitsets["recv:okcancel"].add((0, 0))
+    dw._failed_recv_reqs.put(third_id)
+    res_abort = dw.get_transfer_results()
+    assert res_abort.finished_recving == {third_id}
+    assert res_abort.failed_recving == {third_id}
+    assert "recv:okcancel" not in dw._recv_notif_bitsets
+    assert "recv:okcancel" not in dw._recv_cancel_bitsets

@@ -64,6 +64,8 @@ def _make_fake_vllm_config(
     prefix_state_reuse: bool = False,
     watermark_config=None,
     logits_processors=None,
+    model_type: str = "deepseek_v41",
+    architecture: str | None = None,
 ):
     kv_transfer_config = None
     if prefix_state_reuse:
@@ -76,7 +78,7 @@ def _make_fake_vllm_config(
             get_from_extra_config=lambda k, d=None: extra.get(k, d),
         )
     hf_cfg = SimpleNamespace(
-        model_type="deepseek_v41",
+        model_type=model_type,
         num_hidden_layers=40,
         kv_source_layer_ids=[2, 8, 14, 20],
         sliding_window=128,
@@ -92,6 +94,8 @@ def _make_fake_vllm_config(
             hf_config=hf_cfg,
             hf_text_config=hf_cfg,
             logits_processors=logits_processors,
+            architecture=architecture,
+            architectures=[architecture] if architecture else [],
         ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
@@ -101,11 +105,11 @@ def _make_fake_vllm_config(
     )
 
 
-def _make_fake_scheduler(req, *, vllm_config=None, uses_mrope: bool = False):
+def _make_fake_scheduler(req, *, vllm_config=None, model_uses_mrope: bool = False):
     return SimpleNamespace(
         vllm_config=vllm_config or _make_fake_vllm_config(),
         requests={req.request_id: req},
-        uses_mrope=uses_mrope,
+        model_uses_mrope=model_uses_mrope,
     )
 
 
@@ -433,7 +437,7 @@ def test_scheduler_schedule_override_forwards_args(monkeypatch):
         def __init__(self, req):
             self.vllm_config = _make_fake_vllm_config()
             self.requests = {req.request_id: req}
-            self.uses_mrope = False
+            self.model_uses_mrope = False
             self._req = req
 
         def schedule(self, throttle_prefills: bool = False):
@@ -466,6 +470,79 @@ def test_scheduler_schedule_override_forwards_args(monkeypatch):
         assert isinstance(nrd.prefill_token_ids, SlicedPrefillTokens)
         assert nrd.prompt_token_ids is None
         assert nrd.prompt_len == 256
+
+
+def test_longcat_prefix_hit_keeps_full_tokens_for_ngram_context(monkeypatch):
+    """LongCat-Flash-Lite restores N-gram context via prefill_token_ids[lo:ncomp]."""
+    from vllm.v1.core.sched.output import NewRequestData
+
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    req = _make_fake_request(prompt_len=160, num_computed_tokens=128, replay_start=0)
+    full_tokens = list(req.prompt_token_ids)
+    nrd = NewRequestData.from_request(
+        req, block_ids=([0, 1],), prefill_token_ids=full_tokens
+    )
+    slice_scheduler_output_new_reqs(
+        _make_fake_scheduler(
+            req,
+            vllm_config=_make_fake_vllm_config(
+                model_type="longcat_flash",
+                architecture="LongcatFlashNgramForCausalLM",
+            ),
+        ),
+        SimpleNamespace(scheduled_new_reqs=[nrd]),
+    )
+
+    assert isinstance(nrd.prefill_token_ids, list)
+    assert nrd.prefill_token_ids == full_tokens
+    assert nrd.prompt_token_ids == full_tokens
+
+    ctx_len = 3
+    ncomp = nrd.num_computed_tokens
+    toks_src = nrd.prefill_token_ids or nrd.prompt_token_ids
+    lo = max(0, ncomp - ctx_len)
+    assert list(toks_src[lo:ncomp]) == [125, 126, 127]
+
+
+def test_non_dsv41_prefix_hit_does_not_slice_tokens(monkeypatch):
+    from vllm.v1.core.sched.output import NewRequestData
+
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    req = _make_fake_request(prompt_len=512, num_computed_tokens=256, replay_start=0)
+    nrd = NewRequestData.from_request(
+        req, block_ids=([0],), prefill_token_ids=list(req.prompt_token_ids)
+    )
+    slice_scheduler_output_new_reqs(
+        _make_fake_scheduler(
+            req, vllm_config=_make_fake_vllm_config(model_type="qwen3")
+        ),
+        SimpleNamespace(scheduled_new_reqs=[nrd]),
+    )
+    assert isinstance(nrd.prefill_token_ids, list)
+    assert nrd.prompt_token_ids is not None
+
+
+def test_mrope_text_prefix_hit_does_not_slice_tokens(monkeypatch):
+    """M-RoPE models keep full tokens even for text-only prefix hits."""
+    from vllm.v1.core.sched.output import NewRequestData
+
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    req = _make_fake_request(
+        prompt_len=160, num_computed_tokens=128, replay_start=0, mm_features=[]
+    )
+    full_tokens = list(req.prompt_token_ids)
+    nrd = NewRequestData.from_request(
+        req, block_ids=([0, 1],), prefill_token_ids=full_tokens
+    )
+    slice_scheduler_output_new_reqs(
+        _make_fake_scheduler(req, model_uses_mrope=True),
+        SimpleNamespace(scheduled_new_reqs=[nrd]),
+    )
+    assert isinstance(nrd.prefill_token_ids, list)
+    assert nrd.prefill_token_ids == full_tokens
+    assert nrd.prompt_token_ids == full_tokens
+    converted = torch.tensor(nrd.prefill_token_ids)
+    assert tuple(converted.shape) == (160,)
 
 
 class _StubProducerPrefixState:

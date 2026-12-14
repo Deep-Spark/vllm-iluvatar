@@ -1897,10 +1897,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
             # Fast metadata assumes non-DCP compressed lengths; keep the
             # original builder under DCP so local-length spans stay correct.
-            if (
-                ilu_envs.VLLM_ILU_V41_INDEXER_FAST_META
-                and self.dcp_world_size == 1
-            ):
+            if ilu_envs.VLLM_ILU_V41_INDEXER_FAST_META and self.dcp_world_size == 1:
                 step_cache = get_attn_step_cache()
                 cache_key = (
                     "idx_prefill",

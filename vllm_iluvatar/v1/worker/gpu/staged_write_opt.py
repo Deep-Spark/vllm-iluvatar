@@ -20,11 +20,14 @@ Eliminates two host-side bottlenecks observed during long-context prefill
    preserving ``len(all_token_ids)`` and ``NewRequestData.prompt_len`` without
    modifying ``GPUModelRunner.add_requests`` or ``RequestState.add_request``.
 
-Token slicing is skipped when DeepSeek-V4.1 PD prefix-state reuse is
-enabled: producer/consumer ``add_request()`` hashes
+Token tail slicing is limited to DeepSeek-V4.1. Other V2 models keep the
+full ``prefill_token_ids`` list because workers may slice that sequence
+(for example LongCat-Flash-Lite N-gram context restore). Slicing is also
+skipped when DeepSeek-V4.1 PD prefix-state reuse is enabled:
+producer/consumer ``add_request()`` hashes
 ``prefill_token_ids[:prompt_len]``, and a sliced wrapper cannot recover
 the omitted prefix (and is not subscriptable). Persistent UVA pools stay
-active in that path.
+active on those paths.
 """
 
 from __future__ import annotations
@@ -309,11 +312,39 @@ def _has_custom_v2_logits_processors(vllm_config: Any) -> bool:
     return _LOGITS_PROC_EP_CACHED
 
 
+_DSV41_MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
+_DSV41_ARCHITECTURES = frozenset({"DeepseekV41ForCausalLM"})
+
+
+def _is_deepseek_v41_model(vllm_config: Any) -> bool:
+    """True only for DeepSeek-V4.1, the sole consumer of token tail slicing."""
+    if vllm_config is None:
+        return False
+    model_cfg = getattr(vllm_config, "model_config", None)
+    if model_cfg is None:
+        return False
+    architecture = getattr(model_cfg, "architecture", None)
+    if architecture in _DSV41_ARCHITECTURES:
+        return True
+    architectures = getattr(model_cfg, "architectures", None) or ()
+    if any(arch in _DSV41_ARCHITECTURES for arch in architectures):
+        return True
+    hf = getattr(model_cfg, "hf_text_config", None) or getattr(
+        model_cfg, "hf_config", None
+    )
+    if hf is None:
+        return False
+    if getattr(hf, "model_type", None) in _DSV41_MODEL_TYPES:
+        return True
+    text_cfg = getattr(hf, "text_config", None)
+    return getattr(text_cfg, "model_type", None) in _DSV41_MODEL_TYPES
+
+
 def _vllm_config_allows_prefix_token_slicing(vllm_config: Any) -> bool:
     """Check engine-level features that read all_token_ids[req_idx, 0:total_len]
     or full NewRequestData.prefill_token_ids on the worker."""
-    if vllm_config is None:
-        return True
+    if not _is_deepseek_v41_model(vllm_config):
+        return False
     from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
 
     if enabled(vllm_config):
@@ -370,7 +401,7 @@ def slice_scheduler_output_new_reqs(scheduler: Any, scheduler_output: Any) -> No
     requests_map = getattr(scheduler, "requests", None)
     if not isinstance(requests_map, dict):
         return
-    uses_mrope = bool(getattr(scheduler, "uses_mrope", False))
+    uses_mrope = bool(getattr(scheduler, "model_uses_mrope", False))
 
     for data in new_reqs:
         request = requests_map.get(data.req_id)

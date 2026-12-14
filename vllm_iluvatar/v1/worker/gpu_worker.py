@@ -109,6 +109,16 @@ class IluWorker(Worker):
         )
 
         report_worker_malloc_tail_pad_status()
+        from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+            bind_staged_write_opt_model,
+        )
+
+        # RequestState allocates StagedWriteTensor during runner construction,
+        # which happens inside super().init_device() and before load_model().
+        # Unit tests may construct IluWorker without vllm_config.
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None:
+            bind_staged_write_opt_model(vllm_config)
         super().init_device()
         import vllm.envs as envs
 
@@ -1105,6 +1115,89 @@ def _resolve_active_kv_connector(model_runner):
     return get_kv_transfer_group() if has_kv_transfer_group() else None
 
 
+def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
+    """Bind empty metadata on sub-connectors that require it during dummy poll.
+
+    ``IluWorker.execute_dummy_batch`` invokes ``get_transfer_results(set())``
+    without a preceding ``SchedulerOutput``, so ``_connector_metadata`` is
+    ``None``. ``OffloadingConnector.get_finished`` asserts
+    ``isinstance(self._connector_metadata, OffloadingConnectorMetadata)`` even
+    though ``OffloadingConnectorWorker.get_finished`` does not read it.
+    Temporarily bind an empty ``OffloadingConnectorMetadata`` (including inside
+    a ``MultiConnector``) and return the bound connectors so the caller clears
+    them in ``finally``.
+    """
+    offloading_pair = None
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+            OffloadingConnectorMetadata,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
+
+        offloading_pair = (OffloadingConnector, OffloadingConnectorMetadata)
+    except ImportError:
+        pass
+
+    ilu_mooncake_pair = None
+    try:
+        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.connector import (
+            IluMooncakeStoreConnector,
+        )
+        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+            MooncakeStoreConnectorMetadata as IluMooncakeStoreConnectorMetadata,
+        )
+
+        ilu_mooncake_pair = (
+            IluMooncakeStoreConnector,
+            IluMooncakeStoreConnectorMetadata,
+        )
+    except ImportError:
+        pass
+
+    upstream_mooncake_pair = None
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.connector import (
+            MooncakeStoreConnector,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+            MooncakeStoreConnectorMetadata as UpstreamMooncakeMetadata,
+        )
+
+        upstream_mooncake_pair = (MooncakeStoreConnector, UpstreamMooncakeMetadata)
+    except ImportError:
+        pass
+
+    bound: list = []
+
+    def _visit(conn) -> None:
+        if offloading_pair is not None and isinstance(conn, offloading_pair[0]):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(
+                    offloading_pair[1](load_jobs={}, store_jobs={})
+                )
+                bound.append(conn)
+            return
+        if ilu_mooncake_pair is not None and isinstance(conn, ilu_mooncake_pair[0]):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(ilu_mooncake_pair[1](set(), set()))
+                bound.append(conn)
+            return
+        if upstream_mooncake_pair is not None and isinstance(
+            conn, upstream_mooncake_pair[0]
+        ):
+            if not conn.has_connector_metadata():
+                conn.bind_connector_metadata(upstream_mooncake_pair[1](set(), set()))
+                bound.append(conn)
+            return
+        for child in getattr(conn, "_connectors", ()) or ():
+            _visit(child)
+
+    _visit(kv_connector)
+    return bound
+
+
 def _poll_kv_connector_output_after_dummy(model_runner):
     kv_connector = _resolve_active_kv_connector(model_runner)
     if kv_connector is None:
@@ -1112,18 +1205,23 @@ def _poll_kv_connector_output_after_dummy(model_runner):
     import torch
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-    with torch.inference_mode():
-        transfer_results = kv_connector.get_transfer_results(set())
-        invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
-    kv_output = KVConnectorOutput(
-        finished_sending=transfer_results.finished_sending or None,
-        finished_recving=transfer_results.finished_recving or None,
-        failed_recving=transfer_results.failed_recving,
-        invalid_block_ids=invalid_block_ids,
-        kv_connector_stats=kv_connector.get_kv_connector_stats(),
-        kv_cache_events=kv_connector.get_kv_connector_kv_cache_events(),
-        kv_connector_worker_meta=kv_connector.build_connector_worker_meta(),
-    )
+    bound = _bind_empty_dummy_connector_metadata(kv_connector)
+    try:
+        with torch.inference_mode():
+            transfer_results = kv_connector.get_transfer_results(set())
+            invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
+        kv_output = KVConnectorOutput(
+            finished_sending=transfer_results.finished_sending or None,
+            finished_recving=transfer_results.finished_recving or None,
+            failed_recving=transfer_results.failed_recving,
+            invalid_block_ids=invalid_block_ids,
+            kv_connector_stats=kv_connector.get_kv_connector_stats(),
+            kv_cache_events=kv_connector.get_kv_connector_kv_cache_events(),
+            kv_connector_worker_meta=kv_connector.build_connector_worker_meta(),
+        )
+    finally:
+        for conn in bound:
+            conn.clear_connector_metadata()
     return ModelRunnerOutput.with_kv_conn_output_only(kv_output)
 
 
@@ -1132,5 +1230,8 @@ def _model_output_has_kv_events(model_output) -> bool:
     if kv_out is None:
         return False
     return bool(
-        kv_out.finished_recving or kv_out.finished_sending or kv_out.failed_recving
+        kv_out.finished_recving
+        or kv_out.finished_sending
+        or kv_out.failed_recving
+        or kv_out.kv_connector_worker_meta
     )

@@ -21,6 +21,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
     is_quantized_main_spec,
     main_kv_format,
@@ -92,6 +93,7 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
     _compute_swa_prefill_gather_lens = staticmethod(
         ixfops.compute_swa_prefill_gather_lens
     )
+    _use_v41_swa_fast_meta = True
 
     def __init__(self, *args, **kwargs):
         from vllm.config import get_current_vllm_config
@@ -131,9 +133,18 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
         slots.masked_fill_(slots < self.block_size, -1)
         cm.slot_mapping = slots
         causal = cm.causal
+        skip_first_dec = (
+            ilu_envs.VLLM_ILU_V41_SWA_FAST_META
+            and causal
+            and not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
+        )
         try:
             metadata = super().build(
-                common_prefix_len, cm, fast_build, replay_start=replay_start
+                common_prefix_len,
+                cm,
+                fast_build,
+                replay_start=replay_start,
+                _skip_decode_swa_kernel=skip_first_dec,
             )
         finally:
             cm.causal = causal

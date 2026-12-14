@@ -358,6 +358,78 @@ def _pack_hisparse_fp8(
     tl.store(out + row * width + prefix - 1, idx, mask=valid)
 
 
+@triton.jit
+def _direct_hisparse_pools(
+    ids,
+    starts,
+    row_stride,
+    width: tl.constexpr,
+    pools: tl.constexpr,
+    block: tl.constexpr,
+):
+    # Paged prefill preserves four-token alignment, including the partial tail.
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    idx = tl.load(ids + row * row_stride + 4 * col, mask=4 * col < width, other=-1)
+    valid = idx >= 0
+    prefix = tl.cumsum(valid.to(tl.int32), 0)
+    tl.store(starts + row * pools + prefix - 1, idx, mask=valid)
+
+
+@triton.jit
+def _gather_hisparse_rows(
+    kv, ordered, lengths, packed, width: tl.constexpr, tile: tl.constexpr
+):
+    row = tl.program_id(0)
+    start = tl.program_id(1) * tile
+    count = tl.load(lengths + row)
+    if start < count:
+        cols = start + tl.arange(0, tile)
+        valid = cols < count
+        src = tl.load(ordered + row * width + cols, mask=valid, other=0)
+        byte = tl.arange(0, 512)
+        data = tl.load(
+            kv + src[:, None].to(tl.int64) * 512 + byte[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        tl.store(
+            packed + (row * width + cols[:, None]) * 512 + byte[None, :],
+            data,
+            mask=cols[:, None] < ((count + 3) // 4 * 4),
+        )
+
+
+def _hisparse_pool4_inputs(kv, indices, lengths, *, paged):
+    n, width = indices.shape
+    pools = cdiv(width, 256) * 64
+    starts = indices.new_empty((n, 1, pools))
+    cache = kv.view(-1, 1, 512)
+    if paged:
+        starts.fill_(-1)
+        _direct_hisparse_pools[(n,)](
+            indices, starts, indices.stride(0), width, pools, next_power_of_2(pools)
+        )
+        return cache, starts
+
+    # Hot slots may be independently evicted. Gather only the active prefix.
+    ordered = torch.empty_like(indices, memory_format=torch.contiguous_format)
+    _pack_hisparse_fp8[(n,)](
+        indices,
+        ordered,
+        starts,
+        indices.stride(0),
+        width,
+        pools,
+        next_power_of_2(max(256, width)),
+    )
+    packed = cache.new_empty((n * width, 1, 512))
+    _gather_hisparse_rows[(n, cdiv(width, 16))](
+        cache.view(torch.uint8), ordered, lengths, packed.view(torch.uint8), width, 16
+    )
+    return packed, starts
+
+
 def _fp8_mla_forward_mqa(
     self,
     q: torch.Tensor,
@@ -387,39 +459,28 @@ def _fp8_mla_forward_mqa(
 
         def attend(rows, kv, indices, lengths, *, backend):
             offset = (rows.storage_offset() - q.storage_offset()) // q.stride(0)
-            # HiSparse may evict individual rows of a logical pool. Repack
-            # the resolved rows into contiguous groups for the pool4 kernel.
+            # Large resident prefills and host-staged prefills use a block
+            # table. Short resident batches can still go through swap_in.
+            paged = offset >= attn_metadata.num_decode_tokens and (
+                offset > 0
+                or not layer.hisparse_cache.all_context_pages_resident
+                or rows.shape[0] > self.index_group.physical_topk_indices.shape[0]
+            )
             width = indices.shape[-1]
-            for start in range(0, rows.shape[0], 64):
-                out = rows[start : start + 64]
+            chunk = rows.shape[0] if paged else 64
+            for start in range(0, rows.shape[0], chunk):
+                out = rows[start : start + chunk]
                 n = out.shape[0]
-                selected = indices[start : start + n].reshape(n, width)
-                pools = torch.empty(
-                    (n, 1, (width + 255) // 256 * 64),
-                    dtype=torch.int32,
-                    device=q.device,
-                )
-                ordered = torch.zeros_like(
-                    selected, memory_format=torch.contiguous_format
-                )
-                _pack_hisparse_fp8[(n,)](
-                    selected,
-                    ordered,
-                    pools,
-                    selected.stride(0),
-                    width,
-                    pools.size(-1),
-                    next_power_of_2(max(256, width)),
-                )
-                packed = (
-                    kv.view(torch.uint8)
-                    .reshape(-1, self.kv_lora_rank)
-                    .index_select(0, ordered.flatten())
+                packed, pools = _hisparse_pool4_inputs(
+                    kv,
+                    indices[start : start + n].reshape(n, width),
+                    lengths[start : start + n],
+                    paged=paged,
                 )
                 pos = offset + start
                 ixfops.flash_mla_sparse_fwd(
                     q=q_fp8[pos : pos + n],
-                    kv=packed.view(torch.float8_e4m3fn).view(-1, 1, self.kv_lora_rank),
+                    kv=packed,
                     indices=pools,
                     sm_scale=self.softmax_scale,
                     topk_length=lengths[start : start + n],

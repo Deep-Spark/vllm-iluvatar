@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import sys
 from typing import Any
@@ -83,6 +82,13 @@ class IluFp8Config(Fp8Config):
             raise ValueError("Conflicting store_dtype and expert_dtype in FP8 config")
         if store_dtype is None:
             store_dtype = expert_dtype
+        if store_dtype == "w4a8_nn":
+            raise ValueError(
+                "FP8 quantization config with store_dtype='w4a8_nn' is no longer "
+                "supported; use standard compressed-tensors W4A8 checkpoints or "
+                "raw block-FP8 checkpoints with "
+                "additional_config.ilu_compute.moe.mode='ixmm_w4a8_nn'."
+            )
         gemm_format = cls.get_from_keys_or(config, ["gemm_format"], "TN")
         gemm_format = gemm_format.upper()
         # for models that not the all weights are fp8, those layer's name are passed with ignored_layers
@@ -186,15 +192,6 @@ class IluFp8Config(Fp8Config):
                 )
 
                 return make_mxfp4_method(layer), "quantized"
-
-            if self.store_dtype == "w4a8_nn":
-                with contextlib.suppress(AssertionError):
-                    moe_compute_options(source="w4a8_nn")
-                from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
-                    make_w4a8_nn_method,
-                )
-
-                return make_w4a8_nn_method(layer), "quantized"
 
             # Per-tensor FP8 delegates to community below, which cannot
             # validate an Iluvatar-only quant_method. Check both FP8 routes

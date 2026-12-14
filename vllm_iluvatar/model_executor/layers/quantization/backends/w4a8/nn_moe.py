@@ -442,35 +442,3 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             output=output,
             backend="ixmm",
         )
-
-
-def make_w4a8_nn_method(
-    layer: RoutedExperts, *, pack_version: int = 1
-) -> IluW4A8NNMoEMethod:
-    """Build the ivcore30 W4A8 NN routed-expert method for mixed FP8 checkpoints."""
-    from compressed_tensors.quantization import (
-        QuantizationArgs,
-        QuantizationStrategy,
-        QuantizationType,
-    )
-
-    weight_quant = QuantizationArgs(
-        num_bits=4,
-        type=QuantizationType.INT,
-        strategy=QuantizationStrategy.CHANNEL,
-        symmetric=True,
-        dynamic=False,
-    )
-    input_quant = QuantizationArgs(
-        num_bits=8,
-        type=QuantizationType.INT,
-        strategy=QuantizationStrategy.TOKEN,
-        symmetric=True,
-        dynamic=True,
-    )
-    return IluW4A8NNMoEMethod(
-        weight_quant,
-        input_quant,
-        layer.moe_config,
-        ilu_params={"gemm_format": "NN", "pack_version": pack_version},
-    )

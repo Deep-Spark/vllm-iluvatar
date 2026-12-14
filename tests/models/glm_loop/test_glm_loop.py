@@ -1091,8 +1091,22 @@ def test_block_fp8_dense_and_online_w4a8_nn_experts(
     )
 
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+
+    def _fake_fp8_converter(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        block_shape,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
     monkeypatch.setattr(
-        block_fp8_loader, "_native_converter", lambda name: (lambda *a, **kw: None)
+        block_fp8_loader, "_native_converter", lambda name: _fake_fp8_converter
     )
     runtime = tiny_engine_config
     draft_config = runtime.speculative_config.draft_model_config.hf_text_config
@@ -1130,7 +1144,10 @@ def test_block_fp8_dense_and_online_w4a8_nn_experts(
     }
     runtime.additional_config = {
         **(runtime.additional_config or {}),
-        "ilu_compute": {"schema_version": 1, "moe": {"mode": "ixmm_w4a8_nn"}},
+        "ilu_compute": {
+            "schema_version": 1,
+            "moe": {"mode": "ixmm_w4a8_nn", "quant_method": "mse"},
+        },
     }
     runtime.quant_config = IluFp8Config.from_config(mixed_qc)
     with set_current_vllm_config(runtime), set_default_torch_dtype(torch.bfloat16):
@@ -1156,6 +1173,7 @@ def test_block_fp8_dense_and_online_w4a8_nn_experts(
     l1 = text.model.layers[1]
     assert isinstance(l1.mlp.experts.routed_experts.quant_method, IluFp8MoEMethod)
     assert l1.mlp.experts.routed_experts.quant_method.selection.name == "ixmm_w4a8"
+    assert l1.mlp.experts.routed_experts.quant_method.quant_method == "mse"
     assert isinstance(
         l1.mlp.shared_experts.gate_up_proj.quant_method, IluFp8LinearMethod
     )
@@ -1177,6 +1195,7 @@ def test_block_fp8_dense_and_online_w4a8_nn_experts(
     )
     assert isinstance(draft_l.mlp.experts.routed_experts.quant_method, IluFp8MoEMethod)
     assert draft_l.mlp.experts.routed_experts.quant_method.selection.name == "ixmm_w4a8"
+    assert draft_l.mlp.experts.routed_experts.quant_method.quant_method == "mse"
 
     # Verify loading fused_qkv_a_proj block-FP8 weights + weight_scale_inv + kv_b_proj absorb
     fp8_weights = {

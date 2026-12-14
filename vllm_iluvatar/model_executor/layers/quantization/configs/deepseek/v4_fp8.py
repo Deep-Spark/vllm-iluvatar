@@ -55,7 +55,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.models.deepseek_v4.quant_config import DeepseekV4FP8Config
 
-from vllm_iluvatar.config.ilu_compute import moe_compute_options
+from vllm_iluvatar.config.ilu_compute import reject_non_legacy_moe_quant_method
 
 if TYPE_CHECKING:
     import torch
@@ -95,9 +95,13 @@ class IluDeepseekV4FP8Config(DeepseekV4FP8Config):
             if skipped:
                 return super().get_quant_method(layer, prefix)
             if self.expert_dtype == "fp8":
-                moe_compute_options(source="block-FP8")
+                reject_non_legacy_moe_quant_method(
+                    source="block-FP8", reason="delegated to community FP8 MoE"
+                )
             elif self.expert_dtype == "fp4" and self.moe_quant_algo == "NVFP4":
-                moe_compute_options(source="NVFP4")
+                reject_non_legacy_moe_quant_method(
+                    source="NVFP4", reason="delegated to community NVFP4 MoE"
+                )
             elif self.expert_dtype == "fp4":
                 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (  # noqa: E501
                     make_mxfp4_method,
@@ -120,7 +124,9 @@ class IluDeepseekV4FP8Config(DeepseekV4FP8Config):
 
                 return select_mxfp4_method(original, runtime)
             else:
-                moe_compute_options(source=f"DeepSeek {self.expert_dtype}")
+                reject_non_legacy_moe_quant_method(
+                    source=f"DeepSeek {self.expert_dtype}"
+                )
         return super().get_quant_method(layer, prefix)
 
     def _int8_linear_method(self, layer: torch.nn.Module, prefix: str):

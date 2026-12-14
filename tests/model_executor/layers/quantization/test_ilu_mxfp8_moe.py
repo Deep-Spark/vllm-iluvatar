@@ -283,3 +283,51 @@ def test_both_mxfp8_configs_share_one_expert_method():
 
     assert IluMxFp8Config.FusedMoEMethodCls is IluMxFp8MoEMethod
     assert IluModelOptMxFp8Config.FusedMoEMethodCls is IluMxFp8MoEMethod
+
+
+@pytest.mark.parametrize("method", ["humming", "mse"])
+def test_mxfp8_loader_supports_w4a8_quant_method(monkeypatch, method):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader as module,
+    )
+
+    def convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        block_shape,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(convert)
+    monkeypatch.setattr(module, "_native_converter", lambda _: converter)
+    spec = MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)
+    loader = make_mxfp8_loader(
+        spec, BlockFp8LoadSpec(1, 256, 256, MXFP8_BLOCK_SHAPE, quant_method=method)
+    )
+    loader._conversion_block = MXFP8_BLOCK_SHAPE
+    inputs = tuple(object() for _ in range(4))
+    loader.convert_shard(*inputs)
+    converter.assert_called_once_with(
+        *inputs,
+        block_shape=MXFP8_BLOCK_SHAPE,
+        weight_format="ixmm_nn",
+        quant_method=method,
+        backend="ixformer_native",
+    )
+
+    fp4_spec = MoEWeightSpec(
+        "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
+    )
+    with pytest.raises(ValueError, match="quant_method"):
+        make_mxfp8_loader(
+            fp4_spec,
+            BlockFp8LoadSpec(1, 256, 256, MXFP8_BLOCK_SHAPE, quant_method=method),
+        )

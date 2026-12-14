@@ -302,15 +302,26 @@ GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行
 `original` 按 vLLM 的 `--dtype` 分配 BF16/FP16 表。已量化 checkpoint 的 PLE
 格式由 checkpoint 的量化配置确定。
 
-#### MXFP4 的在线 W4A8 量化方法
+#### 在线 W4A8 量化方法（`moe.quant_method`）
 
-将原始 MXFP4 专家权重转换为 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 时，`moe.quant_method` 可以设为 `humming`、`mse` 或 `mse_rescaled`（MSE scale 乘以 `1.0047` 后重新取整）；省略时沿用 `legacy`。例如：
+`ilu_compute.moe.quant_method` 按 `(源格式, 目标计算格式)` 能力矩阵开放，省略时均沿用 `legacy`：
+
+| 源权重格式 | 支持的目标格式 | 支持的 `quant_method` | 底层转换算子 |
+| --- | --- | --- | --- |
+| `MXFP4` | `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixmm_w4a8_nn` | `legacy`、`humming`、`mse`、`mse_rescaled`（MSE scale 乘 `1.0047` 后重新取整） | `mxfp4_to_w4a8` |
+| `block-FP8`、`MXFP8` | `ixmm_w4a8_nn`（ivcore30/ivcore11）、`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2`、`ixinfer_w4a8_nn_v1` | `legacy`、`humming`、`mse` | `fp8_block_to_w4a8` |
+
+例如在 ivcore30 上以在线 L2-MSE 将原始 block-FP8 专家权重加载为 `ixmm_w4a8_nn`，或在 ivcore11 上对 MXFP4 启用 `mse_rescaled`：
 
 ```bash
+# ivcore30: block-FP8 / MXFP8 -> ixmm_w4a8_nn (在线 MSE)
+--additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn","quant_method":"mse"}}}'
+
+# ivcore11: MXFP4 -> ixinfer_w4a8_nn_v2 (在线 MSE + rescale)
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'
 ```
 
-通用 FP8 与 DeepSeek V4/V4.1 Config 在专家分发入口校验源格式和目标计算格式，FP8/NVFP4 分支委托父类前也会拒绝非 `legacy` 方法。checkpoint 明确排除的层保留原有分发。非 `legacy` 方法要求 ixformer 的 `mxfp4_to_w4a8` 支持 `quant_method` 参数；Loader 在分配权重前检查该接口，不支持时明确报错。
+通用 FP8、MXFP8 与 DeepSeek V4/V4.1 Config 均通过统一能力矩阵校验 `(源格式, 目标格式, quant_method)`：委托社区实现、原生 FP8（`VLLM_ILU_FP8_MOE_NATIVE`）或 FP4FP8 目标都会在分配权重前明确拒绝非 `legacy` 方法；checkpoint 明确排除的层保留原有分发。非 `legacy` 方法要求对应 ixformer 算子支持 `quant_method` 参数；Loader 在分配权重前通过签名检查接口，不支持时明确报错。
 
 TP 切片发生在转换之前：`w1`/`w3`（gate/up）沿 N 切分，每个 rank 保有完整 K；`w2`（down）沿 K 切分，`humming`、`mse`、`mse_rescaled` 的逐通道 scale 只在本 rank 的局部 K 分片上统计。因此 TP>1 时 down 权重的 scale 和量化码可能与 TP1 或离线 full-K 量化不同。
 

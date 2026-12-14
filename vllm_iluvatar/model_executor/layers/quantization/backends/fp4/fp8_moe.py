@@ -199,6 +199,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         )
         self.fp8_backend = self.moe_kernel = None
         self.selection = None
+        self.quant_method = "legacy"
         self._checkpoint_loader = self._compute = self._runtime_weights = None
         self.supports_pre_processed_weights = False
 
@@ -256,6 +257,14 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
             intermediate_size_per_partition if unpadded is None else unpadded,
             compute,
         )
+        logger.info_once(
+            "%s compute: %s / %s on %s (streaming weights, quant_method=%s)",
+            self.compute_source,
+            selection.name,
+            selection.layout,
+            selection.arch,
+            self.quant_method,
+        )
         layer.params_dtype = params_dtype
         self.num_experts = layer.num_experts = num_experts
         self.hidden_size = hidden_size
@@ -284,6 +293,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
                 w13_k_padded=compute.w13_k_padded,
                 w2_n_padded=compute.w2_n_padded,
                 w2_k_padded=compute.w2_k_padded,
+                quant_method=self.quant_method,
             ),
         )
 

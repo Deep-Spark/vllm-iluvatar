@@ -5,18 +5,22 @@ This module owns source interpretation, TP slicing and bounded load-time staging
 Expert compute sees only MoEWeights and never imports these loaders.
 """
 
-import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 import torch
 
+from vllm_iluvatar.config.ilu_compute import validate_moe_quant_method
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     MoEWeightSpec,
 )
 
 from .paired_moe_loader import ExpertUploadBuffer as Mxfp4UploadBuffer  # noqa: F401
-from .paired_moe_loader import PairedMoEWeightLoader, _native_converter
+from .paired_moe_loader import (
+    PairedMoEWeightLoader,
+    _native_converter,
+    require_quant_method_converter,
+)
 
 
 @dataclass(frozen=True)
@@ -255,37 +259,14 @@ class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
         ops.pack_mxfp4_for_ixmm(weight, scale, target, target_scale)
 
 
-_DIRECT_QUANT_FORMATS = (
-    "ixinfer_w4a8_nn_v2",
-    "ixinfer_w4a8_tn_v2",
-    "ixmm_w4a8_nn",
-)
-
-
 def validate_mxfp4_quant_method(weight_spec, quant_method):
-    if quant_method != "legacy" and weight_spec.format_id not in _DIRECT_QUANT_FORMATS:
-        supported = ", ".join(_DIRECT_QUANT_FORMATS)
-        raise ValueError(
-            f"ilu_compute.moe.quant_method={quant_method!r} requires one of "
-            f"({supported}), got {weight_spec.format_id}"
-        )
+    validate_moe_quant_method("MXFP4", weight_spec.format_id, quant_method)
 
 
 def _require_quant_method_converter(weight_format: str):
-    converter = _native_converter("mxfp4_to_w4a8")
-    try:
-        parameter = inspect.signature(converter).parameters.get("quant_method")
-    except (TypeError, ValueError):
-        parameter = None
-    if parameter is None or parameter.kind not in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    ):
-        raise RuntimeError(
-            "MXFP4 non-legacy quantization requires an ixformer "
-            "mxfp4_to_w4a8 converter with a quant_method keyword; "
-            "upgrade ixformer before loading weights"
-        )
+    converter = require_quant_method_converter(
+        "mxfp4_to_w4a8", converter_fn=_native_converter("mxfp4_to_w4a8")
+    )
     supported = getattr(converter, "direct_quant_formats", ("ixinfer_nn",))
     if weight_format not in supported:
         raise RuntimeError(

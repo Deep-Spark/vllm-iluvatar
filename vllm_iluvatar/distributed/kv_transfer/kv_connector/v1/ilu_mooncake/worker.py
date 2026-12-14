@@ -1052,9 +1052,17 @@ class IluMooncakeStoreWorker:
             self.kv_send_thread.add_request(request)
 
     def get_finished(
-        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata
+        self,
+        finished_req_ids: set[str],
+        meta: MooncakeStoreConnectorMetadata | None,
     ) -> tuple[set[str], set[str]]:
         if self._capacity_only:
+            return set(), set()
+        # Idle/dummy polls bind no metadata. With async scheduling, a prior
+        # no_forward's invalid_block_ids may still sit in batch_queue; draining
+        # finished_recving here can promote a failed prefix before those errors
+        # apply (single-KV-group TP). Hold recv completions until the next bind.
+        if meta is None:
             return set(), set()
         if self.can_put and self.kv_send_thread is not None:
             self._close_ended_store_requests(finished_req_ids, meta)
@@ -1074,9 +1082,14 @@ class IluMooncakeStoreWorker:
         return block_ids
 
     def get_transfer_results(
-        self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata
+        self,
+        finished_req_ids: set[str],
+        meta: MooncakeStoreConnectorMetadata | None,
     ) -> KVConnectorTransferResults:
         if self._capacity_only:
+            return KVConnectorTransferResults(set(), set())
+        # See get_finished: keep finished_recving / failed_recving with bind.
+        if meta is None:
             return KVConnectorTransferResults(set(), set())
         if self.can_put and self.kv_send_thread is not None:
             self._close_ended_store_requests(finished_req_ids, meta)

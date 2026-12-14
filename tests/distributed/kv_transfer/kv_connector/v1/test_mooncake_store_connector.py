@@ -1609,11 +1609,15 @@ def test_pressure_recovery_preemption_and_load_errors(tmp_path, monkeypatch) -> 
         worker.bind_connector_metadata(sched.build_connector_meta(_sched_output()))
         worker.start_load_kv(SimpleNamespace())  # type: ignore[arg-type]
         worker.connector_worker.recv_request_queue.join()
+        # Drain finished_recving and invalid_block_ids while metadata is still
+        # bound (matches worker execute_model / dummy harvest order). After
+        # clear_connector_metadata, get_block_ids_with_load_errors holds.
         res = worker.get_transfer_results(set())
+        invalid_blocks = worker.get_block_ids_with_load_errors()
         worker.clear_connector_metadata()
 
         assert res.finished_recving == {"req-load-err"}
-        assert worker.get_block_ids_with_load_errors() & {6, 7}
+        assert invalid_blocks & {6, 7}
 
         stats = worker.get_kv_connector_stats()
         assert stats is not None and not stats.is_empty()
@@ -2498,6 +2502,52 @@ def test_b5_update_state_after_alloc_clears_stale_tail_boundaries(
         assert spec.can_load is True
     finally:
         sched_conn.shutdown()
+
+
+def test_idle_get_finished_holds_recv_until_bind(monkeypatch, tmp_path) -> None:
+    """Unbound idle/dummy polls must not drain finished_recving or load errors.
+
+    With async scheduling, a prior no_forward's invalid_block_ids may still sit
+    in batch_queue; clearing finished_recving on meta=None can promote a failed
+    prefix before those errors apply.
+    """
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        MooncakeStoreConnectorMetadata,
+    )
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    vllm_cfg, kv_cfg, caches = _build_standard_setup("idle-hold", load_async=True)
+    worker_conn = IluMooncakeStoreConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker_conn.register_kv_caches(caches)
+        cw = worker_conn.connector_worker
+        assert cw is not None and cw.kv_recv_threads
+        recv_t = cw.kv_recv_threads[0]
+        recv_t.finish_request("req-idle-hold", failed=False)
+        recv_t._add_load_error_block_ids([7, 8])
+
+        # Connector path without bind (dummy harvest).
+        assert not worker_conn.has_connector_metadata()
+        idle_xfer = worker_conn.get_transfer_results(set())
+        assert not idle_xfer.finished_recving and not idle_xfer.failed_recving
+        assert not worker_conn.get_block_ids_with_load_errors()
+
+        # Worker path with meta=None must also leave state in place.
+        idle_worker = cw.get_transfer_results(set(), None)
+        assert not idle_worker.finished_recving and not idle_worker.failed_recving
+        done_s, done_r = cw.get_finished(set(), None)
+        assert not done_s and not done_r
+
+        meta = MooncakeStoreConnectorMetadata(set(), set())
+        worker_conn.bind_connector_metadata(meta)
+        xfer = worker_conn.get_transfer_results(set())
+        assert xfer.finished_recving == {"req-idle-hold"}
+        assert not xfer.failed_recving
+        assert worker_conn.get_block_ids_with_load_errors() == {7, 8}
+        worker_conn.clear_connector_metadata()
+    finally:
+        worker_conn.shutdown()
 
 
 def test_b6_hma_atomic_finish_and_fail_draining(monkeypatch, tmp_path) -> None:

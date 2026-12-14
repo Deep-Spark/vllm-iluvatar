@@ -13,6 +13,10 @@ def _has_dsv41_indexer() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
+        from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+        if not is_ivcore11():
+            return False
         import ixformer.inference.functions  # noqa: F401
         from dsv41_kernels.ivcore11 import sparse_indexer  # noqa: F401
 

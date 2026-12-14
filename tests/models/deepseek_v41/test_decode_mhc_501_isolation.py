@@ -272,9 +272,17 @@ class TestDecodeMhc501Isolation(unittest.TestCase):
     def test_cuda_dispatch_parity_fallback_and_attest(self):
         import torch
 
-        if not torch.cuda.is_available():
+        from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+        if not torch.cuda.is_available() or not is_ivcore11():
             self.skipTest(
-                "CUDA device required for dsv41_kernels.ivcore11.mhc parity check"
+                "ivcore11 CUDA device required for dsv41_kernels.ivcore11.mhc parity check"
+            )
+        try:
+            from dsv41_kernels.ivcore11 import mhc as _  # noqa: F401
+        except (ImportError, OSError) as exc:
+            self.skipTest(
+                f"dsv41_kernels.ivcore11.mhc required for parity check: {exc}"
             )
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import mhc as baseline_mhc
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_mhc_501 import (

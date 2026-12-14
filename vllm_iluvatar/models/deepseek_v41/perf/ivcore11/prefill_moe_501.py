@@ -10,7 +10,6 @@ from types import MethodType
 
 import ixformer.inference.functions as ops
 import torch
-from dsv41_kernels.ivcore11 import prefill_expert
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 
@@ -79,6 +78,8 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
         return False
 
     orig_run_standard = compute.run_standard
+    from dsv41_kernels.ivcore11 import prefill_expert
+
     clamp_limit = float("inf") if compute.limit is None else float(compute.limit)
     w13_pad = compute.config.w13_k - compute.hidden
     w13_pad_args = {"output_padding": w13_pad} if w13_pad else {}

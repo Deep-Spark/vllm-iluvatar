@@ -12,6 +12,10 @@ def _has_dsv41_mla() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
+        from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+        if not is_ivcore11():
+            return False
         from dsv41_kernels.ivcore11 import quantized_sparse_mla  # noqa: F401
         from ixformer.inference.functions.models.deepseek_v41.mla_sparse.common import (
             quantized_sparse_mla_compact,  # noqa: F401

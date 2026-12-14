@@ -132,3 +132,61 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
         assert events == [
             e for e in expected if model == "glm_dsa_fp8" or e != "invalidate"
         ]
+
+
+@pytest.mark.parametrize(
+    "cq,hisparse,steps,full,tp,capturing,expected",
+    [
+        (True, True, 3, True, 8, False, True),
+        (False, True, 3, True, 8, False, False),
+        (True, False, 3, True, 8, False, False),
+        (True, True, 1, True, 8, False, False),
+        (True, True, 3, False, 8, False, False),
+        (True, True, 3, True, 1, False, False),
+        (True, True, 3, True, 8, True, False),
+    ],
+)
+def test_hisparse_logits_rendezvous(
+    monkeypatch, cq, hisparse, steps, full, tp, capturing, expected
+):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_iluvatar.model_executor.layers import logits_processor as lp
+
+    events = []
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=object() if hisparse else None
+        ),
+        num_speculative_tokens=steps,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+            if full
+            else CUDAGraphMode.NONE
+        ),
+    )
+    group = SimpleNamespace(world_size=tp, barrier=lambda: events.append("barrier"))
+    stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+
+    def init(self, *args):
+        lp.torch.nn.Module.__init__(self)
+        self.use_all_gather = True
+
+    def gather(self, logits):
+        events.append("gather")
+        return logits
+
+    monkeypatch.setattr(lp.LogitsProcessor, "__init__", init)
+    monkeypatch.setattr(lp.LogitsProcessor, "_gather_logits", gather)
+    monkeypatch.setattr(lp, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(lp, "is_ivcore30", lambda: cq)
+    monkeypatch.setattr(lp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(lp.torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(lp.torch.cuda, "current_stream", lambda: stream)
+    layer = object.__new__(lp.IluLogitsProcessor)
+    layer.__init__(128)
+    if not cq:
+        assert layer._gather_logits.__func__ is gather
+    logits = lp.torch.zeros(1, 128)
+    assert layer._gather_logits(logits) is logits
+    assert events == (["sync", "barrier", "gather"] if expected else ["gather"])

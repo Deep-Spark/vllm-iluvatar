@@ -6,18 +6,13 @@
 namespace vllm_iluvatar {
 
 int64_t get_device_attribute(int64_t attribute, int64_t device_id) {
-  // Return the cached value on subsequent calls (same as upstream).
-  static int value = [=]() {
-    int device = static_cast<int>(device_id);
-    if (device < 0) {
-      VLLM_ILUVATAR_CUDA_CHECK(cudaGetDevice(&device));
-    }
-    int attr_value = 0;
-    VLLM_ILUVATAR_CUDA_CHECK(cudaDeviceGetAttribute(
-        &attr_value, static_cast<cudaDeviceAttr>(attribute), device));
-    return attr_value;
-  }();
-
+  int device = static_cast<int>(device_id);
+  if (device < 0) {
+    VLLM_ILUVATAR_CUDA_CHECK(cudaGetDevice(&device));
+  }
+  int value = 0;
+  VLLM_ILUVATAR_CUDA_CHECK(cudaDeviceGetAttribute(
+      &value, static_cast<cudaDeviceAttr>(attribute), device));
   return value;
 }
 

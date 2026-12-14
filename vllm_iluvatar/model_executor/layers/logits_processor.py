@@ -9,7 +9,8 @@ local maximum reduction is specialized. Ordinary logits processing is inherited.
 from __future__ import annotations
 
 import torch
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.config import CUDAGraphMode, get_current_vllm_config
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -37,6 +38,35 @@ def _use_split_argmax(logits: torch.Tensor) -> bool:
 
 @LogitsProcessor.register_oot()
 class IluLogitsProcessor(LogitsProcessor):
+    def __init__(
+        self,
+        vocab_size: int,
+        org_vocab_size: int | None = None,
+        scale: float = 1.0,
+        logits_as_input: bool = False,
+        soft_cap: float | None = None,
+    ) -> None:
+        super().__init__(vocab_size, org_vocab_size, scale, logits_as_input, soft_cap)
+        if not is_ivcore30() or not self.use_all_gather:
+            return
+        config = get_current_vllm_config()
+        if (
+            config.attention_config.hisparse_config is not None
+            and config.num_speculative_tokens > 1
+            and config.compilation_config.cudagraph_mode.decode_mode()
+            == CUDAGraphMode.FULL
+            and get_tp_group().world_size > 1
+        ):
+            self._gather_logits = self._gather_hisparse_logits
+
+    def _gather_hisparse_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        if not torch.cuda.is_current_stream_capturing():
+            # A fast rank can enter the eager logits collective while peers
+            # are still finishing FULL replay. Rendezvous outside the graph.
+            torch.cuda.current_stream().synchronize()
+            get_tp_group().barrier()
+        return super()._gather_logits(logits)
+
     def _get_greedy_metadata(self, logits: torch.Tensor):
         batch = logits.shape[0]
         capacity = 1 << (batch - 1).bit_length()

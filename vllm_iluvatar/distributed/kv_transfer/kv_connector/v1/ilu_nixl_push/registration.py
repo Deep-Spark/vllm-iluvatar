@@ -202,7 +202,13 @@ class RegistrationMixin:
             group_is_ssm=group_is_ssm,
         )
         assert self.compat_hash is not None
+        spec = self.vllm_config.speculative_config
         self.xfer_handshake_metadata = IluNixlPushHandshakePayload(
+            mtp_depth=(
+                spec.num_speculative_tokens
+                if spec is not None and spec.method == "mtp"
+                else 0
+            ),
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=msgspec.msgpack.encode(agent_metadata),
             main_kv_format=main_kv_fmt,

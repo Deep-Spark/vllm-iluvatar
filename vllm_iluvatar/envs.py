@@ -605,6 +605,8 @@ if TYPE_CHECKING:
     VLLM_ILU_MOONCAKE_KV_EVENTS_TOPIC: str = ""
     VLLM_ILU_KV_POOL_METRICS_URL: str = ""
     VLLM_ILU_KV_OFFLOAD_SHARED: str = ""
+    VLLM_ILU_NIXL_DEVICE_MAPPING: str = ""
+    VLLM_ILU_MOONCAKE_DEVICE_MAPPING: str = ""
     # Deprecated (no in-tree consumers; kept for validate_environ).
     VLLM_ILU_MIX_QUANTIZATION_TYPE: str = ""
     VLLM_ILU_DS4_MQA_QUANT_TYPE: str = ""
@@ -1316,6 +1318,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_KV_POOL_METRICS_URL": _str_reader("VLLM_ILU_KV_POOL_METRICS_URL", ""),
     "VLLM_ILU_KV_OFFLOAD_SHARED": _str_reader(
         "VLLM_ILU_KV_OFFLOAD_SHARED", "", lower=True
+    ),
+    "VLLM_ILU_NIXL_DEVICE_MAPPING": _str_reader("VLLM_ILU_NIXL_DEVICE_MAPPING", ""),
+    "VLLM_ILU_MOONCAKE_DEVICE_MAPPING": _str_reader(
+        "VLLM_ILU_MOONCAKE_DEVICE_MAPPING", ""
     ),
     # Deprecated (no in-tree consumers; keep registered to avoid unknown-env warn).
     "VLLM_ILU_DS4_MQA_QUANT_TYPE": _str_reader(

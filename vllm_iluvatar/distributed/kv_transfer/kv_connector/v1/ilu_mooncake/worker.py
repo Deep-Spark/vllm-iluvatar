@@ -51,6 +51,7 @@ from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_PP_BYTES_PER_TOKEN_ATTR as STORE_PP_BYTES_PER_TOKEN_ATTR,
 )
 
+from ..ilu_nixl_common.device_mapping import resolve_rank_mooncake_devices
 from .config import (
     MOONCAKE_SLAB_SIZE_BYTES,
     ConnectorRolePolicy,
@@ -485,6 +486,33 @@ class IluMooncakeStoreWorker:
                 f"{safe_engine}_dp{self.dp_rank}_r{self.rank}",
             )
             os.makedirs(rank_ssd_path, exist_ok=True)
+
+        if store_config.protocol == "rdma":
+            rank_device_name = resolve_rank_mooncake_devices(
+                device_index=getattr(self, "device_index", None)
+            )
+            if rank_device_name is not None:
+                if os.getenv("MC_MS_AUTO_DISC", "").strip() == "1":
+                    logger.warning(
+                        "MC_MS_AUTO_DISC=1 is set; Mooncake TransferEngine "
+                        "auto-discovery will ignore per-rank RDMA device_name "
+                        "%r resolved from VLLM_ILU_MOONCAKE_DEVICE_MAPPING.",
+                        rank_device_name,
+                    )
+                if (
+                    store_config.device_name
+                    and store_config.device_name != rank_device_name
+                ):
+                    logger.info(
+                        "Overriding Mooncake RDMA device_name %r -> %r "
+                        "(from VLLM_ILU_MOONCAKE_DEVICE_MAPPING)",
+                        store_config.device_name,
+                        rank_device_name,
+                    )
+                store_config = dataclasses.replace(
+                    store_config, device_name=rank_device_name
+                )
+                self.store_config = store_config
 
         self.store = store_factory()
         local_hostname = get_requester_local_hostname(get_ip(), extra_config)

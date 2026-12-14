@@ -65,45 +65,6 @@ def validate_ixattn_pool4_query_rows(
         )
 
 
-def model_index_kpool() -> int:
-    """Return ``index_kpool`` from the current model config (1 if absent)."""
-    try:
-        vllm_config = get_current_vllm_config()
-    except Exception:
-        return 1
-    hf = vllm_config.model_config.hf_config
-    text = getattr(hf, "text_config", None)
-    raw = getattr(text, "index_kpool", None) if text is not None else None
-    if raw is None:
-        raw = getattr(hf, "index_kpool", None)
-    try:
-        return int(raw or 1)
-    except (TypeError, ValueError):
-        return 1
-
-
-def model_needs_kpool_block_128() -> bool:
-    """True when the model requires block_size % 128 == 0 (index_kpool=4)."""
-    return model_index_kpool() >= 4
-
-
-def sparse_mla_supported_kernel_block_sizes(
-    *,
-    base: int = 64,
-    kv_cache_spec: "KVCacheSpec | None" = None,
-) -> list[int | MultipleOf]:
-    """Default 64; append 128 only for kpool>=4 models (GLM-5.3 / Glm5Next).
-
-    DSv3.2 / HYV4 / GLM DSA without kpool stay on 64 — 128 is unverified there.
-    ``kv_cache_spec`` is kept for AttentionBackend API parity; unused.
-    """
-    del kv_cache_spec
-    sizes: list[int | MultipleOf] = [base]
-    if model_needs_kpool_block_128():
-        sizes.append(128)
-    return sizes
-
-
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.models.deepseek_v2 import Indexer
@@ -144,8 +105,7 @@ class IluFlashMLASparseBackend(AttentionBackend):
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
     ) -> list[int | MultipleOf]:
-        # 64 default; 128 only when model index_kpool>=4 (Glm5Next).
-        return sparse_mla_supported_kernel_block_sizes(kv_cache_spec=kv_cache_spec)
+        return [64]
 
     @staticmethod
     def get_name() -> str:

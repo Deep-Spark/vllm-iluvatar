@@ -141,6 +141,20 @@ def glm5next_index_group_builder(vllm_config, topk_indices_buffer):
     )
 
 
+def configure_pooled_mla(layer, vllm_config: VllmConfig, index_kpool: int) -> None:
+    """Specialize page negotiation for this GLM layer, never the shared class."""
+    if vllm_config.attention_config.hisparse_config is None or index_kpool != 4:
+        return
+
+    from vllm_iluvatar.models.glm5next.hisparse import Glm5NextHiSparseMLABackend
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseBackend,
+    )
+
+    if layer.attn_backend is IluFlashMLASparseBackend:
+        layer.attn_backend = Glm5NextHiSparseMLABackend
+
+
 def glm5next_uses_compact_pool_indices(vllm_config: VllmConfig, kpool: int) -> bool:
     if vllm_config.attention_config.hisparse_config is not None:
         return False
@@ -702,16 +716,18 @@ class IluGlm5NextIndexerCache(DeepseekV32IndexerCache):
         )
 
     def get_attn_backend(self):
+        if self._hisparse:
+            from vllm_iluvatar.models.glm5next.hisparse import (
+                IluHiSparsePooledIndexerBackend,
+            )
+
+            return IluHiSparsePooledIndexerBackend
+
         from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
             IluDeepseekV32IndexerBackend,
-            IluHiSparsePooledIndexerBackend,
         )
 
-        return (
-            IluHiSparsePooledIndexerBackend
-            if self._hisparse
-            else IluDeepseekV32IndexerBackend
-        )
+        return IluDeepseekV32IndexerBackend
 
 
 class IluGlm5NextTailCache(DeepseekV32IndexerCache):
@@ -750,12 +766,18 @@ class IluGlm5NextTailCache(DeepseekV32IndexerCache):
         )
 
     def get_attn_backend(self):
+        if self._hisparse:
+            from vllm_iluvatar.models.glm5next.hisparse import (
+                IluHiSparseKpoolTailBackend,
+            )
+
+            return IluHiSparseKpoolTailBackend
+
         from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
-            IluHiSparseKpoolTailBackend,
             IluKpoolTailBackend,
         )
 
-        return IluHiSparseKpoolTailBackend if self._hisparse else IluKpoolTailBackend
+        return IluKpoolTailBackend
 
 
 class IluIndexer(nn.Module):
@@ -1177,6 +1199,11 @@ class IluGlm5NextMLAAttention(nn.Module):
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
         )
+
+        if self.indexer is not None:
+            configure_pooled_mla(
+                self.mla_attn.mla_attn, vllm_config, self.indexer.index_kpool
+            )
 
         self.fp8_attn = self.is_v32 and glm5next_fp8_attn_enabled(
             self.qk_rope_head_dim, vllm_config

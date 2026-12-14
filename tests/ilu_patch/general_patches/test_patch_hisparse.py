@@ -152,6 +152,7 @@ def test_hisparse_logits_rendezvous(
     from vllm.config import CUDAGraphMode
 
     from vllm_iluvatar.model_executor.layers import logits_processor as lp
+    from vllm_iluvatar.v1.hisparse import synchronization as sync
 
     events = []
     config = SimpleNamespace(
@@ -178,9 +179,9 @@ def test_hisparse_logits_rendezvous(
 
     monkeypatch.setattr(lp.LogitsProcessor, "__init__", init)
     monkeypatch.setattr(lp.LogitsProcessor, "_gather_logits", gather)
-    monkeypatch.setattr(lp, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(lp, "is_ivcore30", lambda: cq)
-    monkeypatch.setattr(lp, "get_tp_group", lambda: group)
+    monkeypatch.setattr(sync, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(sync, "is_ivcore30", lambda: cq)
+    monkeypatch.setattr(sync, "get_tp_group", lambda: group)
     monkeypatch.setattr(lp.torch.cuda, "is_current_stream_capturing", lambda: capturing)
     monkeypatch.setattr(lp.torch.cuda, "current_stream", lambda: stream)
     layer = object.__new__(lp.IluLogitsProcessor)

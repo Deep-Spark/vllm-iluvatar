@@ -476,6 +476,8 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM5NEXT_MLA_PROJ_W8A8: bool = True
     VLLM_ILU_GLM5NEXT_KDA_PROJ_W8A8: bool = True
     VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE: bool = True
+    VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF: bool = False
+    VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE: int = 0
     VLLM_ILU_GLM5_PROFILE: str | None = None
     VLLM_ILU_GLM5_FP8_ATTN: bool = False
     VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP: bool = False
@@ -941,6 +943,12 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE": _bool_reader(
         "VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE", "1"
+    ),
+    "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF": _bool_reader(
+        "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF", "0"
+    ),
+    "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE": _int_reader(
+        "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE", 0, minimum=0
     ),
     # Unset/blank -> None. Legacy unprefixed ILU_GLM5_PROFILE is no longer read.
     "VLLM_ILU_GLM5_PROFILE": _str_reader("VLLM_ILU_GLM5_PROFILE", None),

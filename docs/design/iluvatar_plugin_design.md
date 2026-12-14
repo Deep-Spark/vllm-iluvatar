@@ -146,6 +146,8 @@ GLM5Next 的 KDA 和 KPool 使用模型原生状态布局。Push 使用第 2 版
 
 Mooncake Store 将 GLM5Next 状态的实际形状、数据类型和卷积轴顺序纳入缓存键。布局不兼容的历史缓存无法命中，首次访问可能需要重新填充。
 
+GLM5Next 在 V2 模型执行器上用 MTP、Push Prefill 和 Mooncake Store 时，可显式设置 `VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF=1`，减少 EAGLE 校验所需半页被提前淘汰后的 Store 补读。该选项默认关闭。只有各缓存组最终确认了同一命中长度，且校验页仍在缓存中、引用计数为 0 时，才将其移到空闲队列末尾。命中长度和引用计数保持原值。上游查找函数的源码不可用或指纹不匹配时，跳过优化。可用 `VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE` 限制每个调度器记录的刷新次数，默认 0，最多 128 条。
+
 纯 UCX 的 P/D 两端可在该 connector 的 `kv_connector_extra_config` 设置 `{"enable_prog_thread":false,"num_threads":0}`。此时 `nixl-push-writer` 负责推进通信，空闲时也会轮询入站登记和完成通知。使用 `MultiConnector` 时将这两个参数放在 NIXL 子 connector 内。省略参数时沿用 NIXL 后台进度。
 
 Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请求也占用准入水位。即使它仍在等待传输，后来的 push 请求也须给它保留生成空间。空闲 rank 的第一条长请求可使用全部可用块。

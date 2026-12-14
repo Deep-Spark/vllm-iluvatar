@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+from unittest.mock import patch
 
 import pytest
 import vllm.envs as community_envs
@@ -23,6 +24,28 @@ def ilu_envs(monkeypatch):
     yield ilu
     community_envs.disable_envs_cache()
     monkeypatch.setattr(ilu, "_applied", False)
+
+
+@pytest.mark.parametrize(
+    "mode,trace,enabled,limit",
+    [
+        ("", "", False, 0),
+        ("true", "  ", True, 0),
+        ("yes", "invalid", True, 0),
+        ("ON", "-1", True, 0),
+        ("1", "7", True, 7),
+        ("off", "0", False, 0),
+    ],
+)
+def test_eagle_proof_env_registration(ilu_envs, mode, trace, enabled, limit):
+    from vllm.platforms.interface import Platform
+
+    name = "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF"
+    ilu_envs.apply()
+    with patch.dict("os.environ", {name: mode, name + "_TRACE": trace}, clear=True):
+        Platform.validate_environ(hard_fail=True)
+        assert ilu_envs.VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF is enabled
+        assert limit == ilu_envs.VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE
 
 
 def test_getattr_before_apply_reads_local(ilu_envs, monkeypatch):

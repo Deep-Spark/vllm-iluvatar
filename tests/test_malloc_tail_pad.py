@@ -200,6 +200,49 @@ def test_malloc_tail_pad_default_follows_arch_and_ixmm_ll(
     assert reader() is expected
 
 
+@pytest.mark.parametrize(
+    "perf,disable_deepep,decode_ep,explicit_ixmm,is_ivcore11,expected",
+    [
+        ("1", "1", "deepep_low_latency", None, True, True),
+        ("1", "0", "deepep_low_latency", None, True, False),
+        ("1", None, "deepep_low_latency", None, True, False),
+        ("1", "1", "deepep_low_latency", "0", True, False),
+        ("1", "1", "deepep_low_latency", None, False, False),
+        ("1", "1", None, None, True, False),
+        ("0", "1", "deepep_low_latency", None, True, False),
+    ],
+)
+def test_perf_ivcore11_decode_auto_enables_ixmm_and_tail_pad(
+    monkeypatch, perf, disable_deepep, decode_ep, explicit_ixmm, is_ivcore11, expected
+):
+    envs = importlib.import_module("vllm_iluvatar.envs")
+    arch = importlib.import_module("vllm_iluvatar.ilu_util.arch")
+    monkeypatch.setattr(
+        vllm_envs,
+        "environment_variables",
+        dict(vllm_envs.environment_variables),
+    )
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", perf)
+    if disable_deepep is None:
+        monkeypatch.delenv("VLLM_ILU_DISABLE_DEEPEP", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", disable_deepep)
+    if decode_ep is None:
+        monkeypatch.delenv("VLLM_ILU_DECODE_EP_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_DECODE_EP_BACKEND", decode_ep)
+    if explicit_ixmm is None:
+        monkeypatch.delenv("VLLM_ILU_V41_IXMM_LL_DECODE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", explicit_ixmm)
+    monkeypatch.delenv("VLLM_ILU_MALLOC_TAIL_PAD", raising=False)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: is_ivcore11)
+
+    envs.apply()
+    assert vllm_envs.environment_variables["VLLM_ILU_V41_IXMM_LL_DECODE"]() is expected
+    assert vllm_envs.environment_variables["VLLM_ILU_MALLOC_TAIL_PAD"]() is expected
+
+
 def test_configure_preload_stages_spawn_without_claiming_parent_active(
     monkeypatch, tmp_path, caplog
 ):

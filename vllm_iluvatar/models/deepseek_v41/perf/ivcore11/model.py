@@ -258,13 +258,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             self._moe_role_backend = resolve_moe_role_backend(
                 vllm_config, prefix, config
             )
-            if self._moe_role_backend == "decode_moe_501":
-                from .decode_moe_501 import bind_decode_moe_501
-
-                bind_decode_moe_501(
-                    self, vllm_config, layer_id=extract_layer_index(prefix)
-                )
-            elif self._moe_role_backend == "prefill_moe_501":
+            if self._moe_role_backend == "prefill_moe_501":
                 from .prefill_moe_501 import bind_prefill_moe_501
 
                 bind_prefill_moe_501(

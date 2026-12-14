@@ -59,7 +59,6 @@ def _probe_in_subprocess(env_overrides: dict[str, str | None], mode: str) -> dic
     env = os.environ.copy()
     for k in (
         "VLLM_ILU_DSV41_PERF",
-        "VLLM_ILU_DSV41_DECODE_MOE_44",
         "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
         "VLLM_ILU_DSV41_DECODE_MHC_OPT",

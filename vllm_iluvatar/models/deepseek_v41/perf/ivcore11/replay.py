@@ -84,12 +84,11 @@ class DeepseekV41ModelState(DefaultModelState):
         # Per request state index; batches gather from it (see prepare_attn).
         from .config import (
             dsv41_decode_attn_opt_enabled,
-            is_decode_moe_44_target_config,
+            is_decode_target_501_config,
         )
 
         self._batch_swa_slots = (
-            dsv41_decode_attn_opt_enabled()
-            and is_decode_moe_44_target_config(vllm_config)
+            dsv41_decode_attn_opt_enabled() and is_decode_target_501_config(vllm_config)
         )
         self._swa_plan_groups = None
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)

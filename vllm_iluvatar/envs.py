@@ -355,10 +355,42 @@ _ILU_DEFAULTS: dict[str, str] = {
 }
 
 
+def _v41_ixmm_ll_decode_default() -> str:
+    """Auto-enable IXMM LL decode under ivcore11 DSV4.1 perf + NVSM LL EP.
+
+    Evaluated at process startup (before CLI parsing so ``VLLM_ILU_MALLOC_TAIL_PAD``
+    can stage ``LD_PRELOAD`` early), so auto-enable only inspects
+    ``VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency``; CLI-only
+    ``--all2all-backend deepep_low_latency`` launches must set
+    ``VLLM_ILU_V41_IXMM_LL_DECODE=1`` explicitly.
+    """
+    if not _parse_bool(
+        "VLLM_ILU_DSV41_PERF",
+        _env_get("VLLM_ILU_DSV41_PERF") or "0",
+        raise_error=False,
+    ):
+        return "0"
+    if not _parse_bool(
+        "VLLM_ILU_DISABLE_DEEPEP",
+        _env_get("VLLM_ILU_DISABLE_DEEPEP") or "0",
+        raise_error=False,
+    ):
+        return "0"
+    if (_env_get("VLLM_ILU_DECODE_EP_BACKEND") or "").strip() != "deepep_low_latency":
+        return "0"
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    return "1" if is_ivcore11() else "0"
+
+
+_v41_ixmm_ll_decode_enabled = _bool_reader(
+    "VLLM_ILU_V41_IXMM_LL_DECODE", _v41_ixmm_ll_decode_default
+)
+
+
 def _malloc_tail_pad_default() -> str:
     """Auto-on only when IXMM LL decode is on and arch is ivcore11."""
-    ixmm = _env_get("VLLM_ILU_V41_IXMM_LL_DECODE") or "0"
-    if not _parse_bool("VLLM_ILU_V41_IXMM_LL_DECODE", ixmm, raise_error=False):
+    if not _v41_ixmm_ll_decode_enabled():
         return "0"
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
@@ -1174,7 +1206,11 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
-    "VLLM_ILU_V41_IXMM_LL_DECODE": _bool_reader("VLLM_ILU_V41_IXMM_LL_DECODE", "0"),
+    # Auto-enabled on ivcore11 when VLLM_ILU_DSV41_PERF=1,
+    # VLLM_ILU_DISABLE_DEEPEP=1, and VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency.
+    # Launches using only CLI --all2all-backend deepep_low_latency must set this
+    # explicitly because env defaults are resolved before CLI config parsing.
+    "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
@@ -1384,11 +1420,6 @@ _ILU_GUARD_ENV_VARS: dict[str, Callable[[], Any]] = {
 # accepts them without warning or failing.
 _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
     {
-        "VLLM_ILU_DS41_ROUTER_SPLITK",
-        "VLLM_ILU_DSV41_DECODE_MOE_44",
-        "VLLM_ILU_DSV41_DECODE_MOE_44_ATTEST_DIR",
-        "VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_DIR",
-        "VLLM_ILU_DSV41_DECODE_MOE_44_DIAG_MAX_STEPS",
         "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_ATTEST_DIR",
@@ -1398,7 +1429,6 @@ _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
         "VLLM_ILU_DSV41_PREFILL_ATTN_OPT",
         "VLLM_ILU_DSV41_PREFILL_INDEXER_OPT",
         "VLLM_ILU_DSV41_PREFILL_ATTEST_DIR",
-        "VLLM_ILU_DSV41_MOE_COMPACT_REDUCE",
         "VLLM_ILU_DSV41_DECODE_KVMEM_CAL",
         "VLLM_ILU_DSV41_DECODE_STUB_VISION",
         "VLLM_ILU_DSV41_P21_HEADROOM_MIB",

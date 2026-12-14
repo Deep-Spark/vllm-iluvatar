@@ -1070,22 +1070,30 @@ def test_nn_expert_checkpoint_loads_target_and_mtp(tiny_engine_config, monkeypat
                 assert tensor.eq(value).all()
 
 
-def test_mixed_fp8_dense_and_w4a8_nn_experts(
+def test_block_fp8_dense_and_online_w4a8_nn_experts(
     registration, tiny_engine_config, monkeypatch
 ):
+    from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
     from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
     from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import (
         IluFp8LinearMethod,
     )
-    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import nn_moe
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader,
+    )
     from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
         IluFp8Config,
     )
 
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
-    monkeypatch.setattr(nn_moe.registry, "available_backends", lambda op: ["ixmm"])
+    monkeypatch.setattr(
+        block_fp8_loader, "_native_converter", lambda name: (lambda *a, **kw: None)
+    )
     runtime = tiny_engine_config
     draft_config = runtime.speculative_config.draft_model_config.hf_text_config
     for config in (runtime.model_config.hf_text_config, draft_config):
@@ -1109,7 +1117,6 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
         "activation_scheme": "dynamic",
         "fmt": "e4m3",
         "weight_block_size": [128, 128],
-        "store_dtype": "w4a8_nn",
         "modules_to_not_convert": [
             "lm_head",
             "model.language_model.embed_tokens",
@@ -1121,8 +1128,12 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
             "visual",
         ],
     }
+    runtime.additional_config = {
+        **(runtime.additional_config or {}),
+        "ilu_compute": {"schema_version": 1, "moe": {"mode": "ixmm_w4a8_nn"}},
+    }
     runtime.quant_config = IluFp8Config.from_config(mixed_qc)
-    with set_default_torch_dtype(torch.bfloat16):
+    with set_current_vllm_config(runtime), set_default_torch_dtype(torch.bfloat16):
         target = GlmLoopForConditionalGeneration(vllm_config=runtime)
         draft = GlmLoopMTPModel(vllm_config=runtime, prefix="draft")
 
@@ -1143,9 +1154,8 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
 
     # Layer 1 (MoE Cycle 0) & Layer 5 (Coda physical 3)
     l1 = text.model.layers[1]
-    assert isinstance(
-        l1.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod
-    )
+    assert isinstance(l1.mlp.experts.routed_experts.quant_method, IluFp8MoEMethod)
+    assert l1.mlp.experts.routed_experts.quant_method.selection.name == "ixmm_w4a8"
     assert isinstance(
         l1.mlp.shared_experts.gate_up_proj.quant_method, IluFp8LinearMethod
     )
@@ -1165,9 +1175,8 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
     assert isinstance(
         draft_l.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
     )
-    assert isinstance(
-        draft_l.mlp.experts.routed_experts.quant_method, nn_moe.IluW4A8NNMoEMethod
-    )
+    assert isinstance(draft_l.mlp.experts.routed_experts.quant_method, IluFp8MoEMethod)
+    assert draft_l.mlp.experts.routed_experts.quant_method.selection.name == "ixmm_w4a8"
 
     # Verify loading fused_qkv_a_proj block-FP8 weights + weight_scale_inv + kv_b_proj absorb
     fp8_weights = {

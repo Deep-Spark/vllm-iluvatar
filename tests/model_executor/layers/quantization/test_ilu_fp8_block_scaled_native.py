@@ -91,7 +91,7 @@ def test_fp8_config_selects_native_block_scaled_moe(monkeypatch):
     from vllm_iluvatar.config import ilu_compute
 
     monkeypatch.setattr(
-        ilu_compute, "compute_options", lambda domain: {"mode": "w4a8_nn"}
+        ilu_compute, "compute_options", lambda domain: {"mode": "ixmm_w4a8_nn"}
     )
     with pytest.raises(ValueError, match="cannot be combined"):
         cfg.get_quant_method(layer, "model.layers.3.mlp.experts")

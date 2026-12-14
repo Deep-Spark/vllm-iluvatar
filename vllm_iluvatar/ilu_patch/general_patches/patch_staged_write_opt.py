@@ -143,4 +143,15 @@ def _apply() -> None:
     nrd_overrides = make_new_request_data_overrides(sched_output)
     sched_output.NewRequestData.prompt_len = nrd_overrides["prompt_len"]  # type: ignore[assignment]
 
+    from vllm_iluvatar.ilu_patch.general_patches import (
+        patch_pp_spec_schedule,
+        patch_prefill_budget,
+    )
+
+    # Source-rewrite patches replace Scheduler.schedule wholesale. Register
+    # them first so this wrapper stays outside the rewritten method even when
+    # plugin discovery or an explicit caller registers this module first.
+    patch_pp_spec_schedule.register()
+    patch_prefill_budget.register()
+
     Scheduler.schedule = make_scheduler_schedule_override(Scheduler.schedule)  # type: ignore[method-assign]

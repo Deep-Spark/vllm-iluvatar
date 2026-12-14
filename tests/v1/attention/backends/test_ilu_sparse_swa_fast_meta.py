@@ -61,6 +61,8 @@ def _make_stub_swa_builder(
     b._swa_ring_size = 4
     b._swa_ring_idx = 0
     b._swa_pin_ring = None
+    # Exercise the V4.1 fast-metadata implementation on the shared builder stub.
+    b._use_v41_swa_fast_meta = True
     return b
 
 
@@ -240,6 +242,9 @@ def test_v41_swa_builder_e2e_matches_legacy_on_gpu(
         )
         b.prefill_swa_lens = torch.zeros(4096, dtype=torch.int32, device=device)
         b._valid_slots = torch.full((4096,), -1, dtype=torch.int64, device=device)
+        b._swa_ring_size = 4
+        b._swa_ring_idx = 0
+        b._swa_pin_ring = None
         return b
 
     # Mixed decode (1 or 2 tokens for MTP) + prefill (256 tokens with replay).

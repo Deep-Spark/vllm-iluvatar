@@ -113,7 +113,7 @@ def make_staged_write_tensor_overrides(buffer_utils: Any) -> dict[str, Any]:
         )
         self._staged_write_chunks: list[Any] = []
         self._staged_total_len: int = 0
-        self._staged_write_opt: bool = bool(ilu_envs.VLLM_ILU_V41_STAGED_WRITE_OPT)
+        self._staged_write_opt: bool = _staged_write_opt_enabled_for_current_model()
         if self._staged_write_opt and self.write_contents is None:
             self.write_contents = UvaBufferPool(
                 1, dtype=dtype, max_concurrency=self.max_concurrency
@@ -139,9 +139,17 @@ def make_staged_write_tensor_overrides(buffer_utils: Any) -> dict[str, Any]:
             k = len(x)
             if k == 0:
                 return
+            # Upstream extend(x) snapshots contents at stage time. Keep that
+            # contract for mutable lists and arrays until apply_write().
+            if isinstance(x, list):
+                staged: Any = list(x)
+            elif isinstance(x, np.ndarray):
+                staged = np.array(x, copy=True)
+            else:
+                staged = x
             self._staged_write_indices.append(index)
             self._staged_write_starts.append(start)
-            self._staged_write_chunks.append(x)
+            self._staged_write_chunks.append(staged)
             self._staged_total_len += k
             self._staged_write_cu_lens.append(self._staged_total_len)
             return
@@ -224,7 +232,7 @@ def make_fused_staged_writer_overrides(buffer_utils: Any) -> dict[str, Any]:
         max_concurrency: int | None = None,
     ) -> None:
         orig_init(self, device, max_writes, max_concurrency=max_concurrency)
-        self._staged_write_opt: bool = bool(ilu_envs.VLLM_ILU_V41_STAGED_WRITE_OPT)
+        self._staged_write_opt: bool = _staged_write_opt_enabled_for_current_model()
         if self._staged_write_opt:
             new_pool = partial(
                 UvaBufferPool, dtype=torch.int32, max_concurrency=max_concurrency
@@ -313,7 +321,35 @@ def _has_custom_v2_logits_processors(vllm_config: Any) -> bool:
 
 
 _DSV41_MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
-_DSV41_ARCHITECTURES = frozenset({"DeepseekV41ForCausalLM"})
+_DSV41_ARCHITECTURES = frozenset(
+    {
+        "DeepseekV41ForCausalLM",
+        "IluDeepseekV41ForCausalLM",
+        "IluDeepseekV41VLForCausalLM",
+    }
+)
+
+
+# Worker init constructs RequestState before load_model() enters the
+# current-config context, so the serving model is recorded at startup.
+_staged_write_model_is_v41: bool | None = None
+
+
+def bind_staged_write_opt_model(vllm_config: Any) -> None:
+    """Record whether this worker serves DeepSeek-V4.1 for staged-write gating."""
+    global _staged_write_model_is_v41
+    _staged_write_model_is_v41 = _is_deepseek_v41_model(vllm_config)
+
+
+def _staged_write_opt_enabled_for_current_model() -> bool:
+    """Enable persistent UVA staged writes only for the active DeepSeek-V4.1 model."""
+    if not ilu_envs.VLLM_ILU_V41_STAGED_WRITE_OPT:
+        return False
+    if _staged_write_model_is_v41 is not None:
+        return _staged_write_model_is_v41
+    from vllm.config import get_current_vllm_config_or_none
+
+    return _is_deepseek_v41_model(get_current_vllm_config_or_none())
 
 
 def _is_deepseek_v41_model(vllm_config: Any) -> bool:
@@ -375,6 +411,7 @@ def _is_safe_for_prefix_token_slicing(
         and sp.frequency_penalty == 0.0
         and sp.presence_penalty == 0.0
         and not getattr(sp, "bad_words", None)
+        and not getattr(sp, "bad_words_token_ids", None)
         and getattr(sp, "thinking_token_budget", None) is None
         and not getattr(sp, "extra_args", None)
     )

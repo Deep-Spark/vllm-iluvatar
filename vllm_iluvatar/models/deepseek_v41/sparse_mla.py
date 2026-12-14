@@ -93,6 +93,7 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
     _compute_swa_prefill_gather_lens = staticmethod(
         ixfops.compute_swa_prefill_gather_lens
     )
+    _use_v41_swa_fast_meta = True
 
     def __init__(self, *args, **kwargs):
         from vllm.config import get_current_vllm_config

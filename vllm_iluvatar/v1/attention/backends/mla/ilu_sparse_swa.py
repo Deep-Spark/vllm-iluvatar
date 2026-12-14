@@ -249,6 +249,8 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
         | None
     ) = None
+    # Fast SWA metadata is enabled only by DeepSeek-V4.1 subclasses.
+    _use_v41_swa_fast_meta: bool = False
 
     # Model subclasses select their formal API without changing the shared
     # metadata layout or the operators used by other DeepSeek models.
@@ -370,7 +372,9 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             self._replay_start_buffer[: replay_start.shape[0]].copy_(replay_start)
             replay_start = self._replay_start_buffer
 
-        swa_fast_meta = ilu_envs.VLLM_ILU_V41_SWA_FAST_META
+        swa_fast_meta = (
+            self._use_v41_swa_fast_meta and ilu_envs.VLLM_ILU_V41_SWA_FAST_META
+        )
         decode_swa_indices = self.decode_swa_indices
         if num_decode_tokens > 0:
             skip_first_decode = (

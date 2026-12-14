@@ -698,6 +698,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         | None
     ) = None
     _empty_i32: torch.Tensor | None = None
+    # Fast prefill metadata is enabled only by DeepSeek-V4.1 subclasses.
+    _use_v41_indexer_fast_meta: bool = False
     # TODO (matt): integrate kernel with next_n = 4 support
 
     @classmethod
@@ -1897,7 +1899,11 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
             # Fast metadata assumes non-DCP compressed lengths; keep the
             # original builder under DCP so local-length spans stay correct.
-            if ilu_envs.VLLM_ILU_V41_INDEXER_FAST_META and self.dcp_world_size == 1:
+            if (
+                self._use_v41_indexer_fast_meta
+                and ilu_envs.VLLM_ILU_V41_INDEXER_FAST_META
+                and self.dcp_world_size == 1
+            ):
                 step_cache = get_attn_step_cache()
                 cache_key = (
                     "idx_prefill",
@@ -2270,6 +2276,8 @@ def indexer_backend_cls(compress_ratio: int) -> type[AttentionBackend]:
 
 
 class IluDeepseekV41IndexerMetadataBuilder(IluDeepseekV32IndexerMetadataBuilder):
+    _use_v41_indexer_fast_meta = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Initialize every capture-visible scratch buffer, including padded

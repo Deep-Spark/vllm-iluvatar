@@ -109,6 +109,16 @@ class IluWorker(Worker):
         )
 
         report_worker_malloc_tail_pad_status()
+        from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+            bind_staged_write_opt_model,
+        )
+
+        # RequestState allocates StagedWriteTensor during runner construction,
+        # which happens inside super().init_device() and before load_model().
+        # Unit tests may construct IluWorker without vllm_config.
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None:
+            bind_staged_write_opt_model(vllm_config)
         super().init_device()
         import vllm.envs as envs
 

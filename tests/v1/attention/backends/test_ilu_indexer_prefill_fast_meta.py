@@ -194,8 +194,8 @@ def test_indexer_build_reuses_step_cache_across_groups(monkeypatch):
     from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as mod
 
     device = torch.device("cpu")
-    b0 = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
-    b1 = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
+    b0 = object.__new__(mod.IluDeepseekV41IndexerMetadataBuilder)
+    b1 = object.__new__(mod.IluDeepseekV41IndexerMetadataBuilder)
     for b in (b0, b1):
         b.pcp_world_size = 1
         b.compress_ratio = 1
@@ -243,6 +243,10 @@ def test_indexer_build_reuses_step_cache_across_groups(monkeypatch):
     )
     assert torch.all(m0.prefill.chunks[0].block_table == 3)
     assert torch.all(m1.prefill.chunks[0].block_table == 9)
+
+    shared = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
+    assert shared._use_v41_indexer_fast_meta is False
+    assert b0._use_v41_indexer_fast_meta is True
 
 
 def test_patch_dsv41_attn_step_cache_rebinds_from_imports():

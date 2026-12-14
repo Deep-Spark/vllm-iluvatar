@@ -15,11 +15,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
 
 from tests.conftest import requires_cuda
 from vllm_iluvatar.ilu_patch.general_patches import patch_staged_write_opt
+from vllm_iluvatar.v1.worker.gpu import staged_write_opt as staged_write_opt_mod
 from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
     SlicedPrefillTokens,
+    bind_staged_write_opt_model,
     slice_scheduler_output_new_reqs,
 )
 from vllm_iluvatar.v1.worker.prefill_state.runtime import PrefixRuntime
@@ -122,7 +125,8 @@ def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch, cuda_device):
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
 
     # 1. StagedWriteTensor with uva_instead_of_gpu=False -> persistent UVA pool.
-    swt = StagedWriteTensor((4, 256), dtype=torch.int32, device=device)
+    with set_current_vllm_config(_make_fake_vllm_config()):
+        swt = StagedWriteTensor((4, 256), dtype=torch.int32, device=device)
     assert swt._staged_write_opt is True
     assert swt.write_contents is not None
 
@@ -149,8 +153,10 @@ def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch, cuda_device):
     assert int(out[3, 199].item()) == 0
 
     # 2. FusedStagedWriter across 2 groups with chunked UVA pool.
-    t0 = StagedWriteTensor((2, 64), dtype=torch.int32, device=device)
-    t1 = StagedWriteTensor((2, 64), dtype=torch.int32, device=device)
+    with set_current_vllm_config(_make_fake_vllm_config()):
+        t0 = StagedWriteTensor((2, 64), dtype=torch.int32, device=device)
+        t1 = StagedWriteTensor((2, 64), dtype=torch.int32, device=device)
+        writer = FusedStagedWriter(device=device, max_writes=16)
     t0.stage_write(0, 4, [11, 12, 13, 14])
     t1.stage_write(1, 8, np.array([21, 22, 23], dtype=np.int32))
     ptrs = torch.tensor(
@@ -159,13 +165,68 @@ def test_staged_write_tensor_and_fused_writer_on_gpu(monkeypatch, cuda_device):
     strides = torch.tensor(
         [t0.gpu.stride(0), t1.gpu.stride(0)], dtype=torch.int64, device=device
     )
-    writer = FusedStagedWriter(device=device, max_writes=16)
     assert writer.contents_pool is not None
     writer.apply([t0, t1], ptrs, strides)
     torch.cuda.synchronize()
 
     assert t0.gpu.cpu()[0, 4:8].tolist() == [11, 12, 13, 14]
     assert t1.gpu.cpu()[1, 8:11].tolist() == [21, 22, 23]
+
+
+@requires_cuda
+def test_stage_write_snapshots_mutable_inputs(monkeypatch, cuda_device):
+    """stage_write must keep the values and lengths observed at staging time."""
+    patch_staged_write_opt.register()
+    from vllm.v1.worker.gpu.buffer_utils import FusedStagedWriter, StagedWriteTensor
+
+    device = torch.device(cuda_device)
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+
+    with set_current_vllm_config(_make_fake_vllm_config()):
+        swt = StagedWriteTensor((4, 16), dtype=torch.int32, device=device)
+    first = [10, 11, 12]
+    second = [20, 21]
+    mutated = np.array([30, 31, 32], dtype=np.int32)
+    cleared = [40, 41]
+    swt.stage_write(0, 0, first)
+    swt.stage_write(1, 0, second)
+    swt.stage_write(2, 0, mutated)
+    swt.stage_write(3, 0, cleared)
+    first.pop()
+    first[0] = 99
+    second.clear()
+    mutated[0] = 77
+    mutated.resize(1, refcheck=False)
+    cleared.clear()
+    swt.apply_write()
+    torch.cuda.synchronize()
+    out = swt.gpu.cpu()
+    assert out[0, 0:3].tolist() == [10, 11, 12]
+    assert out[1, 0:2].tolist() == [20, 21]
+    assert out[2, 0:3].tolist() == [30, 31, 32]
+    assert out[3, 0:2].tolist() == [40, 41]
+
+    with set_current_vllm_config(_make_fake_vllm_config()):
+        t0 = StagedWriteTensor((2, 16), dtype=torch.int32, device=device)
+        t1 = StagedWriteTensor((2, 16), dtype=torch.int32, device=device)
+        writer = FusedStagedWriter(device=device, max_writes=16)
+    row0 = [11, 12, 13]
+    row1 = np.array([21, 22], dtype=np.int32)
+    t0.stage_write(0, 1, row0)
+    t1.stage_write(1, 2, row1)
+    row0[0] = 1
+    row0.pop()
+    row1[1] = 9
+    ptrs = torch.tensor(
+        [t0.gpu.data_ptr(), t1.gpu.data_ptr()], dtype=torch.int64, device=device
+    )
+    strides = torch.tensor(
+        [t0.gpu.stride(0), t1.gpu.stride(0)], dtype=torch.int64, device=device
+    )
+    writer.apply([t0, t1], ptrs, strides)
+    torch.cuda.synchronize()
+    assert t0.gpu.cpu()[0, 1:4].tolist() == [11, 12, 13]
+    assert t1.gpu.cpu()[1, 2:4].tolist() == [21, 22]
 
 
 @requires_cuda
@@ -201,6 +262,41 @@ def test_stage_write_fallback_handles_sliced_prefill_tokens(monkeypatch, cuda_de
     out = swt.gpu.cpu()
     assert out[0, 10:13].tolist() == [11, 12, 13]
     assert int(out[1, 5].item()) == 0
+
+
+@requires_cuda
+def test_staged_write_opt_follows_bound_worker_model(monkeypatch, cuda_device):
+    """Worker init binds the model before RequestState constructs staged writers."""
+    patch_staged_write_opt.register()
+    from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
+
+    device = torch.device(cuda_device)
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    previous = staged_write_opt_mod._staged_write_model_is_v41
+    try:
+        bind_staged_write_opt_model(_make_fake_vllm_config())
+        enabled = StagedWriteTensor((2, 32), dtype=torch.int32, device=device)
+        bind_staged_write_opt_model(_make_fake_vllm_config(model_type="qwen3"))
+        disabled = StagedWriteTensor((2, 32), dtype=torch.int32, device=device)
+    finally:
+        staged_write_opt_mod._staged_write_model_is_v41 = previous
+    assert enabled._staged_write_opt is True
+    assert disabled._staged_write_opt is False
+
+
+@requires_cuda
+def test_staged_write_opt_stays_off_for_non_v41_model(monkeypatch, cuda_device):
+    patch_staged_write_opt.register()
+    from vllm.v1.worker.gpu.buffer_utils import FusedStagedWriter, StagedWriteTensor
+
+    device = torch.device(cuda_device)
+    monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+    with set_current_vllm_config(_make_fake_vllm_config(model_type="qwen3")):
+        swt = StagedWriteTensor((2, 32), dtype=torch.int32, device=device)
+        writer = FusedStagedWriter(device=device, max_writes=8)
+    assert swt._staged_write_opt is False
+    assert writer._staged_write_opt is False
+    assert writer.contents_pool is None
 
 
 @requires_cuda
@@ -242,14 +338,15 @@ def test_new_request_data_prefix_slicing_pickle_and_request_state(
 
     # Feed unmodified RequestState.add_request -> GPU all_token_ids matches tail!
     device = torch.device(cuda_device)
-    rs = RequestState(
-        max_num_reqs=4,
-        max_model_len=4096,
-        max_num_batched_tokens=4096,
-        num_speculative_steps=0,
-        vocab_size=32000,
-        device=device,
-    )
+    with set_current_vllm_config(_make_fake_vllm_config()):
+        rs = RequestState(
+            max_num_reqs=4,
+            max_model_len=4096,
+            max_num_batched_tokens=4096,
+            num_speculative_steps=0,
+            vocab_size=32000,
+            device=device,
+        )
     rs.add_request(
         req_id=nrd_rt.req_id,
         prompt_len=nrd_rt.prompt_len,
@@ -333,6 +430,29 @@ def test_new_request_data_skips_slicing_when_unsafe_or_disabled(monkeypatch):
         )
     )
     assert isinstance(nrd_think.prefill_token_ids, list)
+
+    # Injected bad_words_token_ids with empty bad_words must keep full tokens.
+    sp_bad_ids = SimpleNamespace(
+        prompt_logprobs=None,
+        repetition_penalty=1.0,
+        frequency_penalty=0.0,
+        presence_penalty=0.0,
+        bad_words=[],
+        bad_words_token_ids=[[1, 2]],
+        thinking_token_budget=None,
+        extra_args=None,
+        max_tokens=16,
+    )
+    nrd_bad_ids = _run(
+        _make_fake_request(
+            prompt_len=512,
+            num_computed_tokens=256,
+            replay_start=0,
+            sampling_params=sp_bad_ids,
+        )
+    )
+    assert isinstance(nrd_bad_ids.prefill_token_ids, list)
+    assert nrd_bad_ids.prompt_token_ids is not None
 
     # GPUWatermarkSampler (vllm_config.watermark_config) -> must NOT slice.
     nrd_wm = _run(
@@ -423,6 +543,7 @@ def test_prefix_hit_skips_slicing_for_prefix_state_add_request(monkeypatch):
 def test_scheduler_schedule_override_forwards_args(monkeypatch):
     """Scheduler.schedule wrapper must forward positional and keyword args
     (e.g. ``throttle_prefills`` passed by ``EngineCore.step_with_batch_queue``)."""
+    patch_staged_write_opt.register()
     from vllm.v1.core.sched.output import NewRequestData
 
     from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
@@ -470,6 +591,25 @@ def test_scheduler_schedule_override_forwards_args(monkeypatch):
         assert isinstance(nrd.prefill_token_ids, SlicedPrefillTokens)
         assert nrd.prompt_token_ids is None
         assert nrd.prompt_len == 256
+
+
+def test_scheduler_schedule_wrapper_stays_outside_source_rewrites():
+    """Slicing wrapper must remain after PP schedule source rewrites."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_iluvatar.ilu_patch.general_patches import (
+        patch_pp_spec_schedule,
+        patch_prefill_budget,
+    )
+
+    patch_staged_write_opt.register()
+    patch_pp_spec_schedule.register()
+    patch_prefill_budget.register()
+    wrapped = Scheduler.schedule
+    assert getattr(wrapped, "__wrapped__", None) is not None
+    assert getattr(
+        wrapped.__wrapped__, "_ilu_pp_spec_schedule_patched", False
+    ) or getattr(wrapped.__wrapped__, "_ilu_prefill_budget_patched", False)
 
 
 def test_longcat_prefix_hit_keeps_full_tokens_for_ngram_context(monkeypatch):

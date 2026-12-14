@@ -12,6 +12,8 @@ import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import _is_ssm_spec
 from vllm.model_executor.models.utils import extract_layer_index
 
+from vllm_iluvatar.models.glm5next.state_layout import validate_state_pair
+
 from .types import (
     HmaTransferRoute,
     RegionPairing,
@@ -229,6 +231,41 @@ def filter_group_region_ids(
             ids = [int(r) for r in group if int(r) in selected]
         result.append(np.asarray(ids, dtype=np.int64))
     return result
+
+
+def validate_glm_region_layouts(
+    local_regions: list[SemanticTransferRegion],
+    remote_regions: list[SemanticTransferRegion],
+    overlap_start: int | None,
+    overlap_end: int | None,
+) -> None:
+    """Compare the logical owners inside this PP slice, including storage aliases."""
+
+    def state_owners(regions):
+        owners = {}
+        for region in regions:
+            routed = {identity for identity, _ in iter_region_identity_groups(region)}
+            names = routed | {transfer_identity(name) for name in region.shared_by}
+            for identity in names:
+                layer, kind = identity.split(":", 1)
+                if kind not in ("kpool_tail_cache", "mamba_cache"):
+                    continue
+                if (
+                    overlap_start is not None
+                    and not overlap_start <= int(layer) < overlap_end
+                ):
+                    continue
+                if identity not in routed or identity in owners:
+                    raise ValueError(
+                        f"Missing or ambiguous GLM state identity {identity}"
+                    )
+                owners[identity] = (region.state_layouts or {}).get(identity)
+        return owners
+
+    local = state_owners(local_regions)
+    remote = state_owners(remote_regions)
+    for identity in local.keys() | remote.keys():
+        validate_state_pair(identity, local.get(identity), remote.get(identity))
 
 
 def pair_hma_transfer_regions(
@@ -465,6 +502,7 @@ def build_mamba_hma_transfer_routes(
     local_transfer_regions: list[SemanticTransferRegion],
     remote_transfer_regions: list[SemanticTransferRegion],
     *,
+    require_glm_state: bool = False,
     num_local_groups: int = 0,
     group_spec_types: tuple[Any, ...] | None = None,
     ssm_region_indices: list[int] | None = None,
@@ -491,6 +529,11 @@ def build_mamba_hma_transfer_routes(
         for region_id in selected_remote_region_ids
         if region_id in remote_regions
     ]
+
+    if require_glm_state:
+        validate_glm_region_layouts(
+            selected_local, selected_remote, overlap_start, overlap_end
+        )
 
     def in_overlap(layer_idx: int) -> bool:
         if overlap_start is None or overlap_end is None or layer_idx < 0:
@@ -724,6 +767,7 @@ def select_pp_regions_and_pairings(
     local_kv_layer_end: int | None = None,
     remote_kv_layer_end: int | None = None,
     allow_empty_skipped_overlap: bool = False,
+    require_glm_state: bool = False,
 ) -> tuple[
     list[np.ndarray],
     list[np.ndarray],
@@ -793,6 +837,16 @@ def select_pp_regions_and_pairings(
                 for region_id in remote_extra_region_ids
                 if region_id not in selected_remote_region_ids
             )
+
+    if require_glm_state:
+        local_regions = regions_by_id(local_transfer_regions)
+        remote_regions = regions_by_id(remote_transfer_regions)
+        validate_glm_region_layouts(
+            [local_regions[i] for i in selected_local_region_ids],
+            [remote_regions[i] for i in selected_remote_region_ids],
+            overlap_start,
+            overlap_end,
+        )
 
     if allow_empty_skipped_overlap and (
         not selected_local_region_ids or not selected_remote_region_ids
@@ -1046,13 +1100,14 @@ def validate_pp_region_lengths(
                 "Different local/remote block sizes are not supported when P TP > D TP."
             )
             expected_remote_len = local_len // (-tp_ratio)
-        assert remote_len == expected_remote_len, (
-            "Heterogeneous PP selected region size mismatch at "
-            f"pair={pair_idx}: local_region={local_region_id}, "
-            f"remote_region={remote_region_id}, local={local_len}, "
-            f"remote={remote_len}, expected_remote={expected_remote_len}, "
-            f"tp_ratio={tp_ratio}, block_size_ratio={block_size_ratio}"
-        )
+        if remote_len != expected_remote_len:
+            raise AssertionError(
+                "Heterogeneous PP selected region size mismatch at "
+                f"pair={pair_idx}: local_region={local_region_id}, "
+                f"remote_region={remote_region_id}, local={local_len}, "
+                f"remote={remote_len}, expected_remote={expected_remote_len}, "
+                f"tp_ratio={tp_ratio}, block_size_ratio={block_size_ratio}"
+            )
 
 
 def validate_pp_hma_region_lengths(
@@ -1137,14 +1192,15 @@ def validate_pp_hma_region_lengths(
             if expected_remote_len % scale == 0:
                 acceptable.add(expected_remote_len // scale)
             acceptable.add(expected_remote_len * scale)
-        assert remote_block_len in acceptable, (
-            "KV cache selected region size must match between P and D "
-            f"when using HMA with heterogeneous PP at {context}: "
-            f"local_region={l_rid} local={local_block_len}, "
-            f"remote_region={r_rid} remote={remote_block_len}, "
-            f"expected_remote={expected_remote_len}, "
-            f"token_ratio={token_ratio}"
-        )
+        if remote_block_len not in acceptable:
+            raise AssertionError(
+                "KV cache selected region size must match between P and D "
+                f"when using HMA with heterogeneous PP at {context}: "
+                f"local_region={l_rid} local={local_block_len}, "
+                f"remote_region={r_rid} remote={remote_block_len}, "
+                f"expected_remote={expected_remote_len}, "
+                f"token_ratio={token_ratio}"
+            )
 
     if routes is not None:
         for route in routes:

@@ -37,6 +37,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     get_skip_layers,
 )
+from vllm_iluvatar.models.glm5next.state_layout import (
+    STATE_LAYOUT_VERSION,
+    is_glm5next_config,
+)
 from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_GROUP_PP_OWNERS_ATTR as STORE_GROUP_PP_OWNERS_ATTR,
 )
@@ -272,9 +276,22 @@ def _single_spec_sig(
         else str(getattr(spec, "dtype", "")),
         "tps": str(getattr(spec, "tokens_per_state", 1)),
     }
-    if include_state_shapes and isinstance(spec, MambaSpec):
-        # GLM KDA conv/tail views can change while the padded page stays fixed.
-        sig["shapes"] = spec.shapes
+    if isinstance(spec, MambaSpec):
+        if is_glm5next_config(vllm_config):
+            from vllm.model_executor.layers.mamba.mamba_utils import (
+                get_conv_state_layout,
+            )
+
+            # Store persists the whole local checkpoint in allocation order. Its
+            # key must distinguish both axis orders, including square conv shapes.
+            sig["glm_state_layout"] = {
+                "version": STATE_LAYOUT_VERSION,
+                "conv_axes": get_conv_state_layout(),
+                "shapes": spec.shapes,
+                "dtypes": sig["dt"],
+            }
+        elif include_state_shapes:
+            sig["shapes"] = spec.shapes
     return sig
 
 

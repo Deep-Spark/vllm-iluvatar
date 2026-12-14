@@ -52,6 +52,12 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes
     IluW8A8OnlineLinearMethod,
 )
 from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8Config
+from vllm_iluvatar.models.glm5next.state_layout import (
+    GLM5NEXT_ARCHS as GLM5NEXT_ARCHS,
+)
+from vllm_iluvatar.models.glm5next.state_layout import (
+    is_glm5next_config,
+)
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     validate_ixattn_pool4_query_rows,
 )
@@ -150,22 +156,6 @@ def glm5next_topk_buffer_width(
 
 
 logger = init_logger(__name__)
-
-# The architectures this module's layers back, for config-phase checks that run
-# before the model class is resolved.
-GLM5NEXT_ARCHS = (
-    "Glm5NextForConditionalGeneration",
-    "Glm5NextForCausalLM",
-)
-
-
-def is_glm5next_config(vllm_config: VllmConfig | None) -> bool:
-    """True when model architectures include a GLM5Next entry point."""
-    if vllm_config is None:
-        return False
-    model_config = getattr(vllm_config, "model_config", None)
-    archs = getattr(model_config, "architectures", None) or []
-    return any(arch in archs for arch in GLM5NEXT_ARCHS)
 
 
 def _glm5next_fp8_mla_unmet_reason(vllm_config: VllmConfig) -> str | None:

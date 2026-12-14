@@ -2042,7 +2042,27 @@ def test_p0_v2_bitset_dedup_and_fast_err_circuit_breaker():
     assert dw._failed_recv_reqs.get_nowait() == "req-err"
 
 
-def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread():
+@pytest.fixture
+def writer_device_bindings(monkeypatch):
+    """Run control-only tests on the real writer thread without GPU memory."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        push_worker,
+    )
+
+    bindings = []
+
+    def bind_device(device):
+        bindings.append((threading.current_thread().name, device))
+
+    monkeypatch.setattr(
+        push_worker, "current_platform", SimpleNamespace(set_device=bind_device)
+    )
+    return bindings
+
+
+def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread(
+    writer_device_bindings,
+):
     """P1-2: Initiator thread runs ZMQ only, while add_remote_agent & prep_xfer_dlist execute on nixl-push-writer."""
     w = object.__new__(IluNixlPushConnectorWorker)
     w.engine_id = "prefill"
@@ -2126,6 +2146,7 @@ def test_p1_single_owner_handshake_executes_nixl_ops_on_writer_thread():
         initiator.join(timeout=3.0)
         assert not initiator.is_alive()
         assert res["agents"] == {0: "installed-on-writer"}
+        assert writer_device_bindings == [("nixl-push-writer", 0)]
         assert caller_threads == ["nixl-push-writer"]
     finally:
         w._push_writer_stop.set()
@@ -3305,6 +3326,7 @@ def test_push_registration_timeout_single_config_key_ignores_legacy_aliases(
         resolve_push_registration_timeout(cfg_bad.kv_transfer_config)
 
 
+@pytest.mark.usefixtures("writer_device_bindings")
 def test_push_disconnect_idle_workers_end_to_end_teardown_ack():
     """Idle workers receive disconnect over ROUTER<->DEALER and ACK without engine steps."""
     import socket
@@ -3580,6 +3602,7 @@ def _make_idle_ctrl_worker(
     return w
 
 
+@pytest.mark.usefixtures("writer_device_bindings")
 @pytest.mark.parametrize("disconnect_during_outage", [False, True])
 def test_worker_ctrl_channel_recovers_after_tcp_reset_and_completes_teardown(
     disconnect_during_outage: bool,
@@ -3703,6 +3726,7 @@ def test_worker_ctrl_channel_recovers_after_tcp_reset_and_completes_teardown(
         listener.join(timeout=2.0)
 
 
+@pytest.mark.usefixtures("writer_device_bindings")
 def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
     """Cached teardown ACK is replayed on disconnect retry if initial REQ report drops."""
     import socket
@@ -3742,8 +3766,7 @@ def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
     proxy = _ResettableTcpProxy(sched_port)
     workers: list[IluNixlPushConnectorWorker] = []
     cleaned: list[tuple[int, str]] = []
-    first_report_done = threading.Event()
-    report_calls: list[tuple[str, int, int, int, str]] = []
+    reports: queue.Queue[tuple[str, int, int, int, str]] = queue.Queue()
     try:
         workers.append(
             _make_idle_ctrl_worker(
@@ -3770,8 +3793,7 @@ def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
 
         def _spy_send_report(ctx, report):
             orig_send_report(ctx, report)
-            report_calls.append(report)
-            first_report_done.set()
+            reports.put(report)
 
         w1._send_teardown_report_req = _spy_send_report
         workers.append(w1)
@@ -3791,7 +3813,7 @@ def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
             router_sock.send(
                 msgspec.msgpack.encode(("disconnect", [dead_eid, teardown_id]))
             )
-            assert first_report_done.wait(timeout=3.0)
+            first_report = reports.get(timeout=3.0)
             assert (0, dead_eid) in cleaned
             assert (1, dead_eid) in cleaned
             assert w1._acked_teardown_ids.get(teardown_id) == dead_eid
@@ -3806,8 +3828,8 @@ def test_worker_ctrl_replays_cached_teardown_ack_after_report_drop():
             ctx.destroy(linger=0)
 
         assert sorted(cleaned) == [(0, dead_eid), (1, dead_eid)]
-        assert len(report_calls) >= 2
-        assert report_calls[0] == report_calls[-1]
+        # The router can receive completion before the worker's send returns.
+        assert reports.get(timeout=3.0) == first_report
     finally:
         proxy.close()
         for w in workers:

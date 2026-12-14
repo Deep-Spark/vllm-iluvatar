@@ -67,7 +67,12 @@ from .chunk_tracker import (
     request_id_match_keys,
 )
 from .handshake import HandshakeMixin, _HandshakeInstallTask
-from .lifecycle import RemoteEngineSession, RemoteSessionState, WorkerRole
+from .lifecycle import (
+    PEER_ROUTE_TABLES,
+    RemoteEngineSession,
+    RemoteSessionState,
+    WorkerRole,
+)
 from .metadata import (
     TEARDOWN_COMPLETE_MSG,
     WORKER_CTRL_REGISTER_MSG,
@@ -2566,22 +2571,7 @@ class IluNixlPushConnectorWorkerMixin(
                 for addr_key, eid in list(push_by_addr.items()):
                     if eid == engine_id:
                         del push_by_addr[addr_key]
-        for attr in (
-            "region_pairings",
-            "_compiled_xfer_plans",
-            "_remote_desc_cumsum",
-            "_remote_kv_layer_end_by_engine",
-            "_remote_supports_block_starts",
-            "_remote_group_is_ssm_by_engine",
-            "_inactive_remote_keys",
-            "local_region_ids_by_group",
-            "remote_region_ids_by_group",
-            "_mamba_hma_routes",
-            "_remote_fa_num_regions",
-            "_selected_ssm_remote_region_ids",
-            "_remote_pp_size_by_engine",
-            "_remote_pp_split_by_engine",
-        ):
+        for attr in PEER_ROUTE_TABLES:
             mapping = getattr(self, attr, None)
             if isinstance(mapping, dict):
                 mapping.pop(engine_id, None)

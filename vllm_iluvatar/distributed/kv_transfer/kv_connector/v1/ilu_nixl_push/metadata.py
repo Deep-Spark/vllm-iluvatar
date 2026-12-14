@@ -160,6 +160,7 @@ class ReqMeta(NixlReqMeta):
 
 @dataclass
 class IluNixlPushHandshakePayload(NixlHandshakePayload):
+    agent_metadata_bytes: bytes | tuple[int, bytes]
     # Required on every PP rank, even when no local layer owns MTP state.
     mtp_depth: int
     main_kv_format: str = "none"

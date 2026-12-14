@@ -19,9 +19,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
     compute_tp_mapping,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
-    get_base_request_id,
-)
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 

@@ -430,13 +430,17 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         qsl = common_attn_metadata.query_start_loc[: num_decodes + 1]
         if qsl.dtype != torch.int32:
             qsl = qsl.to(dtype=torch.int32)
-        cu_q = self.decode_cu_seqlens_q_buffer[:q_len]
-        cu_kv = self.decode_cu_seqlens_kv_buffer[:q_len]
+        # Graph replay reads the full captured batch capacity. Repeat the last
+        # live offset through the tail so native request lookup never sees
+        # stale boundaries from a previous batch.
+        staged_len = self.max_num_seqs + 1
+        cu_q = self.decode_cu_seqlens_q_buffer[:staged_len]
+        cu_kv = self.decode_cu_seqlens_kv_buffer[:staged_len]
         cu_q[: num_decodes + 1].copy_(qsl)
         seq = common_attn_metadata.seq_lens[:num_decodes]
         kv = torch.div(seq, ratio, rounding_mode="floor")
         torch.cumsum(kv, 0, out=cu_kv[1 : num_decodes + 1])
-        if q_len > num_decodes + 1:
+        if staged_len > num_decodes + 1:
             cu_q[num_decodes + 1 :] = cu_q[num_decodes]
             cu_kv[num_decodes + 1 :] = cu_kv[num_decodes]
         live_block_table = common_attn_metadata.block_table_tensor[:num_decodes]
@@ -476,8 +480,8 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         else:
             max_q_len = threshold
         return QSAIndexerDecodeMetadata(
-            cu_seqlens_q=cu_q,
-            cu_seqlens_kv=cu_kv,
+            cu_seqlens_q=cu_q[:q_len],
+            cu_seqlens_kv=cu_kv[:q_len],
             valid_lens=vis,
             # Capture must bind max-B storage; live builds still stage into the
             # same storage so graph replay sees current rows and a zero tail.

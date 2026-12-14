@@ -83,3 +83,49 @@ def test_qsa_decode_workspace_tracks_current_batch(
     for aux in (req_ids, vis_cap):
         assert aux.shape == (rows,) and aux.dtype == torch.int32
         assert aux.untyped_storage().nbytes() == rows * 4
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_qsa_replay_refreshes_captured_decode_offsets(width: int) -> None:
+    from types import SimpleNamespace
+
+    builder = qsa_cache.QSAMetadataBuilder.__new__(qsa_cache.QSAMetadataBuilder)
+    builder.max_num_seqs = 8
+    builder.max_model_len = 1024
+    builder.compress_ratio = 4
+    builder.reorder_batch_threshold = 4
+    builder.decode_cu_seqlens_q_buffer = torch.empty(9, dtype=torch.int32)
+    builder.decode_cu_seqlens_kv_buffer = torch.zeros(9, dtype=torch.int32)
+    builder.decode_valid_lens_buffer = torch.empty(32, dtype=torch.int32)
+    builder.decode_block_table_buffer = torch.empty((8, 1), dtype=torch.int32)
+
+    def build(n: int, capture: bool):
+        builder._pin_decode_context = capture
+        lengths = torch.arange(1, n + 1, dtype=torch.int32) * 64
+        common = SimpleNamespace(
+            query_start_loc=torch.arange(n + 1, dtype=torch.int32) * width,
+            seq_lens=lengths,
+            seq_lens_cpu_upper_bound=lengths,
+            block_table_tensor=torch.arange(n, dtype=torch.int32).view(n, 1),
+            num_reqs=n,
+            max_query_len=width,
+        )
+        return builder._build_decode_metadata(
+            common,
+            (lengths[:, None] - width + torch.arange(width)).flatten().long(),
+            torch.arange(n, dtype=torch.int32).repeat_interleave(width),
+            n,
+            n * width,
+        )
+
+    captured = build(4, True)
+    # The last (smallest) graph captured overwrites the same backing buffers.
+    build(1, True)
+    for n in (4, 2, 8, 3, 1):
+        live = build(n, False)
+        assert live.cu_seqlens_q.numel() == live.cu_seqlens_kv.numel() == n + 1
+        assert live.block_table.shape[0] == n
+        assert captured.cu_seqlens_q.tolist() == [min(i, n) * width for i in range(9)]
+        assert captured.cu_seqlens_kv.tolist() == [
+            8 * min(i, n) * (min(i, n) + 1) for i in range(9)
+        ]

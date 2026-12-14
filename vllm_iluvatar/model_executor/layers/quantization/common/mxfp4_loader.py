@@ -255,15 +255,23 @@ class Mxfp4ToIxMMMXFP4FP8Loader(Mxfp4WeightLoader):
         ops.pack_mxfp4_for_ixmm(weight, scale, target, target_scale)
 
 
+_DIRECT_QUANT_FORMATS = (
+    "ixinfer_w4a8_nn_v2",
+    "ixinfer_w4a8_tn_v2",
+    "ixmm_w4a8_nn",
+)
+
+
 def validate_mxfp4_quant_method(weight_spec, quant_method):
-    if quant_method != "legacy" and weight_spec.format_id != "ixinfer_w4a8_nn_v2":
+    if quant_method != "legacy" and weight_spec.format_id not in _DIRECT_QUANT_FORMATS:
+        supported = ", ".join(_DIRECT_QUANT_FORMATS)
         raise ValueError(
-            f"ilu_compute.moe.quant_method={quant_method!r} requires ixinfer_w4a8_nn_v2, "
-            f"got {weight_spec.format_id}"
+            f"ilu_compute.moe.quant_method={quant_method!r} requires one of "
+            f"({supported}), got {weight_spec.format_id}"
         )
 
 
-def _require_quant_method_converter():
+def _require_quant_method_converter(weight_format: str):
     converter = _native_converter("mxfp4_to_w4a8")
     try:
         parameter = inspect.signature(converter).parameters.get("quant_method")
@@ -276,6 +284,14 @@ def _require_quant_method_converter():
         raise RuntimeError(
             "MXFP4 non-legacy quantization requires an ixformer "
             "mxfp4_to_w4a8 converter with a quant_method keyword; "
+            "upgrade ixformer before loading weights"
+        )
+    supported = getattr(converter, "direct_quant_formats", ("ixinfer_nn",))
+    if weight_format not in supported:
+        raise RuntimeError(
+            f"MXFP4 non-legacy quantization for weight_format={weight_format!r} "
+            f"is not supported by the installed ixformer mxfp4_to_w4a8 "
+            f"(supports {tuple(sorted(supported))}); "
             "upgrade ixformer before loading weights"
         )
 
@@ -325,9 +341,9 @@ def make_mxfp4_loader(weight_spec, load_spec):
     if entry is None or entry[1] != weight_spec:
         raise ValueError(f"No MXFP4 loader for weight contract {weight_spec}")
     validate_mxfp4_quant_method(weight_spec, load_spec.quant_method)
-    if load_spec.quant_method != "legacy":
-        _require_quant_method_converter()
     converter, _ = entry
+    if load_spec.quant_method != "legacy" and isinstance(converter, str):
+        _require_quant_method_converter(converter)
     if isinstance(converter, str):
         return Mxfp4ToW4A8Loader(weight_spec, load_spec, converter)
     return converter(weight_spec, load_spec)

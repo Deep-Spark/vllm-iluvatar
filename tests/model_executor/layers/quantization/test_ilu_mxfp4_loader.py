@@ -343,7 +343,12 @@ def test_per32_mxfp4_loader_rejects_reserved_scale():
         ("ixmm_fp4fp8", "fp4fp8", "cuda", "legacy"),
     ]
     + [
-        ("ixinfer_w4a8", "NN", "cuda", method)
+        (backend, layout, "cuda", method)
+        for backend, layout in (
+            ("ixinfer_w4a8", "NN"),
+            ("ixinfer_w4a8", "TN"),
+            ("ixmm_w4a8", "NN"),
+        )
         for method in ("humming", "mse", "mse_rescaled")
     ],
 )
@@ -352,7 +357,7 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, method, tp,
     if device == "cuda":
         if not torch.cuda.is_available():
             pytest.skip("CUDA required")
-        if (backend.startswith("ixmm") and cuda_arch() != "ivcore30") or (
+        if (backend == "ixmm_fp4fp8" and cuda_arch() != "ivcore30") or (
             backend == "ixinfer_w4a8" and layout == "NN" and cuda_arch() != "ivcore11"
         ):
             pytest.skip("Unsupported device/backend combination")
@@ -434,7 +439,7 @@ def test_streamed_shards_match_whole_expert(backend, layout, device, method, tp,
                     s[expert],
                     expected[expert],
                     scales[expert],
-                    weight_format="ixinfer_nn",
+                    weight_format=loader.weight_format,
                     quant_method=method,
                     backend="torch",
                 )
@@ -504,8 +509,16 @@ def test_loader_rejects_different_scale_contract():
         )
 
 
+@pytest.mark.parametrize(
+    "mode,expected_fmt",
+    [
+        ("ixinfer_w4a8_nn_v2", "ixinfer_nn"),
+        ("ixinfer_w4a8_tn_v2", "ixinfer_tn"),
+        ("ixmm_w4a8_nn", "ixmm_nn"),
+    ],
+)
 @pytest.mark.parametrize("method", [None, "legacy", "humming", "mse", "mse_rescaled"])
-def test_nn_v2_online_quant_method(monkeypatch, method):
+def test_w4a8_online_quant_method(monkeypatch, mode, expected_fmt, method):
     from types import SimpleNamespace
     from unittest.mock import create_autospec
 
@@ -519,7 +532,7 @@ def test_nn_v2_online_quant_method(monkeypatch, method):
         MoEComputeBindingMixin,
     )
 
-    moe = {"mode": "ixinfer_w4a8_nn_v2"}
+    moe = {"mode": mode}
     if method is not None:
         moe["quant_method"] = method
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
@@ -558,13 +571,14 @@ def test_nn_v2_online_quant_method(monkeypatch, method):
         pass
 
     converter = create_autospec(convert)
+    converter.direct_quant_formats = frozenset({"ixinfer_tn", "ixinfer_nn", "ixmm_nn"})
     monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
     selected = make_mxfp4_method(layer)
     selected.create_weights(layer, 1, 512, 256, torch.bfloat16)
     loader = selected._checkpoint_loader
     inputs = tuple(object() for _ in range(4))
     loader.convert_shard(*inputs)
-    kwargs = {"weight_format": "ixinfer_nn", "backend": "ixformer_native"}
+    kwargs = {"weight_format": expected_fmt, "backend": "ixformer_native"}
     if method in ("mse", "humming", "mse_rescaled"):
         kwargs["quant_method"] = method
     converter.assert_called_once_with(*inputs, **kwargs)
@@ -599,6 +613,49 @@ def test_loader_checks_old_converter_before_creating_weights(monkeypatch, method
         converter.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "backend,layout,allowed",
+    [
+        ("ixinfer_w4a8", "NN", True),
+        ("ixinfer_w4a8", "TN", False),
+        ("ixmm_w4a8", "NN", False),
+    ],
+)
+def test_loader_rejects_ixformer_without_tn_or_ixmm_direct_quant_support(
+    monkeypatch, backend, layout, allowed
+):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+
+    def nn_only_convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(nn_only_convert)
+    monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
+    selection = select_moe_backend("ivcore11", name=backend, layout=layout)
+    spec = get_moe_backend(selection).weight_specs[layout]
+    load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method="mse_rescaled")
+    if allowed:
+        loader = make_mxfp4_loader(spec, load_spec)
+        assert loader is not None
+    else:
+        with pytest.raises(
+            RuntimeError, match="upgrade ixformer before loading weights"
+        ):
+            make_mxfp4_loader(spec, load_spec)
+        converter.assert_not_called()
+
+
 def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
     from ixformer.inference.backend_registry import registry
 
@@ -617,9 +674,7 @@ def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
 @pytest.mark.parametrize(
     "arch,backend,layout",
     [
-        ("ivcore11", "ixinfer_w4a8", "TN"),
         ("ivcore11", "ixinfer_w4a8_nn_v1", "NN"),
-        ("ivcore11", "ixmm_w4a8", "NN"),
         ("ivcore30", "ixmm_fp4fp8", "fp4fp8"),
         ("ivcore30", "ixmm_mxfp4fp8", "mxfp4fp8"),
     ],
@@ -627,7 +682,10 @@ def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
 def test_quant_method_rejects_other_weight_formats(method, arch, backend, layout):
     selection = select_moe_backend(arch, name=backend, layout=layout)
     spec = get_moe_backend(selection).weight_specs[layout]
-    with pytest.raises(ValueError, match="requires ixinfer_w4a8_nn_v2"):
+    with pytest.raises(
+        ValueError,
+        match="requires one of \\(ixinfer_w4a8_nn_v2, ixinfer_w4a8_tn_v2, ixmm_w4a8_nn\\)",
+    ):
         make_mxfp4_loader(spec, Mxfp4LoadSpec(1, 512, 256, quant_method=method))
 
 

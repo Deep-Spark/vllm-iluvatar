@@ -114,11 +114,26 @@ def test_config_preserves_legacy_fallback(monkeypatch, config_cls, source, metho
 
 @pytest.mark.parametrize("config_cls", CONFIGS)
 @pytest.mark.parametrize("method", [None, "legacy", "humming", "mse", "mse_rescaled"])
-def test_config_passes_quant_method_to_mxfp4(monkeypatch, config_cls, method):
+@pytest.mark.parametrize(
+    "mode,legacy_layout",
+    [
+        (None, None),
+        ("ixinfer_w4a8_nn_v2", None),
+        ("ixinfer_w4a8_tn_v2", None),
+        ("ixmm_w4a8_nn", None),
+        (None, "TN"),
+    ],
+)
+def test_config_passes_quant_method_to_mxfp4(
+    monkeypatch, config_cls, method, mode, legacy_layout
+):
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
     monkeypatch.delenv("VLLM_ILU_MXFP4_MOE_BACKEND", raising=False)
-    monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
-    with config_entry(config_cls, "MXFP4", method) as (config, layer):
+    if legacy_layout is None:
+        monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", legacy_layout)
+    with config_entry(config_cls, "MXFP4", method, mode=mode) as (config, layer):
         selected = config.get_quant_method(layer, PREFIX)
     assert isinstance(selected, IluMxfp4MoEMethod)
     assert selected.quant_method == (method or "legacy")
@@ -127,29 +142,28 @@ def test_config_passes_quant_method_to_mxfp4(monkeypatch, config_cls, method):
 @pytest.mark.parametrize("config_cls", CONFIGS)
 @pytest.mark.parametrize("method", ["humming", "mse", "mse_rescaled"])
 @pytest.mark.parametrize(
-    "device_arch,mode,legacy_layout",
+    "device_arch,mode",
     [
-        ("ivcore30", None, None),
-        ("ivcore11", "ixinfer_w4a8_tn_v2", None),
-        ("ivcore11", None, "TN"),
+        ("ivcore30", None),
+        ("ivcore11", "ixinfer_w4a8_nn_v1"),
     ],
 )
 def test_config_rejects_incompatible_format_before_method(
-    monkeypatch, config_cls, method, device_arch, mode, legacy_layout
+    monkeypatch, config_cls, method, device_arch, mode
 ):
     from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import mxfp4_moe
 
     monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
     monkeypatch.delenv("VLLM_ILU_MXFP4_MOE_BACKEND", raising=False)
-    if legacy_layout is None:
-        monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", legacy_layout)
+    monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
     factory = Mock()
     monkeypatch.setattr(mxfp4_moe, "IluMxfp4MoEMethod", factory)
     with (
         config_entry(config_cls, "MXFP4", method, mode=mode) as (config, layer),
-        pytest.raises(ValueError, match="requires ixinfer_w4a8_nn_v2"),
+        pytest.raises(
+            ValueError,
+            match="requires one of \\(ixinfer_w4a8_nn_v2, ixinfer_w4a8_tn_v2, ixmm_w4a8_nn\\)",
+        ),
     ):
         config.get_quant_method(layer, PREFIX)
     factory.assert_not_called()

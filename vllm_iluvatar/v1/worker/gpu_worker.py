@@ -956,8 +956,7 @@ class IluWorker(Worker):
                 )
             return result
         except Exception:
-            monitor.free()
-            checker.free()
+            self._free_health_monitors()
             raise
         finally:
             for layer, enabled in calibration_states.items():
@@ -1038,7 +1037,22 @@ class IluWorker(Worker):
             if context is not None:
                 context.end_step()
 
+    def _free_health_monitors(self) -> None:
+        # Shutdown can run before warmup or after a partial startup failure.
+        for name in ("_hbm_ecc_monitor", "_onchip_checker"):
+            resource = getattr(self, name, None)
+            if resource is None:
+                continue
+            try:
+                resource.free()
+            except Exception:
+                # Keep the handle for retry without masking the original error.
+                logger.exception("Failed to release worker resource %s", name)
+            else:
+                setattr(self, name, None)
+
     def shutdown(self) -> None:
+        self._free_health_monitors()
         if self._cq_worker_state is not None:
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None

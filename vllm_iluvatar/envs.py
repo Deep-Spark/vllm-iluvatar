@@ -606,12 +606,6 @@ if TYPE_CHECKING:
     VLLM_ILU_KV_OFFLOAD_SHARED: str = ""
     VLLM_ILU_NIXL_DEVICE_MAPPING: str = ""
     VLLM_ILU_MOONCAKE_DEVICE_MAPPING: str = ""
-    # Deprecated (no in-tree consumers; kept for validate_environ).
-    VLLM_ILU_MIX_QUANTIZATION_TYPE: str = ""
-    VLLM_ILU_DS4_MQA_QUANT_TYPE: str = ""
-    VLLM_ILU_NIXL_HOST_DTYPE: str = "auto"
-    VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER: bool = False
-    VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER: bool = False
     # FP8 host-wire staging / xfer debug; legacy OS names are VLLM_FP8_*.
     VLLM_ILU_FP8_STAGE_PROF: bool = False
     VLLM_ILU_FP8_STAGE_PROF_INTERVAL: float = 10.0
@@ -699,10 +693,6 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_EP_RS_TP_AG": _bool_reader(
         "VLLM_ILU_MOE_EP_RS_TP_AG", "0", legacy=True
-    ),
-    # Deprecated (no in-tree consumers; legacy alias kept for validate_environ).
-    "VLLM_ILU_MIX_QUANTIZATION_TYPE": _str_reader(
-        "VLLM_ILU_MIX_QUANTIZATION_TYPE", "", upper=True, legacy=True
     ),
     "VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD": _int_reader(
         "VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD",
@@ -1088,16 +1078,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND": _bool_reader(
         "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND", "0"
     ),
-    # Deprecated NIXL host-buffer knobs (no in-tree consumers).
-    "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER": _bool_reader(
-        "VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER", "0"
-    ),
-    "VLLM_ILU_NIXL_HOST_DTYPE": _str_reader(
-        "VLLM_ILU_NIXL_HOST_DTYPE", "auto", lower=True
-    ),
-    "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER": _bool_reader(
-        "VLLM_ILU_NIXL_DS32_QUANT_AFTER_TRANSFER", "0"
-    ),
     "VLLM_ILU_NIXL_SERVER_ADDR": _str_reader("VLLM_ILU_NIXL_SERVER_ADDR", ""),
     # When unset, call sites use is_set() and fall back to kv_transfer config.
     "VLLM_ILU_NIXL_IO_THREAD": _bool_reader("VLLM_ILU_NIXL_IO_THREAD", "1"),
@@ -1318,10 +1298,6 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_NIXL_DEVICE_MAPPING": _str_reader("VLLM_ILU_NIXL_DEVICE_MAPPING", ""),
     "VLLM_ILU_MOONCAKE_DEVICE_MAPPING": _str_reader(
         "VLLM_ILU_MOONCAKE_DEVICE_MAPPING", ""
-    ),
-    # Deprecated (no in-tree consumers; keep registered to avoid unknown-env warn).
-    "VLLM_ILU_DS4_MQA_QUANT_TYPE": _str_reader(
-        "VLLM_ILU_DS4_MQA_QUANT_TYPE", "", upper=True
     ),
 }
 

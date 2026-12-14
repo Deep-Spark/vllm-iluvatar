@@ -84,6 +84,7 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
     #     and decode alike), so there is no dense MHA prefill to offer.
     masked_mha_available: ClassVar[bool] = False
     supports_dense_mha_prefill: ClassVar[bool] = False
+    _fp8_kv_scale_calibration_enabled: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
         # ``MLAAttention`` passes the sink through the impl kwargs as ``sinks``;
@@ -234,7 +235,11 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         k_scale: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self._fp8_kv_scale_frozen or kv_c.numel() == 0:
+        if (
+            not self._fp8_kv_scale_calibration_enabled
+            or self._fp8_kv_scale_frozen
+            or kv_c.numel() == 0
+        ):
             return
         if torch.cuda.is_current_stream_capturing():
             return
@@ -243,7 +248,18 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         abs_kv = kv_c.detach().float().abs()
         abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
         amax = float(abs_kv.amax())
-        if not math.isfinite(amax) or amax <= 0.0:
+        if not math.isfinite(amax):
+            # Returning here would let the caller insert this batch at the
+            # initial scale=1.0 while a later batch freezes amax/448, so these
+            # rows would be read back at a scale they were not written with.
+            raise RuntimeError(
+                f"HYV4 DSA fp8 KV calibration for {self.prefix} saw a "
+                f"non-finite activation (amax={amax}); refusing to write the "
+                "KV cache at an uncalibrated scale."
+            )
+        if amax <= 0.0:
+            # All-zero rows are scale-invariant, so leave the layer unfrozen
+            # and let a later batch with real activations set the scale.
             return
         scale = amax / _HYV4_DSA_FP8_E4M3_MAX
         k_scale.fill_(scale)

@@ -907,19 +907,37 @@ class IluWorker(Worker):
             self._hbm_ecc_monitor = monitor
         return monitor
 
-    def compile_or_warm_up_model(self):
-        from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
+    @staticmethod
+    def _fp8_kv_scale_calibrators(model_runner):
+        """Attention layers whose online FP8 KV scale must ignore warmup.
 
-        # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
-        # Only real requests may freeze the online scale; restore on failure too.
-        get_draft_model = getattr(self.model_runner, "get_draft_model", None)
+        Covers the MTP/draft model as well as the main one, and checks both a
+        module and its ``impl``: GLM keeps the flag on the SparseMLA module,
+        HY V4 on the backend behind ``MLAAttention.impl``.
+        """
+        get_draft_model = getattr(model_runner, "get_draft_model", None)
         draft_model = get_draft_model() if callable(get_draft_model) else None
+        seen: set[int] = set()
+        for model in (getattr(model_runner, "model", None), draft_model):
+            modules = getattr(model, "modules", None)
+            if not callable(modules):
+                continue
+            for module in modules():
+                for target in (module, getattr(module, "impl", None)):
+                    if (
+                        hasattr(target, "_fp8_kv_scale_calibration_enabled")
+                        and id(target) not in seen
+                    ):
+                        seen.add(id(target))
+                        yield target
+
+    def compile_or_warm_up_model(self):
+        # v0.31 warmup can simulate requests with valid KV slots even at PCP=1,
+        # and reaches the MTP/draft model too. Only real requests may freeze the
+        # online scale; restore on failure too.
         calibration_states = {
-            layer: layer._fp8_kv_scale_calibration_enabled
-            for model in (self.model_runner.model, draft_model)
-            if model is not None
-            for layer in model.modules()
-            if isinstance(layer, IluGlmMoeDsaSparseMLA)
+            target: target._fp8_kv_scale_calibration_enabled
+            for target in self._fp8_kv_scale_calibrators(self.model_runner)
         }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)
@@ -928,8 +946,8 @@ class IluWorker(Worker):
         checker = self._get_onchip_checker()
         monitor = self._get_hbm_ecc_monitor()
         try:
-            for layer in calibration_states:
-                layer._fp8_kv_scale_calibration_enabled = False
+            for target in calibration_states:
+                target._fp8_kv_scale_calibration_enabled = False
             checker.start(
                 device,
                 rank=rank,
@@ -960,8 +978,8 @@ class IluWorker(Worker):
             checker.free()
             raise
         finally:
-            for layer, enabled in calibration_states.items():
-                layer._fp8_kv_scale_calibration_enabled = enabled
+            for target, enabled in calibration_states.items():
+                target._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):
         controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)

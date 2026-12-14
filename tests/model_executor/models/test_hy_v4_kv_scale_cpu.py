@@ -53,7 +53,10 @@ def load_method(name):
 class HYV4KVScaleCPU(unittest.TestCase):
     def setUp(self):
         self.layer = SimpleNamespace(
-            _fp8_kv_scale_frozen=False, prefix="test.layer", use_fp8_attn=True
+            _fp8_kv_scale_calibration_enabled=True,
+            _fp8_kv_scale_frozen=False,
+            prefix="test.layer",
+            use_fp8_attn=True,
         )
         self.layer._maybe_init_fp8_kv_scale = MethodType(
             load_method("_maybe_init_fp8_kv_scale"), self.layer
@@ -88,12 +91,50 @@ class HYV4KVScaleCPU(unittest.TestCase):
         self.assertTrue(self.layer._fp8_kv_scale_frozen)
         torch.testing.assert_close(self.scale, torch.tensor(4.0 / 448.0))
 
-    def test_zero_and_nonfinite_valid_rows_do_not_freeze(self):
-        for value in (0.0, float("nan"), float("inf")):
+    def test_real_zero_does_not_freeze(self):
+        self.calibrate([0.0], [0])
+        self.assertFalse(self.layer._fp8_kv_scale_frozen)
+        self.assertEqual(self.scale.item(), 1.0)
+
+    def test_nonfinite_valid_row_raises_before_insert(self):
+        for value in (float("nan"), float("inf")):
             with self.subTest(value=value):
-                self.calibrate([value], [0])
+                with self.assertRaises(RuntimeError):
+                    self.calibrate([value], [0])
                 self.assertFalse(self.layer._fp8_kv_scale_frozen)
                 self.assertEqual(self.scale.item(), 1.0)
+
+    def test_b_arriving_mid_decode_cannot_change_how_a_is_read(self):
+        """A's retained KV must dequantize at the scale it was written with.
+
+        Request A's prompt is the first real traffic, so it freezes the scale.
+        Request B's larger activations arrive while A is still decoding; the
+        layer must stay frozen, otherwise A's earlier rows would be read back
+        rescaled. B's own fidelity under A's scale is a separate consequence of
+        freezing once, not what this check covers.
+        """
+        cache = {}
+
+        def write(values, slots):
+            self.calibrate(values, slots)
+            write_scale = self.scale.item()
+            for value, slot in zip(values, slots):
+                cache[slot] = value / write_scale
+
+        def read(slot):
+            return cache[slot] * self.scale.item()
+
+        write([2.0], [0])
+        self.assertTrue(self.layer._fp8_kv_scale_frozen)
+        frozen = self.scale.clone()
+
+        write([2.0], [1])
+        write([7.0, 7.0, 7.0], [2, 3, 4])
+        write([2.0], [5])
+
+        torch.testing.assert_close(self.scale, frozen)
+        for slot in (0, 1, 5):
+            self.assertAlmostEqual(read(slot), 2.0, places=5)
 
     def test_empty_and_capture_do_not_freeze(self):
         self.calibrate([], [])
@@ -107,6 +148,17 @@ class HYV4KVScaleCPU(unittest.TestCase):
         self.scale.fill_(0.25)
         self.calibrate([4.0], [0])
         self.assertEqual(self.scale.item(), 0.25)
+
+    def test_disabled_calibration_skips_valid_warmup_then_calibrates_real(self):
+        self.layer._fp8_kv_scale_calibration_enabled = False
+        self.calibrate([6.0, 6.0], [0, 1])
+        self.assertFalse(self.layer._fp8_kv_scale_frozen)
+        self.assertEqual(self.scale.item(), 1.0)
+
+        self.layer._fp8_kv_scale_calibration_enabled = True
+        self.calibrate([24.0, 12.0], [2, 3])
+        self.assertTrue(self.layer._fp8_kv_scale_frozen)
+        torch.testing.assert_close(self.scale, torch.tensor(24.0 / 448.0))
 
     def test_update_passes_slots_and_calibrates_before_insert(self):
         kv = torch.tensor([4.0, 40.0]).reshape(-1, 1).expand(-1, 512)

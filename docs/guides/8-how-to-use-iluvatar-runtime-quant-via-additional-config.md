@@ -933,7 +933,7 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 
 ## MXFP4 专家权重的在线 W4A8 量化
 
-本节仅适用于 ivcore11（BI150）：MXFP4 checkpoint 转为 `ixinfer_w4a8_nn_v2` 时，
+将 MXFP4 checkpoint 转为 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 时，
 可通过 `ilu_compute.moe.quant_method` 选择逐通道量化方法。
 此处使用 `ilu_compute`，与本文前面仅支持 ivcore30 的 `ilu_quant` 配置入口不同：
 
@@ -954,7 +954,7 @@ INT8 分支保留源 FP8 参数及 TP/fused loader，加载后转换为 per-chan
 量化码和保存的 scale，并非仅放大输出。转换只在权重加载时执行，不进入 forward / Graph replay。
 非 `legacy` 方法要求 ixformer 的 `mxfp4_to_w4a8` 支持 `quant_method` 参数；
 Loader 在分配权重前检查接口，不支持时明确报错。这些方法仅适用于 MXFP4 转
-`ixinfer_w4a8_nn_v2`；其他权重格式和计算后端不支持这些方法。
+`ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn`；其他权重格式和计算后端不支持这些方法。
 FP8 或 NVFP4 专家配置会在 Config 分发入口拒绝非 `legacy` 方法，
 不会静默退回默认量化。checkpoint 明确排除的层仍保留原有处理方式。
 

@@ -304,7 +304,7 @@ GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行
 
 #### MXFP4 的在线 W4A8 量化方法
 
-仅在 ivcore11（BI150）上将原始 MXFP4 专家权重转换为 `ixinfer_w4a8_nn_v2` 时，`moe.quant_method` 可以设为 `humming`、`mse` 或 `mse_rescaled`（MSE scale 乘以 `1.0047` 后重新取整）；省略时沿用 `legacy`。例如：
+将原始 MXFP4 专家权重转换为 `ixinfer_w4a8_nn_v2`、`ixinfer_w4a8_tn_v2` 或 `ixmm_w4a8_nn` 时，`moe.quant_method` 可以设为 `humming`、`mse` 或 `mse_rescaled`（MSE scale 乘以 `1.0047` 后重新取整）；省略时沿用 `legacy`。例如：
 
 ```bash
 --additional-config '{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixinfer_w4a8_nn_v2","quant_method":"mse_rescaled"}}}'

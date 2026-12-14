@@ -1,4 +1,4 @@
-"""Subprocess isolation & compile-cache tests for VLLM_ILU_DSV41_DECODE_MOE_44."""
+"""Subprocess isolation & compile-cache tests for ivcore11 DeepSeek V4.1 Decode perf."""
 
 from __future__ import annotations
 
@@ -67,11 +67,12 @@ def _probe_in_subprocess(env_overrides: dict[str, str | None], mode: str) -> dic
     env = os.environ.copy()
     for k in (
         "VLLM_ILU_DSV41_PERF",
-        "VLLM_ILU_DSV41_DECODE_MOE_44",
         "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
         "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
         "VLLM_ILU_DSV41_DECODE_MHC_OPT",
         "VLLM_ILU_V41_IXMM_LL_DECODE",
+        "VLLM_ILU_DECODE_EP_BACKEND",
+        "VLLM_ILU_DISABLE_DEEPEP",
     ):
         env.pop(k, None)
     for k, v in env_overrides.items():
@@ -112,9 +113,6 @@ with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
                 or m.startswith("vllm_iluvatar.models.deepseek_v41.perf.")
                 for m in sys.modules
             ),
-            "decode_moe_501_imported": (
-                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_moe_501" in sys.modules
-            ),
             "dsv41_kernels_imported": any(
                 m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
             ),
@@ -126,7 +124,7 @@ with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
     from tests.models.deepseek_v41.test_decode_moe_501_isolation import _make_stub_config
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
         register_compile_factor,
-        should_bind_decode_moe_44,
+        should_use_decode_ixmm_ll,
     )
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import DeepseekV41Target
     from vllm.models.deepseek_v4.common.vision import DeepseekV4Aligner, DeepseekV4ViT
@@ -160,22 +158,13 @@ with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
         return_value=True,
     ):
         register_compile_factor(cfg)
-        selected = should_bind_decode_moe_44(cfg, prefix, cfg.model_config.hf_config)
+        selected = should_use_decode_ixmm_ll(cfg, prefix, cfg.model_config.hf_config)
 
     factors = envs.compile_factors()
     out = {
         "selected": selected,
         "factors_count": len(factors),
         "factors_sha256": digest(factors),
-        "decode_moe_501_imported": (
-            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_moe_501" in sys.modules
-        ),
-        "moe_tensors_imported": (
-            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.moe_tensors" in sys.modules
-        ),
-        "expert_comm_imported": (
-            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.expert_comm" in sys.modules
-        ),
         "dsv41_kernels_imported": any(
             m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
         ),
@@ -206,13 +195,12 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
     def test_perf_off_ignores_subswitches_and_default_on_enables_target_d(self):
         unset_plugin = _probe_in_subprocess({}, "plugin_only")
         zero_plugin = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "0", "VLLM_ILU_DSV41_DECODE_MOE_44": "0"},
+            {"VLLM_ILU_DSV41_PERF": "0"},
             "plugin_only",
         )
         sub_on_plugin = _probe_in_subprocess(
             {
                 "VLLM_ILU_DSV41_PERF": "0",
-                "VLLM_ILU_DSV41_DECODE_MOE_44": "1",
                 "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
                 "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
                 "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
@@ -222,61 +210,50 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         self.assertEqual(unset_plugin, zero_plugin)
         self.assertEqual(unset_plugin, sub_on_plugin)
         self.assertFalse(unset_plugin["perf_imported"])
-        self.assertFalse(unset_plugin["decode_moe_501_imported"])
         self.assertFalse(unset_plugin["dsv41_kernels_imported"])
         self.assertFalse(unset_plugin["libdsv41_mapped"])
 
-        d_unset = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MOE_44": None},
-            "target_d",
-        )
+        decode_ll_env = {
+            "VLLM_ILU_DSV41_PERF": "1",
+            "VLLM_ILU_DISABLE_DEEPEP": "1",
+            "VLLM_ILU_DECODE_EP_BACKEND": "deepep_low_latency",
+        }
+        d_unset = _probe_in_subprocess(decode_ll_env, "target_d")
         d_explicit_all_on = _probe_in_subprocess(
             {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_MOE_44": "1",
+                **decode_ll_env,
                 "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
                 "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
                 "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
             },
             "target_d",
         )
-        d_zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MOE_44": "0"},
+        d_ixmm_off = _probe_in_subprocess(
+            {**decode_ll_env, "VLLM_ILU_V41_IXMM_LL_DECODE": "0"},
             "target_d",
         )
         self.assertEqual(d_unset, d_explicit_all_on)
         self.assertTrue(d_unset["selected"])
-        self.assertFalse(d_zero["selected"])
-        self.assertNotEqual(d_unset["factors_sha256"], d_zero["factors_sha256"])
-        self.assertFalse(d_zero["decode_moe_501_imported"])
-        self.assertFalse(d_zero["moe_tensors_imported"])
-        self.assertFalse(d_zero["expert_comm_imported"])
-        self.assertFalse(d_zero["dsv41_kernels_imported"])
-        self.assertFalse(d_zero["libdsv41_mapped"])
+        self.assertFalse(d_ixmm_off["selected"])
+        self.assertFalse(d_unset["dsv41_kernels_imported"])
+        self.assertFalse(d_unset["libdsv41_mapped"])
 
-    def test_target_d_enables_and_distinguishes_all_16_graph_cache_hashes(self):
-        d_zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MOE_44": "0"},
-            "target_d",
-        )
-        d_one = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MOE_44": "1"},
-            "target_d",
-        )
-        d_tp2_unset = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "decode_tp2",
-        )
+    def test_target_d_enables_and_distinguishes_all_8_graph_cache_hashes(self):
+        decode_ll_env = {
+            "VLLM_ILU_DSV41_PERF": "1",
+            "VLLM_ILU_DISABLE_DEEPEP": "1",
+            "VLLM_ILU_DECODE_EP_BACKEND": "deepep_low_latency",
+        }
+        d_one = _probe_in_subprocess(decode_ll_env, "target_d")
+        d_tp2_unset = _probe_in_subprocess(decode_ll_env, "decode_tp2")
         self.assertTrue(d_one["selected"])
         self.assertTrue(d_tp2_unset["selected"])
-        self.assertEqual(d_one["factors_count"], d_zero["factors_count"])
         self.assertEqual(d_tp2_unset["factors_count"], d_one["factors_count"])
-        self.assertNotEqual(d_one["factors_sha256"], d_zero["factors_sha256"])
         self.assertEqual(d_tp2_unset["factors_sha256"], d_one["factors_sha256"])
         self.assertTrue(d_one["vision_classes_preserved"])
 
-        # Verify all 2^4 = 16 combinations of the 4 Decode sub-switches produce
-        # 16 pairwise-distinct compile_factors() hashes on target Decode.
+        # Verify all 2^3 = 8 combinations of the 3 Decode sub-switches produce
+        # 8 pairwise-distinct compile_factors() hashes on target Decode.
         from vllm import envs
 
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
@@ -284,28 +261,22 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
             should_bind_decode_attn_501,
             should_bind_decode_indexer_501,
             should_bind_decode_mhc_501,
-            should_bind_decode_moe_44,
         )
 
         cfg_tp2 = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
         saved_env_vars = dict(envs.environment_variables)
         try:
-            with (
-                patch("vllm_iluvatar.ilu_util.arch.cuda_arch", return_value="ivcore11"),
-                patch(
-                    "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config.decode_ll_uses_nvsm",
-                    return_value=True,
-                ),
+            with patch(
+                "vllm_iluvatar.ilu_util.arch.cuda_arch", return_value="ivcore11"
             ):
                 register_compile_factor(cfg_tp2)
                 seen_hashes = set()
                 keys = (
-                    "VLLM_ILU_DSV41_DECODE_MOE_44",
                     "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
                     "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
                     "VLLM_ILU_DSV41_DECODE_MHC_OPT",
                 )
-                for mask in range(16):
+                for mask in range(8):
                     ov = {"VLLM_ILU_DSV41_PERF": "1"}
                     for bit, k in enumerate(keys):
                         ov[k] = "1" if ((mask >> bit) & 1) else "0"
@@ -320,20 +291,12 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
                         ).hexdigest()
                         seen_hashes.add(f_hash)
                         self.assertEqual(
-                            should_bind_decode_moe_44(
-                                cfg_tp2,
-                                "language_model.model.layers.0.ffn",
-                                cfg_tp2.model_config.hf_config,
-                            ),
-                            bool(mask & 1),
-                        )
-                        self.assertEqual(
                             should_bind_decode_indexer_501(
                                 cfg_tp2,
                                 "language_model.model.layers.2.self_attn.indexer",
                                 cfg_tp2.model_config.hf_config,
                             ),
-                            bool(mask & 2),
+                            bool(mask & 1),
                         )
                         self.assertEqual(
                             should_bind_decode_attn_501(
@@ -341,7 +304,7 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
                                 "language_model.model.layers.2.self_attn",
                                 cfg_tp2.model_config.hf_config,
                             ),
-                            bool(mask & 4),
+                            bool(mask & 2),
                         )
                         self.assertEqual(
                             should_bind_decode_mhc_501(
@@ -349,9 +312,9 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
                                 "language_model.model.layers.0",
                                 cfg_tp2.model_config.hf_config,
                             ),
-                            bool(mask & 8),
+                            bool(mask & 4),
                         )
-                self.assertEqual(len(seen_hashes), 16)
+                self.assertEqual(len(seen_hashes), 8)
         finally:
             envs.environment_variables.clear()
             envs.environment_variables.update(saved_env_vars)
@@ -361,7 +324,6 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         p_all_zero = _probe_in_subprocess(
             {
                 "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_MOE_44": "0",
                 "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
                 "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
                 "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
@@ -372,7 +334,6 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         non_iv11_all_zero = _probe_in_subprocess(
             {
                 "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_MOE_44": "0",
                 "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
                 "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
                 "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
@@ -404,14 +365,11 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
                     else p_all_zero["factors_sha256"]
                 )
                 self.assertEqual(res["factors_sha256"], expected_sha)
-                self.assertFalse(res["decode_moe_501_imported"])
-                self.assertFalse(res["moe_tensors_imported"])
-                self.assertFalse(res["expert_comm_imported"])
                 self.assertFalse(res["dsv41_kernels_imported"])
                 self.assertFalse(res["libdsv41_mapped"])
                 self.assertTrue(res["vision_classes_preserved"])
 
-    def test_ivcore11_perf_has_zero_cu_sources_and_no_runtime_jit(self):
+    def test_ivcore11_perf_has_zero_cu_sources_and_no_nvsm_w2_direct(self):
         import vllm_iluvatar
 
         perf_dir = (
@@ -425,9 +383,11 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         self.assertEqual(
             cu_files, [], f"Unexpected CUDA sources left in {perf_dir}: {cu_files}"
         )
-        expert_comm_src = (perf_dir / "expert_comm.py").read_text()
-        self.assertNotIn("cpp_extension", expert_comm_src)
-        self.assertIn("dsv41_kernels.ivcore11", expert_comm_src)
+        for retired in ("decode_moe_501.py", "expert_comm.py", "moe_tensors.py"):
+            self.assertFalse(
+                (perf_dir / retired).exists(),
+                f"Retired nvsm_w2_direct module still exists: {retired}",
+            )
 
     def test_dynamic_workspace_sizing_and_overflow_fallback(self):
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (

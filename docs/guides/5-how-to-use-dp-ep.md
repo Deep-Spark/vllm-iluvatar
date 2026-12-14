@@ -301,6 +301,19 @@ A/B 定位。
 - 作用：在 LL 路径融合 TP All Gather/All Reduce 相关处理，减少独立通信和
   中间数据搬运。
 
+#### `VLLM_ILU_V41_IXMM_LL_DECODE`
+
+- 默认值：在 `ivcore11` 上当 `VLLM_ILU_DSV41_PERF=1`、
+  `VLLM_ILU_DISABLE_DEEPEP=1` 且 `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency`
+  时自动开启（同时自动开启 `VLLM_ILU_MALLOC_TAIL_PAD=1`）；其余场景默认 `0`。
+- 作用：在纯 Decode CUDA Graph 路径使用 IXMM 低延迟通信（Dispatch V2 / V4 FC1 /
+  Combine V1 / 融合 TP join），替代 NVSM 回退路径；设为 `0` 可显式关闭并回退。
+- 注意：该默认值在进程启动早期（CLI 参数解析前，用于尽早配置
+  `VLLM_ILU_MALLOC_TAIL_PAD` 的 `LD_PRELOAD`）求值，仅检测环境变量
+  `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency`。若仅通过 CLI
+  `--all2all-backend deepep_low_latency` 启动而未设置
+  `VLLM_ILU_DECODE_EP_BACKEND`，需显式设置 `VLLM_ILU_V41_IXMM_LL_DECODE=1`。
+
 #### `VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP`
 
 - 默认值：`0`；设置为 `1` 后重启模型进程。

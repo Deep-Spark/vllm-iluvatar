@@ -16,10 +16,6 @@ logger = init_logger(__name__)
 # Feature sub-switches stay scoped to this module so vllm_iluvatar/envs.py
 # exposes only the unified VLLM_ILU_DSV41_PERF gate and keeps default
 # compile_factors() identical to origin/main when perf mode is disabled.
-DSV41_DECODE_MOE_44_ENV = "VLLM_ILU_DSV41_DECODE_MOE_44"
-dsv41_decode_moe_44_enabled = _bool_reader(DSV41_DECODE_MOE_44_ENV, "1")
-DS41_ROUTER_SPLITK_ENV = "VLLM_ILU_DS41_ROUTER_SPLITK"
-
 DSV41_DECODE_INDEXER_OPT_ENV = "VLLM_ILU_DSV41_DECODE_INDEXER_OPT"
 dsv41_decode_indexer_opt_enabled = _bool_reader(DSV41_DECODE_INDEXER_OPT_ENV, "1")
 
@@ -37,9 +33,6 @@ dsv41_prefill_attn_opt_enabled = _bool_reader(DSV41_PREFILL_ATTN_OPT_ENV, "1")
 
 DSV41_PREFILL_INDEXER_OPT_ENV = "VLLM_ILU_DSV41_PREFILL_INDEXER_OPT"
 dsv41_prefill_indexer_opt_enabled = _bool_reader(DSV41_PREFILL_INDEXER_OPT_ENV, "1")
-
-DSV41_MOE_COMPACT_REDUCE_ENV = "VLLM_ILU_DSV41_MOE_COMPACT_REDUCE"
-dsv41_moe_compact_reduce_enabled = _bool_reader(DSV41_MOE_COMPACT_REDUCE_ENV, "1")
 
 DSV41_DECODE_KVMEM_CAL_ENV = "VLLM_ILU_DSV41_DECODE_KVMEM_CAL"
 dsv41_decode_kvmem_cal_enabled = _bool_reader(DSV41_DECODE_KVMEM_CAL_ENV, "1")
@@ -286,11 +279,6 @@ def is_decode_target_501_config(
     return _is_v41_backbone_hf_config(hf_cfg)
 
 
-def is_decode_moe_44_target_config(config) -> bool:
-    """Return True iff ``config`` is an ivcore11 TP1xDP16 or TP2xDP8 EP16 V4.1 target kv_consumer."""
-    return is_decode_target_501_config(config)
-
-
 def decode_ll_requested(all2all_backend) -> bool:
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
         _DECODE_EP_BACKEND,
@@ -305,15 +293,9 @@ def decode_ll_uses_nvsm() -> bool:
     return DISABLE_DEEPEP
 
 
-DECODE_MOE_501_MAX_LL_TOKENS = 24
-
-
-def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
-    """Gate VLLM_ILU_DSV41_DECODE_MOE_44 before importing any new MoE modules."""
-
-    if not dsv41_decode_moe_44_enabled():
-        return False
-
+def should_use_decode_ixmm_ll(config, prefix: str, hf_config) -> bool:
+    """Return True iff target Decode backbone routes through IXMM LL decode."""
+    from vllm_iluvatar import envs as ilu_envs
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
         is_target_backbone_moe_layer,
     )
@@ -323,88 +305,13 @@ def should_bind_decode_moe_44(config, prefix: str, hf_config) -> bool:
         or getattr(hf_config, "n_routed_experts", None) != 384
         or not is_target_backbone_moe_layer(prefix, hf_config)
     ):
-        role = getattr(getattr(config, "kv_transfer_config", None), "kv_role", None)
-        topo = _topology_tuple(config)
-        logger.info_once(
-            "Ignoring %s on non-target MoE scope (role=%s, topology=%s, "
-            "n_routed_experts=%s, prefix=%s); keeping existing path without "
-            "loading 4.4 Decode MoE implementation.",
-            DSV41_DECODE_MOE_44_ENV,
-            role,
-            topo,
-            getattr(hf_config, "n_routed_experts", None),
-            prefix,
-        )
-        return False
-    if getattr(hf_config, "scoring_func", "sqrtsoftplus") != "sqrtsoftplus":
-        return False
-    if (os.getenv(DS41_ROUTER_SPLITK_ENV) or "0").strip() != "0":
-        logger.warning_once(
-            "Disabling %s because %s=%r is unsupported by decode_moe_501.",
-            DSV41_DECODE_MOE_44_ENV,
-            DS41_ROUTER_SPLITK_ENV,
-            os.getenv(DS41_ROUTER_SPLITK_ENV),
-        )
         return False
     backend = getattr(config.parallel_config, "all2all_backend", None)
-    if decode_ll_requested(backend):
-        if not decode_ll_uses_nvsm():
-            return False
-        # expert_comm.py hardcodes NVSM dispatch slots <= 144 (6 * max_ll_tokens <= 144).
-        scheduler_cfg = getattr(config, "scheduler_config", None)
-        max_num_seqs = getattr(scheduler_cfg, "max_num_seqs", None)
-        if max_num_seqs is not None:
-            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
-                VLLM_ILU_DEEPEP_USE_SCATTER,
-                VLLM_ILU_LL_FUSED_AG_AR,
-            )
-
-            spec_cfg = getattr(config, "speculative_config", None)
-            num_spec = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
-            tp_size = int(
-                getattr(config.parallel_config, "tensor_parallel_size", 1) or 1
-            )
-            shards = (
-                tp_size
-                if (VLLM_ILU_LL_FUSED_AG_AR or VLLM_ILU_DEEPEP_USE_SCATTER)
-                else 1
-            )
-            max_ll_tokens = (int(max_num_seqs) * (1 + num_spec) + shards - 1) // shards
-            if max_ll_tokens <= 0 or max_ll_tokens > DECODE_MOE_501_MAX_LL_TOKENS:
-                logger.warning_once(
-                    "Disabling %s: max_ll_tokens=%d exceeds NVSM slot limit %d "
-                    "(max_num_seqs=%d, num_spec_tokens=%d, shards=%d).",
-                    DSV41_DECODE_MOE_44_ENV,
-                    max_ll_tokens,
-                    DECODE_MOE_501_MAX_LL_TOKENS,
-                    max_num_seqs,
-                    num_spec,
-                    shards,
-                )
-                return False
-        return True
-
-    # Without NVSM low-latency dispatch, Binding501 routes decode through
-    # mixed_experts(), which calls router.moe_compute_token_index_ep() + D2H
-    # cpu.tolist() and therefore fails during CUDA Graph capture.
-    model_cfg = getattr(config, "model_config", None)
-    if getattr(model_cfg, "enforce_eager", False):
-        return True
-    comp_cfg = getattr(config, "compilation_config", None)
-    if comp_cfg is not None:
-        from vllm.config.compilation import CUDAGraphMode
-
-        if getattr(comp_cfg, "cudagraph_mode", None) == CUDAGraphMode.NONE:
-            return True
-    logger.warning_once(
-        "Disabling %s for non-LL backend=%r with CUDA graphs enabled; "
-        "mixed_experts() performs D2H sync during graph capture. "
-        "Enable NVSM low-latency decode EP or set enforce_eager=True / "
-        "cudagraph_mode=NONE.",
-        DSV41_DECODE_MOE_44_ENV,
-        backend,
+    return bool(
+        decode_ll_requested(backend)
+        and decode_ll_uses_nvsm()
+        and ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE
     )
-    return False
 
 
 def should_bind_decode_indexer_501(config, prefix: str, hf_config) -> bool:
@@ -659,14 +566,14 @@ def resolve_moe_role_backend(config, prefix: str, hf_config) -> str:
 
     Target kv_producer TP1xPP8 uses ``prefill_moe_501`` by default (falling back
     to ``ixinfer_w4a8_tn_v2`` when ``VLLM_ILU_DSV41_PREFILL_MOE_OPT=0``), while
-    target kv_consumer uses ``decode_moe_501``.
+    target kv_consumer uses ``ixmm_ll_decode``.
     """
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
         is_target_backbone_moe_layer,
     )
 
-    if should_bind_decode_moe_44(config, prefix, hf_config):
-        return "decode_moe_501"
+    if should_use_decode_ixmm_ll(config, prefix, hf_config):
+        return "ixmm_ll_decode"
     if should_bind_prefill_moe_501(config, prefix, hf_config):
         return "prefill_moe_501"
     if (
@@ -882,10 +789,6 @@ def register_compile_factor(config=None) -> None:
     ):
         envs.environment_variables[DSV41_PREFILL_INDEXER_OPT_ENV] = (
             dsv41_prefill_indexer_opt_enabled
-        )
-    if config is None or is_decode_moe_44_target_config(config):
-        envs.environment_variables[DSV41_DECODE_MOE_44_ENV] = (
-            dsv41_decode_moe_44_enabled
         )
     if config is None or is_decode_target_501_config(config):
         envs.environment_variables[DSV41_DECODE_INDEXER_OPT_ENV] = (

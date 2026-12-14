@@ -41,3 +41,9 @@ def validate_indexer_kv_layout(
             f"NIXL indexer KV layout mismatch for remote engine "
             f"{remote_engine_id}: local={local_layout}, remote={remote_layout}"
         )
+
+
+def validate_remote_num_blocks(expected: int | None, actual: int) -> int:
+    if expected is not None and expected != actual:
+        raise ValueError(f"Remote ranks disagree on num_blocks: {expected} != {actual}")
+    return actual

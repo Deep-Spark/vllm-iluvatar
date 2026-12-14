@@ -142,6 +142,10 @@ MoE 场景的 All2All 由 `all2all.py` 提供 `NaiveAll2AllManager`（基于 all
 
 Push 要求 Prefill 和 Decode 的 MTP 深度一致。两端可以都关闭 MTP（深度 0），也可以都启用 MTP 并设置相同的 `num_speculative_tokens`。每个 rank 在握手时上报 `mtp_depth`。对端缺少该字段或深度不一致时，连接器在注册远端 agent 前报错。P/D 两端需配套升级。
 
+GLM5Next 的 KDA 和 KPool 使用模型原生状态布局。Push 使用第 2 版 GLM 握手格式，拒绝旧版报文。即使深度相同、填充后的页大小相等，仍须核对 KDA 的 Q/K/V 分段与数据类型、KPool 尾环及其与 index 页共享存储时的逻辑归属。TP 不同时，按各端每个 rank 的卷积字节数乘以 TP 大小比较。Push 先校验所有目标 rank，再注册远端 agent。安装过程中发生异常时，清理本批新增的句柄和连接。
+
+Mooncake Store 将 GLM5Next 状态的实际形状、数据类型和卷积轴顺序纳入缓存键。布局不兼容的历史缓存无法命中，首次访问可能需要重新填充。
+
 纯 UCX 的 P/D 两端可在该 connector 的 `kv_connector_extra_config` 设置 `{"enable_prog_thread":false,"num_threads":0}`。此时 `nixl-push-writer` 负责推进通信，空闲时也会轮询入站登记和完成通知。使用 `MultiConnector` 时将这两个参数放在 NIXL 子 connector 内。省略参数时沿用 NIXL 后台进度。
 
 Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请求也占用准入水位。即使它仍在等待传输，后来的 push 请求也须给它保留生成空间。空闲 rank 的第一条长请求可使用全部可用块。

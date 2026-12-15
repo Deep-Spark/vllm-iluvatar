@@ -86,6 +86,15 @@ def test_returns_true_for_glm_loop_mtp_without_delegating():
 # --- factory: delegation ----------------------------------------------------
 
 
+def test_v32_mtp_delegates_to_orig():
+    calls = []
+    wrapped = make_model_returns_tuple(_orig(calls, ret=False))
+    proposer = _fake_proposer("mtp", ["DeepseekV32MTPModel"])
+
+    assert wrapped(proposer) is False
+    assert calls == [proposer]
+
+
 def test_mtp_non_ilu_arch_delegates_to_orig():
     calls = []
     wrapped = make_model_returns_tuple(_orig(calls, ret=True))
@@ -168,7 +177,10 @@ def test_patch_delegates_to_community_for_deepseek_via_class():
 
     patch_llm_base_proposer.register()
 
-    # Community path: only DeepSeekMTPModel returns True for the mtp method.
+    for method, expected in (("mtp", True), ("draft_model", False)):
+        proposer = _fake_proposer(method, ["DeepseekV32MTPModel"])
+        assert SpecDecodeBaseProposer.model_returns_tuple(proposer) is expected
+
     assert (
         SpecDecodeBaseProposer.model_returns_tuple(
             _fake_proposer("mtp", ["DeepSeekMTPModel"])

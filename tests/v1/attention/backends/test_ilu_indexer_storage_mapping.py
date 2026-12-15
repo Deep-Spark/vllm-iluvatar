@@ -11,7 +11,6 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadataBuilder,
-    make_storage_block_size_build,
 )
 
 requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
@@ -27,9 +26,10 @@ def make_builder(
     spec_tokens=STORAGE_TOKENS,
     storage_override=STORAGE_TOKENS,
     speculative_tokens=5,
+    builder_cls=IluDeepseekV32IndexerMetadataBuilder,
 ):
     cfg = NS(
-        model_config=NS(max_model_len=4608),
+        model_config=NS(max_model_len=4608, hf_config=NS()),
         scheduler_config=NS(max_num_seqs=4, max_num_batched_tokens=64),
         speculative_config=NS(num_speculative_tokens=speculative_tokens),
         parallel_config=NS(
@@ -45,7 +45,7 @@ def make_builder(
         tokens_per_state=POOL,
     )
     width = 2 * MANAGER_TOKENS // kernel_tokens
-    builder = IluDeepseekV32IndexerMetadataBuilder(
+    builder = builder_cls(
         spec,
         ["indexer.k_cache"],
         cfg,
@@ -187,9 +187,20 @@ def test_compressed_cache_producer_and_score_read_same_pages():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.fixture(params=["shared", "ivcore11"])
+def indexer_builder(request, monkeypatch):
+    if request.param == "shared":
+        return IluDeepseekV32IndexerMetadataBuilder
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import indexer
+
+    monkeypatch.setattr(indexer, "resolve_indexer_role_backend", lambda *_: None)
+    monkeypatch.setattr(indexer, "is_producer", lambda _: False)
+    return indexer.IluDeepseekV41IndexerMetadataBuilder
+
+
 @requires_gpu
-def test_storage_page_table_address_survives_graph_and_request_reorder():
-    builder = make_builder()
+def test_storage_page_table_address_survives_graph_and_request_reorder(indexer_builder):
+    builder = make_builder(builder_cls=indexer_builder)
     common, expected, _ = make_common(builder, [6, 6, 0], [58, 58, 0])
     meta = builder.build(0, common)
     table = meta.decode.block_table
@@ -256,19 +267,21 @@ def cpu_metadata(monkeypatch):
     [([8, 12], [0, 256]), ([1, 1, 0], [259, 511, 0]), ([1, 8], [259, 256])],
 )
 @pytest.mark.parametrize("kernel_tokens", [64, 256])
-@pytest.mark.parametrize("wrapped", [False, True])
 def test_cpu_storage_writer_and_all_readers_agree(
-    cpu_metadata, kernel_tokens, lengths, previous, wrapped
+    cpu_metadata, monkeypatch, kernel_tokens, lengths, previous, indexer_builder
 ):
-    builder = make_builder(kernel_tokens, device="cpu", speculative_tokens=0)
+    if indexer_builder is not IluDeepseekV32IndexerMetadataBuilder:
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import indexer
+
+        monkeypatch.setattr(
+            indexer, "get_compressed_slot_mapping", _cpu_compressed_slots
+        )
+    builder = make_builder(
+        kernel_tokens, device="cpu", speculative_tokens=0, builder_cls=indexer_builder
+    )
     common, expected_table, expected_slots = make_common(builder, lengths, previous)
     original = common.block_table_tensor.clone()
-    build = builder.build
-    if wrapped:
-        build = make_storage_block_size_build(
-            IluDeepseekV32IndexerMetadataBuilder.build
-        ).__get__(builder)
-    meta = build(0, common)
+    meta = builder.build(0, common)
     torch.testing.assert_close(meta.slot_mapping, expected_slots, rtol=0, atol=0)
     torch.testing.assert_close(meta.block_table, expected_table, rtol=0, atol=0)
     torch.testing.assert_close(common.block_table_tensor, original, rtol=0, atol=0)
@@ -304,7 +317,7 @@ def test_cpu_storage_buffer_is_reserved_and_stable(cpu_metadata):
     "spec_tokens,kernel_tokens,expected_factor",
     [(1024, 64, 4), (256, 64, 1), (256, 256, 1)],
 )
-def test_cpu_storage_reservation_uses_wrapper_page_units(
+def test_cpu_storage_reservation_uses_physical_page_units(
     cpu_metadata, spec_tokens, kernel_tokens, expected_factor
 ):
     builder = make_builder(
@@ -323,10 +336,33 @@ def test_cpu_storage_reservation_uses_wrapper_page_units(
             builder._kernel_block_table_width // expected_factor
         )
     common, _, _ = make_common(builder, [1], [259])
-    build = make_storage_block_size_build(
-        IluDeepseekV32IndexerMetadataBuilder.build
-    ).__get__(builder)
-    meta = build(0, common)
+    meta = builder.build(0, common)
     expected = common.block_table_tensor[:, ::expected_factor] // expected_factor
     torch.testing.assert_close(meta.block_table, expected, rtol=0, atol=0)
     assert builder.kv_cache_spec is original_spec
+
+
+@pytest.mark.parametrize("logical,override", [(1024, None), (256, 256)])
+def test_decode_scheduler_page_size(cpu_metadata, monkeypatch, logical, override):
+    builder = make_builder(
+        64,
+        device="cpu",
+        speculative_tokens=0,
+        spec_tokens=logical,
+        storage_override=override,
+    )
+    common, _, _ = make_common(builder, [1], [259])
+    original = builder.kv_cache_spec
+    seen = []
+
+    def capture(seq_lens, page_size, num_sms):
+        assert builder.kv_cache_spec is original
+        seen.append(page_size)
+        return torch.zeros_like(builder.scheduler_metadata_buffer)
+
+    builder.scheduler_metadata_buffer = torch.empty((17, 2), dtype=torch.int32)
+    monkeypatch.setattr(ilu_indexer, "has_deep_gemm", lambda: True)
+    monkeypatch.setattr(ilu_indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(ilu_indexer, "get_paged_mqa_logits_metadata", capture)
+    builder.build(0, common)
+    assert seen == [256]

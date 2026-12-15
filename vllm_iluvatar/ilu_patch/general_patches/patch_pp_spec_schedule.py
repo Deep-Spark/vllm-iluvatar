@@ -26,7 +26,9 @@ How      : rebind ``schedule`` with idle checks widened to ``<= 0``; in
            ``update_draft_token_ids``, roll ``computed`` back one when
            equal to ``tokens``, and drop drafts when PP is still ahead
            (``computed > tokens``).
-Scope    : V2 scheduler under pipeline parallelism + speculative decode.
+           Apply connector-validated even alignment for complete V4.1 remote
+           prefix hits in the same rewrite. Other hits retain block alignment.
+Scope    : PP speculative decode and connector-backed SWA prefix replay.
 Remove   : when community schedule skips ``num_new_tokens <= 0`` and always
            keeps ``computed == tokens - 1`` when drafts are attached.
 """
@@ -113,13 +115,89 @@ def register() -> None:
     )
 
 
+# Dedented ``Scheduler.schedule`` body (``textwrap.dedent`` drops the class indent).
+_REPLAY_OLD_BLOCK = """\
+                    if self.prefix_replay_tokens:
+                        # SWA bounded replay recomputes the hit's last
+                        # window, from the block holding its first
+                        # token; the sliding-window groups retire
+                        # whole blocks below the window of the hit's
+                        # next token. Hits end on a block boundary, or
+                        # a hit ending one token short of one would
+                        # retire the block the replay starts in.
+                        ext_tokens -= ext_tokens % self.block_size
+                        load_kv_async = load_kv_async and ext_tokens > 0
+"""
+
+_REPLAY_HELPER = "_ilu_align_prefix_replay_ext_tokens"
+_REPLAY_NEW_CALL = f"""\
+                    ext_tokens, load_kv_async = {_REPLAY_HELPER}(
+                        self,
+                        request,
+                        ext_tokens,
+                        load_kv_async,
+                        block_aligned_local,
+                    )
+"""
+
+
+def align_prefix_replay_ext_tokens(
+    scheduler: Any,
+    request: Any,
+    ext_tokens: int,
+    load_kv_async: bool,
+    block_aligned_local: int,
+) -> tuple[int, bool]:
+    """Round a remote prefix hit for SWA bounded replay.
+
+    Whole blocks remain the default. Even alignment is used only when the
+    connector advertises it and the hit is a complete remote prompt.
+    """
+    if not scheduler.prefix_replay_tokens:
+        return ext_tokens, load_kv_async
+
+    alignment = scheduler.block_size
+    connector = scheduler.connector
+    remote_alignment = getattr(connector, "prefix_replay_alignment", None)
+    params = request.kv_transfer_params or {}
+    if (
+        load_kv_async
+        and remote_alignment == 2
+        and scheduler.prefix_replay_tokens == 128
+        and block_aligned_local % 2 == 0
+        and params.get("do_remote_prefill")
+        and (params.get("transfer_id") or params.get("remote_request_id"))
+        and block_aligned_local + ext_tokens == request.num_prompt_tokens
+    ):
+        alignment = remote_alignment
+    ext_tokens -= ext_tokens % alignment
+    return ext_tokens, load_kv_async and ext_tokens > 0
+
+
+def _patch_prefix_replay_source(source: str) -> str:
+    """Replace block-only prefix replay rounding in dedented schedule source."""
+    if _REPLAY_HELPER in source:
+        return source
+    if _REPLAY_OLD_BLOCK in source:
+        return source.replace(_REPLAY_OLD_BLOCK, _REPLAY_NEW_CALL, 1)
+    if "if self.prefix_replay_tokens:" in source:
+        raise RuntimeError(
+            "Scheduler.schedule prefix-replay block no longer matches "
+            "patch_pp_spec_schedule.py; re-sync the patch"
+        )
+    return source
+
+
+def _check_prefix_replay_source(source: str) -> None:
+    if source.count(_REPLAY_HELPER + "(") != 1 or _REPLAY_OLD_BLOCK in source:
+        raise RuntimeError(
+            "Scheduler.schedule requires exactly one prefix replay alignment call"
+        )
+
+
 def _patched_schedule_source(source: str) -> str:
     """Patch the live schedule's idle, remote-prefix and ready-replay gates."""
-    from vllm_iluvatar.ilu_patch.general_patches.patch_prefix_replay_alignment import (
-        patch_schedule_source,
-    )
-
-    source = patch_schedule_source(source)
+    source = _patch_prefix_replay_source(source)
     source = _patch_ready_replay_throttle_source(source)
     if "has_scheduled_reqs=" in source:
         if source.count(_WATERMARK_ARG) != 1 or source.count(_WAITING_RESERVATION) != 1:
@@ -221,14 +299,13 @@ def _apply() -> None:
     from vllm.v1.core.sched import scheduler as sched_mod
     from vllm.v1.core.sched.scheduler import Scheduler
 
-    from vllm_iluvatar.ilu_patch.general_patches.patch_prefix_replay_alignment import (
-        align_prefix_replay_ext_tokens,
-    )
-
     sched_mod._ilu_align_prefix_replay_ext_tokens = align_prefix_replay_ext_tokens
     sched_mod._ilu_waiting_kv_budget = _waiting_kv_budget
 
     if getattr(Scheduler.schedule, "_ilu_pp_spec_schedule_patched", False):
+        _check_prefix_replay_source(
+            getattr(Scheduler.schedule, "_ilu_pp_spec_schedule_source", "")
+        )
         _patch_update_draft_token_ids(Scheduler)
         return
 
@@ -236,6 +313,7 @@ def _apply() -> None:
     # replacement is not inspect-able, so never getsource the patched method.
     source = textwrap.dedent(inspect.getsource(Scheduler.schedule))
     patched = _patched_schedule_source(source)
+    _check_prefix_replay_source(patched)
     if _READY_GATE_NEW not in patched:
         raise RuntimeError(
             "Scheduler.schedule prefill throttle changed; re-sync the "

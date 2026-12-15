@@ -11,8 +11,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
     IluDeepseekV32IndexerPrefillMetadata,
-    _StorageBlockSizeSpec,
-    make_storage_block_size_build,
+    _indexer_page_size,
     split_indexer_prefill_chunks,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
@@ -72,7 +71,6 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
             ]
         return decode_metadata
 
-    @make_storage_block_size_build
     def build(
         self,
         common_prefix_len: int,
@@ -92,7 +90,7 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
         indexer_block_table = common_attn_metadata.block_table_tensor
         if self.compress_ratio > 1:
             kernel_block_size = self.kernel_block_size
-            storage_tokens = _StorageBlockSizeSpec(self.kv_cache_spec).block_size
+            storage_tokens = _indexer_page_size(self.kv_cache_spec, self.compress_ratio)
             if kernel_block_size is not None and storage_tokens > kernel_block_size:
                 if storage_tokens % kernel_block_size:
                     raise ValueError(

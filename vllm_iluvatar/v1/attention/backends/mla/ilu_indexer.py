@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+import inspect
 from dataclasses import dataclass, replace
-from functools import wraps
 from typing import Any
 
 import torch
@@ -27,7 +26,10 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
 )
-from vllm.v1.attention.backends.mla.indexer import compute_kpool_tail_slot_mapping
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadataBuilder,
+    compute_kpool_tail_slot_mapping,
+)
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -37,8 +39,45 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_patch import general_patch
 
 from .indexer_decode_metadata import build_indexer_decode_metadata
+
+_COMMUNITY_BUILD = (
+    "vllm.v1.attention.backends.mla.indexer.DeepseekV32IndexerMetadataBuilder.build"
+)
+_COMMUNITY_BUILD_SOURCE_SHA = (
+    "6f6a33809a13dab8fddca0a5abe7d1c3ab6619617db9ee6a4bc0551d3ff7f1d3"
+)
+
+
+def _check_community_build() -> None:
+    if not general_patch._enabled(general_patch.ENV_CHECK_FINGERPRINT):
+        return
+    general_patch.check_fingerprint(
+        _COMMUNITY_BUILD,
+        inspect.getsource(DeepseekV32IndexerMetadataBuilder.build),
+        _COMMUNITY_BUILD_SOURCE_SHA,
+        baseline_is_hash=True,
+        resync_hint="Re-sync IluDeepseekV32IndexerMetadataBuilder.build in "
+        "ilu_indexer.py before updating the baseline SHA.",
+    )
+
+
+_check_community_build()
+
+
+def _indexer_page_size(spec: AttentionSpec, compress_ratio: int) -> int:
+    """Use physical page units for compressed indexer metadata only."""
+    if compress_ratio <= 1:
+        return spec.block_size
+    storage = getattr(spec, "storage_block_size", None)
+    if storage is not None:
+        return int(storage)
+    states = getattr(spec, "num_states", None)
+    if states is not None:
+        return int(states)
+    return int(spec.block_size // (getattr(spec, "tokens_per_state", 1) or 1))
 
 
 def indexer_kv_dtype() -> str:
@@ -937,9 +976,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self._storage_block_table_buffer = None
         if self.compress_ratio <= 1:
             return
-        # Match make_storage_block_size_build: the optional override takes
-        # precedence, otherwise num_states is the physical compressed page.
-        storage_tokens = _StorageBlockSizeSpec(self.kv_cache_spec).block_size
+        storage_tokens = _indexer_page_size(self.kv_cache_spec, self.compress_ratio)
         if storage_tokens <= kernel_block_size:
             return
         if storage_tokens % kernel_block_size:
@@ -1540,7 +1577,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         indexer_block_table = common_attn_metadata.block_table_tensor
         if self.compress_ratio > 1:
             kernel_block_size = self.kernel_block_size
-            storage_tokens = _StorageBlockSizeSpec(self.kv_cache_spec).block_size
+            storage_tokens = _indexer_page_size(self.kv_cache_spec, self.compress_ratio)
             if kernel_block_size is not None and storage_tokens > kernel_block_size:
                 if storage_tokens % kernel_block_size:
                     raise ValueError(
@@ -1678,7 +1715,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if current_platform.is_cuda() and has_deep_gemm():
                 self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
                     seq_lens,
-                    self.kv_cache_spec.block_size,
+                    _indexer_page_size(self.kv_cache_spec, self.compress_ratio),
                     self.num_sms,
                 )
             # Leave the runner's kernel-page metadata unchanged for MLA/tail
@@ -1828,63 +1865,6 @@ class IluDeepseekV4IndexerBackend(IluDeepseekV32IndexerBackend):
         # ref fallback（pure-PyTorch ref_dsa_indexer_mqa_logits_with_kvcache），
         # 功能等价但性能更低，后续可在 ixformer 层做 native 256 支持。
         return [256]
-
-
-class _StorageBlockSizeSpec:
-    """Read-only proxy exposing physical indexer block size to build()."""
-
-    def __init__(self, spec: Any) -> None:
-        self._spec = spec
-
-    @property
-    def block_size(self) -> int:
-        # Through 0.27.1 ``storage_block_size`` was the computed page width.
-        # From 0.30.1 it is an optional override defaulting to None, and the
-        # computed value lives on ``num_states`` (= block_size // tokens_per_state).
-        storage = getattr(self._spec, "storage_block_size", None)
-        if storage is not None:
-            return int(storage)
-        num_states = getattr(self._spec, "num_states", None)
-        if num_states is not None:
-            return int(num_states)
-        tokens_per_state = int(getattr(self._spec, "tokens_per_state", 1) or 1)
-        return int(self._spec.block_size // tokens_per_state)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._spec, name)
-
-
-def make_storage_block_size_build(orig: Callable[..., Any]) -> Callable[..., Any]:
-    """Use the physical compressed page size while building index metadata."""
-
-    @wraps(orig)
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata,
-        fast_build: bool = False,
-    ):
-        if self.compress_ratio <= 1:
-            return orig(
-                self,
-                common_prefix_len,
-                common_attn_metadata,
-                fast_build,
-            )
-
-        original_spec = self.kv_cache_spec
-        self.kv_cache_spec = _StorageBlockSizeSpec(original_spec)
-        try:
-            return orig(
-                self,
-                common_prefix_len,
-                common_attn_metadata,
-                fast_build,
-            )
-        finally:
-            self.kv_cache_spec = original_spec
-
-    return build
 
 
 class IluDeepseekV41IndexerBackend(IluDeepseekV4IndexerBackend):

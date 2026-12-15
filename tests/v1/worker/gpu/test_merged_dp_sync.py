@@ -213,3 +213,58 @@ def test_signature():
     assert inspect.signature(merged.sync_cudagraph_and_dp_padding) == inspect.signature(
         upstream.sync_cudagraph_and_dp_padding
     )
+
+
+@pytest.mark.parametrize(
+    "size, local_decode, agreed, expected",
+    [
+        (1, True, None, True),
+        (1, False, None, False),
+        (2, True, 1, True),
+        (2, False, 1, False),
+        (2, True, None, False),
+    ],
+)
+def test_dispatch_without_collective(monkeypatch, size, local_decode, agreed, expected):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+    sync = None
+    if size > 1:
+        sync = upstream.DPSyncState(
+            num_tokens_across_dp=torch.tensor([1, 2]),
+            uniform_token_count=agreed,
+            eager=True,
+            num_reqs=2,
+        )
+    desc, returned = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        1,
+        1,
+        1,
+        size,
+        0,
+        need_eager=True,
+        uniform_decode=local_decode,
+        dp_sync=sync,
+    )
+    assert desc.cg_mode == Mode.NONE
+    assert returned is sync
+    assert published == [expected]
+
+
+def test_invalid_reuse_does_not_publish(monkeypatch):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+    sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([1, 2]),
+        uniform_token_count=1,
+        eager=True,
+        num_reqs=2,
+    )
+    with pytest.raises(AssertionError, match="different batch"):
+        dp_utils.dispatch_cg_and_sync_dp(None, 1, 2, 1, 2, 0, dp_sync=sync)
+    assert not published

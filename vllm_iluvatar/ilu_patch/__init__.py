@@ -33,7 +33,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Packages whose top-level modules are scanned for ``register()`` callables.
+# Root packages scanned recursively for ``register()`` callables.
 # Centralising wiring here keeps upstream-mirrored implementation directories
 # from accumulating ``*_patch.py`` files as the plugin grows.
 _PATCH_PACKAGES = [
@@ -43,11 +43,16 @@ _PATCH_PACKAGES = [
 _applied = False
 
 
+def _raise_import_error(name: str) -> None:
+    # walk_packages otherwise silently skips subpackages raising ImportError.
+    raise ImportError(f"Failed to discover ILU patches under {name}")
+
+
 def apply_general_patches() -> None:
     """Auto-discover and apply all general-plugins patches (idempotent).
 
-    Scans each package in ``_PATCH_PACKAGES`` non-recursively and calls
-    ``register()`` on every top-level module that defines it.
+    Recursively scans each root in ``_PATCH_PACKAGES`` and calls
+    ``register()`` on every non-package module that defines it.
     """
     global _applied
     if _applied:
@@ -60,7 +65,9 @@ def apply_general_patches() -> None:
         except Exception:
             logger.exception("ILU: failed to import patch package %s", pkg_name)
             continue
-        for info in pkgutil.iter_modules(pkg.__path__, pkg.__name__ + "."):
+        for info in pkgutil.walk_packages(
+            pkg.__path__, pkg.__name__ + ".", onerror=_raise_import_error
+        ):
             if info.ispkg:
                 continue
             module = importlib.import_module(info.name)

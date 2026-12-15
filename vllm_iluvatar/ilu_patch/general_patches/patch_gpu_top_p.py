@@ -1,31 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wire compact sampling into V2; other distributions retain upstream paths."""
+"""Register V2 BF16 sorting, compact sampling and speculative verification.
+
+The compact sampler delegates unsupported rows to the upstream sample method,
+which may still use BF16 sorting through apply_sampling_params. Keep their
+eligibility checks independent."""
 
 from functools import wraps
 
 from vllm_iluvatar.ilu_patch import general_patch as p
 
 
-def register():
+def register() -> None:
     p.register_once(
-        __name__, _apply, detail="compact BF16 nucleus sampling and verification"
+        __name__,
+        _apply,
+        detail="V2 BF16 top-p sorting, compact sampling and verification",
     )
 
 
-def _apply():
+def _apply() -> None:
     import torch
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
+    from vllm_iluvatar.v1.sample.ops.bf16_top_p import apply_bf16_top_p
+    from vllm_iluvatar.v1.sample.ops.bf16_top_p import eligible as sort_eligible
     from vllm_iluvatar.v1.sample.ops.top_p_summary import (
         eligible,
         sample_summary,
         verify_eligible,
     )
 
+    original_params = Sampler.apply_sampling_params
     original_init = Sampler.__init__
     original_sample = Sampler.sample
     original_verify = RejectionSampler._verify
+
+    @wraps(original_params)
+    def apply_sampling_params(
+        self,
+        logits,
+        expanded_idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        pos,
+        input_ids,
+        expanded_local_pos,
+        seq_lens_upper_bound_np,
+        skip_top_k_top_p=False,
+    ):
+        if sort_eligible(self, logits, idx_mapping_np, skip_top_k_top_p):
+            return apply_bf16_top_p(self, logits, expanded_idx_mapping, idx_mapping_np)
+        return original_params(
+            self,
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=skip_top_k_top_p,
+        )
 
     @wraps(original_init)
     def init(self, vllm_config, *args, **kwargs):
@@ -110,6 +147,7 @@ def _apply():
             seq_lens_upper_bound_np,
         )
 
+    Sampler.apply_sampling_params = apply_sampling_params
     Sampler.__init__ = init
     Sampler.sample = sample
     RejectionSampler._verify = verify

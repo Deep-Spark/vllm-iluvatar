@@ -11,12 +11,13 @@ FINDER_SHA = "29ceb771039f01ea4d79ac992d8c7c75792fed32d64f14e41a9ee9c624013367"
 
 
 def eligible(config, connectors):
+    text = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+    if getattr(text, "model_type", None) != "glm5_next_text":
+        return False
     spec = config.speculative_config
     roles = [(name, role) for name, _, role in connectors]
     return (
-        getattr(config.model_config.hf_text_config, "model_type", "")
-        == "glm5_next_text"
-        and config.use_v2_model_runner
+        config.use_v2_model_runner
         and getattr(spec, "method", None) == "mtp"
         and not spec.use_multi_module_mtp()
         and spec.use_eagle_block_drop()
@@ -113,62 +114,54 @@ def install_on_scheduler(scheduler, full_manager, on_refresh=None):
     return True
 
 
-def register():
+def make_eagle_proof_configurator():
+    """Validate the finder once at plugin registration, then gate each engine."""
     from vllm_iluvatar import envs as ilu_envs
 
     if not ilu_envs.VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF:
         return
     from vllm.logger import init_logger
-    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     from vllm_iluvatar.distributed.kv_transfer import iter_configured_kv_connectors
-    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patch import source_sha
 
     log = init_logger(__name__)
 
-    def apply():
-        try:
-            source = inspect.getsource(FullAttentionManager.find_longest_cache_hit)
-        except (OSError, TypeError) as exc:
-            log.warning(
-                "GLM EAGLE proof refresh inactive: finder unavailable (%s)", exc
-            )
+    try:
+        source = inspect.getsource(FullAttentionManager.find_longest_cache_hit)
+    except (OSError, TypeError) as exc:
+        log.warning("GLM EAGLE proof refresh inactive: finder unavailable (%s)", exc)
+        return
+    actual_sha = source_sha(source)
+    if actual_sha != FINDER_SHA:
+        log.warning(
+            "GLM EAGLE proof refresh inactive: unexpected finder %s", actual_sha
+        )
+        return
+
+    def configure(scheduler):
+        cfg = scheduler.vllm_config
+        if not eligible(cfg, iter_configured_kv_connectors(cfg.kv_transfer_config)):
             return
-        actual_sha = general_patch.source_sha(source)
-        if actual_sha != FINDER_SHA:
-            log.warning(
-                "GLM EAGLE proof refresh inactive: unexpected finder %s", actual_sha
-            )
-            return
-        original_init = Scheduler.__init__
+        remaining = min(128, ilu_envs.VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE)
 
-        @wraps(original_init)
-        def init(scheduler, *args, **kwargs):
-            original_init(scheduler, *args, **kwargs)
-            cfg = scheduler.vllm_config
-            if not eligible(cfg, iter_configured_kv_connectors(cfg.kv_transfer_config)):
-                return
-            remaining = min(128, ilu_envs.VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE)
+        def report(request_id, hit, gid, key, block_id):
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                log.info(
+                    "GLM_EAGLE_PROOF_REFRESH request=%s local=%d group=%d key=%s block=%d",
+                    request_id,
+                    hit,
+                    gid,
+                    bytes(key).hex(),
+                    block_id,
+                )
 
-            def report(request_id, hit, gid, key, block_id):
-                nonlocal remaining
-                if remaining:
-                    remaining -= 1
-                    log.info(
-                        "GLM_EAGLE_PROOF_REFRESH request=%s local=%d group=%d key=%s block=%d",
-                        request_id,
-                        hit,
-                        gid,
-                        bytes(key).hex(),
-                        block_id,
-                    )
+        enabled = install_on_scheduler(
+            scheduler, FullAttentionManager, report if remaining else None
+        )
+        log.info("GLM EAGLE proof refresh enabled=%s", enabled)
 
-            enabled = install_on_scheduler(
-                scheduler, FullAttentionManager, report if remaining else None
-            )
-            log.info("GLM EAGLE proof refresh enabled=%s", enabled)
-
-        Scheduler.__init__ = init
-
-    general_patch.register_once(__name__, apply, detail="GLM EAGLE proof LRU")
+    return configure

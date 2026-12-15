@@ -3,7 +3,7 @@
 
 Corresponds to: vllm/v1/{core/kv_cache_utils,kv_offload/cpu/{spec,gpu_worker}}.py
                vllm/distributed/kv_transfer/kv_connector/v1/offloading{,_connector}
-Target   : Planner, config builder, spec, CPU worker, registration and handshake.
+Target   : Planner attestation, config builder, spec, CPU worker, registration and handshake.
 Baseline : v0.31.0 (341bf7d4d1244424c94296ce4fc5626ad14b827a)
 Why      : Preserve DSV4.1 non-uniform PP geometry and CoreX private pinned storage.
 How      : Lazy mirror-module binding; unchanged paths delegate to community.
@@ -169,10 +169,12 @@ def attest_required_bindings() -> None:
     import vllm_iluvatar.v1.core.kv_cache_utils as kv_impl
     import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
     import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
+    from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils
 
+    planner = patch_kv_cache_utils._installed_planner
     bindings = {
-        "planner": kv_cache_utils.get_kv_cache_configs
-        is kv_impl._ilu_get_kv_cache_configs,
+        "planner": planner is not None
+        and kv_cache_utils.get_kv_cache_configs is planner,
         "config_builder": config.build_offloading_config
         is config_impl._ilu_build_offloading_config,
         "connector_builder": offloading_connector.build_offloading_config
@@ -195,9 +197,7 @@ def attest_required_bindings() -> None:
     engine_core = sys.modules.get("vllm.v1.engine.core")
     engine_planner: bool | str = "not_loaded"
     if engine_core is not None:
-        engine_planner = (
-            engine_core.get_kv_cache_configs is kv_impl._ilu_get_kv_cache_configs
-        )
+        engine_planner = engine_core.get_kv_cache_configs is planner
         bindings["engine_planner"] = engine_planner
 
     failed = [name for name, bound in bindings.items() if bound is not True]
@@ -282,24 +282,13 @@ def _apply() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
     )
-    from vllm.v1.core import kv_cache_utils
     from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.config as config_impl
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.worker as reg_impl
-    import vllm_iluvatar.v1.core.kv_cache_utils as kv_impl
     import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
     import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
-
-    current_get_configs = kv_cache_utils.get_kv_cache_configs
-    if current_get_configs is not kv_impl._ilu_get_kv_cache_configs:
-        kv_impl._ORIGINAL_GET_CONFIGS = current_get_configs
-    p.rebind_module_func(
-        kv_cache_utils,
-        "get_kv_cache_configs",
-        kv_impl._ilu_get_kv_cache_configs,
-    )
 
     current_build = config.build_offloading_config
     if current_build is not config_impl._ilu_build_offloading_config:

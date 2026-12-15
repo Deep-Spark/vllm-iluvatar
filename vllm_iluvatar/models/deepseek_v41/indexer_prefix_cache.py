@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep compact indexer pages from coarsening producer prefix-cache hits."""
+"""Keep compact indexer pages from coarsening producer prefix-cache hits.
+
+Remove when upstream supports fine-grained append-only MLA hits with safe
+publication of completed tails.
+"""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Corresponds to: vllm/v1/core/kv_cache_utils.py
 
-PP geometry adapter (wired by patch_pp_cpu_offloading):
+PP geometry adapter (wired by patch_kv_cache_utils):
 Target   : get_kv_cache_configs
 Baseline : v0.31.0 (341bf7d4d124)
 Why      : Preserve non-uniform DSV4.1 PP rank-local offload capacity.
@@ -43,7 +43,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any
 
@@ -88,6 +88,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_h
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero.wire_layout import (
     wire_scratch_bytes as push_wire_scratch_bytes,
 )
+from vllm_iluvatar.models.deepseek_v41.indexer_kv import reserve_indexer_scale_memory
 from vllm_iluvatar.models.deepseek_v41.offloading import (
     _GEOMETRY_ATTR,
     _has_native_offloading,
@@ -362,10 +363,47 @@ def make_project_kv_cache_groups_to_worker(
     return _project_kv_cache_groups_to_worker
 
 
+def _local_kv_cache_groups(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> list[KVCacheGroupSpec]:
+    """Keep empty PP groups for block IDs, but allocate only rank-local layers.
+
+    A projected group can retain a global uniform spec even when this stage
+    owns no layers. Remove this adapter after verifying empty PP groups on
+    vLLM v0.35.0 or an equivalent backport. There, KVCacheGroup derives
+    layer_names from local kv_cache_specs and keeps global metadata in
+    unprojected_specs.
+    """
+    narrowed = []
+    for group in kv_cache_groups:
+        spec = group.kv_cache_spec
+        if not isinstance(spec, UniformTypeKVCacheSpecs):
+            narrowed.append(group)
+            continue
+        owned = {
+            name: spec.kv_cache_specs[name]
+            for name in group.layer_names
+            if name in spec.kv_cache_specs
+        }
+        if len(owned) == len(spec.kv_cache_specs):
+            narrowed.append(group)
+            continue
+        narrowed.append(
+            replace(
+                group,
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=spec.block_size,
+                    kv_cache_specs=owned,
+                ),
+            )
+        )
+    return narrowed
+
+
 def make_get_kv_cache_config_from_groups(
     original: Callable[..., KVCacheConfig],
 ) -> Callable[..., KVCacheConfig]:
-    """Wrap one-worker planning with FP8 wire-memory reservation."""
+    """Plan local PP tensors and wire storage without changing scheduler groups."""
 
     @wraps(original)
     def get_kv_cache_config_from_groups(
@@ -373,6 +411,22 @@ def make_get_kv_cache_config_from_groups(
         kv_cache_groups: list[KVCacheGroupSpec],
         available_memory: int,
         kv_cache_spec: dict[str, KVCacheSpec] | None = None,
+    ) -> KVCacheConfig:
+        config = plan_local(
+            vllm_config,
+            _local_kv_cache_groups(kv_cache_groups),
+            available_memory,
+            kv_cache_spec,
+        )
+        # Restore the original projected groups for scheduler / worker alignment.
+        config.kv_cache_groups = kv_cache_groups
+        return config
+
+    def plan_local(
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroupSpec],
+        available_memory: int,
+        kv_cache_spec: dict[str, KVCacheSpec] | None,
     ) -> KVCacheConfig:
         pull_wire = use_fp8_ds_mla_wire_staging(vllm_config)
         push_wire = use_host_staging_wire(vllm_config)
@@ -638,24 +692,30 @@ def make_get_kv_cache_configs(
         kv_cache_specs: list[dict[str, KVCacheSpec]],
         available_memory: list[int],
     ) -> list[KVCacheConfig]:
-        if not (
-            use_fp8_ds_mla_wire_staging(vllm_config)
-            or use_host_staging_wire(vllm_config)
-        ):
-            configs = original(vllm_config, kv_cache_specs, available_memory)
-            _attach_group_pp_owners(vllm_config, configs)
-            return configs
-
-        planning_context = _OrderedWorkerSpecs(kv_cache_specs)
-        token = _ordered_worker_specs.set(planning_context)
+        needs_geometry = _check_offload_target(vllm_config)
+        wire = use_fp8_ds_mla_wire_staging(vllm_config) or use_host_staging_wire(
+            vllm_config
+        )
+        # Both indexer passes must share the same wire scratch accounting.
+        token = (
+            _ordered_worker_specs.set(_OrderedWorkerSpecs(kv_cache_specs))
+            if wire
+            else None
+        )
         try:
-            configs = original(vllm_config, kv_cache_specs, available_memory)
+            configs = reserve_indexer_scale_memory(
+                original, vllm_config, kv_cache_specs, available_memory
+            )
         finally:
-            _ordered_worker_specs.reset(token)
+            if token is not None:
+                _ordered_worker_specs.reset(token)
 
-        for config in configs:
-            _resize_wire_config(config)
+        if wire:
+            for config in configs:
+                _resize_wire_config(config)
         _attach_group_pp_owners(vllm_config, configs)
+        if needs_geometry:
+            _attach_offload_geometry(vllm_config, configs)
         return configs
 
     return get_kv_cache_configs
@@ -686,12 +746,7 @@ def make_generate_scheduler_kv_cache_config(
     return generate_scheduler_kv_cache_config
 
 
-_ORIGINAL_GET_CONFIGS = None
-
-
-# [ILU override] get_kv_cache_configs — delta: propagate rank-local PP geometry.
-def _ilu_get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
-    assert _ORIGINAL_GET_CONFIGS is not None
+def _check_offload_target(vllm_config: VllmConfig) -> bool:
     needs_geometry = _needs_rank_safe_geometry(vllm_config)
     if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
         model = getattr(vllm_config, "model_config", None)
@@ -716,15 +771,12 @@ def _ilu_get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
             raise RuntimeError(
                 "Required DSV4.1 PP CPU offload target predicate is false"
             )
-    configs = _ORIGINAL_GET_CONFIGS(
-        vllm_config,
-        kv_cache_specs,
-        available_memory,
-    )
-    _attach_group_pp_owners(vllm_config, configs)
-    if not needs_geometry:
-        return configs
+    return needs_geometry
 
+
+def _attach_offload_geometry(
+    vllm_config: VllmConfig, configs: list[KVCacheConfig]
+) -> None:
     geometry = tuple(_worker_bytes_per_block(config) for config in configs)
     _validate_target_geometry(vllm_config, geometry)
     for config in configs:
@@ -738,4 +790,3 @@ def _ilu_get_kv_cache_configs(vllm_config, kv_cache_specs, available_memory):
         vllm_config.parallel_config.pipeline_parallel_size,
         vllm_config.parallel_config.tensor_parallel_size,
     )
-    return configs

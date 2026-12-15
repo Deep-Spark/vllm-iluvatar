@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 from types import SimpleNamespace
+
+import pytest
 
 from vllm_iluvatar.ilu_patch.general_patches import patch_pp_spec_schedule as patch
 
@@ -103,3 +107,81 @@ def test_schedule_patch_installs_on_community_scheduler():
     assert getattr(
         Scheduler.update_draft_token_ids, "_ilu_pp_spec_draft_patched", False
     )
+
+
+@pytest.mark.parametrize("partition", [None, "1,1"])
+def test_schedule_and_prefill_cleanup_share_one_install(monkeypatch, partition):
+    from vllm.v1.core.sched import scheduler as community
+
+    from vllm_iluvatar.v1.core.sched import prefill_supply
+
+    # Other tests may already have installed an exec-generated schedule.
+    # Start with the actual pinned source without mutating the live class.
+    source = inspect.getsource(community)
+    cls = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.ClassDef) and node.name == "Scheduler"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "schedule"
+    )
+    original = ast.get_source_segment(source, method, padded=True)
+    events = []
+
+    class Scheduler:
+        def schedule(self):
+            pass
+
+        def update_draft_token_ids(self, drafts):
+            pass
+
+        def _free_request(self, request, *, token):
+            events.append("free")
+            return token
+
+    free = Scheduler._free_request
+    monkeypatch.setattr(community, "Scheduler", Scheduler)
+    for name in (
+        "_ilu_prefill_supply",
+        "_ilu_align_prefix_replay_ext_tokens",
+        "_ilu_waiting_kv_budget",
+    ):
+        monkeypatch.setattr(community, name, None, raising=False)
+    if partition is None:
+        monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    monkeypatch.setattr(
+        patch, "inspect", SimpleNamespace(getsource=lambda fn: original)
+    )
+    monkeypatch.setattr(prefill_supply, "finish", lambda s, r: events.append("finish"))
+    patch._apply()
+    installed = Scheduler.schedule
+    cleanup = Scheduler._free_request
+    patch._apply()
+    assert Scheduler.schedule is installed
+    assert Scheduler._free_request is cleanup
+    assert (cleanup is free) == (partition is None)
+    rewritten = installed._ilu_pp_spec_schedule_source
+    for hook in (
+        "_ilu_prefill_supply.plan(",
+        "supply_plan.limit(",
+        "supply_plan.consume(",
+    ):
+        assert rewritten.count(hook) == int(bool(partition))
+
+    scheduler = Scheduler()
+    for finished in (False, True):
+        request = SimpleNamespace(is_finished=lambda done=finished: done)
+        assert scheduler._free_request(request, token=42) == 42
+    assert events == (["free", "finish", "free"] if partition else ["free", "free"])
+
+
+def test_prefill_budget_rejects_missing_or_duplicate_anchor():
+    anchor = "    # First, schedule the RUNNING requests.\n"
+    for count in (0, 2):
+        with pytest.raises(RuntimeError, match="re-sync prefill budget hook"):
+            patch._patch_prefill_budget_source("def schedule(self):\n" + anchor * count)

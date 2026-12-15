@@ -29,6 +29,102 @@ _V4_WEIGHT_REGISTRY: dict[
     int, tuple[weakref.ref[torch.Tensor], torch.Tensor, int, tuple[int, int]]
 ] = {}
 
+# Match ixmm LaunchW4A8GraphWide512 physical dispatch criteria on ivcore30:
+# 4D [E, N/512, K, 256] narrows ldb from N/2 to 256B for BN=512 (N >= 2048,
+# N % 512 == 0, K >= 256, K % 64 == 0). Smaller N uses BN=256 and stays 3D.
+_W4A8_PANEL4D_N = 512
+_W4A8_PANEL4D_BYTES = _W4A8_PANEL4D_N // 2
+_W4A8_PANEL4D_MIN_N = 2048
+_W4A8_PANEL4D_MIN_K = 256
+
+
+def w4a8_nn_weight_kn(weight: torch.Tensor) -> tuple[int, int]:
+    """Return logical (k, n) for a 3D [E, K, N/2] or 4D [E, N/512, K, 256] weight."""
+    if weight.ndim == 3:
+        return int(weight.shape[1]), int(weight.shape[2]) * 2
+    if (
+        weight.ndim == 4
+        and weight.shape[3] == _W4A8_PANEL4D_BYTES
+        and weight.shape[1] > 0
+    ):
+        return int(weight.shape[2]), int(weight.shape[1]) * _W4A8_PANEL4D_N
+    raise ValueError(
+        "Expected 3D [E, K, N/2] or 4D [E, N/512, K, 256] W4A8 NN weight, "
+        f"got {tuple(weight.shape)}"
+    )
+
+
+def maybe_preswizzle_w4a8_4d(
+    weight: torch.Tensor, *, arch: str = "ivcore30"
+) -> torch.Tensor:
+    """Transpose eligible 3D [E, K, N/2] CUDA weights to 4D [E, N/512, K, 256]."""
+    if (
+        arch != "ivcore30"
+        or weight.ndim != 3
+        or weight.dtype != torch.int8
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+    ):
+        return weight
+    experts, k, half_n = weight.shape
+    n = half_n * 2
+    if (
+        n < _W4A8_PANEL4D_MIN_N
+        or n % _W4A8_PANEL4D_N != 0
+        or k < _W4A8_PANEL4D_MIN_K
+        or k % 64 != 0
+    ):
+        return weight
+    return (
+        weight.view(experts, k, n // _W4A8_PANEL4D_N, _W4A8_PANEL4D_BYTES)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+    )
+
+
+def unswizzle_w4a8_4d(weight: torch.Tensor) -> torch.Tensor:
+    """Convert 4D [E, N/512, K, 256] weights back to 3D [E, K, N/2]."""
+    if weight.ndim != 4:
+        return weight
+    experts, panels, k, panel_bytes = weight.shape
+    return (
+        weight.permute(0, 2, 1, 3)
+        .reshape(experts, k, panels * panel_bytes)
+        .contiguous()
+    )
+
+
+def _replace_layer_weight(
+    layer, attr_name: str, tensor: torch.Tensor
+) -> torch.Tensor:
+    """Replace a layer weight parameter/buffer so the old layout is freed immediately."""
+    if layer is None or not hasattr(layer, attr_name):
+        return tensor
+    current = getattr(layer, attr_name)
+    if isinstance(current, torch.nn.Parameter):
+        param = torch.nn.Parameter(tensor, requires_grad=False)
+        layer.register_parameter(attr_name, param)
+        return param
+    if attr_name in getattr(layer, "_buffers", ()):
+        layer.register_buffer(attr_name, tensor)
+        return tensor
+    setattr(layer, attr_name, tensor)
+    return tensor
+
+
+def preswizzle_w4a8_nn_layer_weights(
+    layer, *, arch: str = "ivcore30"
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place replace layer w13_weight/w2_weight with 4D panel-512 on ivcore30."""
+    out = []
+    for attr_name in ("w13_weight", "w2_weight"):
+        current = getattr(layer, attr_name)
+        swizzled = maybe_preswizzle_w4a8_4d(current, arch=arch)
+        if swizzled is not current:
+            current = _replace_layer_weight(layer, attr_name, swizzled)
+        out.append(current)
+    return out[0], out[1]
+
 
 def _load_ixmm_graph_group_gemm():
     from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v1
@@ -255,17 +351,37 @@ def _w4a8_nn_grouped_support_error(
             "grouped swiglu_quant requires intermediate in "
             f"{allowed_widths}, got {cfg.intermediate}"
         )
-    expected_w13 = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
-    expected_w2 = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
-    if tuple(weights.w13_weight.shape) != expected_w13:
+    expected_w13_3d = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
+    expected_w13_4d = (
+        (
+            cfg.local_num_experts,
+            (2 * cfg.intermediate) // _W4A8_PANEL4D_N,
+            cfg.hidden,
+            _W4A8_PANEL4D_BYTES,
+        )
+        if (2 * cfg.intermediate) % _W4A8_PANEL4D_N == 0
+        else None
+    )
+    expected_w2_3d = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
+    expected_w2_4d = (
+        (
+            cfg.local_num_experts,
+            cfg.hidden // _W4A8_PANEL4D_N,
+            cfg.intermediate,
+            _W4A8_PANEL4D_BYTES,
+        )
+        if cfg.hidden % _W4A8_PANEL4D_N == 0
+        else None
+    )
+    if tuple(weights.w13_weight.shape) not in (expected_w13_3d, expected_w13_4d):
         return (
             f"unexpected FC1 packed weight shape {tuple(weights.w13_weight.shape)}, "
-            f"expected {expected_w13}"
+            f"expected {expected_w13_3d}"
         )
-    if tuple(weights.w2_weight.shape) != expected_w2:
+    if tuple(weights.w2_weight.shape) not in (expected_w2_3d, expected_w2_4d):
         return (
             f"unexpected FC2 packed weight shape {tuple(weights.w2_weight.shape)}, "
-            f"expected {expected_w2}"
+            f"expected {expected_w2_3d}"
         )
     if ixmm_swiglu is not None:
         backend._ixmm_swiglu_quant = ixmm_swiglu
@@ -300,11 +416,18 @@ def _prepare_ixmm_nn_weights(
     if multiplier != 1:
         w13_scale = w13_scale * multiplier
         w2_scale = w2_scale * multiplier
+    # ixmm graph_group_v1 (FC1) accepts 4D weights natively; fused
+    # groupgemm_combine_token_w4i_a8i_bf16 (FC2) requires 3D [E, K, N/2].
+    w2_weight = (
+        unswizzle_w4a8_4d(weights.w2_weight)
+        if weights.w2_weight.ndim == 4
+        else weights.w2_weight
+    )
     return MoEWeights(
         IxMMW4A8Backend.weight_specs["NN"],
         weights.w13_weight,
         w13_scale.contiguous(),
-        weights.w2_weight,
+        w2_weight,
         w2_scale.contiguous(),
     )
 
@@ -454,6 +577,76 @@ class IxMMW4A8Backend(MoEComputeBackend):
             self.selection.arch == "ivcore11"
             and self.selection.layout == "NN"
             and self.config.w13_k == self.hidden
+        )
+
+    def validate_weights(self, weights):
+        if weights.spec != self.weight_spec:
+            raise ValueError(
+                f"Expected {self.weight_spec.format_id}, got {weights.spec.format_id}"
+            )
+        device = weights.w13_weight.device
+        allow_4d = self.selection.arch == "ivcore30"
+        for prefix, n, k in (
+            ("w13", 2 * self.intermediate, self.config.w13_k),
+            ("w2", self.config.w2_n, self.config.w2_k),
+        ):
+            w = getattr(weights, prefix + "_weight")
+            s = getattr(weights, prefix + "_weight_scale")
+            expected_w, expected_s = self.weight_spec.shapes(
+                self.local_num_experts, n, k
+            )
+            valid_w_shapes = (expected_w,)
+            if allow_4d and n > 0 and n % _W4A8_PANEL4D_N == 0:
+                valid_w_shapes = (
+                    expected_w,
+                    (
+                        self.local_num_experts,
+                        n // _W4A8_PANEL4D_N,
+                        k,
+                        _W4A8_PANEL4D_BYTES,
+                    ),
+                )
+            if tuple(w.shape) not in valid_w_shapes or tuple(s.shape) != expected_s:
+                raise ValueError(
+                    f"{prefix}: expected weight {expected_w}, scale {expected_s}; "
+                    f"got {tuple(w.shape)}, {tuple(s.shape)}"
+                )
+            if (
+                w.dtype != self.weight_spec.weight_dtype
+                or s.dtype != self.weight_spec.scale_dtype
+            ):
+                raise TypeError(
+                    f"{prefix}: invalid weight/scale dtype for {self.weight_spec.format_id}"
+                )
+            if (
+                w.device != device
+                or s.device != device
+                or not w.is_contiguous()
+                or not s.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{prefix}: weights/scales must be contiguous on one device"
+                )
+
+    def prepare_runtime_weights(self, layer, weights: MoEWeights) -> MoEWeights:
+        if self.selection.arch != "ivcore30":
+            return weights
+        updated = {}
+        for attr_name in ("w13_weight", "w2_weight"):
+            current = getattr(weights, attr_name)
+            swizzled = maybe_preswizzle_w4a8_4d(current, arch=self.selection.arch)
+            if swizzled is not current:
+                if layer is not None and getattr(layer, attr_name, None) is current:
+                    swizzled = _replace_layer_weight(layer, attr_name, swizzled)
+                updated[attr_name] = swizzled
+        if not updated:
+            return weights
+        return MoEWeights(
+            weights.spec,
+            updated.get("w13_weight", weights.w13_weight),
+            weights.w13_weight_scale,
+            updated.get("w2_weight", weights.w2_weight),
+            weights.w2_weight_scale,
         )
 
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):

@@ -394,6 +394,9 @@ class MoEComputeBindingMixin:
         if weights is None:
             weights = MoEWeights.from_layer(layer, compute.weight_spec)
         compute.validate_weights(weights)
+        prepare_weights = getattr(compute, "prepare_runtime_weights", None)
+        if prepare_weights is not None:
+            weights = prepare_weights(layer, weights)
         self._runtime_weights, self._compute = weights, compute
         layer._ilu_mxfp4_ixmm = self.selection.name == "ixmm_fp4fp8"
 

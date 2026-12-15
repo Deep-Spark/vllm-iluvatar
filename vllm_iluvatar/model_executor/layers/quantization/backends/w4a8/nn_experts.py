@@ -18,6 +18,10 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_uti
     unpad_tensor,
 )
 
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    w4a8_nn_weight_kn,
+)
+
 from .nn_moe import require_ivcore30_nn
 
 
@@ -129,12 +133,14 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
             x, a1q_scale = ixff.scaled_int8_quant(x)
         if a1q_scale is None or a1q_scale.numel() != rows:
             raise ValueError("NN LL INT8 input requires one activation scale per row")
-        if x.shape[-1] != w1.shape[1]:
+        w1_k, w1_n = w4a8_nn_weight_kn(w1)
+        w2_k, w2_n = w4a8_nn_weight_kn(w2)
+        if x.shape[-1] != w1_k:
             raise ValueError("NN LL dispatch hidden width must match W13 K")
 
-        if w1.shape[-1] * 2 != self.gemm1_info.get_n():
+        if w1_n != self.gemm1_info.get_n():
             raise NotImplementedError("NN LL W13 requires an unpadded output width")
-        if w2.shape[-1] * 2 != out.shape[-1]:
+        if w2_n != out.shape[-1]:
             raise NotImplementedError("NN LL W2 must write the final output directly")
         if not a1q_scale.is_contiguous():
             raise ValueError("NN LL requires contiguous activation scales")
@@ -147,7 +153,7 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
             max_num_tokens_per_expert=max_num_tokens_per_expert,
             backend="ixformer_perf",
         )
-        act = torch.empty((rows, w1.shape[-1] * 2), dtype=output.dtype, device=x.device)
+        act = torch.empty((rows, w1_n), dtype=output.dtype, device=x.device)
         ixff.moe_w4a8_group_gemm_ixmm(
             a=x,
             weight=w1,
@@ -159,7 +165,7 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
         )
         # Grouped activation visits valid rows directly, without GEMV reordering.
         # Quantize before W2 K padding so padding does not affect scales.
-        padding = w2.shape[1] - act.shape[-1] // 2
+        padding = w2_k - act.shape[-1] // 2
         act, scale = ixff.moe_group_gemm_swiglu_quant(
             input=act,
             expert_num_tokens=expert_num_tokens,

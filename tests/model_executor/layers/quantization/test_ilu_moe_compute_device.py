@@ -243,6 +243,7 @@ def test_ixinfer_online_padding_and_graph_replay(monkeypatch, layout, source):
         method.weight_block_size = (128, 128)
         method._checkpoint_loader = None
         method.selection = selection
+        method.quant_method = "legacy"
     with torch.device("cuda"):
         method.create_weights(layer, experts, hidden, intermediate, torch.bfloat16)
     loader = method._checkpoint_loader
@@ -495,6 +496,7 @@ def test_ixmm_online_padding_and_activation_graph(source, activation, monkeypatc
             method.moe = layer.moe_config
             method.weight_block_size = (128, 128)
             method._checkpoint_loader = None
+            method.quant_method = "legacy"
         method.selection = compute.selection
         with torch.device("cuda"):
             method.create_weights(

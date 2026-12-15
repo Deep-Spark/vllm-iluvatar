@@ -110,6 +110,16 @@ class IluWorker(Worker):
 
         report_worker_malloc_tail_pad_status()
         super().init_device()
+
+        # V1 only arms this event for async scheduling. Sync PP can also
+        # reuse pinned inputs while a previous H2D copy is still in flight.
+        if (
+            not self.use_v2_model_runner
+            and self.parallel_config.pipeline_parallel_size > 1
+            and self.model_runner.prepare_inputs_event is None
+        ):
+            self.model_runner.prepare_inputs_event = torch.cuda.Event(blocking=True)
+
         import vllm.envs as envs
 
         # None / unset leave PyTorch's default alone; 0 is rejected by the reader.

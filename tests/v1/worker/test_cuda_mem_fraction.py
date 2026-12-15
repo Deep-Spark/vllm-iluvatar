@@ -47,6 +47,7 @@ def test_ilu_worker_init_device_applies_memory_fraction(monkeypatch):
     calls: list[tuple[float, torch.device]] = []
 
     def fake_super_init(self):
+        self.use_v2_model_runner = True
         self.device = torch.device("cuda:3")
 
     monkeypatch.setattr(Worker, "init_device", fake_super_init)

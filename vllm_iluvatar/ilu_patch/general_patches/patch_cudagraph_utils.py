@@ -11,10 +11,11 @@ Why           : Prevent caching-allocator GC from evicting leftover warmup
                 CUDA graph memory budget.
 How           : Wrap ``CudaGraphManager.capture`` with
                 ``vllm_iluvatar.v1.worker.gpu.cudagraph_utils.make_capture`` via
-                ``general_patch.register_once``. Composes commutatively with
-                ``patch_gpu_dp_utils``.
-Scope         : V2 GPU model runner FULL CUDA graph memory profiling.
-Remove        : when community ``CudaGraphManager.capture`` flushes cached
+                ``general_patch.register_once``. Publish the DP decode-only flag
+                before building each warmup and capture forward.
+Scope         : V2 GPU model runner graph capture and FULL memory profiling.
+Remove        : when upstream publishes DP decode state and
+                community ``CudaGraphManager.capture`` flushes cached
                 warmup blocks before sampling ``free_before``.
 """
 
@@ -27,7 +28,7 @@ def register() -> None:
     p.register_once(
         __name__,
         _apply,
-        detail="Flush cached warmup blocks before FULL CUDA graph profiling samples",
+        detail="Publish decode-only state and flush FULL profiling warmup caches",
     )
 
 

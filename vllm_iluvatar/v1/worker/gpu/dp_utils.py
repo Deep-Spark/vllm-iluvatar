@@ -2,7 +2,6 @@
 """Publish the all-ranks decode-only bit from the V2 DP sync.
 
 Corresponds to: vllm/v1/worker/gpu/dp_utils.py
-                vllm/v1/worker/gpu/cudagraph_utils.py
 Baseline : v0.31.0 (db9527a468)
 Why      : hybrid EP selects the LL decode backend from
            ``DPMetadata.all_ranks_decode_only``. The V1 coordinator publishes
@@ -11,7 +10,7 @@ Why      : hybrid EP selects the LL decode backend from
            per-rank ``uniform_decode`` flag, but does not store the agreed bit.
 How      : wrap the community sync and all-reduce ``uniform_decode`` on the
            same CPU group, then ``set_last_all_ranks_decode_only``. CUDA graph
-           capture does not go through that sync, so ``capture`` publishes the
+           capture does not go through that sync, so ``cudagraph_utils`` publishes the
            bit for each descriptor (``uniform_token_count == decode_query_len``).
 Scope    : V2 DP+EP MoE forward and CUDA graph capture.
 Remove   : when community DP sync writes this bit into forward metadata.
@@ -20,7 +19,6 @@ Remove   : when community DP sync writes this bit into forward metadata.
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import wraps
 from typing import Any
 
 import torch
@@ -43,16 +41,6 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
 )
 
 _ORIGINAL_SYNC: Callable[..., Any] | None = None
-
-
-def _is_uniform_decode(
-    cudagraph_manager: CudaGraphManager | None,
-    uniform_token_count: int | None,
-) -> bool:
-    return (
-        cudagraph_manager is not None
-        and uniform_token_count == cudagraph_manager.decode_query_len
-    )
 
 
 def _all_ranks_set(bits: torch.Tensor) -> bool:
@@ -123,29 +111,6 @@ def sync_cudagraph_and_dp_padding(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
     )
-
-
-def make_capture(original: Callable[..., None]) -> Callable[..., None]:
-    """Publish decode-only state for each CUDA graph descriptor."""
-
-    @wraps(original)
-    def capture(
-        self: Any,
-        create_forward_fn: Callable[..., Any],
-        progress_bar_desc: str = "Capturing CUDA graphs",
-    ) -> None:
-        def create_forward_fn_for_desc(
-            desc: BatchExecutionDescriptor,
-            warmup: bool,
-        ) -> Any:
-            set_last_all_ranks_decode_only(
-                _is_uniform_decode(self, desc.uniform_token_count)
-            )
-            return create_forward_fn(desc, warmup=warmup)
-
-        return original(self, create_forward_fn_for_desc, progress_bar_desc)
-
-    return capture
 
 
 _ORIGINAL_DISPATCH: Callable[..., Any] | None = None

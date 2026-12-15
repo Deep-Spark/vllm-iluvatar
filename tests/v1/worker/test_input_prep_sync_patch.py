@@ -1,51 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for the sync-PP prepare_inputs_event arming patch."""
-
-from __future__ import annotations
+"""Check the V1 sync PP event at the ILU worker boundary."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from vllm_iluvatar.ilu_patch.general_patches.patch_input_prep_sync import (
-    _maybe_arm_prepare_inputs_event,
-    register,
+import pytest
+import torch
+from vllm.v1.worker.gpu_worker import Worker
+
+import vllm_iluvatar.envs as ilu_envs
+from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+
+@pytest.mark.parametrize(
+    "v2, pp_size, existing, should_create",
+    [
+        (False, 8, None, True),
+        (False, 1, None, False),
+        (False, 8, object(), False),
+        (True, 8, None, False),
+    ],
 )
+def test_prepare_inputs_event(monkeypatch, v2, pp_size, existing, should_create):
+    ilu_envs.apply()
+    monkeypatch.delenv("VLLM_ILU_CUDA_MEM_FRACTION", raising=False)
+    event = Mock()
+    runner = SimpleNamespace()
+    if not v2:
+        runner.prepare_inputs_event = existing
 
+    def init_device(self):
+        self.model_runner = runner
 
-def _runner(*, pp_size: int, event):
-    return SimpleNamespace(
-        prepare_inputs_event=event,
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size)
-        ),
-    )
-
-
-def test_arms_event_when_pp_and_missing():
-    created = object()
-    runner = _runner(pp_size=8, event=None)
-    _maybe_arm_prepare_inputs_event(runner, lambda: created)
-    assert runner.prepare_inputs_event is created
-
-
-def test_skips_when_pp_is_one():
-    runner = _runner(pp_size=1, event=None)
-    _maybe_arm_prepare_inputs_event(runner, lambda: object())
-    assert runner.prepare_inputs_event is None
-
-
-def test_does_not_replace_existing_event():
-    existing = object()
-    runner = _runner(pp_size=8, event=existing)
-    _maybe_arm_prepare_inputs_event(runner, lambda: object())
-    assert runner.prepare_inputs_event is existing
-
-
-def test_input_prep_patch_register_is_idempotent_and_wraps():
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-    register()
-    first = GPUModelRunner.__init__
-    register()
-    register()
-    assert GPUModelRunner.__init__ is first
-    assert hasattr(GPUModelRunner.__init__, "__wrapped__")
+    monkeypatch.setattr(Worker, "init_device", init_device)
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    worker = IluWorker.__new__(IluWorker)
+    worker.use_v2_model_runner = v2
+    worker.parallel_config = SimpleNamespace(pipeline_parallel_size=pp_size)
+    worker.init_device()
+    if should_create:
+        event.assert_called_once_with(blocking=True)
+        assert runner.prepare_inputs_event is event.return_value
+    else:
+        event.assert_not_called()
+        if v2:
+            assert not hasattr(runner, "prepare_inputs_event")
+        else:
+            assert runner.prepare_inputs_event is existing

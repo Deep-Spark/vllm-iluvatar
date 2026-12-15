@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Flush cached warmup blocks before profiling FULL CUDA graph memory deltas.
+"""Publish DP decode state and flush warmup blocks during FULL profiling.
 
 Corresponds to: vllm/v1/worker/gpu/cudagraph_utils.py
 Target        : CudaGraphManager.capture
@@ -21,9 +21,9 @@ How           : Wrap ``CudaGraphManager.capture`` with a thin delegation wrapper
                 ``torch.accelerator.empty_cache()`` both after warmup and after
                 ``create_forward_fn(desc, warmup=False)`` before upstream
                 samples ``free_before``.
-Scope         : V2 GPU model runner FULL CUDA graph memory profiling.
-Remove        : when community ``CudaGraphManager.capture`` flushes cached
-                warmup blocks before sampling ``free_before``.
+Scope         : V2 graph capture. Cache flushing only applies to FULL profiling.
+Remove        : retire each part when upstream publishes DP decode state or
+                flushes cached warmup blocks before sampling ``free_before``.
 """
 
 from __future__ import annotations
@@ -36,13 +36,15 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
+
 
 # [ILU override] CudaGraphManager.capture — delta: release warmup metadata and
 # flush PyTorch's caching allocator before upstream samples ``free_before`` for
 # FULL graph memory profiling so caching-allocator GC cannot evict warmup
 # segments inside ``[free_before, free_after]``.
 def make_capture(original: Callable[..., None]) -> Callable[..., None]:
-    """Wrap ``CudaGraphManager.capture`` to flush warmup cache during profiling."""
+    """Publish DP decode state and flush warmup cache during FULL profiling."""
 
     @wraps(original)
     def capture(
@@ -54,6 +56,11 @@ def make_capture(original: Callable[..., None]) -> Callable[..., None]:
             desc: BatchExecutionDescriptor,
             warmup: bool,
         ) -> Any:
+            # Graph capture bypasses the V2 DP sync. Publish before building
+            # each forward, including mixed batches following uniform decode.
+            set_last_all_ranks_decode_only(
+                desc.uniform_token_count == self.decode_query_len
+            )
             fn = create_forward_fn(desc, warmup=warmup)
             if (
                 getattr(self, "_capture_mem_samples", None) is not None

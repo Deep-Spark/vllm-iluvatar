@@ -16,8 +16,38 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 
 from vllm_iluvatar.ilu_patch import general_patch
 from vllm_iluvatar.ilu_patch.general_patches import patch_cudagraph_utils
+from vllm_iluvatar.v1.worker import dp_utils
 from vllm_iluvatar.v1.worker.gpu import cudagraph_utils as ilu_cg
-from vllm_iluvatar.v1.worker.gpu import dp_utils as ilu_dp
+
+
+@pytest.fixture(autouse=True)
+def restore_decode_state():
+    previous = dp_utils.get_last_all_ranks_decode_only()
+    try:
+        yield
+    finally:
+        dp_utils.set_last_all_ranks_decode_only(previous)
+
+
+def test_mtp_decode_then_mixed_without_profiling():
+    observed = []
+
+    def capture(self, create_forward_fn, progress_bar_desc):
+        for count in (4, None):
+            desc = BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.FULL,
+                num_tokens=8,
+                num_reqs=2,
+                uniform_token_count=count,
+            )
+            for warmup in (True, False):
+                create_forward_fn(desc, warmup=warmup)
+
+    def factory(desc, warmup):
+        observed.append(dp_utils.get_last_all_ranks_decode_only())
+
+    ilu_cg.make_capture(capture)(SimpleNamespace(decode_query_len=4), factory)
+    assert observed == [True, True, False, False]
 
 
 class _ClosurePayload:
@@ -78,7 +108,7 @@ def test_make_capture_flushes_warmup_and_capture_prep_during_full_profiling(
         return capture_fn
 
     wrapped = ilu_cg.make_capture(fake_original)
-    mgr = SimpleNamespace(_capture_mem_samples=[])
+    mgr = SimpleNamespace(_capture_mem_samples=[], decode_query_len=1)
     wrapped(mgr, user_create_forward_fn)
 
     assert events == [
@@ -124,7 +154,7 @@ def test_make_capture_does_not_mask_warmup_exception(monkeypatch):
         return warmup_fn
 
     wrapped = ilu_cg.make_capture(fake_original)
-    mgr = SimpleNamespace(_capture_mem_samples=[])
+    mgr = SimpleNamespace(_capture_mem_samples=[], decode_query_len=1)
     with pytest.raises(ValueError, match="original warmup failure"):
         wrapped(mgr, user_create_forward_fn)
 
@@ -152,21 +182,23 @@ def test_make_capture_skips_flush_when_not_full_profiling(monkeypatch, samples, 
         fn(mode)
 
     wrapped = ilu_cg.make_capture(fake_original)
-    mgr = SimpleNamespace(_capture_mem_samples=samples)
+    mgr = SimpleNamespace(_capture_mem_samples=samples, decode_query_len=1)
     wrapped(mgr, lambda _desc, warmup: (lambda _cg_mode: None))
 
     assert flushes == []
 
 
-@pytest.mark.parametrize("order", ["cg_then_dp", "dp_then_cg"])
-def test_make_capture_composes_commutatively_with_dp_utils(monkeypatch, order):
+@pytest.mark.parametrize("query_len, expected", [(1, True), (4, False)])
+def test_capture_publishes_decode_state_before_both_forwards(
+    monkeypatch, query_len, expected
+):
     events: list[str] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: events.append("sync"))
     monkeypatch.setattr(
         torch.accelerator, "empty_cache", lambda: events.append("empty_cache")
     )
     monkeypatch.setattr(
-        ilu_dp,
+        ilu_cg,
         "set_last_all_ranks_decode_only",
         lambda val: events.append(f"decode_only={val}"),
     )
@@ -179,23 +211,19 @@ def test_make_capture_composes_commutatively_with_dp_utils(monkeypatch, order):
         events.append("sample_free_before")
         fn(CUDAGraphMode.NONE)
 
-    if order == "cg_then_dp":
-        wrapped = ilu_dp.make_capture(ilu_cg.make_capture(fake_original))
-    else:
-        wrapped = ilu_cg.make_capture(ilu_dp.make_capture(fake_original))
-
-    mgr = SimpleNamespace(_capture_mem_samples=[], decode_query_len=1)
+    wrapped = ilu_cg.make_capture(fake_original)
+    mgr = SimpleNamespace(_capture_mem_samples=[], decode_query_len=query_len)
     wrapped(
         mgr,
         lambda _desc, warmup: (lambda _mode: events.append(f"run(warmup={warmup})")),
     )
 
     assert events == [
-        "decode_only=True",
+        f"decode_only={expected}",
         "run(warmup=True)",
         "sync",
         "empty_cache",
-        "decode_only=True",
+        f"decode_only={expected}",
         "sync",
         "empty_cache",
         "sample_free_before",

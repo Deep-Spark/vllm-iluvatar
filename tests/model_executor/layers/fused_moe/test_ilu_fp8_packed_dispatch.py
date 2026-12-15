@@ -47,8 +47,9 @@ def test_switches_are_runtime_readers_with_legacy_precedence(name, monkeypatch):
 
 
 @pytest.mark.parametrize(("route", "top_k"), [("plain", 3), ("hash", 6), ("vision", 6)])
-def test_dp8_routes_before_gather_and_consumes_mainline_packet(
-    monkeypatch, route, top_k
+@pytest.mark.parametrize(("dp", "tp"), [(8, 1), (4, 2)])
+def test_routes_before_gather_and_consumes_mainline_packet(
+    monkeypatch, route, top_k, dp, tp
 ):
     from vllm_iluvatar.model_executor.layers.fused_moe import (
         ilu_fp8_packed_dispatch as packed,
@@ -57,7 +58,15 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
 
     owner = IluDeepseekV41MoE.__new__(IluDeepseekV41MoE)
     torch.nn.Module.__init__(owner)
-    layer = SimpleNamespace(forward_modular=Mock())
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        IluMxfp4MoEMethod,
+    )
+
+    layer = SimpleNamespace(
+        forward_modular=Mock(), w13_weight=torch.empty(1, dtype=torch.uint8)
+    )
+    quant = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    quant.ilu_compute_backend = "ixmm_fp4fp8"
     router = SimpleNamespace(
         _hash_indices_table=True if route == "hash" else None,
         bias_vl=True if route == "vision" else None,
@@ -67,7 +76,7 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
         routed_experts=layer,
         router=router,
         gate=lambda x: (x, None),
-        _quant_method=SimpleNamespace(ilu_compute_backend="ixmm_fp4fp8"),
+        _quant_method=quant,
         moe_config=SimpleNamespace(
             experts_per_token=top_k,
             is_sequence_parallel=False,
@@ -76,9 +85,13 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
     )
     ctx = SimpleNamespace(dp_metadata=SimpleNamespace(all_ranks_decode_only=True))
     group = SimpleNamespace(
-        world_size=8, all_gatherv=Mock(side_effect=lambda x, **kw: x.repeat(8, 1))
+        world_size=dp,
+        all_gatherv=Mock(side_effect=lambda x, **kw: x.repeat(dp, 1)),
+        device_communicator=SimpleNamespace(ixfd_group=object()),
     )
-    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: 1)
+    gather = Mock(side_effect=lambda out, x, **kw: out.copy_(x.repeat(dp, 1)))
+    monkeypatch.setattr(packed.ixfd, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: tp)
     for name in ("moe_ep_pack_fp8_routed", "moe_ep_unpack_fp8_routed_meta"):
         op = getattr(packed.ops, name)
         monkeypatch.setattr(packed.ops, name, partial(op, backend="torch"))
@@ -90,22 +103,35 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
     router.select_experts.return_value = weights, ids
     # A ragged step must fall back on all ranks before any collective or routing.
     assert (
-        packed.maybe_packed_experts(owner, x, tokens, ctx, group, [1] + [2] * 7) is None
+        packed.maybe_packed_experts(owner, x, tokens, ctx, group, [1] + [2] * (dp - 1))
+        is None
     )
     router.select_experts.assert_not_called()
     group.all_gatherv.assert_not_called()
-    result = packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * 8)
+    gather.assert_not_called()
+    result, route_ids = packed.maybe_packed_experts(
+        owner, x, tokens, ctx, group, [2] * dp
+    )
     assert result is layer.forward_modular.return_value
     assert router.select_experts.call_args.kwargs["input_ids"] is (
         None if route == "plain" else tokens
     )
-    assert group.all_gatherv.call_args.kwargs == {"dim": 0, "sizes": [2] * 8}
+    if tp == 1:
+        assert group.all_gatherv.call_args.kwargs == {"dim": 0, "sizes": [2] * dp}
+        gather.assert_not_called()
+    else:
+        group.all_gatherv.assert_not_called()
+        assert gather.call_args.kwargs == {
+            "group": group.device_communicator.ixfd_group,
+            "async_op": True,
+        }
     args = layer.forward_modular.call_args.kwargs
+    assert route_ids is args["topk_ids"]
     rows, offset, dtype = args["x"]
     assert offset == HIDDEN_SIZE and dtype == x.dtype
-    assert rows.shape[0] == 16 and rows.dtype == torch.float8_e4m3fn
-    torch.testing.assert_close(args["topk_ids"], ids.repeat(8, 1))
-    torch.testing.assert_close(args["topk_weights"], weights.repeat(8, 1))
+    assert rows.shape[0] == dp * 2 and rows.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(args["topk_ids"], ids.repeat(dp, 1))
+    torch.testing.assert_close(args["topk_weights"], weights.repeat(dp, 1))
 
 
 @pytest.mark.parametrize(("dp", "tp"), [(1, 8), (2, 4), (4, 2), (8, 1), (16, 1)])
@@ -242,3 +268,42 @@ def test_expand_quantized_rows_preserves_routes_and_padding(strided):
     expected_scales = torch.where(mapping >= 0, scales[tokens], 1.0)
     assert torch.equal(output.view(torch.uint8), expected)
     assert torch.equal(output_scales, expected_scales)
+
+
+def test_prefill_dispatch_does_not_publish_decode_route_ids(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41 import model
+
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "1")
+    expected = torch.ones((2, 4))
+    monkeypatch.setattr(
+        model, "maybe_run_packed_prefill_experts", lambda *args: expected
+    )
+    out, ids = model.IluDeepseekV41MoE._agrs_routed_experts(
+        object(), expected, None, None, None, [2]
+    )
+    assert out is expected
+    assert ids is None
+
+
+def test_mega_gate_legacy_override_and_missing_operator(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fp8_packed_dispatch as packed,
+    )
+
+    name = "VLLM_ILU_V41_MEGA_GATE"
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ILU_DSV41_MEGA_GATE", "0")
+    assert not envs.VLLM_ILU_V41_MEGA_GATE
+    monkeypatch.setenv(name, "1")
+    assert envs.VLLM_ILU_V41_MEGA_GATE
+    # A partial optional installation must not launch an unsupported router.
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "dsv41_kernels.ivcore30", SimpleNamespace(router=SimpleNamespace())
+    )
+    packed._get_mega_gate_module.cache_clear()
+    try:
+        assert packed._get_mega_gate_module() is None
+    finally:
+        packed._get_mega_gate_module.cache_clear()

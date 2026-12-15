@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek V4.1 decode dispatch with one packed FP8 AllGather."""
 
+from functools import cache
+
 import ixformer.distributed as ixfd
 import ixformer.inference.functions as ops
 import torch
@@ -9,6 +11,8 @@ import triton.language as tl
 from vllm import envs
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+
+from vllm_iluvatar import envs as ilu_envs
 
 logger = init_logger(__name__)
 _IDENTITY_ROUTES = {}
@@ -211,19 +215,129 @@ def expand_prequantized_input(quantized_input, input_scales, mapping, topk):
     return output, output_scales
 
 
+_MEGA_GATE_WS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+@cache
+def _get_mega_gate_module():
+    if not ilu_envs.VLLM_ILU_V41_MEGA_GATE:
+        return None
+    try:
+        from dsv41_kernels.ivcore30 import router
+    except (ImportError, AttributeError, OSError):
+        return None
+    if hasattr(router, "draft_mega_gate_128") and hasattr(
+        router, "make_mega_gate_workspace"
+    ):
+        return router
+    return None
+
+
+def _get_mega_gate_workspace(device: torch.device):
+    mod = _get_mega_gate_module()
+    if mod is None:
+        return None
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (device.index, stream_id)
+    ws = _MEGA_GATE_WS.get(key)
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        ws = mod.make_mega_gate_workspace(256, device)
+        _MEGA_GATE_WS[key] = ws
+    return ws
+
+
+def _try_mega_gate(hidden_states: torch.Tensor, gate, router_obj, top_k: int, ctx):
+    """Fused ivcore30 draft router GEMM + sqrt-softplus top-k for DeepSeek-V4.1 DSpark."""
+    if router_obj is None or top_k != 3:
+        return None
+    m = hidden_states.shape[0]
+    if (
+        m <= 0
+        or m > 256
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return None
+    if (
+        getattr(router_obj, "bias_vl", None) is not None
+        or getattr(gate, "bias_vl", None) is not None
+    ):
+        return None
+    if getattr(router_obj, "_hash_indices_table", None) is not None:
+        return None
+    if getattr(router_obj, "scoring_func", None) != "sqrtsoftplus":
+        return None
+    if not getattr(router_obj, "renormalize", False):
+        return None
+    if (
+        getattr(gate, "bias", None) is not None
+        or getattr(router_obj, "capture_fn", None) is not None
+    ):
+        return None
+    mod = _get_mega_gate_module()
+    if mod is None:
+        return None
+    weight = getattr(gate, "weight", None)
+    bias = getattr(router_obj, "e_score_correction_bias", None)
+    if bias is None:
+        bias = getattr(gate, "e_score_correction_bias", None)
+    if (
+        weight is None
+        or bias is None
+        or weight.device != hidden_states.device
+        or bias.device != hidden_states.device
+        or hidden_states.data_ptr() % 16
+        or weight.data_ptr() % 16
+        or weight.dtype != torch.bfloat16
+        or bias.dtype != torch.float32
+        or not weight.is_contiguous()
+        or not bias.is_contiguous()
+        or weight.shape != (128, _HIDDEN_SIZE)
+        or bias.shape != (128,)
+    ):
+        return None
+    scale = float(getattr(router_obj, "routed_scaling_factor", 1.0))
+    ws = _get_mega_gate_workspace(hidden_states.device)
+    if ws is None:
+        return None
+    partials, counters = ws
+    weights = torch.empty((m, 3), dtype=torch.float32, device=hidden_states.device)
+    ids = torch.empty((m, 3), dtype=torch.int32, device=hidden_states.device)
+    mod.draft_mega_gate_128(
+        hidden_states, weight, bias, partials, counters, weights, ids, None, scale
+    )
+    logger.info_once(
+        "V4.1 draft MoE using dsv41_kernels.ivcore30.router.draft_mega_gate_128"
+    )
+    is_padding = getattr(ctx, "is_padding", None)
+    if is_padding is not None:
+        from vllm_iluvatar._custom_ops import _mask_topk_padding
+
+        _mask_topk_padding(weights, ids, is_padding)
+    return weights, ids
+
+
 def apply_packed_fp8_experts(layer, packet, hidden_size, top_k, compute_dtype):
-    """Apply the modular experts to a gathered packet with an inline FP32 scale."""
+    output, _ = _apply_packed_with_ids(layer, packet, hidden_size, top_k, compute_dtype)
+    return output
+
+
+def _apply_packed_with_ids(layer, packet, hidden_size, top_k, compute_dtype):
     weights, ids = ops.moe_ep_unpack_fp8_routed_meta(packet, hidden_size, top_k)
-    return layer.forward_modular(
+    output = layer.forward_modular(
         x=(packet.view(torch.float8_e4m3fn), hidden_size, compute_dtype),
         topk_weights=weights,
         topk_ids=ids,
         shared_experts=None,
         shared_experts_input=None,
     )
+    return output, ids
 
 
 def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
+    """Return (output, gathered route IDs) or None before starting a collective."""
     runner = owner.experts
     layer = runner.routed_experts
     # Every collective decision uses replicated configuration/global DP state.
@@ -246,48 +360,62 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     tp_size = get_tensor_model_parallel_world_size()
     quant = runner._quant_method
     top_k = getattr(runner.moe_config, "experts_per_token", 0)
+    native = (
+        hasattr(ops, "moe_ep_pack_fp8_routed")
+        and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
+        and callable(getattr(layer, "forward_modular", None))
+    )
+    if not (0 < sizes[0] <= 256 and top_k in (3, 6) and group.world_size == len(sizes)):
+        return None
     if len(sizes) == 8:
-        if not (
-            tp_size == 1
-            and group.world_size == 8
-            and 0 < sizes[0] <= 256
-            and top_k in (3, 6)
-            and hasattr(ops, "moe_ep_pack_fp8_routed")
-            and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
-        ):
+        if tp_size != 1 or not native:
             return None
     elif not (
         len(sizes) == 4
         and tp_size == 2
-        and 24 <= sizes[0] <= 96
-        and top_k == _TOP_K
         and type(quant).__name__ == "IluMxfp4MoEMethod"
         and layer.w13_weight.dtype == torch.uint8
         and group.device_communicator is not None
         and group.device_communicator.ixfd_group is not None
+        and (native or (24 <= sizes[0] <= 96 and top_k == _TOP_K))
     ):
         return None
     # A rank-local stride must not choose a different collective from peers.
     # Normalize locally instead of taking a rank-local BF16 fallback.
     hidden_states = hidden_states.contiguous()
     gate = runner.gate if runner.gate is not None else owner.gate
-    logits, _ = gate(hidden_states)
-    # Keep the local padding mask and local hash/vision token IDs here.
-    local_weights, local_expert_indices = runner.router.select_experts(
-        hidden_states=hidden_states,
-        router_logits=logits,
-        topk_indices_dtype=torch.int32,
-        input_ids=owner._router_input_ids(runner, input_ids),
-    )
-    local_expert_indices = local_expert_indices.to(torch.int32).contiguous()
-    local_weights = local_weights.float().contiguous()
-    if tp_size == 1:
+    fused_route = _try_mega_gate(hidden_states, gate, runner.router, top_k, ctx)
+    if fused_route is not None:
+        local_weights, local_expert_indices = fused_route
+    else:
+        logits, _ = gate(hidden_states)
+        # Keep the local padding mask and local hash/vision token IDs here.
+        local_weights, local_expert_indices = runner.router.select_experts(
+            hidden_states=hidden_states,
+            router_logits=logits,
+            topk_indices_dtype=torch.int32,
+            input_ids=owner._router_input_ids(runner, input_ids),
+        )
+        local_expert_indices = local_expert_indices.to(torch.int32).contiguous()
+        local_weights = local_weights.float().contiguous()
+    if native:
         packet, _, _ = ops.moe_ep_pack_fp8_routed(
             hidden_states, local_weights, local_expert_indices
         )
-        gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
-        logger.info_once("V4.1 DP8 packed FP8 dispatch active")
-        return apply_packed_fp8_experts(
+        if tp_size == 1:
+            gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
+        else:
+            gathered = packet.new_empty((sum(sizes), packet.shape[1]))
+            ixfd.all_gather_into_tensor(
+                gathered,
+                packet,
+                group=group.device_communicator.ixfd_group,
+                async_op=True,
+            )
+        logger.info_once(
+            "V4.1 DP%dxTP%d packed FP8 dispatch active", len(sizes), tp_size
+        )
+        return _apply_packed_with_ids(
             layer, gathered, _HIDDEN_SIZE, top_k, hidden_states.dtype
         )
 
@@ -355,7 +483,7 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     # Only shape/device/dtype are consumed when prequantized input is provided.
     shape_view = hidden_states[:1].expand(total_tokens, -1)
     mode = 1 if envs.VLLM_ILU_V41_DECODE_MOE_MODE1 and total_tokens <= 768 else None
-    return _ilu_mxfp4_fused_experts_ixformer(
+    output = _ilu_mxfp4_fused_experts_ixformer(
         shape_view,
         layer.w13_weight,
         layer.w13_weight_scale,
@@ -381,3 +509,4 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
             full_scales,
         ),
     )
+    return output, None

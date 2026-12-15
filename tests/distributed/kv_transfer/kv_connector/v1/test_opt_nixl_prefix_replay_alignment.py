@@ -22,7 +22,7 @@ def _v41_config():
     )
 
 
-def _v41_specs() -> set:
+def _v41_specs(swa_block_size=64) -> set:
     main_cr2 = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -34,7 +34,7 @@ def _v41_specs() -> set:
         model_version="deepseek_v4",
     )
     swa = SlidingWindowMLASpec(
-        block_size=64,
+        block_size=swa_block_size,
         num_kv_heads=1,
         head_size=512,
         dtype=torch.uint8,
@@ -52,11 +52,12 @@ def _clear_align2(monkeypatch):
     monkeypatch.delenv("VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", raising=False)
 
 
-def test_opt_nixl_align2_defaults_on_for_v41_consumer():
+@pytest.mark.parametrize("swa_block_size", [64, 128])
+def test_opt_nixl_align2_defaults_on_for_v41_consumer(swa_block_size):
     assert (
         resolve_prefix_replay_alignment(
             _v41_config(),
-            all_specs=_v41_specs(),
+            all_specs=_v41_specs(swa_block_size),
             is_consumer=True,
             has_mamba=False,
         )

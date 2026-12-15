@@ -92,6 +92,20 @@ def test_deferred_shared_output_disabled_when_routed_output_transform_present():
     assert deferred is None
 
 
+@pytest.mark.parametrize("top_k", [3, 6])
+def test_ixmm_fp4fp8_v41_mode1_uses_expanded_rows(monkeypatch, top_k):
+    mode = IxMMFP4FP8Backend._decode_mode
+    monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_DECODE_MOE_MODE1", "0")
+    assert mode(2048 * top_k, 5120, top_k) == 1
+    assert mode(2048 * top_k + 1, 5120, top_k) is None
+    assert mode(0, 5120, top_k) is None
+    assert mode(64, 5120, 8) is None
+    assert mode(64, 6144, 8) is None
+    monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "0")
+    assert mode(64, 5120, top_k) is None
+
+
 def test_ixmm_fp4fp8_glm54_decode_mode1(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "0")
     monkeypatch.setenv("VLLM_ILU_GLM_DECODE_MOE_MODE1", "1")

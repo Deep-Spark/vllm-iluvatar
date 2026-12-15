@@ -101,6 +101,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     _DECODE_EP_BACKEND,
@@ -365,6 +366,26 @@ class IluDeepseekV4Fp8MLP(nn.Module):
         # ``down_proj`` has ``reduce_results=False`` -- the MoE runner owns the
         # single EP/TP all-reduce.
         gate_up, _ = self.gate_up_proj(x)
+        if ilu_envs.VLLM_ILU_V41_SHARED_CLAMPED_SWIGLU:
+            act_fn = self.act_fn
+            limit = getattr(act_fn, "swiglu_limit", None)
+            qm = getattr(self.down_proj, "quant_method", None)
+            fp8_kernel = getattr(qm, "fp8_linear", None)
+            if (
+                limit is not None
+                and getattr(act_fn, "alpha", 1.0) == 1.0
+                and getattr(act_fn, "beta", 0.0) == 0.0
+                and fp8_kernel is not None
+                and hasattr(fp8_kernel, "apply_clamped_swiglu")
+            ):
+                out = fp8_kernel.apply_clamped_swiglu(
+                    self.down_proj, gate_up, float(limit)
+                )
+                if out is not None:
+                    logger.info_once(
+                        "V4.1 shared-expert MLP using fused clamped_swiglu_bf16_fp8"
+                    )
+                    return out
         act = self.act_fn(gate_up)
         out, _ = self.down_proj(act)
         return out

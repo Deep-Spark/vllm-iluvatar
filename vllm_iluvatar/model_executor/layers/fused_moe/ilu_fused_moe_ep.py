@@ -44,6 +44,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEActivationFormat
 from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
     _gathered_router_padding,
 )
@@ -153,6 +154,91 @@ def _check_shared_gate_up(
     assert q.dtype == torch.int8 and q.shape == hidden.shape
     assert scales.dtype == torch.float32
     assert scales.numel() == hidden.numel() // hidden.shape[-1]
+
+
+def _try_p2p_sparse_combine(
+    fused_output: torch.Tensor,
+    shared_output: torch.Tensor | None,
+    sizes: list[int],
+    *,
+    sequence_parallel: bool,
+    packed_topk_meta,
+) -> torch.Tensor | None:
+    if (
+        sequence_parallel
+        or packed_topk_meta is None
+        or not ilu_envs.VLLM_ILU_V41_P2P_SPARSE_COMBINE
+    ):
+        return None
+    tp_group = get_tp_group()
+    ep_group = get_ep_group()
+    if (
+        tp_group.world_size != 2
+        or ep_group.world_size != len(sizes) * tp_group.world_size
+    ):
+        return None
+    local_tokens = sizes[0]
+    if (
+        local_tokens <= 0
+        or local_tokens > 256
+        or local_tokens * len(sizes) > 1024
+        or not all(s == local_tokens for s in sizes)
+        or fused_output.dtype != torch.bfloat16
+        or fused_output.dim() != 2
+        or fused_output.shape[1] != 5120
+        or fused_output.shape[0] != local_tokens * len(sizes)
+    ):
+        return None
+    topk_ids, layer = packed_topk_meta
+    # Only replicated routing configuration can select a different collective.
+    # Per-rank .cpu() checks can diverge when the expert partition is uneven.
+    global_experts = getattr(layer, "global_num_experts", 0)
+    if (
+        getattr(layer, "expert_placement_strategy", None) != "linear"
+        or global_experts <= 0
+        or global_experts % ep_group.world_size
+    ):
+        return None
+    local_experts = global_experts // ep_group.world_size
+    if (
+        topk_ids.dtype != torch.int32
+        or topk_ids.dim() != 2
+        or topk_ids.shape[0] != fused_output.shape[0]
+        or topk_ids.shape[1] not in (3, 6)
+    ):
+        return None
+    from vllm_iluvatar.distributed.dsv41_p2p import get_dsv41_p2p_table
+
+    tbl = get_dsv41_p2p_table()
+    if tbl is None:
+        return None
+    from dsv41_kernels.ivcore30 import ep_comm
+
+    top_k = topk_ids.shape[1]
+    mode = (
+        0
+        if (top_k == 6 and local_tokens <= 6)
+        or (top_k == 3 and local_tokens <= 12)
+        or (local_tokens % 2 != 0)
+        else 1
+    )
+    logger.info_once(
+        "MoE P2P sparse EP combine active: local_tokens=%d top_k=%d mode=%d",
+        local_tokens,
+        top_k,
+        mode,
+    )
+    return ep_comm.sparse_p2p_combine(
+        fused_output.contiguous(),
+        topk_ids.contiguous(),
+        tbl,
+        local_experts,
+        len(sizes),
+        tp_group.world_size,
+        shared_output.contiguous() if shared_output is not None else None,
+        None,
+        mode,
+    )
 
 
 class IluFusedMoEEP:
@@ -660,6 +746,7 @@ class IluFusedMoEEP:
         *,
         sequence_parallel: bool,
         use_tp1_rs: bool = False,
+        packed_topk_meta=None,
     ) -> torch.Tensor:
         """Return this rank's slice of the gathered routed output.
 
@@ -671,6 +758,15 @@ class IluFusedMoEEP:
         ``VLLM_ILU_MOE_EP_RS_TP_AG`` uses EP reduce-scatter + TP all-gather
         for equal DP chunks with 18–162 local tokens.
         """
+        p2p_out = _try_p2p_sparse_combine(
+            fused_output,
+            shared_output,
+            sizes,
+            sequence_parallel=sequence_parallel,
+            packed_topk_meta=packed_topk_meta,
+        )
+        if p2p_out is not None:
+            return p2p_out
         rank = dist_group.rank_in_group
         start = sum(sizes[:rank])
         stop = start + sizes[rank]
@@ -730,7 +826,7 @@ class IluFusedMoEEP:
         return local
 
     def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
-        """Gather routing inputs and compute the unreduced expert output."""
+        """Return the unreduced output and optional routing IDs for this call."""
         if envs.VLLM_ILU_V41_PACKED_FP8_DISPATCH:
             from .ilu_fp8_packed_dispatch import maybe_packed_experts
 
@@ -768,19 +864,21 @@ class IluFusedMoEEP:
             getattr(quant_method, "apply_fused_moe", None) if _USE_FUSED_MOE else None
         )
         if apply_fused_moe is None:
-            return runner.routed_experts.forward_modular(
+            output = runner.routed_experts.forward_modular(
                 x=hidden_states,
                 topk_weights=topk_weights,
                 topk_ids=topk_ids,
                 shared_experts=None,
                 shared_experts_input=None,
             )
-        return apply_fused_moe(
+            return output, None
+        output = apply_fused_moe(
             layer=runner.routed_experts,
             x=hidden_states,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
         )
+        return output, None
 
     def forward_dp_ep_naive(
         self,
@@ -853,7 +951,7 @@ class IluFusedMoEEP:
             assert sizes[dist_group.rank_in_group] == hidden_states.shape[0]
             shared_output = None
 
-            fused_output = self._agrs_routed_experts(
+            fused_output, packed_ids = self._agrs_routed_experts(
                 hidden_states, input_ids, ctx, dist_group, sizes
             )
             if shared_experts is not None:
@@ -891,6 +989,9 @@ class IluFusedMoEEP:
                 getattr(self, "_supports_agrs_tp1_rs", False)
                 and envs.VLLM_ILU_V41_AGRS_TP1_RS
             ),
+            packed_topk_meta=(packed_ids, runner.routed_experts)
+            if packed_ids is not None
+            else None,
         )
         if post_xform_trunc_size is not None:
             final_hidden_states = final_hidden_states[..., :post_xform_trunc_size]

@@ -39,6 +39,7 @@ lazy so importing this module never pulls in vllm/torch).
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from vllm import envs
@@ -341,11 +342,9 @@ def _ilu_irecv_tensor_dict_sync(
     # intermediate buffers; decoding in model.forward would be too late.
     if "prefill_pp_scale" in tensor_dict:
         assert all_gather_size == 1
-        from vllm_iluvatar.models.deepseek_v41._prefill_pp_codec import decode
+        from vllm_iluvatar.models.deepseek_v41._prefill_pp_codec import decode_payload
 
-        tensor_dict["hidden_states"] = decode(
-            tensor_dict["hidden_states"], tensor_dict.pop("prefill_pp_scale")
-        )
+        decode_payload(tensor_dict)
     return tensor_dict, handles, postprocess
 
 
@@ -374,6 +373,16 @@ def _make_irecv_tensor_dict(orig):
             return _ilu_irecv_tensor_dict_sync(
                 self, src, all_gather_group, all_gather_tensors
             )
-        return orig(self, src, all_gather_group, all_gather_tensors)
+        tensor_dict, handles, postprocess = orig(
+            self, src, all_gather_group, all_gather_tensors
+        )
+        if tensor_dict is not None and "prefill_pp_scale" in tensor_dict:
+            assert all_gather_group is None or all_gather_group.world_size == 1
+            from vllm_iluvatar.models.deepseek_v41._prefill_pp_codec import (
+                decode_payload,
+            )
+
+            postprocess = [*postprocess, partial(decode_payload, tensor_dict)]
+        return tensor_dict, handles, postprocess
 
     return irecv_tensor_dict

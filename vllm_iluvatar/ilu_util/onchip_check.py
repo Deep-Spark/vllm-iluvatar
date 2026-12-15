@@ -265,17 +265,6 @@ class OnchipChecker:
             f"{self._format_result(result)}"
         )
 
-    def check_shutdown(self) -> None:
-        if not self.enabled() or not self._initialized:
-            return
-        result = self._run()
-        if result.status is not OnchipStatus.OK:
-            logger.error(
-                "Worker health shutdown check (%s): %s",
-                self._device_context(),
-                self._format_result(result),
-            )
-
     def free(self) -> None:
         if self._native is None or not self._initialized:
             return

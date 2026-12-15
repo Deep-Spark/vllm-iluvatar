@@ -52,19 +52,6 @@ logger = init_logger(__name__)
 _SEMANTIC_COMPAT_BACKEND = "ILU_NIXL_SEMANTIC_REGIONS_V1"
 
 
-class _BlocksFirstTopologyBackend:
-    """Topology-only view for Iluvatar's legacy K/V-first FA cache."""
-
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-    ) -> tuple[int, ...]:
-        return (num_blocks, num_kv_heads, block_size, 2 * head_size)
-
-
 class IluNixlRegistrationMixin:
     """Registration & handshake-metadata construction mixin for IluNixl workers."""
 
@@ -95,7 +82,6 @@ class IluNixlRegistrationMixin:
     def _new_transfer_topology(
         self,
         *,
-        attn_backends=None,
         tensor_shape=None,
         is_mla: bool | None = None,
         is_mamba: bool | None = None,
@@ -107,7 +93,7 @@ class IluNixlRegistrationMixin:
             engine_id=self.engine_id,
             is_mla=self.use_mla if is_mla is None else is_mla,
             total_num_kv_heads=self.model_config.get_total_num_kv_heads(),
-            attn_backends=attn_backends or self.attn_backends,
+            attn_backends=self.attn_backends,
             tensor_shape=tensor_shape,
             is_mamba=self._has_mamba if is_mamba is None else is_mamba,
         )
@@ -566,7 +552,6 @@ class IluNixlRegistrationMixin:
             if self._layer_specs.get(layer_name) is not None
         )
         self.transfer_topo = self._new_transfer_topology(
-            attn_backends=[_BlocksFirstTopologyBackend],
             tensor_shape=first_cache.shape[1:],
             is_mamba=False,
             is_mla=False,

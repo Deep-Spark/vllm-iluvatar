@@ -89,12 +89,6 @@ class NixlTpKVTopology(TransferTopology):
             ratio=ratio,
         )
 
-    @property
-    def is_kv_layout_blocks_first(self) -> bool:
-        """Return whether registered KV tensors use block as dim 0."""
-
-        return True
-
     def get_transfer_cache_regions(
         self,
         cache_or_caches: Any,

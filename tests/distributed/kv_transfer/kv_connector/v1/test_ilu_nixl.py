@@ -236,6 +236,10 @@ def test_detects_qwen_kv_first_fa_layout():
 
 
 def test_registers_qwen_kv_first_components_as_separate_regions():
+    from vllm_iluvatar.v1.attention.backends.ilu_flash_attn import (
+        IluFlashAttentionBackend,
+    )
+
     class FakeNixlWrapper:
         def __init__(self):
             self.registered = None
@@ -285,6 +289,7 @@ def test_registers_qwen_kv_first_components_as_separate_regions():
         7,
         np.zeros((4, 3), dtype=np.uint64),
     )
+    worker.attn_backends = [IluFlashAttentionBackend]
     worker.backend_name = "FLASH_ATTN"
     worker.kv_cache_layout = "NHD"
     worker._mamba_ssm_size = (0, 0)
@@ -292,6 +297,9 @@ def test_registers_qwen_kv_first_components_as_separate_regions():
     worker.pp_rank = 0
 
     worker._register_kv_first_fa_caches({layer_name: cache})
+
+    assert worker.transfer_topo.attn_backends == [IluFlashAttentionBackend]
+    assert worker.transfer_topo.tensor_shape == cache.shape[1:]
 
     assert worker.block_len_per_layer == [
         component_block_len,
@@ -1686,8 +1694,8 @@ def test_glm5_hetero_mamba_align_uses_kernel_pages_and_preserves_kpool_tail():
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_worker import (
         IluNixlPullConnectorWorker,
     )
-    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.registration_mixin import (
-        _BlocksFirstTopologyBackend,
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseBackend,
     )
 
     def _build_side(*, sched_block: int, ppl: int, n_logical: int, tp_size: int):
@@ -1873,7 +1881,7 @@ def test_glm5_hetero_mamba_align_uses_kernel_pages_and_preserves_kpool_tail():
         worker._is_hma_required = True
         worker.enable_permute_local_kv = False
         worker.model_config = worker.vllm_config.model_config
-        worker.attn_backends = [_BlocksFirstTopologyBackend]
+        worker.attn_backends = [IluFlashMLASparseBackend]
         worker.backend_name = "FLASHMLA_SPARSE"
         worker.kv_cache_layout = "LBHNC"
         worker.host_buffer_kv_cache_layout = "LBHNC"

@@ -10,6 +10,8 @@ from typing import ClassVar
 
 import torch
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+
 # Tag carried by pre-packed EP FP8 tuples handed from IluMoERunner to compute backends.
 ROUTED_PACKED_TAG = "routed_packed"
 
@@ -75,6 +77,7 @@ class MoEComputeConfig:
     w2_k_padded: int | None = None
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
+    ep_size: int | None = None
 
     @property
     def w13_k(self):
@@ -265,12 +268,14 @@ class MoEComputeBackend(ABC):
         )
 
     def local_range(self, expert_map):
-        start = (
-            self.config.ep_rank * self.local_num_experts
-            if expert_map is not None
-            else 0
+        if expert_map is None:
+            return 0, self.local_num_experts
+        return local_expert_range(
+            self.global_num_experts,
+            self.local_num_experts,
+            self.config.ep_rank,
+            self.config.ep_size,
         )
-        return start, start + self.local_num_experts
 
     @staticmethod
     def empty_standard_output(x, output, residual):

@@ -41,6 +41,7 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
@@ -913,8 +914,12 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             w1_scale = w1_scale.reshape(w1_scale.shape[0], w1_scale.shape[-1])
             w2_scale = w2_scale.reshape(w2_scale.shape[0], w2_scale.shape[-1])
 
-        ep_rank = layer.moe_config.ep_rank
-        start_expert_id = ep_rank * layer.local_num_experts
+        start_expert_id, _ = local_expert_range(
+            layer.global_num_experts,
+            layer.local_num_experts,
+            layer.moe_config.ep_rank,
+            getattr(layer.moe_config, "ep_size", None),
+        )
         output = ixfops.fused_moe_w4a8_prefill(
             hidden_states=x,
             w1=layer.w13_weight,
@@ -980,8 +985,12 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             )
         num_tokens = topk_ids.shape[0]
         full = num_tokens * layer.top_k
-        start = layer.moe_config.ep_rank * layer.local_num_experts
-        end = min(start + layer.local_num_experts, layer.global_num_experts)
+        start, end = local_expert_range(
+            layer.global_num_experts,
+            layer.local_num_experts,
+            layer.moe_config.ep_rank,
+            getattr(layer.moe_config, "ep_size", None),
+        )
         # Consumers use inverse routing or the device valid-row count; tail is unread.
         sorted_token_ids = torch.empty((full,), dtype=torch.int32, device=x.device)
         src_to_expert_row, dst_to_packed, weights_packed, offsets, counts, total = (
@@ -1056,7 +1065,12 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         full = topk_ids.shape[0] * layer.top_k
-        start = layer.moe_config.ep_rank * layer.local_num_experts
+        start, end = local_expert_range(
+            layer.global_num_experts,
+            layer.local_num_experts,
+            layer.moe_config.ep_rank,
+            getattr(layer.moe_config, "ep_size", None),
+        )
         sorted_ids = torch.empty(full, dtype=torch.int32, device=x.device)
         inverse = torch.empty_like(sorted_ids)
         layout = torch.empty(
@@ -1067,7 +1081,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 topk_ids=topk_ids,
                 num_experts=layer.global_num_experts,
                 start_expert_id=start,
-                end_expert_id=start + layer.local_num_experts,
+                end_expert_id=end,
                 topk_weights=topk_weights,
                 dst_to_src=sorted_ids,
                 graph_safe=True,
@@ -1132,11 +1146,11 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         shared_experts_input: torch.Tensor | None,
         run_decode: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        ep_rank = layer.moe_config.ep_rank
-        start_eid = ep_rank * layer.local_num_experts
-        end_eid = min(
-            (ep_rank + 1) * layer.local_num_experts,
+        start_eid, end_eid = local_expert_range(
             layer.global_num_experts,
+            layer.local_num_experts,
+            layer.moe_config.ep_rank,
+            getattr(layer.moe_config, "ep_size", None),
         )
 
         packed = isinstance(x, tuple)

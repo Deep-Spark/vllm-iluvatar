@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
@@ -420,10 +421,11 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
 
         if use_ep:
-            ep_rank = layer.moe_config.ep_rank
-            start_eid = ep_rank * layer.local_num_experts
-            end_eid = min(
-                (ep_rank + 1) * layer.local_num_experts, layer.global_num_experts
+            start_eid, end_eid = local_expert_range(
+                layer.global_num_experts,
+                layer.local_num_experts,
+                layer.moe_config.ep_rank,
+                getattr(layer.moe_config, "ep_size", None),
             )
 
         dtype = x.dtype

@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe_w4a8_int8 import (
     IluCompressedTensorsW4A8Int8MoEMethod,
@@ -251,12 +252,15 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
     ) -> torch.Tensor:
         """NN prefill/decode for EP and non-EP inputs."""
         x, input_scale, dtype = self._unpack_input(x)
-        start = (
-            layer.moe_config.ep_rank * layer.local_num_experts
-            if layer.expert_map is not None
-            else 0
-        )
-        end = min(start + layer.local_num_experts, layer.global_num_experts)
+        if layer.expert_map is not None:
+            start, end = local_expert_range(
+                layer.global_num_experts,
+                layer.local_num_experts,
+                layer.moe_config.ep_rank,
+                getattr(layer.moe_config, "ep_size", None),
+            )
+        else:
+            start, end = 0, layer.local_num_experts
         rows = topk_ids.numel()
         group_layout = torch.empty(
             (end - start, 2), device=topk_ids.device, dtype=torch.int32

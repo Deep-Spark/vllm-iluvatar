@@ -7,6 +7,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import MoEActivation
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_batch_experts import (
     BaseBatchExperts,
 )
@@ -232,8 +233,17 @@ class IluMoEStandardExpertsW4A8NN(_NNExpertsInit, IluMoEStandardExpertsW4A8):
         if hidden_states.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError("NN prefill requires BF16 or FP16 activations")
         # Each PP stage owns a separate EP group; global rank includes PP.
-        start = get_ep_group().rank_in_group * self.local_num_experts
-        end = min(start + self.local_num_experts, global_num_experts)
+        moe_config = getattr(self, "moe_config", None)
+        if moe_config is not None:
+            ep_rank = moe_config.ep_rank
+            ep_size = getattr(moe_config, "ep_size", None)
+        else:
+            ep_group = get_ep_group()
+            ep_rank = ep_group.rank_in_group
+            ep_size = getattr(ep_group, "world_size", None)
+        start, end = local_expert_range(
+            global_num_experts, self.local_num_experts, ep_rank, ep_size
+        )
         rows = topk_ids.numel()
         group_layout = torch.empty(
             (end - start, 2), device=topk_ids.device, dtype=torch.int32

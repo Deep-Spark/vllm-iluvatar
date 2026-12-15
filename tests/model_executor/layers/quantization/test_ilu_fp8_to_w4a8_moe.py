@@ -198,6 +198,9 @@ def reference(weight, scale):
 
 
 def unpack_nn(packed):
+    if packed.ndim == 3:
+        panels, k, panel_bytes = packed.shape
+        packed = packed.permute(1, 0, 2).reshape(k, panels * panel_bytes)
     k, half_n = packed.shape
     n = 2 * half_n
     # Independent signed-nibble decoder for validating the online packer.

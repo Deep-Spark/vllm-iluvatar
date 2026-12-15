@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for ivcore30 W4A8 NN 4D panel-512 pre-swizzle across IxMM backends."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from compressed_tensors.quantization import (
+    QuantizationArgs,
+    QuantizationStrategy,
+    QuantizationType,
+)
+from vllm.model_executor.layers.fused_moe import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    MoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.modular_kernel import ExpertTokensMetadata
+
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+    MoEComputeConfig,
+    MoEComputeSelection,
+    MoEWeights,
+    make_moe_compute,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    IxMMW4A8Backend,
+    maybe_preswizzle_w4a8_4d,
+    unswizzle_w4a8_4d,
+    w4a8_nn_weight_kn,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_experts import (
+    IluMoEBatchedExpertsW4A8NN,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+    IluW4A8NNMoEMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
+
+
+def _make_backend(arch: str, *, hidden: int = 6144, intermediate: int = 2048, experts: int = 2):
+    cfg = MoEComputeConfig(
+        hidden=hidden,
+        intermediate=intermediate,
+        local_num_experts=experts,
+        global_num_experts=experts,
+        activation="silu",
+    )
+    return make_moe_compute(cfg, MoEComputeSelection("ixmm_w4a8", "NN", arch))
+
+
+def _make_layer_and_weights(
+    backend: IxMMW4A8Backend, *, device: str, seed: int = 7
+) -> tuple[torch.nn.Module, MoEWeights]:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    e = backend.local_num_experts
+    h, i = backend.hidden, backend.intermediate
+    w13 = torch.randint(-128, 128, (e, h, i), generator=g, dtype=torch.int8).to(device)
+    w13_s = (torch.rand((e, 1, 2 * i), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(device)
+    w2 = torch.randint(-128, 128, (e, i, h // 2), generator=g, dtype=torch.int8).to(device)
+    w2_s = (torch.rand((e, 1, h), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(device)
+
+    layer = torch.nn.Module()
+    layer.register_parameter("w13_weight", torch.nn.Parameter(w13, requires_grad=False))
+    layer.register_parameter(
+        "w13_weight_scale", torch.nn.Parameter(w13_s, requires_grad=False)
+    )
+    layer.register_parameter("w2_weight", torch.nn.Parameter(w2, requires_grad=False))
+    layer.register_parameter(
+        "w2_weight_scale", torch.nn.Parameter(w2_s, requires_grad=False)
+    )
+    return layer, MoEWeights.from_layer(layer, backend.weight_spec)
+
+
+def test_validate_weights_4d_arch_contract():
+    be30 = _make_backend("ivcore30", hidden=2048, intermediate=1024, experts=2)
+    be11 = _make_backend("ivcore11", hidden=2048, intermediate=1024, experts=2)
+
+    w13_4d = torch.zeros((2, 4, 2048, 256), dtype=torch.int8)
+    w13_s = torch.ones((2, 1, 2048), dtype=torch.float32)
+    w2_4d = torch.zeros((2, 4, 1024, 256), dtype=torch.int8)
+    w2_s = torch.ones((2, 1, 2048), dtype=torch.float32)
+    weights_4d = MoEWeights(be30.weight_spec, w13_4d, w13_s, w2_4d, w2_s)
+
+    be30.validate_weights(weights_4d)
+    with pytest.raises(ValueError, match="expected weight"):
+        be11.validate_weights(weights_4d)
+
+    bad_w13 = torch.zeros((2, 8, 2048, 128), dtype=torch.int8)
+    with pytest.raises(ValueError, match="expected weight"):
+        be30.validate_weights(
+            MoEWeights(be30.weight_spec, bad_w13, w13_s, w2_4d, w2_s)
+        )
+
+
+def test_w4a8_nn_weight_kn_and_roundtrip_cpu():
+    w3d = torch.randint(-128, 128, (2, 256, 1024), dtype=torch.int8)
+    assert w4a8_nn_weight_kn(w3d) == (256, 2048)
+    w4d = w3d.view(2, 256, 4, 256).permute(0, 2, 1, 3).contiguous()
+    assert w4a8_nn_weight_kn(w4d) == (256, 2048)
+    assert torch.equal(unswizzle_w4a8_4d(w4d), w3d)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_preswizzle_gating_rules_and_in_place_replacement():
+
+    # ivcore30 eligible GLM-5.4 shape -> 4D and replaces layer Parameters in-place
+    be30 = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=2)
+    layer, weights_3d = _make_layer_and_weights(be30, device="cuda")
+    w13_3d_ref = weights_3d.w13_weight.clone()
+    w2_3d_ref = weights_3d.w2_weight.clone()
+
+    prepared = be30.prepare_runtime_weights(layer, weights_3d)
+    assert tuple(prepared.w13_weight.shape) == (2, 8, 6144, 256)
+    assert tuple(prepared.w2_weight.shape) == (2, 12, 2048, 256)
+    assert prepared.w13_weight is layer.w13_weight
+    assert prepared.w2_weight is layer.w2_weight
+    assert isinstance(layer.w13_weight, torch.nn.Parameter)
+    assert isinstance(layer.w2_weight, torch.nn.Parameter)
+    be30.validate_weights(prepared)
+    assert torch.equal(unswizzle_w4a8_4d(prepared.w13_weight), w13_3d_ref)
+    assert torch.equal(unswizzle_w4a8_4d(prepared.w2_weight), w2_3d_ref)
+
+    # LL decode helper keeps w13 as 4D and unswizzles w2 back to 3D for fused combine
+    assert be30.ixmm_nn_support_error(prepared) is None
+    ll_weights = be30.prepare_ixmm_nn_weights(prepared)
+    assert tuple(ll_weights.w13_weight.shape) == (2, 8, 6144, 256)
+    assert tuple(ll_weights.w2_weight.shape) == (2, 2048, 3072)
+    assert torch.equal(ll_weights.w2_weight, w2_3d_ref)
+
+    # ivcore11 stays 3D (preserves ixinfer_w4a8 batched fallback)
+    be11 = _make_backend("ivcore11", hidden=6144, intermediate=2048, experts=2)
+    layer11, weights11 = _make_layer_and_weights(be11, device="cuda")
+    prepared11 = be11.prepare_runtime_weights(layer11, weights11)
+    assert prepared11.w13_weight.ndim == 3 and prepared11.w2_weight.ndim == 3
+
+    # N < 2048 (1536, 1024, 512) or non-512-multiple (2304) stay 3D
+    for k, n in ((256, 512), (256, 1024), (256, 1536), (256, 2304), (128, 2048)):
+        w = torch.zeros((2, k, n // 2), dtype=torch.int8, device="cuda")
+        assert maybe_preswizzle_w4a8_4d(w, arch="ivcore30") is w
+
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_ivcore30(),
+    reason="ivcore30 CUDA required",
+)
+def test_ixmm_backend_4d_standard_and_batched_exact_parity():
+    be = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=4)
+    layer, weights_3d = _make_layer_and_weights(be, device="cuda", seed=19)
+    weights_3d_copy = MoEWeights(
+        weights_3d.spec,
+        weights_3d.w13_weight.clone(),
+        weights_3d.w13_weight_scale.clone(),
+        weights_3d.w2_weight.clone(),
+        weights_3d.w2_weight_scale.clone(),
+    )
+    weights_4d = be.prepare_runtime_weights(layer, weights_3d)
+    assert weights_4d.w13_weight.ndim == 4 and weights_4d.w2_weight.ndim == 4
+
+    # 1. Standard path parity
+    rng = torch.Generator(device="cpu").manual_seed(23)
+    x = torch.randn((16, 6144), generator=rng, dtype=torch.bfloat16).cuda()
+    topk_ids = torch.randint(0, 4, (16, 2), generator=rng, dtype=torch.int32).cuda()
+    topk_weights = torch.softmax(
+        torch.randn((16, 2), generator=rng, dtype=torch.float32), dim=-1
+    ).cuda()
+    ws = be.workspace_spec(topk_ids.numel(), torch.bfloat16, batched=False).allocate(
+        x.device
+    )
+    out_3d = be.run_standard(
+        x, weights_3d_copy, topk_weights, topk_ids, None, workspace=ws
+    )
+    out_4d = be.run_standard(
+        x, weights_4d, topk_weights, topk_ids, None, workspace=ws
+    )
+    assert torch.equal(out_4d, out_3d)
+
+    # 2. Batched path parity
+    cap = 8
+    xb = torch.randn((4, cap, 6144), generator=rng, dtype=torch.bfloat16).cuda()
+    counts = torch.tensor([3, 0, 7, 2], dtype=torch.int32, device="cuda")
+    ws_b = be.workspace_spec(4 * cap, torch.bfloat16, batched=True).allocate(x.device)
+    out_b3 = torch.zeros_like(xb)
+    out_b4 = torch.zeros_like(xb)
+    be.run_batched(xb, weights_3d_copy, None, counts, output=out_b3, workspace=ws_b)
+    be.run_batched(xb, weights_4d, None, counts, output=out_b4, workspace=ws_b)
+    for e, c in enumerate(counts.tolist()):
+        if c > 0:
+            assert torch.equal(out_b4[e, :c], out_b3[e, :c])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_ivcore30(),
+    reason="ivcore30 CUDA required",
+)
+def test_nn_moe_method_and_batched_experts_4d_exact_parity():
+    experts, hidden, inter = 4, 6144, 2048
+    wq = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        dynamic=False,
+    )
+    iq = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.TOKEN,
+        symmetric=True,
+        dynamic=True,
+    )
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        tp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        sp_size=1,
+        use_ep=False,
+        all2all_backend="naive",
+        enable_eplb=False,
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts=experts,
+        experts_per_token=2,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        intermediate_size_per_partition=inter,
+        num_local_experts=experts,
+        num_logical_experts=experts,
+        moe_parallel_config=parallel,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        activation=MoEActivation.SILU,
+        routing_method=None,
+    )
+    method = IluW4A8NNMoEMethod(
+        wq, iq, moe_cfg, ilu_params={"gemm_format": "NN", "pack_version": 1}
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_cfg
+    layer.global_num_experts = experts
+    layer.local_num_experts = experts
+    layer.top_k = 2
+    layer.expert_map = None
+    layer.activation = MoEActivation.SILU
+    layer.swiglu_limit = None
+    with torch.device("cuda"):
+        method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
+
+    rng = torch.Generator(device="cpu").manual_seed(41)
+    w13_3d = torch.randint(-128, 128, (experts, hidden, inter), generator=rng, dtype=torch.int8).cuda()
+    w2_3d = torch.randint(-128, 128, (experts, inter, hidden // 2), generator=rng, dtype=torch.int8).cuda()
+    w13_s = (torch.rand((experts, 1, 2 * inter), generator=rng, dtype=torch.float32) * 0.05 + 0.01).cuda()
+    w2_s = (torch.rand((experts, 1, hidden), generator=rng, dtype=torch.float32) * 0.05 + 0.01).cuda()
+    layer.w13_weight.data.copy_(w13_3d)
+    layer.w2_weight.data.copy_(w2_3d)
+    layer.w13_weight_scale.data.copy_(w13_s)
+    layer.w2_weight_scale.data.copy_(w2_s)
+
+    method.process_weights_after_loading(layer)
+    assert tuple(layer.w13_weight.shape) == (experts, 8, hidden, 256)
+    assert tuple(layer.w2_weight.shape) == (experts, 12, inter, 256)
+
+    # Batched experts path with 4D vs 3D weights
+    qcfg = method.get_fused_moe_quant_config(layer)
+    batched = IluMoEBatchedExpertsW4A8NN(
+        moe_config=moe_cfg,
+        quant_config=qcfg,
+        gemm1_info=method.gemm1_info,
+        gemm2_info=method.gemm2_info,
+        max_num_tokens=4,
+        num_dispatchers=1,
+    )
+    cap = 4
+    xb = torch.randn((experts, cap, hidden), generator=rng, dtype=torch.bfloat16).cuda()
+    counts = torch.tensor([2, 0, 4, 1], dtype=torch.int32, device="cuda")
+    meta = ExpertTokensMetadata(expert_num_tokens=counts, expert_num_tokens_cpu=None)
+    out_3d = torch.zeros_like(xb)
+    out_4d = torch.zeros_like(xb)
+    batched.apply(
+        out_3d,
+        xb,
+        w13_3d,
+        w2_3d,
+        torch.ones((1, 2), device="cuda"),
+        torch.zeros((1, 2), dtype=torch.int32, device="cuda"),
+        MoEActivation.SILU,
+        experts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        expert_tokens_meta=meta,
+    )
+    batched.apply(
+        out_4d,
+        xb,
+        layer.w13_weight,
+        layer.w2_weight,
+        torch.ones((1, 2), device="cuda"),
+        torch.zeros((1, 2), dtype=torch.int32, device="cuda"),
+        MoEActivation.SILU,
+        experts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        expert_tokens_meta=meta,
+    )
+    for e, c in enumerate(counts.tolist()):
+        if c > 0:
+            assert torch.equal(out_4d[e, :c], out_3d[e, :c])

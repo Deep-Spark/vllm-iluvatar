@@ -20,6 +20,9 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    preswizzle_w4a8_nn_layer_weights,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
     IluW4A8NNMoEMethod,
     validate_nn_pack_version,
@@ -365,6 +368,7 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             )
         del layer.w13_weight_scale_inv
         del layer.w2_weight_scale_inv
+        preswizzle_w4a8_nn_layer_weights(layer, arch="ivcore30")
         self._finalized = True
         if self._runtime_context is not None:
             self._runtime_context.record_shape_result(transformed=True)

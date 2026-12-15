@@ -13,10 +13,9 @@ register-time wiring.
 Target   : vllm.v1.spec_decode.llm_base_proposer.SpecDecodeBaseProposer.
            model_returns_tuple
 Baseline : v0.31.0 (db9527a468)
-Why      : the ilu GLM-5.2 MTP draft (IluGlmMoeDsaMTPModel) is a DeepSeek-V3.2
-           standard MTP whose forward returns (logit_hidden, recycle_hidden);
-           the community method only recognises DeepSeekMTPModel, so the tuple
-           would otherwise be mis-unpacked for the ilu draft.
+Why      : upstream handles DeepSeek V3.2 but does not recognize the plugin
+           GLM and HYV4 draft architectures that return separate hidden states
+           for logits and feedback.
 How      : wrap the instance method with ``make_model_returns_tuple`` and
            setattr it back onto the class (instances resolve through the class
            at call time).

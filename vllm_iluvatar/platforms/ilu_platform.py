@@ -58,6 +58,19 @@ _ILU_BACKEND_MODULE_PATHS = (
 _ILU_GDN_BACKEND_MODULE_PATH = "vllm_iluvatar.v1.attention.backends.ilu_gdn_attn"
 
 
+def _validate_pixtral_vit_attention(model_config) -> None:
+    if getattr(model_config, "architecture", None) != "PixtralForConditionalGeneration":
+        return
+
+    from vllm_iluvatar import envs as ilu_envs
+
+    if ilu_envs.VLLM_ILU_VIT_ATTN_OPT_LEVEL in (1, 2):
+        raise ValueError(
+            "Pixtral INT8 vision attention can mix information across packed "
+            "images. Set VLLM_ILU_VIT_ATTN_OPT_LEVEL=0."
+        )
+
+
 def _configure_model_processor(model_config) -> None:
     """Keep HunyuanOCR image patches in the raster order used by its weights.
 
@@ -392,6 +405,7 @@ def _make_iluvatar_platform():
             ):
                 raise ValueError("FLy verification requires Model Runner V2")
             model_config = getattr(vllm_config, "model_config", None)
+            _validate_pixtral_vit_attention(model_config)
             _configure_model_processor(model_config)
             cache_config = getattr(vllm_config, "cache_config", None)
             compilation_config = getattr(vllm_config, "compilation_config", None)

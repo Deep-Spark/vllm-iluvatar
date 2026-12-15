@@ -5,14 +5,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from vllm_iluvatar.ilu_patch.general_patches import (
-    patch_prefix_replay_alignment as patch,
-)
-from vllm_iluvatar.ilu_patch.general_patches.patch_prefix_replay_alignment import (
-    _HELPER,
-    _NEW_CALL,
-    _OLD_BLOCK,
-)
+import pytest
+
+from vllm_iluvatar.ilu_patch.general_patches import patch_pp_spec_schedule as patch
 
 
 def _request(**params):
@@ -30,18 +25,20 @@ def _scheduler(**overrides):
 
 
 def test_patch_schedule_source_replaces_block_rounding():
-    source = "def schedule(self):\n" + _OLD_BLOCK + "                    pass\n"
-    patched = patch.patch_schedule_source(source)
-    assert _OLD_BLOCK not in patched
-    assert _NEW_CALL in patched
+    source = (
+        "def schedule(self):\n" + patch._REPLAY_OLD_BLOCK + "                    pass\n"
+    )
+    patched = patch._patch_prefix_replay_source(source)
+    assert patch._REPLAY_OLD_BLOCK not in patched
+    assert patch._REPLAY_NEW_CALL in patched
     assert "ext_tokens % self.block_size" not in patched
     assert patched.endswith("                    pass\n")
-    assert patch.patch_schedule_source(patched) == patched
+    assert patch._patch_prefix_replay_source(patched) == patched
 
 
 def test_patch_schedule_source_leaves_unrelated_snippets():
     source = "def schedule(self):\n    if num_new_tokens == 0:\n        return\n"
-    assert patch.patch_schedule_source(source) == source
+    assert patch._patch_prefix_replay_source(source) == source
 
 
 def test_no_replay_window_is_unchanged():
@@ -136,6 +133,17 @@ def test_register_drives_the_schedule_rewrite():
     patch.register()
 
     source = sched_mod.Scheduler.schedule._ilu_pp_spec_schedule_source
-    assert _HELPER in source
+    assert source.count(patch._REPLAY_HELPER) == 1
     assert "ext_tokens -= ext_tokens % self.block_size" not in source
-    assert getattr(sched_mod, _HELPER) is patch.align_prefix_replay_ext_tokens
+    assert (
+        getattr(sched_mod, patch._REPLAY_HELPER) is patch.align_prefix_replay_ext_tokens
+    )
+    original = sched_mod.Scheduler.schedule
+    patch.register()
+    assert sched_mod.Scheduler.schedule is original
+
+
+@pytest.mark.parametrize("calls", [0, 2])
+def test_replay_rewrite_rejects_missing_or_duplicate_calls(calls):
+    with pytest.raises(RuntimeError, match="exactly one"):
+        patch._check_prefix_replay_source(patch._REPLAY_NEW_CALL * calls)

@@ -14,12 +14,7 @@ before any deep ``import vllm`` touches them.  They are applied via two paths:
      fires for vLLM worker processes (never for unrelated ``python`` calls).
 
 Shims (no-ops on stock CUDA torch):
-  1. ``_patch_torch`` — **WILL REMOVE** (already empty). Older CoreX drops
-     needed attribute stand-ins (``torch.accelerator``, GraphPickler.Options,
-     inductor ``alignment_asserts``, functorch autograd-cache keys). Latest
-     Torch 2.13.0+corex ships them natively; keep the empty hook only until
-     we delete the call site. Re-fill only if a CoreX drop regresses.
-  1b. ``_patch_stream_tls`` — **latest** CoreX: ``StreamContext`` calls
+  1. ``_patch_stream_tls`` — **latest** CoreX: ``StreamContext`` calls
      ``torch_iluvatar.set_stream`` and skips vLLM's ``torch.cuda.set_stream``
      TLS patch, so CUDAGraph capture can see the default stream. Lives here
      with the other Torch/CoreX shims (not a separate general_plugins file).
@@ -142,18 +137,6 @@ def _has_torch_c_op(torch_ops_c: object, name: str) -> bool:
     if not sep:
         return True
     return hasattr(getattr(torch_ops_c, base_name), overload_name)
-
-
-def _patch_torch() -> None:
-    """WILL REMOVE: old CoreX Torch attribute shims (empty on latest 2.13+corex).
-
-    Previously filled stand-ins for missing ``torch.accelerator`` /
-    GraphPickler.Options / inductor ``alignment_asserts`` / functorch
-    autograd-cache keys. Latest CoreX Torch ships them; this hook is a no-op.
-    Delete the function and its ``apply()`` call once cleanup lands. Re-fill
-    only if a future CoreX drop regresses.
-    """
-    return
 
 
 def _patch_stream_tls() -> None:
@@ -458,7 +441,6 @@ def apply() -> None:
             from vllm_iluvatar.ilu_patch.patch_fly import register
 
             register()
-        _patch_torch()
         # Real symm_mem import before stub so half-loaded ops get completed.
         _ensure_symm_mem_ops_registered()
         _stub_symmetric_memory()

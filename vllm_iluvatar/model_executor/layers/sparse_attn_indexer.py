@@ -9,7 +9,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from ixformer.cuda import cuda_arch
-from ixformer.inference.functions.models import deepseek_v41 as v41_ops
 from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
     indexer_mqa_topk_fp8,
 )
@@ -483,16 +482,16 @@ def _two_level_filter(
 _EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
 
 
-def _should_use_fused_fp8_mqa_topk(topk_tokens: int, tile_prefill_scores: bool) -> bool:
+def _should_use_fused_fp8_mqa_topk(topk_tokens: int) -> bool:
     mode = ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
     if mode in ("1", "true", "yes", "on"):
         return True
     if mode in ("0", "false", "no", "off"):
         return False
-    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512 / tiled prefill),
+    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512),
     # while routing large-topk models (e.g. GLM-5.4 topk=2048) to the faster,
     # deterministic 2-step ixformer_native path.
-    return tile_prefill_scores or topk_tokens <= 512
+    return topk_tokens <= 512
 
 
 def _fp8_mqa_supports_skip_exterior() -> bool:
@@ -545,7 +544,6 @@ def _indexer_logits_and_topk(
     initialized_decode: bool = False,
     kv_scales: torch.Tensor | None = None,
     is_prefill: bool = False,
-    tile_prefill_scores: bool = False,
     packed_queries: bool = False,
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
@@ -554,7 +552,7 @@ def _indexer_logits_and_topk(
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
     Under default ``VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK="auto"``, models with
-    ``topk_tokens <= 512`` (e.g. DeepSeek-V4.1) or tiled prefill keep the fused
+    ``topk_tokens <= 512`` (e.g. DeepSeek-V4.1) keep the fused
     ``indexer_mqa_topk_fp8`` entry when no candidate-block stage is active, while
     large-topk models (e.g. GLM-5.4 ``topk=2048``) use the faster, deterministic
     two-step ``ixformer_native`` path. Explicit ``1`` / ``0`` overrides force
@@ -563,16 +561,13 @@ def _indexer_logits_and_topk(
     shapes apply it before top-k in a separate step.
     """
     if (
-        _should_use_fused_fp8_mqa_topk(topk_tokens, tile_prefill_scores)
+        _should_use_fused_fp8_mqa_topk(topk_tokens)
         and dcp_world_size == 1
         and candidate_blocks is None
         and kv_cache.dtype == torch.uint8
         and q.dtype == torch.float8_e4m3fn
     ):
-        score = indexer_mqa_topk_fp8
-        if tile_prefill_scores:
-            score = getattr(v41_ops, "indexer_mqa_prefill_topk_fp8", score)
-        score(
+        indexer_mqa_topk_fp8(
             q,
             cu_seqlens_q,
             cu_seqlens_kv,
@@ -945,7 +940,6 @@ def ilu_sparse_attn_indexer(
                     continue
             _indexer_logits_and_topk(
                 is_prefill=True,
-                tile_prefill_scores=getattr(cache_layer, "tile_prefill_scores", False),
                 candidate_blocks=candidate_blocks,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,

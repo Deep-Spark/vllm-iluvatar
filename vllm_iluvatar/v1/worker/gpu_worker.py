@@ -34,10 +34,12 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
 )
 
 from .pp_exchange import (
-    defer_pp_send_wait,
+    PackedPPExchange,
     drain_pp_send_wait,
+    exchange_for_step,
+    int8_prefill_schema,
     schema_bytes,
-    schema_pp_exchange,
+    tensor_schema,
 )
 
 logger = init_logger(__name__)
@@ -161,7 +163,20 @@ class IluWorker(Worker):
         self._pp_send_schema = None
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
-        if not self._eager_pp_direct_input_supported() or not is_ivcore11():
+        self._pp_packed_exchange = None
+        if not self._eager_pp_direct_input_supported():
+            return
+        from vllm_iluvatar import envs as ilu_envs
+
+        # Only V4.1 emits the optional prefill_pp_scale wire payload.
+        packed = not is_ivcore11()
+        if packed and not (
+            is_ivcore30()
+            and is_ilu_dsv41_model_config(self.model_config)
+            and ilu_envs.VLLM_ILU_PP_PACKED_EXCHANGE
+            and not ilu_envs.VLLM_ILU_PP_SYNC_SENDRECV
+            and self.speculative_config is None
+        ):
             return
         if getattr(self.device, "type", None) != "cuda":
             return
@@ -184,6 +199,8 @@ class IluWorker(Worker):
         from vllm.sequence import IntermediateTensors
 
         pp = get_pp_group()
+        if packed and pp.use_cpu_custom_send_recv:
+            return
         model = runner.model
         if not hasattr(model, "register_forward_hook"):
             return
@@ -206,8 +223,13 @@ class IluWorker(Worker):
                     for t in out.tensors.values()
                 )
                 if valid and out.tensors:
-                    captured["send_schema"] = tuple(
-                        (k, tuple(t.shape[1:]), t.dtype) for k, t in out.tensors.items()
+                    captured["send_schema"] = (
+                        tensor_schema(out.tensors)
+                        if packed
+                        else tuple(
+                            (k, tuple(t.shape[1:]), t.dtype)
+                            for k, t in out.tensors.items()
+                        )
                     )
                     captured["fresh_alloc"] = all(
                         t.untyped_storage().data_ptr() not in persistent_ptrs
@@ -236,8 +258,13 @@ class IluWorker(Worker):
                     for t in inter.tensors.values()
                 )
             ):
-                recv_schema = tuple(
-                    (k, tuple(t.shape[1:]), t.dtype) for k, t in inter.tensors.items()
+                recv_schema = (
+                    tensor_schema(inter.tensors)
+                    if packed
+                    else tuple(
+                        (k, tuple(t.shape[1:]), t.dtype)
+                        for k, t in inter.tensors.items()
+                    )
                 )
                 dummy_cap = max(
                     16,
@@ -262,6 +289,12 @@ class IluWorker(Worker):
             "fresh_alloc": bool(captured.get("fresh_alloc", False)),
             "free_bytes": int(free_bytes),
         }
+        if packed:
+            local_info["int8_send_schema"] = int8_prefill_schema(
+                local_info["send_schema"],
+                pp,
+                ilu_envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS,
+            )
         gathered: list[dict] = [None] * pp.world_size  # type: ignore[list-item]
         dist.all_gather_object(gathered, local_info, group=pp.cpu_group)
 
@@ -276,6 +309,11 @@ class IluWorker(Worker):
         max_tokens = getattr(
             runner, "max_num_tokens", self.scheduler_config.max_num_batched_tokens
         )
+        if packed:
+            self._pp_packed_exchange = PackedPPExchange.negotiate(
+                self.device, pp, gathered, max_tokens
+            )
+            return
         max_hop_bytes = max(
             schema_bytes(gathered[h]["send_schema"], max_tokens)
             for h in range(pp.world_size - 1)
@@ -1008,26 +1046,7 @@ class IluWorker(Worker):
                 _execute_with_received_pp_tensors, self.model_runner, original
             )
         try:
-            send_schema = getattr(self, "_pp_send_schema", None)
-            recv_schema = getattr(self, "_pp_recv_schema", None)
-            if rows > 0 and (send_schema is not None or recv_schema is not None):
-                from vllm.distributed import get_pp_group
-
-                defer = bool(getattr(self, "_pp_defer_send_wait", False))
-                pending = defer_pp_send_wait(self) if defer else ()
-                with schema_pp_exchange(
-                    get_pp_group(),
-                    rows,
-                    self.device,
-                    send_schema=send_schema,
-                    recv_schema=recv_schema,
-                    pending=pending,
-                    retain_send=defer,
-                ):
-                    result = self._run_execute_model(scheduler_output)
-            else:
-                if getattr(self, "_pp_deferred_sends", None):
-                    drain_pp_send_wait(self)
+            with exchange_for_step(self, scheduler_output):
                 result = self._run_execute_model(scheduler_output)
             if replay is not None and result is not None:
                 replay.finish_step()
@@ -1042,6 +1061,9 @@ class IluWorker(Worker):
         if self._cq_worker_state is not None:
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None
+        if (packed := getattr(self, "_pp_packed_exchange", None)) is not None:
+            packed.drain_sends()
+            logger.info("ILU packed PP exchange stats: %s", packed.stats)
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()

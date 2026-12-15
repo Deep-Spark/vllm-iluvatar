@@ -142,3 +142,61 @@ def test_engram_sqrsum_apply_dispatch(tokens, expect_sqrsum, monkeypatch):
     assert (sqrsum is not None) is expect_sqrsum
     assert ("fallback" not in calls) is expect_sqrsum
     assert torch.all(out == (1 if expect_sqrsum else 2))
+
+
+def test_missing_p2p_symbol_preserves_tp_reduce(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_iluvatar.distributed import dsv41_p2p
+    from vllm_iluvatar.models.deepseek_v41 import model
+
+    x = torch.ones(1, 5120, dtype=torch.bfloat16)
+    layer = Mock()
+    layer.engram = None
+    layer.producer_kv_only = False
+    layer.ffn.reuse_norm_quant = False
+    layer._fuse_attn_allreduce_post = True
+    layer._can_use_mega_mhc.return_value = True
+    layer.rms_norm_eps = 1e-6
+    layer.attn.fused_wqa_wkv.weight = x
+    layer.attn.return_value = x
+    layer._hc_pre_mixes.return_value = (x, x, x, x, None, None)
+    layer._try_mega_mhc = model.IluDeepseekV41DecoderLayer._try_mega_mhc.__get__(layer)
+    layer._hc_weights.return_value = x
+    layer.hc_ffn_scale = layer.hc_ffn_base = layer.ffn_norm.weight = x
+
+    ops = SimpleNamespace(mega_mhc=Mock())
+    tp = SimpleNamespace(world_size=2, all_reduce=Mock(return_value=x + 1))
+    monkeypatch.setattr(model, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(
+        model, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={})
+    )
+    monkeypatch.setattr(model, "_get_dsv41_mhc_mod", lambda: ops)
+    monkeypatch.setattr(model, "_get_mega_mhc_workspace", lambda *args: (x, x))
+    monkeypatch.setattr(dsv41_p2p, "get_dsv41_p2p_table", lambda **kwargs: object())
+    monkeypatch.setenv("ILU_DSV41_P2P_TP2_AR_MHC", "1")
+    model.IluDeepseekV41DecoderLayer.forward(layer, x, torch.tensor([0]), None, x)
+    tp.all_reduce.assert_called_once_with(x)
+    ops.mega_mhc.assert_called_once()
+    assert ops.mega_mhc.call_args.args[0] is tp.all_reduce.return_value
+
+
+def test_mhc_wrapper_missing_native_operator(monkeypatch):
+    import builtins
+
+    from vllm_iluvatar.models.deepseek_v41 import model
+
+    import_module = builtins.__import__
+
+    def missing_op(name, *args, **kwargs):
+        if name == "dsv41_kernels.ivcore30":
+            raise AttributeError("operator p2p_tp2_ar_mega_mhc is unavailable")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(model, "_DSV41_MHC_PROBED", False)
+    monkeypatch.setattr(model, "_DSV41_MHC_MOD", None)
+    monkeypatch.setattr(model, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("ILU_DSV41_MEGA_MHC", "1")
+    monkeypatch.setattr(builtins, "__import__", missing_op)
+    assert model._get_dsv41_mhc_mod() is None

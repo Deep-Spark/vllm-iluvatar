@@ -105,6 +105,33 @@ def test_head_ownership_and_collective_selection(tp, shared, monkeypatch):
     assert embedding._lookup_rows.shape[0] == (2 if shared else 8)
 
 
+@pytest.mark.parametrize("supported", [False, True])
+def test_only_async_lookup_requests_uva_prefetch(supported, monkeypatch):
+    from unittest.mock import Mock
+
+    embedding = mod.EngramEmbedding.__new__(mod.EngramEmbedding)
+    torch.nn.Module.__init__(embedding)
+    embedding._dp_group = None
+    embedding._hash = torch.empty(4, 2, dtype=torch.int32)
+    embedding._lookup_rows = torch.zeros(4, 2, 256, dtype=torch.bfloat16)
+    embedding.local_cols = embedding.n_hash_cols = 2
+    embedding.head_start = embedding.start_idx = 0
+    embedding.end_idx = 8
+    embedding._dev_weight = embedding._dev_scale = None
+    lookup = Mock()
+    monkeypatch.setattr(mod, "_HAS_UVA_PREFETCH", supported)
+    monkeypatch.setattr(mod.ixfops, "engram_lookup_out", lookup)
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    ids = torch.tensor([[0, 1], [2, -1]], dtype=torch.int32)
+    embedding.lookup_local(ids)
+    embedding(ids)
+    assert [call.kwargs for call in lookup.call_args_list] == [
+        {"uva_prefetch": True} if supported else {},
+        {},
+    ]
+
+
 @pytest.mark.parametrize("across_dp", [False, True])
 def test_dummy_forward_without_global_config(across_dp):
     from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41Model

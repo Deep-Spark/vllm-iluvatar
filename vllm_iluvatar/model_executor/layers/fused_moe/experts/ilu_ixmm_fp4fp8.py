@@ -44,9 +44,8 @@ _SWIGLUOAI_DEFAULTS = {"alpha": 1.702, "beta": 1.0}
 # enough. The bound is the one the pre-backend MXFP4 path measured.
 _SKIP_SORT_MAX_ROWS = 256
 
-# Grouped-GEMM tiling for DeepSeek-V4.1's decode step. Mode 1 is a win only for
-# that model's shape, so the guard is the shape itself rather than a model name.
-_V41_DECODE = {"max_rows": 768, "hidden": 5120, "top_k": 6}
+# DeepSeek-V4.1 main and draft models expand different numbers of rows per token.
+_V41_DECODE = {"max_tokens": 2048, "hidden": 5120, "top_k": (3, 6)}
 # GLM-5.4 FP4xFP8 decode under EP=16 (up to 128 global reqs * 6 = 768 tokens * 8 = 6144 rows):
 # mode=1 (1-kernel F4F8GraphTile small_m) loops BMO for any m and cuts ~25-33 us/layer vs mode=0.
 _GLM54_DECODE = {"max_rows": 8192, "hidden": 6144, "top_k": 8}
@@ -96,9 +95,10 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         """Grouped-GEMM tile mode for this step, or ``None`` to auto-select."""
         from vllm_iluvatar import envs
 
-        v41_matches = rows <= _V41_DECODE["max_rows"] and (hidden, top_k) == (
-            _V41_DECODE["hidden"],
-            _V41_DECODE["top_k"],
+        v41_matches = (
+            hidden == _V41_DECODE["hidden"]
+            and top_k in _V41_DECODE["top_k"]
+            and 0 < rows <= _V41_DECODE["max_tokens"] * top_k
         )
         if envs.VLLM_ILU_V41_DECODE_MOE_MODE1 and v41_matches:
             return 1

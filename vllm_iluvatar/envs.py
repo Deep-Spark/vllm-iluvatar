@@ -564,6 +564,16 @@ if TYPE_CHECKING:
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P: bool = False
     VLLM_ILU_PP_SYNC_SENDRECV: bool = True
+    VLLM_ILU_V41_DECODE_FMHADSA_H32: bool = True
+    VLLM_ILU_V41_MEGA_GATE: bool = True
+    VLLM_ILU_V41_MEGA_MHC: bool = True
+    VLLM_ILU_V41_MEGA_MHC_FP8: bool = True
+    VLLM_ILU_V41_P2P_SPARSE_COMBINE: bool = True
+    VLLM_ILU_V41_P2P_TP2_AR_MHC: bool = True
+    VLLM_ILU_V41_SHARED_CLAMPED_SWIGLU: bool = True
+    VLLM_ILU_V41_WO_A_BF16: bool = True
+    VLLM_ILU_V4_TOKENIZER_CACHE: bool = True
+    VLLM_ILU_PP_PACKED_EXCHANGE: bool = True
 
     VLLM_ILU_MOE_RUNTIME_LAYOUT: str | None = None
     VLLM_ILU_MOE_W4A8_GEMV_PERF: bool = False
@@ -1144,6 +1154,36 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P": _bool_reader(
         "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0"
     ),
+    "VLLM_ILU_V41_DECODE_FMHADSA_H32": _bool_reader_names(
+        "VLLM_ILU_V41_DECODE_FMHADSA_H32", "ILU_DSV41_DECODE_FMHADSA_H32", default="1"
+    ),
+    "VLLM_ILU_V41_MEGA_GATE": _bool_reader_names(
+        "VLLM_ILU_V41_MEGA_GATE", "ILU_DSV41_MEGA_GATE", default="1"
+    ),
+    "VLLM_ILU_V41_MEGA_MHC": _bool_reader_names(
+        "VLLM_ILU_V41_MEGA_MHC", "ILU_DSV41_MEGA_MHC", default="1"
+    ),
+    "VLLM_ILU_V41_MEGA_MHC_FP8": _bool_reader_names(
+        "VLLM_ILU_V41_MEGA_MHC_FP8", "ILU_DSV41_MEGA_MHC_FP8", default="1"
+    ),
+    "VLLM_ILU_V41_P2P_SPARSE_COMBINE": _bool_reader_names(
+        "VLLM_ILU_V41_P2P_SPARSE_COMBINE", "ILU_DSV41_P2P_SPARSE_COMBINE", default="1"
+    ),
+    "VLLM_ILU_V41_P2P_TP2_AR_MHC": _bool_reader_names(
+        "VLLM_ILU_V41_P2P_TP2_AR_MHC", "ILU_DSV41_P2P_TP2_AR_MHC", default="1"
+    ),
+    "VLLM_ILU_V41_SHARED_CLAMPED_SWIGLU": _bool_reader_names(
+        "VLLM_ILU_V41_SHARED_CLAMPED_SWIGLU",
+        "ILU_DSV41_SHARED_CLAMPED_SWIGLU",
+        default="1",
+    ),
+    "VLLM_ILU_V41_WO_A_BF16": _bool_reader_names(
+        "VLLM_ILU_V41_WO_A_BF16", "ILU_DSV41_WO_A_BF16", default="1"
+    ),
+    "VLLM_ILU_V4_TOKENIZER_CACHE": _bool_reader_names(
+        "VLLM_ILU_V4_TOKENIZER_CACHE", "ILU_DSV4_TOKENIZER_CACHE", default="1"
+    ),
+    "VLLM_ILU_PP_PACKED_EXCHANGE": _bool_reader("VLLM_ILU_PP_PACKED_EXCHANGE", "1"),
     "VLLM_ILU_PP_SYNC_SENDRECV": _bool_reader("VLLM_ILU_PP_SYNC_SENDRECV", "1"),
     "VLLM_ILU_MXFP4_MOE_BACKEND": _str_reader(
         "VLLM_ILU_MXFP4_MOE_BACKEND", "ixmm", lower=True

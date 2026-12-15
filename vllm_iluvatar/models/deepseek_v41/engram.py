@@ -28,6 +28,7 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.utils.func_utils import supports_kw
 
 from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.engram_storage import (
@@ -44,6 +45,19 @@ _FP8_BLOCK = 32
 _DEAD_HASH = -1
 
 _PREFIX_LOOKUP_PLAN = "_ilu_prefix_engram_lookup"
+
+
+def _supports_uva_prefetch() -> bool:
+    # Editable installs can pair a new Python wrapper with an older native op.
+    op = getattr(torch.ops._ixformer_C, "engram_lookup_out", None)
+    return (
+        op is not None
+        and supports_kw(ixfops.engram_lookup_out, "uva_prefetch")
+        and any(arg.name == "uva_prefetch" for arg in op.default._schema.arguments)
+    )
+
+
+_HAS_UVA_PREFETCH = _supports_uva_prefetch()
 
 
 @dataclass(frozen=True)
@@ -349,16 +363,16 @@ class EngramEmbedding(nn.Module):
         return self._dev_weight is not None
 
     def lookup_local(self, indices):
-        """Lookup local heads without TP communication, suitable for prefetch."""
+        """Prefetch the mapped host table on the side stream without TP communication."""
         assert self._dp_group is None
         hashes = self._hash[: indices.shape[0]]
         hashes.copy_(indices)
         rows = self._lookup_rows[: indices.shape[0]]
-        self._lookup(hashes, rows)
+        self._lookup(hashes, rows, uva_prefetch=True)
         return rows
 
-    def _lookup(self, hashes, rows):
-        ixfops.engram_lookup_out(
+    def _lookup(self, hashes, rows, *, uva_prefetch=False):
+        args = (
             hashes,
             self._dev_weight,
             self._dev_scale,
@@ -368,6 +382,10 @@ class EngramEmbedding(nn.Module):
             self.head_start,
             self.local_cols,
         )
+        if uva_prefetch and _HAS_UVA_PREFETCH:
+            ixfops.engram_lookup_out(*args, uva_prefetch=True)
+        else:
+            ixfops.engram_lookup_out(*args)
 
     def gather_tp_rows(self, rows):
         from vllm.distributed import tensor_model_parallel_all_gather

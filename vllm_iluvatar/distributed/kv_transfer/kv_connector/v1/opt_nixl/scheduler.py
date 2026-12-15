@@ -305,6 +305,7 @@ class NixlConnectorScheduler:
         # remote prefill or aborted.
         self._reqs_not_processed_recv: set[ReqId] = set()
         self._reqs_not_send_to_worker: set[ReqId] = set()
+        self._pending_worker_recvs: set[ReqId] = set()
         # Requests whose blocks are owned by the connector until workers
         # report finished_sending.  This keeps a producer-only engine stepping
         # even after its local prefill request has left the scheduler.
@@ -655,6 +656,7 @@ class NixlConnectorScheduler:
                         request,
                         block_ids_send_to_remote,
                     )
+                    self._pending_worker_recvs.add(request.request_id)
                     # Replay groups are deliberately empty; a request with no
                     # destination at all would leave P nothing to write.
                     assert any(
@@ -834,6 +836,10 @@ class NixlConnectorScheduler:
         """
         if self.prefix_state is not None:
             self.prefix_state.completed(connector_output)
+        if connector_output.finished_recving:
+            self._pending_worker_recvs.difference_update(
+                connector_output.finished_recving
+            )
         finished = connector_output.finished_sending
         if not finished:
             return
@@ -938,6 +944,8 @@ class NixlConnectorScheduler:
             # request that finishes normally would otherwise stay here forever.
             fully_local = request.request_id in self._reqs_not_send_to_worker
             self._reqs_not_send_to_worker.discard(request.request_id)
+            pending_recv = request.request_id in self._pending_worker_recvs
+            self._pending_worker_recvs.discard(request.request_id)
             if (
                 request.status
                 not in (
@@ -947,9 +955,8 @@ class NixlConnectorScheduler:
                 and params.get("do_remote_prefill") is not None
             ):
                 assert not params.get("do_remote_prefill")
-                # for D, there are 2 cases.
-                if fully_local:
-                    # this req is full cache by local, when aborted, return False
+                # Release blocks immediately if recv was local-only or already completed.
+                if fully_local or not pending_recv:
                     return False, {}
                 else:
                     # wait kv cache write done from P

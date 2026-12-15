@@ -73,3 +73,26 @@ def test_prefill_cancel_releases_blocks_without_a_worker_send(submitted):
         scheduler.update_connector_output(completion)
         assert completion.finished_sending == {request.request_id}
         assert not scheduler.has_pending_push_work()
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_consumer_cancel_waits_only_for_inflight_receives(completed):
+    from types import SimpleNamespace
+
+    scheduler = object.__new__(NixlConnectorScheduler)
+    scheduler.is_consumer = True
+    scheduler.prefix_state = None
+    scheduler._reqs_not_send_to_worker = set()
+    scheduler._reqs_not_processed_recv = set()
+    scheduler._pending_worker_recvs = {"d"}
+    req = SimpleNamespace(
+        request_id="d",
+        status=RequestStatus.FINISHED_ABORTED,
+        kv_transfer_params={"do_remote_prefill": False},
+    )
+    if completed:
+        scheduler.update_connector_output(KVConnectorOutput(finished_recving={"d"}))
+    delay, _ = scheduler.request_finished_all_groups(req, ([1],))
+    assert delay is not completed
+    assert scheduler._reqs_not_processed_recv == (set() if completed else {"d"})
+    assert not scheduler._pending_worker_recvs

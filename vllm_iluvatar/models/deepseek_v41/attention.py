@@ -1653,6 +1653,38 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             # ``[tokens, n_local_heads * head_dim]`` -- keep tokens as the rows
             # instead of folding heads into them.
             return self.wo_b(self.wo_a(o.reshape(o.shape[0], -1)))
+        if (
+            is_ivcore30()
+            and ilu_envs.VLLM_ILU_V41_WO_A_BF16
+            and self.o_lora_rank == 1024
+            and o.is_cuda
+            and o.dtype == torch.bfloat16
+            and o.shape[0] > 0
+            and hasattr(self.wo_a, "weight")
+            and self.wo_a.weight.is_cuda
+            and self.wo_a.weight.dtype == torch.bfloat16
+        ):
+            m = o.shape[0]
+            g = self.n_local_groups
+            if (
+                o.numel() == m * g * 4096
+                and self.wo_a.weight.numel() == g * 1024 * 4096
+            ):
+                try:
+                    from dsv41_kernels.ivcore30 import attention_reader as dsv41_ar
+                except (ImportError, AttributeError, OSError):
+                    dsv41_ar = None
+                if dsv41_ar is not None and hasattr(dsv41_ar, "wo_a_bf16"):
+                    o_3d = o.contiguous().view(m, g, 4096)
+                    w_3d = self.wo_a.weight.contiguous().view(g, 1024, 4096)
+                    z = torch.empty(
+                        (m, g * 1024), dtype=torch.bfloat16, device=o.device
+                    )
+                    dsv41_ar.wo_a_bf16(o_3d, w_3d, z)
+                    logger.info_once(
+                        "V4.1 attention _o_proj using dsv41_kernels.ivcore30.attention_reader.wo_a_bf16"
+                    )
+                    return self.wo_b(z)
         w_view = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         z = torch.einsum(
             "bgd,grd->bgr", o.view(o.shape[0], self.n_local_groups, -1), w_view
@@ -2802,14 +2834,20 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
 
     def _use_decode_fmhadsa(self, q, window, indices, extra, out):
-        return (
+        is_h64 = q.shape[1:] == (64, 512) and 120 <= q.shape[0] <= 256
+        is_h32 = (
+            q.shape[1:] == (32, 512)
+            and 1 <= q.shape[0] <= 256
+            and hasattr(ixfops, "fmhadsa_local_topk")
+            and ilu_envs.VLLM_ILU_V41_DECODE_FMHADSA_H32
+        )
+        ok = (
             envs.VLLM_ILU_V41_DECODE_FMHADSA
             and is_ivcore30()
             and hasattr(ixfops, "fmhadsa")
             and self.compressed_kv_format is None
             and self.kv_cache_dtype == "fp8_e4m3"
-            and q.shape[1:] == (64, 512)
-            and 120 <= q.shape[0] <= 256
+            and (is_h64 or is_h32)
             and self.scale == 512**-0.5
             and out is not None
             and out.is_contiguous()
@@ -2824,6 +2862,9 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 for c in (self.swa_cache_layer.kv_cache, extra)
             )
         )
+        if ok and is_h32:
+            logger.info_once("V4.1 decode H=32 using ixformer FMHADSA")
+        return ok
 
     def _fp8_query(self, q):
         source = getattr(self, "_prefill_q_source", None)

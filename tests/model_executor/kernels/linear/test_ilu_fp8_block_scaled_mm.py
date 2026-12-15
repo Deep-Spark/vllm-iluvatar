@@ -29,7 +29,7 @@ import types
 
 import pytest
 import torch
-from conftest import requires_cuda
+from conftest import requires_corex30, requires_cuda
 from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
     Fp8BlockScaledMMLinearKernel,
 )
@@ -592,3 +592,28 @@ def test_is_supported_true_on_device(cuda_device, monkeypatch):
     ok, reason = IluFp8BlockScaledMMKernel.is_supported()
     assert ok is True
     assert reason is None
+
+
+@requires_corex30
+def test_clamped_swiglu_fp8_matches_unfused_and_rejects_block_scales(monkeypatch):
+    import ixformer.inference.functions as ops
+
+    kernel = _make_kernel(128, 128, torch.bfloat16)
+    gate_up = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(128, 256, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.ones(128, device="cuda")
+    layer = _make_layer(weight, scales)
+    layer.tp_size, layer.bias, layer.reduce_results = 1, None, False
+    limit = 1.5
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    act = (
+        torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+    ).bfloat16()
+    quant, scale = ops.fp8_per_token_dynamic_scaled(act)
+    expected = ops.fp8_per_channel_mm(quant, weight, scale, scales)
+    result = kernel.apply_clamped_swiglu(layer, gate_up, limit)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    layer.weight_scale_inv = torch.nn.Parameter(scales.view(1, -1), requires_grad=False)
+    assert kernel.apply_clamped_swiglu(layer, gate_up, limit) is None
+    monkeypatch.delattr(ops, "alloc_readsafe_scale")
+    assert kernel.apply_clamped_swiglu(layer, gate_up, limit) is None

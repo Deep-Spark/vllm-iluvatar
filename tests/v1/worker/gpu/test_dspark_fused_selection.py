@@ -362,3 +362,17 @@ def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
     owner._ilu_current_num_reqs = 1
     manager.run_fullgraph(SimpleNamespace(num_tokens=12))
     assert events == [("capture", True), ("replay", 12), ("sample", 1, (12, 4))]
+
+
+@requires_corex30
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_row_argmax_pairs_ignores_padding_and_preserves_ties(monkeypatch, dtype):
+    monkeypatch.setattr(impl, "get_tensor_model_parallel_world_size", lambda: 1)
+    logits = torch.zeros((2, 3, 131), device="cuda", dtype=dtype)[..., 1:130]
+    logits[..., -1] = 100
+    logits[..., 13:15] = 10
+    expected = logits[..., :-1].argmax(-1) + 32768
+    assert impl._get_row_argmax_pairs() is not None
+    actual = impl.vocab_parallel_argmax(logits, 32768, 1)
+    assert torch.equal(actual, expected)
+    assert torch.all(logits[..., -1] == 100)

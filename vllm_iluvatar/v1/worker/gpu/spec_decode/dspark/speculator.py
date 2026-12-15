@@ -260,12 +260,41 @@ def propose(
     )
 
 
+@functools.cache
+def _get_row_argmax_pairs():
+    import ixformer.inference.functions as ixfops
+
+    return getattr(ixfops, "row_argmax_pairs", None)
+
+
 def vocab_parallel_argmax(
     local_logits: torch.Tensor,
     vocab_start: int,
     num_vocab_padding: int,
 ) -> torch.Tensor:
     """Return full-vocabulary argmax IDs without gathering full logits."""
+    width = local_logits.shape[-1]
+    valid_cols = width - num_vocab_padding
+    leading = local_logits.shape[:-1]
+    if (
+        cuda_arch == "ivcore30"
+        and local_logits.is_cuda
+        and local_logits.ndim >= 2
+        and local_logits.dtype in (torch.bfloat16, torch.float32)
+        and local_logits.stride(-1) == 1
+        and width <= local_logits.stride(-2) <= 2**31 - 1
+        and 0 < local_logits.numel() <= 65535 * width
+        and 0 < valid_cols <= width
+        and 0 <= vocab_start <= 2**24 - valid_cols
+        and (row_pairs := _get_row_argmax_pairs()) is not None
+    ):
+        logits_2d = local_logits.reshape(-1, width)
+        pairs = row_pairs(logits_2d, vocab_start, valid_cols).view(*leading, 2)
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size == 1:
+            return pairs[..., 1].to(torch.int64)
+        return _argmax_across_shards(pairs, tp_size)
+
     if num_vocab_padding > 0:
         local_logits[..., -num_vocab_padding:] = -float("inf")
 

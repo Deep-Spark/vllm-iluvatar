@@ -289,12 +289,29 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
 
     def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
+        # Slab setup is collective. Do it before any rank-local routing decision,
+        # even when the attention fusion is the only P2P consumer.
+        if (
+            hidden_states.is_cuda
+            and is_ivcore30()
+            and get_tensor_model_parallel_world_size() == 2
+            and (
+                ilu_envs.VLLM_ILU_V41_P2P_TP2_AR_MHC
+                or (
+                    ilu_envs.VLLM_ILU_V41_P2P_SPARSE_COMBINE
+                    and envs.VLLM_ILU_V41_PACKED_FP8_DISPATCH
+                )
+            )
+        ):
+            from vllm_iluvatar.distributed.dsv41_p2p import get_dsv41_p2p_table
+
+            get_dsv41_p2p_table(allow_init=True)
         if envs.VLLM_ILU_V41_PACKED_PREFILL_DISPATCH:
             output = maybe_run_packed_prefill_experts(
                 self, hidden_states, input_ids, ctx, dist_group, sizes
             )
             if output is not None:
-                return output
+                return output, None
         return super()._agrs_routed_experts(
             hidden_states, input_ids, ctx, dist_group, sizes
         )
@@ -315,6 +332,44 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             router_logits=router_input,
             input_ids=input_ids,
         ).view(shape)
+
+
+_MEGA_MHC_WS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_DSV41_MHC_MOD = None
+_DSV41_MHC_PROBED = False
+
+
+def _get_dsv41_mhc_mod():
+    global _DSV41_MHC_MOD, _DSV41_MHC_PROBED
+    if not _DSV41_MHC_PROBED:
+        _DSV41_MHC_PROBED = True
+        if is_ivcore30() and ilu_envs.VLLM_ILU_V41_MEGA_MHC:
+            try:
+                from dsv41_kernels.ivcore30 import mhc as dsv41_mhc
+
+                if hasattr(dsv41_mhc, "make_mega_mhc_workspace") and hasattr(
+                    dsv41_mhc, "mega_mhc"
+                ):
+                    _DSV41_MHC_MOD = dsv41_mhc
+            except ImportError:
+                _DSV41_MHC_MOD = None
+            except (AttributeError, OSError) as exc:
+                # The Python wrapper may be newer than the loaded operator library.
+                logger.warning_once("V4.1 Mega mHC operator unavailable: %s", exc)
+                _DSV41_MHC_MOD = None
+    return _DSV41_MHC_MOD
+
+
+def _get_mega_mhc_workspace(dsv41_mhc, device: torch.device, t: int):
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (device.index, stream_id)
+    ws = _MEGA_MHC_WS.get(key)
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        ws = dsv41_mhc.make_mega_mhc_workspace(256, device)
+        _MEGA_MHC_WS[key] = ws
+    return ws[0][:t], ws[1][:t]
 
 
 class IluDeepseekV41DecoderLayer(nn.Module):
@@ -464,6 +519,138 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             h = norm(h)
         return post, comb, h, pre, h_fp8, h_scale
 
+    def _can_use_mega_mhc(self, x: torch.Tensor) -> bool:
+        return (
+            _get_dsv41_mhc_mod() is not None
+            and 0 < x.shape[0] <= 256
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and self.hidden_size == 5120
+            and self.hc_mult == 4
+            and self.hc_sinkhorn_iters == 20
+            and self.hc_eps == 1e-6
+        )
+
+    def _try_mega_mhc(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        name: str,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        want_fp8: bool = False,
+        p2p_table: torch.Tensor | None = None,
+    ):
+        """Run ivcore30 Mega mHC if eligible, returning outputs or None to fall through."""
+        if not self._can_use_mega_mhc(x):
+            return None
+        dsv41_mhc = _get_dsv41_mhc_mod()
+        if p2p_table is not None and not hasattr(dsv41_mhc, "p2p_tp2_ar_mega_mhc"):
+            # Caller must perform TP all-reduce before ordinary mHC.
+            return None
+        t = x.shape[0]
+        ws = _get_mega_mhc_workspace(dsv41_mhc, x.device, t)
+        if ws is None:
+            return None
+        dev = x.device
+        fn = self._hc_weights(name, hc_fn, x.dtype)
+        updated = torch.empty((t, 4, 5120), dtype=torch.bfloat16, device=dev)
+        h = torch.empty((t, 5120), dtype=torch.bfloat16, device=dev)
+        next_pre = torch.empty((t, 4), dtype=torch.float32, device=dev)
+        next_post = torch.empty((t, 4), dtype=torch.float32, device=dev)
+        next_comb = torch.empty((t, 4, 4), dtype=torch.float32, device=dev)
+        if p2p_table is not None:
+            dsv41_mhc.p2p_tp2_ar_mega_mhc(
+                x.contiguous(),
+                residual.contiguous(),
+                post_mix.float().contiguous(),
+                res_mix.float().contiguous(),
+                pre_mix.float().contiguous(),
+                fn.contiguous(),
+                hc_scale.float().contiguous(),
+                hc_base.float().contiguous(),
+                norm_weight.contiguous(),
+                updated,
+                h,
+                next_pre,
+                next_post,
+                next_comb,
+                ws[0],
+                ws[1],
+                p2p_table,
+                float(self.rms_norm_eps),
+            )
+            logger.info_once(
+                "V4.1 decode Attn Half-2 using fused dsv41_kernels.ivcore30.mhc.p2p_tp2_ar_mega_mhc"
+            )
+            return updated, h, next_pre, next_post, next_comb, None, None
+        if (
+            want_fp8
+            and ilu_envs.VLLM_ILU_V41_MEGA_MHC_FP8
+            and hasattr(dsv41_mhc, "mega_mhc_fp8")
+        ):
+            h_fp8 = torch.empty((t, 5120), dtype=torch.float8_e4m3fn, device=dev)
+            h_scale = torch.empty((t,), dtype=torch.float32, device=dev)
+            dsv41_mhc.mega_mhc_fp8(
+                x.contiguous(),
+                residual.contiguous(),
+                post_mix.contiguous(),
+                res_mix.contiguous(),
+                pre_mix.contiguous(),
+                fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                updated,
+                h,
+                next_pre,
+                next_post,
+                next_comb,
+                ws[0],
+                ws[1],
+                h_fp8,
+                h_scale,
+                float(self.rms_norm_eps),
+            )
+            logger.info_once(
+                "V4.1 decode Attn mHC using fused dsv41_kernels.ivcore30.mhc.mega_mhc_fp8"
+            )
+            return updated, h, next_pre, next_post, next_comb, h_fp8, h_scale
+        dsv41_mhc.mega_mhc(
+            x.contiguous(),
+            residual.contiguous(),
+            post_mix.contiguous(),
+            res_mix.contiguous(),
+            pre_mix.contiguous(),
+            fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            updated,
+            h,
+            next_pre,
+            next_post,
+            next_comb,
+            ws[0],
+            ws[1],
+            float(self.rms_norm_eps),
+        )
+        h_fp8, h_scale = None, None
+        if want_fp8:
+            import ixformer.inference.functions as ixf_infer
+
+            h_fp8, h_scale = ixf_infer.fp8_per_token_dynamic_scaled(h)
+        logger.info_once(
+            "V4.1 decode %s mHC using dsv41_kernels.ivcore30.mhc.mega_mhc", name
+        )
+        return updated, h, next_pre, next_post, next_comb, h_fp8, h_scale
+
     def forward(
         self,
         x: torch.Tensor,
@@ -482,46 +669,74 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         # residual it just wrote, so the pre can stream instead of reducing it
         # again. sqrsum stays None wherever that chain is broken: the first
         # layer has no post, and engram rewrites the residual after one.
-        sqrsum = None
-        if residual is None:
-            residual = x
-        else:
-            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
-
         try:
             valid_prefix = get_forward_context().additional_kwargs.get(
                 "prefix_decode_tokens"
             )
         except AssertionError:
             valid_prefix = None
-        if self.engram is not None and self.engram._rows is not None:
-            if valid_prefix is None:
-                residual, sqrsum = self.engram(
-                    residual, self.engram._hash_ids, self.engram._token_mask
-                )
-            elif valid_prefix:
-                mask = self.engram._token_mask
-                prefix_residual, _ = self.engram(
-                    residual[:valid_prefix],
-                    self.engram._hash_ids[:valid_prefix],
-                    mask[:valid_prefix] if mask is not None else None,
-                )
-                residual[:valid_prefix].copy_(prefix_residual)
-                sqrsum = None
-            else:
-                sqrsum = None
+        use_engram = self.engram is not None and self.engram._rows is not None
+        want_fp8 = self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn
 
-        attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
-            residual,
-            "attn",
-            self.hc_attn_fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
-            pre_mix,
-            sqrsum,
-            self.attn_norm,
-            want_fp8=self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn,
-        )
+        half1_fused = None
+        if (
+            residual is not None
+            and not use_engram
+            and valid_prefix is None
+            and ffn_rows is None
+            and not cache_only
+            and not getattr(self, "producer_kv_only", False)
+        ):
+            half1_fused = self._try_mega_mhc(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.attn_norm.weight,
+                want_fp8=want_fp8,
+            )
+
+        if half1_fused is not None:
+            residual, h, attn_pre, attn_post, attn_comb, h_fp8, h_scale = half1_fused
+        else:
+            sqrsum = None
+            if residual is None:
+                residual = x
+            else:
+                residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
+            if use_engram:
+                if valid_prefix is None:
+                    residual, sqrsum = self.engram(
+                        residual, self.engram._hash_ids, self.engram._token_mask
+                    )
+                elif valid_prefix:
+                    mask = self.engram._token_mask
+                    prefix_residual, _ = self.engram(
+                        residual[:valid_prefix],
+                        self.engram._hash_ids[:valid_prefix],
+                        mask[:valid_prefix] if mask is not None else None,
+                    )
+                    residual[:valid_prefix].copy_(prefix_residual)
+                    sqrsum = None
+                else:
+                    sqrsum = None
+
+            attn_post, attn_comb, h, attn_pre, h_fp8, h_scale = self._hc_pre_mixes(
+                residual,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                pre_mix,
+                sqrsum,
+                self.attn_norm,
+                want_fp8=want_fp8,
+            )
         if cache_only or getattr(self, "producer_kv_only", False):
             # Only a discarded producer token consumes this placeholder. Keep
             # the delayed-post contract so PP/sampling/connector completion is
@@ -563,6 +778,75 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     self.attn(positions[:valid_prefix], h[:valid_prefix], None)
                 )
             h[valid_prefix:].zero_()
+        if (
+            valid_prefix is None
+            and ffn_rows is None
+            and not getattr(self.ffn, "reuse_norm_quant", False)
+            and self._can_use_mega_mhc(h)
+        ):
+            p2p_tbl = None
+            if (
+                self._fuse_attn_allreduce_post
+                and ilu_envs.VLLM_ILU_V41_P2P_TP2_AR_MHC
+                and get_tp_group().world_size == 2
+            ):
+                from vllm_iluvatar.distributed.dsv41_p2p import get_dsv41_p2p_table
+
+                p2p_tbl = get_dsv41_p2p_table(allow_init=False)
+            if p2p_tbl is not None:
+                half2_fused = self._try_mega_mhc(
+                    h,
+                    residual,
+                    attn_post,
+                    attn_comb,
+                    attn_pre,
+                    "ffn",
+                    self.hc_ffn_fn,
+                    self.hc_ffn_scale,
+                    self.hc_ffn_base,
+                    self.ffn_norm.weight,
+                    p2p_table=p2p_tbl,
+                )
+                if half2_fused is not None:
+                    residual, h_ffn, ffn_pre, ffn_post, ffn_comb, _, _ = half2_fused
+                    return (
+                        self.ffn(h_ffn, input_ids),
+                        residual,
+                        ffn_post,
+                        ffn_comb,
+                        ffn_pre,
+                    )
+            if (
+                _get_mega_mhc_workspace(_get_dsv41_mhc_mod(), h.device, h.shape[0])
+                is not None
+            ):
+                h_reduced = (
+                    get_tp_group().all_reduce(h)
+                    if self._fuse_attn_allreduce_post
+                    else h
+                )
+                half2_fused = self._try_mega_mhc(
+                    h_reduced,
+                    residual,
+                    attn_post,
+                    attn_comb,
+                    attn_pre,
+                    "ffn",
+                    self.hc_ffn_fn,
+                    self.hc_ffn_scale,
+                    self.hc_ffn_base,
+                    self.ffn_norm.weight,
+                )
+                if half2_fused is not None:
+                    residual, h_ffn, ffn_pre, ffn_post, ffn_comb, _, _ = half2_fused
+                    return (
+                        self.ffn(h_ffn, input_ids),
+                        residual,
+                        ffn_post,
+                        ffn_comb,
+                        ffn_pre,
+                    )
+
         if (
             self._fuse_ffn_post_pre
             and valid_prefix is None

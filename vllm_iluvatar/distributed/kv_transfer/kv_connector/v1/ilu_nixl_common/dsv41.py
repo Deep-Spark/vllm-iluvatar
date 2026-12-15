@@ -462,7 +462,7 @@ def prefix_replay_alignment_for_specs(
     if all(
         isinstance(s, SlidingWindowMLASpec)
         and s.prefix_replay_tokens == 128
-        and s.block_size == 64
+        and s.block_size in (64, 128)
         for s in replay_specs
     ) and all(
         isinstance(

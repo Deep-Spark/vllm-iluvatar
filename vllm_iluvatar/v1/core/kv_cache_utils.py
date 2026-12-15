@@ -17,40 +17,10 @@ Target   : vllm.v1.core.kv_cache_utils.get_kv_cache_config_from_groups
 Baseline : v0.31.0 (db9527a468)
 Why      : Iluvatar attention quantization Int8 support -- for allocating
            KV cache scales and adjusting the num gpu blocks.
-How      : B2 "shared backing buffer": the K-scale storage shares the SAME
-           int8 backing allocation as the KV cache. Scale is PER-LAYER --
-           each layer in a packed ``KVCacheTensor`` owns its K-scale page
-           (and static V-scale, if any), matching v0.31.0 (db9527a468)'s ``layers`` packing
-           where every layer has its own KV page. (Earlier ``shared_by``
-           meant true byte-sharing, so one scale per tensor sufficed; the
-           ``layers`` packing packs same-spec layers each-own-page, so scale must be
-           ``* len(layer_names)``.)
-
-           * Block-outermost layouts (BLHNC / BLNHC, the mixed-page-size and
-             P2P-transfer case): scale is CO-LOCATED inside every block, right
-             after that spec-region's KV pages -- block_stride =
-             kv_bytes_per_block + scale_per_block_total. Within a block the
-             layout is ``[KV region (L pages) | scale region (L scale pages)]``;
-             layer ``l``'s scale sits at ``scale_offset + l * scale_page``.
-             Transferring block b carries its KV and its scale together.
-             allocate_kv_cache_scale carves a strided float32
-             ``[num_blocks, scale_page/4]`` view per layer out of the per-block
-             padding.
-           * Layer-outermost layouts (LBNHC, uniform page sizes): scale is
-             appended as a contiguous tail after the KV region instead, and
-             block_stride stays KV-only. allocate_kv_cache_scale carves
-             contiguous float32 views per layer from the tail.
-
-           In both cases the fixed-size region (e.g. KVINT8 static V scale) is
-           appended once after the per-block / KV region, since it does not
-           scale with num_blocks; it is carved PER-LAYER too.
-
-           _pool_bytes_per_block is overridden to return
-           kv_bytes_per_block + scale_per_block_total so the community
-           shrink loop in get_kv_cache_configs re-plans each worker with a
-           scale-aware budget. This keeps the override pure
-           (num_blocks = available // _pool_bytes_per_block), so all ranks
-           still converge to the same num_blocks after the single re-plan.
+How      : Account for per-layer KV, V and scale storage in both the initial
+           plan and the shrink loop. MLA INT8 places scales in a contiguous
+           tail after all KV pages. Flash KINT8 and KVINT8 use separate
+           buffers for V and scales. Neither layout changes the KV strides.
 
            get_kv_cache_configs keeps the community planner and shrink loop;
            an outer FP8 wrapper supplies registration-order metadata and
@@ -201,10 +171,7 @@ def _ilu_v2_scale_per_block_total(
 ) -> int:
     """Per-block scale bytes that live in the V2 backing buffer.
 
-    KINT8 (flash) scale is allocated as a SEPARATE dense buffer per layer (see
-    allocate_kv_cache_scale), so it is excluded from the V2 buffer size /
-    scale_tail; only KVINT8 / MLA-INT8 scale (carved out of the shared buffer)
-    counts here.
+    Exclude Flash KINT8 and KVINT8 scales allocated outside the KV buffer.
     """
     total = 0
     for group in kv_cache_groups:
@@ -237,22 +204,7 @@ def get_kv_cache_config_from_groups(
     kv_cache_groups: list[KVCacheGroupSpec],
     available_memory: int,
 ) -> KVCacheConfig:
-    """ILU override: plan KV cache + K-scale sharing one backing buffer.
-
-    Scale and fixed are PER-LAYER (each layer in a packed tensor owns its
-    K-scale page / static V-scale), so a spec-region's contribution is
-    ``scale_page * len(layer_names)`` per block.
-
-    Block-outermost: scale is co-located inside every block (after each
-    spec-region's KV pages), so block_stride includes the scale pages and
-    transferring a block carries its scale. Within a block the region is
-    ``[KV region (L pages) | scale region (L scale pages)]``; ``scale_offset``
-    is the byte offset of the scale region's start in block 0, and per-layer
-    offsets within it (``+ l * scale_page``) are resolved by
-    ``allocate_kv_cache_scale``. Layer-outermost: scale is appended as a
-    contiguous tail (block_stride stays KV-only). The fixed-size region is
-    always appended once after the per-block / KV region.
-    """
+    """Plan INT8 KV storage and account for separately allocated buffers."""
     if len(kv_cache_groups) == 0:
         return origin_get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, available_memory
@@ -272,18 +224,8 @@ def get_kv_cache_config_from_groups(
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
 
-    # Scale (K-scale, and static V-scale for KVINT8) lives in a TAIL appended
-    # after the KV region -- NOT co-located inside every block. The ILU int8
-    # read kernels (vllm_paged_attention_mla_int8 / vllm_paged_attention_int8
-    # / cuInferPageAttentionV7) require kv_cache_scale.is_contiguous(); a
-    # co-located (block-outermost) scale would be a strided as_strided view
-    # whose block_stride is generally != 4*block_size, failing that check.
-    # Tail placement carves scale as a contiguous slice, which always passes.
-    # block_stride stays KV-only (page_size), matching community, so
-    # compute_layout_strides derives block_stride = page_size (per-layer) and
-    # layer_stride = num_blocks * page. KINT8/KVINT8 flash stores K alone in
-    # the V2 buffer (V + scale are separate dense buffers), so its block_stride
-    # is also K-only -- handled per-tensor below.
+    # MLA kernels require contiguous scale views. Reserve a tail outside
+    # the KV pages. Flash scales are budgeted but allocated separately.
     v2_scale_per_block_total = _ilu_v2_scale_per_block_total(kv_cache_groups)
     scale_tail = v2_scale_per_block_total * num_blocks
     size = kv_bytes_per_block * num_blocks + scale_tail
@@ -293,18 +235,11 @@ def get_kv_cache_config_from_groups(
         byte_offset = 0
         for spec, layer_names in _layers_by_spec(group).items():
             num_layers = len(layer_names)
-            is_flash_int8 = isinstance(
-                spec, (FullAttentionSpec, SlidingWindowSpec)
-            ) and envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE in ("KINT8", "KVINT8")
-            # block_stride is always KV-only (None -> page_size): scale lives in
-            # the tail, not inside every block. KINT8/KVINT8 flash is also K-only.
-            blk_stride = None
             layer_stride, block_stride, _, _, _ = compute_layout_strides(
                 spec,
                 num_blocks,
                 num_layers,
                 layout,
-                fixed_strides=(None, blk_stride, None, None, None),
             )
             offset = (
                 byte_offset
@@ -312,12 +247,6 @@ def get_kv_cache_config_from_groups(
                 // spec.page_size_bytes
             )
             scale_page = _scale_bytes_for_spec(spec)
-            # KINT8 (flash) stores K alone in the V2 buffer (dense,
-            # C = head_size); V is a separate dense bf16 buffer allocated
-            # per layer by allocate_kv_cache_scale. Flag the tensor so the
-            # allocator knows to allocate fresh V + K-scale instead of carving
-            # scale out of the shared backing buffer, and carry v_head_size for
-            # sizing the V buffer.
             is_flash_int8 = isinstance(
                 spec, (FullAttentionSpec, SlidingWindowSpec)
             ) and envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE in ("KINT8", "KVINT8")
@@ -328,23 +257,11 @@ def get_kv_cache_config_from_groups(
                 block_stride=block_stride,
                 offset=offset,
             )
-            # ILU-added fields (injected by patch_kv_cache_interface.py).
-            # Scale and fixed are PER-LAYER: each layer in the packed tensor
-            # owns its K-scale page (and static V-scale, if any).
             tensor.is_flash_int8 = is_flash_int8
             tensor.v_head_size = spec.head_size_v if is_flash_int8 else 0
-            if is_flash_int8:
-                # K + scale are allocated as separate dense buffers per layer
-                # (see allocate_kv_cache_scale); they do NOT live in the V2
-                # backing buffer, so the V2 size / carve logic must ignore them.
-                tensor.scale_size = 0
-            else:
-                tensor.scale_size = scale_page * num_layers * num_blocks
-            # Scale lives in the tail (not co-located inside blocks); flash int8
-            # also has no in-buffer scale (V + scale are separate buffers). Mark
-            # scale_offset = -1 (no in-block carve) for all tensors; the per-tensor
-            # tail offset is resolved later by allocate_kv_cache_scale.
-            tensor.scale_offset = -1
+            tensor.scale_size = (
+                0 if is_flash_int8 else scale_page * num_layers * num_blocks
+            )
             byte_offset += num_layers * spec.page_size_bytes
             kv_cache_tensors.append(tensor)
 

@@ -171,38 +171,15 @@ def allocate_kv_cache_scale(
     kernel_block_sizes: list[int] | None = None,
     vllm_config: VllmConfig | None = None,
 ) -> dict[str, list[torch.Tensor | None]]:
-    """Allocate per-layer K-scale (and V for KINT8) buffers.
+    """Allocate scale buffers using the planner's per-layer ordering.
 
-    Two modes, selected per packed ``KVCacheTensor``:
+    Flash KINT8 and KVINT8 keep K in the KV buffer and allocate V and
+    per-token K scales separately. Each entry holds [k_scale, v, v_scale].
+    Only KVINT8 uses a calibrated static V scale.
 
-    * KINT8 (flash): the V2 backing buffer holds K ONLY (dense
-      ``[B, H, N, head_size]`` int8, ``state_content_size_bytes = head_size``),
-      so K is already dense/contiguous and matches the ILU KINT8 kernels'
-      fixed-dense stride assumption. V is NOT interleaved into C (that
-      interleaving made the K view non-contiguous with token stride =
-      head_size + 2*head_size_v, mismatching the kernels and producing
-      garbage decode). Instead allocate a FRESH dense bf16 V buffer
-      ``[num_blocks, H, block_size, head_size_v]`` and a FRESH dense float32
-      K-scale buffer ``[num_blocks, H, block_size]`` PER LAYER. Returns
-      ``{layer_name -> [k_scale_buffer, v_buffer]}`` (slot 0 = K-scale,
-      slot 1 = V); ``_forward_k_int8`` reads them as ``key_scale_cache`` /
-      ``value_cache``. Nothing is carved from the shared backing buffer.
-
-    * KVINT8 / MLA-INT8: carve per-layer K-scale views out of the SHARED KV
-      backing buffer (B2), two placement modes matching
-      ``get_kv_cache_config_from_groups``:
-        - Block-outermost (co-located): every block carries the spec-region's
-          scale pages right after its KV pages (``block_stride`` includes
-          scale); layer ``l``'s scale in block ``b`` sits at
-          ``scale_offset + b * block_stride + l * scale_page`` (strided
-          float32 ``[num_blocks, H, block_size]``).
-        - Layer-outermost (tail): scale pages appended as a contiguous tail;
-          each layer's scale is a contiguous float32
-          ``[num_blocks, H, block_size]`` slice of the tail.
-      The fixed-size region (KVINT8 static V scale) is appended once after
-      the per-block / KV region and carved PER-LAYER as a contiguous int8
-      slice. Returns ``{layer_name -> [scale_view, fixed_view]}`` (slot 0 =
-      K-scale, slot 1 = fixed V-scale).
+    MLA INT8 uses contiguous float32 views into the shared buffer tail.
+    Each tensor's scale_size covers all of its layers. Their offsets follow
+    from the total tail size and the order of tensors and layers.
     """
     kv_scale_caches: dict[str, list[torch.Tensor | None]] = {}
 

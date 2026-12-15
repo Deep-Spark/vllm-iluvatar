@@ -17,9 +17,8 @@ with the vLLM 0.31.0 community mechanism:
 * ``AttentionSpec.num_heads`` -- overridden to reject ``num_head_slots``
   (incompatible with the ILU int8 layout).
 * ``get_kv_cache_config_from_groups`` -- replans ``num_blocks`` against a
-  scale-aware budget and co-locates/appends the per-tensor K-scale pages in
-  the SAME community backing allocation; attaches ``scale_size`` /
-  ``scale_offset`` to each ``KVCacheTensor``.
+  scale-aware budget. Each KVCacheTensor records the number of bytes
+  reserved for its scales in the backing buffer tail via scale_size.
 
 Target   : vllm.v1.kv_cache_interface.AttentionSpec.state_content_size_bytes
            vllm.v1.kv_cache_interface.AttentionSpec.num_heads
@@ -115,16 +114,8 @@ def _apply() -> None:
         setattr(cls, name, field(default=default))
         dataclass(cls)
 
-    # add scale_size and scale_offset to KVCacheTensor; those
-    # properties will be used by:
-    #  get_kv_cache_config_from_groups from vllm_iluvatar.v1.core.kv_cache_utils
-    #  allocate_kv_cache_scale from vllm_iluvatar.v1.worker.gpu.model_runner
-    # scale_offset >= 0  -> block-outermost: scale is co-located inside each
-    #                       block at this byte offset.
-    # scale_offset == -1 -> layer-outermost: scale lives in a contiguous tail
-    #                       (offset resolved by allocate_kv_cache_scale).
+    # Preserve scale_size across dataclass copies of the cache plan.
     _ensure_dataclass_field(KVCacheTensor, "scale_size", int, 0)
-    _ensure_dataclass_field(KVCacheTensor, "scale_offset", int, -1)
     old_init = KVCacheTensor.__init__
     if getattr(old_init, "_register", False):
         return
@@ -134,12 +125,10 @@ def _apply() -> None:
         self,
         *args,
         scale_size: int = 0,
-        scale_offset: int = -1,
         **kwargs,
     ):
         old_init(self, *args, **kwargs)
         self.scale_size = scale_size
-        self.scale_offset = scale_offset
 
     __init__._register = True
     KVCacheTensor.__init__ = __init__

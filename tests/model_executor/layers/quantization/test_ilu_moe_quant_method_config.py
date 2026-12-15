@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise quant_method through the public Config entry, including fallbacks."""
 
+import importlib
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -86,6 +87,11 @@ def fallback_factory(monkeypatch, config_cls, source):
     elif config_cls is IluFp8Config and source == "block-FP8":
         target = "vllm_iluvatar.model_executor.layers.quantization.configs.fp8.IluFp8MoEMethod"
     else:
+        # Ensure subclasses of Fp8MoEMethod are imported before monkeypatching
+        # the base class; otherwise lazy import inside IluFp8Config binds a Mock.
+        importlib.import_module(
+            "vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe"
+        )
         target = "vllm.model_executor.layers.quantization.fp8.Fp8MoEMethod"
     factory = Mock(return_value=object())
     monkeypatch.setattr(target, factory)

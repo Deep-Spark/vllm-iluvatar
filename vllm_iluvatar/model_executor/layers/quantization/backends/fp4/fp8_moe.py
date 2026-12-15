@@ -172,6 +172,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
     """
 
     compute_source = "block-FP8"
+    quant_method = "legacy"
 
     def __init__(self, quant_config, layer, ilu_params=None):
         if not isinstance(quant_config, Fp8Config):

@@ -93,13 +93,9 @@ def test_nonuniform_pp_geometry_is_attached_to_every_worker(
         configs[0].kv_cache_groups = [SimpleNamespace(layer_names=[])]
         configs[0].hisparse_host_num_blocks = None
         configs[0].prefix_cacheable_group_ids = ()
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
 
-    result = kv_impl._ilu_get_kv_cache_configs(
+    result = plan(
         _config(),
         [{}, {}],
         [1, 1],
@@ -121,17 +117,13 @@ def test_dsv41_pp8_partition_is_accepted(monkeypatch, tp_size, partition) -> Non
     per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
     geometry = tuple(value for value in per_stage for _ in range(tp_size))
     configs = [_kv_config(10, value * 10) for value in geometry]
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         partition,
     )
 
-    result = kv_impl._ilu_get_kv_cache_configs(
+    result = plan(
         _config(pp_size=8, tp_size=tp_size, world_size=8 * tp_size),
         [{}] * (8 * tp_size),
         [1] * (8 * tp_size),
@@ -154,17 +146,13 @@ def test_dsv41_pp8_accepts_the_1m_partition(monkeypatch) -> None:
     per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
     geometry = tuple(value for value in per_stage for _ in range(2))
     configs = [_kv_config(10, value * 10) for value in geometry]
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "3,3,3,3,3,2,2,21",
     )
 
-    result = kv_impl._ilu_get_kv_cache_configs(
+    result = plan(
         _config(pp_size=8, tp_size=2, world_size=16),
         [{}] * 16,
         [1] * 16,
@@ -198,11 +186,7 @@ def test_baseline_partition_keeps_geometry_validation(monkeypatch, tp_size) -> N
 
 def test_dsv41_pp8_rejects_wrong_partition(monkeypatch) -> None:
     configs = [_kv_config(10, 1000) for _ in range(16)]
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "5,5,5,5,5,5,5,5",
@@ -212,7 +196,7 @@ def test_dsv41_pp8_rejects_wrong_partition(monkeypatch) -> None:
         ValueError,
         match="expected the reviewed 3,3,3,3,2,3,2,21 or 3,3,3,3,3,2,2,21",
     ):
-        kv_impl._ilu_get_kv_cache_configs(
+        plan(
             _config(pp_size=8, tp_size=2, world_size=16),
             [{}] * 16,
             [1] * 16,
@@ -222,18 +206,14 @@ def test_dsv41_pp8_rejects_wrong_partition(monkeypatch) -> None:
 def test_dsv41_rejects_tp_peer_geometry_mismatch(monkeypatch) -> None:
     configs = [_kv_config(10, 1000) for _ in range(16)]
     configs[5] = _kv_config(10, 2000)
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "3,3,3,3,2,3,2,21",
     )
 
     with pytest.raises(ValueError, match="TP ranks within one PP stage"):
-        kv_impl._ilu_get_kv_cache_configs(
+        plan(
             _config(pp_size=8, tp_size=2, world_size=16),
             [{}] * 16,
             [1] * 16,
@@ -626,17 +606,13 @@ def test_cpu_offloading_spec_type_is_available() -> None:
 def test_dsv41_pp8_tp1_partition_is_accepted(monkeypatch) -> None:
     per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
     configs = [_kv_config(10, value * 10) for value in per_stage]
-    monkeypatch.setattr(
-        kv_impl,
-        "_ORIGINAL_GET_CONFIGS",
-        lambda *_args: configs,
-    )
+    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "3,3,3,3,2,3,2,21",
     )
 
-    result = kv_impl._ilu_get_kv_cache_configs(
+    result = plan(
         _config(pp_size=8, tp_size=1, world_size=8),
         [{}] * 8,
         [1] * 8,
@@ -691,16 +667,23 @@ from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 from vllm_iluvatar.ilu_patch.general_patches import patch_pp_cpu_offloading as patch
 from vllm_iluvatar.v1.kv_offload.cpu import gpu_worker as impl
 
+from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils as planner
+from vllm_iluvatar import envs
+envs.apply()
 alias = ModuleType('vllm._ilu_offload_alias_test')
 alias.get_kv_cache_configs = kv_cache_utils.get_kv_cache_configs
 sys.modules[alias.__name__] = alias
+planner.register()
+installed = kv_cache_utils.get_kv_cache_configs
+planner.register()
+assert kv_cache_utils.get_kv_cache_configs is installed
 patch._apply()
 original = impl._ORIGINAL_WORKER_INIT
 patch._apply()
 assert impl._ORIGINAL_WORKER_INIT is original
 assert CPUOffloadingWorker.__init__ is impl._ilu_cpu_offloading_worker_init
 assert CPUOffloadingWorker.__init__.__module__ == impl.__name__
-assert alias.get_kv_cache_configs is kv_cache_utils.get_kv_cache_configs
+assert alias.get_kv_cache_configs is kv_cache_utils.get_kv_cache_configs is installed
 patch.attest_required_bindings()
 """
     env = os.environ.copy()

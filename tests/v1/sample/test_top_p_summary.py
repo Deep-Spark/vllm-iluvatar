@@ -163,13 +163,14 @@ def test_ordinary_summary_all_masked_row_updates_only_valid_ids(
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_gpu_top_p_summary
+    from vllm_iluvatar.ilu_patch.general_patches import patch_gpu_top_p
 
     # Exercise the registered sampler entry point and restore the patches on exit.
     monkeypatch.setattr(Sampler, "__init__", Sampler.__init__)
     monkeypatch.setattr(Sampler, "sample", Sampler.sample)
     monkeypatch.setattr(RejectionSampler, "_verify", RejectionSampler._verify)
-    patch_gpu_top_p_summary._apply()
+    monkeypatch.setattr(Sampler, "apply_sampling_params", Sampler.apply_sampling_params)
+    patch_gpu_top_p._apply()
     monkeypatch.setattr(
         top_p_summary,
         "get_tp_group",
@@ -248,3 +249,41 @@ def test_ordinary_summary_all_masked_row_updates_only_valid_ids(
     expected = torch.zeros_like(bins)
     expected[0, 11] = expected[1, 0] = 1
     torch.testing.assert_close(bins, expected)
+
+
+@pytest.mark.parametrize("processor", ["bias", "penalty", "bad_words", "budget"])
+def test_top_p_gates_check_only_selected_rows(monkeypatch, processor):
+    from vllm_iluvatar.v1.sample.ops import bf16_top_p
+
+    monkeypatch.setattr(
+        bf16_top_p,
+        "envs",
+        NS(VLLM_ILU_TOP_P_BF16_HIST=False, VLLM_ILU_TOP_P_BF16_SORT=True),
+    )
+    s = sampler()
+    s.needs_logits_processing = np.ones(3, dtype=bool)
+    x = logits()
+    x.shape = (24, 154880)
+    x.numel = lambda: 24 * 154880
+    ids = np.tile([1, 2], 12)
+    bias, penalties, bad = s.logits_processors
+    s.thinking_budget_state = NS(
+        enabled=True, use_thinking_budget=np.zeros(3, dtype=bool)
+    )
+    active = {
+        "bias": bias.use_logit_bias,
+        "penalty": penalties.use_penalty,
+        "bad_words": bad.num_bad_words.np,
+        "budget": s.thinking_budget_state.use_thinking_budget,
+    }[processor]
+    active[0] = True
+    assert eligible(s, x, ids)
+    assert bf16_top_p.eligible(s, x, ids, False)
+    assert not bf16_top_p.eligible(s, x, ids, True)
+    s.sampling_states.seeds_set[1] = True
+    assert not eligible(s, x, ids)
+    assert bf16_top_p.eligible(s, x, ids, False)
+    s.sampling_states.seeds_set[1] = False
+    active[1] = True
+    assert not eligible(s, x, ids)
+    assert not bf16_top_p.eligible(s, x, ids, False)

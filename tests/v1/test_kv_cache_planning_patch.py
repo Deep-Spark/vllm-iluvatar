@@ -331,3 +331,28 @@ def test_planning_activates_for_multiconnector_ilu_child():
     planned = patched(config, groups, 64 * 1024**2, specs)
     assert planned.wire_kv_cache_config is not None
     assert planned.num_blocks > 0
+
+
+@pytest.mark.parametrize("owned", [[], ["left"], ["left", "right"]])
+def test_pp_projected_groups_allocate_local_layers_and_keep_global_specs(owned):
+    config = _config(connector="OtherConnector")
+    specs, _ = _single_uniform_group()
+    layer_spec = next(iter(specs.values()))
+    uniform = UniformTypeKVCacheSpecs(
+        block_size=layer_spec.block_size,
+        kv_cache_specs={"left": layer_spec, "right": layer_spec},
+    )
+    groups = [KVCacheGroupSpec(owned, uniform)]
+    seen = []
+
+    def allocate(cfg, projected, memory):
+        seen.append(list(projected[0].kv_cache_spec.kv_cache_specs))
+        return KVCacheConfig(
+            num_blocks=1, kv_cache_groups=projected, kv_cache_tensors=[]
+        )
+
+    planner = ilu_planning.make_get_kv_cache_config_from_groups(allocate)
+    result = planner(config, groups, 4096)
+    assert seen == [owned]
+    assert result.kv_cache_groups is groups
+    assert list(groups[0].kv_cache_spec.kv_cache_specs) == ["left", "right"]

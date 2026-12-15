@@ -8,10 +8,9 @@ Why      : hybrid EP selects the LL decode backend from
            that bit; the V2 runner never calls it. 0.31 already all-reduces
            token counts inside ``sync_cudagraph_and_dp_padding`` and passes a
            per-rank ``uniform_decode`` flag, but does not store the agreed bit.
-How      : wrap the community sync and all-reduce ``uniform_decode`` on the
-           same CPU group, then ``set_last_all_ranks_decode_only``. CUDA graph
-           capture does not go through that sync, so ``cudagraph_utils`` publishes the
-           bit for each descriptor (``uniform_token_count == decode_query_len``).
+How      : sync publishes the rank vote. Dispatch publishes the final result
+           using the returned agreement, including single-rank and reused-sync
+           paths that bypass sync. Capture is handled by cudagraph_utils.
 Scope    : V2 DP+EP MoE forward and CUDA graph capture.
 Remove   : when community DP sync writes this bit into forward metadata.
 """
@@ -133,13 +132,7 @@ def dispatch_cg_and_sync_dp(
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     if _ORIGINAL_DISPATCH is None:
         raise RuntimeError("dispatch_cg_and_sync_dp patch is not installed")
-    if dp_sync is not None and dp_size > 1:
-        set_last_all_ranks_decode_only(
-            dp_sync.uniform_token_count is not None
-            and uniform_token_count is not None
-            and dp_sync.uniform_token_count == uniform_token_count
-        )
-    return _ORIGINAL_DISPATCH(
+    batch_desc, synced = _ORIGINAL_DISPATCH(
         cudagraph_manager,
         num_reqs,
         num_tokens,
@@ -154,3 +147,15 @@ def dispatch_cg_and_sync_dp(
         uniform_decode=uniform_decode,
         dp_sync=dp_sync,
     )
+    # Use the returned agreement: a drafter can reuse the target's sync
+    # without running another collective. No work returns no sync for DP > 1.
+    if dp_size == 1:
+        decode_only = bool(uniform_decode)
+    else:
+        decode_only = bool(
+            uniform_decode
+            and synced is not None
+            and synced.uniform_token_count == uniform_token_count
+        )
+    set_last_all_ranks_decode_only(decode_only)
+    return batch_desc, synced

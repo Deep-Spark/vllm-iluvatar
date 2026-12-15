@@ -9,10 +9,9 @@ from ixformer.inference.backend_registry import current_cuda_arch
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
-from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+
+from vllm_iluvatar.v1.sample.ops.top_p_common import can_skip_logits_processors
 
 logger = init_logger("vllm.iluvatar.top_p_summary")
 
@@ -33,19 +32,7 @@ def eligible(sampler, logits, idx_mapping_np, *, return_logprobs=False):
         or (return_logprobs and sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES)
     ):
         return False
-    # Exact types preserve custom processor/subclass semantics.
-    processors = sampler.logits_processors
-    if [type(p) for p in processors] != [LogitBiasState, PenaltiesState, BadWordsState]:
-        return False
-    bias, penalties, bad_words = processors
-    if (
-        np.any(bias.use_logit_bias[idx_mapping_np])
-        or np.any(penalties.use_penalty[idx_mapping_np])
-        or np.any(bad_words.num_bad_words.np[idx_mapping_np])
-    ):
-        return False
-    budget = sampler.thinking_budget_state
-    if budget.enabled and np.any(budget.use_thinking_budget[idx_mapping_np]):
+    if not can_skip_logits_processors(sampler, idx_mapping_np):
         return False
     s = sampler.sampling_states
     # Keep explicitly seeded rows on the upstream RNG path across batches.

@@ -5,6 +5,9 @@ Corresponds to: vllm/v1/core/kv_cache_utils.py
 
 Target   : _pool_bytes_per_block, get_kv_cache_config_from_groups,
            get_kv_cache_configs, generate_scheduler_kv_cache_config
+Baseline : v0.31.0 (341bf7d4d1)
+How      : bind one planner for split-indexer budgets, wire and PP geometry.
+Remove   : retire each adapter when upstream supports its layout.
 Why      : preserve the v0.31 Ilu INT8 shared-buffer planner while reserving
            and describing a producer-only packed FP8 transfer cache.
 Scope    : quantized planning is gated by the attention quantization
@@ -18,6 +21,9 @@ import inspect
 from collections.abc import Callable
 
 from vllm_iluvatar.ilu_patch import general_patch as p
+
+# The offload startup check verifies this exact binding, including EngineCore.
+_installed_planner: Callable[..., object] | None = None
 
 _EXPECTED_PARAMETERS = {
     "get_kv_cache_config_from_groups": (
@@ -54,6 +60,8 @@ def _check_parameters(name: str, function: Callable[..., object]) -> None:
 
 
 def _apply() -> None:
+    global _installed_planner
+
     import vllm.envs as envs
     import vllm.v1.core.kv_cache_utils as community
 
@@ -90,6 +98,7 @@ def _apply() -> None:
     }
     for name, replacement in replacements.items():
         p.rebind_module_func(community, name, replacement)
+    _installed_planner = replacements["get_kv_cache_configs"]
     project_fn = getattr(community, "_project_kv_cache_groups_to_worker", None)
     wrap_project = getattr(impl, "make_project_kv_cache_groups_to_worker", None)
     if project_fn is not None and wrap_project is not None:

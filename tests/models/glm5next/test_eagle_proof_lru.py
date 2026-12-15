@@ -9,7 +9,7 @@ import pytest
 # Loading the pure admission functions directly also runs these cases on CPU
 # hosts where importing vllm_iluvatar.ilu_patch would initialize the GPU stack.
 SOURCE = Path(__file__).resolve().parents[3] / (
-    "vllm_iluvatar/ilu_patch/general_patches/patch_glm5next_eagle_proof_lru.py"
+    "vllm_iluvatar/models/glm5next/eagle_proof_lru.py"
 )
 module_spec = importlib.util.spec_from_file_location("eagle_proof_lru", SOURCE)
 plugin = importlib.util.module_from_spec(module_spec)
@@ -193,3 +193,7 @@ def test_only_the_accepted_separate_proof_can_move(case):
     )
     assert calls == ([] if case == "outside-admission" else [request])
     assert block.ref_cnt == int(case == "referenced")
+
+
+def test_missing_model_config():
+    assert not eligible(NS(), ROLES)

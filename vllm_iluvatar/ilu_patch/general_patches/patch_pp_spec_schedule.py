@@ -2,7 +2,7 @@
 """Keep PP+spec schedule rows wide enough for ``drafts + bonus`` logits.
 
 Corresponds to: vllm/v1/core/sched/scheduler.py
-Target   : Scheduler.schedule, Scheduler.update_draft_token_ids
+Target   : Scheduler.schedule, Scheduler.update_draft_token_ids, Scheduler._free_request
 Baseline : v0.31.0
 Why      : two PP+spec shapes break
            ``assert (num_scheduled_tokens_np >= num_logits).all()`` in
@@ -28,9 +28,12 @@ How      : rebind ``schedule`` with idle checks widened to ``<= 0``; in
            (``computed > tokens``).
            Apply connector-validated even alignment for complete V4.1 remote
            prefix hits in the same rewrite. Other hits retain block alignment.
-Scope    : PP speculative decode and connector-backed SWA prefix replay.
+           Compose PP chunk sharing before the same exec. Install its request
+           cleanup only when VLLM_PP_LAYER_PARTITION is set.
+Scope    : PP speculative decode, connector-backed SWA replay and PP prefill.
 Remove   : when community schedule skips ``num_new_tokens <= 0`` and always
-           keeps ``computed == tokens - 1`` when drafts are attached.
+           keeps ``computed == tokens - 1`` when drafts are attached. Retire the
+           budget hook when upstream supports producer chunk sharing.
 """
 
 from __future__ import annotations
@@ -295,7 +298,43 @@ def _patch_update_draft_token_ids(Scheduler: Any) -> None:
     Scheduler.update_draft_token_ids = wrapped  # type: ignore[method-assign]
 
 
+def _patch_prefill_budget_source(source: str) -> str:
+    replacements = (
+        (
+            "    # First, schedule the RUNNING requests.\n",
+            (
+                "    supply_plan = _ilu_prefill_supply.plan(self, token_budget)\n\n"
+                "    # First, schedule the RUNNING requests.\n"
+            ),
+        ),
+        (
+            "        # Make sure the input position does not exceed the max model len.\n",
+            (
+                "        if supply_plan is not None:\n"
+                "            num_new_tokens = supply_plan.limit(request.request_id, num_new_tokens)\n\n"
+                "        # Make sure the input position does not exceed the max model len.\n"
+            ),
+        ),
+        (
+            "        num_scheduled_tokens[request_id] = num_new_tokens\n",
+            (
+                "        num_scheduled_tokens[request_id] = num_new_tokens\n"
+                "        if supply_plan is not None:\n"
+                "            supply_plan.consume(request_id, num_new_tokens)\n"
+            ),
+        ),
+    )
+    for old, new in replacements:
+        if source.count("\n" + old) != 1:
+            raise RuntimeError(
+                f"Scheduler.schedule changed; re-sync prefill budget hook: {old!r}"
+            )
+        source = source.replace("\n" + old, "\n" + new, 1)
+    return source
+
+
 def _apply() -> None:
+    from vllm import envs
     from vllm.v1.core.sched import scheduler as sched_mod
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -313,6 +352,9 @@ def _apply() -> None:
     # replacement is not inspect-able, so never getsource the patched method.
     source = textwrap.dedent(inspect.getsource(Scheduler.schedule))
     patched = _patched_schedule_source(source)
+    share_prefill = bool(envs.VLLM_PP_LAYER_PARTITION)
+    if share_prefill:
+        patched = _patch_prefill_budget_source(patched)
     _check_prefix_replay_source(patched)
     if _READY_GATE_NEW not in patched:
         raise RuntimeError(
@@ -324,5 +366,19 @@ def _apply() -> None:
     schedule = namespace["schedule"]
     schedule._ilu_pp_spec_schedule_patched = True  # type: ignore[attr-defined]
     schedule._ilu_pp_spec_schedule_source = patched  # type: ignore[attr-defined]
+    if share_prefill:
+        from vllm_iluvatar.v1.core.sched import prefill_supply
+
+        sched_mod._ilu_prefill_supply = prefill_supply
+        free_request = Scheduler._free_request
+
+        @wraps(free_request)
+        def finish(self, request, *args, **kwargs):
+            if request.is_finished():
+                prefill_supply.finish(self, request)
+            return free_request(self, request, *args, **kwargs)
+
+        Scheduler._free_request = finish
+
     Scheduler.schedule = schedule  # type: ignore[method-assign]
     _patch_update_draft_token_ids(Scheduler)

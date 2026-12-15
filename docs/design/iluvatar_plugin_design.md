@@ -285,13 +285,21 @@ spawn worker 子进程路径:
 
 ### 4.3 register 规则
 
-- **自动发现，无需手工编排**：`ilu_patch/general_patches/` 顶层、定义了 `register()` 的模块会被 `apply_general_patches()` 自动扫描并调用（见 `ilu_patch/__init__.py`）。新增 general patch 只需新增一个接线模块，不必改编排代码。
+- **自动发现**：`apply_general_patches()` 从 `general_patches/` 递归扫描，调用普通模块的 `register()`。新增分组目录只需添加 `__init__.py`，无需修改注册器。扫描会导入子包，请保持 `__init__.py` 轻量，避免在其中注册补丁。
 - **统一形态**：接线模块的 `register()` 只委托 `general_patch.register_once(__name__, _apply, detail=…)`；patch 专属逻辑全部放进 `_apply()`，override 实现引用上游镜像实现模块（见 `ilu_patch/general_patch.py`）。
 - **写法 delta 优先**：rebind（符号重绑）> wrapper（包裹委托）> 整方法 copy。只有整方法 copy 才需在 `_apply()` 里先 `check_fingerprint`（源码漂移校验：核对内联基线快照与社区源码是否一致）+ `check_signatures`（核对签名）；delegation 型 wrapper 天然兼容，可免显式校验。
 - **传播改绑 `rebind_module_func`（覆盖模块级自由函数时用）**：`general_patch.rebind_module_func(module, name, new_obj)` 先 `setattr` 目标模块，再按对象身份遍历 `sys.modules`，把已 `from module import name` 拷走的旧引用一并替换（解决 from-import 失效；身份匹配避免误伤同名异物）。与 `patch_stateless_coordinator` 那种"类级符号重绑（`setattr` 改类）"的区别：后者改类、实例自然解析到新类；前者改的是模块函数，且必须传播到拷贝引用。
 - **lazy import**：`import vllm.*` 与重依赖只在 `_apply()` 内部 import，保证模块在自动发现 import 期不拉起 vllm。
 - **幂等**：由 `register_once` 的进程级 `_APPLIED` 集合保证，patch 模块不再各自维护幂等标志。
 - **env 开关（经 `vllm.envs` 读取）**：`VLLM_ILU_PATCH_CHECK_SIGNATURE` / `VLLM_ILU_PATCH_CHECK_FINGERPRINT`（默认开）、`VLLM_ILU_PATCH_VERBOSE`（默认关，开启则以 `INFO` 打印应用详情）。这些变量的 reader 与默认值登记在 `envs.py` 的 `_ILU_GUARD_ENV_VARS`，既供 `vllm.envs` 读取，又避免 `validate_environ()` 把它们当未知 `VLLM_` 变量告警。
+
+#### 同一个上游符号只保留一个全局 Patch 注册入口
+
+- 按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
+- `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型专用逻辑、开关和退出条件各自保留。
+- `Scheduler.__init__` 由 `general_patches/scheduler/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
+- 例如改写 `Scheduler.schedule` 时，读取一次固定版本的上游源码，先应用投机调度和回放规则，仅在配置 `VLLM_PP_LAYER_PARTITION` 时追加 prefill 预算规则。校验各自的替换位置后只执行一次 `exec` 和一次方法赋值。保留同一条件下的 `_free_request` 清理。单次注册不限制算法内部必要的多次调用，例如拆分 indexer 的两轮显存规划。
+- 验证时在独立进程加载完整插件，记录最终调用链。重复注册后检查入口对象不变、包装没有增加、导入别名指向正确。比较各功能单独启用、共同启用、关闭及非目标场景的结果和副作用，涉及异常清理时补测失败路径。
 
 ### 4.4 示例：general patch
 

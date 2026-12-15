@@ -21,6 +21,7 @@ from vllm.model_executor.layers.linear import set_weight_attrs
 from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.scalar_type import scalar_types
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
@@ -369,10 +370,16 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         only_decode = not use_ep and _is_only_decode(attn_metadata)
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
         if use_ep:
-            start_eid = layer.ep_rank * layer.local_num_experts
-            end_eid = min(
-                (layer.ep_rank + 1) * layer.local_num_experts,
+            ep_size = getattr(
+                layer,
+                "ep_size",
+                getattr(getattr(layer, "moe_config", None), "ep_size", None),
+            )
+            start_eid, end_eid = local_expert_range(
                 layer.global_num_experts,
+                layer.local_num_experts,
+                layer.ep_rank,
+                ep_size,
             )
         if layer.apply_router_weight_on_input:
             raise NotImplementedError(

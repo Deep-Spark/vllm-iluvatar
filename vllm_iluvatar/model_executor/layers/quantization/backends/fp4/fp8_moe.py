@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynami
 
 # Re-exported: ``ilu_runtime/moe/fp8_to_fp4.py`` and ``mxfp4_moe.py`` reach these
 # through this module, which predates the shared binding mixin.
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_mxfp4_fused_moe import (
     _ixmm_backend_available,  # noqa: F401
@@ -246,9 +247,16 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         if error:
             raise ValueError(error)
         if backend.requires_contiguous_experts and layer.expert_map is not None:
-            start = self.moe.ep_rank * num_experts
+            start, end = local_expert_range(
+                layer.expert_map.numel(),
+                num_experts,
+                self.moe.ep_rank,
+                getattr(self.moe, "ep_size", None),
+            )
+            if end - start != num_experts:
+                raise ValueError("W4A8 compute requires contiguous expert placement")
             expected = torch.full_like(layer.expert_map, -1)
-            expected[start : start + num_experts] = torch.arange(
+            expected[start:end] = torch.arange(
                 num_experts, device=expected.device, dtype=expected.dtype
             )
             if not torch.equal(expected, layer.expert_map):

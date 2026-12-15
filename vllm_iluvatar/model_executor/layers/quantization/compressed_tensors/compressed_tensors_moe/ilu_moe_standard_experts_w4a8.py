@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_standard_experts import (
     BaseStandardExperts,
 )
@@ -102,14 +103,21 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
     ):
         assert self.local_num_experts is not None
 
-        ep_rank = get_ep_group().rank
-        local_num_experts = self.local_num_experts
+        moe_config = getattr(self, "moe_config", None)
+        if moe_config is not None:
+            ep_rank = moe_config.ep_rank
+            ep_size = getattr(moe_config, "ep_size", None)
+        else:
+            ep_group = get_ep_group()
+            ep_rank = ep_group.rank_in_group
+            ep_size = getattr(ep_group, "world_size", None)
         topk = topk_ids.shape[-1]
 
-        start_eid = ep_rank * local_num_experts
-        end_eid = min(
-            (ep_rank + 1) * local_num_experts,
+        start_eid, end_eid = local_expert_range(
             global_num_experts,
+            self.local_num_experts,
+            ep_rank,
+            ep_size,
         )
 
         dtype = hidden_states.dtype

@@ -200,6 +200,7 @@ class MoEComputeBindingMixin:
             local_num_experts=layer.local_num_experts,
             global_num_experts=layer.global_num_experts,
             ep_rank=layer.moe_config.ep_rank,
+            ep_size=getattr(layer.moe_config, "ep_size", None),
             activation=activation,
             limit=limit,
             output_scale=float(get_ilu_output_scale(layer)),

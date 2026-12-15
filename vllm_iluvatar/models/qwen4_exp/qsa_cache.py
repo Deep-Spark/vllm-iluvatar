@@ -581,17 +581,6 @@ class QSAStateBackend(AttentionBackend):
     def get_builder_cls() -> type[QSAMetadataBuilder]:
         return QSAMetadataBuilder
 
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        del cache_dtype_str
-        return (num_blocks, num_kv_heads, block_size, head_size)
-
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBHNC,)

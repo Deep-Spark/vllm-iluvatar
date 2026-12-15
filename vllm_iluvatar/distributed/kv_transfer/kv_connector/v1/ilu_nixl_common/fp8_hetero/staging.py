@@ -39,14 +39,6 @@ class StageLayout:
     src_offsets: torch.Tensor
     lengths: torch.Tensor
 
-    @property
-    def num_spans(self) -> int:
-        return int(self.lengths.numel())
-
-    @property
-    def min_span_bytes(self) -> int:
-        return int(self.lengths.min()) if self.num_spans else 0
-
 
 def build_stage_layout(plan: WirePlan, layer_names: tuple[str, ...]) -> StageLayout:
     """Pack ``layer_names`` densely in pool-offset order."""

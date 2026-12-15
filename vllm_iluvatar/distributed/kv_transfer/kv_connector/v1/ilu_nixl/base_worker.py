@@ -35,7 +35,6 @@ from .pp_utils import infer_pp_split
 from .registration_mixin import (
     _SEMANTIC_COMPAT_BACKEND,
     IluNixlRegistrationMixin,
-    _BlocksFirstTopologyBackend,
 )
 from .stats import IluNixlKVConnectorStats
 from .xfer_plan_mixin import IluNixlXferPlanMixin, _CompiledDescBucket
@@ -247,7 +246,6 @@ class IluNixlWorkerMixin(
 __all__ = [
     "IluNixlWorkerMixin",
     "RegionPairing",
-    "_BlocksFirstTopologyBackend",
     "_CompiledDescBucket",
     "_HmaTransferRoute",
     "_IluCompletionBatch",

@@ -770,51 +770,6 @@ def hash_kv_cache_schema(schema: HmaCacheSchema) -> str:
     return hashlib.sha256(msgspec.json.encode(canonical)).hexdigest()
 
 
-def canonical_prefix_coverage(
-    schema: HmaCacheSchema,
-    full_logical_blocks_by_group: Mapping[tuple[str, int], int],
-) -> int:
-    """Return publishable token coverage shared by all required cache groups.
-
-    Keys are ``(group_id, group_idx)`` so duplicate semantic groups remain
-    distinct local instances. Values count complete logical blocks; callers
-    must exclude partial blocks. Compression ratios are already represented by
-    each group's logical block size and are never applied again here. Missing
-    instances, incomplete required entries, or conflicting logical block sizes
-    fail closed. Physical storage geometry and compression may differ across
-    entries because the block count is already a scheduler-group logical count.
-    """
-    required = [
-        (
-            group,
-            tuple(entry for entry in group.entries if _entry_requires_payload(entry)),
-        )
-        for group in schema.groups
-        if any(_entry_requires_payload(entry) for entry in group.entries)
-        and not _group_is_junction(group)
-    ]
-    if not required:
-        return 0
-
-    coverage: list[int] = []
-    for group, required_entries in required:
-        if (
-            not group.external
-            or not group.reusable
-            or not all(entry.external and entry.reusable for entry in required_entries)
-        ):
-            return 0
-        logical_block_sizes = {entry.logical_block_size for entry in required_entries}
-        if logical_block_sizes != {group.logical_block_size}:
-            return 0
-        group_instance = (group.group_id, group.group_idx)
-        full_blocks = full_logical_blocks_by_group.get(group_instance)
-        if not isinstance(full_blocks, int) or full_blocks < 0:
-            return 0
-        coverage.append(full_blocks * group.logical_block_size)
-    return min(coverage)
-
-
 HMA_MODEL_TYPES = frozenset({"deepseek_v4", "glm_moe_dsa"})
 
 

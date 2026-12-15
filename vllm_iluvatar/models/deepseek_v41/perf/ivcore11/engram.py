@@ -29,6 +29,12 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 
+from vllm_iluvatar.models.deepseek_v41.engram_common import (
+    build_compressed_token_map as build_compressed_token_map,
+)
+from vllm_iluvatar.models.deepseek_v41.engram_common import (
+    compute_hash_multipliers as compute_hash_multipliers,
+)
 from vllm_iluvatar.models.deepseek_v41.engram_storage import (
     check_shared_group,
     map_shared_checkpoint_rows,
@@ -177,40 +183,6 @@ def _find_next_prime(start: int, seen: set[int]) -> int:
     return candidate
 
 
-def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
-    from tokenizers import Regex, normalizers
-
-    sentinel = "\ue000"
-    normalizer = normalizers.Sequence(
-        [
-            normalizers.NFKC(),
-            normalizers.NFD(),
-            normalizers.StripAccents(),
-            normalizers.Lowercase(),
-            normalizers.Replace(Regex(r"[ \t\r\n]+"), " "),
-            normalizers.Replace(Regex(r"^ $"), sentinel),
-            normalizers.Strip(),
-            normalizers.Replace(sentinel, " "),
-        ]
-    )
-    backend = tokenizer.backend_tokenizer
-    key_to_new: dict[str, int] = {}
-    lookup = [0] * len(tokenizer)
-    for token_id in range(len(tokenizer)):
-        text = backend.decode([token_id], skip_special_tokens=False)
-        if "\ufffd" in text:
-            key = backend.id_to_token(token_id)
-        else:
-            normalized = normalizer.normalize_str(text)
-            key = normalized if normalized else text
-        new_id = key_to_new.get(key)
-        if new_id is None:
-            new_id = len(key_to_new)
-            key_to_new[key] = new_id
-        lookup[token_id] = new_id
-    return lookup, len(key_to_new)
-
-
 def build_engram_primes(
     layer_ids: list[int], max_ngram_size: int, n_heads: int, engram_vocab_size: int
 ) -> list[tuple[tuple[int, ...], ...]]:
@@ -226,21 +198,6 @@ def build_engram_primes(
             per_ngram.append(tuple(sizes))
         primes.append(tuple(per_ngram))
     return primes
-
-
-def compute_hash_multipliers(
-    layer_ids: list[int], max_ngram_size: int, compressed_vocab_size: int
-) -> torch.Tensor:
-    max_long = np.iinfo(np.int64).max
-    bound = max(1, (max_long // compressed_vocab_size) // 2)
-    rows = []
-    for layer_id in layer_ids:
-        generator = np.random.default_rng(10007 * layer_id)
-        values = generator.integers(
-            low=0, high=bound, size=(max_ngram_size,), dtype=np.int64
-        )
-        rows.append(torch.tensor(values * 2 + 1))
-    return torch.stack(rows)
 
 
 def _max_batched_tokens():

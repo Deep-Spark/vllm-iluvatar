@@ -351,14 +351,10 @@ def bind_kv_cache_scale(
     runner_kv_scale_caches: list[torch.Tensor | list[torch.Tensor]],
     num_attn_module: int,
 ) -> None:
-    """Bind ILU KV-cache scale tensors to the runner list and attention layers.
+    """Keep runner entries in KV layer order and bind the original views.
 
-    Mirrors the community ``bind_kv_cache`` ordering (layer-index order, with
-    ``num_attn_module`` for dual-attention models) so the runner's flat scale
-    list stays aligned with ``runner_kv_caches``. Each attention layer receives
-    its ``[k_scale, v_scale]`` pair via the ``kv_cache_scale`` attribute that
-    the ILU attention backends (ilu_flash_attn / mla_attention) read at forward
-    time.
+    Layers sharing KV storage must see the same scale list. Preserve entries
+    without scales (e.g. [None] for Mamba) to keep hybrid layers aligned.
     """
     assert len(runner_kv_scale_caches) == 0
 
@@ -375,12 +371,8 @@ def bind_kv_cache_scale(
         for layer_name in layer_names:
             runner_kv_scale_caches.append(kv_scale_caches[layer_name])
 
-    # Bind kv_scale_caches to forward context. Each layer's bind_kv_cache_scale
-    # stores its [k_scale, v_scale] views the way bind_kv_cache stores the KV
-    # view; both Attention (patch_attention) and MambaBase (patch_mamba_abstract)
-    # expose the hook, so the call is uniform across hybrid forward_context.
     for layer_name, kv_scale_cache in kv_scale_caches.items():
-        forward_context[layer_name].bind_kv_cache_scale(kv_scale_cache)
+        forward_context[layer_name].kv_cache_scale = kv_scale_cache
 
 
 def init_kv_cache(

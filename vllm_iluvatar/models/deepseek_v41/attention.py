@@ -6,7 +6,7 @@ import os
 import re
 import warnings
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import ixformer.inference.functions as ixfshared
 import torch
@@ -104,11 +104,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 
 logger = init_logger(f"vllm.{__name__}")
-
-
-class PrefillFp8Projection(NamedTuple):
-    values: torch.Tensor
-    scales: torch.Tensor
 
 
 def _resolve_swa_bounded_replay(
@@ -359,10 +354,6 @@ class IluDeepseekV41IndexerCache(torch.nn.Module, AttentionLayerBase):
 
     split_indexer = False
     prefix = ""
-
-    @property
-    def tile_prefill_scores(self) -> bool:
-        return self.record == "fp8" and envs.VLLM_ILU_V41_PREFILL_TILED_INDEXER
 
     def __init__(
         self,
@@ -1706,8 +1697,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             # PD discards its sampled token. All transferred caches are ready.
             return hidden_states
         assert attn_out is not None
-        if isinstance(projection_input, PrefillFp8Projection):
-            return self._project_grouped_fp8(*projection_input)
         if getattr(self, "_grouped_int8_o_proj", False):
             if projection_input is not None:
                 from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
@@ -1968,7 +1957,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         *,
         cache_only: bool = False,
         terminal_swa: DeepseekSparseSWAMetadata | None = None,
-    ) -> GroupedInt8AttentionOutput | PrefillFp8Projection | None:
+    ) -> GroupedInt8AttentionOutput | None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
         Q preparation and the KV insert precede compression; once the latent is
@@ -2052,7 +2041,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         kv: torch.Tensor,
         positions: torch.Tensor,
         output: torch.Tensor,
-    ) -> GroupedInt8AttentionOutput | PrefillFp8Projection | None:
+    ) -> GroupedInt8AttentionOutput | None:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
 
@@ -2155,7 +2144,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             # attentions by LSE. ``_as_decode`` reuses the per-token decode
             # kernel, which treats every query token as its own batch element
             # -- fine for correctness, but the query side is large in prefill.
-            projection_input = self._forward_prefill_as_decode(
+            self._forward_prefill_as_decode(
                 q=prefill_q,
                 positions=positions[num_decode_tokens:],
                 compressed_k_cache=self_kv_cache,
@@ -2163,10 +2152,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 attn_metadata=flashmla_metadata if not swa_only else None,
                 swa_metadata=swa_metadata,
                 selection=selection,
-                return_projection=not num_decodes,
             )
-            if not num_decodes:
-                return projection_input
         if num_decodes > 0:
             decode_out = output[:num_decode_tokens]
             return self._forward_decode(
@@ -2191,7 +2177,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         kv: torch.Tensor,
         positions: torch.Tensor,
         out: torch.Tensor,
-    ) -> GroupedInt8AttentionOutput | PrefillFp8Projection | None:
+    ) -> GroupedInt8AttentionOutput | None:
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             self.indexer.indexer_op(
@@ -3081,60 +3067,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             **kwargs,
         )
 
-    def _prefill_fmhadsa_options(
-        self, q, output, swa, metadata, window, extra, ids, req, valid, pos
-    ):
-        local = envs.VLLM_ILU_V41_PREFILL_LOCAL_TOPK and hasattr(
-            ixfops, "fmhadsa_local_topk"
-        )
-        grouped = envs.VLLM_ILU_V41_PREFILL_GROUPED_FP8 and hasattr(
-            ixfops, "fmhadsa_prefill_grouped_fp8"
-        )
-        if not (local or grouped):
-            return False, False
-        supports = getattr(ixfops, "supports_fmhadsa_prefill", None)
-        if not (
-            supports
-            and _v41_prefill_fmhadsa()
-            and self.kv_cache_dtype == "fp8_e4m3"
-            and self.compressed_kv_format is None
-            and getattr(self._sparse_mla, "__func__", None)
-            is IluDeepseekV41Attention._sparse_mla
-            and not swa.num_decode_tokens
-            and getattr(swa, "causal", True)
-            and q.shape[0] == swa.num_prefill_tokens
-            and self.attn_sink is not None
-            and self.scale == 512**-0.5
-            and self.compress_ratio in (1, 2)
-            and extra.shape[1] == metadata.block_size // self.compress_ratio
-            and supports(
-                q,
-                output,
-                window,
-                ids,
-                self.swa_cache_layer.kv_cache,
-                extra,
-                pos,
-                req,
-                valid,
-                metadata.block_table,
-            )
-        ):
-            return False, False
-        grouped = (
-            grouped
-            and not getattr(self, "_grouped_int8_o_proj", False)
-            and not self._uses_fused_inverse_rope()
-            and self._uses_prefill_fp8_o_proj(q.shape[0])
-            and self.n_local_groups == 8
-            and self.cos_sin is not None
-            and self.cos_sin.ndim == 2
-            and self.cos_sin.shape[1] == 64
-            and self.cos_sin.dtype in (torch.float32, torch.bfloat16)
-            and self.cos_sin.is_contiguous()
-        )
-        return local, grouped
-
     def _forward_prefill_as_decode(
         self,
         q: torch.Tensor,
@@ -3144,9 +3076,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         attn_metadata: IluDeepseekV4FlashMLAMetadata | None,
         swa_metadata: DeepseekSparseSWAMetadata,
         selection: CompressedFamilySelection | None = None,
-        *,
-        return_projection: bool = False,
-    ) -> PrefillFp8Projection | None:
+    ) -> None:
         """Prefill through the per-token decode kernel.
 
         Well-defined because the window and the compressed top-k are sourced
@@ -3186,8 +3116,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 f"Unsupported compress_ratio={self.compress_ratio}; expected 0, 1, or 2."
             )
 
-        n0 = swa_metadata.num_decode_tokens
-        n1 = n0 + swa_metadata.num_prefill_tokens
         if getattr(swa_metadata, "causal", True):
             swa_indices = swa_metadata.prefill_swa_indices
             swa_lens = swa_metadata.prefill_swa_lens
@@ -3209,78 +3137,14 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             assert swa_metadata.is_valid_token is not None
             assert swa_metadata.token_to_req_indices is not None
             assert self.topk_indices_buffer is not None
-            ids = self.topk_indices_buffer[n0:n1]
-            req = swa_metadata.token_to_req_indices[n0:n1]
-            valid = swa_metadata.is_valid_token[n0:n1]
-            table = attn_metadata.block_table
-            local, grouped = self._prefill_fmhadsa_options(
-                q,
-                output,
-                swa_metadata,
-                attn_metadata,
-                swa_indices,
-                compressed_k_cache,
-                ids,
-                req,
-                valid,
+            extra_indices, extra_lens = self._global_indices(
+                self.topk_indices_buffer[n0:n1],
+                swa_metadata.token_to_req_indices[n0:n1],
+                attn_metadata.block_table,
+                attn_metadata.block_size // self.compress_ratio,
+                swa_metadata.is_valid_token[n0:n1],
                 positions,
             )
-            # CQ and mixed-batch callers consume the BF16 buffer in place.
-            grouped = grouped and return_projection
-            if not local:
-                extra_indices, extra_lens = self._global_indices(
-                    ids,
-                    req,
-                    table,
-                    attn_metadata.block_size // self.compress_ratio,
-                    valid,
-                    positions,
-                )
-            if local or grouped:
-                packed, scales = self._fp8_query(q)
-                main = self.swa_cache_layer.kv_cache
-                window = swa_indices.flatten(1)
-                if grouped:
-                    values, row_scales = ixfops.fmhadsa_prefill_grouped_fp8(
-                        packed,
-                        scales,
-                        main,
-                        window,
-                        self.scale,
-                        self.kv_scale,
-                        swa_lens,
-                        self.attn_sink,
-                        compressed_k_cache,
-                        ids if local else extra_indices,
-                        extra_lens,
-                        positions,
-                        self.cos_sin,
-                        requests=req if local else None,
-                        table=table if local else None,
-                        valid=valid if local else None,
-                        ratio=self.compress_ratio,
-                    )
-                    return PrefillFp8Projection(values, row_scales)
-                ixfops.fmhadsa_local_topk(
-                    packed,
-                    scales,
-                    main,
-                    window,
-                    output,
-                    self.scale,
-                    self.kv_scale,
-                    swa_lens,
-                    self.attn_sink,
-                    compressed_k_cache,
-                    ids,
-                    req,
-                    table,
-                    valid,
-                    positions,
-                    self.compress_ratio,
-                    backend="ixformer_native",
-                )
-                return
             extra_cache = compressed_k_cache
         kwargs = (
             dict(

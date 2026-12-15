@@ -6,7 +6,6 @@ from __future__ import annotations
 from functools import partial
 
 import torch
-from ixformer.inference.functions.models import deepseek_v41 as v41_ops
 from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
     indexer_mqa_topk_fp8,
 )
@@ -116,9 +115,6 @@ def _score(
         or isinstance(q_quant, tuple)
     ):
         return original(hidden_states, q_quant, k, weights, skip_k_cache_insert)
-    fallback = indexer_mqa_topk_fp8
-    if getattr(cache, "tile_prefill_scores", False):
-        fallback = getattr(v41_ops, "indexer_mqa_prefill_topk_fp8", fallback)
     out = op.topk_indices_buffer
     for chunk in getattr(md.prefill, "producer_chunks", md.prefill.chunks):
         rows = slice(chunk.token_start, chunk.token_end)
@@ -129,7 +125,7 @@ def _score(
             continue
         score_prefill(
             ops,
-            fallback,
+            indexer_mqa_topk_fp8,
             q_quant[rows],
             chunk.cu_seqlens_q,
             chunk.cu_seq_lens,

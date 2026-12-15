@@ -241,10 +241,7 @@ def test_rejects_non_push_multiconnector(tmp_path, monkeypatch) -> None:
         assert producer_enabled(_make_cfg())
 
 
-@pytest.mark.parametrize("tiled", [False, True])
-def test_indexer_fallback_enforces_max_logits_bytes_subchunking(
-    monkeypatch, tiled
-) -> None:
+def test_indexer_fallback_enforces_max_logits_bytes_subchunking(monkeypatch) -> None:
     # The main schedule remains budgeted, only the producer gets an extra one.
     seq_lens = torch.tensor([65536], dtype=torch.int32)
     q_lens = torch.tensor([2048], dtype=torch.int32)
@@ -330,9 +327,7 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(
     op = SimpleNamespace(
         candidate_blocks=None,
         skip_k_cache_insert=True,
-        k_cache=SimpleNamespace(
-            prefix="cache", kv_cache=kv_cache, tile_prefill_scores=tiled
-        ),
+        k_cache=SimpleNamespace(prefix="cache", kv_cache=kv_cache),
         topk_indices_buffer=topk_buf,
         topk_tokens=512,
         forward=lambda *args: "baseline",
@@ -342,15 +337,7 @@ def test_indexer_fallback_enforces_max_logits_bytes_subchunking(
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata={"cache": md}),
     )
-    if tiled:
-        monkeypatch.setattr(
-            indexer.v41_ops,
-            "indexer_mqa_prefill_topk_fp8",
-            fake_indexer_mqa_topk_fp8,
-            raising=False,
-        )
-    else:
-        monkeypatch.setattr(indexer, "indexer_mqa_topk_fp8", fake_indexer_mqa_topk_fp8)
+    monkeypatch.setattr(indexer, "indexer_mqa_topk_fp8", fake_indexer_mqa_topk_fp8)
     bind_indexer(op, SimpleNamespace(maybe_prefill_indexer=lambda *a: False))
     with (
         patch("vllm.envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 64, create=True),

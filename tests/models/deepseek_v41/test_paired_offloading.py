@@ -160,15 +160,16 @@ def test_reject_scale_view_bound_to_the_wrong_manager_offset():
 )
 @pytest.mark.parametrize("fmt", [I4G32, I8G64])
 @pytest.mark.parametrize("block_outer", [False, True])
-def test_native_cpu_worker_restores_payload_and_scales_as_one_group(fmt, block_outer):
+def test_native_cpu_worker_restores_payload_and_scales_as_one_group(
+    monkeypatch, fmt, block_outer
+):
     import vllm_iluvatar._C  # noqa: F401
     from vllm.v1.kv_offload.base import GPULoadStoreSpec
     from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-    from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_pp_cpu_offloading
+    from tests.kv_cache_patch_utils import isolated_cpu_worker
 
-    patch_pp_cpu_offloading._apply()
+    worker_cls = isolated_cpu_worker(monkeypatch)
     config, caches, context, states = paired_cache(fmt, block_outer, "cuda")
     worker = None
     try:
@@ -177,7 +178,7 @@ def test_native_cpu_worker_restores_payload_and_scales_as_one_group(fmt, block_o
             tensor.tensor[1].random_(-128, 127)
         expected = [tensor.tensor[1].clone() for tensor in canonical.tensors]
         untouched = [tensor.tensor[0].clone() for tensor in canonical.tensors]
-        worker = CPUOffloadingWorker(canonical, blocks_per_chunk=1, num_cpu_chunks=2)
+        worker = worker_cls(canonical, blocks_per_chunk=1, num_cpu_chunks=2)
         assert worker._mmap_region is None
         assert len(worker._ilu_private_regions) == len(canonical.tensors)
         assert all(region.is_pinned for region in worker._ilu_private_regions)

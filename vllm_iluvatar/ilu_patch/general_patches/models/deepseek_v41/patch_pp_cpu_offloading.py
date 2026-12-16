@@ -145,12 +145,8 @@ def register() -> None:
     )
 
 
-def attest_required_bindings() -> None:
-    from vllm_iluvatar import envs as ilu_envs
-
-    if not ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
-        return
-
+def _attest_bindings() -> None:
+    """Verify process-local offloading bindings in registration tests."""
     from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import config
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -169,7 +165,8 @@ def attest_required_bindings() -> None:
     import vllm_iluvatar.v1.core.kv_cache_utils as kv_impl
     import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
     import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
-    from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils
+
+    from . import patch_kv_cache_utils
 
     planner = patch_kv_cache_utils._installed_planner
     bindings = {
@@ -197,7 +194,7 @@ def attest_required_bindings() -> None:
     engine_core = sys.modules.get("vllm.v1.engine.core")
     engine_planner: bool | str = "not_loaded"
     if engine_core is not None:
-        engine_planner = engine_core.get_kv_cache_configs is planner
+        engine_planner = getattr(engine_core, "get_kv_cache_configs", None) is planner
         bindings["engine_planner"] = engine_planner
 
     failed = [name for name, bound in bindings.items() if bound is not True]

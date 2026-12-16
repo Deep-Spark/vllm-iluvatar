@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Corresponds to: vllm/v1/core/kv_cache_utils.py
 
-PP geometry adapter (wired by patch_kv_cache_utils):
-Target   : get_kv_cache_configs
-Baseline : v0.31.0 (341bf7d4d124)
-Why      : Preserve non-uniform DSV4.1 PP rank-local offload capacity.
-How      : Delegate the community planner/shrink loop and attach rank geometry.
-Scope    : Only DSV4.1 native PP CPU offload; all other configs delegate unchanged.
-Remove   : When community propagates non-uniform per-rank offload geometry.
-
 ILU override implementations for attention quantization (Int8 KV cache
 scale) and FP8 wire staging.
 
@@ -67,7 +59,6 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.fp8_layout import (
     FP8_WIRE_SCRATCH_BUFFER_COUNT,
     build_fp8_ds_mla_wire_config,
@@ -87,14 +78,6 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_h
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero.wire_layout import (
     wire_scratch_bytes as push_wire_scratch_bytes,
-)
-from vllm_iluvatar.models.deepseek_v41.indexer_kv import reserve_indexer_scale_memory
-from vllm_iluvatar.models.deepseek_v41.offloading import (
-    _GEOMETRY_ATTR,
-    _has_native_offloading,
-    _needs_rank_safe_geometry,
-    _validate_target_geometry,
-    _worker_bytes_per_block,
 )
 
 logger = init_logger(__name__)
@@ -683,8 +666,11 @@ def _attach_group_pp_owners(
 
 def make_get_kv_cache_configs(
     original: Callable[..., list[KVCacheConfig]],
+    *,
+    plan: Callable[..., list[KVCacheConfig]] | None = None,
+    finalize: Callable[[VllmConfig, list[KVCacheConfig]], None] | None = None,
 ) -> Callable[..., list[KVCacheConfig]]:
-    """Supply ordered worker specs and mirror global block-count shrinking."""
+    """Run all planning passes in one wire context and finalize after PP ownership."""
 
     @wraps(original)
     def get_kv_cache_configs(
@@ -692,20 +678,19 @@ def make_get_kv_cache_configs(
         kv_cache_specs: list[dict[str, KVCacheSpec]],
         available_memory: list[int],
     ) -> list[KVCacheConfig]:
-        needs_geometry = _check_offload_target(vllm_config)
         wire = use_fp8_ds_mla_wire_staging(vllm_config) or use_host_staging_wire(
             vllm_config
         )
-        # Both indexer passes must share the same wire scratch accounting.
         token = (
             _ordered_worker_specs.set(_OrderedWorkerSpecs(kv_cache_specs))
             if wire
             else None
         )
         try:
-            configs = reserve_indexer_scale_memory(
-                original, vllm_config, kv_cache_specs, available_memory
-            )
+            if plan is None:
+                configs = original(vllm_config, kv_cache_specs, available_memory)
+            else:
+                configs = plan(original, vllm_config, kv_cache_specs, available_memory)
         finally:
             if token is not None:
                 _ordered_worker_specs.reset(token)
@@ -714,8 +699,8 @@ def make_get_kv_cache_configs(
             for config in configs:
                 _resize_wire_config(config)
         _attach_group_pp_owners(vllm_config, configs)
-        if needs_geometry:
-            _attach_offload_geometry(vllm_config, configs)
+        if finalize is not None:
+            finalize(vllm_config, configs)
         return configs
 
     return get_kv_cache_configs
@@ -744,49 +729,3 @@ def make_generate_scheduler_kv_cache_config(
         return cfg
 
     return generate_scheduler_kv_cache_config
-
-
-def _check_offload_target(vllm_config: VllmConfig) -> bool:
-    needs_geometry = _needs_rank_safe_geometry(vllm_config)
-    if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
-        model = getattr(vllm_config, "model_config", None)
-        hf_config = getattr(model, "hf_config", None)
-        parallel = vllm_config.parallel_config
-        transfer = getattr(vllm_config, "kv_transfer_config", None)
-        logger.info(
-            "DSV4.1 PP CPU offload target gate: architecture=%s, "
-            "model_type=%s, pp_size=%d, tp_size=%d, world_size=%d, "
-            "connector=%s, offloading_child=%s, "
-            "needs_rank_safe_geometry=%s",
-            getattr(model, "architectures", None),
-            getattr(hf_config, "model_type", None),
-            parallel.pipeline_parallel_size,
-            parallel.tensor_parallel_size,
-            parallel.world_size,
-            getattr(transfer, "kv_connector", None),
-            _has_native_offloading(vllm_config),
-            needs_geometry,
-        )
-        if not needs_geometry:
-            raise RuntimeError(
-                "Required DSV4.1 PP CPU offload target predicate is false"
-            )
-    return needs_geometry
-
-
-def _attach_offload_geometry(
-    vllm_config: VllmConfig, configs: list[KVCacheConfig]
-) -> None:
-    geometry = tuple(_worker_bytes_per_block(config) for config in configs)
-    _validate_target_geometry(vllm_config, geometry)
-    for config in configs:
-        setattr(config, _GEOMETRY_ATTR, geometry)
-    logger.info(
-        "DSV4.1 PP CPU offload rank geometry: bytes_per_block=%s, "
-        "aggregate_bytes_per_block=%d, world_size=%d, pp_size=%d, tp_size=%d",
-        geometry,
-        sum(geometry),
-        vllm_config.parallel_config.world_size,
-        vllm_config.parallel_config.pipeline_parallel_size,
-        vllm_config.parallel_config.tensor_parallel_size,
-    )

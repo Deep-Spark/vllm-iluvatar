@@ -88,12 +88,15 @@ def test_patch_rebinds_v2_caller(monkeypatch):
     from vllm.v1.sample.ops import topk_topp_sampler as community
     from vllm.v1.worker.gpu.sample import states
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_topk_topp_sampler
+    from vllm_iluvatar.ilu_patch.general_patches.sampling import patch_topk_topp_sampler
 
-    monkeypatch.setattr(
-        community, "apply_top_k_top_p", impl._original_apply_top_k_top_p
-    )
-    monkeypatch.setattr(states, "apply_top_k_top_p", impl._original_apply_top_k_top_p)
+    # A unique function limits identity-based rebinding to these two modules.
+    def original(logits, k, p):
+        return impl._original_apply_top_k_top_p(logits, k, p)
+
+    monkeypatch.setattr(community, "apply_top_k_top_p", original)
+    monkeypatch.setattr(states, "apply_top_k_top_p", original)
+    native = community.TopKTopPSampler.forward_native
     patch_topk_topp_sampler._apply()
     assert states.apply_top_k_top_p is impl.apply_top_k_top_p
-    assert community.TopKTopPSampler.forward_native is impl.forward_native
+    assert community.TopKTopPSampler.forward_native is native

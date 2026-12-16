@@ -13,10 +13,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
-_IMPL_NAME = "vllm_iluvatar.v1.sample.ops.topk_topp_sampler"
-_IMPL_PATH = (
-    Path(__file__).parents[4] / "vllm_iluvatar/v1/sample/ops/topk_topp_sampler.py"
-)
+import pytest
 
 
 def _package(name: str) -> ModuleType:
@@ -30,7 +27,11 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     torch.Tensor = object
 
     vllm = _package("vllm")
-    vllm.envs = SimpleNamespace()
+    vllm.envs = SimpleNamespace(VLLM_ILU_GLM_SAMPLING_MODE="off")
+    model = ModuleType("vllm.config.model")
+    model.PROCESSED_LOGPROBS_MODES = ()
+    monkeypatch.setitem(sys.modules, "vllm.config", _package("vllm.config"))
+    monkeypatch.setitem(sys.modules, "vllm.config.model", model)
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = SimpleNamespace(is_cpu=lambda: is_cpu)
     v1 = _package("vllm.v1")
@@ -70,32 +71,54 @@ def _install_fake_vllm(monkeypatch, *, is_cpu: bool) -> ModuleType:
     return community
 
 
-def _load_impl(monkeypatch, *, is_cpu: bool = False) -> ModuleType:
-    _install_fake_vllm(monkeypatch, is_cpu=is_cpu)
-    monkeypatch.delitem(sys.modules, _IMPL_NAME, raising=False)
-
-    spec = importlib.util.spec_from_file_location(_IMPL_NAME, _IMPL_PATH)
-    assert spec is not None
-    assert spec.loader is not None
+def _load_impl(monkeypatch, name):
+    parent, _, attr = name.rpartition(".")
+    package = importlib.import_module(parent)
+    path = Path(__file__).parents[4] / (name.replace(".", "/") + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
     impl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(impl)
-    monkeypatch.setitem(sys.modules, _IMPL_NAME, impl)
-    import vllm_iluvatar.v1.sample.ops as ops_pkg
-
-    monkeypatch.setattr(ops_pkg, "topk_topp_sampler", impl, raising=False)
+    monkeypatch.setitem(sys.modules, name, impl)
+    monkeypatch.setattr(package, attr, impl, raising=False)
     return impl
 
 
-def test_patch_apply_rebinds_both_entries_and_preserves_default(monkeypatch):
-    from vllm_iluvatar.ilu_patch.general_patches import patch_topk_topp_sampler
+@pytest.mark.parametrize("glm_first", [True, False])
+def test_sampler_patches_are_independent(monkeypatch, glm_first):
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.models.glm import patch_sampling
+    from vllm_iluvatar.ilu_patch.general_patches.sampling import (
+        patch_topk_topp_sampler,
+    )
 
-    impl = _load_impl(monkeypatch, is_cpu=False)
-    community = sys.modules["vllm.v1.sample.ops.topk_topp_sampler"]
-    upstream_apply = community.apply_top_k_top_p
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    community = _install_fake_vllm(monkeypatch, is_cpu=False)
+    native = community.TopKTopPSampler.forward_native
+    mask = community.apply_top_k_top_p
+    states = ModuleType("vllm.v1.worker.gpu.sample.states")
+    states.apply_top_k_top_p = mask
+    monkeypatch.setitem(sys.modules, states.__name__, states)
+    glm = _load_impl(monkeypatch, "vllm_iluvatar.v1.sample.ops.glm_sampling")
+    common = _load_impl(monkeypatch, "vllm_iluvatar.v1.sample.ops.topk_topp_sampler")
 
-    patch_topk_topp_sampler._apply()
+    if glm_first:
+        patch_sampling.register()
+        assert community.TopKTopPSampler.forward_native is glm.forward_native
+        assert community.apply_top_k_top_p is states.apply_top_k_top_p is mask
+    else:
+        patch_topk_topp_sampler.register()
+        assert community.TopKTopPSampler.forward_native is native
+        assert states.apply_top_k_top_p is common.apply_top_k_top_p
 
-    assert community.apply_top_k_top_p is impl.apply_top_k_top_p
-    assert impl._original_apply_top_k_top_p is upstream_apply
+    patch_sampling.register()
+    patch_topk_topp_sampler.register()
+    assert community.TopKTopPSampler.forward_native is glm.forward_native
+    assert (
+        community.apply_top_k_top_p
+        is states.apply_top_k_top_p
+        is common.apply_top_k_top_p
+    )
+    assert glm._original_forward_native is native
+    assert common._original_apply_top_k_top_p is mask
     assert community.apply_top_k_top_p(None, None, None) == "community"
-    assert community.TopKTopPSampler.forward_native is impl.forward_native
+    assert community.TopKTopPSampler().forward_native(None, {}, None, None) == "native"

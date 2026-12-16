@@ -11,6 +11,8 @@ Remove   : When community provides equivalent geometry and storage ownership.
 
 from __future__ import annotations
 
+from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+
 _ORIGINAL_REGISTER_KV = None
 
 
@@ -21,7 +23,9 @@ def _ilu_register_kv_caches(self, kv_caches):
         has_paired_pages,
     )
 
-    if not has_paired_pages(self.kv_cache_config):
+    if not is_ilu_dsv41_config(self.vllm_config) or not has_paired_pages(
+        self.kv_cache_config
+    ):
         assert _ORIGINAL_REGISTER_KV is not None
         return _ORIGINAL_REGISTER_KV(self, kv_caches)
     context = self.vllm_config.compilation_config.static_forward_context

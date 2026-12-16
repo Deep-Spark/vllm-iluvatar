@@ -163,7 +163,7 @@ def test_ordinary_summary_all_masked_row_updates_only_valid_ids(
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_gpu_top_p
+    from vllm_iluvatar.ilu_patch.general_patches.sampling import patch_gpu_top_p
 
     # Exercise the registered sampler entry point and restore the patches on exit.
     monkeypatch.setattr(Sampler, "__init__", Sampler.__init__)

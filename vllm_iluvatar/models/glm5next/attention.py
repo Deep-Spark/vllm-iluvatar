@@ -65,6 +65,7 @@ from vllm_iluvatar.models.glm5next.state_layout import (
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     validate_ixattn_pool4_query_rows,
 )
+from vllm_iluvatar.v1.attention.backends.mla.index_group import NOPE_FP8_LAYOUT
 
 
 def resolve_glm5next_indexer_kv_dtype(
@@ -127,7 +128,7 @@ class _FP8IndexGroupBuilder(SparseMLAIndexGroupBuilder):
     def register_layer(self, *args, **kwargs):
         # Registration precedes install_glm5next_fp8_mla, so cache_config
         # may still say "auto" when the HiSparse handle is constructed.
-        kwargs["kv_cache_dtype"] = "fp8_e4m3"
+        kwargs["kv_cache_dtype"] = NOPE_FP8_LAYOUT
         return super().register_layer(*args, **kwargs)
 
 

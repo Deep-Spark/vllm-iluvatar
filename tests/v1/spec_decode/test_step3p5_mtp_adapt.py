@@ -163,26 +163,26 @@ def test_sample_and_attn_metadata_wrappers_force_layer_zero():
     assert build_seen == [0]
 
 
-def test_step3p5_proposer_patch_does_not_wrap_eagle():
-    import inspect
-
+def test_step3p5_proposer_patch_does_not_wrap_eagle(monkeypatch):
+    from vllm.v1.spec_decode import step3p5
     from vllm.v1.spec_decode.eagle import EagleProposer
-    from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
 
     from vllm_iluvatar.ilu_patch.general_patches import patch_step3p5_proposer
 
-    source = inspect.getsource(patch_step3p5_proposer._apply)
-    assert "Step3p5MTPProposer" in source
-    assert "EagleProposer" not in source
+    class Step3p5MTPProposer(step3p5.Step3p5MTPProposer):
+        pass
 
+    monkeypatch.setattr(step3p5, "Step3p5MTPProposer", Step3p5MTPProposer)
+    before = Step3p5MTPProposer.propose
     eagle_propose = EagleProposer.propose
     patch_step3p5_proposer._apply()
     assert EagleProposer.propose is eagle_propose
+    assert Step3p5MTPProposer.propose is not before
     assert Step3p5MTPProposer.propose is not eagle_propose
 
 
 def test_refresh_draft_quant_config_noop_without_spec():
-    from vllm_iluvatar.ilu_patch.general_patches.patch_step3p5_shared_head import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5.patch_step3p5_shared_head import (
         _refresh_draft_quant_config,
     )
 
@@ -191,41 +191,70 @@ def test_refresh_draft_quant_config_noop_without_spec():
     assert _refresh_draft_quant_config(cfg) is cfg
 
 
-def test_refresh_draft_quant_config_replaces_shared_target_config(monkeypatch):
-    from vllm_iluvatar.ilu_patch.general_patches import patch_step3p5_shared_head as mod
+def test_step_draft_reuses_loader_quant_config(monkeypatch):
+    from unittest.mock import Mock
 
-    draft_qc = object()
-    calls = {}
+    import torch
 
-    def fake_get_draft_quant_config(vllm_config):
-        calls["cfg"] = vllm_config
-        return draft_qc
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5 import (
+        patch_step3p5_shared_head as patch,
+    )
+    from vllm_iluvatar.model_executor.models import step3p5_mtp as mtp
 
-    def fake_replace(cfg, **kwargs):
-        return SimpleNamespace(
-            speculative_config=cfg.speculative_config,
-            quant_config=kwargs["quant_config"],
-        )
-
+    draft = SimpleNamespace(hf_config=object())
+    spec = SimpleNamespace(draft_model_config=draft, use_step3p5_mtp=lambda: True)
+    target_quant = SimpleNamespace(ignored_layers=["language_model.model.g_proj"])
+    draft_quant = SimpleNamespace(ignored_layers=["model.g_proj"])
+    target = SimpleNamespace(
+        model_config=object(),
+        speculative_config=spec,
+        quant_config=target_quant,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+        use_v2_model_runner=True,
+    )
+    refresh = Mock(return_value=draft_quant)
     monkeypatch.setattr(
-        "vllm.model_executor.models.utils.get_draft_quant_config",
-        fake_get_draft_quant_config,
+        "vllm.model_executor.models.utils.get_draft_quant_config", refresh
     )
-    monkeypatch.setattr("vllm.config.replace", fake_replace)
+    monkeypatch.setattr(
+        "vllm.config.replace", lambda cfg, **kw: SimpleNamespace(**(vars(cfg) | kw))
+    )
 
-    cfg = SimpleNamespace(
-        speculative_config=SimpleNamespace(draft_model_config=object()),
-        quant_config="target-qc",
+    def predictor(**kwargs):
+        result = torch.nn.Module()
+        result.layers = torch.nn.ModuleDict()
+        return result
+
+    monkeypatch.setattr(mtp, "IluStep3p5AMultiTokenPredictor", predictor)
+
+    def load(_, cfg):
+        return mtp.IluStep3p5MTP(vllm_config=cfg)
+
+    v2 = patch._wrap_load_eagle_model(load)(None, target)
+    refresh.assert_called_once_with(target)
+    assert refresh.call_args.args[0] is target
+    assert v2.vllm_config.model_config is draft
+    assert v2.vllm_config.quant_config is draft_quant
+    assert v2.vllm_config.parallel_config.pipeline_parallel_size == 1
+    assert not hasattr(v2, "_checkpoint_heads")
+    assert target.quant_config is target_quant
+    assert target.parallel_config.pipeline_parallel_size == 4
+
+    # V1 Step3p5MTPProposer has already built its draft config.
+    v1_config = SimpleNamespace(
+        **(vars(v2.vllm_config) | {"use_v2_model_runner": False})
     )
-    refreshed = mod._refresh_draft_quant_config(cfg)
-    assert calls["cfg"] is cfg
-    assert refreshed.quant_config is draft_qc
+    v1 = mtp.IluStep3p5MTP(vllm_config=v1_config)
+    assert v1.vllm_config.quant_config is draft_quant
+    assert not hasattr(v1, "_checkpoint_heads")
+    assert refresh.call_count == 1
 
 
 def test_shared_head_rebind_restores_only_flagged_draft(monkeypatch):
-    from vllm_iluvatar.ilu_patch.general_patches.patch_step3p5_shared_head import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5.patch_step3p5_shared_head import (
         _wrap_load_eagle_model,
     )
+    from vllm_iluvatar.model_executor.models.step3p5_mtp import IluStep3p5MTP
 
     target_head = object()
 
@@ -238,6 +267,12 @@ def test_shared_head_rebind_restores_only_flagged_draft(monkeypatch):
         draft = SimpleNamespace(model=model)
         if has_own_shared_head:
             draft.has_own_shared_head = True
+            draft._checkpoint_heads = tuple(
+                (layer.shared_head, layer.shared_head.head) for layer in layers
+            )
+            draft.restore_checkpoint_heads = (
+                lambda: IluStep3p5MTP.restore_checkpoint_heads(draft)
+            )
         return draft, heads
 
     fake_utils = ModuleType("fakepkg.eagle")
@@ -256,14 +291,24 @@ def test_shared_head_rebind_restores_only_flagged_draft(monkeypatch):
     general_patch.rebind_module_func(
         fake_utils,
         "load_eagle_model",
-        _wrap_load_eagle_model(community_loader, fake_utils),
+        _wrap_load_eagle_model(community_loader),
     )
     assert consumer.load_eagle_model is fake_utils.load_eagle_model
 
+    monkeypatch.setattr(
+        "vllm_iluvatar.ilu_patch.general_patches.models.step3p5.patch_step3p5_shared_head._refresh_draft_quant_config",
+        lambda cfg: cfg,
+    )
     for flagged in (True, False):
         draft, original_heads = make_draft(flagged)
         fake_utils.get_model = lambda *_args, _draft=draft, **_kwargs: _draft
-        loaded = consumer.load_eagle_model(None, None)
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                use_step3p5_mtp=lambda value=flagged: value
+            )
+        )
+        loaded = consumer.load_eagle_model(None, config)
+        assert not hasattr(loaded, "_checkpoint_heads")
         actual = [layer.shared_head.head for layer in loaded.model.layers]
         assert actual == (original_heads if flagged else [target_head] * 3)
 
@@ -312,3 +357,30 @@ def test_draft_logits_wrapper_passes_step_only_for_flagged_model():
         assert result == (2 if flagged else 0)
 
     assert calls == [(True, "hidden", 2), (False, "hidden", 0)]
+
+
+def test_non_step_loader_does_not_refresh_or_touch_global_loader(monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils
+
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5 import (
+        patch_step3p5_shared_head as patch,
+    )
+
+    get_model = utils.get_model
+    original = Mock()
+    refresh = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(patch, "_refresh_draft_quant_config", refresh)
+    target = object()
+    spec = SimpleNamespace(use_step3p5_mtp=lambda: False, draft_model_config=object())
+    cfg = SimpleNamespace(speculative_config=spec, quant_config=object())
+
+    def load(model, config):
+        assert model is target and config is cfg
+        assert utils.get_model is get_model
+        return original(model, config)
+
+    assert patch._wrap_load_eagle_model(load)(target, cfg) is original.return_value
+    original.assert_called_once_with(target, cfg)
+    refresh.assert_not_called()

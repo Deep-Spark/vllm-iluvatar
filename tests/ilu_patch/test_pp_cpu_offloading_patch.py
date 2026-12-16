@@ -11,16 +11,23 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
 import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.config as config_impl
 import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.worker as reg_impl
 import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading_connector as connector_impl
+import vllm_iluvatar.models.deepseek_v41.indexer_kv as model_indexer
 import vllm_iluvatar.models.deepseek_v41.offloading as model_offloading
 import vllm_iluvatar.v1.core.kv_cache_utils as kv_impl
 import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
 import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
-from vllm_iluvatar.ilu_patch.general_patches import patch_pp_cpu_offloading
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+    patch_pp_cpu_offloading,
+)
+from vllm_iluvatar.models.deepseek_v41.kv_cache_planner import make_dsv41_planner
+
+
+def _make_planner(original):
+    return make_dsv41_planner(original, kv_impl.make_get_kv_cache_configs(original))
 
 
 def _config(
@@ -65,22 +72,28 @@ def _kv_config(num_blocks: int, total_size: int) -> SimpleNamespace:
     )
 
 
-def test_direct_and_multi_connector_detection() -> None:
-    multi = _config()
-    direct = _config()
-    direct.kv_transfer_config = SimpleNamespace(
-        kv_connector="OffloadingConnector",
-        kv_connector_extra_config={},
+@pytest.mark.parametrize(
+    "connector,extra,expected",
+    [
+        ("OffloadingConnector", {}, True),
+        ("OffloadingConnector", None, True),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "OffloadingConnector"}]},
+            True,
+        ),
+        ("OptNixlConnector", {}, False),
+        (None, None, False),
+    ],
+)
+def test_native_offloading_detection(connector, extra, expected):
+    cfg = _config()
+    cfg.kv_transfer_config = (
+        SimpleNamespace(kv_connector=connector, kv_connector_extra_config=extra)
+        if connector
+        else None
     )
-    nixl_only = _config()
-    nixl_only.kv_transfer_config = SimpleNamespace(
-        kv_connector="OptNixlConnector",
-        kv_connector_extra_config={},
-    )
-
-    assert model_offloading._has_native_offloading(multi)
-    assert model_offloading._has_native_offloading(direct)
-    assert not model_offloading._has_native_offloading(nixl_only)
+    assert model_offloading._has_native_offloading(cfg) is expected
 
 
 @pytest.mark.parametrize("empty_stage", [False, True])
@@ -93,7 +106,7 @@ def test_nonuniform_pp_geometry_is_attached_to_every_worker(
         configs[0].kv_cache_groups = [SimpleNamespace(layer_names=[])]
         configs[0].hisparse_host_num_blocks = None
         configs[0].prefix_cacheable_group_ids = ()
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
+    plan = _make_planner(lambda *_args: configs)
 
     result = plan(
         _config(),
@@ -111,13 +124,18 @@ def test_nonuniform_pp_geometry_is_attached_to_every_worker(
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize(
     "partition",
-    ["3,3,3,3,2,3,2,21", "2,3,3,3,3,2,3,21"],
+    [
+        "3,3,3,3,2,3,2,21",
+        "2,3,3,3,3,2,3,21",
+        # The 1M prefill cut includes 19 unexecuted suffix layers on the last stage.
+        pytest.param("3,3,3,3,3,2,2,21", id="1m-prefill"),
+    ],
 )
 def test_dsv41_pp8_partition_is_accepted(monkeypatch, tp_size, partition) -> None:
     per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
     geometry = tuple(value for value in per_stage for _ in range(tp_size))
     configs = [_kv_config(10, value * 10) for value in geometry]
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
+    plan = _make_planner(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         partition,
@@ -127,35 +145,6 @@ def test_dsv41_pp8_partition_is_accepted(monkeypatch, tp_size, partition) -> Non
         _config(pp_size=8, tp_size=tp_size, world_size=8 * tp_size),
         [{}] * (8 * tp_size),
         [1] * (8 * tp_size),
-    )
-
-    assert result is configs
-    assert all(
-        config._ilu_offload_worker_bytes_by_rank == geometry for config in configs
-    )
-
-
-def test_dsv41_pp8_accepts_the_1m_partition(monkeypatch) -> None:
-    """1M Prefill uses the PP8 cut that ``layer_partitions`` derives itself.
-
-    depth=21 over pp=8 gives 3,3,3,3,3,2,2 plus the 19 unexecuted suffix
-    layers on the last stage. Regression guard: the allow-list once held only
-    the 256K cut, so a legitimate 1M launch died in _validate_target_geometry
-    before KV admission.
-    """
-    per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
-    geometry = tuple(value for value in per_stage for _ in range(2))
-    configs = [_kv_config(10, value * 10) for value in geometry]
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
-    monkeypatch.setenv(
-        "VLLM_PP_LAYER_PARTITION",
-        "3,3,3,3,3,2,2,21",
-    )
-
-    result = plan(
-        _config(pp_size=8, tp_size=2, world_size=16),
-        [{}] * 16,
-        [1] * 16,
     )
 
     assert result is configs
@@ -186,7 +175,7 @@ def test_baseline_partition_keeps_geometry_validation(monkeypatch, tp_size) -> N
 
 def test_dsv41_pp8_rejects_wrong_partition(monkeypatch) -> None:
     configs = [_kv_config(10, 1000) for _ in range(16)]
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
+    plan = _make_planner(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "5,5,5,5,5,5,5,5",
@@ -206,7 +195,7 @@ def test_dsv41_pp8_rejects_wrong_partition(monkeypatch) -> None:
 def test_dsv41_rejects_tp_peer_geometry_mismatch(monkeypatch) -> None:
     configs = [_kv_config(10, 1000) for _ in range(16)]
     configs[5] = _kv_config(10, 2000)
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
+    plan = _make_planner(lambda *_args: configs)
     monkeypatch.setenv(
         "VLLM_PP_LAYER_PARTITION",
         "3,3,3,3,2,3,2,21",
@@ -251,7 +240,7 @@ def test_cpu_capacity_uses_sum_of_rank_geometry(monkeypatch) -> None:
 
 
 def test_geometry_propagates_into_offloading_config(monkeypatch) -> None:
-    result_config = SimpleNamespace()
+    result_config = SimpleNamespace(extra_config={})
     monkeypatch.setattr(
         config_impl,
         "_ORIGINAL_BUILD_CONFIG",
@@ -403,24 +392,6 @@ def test_unadapted_base_connector_still_rejects_pp_metadata() -> None:
         )
 
 
-def test_required_worker_cannot_enter_generic_path(monkeypatch) -> None:
-    monkeypatch.setenv("VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", "1")
-    original = MagicMock()
-    monkeypatch.setattr(
-        spec_impl,
-        "_ORIGINAL_CREATE_WORKER",
-        original,
-    )
-
-    with pytest.raises(RuntimeError, match="cannot use generic worker path"):
-        spec_impl._ilu_create_cpu_offloading_worker(
-            SimpleNamespace(_ilu_nonuniform_pp_private=False),
-            object(),
-        )
-
-    original.assert_not_called()
-
-
 def test_runtime_offloading_class_can_bind_local_noop(monkeypatch) -> None:
     monkeypatch.setattr(
         OffloadingConnector,
@@ -456,22 +427,101 @@ def test_required_spec_rejects_missing_geometry_or_marker(
     original.assert_not_called()
 
 
-def test_direct_offloading_without_extra_config_is_detected() -> None:
-    config = _config()
-    config.kv_transfer_config = SimpleNamespace(
-        kv_connector="OffloadingConnector",
-        kv_connector_extra_config=None,
-    )
-
-    assert model_offloading._has_native_offloading(config)
-
-
 def test_non_target_model_does_not_need_rank_safe_geometry() -> None:
     config = _config()
     config.model_config.architectures = ["OtherArchitecture"]
     config.model_config.hf_config.model_type = "other"
 
     assert not model_offloading._needs_rank_safe_geometry(config)
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_dsv41_reserves_indexer_scales_without_pp_offload(monkeypatch, pp_size):
+    from vllm_iluvatar import envs
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", False)
+    cfg = _config(pp_size=pp_size, world_size=pp_size)
+    if pp_size > 1:
+        cfg.kv_transfer_config = None
+    monkeypatch.setattr(kv_impl, "use_fp8_ds_mla_wire_staging", lambda _: False)
+    monkeypatch.setattr(kv_impl, "use_host_staging_wire", lambda _: False)
+    configs = [_kv_config(10, 100) for _ in range(pp_size)]
+    reserve = MagicMock(return_value=configs)
+    monkeypatch.setattr(model_indexer, "reserve_indexer_scale_memory", reserve)
+    monkeypatch.setattr(
+        model_offloading,
+        "_worker_bytes_per_block",
+        MagicMock(side_effect=AssertionError),
+    )
+    original = MagicMock()
+    specs, budgets = [{} for _ in configs], [1000] * pp_size
+    assert _make_planner(original)(cfg, specs, budgets) is configs
+    reserve.assert_called_once_with(original, cfg, specs, budgets)
+    assert all(not hasattr(c, "_ilu_offload_worker_bytes_by_rank") for c in configs)
+
+
+def test_dsv41_failed_replan_restores_wire_context(monkeypatch):
+    before = kv_impl._ordered_worker_specs.get()
+    monkeypatch.setattr(kv_impl, "use_fp8_ds_mla_wire_staging", lambda _: True)
+
+    def reserve(original, *args):
+        assert kv_impl._ordered_worker_specs.get() is not before
+        original(*args)
+        raise ValueError("insufficient scale budget")
+
+    def unexpected(*args):
+        pytest.fail("failed planning must skip post-processing")
+
+    monkeypatch.setattr(model_indexer, "reserve_indexer_scale_memory", reserve)
+    monkeypatch.setattr(kv_impl, "_resize_wire_config", unexpected)
+    monkeypatch.setattr(kv_impl, "_attach_group_pp_owners", unexpected)
+    monkeypatch.setattr(
+        model_offloading, "attach_offload_geometry_if_needed", unexpected
+    )
+    with pytest.raises(ValueError, match="insufficient scale budget"):
+        _make_planner(lambda *_: [object()])(_config(), [{}], [100])
+    assert kv_impl._ordered_worker_specs.get() is before
+
+
+def test_dsv41_wire_context_and_finalization_order(monkeypatch):
+    events = []
+    configs = [object()]
+    before = kv_impl._ordered_worker_specs.get()
+    contexts = []
+
+    def allocate(*args):
+        contexts.append(kv_impl._ordered_worker_specs.get())
+        return configs
+
+    def reserve(original, *args):
+        original(*args)
+        return original(*args)
+
+    monkeypatch.setattr(kv_impl, "use_fp8_ds_mla_wire_staging", lambda _: True)
+    monkeypatch.setattr(model_indexer, "reserve_indexer_scale_memory", reserve)
+    monkeypatch.setattr(
+        kv_impl, "_resize_wire_config", lambda _: events.append("resize")
+    )
+    monkeypatch.setattr(
+        kv_impl, "_attach_group_pp_owners", lambda *_: events.append("owners")
+    )
+    monkeypatch.setattr(
+        model_offloading,
+        "attach_offload_geometry_if_needed",
+        lambda *_: events.append("geometry"),
+    )
+
+    cfg = _config()
+    assert kv_impl.make_get_kv_cache_configs(allocate)(cfg, [{}], [100]) is configs
+    assert len(contexts) == 1
+    assert events == ["resize", "owners"]
+    events.clear()
+    contexts.clear()
+    assert _make_planner(allocate)(cfg, [{}], [100]) is configs
+    assert len(contexts) == 2
+    assert contexts[0] is contexts[1] and contexts[0] is not None
+    assert kv_impl._ordered_worker_specs.get() is before
+    assert events == ["resize", "owners", "geometry"]
 
 
 def test_pp1_does_not_need_rank_safe_geometry() -> None:
@@ -590,55 +640,28 @@ def test_generic_worker_path_is_preserved_when_not_required(
     original.assert_called_once_with(spec, caches)
 
 
-def test_runtime_noop_does_not_call_base_rejection() -> None:
-    connector = object.__new__(OffloadingConnector)
-
-    connector_impl._ilu_offloading_set_xfer_handshake_metadata_pp_aware(
-        connector,
-        {(7, 1): object()},
-    )
-
-
-def test_cpu_offloading_spec_type_is_available() -> None:
-    assert CPUOffloadingSpec is not None
-
-
-def test_dsv41_pp8_tp1_partition_is_accepted(monkeypatch) -> None:
-    per_stage = (100, 200, 300, 400, 500, 600, 700, 800)
-    configs = [_kv_config(10, value * 10) for value in per_stage]
-    plan = kv_impl.make_get_kv_cache_configs(lambda *_args: configs)
-    monkeypatch.setenv(
-        "VLLM_PP_LAYER_PARTITION",
-        "3,3,3,3,2,3,2,21",
-    )
-
-    result = plan(
-        _config(pp_size=8, tp_size=1, world_size=8),
-        [{}] * 8,
-        [1] * 8,
-    )
-
-    assert result is configs
-    assert all(
-        config._ilu_offload_worker_bytes_by_rank == per_stage for config in configs
-    )
-
-
 @pytest.mark.parametrize(
     "raw, required", [("1", True), ("true", True), ("0", False), ("false", False)]
 )
 def test_required_flag_uses_registered_boolean_reader(monkeypatch, raw, required):
     monkeypatch.setenv("VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", raw)
-    sentinel = object()
-    monkeypatch.setattr(spec_impl, "_ORIGINAL_CREATE_WORKER", lambda *_: sentinel)
+    original = MagicMock()
+    monkeypatch.setattr(spec_impl, "_ORIGINAL_CREATE_WORKER", original)
+    spec = SimpleNamespace(
+        config=SimpleNamespace(_ilu_rank_safe_offload_required=True),
+        _ilu_nonuniform_pp_private=False,
+    )
+    caches = object()
     if required:
-        with pytest.raises(RuntimeError, match="generic worker path"):
-            spec_impl._ilu_create_cpu_offloading_worker(SimpleNamespace(), None)
+        with pytest.raises(RuntimeError, match="cannot use generic worker path"):
+            spec_impl._ilu_create_cpu_offloading_worker(spec, caches)
+        original.assert_not_called()
     else:
         assert (
-            spec_impl._ilu_create_cpu_offloading_worker(SimpleNamespace(), None)
-            is sentinel
+            spec_impl._ilu_create_cpu_offloading_worker(spec, caches)
+            is original.return_value
         )
+        original.assert_called_once_with(spec, caches)
 
 
 def test_required_flag_respects_explicit_registered_disable(monkeypatch):
@@ -649,7 +672,13 @@ def test_required_flag_respects_explicit_registered_disable(monkeypatch):
     sentinel = object()
     monkeypatch.setattr(spec_impl, "_ORIGINAL_CREATE_WORKER", lambda *_: sentinel)
     assert (
-        spec_impl._ilu_create_cpu_offloading_worker(SimpleNamespace(), None) is sentinel
+        spec_impl._ilu_create_cpu_offloading_worker(
+            SimpleNamespace(
+                config=SimpleNamespace(_ilu_rank_safe_offload_required=True)
+            ),
+            None,
+        )
+        is sentinel
     )
 
 
@@ -664,27 +693,49 @@ import sys
 from types import ModuleType
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
-from vllm_iluvatar.ilu_patch.general_patches import patch_pp_cpu_offloading as patch
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import patch_pp_cpu_offloading as patch
 from vllm_iluvatar.v1.kv_offload.cpu import gpu_worker as impl
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils as planner
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import patch_kv_cache_utils as planner
 from vllm_iluvatar import envs
 envs.apply()
 alias = ModuleType('vllm._ilu_offload_alias_test')
 alias.get_kv_cache_configs = kv_cache_utils.get_kv_cache_configs
 sys.modules[alias.__name__] = alias
+patch.register()
+assert kv_cache_utils.get_kv_cache_configs is alias.get_kv_cache_configs
 planner.register()
 installed = kv_cache_utils.get_kv_cache_configs
+assert installed is planner._installed_planner
 planner.register()
+patch.register()
 assert kv_cache_utils.get_kv_cache_configs is installed
-patch._apply()
 original = impl._ORIGINAL_WORKER_INIT
 patch._apply()
 assert impl._ORIGINAL_WORKER_INIT is original
 assert CPUOffloadingWorker.__init__ is impl._ilu_cpu_offloading_worker_init
 assert CPUOffloadingWorker.__init__.__module__ == impl.__name__
 assert alias.get_kv_cache_configs is kv_cache_utils.get_kv_cache_configs is installed
-patch.attest_required_bindings()
+patch._attest_bindings()
+# Simulate a later patch replacing the worker entry point.
+from unittest.mock import patch as replace
+with replace.object(CPUOffloadingWorker, "__init__", lambda self: None):
+    try:
+        patch._attest_bindings()
+    except RuntimeError as exc:
+        assert "worker_init" in str(exc).split("; bindings=")[0]
+    else:
+        raise AssertionError("overwritten worker binding was accepted")
+patch._attest_bindings()
+engine = ModuleType("vllm.v1.engine.core")
+engine.get_kv_cache_configs = lambda *_: None
+sys.modules[engine.__name__] = engine
+try:
+    patch._attest_bindings()
+except RuntimeError as exc:
+    assert "engine_planner" in str(exc)
+else:
+    raise AssertionError("stale EngineCore planner was accepted")
 """
     env = os.environ.copy()
     env.update(
@@ -706,23 +757,22 @@ patch.attest_required_bindings()
 
 @pytest.mark.parametrize("method", ["__init__", "shutdown"])
 def test_worker_source_drift_only_blocks_private_allocation(monkeypatch, method):
-    from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+    from tests.kv_cache_patch_utils import isolated_cpu_worker
 
     monkeypatch.setenv("VLLM_ILU_PATCH_CHECK_FINGERPRINT", "1")
     snapshot = "WORKER_INIT" if method == "__init__" else "WORKER_SHUTDOWN"
     monkeypatch.setattr(patch_pp_cpu_offloading, snapshot, "def changed(): pass")
     patch_pp_cpu_offloading.validate_private_worker_baseline.cache_clear()
-    patch_pp_cpu_offloading._apply()
-    assert CPUOffloadingWorker.__init__ is gpu_impl._ilu_cpu_offloading_worker_init
+    worker_cls = isolated_cpu_worker(monkeypatch)
 
     original_init = MagicMock()
     with monkeypatch.context() as shared:
         shared.setattr(gpu_impl, "_ORIGINAL_WORKER_INIT", original_init)
-        CPUOffloadingWorker(object(), 1, 1, mmap_region=object())
+        worker_cls(object(), 1, 1, mmap_region=object())
     original_init.assert_called_once()
 
     with pytest.raises(RuntimeError, match=f"{method} source changed"):
-        CPUOffloadingWorker(object(), 1, 1)
+        worker_cls(object(), 1, 1)
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -734,7 +784,8 @@ def test_registration_selects_paired_pages_or_community(monkeypatch, paired):
     worker = SimpleNamespace(
         kv_cache_config=config,
         vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(static_forward_context=context)
+            model_config=_config().model_config,
+            compilation_config=SimpleNamespace(static_forward_context=context),
         ),
         _init_worker=lambda value: calls.append(value),
     )
@@ -758,3 +809,124 @@ def test_registration_selects_paired_pages_or_community(monkeypatch, paired):
     )
     reg_impl._ilu_register_kv_caches(worker, caches)
     assert calls == ([pages] if paired else [(worker, caches)])
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_non_dsv41_skips_model_offload_even_with_matching_pages(monkeypatch, required):
+    from vllm_iluvatar import envs
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", required)
+    cfg = _config()
+    cfg.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="other"))
+    # Reusing a dtype or an old geometry attribute must not select DSV4.1.
+    page = SimpleNamespace(cache_dtype_str="int8_indexer_split")
+    kv = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer"], kv_cache_spec=page)],
+        _ilu_offload_worker_bytes_by_rank=(100, 200),
+    )
+    assert model_offloading.has_paired_pages(kv)
+    monkeypatch.setattr(kv_impl, "use_fp8_ds_mla_wire_staging", lambda _: False)
+    monkeypatch.setattr(kv_impl, "use_host_staging_wire", lambda _: False)
+    monkeypatch.setattr(
+        model_indexer,
+        "reserve_indexer_scale_memory",
+        MagicMock(side_effect=AssertionError),
+    )
+    configs = [_kv_config(10, 100)]
+    original = MagicMock(return_value=configs)
+    specs, budget = [{"layer": page}], [1000]
+    assert _make_planner(original)(cfg, specs, budget) is configs
+    original.assert_called_once_with(cfg, specs, budget)
+    assert not hasattr(configs[0], "_ilu_offload_worker_bytes_by_rank")
+
+    normalized = SimpleNamespace()
+    build = MagicMock(return_value=normalized)
+    monkeypatch.setattr(config_impl, "_ORIGINAL_BUILD_CONFIG", build)
+    assert config_impl._ilu_build_offloading_config(cfg, kv) is normalized
+    build.assert_called_once_with(cfg, kv)
+    assert not vars(normalized)
+    spec = SimpleNamespace(config=normalized)
+    init = MagicMock(return_value=None)
+    create, register = MagicMock(), MagicMock()
+    monkeypatch.setattr(spec_impl, "_ORIGINAL_SPEC_INIT", init)
+    monkeypatch.setattr(spec_impl, "_ORIGINAL_CREATE_WORKER", create)
+    monkeypatch.setattr(reg_impl, "_ORIGINAL_REGISTER_KV", register)
+    spec_impl._ilu_cpu_offloading_spec_init(spec, normalized)
+    init.assert_called_once_with(spec, normalized)
+    assert spec_impl._ilu_create_cpu_offloading_worker(spec, kv) is create.return_value
+    create.assert_called_once_with(spec, kv)
+    worker = SimpleNamespace(vllm_config=cfg, kv_cache_config=kv)
+    assert reg_impl._ilu_register_kv_caches(worker, kv) is register.return_value
+    register.assert_called_once_with(worker, kv)
+
+
+@pytest.mark.parametrize("invalid", ["pp1", "missing", "no_native_child"])
+def test_required_dsv41_rejects_invalid_target_before_planning(monkeypatch, invalid):
+    from vllm_iluvatar import envs
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", True)
+    cfg = _config()
+    if invalid == "pp1":
+        cfg.parallel_config.pipeline_parallel_size = 1
+    elif invalid == "missing":
+        cfg.kv_transfer_config = None
+    else:
+        cfg.kv_transfer_config.kv_connector_extra_config = {"connectors": []}
+    original = MagicMock()
+    reserve = MagicMock(side_effect=AssertionError)
+    monkeypatch.setattr(model_indexer, "reserve_indexer_scale_memory", reserve)
+    with pytest.raises(RuntimeError, match="target predicate is false"):
+        _make_planner(original)(cfg, [], [])
+    reserve.assert_not_called()
+    original.assert_not_called()
+
+
+@pytest.mark.parametrize("connector", ["MultiConnector", "OffloadingConnector"])
+def test_required_valid_target_plans_without_worker_attestation(monkeypatch, connector):
+    from vllm_iluvatar import envs
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", True)
+    monkeypatch.setattr(
+        patch_pp_cpu_offloading,
+        "_attest_bindings",
+        MagicMock(side_effect=AssertionError),
+    )
+    cfg = _config()
+    cfg.kv_transfer_config.kv_connector = connector
+    configs = [_kv_config(10, 100), _kv_config(10, 200)]
+    original = MagicMock(return_value=configs)
+    assert _make_planner(original)(cfg, [{}, {}], [100, 200]) is configs
+    original.assert_called_once()
+    assert all(c._ilu_offload_worker_bytes_by_rank == (10, 20) for c in configs)
+
+
+def test_required_offload_survives_normalized_config_copy(monkeypatch):
+    from dataclasses import dataclass, replace
+
+    from vllm_iluvatar import envs
+
+    @dataclass(frozen=True)
+    class Normalized:
+        extra_config: dict
+
+    monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", True)
+    original_extra = {"cpu_bytes_to_use": 4096}
+    monkeypatch.setattr(
+        config_impl, "_ORIGINAL_BUILD_CONFIG", lambda *_: Normalized(original_extra)
+    )
+    kv = SimpleNamespace(_ilu_offload_worker_bytes_by_rank=(512, 1536))
+    normalized = config_impl._ilu_build_offloading_config(_config(), kv)
+    assert original_extra == {"cpu_bytes_to_use": 4096}
+    copied = replace(normalized)
+    assert not hasattr(copied, "_ilu_offload_worker_bytes_by_rank")
+    assert not hasattr(copied, "_ilu_rank_safe_offload_required")
+    init, create = MagicMock(), MagicMock()
+    monkeypatch.setattr(spec_impl, "_ORIGINAL_SPEC_INIT", init)
+    monkeypatch.setattr(spec_impl, "_ORIGINAL_CREATE_WORKER", create)
+    spec = SimpleNamespace(config=copied)
+    with pytest.raises(RuntimeError, match="geometry/marker"):
+        spec_impl._ilu_cpu_offloading_spec_init(spec, copied)
+    with pytest.raises(RuntimeError, match="generic worker"):
+        spec_impl._ilu_create_cpu_offloading_worker(spec, None)
+    init.assert_not_called()
+    create.assert_not_called()

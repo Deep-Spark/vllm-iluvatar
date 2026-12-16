@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import pytest
 from vllm.model_executor.warmup import flashinfer_sparse_mla_warmup as warmup
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_sparse_mla_pp_warmup as patch
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v4 import (
+    patch_sparse_mla_pp_warmup as patch,
+)
 
 
 @pytest.mark.parametrize(

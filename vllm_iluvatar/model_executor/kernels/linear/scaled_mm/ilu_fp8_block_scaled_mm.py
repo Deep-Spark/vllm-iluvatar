@@ -49,7 +49,7 @@ for a future block-GEMM reference; it is NOT on the runtime path (it needs the
 un-requantized block layout).
 
 Registration is done by the general patch
-``ilu_patch.general_patches.patch_fp8_block_scaled_kernel`` (this module holds no
+``ilu_patch.general_patches.quantization.patch_fp8_block_scaled_kernel`` (this module holds no
 ``register()``); on Iluvatar Triton and the other CUDA candidates cannot run, so
 after that patch inserts this kernel at the head of the CUDA list it is the sole
 viable block-FP8 dense path.

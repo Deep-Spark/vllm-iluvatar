@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 
 from vllm_iluvatar.ilu_patch import general_patch
-from vllm_iluvatar.ilu_patch.general_patches import patch_cudagraph_utils
+from vllm_iluvatar.ilu_patch.general_patches.compilation import patch_cudagraph_utils
 from vllm_iluvatar.v1.worker import dp_utils
 from vllm_iluvatar.v1.worker.gpu import cudagraph_utils as ilu_cg
 

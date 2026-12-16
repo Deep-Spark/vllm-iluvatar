@@ -4,7 +4,7 @@
 Upstream always forks ``group.copy_stream`` for resolve/swap and hard-codes
 ``HiSparseRuntime`` in ``create_hisparse_cache_handle`` — there is no
 ``runtime_cls`` / ``_use_side_copy_stream`` hook. Rather than copy the factory
-and index-group builder, ``ilu_patch.general_patches.patch_hisparse`` injects
+and index-group builder, ``ilu_patch.general_patches.hisparse.patch_hisparse`` injects
 this subclass in place of community ``HiSparseRuntime``.
 
 Why compute-stream only

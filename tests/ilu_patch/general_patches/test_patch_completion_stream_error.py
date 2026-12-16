@@ -15,7 +15,7 @@ from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.outputs import CompletionOutput, RequestOutput
 
-from vllm_iluvatar.ilu_patch.general_patches import (
+from vllm_iluvatar.ilu_patch.general_patches.serving import (
     patch_completion_stream_error as patch,
 )
 from vllm_iluvatar.ilu_util.signature import SignatureMismatchError

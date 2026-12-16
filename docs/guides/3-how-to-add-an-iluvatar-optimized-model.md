@@ -211,8 +211,8 @@ direct_register_custom_op(
 
 MTP 还需两个 `ilu_patch.general_patches`（各暴露 `register()`，由 `apply_general_patches` 在 `register_general` 期自动发现）：
 
-- [`patch_speculative_config.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_speculative_config.py)：包装社区 `SpeculativeConfig.hf_config_override`，在社区路由跑完后，把 target arch 的 MTP draft arch 重定向到插件专用 draft arch（实现见 [`config/speculative.py`](../../vllm_iluvatar/config/speculative.py) 的 `_ILU_MTP_ARCH_MAP`，例如 `DeepseekV32MTPModel`、`DeepSeekV4MTPModel`、`IluGlmMoeDsaMTPModel`）。
-- [`patch_llm_base_proposer.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_llm_base_proposer.py)：包装 `SpecDecodeBaseProposer.model_returns_tuple`，让 proposer 识别插件 draft arch 的 `(logit_hidden, recycle_hidden)` tuple 返回契约（实现见 [`v1/spec_decode/llm_base_proposer.py`](../../vllm_iluvatar/v1/spec_decode/llm_base_proposer.py)）。
+- [`patch_speculative_config.py`](../../vllm_iluvatar/ilu_patch/general_patches/models/patch_speculative_config.py)：包装社区 `SpeculativeConfig.hf_config_override`，在社区路由跑完后，把 target arch 的 MTP draft arch 重定向到插件专用 draft arch（实现见 [`config/speculative.py`](../../vllm_iluvatar/config/speculative.py) 的 `_ILU_MTP_ARCH_MAP`，例如 `DeepseekV32MTPModel`、`DeepSeekV4MTPModel`、`IluGlmMoeDsaMTPModel`）。
+- [`patch_llm_base_proposer.py`](../../vllm_iluvatar/ilu_patch/general_patches/models/patch_llm_base_proposer.py)：包装 `SpecDecodeBaseProposer.model_returns_tuple`，让 proposer 识别插件 draft arch 的 `(logit_hidden, recycle_hidden)` tuple 返回契约（实现见 [`v1/spec_decode/llm_base_proposer.py`](../../vllm_iluvatar/v1/spec_decode/llm_base_proposer.py)）。
 
 启动约束（以通用形式给出，具体拓扑按部署环境调整）：
 
@@ -248,7 +248,7 @@ MTP 还需两个 `ilu_patch.general_patches`（各暴露 `register()`，由 `app
 | 混合量化 config（W4A8/W8A8/W8A16 分发） | [`vllm_iluvatar/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py`](../../vllm_iluvatar/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py) |
 | MTP draft-arch 重定向实现 | [`vllm_iluvatar/config/speculative.py`](../../vllm_iluvatar/config/speculative.py) |
 | MTP tuple 返回契约实现 | [`vllm_iluvatar/v1/spec_decode/llm_base_proposer.py`](../../vllm_iluvatar/v1/spec_decode/llm_base_proposer.py) |
-| MTP 两个 patch 的 register-time 接线 | [`patch_speculative_config.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_speculative_config.py) · [`patch_llm_base_proposer.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_llm_base_proposer.py) |
+| MTP 两个 patch 的 register-time 接线 | [`patch_speculative_config.py`](../../vllm_iluvatar/ilu_patch/general_patches/models/patch_speculative_config.py) · [`patch_llm_base_proposer.py`](../../vllm_iluvatar/ilu_patch/general_patches/models/patch_llm_base_proposer.py) |
 
 ### 步骤速览
 

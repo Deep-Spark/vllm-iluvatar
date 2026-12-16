@@ -33,7 +33,7 @@ CONSUMER_MODULE = "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_r
 SYMBOL = "can_use_dsv4_topk"
 
 IMPL_MODULE = "vllm_iluvatar.model_executor.layers.fused_moe.router.ilu_dsv4_topk"
-PATCH_MODULE = "vllm_iluvatar.ilu_patch.general_patches.patch_dsv4_topk"
+PATCH_MODULE = "vllm_iluvatar.ilu_patch.general_patches.moe.patch_dsv4_topk"
 
 FACTORY = "make_can_use_dsv4_topk"
 

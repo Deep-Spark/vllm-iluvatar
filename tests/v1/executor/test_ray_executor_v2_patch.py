@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 from types import ModuleType, SimpleNamespace
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_ray_executor_v2
+from vllm_iluvatar.ilu_patch.general_patches.executor import patch_ray_executor_v2
 from vllm_iluvatar.v1.executor.ray_executor_v2 import _device_control_env_vars
 
 

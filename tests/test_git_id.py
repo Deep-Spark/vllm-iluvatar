@@ -4,7 +4,7 @@ import re
 from types import SimpleNamespace
 
 from vllm_iluvatar import version
-from vllm_iluvatar.ilu_patch.general_patches.patch_version_print import (
+from vllm_iluvatar.ilu_patch.general_patches.serving.patch_version_print import (
     _wrap_collect_env,
     _wrap_log_version_and_model,
 )

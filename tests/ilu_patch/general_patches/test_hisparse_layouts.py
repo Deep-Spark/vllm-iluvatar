@@ -19,7 +19,7 @@ def registered_layouts(monkeypatch):
     from vllm.v1.hisparse import runtime
 
     from vllm_iluvatar.ilu_patch import general_patch
-    from vllm_iluvatar.ilu_patch.general_patches import patch_hisparse
+    from vllm_iluvatar.ilu_patch.general_patches.hisparse import patch_hisparse
     from vllm_iluvatar.v1.hisparse.runtime import (
         IluHiSparseCacheHandle,
         IluHiSparseRuntime,

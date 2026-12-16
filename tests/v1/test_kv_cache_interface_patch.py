@@ -9,7 +9,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_interface
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_interface
 
 
 def _setup_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type: str):

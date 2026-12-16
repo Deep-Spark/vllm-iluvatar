@@ -12,10 +12,8 @@ import vllm.model_executor.parameter as parameter_module
 from conftest import requires_corex30
 from ixformer.inference.backend_registry import set_cuda_arch_override
 
-from vllm_iluvatar.ilu_patch.general_patches import (
-    patch_layer_utils,
-    patch_lm_head_fp8,
-)
+from vllm_iluvatar.ilu_patch.general_patches.layers import patch_layer_utils
+from vllm_iluvatar.ilu_patch.general_patches.quantization import patch_lm_head_fp8
 from vllm_iluvatar.model_executor.layers.layernorm import (
     IluLayerNorm,
     convert_layer_norms_,

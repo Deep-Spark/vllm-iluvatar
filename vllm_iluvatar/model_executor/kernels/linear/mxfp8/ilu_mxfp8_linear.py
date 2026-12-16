@@ -18,7 +18,7 @@ How      : requantize the per-32 UE8M0 block scale to one fp32 scale per output
            with ``group_n=1, group_k=32`` -- MXFP8's grid exactly), leaving the
            weight e4m3 ``[N, K]`` in place, then run
            ``fp8_per_channel_mm`` / ``fp8_per_channel_gemv`` in forward. Wired in
-           by ``ilu_patch/general_patches/patch_mxfp8_linear_kernel.py``.
+           by ``ilu_patch/general_patches/quantization/patch_mxfp8_linear_kernel.py``.
 Scope    : all MXFP8 dense linears on Iluvatar corex30 (MiniMax-M3 MXFP8
            attention / MLP / shared-expert projections).
 Remove   : when ixmm grows a native MXFP8 GEMM that consumes the per-32 UE8M0

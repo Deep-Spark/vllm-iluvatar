@@ -5,7 +5,7 @@ ILU override implementation for
 DPLBAsyncMPClient.get_core_engine_for_request.  This module holds ONLY the
 override implementation; the wiring (register/_apply, fingerprint + signature
 guards, binding) lives in
-``ilu_patch.general_patches.patch_core_client`` and is auto-discovered during
+``ilu_patch.general_patches.engine.patch_core_client`` and is auto-discovered during
 ``register_general``.
 
 Target   : vllm.v1.engine.core_client.DPLBAsyncMPClient.get_core_engine_for_request

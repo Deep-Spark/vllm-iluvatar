@@ -4,7 +4,7 @@
 ILU override implementation for DP batch coordination. This module holds only
 the upstream-mirrored implementation; the runtime wiring, source fingerprint,
 and signature checks live in
-``ilu_patch.general_patches.patch_dp_utils`` and are auto-discovered during
+``ilu_patch.general_patches.distributed.patch_dp_utils`` and are auto-discovered during
 ``register_general``.
 
 Target   : vllm.v1.worker.dp_utils.coordinate_batch_across_dp

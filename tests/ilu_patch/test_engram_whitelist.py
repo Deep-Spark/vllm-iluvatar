@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches.patch_engram_config import (
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41.patch_engram_config import (
     _as_upstream_engram_arch,
     _reject_ilu_engram_ubatch,
     register,

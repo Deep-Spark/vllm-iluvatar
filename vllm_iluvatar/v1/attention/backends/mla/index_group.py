@@ -4,7 +4,7 @@
 Only the registration call carries these internal tags. The model's cache
 configuration and KV cache spec keep their public dtype names.
 
-Wired by ``ilu_patch.general_patches.patch_hisparse`` (no builder/factory
+Wired by ``ilu_patch.general_patches.hisparse.patch_hisparse`` (no builder/factory
 fork): patch replaces ``register_layer`` with
 ``ilu_hisparse_register_layer`` below. Upstream left no layout hook; re-sync
 this method when community ``register_layer`` changes.

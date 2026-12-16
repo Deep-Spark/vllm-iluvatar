@@ -5,7 +5,7 @@ ILU override implementation for
 CompressorStateCache.get_kv_cache_spec.  This module holds ONLY the
 override implementation; the wiring (register/_apply, signature guards,
 binding) lives in
-``ilu_patch.general_patches.patch_compressor`` and is auto-discovered during
+``ilu_patch.general_patches.models.deepseek_v4.patch_compressor`` and is auto-discovered during
 ``register_general``.
 
 Target   : vllm.models.deepseek_v4.compressor.CompressorStateCache.get_kv_cache_spec

@@ -7,7 +7,7 @@ import os
 import sys
 from types import ModuleType, SimpleNamespace
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_pynccl_wrapper
+from vllm_iluvatar.ilu_patch.general_patches.distributed import patch_pynccl_wrapper
 
 
 def _install_fake_pynccl_wrapper(monkeypatch):

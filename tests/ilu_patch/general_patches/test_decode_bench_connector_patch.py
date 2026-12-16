@@ -17,7 +17,9 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_decode_bench_connector
+from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
+    patch_decode_bench_connector,
+)
 
 
 @pytest.mark.parametrize("startup_fill", [False, True])

@@ -10,7 +10,9 @@ import pytest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.outputs import CompletionOutput, RequestOutput
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_responses_dp_rank as patch
+from vllm_iluvatar.ilu_patch.general_patches.serving import (
+    patch_responses_dp_rank as patch,
+)
 from vllm_iluvatar.ilu_util.signature import SignatureMismatchError
 
 

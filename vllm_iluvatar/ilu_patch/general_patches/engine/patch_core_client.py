@@ -125,7 +125,7 @@ def _apply() -> None:
             "Re-sync _ilu_get_core_engine_for_request in "
             "vllm_iluvatar/v1/engine/core_client.py and the "
             "GET_CORE_ENGINE_FOR_REQUEST baseline in "
-            "ilu_patch/general_patches/patch_core_client.py to the new "
+            "ilu_patch/general_patches/engine/patch_core_client.py to the new "
             "community source of DPLBAsyncMPClient.get_core_engine_for_request."
         ),
     )

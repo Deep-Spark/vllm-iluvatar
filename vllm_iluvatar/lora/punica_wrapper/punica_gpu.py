@@ -4,7 +4,7 @@
 ILU override implementation for ``PunicaWrapperGPU.add_lora_linear``. This
 module holds ONLY the override implementation; the wiring (register/_apply,
 signature guard, fallback binding, and class-level replacement) lives in the
-centralized ``ilu_patch.general_patches.patch_punica_gpu`` module and is
+centralized ``ilu_patch.general_patches.lora.patch_punica_gpu`` module and is
 auto-discovered during ``register_general``.
 
 Target   : vllm.lora.punica_wrapper.punica_gpu.PunicaWrapperGPU.add_lora_linear

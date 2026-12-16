@@ -150,7 +150,7 @@ def test_preserves_orig_metadata():
 def test_patch_binds_wrapper_on_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
@@ -162,7 +162,7 @@ def test_patch_binds_wrapper_on_class():
 def test_patch_short_circuits_ilu_arch_via_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
@@ -173,7 +173,7 @@ def test_patch_short_circuits_ilu_arch_via_class():
 def test_patch_delegates_to_community_for_deepseek_via_class():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
 
@@ -198,7 +198,7 @@ def test_patch_delegates_to_community_for_deepseek_via_class():
 def test_patch_register_is_idempotent():
     from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_llm_base_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_llm_base_proposer
 
     patch_llm_base_proposer.register()
     first = SpecDecodeBaseProposer.model_returns_tuple

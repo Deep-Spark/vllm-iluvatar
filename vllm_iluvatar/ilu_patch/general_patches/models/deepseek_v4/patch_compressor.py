@@ -75,7 +75,7 @@ def _apply() -> None:
             "Re-sync _ilu_get_kv_cache_spec in "
             "vllm_iluvatar/models/deepseek_v4/compressor.py and the "
             "GET_KV_CACHE_SPEC baseline in "
-            "ilu_patch/general_patches/patch_compressor.py to the new "
+            "ilu_patch/general_patches/models/deepseek_v4/patch_compressor.py to the new "
             "community source of CompressorStateCache.get_kv_cache_spec."
         ),
     )

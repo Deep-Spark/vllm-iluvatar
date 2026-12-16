@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 
 def test_scaled_mq_limits_tracks_pp_batches():
-    from vllm_iluvatar.ilu_patch.general_patches.patch_message_queue import (
+    from vllm_iluvatar.ilu_patch.general_patches.distributed.patch_message_queue import (
         _scaled_mq_limits,
     )
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack, contextmanager
-from functools import partial
+from functools import partial, wraps
 
 import torch
 import torch.distributed as dist
@@ -195,6 +195,11 @@ class IluWorker(Worker):
 
         pp = get_pp_group()
         model = runner.model
+        if getattr(model, "is_looped_pp", False):
+            logger.info(
+                "Skipping schema PP exchange because model uses multi-stage Looped-PP"
+            )
+            return
         if not hasattr(model, "register_forward_hook"):
             return
 
@@ -336,6 +341,22 @@ class IluWorker(Worker):
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
+        if getattr(getattr(self.model_runner, "model", None), "is_looped_pp", False):
+            orig_dummy_run = getattr(self.model_runner, "_dummy_run", None)
+            if callable(orig_dummy_run) and not getattr(
+                orig_dummy_run, "_ilu_looped_pp_wrapped", False
+            ):
+                from vllm_iluvatar.models.glm_loop.pp_transport import (
+                    suppress_loop_comm_scope,
+                )
+
+                @wraps(orig_dummy_run)
+                def _looped_pp_dummy_run(*d_args, **d_kwargs):
+                    with suppress_loop_comm_scope():
+                        return orig_dummy_run(*d_args, **d_kwargs)
+
+                _looped_pp_dummy_run._ilu_looped_pp_wrapped = True
+                self.model_runner._dummy_run = _looped_pp_dummy_run
         if not self.vllm_config.use_v2_model_runner:
             from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
 

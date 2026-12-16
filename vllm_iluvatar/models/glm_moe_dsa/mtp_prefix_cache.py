@@ -24,7 +24,8 @@ def uses_glm_mtp(config) -> bool:
     return (
         spec is not None
         and spec.method == "mtp"
-        and config.model_config.hf_text_config.model_type == "glm_moe_dsa"
+        and config.model_config.hf_text_config.model_type
+        in ("glm_moe_dsa", "glm_loop", "glm_loop_text")
     )
 
 

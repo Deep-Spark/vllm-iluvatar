@@ -217,24 +217,106 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     group_is_ssm: list[bool] | None = None
 
 
+def requires_glm_or_pp_topology_compat_hash(vllm_config: Any) -> bool:
+    """Return True when PP/speculator-agnostic compat_hash must be computed and enforced."""
+    if vllm_config is None:
+        return False
+    from ..ilu_nixl_common.pp_topology import resolve_pp_topology
+
+    if resolve_pp_topology(vllm_config) is not None:
+        return True
+    model_cfg = getattr(vllm_config, "model_config", None)
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    hf_text = getattr(model_cfg, "hf_text_config", None)
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    model_type = str(
+        getattr(hf_text, "model_type", None) or getattr(hf_cfg, "model_type", "") or ""
+    )
+    cache_dtype = str(getattr(cache_cfg, "cache_dtype", "") or "").lower()
+    return cache_dtype.startswith("fp8") and model_type in (
+        "glm_loop",
+        "glm_loop_text",
+        "glm_moe_dsa",
+    )
+
+
+def _glm_fp8_kv_scale_digest(model_type: str, cache_dtype: str) -> str | None:
+    """Return a canonical digest of GLM DSA/Loop FP8 KV dequant scales."""
+    if not cache_dtype.lower().startswith("fp8"):
+        return None
+    if model_type not in ("glm_loop", "glm_loop_text", "glm_moe_dsa"):
+        return None
+
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from vllm.logger import init_logger
+
+    from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.models.glm_moe_dsa.attention import (
+        _load_glm_dsa_fp8_kv_scale_table,
+    )
+
+    logger = init_logger(__name__)
+    scale_env = ilu_envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE
+    if scale_env:
+        return f"const:{float(scale_env):.12g}"
+
+    scale_path = ilu_envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
+    if scale_path:
+        path = Path(scale_path)
+        if not path.is_file():
+            return f"missing_path:{scale_path}"
+        table = _load_glm_dsa_fp8_kv_scale_table(str(path))
+        # Preserve '.mtp_block.' distinctions so looped virtual layer indices
+        # (e.g. layer 78) can never collide with MTP physical layer indices;
+        # normalize only the optional leading 'model.' prefix.
+        normalized = sorted(
+            (
+                str(k).removeprefix("model."),
+                round(float(v), 12),
+            )
+            for k, v in table.items()
+        )
+        blob = json.dumps(normalized, separators=(",", ":")).encode("utf-8")
+        return "table:" + hashlib.sha256(blob).hexdigest()[:16]
+
+    logger.warning_once(
+        "FP8 KV cache enabled for %s without VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH "
+        "or VLLM_ILU_GLM_DSA_FP8_KV_SCALE; online amax scaling in PD mode may diverge "
+        "between P and D. Run Agg calibration first to generate glm54_fp8_kv_scales.json.",
+        model_type,
+    )
+    return "online_amax"
+
+
 def compute_ilu_push_compatibility_hash(
     vllm_config: "VllmConfig",
     transfer_mode: str = "push",
 ) -> str:
-    """Compute PP/speculator-agnostic compatibility hash including V4.1 KV codecs."""
+    """Compute PP/speculator/backend-agnostic compatibility hash for PD handshake."""
     from vllm import __version__ as vllm_version
     from vllm.config.utils import hash_factors
 
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
 
+    from ..ilu_nixl_common.pp_topology import resolve_pp_topology
+
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
+    hf_text = getattr(model_config, "hf_text_config", None)
+    hf_cfg = getattr(model_config, "hf_config", None)
+    model_type = str(
+        getattr(hf_text, "model_type", None) or getattr(hf_cfg, "model_type", "") or ""
+    )
     is_hma_enabled = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
 
     factors: dict[str, Any] = {
         "vllm_version": vllm_version,
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,
         "model": model_config.model,
+        "model_type": model_type,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
         "head_size": model_config.get_head_size(),
@@ -243,6 +325,18 @@ def compute_ilu_push_compatibility_hash(
         "is_hma_enabled": is_hma_enabled,
         "transfer_mode": transfer_mode,
     }
+    topo = resolve_pp_topology(vllm_config)
+    if topo is not None:
+        factors["pp_effective_layers"] = topo.effective_num_layers
+        factors["pp_physical_layers"] = topo.physical_num_layers
+        factors["loop_kv_cache_swa"] = bool(
+            getattr(hf_text, "loop_kv_cache_swa", False)
+        )
+    fp8_scale_digest = _glm_fp8_kv_scale_digest(
+        model_type, str(cache_config.cache_dtype)
+    )
+    if fp8_scale_digest is not None:
+        factors["glm_fp8_kv_scale"] = fp8_scale_digest
     factors.update(format_factors())
     return hash_factors(factors)
 

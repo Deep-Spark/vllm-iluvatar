@@ -22,8 +22,21 @@ from .memory_registration import (
     MemoryRegistrationPlanner,
     validate_registered_allocation_alias,
 )
+from .pp_topology import is_mtp_layer_name
 from .semantic_pairing import cache_kind_from_layer_name, transfer_identity
 from .types import SemanticTransferRegion
+
+
+def _is_mtp_layer_in_groups(
+    layer_name: str,
+    layer_groups: dict[str, list[int]],
+    t_groups: Any,
+) -> bool:
+    return is_mtp_layer_name(layer_name) or any(
+        getattr(t_groups[gid], "is_eagle_group", False)
+        for gid in layer_groups.get(layer_name, [])
+        if gid < len(t_groups)
+    )
 
 
 def exclusive_cumsum(counts: list[int]) -> np.ndarray:
@@ -151,6 +164,7 @@ def build_packed_virtual_layout(
 ]:
     specs = layer_specs_for_config(layout_config)
     layer_groups = layer_to_groups(block_id_config)
+    t_groups = transfer_groups_of(block_id_config)
 
     first_cache = next(iter(kv_caches.values()))
     backing_ptr = first_cache.untyped_storage().data_ptr()
@@ -350,7 +364,10 @@ def build_packed_virtual_layout(
             identities: set[str] = set()
             identity_groups: dict[str, list[int]] = defaultdict(list)
             for layer_name in region_layers:
-                ident = transfer_identity(layer_name)
+                ident = transfer_identity(
+                    layer_name,
+                    is_mtp=_is_mtp_layer_in_groups(layer_name, layer_groups, t_groups),
+                )
                 identities.add(ident)
                 for group_idx in layer_groups.get(layer_name, []):
                     if group_idx not in identity_groups[ident]:
@@ -433,6 +450,7 @@ def append_paired_scale_regions(
 
     planner = MemoryRegistrationPlanner(layout_config)
     layer_groups = layer_to_groups(block_id_config)
+    t_groups = transfer_groups_of(block_id_config)
     num_blocks = int(layout_config.num_blocks)
     compilation_cfg = getattr(vllm_config, "compilation_config", None)
     forward_context = (
@@ -542,7 +560,10 @@ def append_paired_scale_regions(
         for layer_name in sorted(region_layers):
             scale_name = f"{layer_name}.kv_cache_scales"
             scale_shared_by.append(scale_name)
-            ident = transfer_identity(scale_name)
+            ident = transfer_identity(
+                scale_name,
+                is_mtp=_is_mtp_layer_in_groups(layer_name, layer_groups, t_groups),
+            )
             identities.add(ident)
             for group_idx in layer_groups.get(layer_name, []):
                 if group_idx not in identity_groups[ident]:

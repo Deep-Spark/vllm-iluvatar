@@ -32,12 +32,13 @@ from vllm_iluvatar.models.glm5next.state_layout import (
 
 from ..ilu_nixl_common.dsv41 import validate_wire_format_tags, wire_dsv41_layout
 from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
-from ..ilu_nixl_common.semantic_pairing import pp_layer_range
+from ..ilu_nixl_common.pp_topology import parse_pp_stage_layer_sets
 from ..ilu_nixl_common.types import encode_push_reg_wire
 from .lifecycle import PEER_ROUTE_TABLES, RemoteEngineSession, RemoteSessionState
 from .metadata import (
     IluNixlPushAgentMetadata,
     IluNixlPushHandshakePayload,
+    requires_glm_or_pp_topology_compat_hash,
 )
 
 logger = init_logger(__name__)
@@ -189,14 +190,11 @@ class HandshakeMixin:
             return True
         if not remote_pp_split:
             return self.pp_rank == 0
-        p_start, p_end = pp_layer_range(remote_pp_split, remote_pp_rank)
-        d_counts = [int(x) for x in self.pp_split.split(",")]
-        d_start = 0
-        for d_pp_idx, count in enumerate(d_counts):
-            d_end = d_start + count
-            if max(p_start, d_start) < min(p_end, d_end):
+        p_layers = parse_pp_stage_layer_sets(remote_pp_split)[remote_pp_rank]
+        d_sets = parse_pp_stage_layer_sets(self.pp_split)
+        for d_pp_idx, d_layers in enumerate(d_sets):
+            if p_layers & d_layers:
                 return self.pp_rank == d_pp_idx
-            d_start = d_end
         return True
 
     def _registration_stages(self, remote_pp_size, remote_pp_split):
@@ -666,15 +664,29 @@ class HandshakeMixin:
                     )
 
                     assert self.compat_hash is not None
+                    strict_pp_agnostic_compat = (
+                        not self._hetero_cfg.enabled
+                        and requires_glm_or_pp_topology_compat_hash(
+                            getattr(self, "vllm_config", None)
+                        )
+                    )
                     heterogeneous_pp_hma = (
                         getattr(self, "_is_hma_required", False)
                         and bool(remote_pp_split)
                         and remote_pp_split != self.pp_split
                     ) or self._hetero_cfg.enabled
                     if (
-                        (self.enforce_compat_hash or requires_compat)
+                        (
+                            self.enforce_compat_hash
+                            or requires_compat
+                            or strict_pp_agnostic_compat
+                        )
                         and handshake_payload.compatibility_hash != self.compat_hash
-                        and (not heterogeneous_pp_hma or requires_compat)
+                        and (
+                            not heterogeneous_pp_hma
+                            or requires_compat
+                            or strict_pp_agnostic_compat
+                        )
                     ):
                         raise RuntimeError(
                             "NIXL compatibility hash mismatch. "

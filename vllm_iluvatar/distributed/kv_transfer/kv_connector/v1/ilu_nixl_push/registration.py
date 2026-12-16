@@ -50,6 +50,7 @@ from .metadata import (
     IluNixlPushAgentMetadata,
     IluNixlPushHandshakePayload,
     compute_ilu_push_compatibility_hash,
+    requires_glm_or_pp_topology_compat_hash,
 )
 
 logger = init_logger(__name__)
@@ -80,8 +81,10 @@ class RegistrationMixin:
         return is_virtual_packed_layout(self.kv_cache_config, kv_caches)
 
     def _compute_push_compat_hash(self) -> str:
-        if getattr(self, "dsv41_layout", None) is not None or getattr(
-            self, "_has_mamba", False
+        if (
+            getattr(self, "dsv41_layout", None) is not None
+            or getattr(self, "_has_mamba", False)
+            or requires_glm_or_pp_topology_compat_hash(self.vllm_config)
         ):
             return compute_ilu_push_compatibility_hash(
                 self.vllm_config,

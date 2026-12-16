@@ -281,6 +281,50 @@ class GlmLoopArchConfigConvertor(ModelArchConfigConvertorBase):
             return layout.physical_layers
         return layout.effective_layers
 
+    def get_pp_topology_spec(self, vllm_config=None) -> dict | None:
+        """Expose Looped-PP virtual-layer ownership without coupling KV connectors."""
+        if getattr(self.hf_config, "model_type", None) == "glm_loop_mtp":
+            return None
+        import vllm.envs as vllm_envs
+
+        from .pp_plan import (
+            compute_glm_loop_pp_partition,
+            expand_physical_range_to_virtual_spans,
+        )
+
+        text = self.hf_text_config
+        layout = GlmLoopLayout.from_config(text)
+        parallel_cfg = getattr(vllm_config, "parallel_config", None)
+        pp_size = int(getattr(parallel_cfg, "pipeline_parallel_size", 1) or 1)
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        num_mtp = (
+            int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+            if spec_cfg is not None
+            else 0
+        )
+        stage_ranges = compute_glm_loop_pp_partition(
+            layout,
+            pp_size,
+            vllm_envs.VLLM_PP_LAYER_PARTITION,
+            indexer_types=getattr(text, "indexer_types", None),
+            vllm_config=vllm_config,
+            num_mtp_layers=num_mtp,
+            loop_kv_cache_swa=bool(getattr(text, "loop_kv_cache_swa", False)),
+            emit_diagnostics=False,
+        )
+        stage_layer_sets: list[frozenset[int]] = []
+        for s_p, e_p in stage_ranges:
+            layer_ids: set[int] = set()
+            for vs, ve in expand_physical_range_to_virtual_spans(layout, s_p, e_p):
+                layer_ids.update(range(vs, ve))
+            stage_layer_sets.append(frozenset(layer_ids))
+        return {
+            "pp_size": pp_size,
+            "stage_layer_sets": tuple(stage_layer_sets),
+            "effective_num_layers": layout.effective_layers,
+            "physical_num_layers": layout.physical_layers,
+        }
+
 
 class GlmLoopModelConfig(VerifyAndUpdateConfig):
     @staticmethod
@@ -289,10 +333,57 @@ class GlmLoopModelConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config):
+        import vllm.envs as vllm_envs
+
         text = vllm_config.model_config.hf_text_config
         options = vllm_config.additional_config or {}
         if "loop_kv_cache_swa" in options:
             text.loop_kv_cache_swa = options["loop_kv_cache_swa"]
+
+        parallel_cfg = getattr(vllm_config, "parallel_config", None)
+        pp_size = int(getattr(parallel_cfg, "pipeline_parallel_size", 1) or 1)
+        if pp_size > 1:
+            from .pp_plan import build_glm_loop_pp_plan, resolve_device_vram_budget
+
+            layout = GlmLoopLayout.from_config(text)
+            indexer_types = list(
+                getattr(text, "indexer_types", ["full"] * layout.physical_layers)
+            )
+            spec_cfg = getattr(vllm_config, "speculative_config", None)
+            num_mtp = (
+                int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+                if spec_cfg is not None
+                else 0
+            )
+            plan = build_glm_loop_pp_plan(
+                layout,
+                indexer_types,
+                pp_rank=0,
+                pp_size=pp_size,
+                partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
+                vllm_config=vllm_config,
+                num_mtp_layers=num_mtp,
+                loop_kv_cache_swa=bool(getattr(text, "loop_kv_cache_swa", False)),
+                emit_diagnostics=False,
+            )
+            if (
+                not vllm_envs.VLLM_PP_LAYER_PARTITION
+                and isinstance(vllm_config.additional_config, dict)
+                and "glm_loop_pp_partition" not in vllm_config.additional_config
+            ):
+                total_vram, _ = resolve_device_vram_budget(vllm_config)
+                if total_vram is not None:
+                    vllm_config.additional_config["glm_loop_pp_partition"] = ",".join(
+                        str(e - s) for s, e in plan.stage_ranges
+                    )
+            if plan.has_multi_stage_loop and not getattr(
+                vllm_config.model_config, "enforce_eager", False
+            ):
+                raise ValueError(
+                    "GlmLoop multi-stage Looped-PP requires --enforce-eager "
+                    "(CUDA graph capture is not supported across loopback PP "
+                    "collectives)."
+                )
 
 
 def register_configs() -> None:

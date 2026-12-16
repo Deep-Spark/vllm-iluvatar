@@ -252,13 +252,33 @@ def _resolve_glm_dsa_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
     path = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
     if path:
         table = _load_glm_dsa_fp8_kv_scale_table(path)
-        candidates = [
+        un_mtp = prefix.replace(".mtp_block.", ".")
+        raw_candidates = [
             prefix,
             prefix.removeprefix("model."),
             f"model.{prefix}" if not prefix.startswith("model.") else prefix,
         ]
+        if un_mtp != prefix:
+            raw_candidates.extend(
+                [
+                    un_mtp,
+                    un_mtp.removeprefix("model."),
+                    f"model.{un_mtp}" if not un_mtp.startswith("model.") else un_mtp,
+                ]
+            )
+        candidates = list(dict.fromkeys(raw_candidates))
         for cand in candidates:
             if cand in table:
+                if un_mtp != prefix and ".mtp_block." not in cand:
+                    logger.warning_once(
+                        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH=%r has no explicit "
+                        "'.mtp_block.' entry for %r; falling back to %r. On looped "
+                        "models where virtual layer indices overlap MTP physical "
+                        "indices, re-calibrate with explicit '.mtp_block.' keys.",
+                        path,
+                        prefix,
+                        cand,
+                    )
                 return table[cand], f"{path}:{cand}"
         logger.warning(
             "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH=%r has no entry for %r "

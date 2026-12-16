@@ -23,6 +23,15 @@ logger = init_logger(__name__)
 _SWIGLUSTEP_ZERO_INVALID_SUPPORTED: bool | None = None
 
 
+@cache
+def _supports_split_gemv_tiles(route) -> bool:
+    """Old ixformer versions accept only the original layout arguments."""
+    try:
+        return "split_gemv_tiles" in inspect.signature(route).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _swiglustep_supports_zero_invalid() -> bool:
     global _SWIGLUSTEP_ZERO_INVALID_SUPPORTED
     if _SWIGLUSTEP_ZERO_INVALID_SUPPORTED is None:
@@ -287,7 +296,27 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             if quantized_input is not None and len(quantized_input) == 3
             else None
         )
-        if tag == ROUTED_PACKED_TAG or isinstance(tag, PackedSharedResidual):
+        routed_packed = tag == ROUTED_PACKED_TAG or isinstance(
+            tag, PackedSharedResidual
+        )
+        mode = self._decode_mode(topk_ids.numel(), self.hidden, topk_ids.shape[-1])
+        # Both projections consume the same layout. Only paired GEMV can
+        # handle multiple independent row ranges for the same expert.
+        layout_options = {}
+        if (
+            mode == 1
+            and w13_gemm_mode in (None, 1)
+            and layout is not None
+            and layout.shape[1] == 3
+        ):
+            route = (
+                ops.moe_ep_unpack_index_expand_fp8
+                if routed_packed
+                else ops.moe_compute_token_index_ep_group_layout
+            )
+            if _supports_split_gemv_tiles(route):
+                layout_options["split_gemv_tiles"] = True
+        if routed_packed:
             source, source_scale, _ = quantized_input
             q = self._expand_quantized_q(workspace)
             scale = workspace.get("input_scale").reshape(-1)
@@ -306,6 +335,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     topk_weights_out=topk_weights,
                     q_out=q,
                     scale_out=scale,
+                    **layout_options,
                 )
             )
         else:
@@ -315,6 +345,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 self.local_num_experts,
                 expert_map=expert_map,
                 group_layout=layout,
+                **layout_options,
             )
             if quantized_input is None:
                 q, scale = expand_routed_fp8(
@@ -370,7 +401,6 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 q, scale = expand_prequantized_input(
                     quantized_input[0], quantized_input[1], order, topk_ids.shape[-1]
                 )
-        mode = self._decode_mode(topk_ids.numel(), self.hidden, topk_ids.shape[-1])
         if q.shape[-1] < self.config.w13_k:
             q = torch.nn.functional.pad(q, (0, self.config.w13_k - q.shape[-1]))
         intermediate = workspace.get("gemm1")

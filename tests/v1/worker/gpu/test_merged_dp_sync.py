@@ -268,3 +268,39 @@ def test_invalid_reuse_does_not_publish(monkeypatch):
     with pytest.raises(AssertionError, match="different batch"):
         dp_utils.dispatch_cg_and_sync_dp(None, 1, 2, 1, 2, 0, dp_sync=sync)
     assert not published
+
+
+@pytest.mark.parametrize(
+    "count,agreed,eager,expected",
+    [
+        (1, 1, False, True),  # Autoregressive decode.
+        (4, 4, True, True),  # Multi-token draft.
+        (1, None, True, False),  # Ranks disagree.
+        (None, None, True, False),  # Mixed prefill and decode.
+    ],
+)
+def test_drafter_reuses_dp_sync_without_uniform_decode(
+    monkeypatch, count, agreed, eager, expected
+):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+    tokens = 2 * (count or 1)
+    sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([tokens, tokens]),
+        uniform_token_count=agreed,
+        eager=eager,
+        num_reqs=2,
+    )
+    manager = SimpleNamespace(
+        dispatch=lambda *args, **kwargs: Desc(
+            cg_mode=Mode.FULL, num_tokens=tokens, num_reqs=2
+        )
+    )
+    # V2 drafters omit uniform_decode when reusing the target's agreement.
+    _, returned = dp_utils.dispatch_cg_and_sync_dp(
+        manager, 2, tokens, count, dp_size=2, dp_rank=0, dp_sync=sync
+    )
+    assert returned is sync
+    assert published == [expected]

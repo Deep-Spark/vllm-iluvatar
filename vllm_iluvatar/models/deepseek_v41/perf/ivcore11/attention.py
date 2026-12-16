@@ -90,6 +90,7 @@ from .compressed_kv_restore import (
 from .config import (
     compressed_format,
     dsv41_p21_producer_full_l20_enabled,
+    dsv41_prefill_attn_opt_enabled,
     is_producer,
     resolve_attn_role_backend,
     resolve_indexer_role_backend,
@@ -2072,7 +2073,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         mapping reuse during capture; its optional selected-row path restores
         the full decode selection inside the same bounded worker lease.
         Producer-only partial prefill may replace the linear plan with a
-        bounded compact plan; mixed batches retain suffix-only restoration.
+        bounded compact plan. In a mixed batch only the prefill slice uses
+        the compact rows, and decode uses the disjoint scratch span.
         """
         assert self.topk_indices_buffer is not None
         assert swa_metadata.is_valid_token is not None
@@ -2259,10 +2261,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             # chunk. The packed reader still consumes every selected row.
             plan = None
         compact_plan = None
+        compact_start = 0
         if (
             getattr(self.compressed_kv_workspace, "prefill_producer", False)
-            and swa_metadata.num_decodes == 0
-            and n0 == 0
+            and swa_metadata.num_prefills > 0
+            and n1 > n0
+            and swa_metadata.prefill_swa_indices is not None
             and (
                 plan is None
                 or (
@@ -2274,16 +2278,18 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
         ):
             compact_plan = self._prepare_compact_family(
-                q,
-                output,
+                q[n0:n1],
+                output[n0:n1],
                 cache,
                 scales,
-                indices,
-                lengths,
+                indices[n0:n1],
+                lengths[n0:n1],
                 swa_metadata.prefill_swa_indices,
                 workspace,
                 scratch_bytes,
             )
+            if compact_plan is not None:
+                compact_start = n0
         if compact_plan is not None:
             plan = None
             scratch_bytes = compact_plan.scratch.numel()
@@ -2299,7 +2305,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 format=fmt_arg,
             )
         selection = CompressedFamilySelection(
-            indices, lengths, plan, scratch_bytes, compact_plan=compact_plan
+            indices,
+            lengths,
+            plan,
+            scratch_bytes,
+            compact_plan=compact_plan,
+            compact_start=compact_start,
         )
         tracker.publish(ticket, selection)
         return (
@@ -2599,12 +2610,55 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 )
             return None
         if (
-            getattr(self, "_use_dsv41_decode_wqb_opt", False)
-            and _ATTN_ATTEST_DIR is not None
+            prefill
+            and extra_cache is None
+            and dsv41_prefill_attn_opt_enabled()
+            and 32 <= q.shape[0] <= 65535
+            and q.shape[1] == 64
+            and q.shape[2] == 512
+            and q.is_contiguous()
+            and output.is_contiguous()
+            and self.swa_cache_layer.kv_cache.is_contiguous()
+            and swa_indices.dtype == torch.int32
         ):
-            _record_attn_hit("ixformer_swa_window_kept")
+            from dsv41_kernels.ivcore11.attention_reader import (
+                ds4_flash_mla_sparse_fwd as _dsv_swa_v2,
+            )
+            from dsv41_kernels.ivcore11.attention_reader import (
+                ds4_inv_rope as _dsv_inv_rope,
+            )
+
+            kv_flat = self.swa_cache_layer.kv_cache.view(-1, 1, 512)
+            _dsv_swa_v2(
+                q,
+                kv_flat,
+                _batched_index_rows(swa_indices).contiguous(),
+                self.scale,
+                d_v=512,
+                attn_sink=self.attn_sink,
+                topk_length=(
+                    None if swa_lens is None else swa_lens.reshape(-1).contiguous()
+                ),
+                output=output,
+                version=2,
+                return_lse=False,
+            )
+            if positions is not None and cos_sin_cache is not None:
+                _dsv_inv_rope(output, positions, cos_sin_cache, True)
+                self._mark_inverse_rope_applied(prefill)
+            if _ATTN_ATTEST_DIR is not None:
+                _record_attn_hit("dsv41_swa_prefill_v2")
+            return None
+        reader_q, reader_out = q, output
+        if prefill and extra_cache is None:
+            # The ixformer SWA reader also requires contiguous query and output.
+            reader_q = q.contiguous()
+            if not output.is_contiguous():
+                reader_out = torch.empty_like(
+                    output, memory_format=torch.contiguous_format
+                )
         mla_args = dict(
-            q=q.unsqueeze(1),
+            q=reader_q.unsqueeze(1),
             k_cache=self.swa_cache_layer.kv_cache.unsqueeze(-2),
             indices=_batched_index_rows(swa_indices),
             topk_length=swa_lens,
@@ -2615,22 +2669,29 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 None if extra_indices is None else _batched_index_rows(extra_indices)
             ),
             extra_topk_length=extra_lens,
-            output=output.unsqueeze(1),
+            output=reader_out.unsqueeze(1),
         )
+        fused_inverse = False
         if positions is not None and cos_sin_cache is not None:
             from ixformer.inference.functions.ops.attn.flash_mla_sparse.float.flash_mla_sparse_with_kvcache import (
                 flash_mla_sparse_with_kvcache_supports_inv_rope,
             )
 
-            if flash_mla_sparse_with_kvcache_supports_inv_rope(
+            fused_inverse = flash_mla_sparse_with_kvcache_supports_inv_rope(
                 positions=positions, cos_sin_cache=cos_sin_cache, **mla_args
-            ):
-                flash_mla_sparse_with_kvcache(
-                    positions=positions, cos_sin_cache=cos_sin_cache, **mla_args
-                )
-                self._mark_inverse_rope_applied(prefill)
-                return
+            )
+            if fused_inverse:
+                mla_args.update(positions=positions, cos_sin_cache=cos_sin_cache)
         flash_mla_sparse_with_kvcache(**mla_args)
+        if reader_out is not output:
+            output.copy_(reader_out)
+        if fused_inverse:
+            self._mark_inverse_rope_applied(prefill)
+        if (
+            getattr(self, "_use_dsv41_decode_wqb_opt", False)
+            and _ATTN_ATTEST_DIR is not None
+        ):
+            _record_attn_hit("ixformer_swa_window_kept")
 
     def _mark_inverse_rope_applied(self, prefill: bool) -> None:
         if prefill:
@@ -2665,25 +2726,26 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             attn_metadata = None
             swa_only = self.compress_ratio == 0
         if selection is not None:
-            if selection.compact_plan is not None:
-                raise ValueError("Compact plans require a pure-prefill family")
-            indices, lengths, plan = selection.for_queries(
-                slice(0, swa_metadata.num_decode_tokens)
-            )
+            num_decode_tokens = swa_metadata.num_decode_tokens
+            if (
+                selection.compact_plan is not None
+                and selection.compact_start < num_decode_tokens
+            ):
+                raise ValueError("Compact prefill rows overlap the decode slice")
+            indices, lengths, plan = selection.for_queries(slice(0, num_decode_tokens))
             if getattr(self, "compressed_decode_restore", False) and (
                 swa_metadata.num_prefills == 0
                 or getattr(self, "_use_dsv41_decode_attn_opt", False)
             ):
                 assert swa_metadata.is_valid_token is not None
                 lengths = torch.where(
-                    swa_metadata.is_valid_token[: swa_metadata.num_decode_tokens],
+                    swa_metadata.is_valid_token[:num_decode_tokens],
                     lengths,
                     0,
                 )
-            if (
-                plan is not None
-                and selection.plan.restore_start >= swa_metadata.num_decode_tokens
-            ):
+            if selection.compact_plan is not None:
+                plan = selection.compact_plan.scratch
+            elif plan is not None and selection.plan.restore_start >= num_decode_tokens:
                 plan = plan.scratch
             return self._sparse_mla(
                 q,

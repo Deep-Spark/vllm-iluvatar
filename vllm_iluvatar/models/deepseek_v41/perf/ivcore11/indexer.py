@@ -4,6 +4,7 @@
 from dataclasses import replace
 
 import torch
+from vllm import envs
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -21,7 +22,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV41IndexerMetadataBuilder as MainIndexerMetadataBuilder,
 )
 
-from .config import is_producer, resolve_indexer_role_backend
+from .config import resolve_indexer_role_backend
 
 
 class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
@@ -141,9 +142,7 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
-            max_logits_bytes = (
-                (128 if is_producer(self.vllm_config) else 512) * 1024 * 1024
-            )
+            max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
@@ -155,12 +154,14 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
+            # Split-INT8 indexer scores into BF16 logits (2 bytes/elem).
             chunk_specs = split_indexer_prefill_chunks(
                 compressed_seq_lens_cpu[num_decodes:],
                 prefill_query_lens_cpu,
                 self.max_prefill_buffer_size,
                 max_logits_bytes,
                 request_offset=num_decodes,
+                logits_elem_bytes=2,
             )
             chunks = [
                 self.build_one_prefill_chunk(

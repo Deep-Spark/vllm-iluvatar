@@ -1,11 +1,82 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for the ivcore11 DeepSeek-V4.1 performance path and arch dispatch."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+
+
+@pytest.mark.parametrize(
+    "rows,noncontiguous,backend",
+    [
+        (32, None, "dsv41_swa_prefill_v2"),
+        (65535, None, "dsv41_swa_prefill_v2"),
+        (65536, None, "ixformer_swa_window_kept"),
+        (32, "query", "ixformer_swa_window_kept"),
+        (32, "output", "ixformer_swa_window_kept"),
+    ],
+)
+def test_pure_swa_prefill_selects_supported_backend(
+    monkeypatch, rows, noncontiguous, backend
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import attention
+
+    device = "cpu" if noncontiguous else "meta"
+
+    def tensor(name):
+        if name == noncontiguous:
+            return torch.empty(
+                (rows, 512, 64), dtype=torch.bfloat16, device=device
+            ).transpose(1, 2)
+        return torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=device)
+
+    def read_fallback(*, q, output, **kwargs):
+        assert q.is_contiguous()
+        assert output.is_contiguous()
+        output.fill_(1)
+
+    dsv41 = ModuleType("dsv41_kernels.ivcore11.attention_reader")
+    dsv41.ds4_flash_mla_sparse_fwd = Mock()
+    dsv41.ds4_inv_rope = Mock()
+    monkeypatch.setitem(sys.modules, dsv41.__name__, dsv41)
+    ixformer = Mock(side_effect=read_fallback)
+    attest = Mock()
+    monkeypatch.setattr(attention, "flash_mla_sparse_with_kvcache", ixformer)
+    monkeypatch.setattr(attention, "dsv41_prefill_attn_opt_enabled", lambda: True)
+    monkeypatch.setattr(attention, "_ATTN_ATTEST_DIR", "enabled")
+    monkeypatch.setattr(attention, "_record_attn_hit", attest)
+
+    layer = SimpleNamespace(
+        compressed_kv_format=None,
+        _use_dsv41_decode_wqb_opt=True,
+        swa_cache_layer=SimpleNamespace(
+            kv_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16, device=device)
+        ),
+        scale=512**-0.5,
+        attn_sink=None,
+    )
+    out = tensor("output")
+    attention.IluDeepseekV41Attention._sparse_mla(
+        layer,
+        tensor("query"),
+        torch.empty((rows, 1, 64), dtype=torch.int32, device=device),
+        torch.empty(rows, dtype=torch.int32, device=device),
+        None,
+        None,
+        None,
+        out,
+        prefill=True,
+    )
+    assert dsv41.ds4_flash_mla_sparse_fwd.call_count == (
+        backend == "dsv41_swa_prefill_v2"
+    )
+    assert ixformer.call_count == (backend == "ixformer_swa_window_kept")
+    attest.assert_called_once_with(backend)
+    if noncontiguous:
+        assert (out == 1).all()
 
 
 def _isolate_registration_globals(monkeypatch):

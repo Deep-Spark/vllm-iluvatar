@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import ixformer.inference.functions as ixf_ops
 import pytest
 import torch
+from conftest import requires_corex30
 
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
     ilu_fp8_block_scaled_mm as fp8_mm,
@@ -23,7 +24,6 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import 
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fp8_packed_dispatch import (
     apply_packed_fp8_experts,
 )
-from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
 )
@@ -103,10 +103,7 @@ def test_moe_compute_binding_supports_decode_packed_int8_routed_dispatch():
     assert _DummyMethod(None).supports_decode_packed_int8_routed_dispatch is False
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_ivcore30(),
-    reason="ivcore30 CUDA required",
-)
+@requires_corex30
 @pytest.mark.parametrize("use_ep", [False, True])
 def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
     import ixmm
@@ -290,6 +287,41 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
     torch.cuda.synchronize()
     assert torch.equal(out_graph, out_packed)
 
+    # Mutate activations and routes in-place, replay graph, and verify exact match with fresh eager
+    x_new = torch.randn((m, hidden), generator=rng, dtype=torch.bfloat16).cuda()
+    ixf_ops.fused_add_rms_norm_fp8_quant(
+        x_new,
+        ln_w,
+        1e-5,
+        norm_out=x_new,
+        pack_out=pack_direct,
+        pack_dtype=torch.int8,
+    )
+    ixmm.router_gate_topk(
+        x_new,
+        gate_w,
+        direct_tw,
+        direct_ti,
+        top_k,
+        workspace=router_ws,
+        renormalize=True,
+        scoring_func="sigmoid",
+    )
+    out_eager_new = be.run_standard(
+        pack_direct,
+        weights,
+        tw_scratch,
+        ti_dummy,
+        expert_map,
+        workspace=ws,
+        quantized_input=(pack_direct, hidden, ROUTED_PACKED_TAG),
+    )
+    out_graph.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, out_eager_new)
+    assert not torch.equal(out_graph, out_packed)
+
 
 def test_runner_can_pack_int8_dispatch_default_on():
     from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
@@ -317,10 +349,7 @@ def test_runner_can_pack_int8_dispatch_default_on():
     assert IluMoERunner._can_pack_fp8_dispatch(runner, input_ids=object()) is False
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_ivcore30(),
-    reason="ivcore30 CUDA required",
-)
+@requires_corex30
 def test_runner_fused_router_gate_topk_direct_strided_pack():
     from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
         GroupedTopKRouter,

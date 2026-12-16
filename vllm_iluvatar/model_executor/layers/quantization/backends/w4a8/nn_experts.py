@@ -8,6 +8,9 @@ from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import MoEActivation
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    w4a8_nn_weight_kn,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_batch_experts import (
     BaseBatchExperts,
 )
@@ -16,10 +19,6 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compres
 )
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
     unpad_tensor,
-)
-
-from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
-    w4a8_nn_weight_kn,
 )
 
 from .nn_moe import require_ivcore30_nn
@@ -58,6 +57,25 @@ class _NNExpertsInit:
         self.w13_input_scale = self.w2_input_scale = None
         self.runner_scaling_factor = runner_scaling_factor
         self.gemm1_info, self.gemm2_info = gemm1_info, gemm2_info
+
+    def moe_problem_size(
+        self,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[int, int, int, int, int]:
+        """Support both 3D [E, K, N/2] and 4D [E, N/512, K, 256] NN weights."""
+        a1 = a1.reshape(-1, a1.shape[-1])
+        _, w1_n = w4a8_nn_weight_kn(w1)
+        w4a8_nn_weight_kn(w2)
+        return (
+            int(w1.size(0)),
+            int(a1.size(0)),
+            int(w1_n),
+            int(a1.size(-1)),
+            int(topk_ids.size(1)),
+        )
 
 
 class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):

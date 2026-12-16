@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for ivcore30 W4A8 NN 4D panel-512 pre-swizzle across IxMM backends."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from compressed_tensors.quantization import (
@@ -10,6 +8,7 @@ from compressed_tensors.quantization import (
     QuantizationStrategy,
     QuantizationType,
 )
+from conftest import requires_corex30, requires_cuda
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -31,11 +30,11 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import 
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_experts import (
     IluMoEBatchedExpertsW4A8NN,
+    IluMoEStandardExpertsW4A8NN,
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
     IluW4A8NNMoEMethod,
 )
-from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
 
 
 def _make_backend(arch: str, *, hidden: int = 6144, intermediate: int = 2048, experts: int = 2):
@@ -92,6 +91,17 @@ def test_validate_weights_4d_arch_contract():
             MoEWeights(be30.weight_spec, bad_w13, w13_s, w2_4d, w2_s)
         )
 
+    # Small-N (<2048) and small-K (<256) 4D weights must be rejected consistently with preswizzle
+    be_small_n = _make_backend("ivcore30", hidden=1024, intermediate=512, experts=2)
+    w13_sn = torch.zeros((2, 2, 1024, 256), dtype=torch.int8)
+    w13_sn_s = torch.ones((2, 1, 1024), dtype=torch.float32)
+    w2_sn = torch.zeros((2, 2, 512, 256), dtype=torch.int8)
+    w2_sn_s = torch.ones((2, 1, 1024), dtype=torch.float32)
+    with pytest.raises(ValueError, match="expected weight"):
+        be_small_n.validate_weights(
+            MoEWeights(be_small_n.weight_spec, w13_sn, w13_sn_s, w2_sn, w2_sn_s)
+        )
+
 
 def test_w4a8_nn_weight_kn_and_roundtrip_cpu():
     w3d = torch.randint(-128, 128, (2, 256, 1024), dtype=torch.int8)
@@ -101,7 +111,7 @@ def test_w4a8_nn_weight_kn_and_roundtrip_cpu():
     assert torch.equal(unswizzle_w4a8_4d(w4d), w3d)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@requires_cuda
 def test_preswizzle_gating_rules_and_in_place_replacement():
 
     # ivcore30 eligible GLM-5.4 shape -> 4D and replaces layer Parameters in-place
@@ -141,10 +151,7 @@ def test_preswizzle_gating_rules_and_in_place_replacement():
 
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_ivcore30(),
-    reason="ivcore30 CUDA required",
-)
+@requires_corex30
 def test_ixmm_backend_4d_standard_and_batched_exact_parity():
     be = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=4)
     layer, weights_3d = _make_layer_and_weights(be, device="cuda", seed=19)
@@ -190,10 +197,7 @@ def test_ixmm_backend_4d_standard_and_batched_exact_parity():
             assert torch.equal(out_b4[e, :c], out_b3[e, :c])
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_ivcore30(),
-    reason="ivcore30 CUDA required",
-)
+@requires_corex30
 def test_nn_moe_method_and_batched_experts_4d_exact_parity():
     experts, hidden, inter = 4, 6144, 2048
     wq = QuantizationArgs(
@@ -317,3 +321,45 @@ def test_nn_moe_method_and_batched_experts_4d_exact_parity():
     for e, c in enumerate(counts.tolist()):
         if c > 0:
             assert torch.equal(out_4d[e, :c], out_3d[e, :c])
+
+    # Verify moe_problem_size() (called by upstream FusedMoEKernel.apply) handles both 3D and 4D weights
+    dummy_tk = torch.zeros((4, 2), dtype=torch.int32, device="cuda")
+    assert batched.moe_problem_size(xb, w13_3d, w2_3d, dummy_tk) == (
+        experts,
+        experts * cap,
+        2 * inter,
+        hidden,
+        2,
+    )
+    assert batched.moe_problem_size(
+        xb, layer.w13_weight, layer.w2_weight, dummy_tk
+    ) == (
+        experts,
+        experts * cap,
+        2 * inter,
+        hidden,
+        2,
+    )
+    std_experts = IluMoEStandardExpertsW4A8NN(
+        moe_config=moe_cfg,
+        quant_config=qcfg,
+        gemm1_info=method.gemm1_info,
+        gemm2_info=method.gemm2_info,
+    )
+    xs = torch.randn((4, hidden), dtype=torch.bfloat16, device="cuda")
+    assert std_experts.moe_problem_size(xs, w13_3d, w2_3d, dummy_tk) == (
+        experts,
+        4,
+        2 * inter,
+        hidden,
+        2,
+    )
+    assert std_experts.moe_problem_size(
+        xs, layer.w13_weight, layer.w2_weight, dummy_tk
+    ) == (
+        experts,
+        4,
+        2 * inter,
+        hidden,
+        2,
+    )

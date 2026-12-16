@@ -225,6 +225,35 @@ def test_projection_policy_follows_model_load_and_shutdown(monkeypatch, fail_loa
     assert events == ["acquire", "load", "load", "release"]
 
 
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_finish_weight_update_refreshes_only_draft_after_finalize(
+    _stub_gpu_worker, monkeypatch, is_draft
+):
+    worker = _make_worker(SimpleNamespace())
+    worker._weight_update_is_draft = is_draft
+    worker._cq_worker_state = None
+    events = []
+    model = SimpleNamespace(refresh_fp8_draft_heads=lambda: events.append("heads"))
+    worker.get_model = lambda: model
+    worker.get_draft_model = lambda: model
+    monkeypatch.setattr(
+        _stub_gpu_worker.Worker,
+        "finish_weight_update",
+        lambda self: events.append("finalize"),
+        raising=False,
+    )
+    for module, attr in [
+        ("utils", "invalidate_fp8_weight_cache"),
+        ("fused_moe.ilu_ixmm_ll_decode", "refresh_model_decode_scales"),
+    ]:
+        path = f"vllm_iluvatar.model_executor.layers.{module}"
+        stub = ModuleType(path)
+        setattr(stub, attr, lambda _: None)
+        monkeypatch.setitem(sys.modules, path, stub)
+    worker.finish_weight_update()
+    assert events == (["finalize", "heads"] if is_draft else ["finalize"])
+
+
 def test_pcp_profile_bound_covers_mixed_dual_chunk_batches():
     import random
 

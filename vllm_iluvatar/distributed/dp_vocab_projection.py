@@ -33,6 +33,16 @@ _active_projection: ContextVar[DPVocabController | None] = ContextVar(
 )
 
 
+def _valid_row_scales(scales, rows: int, device: torch.device) -> bool:
+    return (
+        isinstance(scales, torch.Tensor)
+        and scales.shape == (rows,)
+        and scales.dtype == torch.float32
+        and scales.device == device
+        and scales.is_contiguous()
+    )
+
+
 class DPVocabProjection:
     """Bounded collective buffers for a fixed, contiguous DP subgroup.
 
@@ -44,7 +54,13 @@ class DPVocabProjection:
     """
 
     def __init__(
-        self, weight: torch.Tensor, capacity: int, ranks: list[int], group_size: int
+        self,
+        weight: torch.Tensor,
+        capacity: int,
+        ranks: list[int],
+        group_size: int,
+        *,
+        fp8_mtp: bool = False,
     ) -> None:
         if (
             weight.ndim != 2
@@ -59,6 +75,7 @@ class DPVocabProjection:
             raise ValueError("Vocabulary group size must divide the DP world size")
         if weight.shape[0] % group_size:
             raise ValueError("Vocabulary rows must divide evenly across the subgroup")
+        self.fp8_mtp = fp8_mtp
         self.capacity = capacity
         self.group_size = group_size
         self.vocab_size, self.hidden_size = weight.shape
@@ -69,10 +86,17 @@ class DPVocabProjection:
         for begin in range(0, len(ranks), group_size):
             members = ranks[begin : begin + group_size]
             group = dist.new_group(
-                members, backend="nccl", timeout=timedelta(seconds=90)
+                members,
+                backend="nccl",
+                timeout=timedelta(seconds=90),
+                # TP lanes have disjoint DP memberships. Unrelated lanes
+                # must not join the creation of each other's subgroups.
+                use_local_synchronization=len(ranks) != dist.get_world_size(),
             )
             if rank in members:
-                self.group, self.group_rank = group, members.index(rank)
+                # PyTorch can reorder the ranks passed to new_group.
+                # Match the row order used by all_gather and all_to_all.
+                self.group, self.group_rank = group, dist.get_rank(group)
         if self.group is None:
             raise ValueError("Worker is not a member of the configured DP ranks")
         options = dict(device=self.device, dtype=self.dtype)
@@ -85,7 +109,12 @@ class DPVocabProjection:
         self.dummy = torch.zeros((1, self.hidden_size), **options)
 
     def project(
-        self, hidden: torch.Tensor, weight: torch.Tensor, capacity: int | None = None
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        capacity: int | None = None,
+        *,
+        weight_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         capacity = self.capacity if capacity is None else capacity
         if type(capacity) is not int or not 0 < capacity <= self.capacity:
@@ -100,13 +129,18 @@ class DPVocabProjection:
             raise ValueError(
                 "Hidden states exceed the configured vocabulary projection extent"
             )
+        expected_dtype = self.dtype if weight_scale is None else torch.float8_e4m3fn
         if (
             tuple(weight.shape) != (self.vocab_size, self.hidden_size)
-            or weight.dtype != self.dtype
+            or weight.dtype != expected_dtype
             or weight.device != self.device
             or not weight.is_contiguous()
         ):
             raise ValueError("Vocabulary weight geometry or precision changed")
+        if weight_scale is not None and not _valid_row_scales(
+            weight_scale, self.vocab_size, self.device
+        ):
+            raise ValueError("Expected one FP32 scale per vocabulary row")
         # Resolve the current parameter, rather than caching a weight pointer.
         shard = weight.narrow(0, self.group_rank * self.shard_rows, self.shard_rows)
         inputs, gathered = self.input, self.gathered
@@ -122,9 +156,20 @@ class DPVocabProjection:
         if hidden.shape[0] < capacity:
             inputs[hidden.shape[0] :].zero_()
         dist.all_gather_into_tensor(gathered, inputs, group=self.group)
-        if (
+        if weight_scale is not None:
+            # The per-output-channel scales follow the same vocabulary shard.
+            scale = weight_scale.narrow(
+                0, self.group_rank * self.shard_rows, self.shard_rows
+            )
+            quantized, scales = ixfops.fp8_per_token_dynamic_scaled(gathered)
+            ixfops.fp8_per_channel_mm(
+                quantized, shard, scales, scale, partial, backend="ixmm"
+            )
+        # Keep MTP target projection on the same BF16 matmul as the local head.
+        elif (
             gathered.shape[0] > 64
             and gathered.is_cuda
+            and not self.fp8_mtp
             and gathered.dtype in (torch.float16, torch.bfloat16)
         ):
             ixfops.linear(gathered, shard, output=partial)
@@ -132,11 +177,12 @@ class DPVocabProjection:
             torch.mm(gathered, shard.t(), out=partial)
         dist.all_to_all_single(received, partial, group=self.group)
         local = received.view(self.group_size, capacity, self.shard_rows)
-        return (
-            local[:, : hidden.shape[0], :]
-            .transpose(0, 1)
-            .reshape(hidden.shape[0], self.vocab_size)
+        # A one-row reshape can alias the exchange buffer across draft steps.
+        logits = hidden.new_empty((hidden.shape[0], self.vocab_size))
+        logits.view(hidden.shape[0], self.group_size, self.shard_rows).copy_(
+            local[:, : hidden.shape[0], :].transpose(0, 1)
         )
+        return logits
 
 
 class DPVocabController:
@@ -151,20 +197,21 @@ class DPVocabController:
         per_request_bound: int = 1,
         dynamic_capacity_supported: bool = False,
     ) -> None:
-        if dynamic_capacity_supported and (
+        if (dynamic_capacity_supported or projector.fp8_mtp) and (
             type(per_request_bound) is not int
             or per_request_bound < 2
             or projector.capacity % per_request_bound
         ):
-            raise ValueError("Dynamic capacity requires maxseq*(K+1), K>=1")
+            raise ValueError("MTP and dynamic capacity require maxseq*(K+1), K>=1")
         self.projector = projector
         self.heads = (target_head, draft_head)
+        self.expected_projections = per_request_bound if projector.fp8_mtp else 2
         self.pending_target = False
         self.per_request_bound = per_request_bound
         self.dynamic_capacity_supported = dynamic_capacity_supported
         self.dynamic_capacity = False
         self._pair_capacity: int | None = None
-        self._pair_projections = 0
+        self._pair_projections: int | None = None
 
     def enable_dynamic_capacity(self) -> None:
         """Enable supported worker RPCs only after profiling and graph capture."""
@@ -196,22 +243,41 @@ class DPVocabController:
         self._pair_projections = 0
         try:
             yield
-            if self._pair_projections != 2 or self.pending_target:
+            if (
+                self._pair_projections != self.expected_projections
+                or self.pending_target
+            ):
                 raise RuntimeError(
                     "Vocabulary pair requires target and draft projections"
                 )
         finally:
             self.pending_target = False
             self._pair_capacity = None
-            self._pair_projections = 0
+            self._pair_projections = None
 
     def project(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        if self._pair_capacity is None:
-            return self.projector.project(hidden, weight)
-        if self._pair_projections >= 2:
-            raise RuntimeError("Unexpected extra vocabulary projection in one pair")
-        self._pair_projections += 1
-        return self.projector.project(hidden, weight, capacity=self._pair_capacity)
+        capacity = self._pair_capacity or self.projector.capacity
+        is_draft = self.projector.fp8_mtp and weight is self.heads[1].weight
+        if self._pair_projections is not None:
+            if self._pair_projections >= self.expected_projections:
+                raise RuntimeError("Unexpected extra vocabulary projection in one pair")
+            if self.projector.fp8_mtp and is_draft != (self._pair_projections > 0):
+                raise RuntimeError("Expected target followed by MTP draft projections")
+            self._pair_projections += 1
+        if is_draft:
+            # A TP-sharded draft uses different fused GEMV paths for small
+            # batches. Preserve the original shard and arithmetic in that case.
+            if getattr(self.heads[1], "tp_size", 1) > 1:
+                head = self.heads[1]
+                return head.quant_method.apply(head, hidden, bias=None)
+            # Each autoregressive step samples one row per request.
+            return self.projector.project(
+                hidden,
+                weight,
+                capacity=capacity // self.per_request_bound,
+                weight_scale=self.heads[1].weight_scale,
+            )
+        return self.projector.project(hidden, weight, capacity=capacity)
 
     @contextmanager
     def scope(self):
@@ -221,6 +287,21 @@ class DPVocabController:
         finally:
             _active_projection.reset(token)
 
+    def wrap_sample_tokens(self, runner):
+        # Ray's compiled DAG calls the runner directly, bypassing the worker.
+        # Own the whole round here, including failures between sample and propose.
+        original = runner.sample_tokens
+
+        @wraps(original)
+        def sample_tokens(*args, **kwargs):
+            if runner.execute_model_state is None:
+                return original(*args, **kwargs)
+            # The runner clears this state. Keep only the CPU agreement alive.
+            with self.pair(runner.execute_model_state.dp_sync):
+                return original(*args, **kwargs)
+
+        return sample_tokens
+
     def wrap_sample(self, original):
         @wraps(original)
         def sample(*args, **kwargs):
@@ -228,10 +309,19 @@ class DPVocabController:
                 raise RuntimeError(
                     "Previous target projection has not reached its draft phase"
                 )
-            with self.scope():
-                result = original(*args, **kwargs)
-            self.pending_target = True
-            return result
+            # Direct sample/propose calls still need fixed-capacity phase checks.
+            if self._pair_capacity is None:
+                self._pair_projections = 0
+            try:
+                with self.scope():
+                    result = original(*args, **kwargs)
+                if self._pair_projections != 1:
+                    raise RuntimeError("Expected exactly one target projection")
+                self.pending_target = True
+                return result
+            finally:
+                if not self.pending_target and self._pair_capacity is None:
+                    self._pair_projections = None
 
         return sample
 
@@ -265,39 +355,44 @@ class DPVocabController:
 
         @wraps(original)
         def propose(*args, **kwargs):
-            dp_sync = argument(args, kwargs, "dp_sync", sync_pos)
-            dummy_run = argument(args, kwargs, "dummy_run", dummy_pos, False)
-            if type(dummy_run) is not bool:
-                raise TypeError("dummy_run must be a host bool")
-            if dummy_run and self.pending_target:
-                raise RuntimeError(
-                    "Dummy target projection would duplicate an active phase"
-                )
-            context = (
-                self.pair(dp_sync)
-                if dummy_run and self.dynamic_capacity
-                else nullcontext()
-            )
-            with context:
-                if dummy_run:
-                    # Idle ranks skip target sampling but must still join its
-                    # collective before the common draft phase.
-                    self.project(self.projector.dummy, self.heads[0].weight)
-                elif not self.pending_target:
+            try:
+                dp_sync = argument(args, kwargs, "dp_sync", sync_pos)
+                dummy_run = argument(args, kwargs, "dummy_run", dummy_pos, False)
+                if type(dummy_run) is not bool:
+                    raise TypeError("dummy_run must be a host bool")
+                if dummy_run and self.pending_target:
                     raise RuntimeError(
-                        "Draft proposal requires a preceding target projection"
+                        "Dummy target projection would duplicate an active phase"
                     )
-                if self.dynamic_capacity and (
-                    self._pair_capacity is None
-                    or self.capacity_for(dp_sync) != self._pair_capacity
-                ):
-                    raise RuntimeError(
-                        "Target and draft require the same DP capacity agreement"
-                    )
-                try:
-                    return original(*args, **kwargs)
-                finally:
-                    self.pending_target = False
+                context = self.pair(dp_sync) if dummy_run else nullcontext()
+                with context:
+                    if dummy_run:
+                        # Idle ranks skip target sampling but must still join its
+                        # collective before the common draft phase.
+                        self.project(self.projector.dummy, self.heads[0].weight)
+                    elif not self.pending_target:
+                        raise RuntimeError(
+                            "Draft proposal requires a preceding target projection"
+                        )
+                    if self.dynamic_capacity and (
+                        self._pair_capacity is None
+                        or self.capacity_for(dp_sync) != self._pair_capacity
+                    ):
+                        raise RuntimeError(
+                            "Target and draft require the same DP capacity agreement"
+                        )
+                    result = original(*args, **kwargs)
+                    if self._pair_projections != self.expected_projections:
+                        raise RuntimeError(
+                            "Vocabulary pair requires target and draft projections"
+                        )
+                    return result
+            finally:
+                # Invalid arguments also abort the round. Propagate the error
+                # without retrying or issuing a substitute collective on one rank.
+                self.pending_target = False
+                if self._pair_capacity is None:
+                    self._pair_projections = None
 
         return propose
 
@@ -325,41 +420,85 @@ def _enable_scoped_head_dispatch() -> None:
 def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     """Install the opt-in policy after all target and draft weights are loaded.
 
-    The supported contract is V2 DSpark, TP1/PP1, independent draft eager.
+    Requires PP1 and an eager draft. DSpark requires TP1. With TP-sharded
+    FP8 MTP, only the BF16 target projection is distributed across DP peers
+    on the same TP lane. The draft keeps its native per-shard arithmetic.
     Prompt-logprob projections outside the sampler scope retain the original
     implementation. The whole fixed-size subgroup is initialized collectively
     before memory profiling so its buffers are included in the KV budget.
     """
     if hasattr(runner, "_ilu_dp_vocab_projection"):
         raise RuntimeError("DP vocabulary projection is already installed")
-    if get_tp_group().world_size != 1 or get_pp_group().world_size != 1:
-        raise ValueError("DP vocabulary projection requires TP1 and PP1")
+    tp_size = get_tp_group().world_size
+    if get_pp_group().world_size != 1:
+        raise ValueError("DP vocabulary projection requires PP1")
     draft = runner.speculator
-    if (
-        draft is None
-        or draft.__class__.__name__ != "DSparkSpeculator"
-        or not draft.speculative_config.enforce_eager
-        or draft._draft_topk is not None
-    ):
-        raise ValueError(
-            "DP vocabulary projection requires an eager DSpark draft without top-k heads"
-        )
+    if draft is None or not draft.speculative_config.enforce_eager:
+        raise ValueError("DP vocabulary projection requires an eager draft")
     language = getattr(runner.model, "language_model", runner.model)
-    target_head, draft_head = language.lm_head, draft.model.lm_head
-    for head in (target_head, draft_head):
-        if not isinstance(
-            head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+    target_head = language.lm_head
+    dense_methods = (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+    if not isinstance(target_head.quant_method, dense_methods):
+        raise ValueError("DP vocabulary projection requires a dense target head")
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+        AutoRegressiveSpeculator,
+    )
+
+    fp8_mtp = isinstance(draft, AutoRegressiveSpeculator)
+    if fp8_mtp:
+        get_head = getattr(draft.model, "get_dp_vocab_fp8_head", None)
+        draft_head = get_head() if get_head is not None else None
+        if (
+            draft_head is None
+            or draft.use_local_argmax_reduction
+            or draft.num_speculative_steps < 1
+            or target_head.weight.dtype != torch.bfloat16
+            or draft_head.tp_size != tp_size
+            or getattr(target_head, "tp_size", 1) != tp_size
+            or draft_head.weight.shape != target_head.weight.shape
+            or draft_head.weight.device != target_head.weight.device
+            or draft_head.weight.dtype != torch.float8_e4m3fn
+            or group_size < 2
+            # Only TP1 slices FP8 weights into additional DP shards.
+            or (
+                tp_size == 1
+                and (
+                    not draft_head.weight.is_contiguous()
+                    or draft_head.weight.shape[0] % (32 * group_size)
+                    or not _valid_row_scales(
+                        getattr(draft_head, "weight_scale", None),
+                        draft_head.weight.shape[0],
+                        draft_head.weight.device,
+                    )
+                )
+            )
         ):
             raise ValueError(
-                "DP vocabulary projection preserves unquantized head weights"
+                "DP vocabulary projection requires a single FP8 MTP head with aligned shards"
             )
-    if target_head.weight.data_ptr() != draft_head.weight.data_ptr():
-        raise ValueError("Target and draft must share the replicated vocabulary weight")
+    elif (
+        tp_size == 1
+        and draft.__class__.__name__ == "DSparkSpeculator"
+        and draft._draft_topk is None
+    ):
+        draft_head = draft.model.lm_head
+        if not isinstance(draft_head.quant_method, dense_methods):
+            raise ValueError("DP vocabulary projection requires a dense DSpark head")
+        if target_head.weight.data_ptr() != draft_head.weight.data_ptr():
+            raise ValueError(
+                "Target and draft must share the replicated vocabulary weight"
+            )
+    else:
+        raise ValueError("DP vocabulary projection requires DSpark or FP8 MTP")
     if language.logits_processor.head_dtype not in (None, target_head.weight.dtype):
         raise ValueError("DP vocabulary projection preserves the checkpoint head dtype")
     capacity = runner.scheduler_config.max_num_seqs * (draft.num_speculative_steps + 1)
     owner = DPVocabProjection(
-        target_head.weight, capacity, list(get_dp_group().ranks), group_size
+        target_head.weight,
+        capacity,
+        list(get_dp_group().ranks),
+        group_size,
+        fp8_mtp=fp8_mtp,
     )
     owner.project(owner.dummy, target_head.weight)
     torch.cuda.synchronize()
@@ -380,8 +519,12 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
         dynamic_capacity_supported=dynamic_supported,
     )
     _enable_scoped_head_dispatch()
+    runner.sample_tokens = controller.wrap_sample_tokens(runner)
     runner.sample = controller.wrap_sample(runner.sample)
-    draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
+    if fp8_mtp:
+        draft.sample_draft = controller.wrap_sequential(draft.sample_draft)
+    else:
+        draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
     draft.propose = controller.wrap_propose(draft.propose)
     runner._ilu_dp_vocab_projection = controller
     logger.info(

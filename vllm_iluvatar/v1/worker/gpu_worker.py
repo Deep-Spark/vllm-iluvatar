@@ -435,6 +435,10 @@ class IluWorker(Worker):
         if model is not None:
             invalidate_fp8_weight_cache(model)
             refresh_model_decode_scales(model)
+            if self._weight_update_is_draft:
+                refresh_heads = getattr(model, "refresh_fp8_draft_heads", None)
+                if refresh_heads is not None:
+                    refresh_heads()
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config
@@ -973,19 +977,7 @@ class IluWorker(Worker):
                 layer._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):
-        controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)
-        if (
-            controller is None
-            or not controller.dynamic_capacity
-            or self.model_runner.execute_model_state is None
-        ):
-            result = super().sample_tokens(grammar_output)
-        else:
-            # Read the shared CPU agreement before the runner clears its execute
-            # state. Do not retain that state and its activation owners here.
-            dp_sync = self.model_runner.execute_model_state.dp_sync
-            with controller.pair(dp_sync):
-                result = super().sample_tokens(grammar_output)
+        result = super().sample_tokens(grammar_output)
         if self._cq_replay is not None:
             self._cq_replay.finish_step()
         return result

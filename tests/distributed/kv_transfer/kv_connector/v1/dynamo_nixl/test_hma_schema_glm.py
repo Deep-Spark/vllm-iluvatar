@@ -173,3 +173,49 @@ def test_hma_model_config_reads_hf_config():
             )
         )
     )
+
+
+def test_engine_metadata_registration_and_fallback(monkeypatch):
+    from vllm.v1.engine import core
+
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
+        patch_hma_group_metadata,
+    )
+
+    original = [{"kind": "community"}]
+
+    class Engine:
+        def get_kv_cache_group_metadata(self):
+            return original
+
+    monkeypatch.setattr(core, "EngineCore", Engine)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    patch_hma_group_metadata.register()
+    installed = Engine.get_kv_cache_group_metadata
+    patch_hma_group_metadata.register()
+    assert Engine.get_kv_cache_group_metadata is installed
+
+    engine = Engine()
+    hf = SimpleNamespace(model_type="deepseek_v32")
+    engine.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(name="NHD")
+        ),
+    )
+    assert engine.get_kv_cache_group_metadata() is original
+    engine.scheduler = SimpleNamespace()
+    for model_type in ("deepseek_v4", "glm_moe_dsa"):
+        hf.model_type = model_type
+        engine.scheduler.kv_cache_config = None
+        assert engine.get_kv_cache_group_metadata() == []
+        engine.scheduler.kv_cache_config = SimpleNamespace(
+            kv_cache_groups=(
+                _group(("model.layers.0.self_attn.attn",), _Spec(64, 73728)),
+            ),
+            kv_cache_tensors=(),
+        )
+        rows = engine.get_kv_cache_group_metadata()
+        assert len(rows) == 1 and rows[0]["schema_hash"]
+        assert rows[0]["kv_cache_layout"] == "NHD"

@@ -737,7 +737,7 @@ kernel 做大范围 profiling。
    round-robin 请求分配。
 7. [`core.py`](../../vllm_iluvatar/v1/engine/core.py)：实现 replacement
    request 等待和跨 DP rank 的 Prefill admission 同步。
-8. [`patch_core.py`](../../vllm_iluvatar/ilu_patch/general_patches/patch_core.py)：
+8. [`patch_core.py`](../../vllm_iluvatar/ilu_patch/general_patches/engine/patch_core.py)：
    安装 EngineCore wrapper，并校验社区方法的 fingerprint 和签名。
 9. [`ilu_moe_runner.py`](../../vllm_iluvatar/model_executor/layers/fused_moe/runner/ilu_moe_runner.py)：
    AG/RS 阶段策略、预量化输入复用、shared 调度及 PCP dispatch/combine。

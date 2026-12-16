@@ -20,7 +20,6 @@ from vllm_iluvatar import envs as ilu_envs
 
 SESSION_KEY = "_ilu_prefix_state_session"
 _NIXL_CONNECTORS = (
-    "OptNixlConnector",
     "IluNixlPushConnector",
     "IluNixlPullConnector",
     "IluNixlConnector",
@@ -243,7 +242,7 @@ def pipeline_bounds(
 
 
 def config_pipeline_bounds(config: Any) -> tuple[tuple[int, int], ...]:
-    """Shared by the model and both OptNixl roles; other models keep vLLM cuts."""
+    """Shared by the model and both NIXL roles; other models keep vLLM cuts."""
     hf = text_config(config)
     depth = hf.num_hidden_layers
     world = config.parallel_config.pipeline_parallel_size

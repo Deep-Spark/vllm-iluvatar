@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import time
 from collections import defaultdict
@@ -299,7 +300,37 @@ class ChunkTrackerMixin:
                 return fin_id, fin_map.pop(fin_id)
         return None
 
-    def _handle_push_reg_notif(self, notif: bytes) -> None:
+    def _record_inbound_notif_agent(
+        self, engine_id: str | None, remote_agent_name: str | None
+    ) -> None:
+        if not engine_id or not remote_agent_name:
+            return
+        eid = str(engine_id)
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+            inbound = getattr(self, "_inbound_notif_agents", None)
+            if not isinstance(inbound, dict):
+                inbound = {}
+                self._inbound_notif_agents = inbound
+            inbound.setdefault(eid, set()).add(remote_agent_name)
+            known = getattr(self, "_known_inbound_agents", None)
+            if not isinstance(known, set):
+                known = set()
+                self._known_inbound_agents = known
+            known.add(remote_agent_name)
+            history = getattr(self, "_agent_engine_history", None)
+            if not isinstance(history, dict):
+                history = {}
+                self._agent_engine_history = history
+            history[remote_agent_name] = eid
+            if len(history) > 4096:
+                history.pop(next(iter(history)))
+            unmapped = getattr(self, "_unmapped_inbound_agents", None)
+            if isinstance(unmapped, set):
+                unmapped.discard(remote_agent_name)
+
+    def _handle_push_reg_notif(
+        self, notif: bytes, remote_agent_name: str | None = None
+    ) -> None:
         self._ensure_req_indices()
         try:
             reg_data = decode_push_reg_wire(notif[len(PUSH_REG_NOTIF_PREFIX) :])
@@ -313,6 +344,9 @@ class ChunkTrackerMixin:
 
         base_rid = get_base_request_id(rid)
         cancel_key = canonical_base_req_id(rid)
+        decode_eid = reg_data.get("decode_engine_id")
+        if decode_eid:
+            self._record_inbound_notif_agent(str(decode_eid), remote_agent_name)
         if reg_data.get("cancel_active_recv"):
             cancel_fn = getattr(self, "_handle_d_cancel_active_recv_on_writer", None)
             if callable(cancel_fn):
@@ -342,7 +376,6 @@ class ChunkTrackerMixin:
                     else:
                         self._push_obs_stats().skipped_redundant_push_regs += 1
                     return
-        decode_eid = reg_data.get("decode_engine_id")
         if decode_eid:
             if not hasattr(self, "_req_peer_targets"):
                 self._req_peer_targets = {}

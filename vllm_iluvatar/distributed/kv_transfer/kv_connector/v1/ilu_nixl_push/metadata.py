@@ -46,6 +46,10 @@ WORKER_CTRL_REGISTERED_REPLY = b"worker_registered"
 TEARDOWN_COMPLETE_MSG = "teardown_complete"
 TEARDOWN_RESULT_OK = b"teardown_complete"
 TEARDOWN_RESULT_FAILED = b"teardown_failed"
+# Wildcard sentinel used by ProxyRegistrationMixin on keepalive drop to
+# symmetrically tear down all cached remote peer connections on local workers
+# before re-registering with vllm-router.
+DISCONNECT_ALL_ENGINE_ID = "*"
 
 
 def resolve_push_registration_timeout(kv_transfer_config: Any) -> float:

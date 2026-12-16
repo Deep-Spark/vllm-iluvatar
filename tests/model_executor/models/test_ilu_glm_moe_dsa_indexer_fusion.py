@@ -55,7 +55,12 @@ def reference_ops(monkeypatch):
     )
 
 
-def make_indexer(monkeypatch, *, tokens=8, enabled=True, device="cpu", pcp_size=1):
+def make_indexer(
+    monkeypatch, *, tokens=8, enabled=True, device="cpu", pcp_size=1, fp8=False
+):
+    monkeypatch.setattr(
+        attn, "glm_moe_dsa_indexer_kv_dtype", lambda: "fp8" if fp8 else "bf16"
+    )
     monkeypatch.setattr(attn.envs, "VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION", enabled)
     generator = torch.Generator().manual_seed(81)
     q = torch.randn(tokens, 32 * 128, generator=generator).bfloat16()
@@ -94,12 +99,13 @@ def make_indexer(monkeypatch, *, tokens=8, enabled=True, device="cpu", pcp_size=
         6144,
         2048,
         None,
-        SimpleNamespace(),
+        SimpleNamespace(block_size=64 if fp8 else 4),
         torch.full((tokens, 4), -7, dtype=torch.int32, device=device),
         prefix="model.layers.0.self_attn.indexer",
     ).to(device)
+    cache_shape = (4, 64, 132) if fp8 else (16, 4, 128)
     layer.k_cache.kv_cache = torch.full(
-        (16, 4, 128), 17, dtype=torch.bfloat16, device=device
+        cache_shape, 17, dtype=layer.k_cache.dtype, device=device
     )
     if device == "cpu":
 
@@ -195,6 +201,7 @@ def install_metadata(monkeypatch, layer, slots, mode):
     # under a uniform graph key, which this suite never captures.
     context = SimpleNamespace(
         attn_metadata={layer.k_cache.prefix: meta},
+        no_compile_layers={layer.k_cache.prefix: layer.k_cache},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
         batch_descriptor=None,
     )
@@ -338,3 +345,264 @@ def test_pcp_uses_split_preparation_without_local_fusion_ops(
     expected_k = layer.k_norm(raw_k)
     rotate(expected_k, torch.arange(8), Rotary("cpu").trig)
     torch.testing.assert_close(args[2], expected_k)
+
+
+def test_grouped_fp8_requires_native_insert(monkeypatch, default_vllm_config):
+    monkeypatch.setattr(attn, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attn.ixf_ops, "hy4_indexer_k_fp8_insert", None)
+    with pytest.raises(RuntimeError, match="hy4_indexer_k_fp8_insert"):
+        make_indexer(monkeypatch, fp8=True)
+
+
+def test_grouped_fp8_page_binding(monkeypatch, default_vllm_config):
+    monkeypatch.setattr(attn, "is_ivcore30", lambda: True)
+    cache = make_indexer(monkeypatch, fp8=True).k_cache
+    pages = torch.empty((4, 1, 64, 132), dtype=torch.uint8)
+    cache.bind_kv_cache(pages[::2])
+    assert cache.kv_cache.shape == (2, 64, 132)
+    assert cache.kv_cache.stride(0) == 2 * 64 * 132
+    valid = cache.kv_cache
+    for invalid in (
+        pages.float(),
+        pages[:, :, :, :-1],
+        pages[:, :, ::2, :],
+        pages.expand(4, 2, 64, 132),
+        pages[:1].expand_as(pages),
+    ):
+        with pytest.raises(ValueError, match="page layout"):
+            cache.bind_kv_cache(invalid)
+        assert cache.kv_cache is valid
+
+
+def test_grouped_fp8_page_alignment(monkeypatch, default_vllm_config):
+    monkeypatch.setattr(attn, "is_ivcore30", lambda: True)
+    cache = make_indexer(monkeypatch, fp8=True).k_cache
+    page_bytes = 64 * 132
+    raw = torch.empty(2 * page_bytes + 8, dtype=torch.uint8)
+    valid = raw.as_strided((2, 64, 132), (page_bytes + 4, 132, 1), 4)
+    cache.bind_kv_cache(valid)
+    assert cache.kv_cache is valid
+
+    # An externally allocated unaligned buffer can have storage_offset() == 0.
+    external = torch.frombuffer(
+        bytearray(2 * page_bytes + 1), dtype=torch.uint8, offset=1
+    )
+    for invalid in (
+        raw[1 : 1 + 2 * page_bytes].view(2, 1, 64, 132),
+        raw.as_strided((2, 64, 132), (page_bytes + 1, 132, 1)),
+        external.view(2, 64, 132),
+    ):
+        with pytest.raises(ValueError, match="page layout"):
+            cache.bind_kv_cache(invalid)
+        assert cache.kv_cache is valid
+
+
+@pytest.mark.parametrize("heads", [32, 64])
+def test_grouped_fp8_insert_and_empty_context(monkeypatch, default_vllm_config, heads):
+    monkeypatch.setattr(attn, "is_ivcore30", lambda: True)
+    layer = make_indexer(monkeypatch, fp8=True)
+    slots = torch.tensor([0, 1, 63, 64, 127, 128, -1, -1])
+    context = install_metadata(monkeypatch, layer, slots, "prefill")
+    meta = context.attn_metadata[layer.k_cache.prefix]
+    chunk = meta.prefill.chunks[0]
+    chunk.token_start, chunk.token_end, chunk.max_context_len = 1, 7, 0
+    insert = Mock()
+    monkeypatch.setattr(sparse.ixfops, "hy4_indexer_k_fp8_insert", insert)
+    monkeypatch.setattr(sparse.ops, "indexer_k_cache", Mock(side_effect=AssertionError))
+    q = torch.empty((8, heads, 128), dtype=torch.float8_e4m3fn)
+    k = torch.empty((8, 160), dtype=torch.bfloat16)[:, :128]
+
+    def run(query, keys):
+        return layer.indexer_op._forward_method(
+            torch.empty(8, 1), query, keys, torch.empty(8, heads)
+        )
+
+    out = run(q, k)
+    assert torch.all(out[1:7] == -1)
+    assert torch.all(out[[0, 7]] == -7)
+    assert insert.call_count == 1
+    assert insert.call_args.args[0].is_contiguous()
+    assert insert.call_args.args[1] is layer.k_cache.kv_cache
+    assert torch.equal(insert.call_args.args[2], slots)
+    assert insert.call_args.kwargs["backend"] == "ixformer_native"
+    for query, keys in [(q.bfloat16(), k), (q, k.half()), (q, k[:7]), (q, k[:, :64])]:
+        with pytest.raises(ValueError, match="grouped FP8 indexer cache insert"):
+            run(query, keys)
+    meta.slot_mapping = slots.int()
+    with pytest.raises(ValueError, match="grouped FP8 indexer cache insert"):
+        run(q, k)
+    assert insert.call_count == 1
+
+
+@torch.inference_mode()
+def test_fp8_grouped_cache_and_mixed_graph(
+    monkeypatch, default_vllm_config, cuda_device
+):
+    from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
+        ref_indexer_mqa_topk_fp8,
+    )
+    from ixformer.inference.functions.models.hy4.indexer.fp8.fp8_indexer import (
+        ref_hy4_indexer_k_fp8_insert,
+    )
+
+    if not attn.is_ivcore30():
+        pytest.skip("FP8 indexer requires ivcore30")
+
+    device = cuda_device
+    layer = make_indexer(monkeypatch, device=device, fp8=True)
+    cache = layer.k_cache.kv_cache
+    spec = layer.k_cache.get_kv_cache_spec(default_vllm_config)
+    assert spec.dtype == torch.uint8
+    assert spec.head_size == 132
+    assert not layer.use_prepare_fusion
+    slots = torch.tensor([78, 79, 80, 81, 218, 219, 220, -1], device=device)
+    context = install_metadata(monkeypatch, layer, slots, "mixed")
+    meta = context.attn_metadata[layer.k_cache.prefix]
+    chunk = meta.prefill.chunks[0]
+    int32 = dict(dtype=torch.int32, device=device)
+    starts = torch.zeros(4, **int32)
+    cu_q = torch.tensor([0, 4], **int32)
+    cu_k = torch.tensor([0, 64], **int32)
+    decode_lens = torch.tensor([15, 16, 17, 18], **int32)
+    prefill_lens = torch.tensor([27, 28, 29, 0], **int32)
+    dec_table = torch.tensor([[1]], **int32)
+    pre_table = torch.tensor([[3]], **int32)
+    meta.decode.cu_seqlens_q, meta.decode.cu_seqlens_kv = cu_q, cu_k
+    chunk.cu_seqlens_q, chunk.cu_seq_lens = cu_q, cu_k
+    for section, table, lengths in (
+        (meta.decode, dec_table, decode_lens),
+        (chunk, pre_table, prefill_lens),
+    ):
+        section.block_table = table
+        section.cu_seqlen_ks = starts
+        section.cu_seqlen_ke = lengths
+        section.valid_lens = lengths
+        section.max_context_len = section.max_kv_len = 64
+        section.max_q_len = 4
+
+    rotary = Rotary(device)
+    positions = torch.arange(8, device=device)
+    hidden = torch.zeros((8, 6144), device=device, dtype=torch.bfloat16)
+    rng = torch.Generator().manual_seed(2008)
+    previous = torch.randn((40, 128), generator=rng).bfloat16().to(device)
+    previous_slots = torch.cat(
+        (torch.arange(64, 78, device=device), torch.arange(192, 218, device=device))
+    )
+    ref_hy4_indexer_k_fp8_insert(previous, cache, previous_slots)
+    initial = cache.clone()
+
+    prepared_k = layer.k_norm(layer.wk_weights_proj.value[:, :128])
+    rotate(prepared_k, positions, rotary.trig)
+    expected_cache = ref_hy4_indexer_k_fp8_insert(prepared_k, initial.clone(), slots)
+    prepared_q = layer.wq_b.value.view(8, 32, 128).clone()
+    rotate(prepared_q, positions, rotary.trig)
+    scales = prepared_q.float().abs().amax(dim=-1).div(448)
+    quantized_q = (
+        (prepared_q.float() / scales.unsqueeze(-1))
+        .clamp(-448, 448)
+        .to(torch.float8_e4m3fn)
+    )
+    weighted_scales = (
+        (layer.wk_weights_proj.value[:, 128:] * layer.softmax_scale)
+        * layer.n_head_scale
+    ).float() * scales
+    expected = torch.full_like(layer.topk_indices_buffer, -7)
+    for rows, table, lengths in (
+        (slice(4), dec_table, decode_lens),
+        (slice(4, None), pre_table, prefill_lens),
+    ):
+        ref_indexer_mqa_topk_fp8(
+            quantized_q[rows],
+            expected_cache,
+            cu_q,
+            cu_k,
+            table,
+            weighted_scales[rows],
+            starts,
+            lengths,
+            4,
+            expected[rows],
+            4,
+            64,
+            64,
+            lengths,
+        )
+
+    eager = layer(hidden, hidden, positions, rotary).clone()
+    torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
+    torch.testing.assert_close(
+        eager.sort(dim=-1).values, expected.sort(dim=-1).values, rtol=0, atol=0
+    )
+    assert (eager[-1] == -1).all()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = layer(hidden, hidden, positions, rotary)
+    for _ in range(2):
+        cache.copy_(initial)
+        layer.topk_indices_buffer.fill_(-7)
+        graph.replay()
+        torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
+        torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        None,
+        "decode",
+        "native",
+        "logits",
+        "owned_logits",
+        "previous_extent",
+        "candidate_blocks",
+        "kv_scales",
+        "dcp",
+        "no_lengths",
+        "other_arch",
+    ],
+)
+def test_exterior_elision_requires_private_visible_prefill(monkeypatch, override):
+    monkeypatch.setattr(
+        sparse, "cuda_arch", "ivcore11" if override == "other_arch" else "ivcore30"
+    )
+    monkeypatch.setattr(
+        sparse.envs, "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS", override == "native"
+    )
+    seen = Mock(return_value=torch.empty((1, 1)))
+    monkeypatch.setattr(sparse, "_mqa_logits_for_candidates", seen)
+    monkeypatch.setattr(sparse, "_two_level_filter", Mock())
+    monkeypatch.setattr(sparse, "_merge_dcp_topk_global_ilu", Mock())
+    monkeypatch.setattr(sparse.ixfops, "dsa_update_topk_indices", Mock())
+    index = torch.ones(1, dtype=torch.int32)
+    q = torch.ones((1, 32, 128), dtype=torch.bfloat16)
+    extra = {
+        key: index
+        for key in ("logits", "owned_logits", "previous_extent", "kv_scales")
+        if override == key
+    }
+    sparse._indexer_logits_and_topk(
+        candidate_blocks=index[:, None] if override == "candidate_blocks" else None,
+        candidate_block_size=8,
+        candidate_write=False,
+        q=q,
+        cu_seqlens_q=index,
+        cu_seqlens_kv=index,
+        kv_cache=q,
+        block_table=index,
+        weights=q,
+        cu_seqlen_ks=index,
+        cu_seqlen_ke=index,
+        topk_tokens=2048,
+        topk_indices_buffer=index,
+        max_q_len=1,
+        max_kv_len=1,
+        max_context_len=1,
+        valid_lens=None if override == "no_lengths" else index,
+        token_start=0,
+        token_end=1,
+        is_prefill=override != "decode",
+        dcp_world_size=2 if override == "dcp" else 1,
+        **extra,
+    )
+    assert seen.call_args.kwargs.get("mask_invalid", True) is (override is not None)

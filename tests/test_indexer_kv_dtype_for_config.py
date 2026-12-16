@@ -109,3 +109,104 @@ def test_glm5next_blank_indexer_dtype_still_auto_fp8(ilu_envs_applied, monkeypat
         quant_config=quant,
     )
     assert indexer_kv_dtype_for_config(glm) == "fp8"
+
+
+@pytest.mark.parametrize("arch", ["GlmMoeDsaForCausalLM", "IluGlmMoeDsaForCausalLM"])
+@pytest.mark.parametrize("override", ["V41", "DS4"])
+def test_glm_dsa_dtype_and_mooncake_identity(
+    ilu_envs_applied, monkeypatch, arch, override
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        layout,
+    )
+
+    glm = _cfg(architectures=[arch])
+    ds = _cfg(architectures=["DeepseekV41ForCausalLM"])
+    for name in ("V41", "DS4"):
+        monkeypatch.delenv(f"VLLM_ILU_{name}_INDEXER_KV_DTYPE", raising=False)
+    monkeypatch.delenv("VLLM_ILU_INDEXER_KV_DTYPE", raising=False)
+    assert layout._mooncake_indexer_kv_dtype(glm) == "bf16"
+    monkeypatch.setenv(f"VLLM_ILU_{override}_INDEXER_KV_DTYPE", "int8")
+    assert indexer_kv_dtype_for_config(glm) == "bf16"
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "bf16")
+    assert layout._mooncake_indexer_kv_dtype(glm) == "bf16"
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "fp8")
+    assert indexer_kv_dtype_for_config(glm) == "fp8"
+    assert layout._mooncake_indexer_kv_dtype(glm) == "fp8"
+    assert indexer_kv_dtype_for_config(ds) == "int8"
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "int8")
+    with pytest.raises(ValueError, match="GLM DSA.*bf16 or fp8"):
+        indexer_kv_dtype_for_config(glm)
+    with pytest.raises(ValueError, match="GLM DSA.*bf16 or fp8"):
+        layout._mooncake_indexer_kv_dtype(glm)
+
+
+def test_glm_store_namespace_matches_live_page_bytes(ilu_envs_applied, monkeypatch):
+    import torch
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        layout,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa import attention
+
+    monkeypatch.setenv("VLLM_ILU_V41_INDEXER_KV_DTYPE", "int8")
+    namespaces = {}
+    for arch in ("GlmMoeDsaForCausalLM", "IluGlmMoeDsaForCausalLM"):
+        cfg = _cfg(architectures=[arch])
+        cfg.parallel_config = SimpleNamespace()
+        cfg.cache_config = SimpleNamespace(block_size=64)
+        cfg.compilation_config = SimpleNamespace(static_forward_context={})
+        monkeypatch.setattr(attention, "get_current_vllm_config", lambda cfg=cfg: cfg)
+        for fmt, dtype, token_bytes in [
+            ("bf16", torch.bfloat16, 256),
+            ("fp8", torch.uint8, 132),
+        ]:
+            monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", fmt)
+            assert attention.glm_moe_dsa_indexer_kv_dtype() == fmt
+            cache = attention.IluGlmMoeDsaIndexerCache(
+                128, dtype, fmt, cfg.cache_config
+            )
+            spec = cache.get_kv_cache_spec(cfg)
+            assert spec.page_size_bytes == 64 * token_bytes
+            groups = [SimpleNamespace(kv_cache_spec=spec)]
+            plan = SimpleNamespace(
+                kv_cache_layout=None,
+                kv_cache_groups=groups,
+                prefix_cacheable_groups=groups,
+            )
+            namespace = layout.compute_store_topology_namespace(
+                cfg, plan, hash_block_size=64
+            )
+            assert namespaces.setdefault(fmt, namespace) == namespace
+    assert namespaces["bf16"] != namespaces["fp8"]
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("dcp,swa", [(1, False), (2, False), (1, True)])
+def test_glm_loop_cache_spec_matches_bound_pages(monkeypatch, fp8, dcp, swa):
+    import torch
+
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopIndexerCache
+    from vllm_iluvatar.models.glm_moe_dsa import attention
+
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        cache_config=SimpleNamespace(block_size=64),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(loop_kv_cache_swa=swa)
+        ),
+    )
+    monkeypatch.setattr(attention, "get_current_vllm_config", lambda: cfg)
+    dtype = torch.uint8 if fp8 else torch.bfloat16
+    cache = GlmLoopIndexerCache(128, dtype, "loop", cfg.cache_config)
+    spec = cache.get_kv_cache_spec(cfg)
+    assert spec.head_size == (132 if fp8 else 128)
+    assert spec.dcp_sharded == (dcp > 1 or swa)
+    pages = torch.empty((4, 1, 64, spec.head_size), dtype=dtype)[::2]
+    cache.bind_kv_cache(pages)
+    assert cache.kv_cache.shape == (2, 64, spec.head_size)
+    assert cache.kv_cache.stride(0) == pages.stride(0)
+    if fp8:
+        with pytest.raises(ValueError, match="page layout"):
+            cache.bind_kv_cache(torch.empty((2, 64, 136), dtype=dtype))

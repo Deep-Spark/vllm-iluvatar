@@ -111,6 +111,7 @@ class FusionPolicyCPU(unittest.TestCase):
             ),
             "logger": SimpleNamespace(info=lambda *args: None),
             "_GLM_DSA_FP8_E4M3_MAX": 448.0,
+            "_GLM_DSA_FP8_MIN_KV_SCALE": 1e-12,
         }
         names = ("_rms_rope_fp8_kv_fusion_available", "use_rms_rope_fp8_kv_fusion")
         execute(

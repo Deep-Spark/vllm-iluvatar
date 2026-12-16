@@ -107,6 +107,19 @@ def indexer_kv_dtype() -> str:
     return dtype
 
 
+_GLM_MOE_DSA_ARCHS = ("GlmMoeDsaForCausalLM", "IluGlmMoeDsaForCausalLM")
+
+
+def glm_moe_dsa_indexer_kv_dtype() -> str:
+    """Use the shared dtype override with BF16 as the GLM DSA default."""
+    dtype = ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
+    if dtype not in ("bf16", "fp8"):
+        raise ValueError(
+            f"GLM DSA VLLM_ILU_INDEXER_KV_DTYPE must be bf16 or fp8, got {dtype!r}"
+        )
+    return dtype
+
+
 def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
     """Single resolver for live indexer layout and Mooncake store identity.
 
@@ -114,6 +127,11 @@ def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
     ``architectures`` for GLM5Next) so common indexer code does not hardcode
     model-specific type lists or dtype rules.
     """
+    model_config = getattr(vllm_config, "model_config", None)
+    architectures = getattr(model_config, "architectures", None) or ()
+    if any(arch in architectures for arch in _GLM_MOE_DSA_ARCHS):
+        return glm_moe_dsa_indexer_kv_dtype()
+
     from vllm_iluvatar.models.glm5next.state_layout import is_glm5next_config
     from vllm_iluvatar.v1.attention.backends.mla.indexer_kv_policy import (
         resolve_indexer_kv_dtype_policy,

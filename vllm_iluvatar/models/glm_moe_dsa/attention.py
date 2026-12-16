@@ -37,8 +37,10 @@ The ``q_a_proj`` + ``kv_a_proj_with_mqa`` fusion is done at *load time* via a
 ``load_weights``); there is no runtime ``_inject_merge_qkv_a`` monkeypatch.
 """
 
+import ctypes
 import json
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
 
@@ -78,8 +80,11 @@ from vllm.v1.attention.ops.pcp import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     Fp8LinearInput,
+    can_reuse_fp8_gemv_quant,
+    reuse_fp8_gemv_quant,
     supports_fp8_linear_input,
 )
 from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
@@ -88,6 +93,9 @@ from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
     IluW8A8Int8LinearBackend,
+)
+from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+    IluCompressedTensorsW8A8Int8,
 )
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
@@ -106,6 +114,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerBackend,
+    glm_moe_dsa_indexer_kv_dtype,
 )
 from vllm_iluvatar.v1.attention.backends.mla.index_group import (
     GLM_DSA_FP8_ROW_BYTES as _GLM_DSA_FP8_ROW_BYTES,
@@ -130,6 +139,9 @@ _GLM_DSA_INDEXER_INT8_SCALE_BYTES = 4
 _INT8_PREFILL_ROW_BYTES = 576 * 2  # BF16 [576]
 # Keep raw driver VRAM headroom so CoreX UMD CTA local/spill allocations never fail.
 _INT8_PREFILL_SCRATCH_MIN_HEADROOM_BYTES = 256 * 1024 * 1024
+# Both ixformer KV writers clamp the divisor to 1e-12f. Match the actual
+# FP32 boundary, including a scale serialized from a float32 tensor.
+_GLM_DSA_FP8_MIN_KV_SCALE = ctypes.c_float(1e-12).value
 
 
 DynamicInt8Input = tuple[torch.Tensor, torch.Tensor, torch.dtype]
@@ -478,18 +490,20 @@ def canonicalize_glm_dsa_fp8_kv_scale_key(name: str) -> str:
     return canon
 
 
-def _validate_glm_dsa_fp8_kv_scale_value(value: object, label: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{label}: expected a finite positive float, got {value!r}")
+def _checked_fp8_kv_scale(value: object, source: str) -> float:
+    error = f"{source}: expected a finite float32 KV scale >= 1e-12, got {value!r}"
+    if isinstance(value, bool) or not isinstance(value, (float, int, str)):
+        raise ValueError(error)
     try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"{label}: expected a finite positive float, got {value!r}"
-        ) from exc
-    if not math.isfinite(parsed) or parsed <= 0.0:
-        raise ValueError(f"{label}: expected a finite positive float, got {value!r}")
-    return parsed
+        scale = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(error) from exc
+    if not _GLM_DSA_FP8_MIN_KV_SCALE <= scale <= torch.finfo(torch.float32).max:
+        raise ValueError(error)
+    return scale
+
+
+_validate_glm_dsa_fp8_kv_scale_value = _checked_fp8_kv_scale
 
 
 @lru_cache(maxsize=4)
@@ -505,21 +519,16 @@ def _load_glm_dsa_fp8_kv_scale_table(path: str) -> dict[str, float]:
     out: dict[str, float] = {}
     canonical_seen: dict[str, tuple[str, float]] = {}
     for key, val in raw.items():
+        source = f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: entry {key!r}"
         if isinstance(val, dict) and "kv" in val:
-            parsed = _validate_glm_dsa_fp8_kv_scale_value(
-                val["kv"],
-                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r} entry {key!r}",
-            )
+            raw_val = val["kv"]
         elif isinstance(val, (int, float)) and not isinstance(val, bool):
-            parsed = _validate_glm_dsa_fp8_kv_scale_value(
-                val,
-                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r} entry {key!r}",
-            )
+            raw_val = val
         else:
             raise ValueError(
-                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: entry "
-                f"{key!r} must be {{'kv': float}} or a float, got {val!r}"
+                f"{source} must be {{'kv': float}} or a float, got {val!r}"
             )
+        parsed = _checked_fp8_kv_scale(raw_val, source)
         canon = canonicalize_glm_dsa_fp8_kv_scale_key(key)
         prev = canonical_seen.get(canon)
         if prev is not None and not math.isclose(
@@ -551,10 +560,8 @@ def _resolve_glm_dsa_fp8_kv_scale(
     """
     scale_env = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE
     if scale_env:
-        val = _validate_glm_dsa_fp8_kv_scale_value(
-            scale_env, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
-        )
-        return val, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
+        source = "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
+        return _checked_fp8_kv_scale(scale_env, source), source
 
     path = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
     if path:
@@ -700,10 +707,10 @@ def maybe_swap_fp8_indexer_weight(
 
 
 class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
-    """BF16 lightning-indexer K cache for GLM-5.2 (ilu W4A8).
+    """Paged GLM DSA indexer K cache, independent of the main MLA KV dtype.
 
-    Mirrors the community ``DeepseekV32IndexerCache``: a single-vector paged
-    MLA cache whose backend is :class:`IluDeepseekV32IndexerBackend`.
+    BF16 stores one vector per token. Grouped FP8 stores the same vector
+    with one FP32 scale per token in the page's scale region.
     """
 
     def __init__(
@@ -721,6 +728,14 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         self.cache_config = cache_config
         self.dtype = dtype
         self.cache_dtype_str = cache_dtype_str
+        self.grouped_fp8_indexer = (
+            dtype == torch.uint8 and cache_dtype_str != "int8_indexer"
+        )
+        # Subclasses pass the logical dimension for grouped FP8. Only the page
+        # stores a scale (INT8 indexer passes head_dim + scale bytes explicitly).
+        self.cache_width = head_dim + (
+            torch.float32.itemsize if self.grouped_fp8_indexer else 0
+        )
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -729,15 +744,44 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]: the indexer kernels index a 3-D
         # block-major cache (see ixf_ops.indexer_k_cache dim==3 assert).
-        self.kv_cache = kv_cache.squeeze(1)
+        pages = kv_cache.squeeze(1) if kv_cache.ndim == 4 else kv_cache
+        if self.grouped_fp8_indexer:
+            width = self.cache_width
+            scale_bytes = torch.float32.itemsize
+            if (
+                pages.dtype != self.dtype
+                or pages.ndim != 3
+                or pages.size(1) <= 0
+                or pages.size(2) != width
+                or pages.stride()[1:] != (width, 1)
+                or (
+                    pages.size(0) > 1
+                    and (
+                        pages.stride(0) < pages.size(1) * width
+                        or pages.stride(0) % scale_bytes
+                    )
+                )
+            ):
+                raise ValueError("Invalid grouped FP8 indexer cache page layout")
+            # Each uint8 page stores FP32 scales after its 128-byte K rows.
+            # The native insert rechecks the real address at graph execution.
+            if not torch.compiler.is_compiling():
+                start = (
+                    pages.storage_offset()
+                    if pages.is_meta or isinstance(pages, torch._subclasses.FakeTensor)
+                    else pages.data_ptr()
+                )
+                if start % scale_bytes:
+                    raise ValueError("Unaligned grouped FP8 indexer cache page layout")
+        self.kv_cache = pages
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if self.dtype == torch.uint8:
             kwargs = {
                 "block_size": self.cache_config.block_size,
                 "num_kv_heads": 1,
-                "head_size": self.head_dim,
-                "dtype": torch.uint8,
+                "head_size": self.cache_width,
+                "dtype": self.dtype,
                 "cache_role": SparseCacheRole.INDEXER,
                 "block_stride_alignment": None,
             }
@@ -747,7 +791,7 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
-            head_size=self.head_dim,
+            head_size=self.cache_width,
             dtype=self.dtype,
             cache_role=SparseCacheRole.INDEXER,
         )
@@ -759,13 +803,10 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
 
 
 class IluGlmMoeDsaIndexer(nn.Module):
-    """DSA lightning indexer for GLM-5.2 (ilu W4A8).
+    """Lightning indexer for GLM DSA layers that produce fresh Top-K IDs.
 
-    Only built on ``full`` indexer layers. ``wq_b`` is W8A8 INT8; ``wk`` +
-    ``weights_proj`` are fused into a single BF16 ``wk_weights_proj`` (the
-    GLM checkpoint ships both as BF16, so no FP8 upcast path is needed). Topk
-    is computed by the shared plugin ``SparseAttnIndexer`` (which writes into
-    the ``topk_indices_buffer`` consumed by the sparse MLA layer).
+    The model owns normalization and RoPE. The shared sparse indexer
+    scores the rotated vectors and publishes IDs to the next MLA call.
     """
 
     def __init__(
@@ -799,7 +840,27 @@ class IluGlmMoeDsaIndexer(nn.Module):
             and self.head_dim == 128
             and self.rope_dim == 64
         )
+        self.use_fp8 = self.use_fp8_indexer
         self.use_int8_indexer = self.indexer_kv_dtype == "int8"
+        if self.use_fp8_indexer and (
+            not is_ivcore30() or self.n_head not in (32, 64) or self.head_dim != 128
+        ):
+            raise ValueError("GLM DSA FP8 indexer requires ivcore30 and H32/H64, D128")
+        if self.use_fp8_indexer:
+            for name in (
+                "fused_indexer_q_rope_quant",
+                "hy4_indexer_k_norm_rope_fp8_insert",
+            ):
+                if not callable(getattr(ixf_ops, name, None)):
+                    raise RuntimeError(
+                        f"VLLM_ILU_INDEXER_KV_DTYPE=fp8 requires ixformer with {name}"
+                    )
+            op = "hy4_indexer_k_fp8_insert"
+            if not callable(getattr(ixf_ops, op, None)) or not hasattr(
+                torch.ops._ixformer_C, op
+            ):
+                raise RuntimeError(f"GLM DSA FP8 indexer requires ixformer with {op}")
+            logger.info_once("GLM-DSA FP8 indexer path active (132B uint8 K-cache)")
         if self.use_int8_indexer:
             if pcp_size > 1 or dcp_size > 1:
                 raise NotImplementedError(
@@ -821,7 +882,7 @@ class IluGlmMoeDsaIndexer(nn.Module):
                         f"VLLM_ILU_INDEXER_KV_DTYPE=int8 requires ixformer with "
                         f"{name} (Python and native op)"
                     )
-        # The fused K op inserts only local rows; PCP must gather normalized,
+        # The fused K op writes BF16 local rows. PCP gathers normalized,
         # rotated K before inserting the replicated cache.
         self.use_prepare_fusion = (
             not self.use_int8_indexer
@@ -868,21 +929,11 @@ class IluGlmMoeDsaIndexer(nn.Module):
         self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
         self.softmax_scale = self.head_dim**-0.5
         self.n_head_scale = self.n_head**-0.5
-
         if self.use_fp8_indexer:
-            for name in (
-                "fused_indexer_q_rope_quant",
-                "hy4_indexer_k_norm_rope_fp8_insert",
-            ):
-                if not callable(getattr(ixf_ops, name, None)):
-                    raise RuntimeError(
-                        f"VLLM_ILU_INDEXER_KV_DTYPE=fp8 requires ixformer with {name}"
-                    )
-            k_cache_dim = self.head_dim + _INDEXER_FP8_SCALE_BYTES
+            k_cache_dim = self.head_dim
             k_cache_dtype = torch.uint8
             cache_dtype_str = None
             self.scale_fmt = "ue8m0"
-            logger.info_once("GLM-DSA FP8 indexer path active (132B uint8 K-cache)")
         elif self.use_int8_indexer:
             k_cache_dim = self.head_dim + _GLM_DSA_INDEXER_INT8_SCALE_BYTES
             k_cache_dtype = torch.uint8
@@ -1367,10 +1418,11 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                     "(%s). Prefer VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH "
                     "(per-layer) or VLLM_ILU_GLM_DSA_FP8_KV_SCALE "
                     "(single float shared by ALL layers). Online scale "
-                    "freezes on the first eager insert with amax>0; "
-                    "capture and all-zero dummy tensors are skipped.",
+                    "freezes on the first eager insert where amax/448 "
+                    "over valid slots is finite and at least %.8g.",
                     prefix,
                     source,
+                    _GLM_DSA_FP8_MIN_KV_SCALE,
                 )
             if prefix.endswith(".layers.0.self_attn.attn") or prefix.endswith(
                 "layers.0.self_attn.attn"
@@ -1382,8 +1434,6 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 )
         self.kv_cache_dtype = kv_cache_dtype
         from vllm import envs
-
-        from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
         self._decode_prepare_enabled = (
             envs.VLLM_ILU_GLM_DSA_PREPARE_FUSION
@@ -1440,6 +1490,28 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             and not getattr(self.rotary_emb, "is_neox_style", False)
             and hisparse_config_or_none(self._vllm_config) is None
             and callable(getattr(ixf_ops, "glm_dsa_prepare_int8", None))
+        )
+        no_kv_slots = None
+        if (
+            not self._decode_prepare_enabled
+            and is_ivcore30()
+            and self.use_fp8_attn
+            and not use_pcp
+            and self.num_heads in (32, 64)
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and hasattr(torch.ops._ixformer_C, "glm_dsa_prepare")
+        ):
+            # Negative slots keep the op on Q pack and Q/K RoPE. The normal
+            # KV insert consumes the model's already-normalized latent.
+            max_tokens = min(
+                self._vllm_config.scheduler_config.max_num_batched_tokens, 65535
+            )
+            no_kv_slots = torch.full(
+                (max_tokens,), -1, dtype=torch.long, device=self._k_scale.device
+            )
+        self.register_buffer(
+            "_prefill_q_pack_no_kv_slots", no_kv_slots, persistent=False
         )
         fusion_requested = envs.VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV
         # Prefer the native Torch schema over the Python facade: the facade can
@@ -1607,8 +1679,8 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         Online calibration is a bring-up fallback. Prefer
         ``VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH`` / ``VLLM_ILU_GLM_DSA_FP8_KV_SCALE``.
 
-        Skip CUDA-graph capture (no reduction / D2H). Skip non-finite or
-        non-positive amax: PP stages > 0 see an all-zero recv buffer during
+        Skip CUDA-graph capture (no reduction / D2H). Skip non-finite scales
+        and scales below the native minimum. PP stages > 0 see a zero buffer during
         the profiling dummy run; freezing ``clamp(0)/448`` saturates later
         real tokens. Prefill stays eager under ``FULL_DECODE_ONLY``, so the
         first real insert still calibrates. Ignore padding and V2 warmup rows
@@ -1627,9 +1699,11 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         if slot_mapping is not None:
             abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
         amax = float(abs_kv.amax())
-        if not math.isfinite(amax) or amax <= 0.0:
-            return
         scale = amax / _GLM_DSA_FP8_E4M3_MAX
+        # A near-zero warmup batch must not freeze a different divisor
+        # from the one the native insert uses.
+        if not math.isfinite(scale) or scale < _GLM_DSA_FP8_MIN_KV_SCALE:
+            return
         self._k_scale.fill_(scale)
         self._fp8_kv_scale_frozen = True
         # The first real eager insert calibrates on normalized KV. Subsequent
@@ -2000,6 +2074,23 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 )
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
+    def _can_fuse_prefill_q_pack(self, q: torch.Tensor, metadata) -> bool:
+        slots = self._prefill_q_pack_no_kv_slots
+        if (
+            slots is None
+            or not self._fp8_kv_scale_frozen
+            or q.dtype != torch.bfloat16
+            or self.kv_cache.numel() == 0
+        ):
+            return False
+        return (
+            metadata.num_prefills > 0
+            and metadata.num_decode_tokens == 0
+            and metadata.pcp_world_size == 1
+            and metadata.block_size == 64
+            and 0 < metadata.num_actual_tokens <= slots.numel()
+        )
+
     def forward(
         self,
         q: torch.Tensor,
@@ -2009,6 +2100,8 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         kv_rms_weight: torch.Tensor | None = None,
         kv_rms_eps: float | None = None,
         return_fp8_output: bool = False,
+        *,
+        prefill_q_pack_weight: torch.Tensor | None = None,
     ) -> torch.Tensor | Fp8LinearInput:
         """Sparse MLA forward. Returns ``(T, num_heads * v_head_dim)``.
 
@@ -2071,8 +2164,6 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         k_pe = k_pe[:num_actual_toks]
         positions = positions[:num_actual_toks]
 
-        from vllm_iluvatar.ilu_util.arch import is_ivcore30
-
         slot_mapping = attn_metadata.slot_mapping.flatten()
         # Host pool (HiSparse) or GPU cache (baseline) must be bound before
         # insert / fusion; numel()>0 is the same gate in both modes.
@@ -2089,16 +2180,33 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         write_kv = write_ctx.write_kv
         write_slots = write_ctx.write_slots
         num_write_rows = write_ctx.num_write_rows
-        kv_bound = attn_kv.numel() > 0
+        # The fused writers rotate Q/K in place. A mirror or partial write
+        # must reuse a single rotation of the entire input instead.
+        targets = None
+        if (
+            cache is not None
+            and write_kv is not None
+            and num_write_rows
+            and not use_pcp
+        ):
+            targets = tuple(
+                self._kv_write_targets(cache, write_kv, write_slots, num_write_rows)
+            )
+        can_fuse_write = (
+            not use_pcp
+            and write_kv is not None
+            and write_kv.numel() > 0
+            and num_write_rows == num_actual_toks
+            and (targets is None or len(targets) == 1)
+        )
         use_decode_prepare = (
             self._decode_prepare_enabled
             and is_ivcore30()
-            and not use_pcp
             and kv_rms_weight is not None
             and q.dtype == torch.bfloat16
             and 0 < num_actual_toks <= 65535
             and attn_metadata.block_size == 64
-            and kv_bound
+            and can_fuse_write
             and (self._fp8_kv_scale_frozen or torch.cuda.is_current_stream_capturing())
         )
         prepared_q = None
@@ -2124,9 +2232,8 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         )
         use_rms_rope_fp8_kv_fusion = (
             (self.use_rms_rope_fp8_kv_fusion or use_decode_prepare)
-            and not use_pcp
             and kv_rms_weight is not None
-            and kv_bound
+            and can_fuse_write
         )
         skip_split_norm_rope = use_rms_rope_fp8_kv_fusion or use_int8_prepare
         if kv_rms_weight is not None and kv_rms_eps is None:
@@ -2141,7 +2248,16 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             kv_c_normed = kv_c
 
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        if not skip_split_norm_rope and num_actual_toks > 0:
+        fuse_prefill_q_pack = (
+            prefill_q_pack_weight is not None
+            and kv_rms_weight is None
+            and can_fuse_write
+            and self._can_fuse_prefill_q_pack(q, attn_metadata)
+        )
+        if (
+            not (skip_split_norm_rope or fuse_prefill_q_pack)
+            and num_actual_toks > 0
+        ):
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # Absorbed k-up: (B, N, P) -> (B, N, kv_lora_rank).
@@ -2205,136 +2321,134 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                         )
                     )
 
-                cos_sin = None
-                if self.use_fp8_attn and (
-                    use_decode_prepare or use_rms_rope_fp8_kv_fusion
-                ):
-                    cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(
-                        q_pe[:num_write_rows]
-                    )
-                if self.use_fp8_attn and use_decode_prepare:
-                    # BF16 absorbed einsum can return head-major storage.
-                    if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
-                        q_nope = q_nope.contiguous()
-                    logger.info_once("GLM decode glm_dsa_prepare path")
-                    for dest_kv, dest_slots in self._kv_write_targets(
-                        cache, write_kv, write_slots, num_write_rows
-                    ):
-                        out = ixf_ops.glm_dsa_prepare(
-                            q_nope[:num_write_rows],
-                            q_pe[:num_write_rows],
+                if use_rms_rope_fp8_kv_fusion or fuse_prefill_q_pack:
+                    cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(q_pe)
+                    if use_decode_prepare or fuse_prefill_q_pack:
+                        # BF16 absorbed einsum can return head-major storage.
+                        if q_nope.stride(0) < self.num_heads * q_nope.stride(1):
+                            q_nope = q_nope.contiguous()
+                        # Negative slots only rotate Q/K and pack Q. The regular
+                        # insert below writes the already-normalized prefill KV.
+                        prepared_q = ixf_ops.glm_dsa_prepare(
+                            q_nope,
+                            q_pe,
                             cache_k_pe.squeeze(1),
-                            kv_c[:num_write_rows],
-                            kv_rms_weight,
-                            dest_kv,
-                            dest_slots,
-                            positions[:num_write_rows],
+                            kv_c_normed,
+                            kv_rms_weight
+                            if use_decode_prepare
+                            else prefill_q_pack_weight,
+                            write_kv,
+                            write_slots
+                            if use_decode_prepare
+                            else self._prefill_q_pack_no_kv_slots[:num_actual_toks],
+                            positions,
                             cos_sin,
                             self._k_scale,
-                            eps=kv_rms_eps,
+                            **({"eps": kv_rms_eps} if use_decode_prepare else {}),
                         )
-                        if prepared_q is None:
-                            prepared_q = out
-                elif self.use_fp8_attn and use_rms_rope_fp8_kv_fusion:
-                    for dest_kv, dest_slots in self._kv_write_targets(
-                        cache, write_kv, write_slots, num_write_rows
-                    ):
+                    else:
                         ixf_ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert(
-                            q_pe[:num_write_rows],
+                            q_pe,
                             cache_k_pe,
-                            kv_c[:num_write_rows],
+                            kv_c,
                             kv_rms_weight,
                             kv_rms_eps,
-                            dest_kv,
-                            dest_slots,
-                            positions[:num_write_rows],
+                            write_kv,
+                            write_slots,
+                            positions,
                             cos_sin,
                             self._k_scale,
                             attn_metadata.block_size,
                         )
-                elif self.use_fp8_attn:
-                    self._maybe_init_fp8_kv_scale(cache_kv_c, write_slots)
-                    for dest_kv, dest_slots in self._kv_write_targets(
-                        cache, write_kv, write_slots, cache_kv_c.shape[0]
-                    ):
-                        ixf_ops.glm_dsa_fp8_kv_insert(
-                            cache_kv_c,
-                            cache_k_pe,
-                            dest_kv,
-                            dest_slots,
-                            self._k_scale,
-                            attn_metadata.block_size,
+                if not use_rms_rope_fp8_kv_fusion:
+                    if self.use_fp8_attn:
+                        self._maybe_init_fp8_kv_scale(cache_kv_c, write_slots)
+                        for dest_kv, dest_slots in targets or self._kv_write_targets(
+                            cache, write_kv, write_slots, cache_kv_c.shape[0]
+                        ):
+                            ixf_ops.glm_dsa_fp8_kv_insert(
+                                cache_kv_c,
+                                cache_k_pe,
+                                dest_kv,
+                                dest_slots,
+                                self._k_scale,
+                                attn_metadata.block_size,
+                            )
+                    elif use_int8_prepare:
+                        q_nope_act = q_nope[:num_write_rows]
+                        if q_nope_act.stride(2) != 1:
+                            q_nope_act = q_nope_act.contiguous()
+                        q_pe_act = q_pe[:num_write_rows]
+                        if q_pe_act.stride(2) != 1:
+                            q_pe_act = q_pe_act.contiguous()
+                        k_pe_2d = cache_k_pe.squeeze(1)
+                        if k_pe_2d.stride(1) != 1:
+                            k_pe_2d = k_pe_2d.contiguous()
+                        raw_c_act = kv_c[:num_write_rows]
+                        if raw_c_act.stride(1) != 1:
+                            raw_c_act = raw_c_act.contiguous()
+                        slots_i64 = write_slots[:num_write_rows]
+                        if (
+                            slots_i64.dtype != torch.int64
+                            or not slots_i64.is_contiguous()
+                        ):
+                            slots_i64 = slots_i64.to(torch.int64).contiguous()
+                        pos_i64 = positions[:num_write_rows]
+                        if pos_i64.dtype != torch.int64 or not pos_i64.is_contiguous():
+                            pos_i64 = pos_i64.to(torch.int64).contiguous()
+                        rope_cs = getattr(self.rotary_emb, "cos_sin_cache", None)
+                        if rope_cs is None or rope_cs.device != q_pe_act.device:
+                            rope_cs = self.rotary_emb._match_cos_sin_cache_dtype(
+                                q_pe_act
+                            )
+                        logger.info_once(
+                            "GLM-5.3 ivcore11 1-kernel glm_dsa_prepare_int8 active (624 B/tok)"
                         )
-                elif use_int8_prepare:
-                    q_nope_act = q_nope[:num_write_rows]
-                    if q_nope_act.stride(2) != 1:
-                        q_nope_act = q_nope_act.contiguous()
-                    q_pe_act = q_pe[:num_write_rows]
-                    if q_pe_act.stride(2) != 1:
-                        q_pe_act = q_pe_act.contiguous()
-                    k_pe_2d = cache_k_pe.squeeze(1)
-                    if k_pe_2d.stride(1) != 1:
-                        k_pe_2d = k_pe_2d.contiguous()
-                    raw_c_act = kv_c[:num_write_rows]
-                    if raw_c_act.stride(1) != 1:
-                        raw_c_act = raw_c_act.contiguous()
-                    slots_i64 = write_slots[:num_write_rows]
-                    if slots_i64.dtype != torch.int64 or not slots_i64.is_contiguous():
-                        slots_i64 = slots_i64.to(torch.int64).contiguous()
-                    pos_i64 = positions[:num_write_rows]
-                    if pos_i64.dtype != torch.int64 or not pos_i64.is_contiguous():
-                        pos_i64 = pos_i64.to(torch.int64).contiguous()
-                    rope_cs = getattr(self.rotary_emb, "cos_sin_cache", None)
-                    if rope_cs is None or rope_cs.device != q_pe_act.device:
-                        rope_cs = self.rotary_emb._match_cos_sin_cache_dtype(q_pe_act)
-                    logger.info_once(
-                        "GLM-5.3 ivcore11 1-kernel glm_dsa_prepare_int8 active (624 B/tok)"
-                    )
-                    prepared_q_bf16 = ixf_ops.glm_dsa_prepare_int8(
-                        q_nope_act,
-                        q_pe_act,
-                        k_pe_2d,
-                        raw_c_act,
-                        kv_rms_weight,
-                        write_kv,
-                        slots_i64,
-                        pos_i64,
-                        rope_cs,
-                        eps=float(kv_rms_eps),
-                    )
-                elif use_int8_kv:
-                    c_in = (
-                        cache_kv_c
-                        if cache_kv_c.stride(1) == 1
-                        else cache_kv_c.contiguous()
-                    )
-                    k_pe_in = cache_k_pe.squeeze(1)
-                    if k_pe_in.stride(1) != 1:
-                        k_pe_in = k_pe_in.contiguous()
-                    for dest_kv, dest_slots in self._kv_write_targets(
-                        cache, write_kv, write_slots, cache_kv_c.shape[0]
-                    ):
-                        slots_i64 = (
-                            dest_slots
-                            if dest_slots.dtype == torch.int64
-                            and dest_slots.is_contiguous()
-                            else dest_slots.to(torch.int64).contiguous()
+                        prepared_q_bf16 = ixf_ops.glm_dsa_prepare_int8(
+                            q_nope_act,
+                            q_pe_act,
+                            k_pe_2d,
+                            raw_c_act,
+                            kv_rms_weight,
+                            write_kv,
+                            slots_i64,
+                            pos_i64,
+                            rope_cs,
+                            eps=float(kv_rms_eps),
                         )
-                        ixf_ops.glm_dsa_quant_insert_int8(
-                            c_in, k_pe_in, dest_kv, slots_i64
+                    elif use_int8_kv:
+                        c_in = (
+                            cache_kv_c
+                            if cache_kv_c.stride(1) == 1
+                            else cache_kv_c.contiguous()
                         )
-                else:
-                    for dest_kv, dest_slots in self._kv_write_targets(
-                        cache, write_kv, write_slots, cache_kv_c.shape[0]
-                    ):
-                        ops.concat_and_cache_mla(
-                            cache_kv_c,
-                            cache_k_pe,
-                            dest_kv,
-                            dest_slots,
-                            kv_cache_dtype=self.kv_cache_dtype,
-                            scale=self._k_scale,
-                        )
+                        k_pe_in = cache_k_pe.squeeze(1)
+                        if k_pe_in.stride(1) != 1:
+                            k_pe_in = k_pe_in.contiguous()
+                        for dest_kv, dest_slots in targets or self._kv_write_targets(
+                            cache, write_kv, write_slots, cache_kv_c.shape[0]
+                        ):
+                            slots_i64 = (
+                                dest_slots
+                                if dest_slots.dtype == torch.int64
+                                and dest_slots.is_contiguous()
+                                else dest_slots.to(torch.int64).contiguous()
+                            )
+                            ixf_ops.glm_dsa_quant_insert_int8(
+                                c_in, k_pe_in, dest_kv, slots_i64
+                            )
+                    else:
+                        for dest_kv, dest_slots in targets or self._kv_write_targets(
+                            cache, write_kv, write_slots, cache_kv_c.shape[0]
+                        ):
+                            ops.concat_and_cache_mla(
+                                cache_kv_c,
+                                cache_k_pe,
+                                dest_kv,
+                                dest_slots,
+                                kv_cache_dtype=self.kv_cache_dtype,
+                                scale=self._k_scale,
+                            )
 
         self.end_hisparse_kv_write(cache)
 
@@ -2611,18 +2725,25 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
                 )
             else:
                 q_projection_input = self.q_a_layernorm(q_c)
-
-        q = self.q_b_proj(q_projection_input)[0].view(
-            -1, self.num_local_heads, self.qk_head_dim
+        use_indexer = self.indexer is not None and not self.skip_topk
+        share_quant = (
+            use_indexer
+            and isinstance(q_projection_input, torch.Tensor)
+            and can_reuse_fp8_gemv_quant(
+                q_projection_input, self.q_b_proj, self.indexer.wq_b
+            )
         )
-
-        if self.indexer is not None:
-            if not self.skip_topk:
+        with reuse_fp8_gemv_quant(q_projection_input) if share_quant else nullcontext():
+            q = self.q_b_proj(q_projection_input)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+            if use_indexer:
                 self.indexer(
                     hidden_bf16, q_projection_input, positions, self.rotary_emb
                 )
                 if self.topk_convert_cache is not None:
                     self.topk_convert_cache.invalidate()
+        if self.indexer is not None:
             # Reused MTP indices are ready on this stream too. Record a fresh
             # event so a captured draft step never waits on the previous graph.
             notify_logical_topk_ready_if_hisparse(self.mla_attn)
@@ -2656,5 +2777,6 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
                 k_pe,
                 positions,
                 return_fp8_output=can_fuse_o_proj_fp8,
+                prefill_q_pack_weight=self.kv_a_layernorm.weight,
             )
         return self.o_proj(attn_out)[0]

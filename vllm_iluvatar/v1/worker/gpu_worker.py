@@ -336,6 +336,19 @@ class IluWorker(Worker):
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
+        # During Elastic EP expansion only new workers load dummy weights.
+        # Existing workers are preparing the standby group and transferring
+        # weights, so there is no matching DP collective on those workers.
+        joining = (
+            kwargs.get("load_dummy_weights", False)
+            and envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        )
+        if self.vllm_config.parallel_config.data_parallel_size > 1 and not joining:
+            from vllm_iluvatar.v1.worker.gpu.merged_dp_sync import (
+                validate_dp_sync_config,
+            )
+
+            validate_dp_sync_config(self.vllm_config, self.model_runner)
         if not self.vllm_config.use_v2_model_runner:
             from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
 

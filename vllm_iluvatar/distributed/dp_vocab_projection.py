@@ -43,6 +43,25 @@ def _valid_row_scales(scales, rows: int, device: torch.device) -> bool:
     )
 
 
+def _validate_projection_geometry(
+    weight: torch.Tensor, capacity: int, world_size: int, group_size: int
+) -> None:
+    if (
+        weight.ndim != 2
+        or 0 in weight.shape
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+    ):
+        raise ValueError(
+            "DP vocabulary projection requires a dense CUDA FP16/BF16 weight"
+        )
+    if capacity <= 0 or group_size <= 1 or world_size % group_size:
+        raise ValueError("Vocabulary group size must divide the DP world size")
+    if weight.shape[0] % group_size:
+        raise ValueError("Vocabulary rows must divide evenly across the subgroup")
+
+
 class DPVocabProjection:
     """Bounded collective buffers for a fixed, contiguous DP subgroup.
 
@@ -62,19 +81,7 @@ class DPVocabProjection:
         *,
         fp8_mtp: bool = False,
     ) -> None:
-        if (
-            weight.ndim != 2
-            or not weight.is_cuda
-            or not weight.is_contiguous()
-            or weight.dtype not in (torch.bfloat16, torch.float16)
-        ):
-            raise ValueError(
-                "DP vocabulary projection requires a dense CUDA FP16/BF16 weight"
-            )
-        if capacity <= 0 or group_size <= 1 or len(ranks) % group_size:
-            raise ValueError("Vocabulary group size must divide the DP world size")
-        if weight.shape[0] % group_size:
-            raise ValueError("Vocabulary rows must divide evenly across the subgroup")
+        _validate_projection_geometry(weight, capacity, len(ranks), group_size)
         self.fp8_mtp = fp8_mtp
         self.capacity = capacity
         self.group_size = group_size
@@ -417,16 +424,8 @@ def _enable_scoped_head_dispatch() -> None:
     LogitsProcessor._apply_head = apply_head
 
 
-def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
-    """Install the opt-in policy after all target and draft weights are loaded.
-
-    Requires PP1 and an eager draft. DSpark requires TP1. With TP-sharded
-    FP8 MTP, only the BF16 target projection is distributed across DP peers
-    on the same TP lane. The draft keeps its native per-shard arithmetic.
-    Prompt-logprob projections outside the sampler scope retain the original
-    implementation. The whole fixed-size subgroup is initialized collectively
-    before memory profiling so its buffers are included in the KV budget.
-    """
+def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
+    """Validate local heads without allocating buffers or creating groups."""
     if hasattr(runner, "_ilu_dp_vocab_projection"):
         raise RuntimeError("DP vocabulary projection is already installed")
     tp_size = get_tp_group().world_size
@@ -459,17 +458,23 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
             or draft_head.weight.device != target_head.weight.device
             or draft_head.weight.dtype != torch.float8_e4m3fn
             or group_size < 2
+            # Both the TP-local and DP-sharded paths can reach FP8 GEMM.
+            or draft_head.weight.ndim != 2
+            or draft_head.weight.shape[1] < 64
+            or draft_head.weight.shape[1] % 64
+            or draft_head.weight.stride(1) != 1
+            or draft_head.weight.stride(0) < draft_head.weight.shape[1]
+            or not _valid_row_scales(
+                getattr(draft_head, "weight_scale", None),
+                draft_head.weight.shape[0],
+                draft_head.weight.device,
+            )
             # Only TP1 slices FP8 weights into additional DP shards.
             or (
                 tp_size == 1
                 and (
                     not draft_head.weight.is_contiguous()
                     or draft_head.weight.shape[0] % (32 * group_size)
-                    or not _valid_row_scales(
-                        getattr(draft_head, "weight_scale", None),
-                        draft_head.weight.shape[0],
-                        draft_head.weight.device,
-                    )
                 )
             )
         ):
@@ -493,6 +498,31 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     if language.logits_processor.head_dtype not in (None, target_head.weight.dtype):
         raise ValueError("DP vocabulary projection preserves the checkpoint head dtype")
     capacity = runner.scheduler_config.max_num_seqs * (draft.num_speculative_steps + 1)
+    return target_head, draft_head, fp8_mtp, capacity
+
+
+def dp_vocab_projection_signature(runner, group_size: int) -> tuple:
+    """Describe the collective shape only after all local checks pass."""
+    target, _, fp8_mtp, capacity = _projection_inputs(runner, group_size)
+    weight = target.weight
+    ranks = get_dp_group().ranks
+    _validate_projection_geometry(weight, capacity, len(ranks), group_size)
+    # Device ordinals and storage addresses are rank-local.
+    return (tuple(weight.shape), weight.dtype, fp8_mtp, capacity, tuple(ranks))
+
+
+def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
+    """Install the opt-in policy after all target and draft weights are loaded.
+
+    Requires PP1 and an eager draft. DSpark requires TP1. With TP-sharded
+    FP8 MTP, only the BF16 target projection is distributed across DP peers
+    on the same TP lane. The draft keeps its native per-shard arithmetic.
+    Prompt-logprob projections outside the sampler scope retain the original
+    implementation. The whole fixed-size subgroup is initialized collectively
+    before memory profiling so its buffers are included in the KV budget.
+    """
+    target_head, draft_head, fp8_mtp, capacity = _projection_inputs(runner, group_size)
+    draft = runner.speculator
     owner = DPVocabProjection(
         target_head.weight,
         capacity,

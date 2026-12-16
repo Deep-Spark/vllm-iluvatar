@@ -16,7 +16,7 @@ from vllm.v1.engine.core import DPEngineCoreProc, EngineCore
 from vllm.v1.request import RequestStatus
 
 from vllm_iluvatar.ilu_patch import general_patch
-from vllm_iluvatar.ilu_patch.general_patches import patch_core
+from vllm_iluvatar.ilu_patch.general_patches.engine import patch_core
 from vllm_iluvatar.v1.engine import core
 
 
@@ -540,3 +540,77 @@ def test_pp_empty_slice_retries_until_wait_budget_expires(monkeypatch):
     assert core._make_pp_prefill_coalesce(lambda _: expected, 0.005)(engine) is expected
     assert engine.input_queue.timeouts == pytest.approx([0.002, 0.002, 0.001])
     assert engine._ilu_pp_coalesce_remaining_s == 0
+
+
+@pytest.mark.parametrize(
+    "pp_ms,sync,wait_ms",
+    [(0, False, 0), (2, False, 5), (0, True, 0), (0, True, 5), (2, True, 5)],
+)
+def test_scheduling_registration_gates_and_retry(monkeypatch, pp_ms, sync, wait_ms):
+    import vllm.envs as envs
+    from vllm.v1.engine import core as upstream
+
+    class Engine(EngineCore):
+        pass
+
+    class DP(DPEngineCoreProc):
+        pass
+
+    monkeypatch.setattr(upstream, "EngineCore", Engine)
+    monkeypatch.setattr(upstream, "DPEngineCoreProc", DP)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    for flag, value in (
+        ("VLLM_ILU_PP_PREFILL_COALESCE_MS", pp_ms),
+        ("VLLM_ILU_DP_ENABLE_SYNC_PREFILLS", sync),
+        ("VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS", wait_ms),
+        ("VLLM_ILU_PATCH_CHECK_FINGERPRINT", True),
+    ):
+        monkeypatch.setitem(vars(envs), flag, value)
+
+    def bindings():
+        return (
+            Engine.step_with_batch_queue,
+            DP._should_throttle_prefills,
+            DP._process_engine_step,
+            DP._handle_client_request,
+        )
+
+    original = bindings()
+    if pp_ms and sync and wait_ms:
+        with monkeypatch.context() as ctx:
+            ctx.setattr(patch_core, "HANDLE_CLIENT_REQUEST", "upstream changed")
+            with pytest.raises(RuntimeError, match="_handle_client_request"):
+                patch_core.register()
+        assert bindings() == original
+        assert patch_core.__name__ not in general_patch._APPLIED
+
+    if sync and wait_ms:
+        from vllm_iluvatar import envs as ilu_envs
+
+        # Exercise the real reader even when vLLM has cached a valid value.
+        key = "VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS"
+        read_env = envs.__getattr__
+        with monkeypatch.context() as ctx:
+            ctx.delitem(vars(envs), key, raising=False)
+            ctx.setattr(
+                envs,
+                "__getattr__",
+                lambda name: ilu_envs._lookup_local(key)
+                if name == key
+                else read_env(name),
+            )
+            ctx.setenv(key, "invalid")
+            with pytest.raises(ValueError, match=key):
+                patch_core.register()
+        assert bindings() == original
+        assert patch_core.__name__ not in general_patch._APPLIED
+        monkeypatch.setitem(vars(envs), key, 8)
+
+    patch_core.register()
+    installed = bindings()
+    assert (installed[0] is not original[0]) == (pp_ms > 0)
+    for new, old in zip(installed[1:], original[1:]):
+        assert (new is not old) == (sync and wait_ms > 0)
+    assert Engine.get_kv_cache_group_metadata is EngineCore.get_kv_cache_group_metadata
+    patch_core.register()
+    assert bindings() == installed

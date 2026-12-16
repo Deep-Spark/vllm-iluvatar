@@ -8,14 +8,23 @@ are not flattened into unrelated manager blocks.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from vllm import envs
+from vllm.logger import init_logger
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 
 from .compressed_kv import is_quantized_main_spec, layer_specs, plan_scale_layout
 from .indexer_kv import is_split_indexer_spec, plan_indexer_scales
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -219,10 +228,42 @@ def _has_native_offloading(vllm_config) -> bool:
     )
 
 
+def validate_offload_target(vllm_config: VllmConfig) -> None:
+    """Reject invalid required offload settings before DSV4.1 cache planning."""
+    if not ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
+        return
+
+    model = vllm_config.model_config
+    parallel = vllm_config.parallel_config
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    needs_geometry = uses_pp_offloading(vllm_config)
+    logger.info(
+        "DSV4.1 PP CPU offload target gate: architecture=%s, "
+        "model_type=%s, pp_size=%d, tp_size=%d, world_size=%d, "
+        "connector=%s, offloading_child=%s, needs_rank_safe_geometry=%s",
+        getattr(model, "architectures", None),
+        getattr(getattr(model, "hf_config", None), "model_type", None),
+        parallel.pipeline_parallel_size,
+        parallel.tensor_parallel_size,
+        parallel.world_size,
+        getattr(transfer, "kv_connector", None),
+        _has_native_offloading(vllm_config),
+        needs_geometry,
+    )
+    if not needs_geometry:
+        raise RuntimeError(
+            "Required DSV4.1 PP CPU offload target predicate is false: "
+            "expected PP > 1 and an OffloadingConnector"
+        )
+
+
 def _needs_rank_safe_geometry(vllm_config) -> bool:
+    return is_ilu_dsv41_config(vllm_config) and uses_pp_offloading(vllm_config)
+
+
+def uses_pp_offloading(vllm_config) -> bool:
     return (
-        is_ilu_dsv41_config(vllm_config)
-        and vllm_config.parallel_config.pipeline_parallel_size > 1
+        vllm_config.parallel_config.pipeline_parallel_size > 1
         and _has_native_offloading(vllm_config)
     )
 
@@ -313,3 +354,25 @@ def _validate_target_geometry(vllm_config, geometry: tuple[int, ...]) -> None:
             f"DSV4.1 PP CPU offload expected the reviewed {expected_text} "
             f"partition, got {partition_text!r}."
         )
+
+
+def attach_offload_geometry_if_needed(
+    vllm_config: VllmConfig, configs: list[KVCacheConfig]
+) -> None:
+    """Attach per-rank bytes to finalized DSV4.1 plans for native PP offload."""
+    if not uses_pp_offloading(vllm_config):
+        return
+
+    geometry = tuple(_worker_bytes_per_block(config) for config in configs)
+    _validate_target_geometry(vllm_config, geometry)
+    for config in configs:
+        setattr(config, _GEOMETRY_ATTR, geometry)
+    logger.info(
+        "DSV4.1 PP CPU offload rank geometry: bytes_per_block=%s, "
+        "aggregate_bytes_per_block=%d, world_size=%d, pp_size=%d, tp_size=%d",
+        geometry,
+        sum(geometry),
+        vllm_config.parallel_config.world_size,
+        vllm_config.parallel_config.pipeline_parallel_size,
+        vllm_config.parallel_config.tensor_parallel_size,
+    )

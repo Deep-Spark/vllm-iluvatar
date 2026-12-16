@@ -787,8 +787,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         # decode hot slab, and prefill staging (bf16 + packed fp8).
         refuse_hisparse_with_pcp(self._vllm_config, model_label="GLM DSA")
         # Packed FP8 rows are uint8[640]. Upstream only special-cases
-        # fp8_ds_mla; patch_hisparse maps fp8_glm_dsa /
-        # (fp8 + head_size==640) so the handle matches get_kv_cache_spec.
+        # fp8_ds_mla. Explicitly tag the packed layout for patch_hisparse.
         hisparse_head_size, hisparse_kv_dtype = hisparse_register_layout(
             use_fp8_packed=self.use_fp8_attn,
             head_size=self.head_size,

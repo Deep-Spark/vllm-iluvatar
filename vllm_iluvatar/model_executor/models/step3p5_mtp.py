@@ -13,8 +13,8 @@ Why      : Iluvatar Step3.5 decoder layers retain a separate residual stream
            layers still use ``model.*`` prefixes, so BF16 ``g_proj`` would
            otherwise be treated as block-FP8 and fail shape checks.
 How      : Promote the MTP decoder block, add residual back into the hidden
-           state, skip missing optional attention quant params, and rebuild
-           the draft ``quant_config`` from the draft model config so ignore
+           state, skip missing optional attention quant params, and reuse
+           the loader's draft ``quant_config`` so ignore
            paths stay ``model.*``. MTP attn/MLP follow ``quantization_config``;
            the W4A8 recipe does not ignore ``mtp_block``.
 Scope    : Step-3.5 / Step-3.7 speculative decoding on Iluvatar.
@@ -47,7 +47,6 @@ from vllm.model_executor.models.step3p5_mtp import (
 )
 from vllm.model_executor.models.step3p5_mtp import Step3p5MTP as _Step3p5MTP
 from vllm.model_executor.models.utils import (
-    get_draft_quant_config,
     get_spec_layer_idx_from_weight_name,
     maybe_prefix,
 )
@@ -215,21 +214,19 @@ class IluStep3p5MTP(_Step3p5MTP):
         # V2 constructs the draft with the target VllmConfig. Step-3.7 keeps
         # vocab and MTP fields on text_config; the speculative draft config
         # already promotes that text config to step3p5_mtp. Draft PP stays 1.
-        # Target VL loading remaps ignored_layers onto language_model.model.*;
-        # rebuild a draft quant_config so MTP prefixes (model.*) still match
-        # modules_to_not_convert / ignored_layers.
+        # V1's Step3p5MTPProposer and V2's eagle loader already prepare
+        # the draft quant_config. Keep the instance configured by the loader.
         cfg = vllm_config
         spec = vllm_config.speculative_config
         draft_model_config = (
             getattr(spec, "draft_model_config", None) if spec is not None else None
         )
         updates: dict[str, object] = {}
-        if draft_model_config is not None:
+        if (
+            draft_model_config is not None
+            and draft_model_config is not cfg.model_config
+        ):
             updates["model_config"] = draft_model_config
-        if spec is not None:
-            draft_quant_config = get_draft_quant_config(vllm_config)
-            if draft_quant_config is not None:
-                updates["quant_config"] = draft_quant_config
         target_pc = vllm_config.parallel_config
         if target_pc.pipeline_parallel_size > 1:
             draft_pc = copy(target_pc)
@@ -244,6 +241,20 @@ class IluStep3p5MTP(_Step3p5MTP):
             vllm_config=cfg,
             prefix=maybe_prefix(prefix, "model"),
         )
+
+        # V2 temporarily replaces these references while sharing the target
+        # head. A tuple keeps them local to this draft without registering
+        # duplicate torch submodules or mutating the global model loader.
+        if vllm_config.use_v2_model_runner:
+            self._checkpoint_heads = tuple(
+                (layer.shared_head, layer.shared_head.head)
+                for layer in self.model.layers.values()
+            )
+
+    def restore_checkpoint_heads(self) -> None:
+        for shared_head, head in self._checkpoint_heads:
+            shared_head.head = head
+        del self._checkpoint_heads
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())

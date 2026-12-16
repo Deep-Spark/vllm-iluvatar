@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inject Iluvatar HiSparse runtime + GLM packed-fp8 layout without forking builders.
+"""Inject Iluvatar HiSparse runtime + explicit FP8 layouts without forking builders.
 
 Why patch (not a parallel builder/factory copy)
 -----------------------------------------------
@@ -15,7 +15,7 @@ This patch keeps the delta small:
      resolve/swap on the compute stream — no HiSparse ``copy_stream`` fork;
      required for CoreX FULL/capture and matches short-context A/B).
   2. Rebind ``HiSparseMLAIndexGroup.register_layer`` -> Iluvatar layout that
-     maps GLM ``fp8`` / ``fp8_glm_dsa`` to ``uint8[640]``.
+     handles packed and native E4M3 rows only when explicitly tagged.
   3. Port community ``_in_step`` guard on ``HiSparseConnectorWorker``
      (vllm-project/vllm #61243) so MTP+HiSparse warmup does not raise
      ``HiSparse layer N mirrored twice`` when the connector is disabled.
@@ -39,7 +39,7 @@ def register() -> None:
         _apply,
         detail=(
             "HiSparseRuntime->IluHiSparseRuntime (compute-stream only); "
-            "GLM uint8[640] register_layer; "
+            "explicit FP8 register_layer layouts; "
             "HiSparseConnectorWorker _in_step mirror guard (#61243)"
         ),
     )
@@ -52,9 +52,7 @@ def _apply() -> None:
     )
     from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
-    from vllm_iluvatar.v1.attention.backends.mla.index_group import (
-        ilu_hisparse_register_layer,
-    )
+    from vllm_iluvatar.v1.attention.backends.mla import index_group as impl
     from vllm_iluvatar.v1.hisparse.runtime import (
         IluHiSparseCacheHandle,
         IluHiSparseRuntime,
@@ -63,7 +61,9 @@ def _apply() -> None:
     # create_hisparse_cache_handle looks up HiSparseRuntime in this module.
     p.rebind_module_func(hisparse_rt, "HiSparseRuntime", IluHiSparseRuntime)
     p.rebind_module_func(hisparse_rt, "HiSparseCacheHandle", IluHiSparseCacheHandle)
-    HiSparseMLAIndexGroup.register_layer = ilu_hisparse_register_layer  # type: ignore[method-assign]
+    if HiSparseMLAIndexGroup.register_layer is not impl.ilu_hisparse_register_layer:
+        impl._ORIGINAL_REGISTER_LAYER = HiSparseMLAIndexGroup.register_layer
+    HiSparseMLAIndexGroup.register_layer = impl.ilu_hisparse_register_layer  # type: ignore[method-assign]
     _patch_hisparse_connector_in_step(HiSparseConnectorWorker)
 
 

@@ -4,19 +4,6 @@
 import pytest
 import torch
 
-from vllm_iluvatar.v1.attention.backends.mla.index_group import hisparse_row_layout
-
-
-def test_nope_fp8_cache_layout():
-    assert hisparse_row_layout(None, head_size=512, kv_cache_dtype="fp8_e4m3") == (
-        512,
-        torch.float8_e4m3fn,
-    )
-    assert hisparse_row_layout(None, head_size=640, kv_cache_dtype="fp8_glm_dsa") == (
-        640,
-        torch.uint8,
-    )
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 def test_hisparse_pool4_compaction():

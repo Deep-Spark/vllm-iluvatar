@@ -112,7 +112,7 @@ class CapabilityTest(unittest.TestCase):
             if selector == "sampler":
                 original = lambda *a: (events.append("original") or "tokens", None)
                 fn = load_function(
-                    "vllm_iluvatar/v1/sample/ops/topk_topp_sampler.py",
+                    "vllm_iluvatar/v1/sample/ops/glm_sampling.py",
                     "forward_native",
                     {"torch": torch, "_original_forward_native": original},
                 )
@@ -126,6 +126,7 @@ class CapabilityTest(unittest.TestCase):
                 args = (x, x, 8, True, 1, 1, "sigmoid", 1.0, Tensor())
             expected_native = (
                 selector == "sampler"
+                and mode != "off"
                 and arch == "ivcore30"
                 and (0 < shape[0] <= 65535 and 0 < x.numel() <= 2147483647)
             )
@@ -144,7 +145,7 @@ class CapabilityTest(unittest.TestCase):
     def test_binary_architecture_matrix(self):
         for arch in (None, "ivcore11", "ivcore40", "unknown", "ivcore30"):
             for selector in ("sampler", "router"):
-                for mode in ("sorted", "radix"):
+                for mode in ("off", "sorted", "radix"):
                     with self.subTest(arch=arch, selector=selector, mode=mode):
                         self.run_selector(arch, selector, mode)
 

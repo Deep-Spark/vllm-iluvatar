@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared model predicates for Iluvatar DeepSeek-V4.1 patches."""
+"""Model predicates for Iluvatar DeepSeek-V4.1 patches."""
 
 from __future__ import annotations
 

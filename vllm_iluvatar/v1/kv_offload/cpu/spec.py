@@ -25,22 +25,36 @@ _ORIGINAL_SPEC_INIT = None
 _ORIGINAL_CREATE_WORKER = None
 
 
+def _requires_private_worker(config) -> bool:
+    return bool(
+        getattr(config, "extra_config", {}).get(_RANK_SAFE_REQUIRED_ATTR)
+        or (
+            ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED
+            and (
+                getattr(config, _RANK_SAFE_REQUIRED_ATTR, False)
+                or getattr(config, _GEOMETRY_ATTR, None) is not None
+            )
+        )
+    )
+
+
 # [ILU override] CPUOffloadingSpec.__init__ — delta: propagate rank-local PP geometry.
 def _ilu_cpu_offloading_spec_init(self, config) -> None:
     assert _ORIGINAL_SPEC_INIT is not None
     geometry = getattr(config, _GEOMETRY_ATTR, None)
     needs_geometry = getattr(config, _RANK_SAFE_REQUIRED_ATTR, False)
-    if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED and (
-        geometry is None or needs_geometry is not True
-    ):
+    # The normalized upstream config has no HF architecture. Only the
+    # DSV4.1 builder supplies rank geometry or its required marker.
+    required = _requires_private_worker(config)
+    if not required and not needs_geometry and geometry is None:
+        return _ORIGINAL_SPEC_INIT(self, config)
+    if required and (geometry is None or needs_geometry is not True):
         raise RuntimeError(
             "Required DSV4.1 PP CPU offload spec geometry/marker is missing"
         )
     if needs_geometry and geometry is None:
         raise RuntimeError("DSV4.1 PP CPU offload geometry was not propagated")
     _ORIGINAL_SPEC_INIT(self, config)
-    if geometry is None:
-        return
     if config.canonical_layout:
         raise ValueError(
             "DSV4.1 non-uniform PP CPU offload uses rank-local direct pages; "
@@ -83,7 +97,7 @@ def _ilu_cpu_offloading_spec_init(self, config) -> None:
 # [ILU override] CPUOffloadingSpec.create_worker — delta: propagate rank-local PP geometry.
 def _ilu_create_cpu_offloading_worker(self, kv_caches):
     if not getattr(self, "_ilu_nonuniform_pp_private", False):
-        if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
+        if _requires_private_worker(getattr(self, "config", None)):
             raise RuntimeError(
                 "Required DSV4.1 PP CPU offload cannot use generic worker path"
             )

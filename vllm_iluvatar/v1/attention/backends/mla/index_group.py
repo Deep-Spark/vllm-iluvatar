@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HiSparse index-group helpers for Iluvatar (GLM packed-fp8 row layout).
+"""HiSparse index-group helpers for explicit packed and native FP8 layouts.
 
-Upstream ``HiSparseMLAIndexGroup.register_layer`` only maps ``fp8_ds_mla`` to
-``uint8`` rows. GLM DSA ``--kv-cache-dtype fp8`` uses ``uint8[640]`` under
-names ``fp8`` / ``fp8_e4m3`` / ``fp8_glm_dsa``.
+Only the registration call carries these internal tags. The model's cache
+configuration and KV cache spec keep their public dtype names.
 
 Wired by ``ilu_patch.general_patches.patch_hisparse`` (no builder/factory
 fork): patch replaces ``register_layer`` with
@@ -17,11 +16,17 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.mla import index_group as upstream
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroup
-from vllm.v1.hisparse.runtime import FP8_DS_MLA_ROW_BYTES, create_hisparse_cache_handle
+from vllm.v1.hisparse.runtime import create_hisparse_cache_handle
 
 # Single source for GLM/HYV4 packed-fp8 row width (512 e4m3 NoPE + 64 bf16 RoPE).
 GLM_DSA_FP8_ROW_BYTES = 640
-_GLM_DSA_FP8_ROW_BYTES = GLM_DSA_FP8_ROW_BYTES
+PACKED_FP8_LAYOUT = "fp8_glm_dsa"
+NOPE_FP8_LAYOUT = "fp8_nope_e4m3"
+_LAYOUT_DTYPES = {
+    PACKED_FP8_LAYOUT: torch.uint8,
+    NOPE_FP8_LAYOUT: torch.float8_e4m3fn,
+}
+_ORIGINAL_REGISTER_LAYER = None
 
 
 def hisparse_config_or_none(vllm_config: object) -> object | None:
@@ -69,34 +74,8 @@ def hisparse_register_layout(
     Packed GLM/HYV4 fp8 rows are physical ``uint8[640]`` under ``fp8_glm_dsa``.
     """
     if use_fp8_packed:
-        return GLM_DSA_FP8_ROW_BYTES, "fp8_glm_dsa"
+        return GLM_DSA_FP8_ROW_BYTES, PACKED_FP8_LAYOUT
     return head_size, kv_cache_dtype
-
-
-def _is_glm_packed_fp8(kv_cache_dtype: str, head_size: int) -> bool:
-    return kv_cache_dtype == "fp8_glm_dsa" or (
-        kv_cache_dtype in ("fp8", "fp8_e4m3") and head_size == _GLM_DSA_FP8_ROW_BYTES
-    )
-
-
-def hisparse_row_layout(
-    vllm_config: VllmConfig,
-    *,
-    head_size: int,
-    kv_cache_dtype: str,
-) -> tuple[int, torch.dtype]:
-    if kv_cache_dtype == "fp8_e4m3" and head_size == 512:
-        # GLM5Next NoPE stores only E4M3 latent values.
-        return head_size, torch.float8_e4m3fn
-    if _is_glm_packed_fp8(kv_cache_dtype, head_size):
-        return head_size, torch.uint8
-    if kv_cache_dtype == "fp8_ds_mla":
-        return FP8_DS_MLA_ROW_BYTES, torch.uint8
-    from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
-
-    return head_size, kv_cache_dtype_str_to_dtype(
-        kv_cache_dtype, vllm_config.model_config
-    )
 
 
 def ilu_hisparse_register_layer(
@@ -106,7 +85,7 @@ def ilu_hisparse_register_layer(
     head_size: int | None = None,
     kv_cache_dtype: str | None = None,
 ) -> int:
-    """Like upstream ``HiSparseMLAIndexGroup.register_layer``, plus GLM 640B.
+    """Like upstream ``HiSparseMLAIndexGroup.register_layer``, plus explicit FP8 layouts.
 
     Uses community ``create_hisparse_cache_handle``; after patch_hisparse,
     that factory constructs ``IluHiSparseRuntime``.
@@ -115,19 +94,23 @@ def ilu_hisparse_register_layer(
     assert head_size is not None
     assert kv_cache_dtype is not None
 
+    kv_dtype = _LAYOUT_DTYPES.get(kv_cache_dtype)
+    if kv_dtype is None:
+        assert _ORIGINAL_REGISTER_LAYER is not None
+        return _ORIGINAL_REGISTER_LAYER(
+            self, vllm_config, head_size=head_size, kv_cache_dtype=kv_cache_dtype
+        )
+
     layer_index = SparseMLAIndexGroup.register_layer(self)
     if self.prefill_stream is None:
         self.prefill_stream = upstream._create_side_stream(
             self.logical_topk_indices.device
         )
-    row_width, kv_dtype = hisparse_row_layout(
-        vllm_config, head_size=head_size, kv_cache_dtype=kv_cache_dtype
-    )
     cache = create_hisparse_cache_handle(
         vllm_config,
         self.logical_topk_indices.shape[1],
         is_index_group_leader=layer_index == 0,
-        row_width=row_width,
+        row_width=head_size,
         kv_dtype=kv_dtype,
         index_group=self,
     )

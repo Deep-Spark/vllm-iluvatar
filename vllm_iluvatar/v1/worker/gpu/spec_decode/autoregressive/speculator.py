@@ -106,6 +106,34 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
     return __init__
 
 
+def make_load_model(orig_load_model: Callable[..., None]) -> Callable[..., None]:
+    """Auto-enable local argmax reduction when a TP=1 draft model provides
+    DP-sharded top-token selection inside FULL draft CUDA graphs."""
+
+    @functools.wraps(orig_load_model)
+    def load_model(self, target_model):  # type: ignore[no-redef]
+        orig_load_model(self, target_model)
+        if (
+            not self.use_local_argmax_reduction
+            and _use_tp1_full_draft_graph(self)
+            and self.draft_logits is None
+            and getattr(self.speculative_config, "draft_sample_method", None)
+            != "probabilistic"
+            and not self.use_acceptance_estimator
+            and self.draft_watermarker is None
+            and getattr(self.model, "supports_dp_sharded_top_tokens", False)
+        ):
+            self.use_local_argmax_reduction = True
+            self._validate_local_argmax_reduction()
+            logger.info_once(
+                "AutoRegressiveSpeculator: enabled DP-sharded draft top-token "
+                "reduction (get_top_tokens) for %s",
+                type(self.model).__name__,
+            )
+
+    return load_model
+
+
 def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
     """Stage first and later step outputs during capture; keep eager callbacks intact."""
 

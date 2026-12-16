@@ -54,16 +54,19 @@ def _apply() -> None:
         make_capture_eager,
         make_init,
         make_init_cudagraph_manager,
+        make_load_model,
         make_multi_step_decode,
         make_propose,
     )
 
     orig_init = AutoRegressiveSpeculator.__init__
+    orig_load_model = AutoRegressiveSpeculator.load_model
     orig_capture = AutoRegressiveSpeculator.capture
     orig_msd = AutoRegressiveSpeculator._multi_step_decode
     orig_init_cg = AutoRegressiveSpeculator.init_cudagraph_manager
 
     wrapped_init = make_init(orig_init)
+    wrapped_load_model = make_load_model(orig_load_model)
     # Option B capture first, then the eager-draft skip on the outside so the
     # skip wins before any graph-safe routing is set up.
     wrapped_capture = make_capture_eager(make_capture(orig_capture))
@@ -75,6 +78,7 @@ def _apply() -> None:
         AutoRegressiveSpeculator,
         SimpleNamespace(
             __init__=wrapped_init,
+            load_model=wrapped_load_model,
             capture=wrapped_capture,
             propose=wrapped_propose,
             _multi_step_decode=wrapped_msd,
@@ -82,6 +86,7 @@ def _apply() -> None:
         ),
         [
             "__init__",
+            "load_model",
             "capture",
             "propose",
             "_multi_step_decode",
@@ -93,6 +98,9 @@ def _apply() -> None:
     # [ILU override] __init__ - delta: allocate two persistent graph-output
     # buffers (_cg_out_last_hidden / _cg_out_hidden) for the captured part.
     AutoRegressiveSpeculator.__init__ = wrapped_init
+    # [ILU override] load_model - delta: auto-enable local argmax reduction
+    # when a TP=1 draft model exposes DP-sharded top-token selection.
+    AutoRegressiveSpeculator.load_model = wrapped_load_model
     # [ILU override] capture - delta: non-fused decode_fn routes to
     # _generate_draft_graph_part (graph-safe) instead of _generate_draft, and
     # capture is skipped entirely when the draft runs eagerly.

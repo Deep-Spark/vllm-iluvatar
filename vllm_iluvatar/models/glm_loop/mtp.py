@@ -40,10 +40,35 @@ from .model import (
 logger = init_logger(__name__)
 
 
-class _Fp8DraftLMHeadProxy:
-    """Draft-only FP8 per-channel LM head proxy (aligned with GLM-5.2 FP8 MTP)."""
+def _compute_aligned_vocab_shard(
+    vocab_size: int, dp_size: int, dp_rank: int
+) -> tuple[int, int] | None:
+    """Partition ``[0, vocab_size)`` across ``dp_size`` ranks with 128-row
+    (fallback 32-row) alignment and zero padding."""
+    if dp_size <= 1 or dp_rank < 0 or dp_rank >= dp_size:
+        return None
+    align = 128 if vocab_size % 128 == 0 else (32 if vocab_size % 32 == 0 else 0)
+    if align == 0:
+        return None
+    n_blocks = vocab_size // align
+    if n_blocks < dp_size:
+        return None
+    base, rem = divmod(n_blocks, dp_size)
+    start_blk = dp_rank * base + min(dp_rank, rem)
+    count_blk = base + (1 if dp_rank < rem else 0)
+    return start_blk * align, (start_blk + count_blk) * align
 
-    def __init__(self, head: torch.nn.Module, quant_config) -> None:
+
+class _Fp8DraftLMHeadProxy:
+    """Draft-only FP8 per-channel LM head proxy (replicated or DP-sharded)."""
+
+    def __init__(
+        self,
+        head: torch.nn.Module,
+        quant_config,
+        *,
+        dp_group=None,
+    ) -> None:
         import ixformer.inference.functions as ixf_ops
 
         from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.native_to_fp8 import (
@@ -52,16 +77,91 @@ class _Fp8DraftLMHeadProxy:
 
         self.tp_size = head.tp_size
         self.shard_indices = head.shard_indices
-        self.output_size_per_partition, self.input_size_per_partition = (
-            head.weight.shape
+        full_vocab, hidden_size = head.weight.shape
+        self.is_dp_sharded = False
+        self.vocab_start = 0
+        self.vocab_end = full_vocab
+        self.dp_size = 1
+        self.dp_rank = 0
+        self.dp_comm = None
+        self._ixf_ops = ixf_ops
+
+        shard_bounds = None
+        dp_comm = (
+            getattr(dp_group, "device_communicator", None)
+            if dp_group is not None
+            else None
         )
-        self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(head.weight.data)
+        if (
+            dp_group is not None
+            and dp_group.world_size > 1
+            and head.tp_size == 1
+            and getattr(dp_comm, "all_gather_into_tensor", None) is not None
+        ):
+            shard_bounds = _compute_aligned_vocab_shard(
+                full_vocab, dp_group.world_size, dp_group.rank_in_group
+            )
+
+        if shard_bounds is not None:
+            self.vocab_start, self.vocab_end = shard_bounds
+            self.is_dp_sharded = True
+            self.dp_size = dp_group.world_size
+            self.dp_rank = dp_group.rank_in_group
+            self.dp_comm = dp_comm
+            weight_src = head.weight.data[self.vocab_start : self.vocab_end].contiguous()
+        else:
+            weight_src = head.weight.data
+
+        self.output_size_per_partition, self.input_size_per_partition = (
+            weight_src.shape
+        )
+        self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(weight_src)
         self.weight_scale = scale.reshape(-1)
         self._can_use_gemm = self.tp_size > 1
         method_config = copy.copy(quant_config)
         method_config.weight_block_size = None
         method_config.gemm_format = "TN"
         self.quant_method = IluFp8PerChannelOnlineLinearMethod(method_config)
+
+        if self.is_dp_sharded:
+            # One-time local warmup outside CUDA graph capture so ixmm and
+            # packed argmax kernels initialize before graph capture runs.
+            dummy = torch.zeros(
+                (self.dp_size, hidden_size),
+                dtype=head.weight.dtype,
+                device=head.weight.device,
+            )
+            dummy_logits = self.quant_method.apply(self, dummy)
+            dummy_keys = ixf_ops.vocab_row_argmax_key(
+                dummy_logits, vocab_offset=self.vocab_start
+            )
+            ixf_ops.vocab_reduce_max_unpack_argmax(dummy_keys.unsqueeze(0))
+
+    def top_tokens_dp_sharded(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """DP-sharded FP8 LM head + packed int64 global argmax (requires DP lockstep)."""
+        x = hidden_states.contiguous()
+        num_local = x.shape[0]
+        dp_size = self.dp_size
+        gathered = torch.empty(
+            (dp_size * num_local, x.shape[1]),
+            dtype=x.dtype,
+            device=x.device,
+        )
+        self.dp_comm.all_gather_into_tensor(gathered, x)
+        logits_shard = self.quant_method.apply(self, gathered)
+        packed_keys = self._ixf_ops.vocab_row_argmax_key(
+            logits_shard, vocab_offset=self.vocab_start
+        )
+        gathered_keys = torch.empty(
+            (dp_size, dp_size * num_local),
+            dtype=torch.int64,
+            device=x.device,
+        )
+        self.dp_comm.all_gather_into_tensor(gathered_keys.view(-1), packed_keys)
+        local_keys = gathered_keys[
+            :, self.dp_rank * num_local : (self.dp_rank + 1) * num_local
+        ]
+        return self._ixf_ops.vocab_reduce_max_unpack_argmax(local_keys)
 
 
 class GlmLoopMTPHead(nn.Module):
@@ -230,6 +330,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         proxy = getattr(layer, "_fp8_head_proxy", None)
         if (
             proxy is not None
+            and not proxy.is_dp_sharded
             and hidden_states.is_cuda
             and self.logits_processor.head_dtype in (None, hidden_states.dtype)
         ):
@@ -240,18 +341,43 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
             hidden_states,
         )
 
+    def get_top_tokens(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        layer = self._layer(spec_step_idx)
+        proxy = getattr(layer, "_fp8_head_proxy", None)
+        if (
+            proxy is not None
+            and proxy.is_dp_sharded
+            and hidden_states.is_cuda
+            and torch.cuda.is_current_stream_capturing()
+            and self.logits_processor.head_dtype in (None, hidden_states.dtype)
+        ):
+            return proxy.top_tokens_dp_sharded(hidden_states)
+        return self.compute_logits(hidden_states, spec_step_idx).argmax(dim=-1)
+
     def process_weights_after_loading(self):
         for layer in self.model.layers.values():
             layer.self_attn.prepare_absorbed_weights()
+        from vllm.distributed import parallel_state as pstate
         from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
             IluFp8Config,
         )
 
+        self.supports_dp_sharded_top_tokens = False
         if (
             ilu_envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD
             and is_ivcore30()
             and isinstance(self.quant_config, IluFp8Config)
         ):
+            lp = self.logits_processor
+            can_shard_lp = (
+                not lp.logits_as_input
+                and lp.soft_cap is None
+                and lp.scale == 1.0
+            )
+            dp_group = getattr(pstate, "_DP", None) if can_shard_lp else None
+            all_sharded = True
             for layer in self.model.layers.values():
                 head = layer.shared_head.head
                 weight = getattr(head, "weight", None)
@@ -263,13 +389,39 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     and weight.shape[0] % 32 == 0
                     and weight.shape[1] % 64 == 0
                 ):
-                    layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(
-                        head, self.quant_config
+                    use_dp = (
+                        dp_group
+                        if (
+                            dp_group is not None
+                            and lp.org_vocab_size == weight.shape[0]
+                            and getattr(head, "bias", None) is None
+                        )
+                        else None
                     )
-                    logger.info_once(
-                        "GLM-Loop FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
-                        tuple(weight.shape),
+                    proxy = _Fp8DraftLMHeadProxy(
+                        head, self.quant_config, dp_group=use_dp
                     )
+                    layer._fp8_head_proxy = proxy
+                    if proxy.is_dp_sharded:
+                        logger.info_once(
+                            "GLM-Loop FP8 MTP: built DP-sharded FP8 lm_head shard=[%d:%d) (%d/%d rows, dp=%d)",
+                            proxy.vocab_start,
+                            proxy.vocab_end,
+                            proxy.output_size_per_partition,
+                            weight.shape[0],
+                            proxy.dp_size,
+                        )
+                    else:
+                        all_sharded = False
+                        logger.info_once(
+                            "GLM-Loop FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
+                            tuple(weight.shape),
+                        )
+                else:
+                    all_sharded = False
+            self.supports_dp_sharded_top_tokens = (
+                len(self.model.layers) > 0 and all_sharded
+            )
 
     def load_weights(self, weights):
         def draft_weights():

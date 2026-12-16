@@ -123,7 +123,7 @@ def unregister_activation_prequant(a: torch.Tensor) -> None:
 
 
 def _moe_post_ln_pack_table() -> dict[
-    int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int]]
+    int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, int], torch.dtype]
 ]:
     table = getattr(_PREQUANT_LOCAL, "moe_pack_entries", None)
     if table is None:
@@ -137,14 +137,17 @@ def register_moe_post_ln_pack(
     pack_local: torch.Tensor,
     q_shared: torch.Tensor,
     s_shared: torch.Tensor,
+    *,
+    pack_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> None:
-    """Hand ``IluMoERunner`` pre-quantized FP8 pack + shared prequant from post_attention_layernorm."""
+    """Hand ``IluMoERunner`` pre-quantized pack + shared FP8 prequant from post_attention_layernorm."""
     if hidden.is_contiguous() and hidden.dtype == torch.bfloat16 and hidden.ndim == 2:
         _moe_post_ln_pack_table()[hidden.data_ptr()] = (
             pack_local,
             q_shared,
             s_shared,
             (int(hidden.shape[0]), int(hidden.shape[1])),
+            pack_dtype,
         )
 
 
@@ -156,6 +159,8 @@ def unregister_moe_post_ln_pack(hidden: torch.Tensor) -> None:
 
 def lookup_moe_post_ln_pack(
     hidden: torch.Tensor,
+    *,
+    expected_pack_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Return ``(pack_local, q_shared, s_shared)`` registered for ``hidden``, if valid."""
     if not (
@@ -166,9 +171,10 @@ def lookup_moe_post_ln_pack(
     hit = table.get(hidden.data_ptr()) if table else None
     if hit is None:
         return None
-    pack_local, q_shared, s_shared, orig_shape = hit
+    pack_local, q_shared, s_shared, orig_shape, pack_dtype = hit
     if (
         orig_shape != (int(hidden.shape[0]), int(hidden.shape[1]))
+        or (expected_pack_dtype is not None and pack_dtype != expected_pack_dtype)
         or pack_local.device != hidden.device
         or q_shared.device != hidden.device
         or s_shared.device != hidden.device

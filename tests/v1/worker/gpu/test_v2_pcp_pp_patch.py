@@ -72,6 +72,52 @@ def test_uncombined_validation_delegates_unchanged(pcp, pp):
     assert calls[0][0] is cfg
 
 
+def test_pcp_mm_registration_is_scoped_and_idempotent(monkeypatch):
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import patch_v2_pcp_pp
+    from vllm_iluvatar.v1.worker.gpu import pcp_manager
+
+    monkeypatch.setattr(pcp_manager, "_PCP_MM_MODEL_TYPES", set())
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    # Restore both class descriptors after exercising the real installer.
+    monkeypatch.setattr(
+        PCPManager, "validate_config", staticmethod(PCPManager.validate_config)
+    )
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", GPUModelRunner.sample_tokens)
+    patch_v2_pcp_pp.register()
+    validate = PCPManager.validate_config
+    sample = GPUModelRunner.sample_tokens
+    cfg = config()
+    cfg.model_config.hf_text_config.model_type = "example_mm"
+    with pytest.raises(NotImplementedError, match="MM"):
+        validate(cfg, True)
+
+    # Model registration runs after patch discovery.
+    for _ in range(2):
+        pcp_manager.register_pcp_mm_model_types("example_mm")
+        patch_v2_pcp_pp.register()
+    assert PCPManager.validate_config is validate
+    assert GPUModelRunner.sample_tokens is sample
+    no_pcp = config(pcp=1)
+    no_pcp.model_config.hf_text_config.model_type = "example_mm"
+    passthrough = make_validate_config(lambda c, mm: mm)
+    assert passthrough(no_pcp, True) is True
+
+    validate(cfg, True)
+    assert cfg.parallel_config.pipeline_parallel_size == 2
+    cfg.lora_config = object()
+    with pytest.raises(NotImplementedError, match="LoRA"):
+        validate(cfg, True)
+    cfg.lora_config = None
+    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    with pytest.raises(NotImplementedError, match="eager"):
+        validate(cfg, True)
+    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    cfg.model_config.hf_text_config.model_type = "other_mm"
+    with pytest.raises(NotImplementedError, match="MM"):
+        validate(cfg, True)
+
+
 def batch(indices, computed, scheduled, prefill):
     return NS(
         num_reqs=len(indices),

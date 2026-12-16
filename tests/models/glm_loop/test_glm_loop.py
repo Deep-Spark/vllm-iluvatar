@@ -808,7 +808,8 @@ def test_vision_bf16(hf_reference, tiny_engine_config):
     _metric("vision BF16", actual, ref["vision_embeds_bf16"], 1e-2)
 
 
-def test_mrv2_pcp_validation(registration, synthetic_checkpoint):
+@pytest.mark.parametrize("pp", [1, 2])
+def test_mrv2_pcp_validation(registration, synthetic_checkpoint, pp):
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
@@ -819,7 +820,7 @@ def test_mrv2_pcp_validation(registration, synthetic_checkpoint):
         model_config=model,
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
-            pipeline_parallel_size=1,
+            pipeline_parallel_size=pp,
             decode_context_parallel_size=1,
         ),
         lora_config=None,

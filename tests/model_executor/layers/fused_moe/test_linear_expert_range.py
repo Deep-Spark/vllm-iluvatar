@@ -460,3 +460,110 @@ def test_mxfp4_and_fp8_moe_methods_validate_non_divisible_linear_expert_map(
     fp8_layer.expert_map = rr_map
     with pytest.raises(ValueError, match="contiguous expert placement"):
         fp8_method.create_weights(fp8_layer, local_n, 256, 256, torch.bfloat16)
+
+
+@pytest.mark.parametrize("quant_kind", ["awq", "gptq"])
+@pytest.mark.parametrize(
+    ("num_experts", "ep_size", "ep_rank", "expected"),
+    [
+        (8, 2, 1, (4, 8)),
+        (128, 24, 8, (48, 53)),
+    ],
+)
+def test_awq_and_gptq_forward_modular_uses_moe_config_linear_range(
+    monkeypatch, quant_kind, num_experts, ep_size, ep_rank, expected
+):
+    import ixformer.inference.functions as ixf_ops
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import override_forward_context
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        MoEActivation,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_routed_experts import (
+        IluRoutedExperts,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.awq import (
+        IluAutoAWQConfig,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.gptq import (
+        IluAutoGPTQConfig,
+    )
+
+    quant_cls = IluAutoAWQConfig if quant_kind == "awq" else IluAutoGPTQConfig
+    parallel_cfg = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=ep_size,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=ep_rank,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    mapping = ExpertMapManager(
+        128, 2, num_experts, 0, None, parallel_cfg, "linear", False
+    )
+    moe_cfg = FusedMoEConfig(
+        num_experts,
+        2,
+        256,
+        256,
+        mapping.local_num_experts,
+        num_experts,
+        MoEActivation.SILU,
+        "cpu",
+        RoutingMethodType.Renormalize,
+        parallel_cfg,
+        torch.float16,
+    )
+    quant = quant_cls.from_config(
+        {
+            "bits": 4,
+            "group_size": 128,
+            "zero_point": True,
+            "sym": True,
+            "desc_act": False,
+        }
+    )
+
+    recorded: dict[str, int] = {}
+
+    def fake_index_ep(**kwargs):
+        recorded["start"] = kwargs["start_expert_id"]
+        recorded["end"] = kwargs["end_expert_id"]
+        counts = torch.zeros(mapping.local_num_experts, dtype=torch.int32)
+        return None, None, counts, counts, 0
+
+    monkeypatch.setattr(ixf_ops, "moe_compute_token_index_ep", fake_index_ep)
+
+    with set_current_vllm_config(VllmConfig()):
+        layer = IluRoutedExperts(
+            "model.layers.0.mlp.experts",
+            torch.float16,
+            moe_cfg,
+            quant,
+            mapping,
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+        layer._ensure_moe_quant_config_init()
+        with override_forward_context(SimpleNamespace(attn_metadata=None)):
+            out = layer.forward_modular(
+                torch.zeros(1, 256, dtype=torch.float16),
+                torch.ones(1, 2),
+                torch.tensor([[0, 1]], dtype=torch.int32),
+            )
+
+    assert (recorded["start"], recorded["end"]) == expected
+    assert out.shape == (1, 256)
+    assert torch.equal(out, torch.zeros_like(out))

@@ -131,10 +131,6 @@ def _worker(rank, rendezvous, pcp):
     runner.routed_input_transform = runner.routed_output_transform = None
     runner.gate = lambda x: (x @ gate_weight.T, None)
     runner._fse_fuse_gate = False
-    # This fixture bypasses IluMoERunner.__init__. Keep the model-opted
-    # gather-before-gate path disabled so the test only exercises the
-    # phase-aware AG/RS and shared-expert schedules it is intended to cover.
-    runner._gather_before_gate_enabled = False
     runner._shared_routed_overlap_enabled = False
     runner._shared_experts = IluSharedExperts(Shared(), config, False, lambda: False)
     runner._sequence_parallel_context = nullcontext

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
 from vllm_iluvatar.models.deepseek_v41.model import (
     _DECODE_EP_BACKEND,
     FusedMoEFactory,
-    GateLinear,
     IluDeepseekV4Fp8MLP,
     IluDeepseekV41DecoderLayer,
     IluDeepseekV41MoE,
@@ -38,13 +38,7 @@ class CQMoE(IluDeepseekV41MoE):
         parallel_config = vllm_config.parallel_config
         tp_size = get_tensor_model_parallel_world_size()
 
-        self.gate = GateLinear(
-            input_size=config.hidden_size,
-            output_size=config.n_routed_experts,
-            bias=False,
-            out_dtype=torch.float32,
-            prefix=f"{prefix}.gate",
-        )
+        self.gate = make_moe_gate(config, prefix)
         self.gate.tid2eid = None
         self.gate.e_score_correction_bias = None
         self.gate.bias_vl = None

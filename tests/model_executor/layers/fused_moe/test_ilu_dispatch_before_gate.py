@@ -19,10 +19,10 @@ def runner(sp=2):
     gate = Mock()
     # Eligibility is a model property carried on the gate, not a shape sniff.
     gate.gather_before_gate = True
+    gate.gather_before_gate_enabled = True
     gate.gather_before_gate_max_tokens = MAX_TOKENS
     obj = SimpleNamespace(
         gate=gate,
-        _gather_before_gate_enabled=True,
         do_naive_dispatch_combine=True,
         _kernel_handles_own_dispatch=False,
         _fse_fuse_gate=False,
@@ -91,7 +91,7 @@ def test_static_rejections_do_not_read_forward_metadata(monkeypatch, case):
     if case == "no_property":
         obj.gate.gather_before_gate = False
     elif case == "switch_off":
-        obj._gather_before_gate_enabled = False
+        obj.gate.gather_before_gate_enabled = False
     elif case == "no_gate":
         obj.gate = None
     elif case == "dp1":
@@ -150,7 +150,7 @@ def test_forward_order_and_local_shared_input(
     monkeypatch, sp, with_ids, idle, mixed, gather_enabled
 ):
     obj = runner(sp)
-    obj._gather_before_gate_enabled = gather_enabled
+    obj.gate.gather_before_gate_enabled = gather_enabled
     counts = [16 * sp, 0, 2048 if mixed else 18, 2]
     meta = DPMetadata(torch.tensor(counts, dtype=torch.int32))
     # The model opt-in owns this policy. Even a decode-only phase must not
@@ -245,7 +245,9 @@ def test_forward_order_and_local_shared_input(
         (SimpleNamespace(supports_packed_int8_input=True), object()),
         (
             SimpleNamespace(supports_packed_int8_input=True),
-            SimpleNamespace(out_dtype=torch.bfloat16),
+            SimpleNamespace(
+                out_dtype=torch.bfloat16, packed_int8_dispatch_enabled=lambda: True
+            ),
         ),
     ],
 )

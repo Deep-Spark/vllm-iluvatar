@@ -70,9 +70,6 @@ def _make_stub_runner(
     obj.shared_experts_scaling_factor = 1.0
     obj._ag_shared_overlap_enabled = False
     obj._shared_routed_overlap_enabled = False
-    # Normally set in __init__ from envs; the stub bypasses __init__.
-    obj._gather_before_gate_enabled = True
-
     shared = MagicMock() if has_shared_experts else None
     obj._shared_experts = shared
 

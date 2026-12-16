@@ -15,7 +15,7 @@ import vllm.model_executor.layers.fused_moe.layer as layer_mod
 import vllm.model_executor.layers.fused_moe.runner.moe_runner as moe_runner_mod
 import vllm.model_executor.layers.fused_moe.runner.shared_experts as se_mod
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_fused_moe_layer
+from vllm_iluvatar.ilu_patch.general_patches.moe import patch_fused_moe_layer
 from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
     IluMoERunner,
 )

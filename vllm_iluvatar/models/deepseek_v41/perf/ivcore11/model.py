@@ -24,7 +24,6 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
@@ -58,6 +57,7 @@ from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8Model,
     _make_fp8_weights_mapper,
 )
+from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
 from vllm_iluvatar.v1.worker.prefill_state.configuration import (
     config_pipeline_bounds,
 )
@@ -148,13 +148,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         parallel_config = vllm_config.parallel_config
         tp_size = get_tensor_model_parallel_world_size()
 
-        self.gate = GateLinear(
-            input_size=config.hidden_size,
-            output_size=config.n_routed_experts,
-            bias=False,
-            out_dtype=torch.float32,
-            prefix=f"{prefix}.gate",
-        )
+        self.gate = make_moe_gate(config, prefix)
         self.gate.tid2eid = None
         self.gate.e_score_correction_bias = None
         self.gate.bias_vl = None

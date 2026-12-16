@@ -66,18 +66,8 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
 
 logger = init_logger(__name__)
 
-# Interface contract for the gather-before-gate path (``_dispatch_before_gate``).
-# A model opts in by setting ``gather_before_gate = True`` on its gate and may
-# override ``gather_before_gate_max_tokens`` to tune the decode-batch bound; see
-# IluGateLinear in vllm_iluvatar/models/glm5next/model.py.
-#
-# The defaults live here rather than on a base class because every ILU gate
-# derives straight from the upstream
-# ``vllm.model_executor.layers.fused_moe.router.gate_linear.GateLinear`` (they are
-# siblings, not a chain), and ``self.gate`` may be any model's gate -- including
-# gates from models we do not override at all. Declaring the defaults upstream is
-# not an option, so both attributes are read through ``getattr`` with these
-# fallbacks: a gate that sets the flag but forgets the bound still works.
+# A gate that owns the gather policy also controls whether it is enabled.
+# Keep ownership when disabled so phase-based dispatch cannot bypass the switch.
 GATHER_BEFORE_GATE_DEFAULT = False
 GATHER_BEFORE_GATE_MAX_TOKENS_DEFAULT = 32
 
@@ -112,11 +102,6 @@ class IluMoERunner(MoERunner):
         self._ag_shared_overlap_enabled = envs.VLLM_ILU_MOE_AG_SHARED_OVERLAP
         self._shared_routed_overlap_enabled = envs.VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP
         logger.info_once("Use Iluvatar MoERunner.")
-
-        # Performance-path toggle: gather hidden states before the replicated
-        # gate on eligible models (see ``_dispatch_before_gate``). Default on —
-        # the benchmarks and serving were measured with it enabled.
-        self._gather_before_gate_enabled = envs.VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE
 
         # Read here rather than in forward: the thread-local VllmConfig is not
         # guaranteed to be set during CUDA graph capture.
@@ -432,8 +417,8 @@ class IluMoERunner(MoERunner):
         # a false positive only changes the collective path, never the result.
         gate = self.gate
         if not (
-            self._gather_before_gate_enabled
-            and getattr(gate, "gather_before_gate", GATHER_BEFORE_GATE_DEFAULT)
+            getattr(gate, "gather_before_gate", GATHER_BEFORE_GATE_DEFAULT)
+            and getattr(gate, "gather_before_gate_enabled", True)
             and self.do_naive_dispatch_combine
             and not self._kernel_handles_own_dispatch
             and self.moe_config.moe_parallel_config.all2all_backend
@@ -988,10 +973,11 @@ class IluMoERunner(MoERunner):
 
     def _can_pack_int8_dispatch(self) -> bool:
         """Pack one DP contribution only for the supported native NN dataflow."""
+        enabled = getattr(self.gate, "packed_int8_dispatch_enabled", None)
         return (
-            envs.VLLM_ILU_V41_PACKED_INT8_DISPATCH
+            callable(enabled)
+            and enabled() is True
             and getattr(self._quant_method, "supports_packed_int8_input", False) is True
-            and self.gate is not None
             and getattr(self.gate, "out_dtype", None) == torch.float32
             and self.moe_config.moe_parallel_config.use_ep
             and self.moe_config.pcp_size == 1

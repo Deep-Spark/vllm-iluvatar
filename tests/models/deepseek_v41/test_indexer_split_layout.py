@@ -12,7 +12,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.memory_registration import (
     MemoryRegistrationPlanner,
 )
 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (

@@ -16,6 +16,7 @@ from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
     CacheBudget,
     CompressedKVState,
     WorkspacePool,
+    format_factors,
     main_kv_format,
     plan_scale_layout,
     prefill_producer_for_config,
@@ -111,7 +112,7 @@ def test_promoted_manager_pages_match_payload_kernel_views(fmt, pages):
         scales = state.scales["main"]
         assert payload.shape[:3] == (2 * pages, 1, rows)
         assert scales.shape == (2 * pages, rows, fmt.scale_groups(512))
-        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
+        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.memory_registration import (
             MemoryRegistrationPlanner,
         )
 
@@ -549,6 +550,27 @@ def test_none_preserves_baseline_and_invalid_format_fails(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "FP8")
     with pytest.raises(ValueError, match="Expected i8g64 or i4g32"):
         main_kv_format()
+
+
+def test_compatibility_includes_encoding_groups_scales_and_layout(monkeypatch):
+    monkeypatch.delenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", raising=False)
+    assert format_factors() == {}
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i8g64")
+    first = format_factors()
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
+    second = format_factors()
+    assert first != second
+    assert first["compressed_kv_encoding"] == second["compressed_kv_encoding"] == 1
+    assert (
+        first["compressed_kv_group_size"] == 64
+        and second["compressed_kv_group_size"] == 32
+    )
+    assert (
+        first["compressed_kv_scale_dtype"]
+        == second["compressed_kv_scale_dtype"]
+        == "float16"
+    )
+    assert first["compressed_kv_layout"] == second["compressed_kv_layout"]
 
 
 @pytest.mark.parametrize("fmt", [I8G64, I4G32])

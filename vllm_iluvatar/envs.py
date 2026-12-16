@@ -573,11 +573,8 @@ if TYPE_CHECKING:
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
-    VLLM_ILU_NIXL_SCHEDULER_ADDR: str = ""
-    VLLM_ILU_NIXL_FORCE_PER_RANK_SEND: bool = False
     VLLM_ILU_NIXL_SERVER_ADDR: str = ""
     VLLM_ILU_NIXL_IO_THREAD: bool = True
-    VLLM_ILU_NIXL_UCX_PROVIDER: str = ""
     VLLM_ILU_LINEAR_BACKEND: str = ""
     VLLM_ILU_DP_LB_EXACT_INFLIGHT: bool = False
     VLLM_ILU_DEEPEP_USE_INT8: bool = False
@@ -1104,17 +1101,11 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH", ""
     ),
     # Empty defaults; resolve in ilu_nixl_common.addrs:
-    # PROXY -> is_set + IXLLM_ADDR_PD; SERVER -> is_set only; SCHEDULER -> localhost.
+    # PROXY -> is_set + IXLLM_ADDR_PD; SERVER -> is_set only.
     "VLLM_ILU_NIXL_PROXY_ADDR": _str_reader("VLLM_ILU_NIXL_PROXY_ADDR", ""),
-    "VLLM_ILU_NIXL_SCHEDULER_ADDR": _str_reader("VLLM_ILU_NIXL_SCHEDULER_ADDR", ""),
-    "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND": _bool_reader(
-        "VLLM_ILU_NIXL_FORCE_PER_RANK_SEND", "0"
-    ),
     "VLLM_ILU_NIXL_SERVER_ADDR": _str_reader("VLLM_ILU_NIXL_SERVER_ADDR", ""),
     # When unset, call sites use is_set() and fall back to kv_transfer config.
     "VLLM_ILU_NIXL_IO_THREAD": _bool_reader("VLLM_ILU_NIXL_IO_THREAD", "1"),
-    # Optional path to a libibverbs provider .so preloaded before NIXL/UCX init.
-    "VLLM_ILU_NIXL_UCX_PROVIDER": _str_reader("VLLM_ILU_NIXL_UCX_PROVIDER", ""),
     "VLLM_ILU_LINEAR_BACKEND": _linear_backend,
     "VLLM_ILU_DP_LB_EXACT_INFLIGHT": _bool_reader("VLLM_ILU_DP_LB_EXACT_INFLIGHT", "0"),
     "VLLM_ILU_DEEPEP_USE_INT8": _bool_reader("VLLM_ILU_DEEPEP_USE_INT8", "0"),

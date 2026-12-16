@@ -7,14 +7,14 @@ Baseline : v0.31.0
 Why      : Upstream MultiConnector leaves ``get_kv_connector_kv_cache_events``
            unimplemented and does not unwrap per-child ``kv_cache_events`` in
            ``update_connector_output``, silently dropping ``IluMooncakeStoreKVEvents``
-           when ``MultiConnector([OptNixlConnector, IluMooncakeStoreConnector])``
+           when ``MultiConnector([IluNixlPushConnector, IluMooncakeStoreConnector])``
            is used on Prefill nodes. In addition, ``ZmqEventPublisher._bind``
            only resolves port 0 on ``get_ip()`` (single NIC), whereas
            ``tcp://0.0.0.0:0`` binds all interfaces cleanly for multi-NIC /
            same-host multi-Prefill deployments.
 How      : Wire ``MultiConnector`` event collection/dispatch to
            ``MultiKVConnectorEvents`` and record resolved ``ZmqEventPublisher``
-           endpoints for ``OptNixlScheduler`` registration metadata.
+           endpoints for PD proxy scheduler registration metadata.
 """
 
 from __future__ import annotations

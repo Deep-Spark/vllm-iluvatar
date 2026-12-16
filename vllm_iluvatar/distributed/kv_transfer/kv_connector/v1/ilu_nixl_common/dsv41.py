@@ -447,7 +447,7 @@ def prefix_replay_alignment_for_specs(
     has_mamba: bool,
     is_dsv41: bool,
 ) -> int | None:
-    """Shared ALIGN2 gate for opt_nixl / push / pull.
+    """Shared ALIGN2 gate for push / pull.
 
     ``VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2`` defaults ON; explicit ``0`` disables
     even when prefill_state reuse is enabled.

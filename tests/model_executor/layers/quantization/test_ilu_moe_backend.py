@@ -319,21 +319,21 @@ def test_only_small_ixmm_batches_may_skip_the_expert_sort():
 
 
 def test_decode_tile_mode_is_opt_in_and_shape_matched(monkeypatch):
-    from vllm_iluvatar import envs
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
         IxMMFP4FP8Backend,
         IxMMMXFP4FP8Backend,
     )
 
     mode = IxMMFP4FP8Backend._decode_mode
-    monkeypatch.setattr(envs, "VLLM_ILU_V41_DECODE_MOE_MODE1", True)
+    monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "1")
     assert mode(768, 5120, 6) == 1
     assert IxMMMXFP4FP8Backend._decode_mode(768, 5120, 6) is None
-    # Every part of the shape the tiling was measured on has to hold.
-    assert mode(769, 5120, 6) is None
+    # Each main-model token expands to six rows. The limit is 2048 tokens.
+    assert mode(129 * 6, 5120, 6) == 1
+    assert mode(2049 * 6, 5120, 6) is None
     assert mode(768, 4096, 6) is None
     assert mode(768, 5120, 8) is None
-    monkeypatch.setattr(envs, "VLLM_ILU_V41_DECODE_MOE_MODE1", False)
+    monkeypatch.setenv("VLLM_ILU_V41_DECODE_MOE_MODE1", "0")
     assert mode(768, 5120, 6) is None
 
 

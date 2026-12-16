@@ -24,6 +24,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import 
     "unsupported",
     [
         None,
+        "no_opt_in",
         "tp",
         "attention_tp",
         "pcp",
@@ -37,14 +38,24 @@ from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import 
 )
 @pytest.mark.parametrize("enabled", [False, True])
 def test_packed_dispatch_capability(unsupported, enabled, monkeypatch):
-    monkeypatch.setenv("VLLM_ILU_V41_PACKED_INT8_DISPATCH", str(int(enabled)))
+    from vllm_iluvatar.models.deepseek_v41.common import moe
+
+    switch = "VLLM_ILU_V41_PACKED_INT8_DISPATCH"
+    monkeypatch.setattr(moe.envs, switch, not enabled, raising=False)
+    monkeypatch.setattr(moe, "GateLinear", SimpleNamespace)
     runner = _make_stub_runner()
     runner.moe_config.moe_parallel_config.use_ep = True
     runner.moe_config.ep_size = runner.moe_config.dp_size = 2
     runner.moe_config.tp_size = runner.moe_config.pcp_size = 1
     runner.moe_config.is_sequence_parallel = False
     runner._ilu_elastic_ep = runner._fse_fuse_gate = False
-    runner.gate = SimpleNamespace(out_dtype=torch.float32, gather_before_gate=False)
+    runner.gate = moe.make_moe_gate(
+        SimpleNamespace(hidden_size=256, n_routed_experts=8), "layer"
+    )
+    # Change the switch after construction to verify the runtime lookup.
+    monkeypatch.setattr(moe.envs, switch, enabled)
+    if unsupported == "no_opt_in":
+        runner.gate = SimpleNamespace(out_dtype=torch.float32)
     runner.routed_experts.custom_routing_function = None
     runner.routed_experts.quant_method.supports_packed_int8_input = True
     runner.routed_input_transform = None
@@ -153,7 +164,6 @@ def test_packed_nn_moe_graph_and_changing_routes(limit, monkeypatch):
 
 @pytest.mark.parametrize("overlap", [False, True])
 def test_runner_reuses_norm_quant_and_gathers_one_packet(overlap, monkeypatch):
-    monkeypatch.setenv("VLLM_ILU_V41_PACKED_INT8_DISPATCH", "1")
     from contextlib import nullcontext
     from functools import partial
 
@@ -189,6 +199,7 @@ def test_runner_reuses_norm_quant_and_gathers_one_packet(overlap, monkeypatch):
 
     gate.out_dtype = torch.float32
     gate.gather_before_gate = False
+    gate.packed_int8_dispatch_enabled = lambda: True
     runner.gate = gate
 
     def gather(packet, *, dim, sizes):

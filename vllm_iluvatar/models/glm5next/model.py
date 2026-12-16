@@ -214,6 +214,7 @@ class IluGlm5NextMoE(Glm5NextMoE, IluFusedMoEEP):
             out_dtype=self.router_dtype,
             prefix=f"{prefix}.gate",
         )
+        self.gate.gather_before_gate_enabled = envs.VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE
         if config.topk_method == "noaux_tc":
             bias_dtype = torch.float32 if is_ivcore30() else torch.bfloat16
             self.gate.e_score_correction_bias = nn.Parameter(

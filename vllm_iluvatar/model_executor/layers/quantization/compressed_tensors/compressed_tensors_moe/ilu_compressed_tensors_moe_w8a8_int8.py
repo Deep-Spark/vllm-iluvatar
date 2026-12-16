@@ -38,6 +38,10 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    resolve_ep_expert_counts,
+    validate_non_empty_ep_shards,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
     W8A8GroupGemmInfo,
     replace_with_padded,
@@ -202,6 +206,16 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
             raise ValueError(
                 f"{type(self).__name__} EP only supports linear expert placement, "
                 f"got {layer.expert_placement_strategy!r}"
+            )
+        global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+            layer, num_experts, self.moe
+        )
+        if has_ep:
+            validate_non_empty_ep_shards(
+                global_num_experts,
+                effective_ep_size,
+                num_experts,
+                context=type(self).__name__,
             )
         params_dtype = torch.int8
         w13_num_shards = 2 if self.moe.is_act_and_mul else 1

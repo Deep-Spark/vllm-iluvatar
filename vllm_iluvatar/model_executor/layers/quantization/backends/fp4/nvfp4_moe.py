@@ -35,6 +35,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.weight_utils import (
@@ -210,8 +211,14 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
     ):
         if not self.moe.is_act_and_mul:
             raise NotImplementedError("NVFP4 ixmm experts require a gated activation")
-        validate_w4a8_tn_min_experts(
-            self._select_compute(), layer, num_experts, self.moe
+        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+            get_moe_backend,
+        )
+
+        selection = self._select_compute()
+        validate_w4a8_tn_min_experts(selection, layer, num_experts, self.moe)
+        validate_contiguous_expert_map(
+            get_moe_backend(selection), layer, num_experts, self.moe
         )
         if (
             hidden_size % self.k_alignment

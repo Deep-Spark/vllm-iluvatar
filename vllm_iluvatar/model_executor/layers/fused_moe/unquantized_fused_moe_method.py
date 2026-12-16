@@ -176,6 +176,28 @@ class IluUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             )
         # Retain the original implementation and its support range. Once chosen,
         # TN remains TN across later weight updates, including dtype changes.
+        if getattr(layer, "expert_map", None) is not None:
+            placement = getattr(layer, "expert_placement_strategy", "linear")
+            if placement != "linear":
+                raise ValueError(
+                    "W16A16 TN EP only supports linear expert placement, "
+                    f"got {placement!r}"
+                )
+            from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+                resolve_ep_expert_counts,
+                validate_non_empty_ep_shards,
+            )
+
+            global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+                layer, int(layer.w13_weight.shape[0]), self.moe
+            )
+            if has_ep:
+                validate_non_empty_ep_shards(
+                    global_num_experts,
+                    effective_ep_size,
+                    int(layer.w13_weight.shape[0]),
+                    context="W16A16 TN",
+                )
         if not is_weights_pre_processed():
             super().process_weights_after_loading(layer)
         # Preprocessed TN weights are already in runtime format. This OOT

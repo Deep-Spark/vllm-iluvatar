@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a8_moe_quant_config
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     ROUTED_PACKED_TAG as ROUTED_PACKED_TAG,
@@ -146,6 +147,116 @@ def pad_online_w4a8_config(config, unpadded, selection):
     )
 
 
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def resolve_ep_expert_counts(
+    layer,
+    local_num_experts: int,
+    moe_config=None,
+) -> tuple[int, int, bool]:
+    """Return ``(global_num_experts, ep_size, has_ep)`` consistently across EP ranks."""
+    cfg = getattr(layer, "moe_config", None) or moe_config
+    ep_size = _positive_int(getattr(cfg, "ep_size", None))
+    if ep_size is None:
+        ep_size = _positive_int(getattr(moe_config, "ep_size", None))
+    effective_ep_size = ep_size if ep_size is not None else 1
+
+    expert_map = getattr(layer, "expert_map", None)
+    has_ep = effective_ep_size > 1 or expert_map is not None
+
+    global_num_experts = _positive_int(getattr(layer, "global_num_experts", None))
+    if global_num_experts is None and expert_map is not None:
+        global_num_experts = int(expert_map.numel())
+    if global_num_experts is None:
+        global_num_experts = _positive_int(getattr(cfg, "num_experts", None))
+    if global_num_experts is None:
+        global_num_experts = _positive_int(getattr(moe_config, "num_experts", None))
+    if global_num_experts is None:
+        global_num_experts = local_num_experts * effective_ep_size
+
+    return global_num_experts, effective_ep_size, has_ep
+
+
+def validate_non_empty_ep_shards(
+    global_num_experts: int,
+    ep_size: int,
+    local_num_experts: int,
+    *,
+    context: str,
+) -> None:
+    """Reject EP topologies that leave any rank with zero local experts.
+
+    IxFormer's ``moe_compute_token_index_ep`` (``moe.cpp:864``) rejects empty
+    ``[start, end)`` ranges, and weight repacking fails on 0-expert tensors.
+    Fail consistently across all EP ranks before allocating weights.
+    """
+    if local_num_experts <= 0 or global_num_experts < ep_size:
+        raise ValueError(
+            f"{context} EP requires at least 1 expert per EP rank "
+            f"(got global_num_experts={global_num_experts}, "
+            f"ep_size={ep_size}, local_num_experts={local_num_experts})."
+        )
+
+
+def validate_contiguous_expert_map(
+    backend,
+    layer,
+    local_num_experts: int,
+    moe_config=None,
+) -> None:
+    """Reject non-contiguous or empty EP shards for range-routed compute backends.
+
+    Backends with ``requires_contiguous_experts=False`` (such as IxMM FP4FP8)
+    consume ``expert_map`` directly and remain unrestricted.
+    """
+    if not backend.requires_contiguous_experts:
+        return
+    expert_map = getattr(layer, "expert_map", None)
+    if expert_map is None:
+        return
+    placement = getattr(layer, "expert_placement_strategy", "linear")
+    if placement != "linear":
+        raise ValueError(
+            f"W4A8 compute requires contiguous linear expert placement, "
+            f"got {placement!r}"
+        )
+    global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+        layer, local_num_experts, moe_config
+    )
+    if has_ep:
+        validate_non_empty_ep_shards(
+            global_num_experts,
+            effective_ep_size,
+            local_num_experts,
+            context="W4A8 compute",
+        )
+    cfg = getattr(layer, "moe_config", None) or moe_config
+    ep_rank = getattr(cfg, "ep_rank", None)
+    if not (isinstance(ep_rank, int) and not isinstance(ep_rank, bool)):
+        ep_rank = getattr(moe_config, "ep_rank", 0)
+    ep_size = _positive_int(getattr(cfg, "ep_size", None))
+    if ep_size is None:
+        ep_size = _positive_int(getattr(moe_config, "ep_size", None))
+    start, end = local_expert_range(
+        int(expert_map.numel()),
+        local_num_experts,
+        ep_rank,
+        ep_size,
+    )
+    if end - start != local_num_experts:
+        raise ValueError("W4A8 compute requires contiguous expert placement")
+    expected = torch.full_like(expert_map, -1)
+    expected[start:end] = torch.arange(
+        local_num_experts, device=expected.device, dtype=expected.dtype
+    )
+    if not torch.equal(expert_map, expected):
+        raise ValueError("W4A8 compute requires contiguous expert placement")
+
+
 def validate_w4a8_tn_min_experts(
     selection,
     layer,
@@ -160,34 +271,17 @@ def validate_w4a8_tn_min_experts(
     """
     if selection is None or selection.layout != "TN":
         return
-    cfg = getattr(layer, "moe_config", None) or moe_config
-    ep_size = getattr(cfg, "ep_size", None)
-    if not (isinstance(ep_size, int) and not isinstance(ep_size, bool) and ep_size > 0):
-        ep_size = getattr(moe_config, "ep_size", None)
-    effective_ep_size = (
-        ep_size
-        if isinstance(ep_size, int) and not isinstance(ep_size, bool) and ep_size > 0
-        else 1
+    global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+        layer, local_num_experts, moe_config
     )
-    expert_map = getattr(layer, "expert_map", None)
-    if effective_ep_size <= 1 and expert_map is None:
+    if not has_ep:
         return
-    if expert_map is not None:
-        global_num_experts = int(expert_map.numel())
-    else:
-        global_num_experts = getattr(layer, "global_num_experts", None)
-        if not (
-            isinstance(global_num_experts, int)
-            and not isinstance(global_num_experts, bool)
-            and global_num_experts > 0
-        ):
-            global_num_experts = getattr(cfg, "num_experts", None)
-        if not (
-            isinstance(global_num_experts, int)
-            and not isinstance(global_num_experts, bool)
-            and global_num_experts > 0
-        ):
-            global_num_experts = local_num_experts * effective_ep_size
+    validate_non_empty_ep_shards(
+        global_num_experts,
+        effective_ep_size,
+        local_num_experts,
+        context=f"W4A8 TN layout ({selection.name})",
+    )
     if local_num_experts < 2 or global_num_experts < 2 * effective_ep_size:
         raise ValueError(
             f"W4A8 TN layout ({selection.name}) requires at least 2 experts "

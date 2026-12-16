@@ -17,7 +17,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynami
 
 # Re-exported: ``ilu_runtime/moe/fp8_to_fp4.py`` and ``mxfp4_moe.py`` reach these
 # through this module, which predates the shared binding mixin.
-from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_mxfp4_fused_moe import (
     _ixmm_backend_available,  # noqa: F401
@@ -28,6 +27,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.nvfp4_moe imp
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
@@ -248,21 +248,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         if error:
             raise ValueError(error)
         validate_w4a8_tn_min_experts(selection, layer, num_experts, self.moe)
-        if backend.requires_contiguous_experts and layer.expert_map is not None:
-            start, end = local_expert_range(
-                layer.expert_map.numel(),
-                num_experts,
-                self.moe.ep_rank,
-                getattr(self.moe, "ep_size", None),
-            )
-            if end - start != num_experts:
-                raise ValueError("W4A8 compute requires contiguous expert placement")
-            expected = torch.full_like(layer.expert_map, -1)
-            expected[start:end] = torch.arange(
-                num_experts, device=expected.device, dtype=expected.dtype
-            )
-            if not torch.equal(expected, layer.expert_map):
-                raise ValueError("W4A8 compute requires contiguous expert placement")
+        validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
         loader = self._make_loader(
             backend.weight_specs[selection.layout],
             num_experts,

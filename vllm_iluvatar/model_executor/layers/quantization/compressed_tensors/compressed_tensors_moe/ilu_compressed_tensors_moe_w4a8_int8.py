@@ -49,6 +49,10 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
     expand_packed_routed_rows,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    resolve_ep_expert_counts,
+    validate_non_empty_ep_shards,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_gemv import (
     w4a8_group_gemv,
 )
@@ -302,78 +306,61 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             n=hidden_size,
         )
         # IxFormer's moe_w4a8_group_gemm enforces format == 0 (NN) whenever
-        # weights.size(0) == 1. Evaluate the group-wide minimum across all EP
-        # ranks so every rank chooses the same runtime layout before loading.
-        if self.runtime_gemm_format == "TN":
-            ep_size = getattr(getattr(layer, "moe_config", None), "ep_size", None)
-            if not (
-                isinstance(ep_size, int)
-                and not isinstance(ep_size, bool)
-                and ep_size > 0
-            ):
-                ep_size = getattr(self.moe, "ep_size", None)
-            effective_ep_size = (
-                ep_size
-                if isinstance(ep_size, int)
-                and not isinstance(ep_size, bool)
-                and ep_size > 0
-                else 1
+        # weights.size(0) == 1, whereas fused_moe_w4a8_prefill requires TN and
+        # accepts any positive local expert count on supported AG/RS shapes.
+        global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+            layer, num_experts, self.moe
+        )
+        if has_ep:
+            validate_non_empty_ep_shards(
+                global_num_experts,
+                effective_ep_size,
+                num_experts,
+                context=type(self).__name__,
             )
-            expert_map = getattr(layer, "expert_map", None)
-            if effective_ep_size > 1 or expert_map is not None:
-                global_num_experts = getattr(layer, "global_num_experts", None)
-                if not (
-                    isinstance(global_num_experts, int)
-                    and not isinstance(global_num_experts, bool)
-                    and global_num_experts > 0
-                ):
-                    if expert_map is not None:
-                        global_num_experts = int(expert_map.numel())
-                    else:
-                        global_num_experts = getattr(self.moe, "num_experts", None)
-                if not (
-                    isinstance(global_num_experts, int)
-                    and not isinstance(global_num_experts, bool)
-                    and global_num_experts > 0
-                ):
-                    global_num_experts = num_experts * effective_ep_size
-
-                if num_experts < 2 or global_num_experts < 2 * effective_ep_size:
-                    nn1 = W4A8GroupGemmInfo(
-                        "NN", k=hidden_size, n=2 * intermediate_size_per_partition
-                    )
-                    nn2 = W4A8GroupGemmInfo(
-                        "NN", k=intermediate_size_per_partition, n=hidden_size
-                    )
-                    can_auto_repack_nn = (
-                        not getattr(self, "_explicit_runtime_layout", False)
-                        and self.gemm_format == "TN"
-                        and self.group_size == -1
-                        and self.weight_symmetric
-                        and self.version == 2
-                        and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
-                        and self.gemm1_info.get_pad_k() == nn1.get_pad_k()
-                        and self.gemm1_info.get_pad_n() == nn1.get_pad_n()
-                        and self.gemm2_info.get_pad_k() == nn2.get_pad_k()
-                        and self.gemm2_info.get_pad_n() == nn2.get_pad_n()
-                    )
-                    if can_auto_repack_nn:
-                        self.runtime_gemm_format = "NN"
-                        logger.info_once(
-                            "[W4A8 runtime layout] Switching TN checkpoint to NN "
-                            "runtime layout because global_num_experts=%d with "
-                            "ep_size=%d leaves <2 experts on at least one rank",
-                            global_num_experts,
-                            effective_ep_size,
-                        )
-                    else:
-                        raise ValueError(
-                            "W4A8 TN layout requires at least 2 experts per EP rank "
-                            f"(got global_num_experts={global_num_experts}, "
-                            f"ep_size={effective_ep_size}, "
-                            f"local_num_experts={num_experts}); use NN runtime "
-                            "layout instead."
-                        )
+        if (
+            self.runtime_gemm_format == "TN"
+            and has_ep
+            and (num_experts < 2 or global_num_experts < 2 * effective_ep_size)
+            and not self._can_use_fused_w4a8_prefill(
+                layer, hidden_size, intermediate_size_per_partition, params_dtype
+            )
+        ):
+            nn1 = W4A8GroupGemmInfo(
+                "NN", k=hidden_size, n=2 * intermediate_size_per_partition
+            )
+            nn2 = W4A8GroupGemmInfo(
+                "NN", k=intermediate_size_per_partition, n=hidden_size
+            )
+            can_auto_repack_nn = (
+                not getattr(self, "_explicit_runtime_layout", False)
+                and self.gemm_format == "TN"
+                and self.group_size == -1
+                and self.weight_symmetric
+                and self.version == 2
+                and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
+                and self.gemm1_info.get_pad_k() == nn1.get_pad_k()
+                and self.gemm1_info.get_pad_n() == nn1.get_pad_n()
+                and self.gemm2_info.get_pad_k() == nn2.get_pad_k()
+                and self.gemm2_info.get_pad_n() == nn2.get_pad_n()
+            )
+            if can_auto_repack_nn:
+                self.runtime_gemm_format = "NN"
+                logger.info_once(
+                    "[W4A8 runtime layout] Switching TN checkpoint to NN "
+                    "runtime layout because global_num_experts=%d with "
+                    "ep_size=%d leaves <2 experts on at least one rank",
+                    global_num_experts,
+                    effective_ep_size,
+                )
+            else:
+                raise ValueError(
+                    "W4A8 TN layout requires at least 2 experts per EP rank "
+                    f"(got global_num_experts={global_num_experts}, "
+                    f"ep_size={effective_ep_size}, "
+                    f"local_num_experts={num_experts}); use NN runtime "
+                    "layout instead."
+                )
         # Keep create_weights on original shapes so checkpoint loading is exact.
         # Padding is deferred to process_weights_after_loading().
         w13_shape = (num_experts, *self.gemm1_info.get_weight_shape())
@@ -952,6 +939,52 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             shared_experts_input=shared_experts_input,
         )
 
+    def _can_use_fused_w4a8_prefill(
+        self,
+        layer: torch.nn.Module,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+    ) -> bool:
+        """True iff this layer satisfies IxFormer ``fused_moe_w4a8_prefill`` AG/RS."""
+        if envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED":
+            return False
+        if ilu_envs.VLLM_ILU_DECODE_EP_BACKEND == "deepep_low_latency":
+            return False
+        if (
+            self.gemm_format != "TN"
+            or self.version != 2
+            or self.group_size != -1
+            or not self.weight_symmetric
+            or self.has_bias
+            or self.static_input_scales
+        ):
+            return False
+        if params_dtype != torch.bfloat16:
+            return False
+        if (hidden_size, intermediate_size_per_partition) not in (
+            (4096, 2048),
+            (6144, 2048),
+            (6144, 3072),
+            (7168, 3072),
+        ):
+            return False
+        activation = getattr(layer, "activation", "silu")
+        activation = getattr(activation, "value", activation)
+        if activation not in ("silu", "swiglu"):
+            return False
+        moe_cfg = getattr(layer, "moe_config", None) or self.moe
+        parallel_cfg = getattr(moe_cfg, "moe_parallel_config", None)
+        if parallel_cfg is None:
+            return False
+        return (
+            getattr(parallel_cfg, "dp_size", 1) > 1
+            and getattr(parallel_cfg, "use_ep", False)
+            and getattr(parallel_cfg, "pcp_size", 1) == 1
+            and getattr(parallel_cfg, "all2all_backend", None)
+            in ("naive", "allgather_reducescatter", "ag-rs", "ag_rs")
+        )
+
     def apply_fused_moe(
         self,
         layer: RoutedExperts,
@@ -1398,6 +1431,11 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             else:
                 act, a_scale = fused
         else:
+            if self.gemm1_info.format == 2 and layer.w13_weight.shape[0] == 1:
+                raise ValueError(
+                    "W4A8 TN moe_w4a8_group_gemm requires at least 2 local experts; "
+                    "use NN runtime layout or fused_moe_w4a8_prefill."
+                )
             act = ixfops.moe_w4a8_group_gemm(
                 input=act,
                 weight=layer.w13_weight,

@@ -493,6 +493,10 @@ class IluWorker(Worker):
             self.get_draft_model() if self._weight_update_is_draft else self.get_model()
         )
         self._refresh_reloaded_model_weights(model)
+        if model is not None and self._weight_update_is_draft:
+            refresh_heads = getattr(model, "refresh_fp8_draft_heads", None)
+            if refresh_heads is not None:
+                refresh_heads()
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config
@@ -1077,19 +1081,7 @@ class IluWorker(Worker):
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
-        controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)
-        if (
-            controller is None
-            or not controller.dynamic_capacity
-            or self.model_runner.execute_model_state is None
-        ):
-            result = super().sample_tokens(grammar_output)
-        else:
-            # Read the shared CPU agreement before the runner clears its execute
-            # state. Do not retain that state and its activation owners here.
-            dp_sync = self.model_runner.execute_model_state.dp_sync
-            with controller.pair(dp_sync):
-                result = super().sample_tokens(grammar_output)
+        result = super().sample_tokens(grammar_output)
         if self._cq_replay is not None:
             self._cq_replay.finish_step()
         return result

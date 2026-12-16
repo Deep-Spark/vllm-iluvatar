@@ -43,94 +43,46 @@ def _draft_supports_local_logits(model: Any) -> bool:
     )
 
 
-def make_init_cudagraph_manager(
-    orig_init_cg: Callable[..., None],
-) -> Callable[..., None]:
-    """Honor ``speculative_config.enforce_eager`` on DFlash/DSpark speculators,
-    or capture the 3-layer DSpark backbone in a CUDA graph while keeping
-    sequential Markov sampling eager when VLLM_ILU_DSPARK_BACKBONE_CG=1."""
+def try_init_backbone_graph(
+    self: Any, orig_init_cg: Callable[..., None], cudagraph_mode: CUDAGraphMode
+) -> bool:
+    """Keep Markov sampling eager when a single PP stage can replay the backbone."""
+    if not envs.VLLM_ILU_DSPARK_BACKBONE_CG or get_pp_group().world_size != 1:
+        return False
+    orig_init_cg(self, cudagraph_mode)
+    manager = self.query_cudagraph_manager
+    if manager is None or manager.cudagraph_mode == CUDAGraphMode.NONE:
+        # The upstream initializer has already selected eager execution.
+        return True
 
-    @functools.wraps(orig_init_cg)
-    def init_cudagraph_manager(self: Any, cudagraph_mode: CUDAGraphMode) -> None:
-        is_dspark = self.__class__.__name__ == "DSparkSpeculator"
-        backbone_cg = (
-            is_dspark
-            and envs.VLLM_ILU_DSPARK_BACKBONE_CG
-            and get_pp_group().world_size == 1
-        )
-        if getattr(self.speculative_config, "enforce_eager", False) and not backbone_cg:
-            logger.info(
-                "%s speculator has enforce_eager=True; running the draft eagerly.",
-                self._speculator_name,
-            )
-            cudagraph_mode = CUDAGraphMode.NONE
-            orig_init_cg(self, cudagraph_mode)
-            return
+    logger.info("DSpark backbone-only CUDA graph enabled with eager Markov sampling.")
+    self._ilu_capturing_backbone_cg = False
+    self._ilu_head_hidden_buf = torch.zeros(
+        self.max_num_tokens,
+        self.draft_model_config.get_hidden_size(),
+        dtype=self.dtype,
+        device=self.device,
+    )
+    orig_capture = manager.capture
+    orig_run_fullgraph = manager.run_fullgraph
 
-        if getattr(self.speculative_config, "enforce_eager", False) and backbone_cg:
-            logger.info(
-                "DSpark backbone-only CUDA graph enabled with eager Markov sampling."
-            )
-            self._ilu_backbone_cg_only = True
+    def capture_backbone_only(*args: Any, **kwargs: Any) -> Any:
+        self._ilu_capturing_backbone_cg = True
+        try:
+            return orig_capture(*args, **kwargs)
+        finally:
             self._ilu_capturing_backbone_cg = False
-            self._ilu_current_num_reqs = 1
-            self._ilu_head_hidden_buf = torch.zeros(
-                self.max_num_tokens,
-                self.draft_model_config.get_hidden_size(),
-                dtype=self.dtype,
-                device=self.device,
-            )
-            orig_init_cg(self, cudagraph_mode)
-            if self.query_cudagraph_manager is not None:
-                orig_capture = self.query_cudagraph_manager.capture
-                orig_run_fullgraph = self.query_cudagraph_manager.run_fullgraph
 
-                def capture_backbone_only(*args: Any, **kwargs: Any) -> Any:
-                    self._ilu_capturing_backbone_cg = True
-                    try:
-                        return orig_capture(*args, **kwargs)
-                    finally:
-                        self._ilu_capturing_backbone_cg = False
+    def run_fullgraph_and_sample(batch_desc: Any) -> Any:
+        orig_run_fullgraph(batch_desc)
+        num_tokens_padded = batch_desc.num_tokens
+        self._sample_sequential(
+            self._ilu_current_num_reqs, self._ilu_head_hidden_buf[:num_tokens_padded]
+        )
 
-                def run_fullgraph_and_sample(batch_desc: Any) -> Any:
-                    orig_run_fullgraph(batch_desc)
-                    num_tokens_padded = batch_desc.num_tokens
-                    num_reqs = getattr(
-                        self,
-                        "_ilu_current_num_reqs",
-                        num_tokens_padded // self.num_query_per_req,
-                    )
-                    self._sample_sequential(
-                        num_reqs, self._ilu_head_hidden_buf[:num_tokens_padded]
-                    )
-
-                self.query_cudagraph_manager.capture = capture_backbone_only
-                self.query_cudagraph_manager.run_fullgraph = run_fullgraph_and_sample
-            return
-
-        orig_init_cg(self, cudagraph_mode)
-
-    return init_cudagraph_manager
-
-
-def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
-    """Skip CUDA graph capture when the DFlash/DSpark speculator runs eagerly."""
-
-    @functools.wraps(orig_capture)
-    def capture(self: Any) -> None:
-        assert self.query_cudagraph_manager is not None
-        if self.query_cudagraph_manager.cudagraph_mode == CUDAGraphMode.NONE:
-            logger.info(
-                "Skipping CUDA graph capture for %s speculator (eager mode).",
-                self._speculator_name,
-            )
-            return
-        capture_with_warmup = getattr(self, "_ilu_capture_with_vocab_warmup", None)
-        if capture_with_warmup is not None:
-            return capture_with_warmup(orig_capture)
-        orig_capture(self)
-
-    return capture
+    manager.capture = capture_backbone_only
+    manager.run_fullgraph = run_fullgraph_and_sample
+    return True
 
 
 def make_generate_draft(
@@ -144,11 +96,9 @@ def make_generate_draft(
         attn_metadata: dict[str, Any] | None,
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
-        cudagraph_runtime_mode: Any = None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         if getattr(self, "_ilu_capturing_backbone_cg", False):
-            if cudagraph_runtime_mode is None:
-                cudagraph_runtime_mode = CUDAGraphMode.NONE
             head_hidden = self._run_model(
                 num_tokens_padded,
                 attn_metadata,
@@ -169,20 +119,6 @@ def make_generate_draft(
         )
 
     return _generate_draft
-
-
-def make_build_uniform_attn_metadata(
-    original: Callable[..., Any],
-) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def _build_uniform_attn_metadata(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if "num_reqs" in kwargs:
-            self._ilu_current_num_reqs = kwargs["num_reqs"]
-        elif len(args) >= 2:
-            self._ilu_current_num_reqs = args[1]
-        return original(self, *args, **kwargs)
-
-    return _build_uniform_attn_metadata
 
 
 def load_draft_model(self, target_model, target_attn_layer_names):
@@ -212,14 +148,6 @@ def load_draft_model(self, target_model, target_attn_layer_names):
         and not self.use_confidence_head
     ):
         prepare()
-        if (
-            envs.VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS
-            and self.num_speculative_steps == 5
-            and getattr(model, "_greedy_markov_weight", None) is not None
-            and hasattr(model, "prepare_greedy_bounds")
-            and hasattr(torch.ops._ixformer_C, "bounded_markov_bf16")
-        ):
-            model.prepare_greedy_bounds()
     bind = getattr(model, "try_bind_target_context", None)
     if callable(bind):
         self._ilu_target_context_direct = bind(target_model, self.hidden_states)
@@ -240,6 +168,9 @@ def propose(
     *args,
     **kwargs,
 ):
+    if getattr(self, "_ilu_head_hidden_buf", None) is not None:
+        # The replay descriptor includes padding. Only sample live requests.
+        self._ilu_current_num_reqs = input_batch.num_reqs
     if getattr(self, "_ilu_target_context_direct", False):
         if aux_hidden_states:
             raise ValueError(
@@ -355,7 +286,7 @@ def sample_sequential(self: Any, num_reqs: int, head_hidden: torch.Tensor) -> No
     ):
         return self._ilu_community_sample_sequential(num_reqs, head_hidden)
 
-    # V4.1 CQ C16 has four requests per DP engine and favors full gather.
+    # Some draft heads prefer a full gather for small batches.
     local_greedy = (
         self.draft_logits is None
         and self.use_local_argmax_reduction
@@ -373,14 +304,11 @@ def sample_sequential(self: Any, num_reqs: int, head_hidden: torch.Tensor) -> No
     local_vocab_size = base_logits.shape[-1]
     base_logits = base_logits.view(num_reqs, n_spec, local_vocab_size)
 
-    # Bounds are prepared only for an exact TP1 full-vocabulary projection.
-    # No tensor-parallel gather is necessary even at the smallest batch.
+    can_use_bounds = getattr(self.model, "can_use_greedy_bounds", None)
     use_bounds = (
         self.use_local_argmax_reduction
-        and getattr(self.model, "_greedy_bounds", None) is not None
-        and n_spec == 5
-        and 0 < num_reqs <= 16
-        and base_logits.is_contiguous()
+        and callable(can_use_bounds)
+        and can_use_bounds(base_logits)
     )
     if (
         getattr(self.model, "_greedy_markov_weight", None) is not None

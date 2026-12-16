@@ -7,7 +7,10 @@ import torch
 
 from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
-from vllm_iluvatar.models.deepseek_v41.dspark import remap_dspark_name
+from vllm_iluvatar.models.deepseek_v41.dspark import (
+    IluDSparkV41DraftModel,
+    remap_dspark_name,
+)
 
 
 @pytest.mark.parametrize(
@@ -122,7 +125,7 @@ def test_cq_vocab_projection_warmup(monkeypatch, dp, tp, mode, expected_rows):
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dspark
-    from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark.speculator import make_capture
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash.speculator import make_capture
 
     parallel = SimpleNamespace(
         pipeline_parallel_size=1,
@@ -186,7 +189,7 @@ def test_capture_without_vocab_warmup_delegates_once(mode, expected):
 
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark.speculator import make_capture
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash.speculator import make_capture
 
     spec = SimpleNamespace(
         query_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode[mode]),
@@ -197,3 +200,71 @@ def test_capture_without_vocab_warmup_delegates_once(mode, expected):
     assert original.call_count == expected
     if expected:
         original.assert_called_once_with(spec)
+
+
+@pytest.mark.parametrize(
+    "enabled,steps,packed,kernel",
+    [
+        (False, 5, True, True),
+        (True, 4, True, True),
+        (True, 5, False, True),
+        (True, 5, True, False),
+    ],
+)
+def test_markov_bounds_skip_unsupported_drafts(
+    monkeypatch, enabled, steps, packed, kernel
+):
+    monkeypatch.setenv("VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", str(int(enabled)))
+    ops = SimpleNamespace()
+    if kernel:
+        ops.bounded_markov_bf16 = object()
+    monkeypatch.setattr(torch.ops, "_ixformer_C", ops)
+    draft = SimpleNamespace(
+        _draft_steps=steps,
+        _greedy_markov_weight=object() if packed else None,
+        _greedy_bounds=object(),
+    )
+    IluDSparkV41DraftModel.prepare_greedy_bounds(draft)
+    assert draft._greedy_bounds is None
+
+
+@pytest.mark.parametrize(
+    "rows,steps,expected",
+    [(0, 5, False), (1, 5, True), (16, 5, True), (17, 5, False), (1, 4, False)],
+)
+def test_markov_bounds_batch_limits(rows, steps, expected):
+    draft = SimpleNamespace(_greedy_bounds=object())
+    scores = torch.empty(rows, steps, 8)
+    eligible = IluDSparkV41DraftModel.can_use_greedy_bounds
+    assert eligible(draft, scores) is expected
+    assert not eligible(draft, scores[..., ::2])
+    draft._greedy_bounds = None
+    assert not eligible(draft, scores)
+
+
+def test_markov_bounds_prepared_for_five_step_draft(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS", "1")
+    monkeypatch.setattr(
+        torch.ops, "_ixformer_C", SimpleNamespace(bounded_markov_bf16=object())
+    )
+    prepare = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "ixformer.inference.functions.models.deepseek_v41.dspark.float.markov",
+        SimpleNamespace(prepare_markov_bounds=prepare),
+    )
+    head = SimpleNamespace(
+        markov_w1=SimpleNamespace(weight=object()),
+        markov_w2=SimpleNamespace(weight=object()),
+    )
+    draft = SimpleNamespace(
+        _draft_steps=5,
+        _greedy_markov_weight=object(),
+        model=SimpleNamespace(markov_head=head),
+    )
+    IluDSparkV41DraftModel.prepare_greedy_bounds(draft)
+    prepare.assert_called_once_with(head.markov_w1.weight, head.markov_w2.weight)
+    assert draft._greedy_bounds is prepare.return_value

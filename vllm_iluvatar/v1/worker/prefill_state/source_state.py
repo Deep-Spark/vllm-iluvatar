@@ -5,11 +5,15 @@ from the existing producer scheduler socket; no shared P/D filesystem or extra
 service is required. This module never allocates device memory.
 """
 
+import fcntl
 import hashlib
 import json
 import math
+import os
 import shutil
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .configuration import PrefixGeometry, ProducerTopology
@@ -58,6 +62,62 @@ def save(path: Path, value: dict) -> None:
 def request_dir(root: Path, request_id: str) -> Path:
     """Keep arbitrary router request IDs out of filesystem path components."""
     return root / hashlib.sha256(request_id.encode()).hexdigest()
+
+
+@contextmanager
+def _admission_lock(directory: Path):
+    """Serialize lifecycle changes across PP/TP ranks and the publisher.
+
+    A request directory can be renamed. Lock a stable inode in its parent,
+    with at most 256 lock files per session. Never unlink a live lock file.
+    """
+    path = directory.parent / f".lock-{directory.name[:2]}"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def observe_admission(source: Path, rank: int, state: dict) -> None:
+    """Only admission creates a directory. Invalidate this rank's old export."""
+    directory = request_dir(source, state["id"])
+    with _admission_lock(directory):
+        directory.mkdir(exist_ok=True)
+        (directory / f"auto_{rank}.json").unlink(missing_ok=True)
+        save(directory / f"observed_{rank}.json", state)
+
+
+def publish_shard(source: Path, meta: dict, raw: bytes | None) -> bool:
+    """A queued export may belong to a preempted or already retired request."""
+    directory = request_dir(source, meta["id"])
+    rank = meta["rank"]
+    # Stage outside the critical section: multiple ranks may export large
+    # tensors concurrently. The staging file belongs to the stable parent.
+    staged = None
+    try:
+        if raw is not None:
+            with tempfile.NamedTemporaryFile(
+                dir=source, prefix=".shard-", delete=False
+            ) as stream:
+                staged = Path(stream.name)
+                stream.write(raw)
+        with _admission_lock(directory):
+            try:
+                observed = json.loads((directory / f"observed_{rank}.json").read_text())
+            except FileNotFoundError:
+                return False
+            if observed["admission"] != meta["admission"]:
+                return False
+            if staged is not None:
+                staged.replace(directory / f"rank{rank}.bin")
+                staged = None
+            save(directory / f"auto_{rank}.json", meta)
+            return True
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def validate_fields(
@@ -267,6 +327,20 @@ class StatePublisher:
         self.counts = dict(requests=0, fresh=0, unavailable=0, expired=0, errors=0)
         self.last_report = float("-inf")
 
+    def _admission_start(self, directory: Path) -> float:
+        """Under the admission lock, find the first rank of the newest admission."""
+        starts = {}
+        for rank in range(self.topology.world_size):
+            try:
+                observed = json.loads((directory / f"observed_{rank}.json").read_text())
+                admission = observed["admission"]
+                added = observed["add_mono_ns"]
+            except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+                continue
+            if type(admission) is int and type(added) is int:
+                starts[admission] = min(starts.get(admission, added), added)
+        return starts[max(starts)] / 1e9 if starts else 0.0
+
     def poll(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         present = {
@@ -274,39 +348,56 @@ class StatePublisher:
             for p in self.source.iterdir()
             if not p.name.startswith(".") and p.is_dir() and not p.is_symlink()
         }
-        # A completed shard directory was removed after publication. Its
-        # reappearance is a new admission of the same request ID, not a lease
-        # extension for the old packet.
+        # All terminal paths detach the old directory, including aborts.
+        # A visible directory is always a new admission, even before packet TTL.
         for name in present & self.retired.keys():
-            if self.retired[name]["published"]:
-                self.retired.pop(name)
-                shutil.rmtree(self.wire / name, ignore_errors=True)
-        for name in sorted(present - self.pending.keys() - self.retired.keys()):
+            self.retired.pop(name)
+        for name in sorted(present - self.pending.keys()):
             shutil.rmtree(self.wire / name, ignore_errors=True)
             self.epoch += 1
             self.pending[name] = dict(epoch=self.epoch, first_seen=now)
             self.counts["requests"] += 1
         for name, entry in list(self.pending.items()):
             directory = self.source / name
-            rows = []
-            for rank in range(self.topology.world_size):
-                try:
-                    rows.append(
-                        json.loads((directory / f"auto_{rank}.json").read_text())
+            # Do not lock every pending request on each poll. A missing marker
+            # may become visible on the next poll. Re-read under the lock before
+            # detaching so no re-admission can be swept up with the old files.
+            markers = [
+                directory / f"auto_{rank}.json"
+                for rank in range(self.topology.world_size)
+            ]
+            expired = now - entry["first_seen"] > self.shard_timeout_s
+            if not expired and not all(marker.is_file() for marker in markers):
+                continue
+            with _admission_lock(directory):
+                rows = []
+                for marker in markers:
+                    try:
+                        row = json.loads(marker.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+                complete = len(rows) == len(markers) and all(
+                    row.get("admission") == rows[0].get("admission") for row in rows
+                )
+                if not complete:
+                    if not expired:
+                        continue
+                    # A preempted request can resume in the same directory.
+                    # Check its actual start only on timeout, before detaching.
+                    entry["first_seen"] = max(
+                        entry["first_seen"], self._admission_start(directory)
                     )
-                except (FileNotFoundError, json.JSONDecodeError):
-                    continue
-            reason = None
-            if len(rows) == self.topology.world_size:
-                # Rename the completed admission before publishing. A new
-                # admission of the same id creates a new directory and is never
-                # removed by cleanup of the old one. Readers see either source
-                # or the hidden publication directory until commit is complete.
+                    if now - entry["first_seen"] <= self.shard_timeout_s:
+                        continue
                 try:
                     directory.rename(self.source / f".{name}")
                 except FileNotFoundError:
                     continue
-                directory = self.source / f".{name}"
+            directory = self.source / f".{name}"
+            reason = None
+            if complete:
                 try:
                     rid = rows[0]["id"]
                     if request_dir(self.source, rid).name != name:
@@ -337,13 +428,15 @@ class StatePublisher:
                 ) as error:
                     self.counts["errors"] += 1
                     reason = f"invalid_producer_shards: {error}"
-                # Every auto_N.json is terminal; no writer still owns these files.
-                shutil.rmtree(directory, ignore_errors=True)
-            elif now - entry["first_seen"] > self.shard_timeout_s:
-                reason = "producer_shard_timeout"
-                # Late writers may still finish: retain a tombstone until TTL.
             else:
-                continue
+                reason = "producer_shard_timeout"
+            # Only ever retire the detached snapshot. The visible name may
+            # already be owned by the same request after another preemption.
+            shutil.rmtree(directory, ignore_errors=True)
+            # Keep partial packets eligible for TTL cleanup even if the
+            # unavailable marker cannot be written after detaching the source.
+            self.pending.pop(name)
+            self.retired[name] = dict(at=now)
             if reason is not None:
                 self.counts["unavailable"] += 1
                 target = self.wire / name
@@ -352,14 +445,11 @@ class StatePublisher:
                     target / "unavailable.json",
                     dict(reason=reason, ready_ranks=len(rows)),
                 )
-            self.pending.pop(name)
-            self.retired[name] = dict(at=now, published=reason is None)
         for name, entry in list(self.retired.items()):
             if now - entry["at"] > self.packet_ttl_s:
                 self.retired.pop(name)
                 self.counts["expired"] += 1
                 shutil.rmtree(self.wire / name, ignore_errors=True)
-                shutil.rmtree(self.source / name, ignore_errors=True)
         if now - self.last_report >= 1:
             save(
                 self.wire / "source_counters.json",
@@ -398,31 +488,36 @@ def serve_state(
     ):
         return reply, b""
     directory = request_dir(wire, rid)
-    if (
-        request_dir(wire / "source", rid).exists()
-        or (wire / "source" / f".{directory.name}").exists()
-    ):
-        return {**reply, "status": "PENDING"}, b""
+    active = wire / "source" / directory.name
     try:
-        source = json.loads((directory / "current_source.json").read_text())
-        topology = ProducerTopology.from_dict(source["topology"])
-        source_tp = tp % topology.tp_size
-        meta = json.loads((directory / f"packet_tp{source_tp}.json").read_text())
-        if not (
-            meta["engine_id"] == source["engine_id"] == engine_id
-            and meta["request_id"] == source["request_id"] == rid
-            and meta["N"] == source["N"] == n
-            and meta["tp"] == source_tp
-            and meta["run_uuid"] == source["run_uuid"]
-            and meta["epoch"] == source["epoch"]
-            and meta["admission"] == source["admission"]
-            and meta["topology"] == source["topology"]
-            and meta["token_sha256"] == source["token_sha256"] == digest
-            and source["fresh"]
-            and meta["source_complete"]
-        ):
-            return {**reply, "status": "IDENTITY_MISMATCH"}, b""
-        raw = (directory / f"packet_tp{source_tp}.bin").read_bytes()
+        # Take one snapshot across both names and the terminal result. Opening
+        # the immutable payload pins this epoch even if the next one replaces it.
+        with _admission_lock(active):
+            if active.exists() or active.with_name(f".{active.name}").exists():
+                return {**reply, "status": "PENDING"}, b""
+            if (directory / "unavailable.json").exists():
+                return {**reply, "status": "UNAVAILABLE"}, b""
+            source = json.loads((directory / "current_source.json").read_text())
+            topology = ProducerTopology.from_dict(source["topology"])
+            source_tp = tp % topology.tp_size
+            meta = json.loads((directory / f"packet_tp{source_tp}.json").read_text())
+            if not (
+                meta["engine_id"] == source["engine_id"] == engine_id
+                and meta["request_id"] == source["request_id"] == rid
+                and meta["N"] == source["N"] == n
+                and meta["tp"] == source_tp
+                and meta["run_uuid"] == source["run_uuid"]
+                and meta["epoch"] == source["epoch"]
+                and meta["admission"] == source["admission"]
+                and meta["topology"] == source["topology"]
+                and meta["token_sha256"] == source["token_sha256"] == digest
+                and source["fresh"]
+                and meta["source_complete"]
+            ):
+                return {**reply, "status": "IDENTITY_MISMATCH"}, b""
+            payload = (directory / f"packet_tp{source_tp}.bin").open("rb")
+        with payload:
+            raw = payload.read()
         if len(raw) != meta["byte_count"]:
             return {**reply, "status": "INVALID_PAYLOAD"}, b""
         validate_fields(
@@ -434,10 +529,7 @@ def serve_state(
         )
         return {**reply, "status": "READY", "metadata": meta, "source": source}, raw
     except FileNotFoundError:
-        status = (
-            "UNAVAILABLE" if (directory / "unavailable.json").exists() else "PENDING"
-        )
-        return {**reply, "status": status}, b""
+        return {**reply, "status": "PENDING"}, b""
     except (ValueError, KeyError, TypeError, AttributeError):
         return {**reply, "status": "INVALID_PAYLOAD"}, b""
 

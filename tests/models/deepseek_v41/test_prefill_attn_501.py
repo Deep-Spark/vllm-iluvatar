@@ -423,3 +423,167 @@ def test_prefill_attn_501_compact_and_restore_family_bitwise():
     )
     assert torch.isfinite(out_cnd_s).all()
     assert torch.equal(out_cnd_s.view(torch.int16), out_ref_s.view(torch.int16))
+
+    # Case C: Direct owner table + 64-entry ballot compact_restore must be bitwise
+    # identical to ixformer's direct-owner compact path on the exact same selection,
+    # and match ixformer's attention output within BF16 FMHA v2 tolerance.
+    out_cnd_direct = torch.empty_like(q_c)
+    plan_ref_direct = ixf_make_compact(
+        ws_ref[: 48 * 1024 * 1024],
+        cmp_idx_c,
+        D,
+        compressed_capacity=cap,
+        owner_capacity=cap,
+        owner_kind="direct",
+        prepare_scratch_bytes=pb_ref,
+        scratch_bytes=max(sb_ref, need_r),
+    )
+    ixf_prep_compact(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, plan_ref_direct, format=fmt
+    )
+    plan_cnd_direct = dsv_make_compact(
+        ws_cnd_48,
+        cmp_idx_c,
+        D,
+        compressed_capacity=cap,
+        owner_capacity=cap,
+        owner_kind="direct",
+        prepare_scratch_bytes=pb_cnd,
+        scratch_bytes=max(sb_cnd, need_d),
+    )
+    dsv_prep_compact(
+        comp_cache, comp_scales, cmp_idx_c, cmp_lens_c, plan_cnd_direct, format=fmt.name
+    )
+    assert plan_cnd_direct.rows.shape[0] >= plan_ref_c.rows.shape[0]
+    assert torch.equal(plan_cnd_direct.row_map, plan_ref_direct.row_map)
+    assert torch.equal(plan_cnd_direct.query_complete, plan_ref_direct.query_complete)
+    sel_cnd_direct = CompressedFamilySelection(
+        cmp_idx_c.squeeze(1),
+        cmp_lens_c,
+        None,
+        plan_cnd_direct.scratch.numel(),
+        compact_plan=plan_cnd_direct,
+    )
+    _, _, view_cnd_direct = sel_cnd_direct.for_queries(slice(0, T_comp))
+    dsv_prefill(
+        q_c,
+        swa_cache,
+        swa_idx_c,
+        swa_lens_c,
+        comp_cache,
+        comp_scales,
+        cmp_idx_c,
+        cmp_lens_c,
+        sm_scale,
+        format=fmt.name,
+        attn_sink=attn_sink,
+        output=out_cnd_direct,
+        positions=pos_c,
+        cos_sin_cache=cos_sin,
+        workspace=view_cnd_direct,
+    )
+    torch.testing.assert_close(
+        out_cnd_direct.float(), out_ref_c.float(), atol=1e-2, rtol=2e-2
+    )
+    cos_sim_dir = torch.nn.functional.cosine_similarity(
+        out_cnd_direct.float().flatten(), out_ref_c.float().flatten(), dim=0
+    ).item()
+    assert cos_sim_dir >= 0.99995, cos_sim_dir
+
+
+def test_pp_boundary_sqrsum_forwarding_and_schema_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.sequence import IntermediateTensors
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import model as perf_model_mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.model import (
+        IluDeepseekV41DecoderLayer,
+        IluDeepseekV41Model,
+    )
+
+    m = object.__new__(IluDeepseekV41Model)
+    m.hc_mult = 4
+    m.config = SimpleNamespace(hidden_size=16, index_topk=512)
+    m.pp_plan = SimpleNamespace(
+        recvs_kv=True,
+        recvs_topk=True,
+        recvs_candidates=False,
+        sends_kv=True,
+        sends_topk=True,
+        sends_candidates=False,
+    )
+    m.main_kv_record = (256, torch.uint8)
+    m.indexer_kv_record = (132, torch.uint8)
+    m.main_kv_scale_width = 16
+
+    monkeypatch.setattr(
+        perf_model_mod,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=False),
+    )
+    first_empty = m.make_empty_intermediate_tensors(
+        4, torch.bfloat16, torch.device("cpu")
+    )
+    assert "sqrsum" not in first_empty.tensors
+
+    monkeypatch.setattr(
+        perf_model_mod,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=False),
+    )
+    mid_empty = m.make_empty_intermediate_tensors(
+        4, torch.bfloat16, torch.device("cpu")
+    )
+    assert list(mid_empty.tensors.keys())[:4] == [
+        "hidden_states",
+        "pre_mix",
+        "sqrsum",
+        "input_ids",
+    ]
+    assert mid_empty["sqrsum"].shape == (4,)
+    assert mid_empty["sqrsum"].dtype == torch.float32
+
+    # Verify DecoderLayer forwards received sqrsum to _hc_pre_mixes when residual is None
+    seen_sqrsums = []
+    layer = object.__new__(IluDeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.engram = None
+    layer._fuse_attn_allreduce_post = False
+    layer.hc_attn_fn = layer.hc_attn_scale = layer.hc_attn_base = None
+    layer.hc_ffn_fn = layer.hc_ffn_scale = layer.hc_ffn_base = None
+    layer.attn_norm = layer.ffn_norm = None
+    layer._mhc = SimpleNamespace(
+        hc_post_sqrsum=lambda h, res, post, comb: (
+            res,
+            torch.full((res.shape[0],), 2.0),
+        )
+    )
+
+    def fake_pre(x, name, *args, **kwargs):
+        seen_sqrsums.append((name, args[4]))
+        t = x.shape[0]
+        return (
+            torch.ones(t, 1),
+            torch.ones(t, 1),
+            x[:, 0, :],
+            torch.ones(t, 4),
+            None,
+            None,
+        )
+
+    layer._hc_pre_mixes = fake_pre
+    layer.attn = lambda pos, h, _: h
+    layer.ffn = lambda h, ids: h
+
+    x = torch.zeros(4, 4, 16)
+    sq_in = torch.arange(4, dtype=torch.float32)
+    layer.forward(
+        x,
+        torch.arange(4),
+        torch.arange(4, dtype=torch.int32),
+        torch.ones(4, 4),
+        sqrsum=sq_in,
+    )
+    assert seen_sqrsums[0][0] == "attn" and seen_sqrsums[0][1] is sq_in
+    assert isinstance(IntermediateTensors({"sqrsum": sq_in}), IntermediateTensors)

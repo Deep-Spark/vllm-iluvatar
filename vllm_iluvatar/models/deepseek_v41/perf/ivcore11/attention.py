@@ -2366,10 +2366,11 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             q.shape[-1],
             format=fmt_arg,
         )
+        use_direct = capacity <= owners
         arguments = dict(
             compressed_capacity=capacity,
-            owner_capacity=owners,
-            owner_kind="hash",
+            owner_capacity=capacity if use_direct else owners,
+            owner_kind="direct" if use_direct else "hash",
             prepare_scratch_bytes=prepare_bytes,
         )
         try:

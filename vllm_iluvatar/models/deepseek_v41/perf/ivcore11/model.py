@@ -470,13 +470,14 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         *,
         ffn_rows: tuple[int, ...] | None = None,
+        sqrsum: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(x, residual, post_mix, res_mix, ffn_pre)``; FFN post is delayed."""
         # Each post hands the pre that follows it the sum of squares of the
         # residual it just wrote, so the pre can stream instead of reducing it
-        # again. sqrsum stays None wherever that chain is broken: the first
-        # layer has no post, and engram rewrites the residual after one.
-        sqrsum = None
+        # again. Non-first PP stages receive the previous stage's boundary post
+        # sqrsum via ``sqrsum``; it stays None on rank 0 (no prior post) and is
+        # replaced whenever engram rewrites the residual.
         if residual is None:
             residual = x
         else:
@@ -1038,6 +1039,9 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         except AssertionError:
             is_first_rank = True
         if not is_first_rank:
+            tensors["sqrsum"] = torch.zeros(
+                (batch_size,), dtype=torch.float32, device=device
+            )
             tensors["input_ids"] = torch.zeros(
                 (batch_size,), dtype=torch.int32, device=device
             )
@@ -1266,11 +1270,13 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 hidden_states = self.embed_input_ids(input_ids)
             hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
             pre_mix = self._initial_pre_mix[: hidden_states.shape[0]]
+            initial_sqrsum = None
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             pre_mix = intermediate_tensors["pre_mix"]
             input_ids = intermediate_tensors["input_ids"]
+            initial_sqrsum = intermediate_tensors.tensors.get("sqrsum")
             # Before any layer runs: the stranded group's caches have to hold
             # this step's rows by the time the first consumer reads them.
             self._accept_remote_kv(intermediate_tensors, positions)
@@ -1292,6 +1298,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer), self.start_layer
         ):
+            layer_sqrsum = initial_sqrsum if idx == self.start_layer else None
             if idx == source_layer and ffn_rows is not None:
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,
@@ -1302,6 +1309,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     res_mix,
                     residual,
                     ffn_rows=ffn_rows,
+                    sqrsum=layer_sqrsum,
                 )
             else:
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
@@ -1312,6 +1320,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     post_mix,
                     res_mix,
                     residual,
+                    sqrsum=layer_sqrsum,
                 )
             if (idx + 1) in self.aux_hidden_state_layers:
                 # ``hidden_states`` is this layer's delayed FFN output, not the
@@ -1324,12 +1333,32 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     )
                 )
 
-        hidden_states = self._mhc.hc_post(hidden_states, residual, post_mix, res_mix)
-        if self.producer_prefix_state is not None:
-            self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
         pp_group = get_pp_group()
         if not pp_group.is_last_rank:
-            tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
+            hidden_states, boundary_sqrsum = self._mhc.hc_post_with_sqrsum(
+                hidden_states, residual, post_mix, res_mix
+            )
+        else:
+            hidden_states = self._mhc.hc_post(
+                hidden_states, residual, post_mix, res_mix
+            )
+            boundary_sqrsum = None
+        if self.producer_prefix_state is not None:
+            self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
+        if not pp_group.is_last_rank:
+            if input_ids is None:
+                raise ValueError(
+                    "DeepSeek V4.1 pipeline stage has no input_ids to forward."
+                )
+            if input_ids.dtype != torch.int32:
+                input_ids = input_ids.to(torch.int32)
+            # Match make_empty_intermediate_tensors key order for schema PP exchange.
+            tensors = {
+                "hidden_states": hidden_states,
+                "pre_mix": pre_mix,
+                "sqrsum": boundary_sqrsum,
+                "input_ids": input_ids,
+            }
             num_tokens = positions.shape[0]
             if self.pp_plan.sends_kv:
                 assert self.main_kv_rows is not None
@@ -1350,13 +1379,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # designated sender.
                 assert self.candidate_idxs_buffer is not None
                 tensors["candidates"] = self.candidate_idxs_buffer[:num_tokens]
-            if input_ids is None:
-                raise ValueError(
-                    "DeepSeek V4.1 pipeline stage has no input_ids to forward."
-                )
-            if input_ids.dtype != torch.int32:
-                input_ids = input_ids.to(torch.int32)
-            tensors["input_ids"] = input_ids
             tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
             return IntermediateTensors(tensors)
         hidden_states = self._mhc.hc_pre(hidden_states, pre_mix)

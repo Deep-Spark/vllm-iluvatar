@@ -12,6 +12,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend i
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
 
@@ -79,6 +80,7 @@ class IluNativeToW4A8MoEMethod(MoEComputeBindingMixin, FusedMoEMethodBase):
         if error is not None:
             raise ValueError(error)
         validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
+        validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
         spec = backend.weight_specs[layout]
         for group, n, k in (
             ("w13", 2 * compute.intermediate, compute.w13_k),

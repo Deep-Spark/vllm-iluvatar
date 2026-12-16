@@ -23,6 +23,10 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    resolve_ep_expert_counts,
+    validate_non_empty_ep_shards,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe_w4a8_int8 import (
     IluCompressedTensorsW4A8Int8MoEMethod,
     _get_ilu_output_scale,
@@ -107,6 +111,16 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             raise ValueError(
                 f"{type(self).__name__} EP only supports linear expert placement, "
                 f"got {layer.expert_placement_strategy!r}"
+            )
+        global_num_experts, effective_ep_size, has_ep = resolve_ep_expert_counts(
+            layer, num_experts, self.moe
+        )
+        if has_ep:
+            validate_non_empty_ep_shards(
+                global_num_experts,
+                effective_ep_size,
+                num_experts,
+                context=type(self).__name__,
             )
         self.gemm1_info = W4A8GroupGemmInfo(
             "NN", hidden_size, 2 * intermediate_size_per_partition

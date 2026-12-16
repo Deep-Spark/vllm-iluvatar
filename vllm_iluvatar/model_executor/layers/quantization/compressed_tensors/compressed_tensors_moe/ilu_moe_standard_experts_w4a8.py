@@ -152,6 +152,11 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
             topk=topk_weights.shape[-1],
         )
 
+        if self.gemm1_info.format == 2 and w1.shape[0] == 1:
+            raise ValueError(
+                "W4A8 TN moe_w4a8_group_gemm requires at least 2 local experts; "
+                "use NN runtime layout."
+            )
         pt_output_1 = ixff.moe_w4a8_group_gemm(
             input=i8_hidden_states,
             weight=w1,

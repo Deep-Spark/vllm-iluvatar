@@ -59,10 +59,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
-from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
 
@@ -191,21 +191,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
                 )
         backend = make_moe_compute(self._compute_config(layer), self.selection)
         validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
-        if backend.requires_contiguous_experts and layer.expert_map is not None:
-            start, end = local_expert_range(
-                layer.expert_map.numel(),
-                layer.local_num_experts,
-                layer.moe_config.ep_rank,
-                getattr(layer.moe_config, "ep_size", None),
-            )
-            if end - start != layer.local_num_experts:
-                raise ValueError("W4A8 compute requires contiguous expert placement")
-            expected = torch.full_like(layer.expert_map, -1)
-            expected[start:end] = torch.arange(
-                layer.local_num_experts, device=expected.device, dtype=expected.dtype
-            )
-            if not torch.equal(layer.expert_map, expected):
-                raise ValueError("W4A8 compute requires contiguous expert placement")
+        validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
         source_width = self.moe.intermediate_size_per_partition_unpadded
         if source_width is None:
             source_width = intermediate_size_per_partition

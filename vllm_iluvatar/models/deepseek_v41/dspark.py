@@ -416,7 +416,9 @@ class IluDSparkV41DraftModel(nn.Module):
             prefix=maybe_prefix(prefix, "lm_head"),
             owns_weight=self.has_own_lm_head,
         )
+        self._draft_steps = vllm_config.speculative_config.num_speculative_tokens
         self.register_buffer("_greedy_markov_weight", None, persistent=False)
+        self._greedy_bounds = None
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -512,8 +514,28 @@ class IluDSparkV41DraftModel(nn.Module):
         )
 
         self._greedy_markov_weight = pack_markov_projection(weight.detach())
+        self.prepare_greedy_bounds()
+
+    def can_use_greedy_bounds(self, base_logits: torch.Tensor) -> bool:
+        """The bounded kernel requires five steps and at most 16 requests."""
+        return (
+            self._greedy_bounds is not None
+            and base_logits.shape[1] == 5
+            and 0 < base_logits.shape[0] <= 16
+            and base_logits.is_contiguous()
+        )
 
     def prepare_greedy_bounds(self) -> None:
+        from vllm_iluvatar import envs
+
+        self._greedy_bounds = None
+        if (
+            not envs.VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS
+            or self._draft_steps != 5
+            or self._greedy_markov_weight is None
+            or not hasattr(torch.ops._ixformer_C, "bounded_markov_bf16")
+        ):
+            return
         from ixformer.inference.functions.models.deepseek_v41.dspark.float.markov import (
             prepare_markov_bounds,
         )
@@ -627,6 +649,7 @@ class IluDSparkV41DraftModel(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load only the three MTP stages; target embedding/head are shared."""
         self._greedy_markov_weight = None
+        self._greedy_bounds = None
         stacked_params_mapping = [
             ("gate_up_proj", "w1", 0),
             ("gate_up_proj", "w3", 1),

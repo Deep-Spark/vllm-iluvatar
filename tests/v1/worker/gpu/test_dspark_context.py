@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for direct-context capability dispatch and proposal fallback."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -85,7 +86,7 @@ def test_registration_twice_preserves_community_methods(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode.dspark import speculator as community
 
     from vllm_iluvatar.ilu_patch import general_patch
-    from vllm_iluvatar.ilu_patch.general_patches import (
+    from vllm_iluvatar.ilu_patch.general_patches.spec_decode import (
         patch_dspark_speculator as wiring,
     )
     from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as impl
@@ -104,3 +105,103 @@ def test_registration_twice_preserves_community_methods(monkeypatch):
         saved = "_ilu_community_" + name.lstrip("_")
         assert getattr(target, saved) is original
         assert getattr(target, name) is getattr(impl, name.lstrip("_"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dflash_and_dspark_registration_order(monkeypatch, reverse):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as flash
+    from vllm.v1.worker.gpu.spec_decode.dspark import speculator as spark
+
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.spec_decode import (
+        patch_dflash_speculator,
+        patch_dspark_speculator,
+    )
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as impl
+
+    class Base:
+        _speculator_name = "test"
+
+        def init_cudagraph_manager(self, mode):
+            self.query_cudagraph_manager = SimpleNamespace(cudagraph_mode=mode)
+
+        def capture(self):
+            events.append("capture")
+
+    class Draft(Base):
+        _sample_sequential = load_draft_model = propose = object()
+
+    events = []
+    monkeypatch.setattr(flash, "DFlashSpeculator", Base)
+    monkeypatch.setattr(spark, "DSparkSpeculator", Draft)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(general_patch, "_enabled", lambda name: False)
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=2))
+    modules = (patch_dflash_speculator, patch_dspark_speculator)
+    for module in modules[::-1] if reverse else modules:
+        module.register()
+    installed = Base.init_cudagraph_manager, Base.capture
+    for module in modules:
+        module.register()
+    assert installed == (Base.init_cudagraph_manager, Base.capture)
+    assert Draft.init_cudagraph_manager is Base.init_cudagraph_manager
+    assert not hasattr(Base, "_ilu_try_init_eager_graph")
+    assert Draft._ilu_try_init_eager_graph is impl.try_init_backbone_graph
+    for owner in (Base(), Draft()):
+        owner.speculative_config = SimpleNamespace(enforce_eager=True)
+        owner.init_cudagraph_manager(CUDAGraphMode.FULL)
+        assert owner.query_cudagraph_manager.cudagraph_mode == CUDAGraphMode.NONE
+        owner.capture()
+        assert not events
+        owner.speculative_config.enforce_eager = False
+        owner.init_cudagraph_manager(CUDAGraphMode.FULL)
+        assert owner.query_cudagraph_manager.cudagraph_mode == CUDAGraphMode.FULL
+        owner.capture()
+        assert events.pop() == "capture"
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "0")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    disabled = Draft()
+    disabled.speculative_config = SimpleNamespace(enforce_eager=True)
+    disabled.init_cudagraph_manager(CUDAGraphMode.FULL)
+    assert disabled.query_cudagraph_manager.cudagraph_mode == CUDAGraphMode.NONE
+
+    def warmup(capture):
+        events.append("warmup")
+        capture(owner)
+
+    owner._ilu_capture_with_vocab_warmup = warmup
+    owner.capture()
+    assert events == ["warmup", "capture"]
+
+
+def test_dflash_drift_prevents_partial_install(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as flash
+
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.spec_decode import (
+        patch_dflash_speculator as wiring,
+    )
+
+    class Base:
+        def init_cudagraph_manager(self, mode):
+            pass
+
+        def capture(self):
+            pass
+
+    before = Base.init_cudagraph_manager, Base.capture
+    monkeypatch.setattr(flash, "DFlashSpeculator", Base)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(general_patch, "_enabled", lambda name: True)
+    monkeypatch.setitem(
+        wiring._COMMUNITY_SOURCE_SHAS,
+        wiring._COMMUNITY_INIT_CG,
+        general_patch.source_sha(inspect.getsource(before[0])),
+    )
+    with pytest.raises(RuntimeError, match="capture"):
+        wiring.register()
+    assert before == (Base.init_cudagraph_manager, Base.capture)
+    assert wiring.__name__ not in general_patch._APPLIED

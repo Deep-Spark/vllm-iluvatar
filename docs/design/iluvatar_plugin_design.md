@@ -871,6 +871,11 @@ ruff 的规则集与上游对齐，定义在 `pyproject.toml` 的 `[tool.ruff.li
 
 ## 14. DSpark context 与模型部署资源
 
+`general_patches/spec_decode/patch_dflash_speculator.py` 统一包装 DFlash 基类的图初始化和捕获。
+`patch_dspark_speculator.py` 在 DSpark 子类上注册主干图、采样和上下文能力。
+启用 draft eager 时，仅在 `VLLM_ILU_DSPARK_BACKBONE_CG` 开启且 PP 为 1 时由 DSpark 捕获主干图，Markov 采样仍以 eager 方式执行。
+`models/deepseek_v41/dspark.py` 负责 V4.1 的 Markov bounds 开关、准备和输入约束。
+
 `v1/worker/gpu/spec_decode/dspark/speculator.py` 镜像社区执行器位置。
 执行器保留社区加载和 proposal 流程，仅在顺序 PP1/CP1、无 microbatching/LoRA 时
 询问 draft 的 `try_bind_target_context(target_model, output) -> bool` 能力。

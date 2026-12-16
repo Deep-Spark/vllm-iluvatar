@@ -307,7 +307,7 @@ def test_bounded_greedy_uses_full_tp1_vocabulary_at_low_concurrency(
     model = SimpleNamespace(
         prefer_full_gather_for_small_batches=True,
         _greedy_markov_weight=True,
-        _greedy_bounds=True,
+        can_use_greedy_bounds=lambda scores: scores.is_contiguous(),
         compute_draft_logits_local=lambda _: logits.flatten(0, 1),
         get_draft_vocab_shard=lambda: (0, 0),
         markov_bias_local=lambda _: pytest.fail("unexpected full projection"),
@@ -337,8 +337,10 @@ def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
     monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
 
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash import speculator as flash
+
     class DSparkSpeculator:
-        pass
+        _ilu_try_init_eager_graph = impl.try_init_backbone_graph
 
     owner = DSparkSpeculator()
     owner.speculative_config = SimpleNamespace(enforce_eager=True)
@@ -347,6 +349,7 @@ def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
     owner.device, owner.dtype = "cpu", torch.bfloat16
     events = []
     manager = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.FULL,
         capture=lambda: events.append(("capture", owner._ilu_capturing_backbone_cg)),
         run_fullgraph=lambda desc: events.append(("replay", desc.num_tokens)),
     )
@@ -356,9 +359,41 @@ def test_replicated_draft_replays_backbone_then_samples(monkeypatch):
         obj.query_cudagraph_manager = manager
 
     owner._sample_sequential = lambda n, h: events.append(("sample", n, h.shape))
-    impl.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
+    flash.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
     manager.capture()
     assert not owner._ilu_capturing_backbone_cg
-    owner._ilu_current_num_reqs = 1
-    manager.run_fullgraph(SimpleNamespace(num_tokens=12))
-    assert events == [("capture", True), ("replay", 12), ("sample", 1, (12, 4))]
+    owner._ilu_community_propose = lambda *args: manager.run_fullgraph(
+        SimpleNamespace(num_tokens=12)
+    )
+    for live in (2, 1):
+        impl.propose(owner, SimpleNamespace(num_reqs=live), None, None, None, None)
+    assert events == [
+        ("capture", True),
+        ("replay", 12),
+        ("sample", 2, (12, 4)),
+        ("replay", 12),
+        ("sample", 1, (12, 4)),
+    ]
+
+
+def test_backbone_graph_respects_upstream_eager_fallback(monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_iluvatar.v1.worker.gpu.spec_decode.dflash import speculator as flash
+
+    monkeypatch.setenv("VLLM_ILU_DSPARK_BACKBONE_CG", "1")
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+
+    class Draft:
+        _ilu_try_init_eager_graph = impl.try_init_backbone_graph
+
+    owner = Draft()
+    owner.speculative_config = SimpleNamespace(enforce_eager=True)
+    manager = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    init = Mock(
+        side_effect=lambda obj, mode: setattr(obj, "query_cudagraph_manager", manager)
+    )
+    flash.make_init_cudagraph_manager(init)(owner, CUDAGraphMode.FULL)
+    init.assert_called_once_with(owner, CUDAGraphMode.FULL)
+    assert not hasattr(owner, "_ilu_head_hidden_buf")
+    assert not hasattr(manager, "run_fullgraph")

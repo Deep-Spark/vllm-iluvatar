@@ -11,18 +11,16 @@ from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_util
 
 def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type: str):
     monkeypatch.setattr(patch_kv_cache_utils, "_installed_planner", None)
-    monkeypatch.setattr(patch_kv_cache_utils, "_original_planner", None)
+    monkeypatch.setattr(patch_kv_cache_utils, "_budget", None)
+    monkeypatch.setattr(patch_kv_cache_utils, "_after_plan", None)
     import vllm.envs as envs
     from vllm.v1 import core
 
     from vllm_iluvatar.v1 import core as ilu_core
 
-    monkeypatch.setattr(
-        envs, "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", flash_quant_type, raising=False
-    )
-    monkeypatch.setattr(
-        envs, "VLLM_ILU_MLA_ATTN_QUANT_TYPE", mla_quant_type, raising=False
-    )
+    # __getattr__ resolves env values dynamically. Restore key absence on teardown.
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", flash_quant_type)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_MLA_ATTN_QUANT_TYPE", mla_quant_type)
 
     def original_from_groups(vllm_config, kv_cache_groups, available_memory):
         return vllm_config, kv_cache_groups, available_memory

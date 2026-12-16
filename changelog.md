@@ -46,6 +46,8 @@
 
 ### Changed
 
+- DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
+
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
 - **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
   `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`

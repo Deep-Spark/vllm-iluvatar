@@ -64,3 +64,51 @@ def test_patch_replaces_functions_when_quantization_is_enabled(
         modules.community.generate_scheduler_kv_cache_config.base
         is modules.original_scheduler
     )
+
+
+@pytest.mark.parametrize(
+    "key", ["VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "VLLM_ILU_MLA_ATTN_QUANT_TYPE"]
+)
+def test_quantization_override_restores_dynamic_reader(monkeypatch, key):
+    from vllm import envs
+
+    monkeypatch.delitem(vars(envs), key, raising=False)
+    with monkeypatch.context() as scoped:
+        setup_kv_cache_modules(scoped, flash_quant_type="KVINT8", mla_quant_type="INT8")
+        assert key in vars(envs)
+    assert key not in vars(envs)
+
+
+def test_no_model_policy_uses_generic_planner(monkeypatch):
+    from vllm_iluvatar import ilu_patch
+    from vllm_iluvatar.ilu_patch import general_patch
+
+    modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
+    )
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(
+        ilu_patch, "_iter_patch_modules", lambda: [("base", patch_kv_cache_utils)]
+    )
+    ilu_patch._discover_and_apply()
+    installed = modules.community.get_kv_cache_configs
+    assert installed.base is modules.original_configs
+    assert installed(None, [], [100]) == (None, [], [100])
+
+
+@pytest.mark.parametrize(
+    "slot,register",
+    [("_budget", "register_budget"), ("_after_plan", "register_finalizer")],
+)
+def test_conflicting_callbacks(monkeypatch, slot, register):
+    from vllm_iluvatar.ilu_patch.general_patches.kv_cache import (
+        patch_kv_cache_utils as patch,
+    )
+
+    monkeypatch.setattr(patch, slot, None)
+    bind = getattr(patch, register)
+    bind(len)
+    bind(len)
+    with pytest.raises(RuntimeError, match="Conflicting"):
+        bind(sum)
+    assert getattr(patch, slot) is len

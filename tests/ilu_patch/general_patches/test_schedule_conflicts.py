@@ -36,7 +36,7 @@ from vllm_iluvatar.ilu_patch.general_patches.scheduler import (
 
 @pytest.fixture(scope="module")
 def schedule_rules():
-    installer, rules = ilu_patch._discover_schedule(register_patches=False)
+    installer, rules = ilu_patch._discover_patches(register_patches=False)
     assert installer is patch.register_schedule
     assert rules, "No Scheduler.schedule transforms discovered"
     assert all(isinstance(rule, ScheduleTransform) for rule in rules)
@@ -70,7 +70,7 @@ def test_discovery_does_not_call_registration_hooks(monkeypatch):
     hook = Mock()
     module = SimpleNamespace(register=hook)
     monkeypatch.setattr(ilu_patch, "_iter_patch_modules", lambda: [("other", module)])
-    assert ilu_patch._discover_schedule(register_patches=False) == (None, ())
+    assert ilu_patch._discover_patches(register_patches=False) == (None, ())
     hook.assert_not_called()
 
 

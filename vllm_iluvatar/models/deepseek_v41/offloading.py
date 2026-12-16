@@ -258,7 +258,11 @@ def validate_offload_target(vllm_config: VllmConfig) -> None:
 
 
 def _needs_rank_safe_geometry(vllm_config) -> bool:
-    return is_ilu_dsv41_config(vllm_config) and uses_pp_offloading(vllm_config)
+    return (
+        ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED
+        and is_ilu_dsv41_config(vllm_config)
+        and uses_pp_offloading(vllm_config)
+    )
 
 
 def uses_pp_offloading(vllm_config) -> bool:
@@ -360,7 +364,7 @@ def attach_offload_geometry_if_needed(
     vllm_config: VllmConfig, configs: list[KVCacheConfig]
 ) -> None:
     """Attach per-rank bytes to finalized DSV4.1 plans for native PP offload."""
-    if not uses_pp_offloading(vllm_config):
+    if not _needs_rank_safe_geometry(vllm_config):
         return
 
     geometry = tuple(_worker_bytes_per_block(config) for config in configs)

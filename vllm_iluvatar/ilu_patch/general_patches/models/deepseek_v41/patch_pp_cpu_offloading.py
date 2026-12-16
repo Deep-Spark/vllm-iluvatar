@@ -3,7 +3,7 @@
 
 Corresponds to: vllm/v1/{core/kv_cache_utils,kv_offload/cpu/{spec,gpu_worker}}.py
                vllm/distributed/kv_transfer/kv_connector/v1/offloading{,_connector}
-Target   : Planner attestation, config builder, spec, CPU worker, registration and handshake.
+Target   : Config builder, spec, CPU worker, registration and handshake.
 Baseline : v0.31.0 (341bf7d4d1244424c94296ce4fc5626ad14b827a)
 Why      : Preserve DSV4.1 non-uniform PP geometry and CoreX private pinned storage.
 How      : Lazy mirror-module binding; unchanged paths delegate to community.
@@ -15,12 +15,13 @@ Fingerprint: CPUOffloadingWorker.__init__ and shutdown copies are checked agains
 
 from __future__ import annotations
 
-import os
-import sys
 from functools import cache
-from multiprocessing import current_process
+
+from vllm.logger import init_logger
 
 from vllm_iluvatar.ilu_patch import general_patch as p
+
+logger = init_logger(__name__)
 
 # Verbatim pinned community source; update snapshots and worker copies together.
 # fmt: off
@@ -145,8 +146,8 @@ def register() -> None:
     )
 
 
-def _attest_bindings() -> None:
-    """Verify process-local offloading bindings in registration tests."""
+def attest_required_bindings() -> None:
+    """Warn on missing bindings and fail startup when offloading is required."""
     from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import config
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -155,75 +156,55 @@ def _attest_bindings() -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
         OffloadingConnector,
     )
-    from vllm.v1.core import kv_cache_utils
     from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.config as config_impl
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.worker as reg_impl
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading_connector as connector_impl
-    import vllm_iluvatar.v1.core.kv_cache_utils as kv_impl
     import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
     import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
+    from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.models.deepseek_v41.offloading import (
+        attach_offload_geometry_if_needed,
+    )
 
-    from . import patch_kv_cache_utils
+    from ...kv_cache.patch_kv_cache_utils import check_planner_bindings
 
-    planner = patch_kv_cache_utils._installed_planner
     bindings = {
-        "planner": planner is not None
-        and kv_cache_utils.get_kv_cache_configs is planner,
-        "config_builder": config.build_offloading_config
+        **check_planner_bindings(finalizer=attach_offload_geometry_if_needed),
+        "config_builder": getattr(config, "build_offloading_config", None)
         is config_impl._ilu_build_offloading_config,
-        "connector_builder": offloading_connector.build_offloading_config
+        "connector_builder": getattr(
+            offloading_connector, "build_offloading_config", None
+        )
         is config_impl._ilu_build_offloading_config,
-        "spec_init": CPUOffloadingSpec.__init__
+        "spec_init": getattr(CPUOffloadingSpec, "__init__", None)
         is spec_impl._ilu_cpu_offloading_spec_init,
-        "spec_worker": CPUOffloadingSpec.create_worker
+        "spec_worker": getattr(CPUOffloadingSpec, "create_worker", None)
         is spec_impl._ilu_create_cpu_offloading_worker,
-        "worker_init": CPUOffloadingWorker.__init__
+        "worker_init": getattr(CPUOffloadingWorker, "__init__", None)
         is gpu_impl._ilu_cpu_offloading_worker_init,
-        "worker_shutdown": CPUOffloadingWorker.shutdown
+        "worker_shutdown": getattr(CPUOffloadingWorker, "shutdown", None)
         is gpu_impl._ilu_cpu_offloading_worker_shutdown,
-        "paired_registration": OffloadingConnectorWorker.register_kv_caches
+        "paired_registration": getattr(
+            OffloadingConnectorWorker, "register_kv_caches", None
+        )
         is reg_impl._ilu_register_kv_caches,
         "handshake": (
-            OffloadingConnector.set_xfer_handshake_metadata_pp_aware
+            getattr(OffloadingConnector, "set_xfer_handshake_metadata_pp_aware", None)
             is connector_impl._ilu_offloading_set_xfer_handshake_metadata_pp_aware
         ),
     }
-    engine_core = sys.modules.get("vllm.v1.engine.core")
-    engine_planner: bool | str = "not_loaded"
-    if engine_core is not None:
-        engine_planner = getattr(engine_core, "get_kv_cache_configs", None) is planner
-        bindings["engine_planner"] = engine_planner
 
-    failed = [name for name, bound in bindings.items() if bound is not True]
+    failed = [name for name, bound in bindings.items() if not bound]
     if failed:
-        raise RuntimeError(
-            "Required DSV4.1 PP CPU offload bindings are missing: "
-            f"{failed}; bindings={bindings}"
-        )
-    from vllm.logger import init_logger
-
-    logger = init_logger(__name__)
-    logger.info(
-        "DSV4.1 PP CPU offload bindings attested: pid=%d, process=%s, "
-        "patch_file=%s, planner=%s, engine_planner=%s, "
-        "config_builder=%s, connector_builder=%s, spec_init=%s, "
-        "spec_worker=%s, handshake=%s, planner_impl=%s, worker_impl=%s",
-        os.getpid(),
-        current_process().name,
-        __file__,
-        bindings["planner"],
-        engine_planner,
-        bindings["config_builder"],
-        bindings["connector_builder"],
-        bindings["spec_init"],
-        bindings["spec_worker"],
-        bindings["handshake"],
-        kv_impl.__file__,
-        gpu_impl.__file__,
-    )
+        message = f"DSV4.1 PP CPU offload bindings missing or replaced: {failed}"
+        if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
+            raise RuntimeError(message)
+        logger.warning(message)
+        return
+    logger.debug("DSV4.1 PP CPU offload bindings verified")
 
 
 def _bind_offloading_handshake_noop() -> None:
@@ -286,6 +267,18 @@ def _apply() -> None:
     import vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.offloading.worker as reg_impl
     import vllm_iluvatar.v1.kv_offload.cpu.gpu_worker as gpu_impl
     import vllm_iluvatar.v1.kv_offload.cpu.spec as spec_impl
+    from vllm_iluvatar import envs
+
+    from ...kv_cache.patch_kv_cache_utils import register_finalizer
+
+    # Only here are all worker plans available before scheduler deepcopy.
+    # Private CoreX storage and paired page registration remain independent.
+    if envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
+        from vllm_iluvatar.models.deepseek_v41.offloading import (
+            attach_offload_geometry_if_needed,
+        )
+
+        register_finalizer(attach_offload_geometry_if_needed)
 
     current_build = config.build_offloading_config
     if current_build is not config_impl._ilu_build_offloading_config:

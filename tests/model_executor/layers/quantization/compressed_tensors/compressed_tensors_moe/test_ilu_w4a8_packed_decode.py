@@ -466,3 +466,37 @@ def test_ixmm_requires_original_nn_v1_contract(monkeypatch, unsupported):
     else:
         method.gemm2_info.format_str = "TN"
     assert not method._supports_ixmm_decode(layer)
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("nn_v1", True),
+        ("nn_v2", True),
+        ("tn_v2", False),
+        ("gemm2_tn", False),
+        ("has_bias", False),
+        ("fused_algo", False),
+        ("version_3", False),
+        ("non_ivcore11", False),
+    ],
+)
+def test_supports_packed_int8_decode_requires_nn_and_ixmm_contract(
+    monkeypatch, case, expected
+):
+    monkeypatch.setattr(mod, "is_ivcore11", lambda: case != "non_ivcore11")
+    monkeypatch.setattr(
+        mod.envs,
+        "VLLM_ILU_MOE_EP_LL_MOE_ALGO",
+        "FUSED" if case == "fused_algo" else "GEMV",
+    )
+    method = make_method()
+    method.gemm_format = "TN" if case == "tn_v2" else "NN"
+    method.version = 1 if case == "nn_v1" else (3 if case == "version_3" else 2)
+    method.static_input_scales = False
+    method.has_bias = case == "has_bias"
+    method.gemm1_info = W4A8GroupGemmInfo(method.gemm_format, 4096, 4096)
+    method.gemm2_info = W4A8GroupGemmInfo(
+        "TN" if case in ("tn_v2", "gemm2_tn") else "NN", 2048, 4096
+    )
+    assert method.supports_packed_int8_decode is expected

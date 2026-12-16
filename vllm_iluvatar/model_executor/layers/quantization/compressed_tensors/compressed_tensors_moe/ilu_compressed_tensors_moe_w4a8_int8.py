@@ -662,7 +662,9 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 layer.w2_weight,
             )
 
-        # The MR NN V1 checkpoint is already packed; only resolve its backend.
+        # The MR NN V1/V2 checkpoints share the packed INT4 layout; V2 scales
+        # through ixmm alpha=18 without mutating the checkpoint scales used by
+        # prefill.
         layer._use_ixmm_decode = self._supports_ixmm_decode(layer)
         if layer._use_ixmm_decode:
             from ixformer.inference.backend_registry import registry
@@ -670,7 +672,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             registry.resolve("moe_w4a8_group_gemm_ixmm", "ixmm")
 
     def _supports_ixmm_decode(self, layer: torch.nn.Module) -> bool:
-        """Supported NN V1 EP16 layout for the ixformer ixmm decode backend."""
+        """Supported NN V1/V2 EP16 layout for the ixformer ixmm decode backend."""
         from ixformer.inference.ixmm_backend import ixmm_available
 
         return (
@@ -679,7 +681,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             and self.weight_symmetric
             and not self.has_bias
             and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
-            and self.version == 1
+            and self.version in (1, 2)
             and self.group_size == -1
             and self.gemm_format == "NN"
             and self.gemm1_info.format_str == self.gemm2_info.format_str == "NN"
@@ -805,6 +807,28 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             )
         )
 
+    @property
+    def supports_packed_int8_decode(self) -> bool:
+        """Whether ``_apply_ep_packed_ixmm`` accepts pre-quantized INT8 packets."""
+        gemm1_info = getattr(self, "gemm1_info", None)
+        gemm2_info = getattr(self, "gemm2_info", None)
+        return (
+            gemm1_info is not None
+            and self.gemm_format == "NN"
+            and (
+                gemm2_info is None
+                or gemm1_info.format_str == gemm2_info.format_str == "NN"
+            )
+            and self.version in (1, 2)
+            and self.group_size == -1
+            and self.weight_symmetric
+            and not getattr(self, "has_bias", False)
+            and not self.static_input_scales
+            and gemm1_info.get_k() == gemm1_info.get_pad_k()
+            and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
+            and is_ivcore11()
+        )
+
     def apply(
         self,
         layer: RoutedExperts,
@@ -837,8 +861,8 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             only_decode = bool(forward_context.dp_metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
 
-        if packed and (not use_ep or only_decode or is_capturing):
-            raise ValueError("Packed INT8 input requires eager EP Prefill or Mixed")
+        if packed and (not use_ep or (only_decode and not self.supports_packed_int8_decode)):
+            raise ValueError("Packed INT8 input requires supported EP Prefill, Mixed, or Decode")
 
         if use_ep:
             return self._apply_ep(
@@ -952,7 +976,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                     and self.gemm1_info.format_str == self.gemm2_info.format_str == "TN"
                 )
                 or (
-                    self.version == 1
+                    self.version in (1, 2)
                     and self.gemm1_info.format_str == self.gemm2_info.format_str == "NN"
                     and getattr(layer, "_use_ixmm_decode", False)
                 )
@@ -1054,7 +1078,11 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
+        *,
+        packed_hidden_size: int | None = None,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        dtype = x.dtype if out_dtype is None else out_dtype
         full = topk_ids.shape[0] * layer.top_k
         start = layer.moe_config.ep_rank * layer.local_num_experts
         sorted_ids = torch.empty(full, dtype=torch.int32, device=x.device)
@@ -1075,11 +1103,17 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 packed_to_expert_row=inverse,
             )
         )
-        act, scales = self._expand_and_quant(
-            layer, x, full, sorted_ids, src, output_format=0, check_valid=True
-        )
+        if packed_hidden_size is not None:
+            act, scales = expand_packed_routed_rows(
+                x, packed_hidden_size, src, full, layer.top_k
+            )
+        else:
+            act, scales = self._expand_and_quant(
+                layer, x, full, sorted_ids, src, output_format=0, check_valid=True
+            )
+        ixmm_alpha = 18.0 if self.version == 2 else 1.0
         out = torch.empty(
-            (full, self.gemm1_info.get_n()), dtype=x.dtype, device=x.device
+            (full, self.gemm1_info.get_n()), dtype=dtype, device=x.device
         )
         ixfops.moe_w4a8_group_gemm_ixmm(
             act,
@@ -1089,7 +1123,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             layout,
             output=out,
             group_size=0,
-            alpha=1.0,
+            alpha=ixmm_alpha,
             backend="ixmm",
         )
         act, scales = ixfops.activation_dynamic_scaled_int8(
@@ -1100,7 +1134,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             limit=layer.swiglu_limit,
         )
         out = torch.empty(
-            (full, self.gemm2_info.get_n()), dtype=x.dtype, device=x.device
+            (full, self.gemm2_info.get_n()), dtype=dtype, device=x.device
         )
         ixfops.moe_w4a8_group_gemm_ixmm(
             act,
@@ -1110,7 +1144,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             layout,
             output=out,
             group_size=0,
-            alpha=1.0,
+            alpha=ixmm_alpha,
             backend="ixmm",
         )
         # W2 stays expert-major: the reduction consumes the inverse mapping.
@@ -1142,11 +1176,15 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         packed = isinstance(x, tuple)
         if packed:
             if len(x) != 3:
-                raise ValueError("Invalid packed INT8 input for W4A8 Prefill")
+                raise ValueError("Invalid packed INT8 input for W4A8 EP")
             x, hidden_size, dtype = x
+            packed_eligible = (
+                self.supports_packed_int8_decode
+                if run_decode
+                else self.supports_packed_int8_prefill
+            )
             if (
-                run_decode
-                or not self.supports_packed_int8_prefill
+                not packed_eligible
                 or layer.w13_input_scale is not None
                 or not isinstance(x, torch.Tensor)
                 or x.ndim != 2
@@ -1160,8 +1198,20 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 or dtype != torch.bfloat16
             ):
                 raise ValueError(
-                    f"Invalid packed INT8 input for {self.gemm_format} W4A8 Prefill"
+                    f"Invalid packed INT8 input for {self.gemm_format} W4A8 EP"
                 )
+            if run_decode and getattr(layer, "_use_ixmm_decode", False) and 0 < x.shape[0] <= 512:
+                return self._apply_ep_packed_ixmm(
+                    layer,
+                    x,
+                    topk_weights,
+                    topk_ids,
+                    shared_experts_input,
+                    packed_hidden_size=hidden_size,
+                    out_dtype=dtype,
+                )
+            if run_decode:
+                raise ValueError("Packed INT8 decode requires IXMM W4A8 decode")
             logger.info_once(
                 "Packed INT8 Prefill active for compressed-tensors W4A8 %s v%d",
                 self.gemm_format,

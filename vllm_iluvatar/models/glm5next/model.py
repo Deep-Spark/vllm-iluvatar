@@ -100,6 +100,7 @@ def _target_sequence_parallel(vllm_config: VllmConfig, *, is_mtp_layer=False):
     parallel = vllm_config.parallel_config
     return (
         vllm_config.model_config.hf_config.mhc
+        and envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL
         and parallel.use_sequence_parallel_moe
         and parallel.all2all_backend == "allgather_reducescatter"
         and parallel.pipeline_parallel_size == 1

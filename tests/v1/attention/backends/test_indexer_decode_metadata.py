@@ -368,3 +368,104 @@ def test_mla_request_mapping_queued_mtp_graph_batches():
     torch.testing.assert_close(
         actual, torch.tensor(expected, dtype=torch.int32), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("compress_ratio", [1, 4])
+def test_update_draft_decode_metadata_keeps_padded_rows_zero(compress_ratio):
+    """Padded tail rows incremented by _update_draft_inputs_kernel must remain zero."""
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepSeekV32IndexerDecodeMetadata,
+        IluDeepseekV32IndexerMetadata,
+    )
+
+    b_cap = 8
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder._fused_glm5next_decode_metadata = False
+    builder.compress_ratio = compress_ratio
+    builder.cu_seqlens_kv_buffer = torch.zeros(b_cap + 1, dtype=torch.int32, device=DEVICE)
+
+    # Simulate _prepare_decode_inputs_kernel (B_live=2) followed by
+    # _update_draft_inputs_kernel incrementing all B_cap rows (padded tail -> 4).
+    qsl = torch.tensor([0, 1, 2, 2, 2, 2, 2, 2, 2], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor([12, 25, 4, 4, 4, 4, 4, 4], dtype=torch.int32, device=DEVICE)
+    decode_seq_lens = (
+        seq_lens
+        if compress_ratio == 1
+        else torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE)
+    )
+    decode = IluDeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.zeros((b_cap, 1), dtype=torch.int32, device=DEVICE),
+        seq_lens=decode_seq_lens,
+        decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+        requires_padding=False,
+        cu_seqlen_ks=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlen_ke=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        valid_lens=torch.full((b_cap,), -1, dtype=torch.int32, device=DEVICE),
+        cu_seqlens_kv=builder.cu_seqlens_kv_buffer,
+        cu_seqlens_q=qsl,
+        max_context_len=1024,
+        max_q_len=1,
+        max_kv_len=1024,
+        per_req_decode_lens=torch.ones(b_cap, dtype=torch.int32, device=DEVICE),
+    )
+    metadata = IluDeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        num_reqs=b_cap,
+        max_query_len=1,
+        max_seq_len=1024,
+        num_actual_tokens=b_cap,
+        query_start_loc=qsl,
+        slot_mapping=torch.zeros(b_cap, dtype=torch.int64, device=DEVICE),
+        head_dim=128,
+        block_table=None,
+        token_to_req_indices=torch.arange(b_cap, dtype=torch.int32, device=DEVICE),
+        num_states=1,
+        num_decodes=b_cap,
+        num_decode_tokens=b_cap,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        prefill=None,
+        decode=decode,
+        raw_slot_mapping=None,
+    )
+
+    builder.update_draft_decode_metadata(metadata)
+    s0, s1 = 12 // compress_ratio, 25 // compress_ratio
+    assert decode.seq_lens.cpu().tolist() == [s0, s1, 0, 0, 0, 0, 0, 0]
+    assert builder.cu_seqlens_kv_buffer.cpu().tolist() == [
+        0,
+        s0,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+        s0 + s1,
+    ]
+    assert decode.cu_seqlen_ks.cpu().tolist() == [0, s0, 0, 0, 0, 0, 0, 0]
+    assert decode.cu_seqlen_ke.cpu().tolist() == [s0, s0 + s1, 0, 0, 0, 0, 0, 0]
+    assert decode.valid_lens.cpu().tolist() == [s0, s1, 0, 0, 0, 0, 0, 0]
+
+    if not INTERPRET:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            builder.update_draft_decode_metadata(metadata)
+        # Replay with 3 active requests and dirty padded tail seq_lens.
+        qsl.copy_(torch.tensor([0, 1, 2, 3, 3, 3, 3, 3, 3], dtype=torch.int32))
+        seq_lens.copy_(torch.tensor([16, 20, 28, 5, 5, 5, 5, 5], dtype=torch.int32))
+        graph.replay()
+        r0, r1, r2 = 16 // compress_ratio, 20 // compress_ratio, 28 // compress_ratio
+        assert decode.seq_lens.cpu().tolist() == [r0, r1, r2, 0, 0, 0, 0, 0]
+        assert decode.cu_seqlen_ks.cpu().tolist() == [0, r0, r0 + r1, 0, 0, 0, 0, 0]
+        assert decode.cu_seqlen_ke.cpu().tolist() == [
+            r0,
+            r0 + r1,
+            r0 + r1 + r2,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        assert decode.valid_lens.cpu().tolist() == [r0, r1, r2, 0, 0, 0, 0, 0]

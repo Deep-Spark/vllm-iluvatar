@@ -244,7 +244,7 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
                 },
                 (4096, 8192): {
                     "format": "TN",
-                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
+                    "func": [(0, w8a8_gemm)],
                 },
                 # Select GEMV/GEMM here; ixformer/ixinfer selects the GEMM tile.
                 # Shared gate/up: TP4 / TP2 / TP1.
@@ -758,7 +758,7 @@ class IluW8A8OnlineLinearMethod(LinearMethodBase):
         output = self.scheme.apply_weights(layer, flat, bias=None)
         tail = None
         if self.quantized_rows is not None:
-            if flat.is_cuda and self.scheme.arch == "ivcore30":
+            if flat.is_cuda and self.scheme.arch in ("ivcore30", "ivcore11"):
                 tail = ixf_ops.linear(flat, layer.bf16_tail_weight)
             else:
                 tail = torch.nn.functional.linear(flat, layer.bf16_tail_weight)

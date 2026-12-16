@@ -510,6 +510,8 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM5NEXT_GATHER_BEFORE_GATE: bool = True
     VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF: bool = False
     VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE: int = 0
+    # Runtime default depends on GPU arch: True on ivcore30, False on ivcore11.
+    VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL: bool = False
     VLLM_ILU_GLM5_PROFILE: str | None = None
     VLLM_ILU_GLM5_FP8_ATTN: bool = False
     VLLM_ILU_GLM_LL_SHARED_DISPATCH_OVERLAP: bool = False
@@ -601,6 +603,7 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_W4A8_GEMV_PERF: bool = False
     VLLM_ILU_MOE_EP_LL_MOE_ALGO: str = "GEMV"
     VLLM_ILU_MOE_EP_RS_TP_AG: bool = False
+    VLLM_ILU_MOE_PACKED_INT8_DECODE: bool = False
     VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD: int = 256
     VLLM_ILU_MXFP4_MOE_BACKEND: str = "ixmm"
     VLLM_ILU_REJECTION_SAMPLER_MAX_CHUNK_BYTES: int = 128 * 1024 * 1024
@@ -972,6 +975,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE": _int_reader(
         "VLLM_ILU_GLM5NEXT_REFRESH_EAGLE_PROOF_TRACE", 0, minimum=0
     ),
+    "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL": _bool_reader(
+        "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL",
+        lambda: "1" if is_ivcore30() else "0",
+    ),
     # Unset/blank -> None. Legacy unprefixed ILU_GLM5_PROFILE is no longer read.
     "VLLM_ILU_GLM5_PROFILE": _str_reader("VLLM_ILU_GLM5_PROFILE", None),
     "VLLM_ILU_GLM5_FP8_ATTN": _bool_reader("VLLM_ILU_GLM5_FP8_ATTN", "0"),
@@ -1037,6 +1044,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_COMPACT_RAGGED_GATHER", "0", raise_error=True
     ),
     "VLLM_ILU_FUSE_EP_COMBINE": _bool_reader("VLLM_ILU_FUSE_EP_COMBINE", "0"),
+    "VLLM_ILU_MOE_PACKED_INT8_DECODE": _bool_reader(
+        "VLLM_ILU_MOE_PACKED_INT8_DECODE", "0"
+    ),
     "VLLM_ILU_E25_COMPACT_ENGRAM": _bool_reader(
         "VLLM_ILU_E25_COMPACT_ENGRAM", "0", raise_error=True
     ),

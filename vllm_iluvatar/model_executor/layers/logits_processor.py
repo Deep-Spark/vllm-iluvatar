@@ -9,14 +9,18 @@ local maximum reduction is specialized. Ordinary logits processing is inherited.
 from __future__ import annotations
 
 import torch
-from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.greedy_tp import (
     greedy_local_pair,
     greedy_rank_winner,
@@ -29,7 +33,7 @@ from vllm_iluvatar.v1.hisparse.synchronization import (
 
 def _use_split_argmax(logits: torch.Tensor) -> bool:
     return (
-        is_ivcore30()
+        (is_ivcore30() or is_ivcore11())
         and logits.is_cuda
         and logits.dtype in (torch.float32, torch.bfloat16)
         and logits.ndim == 2
@@ -97,13 +101,33 @@ class IluLogitsProcessor(LogitsProcessor):
         values = logits.gather(1, indices[:, None]).squeeze(1)
         return values, indices
 
+    @staticmethod
+    def _gather_rank_pairs(
+        local_pair: torch.Tensor,
+        tp_size: int,
+    ) -> torch.Tensor:
+        """Collect per-rank (value, global_id) pairs; use all_reduce inside CUDA Graphs."""
+        batch = local_pair.shape[0]
+        if torch.cuda.is_current_stream_capturing():
+            pairs = torch.zeros(
+                (batch, tp_size, 2),
+                dtype=local_pair.dtype,
+                device=local_pair.device,
+            )
+            pairs[:, get_tensor_model_parallel_rank(), :].copy_(local_pair)
+            reduced = tensor_model_parallel_all_reduce(pairs.view(-1, 2 * tp_size))
+            return reduced.view(batch, tp_size, 2)
+        return tensor_model_parallel_all_gather(local_pair, dim=-1).view(
+            batch, tp_size, 2
+        )
+
     def get_top_tokens(
         self,
         lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not is_ivcore30():
+        if not (is_ivcore30() or is_ivcore11()):
             return super().get_top_tokens(lm_head, hidden_states, embedding_bias)
         if self.scale <= 0.0 and self.scale != 1.0:
             raise ValueError(
@@ -126,9 +150,8 @@ class IluLogitsProcessor(LogitsProcessor):
                 self._get_greedy_metadata(logits),
                 lm_head.shard_indices.org_vocab_start_index,
             )
-            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
             return greedy_rank_winner(
-                gathered.view(hidden_states.shape[0], lm_head.tp_size, 2)
+                self._gather_rank_pairs(local_pair, lm_head.tp_size)
             )
 
         local_values, local_indices = self._local_max(logits)
@@ -137,7 +160,6 @@ class IluLogitsProcessor(LogitsProcessor):
             return global_indices
 
         local_pair = torch.stack((local_values.float(), global_indices.float()), dim=-1)
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
-        gathered = gathered.view(hidden_states.shape[0], lm_head.tp_size, 2)
+        gathered = self._gather_rank_pairs(local_pair, lm_head.tp_size)
         max_rank = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         return gathered[:, :, 1].gather(-1, max_rank).squeeze(-1).to(torch.int64)

@@ -142,3 +142,33 @@ def test_v41_native_decode_switches_honor_legacy_names(ilu_envs, monkeypatch, su
     assert getattr(community_envs, name) is True
     monkeypatch.setenv(name, "0")
     assert getattr(community_envs, name) is False
+
+
+def test_packed_int8_decode_is_canonical_only(ilu_envs, monkeypatch):
+    canonical = "VLLM_ILU_MOE_PACKED_INT8_DECODE"
+    legacy = "VLLM_MOE_PACKED_INT8_DECODE"
+    monkeypatch.delenv(canonical, raising=False)
+    monkeypatch.delenv(legacy, raising=False)
+    ilu_envs.apply()
+    assert legacy not in community_envs.environment_variables
+    assert getattr(community_envs, canonical) is False
+    monkeypatch.setenv(legacy, "1")
+    assert getattr(community_envs, canonical) is False
+    monkeypatch.setenv(canonical, "1")
+    assert getattr(community_envs, canonical) is True
+
+
+@pytest.mark.parametrize(
+    "architecture,expected",
+    [("ivcore30", True), ("ivcore11", False)],
+)
+def test_glm5next_sequence_parallel_arch_default(
+    ilu_envs, monkeypatch, architecture, expected
+):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.delenv("VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", raising=False)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+    ilu_envs.apply()
+    assert community_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is expected
+    assert ilu_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is expected

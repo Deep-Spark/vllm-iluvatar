@@ -1362,3 +1362,51 @@ def test_ixinfer_w4a8_run_standard_packed_gemm_forwarding(
         assert args["group_size"] == -1
         assert args["output_dtype"] == torch.bfloat16
     assert recorded["reduce"]["output"] is out_buf
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_identity_indices_capture_does_not_corrupt_shared_graph_pool():
+    """Capturing larger then smaller graph on a shared pool must not poison _IDENTITY_CACHE."""
+    device = torch.device("cuda")
+    packed_mod._IDENTITY_CACHE.clear()
+    try:
+        # Warmup creates a small entry (n=8).
+        warm = packed_mod._identity_indices(8, device)
+        assert torch.equal(warm.cpu(), torch.arange(8, dtype=torch.int32))
+        cache_ptr_before = packed_mod._IDENTITY_CACHE[device].data_ptr()
+
+        pool = torch.cuda.graph_pool_handle()
+        # Capture g64 (needs n=64 > 8) then g32 (needs n=32) on the same pool.
+        g64 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g64, pool=pool):
+            idx64 = packed_mod._identity_indices(64, device)
+            out64 = idx64.clone()
+        # Cache must NOT have been replaced by a graph-pool tensor.
+        assert packed_mod._IDENTITY_CACHE[device].data_ptr() == cache_ptr_before
+        assert packed_mod._IDENTITY_CACHE[device].numel() == 8
+
+        g32 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g32, pool=pool):
+            idx32 = packed_mod._identity_indices(32, device)
+            out32 = idx32.clone()
+
+        # Replay g32 BEFORE g64 ever replays: must produce exact range(32).
+        g32.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out32.cpu(), torch.arange(32, dtype=torch.int32))
+        g64.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out64.cpu(), torch.arange(64, dtype=torch.int32))
+    finally:
+        packed_mod._IDENTITY_CACHE.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_is_i32_row_viewable_rejects_non_4_divisible_width():
+    backing = torch.zeros((2, 64), dtype=torch.int8, device="cuda")
+    sliced = backing[:, :50]
+    assert sliced.stride() == (64, 1)
+    assert packed_mod._is_i32_row_viewable(sliced) is False
+    # Width divisible by 4 with 4-byte-aligned stride remains viewable.
+    aligned_slice = backing[:, :48]
+    assert packed_mod._is_i32_row_viewable(aligned_slice) is True

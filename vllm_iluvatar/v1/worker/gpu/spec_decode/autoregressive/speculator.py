@@ -37,7 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 
 logger = init_logger(__name__)
 
@@ -54,6 +54,25 @@ def _use_tp1_full_draft_graph(speculator: Any) -> bool:
         and _is_ivcore30_fn()
         and ilu_envs.VLLM_ILU_TP1_FULL_DRAFT_GRAPH
     )
+
+
+def _uses_in_graph_local_argmax(speculator: Any) -> bool:
+    """True when local argmax runs through IluLogitsProcessor's graph-safe all_reduce."""
+    if not (
+        is_ivcore11()
+        and getattr(speculator, "use_local_argmax_reduction", False)
+        and getattr(speculator, "draft_logits", None) is None
+    ):
+        return False
+    from vllm_iluvatar.model_executor.layers.logits_processor import (
+        IluLogitsProcessor,
+    )
+
+    model = getattr(speculator, "model", None)
+    for candidate in (model, getattr(model, "model", None)):
+        if isinstance(getattr(candidate, "logits_processor", None), IluLogitsProcessor):
+            return True
+    return False
 
 
 def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
@@ -94,6 +113,8 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
                 "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active (fused_multi_step=%s)",
                 fused_multi_step,
             )
+            return orig_capture(self)
+        if _uses_in_graph_local_argmax(self):
             return orig_capture(self)
         # Option B runs sample_draft + update_draft_inputs eagerly after each
         # per-step decode graph replay (_multi_step_decode). Fused multi-step
@@ -163,7 +184,11 @@ def make_propose(orig_propose):
         if _use_tp1_full_draft_graph(self):
             return orig_propose(self, input_batch, *args, **kwargs)
         mgr = self.prefill_cudagraph_manager
-        if mgr is None or mgr.cudagraph_mode == CUDAGraphMode.NONE:
+        if (
+            mgr is None
+            or mgr.cudagraph_mode == CUDAGraphMode.NONE
+            or _uses_in_graph_local_argmax(self)
+        ):
             return orig_propose(self, input_batch, *args, **kwargs)
 
         replay = mgr.run_fullgraph
@@ -228,7 +253,11 @@ def make_multi_step_decode(
             orig_rfg(desc)
             self._generate_draft_tail(num_reqs)
 
-        if mgr is not None and batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if (
+            mgr is not None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and not _uses_in_graph_local_argmax(self)
+        ):
             mgr.run_fullgraph = run_fullgraph_with_tail  # type: ignore[method-assign]
         try:
             orig_msd(

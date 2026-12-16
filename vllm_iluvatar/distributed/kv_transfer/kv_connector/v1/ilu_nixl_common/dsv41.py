@@ -23,6 +23,7 @@ from .handshake_validation import (
     validate_indexer_kv_layout,
     validate_main_kv_format,
 )
+from .pp_topology import parse_pp_stage_layer_sets, pp_stage_layer_set
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -166,55 +167,47 @@ def effective_pp_producers(
     ``[3,6)`` in ``3,3,3,3,2,2,2,22``) lets empty producer ranks skip dummy
     NIXL notifications completely while keeping D's expected count exact.
     """
-    c_counts = [int(x) for x in consumer_pp_split.split(",")]
-    d_start = sum(c_counts[:consumer_pp_rank])
-    d_end = d_start + c_counts[consumer_pp_rank]
-
     eff_layer_end = kv_layer_end
     if eff_layer_end is None and dsv41_layout is not None:
         eff_layer_end = dsv41_layout.kv_layer_end
 
+    d_layers = pp_stage_layer_set(consumer_pp_split, consumer_pp_rank)
+    if eff_layer_end is not None:
+        d_layers = frozenset(idx for idx in d_layers if idx < eff_layer_end)
+    if not d_layers:
+        return 0
+
+    p_sets = parse_pp_stage_layer_sets(producer_pp_split)
     if (
         dsv41_layout is not None
         and dsv41_layout.swa_bounded_replay
         and dsv41_layout.kv_source_layers
     ):
-        eff_d_end = min(d_end, eff_layer_end) if eff_layer_end is not None else d_end
-        if d_start >= eff_d_end:
-            return 0
-        target_sources = [
-            s for s in dsv41_layout.kv_source_layers if d_start <= s < eff_d_end
-        ]
+        target_sources = frozenset(
+            s for s in dsv41_layout.kv_source_layers if s in d_layers
+        )
         if not target_sources:
             return 0
-        p_counts = [int(x) for x in producer_pp_split.split(",")]
         count = 0
-        p_start = 0
-        for num_layers in p_counts:
-            p_end = p_start + num_layers
-            eff_p_end = (
-                min(p_end, eff_layer_end) if eff_layer_end is not None else p_end
+        for p_layers in p_sets:
+            eff_p = (
+                frozenset(idx for idx in p_layers if idx < eff_layer_end)
+                if eff_layer_end is not None
+                else p_layers
             )
-            if p_start < eff_p_end and any(
-                p_start <= s < eff_p_end for s in target_sources
-            ):
+            if eff_p & target_sources:
                 count += 1
-            p_start = p_end
         return count
 
-    if eff_layer_end is not None:
-        d_end = min(d_end, eff_layer_end)
-    if d_start >= d_end:
-        return 0
-    p_counts = [int(x) for x in producer_pp_split.split(",")]
     count = 0
-    p_start = 0
-    for num_layers in p_counts:
-        p_end = p_start + num_layers
-        eff_p_end = min(p_end, eff_layer_end) if eff_layer_end is not None else p_end
-        if p_start < eff_p_end and max(d_start, p_start) < min(d_end, eff_p_end):
+    for p_layers in p_sets:
+        eff_p = (
+            frozenset(idx for idx in p_layers if idx < eff_layer_end)
+            if eff_layer_end is not None
+            else p_layers
+        )
+        if eff_p & d_layers:
             count += 1
-        p_start = p_end
     return count
 
 

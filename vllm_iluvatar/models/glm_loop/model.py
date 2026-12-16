@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import vllm.envs as vllm_envs
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe.layer import (
@@ -25,8 +27,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsMRoPE
-from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsMRoPE,
+    SupportsPP,
+)
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    maybe_prefix,
+)
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar import envs as ilu_envs
@@ -53,6 +63,8 @@ from .attention import (
 )
 from .kernels import enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
+from .pp_plan import GlmLoopPPPlan, HopSpec, build_glm_loop_pp_plan
+from .pp_transport import LoopedPPTransport
 
 logger = init_logger(__name__)
 
@@ -455,34 +467,89 @@ def _allocate_topk(vllm_config, config, device):
 
 
 class GlmLoopModel(nn.Module):
-    def __init__(self, vllm_config, prefix):
+    def __init__(self, vllm_config, prefix=""):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
+        self.vllm_config = vllm_config
         self.config = config
         self.layout = layout = GlmLoopLayout.from_config(config)
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size, config.hidden_size
+
+        pp_group = get_pp_group()
+        pp_rank = pp_group.rank_in_group
+        pp_size = pp_group.world_size
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        num_mtp_layers = (
+            int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+            if spec_cfg is not None
+            else 0
         )
-        self.norm = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.pp_plan: GlmLoopPPPlan = build_glm_loop_pp_plan(
+            layout,
+            config.indexer_types,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+            partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
+            vllm_config=vllm_config,
+            num_mtp_layers=num_mtp_layers,
+            loop_kv_cache_swa=bool(getattr(config, "loop_kv_cache_swa", False)),
+        )
+        self.pp_transport = LoopedPPTransport(self.pp_plan, vllm_config=vllm_config)
+        # Global across all PP ranks so collective worker guards (e.g. PP schema
+        # exchange in IluWorker) stay synchronized across Prelude/Loop/Coda.
+        self.is_looped_pp = self.pp_plan.has_multi_stage_loop
+
+        tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
+        if self.pp_plan.is_first_rank or (
+            tie_word_embeddings and self.pp_plan.is_last_rank
+        ):
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size, config.hidden_size
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
+
+        if self.pp_plan.is_last_rank:
+            self.norm = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
+            self.norm = PPMissingLayer()
+
         self.rotary_emb = GlmLoopRotaryEmbedding(
             config, vllm_config.model_config.max_model_len
         )
-        self.loop_damp_gates = nn.ModuleList(
-            nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
-        )
+        if self.pp_plan.owns_loop_gates:
+            self.loop_damp_gates = nn.ModuleList(
+                nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
+            )
+        else:
+            self.loop_damp_gates = nn.ModuleList(
+                PPMissingLayer() for _ in range(layout.cycles)
+            )
 
         anchors = layout.index_anchors(config.indexer_types)
-        retained = set(anchors[layout.first_loop_end : layout.first_coda_slot])
-        device = self.embed_tokens.weight.device
-        common_buffer = _allocate_topk(vllm_config, config, device)
+        owned_set = set(self.pp_plan.owned_slots)
+        retained = set(self.pp_plan.retained_anchors)
+        device = torch.get_default_device()
+        common_buffer = (
+            _allocate_topk(vllm_config, config, device) if owned_set else None
+        )
         retained_buffers = {
             anchor: _allocate_topk(vllm_config, config, device)
             for anchor in sorted(retained)
         }
+        self.buffers_by_anchor = {
+            anchor: retained_buffers.get(anchor, common_buffer)
+            for anchor in set(anchors)
+        }
         self.layers = nn.ModuleList()
         for slot, anchor in enumerate(anchors):
+            if slot not in owned_set:
+                self.layers.append(PPMissingLayer())
+                continue
             physical = layout.slot_to_physical(slot)
-            layer_prefix = f"{prefix}.layers.{slot}"
+            layer_prefix = f"{prefix}.layers.{slot}" if prefix else f"layers.{slot}"
+            quant_layer_prefix = (
+                f"{prefix}.layers.{physical}" if prefix else f"layers.{physical}"
+            )
             if layout.first_loop_end <= slot < layout.first_coda_slot:
                 layer = GlmLoopLaterCycleDecoderLayer(
                     vllm_config, config, layer_prefix, self.layers[physical]
@@ -492,12 +559,134 @@ class GlmLoopModel(nn.Module):
                     vllm_config,
                     config,
                     layer_prefix,
-                    retained_buffers.get(anchor, common_buffer),
+                    self.buffers_by_anchor[anchor],
                     full_indexer=(slot == anchor),
                     physical=physical,
-                    quant_prefix=f"{prefix}.layers.{physical}",
+                    quant_prefix=quant_layer_prefix,
                 )
             self.layers.append(layer)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return self.pp_transport.make_empty_intermediate_tensors(
+            batch_size,
+            dtype,
+            device,
+            hidden_size=self.config.hidden_size,
+            index_topk=self.config.index_topk,
+        )
+
+    def _copy_topk_to_buffer(
+        self,
+        anchor_slot: int | None,
+        topk: torch.Tensor | None,
+        num_tokens: int,
+        step: GlmLoopAttentionStep,
+    ) -> None:
+        if anchor_slot is None or topk is None:
+            return
+        buf = self.buffers_by_anchor.get(anchor_slot)
+        if buf is None:
+            return
+        buf[:num_tokens].copy_(topk[:num_tokens])
+        step.indices.pop(id(buf), None)
+
+    def _topk_for_hop(
+        self, hop: HopSpec | None, num_tokens: int, *, clone: bool = False
+    ) -> torch.Tensor | None:
+        if hop is None or not hop.carries_topk or hop.topk_anchor_slot is None:
+            return None
+        buf = self.buffers_by_anchor.get(hop.topk_anchor_slot)
+        if buf is None:
+            return None
+        sliced = buf[:num_tokens]
+        return sliced.clone() if clone else sliced
+
+    def _apply_hop_inputs(
+        self,
+        hop: HopSpec | None,
+        tensors: dict[str, torch.Tensor] | IntermediateTensors,
+        state: GlmLoopRegionState,
+        num_tokens: int,
+        step: GlmLoopAttentionStep,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        tensor_map = (
+            tensors.tensors if isinstance(tensors, IntermediateTensors) else tensors
+        )
+        hidden = tensor_map["hidden_states"]
+        residual = tensor_map.get("residual")
+        if hop is not None and hop.carries_loop_state:
+            state.cycle_input = tensor_map.get("loop_cycle_input")
+            state.beta = tensor_map.get("loop_beta")
+        if hop is not None and hop.carries_topk:
+            self._copy_topk_to_buffer(
+                hop.topk_anchor_slot, tensor_map.get("topk_indices"), num_tokens, step
+            )
+        return hidden, residual
+
+    def _run_slot_sequence(
+        self,
+        slots: tuple[int, ...],
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        step: GlmLoopAttentionStep,
+        state: GlmLoopRegionState,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        pending_extra = None
+        last_idx = len(slots) - 1
+        for idx, slot in enumerate(slots):
+            region = self.layout.region_boundary_index(slot)
+            # When the previous rank ended at the Loop exit boundary, it already
+            # applied the Coda entry damped combination before sending.
+            skip_coda_entry = (
+                idx == 0
+                and slot == self.layout.first_coda_slot
+                and self.pp_plan.outer_in_hop is not None
+                and not self.pp_plan.outer_in_hop.carries_residual
+            )
+            if region is not None and not skip_coda_entry:
+                if pending_extra is not None:
+                    hidden = hidden + pending_extra
+                    pending_extra = None
+                gate = (
+                    self.loop_damp_gates[region]
+                    if region < self.layout.cycles
+                    else None
+                )
+                hidden = _enter_region(hidden, residual, state, gate)
+                residual = None
+
+            layer = self.layers[slot]
+            next_is_boundary = (
+                idx < last_idx
+                and self.layout.region_boundary_index(slots[idx + 1]) is not None
+            )
+            defer_shared = (
+                layer.is_moe
+                and hidden.is_cuda
+                and hidden.dtype == torch.bfloat16
+                and idx < last_idx
+                and not next_is_boundary
+            )
+            moe_runner = getattr(layer.mlp, "experts", None) if defer_shared else None
+            can_defer = moe_runner is not None and hasattr(
+                moe_runner, "begin_deferred_shared_add"
+            )
+            if can_defer:
+                moe_runner.begin_deferred_shared_add()
+            try:
+                hidden, residual = layer(
+                    hidden, residual, step, extra_add=pending_extra
+                )
+            finally:
+                pending_extra = (
+                    moe_runner.end_deferred_shared_add() if can_defer else None
+                )
+
+        if pending_extra is not None:
+            hidden = hidden + pending_extra
+        return hidden, residual
 
     def _make_step(
         self, positions: torch.Tensor, hidden: torch.Tensor
@@ -521,10 +710,14 @@ class GlmLoopModel(nn.Module):
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
     ):
-        num_tokens = (
-            input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
-        )
-        _dev_t = input_ids if inputs_embeds is None else inputs_embeds
+        if self.pp_plan.is_first_rank:
+            _dev_t = input_ids if inputs_embeds is None else inputs_embeds
+            num_tokens = _dev_t.shape[0]
+        else:
+            assert intermediate_tensors is not None
+            _dev_t = intermediate_tensors["hidden_states"]
+            num_tokens = _dev_t.shape[0]
+
         if num_tokens >= 2048 and _dev_t.is_cuda:
             ensure_driver_free_vram(
                 _dev_t.device,
@@ -532,59 +725,103 @@ class GlmLoopModel(nn.Module):
                 min_cached_unused_bytes=512 * 1024 * 1024,
             )
 
-        hidden = (
-            self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        )
-        residual = None
-        step = self._make_step(positions, hidden)
-
         state = GlmLoopRegionState()
-        pending_extra = None
-        num_slots = len(self.layers)
-        for slot, layer in enumerate(self.layers):
-            if (region := self.layout.region_boundary_index(slot)) is not None:
-                if pending_extra is not None:
-                    hidden = hidden + pending_extra
-                    pending_extra = None
-                gate = (
-                    self.loop_damp_gates[region]
-                    if region < self.layout.cycles
-                    else None
-                )
-                hidden = _enter_region(hidden, residual, state, gate)
-                residual = None
-            defer_shared = (
-                layer.is_moe
-                and hidden.is_cuda
-                and hidden.dtype == torch.bfloat16
-                and (slot + 1) < num_slots
-                and self.layout.region_boundary_index(slot + 1) is None
+        if self.pp_plan.is_first_rank:
+            hidden = (
+                self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
             )
-            moe_runner = getattr(layer.mlp, "experts", None) if defer_shared else None
-            can_defer = moe_runner is not None and hasattr(
-                moe_runner, "begin_deferred_shared_add"
+            residual = None
+            step = self._make_step(positions, hidden)
+        else:
+            step = self._make_step(positions, _dev_t)
+            hidden, residual = self._apply_hop_inputs(
+                self.pp_plan.outer_in_hop,
+                intermediate_tensors,
+                state,
+                num_tokens,
+                step,
             )
-            if can_defer:
-                moe_runner.begin_deferred_shared_add()
-            try:
-                hidden, residual = layer(
-                    hidden, residual, step, extra_add=pending_extra
-                )
-            finally:
-                pending_extra = (
-                    moe_runner.end_deferred_shared_add() if can_defer else None
+
+        if self.pp_plan.in_multi_stage_loop:
+            if self.pp_plan.prelude_slots:
+                hidden, residual = self._run_slot_sequence(
+                    self.pp_plan.prelude_slots, hidden, residual, step, state
                 )
 
-        if pending_extra is not None:
-            hidden = hidden + pending_extra
-            pending_extra = None
+            cycle0_loop = self.pp_plan.loop_cycle_slots(0)
+            hidden, residual = self._run_slot_sequence(
+                cycle0_loop, hidden, residual, step, state
+            )
+            out_hop0 = self.pp_plan.cycle_out_hops[0]
+            self.pp_transport.send_hop(
+                out_hop0,
+                hidden,
+                residual,
+                topk=self._topk_for_hop(out_hop0, num_tokens),
+                is_loopback=self.pp_plan.is_last_loop_rank,
+            )
+
+            for c_idx in range(self.layout.cycles - 1):
+                cycle = c_idx + 1
+                in_hop = self.pp_plan.cycle_in_hops[c_idx]
+                recvd = self.pp_transport.recv_hop(
+                    in_hop,
+                    hidden,
+                    is_loopback=self.pp_plan.is_first_loop_rank,
+                )
+                if recvd is not None:
+                    hidden, residual = self._apply_hop_inputs(
+                        in_hop, recvd, state, num_tokens, step
+                    )
+                hidden, residual = self._run_slot_sequence(
+                    self.pp_plan.loop_cycle_slots(cycle),
+                    hidden,
+                    residual,
+                    step,
+                    state,
+                )
+                if cycle < self.layout.cycles - 1:
+                    out_hop = self.pp_plan.cycle_out_hops[cycle]
+                    self.pp_transport.send_hop(
+                        out_hop,
+                        hidden,
+                        residual,
+                        topk=self._topk_for_hop(out_hop, num_tokens),
+                        cycle_input=state.cycle_input,
+                        beta=state.beta,
+                        is_loopback=self.pp_plan.is_last_loop_rank,
+                    )
+
+            if self.pp_plan.coda_slots:
+                hidden, residual = self._run_slot_sequence(
+                    self.pp_plan.coda_slots, hidden, residual, step, state
+                )
+        else:
+            hidden, residual = self._run_slot_sequence(
+                self.pp_plan.owned_slots, hidden, residual, step, state
+            )
+
+        if self.pp_plan.outer_out_hop is not None:
+            out_hop = self.pp_plan.outer_out_hop
+            if not out_hop.carries_residual:
+                hidden = _enter_region(hidden, residual, state, None)
+                residual = None
+            payload = self.pp_transport.build_hop_payload(
+                out_hop,
+                hidden,
+                residual,
+                topk=self._topk_for_hop(out_hop, num_tokens, clone=True),
+                cycle_input=state.cycle_input,
+                beta=state.beta,
+            )
+            return IntermediateTensors(payload)
 
         if self.layout.first_coda_slot == self.layout.effective_layers:
             hidden = _enter_region(hidden, residual, state, None)
-            out = self.norm(hidden)
-        else:
-            out = self.norm(hidden, residual)[0]
-        return out
+            return self.norm(hidden)
+        if residual is None:
+            return self.norm(hidden)
+        return self.norm(hidden, residual)[0]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_decoder_weights(self, weights, self.config.n_routed_experts)
@@ -598,6 +835,11 @@ _PACKED = {
 
 def load_decoder_weights(module, weights, num_experts):
     params = dict(module.named_parameters())
+    missing_prefixes = tuple(
+        f"{mod_name}."
+        for mod_name, submod in module.named_modules()
+        if isinstance(submod, PPMissingLayer)
+    )
     expert_mapping = {
         weight_part.removeprefix("experts.").removesuffix("."): (
             param_part,
@@ -631,6 +873,8 @@ def load_decoder_weights(module, weights, num_experts):
             parameter = params[name]
             getattr(parameter, "weight_loader", default_weight_loader)(parameter, value)
             loaded.add(name)
+            continue
+        if missing_prefixes and name.startswith(missing_prefixes):
             continue
 
         expert_prefix, sep, expert_name = name.partition(".mlp.experts.")
@@ -726,7 +970,9 @@ class GlmLoopMoEModel(MixtureOfExperts):
 
 def set_glm_loop_moe_layers(model, layers):
     unique = dict.fromkeys(
-        layer.mlp for layer in layers if isinstance(layer.mlp, GlmLoopMoE)
+        layer.mlp
+        for layer in layers
+        if not isinstance(layer, PPMissingLayer) and isinstance(layer.mlp, GlmLoopMoE)
     )
     for mlp in unique:
         routed = getattr(mlp.experts, "routed_experts", None)
@@ -735,7 +981,7 @@ def set_glm_loop_moe_layers(model, layers):
     model._set_moe_parameters(model.config, [mlp.experts for mlp in unique])
 
 
-class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
+class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel, SupportsPP):
     packed_modules_mapping = _PACKED
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -743,9 +989,22 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         set_max_num_seqs_from_config(vllm_config)
         self.config = vllm_config.model_config.hf_text_config
         self.model = GlmLoopModel(vllm_config, maybe_prefix(prefix, "model"))
+        self.is_looped_pp = self.model.is_looped_pp
         set_glm_loop_moe_layers(self, self.model.layers)
-        self.lm_head = ParallelLMHead(self.config.vocab_size, self.config.hidden_size)
+        if self.model.pp_plan.is_last_rank:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size, self.config.hidden_size
+            )
+            if getattr(self.config, "tie_word_embeddings", False):
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return self.model.make_empty_intermediate_tensors(batch_size, dtype, device)
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)
@@ -756,7 +1015,7 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states):
@@ -764,7 +1023,8 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 
     def process_weights_after_loading(self):
         for layer in self.model.layers:
-            layer.self_attn.prepare_absorbed_weights()
+            if not isinstance(layer, PPMissingLayer):
+                layer.self_attn.prepare_absorbed_weights()
 
     def get_expert_mapping(self):
         return fused_moe_make_expert_params_mapping(

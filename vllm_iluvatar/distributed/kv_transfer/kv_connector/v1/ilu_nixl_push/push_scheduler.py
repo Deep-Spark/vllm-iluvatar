@@ -6,11 +6,9 @@ import time
 import uuid
 from typing import Any
 
-from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
 )
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     KpoolTailSpec,
@@ -26,6 +24,7 @@ from ..ilu_nixl_common.fp8_hetero.wire_layout import (
     use_host_staging_wire,
 )
 from ..ilu_nixl_common.pool_directory import PoolDirectory
+from ..ilu_nixl_common.pp_topology import resolve_pp_split
 from .base_scheduler import IluNixlPushBaseConnectorScheduler
 from .metadata import ChunkPushReqMeta, resolve_push_registration_timeout
 from .proxy_registration import ProxyRegistrationMixin
@@ -95,20 +94,8 @@ def _drop_blocks_in_fresh_range(
 
 
 def _infer_pp_split(vllm_config) -> str:
-    """Return comma-separated layer counts for every PP stage."""
-    pp_size = vllm_config.parallel_config.pipeline_parallel_size
-    model_config = vllm_config.model_config
-    hf_text_config = getattr(model_config, "hf_text_config", None)
-    if hf_text_config is not None and hasattr(hf_text_config, "num_hidden_layers"):
-        num_hidden_layers = hf_text_config.num_hidden_layers
-    else:
-        num_hidden_layers = model_config.hf_config.num_hidden_layers
-
-    parts: list[str] = []
-    for pp_rank in range(pp_size):
-        start, end = get_pp_indices(num_hidden_layers, pp_rank, pp_size)
-        parts.append(str(end - start))
-    return ",".join(parts)
+    """Return canonical PP stage split string for metadata & pairing."""
+    return resolve_pp_split(vllm_config)
 
 
 def _group_contains_kpool_tail(spec) -> bool:
@@ -131,7 +118,7 @@ class IluNixlPushConnectorScheduler(
         self._hetero_cfg = HeteroDtypeConfig.from_vllm_config(
             vllm_config, kv_cache_config
         )
-        self._pp_split = envs.VLLM_PP_LAYER_PARTITION or _infer_pp_split(vllm_config)
+        self._pp_split = resolve_pp_split(vllm_config)
         self._host_staging_producer = use_host_staging_wire(vllm_config)
 
         # P side: producer requests sent chunk-by-chunk, keyed by request id.

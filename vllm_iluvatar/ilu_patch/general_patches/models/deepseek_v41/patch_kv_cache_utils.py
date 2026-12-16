@@ -1,40 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Install DeepSeek V4.1 indexer budgeting and PP geometry after generic planning."""
-
-from __future__ import annotations
-
-from collections.abc import Callable
+"""Reserve split indexer scale memory independently of CPU offloading."""
 
 from vllm_iluvatar.ilu_patch import general_patch as p
-from vllm_iluvatar.ilu_patch.general_patches.kv_cache import (
-    patch_kv_cache_utils as base,
-)
+from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 
-_installed_planner: Callable[..., object] | None = None
+from ...kv_cache.patch_kv_cache_utils import register_budget
 
 
 def register() -> None:
-    p.register_once(__name__, _apply, detail="DeepSeek V4.1 KV cache planning")
+    p.register_once(
+        __name__,
+        lambda: register_budget(_reserve),
+        detail="DSV4.1 indexer scale budget",
+    )
 
 
-def _apply() -> None:
-    global _installed_planner
+def _reserve(original, config, specs, available):
+    if not is_ilu_dsv41_config(config):
+        return original(config, specs, available)
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+        reserve_indexer_scale_memory,
+    )
 
-    base.register()
-    from vllm.v1.core import kv_cache_utils
-
-    from vllm_iluvatar.models.deepseek_v41.kv_cache_planner import make_dsv41_planner
-
-    generic = kv_cache_utils.get_kv_cache_configs
-    if generic is not base._installed_planner:
-        raise RuntimeError(
-            "DeepSeek V4.1 expected the generic get_kv_cache_configs binding "
-            "but another patch replaced it"
-        )
-    if base._original_planner is None:
-        raise RuntimeError(
-            "Generic KV cache planner did not capture its upstream function"
-        )
-    planner = make_dsv41_planner(base._original_planner, generic)
-    p.rebind_module_func(kv_cache_utils, "get_kv_cache_configs", planner)
-    _installed_planner = planner
+    return reserve_indexer_scale_memory(original, config, specs, available)

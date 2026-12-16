@@ -84,7 +84,7 @@ def _iter_patch_modules():
             yield info.name, importlib.import_module(info.name)
 
 
-def _discover_schedule(*, register_patches: bool):
+def _discover_patches(*, register_patches: bool):
     """Collect the same ordered rules for runtime installation and read-only tests."""
     transforms = {}
     install_schedule = None
@@ -108,6 +108,6 @@ def _discover_schedule(*, register_patches: bool):
 
 
 def _discover_and_apply() -> None:
-    install_schedule, transforms = _discover_schedule(register_patches=True)
-    if install_schedule is not None:
-        install_schedule(transforms)
+    install, rules = _discover_patches(register_patches=True)
+    if install is not None:
+        install(rules)

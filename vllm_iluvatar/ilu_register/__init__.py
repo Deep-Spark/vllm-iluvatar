@@ -72,6 +72,7 @@ _OOT_MODEL_PACKAGES = [
     "vllm_iluvatar.models.hy_v4",
     "vllm_iluvatar.models.hy_v4_flash",
     "vllm_iluvatar.models.minimax_m3",
+    "vllm_iluvatar.models.pixtral",
     "vllm_iluvatar.models.step5",
     "vllm_iluvatar.models.qwen4_exp",
 ]

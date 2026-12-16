@@ -1736,7 +1736,8 @@ def test_v41_moe_only_marks_layers_that_enter_forward_dp_ep(
 
     runner = StubExpertsRunner()
     monkeypatch.setattr(
-        v41_mod, "GateLinear", lambda **_kw: torch.nn.Linear(512, 4, bias=False)
+        "vllm_iluvatar.models.deepseek_v41.common.moe.GateLinear",
+        lambda **_kw: torch.nn.Linear(512, 4, bias=False),
     )
     monkeypatch.setattr(v41_mod, "FusedMoEFactory", lambda **_kw: runner)
     monkeypatch.setattr(v41_mod, "IluDeepseekV4Fp8MLP", lambda **_kw: shared)

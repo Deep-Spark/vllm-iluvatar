@@ -1382,6 +1382,8 @@ _ILU_GUARD_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILUVATAR_ENABLE_STARTUP_PATCH": _bool_reader(
         "VLLM_ILUVATAR_ENABLE_STARTUP_PATCH", "0"
     ),
+    # Opt in to DSV4.1 rank-aware PP CPU offload and strict startup checks.
+    # Does not enable the upstream OffloadingConnector or split indexer.
     "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED": _bool_reader(
         "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", "0"
     ),

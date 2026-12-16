@@ -207,7 +207,6 @@ def test_e25_split_boundary_roundtrip_is_byte_exact_and_leaves_neighbors(row):
 
 def test_split_replanning_publishes_pp_owners_once(monkeypatch):
     from vllm_iluvatar import envs
-    from vllm_iluvatar.models.deepseek_v41.kv_cache_planner import make_dsv41_planner
     from vllm_iluvatar.v1.core import kv_cache_utils as planning
 
     monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", False)
@@ -231,7 +230,9 @@ def test_split_replanning_publishes_pp_owners_once(monkeypatch):
         publish(config, configs)
 
     monkeypatch.setattr(planning, "_attach_group_pp_owners", record)
-    planner = make_dsv41_planner(allocate, planning.make_get_kv_cache_configs(allocate))
+    planner = planning.make_get_kv_cache_configs(
+        allocate, plan=reserve_indexer_scale_memory
+    )
     configs = planner(cfg, [{"key": spec}] * 2, [12 * 2 * 65536] * 2)
     assert calls == ["plan", "plan", "owners"]
     for config in configs:

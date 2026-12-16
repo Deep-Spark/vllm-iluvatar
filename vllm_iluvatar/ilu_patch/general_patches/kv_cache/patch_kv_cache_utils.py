@@ -18,13 +18,10 @@ Scope    : quantized planning is gated by the attention quantization
 from __future__ import annotations
 
 import inspect
+import sys
 from collections.abc import Callable
 
 from vllm_iluvatar.ilu_patch import general_patch as p
-
-# Keep the upstream callable separate from the installed generic wrapper.
-_original_planner: Callable[..., object] | None = None
-_installed_planner: Callable[..., object] | None = None
 
 _EXPECTED_PARAMETERS = {
     "get_kv_cache_config_from_groups": (
@@ -39,6 +36,58 @@ _EXPECTED_PARAMETERS = {
     ),
     "generate_scheduler_kv_cache_config": ("kv_cache_configs",),
 }
+
+
+# Resolve each stage at call time so discovery order cannot change the planner.
+_installed_planner: Callable | None = None
+_budget: Callable | None = None
+_after_plan: Callable | None = None
+
+
+def register_budget(callback: Callable) -> None:
+    global _budget
+    if _budget is not None and _budget is not callback:
+        raise RuntimeError("Conflicting KV budget callbacks")
+    _budget = callback
+
+
+def register_finalizer(callback: Callable) -> None:
+    global _after_plan
+    if _after_plan is not None and _after_plan is not callback:
+        raise RuntimeError("Conflicting KV finalizers")
+    _after_plan = callback
+
+
+def check_planner_bindings(*, finalizer: Callable) -> dict[str, bool]:
+    """Check the installed planner, any loaded engine alias and the requested hook."""
+    from vllm.v1.core import kv_cache_utils
+
+    def matches(module) -> bool:
+        return (
+            _installed_planner is not None
+            and getattr(module, "get_kv_cache_configs", None) is _installed_planner
+        )
+
+    bindings = {
+        "planner": matches(kv_cache_utils),
+        "planner_finalizer": _after_plan is finalizer,
+    }
+    # Workers need not import EngineCore just to verify a process-local alias.
+    engine = sys.modules.get("vllm.v1.engine.core")
+    if engine is not None:
+        bindings["engine_planner"] = matches(engine)
+    return bindings
+
+
+def _plan(original, config, specs, available):
+    if _budget is None:
+        return original(config, specs, available)
+    return _budget(original, config, specs, available)
+
+
+def _finalize(config, configs):
+    if _after_plan is not None:
+        _after_plan(config, configs)
 
 
 def register() -> None:
@@ -61,7 +110,7 @@ def _check_parameters(name: str, function: Callable[..., object]) -> None:
 
 
 def _apply() -> None:
-    global _installed_planner, _original_planner
+    global _installed_planner
 
     import vllm.envs as envs
     import vllm.v1.core.kv_cache_utils as community
@@ -82,13 +131,15 @@ def _apply() -> None:
         else originals["get_kv_cache_config_from_groups"]
     )
 
+    # Only this installer publishes the upstream binding and its aliases.
+    planner = impl.make_get_kv_cache_configs(
+        originals["get_kv_cache_configs"], plan=_plan, finalize=_finalize
+    )
     replacements = {
         "get_kv_cache_config_from_groups": (
             impl.make_get_kv_cache_config_from_groups(base_from_groups)
         ),
-        "get_kv_cache_configs": impl.make_get_kv_cache_configs(
-            originals["get_kv_cache_configs"]
-        ),
+        "get_kv_cache_configs": planner,
         # Clear worker-only FP8 wire state. Keep the community scheduler
         # planner; per-layer HMA specs stay on the worker config.
         "generate_scheduler_kv_cache_config": (
@@ -99,8 +150,7 @@ def _apply() -> None:
     }
     for name, replacement in replacements.items():
         p.rebind_module_func(community, name, replacement)
-    _original_planner = originals["get_kv_cache_configs"]
-    _installed_planner = replacements["get_kv_cache_configs"]
+    _installed_planner = planner
     project_fn = getattr(community, "_project_kv_cache_groups_to_worker", None)
     wrap_project = getattr(impl, "make_project_kv_cache_groups_to_worker", None)
     if project_fn is not None and wrap_project is not None:

@@ -2,6 +2,7 @@
 """Pixtral uses the upstream vision block and the shared ILU encoder attention."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,21 +23,40 @@ def test_pixtral_registration():
 
 
 @pytest.mark.parametrize("level", [0, 1, 2])
+@patch.dict("vllm.model_executor.models.config.MODELS_CONFIG_MAP")
 def test_pixtral_vit_config(monkeypatch, level):
-    from vllm_iluvatar import envs
-    from vllm_iluvatar.platforms.ilu_platform import _validate_pixtral_vit_attention
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    monkeypatch.setattr(envs, "VLLM_ILU_VIT_ATTN_OPT_LEVEL", level)
-    config = SimpleNamespace(architecture="PixtralForConditionalGeneration")
+    from vllm_iluvatar import envs, ilu_register
+    from vllm_iluvatar.models.pixtral.config import PixtralConfig
+
+    arch = "PixtralForConditionalGeneration"
+    package = "vllm_iluvatar.models.pixtral"
+    assert package in ilu_register._OOT_MODEL_PACKAGES
+    monkeypatch.setattr(ilu_register, "_OOT_MODEL_PACKAGES", [package])
+    MODELS_CONFIG_MAP.pop(arch, None)
+    expected = {**MODELS_CONFIG_MAP, arch: PixtralConfig}
+    for _ in range(2):
+        ilu_register._register_models()
+        assert expected == MODELS_CONFIG_MAP
+
+    def verify(architecture):
+        model = SimpleNamespace(
+            architecture=architecture, is_hybrid=False, convert_type="none"
+        )
+        ModelConfig._try_verify_and_update_model_config(model)
+        VllmConfig.try_verify_and_update_config(SimpleNamespace(model_config=model))
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_VIT_ATTN_OPT_LEVEL", level)
     if level == 0:
-        _validate_pixtral_vit_attention(config)
+        verify(arch)
     else:
         with pytest.raises(ValueError, match="VLLM_ILU_VIT_ATTN_OPT_LEVEL=0"):
-            _validate_pixtral_vit_attention(config)
+            verify(arch)
 
-    _validate_pixtral_vit_attention(None)
-    other = SimpleNamespace(architecture="LlavaForConditionalGeneration")
-    _validate_pixtral_vit_attention(other)
+    verify(None)
+    verify("LlavaForConditionalGeneration")
     assert level == envs.VLLM_ILU_VIT_ATTN_OPT_LEVEL
 
 

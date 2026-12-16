@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from vllm.logger import init_logger
 
-from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.models.deepseek_v41.offloading import (
     _GEOMETRY_ATTR,
     _RANK_SAFE_REQUIRED_ATTR,
@@ -35,14 +34,13 @@ def _ilu_build_offloading_config(vllm_config, kv_cache_config):
     if geometry is None:
         raise RuntimeError("DSV4.1 PP CPU offload geometry was not propagated")
     config = _ORIGINAL_BUILD_CONFIG(vllm_config, kv_cache_config)
-    if ilu_envs.VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED:
-        # dataclasses.replace drops dynamic attributes. Keep the requirement
-        # in a declared field too, without modifying the connector's dictionary.
-        object.__setattr__(
-            config,
-            "extra_config",
-            {**config.extra_config, _RANK_SAFE_REQUIRED_ATTR: True},
-        )
+    # dataclasses.replace drops dynamic attributes. Keep the requirement
+    # in a declared field too, without modifying the connector's dictionary.
+    object.__setattr__(
+        config,
+        "extra_config",
+        {**config.extra_config, _RANK_SAFE_REQUIRED_ATTR: True},
+    )
     object.__setattr__(config, _GEOMETRY_ATTR, tuple(geometry))
     object.__setattr__(config, _RANK_SAFE_REQUIRED_ATTR, True)
     return config

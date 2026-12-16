@@ -9,67 +9,65 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from tests.kv_cache_patch_utils import setup_kv_cache_modules
-from vllm_iluvatar import envs
+from vllm_iluvatar import envs, ilu_patch
 from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_utils
 
 
 @pytest.fixture
 def planner_modules(monkeypatch):
     from vllm_iluvatar.ilu_patch import general_patch
-    from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
-        patch_kv_cache_utils as model,
-    )
 
     monkeypatch.setitem(envs.__dict__, "VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED", False)
     modules = setup_kv_cache_modules(
         monkeypatch, flash_quant_type="", mla_quant_type=""
     )
     monkeypatch.setattr(general_patch, "_APPLIED", set())
-    monkeypatch.setattr(model, "_installed_planner", None)
     engine = ModuleType("vllm.v1.engine.core")
     engine.get_kv_cache_configs = modules.original_configs
     monkeypatch.setitem(sys.modules, engine.__name__, engine)
-    return modules, model, engine
+    from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+        patch_kv_cache_utils as model,
+    )
+
+    monkeypatch.setattr(
+        ilu_patch,
+        "_iter_patch_modules",
+        lambda: [("model", model), ("base", patch_kv_cache_utils)],
+    )
+    return modules, patch_kv_cache_utils, engine
 
 
-@pytest.mark.parametrize("model_first", [True, False])
-def test_planner_order_and_repeated_registration(planner_modules, model_first):
-    modules, model, engine = planner_modules
-    base = patch_kv_cache_utils
-    if not model_first:
-        base.register()
-        assert engine.get_kv_cache_configs is base._installed_planner
-    model.register()
+@pytest.mark.parametrize("reverse", [False, True])
+def test_single_planner_installation(monkeypatch, planner_modules, reverse):
+    from vllm_iluvatar.ilu_patch import general_patch
+
+    modules, _, engine = planner_modules
+    discovered = list(ilu_patch._iter_patch_modules())
+    if reverse:
+        discovered.reverse()
+    monkeypatch.setattr(ilu_patch, "_iter_patch_modules", lambda: discovered * 2)
+    assignments = []
+    rebind = general_patch.rebind_module_func
+
+    def record(module, name, value):
+        if module is modules.community and name == "get_kv_cache_configs":
+            assignments.append(value)
+        rebind(module, name, value)
+
+    monkeypatch.setattr(general_patch, "rebind_module_func", record)
+    ilu_patch._discover_and_apply()
+    ilu_patch._discover_and_apply()
     installed = modules.community.get_kv_cache_configs
-    assert installed is model._installed_planner
-    assert base._original_planner is modules.original_configs
-    assert installed is not base._installed_planner
-    for patch in (base, model, model, base):
-        patch.register()
-        assert modules.community.get_kv_cache_configs is installed
-        assert engine.get_kv_cache_configs is installed
-    cfg = SimpleNamespace(model_config=None)
-    assert installed(cfg, [], [100]) == (cfg, [], [100])
+    assert assignments == [installed]
+    assert installed is engine.get_kv_cache_configs
 
 
-def test_model_planner_rejects_intervening_replacement(planner_modules):
-    modules, model, _ = planner_modules
-    patch_kv_cache_utils.register()
-    replacement = object()
-    modules.community.get_kv_cache_configs = replacement
-    with pytest.raises(RuntimeError, match="another patch replaced"):
-        model.register()
-    assert modules.community.get_kv_cache_configs is replacement
-    assert model._installed_planner is None
-    modules.community.get_kv_cache_configs = patch_kv_cache_utils._installed_planner
-    model.register()
-    assert modules.community.get_kv_cache_configs is model._installed_planner
-
-
-def test_dsv41_planner_dispatch(monkeypatch, planner_modules):
+@pytest.mark.parametrize("base_first", [False, True])
+@pytest.mark.parametrize("model_first", [False, True])
+def test_dsv41_planner_dispatch(monkeypatch, planner_modules, model_first, base_first):
     from vllm_iluvatar.models.deepseek_v41 import indexer_kv, offloading
 
-    modules, model, _ = planner_modules
+    modules, _, _ = planner_modules
     events = []
 
     def reserve(original, *args):
@@ -83,7 +81,11 @@ def test_dsv41_planner_dispatch(monkeypatch, planner_modules):
         "attach_offload_geometry_if_needed",
         lambda *_: events.append("geometry"),
     )
-    model.register()
+    discovered = list(ilu_patch._iter_patch_modules())
+    if base_first:
+        discovered.reverse()
+    monkeypatch.setattr(ilu_patch, "_iter_patch_modules", lambda: discovered)
+    ilu_patch._discover_and_apply()
     installed = modules.community.get_kv_cache_configs
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(architectures=["IluDeepseekV41ForCausalLM"]),
@@ -92,7 +94,8 @@ def test_dsv41_planner_dispatch(monkeypatch, planner_modules):
         ),
         kv_transfer_config=None,
     )
-    installed(SimpleNamespace(model_config=None), [], [100])
-    assert not events
-    installed(cfg, [], [100])
-    assert events == ["scales", "geometry"]
+    other = SimpleNamespace(model_config=None)
+    for config in (cfg, other) if model_first else (other, cfg):
+        events.clear()
+        assert installed(config, [], [100]) == (config, [], [100])
+        assert events == (["scales"] if config is cfg else [])

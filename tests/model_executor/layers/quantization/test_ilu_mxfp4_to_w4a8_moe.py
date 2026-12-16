@@ -250,6 +250,37 @@ def test_pair_order_placement_and_finalization(scale_first, ep, fmt):
         load(layer, "w1", 2)
 
 
+def test_disordered_iterator_matches_natural_order():
+    """Multithread file-completion order must not change converted weights."""
+
+    def feed(order, pending):
+        layer, impl = method(pending=pending)
+        for expert, shard, scale in order:
+            assert load(layer, shard, expert, scale=scale)
+        impl.process_weights_after_loading(layer)
+        return layer
+
+    natural = [
+        (expert, shard, scale)
+        for expert in (5, 2)
+        for shard in ("w1", "w2", "w3")
+        for scale in (False, True)
+    ]
+    # Later experts/shards first, then every scale after every weight.
+    disordered = [
+        (expert, shard, False) for expert in (2, 5) for shard in ("w3", "w2", "w1")
+    ]
+    disordered += [
+        (expert, shard, True) for expert in (2, 5) for shard in ("w3", "w2", "w1")
+    ]
+    baseline = feed(natural, pending=8)
+    shuffled = feed(disordered, pending=8)
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        torch.testing.assert_close(
+            getattr(shuffled, name), getattr(baseline, name), atol=0, rtol=0
+        )
+
+
 def test_missing_duplicate_bound_and_nonlocal():
     layer, impl = method(pending=1)
     assert not load(layer, "w1", 99)
@@ -263,6 +294,25 @@ def test_missing_duplicate_bound_and_nonlocal():
         impl.process_weights_after_loading(layer)
     with pytest.raises(RuntimeError, match="not been finalized"):
         impl.apply(layer, None, None, None, None, None)
+
+
+@pytest.mark.parametrize("fmt", ["TN", "NN"])
+def test_dummy_load_skips_mxfp4_coverage(fmt, monkeypatch):
+    """``--load-format dummy`` never streams shards; finalize must still bind."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    if fmt == "NN" and not is_ivcore30():
+        pytest.skip("NN requires ivcore30")
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    layer, impl = method(fmt=fmt)
+    assert not impl._converted
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    layer.w2_weight_scale.data.fill_(-1.0)
+    impl.process_weights_after_loading(layer)
+    assert impl._finalized
+    assert torch.isfinite(layer.w13_weight_scale).all()
+    assert (layer.w13_weight_scale >= 1e-8).all()
 
 
 def test_tp_rejected_before_allocating():

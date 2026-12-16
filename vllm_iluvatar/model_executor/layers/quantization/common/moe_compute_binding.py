@@ -296,6 +296,15 @@ class MoEComputeBindingMixin:
 
     compute_source = "routed experts"
 
+    def finalize_scales_under_dummy(self, layer, check) -> bool:
+        """Shared carve-outs (1)+(2) for Methods that own this mixin."""
+        from vllm_iluvatar.model_executor.layers.quantization.common.weight_utils import (
+            dummy_guard,
+            moe_scale_data,
+        )
+
+        return dummy_guard(check, *moe_scale_data(layer))
+
     @property
     def is_monolithic(self):
         return False

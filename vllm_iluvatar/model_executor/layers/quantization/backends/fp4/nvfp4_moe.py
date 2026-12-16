@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
@@ -200,6 +201,9 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
     # [ILU override] ModelOptNvFp4FusedMoE.create_weights — delta: optional
     # host staging and per-local-expert load coverage; reuse community layouts.
+    # Under ``--load-format dummy``, allocate the *final* contract shapes
+    # on the compute device (dummy has no checkpoint to host-stage).
+    # Dummy is one-shot: a later real reload needs a fresh module tree.
     def create_weights(
         self,
         layer,
@@ -227,6 +231,14 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(
                 f"NVFP4 expert K dimensions must be divisible by {self.k_alignment}"
             )
+        if weight_utils.is_dummy_load():
+            self._create_dummy_contract_weights(
+                layer,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+            )
+            return
         if self.validate_checkpoint:
             original_loader = extra_weight_attrs["weight_loader"]
             layer._ilu_nvfp4_loaded = {}
@@ -259,25 +271,83 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 **extra_weight_attrs,
             )
 
+    def _create_dummy_contract_weights(
+        self,
+        layer,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+    ) -> None:
+        """Allocate final backend shapes only (carve-out 3 at create_weights).
+
+        Dummy has no checkpoint to stage on host, so ``stage_on_cpu`` is ignored
+        and tensors land on the compute device. Otherwise
+        ``device_loading_context`` would hoist CPU params and copy the same
+        names back to CPU on exit, leaving kernels with host weights.
+        """
+        selection = self._select_compute()
+        # ``_compute_config`` already pads for ixinfer_w4a8.
+        compute = self._compute_config(layer)
+        spec = self._target_spec()
+        # Device comes from ``load_model``'s ambient ``target_device``.
+        # Dummy init (zeros + 127/1.0 scale) lives in ``alloc_for_load``.
+        for group in ("w13", "w2"):
+            if selection.name == "ixinfer_w4a8":
+                runtime_n, runtime_k = (
+                    (2 * compute.intermediate, compute.w13_k)
+                    if group == "w13"
+                    else (compute.w2_n, compute.w2_k)
+                )
+            else:
+                runtime_n, runtime_k = (
+                    (2 * intermediate_size_per_partition, hidden_size)
+                    if group == "w13"
+                    else (hidden_size, intermediate_size_per_partition)
+                )
+            weight_shape, scale_shape = spec.shapes(num_experts, runtime_n, runtime_k)
+            layer.register_parameter(
+                f"{group}_weight",
+                torch.nn.Parameter(
+                    weight_utils.alloc_for_load(weight_shape, spec.weight_dtype),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                f"{group}_weight_scale",
+                torch.nn.Parameter(
+                    weight_utils.alloc_for_load(
+                        scale_shape, spec.scale_dtype, scale=True
+                    ),
+                    requires_grad=False,
+                ),
+            )
+        layer._ilu_dummy_contract = True
+
     def _validate_loaded_experts(self, layer):
         if not self.validate_checkpoint:
             return
-        loaded = layer._ilu_nvfp4_loaded
-        expected = {
-            (f"{'w2' if shard == 'w2' else 'w13'}_{kind}", shard)
-            for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale")
-            for shard in ("w1", "w2", "w3")
-        }
-        reference = loaded.get(("w13_weight", "w1"), set())
-        if (
-            set(loaded) != expected
-            or len(reference) != layer.num_experts
-            or any(experts != reference for experts in loaded.values())
-        ):
-            raise ValueError(
-                "Incomplete NVFP4 experts: every local expert requires "
-                "weight/block/global/input scales for w1/w2/w3"
-            )
+
+        # Same idea as paired_moe_loader.finalize / native MoE: dummy bringup
+        # allocates params in create_weights but never fills the coverage map.
+        def _check() -> None:
+            loaded = layer._ilu_nvfp4_loaded
+            expected = {
+                (f"{'w2' if shard == 'w2' else 'w13'}_{kind}", shard)
+                for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale")
+                for shard in ("w1", "w2", "w3")
+            }
+            reference = loaded.get(("w13_weight", "w1"), set())
+            if (
+                set(loaded) != expected
+                or len(reference) != layer.num_experts
+                or any(experts != reference for experts in loaded.values())
+            ):
+                raise ValueError(
+                    "Incomplete NVFP4 experts: every local expert requires "
+                    "weight/block/global/input scales for w1/w2/w3"
+                )
+
+        self.finalize_scales_under_dummy(layer, _check)
 
     # ``is_monolithic``, ``supports_eplb``, ``maybe_make_prepare_finalize``,
     # ``get_fused_moe_quant_config``, ``select_gemm_impl`` and ``apply`` all
@@ -295,6 +365,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        dummy = weight_utils.is_dummy_load()
         self._validate_loaded_experts(layer)
         selection = self._select_compute()
         compute = self._compute_config(layer)
@@ -303,6 +374,32 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(error)
         spec = self._target_spec()
 
+        # Carve-out (3): create_weights already allocated final contract shapes
+        # on the compute device, so they never enter ``cpu_params``.
+        if dummy:
+            if not getattr(layer, "_ilu_dummy_contract", False):
+                raise RuntimeError(
+                    "NVFP4 dummy bringup expected create_weights to allocate "
+                    "contract shapes (_ilu_dummy_contract missing)"
+                )
+            for group in ("w13", "w2"):
+                scale = getattr(layer, f"{group}_weight_scale")
+                weight_utils.sanitize_dummy_scale(scale.data)
+            self._bind_compute(layer)
+            layer._already_called_process_weights_after_loading = True
+            return
+
+        # Host-staged checkpoint parameters stay on CPU; the derived image must
+        # be built where the compute runs.
+        source_device = layer.w13_weight.device
+        device = (
+            source_device
+            if source_device.type == "cuda"
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+        publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
+
+        # Real checkpoint.
         # A single global scale per expert for w13 (w1 / w3 must match; community
         # warns otherwise at ``modelopt.py:1560-1566``).
         global13 = layer.w13_weight_scale_2
@@ -312,14 +409,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             "w13": global13[:, 0].contiguous(),
             "w2": layer.w2_weight_scale_2.contiguous(),
         }
-        # Host-staged checkpoint parameters stay on CPU; the derived image must
-        # be built where the compute runs.
-        source_device = layer.w13_weight.device
-        device = (
-            source_device
-            if source_device.type == "cuda"
-            else torch.device("cuda", torch.cuda.current_device())
-        )
 
         for group, global_scale in globals_by_group.items():
             weight = getattr(layer, group + "_weight")
@@ -373,7 +462,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 raise ValueError(f"Invalid or non-finite NVFP4 {group} weights")
             # Host-staged checkpoint parameters are restored to CPU by vLLM's
             # loader context; derived buffers must stay on the compute device.
-            publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
             publish(layer, group + "_weight", out_weight)
             publish(layer, group + "_weight_scale", out_scale)
 

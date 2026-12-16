@@ -25,6 +25,7 @@ from vllm.model_executor.models.interfaces import SupportsMRoPE, SupportsPP
 from vllm.model_executor.models.utils import PPMissingLayer, make_layers, maybe_prefix
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar.models.common.dummy_side_tables import DummySideTablesMixin
 from vllm_iluvatar.models.hy_v4.hc import HYV4HCHeadLayer, HYV4HCLayer
 
 from .attention import FlashAttention
@@ -188,7 +189,7 @@ class FlashLayer(nn.Module):
         return self.hc_mlp_layer.post(y, res, post)
 
 
-class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
+class HYV4FlashForCausalLM(DummySideTablesMixin, nn.Module, SupportsPP, SupportsMRoPE):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
         c = vllm_config.model_config.hf_text_config
@@ -282,6 +283,13 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
         self.weight_map = json.loads((self.directory / index_file).read_text())[
             "weight_map"
         ]
+
+    def install_dummy_side_tables(self) -> None:
+        # DummyModelLoader never mmaps Engram tables; mark layers so forward
+        # is identity. Real loads fill them in load_weights + finalize().
+        for layer in self.layers[self.start : self.end]:
+            if layer.engram_layer is not None:
+                layer.engram_layer.ensure_dummy_storage()
 
     @torch.no_grad()
     def load_weights(self, weights):

@@ -159,6 +159,12 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
             for suffix in ("i8_weight_scale", "i8_weight_zero", "bias", "input_scale"):
                 setattr(layer, f"{prefix}_{suffix}", None)
 
+        from vllm_iluvatar.model_executor.layers.quantization.common import (
+            weight_utils,
+        )
+
+        weight_utils.neutralize_dummy_params(layer)
+
     def process_weights_after_loading(self, layer):
         # NN checkpoint scales already include their INT4 dequant factor.
         for prefix, info in (("w13", self.gemm1_info), ("w2", self.gemm2_info)):

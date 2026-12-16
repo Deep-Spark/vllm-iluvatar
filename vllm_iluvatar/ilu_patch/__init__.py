@@ -81,7 +81,14 @@ def _iter_patch_modules():
         ):
             if info.ispkg:
                 continue
-            yield info.name, importlib.import_module(info.name)
+            # One patch must not take down the rest of the chain. A failed
+            # import leaves later modules applying as usual.
+            try:
+                module = importlib.import_module(info.name)
+            except Exception:
+                logger.exception("ILU: failed to import patch %s", info.name)
+                continue
+            yield info.name, module
 
 
 def _discover_patches(*, register_patches: bool):
@@ -100,7 +107,10 @@ def _discover_patches(*, register_patches: bool):
         if register_patches:
             register = getattr(module, "register", None)
             if callable(register):
-                register()
+                try:
+                    register()
+                except Exception:
+                    logger.exception("ILU: failed to apply patch %s", name)
 
     if transforms and install_schedule is None:
         raise RuntimeError("Scheduler.schedule transforms found without an installer")

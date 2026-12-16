@@ -14,6 +14,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
 from .attention import BF16_KV_WIDTH, FP8_KV_WIDTH, FlashAttention
 from .norm import sum_rms_norm
 from .quantization import PACKED_LINEAR_PROJECTIONS
@@ -316,7 +318,18 @@ class DFly(nn.Module):
         self.hidden_correction.down_proj = nn.Linear(3072, 3072, bias=False)
         self.confidence_head = nn.Module()
         self.confidence_head.proj = nn.Linear(3072, 1)
-        self.load_checkpoint(target.directory, target.weight_map)
+        # Real loads: target.bind_checkpoint_source() set directory/weight_map.
+        # Dummy bringup never binds — keep module-init tensors (same as Engram).
+        # Real mode with unbound source must raise (do not silently skip).
+        if not weight_utils.is_dummy_load():
+            directory = getattr(target, "directory", None)
+            weight_map = getattr(target, "weight_map", None)
+            if directory is None or weight_map is None:
+                raise RuntimeError(
+                    "DFly: checkpoint source not bound "
+                    "(call target.bind_checkpoint_source before constructing DFly)"
+                )
+            self.load_checkpoint(directory, weight_map)
         process_weights_after_loading(
             self, vc.model_config, self.final_norm.weight.device
         )

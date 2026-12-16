@@ -26,6 +26,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     resolve_ep_expert_counts,
     validate_non_empty_ep_shards,
@@ -155,11 +156,15 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         self.is_k_full = intermediate_size_per_partition == intermediate_size_full
 
         w13_qweight = Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size,
-                2 * intermediate_size_per_partition // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    hidden_size,
+                    2
+                    * intermediate_size_per_partition
+                    // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
@@ -167,11 +172,13 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_qweight, extra_weight_attrs)
 
         w2_qweight = Parameter(
-            torch.empty(
-                num_experts,
-                intermediate_size_per_partition,
-                hidden_size // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    intermediate_size_per_partition,
+                    hidden_size // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
@@ -184,11 +191,14 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         layer.num_groups_w2 = num_groups_w2
 
         w13_scales = Parameter(
-            torch.empty(
-                num_experts,
-                num_groups_w13,
-                intermediate_size_per_partition * 2,
-                dtype=params_dtype,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    num_groups_w13,
+                    intermediate_size_per_partition * 2,
+                ),
+                params_dtype,
+                scale=True,
             ),
             requires_grad=False,
         )
@@ -196,18 +206,26 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_scales, extra_weight_attrs)
 
         w2_scales = Parameter(
-            torch.empty(num_experts, num_groups_w2, hidden_size, dtype=params_dtype),
+            weight_utils.alloc_for_load(
+                (num_experts, num_groups_w2, hidden_size),
+                params_dtype,
+                scale=True,
+            ),
             requires_grad=False,
         )
         layer.register_parameter("w2_scales", w2_scales)
         set_weight_attrs(w2_scales, extra_weight_attrs)
 
         w13_qzeros = Parameter(
-            torch.empty(
-                num_experts,
-                num_groups_w13,
-                2 * intermediate_size_per_partition // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    num_groups_w13,
+                    2
+                    * intermediate_size_per_partition
+                    // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
@@ -215,11 +233,13 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_qzeros, extra_weight_attrs)
 
         w2_qzeros = Parameter(
-            torch.empty(
-                num_experts,
-                num_groups_w2,
-                hidden_size // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    num_groups_w2,
+                    hidden_size // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )

@@ -29,6 +29,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe impor
     preprocess_fp8_block_weight_for_ixmm,
     swiglustep_limit,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.conversions.fp8_to_fp4 import (
     IX30_GROUP_SIZE,
     Fp8SourceLayout,
@@ -45,11 +46,6 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.registry impor
 # staging buffers are accumulating -- exactly the memory blowup this method
 # exists to avoid -- so it is an error, not a warning.
 _DEFAULT_MAX_PENDING_SHARDS = 8
-
-# Loaders that hand tensors to ``weight_loader`` in a single sequential pass.
-# Anything else may interleave or parallelise shard arrival, which would race
-# on the staging buffers.
-_SEQUENTIAL_LOAD_FORMATS = frozenset({"auto", "safetensors", "pt", "npcache"})
 
 _W13 = "w13"
 _W2 = "w2"
@@ -307,7 +303,7 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
             ("w2_weight", w2_shape, w2_scale_shape),
         ):
             weight = torch.nn.Parameter(
-                torch.empty((num_experts, *shape), dtype=torch.uint8),
+                weight_utils.alloc_for_load((num_experts, *shape), torch.uint8),
                 requires_grad=False,
             )
             layer.register_parameter(name, weight)
@@ -317,7 +313,9 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
             weight.weight_loader = self._make_fp4_weight_loader(layer, name)
 
             scale = torch.nn.Parameter(
-                torch.empty((num_experts, *scale_shape), dtype=torch.float32),
+                weight_utils.alloc_for_load(
+                    (num_experts, *scale_shape), torch.float32, scale=True
+                ),
                 requires_grad=False,
             )
             # No checkpoint tensor maps to this parameter: the converter derives
@@ -410,28 +408,7 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
                 "re-placed afterwards)"
             )
 
-        load_format = self._current_load_format()
-        if load_format is not None and load_format not in _SEQUENTIAL_LOAD_FORMATS:
-            raise ValueError(
-                f"load-time FP4 requires a sequential weight loader; "
-                f"load_format={load_format!r} may interleave shards across "
-                f"threads and race on the staging buffers. Supported: "
-                f"{sorted(_SEQUENTIAL_LOAD_FORMATS)}"
-            )
-
-    @staticmethod
-    def _current_load_format() -> str | None:
-        from vllm.config import get_current_vllm_config
-
-        try:
-            vllm_config = get_current_vllm_config()
-        except Exception:  # noqa: BLE001 - no config outside engine init (tests)
-            return None
-        load_config = getattr(vllm_config, "load_config", None)
-        load_format = getattr(load_config, "load_format", None)
-        if load_format is None:
-            return None
-        return str(getattr(load_format, "value", load_format)).lower()
+        weight_utils.require_non_streaming_load(where="load-time FP4")
 
     # ------------------------------------------------------------------
     # Loaders
@@ -647,6 +624,10 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
     # convert and then drops the block scales. Skipping the parent is mandatory:
     # it would try to read FP8 ``w13_weight`` / ``w2_weight`` that no longer
     # exist in that dtype.
+    #
+    # ``--load-format dummy`` never streams shards through ``weight_loader``
+    # (same carve-out as paired_moe_loader / native MoE): create_weights already
+    # allocated the FP4 image, so skip coverage checks and sanitize scales.
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if self._layer is not layer:
             raise RuntimeError(
@@ -660,20 +641,24 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
             for e in range(self._num_local_experts)
             for shard in ("w1", "w3")
         } | {(_W2, e, "w2") for e in range(self._num_local_experts)}
-        missing = sorted(expected - self._converted)
-        if missing:
-            raise RuntimeError(
-                f"{getattr(layer, 'layer_name', '<moe>')}: {len(missing)} expert "
-                f"shards were never converted to FP4, so the parameter still "
-                f"holds uninitialised bytes. Missing (group, local_expert, "
-                f"shard): {missing[:16]}"
-                f"{' ...' if len(missing) > 16 else ''}"
-            )
-        if self._staging:
-            raise RuntimeError(
-                f"{getattr(layer, 'layer_name', '<moe>')}: FP8 staging buffers are "
-                f"still held after loading: {sorted(self._staging)}"
-            )
+
+        def _check_converted() -> None:
+            missing = sorted(expected - self._converted)
+            if missing:
+                raise RuntimeError(
+                    f"{getattr(layer, 'layer_name', '<moe>')}: {len(missing)} expert "
+                    f"shards were never converted to FP4, so the parameter still "
+                    f"holds uninitialised bytes. Missing (group, local_expert, "
+                    f"shard): {missing[:16]}"
+                    f"{' ...' if len(missing) > 16 else ''}"
+                )
+            if self._staging:
+                raise RuntimeError(
+                    f"{getattr(layer, 'layer_name', '<moe>')}: FP8 staging buffers "
+                    f"are still held after loading: {sorted(self._staging)}"
+                )
+
+        dummy = self.finalize_scales_under_dummy(layer, _check_converted)
 
         for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
             if name in layer._parameters:
@@ -694,10 +679,11 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
 
         logger.debug(
             "load-time FP4: %s converted %d expert shards (%d local experts), "
-            "peak half-loaded shards %d, backend=%s",
+            "peak half-loaded shards %d, backend=%s%s",
             getattr(layer, "layer_name", "<moe>"),
             self._conversions,
             self._num_local_experts,
             self._pending_peak,
             self.converter_backend or "auto",
+            " (dummy bringup)" if dummy else "",
         )

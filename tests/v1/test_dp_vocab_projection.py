@@ -352,3 +352,100 @@ def test_packed_peer_routing_preserves_owner_and_unused_storage(
     # Later draft traffic must not overwrite returned target logits.
     p.received.fill_(987)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_target_only_controller_pair_and_dummy_run(monkeypatch):
+    def original(processor, head, hidden, bias):
+        return F.linear(hidden, head.weight, bias)
+
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", original)
+    weight = torch.arange(32, dtype=torch.float32).reshape(8, 4) / 16
+    head = SimpleNamespace(weight=weight)
+    processor = SimpleNamespace(head_dtype=None)
+    calls = []
+
+    projector = SimpleNamespace(
+        capacity=12,
+        dummy=torch.zeros(1, 4),
+        project=lambda hidden, current_weight, capacity=None: (
+            calls.append((hidden.shape[0], capacity))
+            or F.linear(hidden, current_weight)
+        ),
+    )
+    controller = impl.DPVocabController(
+        projector,
+        head,
+        None,
+        per_request_bound=6,
+        dynamic_capacity_supported=True,
+    )
+    controller.enable_dynamic_capacity()
+    impl._enable_scoped_head_dispatch()
+
+    sample = controller.wrap_sample(
+        lambda hidden: LogitsProcessor._apply_head(processor, head, hidden, None)
+    )
+    propose = controller.wrap_propose(lambda dp_sync=None, dummy_run=False: "drafted")
+
+    sync = SimpleNamespace(num_reqs=1)
+    with controller.pair(sync):
+        out = sample(torch.ones(2, 4))
+        assert propose(dp_sync=sync) == "drafted"
+    torch.testing.assert_close(out, F.linear(torch.ones(2, 4), weight))
+    assert calls == [(2, 6)]
+
+    # Idle rank joins target collective via dummy projection once per pair.
+    assert propose(dp_sync=sync, dummy_run=True) == "drafted"
+    assert calls == [(2, 6), (1, 6)]
+
+
+def test_install_accepts_autoregressive_speculator_subclass(monkeypatch):
+    class AutoRegressiveSpeculator:
+        pass
+
+    class DummyMTP(AutoRegressiveSpeculator):
+        def __init__(self):
+            self.num_speculative_steps = 5
+
+        def propose(self, dp_sync=None, dummy_run=False):
+            return "proposed"
+
+    target_head = SimpleNamespace(
+        weight=torch.zeros(16, 4, dtype=torch.bfloat16),
+        quant_method=impl.UnquantizedEmbeddingMethod(),
+    )
+    runner = SimpleNamespace(
+        speculator=DummyMTP(),
+        model=SimpleNamespace(
+            lm_head=target_head,
+            logits_processor=SimpleNamespace(head_dtype=None),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        sample=lambda *a, **kw: "sampled",
+    )
+
+    class FakeProjector:
+        def __init__(self, weight, capacity, ranks, group_size):
+            self.capacity = capacity
+            self.dtype = weight.dtype
+            self.shard_rows = weight.shape[0] // group_size
+            self.dummy = torch.zeros(1, weight.shape[1], dtype=weight.dtype)
+
+        def project(self, hidden, weight, capacity=None):
+            return hidden
+
+    monkeypatch.setattr(impl, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(impl, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(
+        impl, "get_dp_group", lambda: SimpleNamespace(ranks=[0, 1, 2, 3])
+    )
+    monkeypatch.setattr(impl, "DPVocabProjection", FakeProjector)
+    monkeypatch.setattr(impl.torch.cuda, "synchronize", lambda: None)
+
+    controller = impl.install_dp_vocab_projection(runner, group_size=4)
+    assert controller.heads == (target_head,)
+    assert controller._expected_projections == 1
+    assert controller.dynamic_capacity_supported is True
+    assert not hasattr(runner.speculator, "_sample_sequential")

@@ -58,6 +58,16 @@ def w4a8_nn_weight_kn(weight: torch.Tensor) -> tuple[int, int]:
     )
 
 
+def _is_panel4d_shape(n: int, k: int) -> bool:
+    """True when (N, K) meets ivcore30 ixmm Wide512 4D panel-512 dispatch criteria."""
+    return (
+        n >= _W4A8_PANEL4D_MIN_N
+        and n % _W4A8_PANEL4D_N == 0
+        and k >= _W4A8_PANEL4D_MIN_K
+        and k % 64 == 0
+    )
+
+
 def maybe_preswizzle_w4a8_4d(
     weight: torch.Tensor, *, arch: str = "ivcore30"
 ) -> torch.Tensor:
@@ -72,12 +82,7 @@ def maybe_preswizzle_w4a8_4d(
         return weight
     experts, k, half_n = weight.shape
     n = half_n * 2
-    if (
-        n < _W4A8_PANEL4D_MIN_N
-        or n % _W4A8_PANEL4D_N != 0
-        or k < _W4A8_PANEL4D_MIN_K
-        or k % 64 != 0
-    ):
+    if not _is_panel4d_shape(n, k):
         return weight
     return (
         weight.view(experts, k, n // _W4A8_PANEL4D_N, _W4A8_PANEL4D_BYTES)
@@ -363,7 +368,7 @@ def _w4a8_nn_grouped_support_error(
             cfg.hidden,
             _W4A8_PANEL4D_BYTES,
         )
-        if (2 * cfg.intermediate) % _W4A8_PANEL4D_N == 0
+        if _is_panel4d_shape(2 * cfg.intermediate, cfg.hidden)
         else None
     )
     expected_w2_3d = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
@@ -374,7 +379,7 @@ def _w4a8_nn_grouped_support_error(
             cfg.intermediate,
             _W4A8_PANEL4D_BYTES,
         )
-        if cfg.hidden % _W4A8_PANEL4D_N == 0
+        if _is_panel4d_shape(cfg.hidden, cfg.intermediate)
         else None
     )
     if tuple(weights.w13_weight.shape) not in (expected_w13_3d, expected_w13_4d):
@@ -600,7 +605,7 @@ class IxMMW4A8Backend(MoEComputeBackend):
                 self.local_num_experts, n, k
             )
             valid_w_shapes = (expected_w,)
-            if allow_4d and n > 0 and n % _W4A8_PANEL4D_N == 0:
+            if allow_4d and _is_panel4d_shape(n, k):
                 valid_w_shapes = (
                     expected_w,
                     (

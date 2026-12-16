@@ -722,7 +722,7 @@ class IluMoERunner(MoERunner):
 
         router = self.router
         if isinstance(router, GroupedTopKRouter):
-            if router.num_expert_group > 1 or router.topk_group > 1:
+            if (router.num_expert_group or 0) > 1 or (router.topk_group or 0) > 1:
                 return None
         elif not isinstance(router, (FusedTopKBiasRouter, FusedTopKRouter)):
             return None
@@ -800,8 +800,16 @@ class IluMoERunner(MoERunner):
         use_out = (
             topk_weights_out is not None
             and topk_ids_out is not None
+            and topk_weights_out.is_cuda
+            and topk_ids_out.is_cuda
+            and topk_weights_out.device == hidden_states.device
+            and topk_ids_out.device == hidden_states.device
+            and topk_weights_out.dtype == torch.float32
+            and topk_ids_out.dtype == torch.int32
             and topk_weights_out.shape == (m, top_k)
             and topk_ids_out.shape == (m, top_k)
+            and topk_weights_out.stride(1) == 1
+            and topk_ids_out.stride(1) == 1
         )
         topk_weights = (
             topk_weights_out

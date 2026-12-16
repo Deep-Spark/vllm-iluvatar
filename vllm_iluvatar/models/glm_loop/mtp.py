@@ -135,7 +135,9 @@ class _Fp8DraftLMHeadProxy:
             dummy_keys = ixf_ops.vocab_row_argmax_key(
                 dummy_logits, vocab_offset=self.vocab_start
             )
-            ixf_ops.vocab_reduce_max_unpack_argmax(dummy_keys.unsqueeze(0))
+            ixf_ops.vocab_reduce_max_unpack_argmax(
+                dummy_keys.unsqueeze(0).expand(self.dp_size, -1).contiguous()
+            )
 
     def top_tokens_dp_sharded(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """DP-sharded FP8 LM head + packed int64 global argmax (requires DP lockstep)."""
@@ -172,12 +174,18 @@ class GlmLoopMTPHead(nn.Module):
 
 
 class GlmLoopMTPLayer(GlmLoopDecoderLayer):
-    def __init__(self, vllm_config, config, prefix, physical, device):
+    def __init__(
+        self, vllm_config, config, prefix, physical, device, topk_indices_buffer=None
+    ):
         super().__init__(
             vllm_config,
             config,
             prefix,
-            _allocate_topk(vllm_config, config, device),
+            (
+                topk_indices_buffer
+                if topk_indices_buffer is not None
+                else _allocate_topk(vllm_config, config, device)
+            ),
             full_indexer=True,
             physical=physical,
         )
@@ -243,11 +251,13 @@ class _GlmLoopMTPInnerModel(nn.Module):
 
     def compact_topk_indices(self, slot_ids: torch.Tensor) -> None:
         num_slots = slot_ids.numel()
+        seen: set[int] = set()
         for layer in self.layers.values():
             self_attn = getattr(layer, "self_attn", None)
             if self_attn is not None:
                 buf = getattr(self_attn, "topk_indices_buffer", None)
-                if buf is not None:
+                if buf is not None and id(buf) not in seen:
+                    seen.add(id(buf))
                     buf[:num_slots] = buf[slot_ids]
 
 
@@ -265,6 +275,9 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
             config.vocab_size, config.hidden_size
         )
         model_prefix = maybe_prefix(prefix, "model")
+        shared_topk = _allocate_topk(
+            vllm_config, config, self.model.embed_tokens.weight.device
+        )
         self.model.layers = nn.ModuleDict(
             {
                 str(physical): GlmLoopMTPLayer(
@@ -273,6 +286,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     f"{model_prefix}.layers.{physical}",
                     physical,
                     self.model.embed_tokens.weight.device,
+                    topk_indices_buffer=shared_topk,
                 )
                 for physical in range(
                     self.physical_layers,
@@ -283,6 +297,9 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         set_glm_loop_moe_layers(self, self.model.layers.values())
         self.rotary_emb = GlmLoopRotaryEmbedding(config, draft.max_model_len)
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self._load_weights_called = False
+        self._loaded_lm_head_layers: set[str] = set()
+        self._in_dp_lockstep_capture = False
 
     def _layer(self, spec_step_idx):
         index = spec_step_idx % self.config.num_nextn_predict_layers
@@ -350,80 +367,104 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
             proxy is not None
             and proxy.is_dp_sharded
             and hidden_states.is_cuda
-            and torch.cuda.is_current_stream_capturing()
+            and (
+                torch.cuda.is_current_stream_capturing()
+                or getattr(self, "_in_dp_lockstep_capture", False)
+            )
             and self.logits_processor.head_dtype in (None, hidden_states.dtype)
         ):
             return proxy.top_tokens_dp_sharded(hidden_states)
         return self.compute_logits(hidden_states, spec_step_idx).argmax(dim=-1)
 
-    def process_weights_after_loading(self):
-        for layer in self.model.layers.values():
-            layer.self_attn.prepare_absorbed_weights()
+    def prepare_fp8_draft_lm_head(self, *, only_loaded: bool = False) -> None:
+        """Build (or finalize after target_lm_head attachment) FP8 draft LM head proxies."""
         from vllm.distributed import parallel_state as pstate
         from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
             IluFp8Config,
         )
 
         self.supports_dp_sharded_top_tokens = False
-        if (
+        if not (
             ilu_envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD
             and is_ivcore30()
             and isinstance(self.quant_config, IluFp8Config)
         ):
-            lp = self.logits_processor
-            can_shard_lp = (
-                not lp.logits_as_input
-                and lp.soft_cap is None
-                and lp.scale == 1.0
-            )
-            dp_group = getattr(pstate, "_DP", None) if can_shard_lp else None
-            all_sharded = True
-            for layer in self.model.layers.values():
-                head = layer.shared_head.head
-                weight = getattr(head, "weight", None)
-                if (
-                    weight is not None
-                    and weight.is_cuda
-                    and weight.dtype in (torch.bfloat16, torch.float16)
-                    and weight.ndim == 2
-                    and weight.shape[0] % 32 == 0
-                    and weight.shape[1] % 64 == 0
-                ):
-                    use_dp = (
-                        dp_group
-                        if (
-                            dp_group is not None
-                            and lp.org_vocab_size == weight.shape[0]
-                            and getattr(head, "bias", None) is None
-                        )
-                        else None
+            return
+
+        lp = self.logits_processor
+        can_shard_lp = (
+            not lp.logits_as_input
+            and lp.soft_cap is None
+            and lp.scale == 1.0
+        )
+        dp_group = getattr(pstate, "_DP", None) if can_shard_lp else None
+        loaded_layers = getattr(self, "_loaded_lm_head_layers", set())
+        all_sharded = True
+        for layer_key, layer in self.model.layers.items():
+            existing = getattr(layer, "_fp8_head_proxy", None)
+            if existing is not None:
+                if not existing.is_dp_sharded:
+                    all_sharded = False
+                continue
+            if only_loaded and layer_key not in loaded_layers:
+                # Defer until load_eagle_model attaches target_lm_head to sh.head.
+                all_sharded = False
+                continue
+            head = layer.shared_head.head
+            weight = getattr(head, "weight", None)
+            if (
+                weight is not None
+                and weight.is_cuda
+                and weight.dtype in (torch.bfloat16, torch.float16)
+                and weight.ndim == 2
+                and weight.shape[0] % 32 == 0
+                and weight.shape[1] % 64 == 0
+            ):
+                use_dp = (
+                    dp_group
+                    if (
+                        dp_group is not None
+                        and lp.org_vocab_size == weight.shape[0]
+                        and getattr(head, "bias", None) is None
                     )
-                    proxy = _Fp8DraftLMHeadProxy(
-                        head, self.quant_config, dp_group=use_dp
+                    else None
+                )
+                proxy = _Fp8DraftLMHeadProxy(
+                    head, self.quant_config, dp_group=use_dp
+                )
+                layer._fp8_head_proxy = proxy
+                if proxy.is_dp_sharded:
+                    logger.info_once(
+                        "GLM-Loop FP8 MTP: built DP-sharded FP8 lm_head shard=[%d:%d) (%d/%d rows, dp=%d)",
+                        proxy.vocab_start,
+                        proxy.vocab_end,
+                        proxy.output_size_per_partition,
+                        weight.shape[0],
+                        proxy.dp_size,
                     )
-                    layer._fp8_head_proxy = proxy
-                    if proxy.is_dp_sharded:
-                        logger.info_once(
-                            "GLM-Loop FP8 MTP: built DP-sharded FP8 lm_head shard=[%d:%d) (%d/%d rows, dp=%d)",
-                            proxy.vocab_start,
-                            proxy.vocab_end,
-                            proxy.output_size_per_partition,
-                            weight.shape[0],
-                            proxy.dp_size,
-                        )
-                    else:
-                        all_sharded = False
-                        logger.info_once(
-                            "GLM-Loop FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
-                            tuple(weight.shape),
-                        )
                 else:
                     all_sharded = False
-            self.supports_dp_sharded_top_tokens = (
-                len(self.model.layers) > 0 and all_sharded
-            )
+                    logger.info_once(
+                        "GLM-Loop FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
+                        tuple(weight.shape),
+                    )
+            else:
+                all_sharded = False
+        self.supports_dp_sharded_top_tokens = (
+            len(self.model.layers) > 0 and all_sharded
+        )
+
+    def process_weights_after_loading(self):
+        for layer in self.model.layers.values():
+            layer.self_attn.prepare_absorbed_weights()
+        self.prepare_fp8_draft_lm_head(
+            only_loaded=getattr(self, "_load_weights_called", False)
+        )
 
     def load_weights(self, weights):
+        self._load_weights_called = True
+        loaded_heads: set[str] = set()
+
         def draft_weights():
             lm_head = None
             base_embed = None
@@ -444,6 +485,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                         name = name.replace(".mtp_block.", ".")
                         if name.endswith(".shared_head.head.weight"):
                             separate_heads.add(layer)
+                            loaded_heads.add(layer)
                         if name.endswith(".embed_tokens.weight"):
                             has_separate_embed = True
                             name = "model.embed_tokens.weight"
@@ -452,9 +494,12 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                 yield "model.embed_tokens.weight", base_embed
             if lm_head is not None:
                 for layer in self.model.layers.keys() - separate_heads:
+                    loaded_heads.add(layer)
                     yield f"model.layers.{layer}.shared_head.head.weight", lm_head
 
-        return load_decoder_weights(self, draft_weights(), self.config.n_routed_experts)
+        loaded = load_decoder_weights(self, draft_weights(), self.config.n_routed_experts)
+        self._loaded_lm_head_layers = loaded_heads
+        return loaded
 
 
 def register_model():

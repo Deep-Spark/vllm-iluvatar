@@ -107,14 +107,24 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
 
 
 def make_load_model(orig_load_model: Callable[..., None]) -> Callable[..., None]:
-    """Auto-enable local argmax reduction when a TP=1 draft model provides
-    DP-sharded top-token selection inside FULL draft CUDA graphs."""
+    """Finalize shared target_lm_head FP8 draft proxies and auto-enable local
+    argmax reduction when a TP=1 draft model provides DP-sharded top-token
+    selection inside FULL draft CUDA graphs."""
 
     @functools.wraps(orig_load_model)
     def load_model(self, target_model):  # type: ignore[no-redef]
         orig_load_model(self, target_model)
+        prepare_fn = getattr(self.model, "prepare_fp8_draft_lm_head", None)
+        if callable(prepare_fn):
+            prepare_fn()
+        vllm_config = getattr(self, "vllm_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        draft_eager = getattr(self.speculative_config, "enforce_eager", False) or (
+            getattr(model_config, "enforce_eager", False)
+        )
         if (
             not self.use_local_argmax_reduction
+            and not draft_eager
             and _use_tp1_full_draft_graph(self)
             and self.draft_logits is None
             and getattr(self.speculative_config, "draft_sample_method", None)
@@ -148,6 +158,13 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
                 "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active (fused_multi_step=%s)",
                 fused_multi_step,
             )
+            model = getattr(self, "model", None)
+            if model is not None and hasattr(model, "_in_dp_lockstep_capture"):
+                model._in_dp_lockstep_capture = True
+                try:
+                    return orig_capture(self)
+                finally:
+                    model._in_dp_lockstep_capture = False
             return orig_capture(self)
         if _uses_in_graph_local_argmax(self):
             return orig_capture(self)

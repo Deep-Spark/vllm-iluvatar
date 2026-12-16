@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Configure model-specific prefix policies after scheduler construction.
+"""Configure model-specific scheduling policies after scheduler construction.
 
 Corresponds to: vllm/v1/core/sched/scheduler.py
 Target   : Scheduler.__init__
 Baseline : v0.31.0 (341bf7d4)
 Why      : the connector and KV cache managers must already be resolved.
 How      : call the original once, then apply model-owned instance policies.
-Scope    : GLM5Next EAGLE proof refresh and DeepSeek V4.1 indexer subpage hits.
-Remove   : when upstream exposes a post-init hook or both policies retire.
+Scope    : GLM5Next EAGLE proof refresh and DeepSeek V4.1 indexer hits,
+              replay alignment and producer prefill budgeting.
+Remove   : when upstream exposes a post-init hook or all policies retire.
 """
 
 from functools import wraps
@@ -16,7 +17,7 @@ from vllm_iluvatar.ilu_patch import general_patch as p
 
 
 def register() -> None:
-    p.register_once(__name__, _apply, detail="scheduler prefix-cache policies")
+    p.register_once(__name__, _apply, detail="model-specific scheduler policies")
 
 
 def _apply() -> None:
@@ -29,6 +30,11 @@ def _apply() -> None:
         make_eagle_proof_configurator,
     )
 
+    from .deepseek_v41.patch_prefill_budget import configure_prefill_budget
+    from .deepseek_v41.patch_prefix_replay_alignment import (
+        configure_prefix_replay_alignment,
+    )
+
     configure_eagle = make_eagle_proof_configurator()
     original = Scheduler.__init__
 
@@ -39,5 +45,7 @@ def _apply() -> None:
         if configure_eagle is not None:
             configure_eagle(self)
         configure_indexer_prefix_hits(self)
+        configure_prefix_replay_alignment(self)
+        configure_prefill_budget(self)
 
     Scheduler.__init__ = configured

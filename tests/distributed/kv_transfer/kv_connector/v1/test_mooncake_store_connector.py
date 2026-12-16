@@ -1655,7 +1655,7 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
     from vllm_iluvatar.ilu_patch.general_patches.kv_transfer.patch_multi_connector_kv_events import (
         register as register_multi_kv_events_patch,
     )
-    from vllm_iluvatar.v1.core.sched import prefill_supply
+    from vllm_iluvatar.models.deepseek_v41 import prefill_supply
 
     register_multi_kv_events_patch()
 
@@ -1939,9 +1939,12 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
 
     fake_sched = SimpleNamespace(
         vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="deepseek_v41")
+            ),
             kv_transfer_config=SimpleNamespace(
                 is_kv_producer=True, is_kv_consumer=False
-            )
+            ),
         ),
         policy=SimpleNamespace(name="FCFS"),
         _pause_state=SimpleNamespace(name="UNPAUSED"),

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Share a PP producer's chunk budget between long and short prefills.
+"""Share a DeepSeek V4.1 PP producer's chunk budget between long and short prefills.
 
 Long running prefills retain at least half of the step budget. At most one
 waiting short request is promoted per step; normal KV admission still applies.
@@ -12,6 +12,8 @@ not the seen-prefix hint (the hint only bounds expensive cache probes).
 import collections
 
 from vllm import envs
+
+from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 
 
 class SupplyState:
@@ -75,12 +77,13 @@ def remaining(request):
 
 
 def enabled(scheduler):
-    config = scheduler.vllm_config.kv_transfer_config
+    config = getattr(scheduler.vllm_config, "kv_transfer_config", None)
     return bool(
         envs.VLLM_PP_LAYER_PARTITION
         and config is not None
         and config.is_kv_producer
         and not config.is_kv_consumer
+        and is_ilu_dsv41_config(scheduler.vllm_config)
     )
 
 

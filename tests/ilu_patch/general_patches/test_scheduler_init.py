@@ -22,6 +22,9 @@ def test_scheduler_init(monkeypatch, mode):
             if fail:
                 raise ValueError("init failed")
             self.vllm_config = config
+            self.block_size = 64
+            self.prefix_replay_tokens = 128
+            self.connector = NS(prefix_replay_alignment=2)
 
     original = Scheduler.__init__
     monkeypatch.setattr(scheduler, "Scheduler", Scheduler)
@@ -50,7 +53,15 @@ def test_scheduler_init(monkeypatch, mode):
     assert Scheduler.__init__ is wrapped
 
     first = Scheduler(NS(glm=True, kv_transfer_config=None))
-    second = Scheduler(NS(glm=False, kv_transfer_config=None))
+    text = NS(model_type="deepseek_v41_text")
+    model = NS(hf_config=NS(text_config=text))
+    second = Scheduler(NS(glm=False, kv_transfer_config=None, model_config=model))
+    assert not hasattr(first, "_ilu_prefix_replay_alignment")
+    request = NS(
+        num_prompt_tokens=130,
+        kv_transfer_params={"do_remote_prefill": True, "transfer_id": "t"},
+    )
+    assert second._ilu_prefix_replay_alignment(request, 130, True, 0) == (130, True)
     expected = ["init"]
     if mode == "enabled":
         expected.append(("glm", first))
@@ -59,6 +70,47 @@ def test_scheduler_init(monkeypatch, mode):
     with pytest.raises(ValueError, match="init failed"):
         Scheduler(None, fail=True)
     assert calls == ["init"]
+
+
+def test_prefill_budget_is_bound_only_to_dsv41_producer(monkeypatch):
+    from vllm.v1.core.sched import scheduler
+
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_scheduler_init
+    from vllm_iluvatar.models.deepseek_v41 import indexer_prefix_cache, prefill_supply
+    from vllm_iluvatar.models.glm5next import eagle_proof_lru
+
+    class Scheduler:
+        def __init__(self, model_type):
+            self.vllm_config = NS(
+                model_config=NS(hf_text_config=NS(model_type=model_type)),
+                kv_transfer_config=NS(is_kv_producer=True, is_kv_consumer=False),
+            )
+            self.hash_block_size = 64
+
+        def _free_request(self, request, *, delay_free_blocks):
+            return delay_free_blocks
+
+    monkeypatch.setattr(scheduler, "Scheduler", Scheduler)
+    monkeypatch.setitem(vars(prefill_supply.envs), "VLLM_PP_LAYER_PARTITION", "1,1")
+    monkeypatch.setattr(
+        indexer_prefix_cache, "configure_indexer_prefix_hits", lambda s: None
+    )
+    monkeypatch.setattr(eagle_proof_lru, "make_eagle_proof_configurator", lambda: None)
+    patch_scheduler_init._apply()
+    target = Scheduler("deepseek_v41_text")
+    other = Scheduler("glm5_next_text")
+    request = NS(
+        is_finished=lambda: True,
+        num_computed_tokens=64,
+        num_prompt_tokens=64,
+        status=NS(name="FINISHED_STOPPED"),
+        block_hashes=[b"prefix"],
+    )
+    for instance in (target, other):
+        assert instance._free_request(request, delay_free_blocks=True) is True
+    assert list(target._p_supply_state.seen) == [b"prefix"]
+    assert "_free_request" not in vars(other)
+    assert not hasattr(other, "_p_supply_state")
 
 
 def test_recursive_patch_discovery(tmp_path, monkeypatch):
@@ -89,3 +141,33 @@ def test_recursive_patch_discovery(tmp_path, monkeypatch):
         "sample_ilu_patches.scheduler.cache.patch",
         "sample_ilu_patches.scheduler.patch",
     ]
+
+
+def test_schedule_discovery_retries_with_fresh_rules(monkeypatch):
+    from vllm_iluvatar import ilu_patch
+
+    installed = []
+    modules = {
+        "z": NS(SCHEDULE_TRANSFORM="last"),
+        "a": NS(SCHEDULE_TRANSFORM="first"),
+        "installer": NS(register_schedule=installed.append),
+    }
+    entries = [NS(name=name, ispkg=False) for name in ("z", "a", "z")]
+
+    def load(name):
+        return NS(__name__=name, __path__=[]) if name == "root" else modules[name]
+
+    monkeypatch.setattr(ilu_patch, "_applied", False)
+    monkeypatch.setattr(ilu_patch, "_PATCH_PACKAGES", ["root"])
+    monkeypatch.setattr(ilu_patch, "importlib", NS(import_module=load))
+    monkeypatch.setattr(
+        ilu_patch, "pkgutil", NS(walk_packages=lambda *a, **kw: entries)
+    )
+    with pytest.raises(RuntimeError, match="without an installer"):
+        ilu_patch.apply_general_patches()
+    assert not installed
+    modules["a"].SCHEDULE_TRANSFORM = "updated"
+    entries.append(NS(name="installer", ispkg=False))
+    ilu_patch.apply_general_patches()
+    ilu_patch.apply_general_patches()
+    assert installed == [("updated", "last")]

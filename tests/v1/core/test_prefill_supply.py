@@ -6,7 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from vllm_iluvatar.v1.core.sched import prefill_supply
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+    patch_prefill_budget,
+)
+from vllm_iluvatar.models.deepseek_v41 import prefill_supply
 
 
 @pytest.mark.parametrize(
@@ -33,9 +36,12 @@ def test_remote_kv_is_promoted_only_after_completion(
     )
     scheduler = SimpleNamespace(
         vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="deepseek_v41")
+            ),
             kv_transfer_config=SimpleNamespace(
                 is_kv_producer=True, is_kv_consumer=False
-            )
+            ),
         ),
         policy=SimpleNamespace(name="FCFS"),
         _pause_state=SimpleNamespace(name="UNPAUSED"),
@@ -70,3 +76,47 @@ def test_remote_kv_is_promoted_only_after_completion(
 class _WaitingQueue(list):
     def peek_request(self):
         return self[0]
+
+
+@pytest.mark.parametrize(
+    "model_type, producer, consumer, partition",
+    [
+        ("glm5_next_text", True, False, "1,1"),
+        ("deepseek_v4", True, False, "1,1"),
+        ("deepseek_v41", False, True, "1,1"),
+        ("deepseek_v41", True, True, "1,1"),
+        ("deepseek_v41", True, False, None),
+    ],
+)
+def test_ineligible_scheduler_keeps_original_queue_and_cleanup(
+    monkeypatch, model_type, producer, consumer, partition
+):
+    monkeypatch.setitem(vars(prefill_supply.envs), "VLLM_PP_LAYER_PARTITION", partition)
+    free = Mock()
+    queue = [object(), object()]
+    scheduler = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=model_type)
+            ),
+            kv_transfer_config=SimpleNamespace(
+                is_kv_producer=producer, is_kv_consumer=consumer
+            ),
+        ),
+        waiting=list(queue),
+        _free_request=free,
+    )
+    patch_prefill_budget.configure_prefill_budget(scheduler)
+    assert patch_prefill_budget.SCHEDULE_TRANSFORM.helper(scheduler, 16) is None
+    assert scheduler._free_request is free
+    assert scheduler.waiting == queue
+    assert not hasattr(scheduler, "_p_supply_state")
+
+
+def test_prefill_budget_rejects_missing_or_duplicate_anchor():
+    anchor = "    # First, schedule the RUNNING requests.\n"
+    for count in (0, 2):
+        with pytest.raises(RuntimeError, match="re-sync prefill budget hook"):
+            patch_prefill_budget.SCHEDULE_TRANSFORM.plan(
+                "def schedule(self):\n" + anchor * count
+            )

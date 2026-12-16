@@ -302,6 +302,8 @@ def register_configs() -> None:
         MODEL_ARCH_CONFIG_CONVERTORS,
     )
 
+    from vllm_iluvatar.v1.worker.gpu.pcp_manager import register_pcp_mm_model_types
+
     for config_cls in (GlmLoopTextConfig, GlmLoopVisionConfig, GlmLoopConfig):
         AutoConfig.register(config_cls.model_type, config_cls, exist_ok=True)
         _CONFIG_REGISTRY[config_cls.model_type] = config_cls
@@ -309,6 +311,10 @@ def register_configs() -> None:
         MODEL_ARCH_CONFIG_CONVERTORS[model_type] = GlmLoopArchConfigConvertor
     for architecture in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration"):
         MODELS_CONFIG_MAP[architecture] = GlmLoopModelConfig
+
+    # The model state gathers rotary positions per PCP segment and the encoder
+    # gathers media using segment offsets. Only these two types support both.
+    register_pcp_mm_model_types(GlmLoopConfig.model_type, GlmLoopTextConfig.model_type)
 
 
 def register_model() -> None:

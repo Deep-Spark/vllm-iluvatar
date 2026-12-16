@@ -130,6 +130,8 @@ def schema_pp_exchange(
         return recv_schema_tensors(pp, rows, recv_schema, device, src)
 
     if send_schema is not None:
+        # A fixed schema cannot carry extra per-batch metadata or changed dtypes.
+        send._ilu_fixed_schema = True  # type: ignore[attr-defined]
         pp.isend_tensor_dict = send
     if recv_schema is not None:
         pp.irecv_tensor_dict = recv

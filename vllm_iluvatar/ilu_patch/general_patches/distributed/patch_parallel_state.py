@@ -33,6 +33,7 @@ Fingerprint: broadcast_tensor_dict, isend_tensor_dict, irecv_tensor_dict
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
 from vllm_iluvatar.ilu_patch import general_patch as p
 
@@ -328,47 +329,25 @@ def _apply() -> None:
 
     gc = _m.GroupCoordinator
 
-    # --- broadcast_tensor_dict fingerprint + signature ---
-    p.check_fingerprint(
-        "GroupCoordinator.broadcast_tensor_dict",
-        inspect.getsource(gc.broadcast_tensor_dict),
-        BROADCAST_TENSOR_DICT,
-        resync_hint=(
-            "Re-sync vllm_iluvatar/distributed/parallel_state.py (the copy) and "
-            "the BROADCAST_TENSOR_DICT baseline in "
-            "ilu_patch/general_patches/patch_parallel_state.py to the new "
-            "community source of GroupCoordinator.broadcast_tensor_dict."
-        ),
-    )
-    p.check_signatures(gc, impl, ["broadcast_tensor_dict"], strict=True)
+    for name, baseline in (
+        ("broadcast_tensor_dict", BROADCAST_TENSOR_DICT),
+        ("isend_tensor_dict", ISEND_TENSOR_DICT),
+        ("irecv_tensor_dict", IRECV_TENSOR_DICT),
+    ):
+        p.check_fingerprint(
+            f"GroupCoordinator.{name}",
+            inspect.getsource(getattr(gc, name)),
+            baseline,
+            resync_hint=(f"Re-sync {impl.__name__} and {name.upper()} in {__name__}."),
+        )
 
-    # --- isend_tensor_dict fingerprint + signature ---
-    p.check_fingerprint(
-        "GroupCoordinator.isend_tensor_dict",
-        inspect.getsource(gc.isend_tensor_dict),
-        ISEND_TENSOR_DICT,
-        resync_hint=(
-            "Re-sync _ilu_isend_tensor_dict_sync in "
-            "vllm_iluvatar/distributed/parallel_state.py and the "
-            "ISEND_TENSOR_DICT baseline in "
-            "ilu_patch/general_patches/patch_parallel_state.py to the new "
-            "community source of GroupCoordinator.isend_tensor_dict."
-        ),
+    overrides = SimpleNamespace(
+        broadcast=impl._make_broadcast(gc.broadcast),
+        broadcast_tensor_dict=impl.broadcast_tensor_dict,
+        isend_tensor_dict=impl._make_isend_tensor_dict(gc.isend_tensor_dict),
+        irecv_tensor_dict=impl._make_irecv_tensor_dict(gc.irecv_tensor_dict),
     )
-
-    # --- irecv_tensor_dict fingerprint + signature ---
-    p.check_fingerprint(
-        "GroupCoordinator.irecv_tensor_dict",
-        inspect.getsource(gc.irecv_tensor_dict),
-        IRECV_TENSOR_DICT,
-        resync_hint=(
-            "Re-sync _ilu_irecv_tensor_dict_sync in "
-            "vllm_iluvatar/distributed/parallel_state.py and the "
-            "IRECV_TENSOR_DICT baseline in "
-            "ilu_patch/general_patches/patch_parallel_state.py to the new "
-            "community source of GroupCoordinator.irecv_tensor_dict."
-        ),
-    )
+    p.check_signatures(gc, overrides, list(vars(overrides)), strict=True)
 
     # Bind community globals referenced by the copied method bodies onto the
     # impl module.
@@ -378,8 +357,5 @@ def _apply() -> None:
     impl.Handle = _m.Handle
     impl.Callable = _abc.Callable
 
-    # Install overrides.
-    gc.broadcast = impl._make_broadcast(gc.broadcast)
-    gc.broadcast_tensor_dict = impl.broadcast_tensor_dict
-    gc.isend_tensor_dict = impl._make_isend_tensor_dict(gc.isend_tensor_dict)
-    gc.irecv_tensor_dict = impl._make_irecv_tensor_dict(gc.irecv_tensor_dict)
+    for name, method in vars(overrides).items():
+        setattr(gc, name, method)

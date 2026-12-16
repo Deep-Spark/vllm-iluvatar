@@ -277,6 +277,7 @@ class TestIrecvTensorDict:
         """On ivcore11, irecv_tensor_dict must delegate to original."""
         gc = FakeGroupCoordinator(world_size=2, rank=1)
 
+        gc._ilu_pp_receive_plan = MagicMock(side_effect=AssertionError)
         delegate_called = []
 
         def orig_irecv(self, src=None, all_gather_group=None, all_gather_tensors=None):
@@ -286,6 +287,7 @@ class TestIrecvTensorDict:
         wrapped = impl._make_irecv_tensor_dict(orig_irecv)
         tensor_dict, handles, postprocess = wrapped(gc)
 
+        gc._ilu_pp_receive_plan.assert_not_called()
         assert delegate_called, "ivcore11 should delegate to community irecv"
         assert handles == ["fake_handle"]
         assert torch_mock._call_log == [], (
@@ -440,7 +442,9 @@ class TestUpperLayerCompat:
 
 
 @pytest.mark.parametrize("compressed", [False, True])
-def test_prefill_codec_decodes_before_persistent_bf16_copy(monkeypatch, compressed):
+def test_prefill_codec_decodes_before_persistent_bf16_copy(
+    monkeypatch, compressed, _set_ivcore30
+):
     """TP1 must retain shapes; raw payloads retain the existing postprocess path."""
     from types import SimpleNamespace
 
@@ -454,6 +458,7 @@ def test_prefill_codec_decodes_before_persistent_bf16_copy(monkeypatch, compress
     payload = {"hidden_states": quantized if compressed else expected}
     if compressed:
         payload["prefill_pp_scale"] = scales
+    payload["pre_mix"] = torch.ones(2, 4)
     queue = iter(payload.values())
 
     def recv(out, src, group):
@@ -468,6 +473,11 @@ def test_prefill_codec_decodes_before_persistent_bf16_copy(monkeypatch, compress
     monkeypatch.setattr(torch.distributed, "recv", recv)
     monkeypatch.setattr(_prefill_pp_codec, "decode", decode)
     group = FakeGroupCoordinator(world_size=8, rank=4)
+    group.is_first_rank = False
+    monkeypatch.setattr(
+        _prefill_pp_codec, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    _prefill_pp_codec.configure_receiver(group)
     group.recv_object = lambda src: [
         (key, TensorMetadata("cpu", value.dtype, value.shape))
         for key, value in payload.items()
@@ -478,11 +488,67 @@ def test_prefill_codec_decodes_before_persistent_bf16_copy(monkeypatch, compress
         group, all_gather_group=tp
     )
     assert not handles
-    assert len(postprocess) == (0 if compressed else 1)
+    # pre_mix always follows the normal gather path.
+    assert len(postprocess) == (1 if compressed else 2)
+    assert torch.equal(
+        result["hidden_states"], expected if compressed else expected.flatten()
+    )
     for callback in postprocess:
         callback()
+    assert torch.equal(result["pre_mix"], payload["pre_mix"])
     assert "prefill_pp_scale" not in result
     assert result["hidden_states"].dtype == torch.bfloat16
     persistent = torch.empty_like(expected)
     persistent.copy_(result["hidden_states"])
     assert torch.equal(persistent, expected)
+
+
+def test_unconfigured_group_does_not_interpret_model_keys(_set_ivcore30, torch_mock):
+    group = FakeGroupCoordinator(world_size=2, rank=1)
+    group.recv_object = lambda src: [
+        ("hidden_states", TensorMetadata("cuda:0", "float32", (4,))),
+        ("prefill_pp_scale", TensorMetadata("cuda:0", "float32", (4,))),
+    ]
+    result, handles, callbacks = impl._make_irecv_tensor_dict(None)(group)
+    assert set(result) == {"hidden_states", "prefill_pp_scale"}
+    assert torch_mock._call_log == ["recv", "recv"]
+    assert not handles and not callbacks
+
+
+def test_parallel_state_registration_is_atomic_and_idempotent(monkeypatch):
+    from vllm.distributed import parallel_state as community
+
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import patch_parallel_state
+    from vllm_iluvatar.ilu_util.signature import SignatureMismatchError
+
+    class Coordinator(community.GroupCoordinator):
+        pass
+
+    monkeypatch.setattr(community, "GroupCoordinator", Coordinator)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    monkeypatch.setattr(
+        general_patch,
+        "_enabled",
+        lambda flag: flag == general_patch.ENV_CHECK_SIGNATURE,
+    )
+    names = (
+        "broadcast",
+        "broadcast_tensor_dict",
+        "isend_tensor_dict",
+        "irecv_tensor_dict",
+    )
+    original = tuple(getattr(Coordinator, name) for name in names)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            Coordinator, "irecv_tensor_dict", lambda self, new_required_arg: None
+        )
+        with pytest.raises(SignatureMismatchError, match="new_required_arg"):
+            patch_parallel_state.register()
+        assert patch_parallel_state.__name__ not in general_patch._APPLIED
+    assert all(getattr(Coordinator, name) is fn for name, fn in zip(names, original))
+    patch_parallel_state.register()
+    installed = tuple(getattr(Coordinator, name) for name in names)
+    assert Coordinator.broadcast_tensor_dict is impl.broadcast_tensor_dict
+    patch_parallel_state.register()
+    assert installed == tuple(getattr(Coordinator, name) for name in names)

@@ -279,7 +279,7 @@ spawn worker 子进程路径:
 - **镜像树 + 同名**：override 实现文件落在与上游同路径的镜像位置、文件名与上游一致，便于逐文件对照。例：`vllm/distributed/parallel_state.py` → `vllm_iluvatar/distributed/parallel_state.py`。
 - **实现 / 接线分离**：override 实现放在上游同名 `xxx.py`（**不含 `register()`**）；`register()` + `_apply()` 接线统一放在 `ilu_patch/general_patches/` 下。实现目录保持上游镜像，接线目录集中管理。
 - **无自有实现的 patch 只写接线文件**：纯 rebind / 纯 wrapper（其覆盖逻辑只引用社区符号、无自己的实现体）没有需要镜像的实现，只在 `ilu_patch/general_patches/` 下放一个接线模块，不保留空的实现兄弟文件。例：`patch_stateless_coordinator.py`。
-- **整方法 copy 的基线快照**内联在对应接线模块内，以字符串常量（三单引号）保存社区原方法源码，与源码漂移校验放在一处。例：`general_patches/patch_parallel_state.py` 内的 `BROADCAST_TENSOR_DICT`。
+- **整方法 copy 的基线快照**内联在对应接线模块内，以字符串常量（三单引号）保存社区原方法源码，与源码漂移校验放在一处。例：`general_patches/distributed/patch_parallel_state.py` 内的 `BROADCAST_TENSOR_DICT`。
 - **模块 docstring 固定字段**：`Corresponds to`（上游文件）、`Target`（覆盖符号）、`Baseline`（社区基线 commit）、`Why`、`How`、`Scope`、`Remove`（何时可移除）；整方法 copy 在其接线模块内追加 `Fingerprint`。
 - **改动标注**：每处覆盖以 `# [ILU override] <symbol> — delta: …` 标注；整方法 copy 内的实际改动用 `# >>> ILU MODIFICATION >>>` … `# <<< ILU MODIFICATION <<<` 框出，使 delta 在大段 copy 中一眼可见。
 
@@ -314,9 +314,12 @@ general patch 示范 copy / rebind 写法，均经 `general_patch` 脚手架 + `
 
 | 实现 / 接线 | 覆盖符号 | 写法 | 校验 |
 | --- | --- | --- | --- |
-| `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast` | wrapper | 签名 |
-| `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast_tensor_dict` | 整方法 copy（基线快照内联于接线模块） | 源码漂移 + 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.broadcast` | wrapper | 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.broadcast_tensor_dict` | 整方法 copy（基线快照内联于接线模块） | 源码漂移 + 签名 |
+| `distributed/parallel_state.py` / `general_patches/distributed/patch_parallel_state.py` | `GroupCoordinator.isend_tensor_dict`、`irecv_tensor_dict` | ivcore30 同步收发，其他配置沿用上游 | 源码漂移 + 签名 |
 | （无实现）/ `general_patches/distributed/patch_stateless_coordinator.py` | `CudaCommunicator` → `IluCommunicator` | 符号重绑 | 签名 |
+
+PP 同步接收允许模型在自己的 PP 组实例上提供 `_ilu_pp_receive_plan`。模型依据本次元数据返回保留原形状的张量键及可选的解码函数。DSV4.1 的 `_prefill_pp_codec.py` 在 TP1 下恢复 BF16 隐藏状态，解码在 V2 runner 拷贝中间结果前完成。仅在 IVCore30 同步收发、TP1、非 CPU 自定义通信的非首级绑定接收策略。重复绑定同一策略无副作用，遇到其他策略时报错。关闭同步收发或当前发送使用固定 schema 时保持 BF16。仅接收侧使用固定 schema 不影响本级发送。
 
 `create_tcp_store` 由 `ilu_patch/patch_platform_import_hooks.py` 在 platform 阶段注册 post-import hook：目标模块仍由 vLLM 自然导入，导入完成后立即 wrap `create_tcp_store`，避免 `register_platform()` 期间 eager import `vllm.distributed.utils`。
 

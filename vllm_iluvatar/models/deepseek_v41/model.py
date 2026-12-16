@@ -729,6 +729,9 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             )[0]
         else:
             self.embed_tokens = PPMissingLayer()
+            from ._prefill_pp_codec import configure_receiver
+
+            configure_receiver(pp)
 
         self._build_layers(vllm_config, prefix, pp)
         self._build_transfer_buffers(max_tokens)

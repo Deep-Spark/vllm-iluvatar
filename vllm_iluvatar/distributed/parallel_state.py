@@ -5,7 +5,7 @@ ILU override implementations for GroupCoordinator.{broadcast,
 broadcast_tensor_dict, isend_tensor_dict, irecv_tensor_dict}.
 This module holds ONLY the override implementations; the wiring
 (register/_apply, fingerprint + signature guards, global binding) lives in
-``ilu_patch.general_patches.patch_parallel_state`` and is auto-discovered
+``ilu_patch.general_patches.distributed.patch_parallel_state`` and is auto-discovered
 during ``register_general``.
 
 Target   : vllm.distributed.parallel_state.GroupCoordinator.{broadcast,
@@ -281,9 +281,13 @@ def _ilu_irecv_tensor_dict_sync(
     metadata_group = self.cpu_group
 
     recv_metadata_list = self.recv_object(src=src)
-    compressed_prefill = all_gather_size == 1 and any(
-        key == "prefill_pp_scale" for key, _ in recv_metadata_list
+    # >>> ILU MODIFICATION >>>
+    # A model can request full-shaped receives for a subset of this payload.
+    plan = getattr(self, "_ilu_pp_receive_plan", None)
+    direct_keys, finish = (
+        plan(recv_metadata_list, all_gather_size) if plan is not None else ((), None)
     )
+    # <<< ILU MODIFICATION <<<
     tensor_dict: dict[str, Any] = {}
     handles: list[Handle] = []
     postprocess: list[Callable[[], None]] = []
@@ -297,11 +301,7 @@ def _ilu_irecv_tensor_dict_sync(
                 tensor_dict[key] = full_tensor
                 continue
 
-            compressed_tensor = compressed_prefill and key in (
-                "hidden_states",
-                "prefill_pp_scale",
-            )
-            if not compressed_tensor and self._should_use_all_gather(
+            if key not in direct_keys and self._should_use_all_gather(
                 key, full_tensor.numel(), all_gather_group, all_gather_tensors
             ):
                 orig_shape = full_tensor.shape
@@ -337,16 +337,17 @@ def _ilu_irecv_tensor_dict_sync(
         else:
             tensor_dict[key] = value
 
-    # Decode before the V2 runner copies payloads into its persistent BF16
-    # intermediate buffers; decoding in model.forward would be too late.
-    if "prefill_pp_scale" in tensor_dict:
-        assert all_gather_size == 1
-        from vllm_iluvatar.models.deepseek_v41._prefill_pp_codec import decode
-
-        tensor_dict["hidden_states"] = decode(
-            tensor_dict["hidden_states"], tensor_dict.pop("prefill_pp_scale")
-        )
+    # >>> ILU MODIFICATION >>>
+    # Complete direct tensors before the runner copies its intermediate buffers.
+    if finish is not None:
+        finish(tensor_dict)
+    # <<< ILU MODIFICATION <<<
     return tensor_dict, handles, postprocess
+
+
+def uses_sync_pp_transport() -> bool:
+    """Whether PP tensor dictionaries use the blocking device transport."""
+    return _is_ivcore30_fn() and envs.VLLM_ILU_PP_SYNC_SENDRECV
 
 
 def _make_isend_tensor_dict(orig):
@@ -355,7 +356,7 @@ def _make_isend_tensor_dict(orig):
     def isend_tensor_dict(
         self, tensor_dict, dst=None, all_gather_group=None, all_gather_tensors=None
     ):
-        if _is_ivcore30_fn() and envs.VLLM_ILU_PP_SYNC_SENDRECV:
+        if uses_sync_pp_transport():
             return _ilu_isend_tensor_dict_sync(
                 self, tensor_dict, dst, all_gather_group, all_gather_tensors
             )
@@ -370,7 +371,7 @@ def _make_irecv_tensor_dict(orig):
     def irecv_tensor_dict(
         self, src=None, all_gather_group=None, all_gather_tensors=None
     ):
-        if _is_ivcore30_fn() and envs.VLLM_ILU_PP_SYNC_SENDRECV:
+        if uses_sync_pp_transport():
             return _ilu_irecv_tensor_dict_sync(
                 self, src, all_gather_group, all_gather_tensors
             )

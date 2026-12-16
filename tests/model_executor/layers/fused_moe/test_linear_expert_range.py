@@ -567,3 +567,510 @@ def test_awq_and_gptq_forward_modular_uses_moe_config_linear_range(
     assert (recorded["start"], recorded["end"]) == expected
     assert out.shape == (1, 256)
     assert torch.equal(out, torch.zeros_like(out))
+
+
+@pytest.mark.parametrize("quant_kind", ["awq", "gptq"])
+def test_awq_and_gptq_reject_active_round_robin_and_keep_single_group_fallback(
+    quant_kind,
+):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        MoEActivation,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_routed_experts import (
+        IluRoutedExperts,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.awq import (
+        IluAutoAWQConfig,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.gptq import (
+        IluAutoGPTQConfig,
+    )
+
+    quant_cls = IluAutoAWQConfig if quant_kind == "awq" else IluAutoGPTQConfig
+    parallel_cfg = FusedMoEParallelConfig(
+        tp_size=2,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=2,
+        tp_rank=1,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=1,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    quant = quant_cls.from_config(
+        {
+            "bits": 4,
+            "group_size": 128,
+            "zero_point": True,
+            "sym": True,
+            "desc_act": False,
+        }
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        # Multi-group round_robin stays active -> must fail fast before allocation.
+        rr_mapping = ExpertMapManager(
+            128, 2, 8, 0, 2, parallel_cfg, "round_robin", False
+        )
+        rr_cfg = FusedMoEConfig(
+            8,
+            2,
+            256,
+            256,
+            rr_mapping.local_num_experts,
+            8,
+            MoEActivation.SILU,
+            "cpu",
+            RoutingMethodType.Renormalize,
+            parallel_cfg,
+            torch.float16,
+        )
+        with pytest.raises(ValueError, match="linear expert placement"):
+            IluRoutedExperts(
+                "model.layers.0.mlp.experts",
+                torch.float16,
+                rr_cfg,
+                quant,
+                rr_mapping,
+                use_grouped_topk=True,
+                num_expert_group=2,
+                topk_group=1,
+            )
+
+        # Single-group round_robin automatically falls back to linear -> allowed.
+        fallback_mapping = ExpertMapManager(
+            128, 2, 8, 0, None, parallel_cfg, "round_robin", False
+        )
+        fallback_cfg = FusedMoEConfig(
+            8,
+            2,
+            256,
+            256,
+            fallback_mapping.local_num_experts,
+            8,
+            MoEActivation.SILU,
+            "cpu",
+            RoutingMethodType.Renormalize,
+            parallel_cfg,
+            torch.float16,
+        )
+        layer = IluRoutedExperts(
+            "model.layers.0.mlp.experts",
+            torch.float16,
+            fallback_cfg,
+            quant,
+            fallback_mapping,
+        )
+        assert layer.expert_placement_strategy == "linear"
+
+
+@pytest.mark.parametrize("quant_kind", ["awq", "gptq"])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_awq_and_gptq_zero_hit_preserves_shared_experts_input(
+    monkeypatch, quant_kind, with_shared
+):
+    import ixformer.inference.functions as ixf_ops
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import override_forward_context
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        MoEActivation,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_routed_experts import (
+        IluRoutedExperts,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.awq import (
+        IluAutoAWQConfig,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.gptq import (
+        IluAutoGPTQConfig,
+    )
+
+    quant_cls = IluAutoAWQConfig if quant_kind == "awq" else IluAutoGPTQConfig
+    parallel_cfg = FusedMoEParallelConfig(
+        tp_size=2,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=2,
+        tp_rank=1,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=1,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    mapping = ExpertMapManager(128, 2, 8, 0, None, parallel_cfg, "linear", False)
+    moe_cfg = FusedMoEConfig(
+        8,
+        2,
+        256,
+        256,
+        mapping.local_num_experts,
+        8,
+        MoEActivation.SILU,
+        "cpu",
+        RoutingMethodType.Renormalize,
+        parallel_cfg,
+        torch.float16,
+    )
+    quant = quant_cls.from_config(
+        {
+            "bits": 4,
+            "group_size": 128,
+            "zero_point": True,
+            "sym": True,
+            "desc_act": False,
+        }
+    )
+
+    def fake_index_ep(**kwargs):
+        assert (kwargs["start_expert_id"], kwargs["end_expert_id"]) == (4, 8)
+        counts = torch.zeros(mapping.local_num_experts, dtype=torch.int32)
+        return None, None, counts, counts, 0
+
+    monkeypatch.setattr(ixf_ops, "moe_compute_token_index_ep", fake_index_ep)
+
+    shared = torch.full((1, 256), 13.0, dtype=torch.float16) if with_shared else None
+    with set_current_vllm_config(VllmConfig()):
+        layer = IluRoutedExperts(
+            "model.layers.0.mlp.experts",
+            torch.float16,
+            moe_cfg,
+            quant,
+            mapping,
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+        layer._ensure_moe_quant_config_init()
+        with override_forward_context(SimpleNamespace(attn_metadata=None)):
+            out = layer.quant_method.apply(
+                layer=layer,
+                x=torch.zeros(1, 256, dtype=torch.float16),
+                topk_weights=torch.ones(1, 2),
+                topk_ids=torch.tensor([[0, 1]], dtype=torch.int32),
+                shared_experts=None,
+                shared_experts_input=shared,
+            )
+
+    if with_shared:
+        assert torch.equal(out, shared)
+        assert out.data_ptr() != shared.data_ptr()
+    else:
+        assert torch.equal(out, torch.zeros((1, 256), dtype=torch.float16))
+
+
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_w8a8_int8_zero_hit_preserves_shared_experts_input(monkeypatch, with_shared):
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        ilu_compressed_tensors_moe_w8a8_int8 as w8a8_mod,
+    )
+
+    method = object.__new__(w8a8_mod.IluCompressedTensorsW8A8Int8MoEMethod)
+    method.gemm_format = "NN"
+    method.static_input_scales = False
+    method.has_bias = False
+
+    def fake_index_ep(**kwargs):
+        assert (kwargs["start_expert_id"], kwargs["end_expert_id"]) == (4, 8)
+        counts = torch.zeros(4, dtype=torch.int32)
+        return None, None, counts, counts, 0
+
+    monkeypatch.setattr(
+        w8a8_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None)
+    )
+    monkeypatch.setattr(w8a8_mod, "_is_only_decode", lambda _m: False)
+    monkeypatch.setattr(w8a8_mod, "_ensure_cuda_graph_safe_dispatch", lambda *a: None)
+    monkeypatch.setattr(
+        w8a8_mod,
+        "ixfops",
+        SimpleNamespace(moe_compute_token_index_ep=fake_index_ep),
+    )
+
+    layer = SimpleNamespace(
+        activation=SimpleNamespace(value="silu"),
+        apply_router_weight_on_input=False,
+        expert_map=torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3], dtype=torch.int32),
+        global_num_experts=8,
+        local_num_experts=4,
+        moe_config=SimpleNamespace(ep_rank=1, ep_size=2),
+    )
+    shared = torch.full((2, 64), 13.0, dtype=torch.bfloat16) if with_shared else None
+    out = method.apply(
+        layer=layer,
+        x=torch.zeros((2, 64), dtype=torch.bfloat16),
+        topk_weights=torch.ones((2, 2), dtype=torch.float32),
+        topk_ids=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+        shared_experts=None,
+        shared_experts_input=shared,
+    )
+    if with_shared:
+        assert torch.equal(out, shared)
+        assert out.data_ptr() != shared.data_ptr()
+    else:
+        assert torch.equal(out, torch.zeros((2, 64), dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("method_kind", ["mxfp4", "fp8"])
+@pytest.mark.parametrize(
+    "num_experts,ep_size,ep_rank,tn_allowed",
+    [
+        (3, 2, 0, False),
+        (3, 2, 1, False),
+        (8, 6, 0, False),
+        (8, 6, 5, False),
+        (128, 24, 8, True),
+    ],
+)
+def test_mxfp4_and_fp8_reject_tn_when_any_rank_has_single_expert_and_allow_nn(
+    monkeypatch, method_kind, num_experts, ep_size, ep_rank, tn_allowed
+):
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        determine_expert_map,
+    )
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_compute_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (  # noqa: E501
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import (
+        fp8_moe,
+        mxfp4_moe,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
+
+    local_n, expert_map, _ = determine_expert_map(
+        ep_size, ep_rank, num_experts, "linear"
+    )
+
+    class StubBackend:
+        requires_contiguous_experts = True
+        weight_spec = object()
+        weight_specs = {"TN": object(), "NN": object()}
+        intermediate = 256
+        config = SimpleNamespace(w2_k_padded=None, w13_k_padded=None, w2_n_padded=None)
+
+        @staticmethod
+        def support_error(_compute, _selection):
+            return None
+
+    class StubLoader:
+        def create_weights(self, layer, attrs):
+            layer.register_parameter(
+                "w13_weight", torch.nn.Parameter(torch.empty(1), requires_grad=False)
+            )
+
+    monkeypatch.setattr(
+        ilu_compute_backend, "make_moe_compute", lambda *a: StubBackend()
+    )
+    monkeypatch.setattr(
+        ilu_compute_backend, "get_moe_backend", lambda *a: StubBackend()
+    )
+    monkeypatch.setattr(mxfp4_loader, "make_mxfp4_loader", lambda *a: StubLoader())
+
+    for layout in ("TN", "NN"):
+        selection = MoEComputeSelection("ixinfer_w4a8", layout, "ivcore11")
+        moe_cfg = SimpleNamespace(
+            has_bias=False,
+            is_act_and_mul=True,
+            hidden_dim=256,
+            hidden_dim_unpadded=256,
+            intermediate_size_per_partition=256,
+            intermediate_size_per_partition_unpadded=256,
+            ep_rank=ep_rank,
+            ep_size=ep_size,
+            tp_size=1,
+            tp_rank=0,
+        )
+        layer = torch.nn.Module()
+        layer.moe_config = moe_cfg
+        layer.expert_map = expert_map
+        layer.local_num_experts = local_n
+        layer.global_num_experts = num_experts
+        layer.activation = SimpleNamespace(value="silu")
+        layer.apply_router_weight_on_input = False
+
+        if method_kind == "mxfp4":
+            method = object.__new__(mxfp4_moe.IluMxfp4MoEMethod)
+            method.moe = moe_cfg
+            method.selection = selection
+            method._checkpoint_loader = None
+            monkeypatch.setattr(
+                mxfp4_moe, "get_current_vllm_config_or_none", lambda: None
+            )
+        else:
+            method = object.__new__(fp8_moe.IluFp8MoEMethod)
+            method.moe = moe_cfg
+            method.selection = selection
+            method._checkpoint_loader = None
+            method._make_loader = lambda *a: StubLoader()
+
+        if layout == "TN" and not tn_allowed:
+            with pytest.raises(ValueError, match="at least 2 experts per EP rank"):
+                method.create_weights(layer, local_n, 256, 256, torch.bfloat16)
+            assert not list(layer.parameters())
+        else:
+            method.create_weights(layer, local_n, 256, 256, torch.bfloat16)
+            assert list(layer.parameters())
+
+
+@pytest.mark.parametrize(
+    "num_experts,ep_size,ep_rank,hit_expert_id",
+    [
+        (3, 2, 0, 0),
+        (3, 2, 1, 2),
+        (8, 6, 0, 0),
+        (8, 6, 5, 7),
+    ],
+)
+def test_compressed_tensors_w4a8_tn_single_expert_auto_repacks_to_nn_and_rejects_explicit_tn(
+    monkeypatch, num_experts, ep_size, ep_rank, hit_expert_id
+):
+    from compressed_tensors.quantization import QuantizationStrategy
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        determine_expert_map,
+    )
+
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        ilu_compressed_tensors_moe_w4a8_int8 as w4a8_mod,
+    )
+
+    local_n, expert_map, _ = determine_expert_map(
+        ep_size, ep_rank, num_experts, "linear"
+    )
+    moe_cfg = SimpleNamespace(
+        has_bias=False,
+        num_experts=num_experts,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+    )
+    weight_quant = SimpleNamespace(
+        group_size=None,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+    )
+    input_quant = SimpleNamespace(
+        strategy=QuantizationStrategy.TOKEN,
+        dynamic=True,
+    )
+
+    # 1. Explicit VLLM_ILU_MOE_RUNTIME_LAYOUT=TN must fail fast on ALL EP ranks.
+    monkeypatch.setenv("VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", "TN")
+    explicit_method = w4a8_mod.IluCompressedTensorsW4A8Int8MoEMethod(
+        weight_quant=weight_quant,
+        input_quant=input_quant,
+        moe=moe_cfg,
+        ilu_params={"gemm_format": "TN", "pack_version": 2},
+    )
+    explicit_layer = torch.nn.Module()
+    explicit_layer.moe_config = moe_cfg
+    explicit_layer.global_num_experts = num_experts
+    explicit_layer.local_num_experts = local_n
+    explicit_layer.expert_map = expert_map
+    with pytest.raises(ValueError, match="at least 2 experts per EP rank"):
+        explicit_method.create_weights(
+            explicit_layer, local_n, 256, 256, torch.bfloat16
+        )
+    assert not list(explicit_layer.parameters())
+
+    # 2. Default TN v2 checkpoint auto-switches to NN on ALL ranks so single-expert
+    #    hits execute with format=0 (NN) instead of violating moe.cpp's TN limit.
+    monkeypatch.delenv("VLLM_ILU_MOE_RUNTIME_LAYOUT", raising=False)
+    auto_method = w4a8_mod.IluCompressedTensorsW4A8Int8MoEMethod(
+        weight_quant=weight_quant,
+        input_quant=input_quant,
+        moe=moe_cfg,
+        ilu_params={"gemm_format": "TN", "pack_version": 2},
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_cfg
+    layer.global_num_experts = num_experts
+    layer.local_num_experts = local_n
+    layer.expert_map = expert_map
+    layer.top_k = 1
+    layer.activation = SimpleNamespace(value="silu")
+    layer.apply_router_weight_on_input = False
+    auto_method.create_weights(layer, local_n, 256, 256, torch.bfloat16)
+    assert auto_method.runtime_gemm_format == "NN"
+    layer.w13_weight.zero_()
+    layer.w2_weight.zero_()
+    layer.w13_weight_scale.fill_(1.0)
+    layer.w2_weight_scale.fill_(1.0)
+    auto_method.process_weights_after_loading(layer)
+    assert auto_method.gemm_format == "NN"
+    assert auto_method.gemm1_info.format == auto_method.gemm2_info.format == 0
+
+    recorded_formats: list[int] = []
+
+    def fake_index_ep(**kwargs):
+        start, end = kwargs["start_expert_id"], kwargs["end_expert_id"]
+        assert start <= hit_expert_id < end
+        counts = torch.zeros(local_n, dtype=torch.int32)
+        counts[hit_expert_id - start] = 1
+        return (
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            counts,
+            counts,
+            1,
+        )
+
+    def fake_gemm(**kwargs):
+        recorded_formats.append(kwargs["format"])
+        n_out = kwargs["w_scales"].shape[-1]
+        out = kwargs.get("output")
+        if out is None:
+            return torch.zeros((kwargs["input"].shape[0], n_out), dtype=torch.bfloat16)
+        out.zero_()
+        return out
+
+    monkeypatch.setattr(
+        w4a8_mod,
+        "ixfops",
+        SimpleNamespace(
+            moe_compute_token_index_ep=fake_index_ep,
+            moe_w4a8_group_gemm=fake_gemm,
+            moe_output_reduce_sum=lambda **kw: torch.zeros(
+                (1, 256), dtype=torch.bfloat16
+            ),
+        ),
+    )
+    auto_method._expand_and_quant = lambda **kw: (
+        torch.zeros((1, 256), dtype=torch.int8),
+        torch.ones((1,), dtype=torch.float32),
+    )
+    auto_method._activation_and_quant = lambda **kw: (
+        torch.zeros((1, 256), dtype=torch.int8),
+        torch.ones((1,), dtype=torch.float32),
+    )
+    out = auto_method._apply_ep(
+        layer=layer,
+        x=torch.zeros((1, 256), dtype=torch.bfloat16),
+        topk_weights=torch.ones((1, 1), dtype=torch.float32),
+        topk_ids=torch.tensor([[hit_expert_id]], dtype=torch.int32),
+        shared_experts_input=None,
+        run_decode=False,
+    )
+    assert out.shape == (1, 256)
+    assert recorded_formats == [0, 0]

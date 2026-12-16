@@ -185,6 +185,14 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         layer.input_dtype = self.input_dtype
         is_a_8bit = self.input_dtype is not None and self.input_dtype.itemsize == 1
 
@@ -399,6 +407,8 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
                 end_expert_id=end_eid,
             )
             if expert_sizes_cpu.sum() == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.clone()
                 return torch.zeros(
                     (num_tokens, hidden_size),
                     device=x.device,

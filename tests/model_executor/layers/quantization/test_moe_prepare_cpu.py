@@ -340,10 +340,15 @@ class MoECPU(unittest.TestCase):
                         "torch": TORCH,
                         "ixff": ops,
                         "get_ep_group": lambda: SimpleNamespace(
-                            rank=1, rank_in_group=0
+                            rank=1, rank_in_group=0, world_size=2
                         ),
                         "unpad_tensor": lambda x, *a, **k: x,
                     }
+                    helpers = (
+                        "vllm_iluvatar/model_executor/layers/fused_moe/__init__.py"
+                    )
+                    load(helpers, "linear_expert_range", ns)
+                    load(helpers, "local_expert_range", ns)
                     fn = load(STD, "_apply_nn", ns, "IluMoEStandardExpertsW4A8NN")
                     obj = SimpleNamespace(
                         group_size=-1,

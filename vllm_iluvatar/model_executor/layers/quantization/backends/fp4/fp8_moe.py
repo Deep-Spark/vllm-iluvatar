@@ -28,6 +28,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.nvfp4_moe imp
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_w4a8_tn_min_experts,
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     shrink_ll_max_tokens_to_decode as _shrink_ll_max_tokens_to_decode,  # noqa: F401
@@ -246,6 +247,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         error = backend.support_error(compute, selection)
         if error:
             raise ValueError(error)
+        validate_w4a8_tn_min_experts(selection, layer, num_experts, self.moe)
         if backend.requires_contiguous_experts and layer.expert_map is not None:
             start, end = local_expert_range(
                 layer.expert_map.numel(),

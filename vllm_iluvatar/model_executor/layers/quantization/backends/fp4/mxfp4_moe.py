@@ -63,6 +63,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
+    validate_w4a8_tn_min_experts,
 )
 
 
@@ -188,6 +189,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
                     "MXFP4 streaming requires a sequential checkpoint loader"
                 )
         backend = make_moe_compute(self._compute_config(layer), self.selection)
+        validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
         if backend.requires_contiguous_experts and layer.expert_map is not None:
             start, end = local_expert_range(
                 layer.expert_map.numel(),

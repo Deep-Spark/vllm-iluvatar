@@ -195,6 +195,14 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         params_dtype = torch.int8
         w13_num_shards = 2 if self.moe.is_act_and_mul else 1
 
@@ -447,6 +455,8 @@ class IluCompressedTensorsW8A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 end_expert_id=end_eid,
             )
             if expert_sizes_cpu.sum() == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.clone()
                 return torch.zeros(
                     (num_tokens, hidden_size),
                     device=x.device,

@@ -67,7 +67,11 @@ from .chunk_tracker import (
     canonical_base_req_id,
     request_id_match_keys,
 )
-from .handshake import HandshakeMixin, _HandshakeInstallTask
+from .handshake import (
+    HandshakeMixin,
+    _HandshakeInstallTask,
+    is_nixl_peer_invalid_error,
+)
 from .lifecycle import (
     PEER_ROUTE_TABLES,
     RemoteEngineSession,
@@ -75,6 +79,7 @@ from .lifecycle import (
     WorkerRole,
 )
 from .metadata import (
+    DISCONNECT_ALL_ENGINE_ID,
     TEARDOWN_COMPLETE_MSG,
     WORKER_CTRL_REGISTER_MSG,
     WORKER_CTRL_REGISTERED_REPLY,
@@ -356,6 +361,12 @@ class IluNixlPushConnectorWorkerMixin(
         self._disconnect_inbox: queue.Queue[tuple[str, int]] = queue.Queue()
         self._acked_teardown_ids: dict[int, str] = {}
         self._acked_teardown_reports: dict[int, tuple[str, int, int, int, str]] = {}
+        self._pending_bulk_teardowns: dict[int, set[str]] = {}
+        self._pending_bulk_unmapped_agents: dict[int, set[str]] = {}
+        self._pending_invalidated_eids: set[str] = set()
+        self._known_inbound_agents: set[str] = set()
+        self._agent_engine_history: dict[str, str] = {}
+        self._unmapped_inbound_agents: set[str] = set()
         self._teardown_report_outbox: queue.Queue[tuple[str, int, int, int, str]] = (
             queue.Queue()
         )
@@ -860,17 +871,23 @@ class IluNixlPushConnectorWorkerMixin(
                 return any(s.is_draining_or_stuck for s in sessions.values())
         return any(s.is_draining_or_stuck for s in sessions.values())
 
-    def _has_pending_recvs_for_engine(self, engine_id: str) -> bool:
+    def _has_pending_recvs_for_engine(
+        self, engine_id: str, *, exclude_req_id: str | None = None
+    ) -> bool:
         recving_by_req = getattr(self, "_recving_engine_by_req", None)
         if isinstance(recving_by_req, dict):
             lock = getattr(self, "_recv_state_lock", None)
-            if lock is not None:
-                with lock:
-                    return any(eid == engine_id for eid in recving_by_req.values())
-            return any(eid == engine_id for eid in recving_by_req.values())
+            with lock or contextlib.nullcontext():
+                return any(
+                    eid == engine_id
+                    and (exclude_req_id is None or rid != exclude_req_id)
+                    for rid, eid in recving_by_req.items()
+                )
         return any(
-            meta.remote is not None and meta.remote.engine_id == engine_id
-            for meta in getattr(self, "_recving_metadata", {}).values()
+            (exclude_req_id is None or rid != exclude_req_id)
+            and meta.remote is not None
+            and meta.remote.engine_id == engine_id
+            for rid, meta in getattr(self, "_recving_metadata", {}).items()
         )
 
     def _fail_pending_recvs_for_engine(self, engine_id: str) -> list[str]:
@@ -1057,10 +1074,7 @@ class IluNixlPushConnectorWorkerMixin(
 
     def _finalize_closed_session(self, session: RemoteEngineSession) -> None:
         engine_id = session.engine_id
-        if engine_id in getattr(self, "_remote_agents", {}):
-            self._cleanup_remote_engine(engine_id, log_eviction=False)
-        else:
-            self._cleanup_remote_engine_aux_state(engine_id)
+        self._cleanup_remote_engine(engine_id, log_eviction=False)
         lock = getattr(self, "_session_lock", None)
         if lock is not None:
             with lock:
@@ -1074,7 +1088,206 @@ class IluNixlPushConnectorWorkerMixin(
         )
         self._report_teardown(session, "closed")
 
+    def _collect_all_known_remote_engines(self) -> set[str]:
+        """Collect every remote engine_id with cached agents, sessions, or work."""
+        eids: set[str] = set()
+        hs_lock = getattr(self, "_handshake_lock", None)
+        with hs_lock or contextlib.nullcontext():
+            remote_agents = getattr(self, "_remote_agents", None)
+            if isinstance(remote_agents, dict):
+                eids.update(remote_agents.keys())
+            inbound = getattr(self, "_inbound_notif_agents", None)
+            if isinstance(inbound, dict):
+                eids.update(inbound.keys())
+            hs_futs = getattr(self, "_handshake_futures", None)
+            if isinstance(hs_futs, dict):
+                eids.update(hs_futs.keys())
+            push_by_addr = getattr(self, "_push_engine_by_address", None)
+            if isinstance(push_by_addr, dict):
+                eids.update(push_by_addr.values())
+        session_lock = getattr(self, "_session_lock", None)
+        with session_lock or contextlib.nullcontext():
+            sessions = getattr(self, "_remote_sessions", None)
+            if isinstance(sessions, dict):
+                for eid, sess in sessions.items():
+                    if sess.state != RemoteSessionState.CLOSED:
+                        eids.add(eid)
+        recving_by_req = getattr(self, "_recving_engine_by_req", None)
+        if isinstance(recving_by_req, dict):
+            recv_lock = getattr(self, "_recv_state_lock", None)
+            with recv_lock or contextlib.nullcontext():
+                eids.update(recving_by_req.values())
+        else:
+            for meta in list(getattr(self, "_recving_metadata", {}).values()):
+                remote = getattr(meta, "remote", None)
+                if remote is not None and getattr(remote, "engine_id", None):
+                    eids.add(remote.engine_id)
+        send_lock = getattr(self, "_sending_transfers_lock", None)
+        with send_lock or contextlib.nullcontext():
+            inflight_engines = getattr(self, "_inflight_send_engines", None)
+            if isinstance(inflight_engines, dict):
+                eids.update(eid for eid in inflight_engines.values() if eid)
+        chunk_lock = getattr(self, "_chunk_lock", None)
+        with chunk_lock or contextlib.nullcontext():
+            for reg in list(getattr(self, "_pending_d_registrations", {}).values()):
+                if isinstance(reg, dict) and (eid := reg.get("decode_engine_id")):
+                    eids.add(eid)
+            for cm in list(getattr(self, "_chunk_pending", {}).values()):
+                if getattr(cm, "decode_engine_id", None):
+                    eids.add(cm.decode_engine_id)
+            for plan in list(getattr(self, "_chunk_plans", {}).values()):
+                if getattr(plan, "decode_engine_id", None):
+                    eids.add(plan.decode_engine_id)
+            for reg in list(getattr(self, "_chunk_registrations", {}).values()):
+                if isinstance(reg, dict) and (eid := reg.get("decode_engine_id")):
+                    eids.add(eid)
+        eids.discard("")
+        eids.discard(DISCONNECT_ALL_ENGINE_ID)
+        return eids
+
+    def _emit_bulk_teardown_report(self, teardown_id: int, status: str) -> None:
+        if not teardown_id:
+            return
+        report = (
+            DISCONNECT_ALL_ENGINE_ID,
+            0,
+            int(teardown_id),
+            int(getattr(self, "_worker_global_rank", 0)),
+            status,
+        )
+        self._remember_acked_teardown(
+            DISCONNECT_ALL_ENGINE_ID, int(teardown_id), report=report
+        )
+        outbox = getattr(self, "_teardown_report_outbox", None)
+        if outbox is not None:
+            outbox.put(report)
+
+    def _sweep_unmapped_inbound_agents(self, candidates: set[str]) -> None:
+        if not candidates:
+            return
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+            active_agents: set[str] = set()
+            remote_agents = getattr(self, "_remote_agents", None)
+            if isinstance(remote_agents, dict):
+                for ranks in remote_agents.values():
+                    if isinstance(ranks, dict):
+                        active_agents.update(ranks.values())
+            inbound = getattr(self, "_inbound_notif_agents", None)
+            if isinstance(inbound, dict):
+                for names in inbound.values():
+                    active_agents.update(names)
+            to_remove = [name for name in candidates if name not in active_agents]
+            unmapped = getattr(self, "_unmapped_inbound_agents", None)
+            if isinstance(unmapped, set):
+                for name in to_remove:
+                    unmapped.discard(name)
+            known = getattr(self, "_known_inbound_agents", None)
+            if isinstance(known, set):
+                for name in to_remove:
+                    known.discard(name)
+        for agent_name in to_remove:
+            try:
+                self.nixl_wrapper.remove_remote_agent(agent_name)
+            except Exception:
+                logger.debug(
+                    "Failed to remove unmapped inbound remote agent %s",
+                    agent_name,
+                    exc_info=True,
+                )
+
+    def _check_pending_bulk_teardowns(self) -> None:
+        bulk = getattr(self, "_pending_bulk_teardowns", None)
+        if not isinstance(bulk, dict) or not bulk:
+            return
+        sessions = getattr(self, "_remote_sessions", None)
+        session_lock = getattr(self, "_session_lock", None)
+        bulk_unmapped = getattr(self, "_pending_bulk_unmapped_agents", None)
+        for tid, target_eids in list(bulk.items()):
+            any_draining = False
+            any_stuck = False
+            with session_lock or contextlib.nullcontext():
+                for eid in target_eids:
+                    sess = sessions.get(eid) if isinstance(sessions, dict) else None
+                    if sess is None or sess.state == RemoteSessionState.CLOSED:
+                        continue
+                    if sess.state == RemoteSessionState.STUCK:
+                        any_stuck = True
+                    elif sess.state == RemoteSessionState.DRAINING:
+                        any_draining = True
+            if not any_draining:
+                bulk.pop(tid, None)
+                if isinstance(bulk_unmapped, dict):
+                    self._sweep_unmapped_inbound_agents(bulk_unmapped.pop(tid, set()))
+                self._emit_bulk_teardown_report(tid, "stuck" if any_stuck else "closed")
+
+    def _mark_all_engines_disconnected(self, teardown_id: int = 0) -> None:
+        if teardown_id:
+            tid_int = int(teardown_id)
+            acked = getattr(self, "_acked_teardown_ids", None)
+            if (
+                isinstance(acked, dict)
+                and acked.get(tid_int) == DISCONNECT_ALL_ENGINE_ID
+            ):
+                reports = getattr(self, "_acked_teardown_reports", None)
+                cached_report = (
+                    reports.get(tid_int) if isinstance(reports, dict) else None
+                )
+                if cached_report is not None:
+                    outbox = getattr(self, "_teardown_report_outbox", None)
+                    if outbox is not None:
+                        outbox.put(cached_report)
+                return
+            bulk = getattr(self, "_pending_bulk_teardowns", None)
+            if isinstance(bulk, dict) and tid_int in bulk:
+                self._check_pending_bulk_teardowns()
+                return
+
+        pending_inv = getattr(self, "_pending_invalidated_eids", None)
+        if isinstance(pending_inv, set):
+            pending_inv.clear()
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+            unmapped = getattr(self, "_unmapped_inbound_agents", None)
+            unmapped_snapshot = set(unmapped) if isinstance(unmapped, set) else set()
+            if isinstance(unmapped, set):
+                unmapped.clear()
+
+        peer_eids = self._collect_all_known_remote_engines()
+        if not peer_eids:
+            self._sweep_unmapped_inbound_agents(unmapped_snapshot)
+            self._emit_bulk_teardown_report(teardown_id, "closed")
+            return
+
+        logger.info(
+            "Starting symmetric local teardown of %d remote engine(s) (teardown_id=%s)",
+            len(peer_eids),
+            teardown_id,
+        )
+        for eid in sorted(peer_eids):
+            self._mark_engine_disconnected(eid, teardown_id=0)
+
+        if teardown_id:
+            bulk = getattr(self, "_pending_bulk_teardowns", None)
+            if not isinstance(bulk, dict):
+                bulk = {}
+                self._pending_bulk_teardowns = bulk
+            bulk[int(teardown_id)] = set(peer_eids)
+            if unmapped_snapshot:
+                bulk_unmapped = getattr(self, "_pending_bulk_unmapped_agents", None)
+                if not isinstance(bulk_unmapped, dict):
+                    bulk_unmapped = {}
+                    self._pending_bulk_unmapped_agents = bulk_unmapped
+                bulk_unmapped[int(teardown_id)] = unmapped_snapshot
+            self._check_pending_bulk_teardowns()
+        else:
+            self._sweep_unmapped_inbound_agents(unmapped_snapshot)
+
     def _mark_engine_disconnected(self, engine_id: str, teardown_id: int = 0) -> None:
+        if engine_id == DISCONNECT_ALL_ENGINE_ID:
+            self._mark_all_engines_disconnected(teardown_id)
+            return
+        pending_inv = getattr(self, "_pending_invalidated_eids", None)
+        if isinstance(pending_inv, set):
+            pending_inv.discard(engine_id)
         now = time.perf_counter()
         sessions = getattr(self, "_remote_sessions", None)
         if not isinstance(sessions, dict):
@@ -1139,10 +1352,32 @@ class IluNixlPushConnectorWorkerMixin(
             session, already_closed = _transition()
 
         if already_closed:
-            # Re-verify no stale pending receives exist for this engine before
-            # ACKing an already-closed session.
-            if is_consumer and self._has_pending_recvs_for_engine(engine_id):
-                self._fail_pending_recvs_for_engine(engine_id)
+            # Re-verify no stale pending receives, pending sends, or residual
+            # inbound unexpected-EP agents exist for this engine before ACKing
+            # an already-closed session.
+            if is_consumer:
+                if self._has_pending_recvs_for_engine(engine_id):
+                    self._fail_pending_recvs_for_engine(engine_id)
+            else:
+                self._abort_pending_sends_for_engine(engine_id)
+            hs_lock = getattr(self, "_handshake_lock", None)
+            with hs_lock or contextlib.nullcontext():
+                has_residual = bool(
+                    (
+                        isinstance(getattr(self, "_remote_agents", None), dict)
+                        and engine_id in self._remote_agents
+                    )
+                    or (
+                        isinstance(getattr(self, "_inbound_notif_agents", None), dict)
+                        and engine_id in self._inbound_notif_agents
+                    )
+                    or (
+                        isinstance(getattr(self, "_push_engine_by_address", None), dict)
+                        and engine_id in self._push_engine_by_address.values()
+                    )
+                )
+            if has_residual and not self._has_inflight_sends_for_engine(engine_id):
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
             if teardown_id:
                 self._report_teardown(session, "closed")
             return
@@ -1213,17 +1448,41 @@ class IluNixlPushConnectorWorkerMixin(
 
     def _progress_remote_sessions(self, now: float) -> None:
         sessions = getattr(self, "_remote_sessions", None)
-        if not isinstance(sessions, dict) or not sessions:
-            return
-        lock = getattr(self, "_session_lock", None)
-        if lock is not None:
-            with lock:
+        if isinstance(sessions, dict) and sessions:
+            lock = getattr(self, "_session_lock", None)
+            if lock is not None:
+                with lock:
+                    snapshot = list(sessions.values())
+            else:
                 snapshot = list(sessions.values())
-        else:
-            snapshot = list(sessions.values())
-        for session in snapshot:
-            if session.is_draining_or_stuck:
-                self._progress_single_session(session, now)
+            for session in snapshot:
+                if session.is_draining_or_stuck:
+                    self._progress_single_session(session, now)
+        self._check_pending_bulk_teardowns()
+
+    def _mark_remote_engine_invalidated(self, engine_id: str) -> None:
+        """Route a NIXL disconnect/not-found peer through standard session teardown.
+
+        Uses ``_enqueue_disconnect`` so callers holding ``_sending_transfers_lock``
+        (e.g. ``_pop_done_transfers``) never re-enter lock-acquiring session
+        teardown synchronously.
+        """
+        if not engine_id:
+            return
+        pending_inv = getattr(self, "_pending_invalidated_eids", None)
+        if not isinstance(pending_inv, set):
+            pending_inv = set()
+            self._pending_invalidated_eids = pending_inv
+        if engine_id in pending_inv:
+            return
+        pending_inv.add(engine_id)
+        if self._session_accepts_work(engine_id):
+            logger.warning(
+                "Remote engine %s reported invalidated/disconnected by NIXL; "
+                "scheduling session drain and cleanup.",
+                engine_id,
+            )
+        self._enqueue_disconnect(engine_id, 0)
 
     def _drain_single_owner_inboxes(self) -> None:
         # Disconnect events (highest priority so stale installs/sends are rejected)
@@ -1418,12 +1677,33 @@ class IluNixlPushConnectorWorkerMixin(
                     )
                     idle_poll_confirmed = True
                     confirm_idle_poll = False
-                for notifs in incoming.values():
+                known_inbound = getattr(self, "_known_inbound_agents", None)
+                for remote_agent_name, notifs in incoming.items():
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
-                            self._handle_push_reg_notif(notif)
+                            self._handle_push_reg_notif(
+                                notif, remote_agent_name=remote_agent_name or None
+                            )
                         else:
                             self._pending_completion_notifs.put(notif)
+                            if remote_agent_name and (
+                                not isinstance(known_inbound, set)
+                                or remote_agent_name not in known_inbound
+                            ):
+                                try:
+                                    self._record_inbound_notif_for_msg(
+                                        notif, remote_agent_name
+                                    )
+                                except Exception:
+                                    logger.debug(
+                                        "Failed to record inbound notif agent %s",
+                                        remote_agent_name,
+                                        exc_info=True,
+                                    )
+                                if known_inbound is None:
+                                    known_inbound = getattr(
+                                        self, "_known_inbound_agents", None
+                                    )
 
                 # 4b. Non-blocking chunk promotion + ready chunked-bulk WRITEs.
                 self._activate_pending_chunks()
@@ -1471,8 +1751,11 @@ class IluNixlPushConnectorWorkerMixin(
                                 cancel_ack_targets[rid] = target
                             elif is_aborted:
                                 aborted_targets[rid] = target
+                    pending_inv = getattr(self, "_pending_invalidated_eids", ())
                     for rid, (dst_eid, rem_req_id, rkeys) in failed_targets.items():
-                        if not self._session_accepts_work(dst_eid):
+                        if dst_eid in pending_inv or not self._session_accepts_work(
+                            dst_eid
+                        ):
                             continue
                         for rkey in rkeys:
                             self._emit_fast_err_notif(rem_req_id, dst_eid, rkey)
@@ -1482,7 +1765,10 @@ class IluNixlPushConnectorWorkerMixin(
                             aborted_inflight.discard(rid)
                         if target is not None:
                             dst_eid, rem_req_id, _ = target
-                            if self._session_accepts_work(dst_eid):
+                            if (
+                                dst_eid not in pending_inv
+                                and self._session_accepts_work(dst_eid)
+                            ):
                                 self._send_cancel_ack_to_paired_ranks(
                                     rem_req_id, dst_eid
                                 )
@@ -1493,7 +1779,10 @@ class IluNixlPushConnectorWorkerMixin(
                         aborted_inflight.discard(rid)
                         if target is not None:
                             dst_eid, rem_req_id, _ = target
-                            if self._session_accepts_work(dst_eid):
+                            if (
+                                dst_eid not in pending_inv
+                                and self._session_accepts_work(dst_eid)
+                            ):
                                 self._send_cancel_ack_to_paired_ranks(
                                     rem_req_id, dst_eid
                                 )
@@ -1605,16 +1894,62 @@ class IluNixlPushConnectorWorkerMixin(
         if is_send:
             open_req_ids.update(key[0] for key in self._chunk_pending)
 
-        stock_pop_done = super()._pop_done_transfers
-        raw_result = (
-            stock_pop_done(transfers, kind)
-            if kind is not None and self._stock_pop_done_transfers_supports_kind
-            else stock_pop_done(transfers)
-        )
-        if isinstance(raw_result, tuple):
-            done_req_ids, failed_req_ids = raw_result
+        if is_send:
+            done_req_ids: set[str] = set()
+            failed_req_ids: set[str] = set()
+            inflight_engines = getattr(self, "_inflight_send_engines", {})
+            for req_id, handles in list(transfers.items()):
+                in_progress: list[int] = []
+                for handle in handles:
+                    try:
+                        xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                        if xfer_state == "DONE":
+                            res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                            self.xfer_stats.record_transfer(res)
+                            self.nixl_wrapper.release_xfer_handle(handle)
+                        elif xfer_state == "PROC":
+                            in_progress.append(handle)
+                        else:
+                            self._log_failure(
+                                failure_type="transfer_failed",
+                                req_id=req_id,
+                                xfer_state=xfer_state,
+                            )
+                            if not self._handle_failed_transfer(
+                                req_id, handle, failed_req_ids
+                            ):
+                                in_progress.append(handle)
+                    except Exception as e:
+                        self._log_failure(
+                            failure_type="transfer_exception",
+                            req_id=req_id,
+                            error=e,
+                        )
+                        if is_nixl_peer_invalid_error(e):
+                            dst_eid = inflight_engines.get(req_id)
+                            if dst_eid:
+                                self._mark_remote_engine_invalidated(dst_eid)
+                        if not self._handle_failed_transfer(
+                            req_id, handle, failed_req_ids
+                        ):
+                            in_progress.append(handle)
+
+                if not in_progress:
+                    done_req_ids.add(req_id)
+                    del transfers[req_id]
+                else:
+                    transfers[req_id] = in_progress
         else:
-            done_req_ids, failed_req_ids = raw_result, set()
+            stock_pop_done = super()._pop_done_transfers
+            raw_result = (
+                stock_pop_done(transfers, kind)
+                if kind is not None and self._stock_pop_done_transfers_supports_kind
+                else stock_pop_done(transfers)
+            )
+            if isinstance(raw_result, tuple):
+                done_req_ids, failed_req_ids = raw_result
+            else:
+                done_req_ids, failed_req_ids = raw_result, set()
 
         if open_req_ids:
             aborted_inflight = getattr(self, "_aborted_inflight_sends", None)
@@ -1685,6 +2020,33 @@ class IluNixlPushConnectorWorkerMixin(
             status=status,
         )
 
+    def _send_push_notif_safe(
+        self,
+        agent_name: str,
+        notif_msg: bytes,
+        *,
+        req_id: str,
+        dst_engine_id: str,
+        remote_key: int,
+    ) -> bool:
+        try:
+            self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+            return True
+        except Exception as e:
+            self._log_failure(
+                failure_type="notification_failed",
+                req_id=req_id,
+                error=e,
+                dst_engine_id=dst_engine_id,
+                remote_rank=remote_key,
+            )
+            self.xfer_stats.record_failed_notification()
+            if is_nixl_peer_invalid_error(e):
+                self._mark_remote_engine_invalidated(dst_engine_id)
+            with self._sending_transfers_lock:
+                self._send_failures.add(req_id)
+            return False
+
     def _emit_fast_err_notif(
         self, remote_request_id: str, dst_engine_id: str, remote_key: int
     ) -> None:
@@ -1722,7 +2084,9 @@ class IluNixlPushConnectorWorkerMixin(
             self.nixl_wrapper.send_notif(agent_name, notif_msg=ctrl_notif)
             if status == "ERR":
                 self._push_obs_stats().fast_err_notifs_sent += 1
-        except Exception:
+        except Exception as e:
+            if is_nixl_peer_invalid_error(e):
+                self._mark_remote_engine_invalidated(dst_engine_id)
             logger.debug(
                 "Failed to send %s notif to %s rank %s",
                 status,
@@ -1896,15 +2260,21 @@ class IluNixlPushConnectorWorkerMixin(
 
         if getattr(self, "_empty_producer_rank", False):
             if not is_progress_only:
+                send_failed = False
                 if not self._is_predictable_empty_producer():
                     for remote_key in sorted(remote_agents):
                         notif_id = self._make_pp_aware_notif_id(
                             meta.remote.request_id, engine_id, remote_key
                         )
-                        self.nixl_wrapper.send_notif(
-                            remote_agents[remote_key], notif_msg=notif_id
-                        )
-                self._writer_done_sending.put((req_id, False))
+                        if not self._send_push_notif_safe(
+                            remote_agents[remote_key],
+                            notif_id,
+                            req_id=req_id,
+                            dst_engine_id=engine_id,
+                            remote_key=remote_key,
+                        ):
+                            send_failed = True
+                self._writer_done_sending.put((req_id, send_failed))
             return
 
         engine_routes = getattr(self, "_mamba_hma_routes", {}).get(engine_id)
@@ -1938,102 +2308,113 @@ class IluNixlPushConnectorWorkerMixin(
 
         handles: list[int] = []
         active_rkeys: list[int] = []
-        for remote_key in sorted(remote_agents):
-            if remote_key in inactive_keys:
-                if not is_progress_only and not self._is_predictable_empty_producer():
-                    notif_id = self._make_pp_aware_notif_id(
-                        meta.remote.request_id, engine_id, remote_key
-                    )
-                    self.nixl_wrapper.send_notif(
-                        remote_agents[remote_key], notif_msg=notif_id
-                    )
-                continue
+        try:
+            for remote_key in sorted(remote_agents):
+                if remote_key in inactive_keys:
+                    if (
+                        not is_progress_only
+                        and not self._is_predictable_empty_producer()
+                    ):
+                        notif_id = self._make_pp_aware_notif_id(
+                            meta.remote.request_id, engine_id, remote_key
+                        )
+                        self._send_push_notif_safe(
+                            remote_agents[remote_key],
+                            notif_id,
+                            req_id=req_id,
+                            dst_engine_id=engine_id,
+                            remote_key=remote_key,
+                        )
+                    continue
 
-            active_rkeys.append(remote_key)
-            remote_tp_rank = remote_key % remote_info.remote_tp_size
+                active_rkeys.append(remote_key)
+                remote_tp_rank = remote_key % remote_info.remote_tp_size
 
-            def _group_targets_rank(
-                g: int, *, _remote_tp_rank: int = remote_tp_rank
-            ) -> bool:
-                is_ssm_grp = g < len(group_spec_types) and _is_ssm_spec(
-                    group_spec_types[g]
-                )
-                if is_ssm_grp:
+                def _group_targets_rank(
+                    g: int, *, _remote_tp_rank: int = remote_tp_rank
+                ) -> bool:
+                    is_ssm_grp = g < len(group_spec_types) and _is_ssm_spec(
+                        group_spec_types[g]
+                    )
+                    if is_ssm_grp:
+                        return (
+                            g < len(plan.source_ranks_per_group)
+                            and _remote_tp_rank in plan.source_ranks_per_group[g]
+                        )
+                    if skip_replicated_mla_follower:
+                        return False
+                    if replicate_mla:
+                        return True
                     return (
                         g < len(plan.source_ranks_per_group)
                         and _remote_tp_rank in plan.source_ranks_per_group[g]
                     )
-                if skip_replicated_mla_follower:
-                    return False
-                if replicate_mla:
-                    return True
-                return (
-                    g < len(plan.source_ranks_per_group)
-                    and _remote_tp_rank in plan.source_ranks_per_group[g]
-                )
 
-            if uses_logical_pair_routing:
-                read_spec = ReadSpec(
-                    remote_rank=remote_key,
-                    local_block_ids=[
-                        list(local_logical_ids[g]) if _group_targets_rank(g) else []
-                        for g in range(num_local_groups)
-                    ],
-                    remote_block_ids=[list(grp) for grp in remote_logical_ids],
-                )
-            else:
-                read_spec = ReadSpec(
-                    remote_rank=remote_key,
-                    local_block_ids=[
-                        list(local_logical_ids[g]) if _group_targets_rank(g) else []
-                        for g in range(num_local_groups)
-                    ],
-                    remote_block_ids=[
-                        list(remote_logical_ids[g])
-                        if g < len(remote_logical_ids) and _group_targets_rank(g)
-                        else []
-                        for g in range(num_local_groups)
-                    ],
-                )
-
-            if self._needs_split_local_xfer_handles(tp_ratio, plan):
-                split_idx = plan.all_source_ranks.index(remote_tp_rank)
-                split_key = (tp_ratio, remote_info.remote_block_size)
-                handles_by_ratio = self.src_xfer_handles_by_tp_ratio.get(split_key)
-                if handles_by_ratio is None:
-                    handles_by_ratio = self.src_xfer_handles_by_tp_ratio[tp_ratio]
-                local_xfer_side_handle = handles_by_ratio[split_idx]
-            else:
-                local_xfer_side_handle = self._local_xfer_handle(
-                    remote_info.remote_block_size
-                )
-            remote_xfer_side_handle = self.dst_xfer_side_handles[engine_id][remote_key]
-            handle = self._xfer_blocks(
-                read_spec=read_spec,
-                dst_engine_id=engine_id,
-                request_id=req_id,
-                remote_request_id=meta.remote.request_id,
-                local_xfer_side_handle=local_xfer_side_handle,
-                remote_xfer_side_handle=remote_xfer_side_handle,
-                remote_block_starts=remote_block_starts,
-                chunk_block_offsets=chunk_block_offsets,
-                uses_logical_pair_routing=uses_logical_pair_routing,
-            )
-            if handle is not None:
-                handles.append(handle)
-
-        if handles:
-            with self._sending_transfers_lock:
-                self._sending_transfers[req_id].extend(handles)
-                if hasattr(self, "_inflight_send_engines"):
-                    self._inflight_send_engines[req_id] = engine_id
-                if hasattr(self, "_inflight_send_targets"):
-                    self._inflight_send_targets[req_id] = (
-                        engine_id,
-                        meta.remote.request_id,
-                        active_rkeys,
+                if uses_logical_pair_routing:
+                    read_spec = ReadSpec(
+                        remote_rank=remote_key,
+                        local_block_ids=[
+                            list(local_logical_ids[g]) if _group_targets_rank(g) else []
+                            for g in range(num_local_groups)
+                        ],
+                        remote_block_ids=[list(grp) for grp in remote_logical_ids],
                     )
-        elif not is_progress_only:
+                else:
+                    read_spec = ReadSpec(
+                        remote_rank=remote_key,
+                        local_block_ids=[
+                            list(local_logical_ids[g]) if _group_targets_rank(g) else []
+                            for g in range(num_local_groups)
+                        ],
+                        remote_block_ids=[
+                            list(remote_logical_ids[g])
+                            if g < len(remote_logical_ids) and _group_targets_rank(g)
+                            else []
+                            for g in range(num_local_groups)
+                        ],
+                    )
+
+                if self._needs_split_local_xfer_handles(tp_ratio, plan):
+                    split_idx = plan.all_source_ranks.index(remote_tp_rank)
+                    split_key = (tp_ratio, remote_info.remote_block_size)
+                    handles_by_ratio = self.src_xfer_handles_by_tp_ratio.get(split_key)
+                    if handles_by_ratio is None:
+                        handles_by_ratio = self.src_xfer_handles_by_tp_ratio[tp_ratio]
+                    local_xfer_side_handle = handles_by_ratio[split_idx]
+                else:
+                    local_xfer_side_handle = self._local_xfer_handle(
+                        remote_info.remote_block_size
+                    )
+                remote_xfer_side_handle = self.dst_xfer_side_handles[engine_id][
+                    remote_key
+                ]
+                handle = self._xfer_blocks(
+                    read_spec=read_spec,
+                    dst_engine_id=engine_id,
+                    request_id=req_id,
+                    remote_request_id=meta.remote.request_id,
+                    local_xfer_side_handle=local_xfer_side_handle,
+                    remote_xfer_side_handle=remote_xfer_side_handle,
+                    remote_block_starts=remote_block_starts,
+                    chunk_block_offsets=chunk_block_offsets,
+                    uses_logical_pair_routing=uses_logical_pair_routing,
+                )
+                if handle is not None:
+                    handles.append(handle)
+        finally:
+            if handles:
+                with self._sending_transfers_lock:
+                    self._sending_transfers[req_id].extend(handles)
+                    if hasattr(self, "_inflight_send_engines"):
+                        self._inflight_send_engines[req_id] = engine_id
+                    if hasattr(self, "_inflight_send_targets"):
+                        self._inflight_send_targets[req_id] = (
+                            engine_id,
+                            meta.remote.request_id,
+                            active_rkeys,
+                        )
+
+        if not handles and not is_progress_only:
             with self._sending_transfers_lock:
                 has_inflight = bool(self._sending_transfers.get(req_id))
                 has_failed = req_id in self._send_failures
@@ -2106,7 +2487,13 @@ class IluNixlPushConnectorWorkerMixin(
             if not is_progress_only:
                 agent_name = self._remote_agents.get(dst_engine_id, {}).get(remote_key)
                 if agent_name is not None:
-                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                    self._send_push_notif_safe(
+                        agent_name,
+                        notif_id,
+                        req_id=request_id,
+                        dst_engine_id=dst_engine_id,
+                        remote_key=remote_key,
+                    )
             return None
 
         local_ratio = (
@@ -2232,7 +2619,13 @@ class IluNixlPushConnectorWorkerMixin(
             if not is_progress_only:
                 agent_name = self._remote_agents.get(dst_engine_id, {}).get(remote_key)
                 if agent_name is not None:
-                    self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
+                    self._send_push_notif_safe(
+                        agent_name,
+                        notif_id,
+                        req_id=request_id,
+                        dst_engine_id=dst_engine_id,
+                        remote_key=remote_key,
+                    )
             return None
 
         local_block_descs_ids = concat_descriptor_arrays(local_descs_list)
@@ -2265,10 +2658,14 @@ class IluNixlPushConnectorWorkerMixin(
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_key,
             )
+            peer_invalid = is_nixl_peer_invalid_error(e)
+            if peer_invalid:
+                self._mark_remote_engine_invalidated(dst_engine_id)
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
-            # P0-4 Fast fail-closed notification to D so D frees blocks immediately!
-            self._emit_fast_err_notif(remote_request_id, dst_engine_id, remote_key)
+            if not peer_invalid:
+                # P0-4 Fast fail-closed notification to D so D frees blocks immediately!
+                self._emit_fast_err_notif(remote_request_id, dst_engine_id, remote_key)
             if not self._handle_failed_transfer(request_id, handle):
                 return handle
             return None
@@ -3262,15 +3659,7 @@ class IluNixlPushConnectorWorkerMixin(
         return results.finished_sending, results.finished_recving
 
     def _cleanup_remote_engine_aux_state(self, engine_id: str) -> None:
-        handshake_lock = getattr(self, "_handshake_lock", None)
-        if handshake_lock is not None:
-            with handshake_lock:
-                push_by_addr = getattr(self, "_push_engine_by_address", None)
-                if isinstance(push_by_addr, dict):
-                    for addr_key, eid in list(push_by_addr.items()):
-                        if eid == engine_id:
-                            del push_by_addr[addr_key]
-        else:
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
             push_by_addr = getattr(self, "_push_engine_by_address", None)
             if isinstance(push_by_addr, dict):
                 for addr_key, eid in list(push_by_addr.items()):
@@ -3281,12 +3670,143 @@ class IluNixlPushConnectorWorkerMixin(
             if isinstance(mapping, dict):
                 mapping.pop(engine_id, None)
 
+    def _record_inbound_notif_for_msg(
+        self, notif: bytes, remote_agent_name: str
+    ) -> None:
+        if not remote_agent_name:
+            return
+        known = getattr(self, "_known_inbound_agents", None)
+        if isinstance(known, set) and remote_agent_name in known:
+            return
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+            history = getattr(self, "_agent_engine_history", None)
+            hist_eid = (
+                history.get(remote_agent_name) if isinstance(history, dict) else None
+            )
+        if hist_eid:
+            self._record_inbound_notif_agent(hist_eid, remote_agent_name)
+            return
+
+        def _record_unmapped() -> None:
+            with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+                unmapped = getattr(self, "_unmapped_inbound_agents", None)
+                if not isinstance(unmapped, set):
+                    unmapped = set()
+                    self._unmapped_inbound_agents = unmapped
+                if len(unmapped) < 4096:
+                    unmapped.add(remote_agent_name)
+
+        try:
+            msg = notif.decode("utf-8")
+        except Exception:
+            _record_unmapped()
+            return
+        peer_targets = getattr(self, "_req_peer_targets", None)
+        recving_by_req = getattr(self, "_recving_engine_by_req", None)
+
+        def _resolve_engine_id(rid: str, *, prefer_peer: bool) -> str | None:
+            keys = request_id_match_keys(rid)
+            key_set = set(keys)
+
+            def _from_peer() -> str | None:
+                if isinstance(peer_targets, dict):
+                    for key in keys:
+                        target = peer_targets.get(key)
+                        if target is not None:
+                            return target[0]
+                return None
+
+            def _from_recv() -> str | None:
+                if isinstance(recving_by_req, dict):
+                    recv_lock = getattr(self, "_recv_state_lock", None)
+                    with recv_lock or contextlib.nullcontext():
+                        for key in keys:
+                            eid = recving_by_req.get(key)
+                            if eid:
+                                return eid
+                        snapshot = tuple(recving_by_req.items())
+                    for cand_rid, eid in snapshot:
+                        if eid and (set(request_id_match_keys(cand_rid)) & key_set):
+                            return eid
+                    return None
+                recv_meta = getattr(self, "_recving_metadata", None)
+                if not isinstance(recv_meta, dict):
+                    return None
+                for key in keys:
+                    meta = recv_meta.get(key)
+                    remote = getattr(meta, "remote", None) if meta is not None else None
+                    if remote is not None and getattr(remote, "engine_id", None):
+                        return remote.engine_id
+                return None
+
+            first, second = (
+                (_from_peer, _from_recv) if prefer_peer else (_from_recv, _from_peer)
+            )
+            return first() or second()
+
+        if msg.startswith("HB:"):
+            for rid in msg[3:].split(","):
+                if rid and (eid := _resolve_engine_id(rid, prefer_peer=True)):
+                    self._record_inbound_notif_agent(eid, remote_agent_name)
+                    return
+            _record_unmapped()
+            return
+        try:
+            req_id = parse_push_notif(msg).req_id
+        except Exception:
+            _record_unmapped()
+            return
+        if eid := _resolve_engine_id(req_id, prefer_peer=False):
+            self._record_inbound_notif_agent(eid, remote_agent_name)
+        else:
+            _record_unmapped()
+
     def _cleanup_remote_engine(
         self, engine_id: str, *, log_eviction: bool = True
     ) -> None:
+        pending_inv = getattr(self, "_pending_invalidated_eids", None)
+        if isinstance(pending_inv, set):
+            pending_inv.discard(engine_id)
+        remote_agents = getattr(self, "_remote_agents", {})
+        with getattr(self, "_handshake_lock", None) or contextlib.nullcontext():
+            has_remote = isinstance(remote_agents, dict) and engine_id in remote_agents
+            already_removed = (
+                set(remote_agents.get(engine_id, {}).values()) if has_remote else set()
+            )
+            inbound = getattr(self, "_inbound_notif_agents", None)
+            inbound_agents = (
+                inbound.pop(engine_id, None) if isinstance(inbound, dict) else None
+            ) or ()
+            all_agents = already_removed | set(inbound_agents)
+            if all_agents:
+                known = getattr(self, "_known_inbound_agents", None)
+                if isinstance(known, set):
+                    known.difference_update(all_agents)
+                history = getattr(self, "_agent_engine_history", None)
+                if not isinstance(history, dict):
+                    history = {}
+                    self._agent_engine_history = history
+                for name in all_agents:
+                    history[name] = engine_id
+                    if len(history) > 4096:
+                        history.pop(next(iter(history)))
+
         self._cleanup_remote_engine_aux_state(engine_id)
-        if engine_id in getattr(self, "_remote_agents", {}):
+        if has_remote:
             super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
+
+        for agent_name in inbound_agents:
+            if agent_name in already_removed:
+                continue
+            try:
+                self.nixl_wrapper.remove_remote_agent(agent_name)
+            except Exception:
+                logger.debug(
+                    "Failed to remove inbound remote agent %s for engine %s",
+                    agent_name,
+                    engine_id,
+                    exc_info=True,
+                )
 
     def shutdown(self):
         # Gracefully drain any active remote sessions on the writer thread

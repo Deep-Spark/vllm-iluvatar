@@ -35,6 +35,12 @@ import msgspec
 import zmq
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
+from vllm.utils.network_utils import make_zmq_path
+
+from .metadata import (
+    DISCONNECT_ALL_ENGINE_ID,
+    TEARDOWN_RESULT_OK,
+)
 
 if TYPE_CHECKING:
     pass
@@ -98,6 +104,7 @@ class ProxyRegistrationMixin:
         self._proxy_meta_cache: dict[str, dict[str, Any]] = {}
         self._proxy_meta_cache_lock = threading.Lock()
         self._disconnected_peer_engines: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._local_teardown_seq: int = 0
 
     def _stop_proxy_registration(self) -> None:
         stop = getattr(self, "_proxy_stop", None)
@@ -282,7 +289,88 @@ class ProxyRegistrationMixin:
                 writer.close()
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
-            await self._proxy_sleep(stop, KEEPALIVE_RETRY_INTERVAL_S)
+            drop_at = time.monotonic()
+            if connected_at > 0.0 and not stop.is_set():
+                # The proxy drops our registration on keepalive EOF and commands
+                # opposite-role peers to tear down our NIXL/UCX connections.
+                # Symmetrically tear down all cached peer connections on our own
+                # workers BEFORE re-registering so neither side reuses a stale QP.
+                await asyncio.to_thread(
+                    self._teardown_all_peers_on_keepalive_drop, stop
+                )
+            remaining = KEEPALIVE_RETRY_INTERVAL_S - (time.monotonic() - drop_at)
+            if remaining > 0.0:
+                await self._proxy_sleep(stop, remaining)
+
+    def _teardown_all_peers_on_keepalive_drop(self, stop: threading.Event) -> None:
+        """Symmetrically tear down all local workers' peer NIXL state on proxy drop."""
+        cache = getattr(self, "_proxy_meta_cache", None)
+        if isinstance(cache, dict):
+            with (
+                getattr(self, "_proxy_meta_cache_lock", None)
+                or contextlib.nullcontext()
+            ):
+                cache.clear()
+
+        side_host = getattr(self, "side_channel_host", None)
+        side_port = getattr(self, "side_channel_port", None)
+        if not side_host or not side_port:
+            return
+
+        connect_host = "127.0.0.1" if side_host in ("0.0.0.0", "::", "") else side_host
+        side_addr = make_zmq_path("tcp", connect_host, int(side_port))
+        self._local_teardown_seq = int(getattr(self, "_local_teardown_seq", 0)) + 1
+        # Negative token cannot collide with vllm-router u64 conn_id tokens.
+        teardown_id = -self._local_teardown_seq
+        # Wait slightly longer than the scheduler listener's teardown_timeout so
+        # _expire_teardowns() always retires pending_teardowns[teardown_id]
+        # before keepalive re-registers with the router.
+        timeout_s = max(1.0, float(getattr(self, "_teardown_timeout", 330.0))) + 5.0
+        payload = msgspec.msgpack.encode(
+            ("disconnect", [DISCONNECT_ALL_ENGINE_ID, teardown_id])
+        )
+        start = time.monotonic()
+        deadline = start + timeout_s
+        try:
+            with zmq_ctx(zmq.REQ, side_addr) as sock:
+                sock.setsockopt(zmq.LINGER, 0)
+                sock.setsockopt(zmq.SNDTIMEO, 3000)
+                sock.send(payload)
+                poller = zmq.Poller()
+                poller.register(sock, zmq.POLLIN)
+                reply: bytes | None = None
+                while not stop.is_set():
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        break
+                    events = dict(poller.poll(min(200, rem_ms)))
+                    if sock in events:
+                        reply = sock.recv()
+                        break
+            elapsed = time.monotonic() - start
+            if stop.is_set():
+                return
+            if reply == TEARDOWN_RESULT_OK:
+                logger.info(
+                    "PD proxy keepalive dropped for engine %s; completed local "
+                    "symmetric teardown of all peer connections in %.2fs",
+                    getattr(self, "engine_id", ""),
+                    elapsed,
+                )
+            else:
+                logger.warning(
+                    "PD proxy keepalive dropped for engine %s; local symmetric "
+                    "teardown finished with reply=%r in %.2fs",
+                    getattr(self, "engine_id", ""),
+                    reply,
+                    elapsed,
+                )
+        except Exception:
+            logger.warning(
+                "Local symmetric teardown via %s failed on PD proxy keepalive drop",
+                side_addr,
+                exc_info=True,
+            )
 
     @staticmethod
     async def _proxy_sleep(stop: threading.Event, seconds: float) -> None:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler-side PP and DeepSeek-V4.1 extensions for the Ilu NIXL Push connector."""
 
+import contextlib
 import queue
 import threading
 import time
@@ -31,6 +32,7 @@ from ..ilu_nixl_common.dsv41 import (
     validate_decode_pp_split,
 )
 from .metadata import (
+    DISCONNECT_ALL_ENGINE_ID,
     TEARDOWN_COMPLETE_MSG,
     TEARDOWN_RESULT_FAILED,
     TEARDOWN_RESULT_OK,
@@ -361,7 +363,9 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
             completed_teardowns[tid] = (eid, result)
             if len(completed_teardowns) > 4096:
                 completed_teardowns.pop(next(iter(completed_teardowns)))
-            if result == _TEARDOWN_RESULT_OK:
+            if result == _TEARDOWN_RESULT_OK or (
+                eid == DISCONNECT_ALL_ENGINE_ID and tid < 0
+            ):
                 with completed_lock:
                     completed_ids[tid] = eid
                     if len(completed_ids) > 4096:
@@ -585,12 +589,14 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     if dead_eid:
                         cache = getattr(self, "_proxy_meta_cache", None)
                         if isinstance(cache, dict):
-                            cache_lock = getattr(self, "_proxy_meta_cache_lock", None)
-                            if cache_lock is not None:
-                                with cache_lock:
+                            with (
+                                getattr(self, "_proxy_meta_cache_lock", None)
+                                or contextlib.nullcontext()
+                            ):
+                                if dead_eid == DISCONNECT_ALL_ENGINE_ID:
+                                    cache.clear()
+                                else:
                                     cache.pop(dead_eid, None)
-                            else:
-                                cache.pop(dead_eid, None)
                         sink = getattr(self, "_disconnected_peer_engines", None)
                         if sink is not None:
                             sink.put((dead_eid, teardown_id, time.monotonic()))
@@ -721,11 +727,8 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                 if not dead_eid:
                     continue
                 already_acked = False
-                if teardown_id > 0 and isinstance(completed_ids, dict):
-                    if completed_lock is not None:
-                        with completed_lock:
-                            already_acked = teardown_id in completed_ids
-                    else:
+                if teardown_id != 0 and isinstance(completed_ids, dict):
+                    with completed_lock or contextlib.nullcontext():
                         already_acked = teardown_id in completed_ids
                 # Do not replay an already-ACKed teardown into
                 # meta.disconnected_engines: on an idle DP rank, the worker
@@ -734,27 +737,35 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                 # arrived request from the reconnected engine.
                 if not already_acked:
                     disconnected.append((dead_eid, teardown_id))
+                is_disconnect_all = dead_eid == DISCONNECT_ALL_ENGINE_ID
                 if isinstance(cache, dict) and not (
-                    already_acked and dead_eid in active_recv_eids
+                    already_acked
+                    and (is_disconnect_all or dead_eid in active_recv_eids)
                 ):
-                    if cache_lock is not None:
-                        with cache_lock:
+                    with cache_lock or contextlib.nullcontext():
+                        if is_disconnect_all:
+                            cache.clear()
+                        else:
                             cache.pop(dead_eid, None)
+                if not (
+                    already_acked
+                    and (is_disconnect_all or dead_eid in active_recv_eids)
+                ):
+                    if is_disconnect_all:
+                        self._heartbeat_by_engine.clear()
                     else:
-                        cache.pop(dead_eid, None)
-                if not (already_acked and dead_eid in active_recv_eids):
-                    self._heartbeat_by_engine.pop(dead_eid, None)
-                hb_req_map = getattr(self, "_heartbeat_req_engine", None)
-                if isinstance(hb_req_map, dict):
-                    for req_id, (eng_id, _) in list(hb_req_map.items()):
-                        if eng_id != dead_eid:
-                            continue
-                        if already_acked and req_id in self._reqs_need_recv:
-                            continue
-                        hb_req_map.pop(req_id, None)
+                        self._heartbeat_by_engine.pop(dead_eid, None)
+                    hb_req_map = getattr(self, "_heartbeat_req_engine", None)
+                    if isinstance(hb_req_map, dict):
+                        if is_disconnect_all:
+                            hb_req_map.clear()
+                        else:
+                            for req_id, (eng_id, _) in list(hb_req_map.items()):
+                                if eng_id == dead_eid:
+                                    hb_req_map.pop(req_id, None)
                 if isinstance(pending_regs, dict):
                     for req_id, reg in list(pending_regs.items()):
-                        if not (
+                        if not is_disconnect_all and not (
                             isinstance(reg, dict)
                             and reg.get("remote_engine_id") == dead_eid
                         ):

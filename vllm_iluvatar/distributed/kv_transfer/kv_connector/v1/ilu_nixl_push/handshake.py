@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from concurrent.futures import Future
@@ -40,6 +41,15 @@ from .metadata import (
 )
 
 logger = init_logger(__name__)
+
+
+def is_nixl_peer_invalid_error(exc: BaseException) -> bool:
+    """Return True when NIXL indicates a remote peer/agent is disconnected or invalidated."""
+    cls_name = type(exc).__name__
+    if cls_name in ("nixlRemoteDisconnectError", "nixlNotFoundError"):
+        return True
+    msg = str(exc)
+    return "NIXL_ERR_REMOTE_DISCONNECT" in msg or "NIXL_ERR_NOT_FOUND" in msg
 
 
 @dataclass
@@ -203,14 +213,22 @@ class HandshakeMixin:
             return
 
         remote_engine_id = reg_data["remote_engine_id"]
+        is_cancel_or_release = bool(
+            reg_data.get("cancel_active_recv") or reg_data.get("notify_release_only")
+        )
         session_check = getattr(self, "_session_accepts_work", None)
         if callable(session_check) and not session_check(remote_engine_id):
+            with self._handshake_lock:
+                retried = getattr(self, "_push_reg_retried_reqs", None)
+                if isinstance(retried, set):
+                    retried.discard(req_id)
             logger.warning(
                 "Dropping PUSH_REG for request %s: remote engine %s is disconnecting.",
                 req_id,
                 remote_engine_id,
             )
-            self._failed_recv_reqs.put(req_id)
+            if not is_cancel_or_release:
+                self._failed_recv_reqs.put(req_id)
             return
         remote_pp_size = int(reg_data.get("remote_pp_size", 1))
         remote_pp_split = reg_data.get("remote_pp_split", "") or ""
@@ -227,29 +245,97 @@ class HandshakeMixin:
             self._do_send_reg_notif(req_id, reg_data)
             return
 
-        def _on_handshake(f, rid: str = req_id, rd: dict[str, Any] = reg_data):
+        def _on_handshake(
+            f,
+            rid: str = req_id,
+            rd: dict[str, Any] = reg_data,
+            skip_fail_recv: bool = is_cancel_or_release,
+        ):
             try:
                 f.result()
             except Exception as e:
+                with self._handshake_lock:
+                    retried = getattr(self, "_push_reg_retried_reqs", None)
+                    if isinstance(retried, set):
+                        retried.discard(rid)
                 self._log_failure(
                     failure_type="push_reg_handshake_failed",
                     req_id=rid,
                     error=e,
                 )
-                self._failed_recv_reqs.put(rid)
+                if not skip_fail_recv:
+                    self._failed_recv_reqs.put(rid)
                 return
             self._reg_send_inbox.put((rid, rd))
             self._push_writer_wake.set()
 
         fut.add_done_callback(_on_handshake)
 
+    def _evict_invalidated_remote_engine(
+        self,
+        engine_id: str,
+        *,
+        exclude_req_id: str | None = None,
+    ) -> bool:
+        """Drop stale Python-side agent state after NIXL reports disconnect/not-found.
+
+        Returns True if the stale state was evicted synchronously and the caller
+        may immediately re-handshake; returns False if the session is already
+        draining/stuck or eviction had to be deferred while live work drains.
+        """
+        if not engine_id:
+            return False
+        sessions = getattr(self, "_remote_sessions", None)
+        if isinstance(sessions, dict):
+            with getattr(self, "_session_lock", None) or contextlib.nullcontext():
+                cur = sessions.get(engine_id)
+                if cur is not None and cur.is_draining_or_stuck:
+                    return False
+
+        is_consumer = bool(getattr(self, "_is_consumer_role", False))
+        has_live_work = False
+        if not is_consumer:
+            has_inflight_fn = getattr(self, "_has_inflight_sends_for_engine", None)
+            if callable(has_inflight_fn) and bool(has_inflight_fn(engine_id)):
+                has_live_work = True
+        if not has_live_work:
+            has_recvs_fn = getattr(self, "_has_pending_recvs_for_engine", None)
+            if callable(has_recvs_fn):
+                has_live_work = (
+                    bool(has_recvs_fn(engine_id, exclude_req_id=exclude_req_id))
+                    if exclude_req_id is not None
+                    else bool(has_recvs_fn(engine_id))
+                )
+        if has_live_work:
+            mark_inv = getattr(self, "_mark_remote_engine_invalidated", None)
+            if callable(mark_inv):
+                mark_inv(engine_id)
+            return False
+
+        self._cleanup_remote_engine(engine_id, log_eviction=False)
+        if isinstance(sessions, dict):
+            with getattr(self, "_session_lock", None) or contextlib.nullcontext():
+                cur = sessions.get(engine_id)
+                if cur is not None and cur.accepts_work:
+                    cur.state = RemoteSessionState.CLOSED
+        return True
+
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
         remote_tp_size = int(reg_data["remote_tp_size"])
         remote_pp_split = reg_data.get("remote_pp_split", "") or ""
+        is_cancel_or_release = bool(
+            reg_data.get("cancel_active_recv") or reg_data.get("notify_release_only")
+        )
         notif_msg = PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg_data)
         with self._handshake_lock:
+            retried_reqs = getattr(self, "_push_reg_retried_reqs", None)
+            if not isinstance(retried_reqs, set):
+                retried_reqs = set()
+                self._push_reg_retried_reqs = retried_reqs
             agents = dict(self._remote_agents.get(engine_id) or {})
+            if not agents:
+                retried_reqs.discard(req_id)
         if not agents:
             logger.error(
                 "No remote agents for engine %s; cannot send registration for %s",
@@ -257,8 +343,10 @@ class HandshakeMixin:
                 req_id,
             )
             self.xfer_stats.record_failed_notification()
-            self._failed_recv_reqs.put(req_id)
+            if not is_cancel_or_release:
+                self._failed_recv_reqs.put(req_id)
             return
+        sent_any = False
         for remote_key, agent_name in agents.items():
             remote_pp_rank = remote_key // max(remote_tp_size, 1)
             if not self._is_pp_leader_for_remote_stage(remote_pp_rank, remote_pp_split):
@@ -266,6 +354,7 @@ class HandshakeMixin:
                 continue
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+                sent_any = True
             except Exception as e:
                 self._log_failure(
                     failure_type="push_reg_notif_failed",
@@ -274,6 +363,53 @@ class HandshakeMixin:
                     remote_rank=remote_key,
                 )
                 self.xfer_stats.record_failed_notification()
+                can_fast_fail = not sent_any and not is_cancel_or_release
+                if is_nixl_peer_invalid_error(e):
+                    if can_fast_fail:
+                        logger.warning(
+                            "Evicting invalidated remote engine %s after PUSH_REG "
+                            "send_notif failure for request %s: %s",
+                            engine_id,
+                            req_id,
+                            e,
+                        )
+                        evicted_now = self._evict_invalidated_remote_engine(
+                            engine_id, exclude_req_id=req_id
+                        )
+                        should_retry = False
+                        if evicted_now:
+                            with self._handshake_lock:
+                                if req_id not in retried_reqs:
+                                    if len(retried_reqs) >= 4096:
+                                        retried_reqs.clear()
+                                    retried_reqs.add(req_id)
+                                    should_retry = True
+                        if should_retry:
+                            self._send_registration_to_p(req_id, reg_data)
+                            return
+                    else:
+                        logger.warning(
+                            "Scheduling disconnect drain for invalidated remote "
+                            "engine %s after partial/control PUSH_REG failure "
+                            "for request %s (sent_any=%s, cancel_or_release=%s): %s",
+                            engine_id,
+                            req_id,
+                            sent_any,
+                            is_cancel_or_release,
+                            e,
+                        )
+                        mark_inv = getattr(
+                            self, "_mark_remote_engine_invalidated", None
+                        )
+                        if callable(mark_inv):
+                            mark_inv(engine_id)
+                with self._handshake_lock:
+                    retried_reqs.discard(req_id)
+                if can_fast_fail:
+                    self._failed_recv_reqs.put(req_id)
+                return
+        with self._handshake_lock:
+            retried_reqs.discard(req_id)
 
     def _send_heartbeats(self, metadata) -> None:
         """P1-2 Single-Owner: enqueue heartbeats for ``nixl-push-writer`` (zero main-thread NIXL calls)."""
@@ -335,12 +471,21 @@ class HandshakeMixin:
                 continue
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
-            except Exception:
+            except Exception as e:
                 logger.debug(
                     "Failed to send heartbeat to engine %s",
                     engine_id,
                     exc_info=True,
                 )
+                if is_nixl_peer_invalid_error(e):
+                    logger.warning(
+                        "Evicting invalidated remote engine %s after heartbeat "
+                        "send_notif failure: %s",
+                        engine_id,
+                        e,
+                    )
+                    self._evict_invalidated_remote_engine(engine_id)
+                    break
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Route any deferred recv notifications through ``nixl-push-writer``."""

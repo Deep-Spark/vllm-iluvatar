@@ -99,7 +99,7 @@ def idle_writer(monkeypatch, *, explicit, wrapper, native_wake=None):
             in_idle_wait.set()
             return super().wait(timeout)
 
-    worker._handle_push_reg_notif = registrations.put
+    worker._handle_push_reg_notif = lambda notif, **_: registrations.put(notif)
     worker._push_writer_wake = native_wake if native_wake is not None else IdleWake()
     worker.nixl_wrapper = wrapper
     thread = threading.Thread(target=worker._push_writer_loop, daemon=True)

@@ -127,11 +127,17 @@ def dispatch_cg_and_sync_dp(
     num_active_loras: int = 0,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
-    uniform_decode: bool = False,
+    uniform_decode: bool | None = None,
     dp_sync: DPSyncState | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     if _ORIGINAL_DISPATCH is None:
         raise RuntimeError("dispatch_cg_and_sync_dp patch is not installed")
+    # V2 drafters omit the local vote on reuse. Only infer it for a
+    # uniform draft batch; an explicit False must still veto decode.
+    if uniform_decode is None:
+        uniform_decode = (
+            dp_size > 1 and dp_sync is not None and uniform_token_count is not None
+        )
     batch_desc, synced = _ORIGINAL_DISPATCH(
         cudagraph_manager,
         num_reqs,

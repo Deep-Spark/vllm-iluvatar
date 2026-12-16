@@ -530,7 +530,7 @@ def test_install_accepts_autoregressive_mtp_subclass(harness, monkeypatch, tp_si
     from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
     draft = MTPSpeculator.__new__(MTPSpeculator)
-    wt = torch.zeros(64, 4, dtype=torch.bfloat16)
+    wt = torch.zeros(64, 128, dtype=torch.bfloat16)
     proxy = SimpleNamespace(
         weight=wt.to(torch.float8_e4m3fn),
         weight_scale=torch.ones(wt.shape[0]),
@@ -575,13 +575,21 @@ def test_install_accepts_autoregressive_mtp_subclass(harness, monkeypatch, tp_si
         )
 
     monkeypatch.setattr(impl, "DPVocabProjection", make_projector)
-    if tp_size == 1:
-        scales = proxy.weight_scale
-        proxy.weight_scale = scales[:-1]
+    for width in (32, 96):
+        with monkeypatch.context() as invalid:
+            invalid.setattr(head, "weight", wt[:, :width].contiguous())
+            invalid.setattr(proxy, "weight", head.weight.to(torch.float8_e4m3fn))
+            with pytest.raises(ValueError, match="aligned shards"):
+                impl.install_dp_vocab_projection(runner, 2)
+    with monkeypatch.context() as invalid:
+        invalid.delattr(proxy, "weight_scale")
         with pytest.raises(ValueError, match="aligned shards"):
             impl.install_dp_vocab_projection(runner, 2)
-        proxy.weight_scale = scales
-    else:
+    with monkeypatch.context() as invalid:
+        invalid.setattr(proxy, "weight_scale", proxy.weight_scale[:-1])
+        with pytest.raises(ValueError, match="aligned shards"):
+            impl.install_dp_vocab_projection(runner, 2)
+    if tp_size > 1:
         proxy.tp_size = 1
         with pytest.raises(ValueError, match="aligned shards"):
             impl.install_dp_vocab_projection(runner, 2)

@@ -39,7 +39,9 @@ def test_gather_rank_pairs_honors_out_of_place_all_reduce_during_capture(monkeyp
 def test_gather_rank_pairs_uses_all_gather_outside_capture(monkeypatch):
     batch, tp_size = 3, 2
     local_pair = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=torch.float32)
-    peer_pair = torch.tensor([[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]], dtype=torch.float32)
+    peer_pair = torch.tensor(
+        [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]], dtype=torch.float32
+    )
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(

@@ -330,7 +330,9 @@ def _pack_routed_rows_kernel(
             mask=k_mask,
             other=0,
         )
-        tl.store(pkt_ptr + row * pkt_stride + ids_i32_off + k_cols, ids_vals, mask=k_mask)
+        tl.store(
+            pkt_ptr + row * pkt_stride + ids_i32_off + k_cols, ids_vals, mask=k_mask
+        )
         tl.store(
             pkt_ptr + row * pkt_stride + weights_i32_off + k_cols,
             w_vals,
@@ -415,7 +417,9 @@ def pack_routed_rows(
     if rows:
         identity = _identity_indices(rows, hidden_states.device)
         hs_contig = (
-            hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+            hidden_states
+            if hidden_states.is_contiguous()
+            else hidden_states.contiguous()
         )
         # Reuse the routed-expert FP32 multiply and rounding. The generic
         # packed quantizer multiplies in BF16 and produces different INT8 codes.

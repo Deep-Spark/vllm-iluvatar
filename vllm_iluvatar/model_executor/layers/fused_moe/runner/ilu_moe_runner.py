@@ -1273,10 +1273,7 @@ class IluMoERunner(MoERunner):
         schedule_shared = (
             self._shared_experts is not None
             and not self._fse_fuse_gate
-            and (
-                self._ag_shared_overlap_enabled
-                or self._shared_routed_overlap_enabled
-            )
+            and (self._ag_shared_overlap_enabled or self._shared_routed_overlap_enabled)
         )
         local_shared_routed_overlap = (
             schedule_shared and self._shared_routed_overlap_enabled
@@ -1304,9 +1301,7 @@ class IluMoERunner(MoERunner):
                     input_ids=None,
                 )
                 packed = pack_routed_rows(hidden_states, local_tw, local_ti)
-                gathered_pkt = dp_group.all_gatherv(
-                    packed.packet, dim=0, sizes=sizes
-                )
+                gathered_pkt = dp_group.all_gatherv(packed.packet, dim=0, sizes=sizes)
                 topk_weights, topk_ids = unpack_routed_metadata(
                     gathered_pkt, hidden_states.shape[1], local_ti.shape[1]
                 )

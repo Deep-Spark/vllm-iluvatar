@@ -8,7 +8,7 @@ import inspect
 import sys
 from types import ModuleType
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_rejection_sampler
+from vllm_iluvatar.ilu_patch.general_patches.sampling import patch_rejection_sampler
 
 _MAIN_DB9527A468_REJECTION_SAMPLE_SHA = (
     "adadcc804bccf89cc3568b637d14b90480f903d0a5de417719200ad6a284c747"

@@ -31,7 +31,7 @@ def _coordinate_and_dispatch(rank, rendezvous, override, coordinator_api):
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu import dp_utils as v2_coordinator
 
-    from vllm_iluvatar.ilu_patch.general_patches import (
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import (
         patch_dp_utils,
         patch_gpu_dp_utils,
     )

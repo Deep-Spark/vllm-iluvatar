@@ -200,7 +200,7 @@ def test_forward_fa_reads_updated_max_seqlen(monkeypatch, inference):
 def test_qwen_producer_converts_current_flash_attention_length(monkeypatch):
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    from vllm_iluvatar.ilu_patch.general_patches.patch_qwen3_omni_encoder_seqlen import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.qwen3_omni.patch_qwen3_omni_encoder_seqlen import (
         _convert_at_producer,
     )
 
@@ -226,7 +226,7 @@ def test_qwen_producer_converts_current_flash_attention_length(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("inference", [False, True])
 def test_shared_encoder_max_seqlen_reads_once_per_forward(monkeypatch, inference):
-    from vllm_iluvatar.ilu_patch.general_patches.patch_mm_encoder_seqlen import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.patch_mm_encoder_seqlen import (
         _scope_encoder_forward,
     )
 

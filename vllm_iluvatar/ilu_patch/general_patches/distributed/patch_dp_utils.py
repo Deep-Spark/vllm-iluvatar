@@ -132,7 +132,7 @@ def _apply() -> None:
         resync_hint=(
             "Re-sync vllm_iluvatar/v1/worker/dp_utils.py and the "
             "COORDINATE_BATCH_ACROSS_DP baseline in "
-            "ilu_patch/general_patches/patch_dp_utils.py to the new community "
+            "ilu_patch/general_patches/distributed/patch_dp_utils.py to the new community "
             "source of coordinate_batch_across_dp."
         ),
     )

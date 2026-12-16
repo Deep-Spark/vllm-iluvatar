@@ -12,7 +12,7 @@ Why      : ``fused_topk_bias`` diverts ``sqrtsoftplus`` routing into the Triton
            ``topk_hash_softplus_sqrt`` op and bypass the plugin's
            ``_custom_ops`` override entirely.
 How      : delegation wrapper built by ``make_can_use_dsv4_topk`` and installed
-           by ``ilu_patch.general_patches.patch_dsv4_topk`` -- always return
+           by ``ilu_patch.general_patches.moe.patch_dsv4_topk`` -- always return
            ``False``.  No community body is copied, so no source-fingerprint
            guard is needed.
 Scope    : every ``sqrtsoftplus`` MoE router on Iluvatar (DeepSeek-V4 FP8 and

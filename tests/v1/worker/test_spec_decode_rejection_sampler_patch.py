@@ -7,7 +7,7 @@ import sys
 from types import ModuleType
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_patch.general_patches import (
+from vllm_iluvatar.ilu_patch.general_patches.spec_decode import (
     patch_spec_decode_rejection_sampler,
 )
 

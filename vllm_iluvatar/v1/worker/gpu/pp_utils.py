@@ -2,7 +2,7 @@
 """Corresponds to: vllm/v1/worker/gpu/pp_utils.py
 
 ILU implementation for the V2 PP sampled-token transport. Runtime wiring and
-drift guards live in ``ilu_patch.general_patches.patch_v2_pp_token_p2p`` and are
+drift guards live in ``ilu_patch.general_patches.distributed.patch_v2_pp_token_p2p`` and are
 auto-discovered during ``register_general``.
 
 Target   : vllm.v1.worker.gpu.pp_utils.PPHandler

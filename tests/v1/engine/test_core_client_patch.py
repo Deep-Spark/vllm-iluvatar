@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_core_client
+from vllm_iluvatar.ilu_patch.general_patches.engine import patch_core_client
 
 
 def _make_request(request_id, data_parallel_rank=None, pooling_params=None):

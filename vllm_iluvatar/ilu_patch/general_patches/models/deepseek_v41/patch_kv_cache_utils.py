@@ -6,7 +6,9 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from vllm_iluvatar.ilu_patch import general_patch as p
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils as base
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import (
+    patch_kv_cache_utils as base,
+)
 
 _installed_planner: Callable[..., object] | None = None
 

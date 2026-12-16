@@ -6,7 +6,9 @@ from __future__ import annotations
 from vllm.entrypoints import chat_utils
 
 from vllm_iluvatar.ilu_patch import general_patch
-from vllm_iluvatar.ilu_patch.general_patches import patch_tokenize_reasoning_content
+from vllm_iluvatar.ilu_patch.general_patches.serving import (
+    patch_tokenize_reasoning_content,
+)
 
 
 def test_aliases_reasoning_content_without_mutating_caller(monkeypatch):

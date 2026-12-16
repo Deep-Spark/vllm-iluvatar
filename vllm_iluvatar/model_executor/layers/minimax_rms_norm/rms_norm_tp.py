@@ -15,7 +15,7 @@ Why      : the community ``forward_qkv`` sends the TP>1 case through
 How      : ``forward_qkv`` dispatches to ixformer ``rms_norm_qk`` when TP==1,
            and to the two-stage plugin ops ``torch.ops._C.minimax_qk_var`` +
            all-reduce + ``torch.ops._C.minimax_qk_rms_apply`` when TP>1.
-           Installed by ``ilu_patch.general_patches.patch_minimax_qk_norm`` via
+           Installed by ``ilu_patch.general_patches.models.minimax_m2.patch_minimax_qk_norm`` via
            ``setattr(MiniMaxText01RMSNormTP, "forward_qkv", staticmethod(...))``.
            ``forward_qkv_torch`` keeps the pure-torch reference for tests /
            debugging and is not used at runtime.

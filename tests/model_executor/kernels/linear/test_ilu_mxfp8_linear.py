@@ -132,7 +132,7 @@ def test_patch_prepends_kernel_ahead_of_community_candidates(monkeypatch):
     import vllm.model_executor.kernels.linear as k
     from vllm.platforms import PlatformEnum
 
-    import vllm_iluvatar.ilu_patch.general_patches.patch_mxfp8_linear_kernel as patch
+    import vllm_iluvatar.ilu_patch.general_patches.quantization.patch_mxfp8_linear_kernel as patch
 
     original = list(k._POSSIBLE_MXFP8_KERNELS[PlatformEnum.CUDA])
     monkeypatch.setattr(

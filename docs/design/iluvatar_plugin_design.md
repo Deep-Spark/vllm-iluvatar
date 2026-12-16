@@ -297,7 +297,7 @@ spawn worker 子进程路径:
 
 - 按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
 - `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型专用逻辑、开关和退出条件各自保留。
-- `Scheduler.__init__` 由 `general_patches/scheduler/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
+- `Scheduler.__init__` 由 `general_patches/models/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
 - 例如改写 `Scheduler.schedule` 时，读取一次固定版本的上游源码，先应用投机调度和回放规则，仅在配置 `VLLM_PP_LAYER_PARTITION` 时追加 prefill 预算规则。校验各自的替换位置后只执行一次 `exec` 和一次方法赋值。保留同一条件下的 `_free_request` 清理。单次注册不限制算法内部必要的多次调用，例如拆分 indexer 的两轮显存规划。
 - 验证时在独立进程加载完整插件，记录最终调用链。重复注册后检查入口对象不变、包装没有增加、导入别名指向正确。比较各功能单独启用、共同启用、关闭及非目标场景的结果和副作用，涉及异常清理时补测失败路径。
 
@@ -309,7 +309,7 @@ general patch 示范 copy / rebind 写法，均经 `general_patch` 脚手架 + `
 | --- | --- | --- | --- |
 | `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast` | wrapper | 签名 |
 | `distributed/parallel_state.py` / `general_patches/patch_parallel_state.py` | `GroupCoordinator.broadcast_tensor_dict` | 整方法 copy（基线快照内联于接线模块） | 源码漂移 + 签名 |
-| （无实现）/ `general_patches/patch_stateless_coordinator.py` | `CudaCommunicator` → `IluCommunicator` | 符号重绑 | 签名 |
+| （无实现）/ `general_patches/distributed/patch_stateless_coordinator.py` | `CudaCommunicator` → `IluCommunicator` | 符号重绑 | 签名 |
 
 `create_tcp_store` 由 `ilu_patch/patch_platform_import_hooks.py` 在 platform 阶段注册 post-import hook：目标模块仍由 vLLM 自然导入，导入完成后立即 wrap `create_tcp_store`，避免 `register_platform()` 期间 eager import `vllm.distributed.utils`。
 

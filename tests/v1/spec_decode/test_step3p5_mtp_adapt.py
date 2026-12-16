@@ -167,7 +167,9 @@ def test_step3p5_proposer_patch_does_not_wrap_eagle(monkeypatch):
     from vllm.v1.spec_decode import step3p5
     from vllm.v1.spec_decode.eagle import EagleProposer
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_step3p5_proposer
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5 import (
+        patch_step3p5_proposer,
+    )
 
     class Step3p5MTPProposer(step3p5.Step3p5MTPProposer):
         pass
@@ -314,7 +316,7 @@ def test_shared_head_rebind_restores_only_flagged_draft(monkeypatch):
 
 
 def test_draft_logits_wrapper_passes_step_only_for_flagged_model():
-    from vllm_iluvatar.ilu_patch.general_patches.patch_step3p5_draft_logits import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.step3p5.patch_step3p5_draft_logits import (
         _wrap_sample_draft,
     )
 

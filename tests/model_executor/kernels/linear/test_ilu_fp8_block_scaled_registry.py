@@ -118,7 +118,7 @@ def _cuda_list():
 
 def test_apply_inserts_at_head_and_idempotent(monkeypatch):
     import vllm_iluvatar.ilu_util.arch as arch_mod
-    from vllm_iluvatar.ilu_patch.general_patches import (
+    from vllm_iluvatar.ilu_patch.general_patches.quantization import (
         patch_fp8_block_scaled_kernel as patch,
     )
 
@@ -142,7 +142,7 @@ def test_apply_inserts_at_head_and_idempotent(monkeypatch):
 
 def test_apply_gated_off_on_non_ivcore30(monkeypatch):
     import vllm_iluvatar.ilu_util.arch as arch_mod
-    from vllm_iluvatar.ilu_patch.general_patches import (
+    from vllm_iluvatar.ilu_patch.general_patches.quantization import (
         patch_fp8_block_scaled_kernel as patch,
     )
 
@@ -163,7 +163,7 @@ def test_apply_gated_off_on_non_ivcore30(monkeypatch):
 def test_register_applies_once(monkeypatch):
     import vllm_iluvatar.ilu_util.arch as arch_mod
     from vllm_iluvatar.ilu_patch import general_patch as gp
-    from vllm_iluvatar.ilu_patch.general_patches import (
+    from vllm_iluvatar.ilu_patch.general_patches.quantization import (
         patch_fp8_block_scaled_kernel as patch,
     )
 

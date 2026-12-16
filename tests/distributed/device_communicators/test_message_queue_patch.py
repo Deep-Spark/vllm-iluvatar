@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from vllm_iluvatar.ilu_patch.general_patches.patch_message_queue import (
+from vllm_iluvatar.ilu_patch.general_patches.distributed.patch_message_queue import (
     _COMMUNITY_DEFAULT_CHUNKS,
     _RESPONSE_MAX_CHUNK_BYTES,
     _scaled_mq_limits,

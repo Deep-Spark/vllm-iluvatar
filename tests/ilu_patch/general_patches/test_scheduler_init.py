@@ -10,7 +10,7 @@ def test_scheduler_init(monkeypatch, mode):
 
     from vllm_iluvatar import envs, ilu_patch
     from vllm_iluvatar.ilu_patch import general_patch
-    from vllm_iluvatar.ilu_patch.general_patches.scheduler import patch_scheduler_init
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_scheduler_init
     from vllm_iluvatar.models.deepseek_v41 import indexer_prefix_cache as ds
     from vllm_iluvatar.models.glm5next import eagle_proof_lru as glm
 
@@ -41,11 +41,9 @@ def test_scheduler_init(monkeypatch, mode):
     package = patch_scheduler_init.__package__
     assert package.rpartition(".")[0] in ilu_patch._PATCH_PACKAGES
     assert package not in ilu_patch._PATCH_PACKAGES
-    # Isolate this test from unrelated patches in the root package.
-    monkeypatch.setattr(ilu_patch, "_PATCH_PACKAGES", [package])
-    monkeypatch.setattr(ilu_patch, "_applied", False)
+    # Avoid registering unrelated model patches in this unit test.
     monkeypatch.setattr(general_patch, "_APPLIED", set())
-    ilu_patch.apply_general_patches()
+    patch_scheduler_init.register()
     wrapped = Scheduler.__init__
     assert wrapped.__wrapped__ is original
     patch_scheduler_init.register()

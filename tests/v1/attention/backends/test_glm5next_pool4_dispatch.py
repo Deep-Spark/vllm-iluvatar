@@ -703,7 +703,7 @@ def test_glm5next_hisparse_mixed_batch_reads_matching_kv_and_indices(monkeypatch
 def test_pooled_hisparse_layout_scope(arch, enabled, pool, expected):
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
-    from vllm_iluvatar.ilu_patch.general_patches.patch_hisparse_pooled_indexer import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.glm5next.patch_hisparse_pooled_indexer import (
         _uses_pooled_layout,
     )
 

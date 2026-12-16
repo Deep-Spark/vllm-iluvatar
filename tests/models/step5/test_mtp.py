@@ -50,7 +50,7 @@ def test_speculative_routing_preserves_main_and_unquantized_draft(vl):
     import vllm.config.speculative as spec_module
     from vllm.config.speculative import SpeculativeConfig
 
-    from vllm_iluvatar.ilu_patch.general_patches.patch_speculative_config import (
+    from vllm_iluvatar.ilu_patch.general_patches.models.patch_speculative_config import (
         register,
     )
 

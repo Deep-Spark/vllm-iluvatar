@@ -11,7 +11,7 @@ import pytest
 import torch
 import vllm.model_executor.layers.fused_moe.router.grouped_topk_router as community
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_grouped_topk_router
+from vllm_iluvatar.ilu_patch.general_patches.moe import patch_grouped_topk_router
 from vllm_iluvatar.model_executor.layers.fused_moe.router import (
     ilu_grouped_topk_router,
 )

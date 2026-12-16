@@ -1652,7 +1652,7 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
         MultiKVConnectorEvents,
         build_opt_nixl_mooncake_node_info,
     )
-    from vllm_iluvatar.ilu_patch.general_patches.patch_multi_connector_kv_events import (
+    from vllm_iluvatar.ilu_patch.general_patches.kv_transfer.patch_multi_connector_kv_events import (
         register as register_multi_kv_events_patch,
     )
     from vllm_iluvatar.v1.core.sched import prefill_supply

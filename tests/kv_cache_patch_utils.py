@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 from types import ModuleType, SimpleNamespace
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_utils
 
 
 def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type: str):

@@ -9,7 +9,9 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 from vllm_iluvatar.ilu_patch import general_patch as p
-from vllm_iluvatar.ilu_patch.general_patches import patch_v2_pp_token_p2p as wiring
+from vllm_iluvatar.ilu_patch.general_patches.distributed import (
+    patch_v2_pp_token_p2p as wiring,
+)
 from vllm_iluvatar.v1.worker.gpu import pp_utils as pp_impl
 
 _RECEIVE_BASELINE_SHA = (

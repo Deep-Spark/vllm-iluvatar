@@ -212,7 +212,7 @@ def test_patch_binds_wrapper_as_staticmethod():
 
     from vllm.config.speculative import SpeculativeConfig
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_speculative_config
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_speculative_config
 
     patch_speculative_config.register()
 
@@ -231,7 +231,7 @@ def test_patch_binds_wrapper_as_staticmethod():
 def test_patch_register_is_idempotent():
     from vllm.config.speculative import SpeculativeConfig
 
-    from vllm_iluvatar.ilu_patch.general_patches import patch_speculative_config
+    from vllm_iluvatar.ilu_patch.general_patches.models import patch_speculative_config
 
     patch_speculative_config.register()
     first = SpeculativeConfig.hf_config_override

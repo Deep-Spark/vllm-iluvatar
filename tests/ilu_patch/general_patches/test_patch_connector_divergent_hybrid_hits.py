@@ -17,10 +17,10 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 
-from vllm_iluvatar.ilu_patch.general_patches import (
+from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
     patch_connector_divergent_hybrid_hits as patch,
 )
-from vllm_iluvatar.ilu_patch.general_patches.patch_connector_divergent_hybrid_hits import (
+from vllm_iluvatar.ilu_patch.general_patches.kv_transfer.patch_connector_divergent_hybrid_hits import (
     get_computed_blocks_for_connector,
     get_zeroing_block_ids_in_range,
 )

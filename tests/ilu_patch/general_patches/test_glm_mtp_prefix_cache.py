@@ -21,7 +21,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MLAAtten
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_glm_mtp_prefix_cache
+from vllm_iluvatar.ilu_patch.general_patches.models.glm_moe_dsa import (
+    patch_glm_mtp_prefix_cache,
+)
 
 
 def make_engine(

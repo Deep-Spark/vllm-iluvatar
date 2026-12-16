@@ -8,7 +8,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_compilation_backends
+from vllm_iluvatar.ilu_patch.general_patches.compilation import (
+    patch_compilation_backends,
+)
 
 
 def _install_fake_modules(monkeypatch, community):

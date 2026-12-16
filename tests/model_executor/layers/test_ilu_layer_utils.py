@@ -10,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 import torch
 import vllm.model_executor.layers.utils as community
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_layer_utils
+from vllm_iluvatar.ilu_patch.general_patches.layers import patch_layer_utils
 
 
 def _install_fake_ixformer(monkeypatch):

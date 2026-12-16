@@ -22,7 +22,7 @@ How      : Account for per-layer KV, V and scale storage in both the initial
            outer wrappers copy or narrow ``kv_cache_groups``.
 Scope    : only active when attention quantization is enabled
            (VLLM_ILU_FLASH_ATTN_QUANT_TYPE / VLLM_ILU_MLA_ATTN_QUANT_TYPE);
-           see ilu_patch/general_patches/patch_kv_cache_utils.py.
+           see ilu_patch/general_patches/kv_cache/patch_kv_cache_utils.py.
 Remove   : When upstream supports int8 kv cache quantization.
 
 FP8 wire planning is enabled only for configured IluNixl producers. The

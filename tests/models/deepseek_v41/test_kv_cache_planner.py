@@ -10,7 +10,7 @@ import pytest
 
 from tests.kv_cache_patch_utils import setup_kv_cache_modules
 from vllm_iluvatar import envs
-from vllm_iluvatar.ilu_patch.general_patches import patch_kv_cache_utils
+from vllm_iluvatar.ilu_patch.general_patches.kv_cache import patch_kv_cache_utils
 
 
 @pytest.fixture

@@ -18,7 +18,9 @@ from vllm.parser.engine.registered_adapters import (
 )
 from vllm.parser.parser_manager import ParserManager
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_deepseek_v4_parser as patch
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v4 import (
+    patch_deepseek_v4_parser as patch,
+)
 
 CALLS = (
     '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'

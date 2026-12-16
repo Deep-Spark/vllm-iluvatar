@@ -11,7 +11,7 @@ import pytest
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.hisparse import runtime as hisparse_rt
 
-from vllm_iluvatar.ilu_patch.general_patches import patch_hisparse as patch
+from vllm_iluvatar.ilu_patch.general_patches.hisparse import patch_hisparse as patch
 from vllm_iluvatar.v1.attention.backends.mla.index_group import (
     ilu_hisparse_register_layer,
 )

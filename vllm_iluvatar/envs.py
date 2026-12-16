@@ -579,7 +579,7 @@ if TYPE_CHECKING:
     # Cap num_cpus passed to ray.init() for fresh local cluster starts, so the
     # raylet does not pre-start host-count workers and thrash the driver connect
     # in containers without a cgroup CPU quota. See
-    # ilu_patch/general_patches/patch_ray_init_num_cpus.py.
+    # ilu_patch/general_patches/executor/patch_ray_init_num_cpus.py.
     VLLM_ILU_RAY_NUM_CPUS: int = 16
     # None / unset -> leave PyTorch default; else float in (0, 1].
     VLLM_ILU_CUDA_MEM_FRACTION: float | None = None

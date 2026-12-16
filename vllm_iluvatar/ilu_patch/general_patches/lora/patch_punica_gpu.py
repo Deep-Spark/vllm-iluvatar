@@ -122,7 +122,7 @@ def _apply() -> None:
         ADD_LORA_LINEAR,
         resync_hint=(
             "Re-sync the ADD_LORA_LINEAR baseline in "
-            "ilu_patch/general_patches/patch_punica_gpu.py to the new "
+            "ilu_patch/general_patches/lora/patch_punica_gpu.py to the new "
             "community source of PunicaWrapperGPU.add_lora_linear."
         ),
     )

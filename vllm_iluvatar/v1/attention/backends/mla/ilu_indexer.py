@@ -363,6 +363,7 @@ class IluDeepseekV32IndexerMetadata:
     query_start_loc: torch.Tensor = None
     head_dim: int = None
     num_states: int | None = None
+    raw_slot_mapping: torch.Tensor | None = None
 
 
 class IluKpoolTailMetadataBuilder(AttentionMetadataBuilder):
@@ -370,6 +371,7 @@ class IluKpoolTailMetadataBuilder(AttentionMetadataBuilder):
 
     _cudagraph_support = AttentionCGSupport.ALWAYS
     supports_update_block_table = False
+    supports_draft_decode_metadata_update = True
     reorder_batch_threshold = None
 
     def __init__(
@@ -438,7 +440,23 @@ class IluKpoolTailMetadataBuilder(AttentionMetadataBuilder):
                 : common_attn_metadata.num_reqs + 1
             ],
             block_table=common_attn_metadata.block_table_tensor,
+            raw_slot_mapping=common_attn_metadata.slot_mapping,
         )
+
+    def update_draft_decode_metadata(
+        self, metadata: IluDeepseekV32IndexerMetadata
+    ) -> None:
+        if metadata.positions is not None and metadata.raw_slot_mapping is not None:
+            compute_kpool_tail_slot_mapping(
+                metadata.raw_slot_mapping,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.positions,
+                metadata.num_actual_tokens,
+                metadata.num_reqs,
+                self.kv_cache_spec.block_size,
+                out=metadata.slot_mapping,
+            )
 
 
 def _prefill_context_lower_bound(
@@ -799,10 +817,15 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         )
         self.supports_draft_decode_metadata_update = (
-            self._fused_glm5next_decode_metadata
-            and self.compress_ratio == 1
-            and self.dcp_world_size == 1
+            self.dcp_world_size == 1
             and self.pcp_world_size == 1
+            and (
+                (self._fused_glm5next_decode_metadata and self.compress_ratio == 1)
+                or (
+                    not self._fused_glm5next_decode_metadata
+                    and not (current_platform.is_cuda() and has_deep_gemm())
+                )
+            )
         )
         self.max_decode_context_len = _dcp_max_local_len(
             get_max_decode_context_len(self.vllm_config, self.compress_ratio),
@@ -1740,6 +1763,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             dcp_world_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            raw_slot_mapping=common_attn_metadata.slot_mapping,
         )
 
         return attn_metadata
@@ -1747,26 +1771,93 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     def update_draft_decode_metadata(
         self, metadata: IluDeepseekV32IndexerMetadata
     ) -> None:
-        dec = metadata.decode
-        if dec is None or metadata.num_decodes <= 0:
+        use_fused = getattr(self, "_fused_glm5next_decode_metadata", None)
+        if use_fused is None:
+            use_fused = not hasattr(self, "cu_seqlens_kv_buffer")
+        if use_fused:
+            dec = metadata.decode
+            if dec is None or metadata.num_decodes <= 0:
+                return
+            num_decodes = metadata.num_decodes
+            assert dec.per_req_decode_lens is not None
+            build_indexer_decode_metadata(
+                metadata.query_start_loc[: num_decodes + 1],
+                metadata.seq_lens[:num_decodes],
+                compress_ratio=self.compress_ratio,
+                flatten_decode_lens=(dec.decode_lens.numel() != num_decodes),
+                cu_seqlens_q=dec.cu_seqlens_q,
+                cu_seqlens_kv=dec.cu_seqlens_kv,
+                per_req_decode_lens=dec.per_req_decode_lens,
+                compressed_seq_lens=dec.seq_lens,
+                decode_lens=dec.decode_lens,
+                cu_seqlen_ks=dec.cu_seqlen_ks,
+                cu_seqlen_ke=dec.cu_seqlen_ke,
+                valid_lens=dec.valid_lens,
+                token_to_req_indices=None,
+            )
             return
-        num_decodes = metadata.num_decodes
-        assert dec.per_req_decode_lens is not None
-        build_indexer_decode_metadata(
-            metadata.query_start_loc[: num_decodes + 1],
-            metadata.seq_lens[:num_decodes],
-            compress_ratio=self.compress_ratio,
-            flatten_decode_lens=(dec.decode_lens.numel() != num_decodes),
-            cu_seqlens_q=dec.cu_seqlens_q,
-            cu_seqlens_kv=dec.cu_seqlens_kv,
-            per_req_decode_lens=dec.per_req_decode_lens,
-            compressed_seq_lens=dec.seq_lens,
-            decode_lens=dec.decode_lens,
-            cu_seqlen_ks=dec.cu_seqlen_ks,
-            cu_seqlen_ke=dec.cu_seqlen_ke,
-            valid_lens=dec.valid_lens,
-            token_to_req_indices=None,
-        )
+
+        if (
+            self.compress_ratio > 1
+            and metadata.raw_slot_mapping is not None
+            and metadata.block_table is not None
+        ):
+            get_compressed_slot_mapping(
+                metadata.num_actual_tokens,
+                metadata.raw_slot_mapping,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                metadata.block_table.clamp(min=0),
+                int(self.kv_cache_spec.num_states),
+                self.compress_ratio,
+                out=self.compressed_slot_mapping_buffer,
+            )
+        decode = metadata.decode
+        if decode is not None and metadata.num_decodes > 0:
+            num_decodes = metadata.num_decodes
+            active_reqs = (
+                metadata.query_start_loc[1 : num_decodes + 1]
+                > metadata.query_start_loc[:num_decodes]
+                if metadata.query_start_loc is not None
+                else None
+            )
+            if self.compress_ratio > 1:
+                torch.div(
+                    metadata.seq_lens[:num_decodes],
+                    self.compress_ratio,
+                    rounding_mode="floor",
+                    out=decode.seq_lens,
+                )
+            elif decode.seq_lens.data_ptr() != metadata.seq_lens.data_ptr():
+                decode.seq_lens.copy_(metadata.seq_lens[:num_decodes])
+            if active_reqs is not None:
+                # _update_draft_inputs_kernel increments seq_lens across the full
+                # captured batch, including padded tail rows (query_len == 0).
+                # Keep padded rows zeroed so decode kernels treat them as no-ops.
+                decode.seq_lens.mul_(active_reqs)
+            self.cu_seqlens_kv_buffer[:1].zero_()
+            torch.cumsum(
+                decode.seq_lens,
+                dim=0,
+                dtype=torch.int32,
+                out=self.cu_seqlens_kv_buffer[1 : num_decodes + 1],
+            )
+            # Uniform 1-token draft decode (including zero-padded tail rows):
+            # span [ks, ke) for active row i equals
+            # [cu_seqlens_kv[i], cu_seqlens_kv[i+1]), and padded rows stay 0.
+            if metadata.num_decode_tokens == num_decodes:
+                decode.cu_seqlen_ks.copy_(self.cu_seqlens_kv_buffer[:num_decodes])
+                decode.cu_seqlen_ke.copy_(
+                    self.cu_seqlens_kv_buffer[1 : num_decodes + 1]
+                )
+                if active_reqs is not None:
+                    decode.cu_seqlen_ks.mul_(active_reqs)
+                    decode.cu_seqlen_ke.mul_(active_reqs)
+                torch.sub(
+                    decode.cu_seqlen_ke,
+                    decode.cu_seqlen_ks,
+                    out=decode.valid_lens,
+                )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

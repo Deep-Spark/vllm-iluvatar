@@ -16,6 +16,8 @@ from dataclasses import dataclass
 import ixformer.distributed as ixfd
 import ixformer.inference.functions as ops
 import torch
+import triton
+import triton.language as tl
 from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
@@ -68,7 +70,10 @@ def _identity_indices(rows: int, device: torch.device) -> torch.Tensor:
     cached = _IDENTITY_CACHE.get(device)
     if cached is None or cached.numel() < rows:
         cached = torch.arange(rows, device=device, dtype=torch.int32)
-        _IDENTITY_CACHE[device] = cached
+        # Never cache tensors allocated from a CUDA graph capture pool across
+        # independent captures or later eager calls.
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            _IDENTITY_CACHE[device] = cached
     return cached[:rows]
 
 
@@ -282,6 +287,91 @@ def aligned_packet_gather(
     )
 
 
+@triton.jit
+def _pack_routed_rows_kernel(
+    q_ptr,
+    scale_ptr,
+    ids_ptr,
+    w_ptr,
+    pkt_ptr,
+    q_stride: int,
+    scale_stride: int,
+    ids_stride_r: int,
+    ids_stride_k: int,
+    w_stride_r: int,
+    w_stride_k: int,
+    pkt_stride: int,
+    h_i32: int,
+    scale_i32_off: int,
+    ids_i32_off: int,
+    weights_i32_off: int,
+    top_k: int,
+    BLOCK_I32: tl.constexpr,
+    META_BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    pid_b = tl.program_id(1)
+    cols = pid_b * BLOCK_I32 + tl.arange(0, BLOCK_I32)
+    mask = cols < h_i32
+    q_vals = tl.load(q_ptr + row * q_stride + cols, mask=mask, other=0)
+    tl.store(pkt_ptr + row * pkt_stride + cols, q_vals, mask=mask)
+    if pid_b == 0:
+        scale_val = tl.load(scale_ptr + row * scale_stride)
+        tl.store(pkt_ptr + row * pkt_stride + scale_i32_off, scale_val)
+        k_cols = tl.arange(0, META_BLOCK)
+        k_mask = k_cols < top_k
+        ids_vals = tl.load(
+            ids_ptr + row * ids_stride_r + k_cols * ids_stride_k,
+            mask=k_mask,
+            other=0,
+        )
+        w_vals = tl.load(
+            w_ptr + row * w_stride_r + k_cols * w_stride_k,
+            mask=k_mask,
+            other=0,
+        )
+        tl.store(pkt_ptr + row * pkt_stride + ids_i32_off + k_cols, ids_vals, mask=k_mask)
+        tl.store(
+            pkt_ptr + row * pkt_stride + weights_i32_off + k_cols,
+            w_vals,
+            mask=k_mask,
+        )
+
+
+@triton.jit
+def _unpack_routed_metadata_kernel(
+    pkt_ptr,
+    out_w_ptr,
+    out_ids_ptr,
+    pkt_stride: int,
+    ids_i32_off: int,
+    weights_i32_off: int,
+    top_k: int,
+    META_BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    k_cols = tl.arange(0, META_BLOCK)
+    k_mask = k_cols < top_k
+    ids_vals = tl.load(
+        pkt_ptr + row * pkt_stride + ids_i32_off + k_cols, mask=k_mask, other=0
+    )
+    w_vals = tl.load(
+        pkt_ptr + row * pkt_stride + weights_i32_off + k_cols, mask=k_mask, other=0
+    )
+    tl.store(out_ids_ptr + row * top_k + k_cols, ids_vals, mask=k_mask)
+    tl.store(out_w_ptr + row * top_k + k_cols, w_vals, mask=k_mask)
+
+
+def _is_i32_row_viewable(t: torch.Tensor) -> bool:
+    return (
+        t.is_cuda
+        and t.stride(-1) == 1
+        and t.shape[-1] % 4 == 0
+        and (t.ndim < 2 or t.stride(-2) % 4 == 0)
+        and t.data_ptr() % 4 == 0
+    )
+
+
 def pack_routed_rows(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -324,24 +414,66 @@ def pack_routed_rows(
     packet = wire_buffer[:payload_bytes].view(rows, layout.row_bytes)
     if rows:
         identity = _identity_indices(rows, hidden_states.device)
+        hs_contig = (
+            hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+        )
         # Reuse the routed-expert FP32 multiply and rounding. The generic
         # packed quantizer multiplies in BF16 and produces different INT8 codes.
         quantized, scale = ops.moe_expand_input_dynamic_scaled_int8(
-            hidden_states.contiguous(),
+            hs_contig,
             dst_to_src=identity,
             dst_tokens=rows,
             topk=1,
         )
-        packet[:, : layout.hidden_bytes].copy_(quantized)
-        packet[:, layout.scale_offset : layout.ids_offset].view(torch.float32).copy_(
-            scale.view(rows, 1)
-        )
-        packet[:, layout.ids_offset : layout.weights_offset].view(torch.int32).copy_(
-            topk_ids
-        )
-        packet[:, layout.weights_offset : layout.payload_bytes].view(
-            torch.float32
-        ).copy_(topk_weights)
+        top_k = topk_ids.shape[1]
+        if (
+            _is_i32_row_viewable(packet)
+            and _is_i32_row_viewable(quantized)
+            and scale.is_cuda
+            and topk_ids.data_ptr() % 4 == 0
+            and topk_weights.data_ptr() % 4 == 0
+        ):
+            scale_1d = scale.view(rows)
+            q_i32 = quantized.view(torch.int32)
+            pkt_i32 = packet.view(torch.int32)
+            w_i32 = topk_weights.view(torch.int32)
+            scale_i32 = scale_1d.view(torch.int32)
+            h_i32 = layout.hidden_bytes // 4
+            block_i32 = 256
+            meta_block = triton.next_power_of_2(top_k)
+            grid = (rows, triton.cdiv(h_i32, block_i32))
+            _pack_routed_rows_kernel[grid](
+                q_i32,
+                scale_i32,
+                topk_ids,
+                w_i32,
+                pkt_i32,
+                q_i32.stride(0),
+                scale_i32.stride(0),
+                topk_ids.stride(0),
+                topk_ids.stride(1),
+                w_i32.stride(0),
+                w_i32.stride(1),
+                pkt_i32.stride(0),
+                h_i32,
+                layout.scale_offset // 4,
+                layout.ids_offset // 4,
+                layout.weights_offset // 4,
+                top_k,
+                BLOCK_I32=block_i32,
+                META_BLOCK=meta_block,
+            )
+        else:
+            packet[:, : layout.hidden_bytes].copy_(quantized)
+            packet[:, layout.scale_offset : layout.ids_offset].view(
+                torch.float32
+            ).copy_(scale.view(rows, 1))
+            packet[:, layout.ids_offset : layout.weights_offset].view(
+                torch.int32
+            ).copy_(topk_ids)
+            packet[:, layout.weights_offset : layout.payload_bytes].view(
+                torch.float32
+            ).copy_(topk_weights)
     return PackedRoutedRows(packet=packet, wire_buffer=wire_buffer, layout=layout)
 
 
@@ -360,6 +492,28 @@ def unpack_routed_metadata(
             "Packed Prefill metadata unpack requires a 2D byte tensor with "
             f"width >= {layout.payload_bytes}"
         )
+    rows = packet.shape[0]
+    if rows == 0:
+        return (
+            packet.new_empty((0, top_k), dtype=torch.float32),
+            packet.new_empty((0, top_k), dtype=torch.int32),
+        )
+    if _is_i32_row_viewable(packet):
+        pkt_i32 = packet.view(torch.int32)
+        topk_weights = packet.new_empty((rows, top_k), dtype=torch.float32)
+        topk_ids = packet.new_empty((rows, top_k), dtype=torch.int32)
+        meta_block = triton.next_power_of_2(top_k)
+        _unpack_routed_metadata_kernel[(rows,)](
+            pkt_i32,
+            topk_weights.view(torch.int32),
+            topk_ids,
+            pkt_i32.stride(0),
+            layout.ids_offset // 4,
+            layout.weights_offset // 4,
+            top_k,
+            META_BLOCK=meta_block,
+        )
+        return topk_weights, topk_ids
     topk_weights = (
         packet[:, layout.weights_offset : layout.payload_bytes]
         .view(torch.float32)

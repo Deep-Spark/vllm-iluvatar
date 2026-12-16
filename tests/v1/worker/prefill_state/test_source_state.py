@@ -1,11 +1,14 @@
 """State transport, current-request identity, publication and workspace contracts."""
 
+import fcntl
 import hashlib
 import json
+import shutil
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import msgspec
 import torch
@@ -231,6 +234,23 @@ class PacketTest(unittest.TestCase):
             (pub.request_dir(self.wire, good[0]["id"]) / "current_source.json").exists()
         )
 
+    def test_non_object_markers_time_out_without_blocking_other_requests(self):
+        self.shards("bad", n=128)
+        directory = pub.request_dir(self.source, "bad")
+        (directory / "auto_0.json").write_text("null")
+        (directory / "auto_7.json").write_text("[]")
+        publisher = self.publisher(shard_timeout_s=2)
+        publisher.poll(0)
+        self.shards("good", n=128)
+        publisher.poll(1)
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(publisher.counts["fresh"], 1)
+        publisher.poll(3)
+        self.assertFalse(directory.exists())
+        self.assertFalse(publisher.pending)
+        failure = pub.request_dir(self.wire, "bad") / "unavailable.json"
+        self.assertEqual(json.loads(failure.read_text())["ready_ranks"], 6)
+
     def test_engine_nonce_request_hash_and_rank_mismatch_reject(self):
         for name in (
             "engine_id",
@@ -278,6 +298,43 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(len(publisher.pending), 0)
         self.assertEqual(len(publisher.retired), 0)
         self.assertFalse(pub.request_dir(self.source, "timeout").exists())
+
+    def test_unavailable_write_failure_still_retires_and_expires(self):
+        save = pub.save
+
+        def fail_marker(path, value):
+            if path.name == "unavailable.json":
+                raise OSError("marker write failed")
+            save(path, value)
+
+        for rid in ("partial", "abort", "timeout"):
+            with self.subTest(rid=rid):
+                rows = self.shards(rid, n=128)
+                source = pub.request_dir(self.source, rid)
+                target = pub.request_dir(self.wire, rid)
+                publisher = self.publisher(shard_timeout_s=2, packet_ttl_s=3)
+                if rid == "partial":
+                    # TP0 is already on disk when TP1 fails validation.
+                    save(source / "auto_1.json", dict(rows[1], sha256="0" * 64))
+                elif rid == "abort":
+                    save(source / "auto_0.json", dict(rows[0], abort=True))
+                else:
+                    (source / "auto_7.json").unlink()
+                    publisher.poll(0)
+
+                with (
+                    patch.object(pub, "save", fail_marker),
+                    self.assertRaisesRegex(OSError, "marker write failed"),
+                ):
+                    publisher.poll(3)
+                self.assertFalse(publisher.pending)
+                self.assertIn(target.name, publisher.retired)
+                if rid == "partial":
+                    self.assertTrue((target / "packet_tp0.bin").is_file())
+                publisher.poll(7)
+                self.assertFalse(target.exists())
+                self.assertFalse(publisher.retired)
+                self.assertEqual(publisher.counts["expired"], 1)
 
     def test_field_shape_dtype_overlap_and_missing_records_reject(self):
         self.shards()
@@ -487,6 +544,210 @@ class PacketTest(unittest.TestCase):
             self.assertFalse(
                 (pub.request_dir(self.wire, rid) / "current_source.json").exists()
             )
+
+    def test_readmission_during_final_marker_check(self):
+        rows = self.shards("overlap", n=128)
+        directory = pub.request_dir(self.source, "overlap")
+        publisher = self.publisher()
+        original = Path.is_file
+        triggered = False
+
+        def interleave(path):
+            nonlocal triggered
+            present = original(path)
+            if path == directory / "auto_7.json" and not triggered:
+                triggered = True
+                pub.observe_admission(self.source, 0, dict(rows[0], admission=2))
+            return present
+
+        with patch.object(Path, "is_file", interleave):
+            publisher.poll(1)
+        self.assertTrue(triggered)
+        self.assertTrue(directory.is_dir())
+        self.assertFalse((directory / "auto_0.json").exists())
+        self.assertEqual(publisher.counts["fresh"], 0)
+
+    def test_poll_holds_admission_lock_until_rename(self):
+        rows = self.shards("detach", n=128)
+        directory = pub.request_dir(self.source, "detach")
+        lock = self.source / f".lock-{directory.name[:2]}"
+        rename = Path.rename
+        join = pub.join_packets
+        checked = False
+
+        def check_lock(path, target):
+            nonlocal checked
+            if path == directory:
+                # A separate open file description must contend even in this process.
+                with lock.open("a") as fd, self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                checked = True
+            return rename(path, target)
+
+        def readmit_then_join(*args):
+            # Check the lock is released before making a blocking admission.
+            with lock.open("a") as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            pub.observe_admission(self.source, 0, dict(rows[0], admission=2))
+            return join(*args)
+
+        publisher = self.publisher()
+        with (
+            patch.object(Path, "rename", check_lock),
+            patch.object(pub, "join_packets", readmit_then_join),
+        ):
+            publisher.poll(1)
+        self.assertTrue(checked)
+        self.assertEqual(publisher.counts["fresh"], 1)
+        observed = json.loads((directory / "observed_0.json").read_text())
+        self.assertEqual(observed["admission"], 2)
+
+    def test_readmission_invalidates_old_markers_and_late_exports(self):
+        rows = self.shards("preempted")
+        rid = rows[0]["id"]
+        directory = pub.request_dir(self.source, rid)
+        publisher = self.publisher()
+        next_rows = [dict(r, admission=2, generation=r["generation"] + 1) for r in rows]
+        # Rank zero is re-admitted while other ranks finish the aborted generation.
+        pub.observe_admission(self.source, 0, next_rows[0])
+        self.assertFalse(pub.publish_shard(self.source, rows[0], b"stale"))
+        self.assertFalse(list(self.source.glob(".shard-*")))
+        self.assertFalse((directory / "auto_0.json").exists())
+        publisher.poll(1)
+        self.assertTrue(directory.is_dir())
+        expected = [bytearray() for _ in range(TEST_TOPOLOGY.tp_size)]
+        for r in next_rows:
+            rank = r["rank"]
+            if rank:
+                pub.observe_admission(self.source, rank, r)
+            raw = bytes([rank + 17]) * r["byte_count"]
+            r["sha256"] = hashlib.sha256(raw).hexdigest()
+            expected[r["tp"]].extend(raw)
+            self.assertTrue(pub.publish_shard(self.source, r, raw))
+            if not rank:
+                # Mixed terminal markers must never be detached as one packet.
+                publisher.poll(2)
+                self.assertTrue(directory.is_dir())
+        publisher.poll(3)
+        for tp, payload in enumerate(expected):
+            reply, raw = pub.serve_state(self.wire, self.engine, self.request(rid, tp))
+            self.assertEqual(reply["status"], "READY")
+            self.assertEqual(reply["metadata"]["admission"], 2)
+            self.assertEqual(raw, payload)
+        self.assertFalse(pub.publish_shard(self.source, rows[0], b"late"))
+        self.assertFalse(directory.exists())
+
+    def test_abort_then_readmission_before_expiry(self):
+        rows = self.shards("retry")
+        directory = pub.request_dir(self.source, "retry")
+        pub.save(directory / "auto_0.json", dict(rows[0], abort=True, fresh=False))
+        publisher = self.publisher(packet_ttl_s=5)
+        publisher.poll(1)
+        self.assertEqual(publisher.counts["unavailable"], 1)
+        self.shards("retry")
+        publisher.poll(2)
+        reply, _ = pub.serve_state(self.wire, self.engine, self.request("retry"))
+        self.assertEqual(reply["status"], "READY")
+        publisher.poll(6.5)
+        self.assertTrue(pub.request_dir(self.wire, "retry").is_dir())
+
+    def test_readmission_before_timeout_can_still_publish(self):
+        rows = self.shards("retry", n=128)
+        directory = pub.request_dir(self.source, "retry")
+        (directory / "auto_7.json").unlink()
+        publisher = self.publisher(shard_timeout_s=2)
+        publisher.poll(0)
+        # Only rank 7 has resumed. Its terminal marker now coexists with
+        # seven old markers when the first admission would have expired.
+        resumed = [dict(r, admission=2, add_mono_ns=1_900_000_000) for r in rows]
+        for row in reversed(resumed):
+            rank = row["rank"]
+            pub.observe_admission(self.source, rank, row)
+            raw = (directory / f"rank{rank}.bin").read_bytes()
+            self.assertTrue(pub.publish_shard(self.source, row, raw))
+            if rank == 7:
+                publisher.poll(2.1)
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(publisher.counts["unavailable"], 0)
+        publisher.poll(3)
+        reply, _ = pub.serve_state(self.wire, self.engine, self.request("retry", n=128))
+        self.assertEqual(reply["status"], "READY")
+        self.assertEqual(reply["metadata"]["admission"], 2)
+
+    def test_late_rank_does_not_renew_same_admission_timeout(self):
+        rows = self.shards("slow", n=128)
+        directory = pub.request_dir(self.source, "slow")
+        (directory / "auto_7.json").unlink()
+        publisher = self.publisher(shard_timeout_s=2)
+        publisher.poll(0)
+        for rank, ns in ((7, 1_900_000_000), (0, 3_700_000_000)):
+            state = dict(rows[rank], admission=2, add_mono_ns=ns)
+            pub.observe_admission(self.source, rank, state)
+        publisher.poll(3.8)
+        self.assertTrue(directory.exists())
+        publisher.poll(4)
+        self.assertFalse(directory.exists())
+        self.assertEqual(publisher.counts["unavailable"], 1)
+
+    def test_expiry_does_not_delete_a_later_admission(self):
+        rows = self.shards("slow")
+        directory = pub.request_dir(self.source, "slow")
+        (directory / "auto_0.json").unlink()
+        publisher = self.publisher(shard_timeout_s=2, packet_ttl_s=3)
+        publisher.poll(0)
+        publisher.poll(3)
+        self.assertFalse(directory.exists())
+        self.assertFalse(pub.publish_shard(self.source, rows[0], b"late"))
+        pub.observe_admission(self.source, 0, dict(rows[0], admission=2))
+        publisher.poll(7)
+        self.assertTrue((directory / "observed_0.json").is_file())
+        self.assertFalse((directory / "auto_0.json").exists())
+
+    def test_read_cannot_miss_overlapping_publication_and_readmission(self):
+        rows = self.shards("overlap", n=128)
+        active = pub.request_dir(self.source, "overlap")
+        publishing = self.source / f".{active.name}"
+        active.rename(publishing)
+        pub.join_packets(
+            self.wire,
+            self.source,
+            self.engine,
+            self.nonce,
+            "overlap",
+            1,
+            rows,
+            TEST_TOPOLOGY,
+            publishing,
+        )
+        # Pause after checking the visible name. The old publication remains
+        # hidden until a producer has admitted the next generation.
+        checked = threading.Event()
+        finished = threading.Event()
+        exists = Path.exists
+
+        def resume():
+            if checked.wait(2):
+                pub.observe_admission(self.source, 0, dict(rows[0], admission=2))
+                shutil.rmtree(publishing)
+                finished.set()
+
+        def interleave(path):
+            result = exists(path)
+            if path == active:
+                checked.set()
+                finished.wait(0.5)
+            return result
+
+        worker = threading.Thread(target=resume)
+        worker.start()
+        with patch.object(Path, "exists", interleave):
+            reply, raw = pub.serve_state(
+                self.wire, self.engine, self.request("overlap", n=128)
+            )
+        worker.join(2)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(reply["status"], "PENDING")
+        self.assertEqual(raw, b"")
 
     def test_read_during_publication_never_serves_an_old_packet(self):
         self.shards()

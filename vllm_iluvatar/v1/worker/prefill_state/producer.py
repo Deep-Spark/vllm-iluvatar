@@ -18,7 +18,7 @@ from .configuration import (
     session_paths,
 )
 from .runtime import PrefixRuntime
-from .source_state import replay_layout, request_dir
+from .source_state import observe_admission, publish_shard, replay_layout
 
 logger = init_logger(__name__)
 
@@ -106,9 +106,7 @@ class ProducerPrefixState(PrefixRuntime):
             self._src_counts["admitted"] += 1
             if eligible and pool is None:
                 self._src_counts["capacity"] += 1
-        directory = request_dir(self._src_result, req_id)
-        directory.mkdir(exist_ok=True)
-        save(directory / f"observed_{self._src_rank}.json", self._scalar(state))
+        observe_admission(self._src_result, self._src_rank, self._scalar(state))
 
     def remove_request(self, req_id):
         with self._src_lock:
@@ -496,8 +494,7 @@ class ProducerPrefixState(PrefixRuntime):
                         export_mono_ns=time.monotonic_ns(),
                         records=[],
                     )
-                    directory = request_dir(self._src_result, state["id"])
-                    directory.mkdir(exist_ok=True)
+                    raw = None
                     if state["fresh"]:
                         # CPU-only serialization after all writer-stream D2H events.
                         pieces = []
@@ -542,16 +539,16 @@ class ProducerPrefixState(PrefixRuntime):
                             pieces.append(raw)
                             offset += len(raw)
                         raw = b"".join(pieces)
-                        (directory / f"rank{self._src_rank}.bin").write_bytes(raw)
                         meta.update(
                             byte_count=len(raw), sha256=hashlib.sha256(raw).hexdigest()
                         )
-                        self._src_counts["full"] += 1
-                    elif state["abort"]:
-                        self._src_counts["aborted"] += 1
-                    else:
-                        self._src_counts["partial"] += 1
-                    save(directory / f"auto_{self._src_rank}.json", meta)
+                    if publish_shard(self._src_result, meta, raw):
+                        if meta["fresh"]:
+                            self._src_counts["full"] += 1
+                        elif meta["abort"]:
+                            self._src_counts["aborted"] += 1
+                        else:
+                            self._src_counts["partial"] += 1
                 except Exception as error:
                     save(
                         self._src_result / f"error_{self._src_rank}.json",

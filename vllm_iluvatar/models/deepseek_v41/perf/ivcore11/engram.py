@@ -41,7 +41,7 @@ from vllm_iluvatar.models.deepseek_v41.engram_storage import (
     validate_engram_config,
 )
 
-from .config import is_producer
+from .config import dsv41_w8a8_gemm_format, is_producer
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -414,6 +414,7 @@ class IluEngram(nn.Module):
         )
         self.register_buffer("multipliers", multipliers.to(device), persistent=False)
         self.wkv_weight: torch.Tensor | None = None
+        self.wkv_int8_format = "TN"
         self.wkv_scale: torch.Tensor | None = None
         self.q_weight: torch.Tensor | None = None
         self.k_weight: torch.Tensor | None = None
@@ -505,17 +506,54 @@ class IluEngram(nn.Module):
             self.wkv_weight = wkv_q.contiguous().to(device)
             self.wkv_scale = None
         elif is_ivcore11():
-            from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.deepseek_v41_linear import (
-                dequantize_block_fp8,
-            )
+            from vllm_iluvatar.config.ilu_compute import fp8_linear_backend
 
-            # Match the existing ivcore11 checkpoint conversion. This projection
-            # bypasses LinearMethod and its FP8 forward requires ivcore30 IxMM.
-            # Decode on CPU before the copy to avoid a full FP32 GPU temporary.
-            self.wkv_weight = dequantize_block_fp8(
-                wkv_q.contiguous(), wkv_s.contiguous(), (_FP8_BLOCK, _FP8_BLOCK)
-            ).to(device)
-            self.wkv_scale = None
+            if (
+                fp8_linear_backend() == "w8a8_int8"
+                and wkv_q.dtype == torch.float8_e4m3fn
+                and wkv_q.shape[0] % 32 == 0
+                and wkv_q.shape[1] % 64 == 0
+            ):
+                from vllm_iluvatar.model_executor.layers.quantization.conversions.fp8_to_int8 import (
+                    quantize_fp8_block_to_w8a8_int8,
+                )
+
+                # Convert block-FP8 to per-channel INT8 on CPU (matching
+                # IluFp8LinearMethod on ivcore11) to avoid a full FP32 GPU
+                # temporary while keeping 8-bit storage and W8A8 compute for
+                # both Prefill and Decode.
+                w_int8, w_scale = quantize_fp8_block_to_w8a8_int8(
+                    wkv_q.contiguous(), wkv_s.contiguous(), (_FP8_BLOCK, _FP8_BLOCK)
+                )
+                self.wkv_int8_format = dsv41_w8a8_gemm_format() or "TN"
+                if self.wkv_int8_format == "NN":
+                    if w_int8.shape[0] % 64 == 0:
+                        w_int8 = w_int8.t()
+                    else:
+                        logger.warning_once(
+                            "Engram WKV uses TN because its output width is not "
+                            "a multiple of 64 required for NN"
+                        )
+                        self.wkv_int8_format = "TN"
+                self.wkv_weight = w_int8.contiguous().to(device)
+                self.wkv_scale = w_scale.reshape(-1).contiguous().to(device)
+                logger.info(
+                    "engram layer %d: converted block-FP8 wkv %s to W8A8 INT8 (%s)",
+                    self.layer_id,
+                    tuple(wkv_q.shape),
+                    self.wkv_int8_format,
+                )
+            else:
+                from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.deepseek_v41_linear import (
+                    dequantize_block_fp8,
+                )
+
+                # Fallback to BF16 when W8A8 INT8 is disabled or shape is unaligned.
+                # Decode on CPU before the copy to avoid a full FP32 GPU temporary.
+                self.wkv_weight = dequantize_block_fp8(
+                    wkv_q.contiguous(), wkv_s.contiguous(), (_FP8_BLOCK, _FP8_BLOCK)
+                ).to(device)
+                self.wkv_scale = None
         else:
             self.wkv_weight, self.wkv_scale = (
                 ixfshared.fp8_weight_block_to_channel_requant(
@@ -535,7 +573,7 @@ class IluEngram(nn.Module):
                 dtype=torch.bfloat16,
                 device=device,
             )
-            if self.wkv_scale is not None
+            if self.wkv_scale is not None and self.wkv_weight.dtype != torch.int8
             else None
         )
 
@@ -605,6 +643,26 @@ class IluEngram(nn.Module):
                 kv = ixfshared.linear(x, self.wkv_weight, backend="ixinfer")
             else:
                 kv = torch.matmul(x, self.wkv_weight.t())
+            return self._gate(hidden_states, kv)
+
+        if self.wkv_weight.dtype == torch.int8:
+            x = rows.flatten(-2).contiguous()
+            if x.shape[0] == 0:
+                kv = torch.empty(
+                    (0, self.wkv_scale.numel()),
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+            else:
+                qx, x_scale = ixfshared.scaled_int8_quant(x)
+                kv = ixfshared.w8a8_gemm(
+                    qx,
+                    self.wkv_weight,
+                    x_scale,
+                    self.wkv_scale,
+                    format=self.wkv_int8_format,
+                    out_dtype=x.dtype,
+                )
             return self._gate(hidden_states, kv)
 
         x, x_scale = ixfshared.fp8_per_token_dynamic_scaled(rows.flatten(-2))

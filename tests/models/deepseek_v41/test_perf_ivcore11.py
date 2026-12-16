@@ -79,6 +79,35 @@ def test_pure_swa_prefill_selects_supported_backend(
         assert (out == 1).all()
 
 
+@pytest.mark.parametrize("m", [1, 17])
+def test_w8a8_perf_table_matches_loaded_layout(monkeypatch, m):
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    scheme = IluCompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        ilu_params={
+            "mixed_strategy": "CHANNEL",
+            "gemm_format": "NN",
+            "gemm_mode": "PERF",
+        },
+    )
+    n, k = 1152, 5120
+    scheme.gemm_info = SimpleNamespace(format_str=scheme._choose_format(n, k))
+    assert scheme._get_perf_func(n, k, m) is not None
+
+    scheme.format_override = "TN"
+    scheme.gemm_info.format_str = scheme._choose_format(n, k)
+    assert scheme._get_perf_func(n, k, m) is None
+
+
 def _isolate_registration_globals(monkeypatch):
     from vllm import config as vllm_config_mod
     from vllm import envs as community_envs

@@ -2,6 +2,7 @@
 """Decode admission protects the shared pool until an inbound WRITE can run."""
 
 import ast
+import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -25,15 +26,23 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
     IluNixlPushConnector,
 )
-from vllm_iluvatar.ilu_patch.general_patches import patch_pp_spec_schedule as patch
+from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
+    patch_push_watermark as watermark,
+)
+from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+    patch_prefix_replay_alignment as replay,
+)
+from vllm_iluvatar.ilu_patch.general_patches.scheduler import (
+    patch_schedule as patch,
+)
 
 _BLOCK_SIZE = 64
 
 
 @pytest.fixture
-def waiting_budget():
-    patch._apply()
-    tree = ast.parse(community.Scheduler.schedule._ilu_pp_spec_schedule_source)
+def waiting_budget(upstream_schedule):
+    rule = watermark.SCHEDULE_TRANSFORM
+    tree = ast.parse(patch._compose(textwrap.dedent(upstream_schedule), (rule,)))
     (assignment,) = (
         node
         for node in ast.walk(tree)
@@ -64,7 +73,7 @@ def waiting_budget():
     def get(scheduler, request, load_kv_async):
         return eval(
             installed,
-            vars(community),
+            {rule.helper_name: rule.helper},
             {"self": scheduler, "request": request, "load_kv_async": load_kv_async},
         )
 
@@ -218,7 +227,7 @@ def test_first_admissions_leave_room_for_the_waiting_peer(
     load_kv_async = incoming == "async"
     if incoming == "replay-rounds-to-zero":
         scheduler.prefix_replay_tokens = 128
-        ext_tokens, load_kv_async = community._ilu_align_prefix_replay_ext_tokens(
+        ext_tokens, load_kv_async = replay.align_prefix_replay_ext_tokens(
             scheduler, second, _BLOCK_SIZE - 1, True, 0
         )
         assert (ext_tokens, load_kv_async) == (0, False)

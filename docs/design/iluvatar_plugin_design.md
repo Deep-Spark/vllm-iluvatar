@@ -298,7 +298,14 @@ spawn worker 子进程路径:
 - 按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
 - `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型专用逻辑、开关和退出条件各自保留。
 - `Scheduler.__init__` 由 `general_patches/models/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
-- 例如改写 `Scheduler.schedule` 时，读取一次固定版本的上游源码，先应用投机调度和回放规则，仅在配置 `VLLM_PP_LAYER_PARTITION` 时追加 prefill 预算规则。校验各自的替换位置后只执行一次 `exec` 和一次方法赋值。保留同一条件下的 `_free_request` 清理。单次注册不限制算法内部必要的多次调用，例如拆分 indexer 的两轮显存规划。
+- `general_patches/scheduler/patch_pp_spec_schedule.py` 独立注册 `Scheduler.update_draft_token_ids`，处理 PP 推测解码的草稿与 bonus 行对齐。调度时沿用上游的非负预算保护。
+- `Scheduler.schedule` 使用两阶段注册。扫描时，普通模块仍调用 `register()`。调度规则模块只声明 `SCHEDULE_TRANSFORM`，提供修改区间、最终校验及可选的运行时辅助函数。收集器按模块全名去重，规则仅在本次扫描有效。
+- 扫描全部根包后，按模块全名排序，将规则交给 `general_patches/scheduler/patch_schedule.py` 的 `register_schedule()`。该入口读取一次上游源码，组合各模块启用的规则。所有规则都校验最终源码，校验通过后只执行一次 `exec` 和一次方法赋值。规则可以通过 `enabled` 指定注册时的启用条件。
+- 每条规则的 `plan(source)` 都从同一份去除公共缩进的原始方法源码生成 `SourceEdit(start, end, replacement)`。字符区间为左闭右开，起止相同表示插入。区间越界、重叠、同点插入或在替换起点插入时终止注册。冲突信息包含两个规则模块、字符区间和方法内行号。相邻修改允许共存。统一入口按位置从后向前应用，最后校验完整源码。区间检查无法识别不同代码位置之间的业务冲突。
+- `scheduler/patch_dp_ready_replay.py` 将 DP 限流决策应用到远端 KV 回放。它只替换调度条件，无需注入辅助函数。
+- `kv_transfer/patch_push_watermark.py` 根据 Connector 的 `watermark_inflight_loads` 能力和缓存水位处理在途 KV 预留，支持嵌套 Connector。
+- `general_patches/models/deepseek_v41/patch_prefill_budget.py` 仅在配置 `VLLM_PP_LAYER_PARTITION` 时提供预算修改。模型实现 `models/deepseek_v41/prefill_supply.py` 仅对 DSV4.1 纯 KV Producer 分配长短请求预算，保留 FCFS、未暂停、无 LoRA 等条件。`patch_scheduler_init.py` 只为符合模型、分区和角色条件的实例包装 `_free_request`，其他实例沿用原方法。
+- `general_patches/models/deepseek_v41/patch_prefix_replay_alignment.py` 维护回放对齐的源码替换与校验。实例初始化时，`patch_scheduler_init.py` 只为符合条件的 DSV4.1 实例绑定策略。策略检查完整远端异步命中、Connector 能力、请求标识和本地边界。未绑定策略或条件不满足时沿用上游整块对齐。
 - 验证时在独立进程加载完整插件，记录最终调用链。重复注册后检查入口对象不变、包装没有增加、导入别名指向正确。比较各功能单独启用、共同启用、关闭及非目标场景的结果和副作用，涉及异常清理时补测失败路径。
 
 ### 4.4 示例：general patch

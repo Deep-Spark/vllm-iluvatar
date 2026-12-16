@@ -861,8 +861,12 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             only_decode = bool(forward_context.dp_metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
 
-        if packed and (not use_ep or (only_decode and not self.supports_packed_int8_decode)):
-            raise ValueError("Packed INT8 input requires supported EP Prefill, Mixed, or Decode")
+        if packed and (
+            not use_ep or (only_decode and not self.supports_packed_int8_decode)
+        ):
+            raise ValueError(
+                "Packed INT8 input requires supported EP Prefill, Mixed, or Decode"
+            )
 
         if use_ep:
             return self._apply_ep(
@@ -1112,9 +1116,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 layer, x, full, sorted_ids, src, output_format=0, check_valid=True
             )
         ixmm_alpha = 18.0 if self.version == 2 else 1.0
-        out = torch.empty(
-            (full, self.gemm1_info.get_n()), dtype=dtype, device=x.device
-        )
+        out = torch.empty((full, self.gemm1_info.get_n()), dtype=dtype, device=x.device)
         ixfops.moe_w4a8_group_gemm_ixmm(
             act,
             layer.w13_weight,
@@ -1133,9 +1135,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             expand_tokens_gpu=total,
             limit=layer.swiglu_limit,
         )
-        out = torch.empty(
-            (full, self.gemm2_info.get_n()), dtype=dtype, device=x.device
-        )
+        out = torch.empty((full, self.gemm2_info.get_n()), dtype=dtype, device=x.device)
         ixfops.moe_w4a8_group_gemm_ixmm(
             act,
             layer.w2_weight,
@@ -1200,7 +1200,11 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
                 raise ValueError(
                     f"Invalid packed INT8 input for {self.gemm_format} W4A8 EP"
                 )
-            if run_decode and getattr(layer, "_use_ixmm_decode", False) and 0 < x.shape[0] <= 512:
+            if (
+                run_decode
+                and getattr(layer, "_use_ixmm_decode", False)
+                and 0 < x.shape[0] <= 512
+            ):
                 return self._apply_ep_packed_ixmm(
                     layer,
                     x,

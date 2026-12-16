@@ -382,12 +382,16 @@ def test_update_draft_decode_metadata_keeps_padded_rows_zero(compress_ratio):
     builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
     builder._fused_glm5next_decode_metadata = False
     builder.compress_ratio = compress_ratio
-    builder.cu_seqlens_kv_buffer = torch.zeros(b_cap + 1, dtype=torch.int32, device=DEVICE)
+    builder.cu_seqlens_kv_buffer = torch.zeros(
+        b_cap + 1, dtype=torch.int32, device=DEVICE
+    )
 
     # Simulate _prepare_decode_inputs_kernel (B_live=2) followed by
     # _update_draft_inputs_kernel incrementing all B_cap rows (padded tail -> 4).
     qsl = torch.tensor([0, 1, 2, 2, 2, 2, 2, 2, 2], dtype=torch.int32, device=DEVICE)
-    seq_lens = torch.tensor([12, 25, 4, 4, 4, 4, 4, 4], dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.tensor(
+        [12, 25, 4, 4, 4, 4, 4, 4], dtype=torch.int32, device=DEVICE
+    )
     decode_seq_lens = (
         seq_lens
         if compress_ratio == 1

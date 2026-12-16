@@ -873,9 +873,7 @@ def test_fused_ep_combine_rs_ag_falls_back_when_ixfd_group_missing(monkeypatch):
     runner._encode_layer_name = lambda: "layer0"
     local_tokens = 24
     sizes = [local_tokens, local_tokens]
-    fused = torch.arange(
-        sum(sizes) * 4, dtype=torch.bfloat16
-    ).reshape(sum(sizes), 4)
+    fused = torch.arange(sum(sizes) * 4, dtype=torch.bfloat16).reshape(sum(sizes), 4)
     shared = torch.ones((local_tokens, 4), dtype=torch.bfloat16)
     runner._forward_entry = lambda *args, **kwargs: (shared, fused.clone())
     runner._ilu_dp_chunk_sizes = lambda: sizes
@@ -941,7 +939,9 @@ def test_packed_int8_decode_guards(monkeypatch, reason):
     runner.router = MagicMock()
     runner.routed_experts.quant_method.supports_packed_int8_decode = True
     runner.routed_experts.quant_method.gemm1_info = SimpleNamespace(get_k=lambda: 16)
-    runner.routed_experts.expert_map = None if reason == "no_expert_map" else torch.zeros(4)
+    runner.routed_experts.expert_map = (
+        None if reason == "no_expert_map" else torch.zeros(4)
+    )
     runner.routed_experts._use_ixmm_decode = True
     runner.routed_experts.w13_input_scale = None
     runner.routed_experts.custom_routing_function = None
@@ -957,9 +957,7 @@ def test_packed_int8_decode_guards(monkeypatch, reason):
     )
     monkeypatch.setattr(mod, "get_dp_group", lambda: dp_group)
     monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
-    monkeypatch.setattr(
-        mod.envs, "VLLM_MOE_SKIP_PADDING", reason == "skip_padding"
-    )
+    monkeypatch.setattr(mod.envs, "VLLM_MOE_SKIP_PADDING", reason == "skip_padding")
     monkeypatch.setattr(
         torch.cuda,
         "is_current_stream_capturing",

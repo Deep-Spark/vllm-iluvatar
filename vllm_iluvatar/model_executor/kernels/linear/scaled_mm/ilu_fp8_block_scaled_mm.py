@@ -230,6 +230,56 @@ def lookup_activation_prequant(
 _lookup_activation_prequant = lookup_activation_prequant
 
 
+def can_reuse_fp8_gemv_quant(a: object, *linears: torch.nn.Module) -> bool:
+    """Check whether the projections can share a small-M TN_V2 activation."""
+    return (
+        not torch.compiler.is_compiling()
+        and isinstance(a, torch.Tensor)
+        and a.is_cuda
+        and a.ndim == 2
+        and a.dtype in (torch.bfloat16, torch.float16)
+        and 0 < a.shape[0] <= _IXMM_FP8_GEMV_MAX_M
+        and all(
+            isinstance(
+                getattr(getattr(layer, "quant_method", None), "fp8_linear", None),
+                IluFp8BlockScaledMMKernel,
+            )
+            for layer in linears
+        )
+    )
+
+
+@contextmanager
+def reuse_fp8_gemv_quant(a: torch.Tensor) -> Iterator[None]:
+    """Reuse quantized views of an unchanged activation within this scope."""
+    previous = getattr(_PREQUANT_LOCAL, "gemv_scope", None)
+    _PREQUANT_LOCAL.gemv_scope = (a, {})
+    try:
+        yield
+    finally:
+        _PREQUANT_LOCAL.gemv_scope = previous
+
+
+def _quantize_fp8_gemv_activation(A: torch.Tensor, ixfops):
+    scope = getattr(_PREQUANT_LOCAL, "gemv_scope", None)
+    if scope is None:
+        return ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
+    a, packs = scope
+    if (
+        A.device != a.device
+        or A.dtype != a.dtype
+        or A.shape != a.shape
+        or A.stride() != a.stride()
+        or A.data_ptr() != a.data_ptr()
+    ):
+        return ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
+    # Keep each stream's pack local to that stream, including during capture.
+    stream = torch.cuda.current_stream(A.device) if A.is_cuda else None
+    if stream not in packs:
+        packs[stream] = ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
+    return packs[stream]
+
+
 def _nt_v2_gemv_ready(ixfops) -> bool:
     """True iff fused nt_v2 quant API and ixmm gemv backend are usable.
 
@@ -309,7 +359,8 @@ def _apply_fp8_per_channel_gemv_nt_v2(
     if not _nt_v2_gemv_ready(ixfops):
         return None
 
-    a_fp8, a_scale, logical_m = ixfops.fp8_per_token_dynamic_scaled_nt_v2(A)
+    # fused quant+pack
+    a_fp8, a_scale, logical_m = _quantize_fp8_gemv_activation(A, ixfops)
     out = torch.empty(
         (a_fp8.shape[0], n),
         dtype=torch.bfloat16,

@@ -8,10 +8,9 @@ import __future__
 
 import ast
 import os
-import sys
 import unittest
 from pathlib import Path
-from types import MethodType, ModuleType, SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -210,30 +209,23 @@ class PrepareLayoutCPU(unittest.TestCase):
         obj._v_up_proj = lambda x, **k: torch.zeros(
             (tokens, heads, value), dtype=torch.bfloat16
         )
-        arch = ModuleType("vllm_iluvatar.ilu_util.arch")
-        arch.is_ivcore30 = lambda: True
-        parents = {
-            n: ModuleType(n) for n in ("vllm_iluvatar", "vllm_iluvatar.ilu_util")
-        }
-        for module in parents.values():
-            module.__path__ = []
-        with patch.dict(sys.modules, {**parents, arch.__name__: arch}):
-            q = (
-                torch.arange(tokens * heads * (nope + 64))
-                .remainder(13)
-                .reshape(tokens, heads, nope + 64)
-                .to(torch.bfloat16)
-            )
-            kv = torch.zeros((tokens, lora + 64), dtype=torch.bfloat16)
-            output = forward(
-                obj,
-                q,
-                kv[:, :lora],
-                kv[:, lora:],
-                torch.arange(tokens),
-                torch.ones(lora, dtype=torch.bfloat16),
-                1e-5,
-            )
+        namespace["is_ivcore30"] = lambda: True
+        q = (
+            torch.arange(tokens * heads * (nope + 64))
+            .remainder(13)
+            .reshape(tokens, heads, nope + 64)
+            .to(torch.bfloat16)
+        )
+        kv = torch.zeros((tokens, lora + 64), dtype=torch.bfloat16)
+        output = forward(
+            obj,
+            q,
+            kv[:, :lora],
+            kv[:, lora:],
+            torch.arange(tokens),
+            torch.ones(lora, dtype=torch.bfloat16),
+            1e-5,
+        )
         self.assertEqual(output.shape, (tokens, heads * value))
         if not fp8_absorb and tokens > 1:
             self.assertEqual(projected[0].stride(), (512, tokens * 512, 1))

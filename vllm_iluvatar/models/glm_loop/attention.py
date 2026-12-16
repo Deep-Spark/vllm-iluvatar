@@ -45,6 +45,7 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import IluSparseAttnIndexer
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
     _GLM_DSA_FP8_E4M3_MAX,
+    _GLM_DSA_FP8_MIN_KV_SCALE,
     _GLM_DSA_FP8_ROW_BYTES,
     IluGlmMoeDsaIndexerCache,
     _gather_and_cache_packed_fp8_kv,
@@ -68,8 +69,6 @@ from .layout import build_glm_mrope_axis_map
 
 logger = init_logger(__name__)
 
-# FP8 indexer K-cache: 128 e4m3 bytes + 4-byte fp32 ue8m0 scale per token.
-_INDEXER_FP8_SCALE_BYTES = 4
 # Match IluFp8BlockScaledMMKernel's TN_V2 GEMV cutoff so M <= 16 keeps GEMV.
 _PREQUANT_MIN_M = 17
 
@@ -555,7 +554,7 @@ class GlmLoopIndexerCache(IluGlmMoeDsaIndexerCache):
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
-            head_size=self.head_dim,
+            head_size=self.cache_width,
             dtype=self.dtype,
             dcp_sharded=dcp_sharded,
             block_stride_alignment=align,
@@ -611,16 +610,14 @@ class GlmLoopIndexer(nn.Module):
             self.indexer_kv_dtype == "fp8" and self.width == 128 and self.rope_dim == 64
         )
         if self.use_fp8_indexer:
-            k_cache_dim = self.width + _INDEXER_FP8_SCALE_BYTES
             k_cache_dtype = torch.uint8
             scale_fmt = "ue8m0"
         else:
-            k_cache_dim = self.width
             k_cache_dtype = torch.bfloat16
             scale_fmt = "None"
 
         self.k_cache = GlmLoopIndexerCache(
-            k_cache_dim, k_cache_dtype, f"{prefix}.k_cache", vllm_config.cache_config
+            self.width, k_cache_dtype, f"{prefix}.k_cache", vllm_config.cache_config
         )
         self.indexer_op = IluSparseAttnIndexer(
             self.k_cache,
@@ -1222,9 +1219,9 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
                 amax_t, op=dist.ReduceOp.MAX, group=get_dcp_group().device_group
             )
         amax = float(amax_t.item())
-        if not math.isfinite(amax) or amax <= 0.0:
-            return
         scale = amax / _GLM_DSA_FP8_E4M3_MAX
+        if not math.isfinite(scale) or scale < _GLM_DSA_FP8_MIN_KV_SCALE:
+            return
         self._k_scale.fill_(scale)
         self._fp8_kv_scale_frozen = True
         logger.info(

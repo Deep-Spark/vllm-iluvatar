@@ -100,6 +100,14 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         params_dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         self.gemm1_info = W4A8GroupGemmInfo(
             "NN", hidden_size, 2 * intermediate_size_per_partition
         )

@@ -118,6 +118,14 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         layer.input_dtype = self.input_dtype
         extra_weight_attrs.update(
             {
@@ -281,6 +289,8 @@ class IluAutoAWQMoEMethod(FusedMoEMethodBase):
                 end_expert_id=end_eid,
             )
             if expert_sizes_cpu.sum() == 0:
+                if shared_experts_input is not None:
+                    return shared_experts_input.clone()
                 return torch.zeros(
                     (num_tokens, hidden_size),
                     device=x.device,

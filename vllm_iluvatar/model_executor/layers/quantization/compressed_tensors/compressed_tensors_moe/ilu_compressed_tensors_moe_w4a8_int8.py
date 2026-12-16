@@ -211,6 +211,7 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         self.weight_symmetric = self.weight_quant.symmetric
         self.gemm_format = ilu_params.get("gemm_format", "")
         # Allocate in checkpoint layout; optionally switch the loaded runtime copy.
+        self._explicit_runtime_layout = bool(ilu_envs.VLLM_ILU_MOE_RUNTIME_LAYOUT)
         self.runtime_gemm_format = (
             ilu_envs.VLLM_ILU_MOE_RUNTIME_LAYOUT or self.gemm_format
         )
@@ -278,6 +279,14 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         weight_dtype = torch.int8
         base_attrs = dict(extra_weight_attrs)
 
@@ -292,6 +301,79 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             k=intermediate_size_per_partition,
             n=hidden_size,
         )
+        # IxFormer's moe_w4a8_group_gemm enforces format == 0 (NN) whenever
+        # weights.size(0) == 1. Evaluate the group-wide minimum across all EP
+        # ranks so every rank chooses the same runtime layout before loading.
+        if self.runtime_gemm_format == "TN":
+            ep_size = getattr(getattr(layer, "moe_config", None), "ep_size", None)
+            if not (
+                isinstance(ep_size, int)
+                and not isinstance(ep_size, bool)
+                and ep_size > 0
+            ):
+                ep_size = getattr(self.moe, "ep_size", None)
+            effective_ep_size = (
+                ep_size
+                if isinstance(ep_size, int)
+                and not isinstance(ep_size, bool)
+                and ep_size > 0
+                else 1
+            )
+            expert_map = getattr(layer, "expert_map", None)
+            if effective_ep_size > 1 or expert_map is not None:
+                global_num_experts = getattr(layer, "global_num_experts", None)
+                if not (
+                    isinstance(global_num_experts, int)
+                    and not isinstance(global_num_experts, bool)
+                    and global_num_experts > 0
+                ):
+                    if expert_map is not None:
+                        global_num_experts = int(expert_map.numel())
+                    else:
+                        global_num_experts = getattr(self.moe, "num_experts", None)
+                if not (
+                    isinstance(global_num_experts, int)
+                    and not isinstance(global_num_experts, bool)
+                    and global_num_experts > 0
+                ):
+                    global_num_experts = num_experts * effective_ep_size
+
+                if num_experts < 2 or global_num_experts < 2 * effective_ep_size:
+                    nn1 = W4A8GroupGemmInfo(
+                        "NN", k=hidden_size, n=2 * intermediate_size_per_partition
+                    )
+                    nn2 = W4A8GroupGemmInfo(
+                        "NN", k=intermediate_size_per_partition, n=hidden_size
+                    )
+                    can_auto_repack_nn = (
+                        not getattr(self, "_explicit_runtime_layout", False)
+                        and self.gemm_format == "TN"
+                        and self.group_size == -1
+                        and self.weight_symmetric
+                        and self.version == 2
+                        and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
+                        and self.gemm1_info.get_pad_k() == nn1.get_pad_k()
+                        and self.gemm1_info.get_pad_n() == nn1.get_pad_n()
+                        and self.gemm2_info.get_pad_k() == nn2.get_pad_k()
+                        and self.gemm2_info.get_pad_n() == nn2.get_pad_n()
+                    )
+                    if can_auto_repack_nn:
+                        self.runtime_gemm_format = "NN"
+                        logger.info_once(
+                            "[W4A8 runtime layout] Switching TN checkpoint to NN "
+                            "runtime layout because global_num_experts=%d with "
+                            "ep_size=%d leaves <2 experts on at least one rank",
+                            global_num_experts,
+                            effective_ep_size,
+                        )
+                    else:
+                        raise ValueError(
+                            "W4A8 TN layout requires at least 2 experts per EP rank "
+                            f"(got global_num_experts={global_num_experts}, "
+                            f"ep_size={effective_ep_size}, "
+                            f"local_num_experts={num_experts}); use NN runtime "
+                            "layout instead."
+                        )
         # Keep create_weights on original shapes so checkpoint loading is exact.
         # Padding is deferred to process_weights_after_loading().
         w13_shape = (num_experts, *self.gemm1_info.get_weight_shape())

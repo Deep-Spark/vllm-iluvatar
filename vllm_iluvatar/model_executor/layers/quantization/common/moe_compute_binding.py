@@ -146,6 +146,57 @@ def pad_online_w4a8_config(config, unpadded, selection):
     )
 
 
+def validate_w4a8_tn_min_experts(
+    selection,
+    layer,
+    local_num_experts: int,
+    moe_config=None,
+) -> None:
+    """Reject W4A8 TN when any EP rank would hold fewer than 2 experts.
+
+    IxFormer's ``moe_w4a8_group_gemm`` enforces ``format == 0`` (NN) whenever
+    ``weights.size(0) == 1``. Evaluate the group-wide minimum across all EP
+    ranks so every rank makes the same decision before allocating weights.
+    """
+    if selection is None or selection.layout != "TN":
+        return
+    cfg = getattr(layer, "moe_config", None) or moe_config
+    ep_size = getattr(cfg, "ep_size", None)
+    if not (isinstance(ep_size, int) and not isinstance(ep_size, bool) and ep_size > 0):
+        ep_size = getattr(moe_config, "ep_size", None)
+    effective_ep_size = (
+        ep_size
+        if isinstance(ep_size, int) and not isinstance(ep_size, bool) and ep_size > 0
+        else 1
+    )
+    expert_map = getattr(layer, "expert_map", None)
+    if effective_ep_size <= 1 and expert_map is None:
+        return
+    if expert_map is not None:
+        global_num_experts = int(expert_map.numel())
+    else:
+        global_num_experts = getattr(layer, "global_num_experts", None)
+        if not (
+            isinstance(global_num_experts, int)
+            and not isinstance(global_num_experts, bool)
+            and global_num_experts > 0
+        ):
+            global_num_experts = getattr(cfg, "num_experts", None)
+        if not (
+            isinstance(global_num_experts, int)
+            and not isinstance(global_num_experts, bool)
+            and global_num_experts > 0
+        ):
+            global_num_experts = local_num_experts * effective_ep_size
+    if local_num_experts < 2 or global_num_experts < 2 * effective_ep_size:
+        raise ValueError(
+            f"W4A8 TN layout ({selection.name}) requires at least 2 experts "
+            f"per EP rank (got global_num_experts={global_num_experts}, "
+            f"ep_size={effective_ep_size}, "
+            f"local_num_experts={local_num_experts}); use an NN layout instead."
+        )
+
+
 class MoEComputeBindingMixin:
     """Select a backend, bind the converted weights, run them."""
 

@@ -15,7 +15,7 @@ import torch
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context
 
-from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.fused_moe import linear_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
@@ -383,16 +383,9 @@ def _fused_experts_tn(
     top_k = topk_weights.size(1)
 
     if use_ep:
-        local_num_experts = w1.size(0)
         ep_group = get_ep_group()
-        ep_rank = ep_group.rank_in_group
-        if not isinstance(ep_rank, int) or isinstance(ep_rank, bool):
-            ep_rank = ep_group.device_group.rank()
-        start_eid, end_eid = local_expert_range(
-            global_num_experts,
-            local_num_experts,
-            ep_rank,
-            getattr(ep_group, "world_size", None),
+        start_eid, end_eid = linear_expert_range(
+            global_num_experts, ep_group.world_size, ep_group.rank_in_group
         )
         hidden_size = hidden_states.shape[1]
         (

@@ -370,16 +370,11 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         only_decode = not use_ep and _is_only_decode(attn_metadata)
         _ensure_cuda_graph_safe_dispatch(only_decode, attn_metadata)
         if use_ep:
-            ep_size = getattr(
-                layer,
-                "ep_size",
-                getattr(getattr(layer, "moe_config", None), "ep_size", None),
-            )
             start_eid, end_eid = local_expert_range(
                 layer.global_num_experts,
                 layer.local_num_experts,
-                layer.ep_rank,
-                ep_size,
+                layer.moe_config.ep_rank,
+                layer.moe_config.ep_size,
             )
         if layer.apply_router_weight_on_input:
             raise NotImplementedError(

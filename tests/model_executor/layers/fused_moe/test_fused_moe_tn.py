@@ -40,8 +40,13 @@ def test_existing_tn_dispatch_and_bias_arguments(mode):
                 return_value=SimpleNamespace(attn_metadata=metadata),
             )
         )
-        group = stack.enter_context(patch.object(moe, "get_ep_group"))
-        group.return_value.device_group.rank.return_value = 1
+        stack.enter_context(
+            patch.object(
+                moe,
+                "get_ep_group",
+                return_value=SimpleNamespace(rank_in_group=1, world_size=2),
+            )
+        )
         calls = {}
         returns = {
             "moe_compute_token_index_for_decode": (order, order, counts),
@@ -208,9 +213,12 @@ def test_tn_cuda_matches_independent_reference(dtype, activation, mode, bias):
             "get_forward_context",
             return_value=SimpleNamespace(attn_metadata=metadata),
         ),
-        patch.object(moe, "get_ep_group") as group,
+        patch.object(
+            moe,
+            "get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=1, world_size=2),
+        ),
     ):
-        group.return_value.device_group.rank.return_value = 1
         actual = ilu_w16a16_fused_experts(
             x,
             w1,

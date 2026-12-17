@@ -94,6 +94,8 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
         sinks = kwargs.pop("sinks", None)
         self.use_fp8_attn = bool(kwargs.pop("hyv4_use_fp8_attn", False))
         self._fp8_kv_scale_frozen = bool(kwargs.pop("hyv4_fp8_kv_scale_frozen", False))
+        self._kv_norm = kwargs.pop("hyv4_kv_norm", None)
+        self._decode_width = kwargs.pop("hyv4_decode_width", 1)
         self.prefix = str(kwargs.pop("hyv4_fp8_prefix", ""))
         self._topk_cache: HYV4TopkIndexCache | None = kwargs.pop(
             "topk_index_cache", None
@@ -261,17 +263,30 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl):
             # All-zero rows are scale-invariant, so leave the layer unfrozen
             # and let a later batch with real activations set the scale.
             return
-        scale = amax / _HYV4_DSA_FP8_E4M3_MAX
+        valid_slots = int((slot_mapping >= 0).sum())
+        scale_amax = amax
+        if self._kv_norm is not None and valid_slots <= self._decode_width:
+            # A single decode's worth of samples can severely underestimate
+            # later prefills. The cached latent is RMSNorm(x) * weight, so
+            # |kv[i]| <= sqrt(hidden_dim) * |weight[i]| for every input.
+            # Reserve that range before the first write; never rescale live KV.
+            weight = self._kv_norm.weight.detach()
+            bound = math.sqrt(weight.numel()) * float(weight.abs().amax())
+            if not math.isfinite(bound):
+                raise RuntimeError(f"Non-finite HYV4 KV norm bound for {self.prefix}")
+            scale_amax = max(amax, bound)
+        scale = scale_amax / _HYV4_DSA_FP8_E4M3_MAX
         k_scale.fill_(scale)
         self._fp8_kv_scale_frozen = True
         logger.info(
             "HYV4 DSA fp8 KV scale for %s frozen online = %.8g "
-            "(amax/448, amax=%.8g, valid_slots=%d/%d)",
+            "(amax=%.8g, valid_slots=%d/%d, scale_amax=%.8g)",
             self.prefix,
             scale,
             amax,
-            int((slot_mapping >= 0).sum()),
+            valid_slots,
             slot_mapping.numel(),
+            scale_amax,
         )
 
     def do_kv_cache_update(

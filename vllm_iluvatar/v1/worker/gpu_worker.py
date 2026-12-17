@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack, contextmanager
-from functools import partial
+from functools import partial, wraps
 
 import torch
 import torch.distributed as dist
@@ -931,6 +931,80 @@ class IluWorker(Worker):
                         seen.add(id(target))
                         yield target
 
+    def _defer_hyv4_full_decode_replay(self, calibration_states):
+        runner = self.model_runner
+        dispatcher = getattr(runner, "cudagraph_dispatcher", None)
+        if dispatcher is None or self.use_v2_model_runner or not calibration_states:
+            return
+
+        from vllm.config.compilation import CUDAGraphMode
+
+        # FULL_AND_PIECEWISE also replays a full graph for uniform decode.
+        if dispatcher.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
+            return
+
+        from vllm_iluvatar.models.hy_v4.flashmla_sparse import HYV4FlashMLASparseImpl
+
+        pending = [
+            layer
+            for layer, enabled in calibration_states.items()
+            if enabled
+            and isinstance(layer, HYV4FlashMLASparseImpl)
+            and layer.use_fp8_attn
+            and not layer._fp8_kv_scale_frozen
+        ]
+        if not pending:
+            return
+
+        dispatch = runner._determine_batch_execution_and_padding
+        logger.info(
+            "HY V4: deferring V1 decode graph replay until FP8 KV scales freeze"
+        )
+
+        # [ILU override] GPUModelRunner._determine_batch_execution_and_padding
+        # — delta: vote eager before the existing DP coordination while a
+        # HY V4 layer still needs to calibrate on live KV.
+        @wraps(dispatch)
+        def guarded_dispatch(
+            num_tokens,
+            num_reqs,
+            num_scheduled_tokens_np,
+            max_num_scheduled_tokens,
+            use_cascade_attn,
+            allow_microbatching=True,
+            force_eager=False,
+            force_uniform_decode=None,
+            force_has_lora=None,
+            force_num_active_loras=None,
+            num_encoder_reqs=0,
+        ):
+            if force_uniform_decode is None:
+                # Dummy runs provide an explicit override and write no live KV.
+                # A slotless or all-zero step does not freeze the scale.
+                if any(not layer._fp8_kv_scale_frozen for layer in pending):
+                    force_eager = True
+                    allow_microbatching = False
+                else:
+                    runner._determine_batch_execution_and_padding = dispatch
+                    logger.info(
+                        "HY V4: FP8 KV scales frozen; resuming V1 graph dispatch"
+                    )
+            return dispatch(
+                num_tokens,
+                num_reqs,
+                num_scheduled_tokens_np,
+                max_num_scheduled_tokens,
+                use_cascade_attn,
+                allow_microbatching=allow_microbatching,
+                force_eager=force_eager,
+                force_uniform_decode=force_uniform_decode,
+                force_has_lora=force_has_lora,
+                force_num_active_loras=force_num_active_loras,
+                num_encoder_reqs=num_encoder_reqs,
+            )
+
+        runner._determine_batch_execution_and_padding = guarded_dispatch
+
     def compile_or_warm_up_model(self):
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1,
         # and reaches the MTP/draft model too. Only real requests may freeze the
@@ -972,7 +1046,6 @@ class IluWorker(Worker):
                 self._cq_replay = self._cq_worker_state.install_replay_hooks(
                     self.model_runner
                 )
-            return result
         except Exception:
             monitor.free()
             checker.free()
@@ -980,6 +1053,8 @@ class IluWorker(Worker):
         finally:
             for target, enabled in calibration_states.items():
                 target._fp8_kv_scale_calibration_enabled = enabled
+        self._defer_hyv4_full_decode_replay(calibration_states)
+        return result
 
     def sample_tokens(self, grammar_output):
         controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)

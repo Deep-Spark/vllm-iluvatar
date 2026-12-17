@@ -55,6 +55,8 @@ class HYV4KVScaleCPU(unittest.TestCase):
         self.layer = SimpleNamespace(
             _fp8_kv_scale_calibration_enabled=True,
             _fp8_kv_scale_frozen=False,
+            _kv_norm=None,
+            _decode_width=1,
             prefix="test.layer",
             use_fp8_attn=True,
         )
@@ -92,9 +94,31 @@ class HYV4KVScaleCPU(unittest.TestCase):
         torch.testing.assert_close(self.scale, torch.tensor(4.0 / 448.0))
 
     def test_real_zero_does_not_freeze(self):
+        self.layer._kv_norm = SimpleNamespace(weight=torch.ones(512))
         self.calibrate([0.0], [0])
         self.assertFalse(self.layer._fp8_kv_scale_frozen)
         self.assertEqual(self.scale.item(), 1.0)
+
+    def test_single_valid_row_reserves_range_for_later_kv(self):
+        weight = torch.full((512,), 0.125)
+        weight[0] = -0.5
+        self.layer._kv_norm = SimpleNamespace(weight=weight)
+        self.calibrate([0.125, 90.0], [0, -1])
+        scale = self.scale.clone()
+        self.assertAlmostEqual(scale.item(), math.sqrt(512) * 0.5 / 448)
+        # A new token can concentrate the normalized vector in one channel.
+        x = torch.zeros(512)
+        x[0] = 1
+        kv = torch.nn.functional.rms_norm(x, (512,), weight, eps=1e-5)
+        self.assertGreater(kv.abs().max().item(), 0.125)
+        self.assertLessEqual((kv / scale).abs().max().item(), 448)
+        self.calibrate([kv[0].item()], [1])
+        torch.testing.assert_close(self.scale, scale)
+
+    def test_long_prefill_still_uses_observed_amax(self):
+        self.layer._kv_norm = SimpleNamespace(weight=torch.ones(512))
+        self.calibrate([0.25, 0.5], [0, 1])
+        torch.testing.assert_close(self.scale, torch.tensor(0.5 / 448))
 
     def test_nonfinite_valid_row_raises_before_insert(self):
         for value in (float("nan"), float("inf")):

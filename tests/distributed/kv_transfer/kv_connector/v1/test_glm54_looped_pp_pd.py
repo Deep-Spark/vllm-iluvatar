@@ -382,39 +382,117 @@ def test_mtp_layer78_disambiguation_and_ordered_layers(monkeypatch):
     assert pp_layer_range(p_wire, 4) == (26, 58)
 
 
+def _write_complete_glm54_scale_table(
+    path,
+    *,
+    prefix: str = "model.",
+    include_mtp: bool = True,
+    overrides: dict[str, float] | None = None,
+    omit: set[str] | None = None,
+) -> None:
+    import json
+
+    table: dict[str, dict[str, float]] = {}
+    omit_set = omit or set()
+    override_map = overrides or {}
+    for idx in range(106):
+        canon = f"layers.{idx}.self_attn.attn"
+        if canon in omit_set:
+            continue
+        val = override_map.get(canon, round(0.1 + 0.001 * idx, 6))
+        table[f"{prefix}{canon}"] = {"kv": val}
+    if include_mtp:
+        mtp_canon = "layers.78.mtp_block.self_attn.attn"
+        if mtp_canon not in omit_set:
+            table[f"{prefix}{mtp_canon}"] = {
+                "kv": override_map.get(mtp_canon, 0.25),
+            }
+    path.write_text(json.dumps(table), encoding="utf-8")
+
+
+def _write_complete_glm_dsa_scale_table(
+    path,
+    *,
+    num_layers: int = 78,
+    num_mtp_layers: int = 0,
+    prefix: str = "model.",
+    overrides: dict[str, float] | None = None,
+    omit: set[str] | None = None,
+) -> None:
+    import json
+
+    table: dict[str, dict[str, float]] = {}
+    omit_set = omit or set()
+    override_map = overrides or {}
+    for idx in range(num_layers + num_mtp_layers):
+        canon = f"layers.{idx}.self_attn.attn"
+        if canon in omit_set:
+            continue
+        table[f"{prefix}{canon}"] = {
+            "kv": override_map.get(canon, round(0.2 + 0.001 * idx, 6))
+        }
+    path.write_text(json.dumps(table), encoding="utf-8")
+
+
 def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
     scale_p = tmp_path / "scales_p.json"
-    scale_d = tmp_path / "scales_d.json"
+    scale_d_no_prefix = tmp_path / "scales_d_no_prefix.json"
+    scale_d_vlm_prefix = tmp_path / "scales_d_vlm_prefix.json"
     scale_swapped = tmp_path / "scales_swapped.json"
-    scale_legacy_only = tmp_path / "scales_legacy_only.json"
+    scale_missing_mtp = tmp_path / "scales_missing_mtp.json"
+    scale_missing_virtual = tmp_path / "scales_missing_virtual.json"
     scale_other = tmp_path / "scales_other.json"
 
-    scale_p.write_text(
-        '{"model.layers.0.self_attn.attn": {"kv": 0.5}, '
-        '"model.layers.78.self_attn.attn": {"kv": 0.6}, '
-        '"model.layers.78.mtp_block.self_attn.attn": {"kv": 0.25}}'
+    base_overrides = {
+        "layers.0.self_attn.attn": 0.5,
+        "layers.78.self_attn.attn": 0.6,
+        "layers.78.mtp_block.self_attn.attn": 0.25,
+    }
+    _write_complete_glm54_scale_table(
+        scale_p, prefix="model.", include_mtp=True, overrides=base_overrides
     )
-    # Identical scales with optional leading "model." omitted still match.
-    scale_d.write_text(
-        '{"layers.78.mtp_block.self_attn.attn": {"kv": 0.25}, '
-        '"layers.78.self_attn.attn": {"kv": 0.6}, '
-        '"layers.0.self_attn.attn": {"kv": 0.5}}'
+    # Identical scales with optional leading "model." or "language_model.model." match.
+    _write_complete_glm54_scale_table(
+        scale_d_no_prefix, prefix="", include_mtp=True, overrides=base_overrides
+    )
+    _write_complete_glm54_scale_table(
+        scale_d_vlm_prefix,
+        prefix="language_model.model.",
+        include_mtp=True,
+        overrides=base_overrides,
     )
     # P1-1: Swapping main virtual layer 78 vs MTP physical layer 78 MUST diverge.
-    scale_swapped.write_text(
-        '{"model.layers.0.self_attn.attn": {"kv": 0.5}, '
-        '"model.layers.78.self_attn.attn": {"kv": 0.25}, '
-        '"model.layers.78.mtp_block.self_attn.attn": {"kv": 0.6}}'
+    _write_complete_glm54_scale_table(
+        scale_swapped,
+        prefix="model.",
+        include_mtp=True,
+        overrides={
+            "layers.0.self_attn.attn": 0.5,
+            "layers.78.self_attn.attn": 0.25,
+            "layers.78.mtp_block.self_attn.attn": 0.6,
+        },
     )
-    # Missing explicit .mtp_block. entry MUST NOT collide with explicit .mtp_block. table.
-    scale_legacy_only.write_text(
-        '{"model.layers.0.self_attn.attn": {"kv": 0.5}, '
-        '"model.layers.78.self_attn.attn": {"kv": 0.25}}'
+    # Missing explicit .mtp_block. entry MUST be rejected when MTP is enabled.
+    _write_complete_glm54_scale_table(
+        scale_missing_mtp, prefix="model.", include_mtp=False, overrides=base_overrides
     )
-    scale_other.write_text(
-        '{"model.layers.0.self_attn.attn": {"kv": 0.9}, '
-        '"model.layers.78.self_attn.attn": {"kv": 0.6}, '
-        '"model.layers.78.mtp_block.self_attn.attn": {"kv": 0.25}}'
+    # Missing any virtual layer MUST be rejected fail-closed.
+    _write_complete_glm54_scale_table(
+        scale_missing_virtual,
+        prefix="model.",
+        include_mtp=True,
+        overrides=base_overrides,
+        omit={"layers.105.self_attn.attn"},
+    )
+    _write_complete_glm54_scale_table(
+        scale_other,
+        prefix="model.",
+        include_mtp=True,
+        overrides={
+            "layers.0.self_attn.attn": 0.9,
+            "layers.78.self_attn.attn": 0.6,
+            "layers.78.mtp_block.self_attn.attn": 0.25,
+        },
     )
 
     p_cfg = _glm54_mock_vllm_config(
@@ -423,7 +501,11 @@ def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
     d_cfg = _glm54_mock_vllm_config(
         pp_size=1, enforce_eager=False, num_spec_tokens=5, cache_dtype="fp8"
     )
+    d_cfg_no_mtp = _glm54_mock_vllm_config(
+        pp_size=1, enforce_eager=False, num_spec_tokens=0, cache_dtype="fp8"
+    )
 
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raising=False)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "8,6,6,6,4,4,4,4,4,4,4,5,5,5,5,4")
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_p))
     p_hash = RegistrationMixin._compute_push_compat_hash(
@@ -436,43 +518,104 @@ def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
     )
 
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_d))
-    d_hash = compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
-    assert p_hash == d_hash
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_d_no_prefix))
+    assert p_hash == compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_d_vlm_prefix))
+    assert p_hash == compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
 
     # Swapped layer-78 vs 78.mtp_block scales MUST differ.
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_swapped))
     assert p_hash != compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
 
-    # Legacy table without explicit .mtp_block. MUST differ.
-    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_legacy_only))
-    assert p_hash != compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+    # Incomplete table missing explicit .mtp_block. MUST fail closed when MTP is enabled,
+    # while succeeding when MTP is disabled.
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_missing_mtp))
+    with pytest.raises(ValueError, match="incomplete.*mtp_block"):
+        compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+    assert compute_ilu_push_compatibility_hash(d_cfg_no_mtp, transfer_mode="push")
+
+    # Incomplete table missing a main virtual layer MUST fail closed.
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_missing_virtual))
+    with pytest.raises(ValueError, match="incomplete.*layers.105.self_attn.attn"):
+        compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+
+    # Missing file MUST fail closed instead of returning a shared missing_path sentinel.
+    monkeypatch.setenv(
+        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(tmp_path / "does_not_exist.json")
+    )
+    with pytest.raises(ValueError, match="does not exist"):
+        compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
 
     # Divergent FP8 scale JSON rejects handshake via compat_hash mismatch.
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_other))
     d_hash_bad = compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
     assert p_hash != d_hash_bad
 
-    # Missing FP8 scale path (online_amax) vs calibrated P also differs.
+    # Uncalibrated online_amax MUST fail closed in PD mode so P and D cannot
+    # pass handshake with silently divergent online scales.
     monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", raising=False)
-    d_hash_online = compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
-    assert p_hash != d_hash_online
+    with pytest.raises(ValueError, match="online amax"):
+        compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
 
-    # glm_moe_dsa with FP8 KV also routes through compute_ilu_push_compatibility_hash.
+    # Explicit shared scalar via VLLM_ILU_GLM_DSA_FP8_KV_SCALE matches when equal
+    # and diverges when different; non-positive / non-finite scalars fail closed.
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.03125")
+    const_p = compute_ilu_push_compatibility_hash(p_cfg, transfer_mode="push")
+    const_d = compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+    assert const_p == const_d
+    assert const_p != p_hash
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.0625")
+    assert const_p != compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+    for bad_scalar in ("0", "-0.5", "nan", "inf"):
+        monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", bad_scalar)
+        with pytest.raises(ValueError, match="finite positive float"):
+            compute_ilu_push_compatibility_hash(d_cfg, transfer_mode="push")
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raising=False)
+
+    # BF16 KV cache does not require FP8 scale calibration env vars.
+    bf16_cfg = _glm54_mock_vllm_config(
+        pp_size=1, enforce_eager=False, num_spec_tokens=5, cache_dtype="bfloat16"
+    )
+    assert compute_ilu_push_compatibility_hash(bf16_cfg, transfer_mode="push")
+
+    # glm_moe_dsa with FP8 KV also enforces complete tables and rejects online_amax.
+    dsa_scale_1 = tmp_path / "dsa_scales_1.json"
+    dsa_scale_2 = tmp_path / "dsa_scales_2.json"
+    dsa_scale_incomplete = tmp_path / "dsa_scales_incomplete.json"
+    _write_complete_glm_dsa_scale_table(dsa_scale_1, num_layers=78, num_mtp_layers=1)
+    _write_complete_glm_dsa_scale_table(
+        dsa_scale_2,
+        num_layers=78,
+        num_mtp_layers=1,
+        overrides={"layers.0.self_attn.attn": 0.9},
+    )
+    _write_complete_glm_dsa_scale_table(
+        dsa_scale_incomplete, num_layers=78, num_mtp_layers=0
+    )
     dsa_cfg = SimpleNamespace(
         model_config=SimpleNamespace(
             model="/data/GLM-5-FP8",
             dtype="bfloat16",
-            hf_config=SimpleNamespace(model_type="glm_moe_dsa"),
-            hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"),
+            hf_config=SimpleNamespace(
+                model_type="glm_moe_dsa",
+                num_hidden_layers=78,
+                num_nextn_predict_layers=1,
+            ),
+            hf_text_config=SimpleNamespace(
+                model_type="glm_moe_dsa",
+                num_hidden_layers=78,
+                num_nextn_predict_layers=1,
+            ),
             get_total_num_kv_heads=lambda: 1,
             get_head_size=lambda: 576,
             get_total_num_hidden_layers=lambda: 78,
         ),
         cache_config=SimpleNamespace(cache_dtype="fp8"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1),
     )
-    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_p))
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(dsa_scale_1))
     dsa_hash_1 = RegistrationMixin._compute_push_compat_hash(
         SimpleNamespace(
             vllm_config=dsa_cfg,
@@ -481,7 +624,7 @@ def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
             _TRANSFER_MODE="push",
         )
     )
-    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_other))
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(dsa_scale_2))
     dsa_hash_2 = RegistrationMixin._compute_push_compat_hash(
         SimpleNamespace(
             vllm_config=dsa_cfg,
@@ -491,6 +634,77 @@ def test_compat_hash_asymmetric_p_d_and_fp8_scale_guard(monkeypatch, tmp_path):
         )
     )
     assert dsa_hash_1 != dsa_hash_2
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(dsa_scale_incomplete))
+    with pytest.raises(ValueError, match="incomplete.*layers.78.self_attn.attn"):
+        compute_ilu_push_compatibility_hash(dsa_cfg, transfer_mode="push")
+
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", raising=False)
+    with pytest.raises(ValueError, match="online amax"):
+        compute_ilu_push_compatibility_hash(dsa_cfg, transfer_mode="push")
+
+
+def test_glm_fp8_kv_scale_validates_local_instantiated_layers(monkeypatch, tmp_path):
+    """Runtime _k_scale buffers on local layers must be frozen and match the table/scalar."""
+    import torch
+
+    scale_path = tmp_path / "full_glm54.json"
+    _write_complete_glm54_scale_table(
+        scale_path,
+        prefix="model.",
+        include_mtp=True,
+        overrides={
+            "layers.0.self_attn.attn": 0.5,
+            "layers.78.mtp_block.self_attn.attn": 0.25,
+        },
+    )
+
+    def _make_cfg(forward_ctx: dict):
+        cfg = _glm54_mock_vllm_config(
+            pp_size=16, enforce_eager=True, num_spec_tokens=1, cache_dtype="fp8"
+        )
+        cfg.compilation_config = SimpleNamespace(static_forward_context=forward_ctx)
+        return cfg
+
+    layer_vlm = SimpleNamespace(
+        use_fp8_kv=True,
+        _fp8_kv_scale_frozen=True,
+        _fp8_kv_scale_source=str(scale_path),
+        _k_scale=torch.tensor([0.5], dtype=torch.float32),
+    )
+    layer_mtp = SimpleNamespace(
+        use_fp8_kv=True,
+        _fp8_kv_scale_frozen=True,
+        _fp8_kv_scale_source=str(scale_path),
+        _k_scale=torch.tensor([0.25], dtype=torch.float32),
+    )
+    ctx = {
+        "language_model.model.layers.0.self_attn.attn": layer_vlm,
+        "model.layers.78.mtp_block.self_attn.attn": layer_mtp,
+    }
+
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(scale_path))
+    assert compute_ilu_push_compatibility_hash(_make_cfg(ctx), transfer_mode="push")
+
+    # Unfrozen local layer (e.g. env var set after model init) MUST fail closed.
+    layer_vlm._fp8_kv_scale_frozen = False
+    with pytest.raises(ValueError, match="not frozen"):
+        compute_ilu_push_compatibility_hash(_make_cfg(ctx), transfer_mode="push")
+    layer_vlm._fp8_kv_scale_frozen = True
+
+    # Runtime _k_scale diverging from calibrated table MUST fail closed.
+    layer_mtp._k_scale = torch.tensor([0.6], dtype=torch.float32)
+    with pytest.raises(ValueError, match="diverges"):
+        compute_ilu_push_compatibility_hash(_make_cfg(ctx), transfer_mode="push")
+
+    # Shared scalar env also validates runtime _k_scale equality.
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.5")
+    with pytest.raises(ValueError, match="diverges"):
+        compute_ilu_push_compatibility_hash(_make_cfg(ctx), transfer_mode="push")
+    layer_mtp._k_scale = torch.tensor([0.5], dtype=torch.float32)
+    assert compute_ilu_push_compatibility_hash(_make_cfg(ctx), transfer_mode="push")
 
 
 def test_handshake_enforces_compat_hash_under_heterogeneous_pp_hma(
@@ -511,8 +725,20 @@ def test_handshake_enforces_compat_hash_under_heterogeneous_pp_hma(
 
     scale_p = tmp_path / "hs_p.json"
     scale_d_bad = tmp_path / "hs_d_bad.json"
-    scale_p.write_text('{"model.layers.0.self_attn.attn": {"kv": 0.5}}')
-    scale_d_bad.write_text('{"model.layers.0.self_attn.attn": {"kv": 0.9}}')
+    _write_complete_glm54_scale_table(
+        scale_p,
+        prefix="model.",
+        include_mtp=True,
+        overrides={"layers.0.self_attn.attn": 0.5},
+    )
+    _write_complete_glm54_scale_table(
+        scale_d_bad,
+        prefix="model.",
+        include_mtp=True,
+        overrides={"layers.0.self_attn.attn": 0.9},
+    )
+
+    monkeypatch.delenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raising=False)
 
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "8,6,6,6,4,4,4,4,4,4,4,5,5,5,5,4")
     p_cfg = _glm54_mock_vllm_config(

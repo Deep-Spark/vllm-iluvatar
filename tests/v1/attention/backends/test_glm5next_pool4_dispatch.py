@@ -727,6 +727,7 @@ def test_pool4_hisparse_backend_isolation(enabled_first):
     from vllm.v1.worker.utils import select_common_block_size
 
     from vllm_iluvatar.models.glm5next.attention import (
+        IluGlm5NextIndexerBackend,
         IluGlm5NextIndexerCache,
         IluGlm5NextTailCache,
         configure_pooled_mla,
@@ -763,7 +764,8 @@ def test_pool4_hisparse_backend_isolation(enabled_first):
             assert layer.attn_backend is Glm5NextHiSparseMLABackend
             assert KVCacheLayout.BLHNC in tail.supported_kv_cache_layouts()
         else:
-            assert idx is IluDeepseekV32IndexerBackend
+            assert idx is IluGlm5NextIndexerBackend
+            assert issubclass(idx, IluDeepseekV32IndexerBackend)
             assert tail is IluKpoolTailBackend
             assert tail.supported_kv_cache_layouts() == (KVCacheLayout.LBHNC,)
         assert IluFlashMLASparseBackend.get_supported_kernel_block_sizes() == [64]

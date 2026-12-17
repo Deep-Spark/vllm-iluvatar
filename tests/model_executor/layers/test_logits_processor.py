@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical coverage for CQ vocabulary-parallel greedy selection."""
+"""Numerical coverage for MR/CQ vocabulary-parallel greedy selection."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import requires_corex30
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.logits_processor import IluLogitsProcessor
 
-pytestmark = requires_corex30
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and (is_ivcore11() or is_ivcore30())),
+    reason="requires an ivcore11 or ivcore30 GPU",
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

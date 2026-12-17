@@ -47,6 +47,14 @@ class Glm5NextHiSparseMLABackend(IluFlashMLASparseBackend):
 
 class IluHiSparsePooledIndexerBackend(IluDeepseekV32IndexerBackend):
     @staticmethod
+    def get_builder_cls():
+        from vllm_iluvatar.models.glm5next.attention import (
+            IluGlm5NextIndexerMetadataBuilder,
+        )
+
+        return IluGlm5NextIndexerMetadataBuilder
+
+    @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         # The HiSparse resolver has already selected the physical MQA page.
         return [MultipleOf(1)]

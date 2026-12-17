@@ -713,11 +713,31 @@ class IluGlm5NextIndexerCache(DeepseekV32IndexerCache):
 
             return IluHiSparsePooledIndexerBackend
 
-        from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
-            IluDeepseekV32IndexerBackend,
-        )
+        return IluGlm5NextIndexerBackend
 
-        return IluDeepseekV32IndexerBackend
+
+def _make_glm5next_indexer_classes():
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepseekV32IndexerBackend,
+        IluDeepseekV32IndexerMetadataBuilder,
+    )
+
+    class IluGlm5NextIndexerMetadataBuilder(IluDeepseekV32IndexerMetadataBuilder):
+        """GLM5Next indexer builder opting into non-fused draft metadata updates."""
+
+        _allow_non_fused_draft_decode_metadata_update = True
+
+    class IluGlm5NextIndexerBackend(IluDeepseekV32IndexerBackend):
+        @staticmethod
+        def get_builder_cls():
+            return IluGlm5NextIndexerMetadataBuilder
+
+    return IluGlm5NextIndexerMetadataBuilder, IluGlm5NextIndexerBackend
+
+
+IluGlm5NextIndexerMetadataBuilder, IluGlm5NextIndexerBackend = (
+    _make_glm5next_indexer_classes()
+)
 
 
 class IluGlm5NextTailCache(DeepseekV32IndexerCache):

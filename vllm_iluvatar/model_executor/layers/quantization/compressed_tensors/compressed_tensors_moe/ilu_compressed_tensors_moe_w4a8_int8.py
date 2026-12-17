@@ -755,17 +755,18 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             and self.group_size == -1
             and self.gemm_format == "NN"
             and self.gemm1_info.format_str == self.gemm2_info.format_str == "NN"
-            and layer.global_num_experts == 288
-            and layer.local_num_experts == 18
-            and layer.top_k == 8
+            and getattr(layer, "global_num_experts", None) == 288
+            and getattr(layer, "local_num_experts", None) == 18
+            and getattr(layer, "top_k", None) == 8
             and self.gemm1_info.get_k() == self.gemm1_info.get_pad_k() == 4096
             and self.gemm1_info.get_n() == self.gemm1_info.get_pad_n() == 4096
             and self.gemm2_info.get_k() == self.gemm2_info.get_pad_k() == 2048
             and self.gemm2_info.get_n() == self.gemm2_info.get_pad_n() == 4096
-            and layer.activation.value in ("silu", "swiglu")
+            and getattr(getattr(layer, "activation", None), "value", None)
+            in ("silu", "swiglu")
             and getattr(layer, "swiglu_limit", None) == 10
             and all(
-                getattr(layer, name) is None
+                getattr(layer, name, None) is None
                 for name in (
                     "w13_input_scale",
                     "w2_input_scale",

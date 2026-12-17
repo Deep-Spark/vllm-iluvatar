@@ -27,11 +27,22 @@ def _config(**changes):
 
 
 def test_target_sp_preserves_draft_layout(monkeypatch):
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(
         model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "allgather_reducescatter"
     )
     assert model._target_sequence_parallel(_config())
     assert not model._target_sequence_parallel(_config(), is_mtp_layer=True)
+
+
+def test_target_sp_respects_env_switch(monkeypatch):
+    monkeypatch.setattr(
+        model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "allgather_reducescatter"
+    )
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", False)
+    assert not model._target_sequence_parallel(_config())
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
+    assert model._target_sequence_parallel(_config())
 
 
 @pytest.mark.parametrize(
@@ -48,15 +59,18 @@ def test_target_sp_preserves_draft_layout(monkeypatch):
     ],
 )
 def test_target_sp_preserves_unsupported_layout(monkeypatch, change):
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     assert not model._target_sequence_parallel(_config(**change))
 
 
-def test_target_sp_preserves_models_without_mhc():
+def test_target_sp_preserves_models_without_mhc(monkeypatch):
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     config = _config()
     config.model_config.hf_config.mhc = False
     assert not model._target_sequence_parallel(config)
 
 
 def test_target_sp_preserves_decode_deepep(monkeypatch):
+    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "deepep_low_latency")
     assert not model._target_sequence_parallel(_config())

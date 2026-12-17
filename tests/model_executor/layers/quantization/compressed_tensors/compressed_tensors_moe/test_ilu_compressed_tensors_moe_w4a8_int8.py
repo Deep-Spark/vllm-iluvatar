@@ -195,7 +195,12 @@ def test_w4a8_loaded_weights_use_existing_packed_prefill_gemm(
     assert result.shape == (2, 256) and result.dtype == torch.bfloat16
 
     context.dp_metadata.all_ranks_decode_only = True
-    with pytest.raises(ValueError, match="eager EP Prefill"):
+    expected_decode_error = (
+        "Packed INT8 decode requires IXMM W4A8 decode"
+        if runtime_layout == "NN"
+        else "Packed INT8 input requires supported EP Prefill, Mixed, or Decode"
+    )
+    with pytest.raises(ValueError, match=expected_decode_error):
         method.apply(layer, (packet, 256, torch.bfloat16), weights, ids, None, None)
 
 
@@ -288,7 +293,10 @@ def test_w4a8_tn_packed_prefill_rejects_invalid_inputs_and_handles_empty(monkeyp
 
     # Non-EP layer rejected cleanly.
     layer.expert_map = None
-    with pytest.raises(ValueError, match="eager EP Prefill"):
+    with pytest.raises(
+        ValueError,
+        match="Packed INT8 input requires supported EP Prefill, Mixed, or Decode",
+    ):
         method.apply(
             layer, (valid_packet, 256, torch.bfloat16), weights, ids, None, None
         )

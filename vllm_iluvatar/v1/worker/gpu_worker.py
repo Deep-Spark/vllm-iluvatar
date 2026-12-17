@@ -362,6 +362,15 @@ class IluWorker(Worker):
             prepare_model_decode(
                 self.model_runner.get_model(), get_ep_group(), get_tp_group()
             )
+            if (
+                envs.VLLM_ILU_V41_IXMM_LL_DECODE
+                and envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK
+                and getattr(self.model_runner, "speculator", None) is not None
+                and getattr(self.model_runner.speculator, "model", None) is not None
+            ):
+                prepare_model_decode(
+                    self.model_runner.speculator.model, get_ep_group(), get_tp_group()
+                )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -370,6 +379,13 @@ class IluWorker(Worker):
         self.prefix_state = (
             configure(self.model_runner) if configure is not None else None
         )
+        on_loaded = (
+            getattr(self.model_runner.model_state, "on_model_loaded", None)
+            if self.vllm_config.use_v2_model_runner
+            else None
+        )
+        if callable(on_loaded):
+            on_loaded(self.model_runner)
         if envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE:
             if not self.vllm_config.use_v2_model_runner:
                 raise ValueError("DP vocabulary projection requires model runner V2")
@@ -1069,6 +1085,10 @@ class IluWorker(Worker):
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()
+        model_state = getattr(self.model_runner, "model_state", None)
+        state_shutdown = getattr(model_state, "shutdown", None)
+        if callable(state_shutdown):
+            state_shutdown()
         orig_cls = self._try_replace_model_runner_class()
         try:
             super().shutdown()

@@ -90,6 +90,25 @@ def update_v4_weight_scale(w: torch.Tensor, scale: torch.Tensor) -> None:
         _V4_WEIGHT_REGISTRY[ptr] = (entry[0], scale, entry[2], entry[3])
 
 
+def v4_ops_available() -> bool:
+    """Return True iff the installed ``ixmm`` exposes V4 FC1 + packing ops."""
+    return _load_ixmm_v4_ops() is not None
+
+
+def register_v4_weight(
+    w: torch.Tensor, scale: torch.Tensor, *, old_ptr: int | None = None
+) -> None:
+    """Register an already-V4-packed tensor (e.g. after in-place storage expansion)."""
+    if old_ptr is not None and old_ptr != w.data_ptr():
+        _V4_WEIGHT_REGISTRY.pop(old_ptr, None)
+    _V4_WEIGHT_REGISTRY[w.data_ptr()] = (
+        weakref.ref(w),
+        scale,
+        w._version,
+        _v4_weight_fingerprint(w),
+    )
+
+
 def invalidate_v4_weight(w: torch.Tensor) -> None:
     """Remove ``w`` from the V4 registry before re-packing overwritten NN bytes."""
     ptr = w.data_ptr()

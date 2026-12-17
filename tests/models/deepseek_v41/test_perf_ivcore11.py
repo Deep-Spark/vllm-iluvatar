@@ -10,17 +10,21 @@ import torch
 
 
 @pytest.mark.parametrize(
-    "rows,noncontiguous,backend",
+    "rows,noncontiguous,rope,backend",
     [
-        (32, None, "dsv41_swa_prefill_v2"),
-        (65535, None, "dsv41_swa_prefill_v2"),
-        (65536, None, "ixformer_swa_window_kept"),
-        (32, "query", "ixformer_swa_window_kept"),
-        (32, "output", "ixformer_swa_window_kept"),
+        (32, None, None, "dsv41_swa_prefill_v2"),
+        (65535, None, None, "dsv41_swa_prefill_v2"),
+        (65536, None, None, "ixformer_swa_window_kept"),
+        (32, "query", None, "ixformer_swa_window_kept"),
+        (32, "output", None, "ixformer_swa_window_kept"),
+        (32, None, "fused", "dsv41_swa_prefill_v2"),
+        (32, None, "wide", "dsv41_swa_prefill_v2"),
+        (32, None, "strided", "dsv41_swa_prefill_v2"),
+        (32, None, "bf16", "dsv41_swa_prefill_v2"),
     ],
 )
 def test_pure_swa_prefill_selects_supported_backend(
-    monkeypatch, rows, noncontiguous, backend
+    monkeypatch, rows, noncontiguous, rope, backend
 ):
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import attention
 
@@ -57,7 +61,16 @@ def test_pure_swa_prefill_selects_supported_backend(
         ),
         scale=512**-0.5,
         attn_sink=None,
+        _mark_inverse_rope_applied=Mock(),
     )
+    positions, table = None, None
+    if rope is not None:
+        positions = torch.empty((rows,), dtype=torch.int64, device=device)
+        if rope == "strided":
+            positions = torch.empty((rows, 2), dtype=torch.int64, device=device)[:, 0]
+        width = 128 if rope == "wide" else 64
+        dtype = torch.bfloat16 if rope == "bf16" else torch.float32
+        table = torch.empty((rows, width), dtype=dtype, device=device)
     out = tensor("output")
     attention.IluDeepseekV41Attention._sparse_mla(
         layer,
@@ -69,12 +82,24 @@ def test_pure_swa_prefill_selects_supported_backend(
         None,
         out,
         prefill=True,
+        positions=positions,
+        cos_sin_cache=table,
     )
     assert dsv41.ds4_flash_mla_sparse_fwd.call_count == (
         backend == "dsv41_swa_prefill_v2"
     )
     assert ixformer.call_count == (backend == "ixformer_swa_window_kept")
     attest.assert_called_once_with(backend)
+    if rope is not None:
+        fused = rope == "fused"
+        actual = dsv41.ds4_flash_mla_sparse_fwd.call_args.kwargs
+        assert actual["positions"] is (positions if fused else None)
+        assert actual["cos_sin_cache"] is (table if fused else None)
+        if fused:
+            dsv41.ds4_inv_rope.assert_not_called()
+        else:
+            dsv41.ds4_inv_rope.assert_called_once_with(out, positions, table, True)
+        layer._mark_inverse_rope_applied.assert_called_once_with(True)
     if noncontiguous:
         assert (out == 1).all()
 

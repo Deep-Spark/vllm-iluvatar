@@ -2617,6 +2617,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and 32 <= q.shape[0] <= 65535
             and q.shape[1] == 64
             and q.shape[2] == 512
+            and q.dtype == self.swa_cache_layer.kv_cache.dtype
             and q.is_contiguous()
             and output.is_contiguous()
             and self.swa_cache_layer.kv_cache.is_contiguous()
@@ -2629,6 +2630,24 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 ds4_inv_rope as _dsv_inv_rope,
             )
 
+            # The fused reader rotates the final 64 channels. The separate
+            # reader uses the table width as its rotary dimension.
+            fuse_inverse = (
+                q.dtype == torch.bfloat16
+                and positions is not None
+                and positions.device == q.device
+                and positions.dtype in (torch.int32, torch.int64)
+                and positions.shape == (q.shape[0],)
+                and positions.is_contiguous()
+                and cos_sin_cache is not None
+                and cos_sin_cache.device == q.device
+                and cos_sin_cache.dtype == torch.float32
+                and cos_sin_cache.ndim == 2
+                and cos_sin_cache.shape[1] == 64
+                and cos_sin_cache.shape[0] < 2**32
+                and cos_sin_cache.is_contiguous()
+                and swa_indices.numel() + 63 * q.shape[0] < 2**32
+            )
             kv_flat = self.swa_cache_layer.kv_cache.view(-1, 1, 512)
             _dsv_swa_v2(
                 q,
@@ -2643,9 +2662,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 output=output,
                 version=2,
                 return_lse=False,
+                positions=positions if fuse_inverse else None,
+                cos_sin_cache=cos_sin_cache if fuse_inverse else None,
             )
             if positions is not None and cos_sin_cache is not None:
-                _dsv_inv_rope(output, positions, cos_sin_cache, True)
+                if not fuse_inverse:
+                    _dsv_inv_rope(output, positions, cos_sin_cache, True)
                 self._mark_inverse_rope_applied(prefill)
             if _ATTN_ATTEST_DIR is not None:
                 _record_attn_hit("dsv41_swa_prefill_v2")

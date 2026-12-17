@@ -64,16 +64,18 @@ def _ensure_aligned_send_buffer(buf: torch.Tensor) -> torch.Tensor:
 
 
 def _identity_indices(rows: int, device: torch.device) -> torch.Tensor:
-    """Return a cached contiguous ``[0, 1, ..., rows - 1]`` int32 prefix on ``device``."""
+    """Return a contiguous ``[0, 1, ..., rows - 1]`` int32 tensor on ``device``."""
     if rows == 0:
         return torch.empty(0, device=device, dtype=torch.int32)
+    # Never read or mutate the eager cache during CUDA graph capture: a cached
+    # eager tensor can be evicted and its storage reused when a later larger
+    # eager batch grows _IDENTITY_CACHE, corrupting subsequent graph replays.
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.arange(rows, device=device, dtype=torch.int32)
     cached = _IDENTITY_CACHE.get(device)
     if cached is None or cached.numel() < rows:
         cached = torch.arange(rows, device=device, dtype=torch.int32)
-        # Never cache tensors allocated from a CUDA graph capture pool across
-        # independent captures or later eager calls.
-        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
-            _IDENTITY_CACHE[device] = cached
+        _IDENTITY_CACHE[device] = cached
     return cached[:rows]
 
 

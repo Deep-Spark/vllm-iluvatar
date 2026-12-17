@@ -447,6 +447,15 @@ class IxMMW4A8Backend(MoEComputeBackend):
         # The padded expert layout builder is provided by the ivcore30 backend.
         return self.selection.arch == "ivcore30"
 
+    @property
+    def supports_packed_int8_decode(self) -> bool:
+        """Accept pre-quantized packed INT8 decode packets on ivcore11 NN."""
+        return (
+            self.selection.arch == "ivcore11"
+            and self.selection.layout == "NN"
+            and self.config.w13_k == self.hidden
+        )
+
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):
         weight = getattr(weights, prefix + "_weight")
         if prefix == "w13" and is_v4_weight(weight):
@@ -490,17 +499,24 @@ class IxMMW4A8Backend(MoEComputeBackend):
         start, end = self.local_range(expert_map)
         layout = workspace.get("layout")
         mapping = workspace.get("mapping")
-        inverse, _, routing_weights, offsets, _, valid = (
-            ops.moe_compute_token_index_ep_packed(
-                topk_ids=topk_ids.to(torch.int32),
-                num_experts=self.global_num_experts,
-                start_expert_id=start,
-                end_expert_id=end,
-                topk_weights=topk_weights,
-                graph_safe=True,
-                group_layout=layout,
-                packed_to_expert_row=mapping,
+        index_fn = (
+            ops.moe_compute_token_index_ep_packed_for_decode
+            if (
+                self.selection.arch == "ivcore11"
+                and expert_map is not None
+                and 0 < x.shape[0] <= 512
             )
+            else ops.moe_compute_token_index_ep_packed
+        )
+        inverse, _, routing_weights, offsets, _, valid = index_fn(
+            topk_ids=topk_ids.to(torch.int32),
+            num_experts=self.global_num_experts,
+            start_expert_id=start,
+            end_expert_id=end,
+            topk_weights=topk_weights,
+            graph_safe=True,
+            group_layout=layout,
+            packed_to_expert_row=mapping,
         )
         padded_hidden = self.config.w13_k != self.hidden
         q = (

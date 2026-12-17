@@ -315,6 +315,18 @@ class MoEComputeBindingMixin:
             or self.moe.num_experts >= 2 * self.moe.ep_size
         )
 
+    @property
+    def supports_packed_int8_decode(self) -> bool:
+        return self._compute is not None and bool(
+            getattr(self._compute, "supports_packed_int8_decode", False)
+        )
+
+    def can_use_packed_int8_decode(
+        self, layer: torch.nn.Module, hidden_size: int
+    ) -> bool:
+        """Layer-level eligibility check for ``IluMoERunner`` packed INT8 decode."""
+        return self.supports_packed_int8_decode and self._compute.hidden == hidden_size
+
     def _select_compute(self):
         if self.selection is None:
             from vllm_iluvatar.config.ilu_compute import (
@@ -470,13 +482,16 @@ class MoEComputeBindingMixin:
         if isinstance(x, tuple):
             q, scale = x[0], x[1]
             packed = type(scale) is int
-            packed_int8_prefill = (
+            packed_int8_routed = (
                 packed
                 and q.dtype == torch.int8
-                and self._compute.supports_packed_int8_prefill
+                and (
+                    self._compute.supports_packed_int8_prefill
+                    or getattr(self._compute, "supports_packed_int8_decode", False)
+                )
             )
             valid_dtype = (
-                packed_int8_prefill
+                packed_int8_routed
                 or (
                     q.dtype == torch.float8_e4m3fn
                     and self._compute.supports_prequantized_fp8
@@ -496,7 +511,7 @@ class MoEComputeBindingMixin:
                     scale != self._compute.hidden
                     or q.shape[1] < scale + 4
                     or not q.is_contiguous()
-                    or (packed_int8_prefill and q.shape[1] % 16 != 0)
+                    or (packed_int8_routed and q.shape[1] % 16 != 0)
                 ):
                     raise ValueError("Invalid inline activation scale")
             elif (

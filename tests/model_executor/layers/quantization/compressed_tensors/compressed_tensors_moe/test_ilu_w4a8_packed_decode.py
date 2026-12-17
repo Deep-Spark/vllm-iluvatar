@@ -586,3 +586,28 @@ def test_supports_packed_int8_decode_requires_nn_and_ixmm_contract(
         "TN" if case in ("tn_v2", "gemm2_tn") else "NN", 2048, 4096
     )
     assert method.supports_packed_int8_decode is expected
+
+
+@pytest.mark.parametrize(
+    ("hidden", "use_ixmm", "has_input_scale", "expected"),
+    [
+        (4096, True, False, True),
+        (2048, True, False, False),
+        (4096, False, False, False),
+        (4096, True, True, False),
+    ],
+)
+def test_can_use_packed_int8_decode_checks_layer_contract(
+    monkeypatch, hidden, use_ixmm, has_input_scale, expected
+):
+    monkeypatch.setattr(mod, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    method, layer = make_method(), make_layer()
+    method.gemm_format, method.version = "NN", 2
+    method.static_input_scales = False
+    method.has_bias = False
+    method.gemm1_info = W4A8GroupGemmInfo("NN", 4096, 4096)
+    method.gemm2_info = W4A8GroupGemmInfo("NN", 2048, 4096)
+    layer._use_ixmm_decode = use_ixmm
+    layer.w13_input_scale = torch.ones(1) if has_input_scale else None
+    assert method.can_use_packed_int8_decode(layer, hidden) is expected

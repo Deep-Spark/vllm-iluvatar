@@ -928,8 +928,11 @@ def _make_backend(
     layout: str,
     *,
     w13_k_padded=None,
+    w2_k_padded=None,
     local_num_experts: int = 2,
     global_num_experts: int = 4,
+    activation: str = "silu",
+    limit: float | None = 7.0,
 ):
     config = MoEComputeConfig(
         hidden=256,
@@ -937,9 +940,10 @@ def _make_backend(
         local_num_experts=local_num_experts,
         global_num_experts=global_num_experts,
         ep_rank=0,
-        activation="silu",
-        limit=7.0,
+        activation=activation,
+        limit=limit,
         w13_k_padded=w13_k_padded,
+        w2_k_padded=w2_k_padded,
     )
     selection = MoEComputeSelection(cls.name, layout, arch)
     return cls(config, selection)
@@ -1700,3 +1704,377 @@ def test_v41_packed_prefill_triton_matches_fallback_across_ranks(monkeypatch):
         fb_cap["topk_weights"].view(torch.int32),
     )
     assert torch.equal(triton_out, fb_out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_identity_indices_capture_survives_eager_cache_eviction():
+    """CUDA graph capture must not depend on _IDENTITY_CACHE storage evicted by later eager calls."""
+    device = torch.device("cuda")
+    packed_mod._IDENTITY_CACHE.clear()
+    try:
+        # Warmup populates eager cache with size 32.
+        warm = packed_mod._identity_indices(32, device)
+        assert torch.equal(warm.cpu(), torch.arange(32, dtype=torch.int32))
+        old_ptr = packed_mod._IDENTITY_CACHE[device].data_ptr()
+
+        # Capture a smaller graph (rows=16 <= 32). Must NOT alias old_ptr.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_idx = packed_mod._identity_indices(16, device)
+            captured_out = captured_idx.clone()
+        assert captured_idx.data_ptr() != old_ptr
+
+        # Drop local reference and grow eager cache to evict the 32-element tensor.
+        del warm
+        eager_large = packed_mod._identity_indices(256, device)
+        assert eager_large.numel() == 256
+        assert packed_mod._IDENTITY_CACHE[device].data_ptr() != old_ptr
+
+        # Reclaim & clobber freed caching-allocator blocks of the old size.
+        clobber = [
+            torch.full((32,), 0x5A5A5A5A, dtype=torch.int32, device=device)
+            for _ in range(32)
+        ]
+        torch.cuda.synchronize()
+
+        # Replay must still yield exact [0, 1, ..., 15].
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured_out.cpu(), torch.arange(16, dtype=torch.int32))
+        del clobber
+    finally:
+        packed_mod._IDENTITY_CACHE.clear()
+
+
+def test_backend_packed_decode_capability_flags(monkeypatch):
+    nn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN")
+    nn_v2._ixmm_decode_available = True
+    padded_k = _make_backend(IxInferW4A8Backend, "ivcore11", "NN", w13_k_padded=320)
+    padded_k._ixmm_decode_available = True
+    padded_w2 = _make_backend(IxInferW4A8Backend, "ivcore11", "NN", w2_k_padded=320)
+    padded_w2._ixmm_decode_available = True
+    step_act = _make_backend(
+        IxInferW4A8Backend, "ivcore11", "NN", activation="swiglustep", limit=7.0
+    )
+    step_act._ixmm_decode_available = True
+    tn_v2 = _make_backend(IxInferW4A8Backend, "ivcore11", "TN")
+    tn_v2_30 = _make_backend(IxInferW4A8Backend, "ivcore30", "TN")
+    nn_v1 = _make_backend(IxInferW4A8NNV1Backend, "ivcore11", "NN")
+    nn_v1._ixmm_decode_available = True
+    ixmm_11 = _make_backend(IxMMW4A8Backend, "ivcore11", "NN")
+    ixmm_11_pad = _make_backend(IxMMW4A8Backend, "ivcore11", "NN", w13_k_padded=320)
+    ixmm_30 = _make_backend(IxMMW4A8Backend, "ivcore30", "NN")
+
+    monkeypatch.setattr(ixinfer_mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    assert nn_v2.supports_packed_int8_decode is True
+    assert nn_v1.supports_packed_int8_decode is True
+    assert padded_k.supports_packed_int8_decode is False
+    assert padded_w2.supports_packed_int8_decode is False
+    assert step_act.supports_packed_int8_decode is False
+    assert tn_v2.supports_packed_int8_decode is False
+    assert tn_v2_30.supports_packed_int8_decode is False
+    assert ixmm_11.supports_packed_int8_decode is True
+    assert ixmm_11_pad.supports_packed_int8_decode is False
+    assert ixmm_30.supports_packed_int8_decode is False
+
+    nn_v2._nn_perf = True
+    assert nn_v2.supports_packed_int8_decode is False
+    nn_v2._nn_perf = False
+    monkeypatch.setattr(ixinfer_mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "FUSED")
+    assert nn_v2.supports_packed_int8_decode is False
+    monkeypatch.setattr(ixinfer_mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+
+    method = MoEComputeBindingMixin()
+    method._compute = nn_v2
+    assert method.supports_packed_int8_decode is True
+    assert method.can_use_packed_int8_decode(SimpleNamespace(), 256) is True
+    assert method.can_use_packed_int8_decode(SimpleNamespace(), 512) is False
+    method._compute = ixmm_11
+    assert method.supports_packed_int8_decode is True
+    assert method.can_use_packed_int8_decode(SimpleNamespace(), 256) is True
+    method._compute = None
+    assert method.supports_packed_int8_decode is False
+    assert method.can_use_packed_int8_decode(SimpleNamespace(), 256) is False
+
+
+@pytest.mark.parametrize(
+    ("backend_cls", "expected_alpha"),
+    [(IxInferW4A8Backend, 18.0), (IxInferW4A8NNV1Backend, 1.0)],
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_ixinfer_w4a8_run_standard_ep_ixmm_decode_forwarding(
+    monkeypatch, backend_cls, expected_alpha, packed
+):
+    """EP decode on ivcore11 NN v1/v2 routes both BF16 and packed INT8 through IXMM."""
+    backend = _make_backend(backend_cls, "ivcore11", "NN", limit=10.0)
+    backend._ixmm_decode_available = True
+    backend._nn_perf = False
+    monkeypatch.setattr(ixinfer_mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    weights = _make_stub_weights(backend)
+    expert_map = torch.tensor([0, 1], dtype=torch.int32)
+    topk_w = torch.ones((4, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    out_buf = torch.empty((4, 256), dtype=torch.bfloat16)
+    ws = backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        out_buf.device
+    )
+    decode_ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=True),
+        attn_metadata=None,
+    )
+    monkeypatch.setattr(ixinfer_mod, "get_forward_context", lambda: decode_ctx)
+
+    recorded = {"ixmm_calls": []}
+
+    def fake_index(**kw):
+        recorded["index"] = kw
+        return (
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32),
+            torch.ones(8, dtype=torch.float32),
+            torch.arange(5, dtype=torch.int32) * 2,
+            torch.tensor([4, 4], dtype=torch.int32),
+            torch.tensor(8, dtype=torch.int32),
+        )
+
+    monkeypatch.setattr(
+        ixinfer_mod.ops, "moe_compute_token_index_ep_packed_for_decode", fake_index
+    )
+    monkeypatch.setattr(
+        ixinfer_mod,
+        "expand_packed_routed_rows",
+        lambda src, off, inv, rows, topk: (
+            recorded.setdefault("expand_packed", (src, off, rows, topk)),
+            (torch.zeros((rows, 256), dtype=torch.int8), torch.ones(rows)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_expand_input_dynamic_scaled_int8",
+        lambda **kw: (
+            recorded.setdefault("expand_bf16", kw),
+            (
+                torch.zeros((kw["dst_tokens"], 256), dtype=torch.int8),
+                torch.ones(kw["dst_tokens"]),
+            ),
+        )[1],
+    )
+
+    def fake_ixmm(*args, **kw):
+        recorded["ixmm_calls"].append((args, kw))
+        return kw["output"]
+
+    monkeypatch.setattr(ixinfer_mod.ops, "moe_w4a8_group_gemm_ixmm", fake_ixmm)
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "activation_dynamic_scaled_int8",
+        lambda **kw: (
+            recorded.setdefault("act", kw),
+            (torch.zeros((8, 256), dtype=torch.int8), torch.ones(8)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        ixinfer_mod.ops,
+        "moe_output_reduce_sum_ep",
+        lambda **kw: (recorded.setdefault("reduce", kw), kw["output"].fill_(2.5))[1],
+    )
+
+    if packed:
+        x = torch.zeros((4, 288), dtype=torch.int8)
+        q_in = (x, 256)
+    else:
+        x = torch.zeros((4, 256), dtype=torch.bfloat16)
+        q_in = None
+
+    res = backend.run_standard(
+        x,
+        weights,
+        topk_w,
+        topk_ids,
+        expert_map,
+        workspace=ws,
+        output=out_buf,
+        quantized_input=q_in,
+    )
+    assert res is out_buf
+    assert ("expand_packed" in recorded) is packed
+    assert ("expand_bf16" in recorded) is (not packed)
+    assert len(recorded["ixmm_calls"]) == 2
+    for _, kw in recorded["ixmm_calls"]:
+        assert kw["alpha"] == expected_alpha
+        assert kw["backend"] == "ixmm"
+        assert kw["group_size"] == 0
+    assert recorded["act"]["act_type"] == "swiglu"
+    assert recorded["act"]["limit"] == 10.0
+    assert recorded["reduce"]["output"] is out_buf
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_online_w4a8_ep_ixmm_decode_gpu_parity_and_cudagraph(monkeypatch):
+    """GPU parity + CUDA graph replay for online IxInferW4A8Backend NN v2 & IxMMW4A8Backend."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEWeights,
+    )
+
+    if not is_ivcore11():
+        pytest.skip("ivcore11 W4A8 NN IXMM decode test")
+
+    device = torch.device("cuda")
+    torch.manual_seed(99225)
+    e_global, e_local, hidden, inter, top_k, m = 32, 4, 512, 256, 4, 24
+    cfg = MoEComputeConfig(
+        hidden=hidden,
+        intermediate=inter,
+        local_num_experts=e_local,
+        global_num_experts=e_global,
+        activation="silu",
+        limit=10.0,
+    )
+    expert_map = torch.full((e_global,), -1, dtype=torch.int32, device=device)
+    expert_map[:e_local] = torch.arange(e_local, dtype=torch.int32, device=device)
+    x = torch.randn((m, hidden), dtype=torch.bfloat16, device=device) * 0.5
+    topk_ids = torch.randint(0, e_global, (m, top_k), dtype=torch.int32, device=device)
+    topk_w = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    )
+
+    decode_ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(all_ranks_decode_only=True),
+        attn_metadata={
+            "layer0": SimpleNamespace(
+                num_prefills=0,
+                num_decodes=m,
+                num_prefill_tokens=0,
+                num_decode_tokens=m,
+            )
+        },
+    )
+    monkeypatch.setattr(ixinfer_mod, "get_forward_context", lambda: decode_ctx)
+
+    # 1. IxInferW4A8Backend NN v2: IXMM decode (BF16 + packed INT8) vs ixinfer GEMV baseline.
+    ixinfer_sel = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
+    ixinfer_backend = IxInferW4A8Backend(cfg, ixinfer_sel)
+    assert ixinfer_backend.supports_packed_int8_decode is True
+    w13 = torch.randint(
+        -128, 128, (e_local, hidden, inter), dtype=torch.int8, device=device
+    )
+    w13_s = (
+        torch.rand((e_local, 1, 2 * inter), dtype=torch.float32, device=device) * 0.01
+        + 0.002
+    )
+    w2 = torch.randint(
+        -128, 128, (e_local, inter, hidden // 2), dtype=torch.int8, device=device
+    )
+    w2_s = (
+        torch.rand((e_local, 1, hidden), dtype=torch.float32, device=device) * 0.01
+        + 0.002
+    )
+    weights = MoEWeights(ixinfer_backend.weight_spec, w13, w13_s, w2, w2_s)
+
+    # Baseline via ixinfer GEMV (temporarily disable IXMM decode).
+    ixinfer_backend._ixmm_decode_available = False
+    ws_ref = ixinfer_backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        device
+    )
+    ref_out = ixinfer_backend.run_standard(
+        x, weights, topk_w, topk_ids, expert_map, workspace=ws_ref
+    )
+
+    # Re-enable IXMM decode: unpacked BF16 and packed INT8.
+    ixinfer_backend._ixmm_decode_available = True
+    ws_bf16 = ixinfer_backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        device
+    )
+    ixmm_bf16_out = ixinfer_backend.run_standard(
+        x, weights, topk_w, topk_ids, expert_map, workspace=ws_bf16
+    )
+
+    packed = pack_routed_rows(x, topk_w, topk_ids)
+    tw_u, ti_u = unpack_routed_metadata(packed.packet, hidden, top_k)
+    ws_pkt = ixinfer_backend.workspace_spec(ti_u.numel(), torch.bfloat16).allocate(
+        device
+    )
+    ixmm_pkt_out = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
+    ixinfer_backend.run_standard(
+        packed.packet,
+        weights,
+        tw_u,
+        ti_u,
+        expert_map,
+        workspace=ws_pkt,
+        output=ixmm_pkt_out,
+        quantized_input=(packed.packet, packed.layout.scale_offset),
+    )
+    torch.cuda.synchronize()
+    assert (
+        torch.nn.functional.cosine_similarity(
+            ref_out.float().flatten(), ixmm_bf16_out.float().flatten(), dim=0
+        ).item()
+        > 0.9999
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            ref_out.float().flatten(), ixmm_pkt_out.float().flatten(), dim=0
+        ).item()
+        > 0.9999
+    )
+
+    # CUDA Graph replay for packed INT8 decode through IxInferW4A8Backend.
+    x_buf = x.clone()
+    tw_buf = topk_w.clone()
+    ti_buf = topk_ids.clone()
+    cg_out = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cg_pkt = pack_routed_rows(x_buf, tw_buf, ti_buf)
+        cg_tw, cg_ti = unpack_routed_metadata(cg_pkt.packet, hidden, top_k)
+        cg_ws = ixinfer_backend.workspace_spec(cg_ti.numel(), torch.bfloat16).allocate(
+            device
+        )
+        ixinfer_backend.run_standard(
+            cg_pkt.packet,
+            weights,
+            cg_tw,
+            cg_ti,
+            expert_map,
+            workspace=cg_ws,
+            output=cg_out,
+            quantized_input=(cg_pkt.packet, cg_pkt.layout.scale_offset),
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cg_out, ixmm_pkt_out)
+
+    # 2. IxMMW4A8Backend NN: packed INT8 decode matches unpacked BF16 decode.
+    ixmm_sel = MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11")
+    ixmm_backend = IxMMW4A8Backend(cfg, ixmm_sel)
+    assert ixmm_backend.supports_packed_int8_decode is True
+    ixmm_weights = MoEWeights(
+        ixmm_backend.weight_spec, w13, w13_s * 18.0, w2, w2_s * 18.0
+    )
+    ws_m1 = ixmm_backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
+        device
+    )
+    m_ref = ixmm_backend.run_standard(
+        x, ixmm_weights, topk_w, topk_ids, expert_map, workspace=ws_m1
+    )
+    ws_m2 = ixmm_backend.workspace_spec(ti_u.numel(), torch.bfloat16).allocate(device)
+    m_pkt = torch.empty((m, hidden), dtype=torch.bfloat16, device=device)
+    ixmm_backend.run_standard(
+        packed.packet,
+        ixmm_weights,
+        tw_u,
+        ti_u,
+        expert_map,
+        workspace=ws_m2,
+        output=m_pkt,
+        quantized_input=(packed.packet, packed.layout.scale_offset),
+    )
+    torch.cuda.synchronize()
+    assert (
+        torch.nn.functional.cosine_similarity(
+            m_ref.float().flatten(), m_pkt.float().flatten(), dim=0
+        ).item()
+        > 0.999
+    )

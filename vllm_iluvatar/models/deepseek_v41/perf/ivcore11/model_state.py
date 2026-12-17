@@ -46,12 +46,73 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
     prefix_state = None
 
     def custom_sampler(self, sampler):
+        from .bs2 import bs2_enabled, bs2_smem_topp_enabled
+
+        if bs2_enabled() and bs2_smem_topp_enabled():
+            self._wrap_sampler_bf16_smem_top_p(sampler)
         spec = self.vllm_config.speculative_config
         if spec is None or spec.rejection_sample_method != "fly":
             return super().custom_sampler(sampler)
         from .ops.fly_sampler import FlyRejectionSampler
 
         return sampler, FlyRejectionSampler(sampler, spec, self.device)
+
+    @staticmethod
+    def _wrap_sampler_bf16_smem_top_p(sampler) -> None:
+        import functools
+
+        if getattr(sampler, "_iv11_bs2_smem_topp_wrapped", False):
+            return
+        from vllm_iluvatar.v1.sample.ops.bf16_top_p import eligible
+
+        from .bs2.sampling import try_bf16_smem_top_p
+
+        orig_apply = sampler.apply_sampling_params
+
+        @functools.wraps(orig_apply)
+        def _bs2_apply_sampling_params(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=False,
+        ):
+            if eligible(sampler, logits, idx_mapping_np, skip_top_k_top_p):
+                fast = try_bf16_smem_top_p(sampler, logits, expanded_idx_mapping)
+                if fast is not None:
+                    return fast
+            return orig_apply(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                skip_top_k_top_p=skip_top_k_top_p,
+            )
+
+        sampler.apply_sampling_params = _bs2_apply_sampling_params
+        sampler._iv11_bs2_smem_topp_wrapped = True
+
+    def on_model_loaded(self, runner) -> None:
+        from .bs2 import bs2_enabled
+
+        if not bs2_enabled():
+            return
+        from .bs2.runtime import initialize_bs2_runtime
+
+        initialize_bs2_runtime(runner)
+
+    def shutdown(self) -> None:
+        from .bs2.runtime import get_bs2_runtime
+
+        get_bs2_runtime().shutdown()
 
     def configure_prefix_reuse(self, runner):
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled

@@ -230,9 +230,73 @@ class DeepseekV41ModelState(DefaultModelState):
                     BLOCK=1024,
                 )
             assert model_specific_attn_metadata is None
-            prepared = ()
+            prepared: Any = ()
+            bs2_prepared: list[Any] = []
+            from .bs2 import bs2_enabled
+
             if (
-                self._batch_swa_slots
+                bs2_enabled()
+                and not for_capture
+                and ubatch_idx == 0
+                and cudagraph_mode == CUDAGraphMode.FULL
+                and input_batch.num_reqs == 2
+                and input_batch.num_reqs_after_padding == 2
+                and input_batch.num_tokens_after_padding == 12
+                and slot_mappings.ndim == 2
+                and slot_mappings.size(1) >= 12
+                and slot_mappings.stride(1) == 1
+            ):
+                max_q_len = (
+                    int(input_batch.max_query_len)
+                    if input_batch.max_query_len is not None
+                    else int(input_batch.num_scheduled_tokens.max().item())
+                )
+                if max_q_len == 6:
+                    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+                    from .bs2.attention import try_swa_page_spans
+
+                    qsl_cpu = torch.from_numpy(input_batch.query_start_loc_np[:3])
+                    max_seq_len = int(
+                        input_batch.seq_lens_cpu_upper_bound[:2].max().item()
+                    )
+                    slots_bs2 = (
+                        slot_mappings[:, :12]
+                        if slot_mappings.size(1) > 12
+                        else slot_mappings
+                    )
+                    cm_stub = CommonAttentionMetadata(
+                        query_start_loc=input_batch.query_start_loc[:3],
+                        query_start_loc_cpu=qsl_cpu,
+                        seq_lens=input_batch.seq_lens[:2],
+                        max_seq_len=max_seq_len,
+                        num_reqs=2,
+                        num_actual_tokens=12,
+                        max_query_len=6,
+                        block_table_tensor=block_tables[0],
+                        slot_mapping=slots_bs2[0],
+                        causal=True,
+                    )
+                    replay_probe = ReplayAttnMetadata(replay_start)
+                    n_prep = try_swa_page_spans(
+                        attn_groups,
+                        ubatch_idx,
+                        cm_stub,
+                        slots_bs2,
+                        list(block_tables),
+                        True,
+                        replay_probe,
+                    )
+                    if n_prep >= 2:
+                        for gi in range(n_prep):
+                            for ag in attn_groups[gi]:
+                                b = ag.get_metadata_builder(ubatch_idx)
+                                b._iv11_bs2_swa_spans_ready = True
+                                bs2_prepared.append(b)
+                        prepared = set(bs2_prepared)
+            if (
+                not prepared
+                and self._batch_swa_slots
                 and not for_capture
                 and ubatch_idx == 0
                 and cudagraph_mode == CUDAGraphMode.FULL
@@ -241,6 +305,21 @@ class DeepseekV41ModelState(DefaultModelState):
             ):
                 prepared = self._prepare_swa_slots(slot_mappings, attn_groups)
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start, prepared)
+            try:
+                return super().prepare_attn(
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                    model_specific_attn_metadata=model_specific_attn_metadata,
+                )
+            finally:
+                for b in bs2_prepared:
+                    b._iv11_bs2_swa_spans_ready = False
         return super().prepare_attn(
             input_batch,
             cudagraph_mode,

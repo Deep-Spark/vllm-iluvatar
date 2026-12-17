@@ -187,6 +187,19 @@ class DeepseekV41Target(IluDeepseekV41VLForCausalLM):
             torch.cuda.empty_cache()
         return embeds
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.language_model.compute_logits_local(hidden_states)
+
+    def _ilu_on_ixmm_ll_prepared(self, layers, ep_group, get_state_fn) -> None:
+        cb = getattr(self.language_model, "_ilu_on_ixmm_ll_prepared", None)
+        if callable(cb):
+            cb(layers, ep_group, get_state_fn)
+
+    def _ilu_on_weight_reload(self) -> None:
+        cb = getattr(self.language_model, "_ilu_on_weight_reload", None)
+        if callable(cb):
+            cb()
+
     @staticmethod
     def get_model_state_cls():
         return IluDeepseekV41ForCausalLM.get_model_state_cls()

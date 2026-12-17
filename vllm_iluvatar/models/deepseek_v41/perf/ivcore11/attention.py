@@ -467,7 +467,13 @@ class IluDeepseekV41Indexer(nn.Module):
         self._indexer_role_backend = resolve_indexer_role_backend(
             vllm_config, prefix, config
         )
-        if self._indexer_role_backend == "decode_indexer_501":
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import Bs2SparseAttnIndexer
+
+            indexer_cls = Bs2SparseAttnIndexer.build_cls()
+        elif self._indexer_role_backend == "decode_indexer_501":
             from .decode_indexer_501 import DecodeTargetSparseAttnIndexer501
 
             indexer_cls = DecodeTargetSparseAttnIndexer501
@@ -1400,6 +1406,52 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
         return self.wo_b(z.flatten(1))
 
+    def _bs2_wo_b_direct(self, flat: torch.Tensor) -> torch.Tensor | None:
+        from .bs2.runtime import get_bs2_runtime
+
+        wob = get_bs2_runtime().direct_wob
+        if wob is None:
+            return None
+        scheme = getattr(self.wo_b, "scheme", None)
+        if scheme is None:
+            scheme = getattr(getattr(self.wo_b, "quant_method", None), "scheme", None)
+        gemm_info = getattr(scheme, "gemm_info", None)
+        if scheme is None or gemm_info is None:
+            return None
+        pad_n = gemm_info.get_pad_n()
+        if pad_n != gemm_info.get_n():
+            return None
+        arena = wob.output_for(self.layer_id, flat, flat.dtype, pad_n)
+        if arena is None:
+            return None
+        if (
+            getattr(scheme, "is_static_input_scheme", True)
+            or not getattr(scheme, "input_symmetric", False)
+            or getattr(self.wo_b, "bias", None) is not None
+        ):
+            wob.pending_layer = None
+            return None
+        w_q, w_s, x_s_static, zp, azp = scheme._get_layer_params(self.wo_b)
+        if x_s_static is not None or zp is not None or azp is not None:
+            wob.pending_layer = None
+            return None
+        from vllm import _custom_ops as vllm_ops
+
+        x_q, x_s, _ = vllm_ops.scaled_int8_quant(
+            flat.contiguous(), None, None, symmetric=True
+        )
+        ixfshared.w8a8(
+            x_q,
+            w_q,
+            x_s,
+            w_s,
+            None,
+            format=gemm_info.format_str,
+            output=arena,
+            out_dtype=flat.dtype,
+        )
+        return arena
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1409,10 +1461,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
-        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+        qr_or_qkv, kv_score, indexer_weights = self._run_parallel_input_projections(
             hidden_states
         )
-        qr, kv = self._split_qkv_and_norm(qr_kv)
+        if isinstance(qr_or_qkv, tuple):
+            qr, kv = qr_or_qkv
+        else:
+            qr, kv = self._split_qkv_and_norm(qr_or_qkv)
         attn_out = None
         if not cache_only:
             attn_out = self._attn_out[: hidden_states.shape[0]]
@@ -1462,17 +1517,51 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     raise ValueError("Grouped WO-A reader did not apply inverse RoPE")
                 if is_dsv_grouped and _ATTN_ATTEST_DIR is not None:
                     _record_attn_hit("woa_consumed_dsv41_grouped_int8")
-                grouped = self.wo_a.quant_method.apply_quantized(
-                    self.wo_a,
-                    projection_input.values,
-                    projection_input.scales,
-                    output_dtype=hidden_states.dtype,
-                )
+                grouped = None
+                from .bs2 import bs2_enabled
+
+                if bs2_enabled() and hidden_states.dtype == torch.bfloat16:
+                    woa_qm = getattr(self.wo_a, "quant_method", None)
+                    if (
+                        getattr(woa_qm, "gemm_format", None) == "NN"
+                        and hasattr(self.wo_a, "W_int8_grouped")
+                        and hasattr(self.wo_a, "W_int8_scales")
+                        and getattr(self.wo_a, "bmm_geom", None) is not None
+                        and self.wo_a.bmm_geom.o_lora_rank == 1024
+                    ):
+                        from .bs2.attention import try_woa_tp2
+
+                        fast_woa = try_woa_tp2(
+                            projection_input.values,
+                            projection_input.scales,
+                            self.wo_a.W_int8_grouped,
+                            self.wo_a.W_int8_scales,
+                        )
+                        if fast_woa is not None:
+                            grouped = fast_woa.view(
+                                projection_input.values.shape[1],
+                                self.n_local_groups,
+                                1024,
+                            )
+                if grouped is None:
+                    grouped = self.wo_a.quant_method.apply_quantized(
+                        self.wo_a,
+                        projection_input.values,
+                        projection_input.scales,
+                        output_dtype=hidden_states.dtype,
+                    )
             else:
                 grouped = self.wo_a.quant_method.apply_with_rope(
                     self.wo_a, attn_out, positions, self.cos_sin
                 )
-            return self.wo_b(grouped.flatten(1))
+            flat = grouped.flatten(1)
+            from .bs2 import bs2_enabled
+
+            if bs2_enabled():
+                direct_out = self._bs2_wo_b_direct(flat)
+                if direct_out is not None:
+                    return direct_out
+            return self.wo_b(flat)
         return self._project_attention_output(attn_out, positions)
 
     def _project_attention_output(
@@ -1521,6 +1610,15 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if self.indexer is not None:
             # ReplicatedLinear returns (output, bias); bias is None.
             indexer_weights, _ = self.indexer.weights_proj(hidden_states)
+
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_query_project_norm
+
+            fast_qkv = try_query_project_norm(self, hidden_states)
+            if fast_qkv is not None:
+                return fast_qkv, kv_score, indexer_weights
 
         qr_kv, _ = self.fused_wqa_wkv(hidden_states)
         return qr_kv, kv_score, indexer_weights
@@ -1702,8 +1800,16 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 row_out=self.main_kv_rows if self.is_kv_sender else None,
             )
 
-        q = self._wq_b_proj(qr)
-        self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+        q = None
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_wqb_insert_bf16
+
+            q = try_wqb_insert_bf16(self, qr, kv, positions, attn_metadata)
+        if q is None:
+            q = self._wq_b_proj(qr)
+            self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q, index_weights_out = None, None
 

@@ -1521,3 +1521,182 @@ def test_triton_pack_and_unpack_cuda_graph_replay(monkeypatch):
     assert torch.equal(packed_scale, scale_buf)
     assert torch.equal(cg_w.view(torch.int32), w_buf.view(torch.int32))
     assert torch.equal(cg_ids, ids_buf)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_v41_packed_prefill_triton_matches_fallback_across_ranks(monkeypatch):
+    """DeepSeek-V4.1 Prefill/Mixed (PACKED_INT8_DECODE=0, V41_PACKED_PREFILL_DISPATCH=1)
+    hits Triton pack/unpack and matches fallback bitwise across multi-rank gather."""
+    device = torch.device("cuda")
+    monkeypatch.setattr(packed_mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", False)
+    monkeypatch.setattr(packed_mod.envs, "VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", True)
+    monkeypatch.setattr(packed_mod.envs, "VLLM_MOE_SKIP_PADDING", False)
+
+    rows_per_rank = [7, 13, 0, 5]
+    rank_in_group = 1
+    hidden, top_k = 1024, 8
+    layout = RoutedPacketLayout.from_dims(hidden, top_k)
+
+    torch.manual_seed(99101)
+    peer_packets: list[torch.Tensor] = []
+    local_hs = torch.randn(
+        (rows_per_rank[rank_in_group], hidden), dtype=torch.bfloat16, device=device
+    )
+    local_tw = torch.softmax(
+        torch.randn(
+            (rows_per_rank[rank_in_group], top_k), dtype=torch.float32, device=device
+        ),
+        dim=-1,
+    )
+    local_ti = torch.randint(
+        0, 256, (rows_per_rank[rank_in_group], top_k), dtype=torch.int32, device=device
+    )
+
+    for r, nrows in enumerate(rows_per_rank):
+        pkt = torch.zeros((nrows, layout.row_bytes), dtype=torch.int8, device=device)
+        if nrows and r != rank_in_group:
+            pkt[:, :hidden].copy_(
+                torch.randint(
+                    -127, 128, (nrows, hidden), dtype=torch.int8, device=device
+                )
+            )
+            pkt[:, layout.scale_offset : layout.ids_offset].view(torch.float32).copy_(
+                torch.rand((nrows, 1), dtype=torch.float32, device=device) + 0.1
+            )
+            pkt[:, layout.ids_offset : layout.weights_offset].view(torch.int32).copy_(
+                torch.randint(0, 256, (nrows, top_k), dtype=torch.int32, device=device)
+            )
+            pkt[:, layout.weights_offset : layout.payload_bytes].view(
+                torch.float32
+            ).copy_(
+                torch.softmax(
+                    torch.randn((nrows, top_k), dtype=torch.float32, device=device),
+                    dim=-1,
+                )
+            )
+        peer_packets.append(pkt)
+
+    _make_fake_ixfd(monkeypatch, peer_packets, rank_in_group)
+
+    q_local = torch.randint(
+        -127,
+        128,
+        (rows_per_rank[rank_in_group], hidden),
+        dtype=torch.int8,
+        device=device,
+    )
+    scale_local = torch.linspace(
+        0.25, 1.75, rows_per_rank[rank_in_group], dtype=torch.float32, device=device
+    )
+    monkeypatch.setattr(
+        packed_mod.ops,
+        "moe_expand_input_dynamic_scaled_int8",
+        lambda *args, **kwargs: (q_local, scale_local),
+    )
+
+    def run_once(*, use_triton: bool):
+        captured: dict[str, object] = {}
+        kernel_hits = {"pack": 0, "unpack": 0}
+
+        def fake_forward_modular(*, x, topk_weights, topk_ids, **kwargs):
+            gathered, scale_off, out_dtype = x
+            scales = (
+                gathered[:, scale_off : scale_off + 4].view(torch.float32).squeeze(-1)
+            )
+            acts = gathered[:, :hidden].float() * scales[:, None]
+            moe_out = (acts * topk_weights.sum(dim=-1, keepdim=True)).to(out_dtype)
+            captured["gathered"] = gathered[:, : layout.payload_bytes].clone()
+            captured["scales"] = scales.clone()
+            captured["topk_weights"] = topk_weights.clone()
+            captured["topk_ids"] = topk_ids.clone()
+            return moe_out
+
+        method = SimpleNamespace(
+            supports_packed_int8_prefill=True,
+            is_monolithic=False,
+            gemm1_info=SimpleNamespace(get_k=lambda: hidden),
+        )
+        routed_experts = SimpleNamespace(
+            quant_method=method,
+            expert_map=torch.arange(64, device=device),
+            custom_routing_function=None,
+            w13_input_scale=None,
+            top_k=top_k,
+            forward_modular=fake_forward_modular,
+        )
+        runner = SimpleNamespace(
+            routed_experts=routed_experts,
+            _ilu_elastic_ep=False,
+            moe_config=SimpleNamespace(
+                pcp_size=1,
+                is_sequence_parallel=False,
+                moe_parallel_config=SimpleNamespace(enable_eplb=False),
+            ),
+            gate=lambda x: (
+                torch.zeros((x.shape[0], 256), dtype=torch.float32, device=device),
+                None,
+            ),
+            router=SimpleNamespace(
+                select_experts=lambda **kw: (local_tw, local_ti),
+            ),
+        )
+        moe_layer = SimpleNamespace(
+            experts=runner,
+            gate=runner.gate,
+            _router_input_ids=lambda _r, _ids: None,
+        )
+        ctx = SimpleNamespace(
+            dp_metadata=SimpleNamespace(all_ranks_decode_only=False),
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        )
+        dist_group = SimpleNamespace(
+            ranks=[0, 1, 2, 3],
+            rank_in_group=rank_in_group,
+            device_communicator=SimpleNamespace(ixfd_group={"ranks": [0, 1, 2, 3]}),
+        )
+
+        orig_pack_k = packed_mod._pack_routed_rows_kernel
+        orig_unpack_k = packed_mod._unpack_routed_metadata_kernel
+
+        class _CountingKernel:
+            def __init__(self, inner, key):
+                self._inner = inner
+                self._key = key
+
+            def __getitem__(self, grid):
+                kernel_hits[self._key] += 1
+                return self._inner[grid]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                packed_mod,
+                "_pack_routed_rows_kernel",
+                _CountingKernel(orig_pack_k, "pack"),
+            )
+            patch.setattr(
+                packed_mod,
+                "_unpack_routed_metadata_kernel",
+                _CountingKernel(orig_unpack_k, "unpack"),
+            )
+            if not use_triton:
+                patch.setattr(packed_mod, "_is_i32_row_viewable", lambda _t: False)
+            out = maybe_run_packed_prefill_experts(
+                moe_layer, local_hs, None, ctx, dist_group, rows_per_rank
+            )
+        return out, captured, kernel_hits
+
+    triton_out, triton_cap, triton_hits = run_once(use_triton=True)
+    fb_out, fb_cap, fb_hits = run_once(use_triton=False)
+
+    assert triton_hits == {"pack": 1, "unpack": 1}
+    assert fb_hits == {"pack": 0, "unpack": 0}
+    assert torch.equal(triton_cap["gathered"], fb_cap["gathered"])
+    assert torch.equal(
+        triton_cap["scales"].view(torch.int32), fb_cap["scales"].view(torch.int32)
+    )
+    assert torch.equal(triton_cap["topk_ids"], fb_cap["topk_ids"])
+    assert torch.equal(
+        triton_cap["topk_weights"].view(torch.int32),
+        fb_cap["topk_weights"].view(torch.int32),
+    )
+    assert torch.equal(triton_out, fb_out)

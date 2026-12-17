@@ -694,3 +694,87 @@ def test_kpool_tail_update_draft_decode_metadata():
             raw_slot_mapping, block_table, qsl, positions, 2, b_cap, block_size
         )
         assert torch.equal(slot_mapping, expected_replay)
+
+
+def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(monkeypatch):
+    """Base builder stays False for non-GLM5Next models; GLM5Next subclass opts in."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from vllm_iluvatar.models.glm5next.attention import (
+        IluGlm5NextIndexerBackend,
+        IluGlm5NextIndexerMetadataBuilder,
+    )
+    from vllm_iluvatar.models.glm5next.hisparse import (
+        IluHiSparsePooledIndexerBackend,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as idx_mod
+
+    assert (
+        IluGlm5NextIndexerBackend.get_builder_cls() is IluGlm5NextIndexerMetadataBuilder
+    )
+    assert (
+        IluHiSparsePooledIndexerBackend.get_builder_cls()
+        is IluGlm5NextIndexerMetadataBuilder
+    )
+
+    monkeypatch.setattr(idx_mod, "has_deep_gemm", lambda: False)
+    monkeypatch.setattr(idx_mod, "num_compute_units", lambda _dev: 32)
+    monkeypatch.setattr(idx_mod, "get_max_decode_context_len", lambda _cfg, _r: 1024)
+    monkeypatch.setattr(
+        idx_mod.AttentionMetadataBuilder,
+        "__init__",
+        lambda self, spec, layer_names, vllm_config, device: (
+            setattr(self, "kv_cache_spec", spec),
+            setattr(self, "layer_names", layer_names),
+            setattr(self, "vllm_config", vllm_config),
+            setattr(self, "device", device),
+            setattr(self, "dcp_world_size", 1),
+            setattr(self, "dcp_rank", 0),
+            setattr(self, "pcp_world_size", 1),
+            setattr(self, "pcp_rank", 0),
+            setattr(self, "cp_kv_cache_interleave_size", 1),
+        )[-1]
+        and None,
+    )
+
+    spec = SimpleNamespace(
+        block_size=64,
+        tokens_per_state=4,
+        num_states=16,
+    )
+    monkeypatch.setattr(
+        idx_mod,
+        "isinstance",
+        lambda obj, cls: (
+            True if (obj is spec and cls is MLAAttentionSpec) else isinstance(obj, cls)
+        ),
+        raising=False,
+    )
+
+    def make_vllm_cfg(model_type: str):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                max_model_len=1024,
+                hf_config=SimpleNamespace(model_type=model_type),
+                hf_text_config=SimpleNamespace(model_type=model_type),
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=8),
+            speculative_config=SimpleNamespace(num_speculative_tokens=3),
+            cache_config=SimpleNamespace(block_size=64),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                cp_kv_cache_interleave_size=1,
+            ),
+        )
+
+    non_target = IluDeepseekV32IndexerMetadataBuilder(
+        spec, ["layer0"], make_vllm_cfg("deepseek_v32"), torch.device(DEVICE)
+    )
+    assert non_target._fused_glm5next_decode_metadata is False
+    assert non_target.supports_draft_decode_metadata_update is False
+
+    glm5next_builder = IluGlm5NextIndexerMetadataBuilder(
+        spec, ["layer0"], make_vllm_cfg("glm5_next"), torch.device(DEVICE)
+    )
+    assert glm5next_builder.supports_draft_decode_metadata_update is True

@@ -726,6 +726,9 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     dcp_world_size: int = 1
     dcp_rank: int = 0
     cp_kv_cache_interleave_size: int = 1
+    # Non-fused in-place draft decode metadata update requires explicit opt-in
+    # from a model-specific builder subclass so other models keep _multi_step_decode().
+    _allow_non_fused_draft_decode_metadata_update: bool = False
     # TODO (matt): integrate kernel with next_n = 4 support
 
     @classmethod
@@ -822,7 +825,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and (
                 (self._fused_glm5next_decode_metadata and self.compress_ratio == 1)
                 or (
-                    not self._fused_glm5next_decode_metadata
+                    self._allow_non_fused_draft_decode_metadata_update
+                    and not self._fused_glm5next_decode_metadata
                     and not (current_platform.is_cuda() and has_deep_gemm())
                 )
             )

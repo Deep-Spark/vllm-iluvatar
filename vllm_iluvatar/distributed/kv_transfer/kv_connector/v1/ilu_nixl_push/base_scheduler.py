@@ -41,6 +41,7 @@ from .metadata import (
     HeartbeatInfo,
     IluNixlPushConnectorMetadata,
 )
+from .recovery import REG_RELAY, forward_registration
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -444,6 +445,16 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     logger.warning(
                         "Push handshake listener failed to decode ZMQ payload",
                         exc_info=True,
+                    )
+                    continue
+
+                if (
+                    isinstance(decoded, (list, tuple))
+                    and decoded
+                    and decoded[0] == REG_RELAY
+                ):
+                    forward_registration(
+                        sock, identity, decoded, self.engine_id, worker_identities
                     )
                     continue
 

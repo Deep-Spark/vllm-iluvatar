@@ -200,6 +200,13 @@ class RegistrationMixin:
             ),
             main_kv_format=main_kv_fmt,
             indexer_kv_layout=idx_kv_layout,
+            supports_registration_ack=bool(
+                getattr(getattr(self, "_recovery", None), "limit", 0)
+            ),
+            registration_writer=not (
+                getattr(self, "_empty_producer_rank", False)
+                and self._is_predictable_empty_producer()
+            ),
             supports_remote_block_starts=True,
             group_is_ssm=group_is_ssm,
         )

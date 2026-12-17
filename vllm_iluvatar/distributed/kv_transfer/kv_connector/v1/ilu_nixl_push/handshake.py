@@ -206,9 +206,14 @@ class HandshakeMixin:
         req_id: str,
         reg_data: dict[str, Any],
     ) -> None:
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None and not recovery.registration_current(reg_data):
+            return
         remote_tp_size = int(reg_data["remote_tp_size"])
         remote_dcp_size = int(reg_data.get("remote_dcp_size", 1))
-        if not self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size):
+        if not self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size) and (
+            recovery is None or recovery._allocation_epoch(reg_data) is None
+        ):
             self._push_obs_stats().skipped_redundant_push_regs += 1
             return
 
@@ -251,6 +256,8 @@ class HandshakeMixin:
             rd: dict[str, Any] = reg_data,
             skip_fail_recv: bool = is_cancel_or_release,
         ):
+            if recovery is not None and not recovery.registration_current(rd):
+                return
             try:
                 f.result()
             except Exception as e:
@@ -320,6 +327,22 @@ class HandshakeMixin:
                     cur.state = RemoteSessionState.CLOSED
         return True
 
+    def _retry_invalidated_registration(self, req_id, reg_data) -> bool:
+        """Re-handshake once, only before any address has been published."""
+        if not self._evict_invalidated_remote_engine(
+            reg_data["remote_engine_id"], exclude_req_id=req_id
+        ):
+            return False
+        with self._handshake_lock:
+            retried = self._push_reg_retried_reqs
+            if req_id in retried:
+                return False
+            if len(retried) >= 4096:
+                retried.clear()
+            retried.add(req_id)
+        self._send_registration_to_p(req_id, reg_data)
+        return True
+
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
         remote_tp_size = int(reg_data["remote_tp_size"])
@@ -327,7 +350,6 @@ class HandshakeMixin:
         is_cancel_or_release = bool(
             reg_data.get("cancel_active_recv") or reg_data.get("notify_release_only")
         )
-        notif_msg = PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg_data)
         with self._handshake_lock:
             retried_reqs = getattr(self, "_push_reg_retried_reqs", None)
             if not isinstance(retried_reqs, set):
@@ -346,6 +368,21 @@ class HandshakeMixin:
             if not is_cancel_or_release:
                 self._failed_recv_reqs.put(req_id)
             return
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            remote_dcp_size = int(reg_data.get("remote_dcp_size", 1))
+            leader = self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size)
+            send_ranks = {
+                key
+                for key in agents
+                if leader
+                and self._is_pp_leader_for_remote_stage(
+                    key // max(remote_tp_size, 1), remote_pp_split
+                )
+            }
+            if recovery.start(reg_data, agents, send_ranks):
+                return
+        notif_msg = PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg_data)
         sent_any = False
         for remote_key, agent_name in agents.items():
             remote_pp_rank = remote_key // max(remote_tp_size, 1)
@@ -373,19 +410,7 @@ class HandshakeMixin:
                             req_id,
                             e,
                         )
-                        evicted_now = self._evict_invalidated_remote_engine(
-                            engine_id, exclude_req_id=req_id
-                        )
-                        should_retry = False
-                        if evicted_now:
-                            with self._handshake_lock:
-                                if req_id not in retried_reqs:
-                                    if len(retried_reqs) >= 4096:
-                                        retried_reqs.clear()
-                                    retried_reqs.add(req_id)
-                                    should_retry = True
-                        if should_retry:
-                            self._send_registration_to_p(req_id, reg_data)
+                        if self._retry_invalidated_registration(req_id, reg_data):
                             return
                     else:
                         logger.warning(
@@ -744,6 +769,30 @@ class HandshakeMixin:
             raise
 
         with self._handshake_lock:
+            recovery = getattr(self, "_recovery", None)
+            if recovery is not None:
+                capabilities = recovery.peers.setdefault(engine_id, {})
+                writers = recovery.peer_writers.setdefault(engine_id, set())
+                for key, _, _, meta in fetched_ranks:
+                    writer = getattr(meta, "registration_writer", True)
+                    if getattr(meta, "supports_registration_ack", False):
+                        capabilities[key] = writer
+                    else:
+                        capabilities.pop(key, None)
+                    if writer and not (
+                        getattr(meta, "swa_bounded_replay", False)
+                        and not meta.block_lens
+                    ):
+                        writers.add(key)
+                    else:
+                        writers.discard(key)
+                logger.info(
+                    "PUSH_REG peer=%s generation=%d ranks=%s capability=%s",
+                    engine_id,
+                    generation,
+                    sorted(remote_rank_to_agent_name),
+                    recovery.peers[engine_id],
+                )
             self._remote_agents[engine_id] = {**existing, **remote_rank_to_agent_name}
             self._engine_last_active[engine_id] = time.perf_counter()
             self._track_remote_engine_replacement(

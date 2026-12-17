@@ -1114,6 +1114,7 @@ def test_native_nixl_vram_v41_push_write_end_to_end(monkeypatch):
         # -> D asks for 2 middle blocks starting at index 1 into D blocks [3,1] & [0,4].
         reg_data = {
             "request_id": "d-e2e-1",
+            "producer_request_id": "p-e2e-1",
             "decode_engine_id": d_worker.engine_id,
             "decode_host": "127.0.0.1",
             "decode_port": 0,
@@ -1600,6 +1601,7 @@ def test_native_nixl_vram_glm5_flash_push_write_end_to_end(monkeypatch):
 
         reg_data = {
             "request_id": "glm-d-req-1",
+            "producer_request_id": "glm-p-req-1",
             "decode_engine_id": d_engine_id,
             "decode_host": "127.0.0.1",
             "decode_port": 0,
@@ -2169,7 +2171,7 @@ def _lease_report_worker():
     w._lease_hard_deadlines = {}
     w._lease_capped_reqs = set()
     w._lease_err_notified_reqs = set()
-    w._lease_err_inbox = queue.Queue()
+    w._source_retire_inbox = queue.Queue()
     w._req_peer_targets = {}
     w._lease_extension = 20
     w._obs_stats = None
@@ -2482,10 +2484,7 @@ def test_heartbeat_absolute_lease_duration_cap_clamps_and_notifies_err(monkeypat
     assert "req-pin" not in w._reqs_to_send
     assert "req-pin" not in w._lease_hard_deadlines
 
-    # Main thread queued :ERR on _lease_err_inbox for Single-Owner writer thread.
-    err_rid = w._lease_err_inbox.get_nowait()
-    assert err_rid == "req-pin"
-    w._emit_lease_expired_err_on_writer(err_rid)
+    # With no background writer the synchronous owner finishes the lease.
     assert sent_err_notifs == [("req-pin", "D-1", 0)]
 
 
@@ -2503,18 +2502,17 @@ def test_lease_expiry_defers_block_reclaim_while_proc_write_inflight(monkeypatch
     w._lease_hard_deadlines["req-proc"] = 160.0
     w._sending_transfers["req-proc"] = [777]
 
-    # Hard deadline reached while WRITE is still in PROC: emits :ERR once, keeps blocks pinned.
+    # Hard deadline reached while WRITE is still in PROC: keeps blocks pinned.
     clock[0] = 165.0
     res1 = w.get_transfer_results()
     assert "req-proc" not in res1.finished_sending
     assert "req-proc" in w._reqs_to_send
-    assert w._lease_err_inbox.get_nowait() == "req-proc"
-    assert w._lease_err_inbox.empty()
+    assert w._source_draining == {"req-proc": True}
 
-    # Second step while still PROC does not spam duplicate :ERR.
+    # A second poll while still PROC keeps the original drain.
     res2 = w.get_transfer_results()
     assert "req-proc" not in res2.finished_sending
-    assert w._lease_err_inbox.empty()
+    assert w._source_draining == {"req-proc": True}
 
     # Once PROC handle exits, lease reclamation frees blocks immediately.
     w._sending_transfers.pop("req-proc")

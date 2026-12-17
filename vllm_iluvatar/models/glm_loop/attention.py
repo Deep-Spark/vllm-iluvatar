@@ -1125,6 +1125,7 @@ def _pad_rows_dim0(
 
 class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
     supports_dcp = True
+    _fp8_kv_scale_calibration_enabled: bool = True
 
     def __init__(self, vllm_config, config, prefix, topk_indices):
         super().__init__()
@@ -1151,8 +1152,15 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         self.use_fp8_kv = cache_dtype in ("fp8", "fp8_e4m3", "fp8_glm_dsa")
         init_scale = 1.0
         self._fp8_kv_scale_frozen = False
+        self._fp8_kv_scale_calibration_enabled = True
+        self._fp8_kv_scale_source = ""
         if self.use_fp8_kv:
-            resolved, source = _resolve_glm_dsa_fp8_kv_scale(prefix)
+            # Never fall back '.mtp_block.' to a plain virtual layer key on looped
+            # models where virtual layer indices overlap MTP physical indices.
+            resolved, source = _resolve_glm_dsa_fp8_kv_scale(
+                prefix, allow_mtp_fallback=False
+            )
+            self._fp8_kv_scale_source = source
             if resolved is not None:
                 init_scale = resolved
                 self._fp8_kv_scale_frozen = True
@@ -1209,7 +1217,11 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         slot_mapping: torch.Tensor | None = None,
         dcp_world_size: int = 1,
     ) -> None:
-        if self._fp8_kv_scale_frozen or kv_c.numel() == 0:
+        if (
+            not self._fp8_kv_scale_calibration_enabled
+            or self._fp8_kv_scale_frozen
+            or kv_c.numel() == 0
+        ):
             return
         if kv_c.is_cuda and torch.cuda.is_current_stream_capturing():
             return

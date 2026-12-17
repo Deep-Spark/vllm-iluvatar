@@ -939,6 +939,7 @@ class IluWorker(Worker):
         return monitor
 
     def compile_or_warm_up_model(self):
+        from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
         from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
 
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
@@ -950,7 +951,7 @@ class IluWorker(Worker):
             for model in (self.model_runner.model, draft_model)
             if model is not None
             for layer in model.modules()
-            if isinstance(layer, IluGlmMoeDsaSparseMLA)
+            if isinstance(layer, (IluGlmMoeDsaSparseMLA, GlmLoopSparseMLA))
         }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)

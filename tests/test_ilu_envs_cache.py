@@ -158,17 +158,31 @@ def test_packed_int8_decode_is_canonical_only(ilu_envs, monkeypatch):
     assert getattr(community_envs, canonical) is True
 
 
-@pytest.mark.parametrize(
-    "architecture,expected",
-    [("ivcore30", True), ("ivcore11", False)],
-)
-def test_glm5next_sequence_parallel_arch_default(
-    ilu_envs, monkeypatch, architecture, expected
+@pytest.mark.parametrize("architecture", ["ivcore30", "ivcore11"])
+def test_glm5next_sequence_parallel_default_true_with_override(
+    ilu_envs, monkeypatch, architecture
 ):
     from vllm_iluvatar.ilu_util import arch
 
     monkeypatch.delenv("VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", raising=False)
     monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
     ilu_envs.apply()
-    assert community_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is expected
-    assert ilu_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is expected
+    assert community_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is True
+    assert ilu_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is True
+    monkeypatch.setenv("VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", "0")
+    assert community_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is False
+    assert ilu_envs.VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL is False
+
+
+def test_glm5next_triton_fg_proj_is_canonical_only(ilu_envs, monkeypatch):
+    canonical = "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ"
+    legacy = "VLLM_GLM5NEXT_TRITON_FG_PROJ"
+    monkeypatch.delenv(canonical, raising=False)
+    monkeypatch.delenv(legacy, raising=False)
+    ilu_envs.apply()
+    assert legacy not in community_envs.environment_variables
+    assert getattr(community_envs, canonical) is True
+    assert getattr(ilu_envs, canonical) is True
+    monkeypatch.setenv(canonical, "0")
+    assert getattr(community_envs, canonical) is False
+    assert getattr(ilu_envs, canonical) is False

@@ -36,6 +36,7 @@ from vllm.models.glm5next.common.kda import (
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.ilu_util.streams import get_prefill_aux_stream
 from vllm_iluvatar.model_executor.layers.mamba.ops.ilu_causal_conv1d import (
@@ -187,10 +188,34 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
             ].copy_(module.weight.reshape(self.local_projection_size, 4))
         self._recoverssm_weights_ready = True
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
-        """Prepare paired dense weights after the per-linear loading hooks."""
-        if getattr(self, "use_recoverssm", False):
-            self._prepare_recoverssm_parameters()
+    def _can_use_triton_fg_b_proj(self) -> bool:
+        """Static eligibility check for the ivcore11 fused Triton f_b/g_b kernel."""
+        if (
+            not is_ivcore11()
+            or self._fg_b_weight is not None
+            or self.head_dim not in (64, 128)
+        ):
+            return False
+        f, g = self.f_b_proj, self.g_b_proj
+        return (
+            f.bias is None
+            and g.bias is None
+            and not getattr(f, "gather_output", False)
+            and not getattr(g, "gather_output", False)
+            and isinstance(getattr(f, "quant_method", None), UnquantizedLinearMethod)
+            and isinstance(getattr(g, "quant_method", None), UnquantizedLinearMethod)
+            and f.weight.is_cuda
+            and g.weight.is_cuda
+            and f.weight.dtype == torch.bfloat16
+            and g.weight.dtype == torch.bfloat16
+            and f.weight.shape
+            == g.weight.shape
+            == (self.local_projection_size, self.head_dim)
+            and f.weight.stride(-1) == 1
+            and g.weight.stride(-1) == 1
+        )
+
+    def _prepare_paired_fg_b_weight(self, act_dtype: torch.dtype) -> None:
         previous = self._fg_b_weight
         self._fg_b_weight = None
         if ix_registry.resolve("bmm") != "ixmm":
@@ -233,6 +258,13 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
         g.weight.data = paired[1]
         self._fg_b_weight = paired
         logger.info_once("GLM5Next KDA paired gate projections enabled")
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        """Prepare paired dense weights after the per-linear loading hooks."""
+        if getattr(self, "use_recoverssm", False):
+            self._prepare_recoverssm_parameters()
+        self._prepare_paired_fg_b_weight(act_dtype)
+        self._triton_fg_b_proj_ready = self._can_use_triton_fg_b_proj()
 
     def get_state_dtype(
         self,
@@ -395,11 +427,7 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
         self.kda_safe_gate = True
         self.kda_lower_bound = config.linear_lower_bound
         self._conv_state_dim_first = is_conv_state_dim_first()
-        # Cache enforce_eager at init rather than calling get_current_vllm_config()
-        # per forward (thread-local config is not guaranteed during graph capture).
-        self._triton_fg_decode_enabled = is_ivcore11() and not getattr(
-            getattr(vllm_config, "model_config", None), "enforce_eager", False
-        )
+        self._triton_fg_b_proj_ready = False
 
         self.use_recoverssm = self.cache_config.use_kda_recoverssm
         self._recoverssm_resources_ref = None
@@ -481,35 +509,14 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
             gates = ixfops.bmm(paired_input, self._fg_b_weight, format="TN")
             g1, g2 = gates[0].view(shape), gates[1].view(shape)
         elif (
-            fg.ndim == 2
+            getattr(self, "_triton_fg_b_proj_ready", False)
+            and ilu_envs.VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ
+            and fg.ndim == 2
             and 0 < fg.shape[0] <= 32
             and fg.dtype == torch.bfloat16
             and fg.is_cuda
             and fg.stride(-1) == 1
-            and self.head_dim in (64, 128)
             and fg.shape[1] == 2 * self.head_dim
-            and self.f_b_proj.bias is None
-            and self.g_b_proj.bias is None
-            and not getattr(self.f_b_proj, "gather_output", False)
-            and not getattr(self.g_b_proj, "gather_output", False)
-            and isinstance(
-                getattr(self.f_b_proj, "quant_method", None),
-                UnquantizedLinearMethod,
-            )
-            and isinstance(
-                getattr(self.g_b_proj, "quant_method", None),
-                UnquantizedLinearMethod,
-            )
-            and self.f_b_proj.weight.is_cuda
-            and self.g_b_proj.weight.is_cuda
-            and self.f_b_proj.weight.dtype == torch.bfloat16
-            and self.g_b_proj.weight.dtype == torch.bfloat16
-            and self.f_b_proj.weight.shape
-            == self.g_b_proj.weight.shape
-            == (self.local_projection_size, self.head_dim)
-            and self.f_b_proj.weight.stride(-1) == 1
-            and self.g_b_proj.weight.stride(-1) == 1
-            and getattr(self, "_triton_fg_decode_enabled", False)
         ):
             g1_2d, g2_2d = _fused_fg_b_proj(
                 fg, self.f_b_proj.weight, self.g_b_proj.weight

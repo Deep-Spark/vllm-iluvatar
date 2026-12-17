@@ -27,7 +27,6 @@ def _config(**changes):
 
 
 def test_target_sp_preserves_draft_layout(monkeypatch):
-    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(
         model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "allgather_reducescatter"
     )
@@ -58,19 +57,16 @@ def test_target_sp_respects_env_switch(monkeypatch):
         {"enable_elastic_ep": True},
     ],
 )
-def test_target_sp_preserves_unsupported_layout(monkeypatch, change):
-    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
+def test_target_sp_preserves_unsupported_layout(change):
     assert not model._target_sequence_parallel(_config(**change))
 
 
-def test_target_sp_preserves_models_without_mhc(monkeypatch):
-    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
+def test_target_sp_preserves_models_without_mhc():
     config = _config()
     config.model_config.hf_config.mhc = False
     assert not model._target_sequence_parallel(config)
 
 
 def test_target_sp_preserves_decode_deepep(monkeypatch):
-    monkeypatch.setattr(model.envs, "VLLM_ILU_GLM5NEXT_SEQUENCE_PARALLEL", True)
     monkeypatch.setattr(model.envs, "VLLM_ILU_DECODE_EP_BACKEND", "deepep_low_latency")
     assert not model._target_sequence_parallel(_config())

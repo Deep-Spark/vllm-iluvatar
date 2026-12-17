@@ -28,6 +28,7 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.utils.func_utils import supports_kw
 
 from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.engram_common import (
@@ -311,10 +312,13 @@ class EngramEmbedding(nn.Module):
         hashes = self._hash[: indices.shape[0]]
         hashes.copy_(indices)
         rows = self._lookup_rows[: indices.shape[0]]
-        self._lookup(hashes, rows)
+        self._lookup(hashes, rows, uva_prefetch=True)
         return rows
 
-    def _lookup(self, hashes, rows):
+    def _lookup(self, hashes, rows, *, uva_prefetch=False):
+        kwargs = {}
+        if uva_prefetch and supports_kw(ixfops.engram_lookup_out, "uva_prefetch"):
+            kwargs["uva_prefetch"] = True
         ixfops.engram_lookup_out(
             hashes,
             self._dev_weight,
@@ -324,6 +328,7 @@ class EngramEmbedding(nn.Module):
             self.end_idx,
             self.head_start,
             self.local_cols,
+            **kwargs,
         )
 
     def gather_tp_rows(self, rows):
@@ -586,14 +591,26 @@ class IluEngram(nn.Module):
         torch.cuda.current_stream().wait_event(self._prefetch_done)
 
     def apply(
-        self, hidden_states: torch.Tensor, rows: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # The table lookup already hands back BF16 rows, so an unquantized wkv
         # needs no quantization step at all -- one plain GEMM and nothing FP8
         # anywhere on the path. See ``load_from_checkpoint`` for which record
         # is in play.
+        x = rows.flatten(-2)
+        quant_args = {}
+        if token_mask is not None:
+            mask = token_mask.reshape(-1)
+            if self.wkv_scale is not None and supports_kw(
+                ixfshared.fp8_per_token_dynamic_scaled, "row_mask"
+            ):
+                quant_args["row_mask"] = mask
+            else:
+                x = x.masked_fill(~mask[:, None], 0)
         if self.wkv_scale is None:
-            x = rows.flatten(-2)
             if (
                 envs.VLLM_ILU_ENGRAM_LINEAR
                 and 0 < x.shape[0] <= 32
@@ -605,7 +622,7 @@ class IluEngram(nn.Module):
                 kv = torch.matmul(x, self.wkv_weight.t())
             return self._gate(hidden_states, kv)
 
-        x, x_scale = ixfshared.fp8_per_token_dynamic_scaled(rows.flatten(-2))
+        x, x_scale = ixfshared.fp8_per_token_dynamic_scaled(x, **quant_args)
         kv = self._kv[: x.shape[0]]
         ixfshared.fp8_per_channel_mm(
             x, self.wkv_weight, x_scale, self.wkv_scale, kv, None, backend="ixmm"
@@ -623,9 +640,7 @@ class IluEngram(nn.Module):
             self._finish_prefetch()
             rows = self.embed.gather_tp_rows(rows)
         self._rows = None
-        if token_mask is not None:
-            rows = rows.masked_fill(~token_mask.view(-1, 1, 1), 0)
-        return self.apply(hidden_states, rows)
+        return self.apply(hidden_states, rows, token_mask)
 
     def _gate(
         self, hidden_states: torch.Tensor, kv: torch.Tensor

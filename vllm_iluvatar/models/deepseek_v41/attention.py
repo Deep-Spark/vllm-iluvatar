@@ -2884,11 +2884,16 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         else:
             sparse_op = ixfops.fmhadsa if use_fmhadsa else ixfops.sparse_mla_fp8_pt
             kwargs = {"backend": "ixformer_native"}
+        # FMHADSA reads the row stride. The alternate readers require tiled indices.
+        if use_fmhadsa:
+            window = swa_indices.flatten(1)
+        else:
+            window = self._tile_window(swa_indices)
         sparse_op(
             q_fp8,
             q_scale,
             self.swa_cache_layer.kv_cache,
-            self._tile_window(swa_indices),
+            window,
             output,
             self.scale,
             self.kv_scale,

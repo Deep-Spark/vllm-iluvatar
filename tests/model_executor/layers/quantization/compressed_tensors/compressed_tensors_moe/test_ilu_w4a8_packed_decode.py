@@ -437,11 +437,97 @@ def test_loading_selects_available_ixmm_for_supported_layout(
     assert not hasattr(layer, "_ixmm_w2_scale")
 
 
-def test_ixmm_rejects_nn_v2(monkeypatch):
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [(1, True), (2, True), (3, False)],
+)
+def test_ixmm_supports_nn_v1_and_v2_only(monkeypatch, version, expected):
+    monkeypatch.setattr(mod, "is_ivcore11", lambda: True)
+    monkeypatch.setattr("ixformer.inference.ixmm_backend.ixmm_available", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
     method, layer = make_method(), make_layer()
     method.gemm_format = "NN"
-    assert method.version == 2
-    assert not method._supports_ixmm_decode(layer)
+    method.version = version
+    method.gemm1_info = W4A8GroupGemmInfo("NN", 4096, 4096)
+    method.gemm2_info = W4A8GroupGemmInfo("NN", 2048, 4096)
+    assert method._supports_ixmm_decode(layer) is expected
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("packed_hidden_size", [None, 4096])
+def test_apply_ep_packed_ixmm_alpha_and_packed_hidden_size(
+    monkeypatch, version, packed_hidden_size
+):
+    method, layer = make_method(), make_layer()
+    method.gemm_format = "NN"
+    method.version = version
+    method.gemm1_info = W4A8GroupGemmInfo("NN", 4096, 4096)
+    method.gemm2_info = W4A8GroupGemmInfo("NN", 2048, 4096)
+    layer.w13_weight = torch.empty((18, 1, 1), dtype=torch.int8)
+    layer.w2_weight = torch.empty((18, 1, 1), dtype=torch.int8)
+    layer.w13_weight_scale = torch.ones((18, 1, 4096), dtype=torch.float32)
+    layer.w2_weight_scale = torch.ones((18, 1, 4096), dtype=torch.float32)
+
+    rows = 4
+    full = rows * layer.top_k
+    x = (
+        torch.zeros((rows, 4176), dtype=torch.int8)
+        if packed_hidden_size is not None
+        else torch.zeros((rows, 4096), dtype=torch.bfloat16)
+    )
+    topk_weights = torch.ones((rows, layer.top_k), dtype=torch.float32)
+    topk_ids = torch.zeros((rows, layer.top_k), dtype=torch.int32)
+
+    src = torch.arange(full, dtype=torch.int32)
+    weights = torch.ones(full, dtype=torch.float32)
+    offsets = torch.arange(rows + 1, dtype=torch.int32)
+    total = torch.tensor([full], dtype=torch.int32)
+    ops = Mock()
+    ops.moe_compute_token_index_ep_packed_for_decode.return_value = (
+        src,
+        None,
+        weights,
+        offsets,
+        None,
+        total,
+    )
+    act_q = torch.zeros((full, 4096), dtype=torch.int8)
+    act_s = torch.ones((full,), dtype=torch.float32)
+    w2_q = torch.zeros((full, 2048), dtype=torch.int8)
+    w2_s = torch.ones((full,), dtype=torch.float32)
+    ops.activation_dynamic_scaled_int8.return_value = (w2_q, w2_s)
+    expected_out = torch.full((rows, 4096), 1.5, dtype=torch.bfloat16)
+    ops.moe_output_reduce_sum_ep.return_value = expected_out
+    monkeypatch.setattr(mod, "ixfops", ops)
+
+    expand_packed = Mock(return_value=(act_q, act_s))
+    monkeypatch.setattr(mod, "expand_packed_routed_rows", expand_packed)
+    method._expand_and_quant = Mock(return_value=(act_q, act_s))
+
+    result = method._apply_ep_packed_ixmm(
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        None,
+        packed_hidden_size=packed_hidden_size,
+        out_dtype=torch.bfloat16 if packed_hidden_size is not None else None,
+    )
+
+    assert result is expected_out
+    if packed_hidden_size is not None:
+        expand_packed.assert_called_once_with(x, packed_hidden_size, src, full, 8)
+        method._expand_and_quant.assert_not_called()
+    else:
+        expand_packed.assert_not_called()
+        method._expand_and_quant.assert_called_once()
+
+    assert ops.moe_w4a8_group_gemm_ixmm.call_count == 2
+    expected_alpha = 18.0 if version == 2 else 1.0
+    for call in ops.moe_w4a8_group_gemm_ixmm.call_args_list:
+        assert call.kwargs["alpha"] == expected_alpha
+        assert call.kwargs["backend"] == "ixmm"
+        assert call.kwargs["output"].dtype == torch.bfloat16
 
 
 def test_ixmm_route_preserves_cq_mainline(monkeypatch):

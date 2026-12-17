@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CQ vocabulary-parallel greedy selection using the existing split sampler.
+"""MR/CQ vocabulary-parallel greedy selection using the existing split sampler.
 
 Registered through the standard LogitsProcessor OOT extension point. The
 projection, padding and TP reduction follow vLLM v0.31 (341bf7d4d1); only the

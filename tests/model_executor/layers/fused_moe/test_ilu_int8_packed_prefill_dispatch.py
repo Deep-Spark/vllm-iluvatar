@@ -1410,3 +1410,114 @@ def test_is_i32_row_viewable_rejects_non_4_divisible_width():
     # Width divisible by 4 with 4-byte-aligned stride remains viewable.
     aligned_slice = backing[:, :48]
     assert packed_mod._is_i32_row_viewable(aligned_slice) is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("non_contiguous", [False, True])
+@pytest.mark.parametrize("scale_2d", [False, True])
+def test_triton_pack_and_unpack_matches_fallback(monkeypatch, non_contiguous, scale_2d):
+    """Triton pack/unpack must match fallback bitwise, including strided inputs."""
+    device = torch.device("cuda")
+    rows, hidden, top_k = 19, 1024, 8
+    torch.manual_seed(17)
+    q_ref = torch.randint(-127, 128, (rows, hidden), dtype=torch.int8, device=device)
+    scale_base = torch.linspace(
+        -1.75, 2.25, rows * 2, dtype=torch.float32, device=device
+    )
+    scale_base[0] = -0.0
+    if non_contiguous:
+        scale_ref = scale_base[::2]
+        if scale_2d:
+            scale_ref = scale_ref.unsqueeze(1)
+        assert not scale_ref.is_contiguous()
+    else:
+        scale_ref = scale_base[:rows].contiguous()
+        if scale_2d:
+            scale_ref = scale_ref.unsqueeze(1)
+
+    w_base = torch.randn((rows, top_k * 2), dtype=torch.float32, device=device)
+    w_base[0, 0] = -0.0
+    ids_base = torch.randint(
+        0, 288, (rows, top_k * 2), dtype=torch.int32, device=device
+    )
+    if non_contiguous:
+        topk_weights = w_base[:, ::2]
+        topk_ids = ids_base[:, ::2]
+        assert topk_weights.stride(-1) == 2
+        assert topk_ids.stride(-1) == 2
+    else:
+        topk_weights = w_base[:, :top_k].contiguous()
+        topk_ids = ids_base[:, :top_k].contiguous()
+
+    hidden_states = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    monkeypatch.setattr(
+        packed_mod.ops,
+        "moe_expand_input_dynamic_scaled_int8",
+        lambda *args, **kwargs: (q_ref, scale_ref),
+    )
+
+    triton_packed = pack_routed_rows(hidden_states, topk_weights, topk_ids)
+    triton_w, triton_ids = unpack_routed_metadata(triton_packed.packet, hidden, top_k)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed_mod, "_is_i32_row_viewable", lambda t: False)
+        fb_packed = pack_routed_rows(hidden_states, topk_weights, topk_ids)
+        fb_w, fb_ids = unpack_routed_metadata(fb_packed.packet, hidden, top_k)
+
+    payload = triton_packed.layout.payload_bytes
+    assert torch.equal(triton_packed.packet[:, :payload], fb_packed.packet[:, :payload])
+    assert torch.equal(triton_w.view(torch.int32), fb_w.view(torch.int32))
+    assert torch.equal(
+        triton_w.view(torch.int32), topk_weights.contiguous().view(torch.int32)
+    )
+    assert torch.equal(triton_ids, fb_ids)
+    assert torch.equal(triton_ids, topk_ids.contiguous())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_triton_pack_and_unpack_cuda_graph_replay(monkeypatch):
+    """Triton pack_routed_rows + unpack_routed_metadata must replay cleanly in CUDA graph."""
+    device = torch.device("cuda")
+    rows, hidden, top_k = 24, 512, 8
+    q_buf = torch.randint(-120, 120, (rows, hidden), dtype=torch.int8, device=device)
+    scale_buf = torch.rand((rows,), dtype=torch.float32, device=device) + 0.1
+    hs_buf = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    w_buf = torch.rand((rows, top_k), dtype=torch.float32, device=device)
+    ids_buf = torch.randint(0, 288, (rows, top_k), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(
+        packed_mod.ops,
+        "moe_expand_input_dynamic_scaled_int8",
+        lambda *args, **kwargs: (q_buf, scale_buf),
+    )
+
+    # Warmup outside capture so Triton kernels & _IDENTITY_CACHE are ready.
+    warm = pack_routed_rows(hs_buf, w_buf, ids_buf)
+    unpack_routed_metadata(warm.packet, hidden, top_k)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = pack_routed_rows(hs_buf, w_buf, ids_buf)
+        cg_w, cg_ids = unpack_routed_metadata(captured.packet, hidden, top_k)
+
+    # Mutate all inputs and replay.
+    q_buf.copy_(
+        torch.randint(-120, 120, (rows, hidden), dtype=torch.int8, device=device)
+    )
+    scale_buf.copy_(torch.linspace(0.5, 3.5, rows, dtype=torch.float32, device=device))
+    w_buf.copy_(torch.randn((rows, top_k), dtype=torch.float32, device=device))
+    ids_buf.copy_(
+        torch.randint(0, 288, (rows, top_k), dtype=torch.int32, device=device)
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(captured.packet[:, :hidden], q_buf)
+    packed_scale = (
+        captured.packet[:, captured.layout.scale_offset : captured.layout.ids_offset]
+        .view(torch.float32)
+        .squeeze(-1)
+    )
+    assert torch.equal(packed_scale, scale_buf)
+    assert torch.equal(cg_w.view(torch.int32), w_buf.view(torch.int32))
+    assert torch.equal(cg_ids, ids_buf)

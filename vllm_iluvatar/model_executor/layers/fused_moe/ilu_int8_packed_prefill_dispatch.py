@@ -316,7 +316,7 @@ def _pack_routed_rows_kernel(
     q_vals = tl.load(q_ptr + row * q_stride + cols, mask=mask, other=0)
     tl.store(pkt_ptr + row * pkt_stride + cols, q_vals, mask=mask)
     if pid_b == 0:
-        scale_val = tl.load(scale_ptr + row * scale_stride)
+        scale_val = tl.load(scale_ptr + row * scale_stride).to(tl.int32, bitcast=True)
         tl.store(pkt_ptr + row * pkt_stride + scale_i32_off, scale_val)
         k_cols = tl.arange(0, META_BLOCK)
         k_mask = k_cols < top_k
@@ -328,8 +328,8 @@ def _pack_routed_rows_kernel(
         w_vals = tl.load(
             w_ptr + row * w_stride_r + k_cols * w_stride_k,
             mask=k_mask,
-            other=0,
-        )
+            other=0.0,
+        ).to(tl.int32, bitcast=True)
         tl.store(
             pkt_ptr + row * pkt_stride + ids_i32_off + k_cols, ids_vals, mask=k_mask
         )
@@ -359,7 +359,7 @@ def _unpack_routed_metadata_kernel(
     )
     w_vals = tl.load(
         pkt_ptr + row * pkt_stride + weights_i32_off + k_cols, mask=k_mask, other=0
-    )
+    ).to(tl.float32, bitcast=True)
     tl.store(out_ids_ptr + row * top_k + k_cols, ids_vals, mask=k_mask)
     tl.store(out_w_ptr + row * top_k + k_cols, w_vals, mask=k_mask)
 
@@ -434,30 +434,32 @@ def pack_routed_rows(
             _is_i32_row_viewable(packet)
             and _is_i32_row_viewable(quantized)
             and scale.is_cuda
+            and scale.dtype == torch.float32
+            and scale.data_ptr() % 4 == 0
+            and scale.shape in ((rows,), (rows, 1))
+            and topk_ids.is_cuda
             and topk_ids.data_ptr() % 4 == 0
+            and topk_weights.is_cuda
             and topk_weights.data_ptr() % 4 == 0
         ):
-            scale_1d = scale.view(rows)
             q_i32 = quantized.view(torch.int32)
             pkt_i32 = packet.view(torch.int32)
-            w_i32 = topk_weights.view(torch.int32)
-            scale_i32 = scale_1d.view(torch.int32)
             h_i32 = layout.hidden_bytes // 4
             block_i32 = 256
             meta_block = triton.next_power_of_2(top_k)
             grid = (rows, triton.cdiv(h_i32, block_i32))
             _pack_routed_rows_kernel[grid](
                 q_i32,
-                scale_i32,
+                scale,
                 topk_ids,
-                w_i32,
+                topk_weights,
                 pkt_i32,
                 q_i32.stride(0),
-                scale_i32.stride(0),
+                scale.stride(0),
                 topk_ids.stride(0),
                 topk_ids.stride(1),
-                w_i32.stride(0),
-                w_i32.stride(1),
+                topk_weights.stride(0),
+                topk_weights.stride(1),
                 pkt_i32.stride(0),
                 h_i32,
                 layout.scale_offset // 4,
@@ -471,7 +473,7 @@ def pack_routed_rows(
             packet[:, : layout.hidden_bytes].copy_(quantized)
             packet[:, layout.scale_offset : layout.ids_offset].view(
                 torch.float32
-            ).copy_(scale.view(rows, 1))
+            ).copy_(scale.reshape(rows, 1))
             packet[:, layout.ids_offset : layout.weights_offset].view(
                 torch.int32
             ).copy_(topk_ids)
@@ -509,7 +511,7 @@ def unpack_routed_metadata(
         meta_block = triton.next_power_of_2(top_k)
         _unpack_routed_metadata_kernel[(rows,)](
             pkt_i32,
-            topk_weights.view(torch.int32),
+            topk_weights,
             topk_ids,
             pkt_i32.stride(0),
             layout.ids_offset // 4,

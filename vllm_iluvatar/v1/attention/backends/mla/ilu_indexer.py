@@ -1386,7 +1386,10 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             decode_seq_lens = self.decode_compressed_seq_lens_buffer[:num_decodes]
         else:
-            decode_seq_lens = common_attn_metadata.seq_lens[:num_decodes]
+            self.decode_compressed_seq_lens_buffer[:num_decodes].copy_(
+                common_attn_metadata.seq_lens[:num_decodes]
+            )
+            decode_seq_lens = self.decode_compressed_seq_lens_buffer[:num_decodes]
 
         # cu_seqlens_kv: prefix sum of compressed seq_lens, with leading 0.
         # Summing the device-side compressed lengths computed just above keeps
@@ -1797,6 +1800,12 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         decode = metadata.decode
         if decode is not None and metadata.num_decodes > 0:
             num_decodes = metadata.num_decodes
+            if metadata.num_decode_tokens != num_decodes:
+                raise ValueError(
+                    "Non-fused draft decode metadata update requires 1 token per "
+                    f"decode request, got num_decode_tokens="
+                    f"{metadata.num_decode_tokens} for num_decodes={num_decodes}"
+                )
             active_reqs = (
                 metadata.query_start_loc[1 : num_decodes + 1]
                 > metadata.query_start_loc[:num_decodes]
@@ -1810,7 +1819,12 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     rounding_mode="floor",
                     out=decode.seq_lens,
                 )
-            elif decode.seq_lens.data_ptr() != metadata.seq_lens.data_ptr():
+            else:
+                if decode.seq_lens.data_ptr() == metadata.seq_lens.data_ptr():
+                    raise ValueError(
+                        "decode.seq_lens must use an independent buffer rather "
+                        "than aliasing shared metadata.seq_lens"
+                    )
                 decode.seq_lens.copy_(metadata.seq_lens[:num_decodes])
             if active_reqs is not None:
                 # _update_draft_inputs_kernel increments seq_lens across the full
@@ -1827,19 +1841,16 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # Uniform 1-token draft decode (including zero-padded tail rows):
             # span [ks, ke) for active row i equals
             # [cu_seqlens_kv[i], cu_seqlens_kv[i+1]), and padded rows stay 0.
-            if metadata.num_decode_tokens == num_decodes:
-                decode.cu_seqlen_ks.copy_(self.cu_seqlens_kv_buffer[:num_decodes])
-                decode.cu_seqlen_ke.copy_(
-                    self.cu_seqlens_kv_buffer[1 : num_decodes + 1]
-                )
-                if active_reqs is not None:
-                    decode.cu_seqlen_ks.mul_(active_reqs)
-                    decode.cu_seqlen_ke.mul_(active_reqs)
-                torch.sub(
-                    decode.cu_seqlen_ke,
-                    decode.cu_seqlen_ks,
-                    out=decode.valid_lens,
-                )
+            decode.cu_seqlen_ks.copy_(self.cu_seqlens_kv_buffer[:num_decodes])
+            decode.cu_seqlen_ke.copy_(self.cu_seqlens_kv_buffer[1 : num_decodes + 1])
+            if active_reqs is not None:
+                decode.cu_seqlen_ks.mul_(active_reqs)
+                decode.cu_seqlen_ke.mul_(active_reqs)
+            torch.sub(
+                decode.cu_seqlen_ke,
+                decode.cu_seqlen_ks,
+                out=decode.valid_lens,
+            )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

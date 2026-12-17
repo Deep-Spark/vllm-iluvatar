@@ -68,6 +68,7 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 
 from . import mhc
 from .attention import IluDeepseekV41Attention
+from .bs2 import bs2_enabled, bs2_replica_plan_path
 from .config import (
     decode_ll_uses_nvsm,
     dsv41_p21_producer_full_l20_enabled,
@@ -290,8 +291,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 )
                 enable_ixmm_ll_decode(routed_experts, caps)
 
-        from .bs2 import bs2_enabled
-
         if bs2_enabled() and self.shared_experts is not None:
             self._wrap_bs2_shared_experts()
 
@@ -323,8 +322,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         moe_kernel=None,
         shared_gate_up_input=None,
     ) -> torch.Tensor:
-        from .bs2 import bs2_enabled
-
         if not bs2_enabled():
             return super().forward_dp_ep_deep_ep(
                 hidden_states,
@@ -402,21 +399,23 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         )
         pending_shared = None
         side = None
-        if torch.cuda.is_current_stream_capturing():
-            from .bs2.shared_expert import get_shared_side_stream
-
-            side = get_shared_side_stream(routed_in.device)
-            if side is not None:
-                cur = torch.cuda.current_stream(routed_in.device)
-                side.wait_stream(cur)
-                for tensor in s_in if isinstance(s_in, tuple) else (s_in,):
-                    if isinstance(tensor, torch.Tensor):
-                        tensor.record_stream(side)
-                with torch.cuda.stream(side):
-                    s_out = runner.shared_experts._layer(s_in)
-                pending_shared = (s_out, side)
-
+        side_forked = False
         try:
+            if torch.cuda.is_current_stream_capturing():
+                from .bs2.shared_expert import get_shared_side_stream
+
+                side = get_shared_side_stream(routed_in.device)
+                if side is not None:
+                    cur = torch.cuda.current_stream(routed_in.device)
+                    side.wait_stream(cur)
+                    side_forked = True
+                    for tensor in s_in if isinstance(s_in, tuple) else (s_in,):
+                        if isinstance(tensor, torch.Tensor):
+                            tensor.record_stream(side)
+                    with torch.cuda.stream(side):
+                        s_out = runner.shared_experts._layer(s_in)
+                    pending_shared = (s_out, side)
+
             gate_mod = runner.gate if runner.gate is not None else self.gate
             router_input_ids = self._router_input_ids(runner, flat_input_ids)
             from .bs2.router import try_fused_gate_route
@@ -484,11 +483,15 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 pending_shared=pending_shared,
             )
             pending_shared = None
+            side_forked = False
         finally:
             if pending_shared is not None:
                 cur = torch.cuda.current_stream(routed_in.device)
                 cur.wait_stream(pending_shared[1])
                 pending_shared[0].record_stream(cur)
+            elif side_forked and side is not None:
+                cur = torch.cuda.current_stream(routed_in.device)
+                cur.wait_stream(side)
 
         assert runner.routed_output_transform is None, (
             "not support routed_output_transform"
@@ -720,8 +723,6 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             and len(ffn_rows) == 0
             and dsv41_p21_step_kv_only_enabled()
         )
-
-        from .bs2 import bs2_enabled
 
         bs2_active = bs2_enabled()
         attn_boundary = None
@@ -1649,8 +1650,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # hc stream, so folding it is what the next layer would do first.
                 # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                 # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                from .bs2 import bs2_enabled
-
                 aux_h = None
                 if bs2_enabled():
                     from .bs2.attention_indexer import try_hc_post_mean
@@ -1663,8 +1662,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 aux_hidden_states.append(aux_h)
 
         pp_group = get_pp_group()
-        from .bs2 import bs2_enabled
-
         fused_final = None
         if (
             bs2_enabled()
@@ -1782,8 +1779,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
-        from .bs2 import bs2_enabled
-
         if bs2_enabled():
             hs = out[0] if isinstance(out, tuple) else out
             if isinstance(hs, torch.Tensor):
@@ -1793,8 +1788,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         return out
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        from .bs2 import bs2_enabled
-
         if bs2_enabled():
             from .bs2.runtime import consume_precomputed_target_local_logits
 
@@ -1806,8 +1799,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         return super().compute_logits(hidden_states)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        from .bs2 import bs2_enabled
-
         if bs2_enabled():
             from .bs2.runtime import consume_precomputed_target_local_logits
 
@@ -1822,8 +1813,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def _ilu_on_ixmm_ll_prepared(self, layers, ep_group, get_state_fn) -> None:
-        from .bs2 import bs2_enabled, bs2_replica_plan_path
-
         if not (bs2_enabled() and bs2_replica_plan_path()):
             return
         from .bs2.replica import attach_replica_controller
@@ -1838,8 +1827,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         )
 
     def _ilu_on_weight_reload(self) -> None:
-        from .bs2 import bs2_enabled
-
         if not bs2_enabled():
             return
         from .bs2.attention_indexer import invalidate_attention_indexer_caches

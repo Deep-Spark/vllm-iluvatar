@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import json
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +31,55 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
 from . import bs2_enabled, bs2_replica_plan_path, load_ivcore11_kernels
 
 
+def _validate_plan(plan: Any, selected: set[int]) -> bool:
+    """Validate placement JSON schema and expert bounds before any GPU/SHMEM alloc."""
+    if not isinstance(plan, dict):
+        return False
+    plans = plan.get("plans")
+    if not isinstance(plans, dict) or not selected:
+        return False
+    for layer_id in selected:
+        inv = plans.get(str(layer_id))
+        if not isinstance(inv, dict):
+            return False
+        copies = inv.get("copies")
+        table = inv.get("table")
+        if (
+            not isinstance(copies, list)
+            or len(copies) != 16
+            or not isinstance(table, list)
+            or len(table) != 384
+        ):
+            return False
+        for rank_copies in copies:
+            if not isinstance(rank_copies, list) or len(rank_copies) > 4:
+                return False
+            if any(
+                not isinstance(e, int) or isinstance(e, bool) or not (0 <= e < 384)
+                for e in rank_copies
+            ):
+                return False
+        if any(not isinstance(t, int) or isinstance(t, bool) for t in table):
+            return False
+    return True
+
+
 def _load_plan() -> tuple[dict[str, Any], set[int]] | None:
     if not bs2_enabled():
         return None
     path = bs2_replica_plan_path()
     if not path:
         return None
-    plan = json.loads(Path(path).read_text(encoding="utf-8"))
-    selected = {int(layer_id) for layer_id in plan["layers"]}
+    try:
+        plan = json.loads(Path(path).read_text(encoding="utf-8"))
+        layers_raw = plan.get("layers")
+        if not isinstance(layers_raw, list):
+            return None
+        selected = {int(layer_id) for layer_id in layers_raw}
+    except Exception:
+        return None
+    if not _validate_plan(plan, selected):
+        return None
     return plan, selected
 
 
@@ -49,10 +91,19 @@ def _which_layer(name: str, selected: set[int]) -> int | None:
 def _pack_pair_routes(
     full_ids: torch.Tensor, chunks: tuple[int, int], padded: torch.Tensor
 ) -> torch.Tensor:
-    left, right = chunks
+    left, right = int(chunks[0]), int(chunks[1])
+    if (
+        not (0 <= left <= 6)
+        or not (0 <= right <= 6)
+        or left + right > int(full_ids.shape[0])
+    ):
+        raise ValueError(
+            f"Invalid pair route chunks {chunks} for full_ids shape {tuple(full_ids.shape)}"
+        )
     if (
         left == 6
         and right == 6
+        and int(full_ids.shape[0]) == 12
         and full_ids.dtype == torch.int32
         and full_ids.is_contiguous()
     ):
@@ -61,7 +112,7 @@ def _pack_pair_routes(
     if left:
         padded[:left].copy_(full_ids[:left])
     if right:
-        padded[6 : 6 + right].copy_(full_ids[left:])
+        padded[6 : 6 + right].copy_(full_ids[left : left + right])
     return padded
 
 
@@ -123,6 +174,7 @@ class ReplicaArena:
 
         self.iv11 = iv11
         self.comm = comm
+        self._device = device
         self.rank = int(group.rank_in_group)
         self.control = group.cpu_group
         self.dispatch = dispatch
@@ -134,6 +186,10 @@ class ReplicaArena:
         self.limit = float(limit)
         self.addr: int = 0
         self._closed = False
+        self.base: torch.Tensor | None = None
+        self.dw: torch.Tensor | None = None
+        self.cw: torch.Tensor | None = None
+        self.mail: torch.Tensor | None = None
 
         def new(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
@@ -147,53 +203,76 @@ class ReplicaArena:
         torch.cuda.synchronize(device)
         dist.barrier(group=self.control)
         addr = int(comm.shmem_alloc(size))
-        if addr == 0:
-            raise RuntimeError(f"ixmm.comm.shmem_alloc({size}) returned NULL")
         self.addr = addr
-        try:
-            self.base = torch.as_tensor(view(self.addr, size), device=device)
-            off = (-self.addr) % 4096
-            co = off + (ds + 4095) // 4096 * 4096
-            wo = co + (cs + 4095) // 4096 * 4096
-            self.dw = self.base[off : off + ds].view(torch.int8)
-            self.cw = self.base[co : co + cs].view(torch.int8)
-            self.mail = self.base[wo : wo + 8192].view(torch.int32)
-            self.mail.zero_()
+        off = (-self.addr) % 4096 if self.addr else -1
+        alloc_votes: list[Any] = [None] * int(group.world_size)
+        dist.all_gather_object(alloc_votes, (self.addr != 0, off), group=self.control)
+        if not all(v[0] for v in alloc_votes) or any(
+            v[1] != alloc_votes[0][1] for v in alloc_votes
+        ):
+            # Collectively release symmetric heap on all ranks that allocated.
+            self.close(collective=all(v[0] for v in alloc_votes))
+            raise RuntimeError(
+                f"ReplicaArena symmetric shmem_alloc({size}) failed or misaligned across EP ranks"
+            )
 
+        self.base = torch.as_tensor(view(self.addr, size), device=device)
+        co = off + (ds + 4095) // 4096 * 4096
+        wo = co + (cs + 4095) // 4096 * 4096
+        self.dw = self.base[off : off + ds].view(torch.int8)
+        self.cw = self.base[co : co + cs].view(torch.int8)
+        self.mail = self.base[wo : wo + 8192].view(torch.int32)
+        self.mail.zero_()
+
+        pointers: list[int] = []
+        peer_err: str | None = None
+        try:
             pointers = [
                 _resolve_nvshmem_peer_ptr(self.mail.data_ptr(), i) for i in range(16)
             ]
-            self.peers = torch.tensor(pointers, device=device, dtype=torch.int64)
-            self.epoch = new((1,), torch.int32)
-            self.err = new((1,), torch.int32)
-
-            from vllm.distributed import get_tp_group
-
-            tp = get_tp_group()
-            base_rank = self.rank & ~1
-            topology_ok = (
-                tuple(tp.ranks) == tuple(group.ranks[base_rank : base_rank + 2])
-                and self.rank % 2 == tp.rank_in_group
+        except Exception as exc:
+            peer_err = str(exc)
+        peer_votes: list[Any] = [None] * int(group.world_size)
+        dist.all_gather_object(peer_votes, peer_err is None, group=self.control)
+        if not all(peer_votes):
+            self.close(collective=True)
+            raise RuntimeError(
+                f"ReplicaArena nvshmem peer pointer resolution failed: {peer_err or 'remote rank failed'}"
             )
-            membership: list[Any] = [None] * group.world_size
-            dist.all_gather_object(membership, topology_ok, group=self.control)
-            self.use_pair_routes = all(membership)
 
-            self.ids = new((6, 6), torch.int32)
-            self.padded_routes = new((12, 6), torch.int32)
-            self.scale = new((6,), torch.float32)
-            self.raw = new((rows, self.hidden), torch.int8)
-            self.ss = new((rows,), torch.float32)
-            self.nat = new((28, 3), torch.int32)
-            self.nat[:, 2] = torch.arange(28, device=device, dtype=torch.int32)
-            self.hot = self.nat.clone()
-            self.route = new((rows,), torch.int32)
-            self.h = new((rows, 2 * self.intermediate), torch.bfloat16)
-            self.act = new((rows, self.intermediate), torch.int8)
-            self.sa = new((rows,), torch.float32)
-            self.count = new((28,), torch.int32)
-            self.out = new((6, self.hidden), torch.bfloat16)
+        self.peers = torch.tensor(pointers, device=device, dtype=torch.int64)
+        self.epoch = new((1,), torch.int32)
+        self.err = new((1,), torch.int32)
 
+        from vllm.distributed import get_tp_group
+
+        tp = get_tp_group()
+        base_rank = self.rank & ~1
+        topology_ok = (
+            tuple(tp.ranks) == tuple(group.ranks[base_rank : base_rank + 2])
+            and self.rank % 2 == tp.rank_in_group
+        )
+        membership: list[Any] = [None] * group.world_size
+        dist.all_gather_object(membership, topology_ok, group=self.control)
+        self.use_pair_routes = all(membership)
+
+        self.ids = new((6, 6), torch.int32)
+        self.padded_routes = new((12, 6), torch.int32)
+        self.scale = new((6,), torch.float32)
+        self.raw = new((rows, self.hidden), torch.int8)
+        self.ss = new((rows,), torch.float32)
+        self.nat = new((28, 3), torch.int32)
+        self.nat[:, 2] = torch.arange(28, device=device, dtype=torch.int32)
+        self.hot = self.nat.clone()
+        self.route = new((rows,), torch.int32)
+        self.h = new((rows, 2 * self.intermediate), torch.bfloat16)
+        self.act = new((rows, self.intermediate), torch.int8)
+        self.sa = new((rows,), torch.float32)
+        self.count = new((28,), torch.int32)
+        self.out = new((6, self.hidden), torch.bfloat16)
+
+        init_err: str | None = None
+        try:
             dispatch.dispatch_low_latency_v2_init(self.dw)
             # Pre-warm Combine V1 outside CUDA Graph capture so its one-time
             # wire cudaMemsetAsync and initial generation advance never enter a
@@ -213,22 +292,36 @@ class ReplicaArena:
                 self.cw,
             )
             torch.cuda.synchronize(device)
-            dist.barrier(group=self.control)
-        except Exception:
-            self.close()
-            raise
+        except Exception as exc:
+            init_err = str(exc)
+        init_votes: list[Any] = [None] * int(group.world_size)
+        dist.all_gather_object(init_votes, init_err is None, group=self.control)
+        if not all(init_votes):
+            self.close(collective=True)
+            raise RuntimeError(
+                f"ReplicaArena workspace init/warmup failed: {init_err or 'remote rank failed'}"
+            )
+        dist.barrier(group=self.control)
 
-    def close(self) -> None:
+    def close(self, *, collective: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            with suppress(Exception):
+                torch.cuda.synchronize(self._device)
+        # Clear all tensor views over symmetric memory before releasing it.
+        self.dw = None
+        self.cw = None
+        self.mail = None
+        self.base = None
         if self.addr:
-            try:
+            addr = self.addr
+            self.addr = 0
+            if collective:
                 free_fn = getattr(self.comm, "shmem_free", None)
                 if callable(free_fn):
-                    free_fn(self.addr)
-            finally:
-                self.addr = 0
+                    free_fn(addr)
 
     def exchange(self, buf: torch.Tensor, inv: dict[str, Any]) -> None:
         destinations = inv["copies"]
@@ -376,14 +469,14 @@ class ReplicaController:
         torch.cuda.synchronize()
         dist.barrier(group=self._ep_group.cpu_group)
 
-    def close(self) -> None:
+    def close(self, *, collective: bool = True) -> None:
         for state in self._states:
             if getattr(state, "replica_hook", None) is self:
                 state.replica_hook = None
         self._states.clear()
         self._bindings.clear()
         if self._arena is not None:
-            self._arena.close()
+            self._arena.close(collective=collective)
             self._arena = None
 
 
@@ -395,16 +488,17 @@ def attach_replica_controller(
     view: Any = _ByteView,
 ) -> ReplicaController | None:
     """Collectively validate and attach a ``ReplicaController`` to target layers."""
-    loaded = _load_plan()
-    if loaded is None:
+    if not bs2_enabled() or not bs2_replica_plan_path():
         return None
-    plan, selected = loaded
-
+    loaded = _load_plan()
     active_layers: list[tuple[int, Any, Any]] = []
-    local_ok = v4_ops_available()
+    local_ok = loaded is not None and v4_ops_available()
+    plan: dict[str, Any] = {}
+    selected: set[int] = set()
     hidden = intermediate = 0
     limit = 10.0
-    if local_ok:
+    if local_ok and loaded is not None:
+        plan, selected = loaded
         for name, item in layers.items():
             routed = item[0]
             idx = _which_layer(name, selected)
@@ -524,6 +618,8 @@ def attach_replica_controller(
         torch.cuda.empty_cache()
         dist.barrier(group=ep_group.cpu_group)
     except Exception:
-        controller.close()
+        # Unbind hooks and drop views without calling collective shmem_free
+        # asymmetrically while peer ranks may be blocked in exchange/barrier.
+        controller.close(collective=False)
         raise
     return controller

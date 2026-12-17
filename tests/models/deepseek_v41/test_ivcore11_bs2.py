@@ -114,25 +114,46 @@ def test_bs2_defers_501_decode_bindings_and_keeps_gpu_worker_decoupled(monkeypat
 
     _clear_bs2_envs(monkeypatch)
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
-    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
     monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
-    dummy_cfg = SimpleNamespace()
-    dummy_hf = SimpleNamespace()
-    assert (
-        iv11_config.should_bind_decode_indexer_501(dummy_cfg, "layers.1", dummy_hf)
-        is False
+    hf_cfg = SimpleNamespace(
+        n_routed_experts=384,
+        num_experts_per_tok=6,
+        hidden_size=5120,
+        moe_intermediate_size=2304,
+        n_shared_experts=1,
+        swiglu_limit=10,
+        hc_mult=4,
+        num_hidden_layers=40,
+        num_nextn_predict_layers=3,
     )
-    assert (
-        iv11_config.should_bind_decode_attn_501(dummy_cfg, "layers.1", dummy_hf)
-        is False
+    cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+            use_ubatching=False,
+            enable_eplb=False,
+        ),
+        model_config=SimpleNamespace(hf_config=hf_cfg),
     )
-    assert (
-        iv11_config.should_bind_decode_wqb_501(dummy_cfg, "layers.1", dummy_hf) is False
-    )
-    assert (
-        iv11_config.should_bind_decode_mhc_501(dummy_cfg, "layers.1", dummy_hf) is False
-    )
-    assert iv11_config.should_bind_decode_mhc_501_model(dummy_cfg, dummy_hf) is False
+
+    # Positive control: with BS2 disabled, all 5 decode-501 bindings are active.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    assert iv11_config.should_bind_decode_indexer_501(cfg, "layers.1", hf_cfg) is True
+    assert iv11_config.should_bind_decode_attn_501(cfg, "layers.1", hf_cfg) is True
+    assert iv11_config.should_bind_decode_wqb_501(cfg, "layers.1", hf_cfg) is True
+    assert iv11_config.should_bind_decode_mhc_501(cfg, "layers.1", hf_cfg) is True
+    assert iv11_config.should_bind_decode_mhc_501_model(cfg, hf_cfg) is True
+
+    # Negative control: enabling BS2 defers all 5 decode-501 bindings.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    assert iv11_config.should_bind_decode_indexer_501(cfg, "layers.1", hf_cfg) is False
+    assert iv11_config.should_bind_decode_attn_501(cfg, "layers.1", hf_cfg) is False
+    assert iv11_config.should_bind_decode_wqb_501(cfg, "layers.1", hf_cfg) is False
+    assert iv11_config.should_bind_decode_mhc_501(cfg, "layers.1", hf_cfg) is False
+    assert iv11_config.should_bind_decode_mhc_501_model(cfg, hf_cfg) is False
 
     gpu_worker_src = (
         Path(vllm_iluvatar.__file__).resolve().parent
@@ -291,7 +312,8 @@ def test_router_3tier_pruning_and_vl_image_guards(monkeypatch):
     assert called == []
 
 
-def test_direct_wob_reset_layer_and_pad_n_guard():
+def test_direct_wob_reset_layer_and_pad_n_guard(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     wob = object.__new__(bs2_mhc.DirectWobPost)
     wob._closed = False
     wob.enabled_layer = 3
@@ -304,19 +326,26 @@ def test_direct_wob_reset_layer_and_pad_n_guard():
     assert wob.enabled_layer is None
     assert wob.pending_layer is None
 
-    # Padded wo_b (pad_n != 5120) must not enable direct_wob.
+    res = torch.zeros((12, 4, 5120), dtype=torch.bfloat16)
+    post = torch.zeros((12, 4), dtype=torch.float32)
+    comb = torch.zeros((12, 4, 4), dtype=torch.float32)
+
+    # Positive control: unpadded wo_b (n == pad_n == 5120) enables direct_wob.
+    good_linear = SimpleNamespace(
+        scheme=SimpleNamespace(
+            gemm_info=SimpleNamespace(get_n=lambda: 5120, get_pad_n=lambda: 5120)
+        )
+    )
+    wob.begin(5, res, post, comb, wo_b_linear=good_linear)
+    assert wob.enabled_layer == 5
+
+    # Negative control: padded wo_b (pad_n != 5120) must not enable direct_wob.
     bad_linear = SimpleNamespace(
         scheme=SimpleNamespace(
             gemm_info=SimpleNamespace(get_n=lambda: 5120, get_pad_n=lambda: 5184)
         )
     )
-    wob.begin(
-        5,
-        torch.zeros((12, 4, 5120), dtype=torch.bfloat16),
-        torch.zeros((12, 4), dtype=torch.float32),
-        torch.zeros((12, 4, 4), dtype=torch.float32),
-        wo_b_linear=bad_linear,
-    )
+    wob.begin(5, res, post, comb, wo_b_linear=bad_linear)
     assert wob.enabled_layer is None
 
 
@@ -391,18 +420,29 @@ def test_indexer_dcp_guard_and_bounds_checks(monkeypatch):
 
 
 def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _fake_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
     rt = bs2_rt.get_bs2_runtime()
     saved_active = rt.active
     saved_in_sample = rt.in_sample_logits
     saved_valid_t = rt.target_logits_valid_t
+    saved_idx = rt.cur_logits_indices
+    saved_sorted = rt.cur_sorted_indices
+    saved_bufs = dict(rt.target_bufs)
     try:
-        # 1. prompt_logprobs guard: in_sample_logits=False must never consume precomputed logits.
-        rt.active = True
-        rt.in_sample_logits = False
-        rt.target_logits_valid_t = 12
-        dummy_lm = SimpleNamespace(
+        # Use genuine torch.Tensor subclasses with is_cuda=True so every
+        # isinstance(t, torch.Tensor) check in runtime.py is actually exercised.
+        hs = _fake_cuda(torch.zeros((2, 16), dtype=torch.bfloat16))
+        good_w = _fake_cuda(torch.zeros((64, 16), dtype=torch.bfloat16))
+        good_lm = SimpleNamespace(
             lm_head=SimpleNamespace(
-                weight=torch.zeros((64, 16), dtype=torch.bfloat16),
+                weight=good_w,
                 bias=None,
                 weight_scale=None,
                 dtype=torch.bfloat16,
@@ -411,28 +451,36 @@ def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
                 scale=1.0, soft_cap=None, logits_as_input=False
             ),
         )
+        assert bs2_rt._target_lm_head_contract_ok(good_lm, hs) is True
+
+        # 1. prompt_logprobs guard: with identical valid buffers + indices,
+        # in_sample_logits=True consumes precomputed local_out while
+        # in_sample_logits=False returns None.
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        local_out = torch.arange(12 * 64, dtype=torch.bfloat16).view(12, 64)
+        buf_key = (0, 12, 64, 16, torch.bfloat16)
+        rt.active = True
+        rt.cur_sorted_indices = None
+        rt.cur_logits_indices = torch.tensor([3, 7], dtype=torch.int64)
+        rt.target_bufs[buf_key] = {"local_out": local_out}
+
+        rt.in_sample_logits = False
+        rt.target_logits_valid_t = 12
         assert (
-            bs2_rt.consume_precomputed_target_local_logits(
-                dummy_lm, torch.zeros((2, 16), dtype=torch.bfloat16), local_only=True
-            )
+            bs2_rt.consume_precomputed_target_local_logits(good_lm, hs, local_only=True)
             is None
         )
 
-        # 2. _target_lm_head_contract_ok rejects bias / FP8 / soft_cap / scale != 1.0.
-        hs = SimpleNamespace(
-            ndim=2,
-            dtype=torch.bfloat16,
-            is_cuda=True,
-            device=torch.device("cpu"),
-            shape=(12, 16),
+        rt.in_sample_logits = True
+        rt.target_logits_valid_t = 12
+        consumed = bs2_rt.consume_precomputed_target_local_logits(
+            good_lm, hs, local_only=True
         )
-        good_w = SimpleNamespace(
-            ndim=2,
-            dtype=torch.bfloat16,
-            is_cuda=True,
-            device=torch.device("cpu"),
-            shape=(64, 16),
-        )
+        assert consumed is not None
+        assert torch.equal(consumed, local_out.index_select(0, rt.cur_logits_indices))
+        assert rt.target_logits_valid_t == 0
+
+        # 2. _target_lm_head_contract_ok rejects bias / FP8 / scale != 1.0 / soft_cap / logits_as_input.
         for bad_lm in (
             SimpleNamespace(
                 lm_head=SimpleNamespace(
@@ -468,10 +516,19 @@ def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
                     scale=1.0, soft_cap=30.0, logits_as_input=False
                 ),
             ),
+            SimpleNamespace(
+                lm_head=SimpleNamespace(
+                    weight=good_w, bias=None, weight_scale=None, dtype=torch.bfloat16
+                ),
+                logits_processor=SimpleNamespace(
+                    scale=1.0, soft_cap=None, logits_as_input=True
+                ),
+            ),
         ):
             assert bs2_rt._target_lm_head_contract_ok(bad_lm, hs) is False
 
-        # 3. Same-parity producer sync broadcasts only the missing slot.
+        # 3. Same-parity producer sync broadcasts only the missing slot; single-req
+        # batches (len==1) need no broadcast because do_swap routes r0 to r0&1.
         bcast_calls: list[tuple[int, int]] = []
         monkeypatch.setattr(
             "vllm.distributed.get_tp_group",
@@ -486,6 +543,9 @@ def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
         )
         draft_logits = torch.arange(4, dtype=torch.float32).unsqueeze(-1)
         spec = SimpleNamespace(draft_logits=draft_logits)
+        bs2_rt._sync_same_parity_draft_logits_after_propose(spec, [0])
+        bs2_rt._sync_same_parity_draft_logits_after_propose(spec, [1])
+        assert bcast_calls == []
 
         # Different parity [0, 1] -> no broadcast.
         bs2_rt._sync_same_parity_draft_logits_after_propose(spec, [0, 1])
@@ -503,6 +563,10 @@ def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
         rt.active = saved_active
         rt.in_sample_logits = saved_in_sample
         rt.target_logits_valid_t = saved_valid_t
+        rt.cur_logits_indices = saved_idx
+        rt.cur_sorted_indices = saved_sorted
+        rt.target_bufs.clear()
+        rt.target_bufs.update(saved_bufs)
 
 
 def test_sampling_guard_rejects_non_bf16_and_cpu(monkeypatch):
@@ -547,20 +611,47 @@ def test_bs2_sampling_high_water_workspace_on_gpu(
     try:
         bs2_sampling.preallocate_sampling_workspace(dev, 12)
         gen = torch.Generator(device=dev).manual_seed(7)
-        logits = torch.randn((4, 1024), dtype=torch.bfloat16, device=dev, generator=gen)
-        idx = torch.arange(4, dtype=torch.int32, device=dev)
+        logits = (
+            torch.randn((4, 1024), dtype=torch.bfloat16, device=dev, generator=gen)
+            * 2.0
+        )
+        # Non-identity idx mapping + distinct per-request temperature & top_p.
+        idx = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=dev)
+        temps = torch.tensor([0.7, 1.0, 1.3, 0.5], dtype=torch.float32, device=dev)
+        top_ps = torch.tensor([0.8, 0.9, 0.95, 0.5], dtype=torch.float32, device=dev)
         sampler = SimpleNamespace(
             sampling_states=SimpleNamespace(
-                temperature=SimpleNamespace(
-                    gpu=torch.full((4,), 1.0, dtype=torch.float32, device=dev)
-                ),
-                top_p=SimpleNamespace(
-                    gpu=torch.full((4,), 0.95, dtype=torch.float32, device=dev)
-                ),
+                temperature=SimpleNamespace(gpu=temps),
+                top_p=SimpleNamespace(gpu=top_ps),
             )
         )
         out = bs2_sampling.try_bf16_smem_top_p(sampler, logits, idx)
         assert out is not None and out.shape == (4, 1024) and out.dtype == torch.float32
+        # Verify numerical parity against exact FP32 reference per row.
+        for r in range(4):
+            req = int(idx[r].item())
+            scaled = logits[r].float() / temps[req]
+            probs = torch.softmax(scaled, dim=-1)
+            sorted_p, sorted_idx = torch.sort(probs, descending=True)
+            cum = torch.cumsum(sorted_p, dim=-1)
+            keep_sorted = (cum - sorted_p) < top_ps[req]
+            keep_sorted[0] = True
+            keep = torch.zeros_like(keep_sorted)
+            keep[sorted_idx] = keep_sorted
+            ref = torch.where(keep, scaled, torch.full_like(scaled, float("-inf")))
+            kept_mask = torch.isfinite(out[r])
+            assert kept_mask.any()
+            torch.testing.assert_close(
+                out[r][kept_mask], scaled[kept_mask], rtol=1e-4, atol=1e-4
+            )
+            # Kept probability mass must meet or exceed top_p (exact nucleus cut).
+            assert (
+                float(probs[kept_mask].sum().item()) >= float(top_ps[req].item()) - 1e-4
+            )
+            # Unmasked positions must closely match FP32 reference (within tie tolerance).
+            mismatch = (kept_mask != keep).sum().item()
+            assert mismatch <= 2, f"row {r}: unexpected top-p cut mismatch={mismatch}"
+            del ref
         # Single high-water entry per device (no unbounded (device, rows) dict).
         assert len(bs2_sampling._HIGH_WATER) == 1
         assert bs2_sampling._HIGH_WATER[0][0] == 12
@@ -574,28 +665,31 @@ def test_mhc_collapse_boundary_records_event_on_exception_and_record_stream(
 ):
     dev = torch.device("cuda:0")
     bs2_mhc.preallocate_mhc_side_stream(dev)
-    x = torch.randn((12, 4, 5120), dtype=torch.bfloat16, device=dev)
-    pre = torch.randn((12, 4), dtype=torch.float32, device=dev)
-    sqr = torch.ones((12,), dtype=torch.float32, device=dev)
-    nw = torch.ones((5120,), dtype=torch.bfloat16, device=dev)
+    try:
+        gen = torch.Generator(device=dev).manual_seed(13)
+        x = torch.randn((12, 4, 5120), dtype=torch.bfloat16, device=dev, generator=gen)
+        pre = torch.randn((12, 4), dtype=torch.float32, device=dev, generator=gen)
+        sqr = torch.ones((12,), dtype=torch.float32, device=dev)
+        nw = torch.ones((5120,), dtype=torch.bfloat16, device=dev)
 
-    # Simulate capturing check so start() executes on the side stream.
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    boundary = bs2_mhc.MhcCollapseBoundary()
-    with pytest.raises(RuntimeError, match="boom"):
-        boundary.start(
-            Mock(side_effect=RuntimeError("boom")),
-            x,
-            pre,
-            sqr,
-            nw,
-            1e-6,
-        )
-    # Even after project_fn raised, _done must be recorded so join() can synchronize side.
-    assert boundary._done is not None
-    boundary.join()
-    assert boundary._done is None
-    bs2_mhc.release_mhc_side_streams()
+        # Simulate capturing check so start() executes on the side stream.
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        boundary = bs2_mhc.MhcCollapseBoundary()
+        with pytest.raises(RuntimeError, match="boom"):
+            boundary.start(
+                Mock(side_effect=RuntimeError("boom")),
+                x,
+                pre,
+                sqr,
+                nw,
+                1e-6,
+            )
+        # Even after project_fn raised, _done must be recorded so join() can synchronize side.
+        assert boundary._done is not None
+        boundary.join()
+        assert boundary._done is None
+    finally:
+        bs2_mhc.release_mhc_side_streams()
 
 
 def test_w8a8_scheme_lookup_supports_online_quant_method():
@@ -687,19 +781,36 @@ def test_bs2_indexer_reads_kv_cache_scales_and_dec_max_kv_len(monkeypatch):
     assert captured["max_kv_len"] == 32768
 
 
-def test_runtime_records_s8_parity_graphs_and_clears_on_shutdown():
+def test_runtime_records_s8_parity_graphs_weakref_and_clears_on_shutdown():
+    import gc
+
+    class _DummyMgr:
+        pass
+
     rt = bs2_rt.Bs2RuntimeState()
     rt.active = True
-    key = (123, "desc_bs2")
-    rt.recorded_s8_parity_graphs.add(key)
+    mgr1 = _DummyMgr()
+    rt.record_target_graph(mgr1, "desc_t12")
+    rt.record_s8_parity_graph(mgr1, "desc_bs2")
     rt.last_s8_parity_used = True
-    assert key in rt.recorded_s8_parity_graphs
+    assert rt.has_target_graph(mgr1, "desc_t12") is True
+    assert rt.has_s8_parity_graph(mgr1, "desc_bs2") is True
+
+    # Destroying temporary manager (as in profile_cudagraph_memory) evicts entries
+    # so a new manager never collides via recycled id() addresses.
+    del mgr1
+    gc.collect()
+    mgr2 = _DummyMgr()
+    assert rt.has_target_graph(mgr2, "desc_t12") is False
+    assert rt.has_s8_parity_graph(mgr2, "desc_bs2") is False
+
+    rt.record_s8_parity_graph(mgr2, "desc_bs2")
     rt.shutdown()
-    assert not rt.recorded_s8_parity_graphs
+    assert rt.has_s8_parity_graph(mgr2, "desc_bs2") is False
     assert rt.last_s8_parity_used is False
 
 
-def test_dspark_ll_decode_default_off_and_rebind_updates_v4_registry(monkeypatch):
+def test_dspark_ll_decode_default_off_and_rebind_and_v4_registry_guards(monkeypatch):
     from dataclasses import replace
 
     from vllm_iluvatar import envs as ilu_envs
@@ -708,9 +819,6 @@ def test_dspark_ll_decode_default_off_and_rebind_updates_v4_registry(monkeypatch
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
         IxMMW4A8Backend,
-        invalidate_v4_weight,
-        is_v4_weight,
-        is_v4_weight_stale,
         register_v4_weight,
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
@@ -720,6 +828,13 @@ def test_dspark_ll_decode_default_off_and_rebind_updates_v4_registry(monkeypatch
 
     monkeypatch.delenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", raising=False)
     assert ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK is False
+
+    # register_v4_weight rejects CPU / invalid tensors.
+    with pytest.raises(ValueError, match="CUDA"):
+        register_v4_weight(
+            torch.zeros((24, 8, 8), dtype=torch.int8),
+            torch.ones((24, 16), dtype=torch.float32),
+        )
 
     spec = IxMMW4A8Backend.weight_specs["NN"]
     p13 = torch.nn.Parameter(
@@ -756,26 +871,295 @@ def test_dspark_ll_decode_default_off_and_rebind_updates_v4_registry(monkeypatch
     )
 
     old_ptr = p13.data_ptr()
+    w28 = torch.ones((28, 8, 8), dtype=torch.int8)
+    layer.w13_weight.data = w28[:24]
+    rebind_layer_weights(layer, state, w13_weight=layer.w13_weight, old_w13_ptr=old_ptr)
+    assert layer.w13_weight is p13
+    assert layer.w13_weight.weight_loader is loader_sentinel
+    for w in (
+        state.weights,
+        method._runtime_weights,
+        layer._ilu_ixmm_ll_nvsm_weights,
+        fe_std.weights,
+        fe_batched.weights,
+    ):
+        assert w.w13_weight.data_ptr() == w28.data_ptr()
+        assert w.w13_weight.shape == (24, 8, 8)
+
+
+def test_replica_plan_validation_pair_routes_and_close_cleanup(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import replica as bs2_rep
+
+    good_plan = {
+        "layers": [1],
+        "plans": {
+            "1": {"copies": [[0, 1] for _ in range(16)], "table": list(range(384))}
+        },
+    }
+    assert bs2_rep._validate_plan(good_plan, {1}) is True
+    # Missing layer key / >4 copies / out-of-range expert id / bad table rejected.
+    assert bs2_rep._validate_plan(good_plan, {1, 2}) is False
+    bad_copies = {
+        "layers": [1],
+        "plans": {
+            "1": {
+                "copies": [[0, 1, 2, 3, 4] for _ in range(16)],
+                "table": list(range(384)),
+            }
+        },
+    }
+    assert bs2_rep._validate_plan(bad_copies, {1}) is False
+    bad_expert = {
+        "layers": [1],
+        "plans": {
+            "1": {"copies": [[384] for _ in range(16)], "table": list(range(384))}
+        },
+    }
+    assert bs2_rep._validate_plan(bad_expert, {1}) is False
+
+    # _pack_pair_routes slices exact right chunk and rejects out-of-bounds chunks.
+    full_ids = torch.arange(10 * 6, dtype=torch.int32).view(10, 6)
+    padded = torch.zeros((12, 6), dtype=torch.int32)
+    out = bs2_rep._pack_pair_routes(full_ids, (4, 3), padded)
+    assert torch.equal(out[:4], full_ids[:4])
+    assert torch.equal(out[4:6], torch.full((2, 6), -1, dtype=torch.int32))
+    assert torch.equal(out[6:9], full_ids[4:7])
+    assert torch.equal(out[9:12], torch.full((3, 6), -1, dtype=torch.int32))
+    with pytest.raises(ValueError, match="Invalid pair route chunks"):
+        bs2_rep._pack_pair_routes(full_ids, (7, 2), padded)
+    with pytest.raises(ValueError, match="Invalid pair route chunks"):
+        bs2_rep._pack_pair_routes(full_ids, (6, 5), padded)
+
+    # ReplicaArena.close clears all views and respects collective flag.
+    freed: list[int] = []
+    arena = object.__new__(bs2_rep.ReplicaArena)
+    arena._closed = False
+    arena._device = torch.device("cpu")
+    arena.addr = 0x1000
+    arena.comm = SimpleNamespace(shmem_free=lambda addr: freed.append(addr))
+    arena.base = torch.zeros(8)
+    arena.dw = arena.base
+    arena.cw = arena.base
+    arena.mail = arena.base
+    arena.close(collective=False)
+    assert freed == []
+    assert (
+        arena.base is None
+        and arena.dw is None
+        and arena.cw is None
+        and arena.mail is None
+    )
+    assert arena.addr == 0
+
+    arena2 = object.__new__(bs2_rep.ReplicaArena)
+    arena2._closed = False
+    arena2._device = torch.device("cpu")
+    arena2.addr = 0x2000
+    arena2.comm = SimpleNamespace(shmem_free=lambda addr: freed.append(addr))
+    arena2.base = arena2.dw = arena2.cw = arena2.mail = torch.zeros(8)
+    arena2.close(collective=True)
+    assert freed == [0x2000]
+    assert arena2.base is None and arena2.addr == 0
+
+
+def test_validate_bs2_config_rejects_v1_runner(monkeypatch):
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setattr(
+        bs2, "load_ivcore11_kernels", lambda strict=False: SimpleNamespace()
+    )
+    cfg = SimpleNamespace(
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            data_parallel_size=8,
+            enable_expert_parallel=True,
+        ),
+    )
+    with pytest.raises(ValueError, match="use_v2_model_runner"):
+        bs2.validate_bs2_config(cfg)
+
+
+@requires_corex11
+def test_candidate_gumbel_gpu_clamps_u1_safe_lane_keys_noncontig_and_padding():
+    dev = torch.device("cuda:0")
+    try:
+        # 1. Exact reproducer & large-vocab finite noise check (u == 1.0 never -> -inf).
+        vocab = 4096
+        logits = torch.zeros((2, vocab), dtype=torch.bfloat16, device=dev)
+        logits[0, 3014] = 100.0
+        logits[1, 123] = 100.0
+        idx = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+        temps = torch.tensor([1.0, 1.0], dtype=torch.float32, device=dev)
+        seeds = torch.tensor([198, 42], dtype=torch.int64, device=dev)
+        pos = torch.tensor([0, 5], dtype=torch.int64, device=dev)
+        lanes = torch.arange(64, dtype=torch.int32, device=dev)
+
+        out_explicit = bs2_gumbel.gumbel_sample(
+            logits, idx, temps, seeds, pos, True, False, lane_keys=lanes
+        )
+        out_default = bs2_gumbel.gumbel_sample(
+            logits, idx, temps, seeds, pos, True, False, lane_keys=None
+        )
+        assert out_explicit.tolist() == [3014, 123]
+        assert out_default.tolist() == [3014, 123]
+
+        # 2. Equal logits with lane_keys=None vs explicit arange(64) must agree bit-for-bit.
+        flat_logits = torch.zeros((4, 8192), dtype=torch.bfloat16, device=dev)
+        idx4 = torch.arange(4, dtype=torch.int32, device=dev)
+        temps4 = torch.ones((4,), dtype=torch.float32, device=dev)
+        seeds4 = torch.tensor([198, 7, 13, 99], dtype=torch.int64, device=dev)
+        pos4 = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=dev)
+        a = bs2_gumbel.gumbel_sample(
+            flat_logits, idx4, temps4, seeds4, pos4, True, True, lane_keys=lanes
+        )
+        b = bs2_gumbel.gumbel_sample(
+            flat_logits, idx4, temps4, seeds4, pos4, True, True, lane_keys=None
+        )
+        assert torch.equal(a, b)
+
+        # 3. FP64 path finite & selects dominant logit (including non-multiple-of-1024 vocab & negative logits).
+        out_fp64 = bs2_gumbel.gumbel_sample(
+            logits, idx, temps, seeds, pos, True, False, use_fp64=True
+        )
+        assert out_fp64.tolist() == [3014, 123]
+        neg_logits = torch.full((2, 3500), -50.0, dtype=torch.bfloat16, device=dev)
+        neg_logits[0, 3014] = -1.0
+        neg_logits[1, 2500] = -2.0
+        out_fp64_neg = bs2_gumbel.gumbel_sample(
+            neg_logits, idx, temps, seeds, pos, True, False, use_fp64=True
+        )
+        assert out_fp64_neg.tolist() == [3014, 2500]
+
+        # 4. Non-contiguous stride(-1) != 1 logits handled cleanly (e.g. [:, ::2]).
+        wide = torch.zeros((1, 512), dtype=torch.bfloat16, device=dev)
+        wide[0, 200] = 50.0  # becomes index 100 after [:, ::2]
+        strided = wide[:, ::2]
+        assert strided.stride(-1) == 2
+        out_strided = bs2_gumbel.gumbel_sample(
+            strided,
+            torch.tensor([0], dtype=torch.int32, device=dev),
+            torch.tensor([0.0], dtype=torch.float32, device=dev),
+            torch.tensor([0], dtype=torch.int64, device=dev),
+            torch.tensor([0], dtype=torch.int64, device=dev),
+            apply_temperature=False,
+            is_drafting=False,
+        )
+        assert out_strided.tolist() == [100]
+
+        # 5. -1 padding row never writes into logits_cache; non-unit cache stride raises.
+        cache = torch.full((2, 2, vocab), -7.0, dtype=torch.bfloat16, device=dev)
+        bs2_gumbel.gumbel_sample(
+            logits,
+            torch.tensor([0, -1], dtype=torch.int32, device=dev),
+            temps,
+            seeds,
+            pos,
+            True,
+            True,
+            logits_cache=cache,
+            logits_cache_col=torch.tensor([1, 1], dtype=torch.int32, device=dev),
+        )
+        assert float(cache[0, 1, 3014].item()) == 100.0
+        assert torch.all(cache[1, 1] == -7.0)
+        with pytest.raises(ValueError, match="logits_cache"):
+            bs2_gumbel.gumbel_sample(
+                strided,
+                torch.tensor([0], dtype=torch.int32, device=dev),
+                torch.tensor([1.0], dtype=torch.float32, device=dev),
+                torch.tensor([0], dtype=torch.int64, device=dev),
+                torch.tensor([0], dtype=torch.int64, device=dev),
+                True,
+                True,
+                logits_cache=torch.zeros((1, 1, 512), dtype=torch.bfloat16, device=dev)[
+                    :, :, ::2
+                ],
+                logits_cache_col=torch.tensor([0], dtype=torch.int32, device=dev),
+            )
+    finally:
+        bs2_gumbel.release_default_lane_keys()
+
+
+@requires_corex11
+def test_mhc_final_collapse_norm_none_weight_and_v4_rebind_on_gpu(
+    monkeypatch, require_dsv41_kernels_ivcore11
+):
+    from dataclasses import replace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEWeights,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
+        invalidate_v4_weight,
+        is_v4_weight,
+        is_v4_weight_stale,
+        register_v4_weight,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        IxmmLLLayerState,
+        rebind_layer_weights,
+    )
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    dev = torch.device("cuda:0")
+
+    # 1. Verify mhc_final_collapse_norm with norm_weight=None, aux_out=None (DSpark path).
+    gen = torch.Generator(device=dev).manual_seed(29)
+    x = torch.randn((12, 5120), dtype=torch.bfloat16, device=dev, generator=gen)
+    residual = torch.randn(
+        (12, 4, 5120), dtype=torch.bfloat16, device=dev, generator=gen
+    )
+    post = torch.rand((12, 4), dtype=torch.float32, device=dev, generator=gen)
+    comb = torch.rand((12, 4, 4), dtype=torch.float32, device=dev, generator=gen)
+    pre = torch.rand((12, 4), dtype=torch.float32, device=dev, generator=gen)
+    fused = bs2_idx.try_mhc_final_collapse(
+        x, residual, post, comb, pre, None, 1e-6, want_aux=False
+    )
+    assert fused is not None and fused[1] is None
+    # FP32 reference matching mhc_final_collapse.cu / mhc.hc_post:
+    # post_ref[t, o, k] = sum_i comb[t, i, o] * residual[t, i, k] + post[t, o] * x[t, k]
+    post_ref = torch.einsum("tji,tjk->tik", comb, residual.float()) + (
+        post.unsqueeze(-1) * x.float().unsqueeze(1)
+    )
+    ref = torch.einsum("ti,tik->tk", pre, post_ref).to(torch.bfloat16)
+    torch.testing.assert_close(fused[0], ref, rtol=2e-2, atol=2e-2)
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import mhc as iv11_mhc
+
+    ref_mhc = iv11_mhc.hc_pre(iv11_mhc.hc_post(x, residual, post, comb), pre)
+    torch.testing.assert_close(fused[0], ref_mhc, rtol=2e-2, atol=2e-2)
+
+    # 2. Verify CUDA register_v4_weight + rebind_layer_weights across Parameter.data swap.
+    spec = IxMMW4A8Backend.weight_specs["NN"]
+    p13 = torch.nn.Parameter(
+        torch.zeros((24, 64, 128), dtype=torch.int8, device=dev), requires_grad=False
+    )
+    p2 = torch.nn.Parameter(
+        torch.zeros((24, 64, 128), dtype=torch.int8, device=dev), requires_grad=False
+    )
+    s13 = torch.ones((24, 256), dtype=torch.float32, device=dev)
+    s2 = torch.ones((24, 256), dtype=torch.float32, device=dev)
+    base = MoEWeights(spec, p13, s13, p2, s2)
+    layer = SimpleNamespace(w13_weight=p13, w2_weight=p2)
+    state = IxmmLLLayerState(
+        runtime=None,  # type: ignore[arg-type]
+        compute=None,  # type: ignore[arg-type]
+        weights=replace(base),
+        v4_packed=True,
+    )
+    old_ptr = p13.data_ptr()
     register_v4_weight(p13, s13)
     assert is_v4_weight(p13) is True
     try:
-        w28 = torch.ones((28, 8, 8), dtype=torch.int8)
-        layer.w13_weight.data = w28[:24]
-        rebind_layer_weights(
-            layer, state, w13_weight=layer.w13_weight, old_w13_ptr=old_ptr
-        )
-        assert layer.w13_weight is p13
-        assert layer.w13_weight.weight_loader is loader_sentinel
-        assert is_v4_weight(layer.w13_weight) is True
-        assert is_v4_weight_stale(layer.w13_weight) is False
-        for w in (
-            state.weights,
-            method._runtime_weights,
-            layer._ilu_ixmm_ll_nvsm_weights,
-            fe_std.weights,
-            fe_batched.weights,
-        ):
-            assert w.w13_weight.data_ptr() == w28.data_ptr()
-            assert w.w13_weight.shape == (24, 8, 8)
+        w28 = torch.ones((28, 64, 128), dtype=torch.int8, device=dev)
+        p13.data = w28[:24]
+        rebind_layer_weights(layer, state, w13_weight=p13, old_w13_ptr=old_ptr)
+        assert is_v4_weight(p13) is True
+        assert is_v4_weight_stale(p13) is False
+        assert p13.data_ptr() == w28.data_ptr()
     finally:
         invalidate_v4_weight(p13)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import weakref
 from contextlib import nullcontext, suppress
 from datetime import timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from vllm_iluvatar.ilu_patch import general_patch
 
 from . import bs2_direct_wob_post_enabled, bs2_enabled, load_ivcore11_kernels
 from .attention_indexer import prepare_dspark_context_kv_pack
+from .candidate_gumbel import get_default_lane_keys, release_default_lane_keys
 from .mhc_post import (
     DirectWobPost,
     preallocate_mhc_side_stream,
@@ -51,11 +53,18 @@ class Bs2RuntimeState:
 
         # Capture/replay scoping flags (active only during BS2 execution).
         self.in_target_cg_t: int = 0
-        self.in_target_cg_key: tuple[int, Any] | None = None
+        self.in_target_cg_key: tuple[Any, Any] | None = None
         self.in_dspark_cg_reqs: int = 0
-        self.in_dspark_cg_key: tuple[int, Any] | None = None
-        self.recorded_target_graphs: set[tuple[int, Any]] = set()
-        self.recorded_s8_parity_graphs: set[tuple[int, Any]] = set()
+        self.in_dspark_cg_key: tuple[Any, Any] | None = None
+        # WeakKeyDictionary keyed by live CudaGraphManager instance so temporary
+        # managers destroyed after profile_cudagraph_memory() never collide via
+        # recycled id() addresses with formal capture managers.
+        self.recorded_target_graphs: weakref.WeakKeyDictionary[Any, set[Any]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self.recorded_s8_parity_graphs: weakref.WeakKeyDictionary[Any, set[Any]] = (
+            weakref.WeakKeyDictionary()
+        )
         self.target_logits_valid_t: int = 0
         self.in_sample_logits: bool = False
         self.cur_sorted_indices: torch.Tensor | None = None
@@ -75,6 +84,20 @@ class Bs2RuntimeState:
 
     def groups_ready(self) -> bool:
         return self.g4_group is not None and self.socket8_group is not None
+
+    def record_target_graph(self, mgr: Any, desc: Any) -> None:
+        self.recorded_target_graphs.setdefault(mgr, set()).add(desc)
+
+    def has_target_graph(self, mgr: Any, desc: Any) -> bool:
+        descs = self.recorded_target_graphs.get(mgr)
+        return descs is not None and desc in descs
+
+    def record_s8_parity_graph(self, mgr: Any, desc: Any) -> None:
+        self.recorded_s8_parity_graphs.setdefault(mgr, set()).add(desc)
+
+    def has_s8_parity_graph(self, mgr: Any, desc: Any) -> bool:
+        descs = self.recorded_s8_parity_graphs.get(mgr)
+        return descs is not None and desc in descs
 
     def ensure_groups(self, capture_stream: torch.cuda.Stream | None = None) -> None:
         """Create and warm G=4 and Socket-8 NCCL subgroups outside capture."""
@@ -103,11 +126,8 @@ class Bs2RuntimeState:
 
         if self.g4_group is None:
             rank = int(dist.get_rank())
-            # Derive G=4 and Socket-8 memberships from live TP/DP group ranks
-            # (never hardcode world ranks when ranks are permuted).
-            all_tp_dp_ranks = sorted(set(tp_grp.ranks) | set(dp_grp.ranks))
-            _ = all_tp_dp_ranks
-            # Build 2x8 grid of global ranks indexed by [dp_idx][tp_idx] via all_gather.
+            # Build 2x8 grid of global ranks indexed by [dp_idx][tp_idx] via all_gather
+            # so G=4 and Socket-8 memberships follow live TP/DP groups even if permuted.
             grid_pairs: list[tuple[int, int, int] | None] = [None] * 16
             dist.all_gather_object(
                 grid_pairs,
@@ -144,7 +164,7 @@ class Bs2RuntimeState:
         preallocate_mhc_side_stream(dev)
         preallocate_shared_side_stream(dev)
         if dev_idx not in self.lane_keys:
-            self.lane_keys[dev_idx] = torch.arange(64, dtype=torch.int32, device=dev)
+            self.lane_keys[dev_idx] = get_default_lane_keys(dev)
 
         streams_to_warm: list[torch.cuda.Stream | None] = []
         default_st = torch.cuda.current_stream(dev)
@@ -314,6 +334,7 @@ class Bs2RuntimeState:
         release_sampling_workspaces()
         release_mhc_side_streams()
         release_shared_side_streams()
+        release_default_lane_keys()
 
         for attr in ("g4_group", "socket8_group"):
             grp = getattr(self, attr, None)
@@ -483,7 +504,7 @@ def run_ingraph_target_lm_head(causal_lm: Any, hs: torch.Tensor) -> None:
     bufs["local_out"].copy_(
         bufs["g_recv"].view(_G4_SIZE, t, shard).transpose(0, 1).reshape(t, v_local)
     )
-    rt.recorded_target_graphs.add(rt.in_target_cg_key)
+    rt.record_target_graph(*rt.in_target_cg_key)
 
 
 def consume_precomputed_target_local_logits(
@@ -586,13 +607,25 @@ def _run_socket8_markov(
 
     w = speculator.model.lm_head.weight
     v_tp, h = int(w.shape[0]), int(w.shape[1])
-    if v_tp % _G4_SIZE != 0:
+    if w.dtype != torch.bfloat16 or v_tp % _G4_SIZE != 0:
         return False
     v_8 = v_tp // _G4_SIZE
     if v_8 <= 0 or v_8 > 16384:
         return False
-    markov_w2 = speculator.model.model.markov_head.markov_w2.weight
-    if markov_w2.ndim != 2 or int(markov_w2.shape[1]) != 256:
+    markov_head = speculator.model.model.markov_head
+    markov_w2 = markov_head.markov_w2.weight
+    if (
+        markov_w2.ndim != 2
+        or int(markov_w2.shape[1]) != 256
+        or markov_w2.dtype != torch.bfloat16
+    ):
+        return False
+    markov_w1 = getattr(markov_head, "markov_w1", None)
+    if (
+        markov_w1 is not None
+        and isinstance(getattr(markov_w1, "weight", None), torch.Tensor)
+        and markov_w1.weight.dtype != torch.bfloat16
+    ):
         return False
 
     tp_rank = int(get_tp_group().rank_in_group)
@@ -608,6 +641,8 @@ def _run_socket8_markov(
 
     sample_hidden = head_hidden[speculator.sample_indices[:num_sample]]
     normed = speculator.model.model.norm(sample_hidden)
+    if normed.dtype != torch.bfloat16:
+        return False
     if not normed.is_contiguous():
         normed = normed.contiguous()
     dev_idx = (
@@ -633,7 +668,7 @@ def _run_socket8_markov(
     idx_map_flat = speculator.sample_idx_mapping[:num_sample]
     sample_pos_flat = speculator.sample_pos[:num_sample]
     in_ids = speculator.input_buffers.input_ids
-    anc_idx = speculator._anchor_idx[:num_reqs]
+    anchor_idx = speculator._anchor_idx[:num_reqs]
 
     iv11.dspark.dspark_socket8_pack_meta_1buf(
         idx_map_flat,
@@ -641,7 +676,7 @@ def _run_socket8_markov(
         speculator.temperature,
         speculator.seeds,
         in_ids,
-        anc_idx,
+        anchor_idx,
         bufs["l_pack"],
         num_reqs,
         n_spec,
@@ -716,7 +751,7 @@ def _run_socket8_markov(
         )
         rt.last_s8_parity_used = True
         if rt.in_dspark_cg_key is not None:
-            rt.recorded_s8_parity_graphs.add(rt.in_dspark_cg_key)
+            rt.record_s8_parity_graph(*rt.in_dspark_cg_key)
     else:
         dist.all_to_all_single(
             bufs["recv_shard"], bufs["draft_shard"], group=rt.g4_group
@@ -747,13 +782,15 @@ def _sync_same_parity_draft_logits_after_propose(
 ) -> None:
     """Fix same-parity Socket-8 draft_logits ownership at the producer boundary.
 
-    When ``num_reqs == 2`` and both drafted requests share the same parity
-    ``(r0 & 1) == (r1 & 1)``, ``dspark_socket8_scatter_owner_cache_parity``
-    placed ``r0`` on TP0 and ``r1`` on TP1 (or vice versa), leaving one of the
-    two slots missing on the owning TP rank. Syncing immediately at the end of
-    ``propose()`` using THAT step's exact ``idx_mapping_np`` guarantees every
-    downstream verification step sees valid ``draft_logits`` even after request
-    completion, preemption, reordering, or mixed prefill arrival.
+    Verified against ``dspark_socket8_markov.cu`` (``prep_send_s8_kernel`` /
+    ``scatter_owner_cache_parity_kernel``) and ``_prepare_dflash_inputs_kernel``:
+    - When ``len(idx_mapping_np) == 1`` is DP-padded into the BS=2 graph,
+      ``_prepare_dflash_inputs_kernel`` fills slot 1 with ``id1 = -1``, so
+      ``do_swap = (id0 >= 0 && (id0 & 1) == 1) && (id1 < 0 || (id1 & 1) == 0)``
+      already delivers ``r0`` directly to ``tp_rank == (r0 & 1)`` (no broadcast).
+    - When ``len(idx_mapping_np) == 2`` and ``(r0 & 1) == (r1 & 1)``,
+      ``do_swap`` is False, placing ``r0`` on TP0 and ``r1`` on TP1; broadcast
+      the missing slot to the owning TP rank immediately after ``propose()``.
     """
     draft_logits = getattr(speculator, "draft_logits", None)
     if draft_logits is None or idx_mapping_np is None or len(idx_mapping_np) != 2:
@@ -840,7 +877,7 @@ def _install_runner_patches() -> None:
                         24,
                     ):
                         rt.in_target_cg_t = desc.num_tokens
-                        rt.in_target_cg_key = (id(self), desc)
+                        rt.in_target_cg_key = (self, desc)
                     elif mname == "DFlashCudaGraphManager" and desc.num_reqs in (
                         1,
                         2,
@@ -848,7 +885,7 @@ def _install_runner_patches() -> None:
                         4,
                     ):
                         rt.in_dspark_cg_reqs = desc.num_reqs
-                        rt.in_dspark_cg_key = (id(self), desc)
+                        rt.in_dspark_cg_key = (self, desc)
                     try:
                         return orig_fn(cg_mode)
                     finally:
@@ -885,7 +922,7 @@ def _install_runner_patches() -> None:
         def _bs2_rfg(self, batch_desc):
             out = orig_rfg(self, batch_desc)
             rt = _RUNTIME
-            if rt.active and (id(self), batch_desc) in rt.recorded_target_graphs:
+            if rt.active and rt.has_target_graph(self, batch_desc):
                 rt.target_logits_valid_t = batch_desc.num_tokens
             else:
                 rt.target_logits_valid_t = 0
@@ -913,12 +950,19 @@ def _install_runner_patches() -> None:
             rt = _RUNTIME
             if not rt.active:
                 return orig_sample(self, hidden_states, input_batch, *args, **kwargs)
-            # Never intercept prompt_logprobs; only allow precomputed target
-            # logits when no request in the batch asks for prompt_logprobs.
-            has_prompt_lp = bool(
-                getattr(input_batch, "num_prompt_logprobs_reqs", 0)
-                or getattr(input_batch, "prompt_logprobs_reqs", None)
-            )
+            # Never intercept prompt_logprobs or prefill batches; check the
+            # real PromptLogprobsWorker state on GPUModelRunner.
+            has_prompt_lp = bool(getattr(input_batch, "has_prefill", False))
+            if not has_prompt_lp:
+                plp_worker = getattr(self, "prompt_logprobs_worker", None)
+                uses_plp = (
+                    getattr(plp_worker, "uses_prompt_logprobs", None)
+                    if plp_worker is not None
+                    else None
+                )
+                idx_np = getattr(input_batch, "idx_mapping_np", None)
+                if uses_plp is not None and idx_np is not None and len(idx_np) > 0:
+                    has_prompt_lp = bool(uses_plp[idx_np].any())
             rt.cur_logits_indices = input_batch.logits_indices
             rt.in_sample_logits = not has_prompt_lp
             try:
@@ -1059,7 +1103,7 @@ def _install_runner_patches() -> None:
         def _bs2_dflash_rfg(self, desc):
             out = orig_dflash_rfg(self, desc)
             rt = _RUNTIME
-            if rt.active and (id(self), desc) in rt.recorded_s8_parity_graphs:
+            if rt.active and rt.has_s8_parity_graph(self, desc):
                 rt.last_s8_parity_used = True
             return out
 

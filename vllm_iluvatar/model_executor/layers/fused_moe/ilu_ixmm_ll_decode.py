@@ -1405,7 +1405,9 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                 w13 = state.weights.w13_weight
                 if is_v4_weight_stale(w13):
                     invalidate_v4_weight(w13)
-                    pack_w13_v4_inplace(w13, state.weights.w13_weight_scale)
+                    state.v4_packed = pack_w13_v4_inplace(
+                        w13, state.weights.w13_weight_scale
+                    )
                 else:
                     update_v4_weight_scale(w13, state.weights.w13_weight_scale)
             if state.replica_hook is not None:
@@ -1494,7 +1496,12 @@ def rebind_layer_weights(
         ):
             fused_experts.weights = replace(fused_experts.weights, **updates)
 
-    if state is not None and state.v4_packed and w13_weight is not None:
+    if (
+        state is not None
+        and state.v4_packed
+        and w13_weight is not None
+        and w13_weight.is_cuda
+    ):
         from .experts.ilu_ixmm_w4a8 import register_v4_weight
 
         register_v4_weight(

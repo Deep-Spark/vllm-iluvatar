@@ -314,23 +314,6 @@ class IluDSparkV41Model(nn.Module):
             )
             if fused is not None:
                 return fused[0]
-        from .bs2 import bs2_enabled
-
-        if bs2_enabled():
-            from .bs2.attention_indexer import try_mhc_final_collapse
-
-            fused = try_mhc_final_collapse(
-                hidden_states,
-                residual,
-                post_mix,
-                res_mix,
-                pre_mix,
-                None,
-                self.rms_norm_eps,
-                want_aux=False,
-            )
-            if fused is not None:
-                return fused[0]
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         return mhc.hc_pre(hidden_states, pre_mix)
 

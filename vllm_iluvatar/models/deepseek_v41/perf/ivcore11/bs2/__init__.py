@@ -10,9 +10,13 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from vllm.logger import init_logger
+
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.envs import _bool_reader, _float_reader, _int_reader, _str_reader
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+logger = init_logger(__name__)
 
 # All BS2 sub-switches are registered in vllm_iluvatar.envs._ILU_SCOPED_ENV_VARS
 # so default compile_factors() is unchanged when VLLM_ILU_DSV41_PERF=0.
@@ -126,6 +130,7 @@ def load_ivcore11_kernels(*, strict: bool = False) -> Any:
                 "VLLM_ILU_DSV41_IVCORE11_BS2=1 requires dsv41_kernels.ivcore11 "
                 f"(ds4.1f-iluvatar >= 479a2ad): {exc}"
             ) from exc
+        logger.debug("dsv41_kernels.ivcore11 unavailable: %s", exc)
         return None
 
     missing: list[str] = []
@@ -144,6 +149,7 @@ def load_ivcore11_kernels(*, strict: bool = False) -> Any:
         )
         if strict:
             raise RuntimeError(msg)
+        logger.debug("%s", msg)
         return None
 
     _IV11_KERNELS = iv11
@@ -160,6 +166,11 @@ def validate_bs2_config(vllm_config: Any, *, is_draft: bool = False) -> None:
     """Fail-fast contract validation for BI-V150S BS2 decode mode."""
     if not is_ivcore11():
         raise RuntimeError("VLLM_ILU_DSV41_IVCORE11_BS2=1 requires ivcore11")
+    if getattr(vllm_config, "use_v2_model_runner", True) is False:
+        raise ValueError(
+            "VLLM_ILU_DSV41_IVCORE11_BS2=1 requires ModelRunner V2 "
+            "(use_v2_model_runner=True)"
+        )
 
     parallel = getattr(vllm_config, "parallel_config", None)
     if parallel is None:
@@ -198,11 +209,23 @@ def validate_bs2_config(vllm_config: Any, *, is_draft: bool = False) -> None:
         ):
             raise ValueError("VLLM_ILU_DSV41_IVCORE11_BS2=1 requires bfloat16 KV cache")
         spec_cfg = getattr(vllm_config, "speculative_config", None)
-        if spec_cfg is not None:
+        if spec_cfg is None:
+            logger.info(
+                "VLLM_ILU_DSV41_IVCORE11_BS2=1 without speculative_config: "
+                "Target G=4 LM head and Socket-8 Markov fastpaths target "
+                "num_speculative_tokens=5 (captured token buckets 6/12/18/24)."
+            )
+        else:
             n_spec = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
             if n_spec <= 0 or n_spec > 5:
                 raise ValueError(
                     f"VLLM_ILU_DSV41_IVCORE11_BS2=1 requires 1 <= num_speculative_tokens <= 5, got {n_spec}"
+                )
+            if n_spec != 5:
+                logger.info(
+                    "VLLM_ILU_DSV41_IVCORE11_BS2=1 with num_speculative_tokens=%d: "
+                    "Target G=4 LM head fastpath only captures token buckets (6, 12, 18, 24).",
+                    n_spec,
                 )
 
     load_ivcore11_kernels(strict=True)

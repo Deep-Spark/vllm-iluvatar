@@ -76,6 +76,7 @@ from ...query_quant import (
     query_inputs_are_compatible,
 )
 from ...rope import apply_rope
+from .bs2 import bs2_enabled
 from .compressed_kv_restore import (
     CompressedFamilySelection,
     TensorLayoutKey,
@@ -467,8 +468,6 @@ class IluDeepseekV41Indexer(nn.Module):
         self._indexer_role_backend = resolve_indexer_role_backend(
             vllm_config, prefix, config
         )
-        from .bs2 import bs2_enabled
-
         if bs2_enabled():
             from .bs2.attention_indexer import Bs2SparseAttnIndexer
 
@@ -1416,24 +1415,28 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if scheme is None:
             scheme = getattr(getattr(self.wo_b, "quant_method", None), "scheme", None)
         gemm_info = getattr(scheme, "gemm_info", None)
-        if scheme is None or gemm_info is None:
-            return None
-        pad_n = gemm_info.get_pad_n()
-        if pad_n != gemm_info.get_n():
-            return None
-        arena = wob.output_for(self.layer_id, flat, flat.dtype, pad_n)
-        if arena is None:
-            return None
         if (
-            getattr(scheme, "is_static_input_scheme", True)
+            scheme is None
+            or gemm_info is None
+            or not hasattr(scheme, "_get_layer_params")
+            or getattr(scheme, "is_static_input_scheme", True)
             or not getattr(scheme, "input_symmetric", False)
             or getattr(self.wo_b, "bias", None) is not None
         ):
-            wob.pending_layer = None
+            return None
+        pad_n = gemm_info.get_pad_n()
+        if pad_n != gemm_info.get_n() or gemm_info.get_pad_k() != gemm_info.get_k():
             return None
         w_q, w_s, x_s_static, zp, azp = scheme._get_layer_params(self.wo_b)
-        if x_s_static is not None or zp is not None or azp is not None:
-            wob.pending_layer = None
+        if (
+            x_s_static is not None
+            or zp is not None
+            or azp is not None
+            or w_q.dtype != torch.int8
+        ):
+            return None
+        arena = wob.output_for(self.layer_id, flat, flat.dtype, pad_n)
+        if arena is None:
             return None
         from vllm import _custom_ops as vllm_ops
 
@@ -1518,12 +1521,11 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 if is_dsv_grouped and _ATTN_ATTEST_DIR is not None:
                     _record_attn_hit("woa_consumed_dsv41_grouped_int8")
                 grouped = None
-                from .bs2 import bs2_enabled
-
                 if bs2_enabled() and hidden_states.dtype == torch.bfloat16:
                     woa_qm = getattr(self.wo_a, "quant_method", None)
                     if (
-                        getattr(woa_qm, "gemm_format", None) == "NN"
+                        self.n_local_groups == 4
+                        and getattr(woa_qm, "gemm_format", None) == "NN"
                         and hasattr(self.wo_a, "W_int8_grouped")
                         and hasattr(self.wo_a, "W_int8_scales")
                         and getattr(self.wo_a, "bmm_geom", None) is not None
@@ -1555,8 +1557,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     self.wo_a, attn_out, positions, self.cos_sin
                 )
             flat = grouped.flatten(1)
-            from .bs2 import bs2_enabled
-
             if bs2_enabled():
                 direct_out = self._bs2_wo_b_direct(flat)
                 if direct_out is not None:
@@ -1610,8 +1610,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if self.indexer is not None:
             # ReplicatedLinear returns (output, bias); bias is None.
             indexer_weights, _ = self.indexer.weights_proj(hidden_states)
-
-        from .bs2 import bs2_enabled
 
         if bs2_enabled():
             from .bs2.attention_indexer import try_query_project_norm
@@ -1801,8 +1799,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
 
         q = None
-        from .bs2 import bs2_enabled
-
         if bs2_enabled():
             from .bs2.attention_indexer import try_wqb_insert_bf16
 

@@ -99,6 +99,17 @@ def register_v4_weight(
     w: torch.Tensor, scale: torch.Tensor, *, old_ptr: int | None = None
 ) -> None:
     """Register an already-V4-packed tensor (e.g. after in-place storage expansion)."""
+    if (
+        not isinstance(w, torch.Tensor)
+        or not w.is_cuda
+        or not w.is_contiguous()
+        or w.ndim != 3
+        or w.dtype != torch.int8
+        or w.numel() <= 0
+    ):
+        raise ValueError(
+            "register_v4_weight requires a non-empty contiguous CUDA 3D int8 tensor"
+        )
     if old_ptr is not None and old_ptr != w.data_ptr():
         _V4_WEIGHT_REGISTRY.pop(old_ptr, None)
     _V4_WEIGHT_REGISTRY[w.data_ptr()] = (

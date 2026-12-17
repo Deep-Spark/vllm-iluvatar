@@ -66,6 +66,9 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    resolve_ep_rs_tp_ag_groups,
+)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_moe_padding import (
     _gathered_router_padding,
 )
@@ -1266,67 +1269,21 @@ class IluMoERunner(MoERunner):
         down_proj = getattr(layer, "down_proj", None)
         return getattr(down_proj, "reduce_results", False) is True
 
-    def _ilu_ep_tp_rs_ag_topology_valid(
-        self, dp_size: int, dp_rank: int, tp_group, ep_group
-    ) -> bool:
-        """Verify EP ranks are TP-contiguous: ep_rank == dp_rank * tp_size + tp_rank."""
-        tp_size = tp_group.world_size
-        cache_key = (id(ep_group), id(tp_group), dp_size, dp_rank)
-        cache = self.__dict__.setdefault("_ilu_rs_ag_topo_cache", {})
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        valid = False
-        if ep_group.world_size == dp_size * tp_size:
-            ep_ranks = getattr(ep_group, "ranks", None)
-            tp_ranks = getattr(tp_group, "ranks", None)
-            if (
-                ep_ranks is not None
-                and tp_ranks is not None
-                and len(ep_ranks) == ep_group.world_size
-                and len(tp_ranks) == tp_size
-                and list(ep_ranks[dp_rank * tp_size : (dp_rank + 1) * tp_size])
-                == list(tp_ranks)
-            ):
-                ep_rank = getattr(ep_group, "rank_in_group", None)
-                tp_rank = getattr(tp_group, "rank_in_group", None)
-                valid = (
-                    ep_rank is None
-                    or tp_rank is None
-                    or ep_rank == dp_rank * tp_size + tp_rank
-                )
-        cache[cache_key] = valid
-        return valid
-
     def _ilu_resolve_ep_rs_tp_ag(self, sizes: list[int]):
-        """Return ``(use_rs_ag, ep_ixfd_group, tp_ixfd_group)`` for current step."""
+        """Delegate EP/TP RS+AG topology and communicator selection to ilu_fused_moe_ep."""
         if not envs.VLLM_ILU_MOE_EP_RS_TP_AG:
             return False, None, None
-        dp_group = get_dp_group()
-        dp_rank = dp_group.rank_in_group
-        tp_group = get_tp_group()
-        tp_size = tp_group.world_size
-        local_tokens = sizes[dp_rank]
-        if not (
-            tp_size > 1
-            and 18 <= local_tokens <= 162
-            and local_tokens % tp_size == 0
-            and all(size == local_tokens for size in sizes)
-        ):
+        cache = self.__dict__.setdefault("_ilu_rs_ag_topo_cache", {})
+        groups = resolve_ep_rs_tp_ag_groups(
+            sizes,
+            get_dp_group().rank_in_group,
+            get_tp_group(),
+            get_ep_group(),
+            topo_cache=cache,
+        )
+        if groups is None:
             return False, None, None
-        ep_group = get_ep_group()
-        if not self._ilu_ep_tp_rs_ag_topology_valid(
-            len(sizes), dp_rank, tp_group, ep_group
-        ):
-            return False, None, None
-        ep_comm = getattr(ep_group, "device_communicator", None)
-        tp_comm = getattr(tp_group, "device_communicator", None)
-        ep_ixfd_group = getattr(ep_comm, "ixfd_group", None)
-        tp_ixfd_group = getattr(tp_comm, "ixfd_group", None)
-        if ep_ixfd_group is None or tp_ixfd_group is None:
-            return False, None, None
-        return True, ep_ixfd_group, tp_ixfd_group
+        return True, groups[0], groups[1]
 
     def _ilu_can_use_packed_int8_decode(
         self,

@@ -51,40 +51,67 @@ def test_padded_prefill_replay_samples_only_live_requests():
     assert sp.hidden_states[:2].tolist() == recurrent[[2, 1]].tolist()
 
 
-def test_uses_in_graph_local_argmax_requires_ilu_logits_processor(monkeypatch):
+def test_uses_in_graph_local_argmax_requires_opt_in_and_ilu_logits_processor(
+    monkeypatch,
+):
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
     from vllm_iluvatar.model_executor.layers.logits_processor import IluLogitsProcessor
+    from vllm_iluvatar.models.glm5next.mtp import IluGlm5NextMTP
     from vllm_iluvatar.models.step5.logits import Step5LogitsProcessor
     from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import (
         speculator as sp_mod,
     )
+
+    assert IluGlm5NextMTP.supports_in_graph_local_argmax is True
 
     monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: True)
     ilu_lp = object.__new__(IluLogitsProcessor)
     step5_lp = object.__new__(Step5LogitsProcessor)
     vanilla_lp = object.__new__(LogitsProcessor)
 
-    # Top-level or nested `.model.logits_processor` with IluLogitsProcessor -> True.
+    # Explicit opt-in on model or nested `.model` + IluLogitsProcessor -> True.
     sp_direct = SimpleNamespace(
         use_local_argmax_reduction=True,
         draft_logits=None,
-        model=SimpleNamespace(logits_processor=ilu_lp),
+        model=SimpleNamespace(
+            supports_in_graph_local_argmax=True, logits_processor=ilu_lp
+        ),
     )
     sp_nested = SimpleNamespace(
         use_local_argmax_reduction=True,
         draft_logits=None,
-        model=SimpleNamespace(model=SimpleNamespace(logits_processor=ilu_lp)),
+        model=SimpleNamespace(
+            supports_in_graph_local_argmax=True,
+            model=SimpleNamespace(logits_processor=ilu_lp),
+        ),
     )
     assert sp_mod._uses_in_graph_local_argmax(sp_direct) is True
     assert sp_mod._uses_in_graph_local_argmax(sp_nested) is True
+
+    # Unvalidated models without explicit opt-in must remain on TP>1 Option B
+    # even when using the global OOT IluLogitsProcessor.
+    sp_no_opt_in = SimpleNamespace(
+        use_local_argmax_reduction=True,
+        draft_logits=None,
+        model=SimpleNamespace(logits_processor=ilu_lp),
+    )
+    sp_nested_no_opt_in = SimpleNamespace(
+        use_local_argmax_reduction=True,
+        draft_logits=None,
+        model=SimpleNamespace(model=SimpleNamespace(logits_processor=ilu_lp)),
+    )
+    assert sp_mod._uses_in_graph_local_argmax(sp_no_opt_in) is False
+    assert sp_mod._uses_in_graph_local_argmax(sp_nested_no_opt_in) is False
 
     # Non-IluLogitsProcessor subclasses (e.g. Step5LogitsProcessor) must stay on Option B.
     for lp in (step5_lp, vanilla_lp, None):
         sp_other = SimpleNamespace(
             use_local_argmax_reduction=True,
             draft_logits=None,
-            model=SimpleNamespace(logits_processor=lp),
+            model=SimpleNamespace(
+                supports_in_graph_local_argmax=True, logits_processor=lp
+            ),
         )
         assert sp_mod._uses_in_graph_local_argmax(sp_other) is False
 
@@ -92,7 +119,9 @@ def test_uses_in_graph_local_argmax_requires_ilu_logits_processor(monkeypatch):
     sp_with_logits = SimpleNamespace(
         use_local_argmax_reduction=True,
         draft_logits=torch.empty(1),
-        model=SimpleNamespace(logits_processor=ilu_lp),
+        model=SimpleNamespace(
+            supports_in_graph_local_argmax=True, logits_processor=ilu_lp
+        ),
     )
     assert sp_mod._uses_in_graph_local_argmax(sp_with_logits) is False
     monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: False)

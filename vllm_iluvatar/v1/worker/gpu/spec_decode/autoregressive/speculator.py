@@ -57,7 +57,7 @@ def _use_tp1_full_draft_graph(speculator: Any) -> bool:
 
 
 def _uses_in_graph_local_argmax(speculator: Any) -> bool:
-    """True when local argmax runs through IluLogitsProcessor's graph-safe all_reduce."""
+    """True when the draft model opts in and uses IluLogitsProcessor's graph-safe all_reduce."""
     if not (
         is_ivcore11()
         and getattr(speculator, "use_local_argmax_reduction", False)
@@ -69,10 +69,17 @@ def _uses_in_graph_local_argmax(speculator: Any) -> bool:
     )
 
     model = getattr(speculator, "model", None)
-    for candidate in (model, getattr(model, "model", None)):
-        if isinstance(getattr(candidate, "logits_processor", None), IluLogitsProcessor):
-            return True
-    return False
+    candidates = (model, getattr(model, "model", None))
+    has_opt_in = any(
+        getattr(candidate, "supports_in_graph_local_argmax", False) is True
+        for candidate in candidates
+    )
+    if not has_opt_in:
+        return False
+    return any(
+        isinstance(getattr(candidate, "logits_processor", None), IluLogitsProcessor)
+        for candidate in candidates
+    )
 
 
 def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:

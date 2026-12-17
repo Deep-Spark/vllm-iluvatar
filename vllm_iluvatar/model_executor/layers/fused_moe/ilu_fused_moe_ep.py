@@ -55,6 +55,81 @@ from vllm_iluvatar.model_executor.layers.fused_moe.prepare_finalize.ilu_deepep_l
 
 logger = init_logger(__name__)
 
+
+def ep_tp_rs_ag_topology_valid(
+    dp_size: int,
+    dp_rank: int,
+    tp_group,
+    ep_group,
+    *,
+    topo_cache: dict | None = None,
+) -> bool:
+    """Verify EP ranks are TP-contiguous: ep_rank == dp_rank * tp_size + tp_rank."""
+    tp_size = tp_group.world_size
+    cache_key = (id(ep_group), id(tp_group), dp_size, dp_rank)
+    if topo_cache is not None:
+        cached = topo_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    valid = False
+    if ep_group.world_size == dp_size * tp_size:
+        ep_ranks = getattr(ep_group, "ranks", None)
+        tp_ranks = getattr(tp_group, "ranks", None)
+        if (
+            ep_ranks is not None
+            and tp_ranks is not None
+            and len(ep_ranks) == ep_group.world_size
+            and len(tp_ranks) == tp_size
+            and list(ep_ranks[dp_rank * tp_size : (dp_rank + 1) * tp_size])
+            == list(tp_ranks)
+        ):
+            ep_rank = getattr(ep_group, "rank_in_group", None)
+            tp_rank = getattr(tp_group, "rank_in_group", None)
+            valid = (
+                ep_rank is None
+                or tp_rank is None
+                or ep_rank == dp_rank * tp_size + tp_rank
+            )
+    if topo_cache is not None:
+        topo_cache[cache_key] = valid
+    return valid
+
+
+def resolve_ep_rs_tp_ag_groups(
+    sizes: list[int],
+    dp_rank: int,
+    tp_group,
+    ep_group,
+    *,
+    sequence_parallel: bool = False,
+    topo_cache: dict | None = None,
+):
+    """Select ``(ep_ixfd_group, tp_ixfd_group)`` for balanced EP RS + TP AG, else None."""
+    if sequence_parallel or not envs.VLLM_ILU_MOE_EP_RS_TP_AG:
+        return None
+    tp_size = tp_group.world_size
+    local_tokens = sizes[dp_rank]
+    if not (
+        tp_size > 1
+        and 18 <= local_tokens <= 162
+        and local_tokens % tp_size == 0
+        and all(size == local_tokens for size in sizes)
+    ):
+        return None
+    if not ep_tp_rs_ag_topology_valid(
+        len(sizes), dp_rank, tp_group, ep_group, topo_cache=topo_cache
+    ):
+        return None
+    ep_comm = getattr(ep_group, "device_communicator", None)
+    tp_comm = getattr(tp_group, "device_communicator", None)
+    ep_ixfd_group = getattr(ep_comm, "ixfd_group", None)
+    tp_ixfd_group = getattr(tp_comm, "ixfd_group", None)
+    if ep_ixfd_group is None or tp_ixfd_group is None:
+        return None
+    return ep_ixfd_group, tp_ixfd_group
+
+
 # Named for DS4 originally; the override now also serves GLM-5.2 (``naive``).
 _DECODE_EP_BACKEND = envs.VLLM_ILU_DECODE_EP_BACKEND
 _USE_FUSED_MOE = envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO == "FUSED"
@@ -692,33 +767,28 @@ class IluFusedMoEEP:
             fused_output[start:stop] += shared_output
         tp_group = get_tp_group()
         local_tokens = sizes[rank]
-        use_rs_ag = (
-            envs.VLLM_ILU_MOE_EP_RS_TP_AG
-            and not sequence_parallel
-            and tp_group.world_size > 1
-            and 18 <= local_tokens <= 162
-            and local_tokens % tp_group.world_size == 0
-            and all(size == local_tokens for size in sizes)
-            and get_ep_group().world_size == len(sizes) * tp_group.world_size
+        rs_ag_groups = resolve_ep_rs_tp_ag_groups(
+            sizes,
+            rank,
+            tp_group,
+            get_ep_group(),
+            sequence_parallel=sequence_parallel,
         )
-        if use_rs_ag:
+        if rs_ag_groups is not None:
+            ep_ixfd_group, tp_ixfd_group = rs_ag_groups
             logger.info_once(
                 "MoE EP reduce-scatter + TP all-gather: local_tokens=%d",
                 local_tokens,
             )
-            ep_comm = get_ep_group().device_communicator
-            assert ep_comm is not None and ep_comm.ixfd_group is not None
-            tp_comm = tp_group.device_communicator
-            assert tp_comm is not None and tp_comm.ixfd_group is not None
             shard = fused_output.new_empty(
                 (local_tokens // tp_group.world_size, *fused_output.shape[1:])
             )
             ixfd.reduce_scatter_tensor(
-                shard, fused_output, group=ep_comm.ixfd_group, async_op=True
+                shard, fused_output, group=ep_ixfd_group, async_op=True
             )
             gathered = fused_output.new_empty((local_tokens, *fused_output.shape[1:]))
             ixfd.all_gather_into_tensor(
-                gathered, shard, group=tp_comm.ixfd_group, async_op=True
+                gathered, shard, group=tp_ixfd_group, async_op=True
             )
             return gathered
         fuse = (not sequence_parallel) and envs.VLLM_ILU_FUSE_EP_COMBINE

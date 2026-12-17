@@ -1756,10 +1756,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     def update_draft_decode_metadata(
         self, metadata: IluDeepseekV32IndexerMetadata
     ) -> None:
-        use_fused = getattr(self, "_fused_glm5next_decode_metadata", None)
-        if use_fused is None:
-            use_fused = not hasattr(self, "cu_seqlens_kv_buffer")
-        if use_fused:
+        if self._fused_glm5next_decode_metadata:
             dec = metadata.decode
             if dec is None or metadata.num_decodes <= 0:
                 return

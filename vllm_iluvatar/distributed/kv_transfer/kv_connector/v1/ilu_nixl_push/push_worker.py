@@ -11,6 +11,7 @@ import queue
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import msgspec
@@ -63,8 +64,10 @@ from .base_worker import IluNixlPushWorkerMixin
 from .chunk_tracker import (
     _CHUNK_PROGRESS_PREFIX,
     ChunkTrackerMixin,
+    RegistrationKey,
     _ChunkBulkTask,
     canonical_base_req_id,
+    registration_key,
     request_id_match_keys,
 )
 from .handshake import (
@@ -93,6 +96,7 @@ from .metadata import (
     resolve_push_registration_timeout,
 )
 from .progress import PushWriterWake, ucx_progress
+from .recovery import REG_RELAY, RegistrationRecovery
 from .registration import RegistrationMixin
 from .xfer_plan import (
     CompiledXferPlan,
@@ -104,6 +108,13 @@ from .xfer_plan import (
 )
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class DecodeCancellation:
+    registration: dict[str, Any]
+    received_at: float
+    drained: bool = False
 
 
 def _infer_pp_split(vllm_config) -> str:
@@ -307,17 +318,25 @@ class IluNixlPushConnectorWorkerMixin(
             self._max_lease_duration = self._push_registration_timeout + float(
                 self._kv_lease_duration_cfg
             )
+        self._recovery = RegistrationRecovery(self)
         self._lease_hard_deadlines: dict[str, float] = {}
         self._lease_capped_reqs: set[str] = set()
         self._lease_err_notified_reqs: set[str] = set()
-        self._lease_err_inbox: queue.Queue[str] = queue.Queue()
+        self._source_retire_inbox: queue.Queue[tuple[str, bool]] = queue.Queue()
+        self._source_retirement_requested: set[str] = set()
+        self._source_draining: dict[str, bool] = {}
         self._abort_err_inbox: queue.Queue[tuple[str, bool]] = queue.Queue()
-        self._deferred_abort_err_inbox: queue.Queue[tuple[str, str]] = queue.Queue()
-        self._deferred_cancel_ack_inbox: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._deferred_abort_err_inbox: queue.Queue[
+            tuple[str, str] | tuple[str, str, str]
+        ] = queue.Queue()
+        self._deferred_cancel_ack_inbox: queue.Queue[
+            tuple[str, str] | tuple[str, str, str]
+        ] = queue.Queue()
         self._aborted_req_tombstones: dict[str, tuple[float, bool, bool]] = {}
-        self._cancelled_d_regs: dict[str, float] = {}
+        self._cancelled_d_regs: dict[RegistrationKey, DecodeCancellation] = {}
         self._aborted_inflight_sends: set[str] = set()
         self._cancel_ack_inflight_sends: set[str] = set()
+        self._draining_d_cancels: dict[str, DecodeCancellation] = {}
         self._aborted_recv_reqs: set[str] = set()
         self._settled_recv_bases: dict[str, float] = {}
         self._req_peer_targets: dict[str, tuple[str, str]] = {}
@@ -412,6 +431,11 @@ class IluNixlPushConnectorWorkerMixin(
         ):
             return
         self._ensure_req_indices()
+        with self._chunk_lock:
+            for rid, peer in getattr(metadata, "producer_peers", {}).items():
+                if rid not in self._stopped_producers:
+                    self._producer_peers[rid] = peer
+                    self._producer_peer_index.add(rid)
         if metadata.reqs_to_recv:
             for req_id in list(metadata.reqs_to_recv):
                 meta = metadata.reqs_to_recv[req_id]
@@ -450,6 +474,13 @@ class IluNixlPushConnectorWorkerMixin(
                     self._recv_meta_index.add(req_id)
 
         pending_recv_ids = list(metadata.reqs_to_recv) if metadata.reqs_to_recv else []
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            deadline = time.perf_counter() + self._get_push_recv_timeout()
+            for rid, reg in metadata.push_registrations.items():
+                epoch = recovery._allocation_epoch(reg)
+                if epoch and not reg.get("notify_release_only"):
+                    recovery.activate(rid, epoch, deadline)
         super().start_load_kv(metadata)
         if metadata.reqs_to_send:
             hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
@@ -803,6 +834,17 @@ class IluNixlPushConnectorWorkerMixin(
                         "Ignoring undecodable control message on worker rank %d",
                         worker_rank,
                     )
+                    continue
+                if (
+                    isinstance(msg, (list, tuple))
+                    and len(msg) == 3
+                    and msg[0] == REG_RELAY
+                    and msg[1] == engine_id
+                    and self._recovery is not None
+                    and isinstance(msg[2], bytes)
+                    and msg[2].startswith(PUSH_REG_NOTIF_PREFIX)
+                ):
+                    self._recovery.enqueue("relay", msg[2])
                     continue
                 if (
                     isinstance(msg, (list, tuple))
@@ -1561,9 +1603,19 @@ class IluNixlPushConnectorWorkerMixin(
             if self._push_writer_stop.is_set():
                 break
             failed = False
+            retry_wait = None
+            recovery = getattr(self, "_recovery", None)
             try:
                 # 0. Single-Owner NIXL installs, heartbeats, and raw notifs.
                 self._drain_single_owner_inboxes()
+                # Close an expired source before processing deferred submissions.
+                if hasattr(self, "_source_retire_inbox"):
+                    while True:
+                        try:
+                            rid, expired = self._source_retire_inbox.get_nowait()
+                        except queue.Empty:
+                            break
+                        self._retire_source_on_writer(rid, expired)
 
                 # 1. D registrations to send (leader-filtered + RLE compressed).
                 while True:
@@ -1579,17 +1631,14 @@ class IluNixlPushConnectorWorkerMixin(
                         rid, blocks, rd = self._deferred_push_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    cancel_key = canonical_base_req_id(rid)
-                    if self._is_cancelled_d_reg(
-                        cancel_key
-                    ) or self._is_aborted_req_tombstone(cancel_key):
-                        self._evict_finished_request(rid)
-                        decode_req_id = str(rd.get("request_id", ""))
-                        if not decode_req_id.startswith(_CHUNK_PROGRESS_PREFIX):
+                    if self._producer_push_fenced(rid, rd):
+                        if rid in self._stopped_producers and not rd[
+                            "request_id"
+                        ].startswith(_CHUNK_PROGRESS_PREFIX):
                             with self._sending_transfers_lock:
-                                has_inflight = bool(self._sending_transfers.get(rid))
-                            if not has_inflight:
-                                self._writer_done_sending.put((rid, False))
+                                active = bool(self._sending_transfers.get(rid))
+                            if not active:
+                                self._report_source_write(rid)
                         continue
                     self._do_start_push_kv(rid, blocks, rd)
 
@@ -1599,37 +1648,27 @@ class IluNixlPushConnectorWorkerMixin(
                         rid, blocks = self._finished_blocks_inbox.get_nowait()
                     except queue.Empty:
                         break
-                    cancel_key = canonical_base_req_id(rid)
-                    if self._is_cancelled_d_reg(
-                        cancel_key
-                    ) or self._is_aborted_req_tombstone(cancel_key):
-                        self._evict_finished_request(rid)
-                        self._writer_done_sending.put((rid, False))
-                        continue
-                    matched = self._pop_matching_registration(rid)
-                    if matched is not None:
-                        self._do_start_push_kv(rid, blocks, matched)
-                    else:
-                        self._push_finished_blocks[rid] = blocks
-                        self._finished_blocks_index.add(rid)
+                    self._handle_finished_blocks_on_writer(rid, blocks)
 
                 # 3a. Emit fast :ERR / CANCEL ack for aborted sends and leases
                 # capped by max absolute duration BEFORE evicting peer target metadata.
                 if hasattr(self, "_deferred_cancel_ack_inbox"):
                     while True:
                         try:
-                            rem_req_id, dst_eid = (
+                            rem_req_id, dst_eid, *epoch = (
                                 self._deferred_cancel_ack_inbox.get_nowait()
                             )
                         except queue.Empty:
                             break
                         if not self._session_accepts_work(dst_eid):
                             continue
-                        self._send_cancel_ack_to_paired_ranks(rem_req_id, dst_eid)
+                        self._send_cancel_ack_to_paired_ranks(
+                            rem_req_id, dst_eid, *epoch
+                        )
                 if hasattr(self, "_deferred_abort_err_inbox"):
                     while True:
                         try:
-                            rem_req_id, dst_eid = (
+                            rem_req_id, dst_eid, *epoch = (
                                 self._deferred_abort_err_inbox.get_nowait()
                             )
                         except queue.Empty:
@@ -1637,7 +1676,7 @@ class IluNixlPushConnectorWorkerMixin(
                         if not self._session_accepts_work(dst_eid):
                             continue
                         for rkey in sorted(self._remote_agents.get(dst_eid, ())):
-                            self._emit_fast_err_notif(rem_req_id, dst_eid, rkey)
+                            self._emit_fast_err_notif(rem_req_id, dst_eid, rkey, *epoch)
                 if hasattr(self, "_abort_err_inbox"):
                     while True:
                         try:
@@ -1651,14 +1690,6 @@ class IluNixlPushConnectorWorkerMixin(
                         self._handle_aborted_send_on_writer(
                             rid, is_chunk_aborted=is_chunk_aborted
                         )
-                if hasattr(self, "_lease_err_inbox"):
-                    while True:
-                        try:
-                            rid = self._lease_err_inbox.get_nowait()
-                        except queue.Empty:
-                            break
-                        self._emit_lease_expired_err_on_writer(rid)
-
                 # 3b. Evict finished/expired block state.
                 while True:
                     try:
@@ -1680,6 +1711,10 @@ class IluNixlPushConnectorWorkerMixin(
                 known_inbound = getattr(self, "_known_inbound_agents", None)
                 for remote_agent_name, notifs in incoming.items():
                     for notif in notifs:
+                        if recovery is not None and recovery.consume(
+                            notif, remote_agent_name
+                        ):
+                            continue
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(
                                 notif, remote_agent_name=remote_agent_name or None
@@ -1704,6 +1739,9 @@ class IluNixlPushConnectorWorkerMixin(
                                     known_inbound = getattr(
                                         self, "_known_inbound_agents", None
                                     )
+
+                if recovery is not None:
+                    retry_wait = recovery.progress()
 
                 # 4b. Non-blocking chunk promotion + ready chunked-bulk WRITEs.
                 self._activate_pending_chunks()
@@ -1758,20 +1796,25 @@ class IluNixlPushConnectorWorkerMixin(
                         ):
                             continue
                         for rkey in rkeys:
-                            self._emit_fast_err_notif(rem_req_id, dst_eid, rkey)
+                            self._emit_registration_error(
+                                rid, rem_req_id, dst_eid, rkey
+                            )
                     for rid, target in cancel_ack_targets.items():
                         cancel_ack_inflight.discard(rid)
                         if isinstance(aborted_inflight, set):
                             aborted_inflight.discard(rid)
-                        if target is not None:
+                        cancellation = getattr(self, "_draining_d_cancels", {}).pop(
+                            rid, None
+                        )
+                        if cancellation is not None:
+                            self._finish_d_cancellation(cancellation)
+                        elif target is not None:
                             dst_eid, rem_req_id, _ = target
                             if (
                                 dst_eid not in pending_inv
                                 and self._session_accepts_work(dst_eid)
                             ):
-                                self._send_cancel_ack_to_paired_ranks(
-                                    rem_req_id, dst_eid
-                                )
+                                self._send_producer_cancel(rid, rem_req_id, dst_eid)
                         else:
                             self._emit_cancel_ack_on_writer(rid)
                         self._evict_finished_request(rid)
@@ -1783,13 +1826,18 @@ class IluNixlPushConnectorWorkerMixin(
                                 dst_eid not in pending_inv
                                 and self._session_accepts_work(dst_eid)
                             ):
-                                self._send_cancel_ack_to_paired_ranks(
-                                    rem_req_id, dst_eid
-                                )
+                                self._send_producer_cancel(rid, rem_req_id, dst_eid)
                         else:
                             self._emit_cancel_ack_on_writer(rid)
                         self._evict_finished_request(rid)
                     for rid in done_send:
+                        logger.debug(
+                            "PUSH_REG WRITE reaped p=%s pp=%s tp=%s failed=%s",
+                            rid,
+                            self.pp_rank,
+                            self.tp_rank,
+                            rid in failed_send,
+                        )
                         if (
                             hasattr(self, "_tail_chunk_ready_at")
                             and rid in self._tail_chunk_ready_at
@@ -1798,14 +1846,18 @@ class IluNixlPushConnectorWorkerMixin(
                             self._push_obs_stats().record_tail_chunk_exposed(
                                 (time.perf_counter() - t_ready) * 1000.0
                             )
-                        self._writer_done_sending.put(
-                            (
-                                rid,
-                                (rid in failed_send)
-                                and (rid not in aborted_targets)
-                                and (rid not in cancel_ack_targets),
+                        source_draining = getattr(self, "_source_draining", {})
+                        if rid in source_draining:
+                            self._finish_source_retirement(
+                                rid, source_draining.pop(rid)
                             )
-                        )
+                        else:
+                            self._report_source_write(
+                                rid,
+                                rid in failed_send
+                                and rid not in aborted_targets
+                                and rid not in cancel_ack_targets,
+                            )
 
                 # 6. Tear down replaced / TTL-expired remote engines safely on writer.
                 if hasattr(self, "_evict_engine_inbox"):
@@ -1857,8 +1909,8 @@ class IluNixlPushConnectorWorkerMixin(
                     and not self._disconnect_inbox.empty()
                 )
                 or (
-                    hasattr(self, "_lease_err_inbox")
-                    and not self._lease_err_inbox.empty()
+                    hasattr(self, "_source_retire_inbox")
+                    and not self._source_retire_inbox.empty()
                 )
                 or (
                     hasattr(self, "_abort_err_inbox")
@@ -1878,7 +1930,7 @@ class IluNixlPushConnectorWorkerMixin(
                 )
             )
             if native_wake:
-                wake.wait(timeout=sleep_s if active or failed else None)
+                wake.wait(timeout=sleep_s if active or failed else retry_wait)
             elif active:
                 self._push_writer_stop.wait(timeout=sleep_s)
             else:
@@ -1962,8 +2014,7 @@ class IluNixlPushConnectorWorkerMixin(
             premature_done = {
                 rid
                 for rid in done_req_ids
-                if rid not in terminating_inflight
-                and (rid in open_req_ids or self._chunk_matches_any(rid, open_req_ids))
+                if rid not in terminating_inflight and rid in open_req_ids
             }
             # Intermediate chunks complete before the final chunk is submitted;
             # suppress per-chunk completion here and let the terminal chunk emit
@@ -1976,6 +2027,45 @@ class IluNixlPushConnectorWorkerMixin(
         return done_req_ids, failed_req_ids
 
     # --- WRITE Execution & V2 Bitset / Fast-:ERR Notifications --------- #
+
+    def _handle_finished_blocks_on_writer(self, rid, blocks):
+        if (
+            self._known_no_write_rank()
+            or rid in self._stopped_producers
+            or self._is_aborted_req_tombstone(rid)
+        ):
+            self._report_source_write(rid)
+            return
+        matched = self._pop_matching_registration(rid)
+        if matched is not None:
+            self._do_start_push_kv(rid, blocks, matched)
+        else:
+            self._push_finished_blocks[rid] = blocks
+            self._finished_blocks_index.add(rid)
+
+    def _producer_epoch(self, rid):
+        return getattr(self, "_producer_regs", {}).get(rid, {}).get("reg_epoch")
+
+    def _producer_push_fenced(self, rid, reg):
+        return (
+            rid in self._stopped_producers
+            or self._is_cancelled_d_reg(registration_key(reg))
+            or self._is_aborted_req_tombstone(rid)
+        )
+
+    def _emit_registration_error(self, rid, remote_id, engine, rank):
+        epoch = self._producer_epoch(rid)
+        if epoch is None:
+            self._emit_fast_err_notif(remote_id, engine, rank)
+        else:
+            self._emit_fast_err_notif(remote_id, engine, rank, epoch)
+
+    def _send_producer_cancel(self, rid, remote_id, engine):
+        epoch = self._producer_epoch(rid)
+        if epoch is None:
+            self._send_cancel_ack_to_paired_ranks(remote_id, engine)
+        else:
+            self._send_cancel_ack_to_paired_ranks(remote_id, engine, epoch)
 
     def _uses_region_mapped_xfer(self, engine_id: str) -> bool:
         return (
@@ -2004,6 +2094,7 @@ class IluNixlPushConnectorWorkerMixin(
         remote_key: int,
         *,
         status: str = "OK",
+        epoch: str | None = None,
     ) -> bytes:
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
@@ -2011,7 +2102,7 @@ class IluNixlPushConnectorWorkerMixin(
         pp_producers = self._effective_pp_producers_for_remote(
             dst_engine_id, remote_pp_rank
         )
-        return format_push_notif(
+        wire = format_push_notif(
             remote_request_id,
             self.world_size,
             pp_producers,
@@ -2019,6 +2110,11 @@ class IluNixlPushConnectorWorkerMixin(
             src_tp=getattr(self, "tp_rank", 0),
             status=status,
         )
+
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None and epoch is not None:
+            return recovery.result(epoch, wire)
+        return wire
 
     def _send_push_notif_safe(
         self,
@@ -2048,17 +2144,25 @@ class IluNixlPushConnectorWorkerMixin(
             return False
 
     def _emit_fast_err_notif(
-        self, remote_request_id: str, dst_engine_id: str, remote_key: int
+        self,
+        remote_request_id: str,
+        dst_engine_id: str,
+        remote_key: int,
+        epoch: str | None = None,
     ) -> None:
         self._emit_control_notif(
-            remote_request_id, dst_engine_id, remote_key, status="ERR"
+            remote_request_id, dst_engine_id, remote_key, status="ERR", epoch=epoch
         )
 
     def _emit_cancel_ack_notif(
-        self, remote_request_id: str, dst_engine_id: str, remote_key: int
+        self,
+        remote_request_id: str,
+        dst_engine_id: str,
+        remote_key: int,
+        epoch: str | None = None,
     ) -> None:
         self._emit_control_notif(
-            remote_request_id, dst_engine_id, remote_key, status="CANCEL"
+            remote_request_id, dst_engine_id, remote_key, status="CANCEL", epoch=epoch
         )
 
     def _emit_control_notif(
@@ -2068,6 +2172,7 @@ class IluNixlPushConnectorWorkerMixin(
         remote_key: int,
         *,
         status: str,
+        epoch: str | None = None,
     ) -> None:
         raw_req_id = (
             remote_request_id[len(_CHUNK_PROGRESS_PREFIX) :].split(":", 1)[-1]
@@ -2079,7 +2184,7 @@ class IluNixlPushConnectorWorkerMixin(
             return
         try:
             ctrl_notif = self._make_pp_aware_notif_id(
-                raw_req_id, dst_engine_id, remote_key, status=status
+                raw_req_id, dst_engine_id, remote_key, status=status, epoch=epoch
             )
             self.nixl_wrapper.send_notif(agent_name, notif_msg=ctrl_notif)
             if status == "ERR":
@@ -2095,7 +2200,9 @@ class IluNixlPushConnectorWorkerMixin(
                 exc_info=True,
             )
 
-    def _send_cancel_ack_to_paired_ranks(self, rem_req_id: str, dst_eid: str) -> None:
+    def _send_cancel_ack_to_paired_ranks(
+        self, rem_req_id: str, dst_eid: str, epoch: str | None = None
+    ) -> None:
         is_predictable_empty = self._is_predictable_empty_producer()
         if getattr(self, "_empty_producer_rank", False) and is_predictable_empty:
             return
@@ -2108,7 +2215,10 @@ class IluNixlPushConnectorWorkerMixin(
             else set()
         )
         for rkey in sorted(k for k in remote_agents if k not in inactive_keys):
-            self._emit_cancel_ack_notif(rem_req_id, dst_eid, rkey)
+            if epoch is None:
+                self._emit_cancel_ack_notif(rem_req_id, dst_eid, rkey)
+            else:
+                self._emit_cancel_ack_notif(rem_req_id, dst_eid, rkey, epoch)
 
     def _send_fast_err_notif_from_registration(
         self, request_id: str, reg: dict[str, Any]
@@ -2118,7 +2228,9 @@ class IluNixlPushConnectorWorkerMixin(
         if not dst_eid or not rem_req_id:
             return
         for rkey in sorted(self._remote_agents.get(dst_eid, ())):
-            self._emit_fast_err_notif(str(rem_req_id), str(dst_eid), rkey)
+            self._emit_registration_error(
+                request_id, str(rem_req_id), str(dst_eid), rkey
+            )
         with self._sending_transfers_lock:
             self._send_failures.add(request_id)
 
@@ -2128,22 +2240,30 @@ class IluNixlPushConnectorWorkerMixin(
         local_block_ids,
         registration_data: dict[str, Any],
     ) -> None:
-        if registration_data.get("notify_release_only"):
-            decode_req_id = str(registration_data.get("request_id", ""))
-            if not decode_req_id.startswith(_CHUNK_PROGRESS_PREFIX):
-                self._writer_done_sending.put((request_id, False))
+        if registration_data.get("reg_epoch"):
+            logger.debug(
+                "PUSH_REG matched p=%s d=%s epoch=%s pp=%d tp=%d",
+                request_id,
+                registration_data["request_id"],
+                registration_data["reg_epoch"],
+                self.pp_rank,
+                self.tp_rank,
+            )
+        self._ensure_req_indices()
+        with self._chunk_lock:
+            fenced = self._producer_push_fenced(request_id, registration_data)
+            matched = not fenced and self._bind_producer_locked(
+                request_id, registration_data
+            )
+        if not matched:
             return None
-
-        cancel_key = canonical_base_req_id(request_id)
-        if self._is_cancelled_d_reg(cancel_key) or self._is_aborted_req_tombstone(
-            cancel_key
-        ):
+        if registration_data.get("notify_release_only"):
             decode_req_id = str(registration_data.get("request_id", ""))
             if not decode_req_id.startswith(_CHUNK_PROGRESS_PREFIX):
                 with self._sending_transfers_lock:
                     has_inflight = bool(self._sending_transfers.get(request_id))
                 if not has_inflight:
-                    self._writer_done_sending.put((request_id, False))
+                    self._report_source_write(request_id)
             return None
 
         # P0-4 Empty/skipped V4.1 producer rank excluded from D's effective_pp_producers:
@@ -2154,7 +2274,7 @@ class IluNixlPushConnectorWorkerMixin(
         ):
             decode_req_id = str(registration_data.get("request_id", ""))
             if not decode_req_id.startswith(_CHUNK_PROGRESS_PREFIX):
-                self._writer_done_sending.put((request_id, False))
+                self._report_source_write(request_id)
             return None
 
         decode_engine_id = registration_data["decode_engine_id"]
@@ -2169,7 +2289,7 @@ class IluNixlPushConnectorWorkerMixin(
                 with self._sending_transfers_lock:
                     has_inflight = bool(self._sending_transfers.get(request_id))
                 if not has_inflight:
-                    self._writer_done_sending.put((request_id, False))
+                    self._report_source_write(request_id)
             return None
         fut = self._ensure_handshake(
             decode_engine_id,
@@ -2264,7 +2384,10 @@ class IluNixlPushConnectorWorkerMixin(
                 if not self._is_predictable_empty_producer():
                     for remote_key in sorted(remote_agents):
                         notif_id = self._make_pp_aware_notif_id(
-                            meta.remote.request_id, engine_id, remote_key
+                            meta.remote.request_id,
+                            engine_id,
+                            remote_key,
+                            epoch=self._producer_epoch(req_id),
                         )
                         if not self._send_push_notif_safe(
                             remote_agents[remote_key],
@@ -2274,7 +2397,7 @@ class IluNixlPushConnectorWorkerMixin(
                             remote_key=remote_key,
                         ):
                             send_failed = True
-                self._writer_done_sending.put((req_id, send_failed))
+                self._report_source_write(req_id, send_failed)
             return
 
         engine_routes = getattr(self, "_mamba_hma_routes", {}).get(engine_id)
@@ -2306,7 +2429,7 @@ class IluNixlPushConnectorWorkerMixin(
             self.use_mla and tp_ratio > 1 and (self.tp_rank % tp_ratio != 0)
         )
 
-        handles: list[int] = []
+        handles = []
         active_rkeys: list[int] = []
         try:
             for remote_key in sorted(remote_agents):
@@ -2316,7 +2439,10 @@ class IluNixlPushConnectorWorkerMixin(
                         and not self._is_predictable_empty_producer()
                     ):
                         notif_id = self._make_pp_aware_notif_id(
-                            meta.remote.request_id, engine_id, remote_key
+                            meta.remote.request_id,
+                            engine_id,
+                            remote_key,
+                            epoch=self._producer_epoch(req_id),
                         )
                         self._send_push_notif_safe(
                             remote_agents[remote_key],
@@ -2427,7 +2553,7 @@ class IluNixlPushConnectorWorkerMixin(
                     self._push_obs_stats().record_tail_chunk_exposed(
                         (time.perf_counter() - t_ready) * 1000.0
                     )
-                self._writer_done_sending.put((req_id, False))
+                self._report_source_write(req_id)
 
     def _get_or_compile_xfer_plan(
         self, dst_engine_id: str, remote_key: int, block_size_ratio: int
@@ -2475,7 +2601,10 @@ class IluNixlPushConnectorWorkerMixin(
             self.transfer_topo.block_size, remote_info.remote_block_size
         )
         notif_id = self._make_pp_aware_notif_id(
-            remote_request_id, dst_engine_id, remote_key
+            remote_request_id,
+            dst_engine_id,
+            remote_key,
+            epoch=self._producer_epoch(request_id),
         )
         is_progress_only = remote_request_id.startswith(_CHUNK_PROGRESS_PREFIX)
 
@@ -2647,6 +2776,14 @@ class IluNixlPushConnectorWorkerMixin(
                 notif_msg=b"" if is_progress_only else notif_id,
             )
             self.nixl_wrapper.transfer(handle)
+            logger.debug(
+                "PUSH_REG WRITE submitted p=%s d=%s peer=%s rank=%s descriptors=%d",
+                request_id,
+                remote_request_id,
+                dst_engine_id,
+                remote_key,
+                len(local_block_descs_ids),
+            )
             self._push_obs_stats().compiled_xfer_submissions += 1
             return handle
         except Exception as e:
@@ -2664,8 +2801,9 @@ class IluNixlPushConnectorWorkerMixin(
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
             if not peer_invalid:
-                # P0-4 Fast fail-closed notification to D so D frees blocks immediately!
-                self._emit_fast_err_notif(remote_request_id, dst_engine_id, remote_key)
+                self._emit_registration_error(
+                    request_id, remote_request_id, dst_engine_id, remote_key
+                )
             if not self._handle_failed_transfer(request_id, handle):
                 return handle
             return None
@@ -2676,18 +2814,28 @@ class IluNixlPushConnectorWorkerMixin(
         recv_map = self._recving_metadata
         if not recv_map:
             return None
+        recovery = getattr(self, "_recovery", None)
         if notif_req_id in recv_map:
-            return notif_req_id
+            return notif_req_id if recovery is None else None
         self._ensure_req_indices()
-        matched = self._recv_meta_index.match_first(notif_req_id, recv_map)
-        if matched is not None:
-            return matched
+        candidates = self._recv_meta_index.match_all(notif_req_id).intersection(
+            recv_map
+        )
+        if candidates:
+            if len(candidates) != 1:
+                return None
+            matched = next(iter(candidates))
+            return matched if recovery is None else None
         notif_keys = set(request_id_match_keys(notif_req_id))
+        candidates = set()
         for recv_req_id in recv_map:
             self._recv_meta_index.add(recv_req_id)
             if set(request_id_match_keys(recv_req_id)) & notif_keys:
-                return recv_req_id
-        return None
+                candidates.add(recv_req_id)
+        if len(candidates) != 1:
+            return None
+        matched = candidates.pop()
+        return matched if recovery is None else None
 
     def _complete_d_recv_notif(self, recv_req_id: str) -> None:
         self._recving_transfers.setdefault(recv_req_id, [])
@@ -2719,6 +2867,8 @@ class IluNixlPushConnectorWorkerMixin(
             self._failed_pre_recvs.add(notif_req_id)
 
     def _link_pre_recvs(self) -> None:
+        if getattr(self, "_recovery", None) is not None:
+            return  # Scoped results are delivered by the allocation ledger.
         failed_pre = getattr(self, "_failed_pre_recvs", None)
         if failed_pre:
             still_failed: set[str] = set()
@@ -2742,6 +2892,10 @@ class IluNixlPushConnectorWorkerMixin(
 
     def _get_new_notifs(self) -> set[str]:
         assert self.transfer_topo is not None
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            self._ensure_req_indices()
+            recovery.deliver_terminals()
         if not hasattr(self, "_recv_notif_bitsets"):
             self._recv_notif_bitsets = defaultdict(set)
         if not hasattr(self, "_recv_cancel_bitsets"):
@@ -2779,6 +2933,8 @@ class IluNixlPushConnectorWorkerMixin(
                 raise RuntimeError(f"Unsupported KV transfer role: {kv_role}")
 
             if is_d_recv:
+                if recovery is not None:
+                    continue
                 base_req_id = get_base_request_id(req_id)
                 cancel_key = canonical_base_req_id(req_id)
                 recv_count_key = f"recv:{cancel_key}"
@@ -2923,11 +3079,8 @@ class IluNixlPushConnectorWorkerMixin(
                 self.consumer_notification_counts_by_req[req_id]
                 == expected_notifications
             ):
-                notified_req_ids.add(req_id)
                 del self.consumer_notification_counts_by_req[req_id]
-                self._reqs_to_process.discard(req_id)
-                self._reqs_to_send.pop(req_id, None)
-                self._clear_lease_tracking(req_id)
+                self._request_source_retirement(req_id, expired=False)
         return notified_req_ids
 
     def _get_max_lease_duration(self) -> float:
@@ -2939,6 +3092,7 @@ class IluNixlPushConnectorWorkerMixin(
         )
 
     def _clear_lease_tracking(self, req_id: str) -> None:
+        getattr(self, "_source_retirement_requested", set()).discard(req_id)
         hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
         if isinstance(hard_deadlines, dict):
             hard_deadlines.pop(req_id, None)
@@ -2976,9 +3130,7 @@ class IluNixlPushConnectorWorkerMixin(
         if dst_eid is None:
             peer_targets = getattr(self, "_req_peer_targets", None)
             if isinstance(peer_targets, dict):
-                pair = peer_targets.get(
-                    canonical_base_req_id(req_id)
-                ) or peer_targets.get(get_base_request_id(req_id))
+                pair = peer_targets.get(req_id)
                 if pair is not None:
                     dst_eid, rem_req_id = pair
 
@@ -2991,7 +3143,7 @@ class IluNixlPushConnectorWorkerMixin(
             return
         target_rkeys = rkeys if rkeys else sorted(remote_agents)
         for rkey in target_rkeys:
-            self._emit_fast_err_notif(str(rem_req_id), str(dst_eid), rkey)
+            self._emit_registration_error(req_id, str(rem_req_id), str(dst_eid), rkey)
 
     def _aborted_tombstone_ttl(self) -> float:
         return max(self._get_push_recv_timeout(), 120.0)
@@ -3008,11 +3160,10 @@ class IluNixlPushConnectorWorkerMixin(
             tombstones = {}
             self._aborted_req_tombstones = tombstones
         now = time.perf_counter()
-        cancel_key = canonical_base_req_id(req_id)
-        prev = tombstones.get(cancel_key)
+        prev = tombstones.get(req_id)
         already_notified = bool(prev[1]) if prev is not None else False
         prev_cancel = bool(prev[2]) if prev is not None and len(prev) >= 3 else False
-        tombstones[cancel_key] = (
+        tombstones[req_id] = (
             now,
             notified or already_notified,
             use_cancel_quorum or prev_cancel,
@@ -3029,21 +3180,32 @@ class IluNixlPushConnectorWorkerMixin(
         tombstones = getattr(self, "_aborted_req_tombstones", None)
         if not isinstance(tombstones, dict):
             return False
-        cancel_key = canonical_base_req_id(req_id)
-        entry = tombstones.get(cancel_key)
+        entry = tombstones.get(req_id)
         if entry is None:
             return False
         if time.perf_counter() - entry[0] > self._aborted_tombstone_ttl():
-            tombstones.pop(cancel_key, None)
+            tombstones.pop(req_id, None)
             return False
         return True
 
-    def _consume_aborted_req_tombstone(self, base_rid: str) -> tuple[bool, bool, bool]:
+    def _consume_aborted_req_tombstone(
+        self, req_id: str, *, exact: bool = False
+    ) -> tuple[bool, bool, bool]:
         """Return ``(hit, should_notify, use_cancel_quorum)`` for a late ``PUSH_REG``."""
         tombstones = getattr(self, "_aborted_req_tombstones", None)
         if not isinstance(tombstones, dict):
             return False, False, False
-        cancel_key = canonical_base_req_id(base_rid)
+        cancel_key = req_id
+        if not exact and cancel_key not in tombstones:
+            candidates = [
+                key
+                for key in tombstones
+                if set(request_id_match_keys(key)).intersection(
+                    request_id_match_keys(req_id)
+                )
+            ]
+            if len(candidates) == 1:
+                cancel_key = candidates[0]
         entry = tombstones.get(cancel_key)
         if entry is None:
             return False, False, False
@@ -3091,6 +3253,8 @@ class IluNixlPushConnectorWorkerMixin(
         rkeys: list[int] | None = None
 
         if reg is None:
+            reg = getattr(self, "_producer_regs", {}).get(req_id)
+        if reg is None:
             chunk_lock = getattr(self, "_chunk_lock", None)
             if chunk_lock is not None:
                 with chunk_lock:
@@ -3118,9 +3282,7 @@ class IluNixlPushConnectorWorkerMixin(
         if not dst_eid or not rem_req_id:
             peer_targets = getattr(self, "_req_peer_targets", None)
             if isinstance(peer_targets, dict):
-                pair = peer_targets.get(
-                    canonical_base_req_id(req_id)
-                ) or peer_targets.get(get_base_request_id(req_id))
+                pair = peer_targets.get(req_id)
                 if pair is not None:
                     dst_eid, rem_req_id = pair
 
@@ -3128,6 +3290,9 @@ class IluNixlPushConnectorWorkerMixin(
             return False
         dst_eid_str = str(dst_eid)
         rem_req_id_str = str(rem_req_id)
+        epoch = (
+            reg.get("reg_epoch") if reg is not None else self._producer_epoch(req_id)
+        )
         if not self._session_accepts_work(dst_eid_str):
             return True
         if (
@@ -3136,14 +3301,21 @@ class IluNixlPushConnectorWorkerMixin(
         ):
             return True
 
-        remote_agents = getattr(self, "_remote_agents", {}).get(dst_eid_str)
-        if remote_agents:
+        def notify(remote_agents):
             if use_cancel_quorum:
-                self._send_cancel_ack_to_paired_ranks(rem_req_id_str, dst_eid_str)
+                route = (epoch,) if epoch is not None else ()
+                self._send_cancel_ack_to_paired_ranks(
+                    rem_req_id_str, dst_eid_str, *route
+                )
             else:
                 target_rkeys = rkeys if rkeys else sorted(remote_agents)
                 for rkey in target_rkeys:
-                    self._emit_fast_err_notif(rem_req_id_str, dst_eid_str, rkey)
+                    route = (epoch,) if epoch is not None else ()
+                    self._emit_fast_err_notif(rem_req_id_str, dst_eid_str, rkey, *route)
+
+        remote_agents = getattr(self, "_remote_agents", {}).get(dst_eid_str)
+        if remote_agents:
+            notify(remote_agents)
             return True
 
         if reg is not None:
@@ -3161,19 +3333,7 @@ class IluNixlPushConnectorWorkerMixin(
                     reg.get("decode_pp_split", "") or "",
                 )
                 if fut is None:
-                    if use_cancel_quorum:
-                        self._send_cancel_ack_to_paired_ranks(
-                            rem_req_id_str, dst_eid_str
-                        )
-                    else:
-                        remote_agents = getattr(self, "_remote_agents", {}).get(
-                            dst_eid_str
-                        )
-                        if remote_agents:
-                            for rkey in sorted(remote_agents):
-                                self._emit_fast_err_notif(
-                                    rem_req_id_str, dst_eid_str, rkey
-                                )
+                    notify(getattr(self, "_remote_agents", {}).get(dst_eid_str, {}))
                     return True
 
                 inbox_attr = (
@@ -3192,7 +3352,8 @@ class IluNixlPushConnectorWorkerMixin(
                         return
                     deferred_q = getattr(self, q_attr, None)
                     if deferred_q is not None:
-                        deferred_q.put((rid, eid))
+                        route = (epoch,) if epoch is not None else ()
+                        deferred_q.put((rid, eid, *route))
                     wake_ev = getattr(self, "_push_writer_wake", None)
                     if wake_ev is not None:
                         wake_ev.set()
@@ -3206,6 +3367,13 @@ class IluNixlPushConnectorWorkerMixin(
         self, req_id: str, *, is_chunk_aborted: bool = False
     ) -> None:
         """Notify D and clean up P-side state for an aborted producer request."""
+        self._ensure_req_indices()
+        with self._chunk_lock:
+            if req_id in self._stopped_producers:
+                return
+            match = self._find_matching_registration(req_id)
+            if match is not None:
+                self._bind_producer_locked(req_id, match[1])
         with self._sending_transfers_lock:
             has_active_write = bool(self._sending_transfers.get(req_id))
         if has_active_write:
@@ -3240,146 +3408,131 @@ class IluNixlPushConnectorWorkerMixin(
         if is_chunk_aborted:
             self._writer_done_sending.put((req_id, False))
 
-    def _record_cancelled_d_reg(self, base_rid: str) -> None:
-        cancelled = getattr(self, "_cancelled_d_regs", None)
-        if not isinstance(cancelled, dict):
-            cancelled = {}
-            self._cancelled_d_regs = cancelled
-        now = time.perf_counter()
-        cancel_key = canonical_base_req_id(base_rid)
-        cancelled[cancel_key] = now
-        if len(cancelled) > 4096:
-            cutoff = now - self._aborted_tombstone_ttl()
-            cancelled = {k: ts for k, ts in cancelled.items() if ts > cutoff}
-            if len(cancelled) > 4096:
-                for stale_k in list(cancelled)[: len(cancelled) - 2048]:
-                    cancelled.pop(stale_k, None)
-            self._cancelled_d_regs = cancelled
-
-    def _is_cancelled_d_reg(self, base_rid: str) -> bool:
-        cancelled = getattr(self, "_cancelled_d_regs", None)
-        if not isinstance(cancelled, dict):
+    def _is_cancelled_d_reg(self, key: RegistrationKey) -> bool:
+        cancellations = getattr(self, "_cancelled_d_regs", {})
+        record = cancellations.get(key)
+        if record is None:
             return False
-        cancel_key = canonical_base_req_id(base_rid)
-        ts = cancelled.get(cancel_key)
-        if ts is None:
-            return False
-        if time.perf_counter() - ts > self._aborted_tombstone_ttl():
-            cancelled.pop(cancel_key, None)
+        if record.drained and (
+            time.perf_counter() - record.received_at > self._aborted_tombstone_ttl()
+        ):
+            cancellations.pop(key, None)
             return False
         return True
+
+    def _cancel_producer_locked(self, reg_data):
+        key = registration_key(reg_data)
+        bound = self._producer_ids.get(key)
+        if bound is not None:
+            return bound, True
+
+        _, rid, _ = key
+        lookup = reg_data.get("producer_request_id") or rid
+        with self._sending_transfers_lock:
+            # The stored peer/request tuple is direct evidence for old sends
+            # that started before they entered the chunk registration cache.
+            inflight = {
+                req
+                for req, target in self._inflight_send_targets.items()
+                if self._sending_transfers.get(req)
+                and target[:2] == key[:2]
+                and key[2] is None
+            }
+            known = set(self._chunk_open) | self._sending_transfers.keys()
+        known.update(self._producer_peer_index.match_all(lookup))
+        known.update(self._finished_blocks_index.match_all(lookup))
+        known.update((lookup, rid))
+        for candidate in (lookup, rid):
+            if not (
+                candidate in self._reqs_to_send
+                or candidate in self._reqs_to_process
+                or candidate in self._producer_peers
+                or candidate in self._push_finished_blocks
+                or candidate in self._chunk_open
+                or candidate in self._sending_transfers
+            ):
+                known.discard(candidate)
+        matches = inflight | {
+            req
+            for req in known
+            if (
+                req in self._chunk_registrations
+                and registration_key(self._chunk_registrations[req]) == key
+            )
+            or self._registration_targets_producer(reg_data, req)
+        }
+        if len(matches) == 1:
+            return matches.pop(), True
+        alias_keys = set(request_id_match_keys(lookup))
+        has_local_candidate = bool(
+            self._stopped_producer_index.match_all(lookup)
+        ) or any(alias_keys.intersection(request_id_match_keys(req)) for req in known)
+        return None, has_local_candidate
+
+    def _finish_d_cancellation(self, record):
+        record.drained = True
+        self._emit_cancel_ack_on_writer(
+            record.registration["request_id"], reg=record.registration
+        )
 
     def _handle_d_cancel_active_recv_on_writer(
         self, rid: str, reg_data: dict[str, Any]
     ) -> None:
-        """Handle D-side ``cancel_active_recv`` PUSH_REG with per-rank DMA safety.
-
-        Guarantees no producer rank ACKs ``CANCEL`` while holding an in-flight
-        ``PROC`` WRITE handle to D's blocks. On PP>1 / TP>1, D waits for all
-        paired producer ranks to ACK ``CANCEL`` before releasing KV blocks.
-        """
-        cancel_key = canonical_base_req_id(rid)
-        if self._is_cancelled_d_reg(cancel_key):
+        """Fence the exact decode registration and ACK only after its producer drains."""
+        self._ensure_req_indices()
+        key = registration_key(reg_data)
+        if self._is_cancelled_d_reg(key):
             self._push_obs_stats().skipped_redundant_push_regs += 1
-            return
-        self._record_cancelled_d_reg(cancel_key)
+            record = self._cancelled_d_regs[key]
+            if record.drained:
+                if key[2] is not None:
+                    self._finish_d_cancellation(record)
+                return
+            if record in getattr(self, "_draining_d_cancels", {}).values():
+                return
+        else:
+            if not hasattr(self, "_cancelled_d_regs"):
+                self._cancelled_d_regs = {}
+            now = time.perf_counter()
+            if len(self._cancelled_d_regs) >= 4096:
+                cutoff = now - self._aborted_tombstone_ttl()
+                for stale, previous in list(self._cancelled_d_regs.items()):
+                    if previous.drained and previous.received_at < cutoff:
+                        self._cancelled_d_regs.pop(stale)
+            record = DecodeCancellation(reg_data, now)
+            self._cancelled_d_regs[key] = record
 
-        with self._sending_transfers_lock:
-            active_rids = [
-                k
-                for k, handles in self._sending_transfers.items()
-                if handles and canonical_base_req_id(k) == cancel_key
-            ]
-        if active_rids:
-            # Active RDMA WRITE in PROC on this rank: cancel future chunks and
-            # defer CANCEL ack until step 5 drains all PROC handles.
-            self._record_aborted_req_tombstone(
-                rid, notified=True, use_cancel_quorum=True
-            )
-            cancel_inflight = getattr(self, "_cancel_ack_inflight_sends", None)
-            if not isinstance(cancel_inflight, set):
-                cancel_inflight = set()
-                self._cancel_ack_inflight_sends = cancel_inflight
-            for active_rid in active_rids:
-                self._clear_aborted_chunk_pending_state(active_rid)
-                cancel_inflight.add(active_rid)
-            return
-
-        fin = self._pop_matching_finished_blocks(rid)
-        done_rids: list[str] = []
-        if fin is not None:
-            done_rids.append(fin[0])
-        chunk_rids: set[str] = set()
         with self._chunk_lock:
-            for plan_key in self._chunk_pending:
-                if canonical_base_req_id(plan_key[0]) == cancel_key:
-                    chunk_rids.add(plan_key[0])
-            for plan_key in self._chunk_plans:
-                if canonical_base_req_id(plan_key[0]) == cancel_key:
-                    chunk_rids.add(plan_key[0])
-            for chunk_id in getattr(self, "_chunk_registrations", ()):
-                if canonical_base_req_id(chunk_id) == cancel_key:
-                    chunk_rids.add(chunk_id)
-        with self._sending_transfers_lock:
-            for open_id in self._chunk_open:
-                if canonical_base_req_id(open_id) == cancel_key:
-                    chunk_rids.add(open_id)
-        for chunk_rid in sorted(chunk_rids):
-            if chunk_rid not in done_rids:
-                done_rids.append(chunk_rid)
-        self._evict_finished_request(rid)
-        for done_rid in done_rids:
-            self._writer_done_sending.put((done_rid, False))
-
-        dst_eid = reg_data.get("decode_engine_id")
-        rem_req_id = reg_data.get("request_id") or rid
-        if not dst_eid:
-            return
-        dst_eid_str = str(dst_eid)
-        rem_req_id_str = str(rem_req_id)
-        if not self._session_accepts_work(dst_eid_str):
-            return
-        if (
-            getattr(self, "_empty_producer_rank", False)
-            and self._is_predictable_empty_producer()
-        ):
-            return
-
-        remote_agents = getattr(self, "_remote_agents", {}).get(dst_eid_str)
-        if remote_agents:
-            self._send_cancel_ack_to_paired_ranks(rem_req_id_str, dst_eid_str)
-            return
-
-        decode_host = reg_data.get("decode_host")
-        decode_port = int(reg_data.get("decode_port") or 0)
-        if decode_host and decode_port > 0:
-            fut = self._ensure_handshake(
-                dst_eid_str,
-                str(decode_host),
-                decode_port,
-                int(reg_data.get("decode_tp_size", 1)),
-                int(reg_data.get("decode_pp_size", 1)),
-                reg_data.get("decode_pp_split", "") or "",
+            producer, possible_producer = self._cancel_producer_locked(reg_data)
+            retired = key in self._retired_regs
+            lookup = reg_data.get("producer_request_id") or rid
+            staged = self._pending_d_registrations.get(lookup)
+            # An exact previously staged registration that never acquired a
+            # producer binding cannot have submitted a handle.
+            fenced_unmatched = (
+                not possible_producer
+                and staged is not None
+                and registration_key(staged) == key
             )
-            if fut is None:
-                self._send_cancel_ack_to_paired_ranks(rem_req_id_str, dst_eid_str)
+            self._drop_pending_registration_locked(reg_data)
+            if producer is None and not (retired or fenced_unmatched):
+                return
+            if producer is not None:
+                self._stop_producer_locked(producer)
+        if producer is not None:
+            self._clear_aborted_chunk_pending_state(producer)
+            with self._sending_transfers_lock:
+                has_inflight = bool(self._sending_transfers.get(producer))
+            if has_inflight:
+                if not hasattr(self, "_draining_d_cancels"):
+                    self._draining_d_cancels = {}
+                self._draining_d_cancels[producer] = record
+                self._cancel_ack_inflight_sends.add(producer)
                 return
 
-            def _on_cancel_ack_hs_done(
-                f,
-                req_id_cb: str = rem_req_id_str,
-                eid_cb: str = dst_eid_str,
-            ) -> None:
-                if f.cancelled() or f.exception() is not None:
-                    return
-                deferred_q = getattr(self, "_deferred_cancel_ack_inbox", None)
-                if deferred_q is not None:
-                    deferred_q.put((req_id_cb, eid_cb))
-                wake_ev = getattr(self, "_push_writer_wake", None)
-                if wake_ev is not None:
-                    wake_ev.set()
-
-            fut.add_done_callback(_on_cancel_ack_hs_done)
+            self._evict_finished_request(producer)
+            self._writer_done_sending.put((producer, False))
+        self._finish_d_cancellation(record)
 
     def _session_accepts_work(self, engine_id: str) -> bool:
         """Return False only if ``engine_id`` is explicitly DRAINING or STUCK."""
@@ -3394,62 +3547,60 @@ class IluNixlPushConnectorWorkerMixin(
         session = sessions.get(engine_id)
         return True if session is None else not session.is_draining_or_stuck
 
+    def _source_lease_due(self, req_id, now):
+        expires = self._reqs_to_send.get(req_id)
+        return expires is not None and (
+            now >= expires
+            or now
+            >= getattr(self, "_lease_hard_deadlines", {}).get(req_id, float("inf"))
+            or req_id in getattr(self, "_lease_capped_reqs", ())
+        )
+
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
-        if not self._reqs_to_send:
-            self._last_lease_expired = set()
-            return
+        # The main thread only nominates expirations. It cannot tell whether
+        # the writer is between submitting a WRITE and collecting its handle.
         now = time.perf_counter()
-        hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
-        if not isinstance(hard_deadlines, dict):
-            hard_deadlines = {}
-            self._lease_hard_deadlines = hard_deadlines
-        capped_reqs = getattr(self, "_lease_capped_reqs", None)
-        if not isinstance(capped_reqs, set):
-            capped_reqs = set()
-            self._lease_capped_reqs = capped_reqs
-        err_notified = getattr(self, "_lease_err_notified_reqs", None)
-        if not isinstance(err_notified, set):
-            err_notified = set()
-            self._lease_err_notified_reqs = err_notified
+        for req_id in list(self._reqs_to_send):
+            if req_id not in done_sending and self._source_lease_due(req_id, now):
+                self._request_source_retirement(req_id, expired=True)
 
-        expired_now: set[str] = set()
-        notify_writer = False
-        for req_id, expires in list(self._reqs_to_send.items()):
-            hard_deadline = hard_deadlines.get(req_id)
-            hit_hard_cap = req_id in capped_reqs or (
-                hard_deadline is not None and now >= hard_deadline
-            )
-            if not hit_hard_cap and now < expires:
-                continue
+    def _request_source_retirement(self, req_id, *, expired):
+        if not self._writer_is_live():
+            # Startup and synchronous connector use have no concurrent submitter.
+            self._retire_source_on_writer(req_id, expired)
+            return
+        if not hasattr(self, "_source_retirement_requested"):
+            self._source_retirement_requested = set()
+        if req_id not in self._source_retirement_requested:
+            self._source_retirement_requested.add(req_id)
+            self._source_retire_inbox.put((req_id, expired))
+            self._push_writer_wake.set()
 
-            if hit_hard_cap and req_id not in err_notified:
-                err_notified.add(req_id)
-                if req_id not in capped_reqs:
-                    capped_reqs.add(req_id)
-                    self._push_obs_stats().lease_renewal_capped += 1
-                    logger.warning(
-                        "Max absolute KV lease duration (%.1fs) reached for "
-                        "request %s; expiring KV lease and notifying consumer.",
-                        self._get_max_lease_duration(),
-                        req_id,
-                    )
-                err_inbox = getattr(self, "_lease_err_inbox", None)
-                if err_inbox is not None:
-                    err_inbox.put(req_id)
-                    notify_writer = True
+    def _retire_source_on_writer(self, req_id, expired):
+        still_live = req_id in self._reqs_to_send or req_id in self._reqs_to_process
+        if not still_live or (
+            expired and not self._source_lease_due(req_id, time.perf_counter())
+        ):
+            getattr(self, "_source_retirement_requested", set()).discard(req_id)
+            return
+        self._clear_aborted_chunk_pending_state(req_id)
+        with self._sending_transfers_lock:
+            active = bool(self._sending_transfers.get(req_id))
+        if active:
+            if not hasattr(self, "_source_draining"):
+                self._source_draining = {}
+            self._source_draining[req_id] = expired
+            return
+        getattr(self, "_source_draining", {}).pop(req_id, None)
+        self._finish_source_retirement(req_id, expired)
 
-            # Never free P KV blocks while an active RDMA WRITE handle is still
-            # in PROC reading from those blocks.
-            with self._sending_transfers_lock:
-                has_active_write = bool(self._sending_transfers.get(req_id))
-            if has_active_write:
-                logger.warning(
-                    "Deferring KV lease reclamation for request %s while "
-                    "NIXL WRITE handle is still in flight.",
-                    req_id,
-                )
-                continue
-
+    def _finish_source_retirement(self, req_id, expired):
+        if expired:
+            hard = getattr(self, "_lease_hard_deadlines", {}).get(req_id)
+            if req_id in getattr(self, "_lease_capped_reqs", ()) or (
+                hard is not None and time.perf_counter() >= hard
+            ):
+                self._emit_lease_expired_err_on_writer(req_id)
             count = self.consumer_notification_counts_by_req.pop(req_id, 0)
             self.expected_consumer_notifications_by_req.pop(req_id, None)
             self.xfer_stats.record_kv_expired_req()
@@ -3459,15 +3610,14 @@ class IluNixlPushConnectorWorkerMixin(
                 req_id,
                 count,
             )
-            self._reqs_to_process.discard(req_id)
-            del self._reqs_to_send[req_id]
-            self._clear_lease_tracking(req_id)
-            done_sending.add(req_id)
-            expired_now.add(req_id)
+        self._evict_finished_request(req_id)
+        self._writer_done_sending.put((req_id, False))
 
-        if notify_writer and hasattr(self, "_push_writer_wake"):
-            self._push_writer_wake.set()
-        self._last_lease_expired = expired_now
+    def _report_source_write(self, req_id, failed=False):
+        if not failed:
+            with self._chunk_lock:
+                self._stop_producer_locked(req_id)
+        self._writer_done_sending.put((req_id, failed))
 
     def _send_ready_to_report(self, req_id: str) -> bool:
         """Whether a completed WRITE may be reported as ``finished_sending``.
@@ -3550,6 +3700,10 @@ class IluNixlPushConnectorWorkerMixin(
 
         self._last_lease_expired = set()
         results = self._base_push_transfer_results()
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            for rid in results.finished_recving or ():
+                recovery.finished(rid, rid in (results.failed_recving or ()))
         lease_expired: set[str] = getattr(self, "_last_lease_expired", set())
         done_sending = results.finished_sending
         now = time.perf_counter()
@@ -3791,6 +3945,16 @@ class IluNixlPushConnectorWorkerMixin(
                     if len(history) > 4096:
                         history.pop(next(iter(history)))
 
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            logger.info(
+                "PUSH_REG peer cleanup engine=%s generation=%s ttl=%s",
+                engine_id,
+                recovery._generation(engine_id),
+                log_eviction,
+            )
+            recovery.peers.pop(engine_id, None)
+            recovery.peer_writers.pop(engine_id, None)
         self._cleanup_remote_engine_aux_state(engine_id)
         if has_remote:
             super()._cleanup_remote_engine(engine_id, log_eviction=log_eviction)
@@ -3860,6 +4024,9 @@ class IluNixlPushConnectorWorkerMixin(
                 # valid until the writer exits.
                 raise RuntimeError("NIXL push writer did not stop before shutdown")
             self._push_writer_thread = None
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            recovery.shutdown()
         try:
             send_lock = getattr(self, "_sending_transfers_lock", None)
             with send_lock or contextlib.nullcontext():

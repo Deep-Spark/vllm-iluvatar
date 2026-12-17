@@ -1041,3 +1041,46 @@ def test_epoch_cancel_cannot_claim_unbound_armed_alias(monkeypatch):
     assert (current, 0) in p._chunk_pending
     assert current in p._chunk_open and current not in p._stopped_producers
     assert b.results[1, "CANCEL"] == 0 and not b.writes
+
+
+@pytest.mark.parametrize("retries,mixed", [(0, False), (2, False), (2, True)])
+@pytest.mark.parametrize("byte_handles", [False, True])
+def test_nixl_sender_identity_across_binding_types(
+    monkeypatch, retries, mixed, byte_handles
+):
+    b = Bus(monkeypatch, retries)
+    use_legacy(b, mixed)
+    d, rec = b.d, b.d._recovery
+    names = [f"agent-{rank}" for rank in range(8)]
+    handles = {
+        i: name.encode() if byte_handles else name for i, name in enumerate(names)
+    }
+    d._remote_agents["eng-p0"] = handles
+
+    def send(target, notif_msg):
+        assert isinstance(target, bytes if byte_handles else str)
+        b.send(next(i for i, value in handles.items() if value == target), notif_msg)
+
+    d.nixl_wrapper.send_notif = send
+
+    def receive(rank, wire):
+        state = rec.pending[RID]
+        before = (set(state.acked), set(state.completed))
+        # A different sender must not be allowed to claim a real rank.
+        rec.consume(wire, "agent-other")
+        assert before == (state.acked, state.completed)
+        assert rec.consume(wire, names[rank] if byte_handles else names[rank].encode())
+
+    b.receive = receive
+    b.start()
+    state = rec.pending[RID]
+    if retries and not mixed:
+        assert state.acked == set(range(8))
+    b.blocks()
+    assert state.completed == set(WRITERS)
+    d._get_new_notifs()
+    assert d._recving_transfers.pop(RID) == []
+    rec.finished(RID, False)
+    assert not rec._legacy_receives
+    if not state.reliable:
+        assert set(rec._legacy_retired) == {(RID, names[i].encode()) for i in WRITERS}

@@ -35,6 +35,15 @@ MAX_RELAY_BYTES = 8 << 20
 MAX_RELAY_JOBS = 64
 
 
+def _agent_key(agent: str | bytes) -> bytes:
+    """NIXL 1.3.2 returns bytes on add_remote_agent, str on get_new_notifs.
+
+    Compare the exact UTF-8 bytes without changing the transport handle used
+    to send notifications. Never coerce an unknown sender to a known peer.
+    """
+    return agent.encode("utf-8") if isinstance(agent, str) else agent
+
+
 def recovery_config(config):
     get = getattr(config, "get_from_extra_config", None)
     if not callable(get):
@@ -50,7 +59,7 @@ def recovery_config(config):
 class Registration:
     data: dict[str, Any]
     wire: bytes
-    targets: dict[int, str]
+    targets: dict[int, str | bytes]
     writers: set[int]
     generation: int
     deadline: float
@@ -157,8 +166,8 @@ class RegistrationRecovery:
         self.peer_writers: dict[str, set[int]] = {}
         self.pending: dict[str, Registration] = {}
         self.draining: dict[tuple[str, str], Registration] = {}
-        self._legacy_receives: dict[tuple[str, str], Registration] = {}
-        self._legacy_retired: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._legacy_receives: dict[tuple[str, bytes], Registration] = {}
+        self._legacy_retired: OrderedDict[tuple[str, bytes], float] = OrderedDict()
         self.receipts: OrderedDict[tuple[str, str, str | None], Receipt] = OrderedDict()
         self.inbox = queue.SimpleQueue()
         self.terminals = queue.SimpleQueue()
@@ -263,7 +272,7 @@ class RegistrationRecovery:
             self.w._failed_recv_reqs.put(rid)
             return True
         if not reliable:
-            candidates = {(rid, targets[rank]) for rank in writers}
+            candidates = {(rid, _agent_key(targets[rank])) for rank in writers}
             self._expire_legacy_receipts(now)
             if (
                 candidates & self._legacy_receives.keys()
@@ -446,7 +455,9 @@ class RegistrationRecovery:
                     rid = data["request_id"]
                     self.pending.pop(rid)
                     for rank in state.writers:
-                        self._legacy_receives.pop((rid, state.targets[rank]), None)
+                        self._legacy_receives.pop(
+                            (rid, _agent_key(state.targets[rank])), None
+                        )
                     if disconnected and w._retry_invalidated_registration(rid, data):
                         return
                     w._push_reg_retried_reqs.discard(rid)
@@ -567,7 +578,7 @@ class RegistrationRecovery:
         deadline = time.perf_counter() + self.w._max_lease_duration
         rid = state.data["request_id"]
         for rank in state.writers:
-            key = rid, state.targets[rank]
+            key = rid, _agent_key(state.targets[rank])
             if self._legacy_receives.get(key) is state:
                 self._legacy_receives.pop(key)
                 self._legacy_retired[key] = deadline
@@ -597,6 +608,7 @@ class RegistrationRecovery:
         """Account for a completion while its transport source is still known."""
         if notif.startswith((PUSH_REG_NOTIF_PREFIX, b"HB:")):
             return False
+        source = _agent_key(source) if source is not None else None
         tagged_ack = notif.startswith(REG_ACK)
         tagged_result = notif.startswith(REG_RESULT)
         try:
@@ -631,7 +643,7 @@ class RegistrationRecovery:
                 if (
                     not state.cancelling
                     and rank in state.targets
-                    and state.targets[rank] == source
+                    and _agent_key(state.targets[rank]) == source
                     and rank not in state.acked
                 ):
                     state.acked.add(rank)
@@ -645,7 +657,7 @@ class RegistrationRecovery:
             ):
                 return True
             rank = parsed.src_pp * tp + parsed.src_tp
-            if rank in state.writers and state.targets[rank] == source:
+            if rank in state.writers and _agent_key(state.targets[rank]) == source:
                 self._consume_result(state, rank, parsed)
             return True
 
@@ -663,7 +675,9 @@ class RegistrationRecovery:
             return parsed.req_id in self.active
         if state.settled or not self._original_session(state):
             return True
-        (rank,) = (key for key in state.writers if state.targets[key] == source)
+        (rank,) = (
+            key for key in state.writers if _agent_key(state.targets[key]) == source
+        )
         tp = int(state.data["remote_tp_size"])
         if (
             parsed.src_pp is not None

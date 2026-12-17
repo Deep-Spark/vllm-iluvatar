@@ -172,6 +172,9 @@ class IluGlm5NextMultiTokenPredictor(Glm5NextMultiTokenPredictor):
 
 
 class IluGlm5NextMTP(Glm5NextMTP, SupportsPP):
+    # Validated for TP>1 in-graph local argmax via IluLogitsProcessor on ivcore11.
+    supports_in_graph_local_argmax: bool = True
+
     def process_weights_after_loading(self) -> None:
         prepare_indexer_projection_weights(self)
 

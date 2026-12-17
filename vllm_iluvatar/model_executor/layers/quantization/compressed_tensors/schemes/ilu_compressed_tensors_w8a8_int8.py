@@ -244,7 +244,7 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
                 },
                 (4096, 8192): {
                     "format": "TN",
-                    "func": [(0, w8a8_gemm)],
+                    "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
                 },
                 # Select GEMV/GEMM here; ixformer/ixinfer selects the GEMM tile.
                 # Shared gate/up: TP4 / TP2 / TP1.

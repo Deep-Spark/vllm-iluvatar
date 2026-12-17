@@ -1314,3 +1314,77 @@ def test_packed_int8_decode_guards(monkeypatch, reason):
     # Must NOT have passed packed 3-tuple or pre_routed metadata.
     assert isinstance(seen["hidden_states"], torch.Tensor)
     assert seen.get("pre_routed") is None
+
+
+def test_online_quant_w4a8_nn_v2_falls_back_from_packed_int8_decode(monkeypatch):
+    """Online MoEComputeBindingMixin (ixinfer_w4a8_nn_v2) falls back to base MoERunner."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixinfer_w4a8 import (
+        IxInferW4A8Backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    class _DummyOnlineW4A8Method(MoEComputeBindingMixin):
+        def __init__(self):
+            self.moe = SimpleNamespace(num_experts=288, ep_size=16)
+            cfg = MoEComputeConfig(
+                hidden=4096,
+                intermediate=2048,
+                local_num_experts=18,
+                global_num_experts=288,
+                activation="silu",
+                limit=10.0,
+            )
+            sel = MoEComputeSelection(
+                name="ixinfer_w4a8",
+                layout="NN",
+                arch="ivcore11",
+            )
+            self._compute = IxInferW4A8Backend(cfg, sel)
+
+    online_method = _DummyOnlineW4A8Method()
+    assert online_method.supports_packed_int8_prefill is True
+    assert getattr(online_method, "supports_packed_int8_decode", False) is False
+
+    runner = _make_stub_runner(has_shared_experts=False)
+    runner.__dict__.pop("_ilu_fused_ep_combine_cached", None)
+    runner.__dict__["_ilu_fused_ep_combine_eligible_cached"] = True
+    runner._fse_fuse_gate = False
+    runner.routed_experts.quant_method = online_method
+    runner.routed_experts.expert_map = torch.zeros(18)
+    runner.routed_experts._use_ixmm_decode = False
+    runner.routed_experts.w13_input_scale = None
+    runner.routed_experts.custom_routing_function = None
+    runner.router = SimpleNamespace()
+
+    monkeypatch.setattr(mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_EP_COMBINE", False)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_PACKED_INT8_DECODE", True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_RS_TP_AG", False)
+    ctx = SimpleNamespace(
+        dp_metadata=SimpleNamespace(
+            all_ranks_decode_only=True,
+            num_tokens_across_dp_cpu=torch.tensor([24, 24], dtype=torch.int32),
+        )
+    )
+    monkeypatch.setattr(mod, "get_forward_context", lambda: ctx)
+
+    fused_mock = MagicMock(return_value="fused_path")
+    base_mock = MagicMock(return_value="base_path")
+    runner._forward_fused_ep_combine = fused_mock
+    monkeypatch.setattr(MoERunner, "forward", base_mock)
+
+    x = torch.zeros((24, 4096), dtype=torch.bfloat16)
+    assert runner.forward(x, torch.zeros((24, 288))) == "base_path"
+    fused_mock.assert_not_called()
+    base_mock.assert_called_once()

@@ -180,6 +180,7 @@ def test_glm_loop_indexer_draft_decode_metadata_update_and_env(monkeypatch):
         ),
     )
     idx_builder = object.__new__(ilu_indexer.IluDeepseekV32IndexerMetadataBuilder)
+    idx_builder._fused_glm5next_decode_metadata = True
     idx_builder.compress_ratio = 1
     dec = SimpleNamespace(
         per_req_decode_lens=torch.tensor([1, 1], dtype=torch.int32),

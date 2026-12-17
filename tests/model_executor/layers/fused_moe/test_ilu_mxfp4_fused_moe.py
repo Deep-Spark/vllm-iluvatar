@@ -38,6 +38,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_mxfp4_fused_moe import (
     _ilu_mxfp4_fused_experts_ixformer,
     _swigluoai_uninterleave,
     dequant_mxfp4_to_bf16,
+    expand_routed_fp8,
     ilu_mxfp4_fused_experts_torch,
 )
 
@@ -685,6 +686,7 @@ def test_ixformer_pipeline_wires_args_correctly(
     expand_call.assert_called_once()
     assert expand_call.call_args.args[1] is dst_to_src
     assert expand_call.call_args.args[2] == _TOPK
+    assert "src_to_dst" not in expand_call.call_args.kwargs
 
     # 3) + 5) group_gemm_fp4: two calls, both fuse_swiglu=False, row_mapping=None.
     assert fake_ixfops.group_gemm_fp4.call_count == 2
@@ -956,3 +958,47 @@ def test_skip_sort_is_model_opt_in(
     monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: ctx)
     layer = SimpleNamespace(_ilu_v41_skip_sort_supported=v41)
     assert decode_skip_sort(layer) == expected
+
+
+def test_routed_fp8_accepts_legacy_ixformer_signature(monkeypatch):
+    monkeypatch.setenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1")
+
+    def gather(x, order, top_k):
+        return x, order
+
+    x = torch.empty(4096, 5120, dtype=torch.bfloat16, device="meta")
+    order = torch.empty(4096 * 6, dtype=torch.int32, device="meta")
+    inverse = torch.empty_like(order)
+    output, indices = expand_routed_fp8(gather, x, order, 6, inverse)
+    assert output is x and indices is order
+
+
+@pytest.mark.parametrize(
+    "rows,width,k,dtype,enabled,scatter",
+    [
+        (16, 5120, 6, torch.bfloat16, "1", False),
+        (4095, 5120, 6, torch.bfloat16, "1", False),
+        (4096, 5120, 6, torch.bfloat16, "1", True),
+        (10752, 5120, 6, torch.bfloat16, "1", True),
+        (16384, 5120, 6, torch.bfloat16, "1", True),
+        (16385, 5120, 6, torch.bfloat16, "1", False),
+        (4096, 4096, 6, torch.bfloat16, "1", False),
+        (4096, 5120, 8, torch.bfloat16, "1", False),
+        (4096, 5120, 6, torch.float16, "1", False),
+        (4096, 5120, 6, torch.bfloat16, "0", False),
+    ],
+)
+def test_expand_routed_fp8_scatter_gate(
+    monkeypatch, rows, width, k, dtype, enabled, scatter
+):
+    monkeypatch.setenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", enabled)
+    x = torch.empty((rows, width), dtype=dtype, device="meta")
+    order = torch.empty(rows * k, dtype=torch.int32, device="meta")
+    inverse = torch.empty_like(order)
+
+    def expand(hidden, indices, top_k, *, src_to_dst=None):
+        assert hidden is x and indices is order and top_k == k
+        assert src_to_dst is (inverse if scatter else None)
+        return hidden, indices
+
+    expand_routed_fp8(expand, x, order, k, inverse)

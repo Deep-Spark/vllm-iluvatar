@@ -184,6 +184,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+            self.shared_experts.fuse_prefill_activation = (
+                tp_size == 1
+                and vllm_config.lora_config is None
+                and vllm_config.kv_transfer_config is not None
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            )
 
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
             IluW4A8NNMoEMethod,

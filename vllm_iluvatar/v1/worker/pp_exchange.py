@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 import torch.distributed as dist
@@ -31,17 +31,7 @@ def schema_bytes(schema: Schema, rows: int) -> int:
     return sum(rows * math.prod(shape) * dtype.itemsize for _, shape, dtype in schema)
 
 
-def send_schema_tensors(
-    pp,
-    tensors: dict[str, torch.Tensor],
-    rows: int,
-    schema: Schema,
-    dst: int | None = None,
-    *,
-    retain_send: bool = True,
-):
-    if dst is None:
-        dst = (pp.rank_in_group + 1) % pp.world_size
+def validate_tensors(tensors, rows: int, schema: Schema) -> None:
     expected_keys = {key for key, _, _ in schema}
     if set(tensors) != expected_keys:
         raise ValueError(
@@ -59,6 +49,19 @@ def send_schema_tensors(
                 f"Invalid PP state {key}: shape={tensor.shape}, dtype={tensor.dtype}"
             )
 
+
+def send_schema_tensors(
+    pp,
+    tensors: dict[str, torch.Tensor],
+    rows: int,
+    schema: Schema,
+    dst: int | None = None,
+    *,
+    retain_send: bool = True,
+):
+    if dst is None:
+        dst = (pp.rank_in_group + 1) % pp.world_size
+    validate_tensors(tensors, rows, schema)
     # Worker.execute_model reserves index 0 for metadata; device handles follow.
     handles: list = [None]
     for key, _, _ in schema:
@@ -98,6 +101,7 @@ def schema_pp_exchange(
     *,
     send_schema: Schema | None = None,
     recv_schema: Schema | None = None,
+    packed=None,
     pending=(),
     retain_send: bool = True,
 ):
@@ -108,6 +112,8 @@ def schema_pp_exchange(
         assert send_schema is not None
         assert not all_gather_tensors
         assert all_gather_group is None or all_gather_group.world_size == 1
+        if packed is not None:
+            return packed.send(pp, tensors, rows, send_schema, dst)
         if pending:
             old_storage = {
                 handle.tensor.untyped_storage().data_ptr()
@@ -127,6 +133,8 @@ def schema_pp_exchange(
         assert recv_schema is not None
         assert not all_gather_tensors
         assert all_gather_group is None or all_gather_group.world_size == 1
+        if packed is not None:
+            return packed.recv(pp, rows, recv_schema, src)
         return recv_schema_tensors(pp, rows, recv_schema, device, src)
 
     if send_schema is not None:
@@ -173,3 +181,44 @@ def drain_pp_send_wait(worker):
         for handle in pp_work:
             handle.wait()
         worker._pp_send_work = []
+
+
+def tensor_schema(
+    tensors: dict[str, torch.Tensor], *, canonical: bool = True
+) -> Schema:
+    """Sort packed fields while retaining the legacy send order when requested."""
+    keys = sorted(tensors) if canonical else tensors
+    return tuple(
+        (key, tuple(tensors[key].shape[1:]), tensors[key].dtype) for key in keys
+    )
+
+
+def exchange_for_step(worker, output):
+    """Select one transport for this step and retire outstanding sends when idle."""
+    rows = output.total_num_scheduled_tokens
+    packed = getattr(worker, "_pp_packed_exchange", None)
+    if rows <= 0:
+        if packed is not None:
+            packed.drain_sends()
+        drain_pp_send_wait(worker)
+        return nullcontext()
+
+    send = getattr(worker, "_pp_send_schema", None)
+    recv = getattr(worker, "_pp_recv_schema", None)
+    if packed is None and send is None and recv is None:
+        return nullcontext()
+    from vllm.distributed import get_pp_group
+
+    pp = get_pp_group()
+    if packed is not None:
+        return packed.for_step(pp, output)
+    defer = getattr(worker, "_pp_defer_send_wait", False)
+    return schema_pp_exchange(
+        pp,
+        rows,
+        worker.device,
+        send_schema=send,
+        recv_schema=recv,
+        pending=defer_pp_send_wait(worker) if defer else (),
+        retain_send=defer,
+    )

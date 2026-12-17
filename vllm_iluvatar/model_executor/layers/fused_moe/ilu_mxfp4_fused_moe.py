@@ -64,6 +64,7 @@ only reaching it on CUDA.
 from __future__ import annotations
 
 import functools
+import os
 
 import torch
 from vllm import envs
@@ -72,6 +73,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
+from vllm.utils.func_utils import supports_kw
 
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     _e8m0_to_fp32,
@@ -346,6 +348,26 @@ def _ixmm_backend_available() -> bool:
         return False
 
 
+def expand_routed_fp8(
+    expand,
+    hidden_states: torch.Tensor,
+    dst_to_src: torch.Tensor,
+    top_k: int,
+    src_to_dst: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Only pass the inverse map to ixformer's large prefill scatter kernel."""
+    if (
+        4096 <= hidden_states.shape[0] <= 16384
+        and top_k == 6
+        and hidden_states.shape[1] == 5120
+        and hidden_states.dtype == torch.bfloat16
+        and os.getenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE") == "1"
+        and supports_kw(expand, "src_to_dst")
+    ):
+        return expand(hidden_states, dst_to_src, top_k, src_to_dst=src_to_dst)
+    return expand(hidden_states, dst_to_src, top_k)
+
+
 def _ilu_mxfp4_fused_experts_ixformer(
     hidden_states: torch.Tensor,
     w13_weight: torch.Tensor,
@@ -524,8 +546,12 @@ def _ilu_mxfp4_fused_experts_ixformer(
         )
         a1_fp8 = a1_fp8_i8.view(torch.float8_e4m3fn)
     else:
-        a1_fp8, a1_scale = ixfops.moe_expand_input_dynamic_scaled_fp8(
-            hidden_states, dst_to_src, top_k
+        a1_fp8, a1_scale = expand_routed_fp8(
+            ixfops.moe_expand_input_dynamic_scaled_fp8,
+            hidden_states,
+            dst_to_src,
+            top_k,
+            src_to_dst,
         )
 
     # --- 3) GEMM1 (compact expert order, no fused swiglu: DSv4 needs clamp)

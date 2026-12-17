@@ -817,6 +817,43 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             bs_safe.copy_(bs_gd)
             layer.bmm_bs = bs_safe
 
+    def apply_clamped_swiglu(
+        self, layer: torch.nn.Module, gate_up: torch.Tensor, limit: float
+    ) -> torch.Tensor | None:
+        """Use the down projection's per-channel weights with a prequantized activation."""
+        import ixformer.inference.functions as ixfops
+
+        if not (
+            hasattr(ixfops, "clamped_swiglu_bf16_fp8")
+            and 0 < limit < float("inf")
+            and gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.ndim == 2
+            and gate_up.is_contiguous()
+            and 0 < gate_up.shape[1] <= 16384
+            and gate_up.shape[1] % 16 == 0
+            and layer.tp_size == 1
+            and layer.bias is None
+            and not layer.reduce_results
+        ):
+            return None
+        params = self._get_layer_params(layer)
+        weight, scales = params.weight, params.block_scale
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or scales.ndim != 1
+            or weight.shape[1] * 2 != gate_up.shape[1]
+        ):
+            return None
+        rows = gate_up.shape[0]
+        row_scales = ixfops.alloc_readsafe_scale(1, rows, device=gate_up.device)[0]
+        act, act_scales = ixfops.clamped_swiglu_bf16_fp8(
+            gate_up, limit, output_scales=row_scales, backend="ixformer_perf"
+        )
+        return ixfops.fp8_per_channel_mm(act, weight, act_scales, scales).to(
+            self.config.out_dtype
+        )
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,

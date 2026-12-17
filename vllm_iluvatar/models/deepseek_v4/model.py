@@ -359,12 +359,28 @@ class IluDeepseekV4Fp8MLP(nn.Module):
         assert swiglu_limit is not None, (
             "DeepSeek-V4 FP8 shared-expert MLP requires config.swiglu_limit"
         )
+        self.fuse_prefill_activation = False
         self.act_fn = SiluAndMulWithClamp(swiglu_limit)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # ``down_proj`` has ``reduce_results=False`` -- the MoE runner owns the
         # single EP/TP all-reduce.
         gate_up, _ = self.gate_up_proj(x)
+        if self.fuse_prefill_activation and gate_up.shape[0] >= 128:
+            method = self.down_proj.quant_method
+            kernel = getattr(method, "fp8_linear", None)
+            apply_fused = getattr(kernel, "apply_clamped_swiglu", None)
+            if (
+                apply_fused is not None
+                and getattr(method, "_bf16", None) is None
+                and getattr(method, "int8_scheme", None) is None
+                and not self.act_fn.fuse_quant
+                and self.act_fn.alpha == 1
+                and self.act_fn.beta == 0
+            ):
+                out = apply_fused(self.down_proj, gate_up, self.act_fn.swiglu_limit)
+                if out is not None:
+                    return out
         act = self.act_fn(gate_up)
         out, _ = self.down_proj(act)
         return out

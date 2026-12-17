@@ -1257,12 +1257,14 @@ class IluMoERunner(MoERunner):
             f"{sizes[dp_group.rank_in_group]} != {hidden_states.shape[0]}"
         )
         forward_context = get_forward_context()
-        metadata = forward_context.dp_metadata
+        metadata = getattr(forward_context, "dp_metadata", None)
         is_capturing = (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )
         if is_capturing:
-            decode_only = _is_only_decode(forward_context.attn_metadata)
+            decode_only = _is_only_decode(
+                getattr(forward_context, "attn_metadata", None)
+            )
         else:
             decode_only = metadata is not None and bool(metadata.all_ranks_decode_only)
         gemm1_info = getattr(self._quant_method, "gemm1_info", None)

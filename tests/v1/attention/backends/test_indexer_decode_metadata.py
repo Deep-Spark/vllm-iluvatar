@@ -696,7 +696,13 @@ def test_kpool_tail_update_draft_decode_metadata():
         assert torch.equal(slot_mapping, expected_replay)
 
 
-def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(monkeypatch):
+@pytest.mark.parametrize(
+    ("arch", "expected_glm5_non_fused"),
+    [("ivcore11", True), ("ivcore30", False)],
+)
+def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(
+    monkeypatch, arch, expected_glm5_non_fused
+):
     """Base builder stays False for non-GLM5Next models; GLM5Next subclass opts in."""
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -717,6 +723,7 @@ def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(monkeypa
         is IluGlm5NextIndexerMetadataBuilder
     )
 
+    monkeypatch.setattr(torch, "corex_arch", arch, raising=False)
     monkeypatch.setattr(idx_mod, "has_deep_gemm", lambda: False)
     monkeypatch.setattr(idx_mod, "num_compute_units", lambda _dev: 32)
     monkeypatch.setattr(idx_mod, "get_max_decode_context_len", lambda _cfg, _r: 1024)
@@ -777,4 +784,66 @@ def test_non_fused_draft_decode_metadata_update_requires_builder_opt_in(monkeypa
     glm5next_builder = IluGlm5NextIndexerMetadataBuilder(
         spec, ["layer0"], make_vllm_cfg("glm5_next"), torch.device(DEVICE)
     )
-    assert glm5next_builder.supports_draft_decode_metadata_update is True
+    expect_fused = (torch.device(DEVICE).type == "cuda") and (
+        not expected_glm5_non_fused
+    )
+    assert glm5next_builder._fused_glm5next_decode_metadata is expect_fused
+    assert glm5next_builder.supports_draft_decode_metadata_update is (not expect_fused)
+
+
+@pytest.mark.parametrize("supports_draft_update", [False, True])
+def test_decode_seq_lens_only_copies_when_draft_update_enabled(supports_draft_update):
+    """For compress_ratio==1 and DCP==1, copy seq_lens only if draft updates mutate it."""
+    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder.device = torch.device(DEVICE)
+    builder.dcp_world_size = 1
+    builder.dcp_rank = 0
+    builder.cp_kv_cache_interleave_size = 1
+    builder.compress_ratio = 1
+    builder.use_flattening = False
+    builder.num_speculative_tokens = 0
+    builder.supports_draft_decode_metadata_update = supports_draft_update
+    builder._fused_glm5next_decode_metadata = False
+    builder.max_decode_context_len = 64
+    builder.uniform_score_offsets = {}
+    builder.decode_lens_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.per_req_decode_lens_buffer = torch.zeros(
+        8, dtype=torch.int32, device=DEVICE
+    )
+    builder.cu_seqlen_ks_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.cu_seqlen_ke_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.valid_lens_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+    builder.decode_compressed_seq_lens_buffer = torch.zeros(
+        8, dtype=torch.int32, device=DEVICE
+    )
+    builder.cu_seqlens_kv_buffer = torch.zeros(9, dtype=torch.int32, device=DEVICE)
+    builder.cu_seqlens_q_buffer = torch.zeros(9, dtype=torch.int32, device=DEVICE)
+    builder.token_to_req_buffer = torch.zeros(8, dtype=torch.int32, device=DEVICE)
+
+    num_decodes = 3
+    seq_lens = torch.tensor([12, 20, 8], dtype=torch.int32, device=DEVICE)
+    qsl = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=DEVICE)
+    decode_lens = torch.ones(num_decodes, dtype=torch.int32, device=DEVICE)
+    common = SimpleNamespace(
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.cpu(),
+        seq_lens_cpu_upper_bound=seq_lens.cpu(),
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl.cpu(),
+        block_table_tensor=torch.zeros(
+            (num_decodes, 4), dtype=torch.int32, device=DEVICE
+        ),
+        num_actual_tokens=num_decodes,
+        max_seq_len=64,
+    )
+
+    dec = builder.build_decode_metadata(common, num_decodes, decode_lens, num_decodes)
+    assert torch.equal(dec.seq_lens, seq_lens)
+    if supports_draft_update:
+        assert (
+            dec.seq_lens.data_ptr()
+            == builder.decode_compressed_seq_lens_buffer.data_ptr()
+        )
+        assert dec.seq_lens.data_ptr() != seq_lens.data_ptr()
+    else:
+        assert dec.seq_lens.data_ptr() == seq_lens.data_ptr()

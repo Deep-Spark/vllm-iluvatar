@@ -1175,8 +1175,6 @@ class IluMoERunner(MoERunner):
     # the community schedule. Opt in with ``VLLM_ILU_FUSE_EP_COMBINE=1``.
     @property
     def _ilu_fused_ep_combine_eligible(self) -> bool:
-        if self.__dict__.get("_ilu_fused_ep_combine_cached") is False:
-            return False
         cached = self.__dict__.get("_ilu_fused_ep_combine_eligible_cached")
         if cached is None:
             cached = self._ilu_compute_fused_ep_combine_eligible()
@@ -1185,9 +1183,6 @@ class IluMoERunner(MoERunner):
 
     @property
     def _ilu_fused_ep_combine(self) -> bool:
-        cached = self.__dict__.get("_ilu_fused_ep_combine_cached")
-        if cached is not None:
-            return cached
         return (
             bool(envs.VLLM_ILU_FUSE_EP_COMBINE) and self._ilu_fused_ep_combine_eligible
         )
@@ -1234,11 +1229,6 @@ class IluMoERunner(MoERunner):
             "" if enabled else " (" + ", ".join(reasons) + ")",
         )
         return enabled
-
-    def _ilu_compute_fused_ep_combine(self) -> bool:
-        return bool(envs.VLLM_ILU_FUSE_EP_COMBINE) and (
-            self._ilu_compute_fused_ep_combine_eligible()
-        )
 
     def _ilu_is_all_ranks_decode_only(self) -> bool:
         """Unified decode-only predicate shared across warmup, capture, and replay."""
@@ -1295,8 +1285,7 @@ class IluMoERunner(MoERunner):
         routed_tensor = (
             hidden_states[-1] if isinstance(hidden_states, tuple) else hidden_states
         )
-        gemm1_info = getattr(self._quant_method, "gemm1_info", None)
-        return (
+        if not (
             envs.VLLM_ILU_MOE_PACKED_INT8_DECODE
             and decode_only
             and not self._fse_fuse_gate
@@ -1305,14 +1294,15 @@ class IluMoERunner(MoERunner):
             and routed_tensor.dtype == torch.bfloat16
             and 18 <= sum(sizes) <= 512
             and all(18 <= s <= 512 for s in sizes)
-            and getattr(self._quant_method, "supports_packed_int8_decode", False)
             and getattr(self.routed_experts, "expert_map", None) is not None
-            and (gemm1_info is None or gemm1_info.get_k() == routed_tensor.shape[1])
-            and getattr(self.routed_experts, "_use_ixmm_decode", False)
-            and getattr(self.routed_experts, "w13_input_scale", None) is None
             and self.routed_experts.custom_routing_function is None
             and not (input_ids is not None and self._ilu_router_reads_input_ids)
-        )
+        ):
+            return False
+        can_use = getattr(self._quant_method, "can_use_packed_int8_decode", None)
+        if callable(can_use):
+            return bool(can_use(self.routed_experts, routed_tensor.shape[1]))
+        return False
 
     def _ilu_should_use_fused_ep_combine(
         self,

@@ -65,7 +65,7 @@ def _make_stub_runner(
     moe_config.hidden_dim_unpadded = 128
 
     obj.moe_config = moe_config
-    obj.__dict__["_ilu_fused_ep_combine_cached"] = False
+    obj.__dict__["_ilu_fused_ep_combine_eligible_cached"] = False
     obj.routed_scaling_factor = routed_scaling_factor
     obj.shared_experts_scaling_factor = 1.0
     obj._ag_shared_overlap_enabled = False
@@ -1017,14 +1017,12 @@ def test_decode_switches_do_not_hijack_prefill_or_out_of_range_decode(monkeypatc
     )
 
     runner = _make_stub_runner(has_shared_experts=False)
-    runner.__dict__.pop("_ilu_fused_ep_combine_cached", None)
     runner.__dict__["_ilu_fused_ep_combine_eligible_cached"] = True
     runner._fse_fuse_gate = False
-    runner.routed_experts.quant_method.supports_packed_int8_decode = True
-    runner.routed_experts.quant_method.gemm1_info = SimpleNamespace(get_k=lambda: 16)
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, hidden: hidden == 16
+    )
     runner.routed_experts.expert_map = torch.zeros(4)
-    runner.routed_experts._use_ixmm_decode = True
-    runner.routed_experts.w13_input_scale = None
     runner.routed_experts.custom_routing_function = None
     runner.router = SimpleNamespace()
 
@@ -1106,13 +1104,10 @@ def test_packed_int8_decode_positive_path(monkeypatch):
     runner.router.select_experts.return_value = (local_tw, local_ti)
     runner.router._hash_indices_table = None
     runner.router.bias_vl = None
-    runner.routed_experts.quant_method.supports_packed_int8_decode = True
-    runner.routed_experts.quant_method.gemm1_info = SimpleNamespace(
-        get_k=lambda: hidden
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, h: h == hidden
     )
     runner.routed_experts.expert_map = torch.zeros(4)
-    runner.routed_experts._use_ixmm_decode = True
-    runner.routed_experts.w13_input_scale = None
     runner.routed_experts.custom_routing_function = None
 
     dp_group = SimpleNamespace(
@@ -1182,7 +1177,9 @@ def test_fused_ep_combine_shared_experts_with_tp_reduce_skips_overlap_and_double
     runner.gate = MagicMock(
         side_effect=lambda x: (torch.zeros((x.shape[0], 4), dtype=x.dtype), None)
     )
-    runner.routed_experts.quant_method.supports_packed_int8_decode = False
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, _h: False
+    )
 
     dp_group = SimpleNamespace(
         rank_in_group=0,
@@ -1268,13 +1265,12 @@ def test_packed_int8_decode_guards(monkeypatch, reason):
         side_effect=lambda x: (torch.zeros((x.shape[0], 4), dtype=x.dtype), None)
     )
     runner.router = MagicMock()
-    runner.routed_experts.quant_method.supports_packed_int8_decode = True
-    runner.routed_experts.quant_method.gemm1_info = SimpleNamespace(get_k=lambda: 16)
+    runner.routed_experts.quant_method.can_use_packed_int8_decode = (
+        lambda _layer, h: h == 16
+    )
     runner.routed_experts.expert_map = (
         None if reason == "no_expert_map" else torch.zeros(4)
     )
-    runner.routed_experts._use_ixmm_decode = True
-    runner.routed_experts.w13_input_scale = None
     runner.routed_experts.custom_routing_function = None
 
     local_tokens = 24
@@ -1319,8 +1315,20 @@ def test_packed_int8_decode_guards(monkeypatch, reason):
     assert seen.get("pre_routed") is None
 
 
-def test_online_quant_w4a8_nn_v2_falls_back_from_packed_int8_decode(monkeypatch):
-    """Online MoEComputeBindingMixin (ixinfer_w4a8_nn_v2) falls back to base MoERunner."""
+@pytest.mark.parametrize(
+    ("backend_name", "layout", "w13_k_padded", "expect_fused"),
+    [
+        ("ixinfer_w4a8", "NN", None, True),
+        ("ixmm_w4a8", "NN", None, True),
+        ("ixinfer_w4a8", "TN", None, False),
+        ("ixinfer_w4a8", "NN", 4160, False),
+        ("ixmm_w4a8", "NN", 4160, False),
+    ],
+)
+def test_online_quant_w4a8_packed_int8_decode_routing(
+    monkeypatch, backend_name, layout, w13_k_padded, expect_fused
+):
+    """Online MoEComputeBindingMixin routes ivcore11 unpadded NN to packed decode, others fall back."""
     from types import SimpleNamespace
 
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
@@ -1329,6 +1337,9 @@ def test_online_quant_w4a8_nn_v2_falls_back_from_packed_int8_decode(monkeypatch)
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixinfer_w4a8 import (
         IxInferW4A8Backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
         ilu_moe_runner as mod,
@@ -1347,26 +1358,30 @@ def test_online_quant_w4a8_nn_v2_falls_back_from_packed_int8_decode(monkeypatch)
                 global_num_experts=288,
                 activation="silu",
                 limit=10.0,
+                w13_k_padded=w13_k_padded,
             )
             sel = MoEComputeSelection(
-                name="ixinfer_w4a8",
-                layout="NN",
+                name=backend_name,
+                layout=layout,
                 arch="ivcore11",
             )
-            self._compute = IxInferW4A8Backend(cfg, sel)
+            cls = (
+                IxInferW4A8Backend
+                if backend_name == "ixinfer_w4a8"
+                else IxMMW4A8Backend
+            )
+            self._compute = cls(cfg, sel)
+            if isinstance(self._compute, IxInferW4A8Backend) and layout == "NN":
+                self._compute._ixmm_decode_available = True
 
     online_method = _DummyOnlineW4A8Method()
-    assert online_method.supports_packed_int8_prefill is True
-    assert getattr(online_method, "supports_packed_int8_decode", False) is False
+    assert online_method.supports_packed_int8_decode is expect_fused
 
     runner = _make_stub_runner(has_shared_experts=False)
-    runner.__dict__.pop("_ilu_fused_ep_combine_cached", None)
     runner.__dict__["_ilu_fused_ep_combine_eligible_cached"] = True
     runner._fse_fuse_gate = False
     runner.routed_experts.quant_method = online_method
     runner.routed_experts.expert_map = torch.zeros(18)
-    runner.routed_experts._use_ixmm_decode = False
-    runner.routed_experts.w13_input_scale = None
     runner.routed_experts.custom_routing_function = None
     runner.router = SimpleNamespace()
 
@@ -1388,6 +1403,11 @@ def test_online_quant_w4a8_nn_v2_falls_back_from_packed_int8_decode(monkeypatch)
     monkeypatch.setattr(MoERunner, "forward", base_mock)
 
     x = torch.zeros((24, 4096), dtype=torch.bfloat16)
-    assert runner.forward(x, torch.zeros((24, 288))) == "base_path"
-    fused_mock.assert_not_called()
-    base_mock.assert_called_once()
+    expected = "fused_path" if expect_fused else "base_path"
+    assert runner.forward(x, torch.zeros((24, 288))) == expected
+    if expect_fused:
+        fused_mock.assert_called_once()
+        base_mock.assert_not_called()
+    else:
+        fused_mock.assert_not_called()
+        base_mock.assert_called_once()

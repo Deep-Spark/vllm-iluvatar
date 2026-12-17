@@ -812,12 +812,10 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
     def supports_packed_int8_decode(self) -> bool:
         """Whether ``_apply_ep_packed_ixmm`` accepts pre-quantized INT8 packets.
 
-        Scope: offline compressed-tensors W4A8 NN v1/v2 weights only (symmetric,
+        Covers offline compressed-tensors W4A8 NN v1/v2 weights (symmetric,
         channel-wise ``group_size == -1``, unpadded K, no bias or static input
         scales; paired with ``layer._use_ixmm_decode`` fixed EP16 layout and
-        ``alpha = 18.0`` for v2 / ``1.0`` for v1). Online quantization backends
-        (``MoEComputeBindingMixin`` / ``ixinfer_w4a8_nn_v2``) do not advertise
-        this capability yet and fall back to the standard runner path.
+        ``alpha = 18.0`` for v2 / ``1.0`` for v1).
         """
         gemm1_info = getattr(self, "gemm1_info", None)
         gemm2_info = getattr(self, "gemm2_info", None)
@@ -836,6 +834,19 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
             and gemm1_info.get_k() == gemm1_info.get_pad_k()
             and envs.VLLM_ILU_MOE_EP_LL_MOE_ALGO != "FUSED"
             and is_ivcore11()
+        )
+
+    def can_use_packed_int8_decode(
+        self, layer: torch.nn.Module, hidden_size: int
+    ) -> bool:
+        """Layer-level eligibility check for ``IluMoERunner`` packed INT8 decode."""
+        gemm1_info = getattr(self, "gemm1_info", None)
+        return (
+            self.supports_packed_int8_decode
+            and gemm1_info is not None
+            and gemm1_info.get_k() == hidden_size
+            and getattr(layer, "_use_ixmm_decode", False)
+            and getattr(layer, "w13_input_scale", None) is None
         )
 
     def apply(

@@ -1389,11 +1389,13 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 out=self.decode_compressed_seq_lens_buffer[:num_decodes],
             )
             decode_seq_lens = self.decode_compressed_seq_lens_buffer[:num_decodes]
-        else:
+        elif self.supports_draft_decode_metadata_update:
             self.decode_compressed_seq_lens_buffer[:num_decodes].copy_(
                 common_attn_metadata.seq_lens[:num_decodes]
             )
             decode_seq_lens = self.decode_compressed_seq_lens_buffer[:num_decodes]
+        else:
+            decode_seq_lens = common_attn_metadata.seq_lens[:num_decodes]
 
         # cu_seqlens_kv: prefix sum of compressed seq_lens, with leading 0.
         # Summing the device-side compressed lengths computed just above keeps

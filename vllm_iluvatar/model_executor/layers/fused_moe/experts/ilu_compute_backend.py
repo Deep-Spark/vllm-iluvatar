@@ -239,6 +239,10 @@ class MoEComputeBackend(ABC):
                     f"{prefix}: weights/scales must be contiguous on one device"
                 )
 
+    def prepare_runtime_weights(self, layer, weights: MoEWeights) -> MoEWeights:
+        """Optional one-time load-time weight layout transform after validation."""
+        return weights
+
     def standard_layout_width(self, rows, skip_sort):
         """Columns of the Standard group layout; the width selects the kernel.
 

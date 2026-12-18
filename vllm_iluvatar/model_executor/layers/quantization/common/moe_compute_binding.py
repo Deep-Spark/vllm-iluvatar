@@ -394,8 +394,20 @@ class MoEComputeBindingMixin:
         if weights is None:
             weights = MoEWeights.from_layer(layer, compute.weight_spec)
         compute.validate_weights(weights)
+        prepare_weights = getattr(compute, "prepare_runtime_weights", None)
+        if prepare_weights is not None:
+            weights = prepare_weights(layer, weights)
         self._runtime_weights, self._compute = weights, compute
         layer._ilu_mxfp4_ixmm = self.selection.name == "ixmm_fp4fp8"
+
+    @property
+    def supports_decode_packed_int8_routed_dispatch(self) -> bool:
+        return (
+            self._compute is not None
+            and self._compute.name == "ixmm_w4a8"
+            and self._compute.selection.arch == "ivcore30"
+            and self._compute.config.w13_k == self._compute.hidden
+        )
 
     def maybe_make_prepare_finalize(self, routing_tables=None):
         return FusedMoEMethodBase.maybe_make_prepare_finalize(self, routing_tables)

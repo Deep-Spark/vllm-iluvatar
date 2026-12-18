@@ -355,11 +355,21 @@ class GlmLoopDecoderLayer(nn.Module):
             and is_ivcore30()
             and ilu_envs.VLLM_ILU_GLM_FUSED_POST_LN_PACK
         ):
-            import ixformer.inference.functions as ixf_ops
+            moe_experts = getattr(self.mlp, "experts", None)
+            moe_qm = getattr(moe_experts, "_quant_method", None)
+            wants_int8_pack = (
+                getattr(moe_qm, "supports_decode_packed_int8_routed_dispatch", False)
+                is True
+            )
+            wants_fp8_pack = (
+                not wants_int8_pack
+                and getattr(moe_qm, "supports_decode_packed_fp8_dispatch", False)
+                is True
+            )
+            if wants_int8_pack or wants_fp8_pack:
+                import ixformer.inference.functions as ixf_ops
 
-            if hasattr(ixf_ops, "moe_ep_pack_fp8_meta_only") and hasattr(
-                ixf_ops, "fused_add_rms_norm_fp8_quant"
-            ):
+                pack_dtype = torch.int8 if wants_int8_pack else torch.float8_e4m3fn
                 top_k = int(getattr(self.mlp, "top_k", 8))
                 h_dim = int(hidden.shape[1])
                 pack_row_bytes = ((h_dim + 16 + 8 * top_k + 63) // 64) * 64
@@ -376,12 +386,16 @@ class GlmLoopDecoderLayer(nn.Module):
                     extra_add=None,
                     norm_out=hidden,
                     pack_out=pack_local,
+                    pack_dtype=pack_dtype,
                 )
-                register_moe_post_ln_pack(hidden, pack_local, q_sh, s_sh)
+                register_moe_post_ln_pack(
+                    hidden, pack_local, q_sh, s_sh, pack_dtype=pack_dtype
+                )
                 moe_pack_registered = True
                 moe_pack_refs = (hidden, pack_local, q_sh, s_sh)
                 logger.info_once(
-                    "GlmLoopDecoderLayer: fused post_attention_layernorm + FP8 pack_local + shared_prequant active"
+                    "GlmLoopDecoderLayer: fused post_attention_layernorm + %s pack_local + shared_prequant active",
+                    "INT8" if wants_int8_pack else "FP8",
                 )
         if not moe_pack_registered:
             hidden, residual = self.post_attention_layernorm(hidden, residual)

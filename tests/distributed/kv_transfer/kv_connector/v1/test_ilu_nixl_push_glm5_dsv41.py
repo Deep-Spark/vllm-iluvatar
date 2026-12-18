@@ -58,6 +58,34 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_wo
 )
 
 
+def _free_tcp_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_for_disconnect_queued(
+    sched: Any,
+    expected_qsize: int,
+    timeout: float = 2.0,
+) -> None:
+    """Wait until the single-threaded listener has processed a disconnect message.
+
+    In ``_nixl_handshake_listener``, ``_disconnected_peer_engines.put(...)`` and
+    ``pending_teardowns.setdefault(...)`` run in the same loop iteration before the
+    listener returns to ``recv_multipart()``, so waiting for ``qsize`` prevents a
+    separate ACK socket from racing ahead of an asynchronously-connected disconnect.
+    """
+    deadline = time.monotonic() + timeout
+    while sched._disconnected_peer_engines.qsize() < expected_qsize:
+        assert time.monotonic() < deadline, (
+            f"listener did not enqueue disconnect within {timeout}s"
+        )
+        time.sleep(0.005)
+
+
 def _region(
     region_id: int,
     block_len: int,
@@ -2371,7 +2399,7 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     sched.vllm_config.parallel_config.tensor_parallel_size = 1
     ready = threading.Event()
     stop = threading.Event()
-    port = 39455
+    port = _free_tcp_port()
     t = threading.Thread(
         target=sched._nixl_handshake_listener,
         args=({}, ready, stop, "127.0.0.1", port),
@@ -2379,34 +2407,43 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     )
     t.start()
     assert ready.wait(timeout=2.0)
+    ctx = zmq.Context()
+    router_sock = None
     try:
-        ctx = zmq.Context()
         router_sock = ctx.socket(zmq.REQ)
-        router_sock.connect(f"tcp://127.0.0.1:{port}")
+        router_sock.setsockopt(zmq.LINGER, 0)
         router_sock.setsockopt(zmq.RCVTIMEO, 2000)
+        router_sock.connect(f"tcp://127.0.0.1:{port}")
+        before_qsize = sched._disconnected_peer_engines.qsize()
         router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
+        _wait_for_disconnect_queued(sched, before_qsize + 1)
 
         # Send ACKs for all expected_workers (2) via side-channel socket.
         for rank in range(2):
             ack_sock = ctx.socket(zmq.REQ)
-            ack_sock.setsockopt(zmq.LINGER, 0)
-            ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
-            ack_sock.connect(f"tcp://127.0.0.1:{port}")
-            ack_sock.send(
-                msgspec.msgpack.encode(
-                    ("teardown_complete", ("eng-p1", 1, 99, rank, "closed"))
+            try:
+                ack_sock.setsockopt(zmq.LINGER, 0)
+                ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+                ack_sock.connect(f"tcp://127.0.0.1:{port}")
+                ack_sock.send(
+                    msgspec.msgpack.encode(
+                        ("teardown_complete", ("eng-p1", 1, 99, rank, "closed"))
+                    )
                 )
-            )
-            assert ack_sock.recv() == b""
-            ack_sock.close(linger=0)
+                assert ack_sock.recv() == b""
+            finally:
+                ack_sock.close(linger=0)
 
         reply = router_sock.recv()
         assert reply == b"teardown_complete"
-        router_sock.close(linger=0)
-        ctx.destroy(linger=0)
     finally:
-        stop.set()
-        t.join(timeout=2.0)
+        try:
+            if router_sock is not None:
+                router_sock.close(linger=0)
+            ctx.destroy(linger=0)
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
 
     meta = sched.build_connector_meta(SimpleNamespace())
     # Teardown already completed, so do not replay into worker metadata.
@@ -2959,26 +2996,32 @@ def test_push_handshake_listener_serves_e25_get_state_over_zmq(tmp_path, monkeyp
 
         # 3. Disconnect message still works alongside GET_STATE on the same socket
         #    and waits for all expected worker ACKs (tp=2 * pp=4 = 8) before replying.
+        before_qsize = sched._disconnected_peer_engines.qsize()
         sock.send(msgspec.msgpack.encode(("disconnect", ["eng-dead", 7])))
+        _wait_for_disconnect_queued(sched, before_qsize + 1)
         ack_sock = ctx.socket(zmq.REQ)
-        ack_sock.setsockopt(zmq.LINGER, 0)
-        ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
-        ack_sock.connect(f"tcp://127.0.0.1:{port}")
-        for rank in range(8):
-            ack_sock.send(
-                msgspec.msgpack.encode(
-                    ("teardown_complete", ("eng-dead", 1, 7, rank, "closed"))
+        try:
+            ack_sock.setsockopt(zmq.LINGER, 0)
+            ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+            ack_sock.connect(f"tcp://127.0.0.1:{port}")
+            for rank in range(8):
+                ack_sock.send(
+                    msgspec.msgpack.encode(
+                        ("teardown_complete", ("eng-dead", 1, 7, rank, "closed"))
+                    )
                 )
-            )
-            assert ack_sock.recv() == b""
-        ack_sock.close(linger=0)
+                assert ack_sock.recv() == b""
+        finally:
+            ack_sock.close(linger=0)
         assert sock.recv() == b"teardown_complete"
-        sock.close()
+        sock.close(linger=0)
     finally:
-        stop.set()
-        listener.join(timeout=2.0)
-        ctx.destroy(linger=0)
-        sched.shutdown()
+        try:
+            ctx.destroy(linger=0)
+        finally:
+            stop.set()
+            listener.join(timeout=2.0)
+            sched.shutdown()
 
 
 def test_push_connector_pcp_finished_count_and_real_aggregator(tmp_path, monkeypatch):
@@ -4065,7 +4108,9 @@ def test_push_scheduler_teardown_timeout_and_stuck_ack_return_failed():
         r1.setsockopt(zmq.LINGER, 0)
         r1.setsockopt(zmq.RCVTIMEO, 2000)
         r1.connect(f"tcp://127.0.0.1:{port}")
+        before_qsize = sched._disconnected_peer_engines.qsize()
         r1.send(msgspec.msgpack.encode(("disconnect", ["eng-timeout", 401])))
+        _wait_for_disconnect_queued(sched, before_qsize + 1)
 
         a1 = ctx.socket(zmq.REQ)
         a1.setsockopt(zmq.LINGER, 0)
@@ -4085,7 +4130,9 @@ def test_push_scheduler_teardown_timeout_and_stuck_ack_return_failed():
         r2.setsockopt(zmq.LINGER, 0)
         r2.setsockopt(zmq.RCVTIMEO, 2000)
         r2.connect(f"tcp://127.0.0.1:{port}")
+        before_qsize = sched._disconnected_peer_engines.qsize()
         r2.send(msgspec.msgpack.encode(("disconnect", ["eng-stuck", 402])))
+        _wait_for_disconnect_queued(sched, before_qsize + 1)
 
         for rank, status in ((0, "closed"), (1, "stuck")):
             a1.send(
@@ -4098,9 +4145,11 @@ def test_push_scheduler_teardown_timeout_and_stuck_ack_return_failed():
         r2.close(linger=0)
         a1.close(linger=0)
     finally:
-        stop.set()
-        listener.join(timeout=2.0)
-        ctx.destroy(linger=0)
+        try:
+            ctx.destroy(linger=0)
+        finally:
+            stop.set()
+            listener.join(timeout=2.0)
 
 
 def test_disconnect_completed_teardown_replay_skips_side_effects():
@@ -4126,7 +4175,7 @@ def test_disconnect_completed_teardown_replay_skips_side_effects():
 
     ready = threading.Event()
     stop = threading.Event()
-    port = 39457
+    port = _free_tcp_port()
     t = threading.Thread(
         target=sched._nixl_handshake_listener,
         args=({}, ready, stop, "127.0.0.1", port),
@@ -4134,14 +4183,17 @@ def test_disconnect_completed_teardown_replay_skips_side_effects():
     )
     t.start()
     assert ready.wait(timeout=2.0)
+    ctx = zmq.Context()
+    r = None
+    a = None
     try:
-        ctx = zmq.Context()
         # First disconnect + ACK completes teardown 77.
         r = ctx.socket(zmq.REQ)
         r.setsockopt(zmq.LINGER, 0)
         r.setsockopt(zmq.RCVTIMEO, 2000)
         r.connect(f"tcp://127.0.0.1:{port}")
         r.send(msgspec.msgpack.encode(("disconnect", ["eng-p", 77])))
+        _wait_for_disconnect_queued(sched, 1)
         a = ctx.socket(zmq.REQ)
         a.setsockopt(zmq.LINGER, 0)
         a.setsockopt(zmq.RCVTIMEO, 2000)
@@ -4161,13 +4213,16 @@ def test_disconnect_completed_teardown_replay_skips_side_effects():
         with pytest.raises(queue.Empty):
             sched._disconnected_peer_engines.get_nowait()
         assert "eng-p" in sched._proxy_meta_cache
-
-        r.close(linger=0)
-        a.close(linger=0)
-        ctx.destroy(linger=0)
     finally:
-        stop.set()
-        t.join(timeout=2.0)
+        try:
+            if r is not None:
+                r.close(linger=0)
+            if a is not None:
+                a.close(linger=0)
+            ctx.destroy(linger=0)
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
 
 
 def test_disconnected_engines_metadata_keeps_teardown_id_and_worker_dedupes():

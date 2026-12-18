@@ -11,6 +11,60 @@ from vllm.logger import init_logger
 
 from vllm_iluvatar.envs import _ILU_CANONICAL_ONLY_ENV_VARS, _bool_reader
 
+from .bs2 import (
+    BS2_DIRECT_WOB_POST_ENV as BS2_DIRECT_WOB_POST_ENV,
+)
+from .bs2 import (
+    BS2_ENABLED_ENV as BS2_ENABLED_ENV,
+)
+from .bs2 import (
+    BS2_REPLICA_PLAN_ENV as BS2_REPLICA_PLAN_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_CORE_HI_ENV as BS2_ROUTER_CORE_HI_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_CORE_LO_ENV as BS2_ROUTER_CORE_LO_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_CORE_MIN_K_ENV as BS2_ROUTER_CORE_MIN_K_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_CORE_THRESH_ENV as BS2_ROUTER_CORE_THRESH_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_DEEP_HI_ENV as BS2_ROUTER_DEEP_HI_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_DEEP_LO_ENV as BS2_ROUTER_DEEP_LO_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_DEEP_MIN_K_ENV as BS2_ROUTER_DEEP_MIN_K_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_DEEP_THRESH_ENV as BS2_ROUTER_DEEP_THRESH_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_MID_HI_ENV as BS2_ROUTER_MID_HI_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_MID_LO_ENV as BS2_ROUTER_MID_LO_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_MID_MIN_K_ENV as BS2_ROUTER_MID_MIN_K_ENV,
+)
+from .bs2 import (
+    BS2_ROUTER_MID_THRESH_ENV as BS2_ROUTER_MID_THRESH_ENV,
+)
+from .bs2 import (
+    BS2_SMEM_TOPP_ENV as BS2_SMEM_TOPP_ENV,
+)
+from .bs2 import (
+    bs2_enabled,
+    register_bs2_compile_factors,
+    validate_bs2_config,
+)
+
 logger = init_logger(__name__)
 
 # Feature sub-switches stay scoped to this module so vllm_iluvatar/envs.py
@@ -318,7 +372,7 @@ def should_bind_decode_indexer_501(config, prefix: str, hf_config) -> bool:
     """Gate VLLM_ILU_DSV41_DECODE_INDEXER_OPT strictly to target Decode backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
-    if not dsv41_decode_indexer_opt_enabled():
+    if bs2_enabled() or not dsv41_decode_indexer_opt_enabled():
         return False
 
     try:
@@ -390,7 +444,7 @@ def should_bind_decode_attn_501(config, prefix: str, hf_config) -> bool:
     """Gate VLLM_ILU_DSV41_DECODE_ATTN_OPT strictly to target Decode backbone."""
     from vllm.model_executor.models.utils import extract_layer_index
 
-    if not dsv41_decode_attn_opt_enabled():
+    if bs2_enabled() or not dsv41_decode_attn_opt_enabled():
         return False
 
     try:
@@ -434,7 +488,7 @@ def should_bind_decode_wqb_501(config, prefix: str, hf_config) -> bool:
     """Gate dsv41_ops small-M wq_b projection to kv_consumer (target + DSpark draft)."""
     from vllm.model_executor.models.utils import extract_layer_index
 
-    if not dsv41_decode_attn_opt_enabled():
+    if bs2_enabled() or not dsv41_decode_attn_opt_enabled():
         return False
 
     try:
@@ -453,7 +507,7 @@ def should_bind_decode_mhc_501(config, prefix: str, hf_config) -> bool:
     """Gate VLLM_ILU_DSV41_DECODE_MHC_OPT strictly to target Decode backbone layers."""
     from vllm.model_executor.models.utils import extract_layer_index
 
-    if not dsv41_decode_mhc_opt_enabled():
+    if bs2_enabled() or not dsv41_decode_mhc_opt_enabled():
         return False
 
     try:
@@ -500,7 +554,7 @@ def should_bind_decode_mhc_501(config, prefix: str, hf_config) -> bool:
 def should_bind_decode_mhc_501_model(config, hf_config, prefix: str = "") -> bool:
     """Gate model-level hc_post/hc_pre strictly to target Decode backbone."""
 
-    if not dsv41_decode_mhc_opt_enabled():
+    if bs2_enabled() or not dsv41_decode_mhc_opt_enabled():
         return False
 
     n_routed = getattr(hf_config, "n_routed_experts", None)
@@ -804,6 +858,8 @@ def register_compile_factor(config=None) -> None:
         envs.environment_variables[DSV41_DECODE_ATTN_OPT_ENV] = (
             dsv41_decode_attn_opt_enabled
         )
+    if bs2_enabled():
+        register_bs2_compile_factors()
 
 
 def validate_target(config) -> None:
@@ -842,6 +898,8 @@ def validate_target(config) -> None:
         raise ValueError(
             "DeepSeek V4.1 ivcore11 performance mode requires BF16 KV cache"
         )
+    if bs2_enabled():
+        validate_bs2_config(config, is_draft=False)
 
 
 def compressed_format():

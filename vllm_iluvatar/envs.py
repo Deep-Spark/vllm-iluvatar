@@ -518,6 +518,7 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_AG_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
+    VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -1194,6 +1195,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # Launches using only CLI --all2all-backend deepep_low_latency must set this
     # explicitly because env defaults are resolved before CLI config parsing.
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
+    # Opt-in IXMM LL decode for DSpark draft MoE layers (1152 intermediate).
+    "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK": _bool_reader(
+        "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "0"
+    ),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
@@ -1431,6 +1436,24 @@ _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
         "VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS",
         "VLLM_ILU_DSV41_P21_ENDPOINT_IDLE_SEC",
         "VLLM_ILU_DSV41_P21_UNAVAILABLE_MAX",
+        # BI-V150S (ivcore11) BS2 low-latency decode sub-switches (scoped to
+        # models/deepseek_v41/perf/ivcore11/bs2 under VLLM_ILU_DSV41_PERF=1).
+        "VLLM_ILU_DSV41_IVCORE11_BS2",
+        "VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST",
+        "VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP",
+        "VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN",
+        "VLLM_ILU_DSV41_ROUTER_CORE_MIN_K",
+        "VLLM_ILU_DSV41_ROUTER_CORE_THRESH",
+        "VLLM_ILU_DSV41_ROUTER_CORE_LO",
+        "VLLM_ILU_DSV41_ROUTER_CORE_HI",
+        "VLLM_ILU_DSV41_ROUTER_DEEP_MIN_K",
+        "VLLM_ILU_DSV41_ROUTER_DEEP_THRESH",
+        "VLLM_ILU_DSV41_ROUTER_DEEP_LO",
+        "VLLM_ILU_DSV41_ROUTER_DEEP_HI",
+        "VLLM_ILU_DSV41_ROUTER_MID_MIN_K",
+        "VLLM_ILU_DSV41_ROUTER_MID_THRESH",
+        "VLLM_ILU_DSV41_ROUTER_MID_LO",
+        "VLLM_ILU_DSV41_ROUTER_MID_HI",
     }
 )
 

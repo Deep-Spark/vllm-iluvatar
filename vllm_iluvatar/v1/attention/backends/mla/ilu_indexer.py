@@ -81,14 +81,13 @@ def _indexer_page_size(spec: AttentionSpec, compress_ratio: int) -> int:
 
 
 def indexer_kv_dtype() -> str:
-    """Indexer KV dtype for V4.1 / DS4 (and non-GLM5Next callers).
+    """Resolve the V4.1 / DS4 indexer KV dtype.
 
     Priority: ``VLLM_ILU_V41_INDEXER_KV_DTYPE`` → ``VLLM_ILU_DS4_INDEXER_KV_DTYPE``
-    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` (global override when set; primarily
-    the GLM5Next knob, but also honoured here) → ``fp8``. Prefer
-    ``indexer_kv_dtype_for_config`` when a ``VllmConfig`` is available so
-    GLM5Next uses its own defaults. Read live so tests can retarget before
-    the model is built.
+    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` → ``fp8``. When a ``VllmConfig``
+    is available, use ``indexer_kv_dtype_for_config`` so GLM DSA and
+    GLM5Next use their own defaults. Read live so tests can retarget
+    before the model is built.
     """
     dtype = (
         ilu_envs.VLLM_ILU_V41_INDEXER_KV_DTYPE

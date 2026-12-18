@@ -110,6 +110,10 @@
 - 新增 DeepSeek-V4 Flash FP8 的 DSpark draft model，以及 KV cache 跨距校验。
 - 新增 DeepSeek-V4 Flash 社区 block-outermost KV 布局 CPU 回归测试。
 - DeepSeek-V4.1 CQ 性能模式（`VLLM_ILU_DSV41_PERF=1`）下单机 EP8/TP1/PP1 五步 DSpark 解码默认启用 CUMEM P2P、自动拓扑识别中继（`vote6` / `vote6-front`，Draft 共享 Target 的 256 MiB slab 零新增显存，`<= 400 KiB` 词表分片采样与 Target 校验收集走 `relay_allgather`）、48 主槽在线专家交换（每卡 `max_num_seqs >= 16` 且全局 `rows * world >= 768` 的 Target 满图，含 193–512 行紧凑包 AGRS 图）以及相邻共享层 paged DSA 工作区复用；提供 `VLLM_ILU_DSV41_EP_P2P`、`VLLM_ILU_DSV41_EP8_RELAY_PROFILE`、`VLLM_ILU_DSV41_EP_SWAP` 开关控制，拓扑不匹配、中继初始化失败或旧版算子包时自动回退至单跳 P2P / AGRS / IXCCL。
+- V2 runner 在 DP 大于 1 且开启合并调度同步时，可设置
+  `VLLM_ILU_DP_GATHER_BROADCAST=1`，由根进程收集各 rank 的调度列后广播。
+  默认值为 `0`，沿用 AllReduce。同一 DP 组的设置须一致。
+  [DP/EP 指南](docs/guides/5-how-to-use-dp-ep.md) 介绍了启动检查和回退方法。
 - 将 DeepSeek-V4 / V4.1 插件适配到 vLLM 0.31，并打通 sparse SWA
   bounded replay（`replay_start`）。
 - DeepSeek-V4.1-Flash 的 ivcore11（BI-V150S）性能路径新增 BS2 低延迟解码算子链路，默认关闭（`VLLM_ILU_DSV41_IVCORE11_BS2=0`）。在 16× BI-V150S（`TP=2, PP=1, DP=8, EP=16`、V2、BF16 KV、`VLLM_ILU_DSV41_PERF=1`）下设置 `VLLM_ILU_DSV41_IVCORE11_BS2=1` 可启用无损 BS2 路径；可选叠加 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=1`（默认 `0`，DSpark 草稿层 IXMM LL 解码，可在 `BS2=0` 时独立开启）、`VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN=<json>`（默认空，Hot-28 跨卡专家副本计划）以及默认开启的子开关 `VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST=1`、`VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP=1`；另有默认关闭的有损三段 Router 剪枝开关 `VLLM_ILU_DSV41_ROUTER_{CORE,DEEP,MID}_{MIN_K,THRESH,LO,HI}`。完整回退至原 `PERF=1` ivcore11 链路需同时设 `VLLM_ILU_DSV41_IVCORE11_BS2=0` 与 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=0`（并清空 `VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN`）后重启；若关闭 `VLLM_ILU_DSV41_PERF=0` 需同时清除上述新增专属环境变量再重启。详见[模型说明](docs/models/supported_models.md#bi-v150s-ivcore11-deepseek-v41-flash-bs2-低延迟优化)。
@@ -176,11 +180,13 @@
   缺 SERVER 在 scheduler 打一次 warning（不再拖到首个请求才失败）。
 - `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
   `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
-- Mooncake / live indexer 共用 `indexer_kv_dtype_for_config()`：按
-  `architectures`∈`GLM5NEXT_ARCHS` 选 GLM5Next 解析器，否则走
-  `indexer_kv_dtype()`（默认 `fp8`）。`VLLM_ILU_INDEXER_KV_DTYPE` 主要是
-  GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
-  旧 cache 会 miss。
+- **(迁移)** Mooncake 和运行时索引缓存通过 `indexer_kv_dtype_for_config()`
+  按模型架构选择精度。GLM DSA 仅支持 `bf16`（默认）和 `fp8`，可通过
+  `VLLM_ILU_INDEXER_KV_DTYPE` 设置，与 `--kv-cache-dtype` 独立。
+  Mooncake 缓存键现在使用 GLM DSA 的实际索引精度。即使沿用默认配置，
+  升级后也可能无法命中旧缓存，需要重新预热。预填充和解码端须使用相同的索引精度。
+  GLM5Next 沿用专用解析规则。V4.1/DS4 仍优先使用专用设置，
+  其次使用显式设置的 `VLLM_ILU_INDEXER_KV_DTYPE`，默认使用 `fp8`。
 - **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
 - **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
   请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。

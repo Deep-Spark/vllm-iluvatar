@@ -398,6 +398,10 @@ class IluDeepseekV41VLForCausalLM(
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from .kv_descriptor import register_int8_kv_descriptor_builtin
+
+    register_int8_kv_descriptor_builtin()
+
     # Both released arch names land here, not on the text model, following
     # community: upstream maps ``DeepseekV41ForCausalLM`` to its vision wrapper
     # as well and lets a text-only checkpoint degrade (``vision_n_layers == 0``

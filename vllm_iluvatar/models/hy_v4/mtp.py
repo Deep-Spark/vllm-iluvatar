@@ -133,12 +133,26 @@ class HYV4MTPDecoderLayer(HYV4DecoderLayer):
         config.layer_types = list(config.layer_types) + ["sparse_attention"]
         config.mlp_layer_types = list(config.mlp_layer_types) + ["moe"]
 
+        from vllm_iluvatar.config.ilu_kv import (
+            get_target_kv_cache_context,
+            resolve_draft_cache_config,
+        )
+
+        resolved_cache = resolve_draft_cache_config(
+            get_target_kv_cache_context(vllm_config),
+            vllm_config.cache_config,
+            role="shared_cache",
+        )
+        mtp_vllm_config = vllm_config
+        if resolved_cache is not vllm_config.cache_config:
+            mtp_vllm_config = copy.copy(vllm_config)
+            mtp_vllm_config.cache_config = resolved_cache
         # ``index_group_builder`` comes from IluGlmMoeDsaMultiTokenPredictorLayer
         # (capped physical-topk workspace); must accept it or HYV4+MTP TypeErrors.
         super().__init__(
             config=config,
-            vllm_config=vllm_config,
-            cache_config=vllm_config.cache_config,
+            vllm_config=mtp_vllm_config,
+            cache_config=resolved_cache,
             quant_config=vllm_config.quant_config,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,

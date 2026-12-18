@@ -11,6 +11,9 @@ like the other OOT models.
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from .kv_descriptor import register_int8_kv_descriptor_builtin
+
+    register_int8_kv_descriptor_builtin()
     ModelRegistry.register_model(
         "IluMiniMaxM3SparseForCausalLM",
         "vllm_iluvatar.models.minimax_m3.w4a8.model:IluMiniMaxM3SparseForCausalLM",

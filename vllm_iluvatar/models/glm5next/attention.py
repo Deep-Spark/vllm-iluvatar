@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM5Next projections and complete Iluvatar Kpool indexing."""
 
+import copy
 from types import MethodType
 
 import ixformer.inference.functions as ixfops
@@ -167,16 +168,17 @@ def glm5next_uses_compact_pool_indices(vllm_config: VllmConfig, kpool: int) -> b
         return False
     if kpool == 4 and glm5next_fp8_attn_enabled_for_config(vllm_config):
         return True
-    if not (
-        kpool == 4
-        and vllm_config.cache_config.cache_dtype in ("auto", "bfloat16")
-        and vllm_config.model_config.dtype == torch.bfloat16
-    ):
+    if kpool != 4 or vllm_config.model_config.dtype != torch.bfloat16:
         return False
+    cache_dtype = vllm_config.cache_config.cache_dtype
     arch = getattr(torch, "corex_arch", None)
     if arch == "ivcore11":
-        return True
-    if arch != "ivcore30" or ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8":
+        return cache_dtype in ("auto", "bfloat16", "int8")
+    if (
+        arch != "ivcore30"
+        or cache_dtype not in ("auto", "bfloat16")
+        or ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+    ):
         return False
 
     config = vllm_config.model_config.hf_text_config
@@ -1125,6 +1127,16 @@ class IluGlm5NextMLAAttention(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
         )
 
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+        int8_plan = get_int8_kv_plan(vllm_config)
+        if int8_plan is not None and index_group_builder is not None:
+            raise ValueError("GLM5Next HiSparse does not support INT8 MLA KV")
+        mla_cache_config = cache_config
+        if int8_plan is not None:
+            mla_cache_config = copy.copy(vllm_config.cache_config)
+            mla_cache_config.cache_dtype = "auto"
+
         self.mla_attn = MultiHeadLatentAttentionWrapper(
             self.hidden_size,
             self.num_local_heads,
@@ -1135,12 +1147,18 @@ class IluGlm5NextMLAAttention(nn.Module):
             self.q_lora_rank,
             self.kv_lora_rank,
             mla_modules,
-            cache_config,
+            mla_cache_config,
             None,
             prefix,
             skip_topk=False,
             fuse_qkv_rmsnorm=True,
         )
+        if int8_plan is not None:
+            from vllm_iluvatar.model_executor.layers.attention.mla_attention import (
+                install_glm_mr_int8_kv,
+            )
+
+            install_glm_mr_int8_kv(self.mla_attn.mla_attn, vllm_config, int8_plan)
 
         if self.indexer is not None:
             configure_pooled_mla(

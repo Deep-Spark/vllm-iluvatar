@@ -2020,6 +2020,16 @@ class IluDeepseekV41IndexerBackend(IluDeepseekV4IndexerBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+        config = get_current_vllm_config_or_none()
+        plan = get_int8_kv_plan(config)
+        if (
+            plan is not None and plan.kv_layout == "BLNHC"
+        ) or envs.VLLM_KV_CACHE_LAYOUT == "BLNHC":
+            return (KVCacheLayout.BLNHC,)
         # tp1 has no supported_kv_cache_layouts; its identity stride_order
         # keeps layers first (≈ LBNHC). 0.31 default preference is also
         # LBNHC-first. Do not also advertise LBHNC: resolve then lets Prefill

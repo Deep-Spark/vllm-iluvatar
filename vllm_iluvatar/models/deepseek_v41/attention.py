@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import warnings
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -49,7 +50,7 @@ from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     add_skip_layers,
 )
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
 )
@@ -221,6 +222,12 @@ def _batched_index_rows(idx: torch.Tensor) -> torch.Tensor:
     top-k op returns one row per token.
     """
     return idx if idx.dim() == 3 else idx.unsqueeze(1)
+
+
+def _ixattn_int32_contiguous(indices: torch.Tensor) -> torch.Tensor:
+    if indices.dtype == torch.int32:
+        return indices if indices.is_contiguous() else indices.contiguous()
+    return indices.to(dtype=torch.int32, memory_format=torch.contiguous_format)
 
 
 def _resolve_dsv4_kv_cache_dtype(
@@ -891,11 +898,41 @@ class IluDeepseekV41Indexer(nn.Module):
 
 
 class IluDeepseekV41SWACache(IluDeepseekV4SWACache):
+    mr_int8_kv = False
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if not self.mr_int8_kv:
+            return spec
+        from vllm_iluvatar.v1.attention.paged_int8 import (
+            MR_INT8_DS_MLA,
+            MR_INT8_DS_MLA_BYTES,
+        )
+
+        return replace(
+            spec,
+            dtype=torch.uint8,
+            cache_dtype_str=MR_INT8_DS_MLA,
+            state_content_bytes=MR_INT8_DS_MLA_BYTES,
+            alignment=64,
+        )
+
     def bind_kv_cache(self, kv_cache):
-        super().bind_kv_cache(kv_cache)
-        # Sparse FP8 tiles read null-page payload for masked lanes. A zero
-        # probability cannot remove a NaN value from the PV accumulation.
-        self.kv_cache[0].zero_()
+        if self.mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import (
+                MR_INT8_DS_MLA_BYTES,
+                packed_kv_view,
+            )
+
+            self.kv_cache = packed_kv_view(kv_cache, 448)
+            kv_cache.as_strided(
+                (self.kv_cache.size(1) * MR_INT8_DS_MLA_BYTES,), (1,)
+            ).zero_()
+        else:
+            super().bind_kv_cache(kv_cache)
+            # Sparse FP8 tiles read null-page payload for masked lanes. A zero
+            # probability cannot remove a NaN value from the PV accumulation.
+            self.kv_cache[0].zero_()
         state = getattr(self, "_engram_hash_state", None)
         if state is not None:
             state.ensure_cache()
@@ -937,6 +974,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     # Stubs in unit tests use ``__new__`` and only fill fields they exercise.
     kv_source_layer_id = None
     index_source_layer_id = None
+    mr_int8_kv = False
 
     backend_cls: ClassVar[type[AttentionBackend]] = IluDeepseekV4FlashMLABackend
     swa_backend_cls: ClassVar[type[AttentionBackend]] = (
@@ -1023,6 +1061,31 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         # indexer it would not otherwise have.
         self.is_kv_forwarder = is_kv_forwarder
         self.is_kv_sender = is_kv_sender
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+        from vllm_iluvatar.v1.attention.paged_int8 import (
+            MR_INT8_DS_MLA,
+            has_ixattn_capability,
+        )
+
+        int8_plan = get_int8_kv_plan(cache_config)
+        self.mr_int8_kv = (
+            int8_plan is not None and int8_plan.cache_dtype_tag == MR_INT8_DS_MLA
+        )
+        if self.mr_int8_kv:
+            if not is_ivcore11() or not has_ixattn_capability(
+                "decode_sparse_mla_mr_int8"
+            ):
+                raise ValueError("DeepSeek V4.1 MR INT8 KV requires ivcore11 ixattn")
+            if self.compressed_kv_format is not None:
+                raise ValueError("MR INT8 KV cannot share the compressed-KV mode")
+            if (
+                is_kv_sender
+                or is_kv_forwarder
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "The PP cut must keep KV owners local for MR INT8 KV"
+                )
         # Bound by the model once the layer list exists.
         self.main_kv_rows: torch.Tensor | None = None
         if self.compress_ratio > 0:
@@ -1304,30 +1367,44 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
         self.max_model_len = vllm_config.model_config.max_model_len
 
-        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_kv_cache_dtype(
-            cache_config
-        )
-        # Width and dtype of one record on the wire, for the dense buffers the
-        # model allocates when a pipeline cut strands this layer's consumers.
-        # These are the record's own shape, not the cache's page geometry.
-        if self.kv_cache_torch_dtype is torch.uint8:
-            # Packed fp8_ds_mla: 448 E4M3 NoPE bytes, 64 BF16 RoPE values and
-            # 8 bytes of UE8M0 scales.
-            self.swa_bytes_per_token = 584
-            self.main_transfer_width = 584
-        elif self.kv_cache_torch_dtype is torch.bfloat16:
-            # Plain [448 NoPE | 64 RoPE] bf16 row, which is also the record
-            # width because the two coincide when nothing is packed.
-            self.swa_bytes_per_token = self.head_dim * 2
-            self.main_transfer_width = self.head_dim
-        elif self.kv_cache_torch_dtype is torch.float8_e4m3fn:
-            self.swa_bytes_per_token = self.head_dim
-            self.main_transfer_width = self.head_dim
-        else:
-            raise NotImplementedError(
-                f"Unsupported DeepSeek V4.1 KV dtype: {cache_config.cache_dtype}. "
-                "Use fp8_ds_mla, bfloat16 or fp8_e4m3."
+        if self.mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import (
+                MR_INT8_DS_MLA,
+                MR_INT8_DS_MLA_BYTES,
             )
+
+            self.kv_cache_dtype = MR_INT8_DS_MLA
+            self.kv_cache_torch_dtype = torch.uint8
+            self.swa_bytes_per_token = MR_INT8_DS_MLA_BYTES
+            self.main_transfer_width = MR_INT8_DS_MLA_BYTES
+            logger.info_once(
+                "DSV41 MR INT8 KV: 448 signed bytes, 64 BF16 RoPE values, FP32 row scale"
+            )
+        else:
+            self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_kv_cache_dtype(
+                cache_config
+            )
+            # Width and dtype of one record on the wire, for the dense buffers the
+            # model allocates when a pipeline cut strands this layer's consumers.
+            # These are the record's own shape, not the cache's page geometry.
+            if self.kv_cache_torch_dtype is torch.uint8:
+                # Packed fp8_ds_mla: 448 E4M3 NoPE bytes, 64 BF16 RoPE values and
+                # 8 bytes of UE8M0 scales.
+                self.swa_bytes_per_token = 584
+                self.main_transfer_width = 584
+            elif self.kv_cache_torch_dtype is torch.bfloat16:
+                # Plain [448 NoPE | 64 RoPE] bf16 row, which is also the record
+                # width because the two coincide when nothing is packed.
+                self.swa_bytes_per_token = self.head_dim * 2
+                self.main_transfer_width = self.head_dim
+            elif self.kv_cache_torch_dtype is torch.float8_e4m3fn:
+                self.swa_bytes_per_token = self.head_dim
+                self.main_transfer_width = self.head_dim
+            else:
+                raise NotImplementedError(
+                    f"Unsupported DeepSeek V4.1 KV dtype: {cache_config.cache_dtype}. "
+                    "Use fp8_ds_mla, bfloat16 or fp8_e4m3."
+                )
         self.main_transfer_dtype = self.kv_cache_torch_dtype
         self.main_scale_transfer_width = 0
         if self.compressed_kv_format is not None:
@@ -1369,6 +1446,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             # the model state protects cached compressed KV from replay writes.
             bounded_replay=swa_bounded_replay,
         )
+        self.swa_cache_layer.mr_int8_kv = self.mr_int8_kv
 
         # The attention layer itself was already registered with the
         # compilation context above (before indexer/compressor creation).
@@ -1419,6 +1497,23 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         # a pipeline cut left on an earlier rank.
         if not self.is_kv_source and not self.is_kv_forwarder:
             return None
+        if self.mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import (
+                MR_INT8_DS_MLA,
+                MR_INT8_DS_MLA_BYTES,
+            )
+
+            return MLAAttentionSpec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=1,
+                head_size=self.head_dim,
+                dtype=torch.uint8,
+                tokens_per_state=self.compress_ratio,
+                cache_dtype_str=MR_INT8_DS_MLA,
+                model_version="deepseek_v4",
+                state_content_bytes=MR_INT8_DS_MLA_BYTES,
+                alignment=64,
+            )
         if self.compressed_kv_format is not None:
             fmt = self.compressed_kv_format
             block_size = fmt.rows_per_page(self.head_dim) * self.compress_ratio
@@ -1468,6 +1563,17 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         return self.backend_cls
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self.mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import (
+                MR_INT8_DS_MLA_BYTES,
+                packed_kv_view,
+            )
+
+            self.kv_cache = packed_kv_view(kv_cache, 448)
+            kv_cache.as_strided(
+                (self.kv_cache.size(1) * MR_INT8_DS_MLA_BYTES,), (1,)
+            ).zero_()
+            return
         self.kv_cache = kv_cache.squeeze(1)
         if self.compressed_kv_format is not None:
             fmt = self.compressed_kv_format
@@ -2268,6 +2374,21 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             attn_metadata.get(self.swa_cache_layer.prefix),
         )
         assert swa_metadata is not None
+        if self.mr_int8_kv:
+            from ixformer.inference.functions.models.deepseek_v41.cache.int8.swa import (
+                qkv_rope_quant_insert_int8,
+            )
+
+            slots = self._padded_insert_slots(swa_metadata.slot_mapping, q.shape[0])
+            qkv_rope_quant_insert_int8(
+                q,
+                self.swa_cache_layer.kv_cache,
+                kv,
+                slots,
+                positions,
+                self.cos_sin,
+            )
+            return q
         if self.kv_cache_dtype == "fp8_e4m3":
             n = q.shape[0]
             fuse_q = (
@@ -3125,6 +3246,29 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         takes the query as it is and the caches with an explicit single-KV-head
         axis.
         """
+        if getattr(self, "mr_int8_kv", False):
+            projection_owns_rope = (
+                prefill
+                and envs.VLLM_ILU_V41_PREFILL_FP8_O_PROJ
+                and hasattr(self.wo_a, "prefill_bmm_b_fp8")
+            )
+            inverse_kwargs = (
+                self._mla_inv_rope_kwargs(positions)
+                if not projection_owns_rope
+                else {}
+            )
+            if self._sparse_mla_ixattn(
+                q,
+                swa_indices,
+                swa_lens,
+                extra_cache,
+                extra_indices,
+                extra_lens,
+                output,
+                **inverse_kwargs,
+            ):
+                self._mark_inverse_rope_applied(prefill)
+            return None
         if (
             self.compressed_kv_format is not None
             and self.compress_ratio > 0
@@ -3277,6 +3421,89 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             self._prefill_inv_rope_applied = True
         else:
             self._decode_inv_rope_applied = True
+
+    def _sparse_mla_ixattn(
+        self,
+        q: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_lens: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        extra_indices: torch.Tensor | None,
+        extra_lens: torch.Tensor | None,
+        output: torch.Tensor,
+        *,
+        positions: torch.Tensor | None = None,
+        cos_sin_cache: torch.Tensor | None = None,
+    ) -> bool:
+        """Decode from the signed SWA and history page views without repacking."""
+        if not q.size(0):
+            return False
+        from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
+            flash_mla_sparse_with_int8_kvcache,
+            flash_mla_sparse_with_int8_kvcache_workspace_size,
+        )
+
+        tokens, heads, _ = q.shape
+        query = q.unsqueeze(1).contiguous()
+        result = output.view(tokens, 1, heads, 512)
+        if not result.is_contiguous():
+            raise ValueError("DeepSeek INT8 sparse MLA requires contiguous output")
+        main_ind = _batched_index_rows(_ixattn_int32_contiguous(swa_indices))
+        main_len = _ixattn_int32_contiguous(swa_lens.reshape(tokens))
+        fused_inv = positions is not None and cos_sin_cache is not None
+        inv_positions = None
+        if fused_inv:
+            pos_flat = positions.reshape(tokens)
+            if pos_flat.dtype == torch.int32 and pos_flat.is_contiguous():
+                inv_positions = pos_flat
+            else:
+                fc = get_forward_context() if is_forward_context_available() else None
+                cache = None
+                if fc is not None:
+                    cache = getattr(fc, "_ixattn_positions_i32_cache", None)
+                    if cache is None:
+                        cache = fc._ixattn_positions_i32_cache = {}
+                key = (pos_flat.data_ptr(), tokens, pos_flat.dtype)
+                if cache is not None and key in cache:
+                    inv_positions = cache[key]
+                else:
+                    inv_positions = _ixattn_int32_contiguous(pos_flat)
+                    if cache is not None:
+                        cache[key] = inv_positions
+        args = (
+            query,
+            self.swa_cache_layer.kv_cache,
+            main_ind,
+            main_len,
+            result,
+            float(self.scale),
+        )
+        kwargs = dict(
+            extra_cache=extra_cache,
+            extra_indices=None
+            if extra_indices is None
+            else _batched_index_rows(_ixattn_int32_contiguous(extra_indices)),
+            extra_lengths=None
+            if extra_lens is None
+            else _ixattn_int32_contiguous(extra_lens.reshape(tokens)),
+            positions=inv_positions,
+            inv_rope_cos_sin=cos_sin_cache if fused_inv else None,
+            sink=None
+            if self.attn_sink is None
+            else self.attn_sink.float().contiguous(),
+            kpool=1,
+        )
+        size = flash_mla_sparse_with_int8_kvcache_workspace_size(*args, **kwargs)
+        if size:
+            from vllm_iluvatar.v1.attention.paged_int8 import borrow_workspace_tensors
+
+            (workspace,) = borrow_workspace_tensors(
+                ((size,), torch.uint8), device=q.device
+            )
+        else:
+            workspace = None
+        flash_mla_sparse_with_int8_kvcache(*args, workspace=workspace, **kwargs)
+        return fused_inv
 
     def _tile_window(self, indices):
         rows = indices.reshape(indices.shape[0], -1)

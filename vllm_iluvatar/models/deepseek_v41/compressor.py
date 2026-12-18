@@ -146,6 +146,8 @@ class IluCompressorMetadataBuilder(AttentionMetadataBuilder):
 class IluCompressorStateCache(torch.nn.Module, AttentionLayerBase):
     """Per-request ring of the open group's [kv, score] rows (ratio > 1)."""
 
+    kv_cache_grouping_role: str = "compressor_ring"
+
     def __init__(self, state_dim: int, dtype: torch.dtype, prefix: str):
         super().__init__()
         self.state_dim = state_dim
@@ -171,7 +173,22 @@ class IluCompressorStateCache(torch.nn.Module, AttentionLayerBase):
         self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        del vllm_config
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+        plan = get_int8_kv_plan(vllm_config)
+        if plan is not None and plan.pp_circular_split_enabled:
+            from vllm_iluvatar.v1.core.companion_kv_specs import (
+                TaggedCircularBufferSpec,
+            )
+
+            return TaggedCircularBufferSpec(
+                block_size=self.block_size,
+                num_kv_heads=1,
+                head_size=self.state_dim,
+                head_size_v=0,
+                dtype=self.dtype,
+                kv_cache_grouping_role=self.kv_cache_grouping_role,
+            )
         return CircularBufferSpec(
             block_size=self.block_size,
             num_kv_heads=1,
@@ -437,6 +454,24 @@ class IluDeepseekCompressor(nn.Module):
             f"the slots were built for {k_cache_metadata.block_size} tokens "
             f"at compress_ratio {self.compress_ratio}"
         )
+        if getattr(k_cache_layer, "mr_int8_kv", False):
+            from ixformer.inference.functions.models.deepseek_v41.cache.int8.history import (
+                rope_quant_insert_int8,
+            )
+
+            slots = k_cache_metadata.slot_mapping
+            n = slots.numel()
+            if n == 0:
+                return
+            rope_quant_insert_int8(
+                latent[:n],
+                kv_cache,
+                slots,
+                positions[:n],
+                cos_sin_cache,
+                compress_ratio=self.compress_ratio,
+            )
+            return
         rope_quant_insert(
             latent,
             positions,

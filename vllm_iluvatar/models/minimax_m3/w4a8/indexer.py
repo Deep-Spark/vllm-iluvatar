@@ -34,6 +34,8 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from ..index_decode import decode_with_workspace
+
 logger = init_logger(__name__)
 
 
@@ -406,19 +408,10 @@ class IluMiniMaxM3Indexer(nn.Module):
             # Contiguous [num_decode, H, K] prefix of the shared
             # token-major buffer.
             decode_out = self._dense_topk_out(num_decode, token_offset=0)
-            decode_topk = ixfops.minimax_m3_index_decode(
-                iq[:num_decode],
-                kv,
-                d.block_table,
-                d.seq_lens,
-                d.max_seq_len,
-                self.topk_blocks,
-                self.init_blocks,
-                self.local_blocks,
-                self.num_kv_heads,
-                d.decode_query_len,
-                d.max_decode_query_len,
-                out=decode_out,
+            decode_topk = decode_with_workspace(
+                iq[:num_decode], kv, d.block_table, d.seq_lens, d.max_seq_len,
+                self.topk_blocks, self.init_blocks, self.local_blocks, self.num_kv_heads,
+                d.decode_query_len, d.max_decode_query_len, out=decode_out,
             )
         if index_md.num_prefills > 0:
             p = index_md.prefill

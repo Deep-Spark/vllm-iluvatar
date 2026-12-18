@@ -359,6 +359,7 @@ class IluDeepseekV4SparseMLABackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "int8",
         "fp8_ds_mla",
         "fp8_e4m3",
         "fp8",  # alias for fp8_ds_mla

@@ -93,15 +93,29 @@ class IluGlm5NextMultiTokenPredictorLayer(Glm5NextMultiTokenPredictorLayer):
             defer_lm_head=True,
         )
         layer_idx = int(prefix.rsplit(".", 1)[-1])
+        from vllm_iluvatar.config.ilu_kv import (
+            get_target_kv_cache_context,
+            resolve_draft_cache_config,
+        )
+
+        resolved_cache = resolve_draft_cache_config(
+            get_target_kv_cache_context(vllm_config),
+            vllm_config.cache_config,
+            role="shared_cache",
+        )
+        mtp_vllm_config = vllm_config
+        if resolved_cache is not vllm_config.cache_config:
+            mtp_vllm_config = copy.copy(vllm_config)
+            mtp_vllm_config.cache_config = resolved_cache
         self.mtp_block = IluGlm5NextDecoderLayer(
-            vllm_config=vllm_config,
+            vllm_config=mtp_vllm_config,
             config=config,
             layer_idx=layer_idx,
             prefix=prefix,
             topk_indices_buffer=topk_indices_buffer,
             is_mtp_layer=True,
             index_group_builder=glm5next_index_group_builder(
-                vllm_config, topk_indices_buffer
+                mtp_vllm_config, topk_indices_buffer
             ),
         )
         self.eh_proj = IluGlm5NextEhProj(self.eh_proj)

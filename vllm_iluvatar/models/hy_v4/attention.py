@@ -31,6 +31,7 @@ import copy
 import inspect
 import json
 import math
+from dataclasses import replace
 from functools import cache, lru_cache
 from typing import cast
 
@@ -83,16 +84,11 @@ from vllm_iluvatar.v1.attention.backends.mla.index_group import (
     kv_spec_index_group_leader,
 )
 
+from .layer_types import is_hyv4_sparse_layer
 from .topk_index_cache import HYV4TopkIndexCache
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "deepseek_sparse_attention",
-    "indexed_attention",
-)
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 _HYV4_DSA_FP8_E4M3_MAX = 448.0
 _HYV4_DSA_FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3")
@@ -331,7 +327,7 @@ def indexer_fused_quant_config(quant_config, prefix):
 
 
 class HYV4MLAAttentionLayer(MLAAttention):
-    """Community MLA with HY4's split INT8 scales or packed 640-byte FP8 rows."""
+    """Community MLA with HY4's split INT8 scales, packed MR INT8, or 640-byte FP8 rows."""
 
     @property
     def kv_cache_scale(self) -> list[torch.Tensor | None]:
@@ -351,6 +347,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
             cache_config.cache_dtype if cache_config is not None else "auto"
         )
         self.use_hyv4_fp8_attn = requested_dtype in _HYV4_DSA_FP8_CACHE_DTYPES
+        self.use_hyv4_mr_int8_kv = bool(kwargs.get("hyv4_use_mr_int8_kv", False))
         prefix = kwargs.get("prefix", "")
         init_scale = 1.0
         scale_frozen = False
@@ -381,6 +378,7 @@ class HYV4MLAAttentionLayer(MLAAttention):
             # Keeping ``self.kv_cache_dtype == "auto"`` also prevents the
             # community forward path from viewing our packed uint8 cache as a
             # plain float8 tensor.
+        if self.use_hyv4_fp8_attn or self.use_hyv4_mr_int8_kv:
             facade_cache_config = copy.copy(cache_config)
             facade_cache_config.cache_dtype = "auto"
             kwargs["cache_config"] = facade_cache_config
@@ -625,6 +623,21 @@ class HYV4MLAAttentionLayer(MLAAttention):
         )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        if self.use_hyv4_mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import (
+                MR_INT8_HYV4_MLA,
+                MR_INT8_HYV4_MLA_BYTES,
+            )
+
+            spec = super().get_kv_cache_spec(vllm_config)
+            return replace(
+                spec,
+                dtype=torch.int8,
+                cache_dtype_str=MR_INT8_HYV4_MLA,
+                state_content_bytes=MR_INT8_HYV4_MLA_BYTES,
+                storage_block_size=64,
+                block_stride_alignment=64,
+            )
         if self.use_hyv4_fp8_attn:
             return MLAAttentionSpec(
                 block_size=vllm_config.cache_config.block_size,
@@ -639,6 +652,19 @@ class HYV4MLAAttentionLayer(MLAAttention):
                 ),
             )
         return super().get_kv_cache_spec(vllm_config)
+
+    def _uses_flat_kv_cache(self) -> bool:
+        return not self.use_hyv4_mr_int8_kv and super()._uses_flat_kv_cache()
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self.use_hyv4_mr_int8_kv:
+            from vllm_iluvatar.v1.attention.paged_int8 import packed_kv_view
+
+            self.kv_cache = packed_kv_view(kv_cache, 512, rope_width=64)
+            if self.kv_cache.size(1) != 64:
+                raise ValueError("HYV4 MR INT8 KV requires 64-token physical pages")
+            return
+        super().bind_kv_cache(kv_cache)
 
 
 def compute_skip_topk_layers(config: PretrainedConfig) -> set[int]:
@@ -711,14 +737,7 @@ def hyv4_layer_skip_topk(config: PretrainedConfig, layer_id: int) -> bool:
     num_hidden_layers = getattr(config, "num_hidden_layers", None)
     if num_hidden_layers is not None and layer_id >= num_hidden_layers:
         return False
-    if not hasattr(config, "index_topk"):
-        return False
-    layer_types = getattr(config, "layer_types", None)
-    if (
-        layer_types is None
-        or not (0 <= layer_id < len(layer_types))
-        or layer_types[layer_id] not in _SPARSE_LAYER_TYPES
-    ):
+    if not is_hyv4_sparse_layer(config, layer_id):
         return False
     return layer_id in compute_skip_topk_layers(config)
 
@@ -988,13 +1007,7 @@ class HYV4MLAAttention(nn.Module):
         self.num_local_heads = num_heads // tp_size
 
         self.layer_id = int(prefix.split(".")[-2])
-        layer_types = getattr(config, "layer_types", None)
-        requested_sparse = (
-            hasattr(config, "index_topk")
-            and layer_types is not None
-            and self.layer_id < len(layer_types)
-            and layer_types[self.layer_id] in _SPARSE_LAYER_TYPES
-        )
+        requested_sparse = is_hyv4_sparse_layer(config, self.layer_id)
         # Only actual sparse layers may share another layer's top-k indices.
         self.skip_topk = hyv4_layer_skip_topk(config, self.layer_id)
         # The skip pattern only governs backbone layers. MTP/nextn layers
@@ -1011,6 +1024,39 @@ class HYV4MLAAttention(nn.Module):
         # sparse MLA backend directly and fail fast with the real error.
         kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
         self.use_hyv4_fp8_attn = kv_cache_dtype in _HYV4_DSA_FP8_CACHE_DTYPES
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+        from vllm_iluvatar.v1.attention.paged_int8 import MR_INT8_HYV4_MLA
+
+        int8_plan = get_int8_kv_plan(cache_config)
+        use_mr_int8_kv = self.is_sparse and (
+            int8_plan is not None and int8_plan.cache_dtype_tag == MR_INT8_HYV4_MLA
+        )
+        if use_mr_int8_kv:
+            from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+            vllm_config = get_current_vllm_config()
+            parallel = vllm_config.parallel_config
+            if (
+                getattr(vllm_config.attention_config, "hisparse_config", None)
+                is not None
+                or index_group_builder is not None
+            ):
+                raise ValueError(
+                    "HYV4 INT8 KV does not support HiSparse; disable hisparse_config "
+                    "or use BF16/FP8 KV cache."
+                )
+            if (
+                not is_ivcore11()
+                or vllm_config.model_config.dtype != torch.bfloat16
+                or self.kv_lora_rank != 512
+                or self.qk_rope_head_dim != 64
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "HYV4 MR INT8 KV requires local BF16-Q 576/512 MLA on ivcore11"
+                )
         self._fp8_q_heads = (
             _hyv4_fp8_q_heads(self.num_local_heads)
             if self.use_hyv4_fp8_attn
@@ -1018,6 +1064,11 @@ class HYV4MLAAttention(nn.Module):
         )
         sink_backend: type[AttentionBackend] | None = None
         int8_mla = ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        if use_mr_int8_kv and int8_mla:
+            raise ValueError(
+                "HYV4 MR INT8 KV (--kv-cache-dtype int8) cannot be combined with "
+                "VLLM_ILU_MLA_ATTN_QUANT_TYPE=INT8"
+            )
         if int8_mla and not self.is_sparse:
             raise ValueError("HY4 INT8 MLA requires sparse attention")
         if self.is_sparse:
@@ -1025,7 +1076,7 @@ class HYV4MLAAttention(nn.Module):
                 selected_backend = get_attn_backend(
                     head_size=self.kv_lora_rank + self.qk_rope_head_dim,
                     dtype=torch.get_default_dtype(),
-                    kv_cache_dtype=kv_cache_dtype,
+                    kv_cache_dtype="auto" if use_mr_int8_kv else kv_cache_dtype,
                     use_mla=True,
                     has_sink=False,
                     use_sparse=True,
@@ -1171,6 +1222,10 @@ class HYV4MLAAttention(nn.Module):
         # holds the local TP shard.
         self.learnable_sink = bool(getattr(config, "learnable_sink", False))
         sinks = None
+        if use_mr_int8_kv:
+            from .flashmla_sparse import HYV4FlashMLASparseBackend
+
+            sink_backend = HYV4FlashMLASparseBackend
         if self.learnable_sink:
             if sink_backend is None:
                 sink_backend = self._resolve_sink_backend(kv_cache_dtype)
@@ -1190,6 +1245,8 @@ class HYV4MLAAttention(nn.Module):
             self._force_sparse_mqa()
 
         extra_impl_args: dict[str, object] = {} if sinks is None else {"sinks": sinks}
+        if use_mr_int8_kv:
+            extra_impl_args["hyv4_use_mr_int8_kv"] = True
         if self.is_sparse and topk_index_cache is not None:
             # A "shared" layer reads what the closest preceding full layer left
             # in ``topk_indices_buffer``, so it can also reuse everything that

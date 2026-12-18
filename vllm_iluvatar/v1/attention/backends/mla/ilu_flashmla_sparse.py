@@ -643,6 +643,12 @@ class IluFlashMLASparseImpl(
         vllm_config = get_current_vllm_config()
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.use_int8_mla = envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        self.mr_int8_plan = None
+        self.mr_int8_sparse_mla = None
+        self.mr_int8_get_workspace = None
+        self.use_mr_int8_pool4_decode = False
+        self._mr_int8_dp_size = 1
+        self._glm_int8_scale = None
         self.use_pool4_decode = envs.VLLM_ILU_GLM5NEXT_MLA_POOL4_DECODE
         self.use_ixattn_kpool4 = (
             torch.corex_arch == "ivcore30"
@@ -906,7 +912,11 @@ class IluFlashMLASparseImpl(
                 q_nope = q_nope.view(-1, self.num_heads, self.kv_lora_rank)
                 q = torch.cat([q_nope, q_pe], dim=-1)
             if getattr(layer, "hisparse_cache", None) is not None:
-                if self.use_int8_mla or kv_cache.dtype != torch.bfloat16:
+                if (
+                    self.use_int8_mla
+                    or self.mr_int8_sparse_mla is not None
+                    or kv_cache.dtype != torch.bfloat16
+                ):
                     raise NotImplementedError("Iluvatar HiSparse MLA requires BF16 KV")
                 layer.prepare_kv_cache_update(attn_metadata)
                 layer.update_kv_cache(
@@ -924,7 +934,29 @@ class IluFlashMLASparseImpl(
                 )
             else:
                 if kv_cache.numel() > 0:
-                    if self.use_int8_mla:
+                    if self.mr_int8_sparse_mla is not None:
+                        from ixformer.inference.functions.ops.kv_cache.int8.paged_writers import (
+                            store_mla_int8_paged_cache,
+                        )
+
+                        slots = attn_metadata.slot_mapping.flatten()
+                        fixed_scale = None
+                        plan = self.mr_int8_plan
+                        if plan is not None and plan.scale_mode != "dynamic":
+                            if self._glm_int8_scale is None:
+                                raise RuntimeError(
+                                    "GLM INT8 scale was not bound after loading weights"
+                                )
+                            if attn_metadata.num_prefills:
+                                prefill = slice(attn_metadata.num_decode_tokens, None)
+                                self._glm_int8_scale.prepare_prefill(
+                                    k_c_normed[prefill], slots[prefill]
+                                )
+                            fixed_scale = self._glm_int8_scale.value
+                        store_mla_int8_paged_cache(
+                            k_c_normed, kv_cache, slots, fixed_scale=fixed_scale
+                        )
+                    elif self.use_int8_mla:
                         # block_num, block_size, 2 = kv_cache_scale.shape
                         nope_scale_cache, rope_scale_cache = kv_cache_scale.unbind(2)
                         nope_scale_cache = nope_scale_cache.unsqueeze(-1)
@@ -972,6 +1004,59 @@ class IluFlashMLASparseImpl(
             self._v_up_proj(attn_out, out=output_view[:num_actual_toks])
 
         return output.view(output.shape[0], self.v_head_dim * self.num_heads)
+
+    def _forward_mr_int8_kv(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+    ) -> torch.Tensor:
+        from vllm_iluvatar.v1.attention.paged_int8 import borrow_workspace_tensors
+
+        assert self.mr_int8_sparse_mla is not None
+        assert self.mr_int8_get_workspace is not None
+        if attn_metadata.block_size != cache.size(1):
+            raise ValueError("GLM MR INT8 KV block table and physical pages disagree")
+        use_pool4 = (
+            getattr(self, "use_mr_int8_pool4_decode", False)
+            and getattr(self._indexer, "compact_pool_indices", False)
+            and q.shape[1] in (32, 64)
+            and q.shape[-1] == cache.shape[-1] == 512
+            and attn_metadata.block_size >= 4
+            and attn_metadata.block_size % 4 == 0
+        )
+        slots, lengths = global_pool_indices(
+            topk_indices[:, : attn_metadata.topk_tokens // 4],
+            attn_metadata.req_id_per_token,
+            attn_metadata.block_table,
+            attn_metadata.seq_lens,
+            attn_metadata.query_start_loc,
+            attn_metadata.block_size,
+            expand=not use_pool4,
+        )
+        query = q.unsqueeze(1)
+        if not query.is_contiguous():
+            query = query.contiguous()
+        output = torch.empty_like(query)
+        ind = slots.unsqueeze(1)
+        if ind.dtype != torch.int32 or not ind.is_contiguous():
+            ind = ind.to(dtype=torch.int32, memory_format=torch.contiguous_format)
+        lens = lengths.reshape(-1)
+        if lens.dtype != torch.int32 or not lens.is_contiguous():
+            lens = lens.to(dtype=torch.int32, memory_format=torch.contiguous_format)
+        kpool = 4 if use_pool4 else 1
+        args = (query, cache, ind, lens, output, self.softmax_scale)
+        workspace_bytes = self.mr_int8_get_workspace(*args, kpool=kpool)
+        workspace = (
+            borrow_workspace_tensors(
+                ((workspace_bytes,), torch.uint8), device=q.device
+            )[0]
+            if workspace_bytes
+            else None
+        )
+        self.mr_int8_sparse_mla(*args, workspace=workspace, kpool=kpool)
+        return output.squeeze(1)
 
     def record_logical_topk_ready(self) -> None:
         if self.index_group is not None:
@@ -1293,6 +1378,10 @@ class IluFlashMLASparseImpl(
         assert self.topk_indices_buffer is not None
         topk_indices = self.topk_indices_buffer[:num_actual_toks]
 
+        if self.mr_int8_sparse_mla is not None:
+            return self._forward_mr_int8_kv(
+                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+            )
         if self.use_int8_mla:
             attn_out = self._forward_int8_kv(
                 q,

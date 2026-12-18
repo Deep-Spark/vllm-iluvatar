@@ -9,6 +9,8 @@ processed and reads the grouped tensors left on the layer (``W_repacked`` /
 
 from __future__ import annotations
 
+import functools
+import inspect
 from typing import Any
 
 import torch
@@ -144,6 +146,31 @@ def _grouped_checkpoint_parameters(layer):
     return weight.view(groups, channels, width), scales.view(groups, channels)
 
 
+def _w8a8_supports_batched_scales(w8a8_fn=None) -> bool:
+    """Inspect whether ``ixf_ops.w8a8`` accepts ``batched_scales``."""
+    if w8a8_fn is None:
+        import ixformer.inference.functions as ixf_ops
+
+        w8a8_fn = ixf_ops.w8a8
+    try:
+        sig = inspect.signature(w8a8_fn)
+    except (TypeError, ValueError):
+        return False
+    return "batched_scales" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _bind_w8a8_grouped_kernel(gemm_format: str):
+    """Bind the grouped W8A8 callable once at weight-load time."""
+    import ixformer.inference.functions as ixf_ops
+
+    w8a8_fn = ixf_ops.w8a8
+    if _w8a8_supports_batched_scales(w8a8_fn):
+        return functools.partial(w8a8_fn, format=gemm_format, batched_scales=True)
+    return functools.partial(w8a8_fn, format=gemm_format)
+
+
 @IluvatarQuantRegistry.register_method
 class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
     """Grouped INT8 output projection with fused inverse-RoPE activation quant.
@@ -186,6 +213,7 @@ class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
             grouped = grouped.transpose(1, 2)
         layer.W_int8_grouped = grouped.contiguous()
         layer.W_int8_scales = scales.contiguous()
+        layer._w8a8_grouped_fn = _bind_w8a8_grouped_kernel(self.gemm_format)
         delattr(layer, "weight")
         delattr(layer, "weight_scale")
 
@@ -207,8 +235,6 @@ class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
 
     def apply_quantized(self, layer, activations, scales, *, output_dtype):
         """Consume already rotated grouped INT8 values without re-quantizing."""
-        import ixformer.inference.functions as ixf_ops
-
         groups = layer.bmm_geom.n_local_groups
         width = layer.bmm_geom.heads_per_group * layer.bmm_geom.head_dim
         if (
@@ -227,14 +253,19 @@ class IluV4W8A8BMMLinearMethod(IluV4W8A16BMMLinearMethod):
         )
         if activations.shape[1] == 0:
             return projected
-        ixf_ops.w8a8(
+        w8a8_fn = getattr(layer, "_w8a8_grouped_fn", None)
+        if w8a8_fn is None:
+            raise RuntimeError(
+                "IluV4W8A8BMMLinearMethod requires process_weights_after_loading() "
+                "to bind the grouped W8A8 kernel before forward."
+            )
+        out_t = projected.transpose(0, 1)
+        w8a8_fn(
             activations,
             layer.W_int8_grouped,
             scales,
             layer.W_int8_scales,
-            output=projected.transpose(0, 1),
-            format=self.gemm_format,
-            batched_scales=True,
+            output=out_t,
         )
         return projected
 

@@ -36,6 +36,8 @@ from vllm.models.minimax_m3.common.indexer import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 
+from ..index_decode import decode_with_workspace
+
 # Re-exported, not just imported: the side cache, metadata and builders are
 # community's, reused verbatim. Naming them here is what keeps this module a
 # drop-in for ``common.indexer`` and is asserted by
@@ -160,7 +162,7 @@ def minimax_m3_index_decode(
     if score_out is not None:
         raise NotImplementedError("ixformer M3 index decode has no score_out path")
     native_out = _native_topk_out(out, idx_q.shape[0], idx_q.shape[1], topk)
-    return ixf_ops.minimax_m3_index_decode(
+    return decode_with_workspace(
         idx_q,
         index_kv_cache,
         block_table,
@@ -172,7 +174,7 @@ def minimax_m3_index_decode(
         num_kv_heads,
         decode_query_len,
         max_decode_query_len,
-        native_out,
+        out=native_out,
     )
 
 

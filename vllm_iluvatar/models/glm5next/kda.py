@@ -608,7 +608,12 @@ class IluGlm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out.zero_()
             return
 
-        assert isinstance(attn_metadata_narrowed, IluGDNAttentionMetadata)
+        if not isinstance(attn_metadata_narrowed, IluGDNAttentionMetadata):
+            raise TypeError(
+                "KDA expected IluGDNAttentionMetadata for "
+                f"{self.prefix}, got {type(attn_metadata_narrowed).__name__}: "
+                f"{attn_metadata_narrowed!r:.200}"
+            )
         has_initial_state = attn_metadata_narrowed.has_initial_state
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_query_start_loc_cpu = (

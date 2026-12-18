@@ -154,6 +154,16 @@ class IluDSparkV41Model(nn.Module):
         draft_config.num_experts_per_tok = config.dspark_num_experts_per_tok
         draft_config.vision_n_layers = 0
         current_vllm_config = copy(vllm_config)
+        from vllm_iluvatar.config.ilu_kv import (
+            get_target_kv_cache_context,
+            resolve_draft_cache_config,
+        )
+
+        current_vllm_config.cache_config = resolve_draft_cache_config(
+            get_target_kv_cache_context(vllm_config),
+            vllm_config.cache_config,
+            role="independent",
+        )
         current_vllm_config.model_config = copy(vllm_config.model_config)
         current_vllm_config.model_config.hf_config = draft_config
         current_vllm_config.model_config.hf_text_config = draft_config

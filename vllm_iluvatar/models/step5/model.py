@@ -176,6 +176,7 @@ class Step5Attention(IluStep3p5Attention):
         cache_config: CacheConfig | None,
         quant_config: Any,
         prefix: str,
+        is_draft: bool = False,
     ) -> None:
         layer_idx = extract_layer_index(prefix)
         layer_type = _layer_value(config.layer_types, layer_idx, "full_attention")
@@ -185,6 +186,21 @@ class Step5Attention(IluStep3p5Attention):
         # dtype so IluFlashAttention takes _forward_fp8 / reshape_and_cache_fp8
         # (backend already supports sliding_window + FP8).
         fp8_kv = sparse_fp8_enabled()
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+        int8_plan = get_int8_kv_plan(cache_config)
+        if int8_plan is not None:
+            if fp8_kv:
+                raise ValueError("Step-5 INT8 KV requires its dense D192 backend")
+            from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+            if not is_ivcore11():
+                raise ValueError("Step-5 INT8 KV requires ivcore11")
+            if cache_config is not None:
+                import copy
+
+                cache_config = copy.copy(cache_config)
+                cache_config.cache_dtype = "auto"
         fp8_sparse = (
             fp8_kv
             and layer_type == "full_attention"
@@ -243,6 +259,12 @@ class Step5Attention(IluStep3p5Attention):
         # IluFlashAttention._forward_fp8 (same contract as sparse full-attn).
         if fp8_swa:
             self.attn._ilu_step5_external_fp8_scales = True
+        if int8_plan is not None:
+            from .int8_attention import configure_step5_int8_attention
+
+            configure_step5_int8_attention(
+                self.attn, int8_plan, prefix=f"{prefix}.attn", is_draft=is_draft
+            )
         self.partial_rotary_factor = partial_rotary_factor
         self.rotary_dim = int(self.head_dim * partial_rotary_factor)
         if self.rotary_dim <= 0 or self.rotary_dim % 2:
@@ -325,6 +347,11 @@ class Step5Attention(IluStep3p5Attention):
             and (envs.VLLM_ILU_STEP5_SPARSE_ATTENTION)
         )
         if self.sparse_enabled:
+            if int8_plan is not None:
+                raise ValueError(
+                    "Step-5 INT8 KV cannot be combined with "
+                    "VLLM_ILU_STEP5_SPARSE_ATTENTION"
+                )
             from vllm_iluvatar.ilu_util.arch import cuda_arch, is_ivcore30
 
             if not is_ivcore30():
@@ -613,6 +640,8 @@ class Step5DecoderLayer(nn.Module):
         self,
         vllm_config: VllmConfig,
         prefix: str = "",
+        *,
+        is_draft: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -622,15 +651,16 @@ class Step5DecoderLayer(nn.Module):
         layer_idx = extract_layer_index(prefix)
         cache_config = vllm_config.cache_config
         if cache_config is not None:
-            import copy
+            from vllm_iluvatar.config.ilu_kv import copy_cache_config_with_int8_plan
 
-            cache_config = copy.copy(cache_config)
+            cache_config = copy_cache_config_with_int8_plan(cache_config)
             cache_config.sliding_window = None
         self.self_attn = Step5Attention(
             config=config,
             cache_config=cache_config,
             quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.self_attn",
+            is_draft=is_draft,
         )
         moe_layers = getattr(config, "moe_layer_list", None)
         if moe_layers is None:
@@ -992,6 +1022,9 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from .kv_descriptor import register_int8_kv_descriptor_builtin
+
+    register_int8_kv_descriptor_builtin()
     target = "vllm_iluvatar.models.step5.model:Step5ForCausalLM"
     ModelRegistry.register_model("Step5ForCausalLM", target)
     ModelRegistry.register_model("Step5ForConditionalGeneration", target)

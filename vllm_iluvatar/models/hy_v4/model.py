@@ -2011,8 +2011,10 @@ def register_model() -> None:
     from vllm import ModelRegistry
 
     from .config import register_configs
+    from .kv_descriptor import register_int8_kv_descriptor_builtin
 
     register_configs()
+    register_int8_kv_descriptor_builtin()
 
     # Import for its ``@ReasoningParserManager.register_module("hy_v4")`` side
     # effect so ``--reasoning-parser hy_v4`` resolves. Kept out of module import

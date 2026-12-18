@@ -49,6 +49,16 @@ def draft_decoder_config(vllm_config: VllmConfig) -> VllmConfig:
         raise ValueError("Step5 MTP checkpoint must have dense draft layers")
     result.model_config.hf_config = config
     result.quant_config = None
+    from vllm_iluvatar.config.ilu_kv import (
+        get_target_kv_cache_context,
+        resolve_draft_cache_config,
+    )
+
+    result.cache_config = resolve_draft_cache_config(
+        get_target_kv_cache_context(vllm_config),
+        getattr(vllm_config, "cache_config", None),
+        role="shared_cache",
+    )
     return result
 
 
@@ -82,7 +92,7 @@ class Step5MTPLayer(nn.Module):
             quant_config=None,
             prefix=prefix + ".eh_proj",
         )
-        self.mtp_block = Step5DecoderLayer(vllm_config, prefix=prefix)
+        self.mtp_block = Step5DecoderLayer(vllm_config, prefix=prefix, is_draft=True)
         if self.mtp_block.use_moe:
             raise ValueError("Step5 draft decoder unexpectedly constructed MoE")
         self.output_head = Step5MTPOutputHead(

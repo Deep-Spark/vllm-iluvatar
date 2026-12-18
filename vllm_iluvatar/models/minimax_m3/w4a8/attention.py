@@ -14,7 +14,10 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -40,6 +43,7 @@ from vllm_iluvatar.models.minimax_m3.w4a8.indexer import (
     IluMiniMaxM3Indexer,
 )
 from vllm_iluvatar.models.minimax_m3.w4a8.sparse_attention import (
+    IluMiniMaxM3MRInt8SparseBackend,
     IluMiniMaxM3SparseBackend,
     IluMiniMaxM3SparseImpl,
     resolve_sparse_attention_cfg,
@@ -274,8 +278,51 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.kv_cache_dtype = (
             cache_config.cache_dtype if cache_config is not None else "auto"
         )
-        self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
-            self.kv_cache_dtype, vllm_config.model_config
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+        from vllm_iluvatar.models.minimax_m3.kv_descriptor import MR_INT8_MINIMAX_GQA
+
+        int8_plan = get_int8_kv_plan(cache_config)
+        self.use_mr_int8_kv = (
+            int8_plan is not None and int8_plan.cache_dtype_tag == MR_INT8_MINIMAX_GQA
+        )
+        if self.use_mr_int8_kv:
+            from vllm_iluvatar.ilu_util.arch import is_ivcore11
+            from vllm_iluvatar.models.minimax_m3.w4a8.mr_int8_cache import (
+                read_channel_scales,
+                scale_file,
+            )
+
+            if (
+                not is_ivcore11()
+                or self.head_dim != 128
+                or self.num_heads // self.num_kv_heads not in (4, 8, 16)
+                or vllm_config.model_config.dtype != torch.bfloat16
+                or vllm_config.parallel_config.decode_context_parallel_size != 1
+                or vllm_config.parallel_config.prefill_context_parallel_size != 1
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "MiniMax MR INT8 KV requires local BF16-Q GQA on ivcore11"
+                )
+            assert int8_plan is not None
+            if not int8_plan.scale_path:
+                raise ValueError(
+                    "MiniMax MR INT8 KV requires additional_config.ilu_kv.scale_path"
+                )
+            path = scale_file(
+                int8_plan.scale_path, layer_id, get_tensor_model_parallel_rank()
+            )
+            self.register_buffer(
+                "mr_int8_kv_scales",
+                read_channel_scales(path, self.q_norm.weight.device),
+                persistent=False,
+            )
+        self.kv_cache_torch_dtype = (
+            torch.int8
+            if self.use_mr_int8_kv
+            else kv_cache_dtype_str_to_dtype(
+                self.kv_cache_dtype, vllm_config.model_config
+            )
         )
         # Indexer side-cache dtype, mirroring --kv-cache-dtype for the main
         # cache (--attention-config '{"indexer_kv_dtype": ...}'). Resolve
@@ -284,7 +331,11 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             "bf16"
         )
 
-        self.attn_backend = IluMiniMaxM3SparseBackend
+        self.attn_backend = (
+            IluMiniMaxM3MRInt8SparseBackend
+            if self.use_mr_int8_kv
+            else IluMiniMaxM3SparseBackend
+        )
         sparse_resolved = resolve_sparse_attention_cfg(config)
         topk_blocks = sparse_resolved["topk_blocks"]
         init_blocks = sparse_resolved["init_blocks"]
@@ -295,7 +346,7 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.head_dim,
             self.scaling,
             self.num_kv_heads,
-            kv_cache_dtype=self.kv_cache_dtype,
+            kv_cache_dtype="bfloat16" if self.use_mr_int8_kv else self.kv_cache_dtype,
             topk_blocks=topk_blocks,
             sparse_block_size=sparse_resolved["block_size"],
         )
@@ -346,8 +397,19 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             head_size=self.head_dim,
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
-            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            kv_quant_mode=get_kv_quant_mode(
+                "bfloat16" if self.use_mr_int8_kv else self.kv_cache_dtype
+            ),
         )
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self.use_mr_int8_kv and (
+            kv_cache.dtype != torch.int8 or not kv_cache.is_contiguous()
+        ):
+            raise ValueError(
+                "MiniMax MR INT8 KV requires contiguous LBHNC packed pages"
+            )
+        super().bind_kv_cache(kv_cache)
 
     def forward(
         self,
@@ -392,7 +454,15 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         fwd_ctx = get_forward_context()
         attn_metadata = fwd_ctx.attn_metadata
         if self.kv_cache.numel() == 0 or not isinstance(attn_metadata, dict):
-            self.impl.reserve_tcu_workspace(qkv)
+            if self.use_mr_int8_kv:
+                self.impl.reserve_mr_int8_workspace(
+                    q,
+                    self.mr_int8_kv_scales,
+                    self.indexer.topk_indices_buffer[:num_tokens],
+                    out,
+                )
+            else:
+                self.impl.reserve_tcu_workspace(qkv)
             out.zero_()
             return
 
@@ -442,15 +512,28 @@ class IluMiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.index_q_norm.weight,
             self.index_k_norm.weight,
             self.num_idx_heads,
-            main_slot_mapping,
+            None if self.use_mr_int8_kv else main_slot_mapping,
             index_slot_mapping,
-            self.kv_cache,
+            None if self.use_mr_int8_kv else self.kv_cache,
             self.indexer.index_cache.kv_cache,
             page_size,
             q,
             index_q,
             self.kv_cache_dtype,
         )
+
+        if self.use_mr_int8_kv:
+            from vllm_iluvatar.models.minimax_m3.w4a8.mr_int8_cache import (
+                write_packed_int8,
+            )
+
+            write_packed_int8(
+                qkv,
+                main_slot_mapping,
+                self.kv_cache,
+                self.mr_int8_kv_scales,
+                self.q_size,
+            )
 
         self.indexer(index_q)
         self.impl.forward(self, q, self.kv_cache, out)

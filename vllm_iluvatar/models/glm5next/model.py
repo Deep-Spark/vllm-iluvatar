@@ -1035,6 +1035,9 @@ class IluGlm5NextForConditionalGeneration(
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from .kv_descriptor import register_int8_kv_descriptor_builtin
+
+    register_int8_kv_descriptor_builtin()
     ModelRegistry.register_model(
         "Glm5NextForCausalLM",
         "vllm_iluvatar.models.glm5next.model:IluGlm5NextForCausalLM",

@@ -20,16 +20,22 @@ Remove   : when upstream exposes backend-owned rope/cache-update hooks and
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
 import vllm.envs as envs
 import vllm.model_executor.layers.attention.mla_attention as _mla
+from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+
+    from vllm_iluvatar.config.ilu_kv import KvPlan
+
+logger = init_logger(__name__)
 
 
 _COMMUNITY_FORWARD = _mla.MLAAttention.forward
@@ -67,6 +73,97 @@ def install_ilu_mla_attention_overrides(
         _ilu_process_weights_after_loading,
         layer,
     )
+
+
+def install_glm_mr_int8_kv(
+    layer: MLAAttention,
+    vllm_config: VllmConfig,
+    plan: KvPlan | None = None,
+) -> None:
+    """Bind GLM-5.3 516B packed INT8 MLA KV cache and lazy L2 sparse decoder."""
+    from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
+        flash_mla_sparse_with_int8_kvcache,
+        flash_mla_sparse_with_int8_kvcache_workspace_size,
+    )
+
+    from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseImpl,
+    )
+    from vllm_iluvatar.v1.attention.paged_int8 import has_ixattn_capability
+
+    if plan is None:
+        plan = get_int8_kv_plan(vllm_config)
+    if plan is None:
+        raise ValueError("GLM MR INT8 KV requires an active KvPlan")
+
+    impl = layer.impl
+    if (
+        not is_ivcore11()
+        or not isinstance(impl, IluFlashMLASparseImpl)
+        or layer.qk_rope_head_dim != 0
+        or layer.kv_lora_rank != 512
+        or vllm_config.model_config.dtype != torch.bfloat16
+        or layer.kv_cache_dtype not in ("auto", "bfloat16")
+        or layer.use_int8_mla
+        or not getattr(impl._indexer, "compact_pool_indices", False)
+        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or vllm_config.parallel_config.prefill_context_parallel_size != 1
+        or vllm_config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "GLM MR INT8 KV requires local BF16-Q NoPE KPool MLA on ivcore11"
+        )
+    if not has_ixattn_capability("decode_sparse_mla_mr_int8"):
+        raise RuntimeError(
+            "GLM INT8 MLA requires IxFormer capability 'decode_sparse_mla_mr_int8'"
+        )
+    if plan.pool4 and not has_ixattn_capability("decode_sparse_mla_mr_int8_pool4"):
+        raise RuntimeError(
+            "GLM INT8 MLA with pool4=True requires IxFormer capability "
+            "'decode_sparse_mla_mr_int8_pool4'"
+        )
+
+    impl.mr_int8_plan = plan
+    impl.mr_int8_sparse_mla = flash_mla_sparse_with_int8_kvcache
+    impl.mr_int8_get_workspace = flash_mla_sparse_with_int8_kvcache_workspace_size
+    impl.use_mr_int8_pool4_decode = bool(plan.pool4)
+    impl._mr_int8_dp_size = int(
+        getattr(vllm_config.parallel_config, "data_parallel_size", 1) or 1
+    )
+    layer.get_kv_cache_spec = MethodType(_glm_mr_int8_kv_cache_spec, layer)
+    layer.bind_kv_cache = MethodType(_bind_glm_mr_int8_kv_cache, layer)
+    logger.info_once(
+        "GLM MR INT8 KV enabled: 512-byte rows with FP32 row scales "
+        "(scale_mode=%s, pool4=%s)",
+        plan.scale_mode,
+        plan.pool4,
+    )
+
+
+def _glm_mr_int8_kv_cache_spec(self: MLAAttention, vllm_config: VllmConfig):
+    from vllm_iluvatar.v1.attention.paged_int8 import (
+        MR_INT8_GLM_MLA,
+        MR_INT8_GLM_MLA_BYTES,
+    )
+
+    spec = _mla.MLAAttention.get_kv_cache_spec(self, vllm_config)
+    return replace(
+        spec,
+        dtype=torch.int8,
+        cache_dtype_str=MR_INT8_GLM_MLA,
+        state_content_bytes=MR_INT8_GLM_MLA_BYTES,
+        storage_block_size=64,
+    )
+
+
+def _bind_glm_mr_int8_kv_cache(self: MLAAttention, kv_cache: torch.Tensor) -> None:
+    from vllm_iluvatar.v1.attention.paged_int8 import packed_kv_view
+
+    self.kv_cache = packed_kv_view(kv_cache, 512)
+    if self.kv_cache.size(1) != 64:
+        raise ValueError("GLM MR INT8 KV requires 64-token physical pages")
 
 
 def _ilu_mla_attention_forward(
@@ -140,6 +237,24 @@ def _ilu_process_weights_after_loading(
     self: MLAAttention,
     act_dtype: torch.dtype,
 ) -> None:
+    plan = getattr(self.impl, "mr_int8_plan", None)
+    if plan is not None and plan.scale_mode != "dynamic":
+        from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+        from vllm_iluvatar.models.glm5next.int8_scale import GlmInt8Scale
+
+        assert plan.scale_path is not None
+        parameter = next(self.kv_b_proj.parameters())
+        self.impl._glm_int8_scale = GlmInt8Scale(
+            plan.scale_mode,
+            plan.scale_path,
+            self.layer_name,
+            get_tensor_model_parallel_rank(),
+            parameter.device,
+            observe=plan.observe,
+            dp_size=self.impl._mr_int8_dp_size,
+        )
+
     setup_projections = getattr(self.impl, "setup_projections", None)
     if callable(setup_projections) and setup_projections(self, act_dtype) is True:
         return

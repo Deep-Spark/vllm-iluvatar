@@ -70,6 +70,16 @@ class IluMiniMaxDSparkDecoderLayer(DFlashQwen3DecoderLayer):
         torch.nn.Module.__init__(self)
         self.hidden_size = config.hidden_size
         window, causal = _resolve_layer_attention(config, layer_idx)
+        from vllm_iluvatar.config.ilu_kv import (
+            get_target_kv_cache_context,
+            resolve_draft_cache_config,
+        )
+
+        draft_cache_config = resolve_draft_cache_config(
+            get_target_kv_cache_context(vllm_config),
+            cache_config,
+            role="independent",
+        )
         self.self_attn = DFlashQwen3Attention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -81,7 +91,7 @@ class IluMiniMaxDSparkDecoderLayer(DFlashQwen3DecoderLayer):
             sliding_window=window,
             causal=causal,
             is_neox_style=True,
-            cache_config=cache_config,
+            cache_config=draft_cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )

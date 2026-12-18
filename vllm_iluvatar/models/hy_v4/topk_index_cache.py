@@ -9,8 +9,8 @@ shared, but the sparse MLA impl used to rebuild it per layer:
 
 * ``triton_convert_req_index_to_global_index`` — per-request index to global
   slot, one ``[num_tokens, index_topk]`` int32 kernel;
-* ``(indices >= 0).sum(-1)`` — the ``topk_length`` the ixformer kernel needs,
-  one reduction over the same shape.
+* The end of each row's valid index prefix, needed by the sparse kernels.
+  The reduction ignores padding at the end and preserves valid entries after holes.
 
 Both only depend on the buffer contents plus ``req_id_per_token`` /
 ``block_table``, which are identical for every layer of a step, so a shared

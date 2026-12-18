@@ -122,6 +122,14 @@ class IluMiniMaxM3SparseBackend(AttentionBackend):
         return super().supported_kv_cache_layouts()
 
 
+class IluMiniMaxM3MRInt8SparseBackend(IluMiniMaxM3SparseBackend):
+    supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["int8"]
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBHNC,)
+
+
 @dataclass
 class IluMiniMaxM3SparsePrefillMetadata:
     """Per-prefill state for block-sparse attend."""
@@ -161,6 +169,9 @@ class IluMiniMaxM3SparseMetadata(AttentionMetadata):
 
     prefill: IluMiniMaxM3SparsePrefillMetadata | None = None
     decode: IluMiniMaxM3SparseDecodeMetadata | None = None
+    query_start_loc: torch.Tensor | None = None
+    prefix_lens: torch.Tensor | None = None
+    block_table: torch.Tensor | None = None
 
 
 class IluMiniMaxM3SparseMetadataBuilder(
@@ -271,6 +282,9 @@ class IluMiniMaxM3SparseMetadataBuilder(
             num_prefill_tokens=num_prefill_tokens,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            query_start_loc=query_start_loc,
+            prefix_lens=context_lens,
+            block_table=block_table,
         )
 
 
@@ -328,6 +342,109 @@ class IluMiniMaxM3SparseImpl(AttentionImplBase[IluMiniMaxM3SparseMetadata]):
         )
         torch.empty(nbytes, dtype=torch.uint8, device=ref.device)
 
+    def _prepare_mr_int8_workspace(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        scales: torch.Tensor,
+        topk: torch.Tensor,
+        out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        from ixformer.inference.functions.models.minimax_m3.sparse.int8.int8_dsa import (
+            minimax_m3_int8_dsa_metadata_shapes,
+            minimax_m3_int8_dsa_workspace_size,
+        )
+
+        from vllm_iluvatar.v1.attention.paged_int8 import borrow_workspace_tensors
+
+        mapped_shape, lens_shape = minimax_m3_int8_dsa_metadata_shapes(
+            q, kv_cache, topk
+        )
+        mapped, lengths = borrow_workspace_tensors(
+            (mapped_shape, torch.int32),
+            (lens_shape, torch.int32),
+            device=q.device,
+        )
+        size = minimax_m3_int8_dsa_workspace_size(
+            q,
+            kv_cache,
+            scales[:1],
+            scales[1:],
+            topk,
+            out,
+            mapped,
+            lengths,
+            scale=self.scale,
+        )
+        if size:
+            mapped, lengths, workspace = borrow_workspace_tensors(
+                (mapped_shape, torch.int32),
+                (lens_shape, torch.int32),
+                ((size,), torch.uint8),
+                device=q.device,
+            )
+        else:
+            workspace = None
+        return mapped, lengths, workspace
+
+    def reserve_mr_int8_workspace(
+        self,
+        q: torch.Tensor,
+        scales: torch.Tensor,
+        topk: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """Budget native scratch before the actual INT8 main-cache tensor is bound."""
+        if q.numel():
+            q = q.view(-1, self.num_heads, self.head_size)
+            out = out.view_as(q)
+            cache_shape = (1, self.num_kv_heads, self.block_size, 2 * self.head_size)
+            kv_cache = torch.empty(cache_shape, dtype=torch.int8, device=q.device)
+            self._prepare_mr_int8_workspace(q, kv_cache, scales, topk, out)
+
+    def _forward_mr_int8_kv(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        scales: torch.Tensor,
+        topk: torch.Tensor,
+        metadata: IluMiniMaxM3SparseMetadata,
+        out: torch.Tensor,
+    ) -> None:
+        from ixformer.inference.functions.models.minimax_m3.sparse.int8.int8_dsa import (
+            minimax_m3_int8_dsa,
+        )
+
+        if (
+            metadata.query_start_loc is None
+            or metadata.prefix_lens is None
+            or metadata.block_table is None
+        ):
+            raise ValueError("MiniMax MR INT8 KV requires main-cache batch metadata")
+        mapped, lengths, workspace = self._prepare_mr_int8_workspace(
+            q,
+            kv_cache,
+            scales,
+            topk,
+            out,
+        )
+        minimax_m3_int8_dsa(
+            q,
+            kv_cache,
+            scales[:1],
+            scales[1:],
+            topk,
+            metadata.block_table,
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            metadata.prefix_lens,
+            out,
+            mapped,
+            lengths,
+            workspace=workspace,
+            scale=self.scale,
+        )
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -350,6 +467,18 @@ class IluMiniMaxM3SparseImpl(AttentionImplBase[IluMiniMaxM3SparseMetadata]):
 
         indexer = layer.indexer  # type: ignore[attr-defined]
         topk_buf = indexer.topk_indices_buffer
+        if getattr(layer, "use_mr_int8_kv", False):
+            if num_tokens:
+                self._forward_mr_int8_kv(
+                    q,
+                    kv_cache,
+                    layer.mr_int8_kv_scales,
+                    topk_buf[:num_tokens],
+                    main_md,
+                    out,
+                )
+            output[num_tokens:].zero_()
+            return output
         np_ = main_md.num_prefill_tokens
         decode_topk = topk_buf[:num_decode] if main_md.num_decodes > 0 else None
         prefill_topk = (

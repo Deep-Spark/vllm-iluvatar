@@ -74,8 +74,16 @@ def _support_error(arch, name, layout, **config_overrides):
         # NN needs K % 64, TN needs K % 128; w2's K is the intermediate.
         ("NN", 320, True),
         ("TN", 320, False),
-        # Both need K >= 256, and w2's K is the intermediate.
-        ("NN", 192, False),
+        # Per-channel (group_size=-1) uses STAGE=1 for K < 256:
+        # NN admits K >= 64 (K % 64 == 0, N % 128 == 0);
+        # TN admits K >= 128 (K % 128 == 0, N % 16 == 0).
+        ("NN", 192, True),
+        ("TN", 192, False),
+        ("NN", 128, True),
+        ("TN", 128, True),
+        ("NN", 64, True),
+        ("TN", 64, False),
+        ("NN", 32, False),
     ],
 )
 def test_ixinfer_w4a8_admits_what_its_kernels_run(layout, intermediate, admitted):
@@ -700,3 +708,35 @@ def test_activation_at_binding(monkeypatch, activation, batched, backend_name):
     else:
         adapter = bind_compute_experts(backend, None, None, None, prepare)
         assert adapter.activation_format() == fmt
+
+
+@pytest.mark.parametrize("layout", ["NN", "TN"])
+def test_pad_online_w4a8_config_zero_bloat_for_n128(layout):
+    """TP16 NO-EP GLM-5 (hidden=6144, N_inter=128) must have zero 2x weight padding."""
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_online_w4a8_config,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
+        W4A8GroupGemmInfo,
+    )
+
+    cfg = MoEComputeConfig(
+        hidden=6144,
+        intermediate=128,
+        local_num_experts=256,
+        global_num_experts=256,
+    )
+    sel = MoEComputeSelection("ixinfer_w4a8", layout, "ivcore11")
+    padded = pad_online_w4a8_config(cfg, 128, sel)
+    assert padded.w13_k == 6144
+    assert padded.intermediate == 128
+    assert padded.w2_k == 128
+    assert padded.w2_n == 6144
+
+    # Group-quant (group_size > 0) must still keep the 256 minimum K floor.
+    gq = W4A8GroupGemmInfo(layout, 128, 6144, group_size=128)
+    assert gq.pad_k == 256

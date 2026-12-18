@@ -33,6 +33,7 @@ Remove   : on CQ silicon, where the event table allocates dynamically and the
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
@@ -229,3 +230,105 @@ def make_broadcast_drafts(pp_utils_mod: Any) -> Callable[..., None]:
             ilu_token_broadcast(self, send)
 
     return _ilu_broadcast_drafts
+
+
+def make_pphandler_single_microbatch_init(
+    original_init: Callable[..., None],
+) -> Callable[..., None]:
+    """Wrap ``PPHandler.__init__`` to use a 1-slot broadcast ring on non-last PP ranks.
+
+    Must be paired with ``AsyncScheduler.decode_stagger = 1`` so non-last PP
+    ranks consume each step's sampled and draft tokens on the immediate next
+    step (matching upstream's ``VLLM_XPU_PP_MICROBATCH=0`` cadence).
+    """
+
+    @wraps(original_init)
+    def __init__(
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+    ) -> None:
+        original_init(self, max_num_reqs, num_speculative_steps, device)
+        if not self.is_last_rank:
+            self.queue = deque([None])
+
+    return __init__
+
+
+def make_pphandler_single_microbatch_get_prev(
+    original_get_prev: Callable[..., dict[str, torch.Tensor] | None],
+) -> Callable[..., dict[str, torch.Tensor] | None]:
+    """Wrap ``PPHandler.get_prev_sampled_outputs`` to preserve stream ordering.
+
+    When all requests in the previous step finished (``exclude_mask.all()``),
+    upstream returns ``None`` before ``self.main_stream.wait_event(slot.event)``.
+    With ``ring_depth == 1``, waiting on the popped event prevents ``main_stream``
+    (and the next step's ``pp_group`` send) from racing with the still-pending
+    ``broadcast_stream`` receive.
+    """
+
+    @wraps(original_get_prev)
+    def get_prev_sampled_outputs(
+        self, draft_tokens_to_update: torch.Tensor | None = None
+    ) -> dict[str, torch.Tensor] | None:
+        head = self.queue[0] if self.queue else None
+        result = original_get_prev(self, draft_tokens_to_update)
+        if result is None and head is not None:
+            self.main_stream.wait_event(head.event)
+        return result
+
+    return get_prev_sampled_outputs
+
+
+def make_pphandler_single_microbatch_broadcast(
+    original_broadcast: Callable[..., None],
+) -> Callable[..., None]:
+    """Order last-rank ``main_stream`` after ``broadcast`` when spec decode is off.
+
+    With ``ring_depth == 1``, non-last PP ranks cannot start step ``T+1`` until
+    step ``T``'s broadcast finishes. Ordering ``main_stream`` after
+    ``broadcast_stream`` prevents step ``T+1``'s ``pp_group`` recv on
+    ``main_stream`` from racing concurrently with step ``T``'s ``broadcast_group``
+    collective on ``broadcast_stream`` (dual-communicator circular deadlock).
+    When ``num_speculative_steps > 0``, ordering is deferred to
+    ``broadcast_drafts`` so draft proposal stays overlapped with sampled-token
+    broadcast.
+    """
+
+    @wraps(original_broadcast)
+    def broadcast(
+        self,
+        sampled_token_ids: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> None:
+        original_broadcast(
+            self, sampled_token_ids, num_sampled, num_rejected, input_batch
+        )
+        if self.num_speculative_steps == 0:
+            self.main_stream.wait_stream(self.broadcast_stream)
+
+    return broadcast
+
+
+def make_pphandler_single_microbatch_broadcast_drafts(
+    original_broadcast_drafts: Callable[..., None],
+) -> Callable[..., None]:
+    """Order last-rank ``main_stream`` after ``broadcast_drafts`` for ``ring_depth=1``.
+
+    Ensures ``broadcast_group`` completes step ``T``'s draft broadcast before
+    the last rank's ``main_stream`` enters step ``T+1``'s ``pp_group.irecv``,
+    breaking the circular dependency between the two NCCL communicators with
+    zero CPU sync and zero critical-path latency penalty.
+    """
+
+    @wraps(original_broadcast_drafts)
+    def broadcast_drafts(
+        self, draft_tokens: torch.Tensor, input_batch: InputBatch
+    ) -> None:
+        original_broadcast_drafts(self, draft_tokens, input_batch)
+        self.main_stream.wait_stream(self.broadcast_stream)
+
+    return broadcast_drafts

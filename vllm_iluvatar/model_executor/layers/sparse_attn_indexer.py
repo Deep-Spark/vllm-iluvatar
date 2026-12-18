@@ -102,6 +102,170 @@ def _gather_dcp_global_ids_kernel(
     tl.store(out_ptr + row * out_stride + offs, tl.where(valid, gid, -1), mask=mask)
 
 
+_DCP_TOPK_SPAN_CACHE: dict[
+    tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]
+] = {}
+
+
+@triton.jit
+def _pack_dcp_topk_candidates_soa_kernel(
+    logits_ptr,
+    logits_stride,
+    topk_ptr,
+    topk_stride,
+    packed_scores_ptr,
+    packed_scores_stride,
+    packed_ids_ptr,
+    packed_ids_stride,
+    topk,
+    dcp_rank,
+    dcp_world_size,
+    CP_INTERLEAVE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Coalesced SoA pack of native-dtype scores and int32 global IDs."""
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    local_idx = tl.load(topk_ptr + row * topk_stride + offs, mask=mask, other=-1)
+    valid = mask & (local_idx >= 0)
+    safe_idx = tl.where(valid, local_idx, 0)
+    score = tl.load(
+        logits_ptr + row * logits_stride + safe_idx,
+        mask=valid,
+        other=-float("inf"),
+    )
+    if CP_INTERLEAVE == 1:
+        global_id = tl.where(valid, local_idx * dcp_world_size + dcp_rank, -1)
+    else:
+        group = dcp_world_size * CP_INTERLEAVE
+        global_id = tl.where(
+            valid,
+            (local_idx // CP_INTERLEAVE) * group
+            + dcp_rank * CP_INTERLEAVE
+            + (local_idx % CP_INTERLEAVE),
+            -1,
+        )
+    tl.store(
+        packed_scores_ptr + row * packed_scores_stride + offs,
+        score.to(packed_scores_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(
+        packed_ids_ptr + row * packed_ids_stride + offs,
+        global_id.to(tl.int32),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _unpack_dcp_topk_scores_soa_kernel(
+    gathered_scores_ptr,
+    gathered_scores_stride,
+    scores_ptr,
+    num_tokens,
+    topk,
+    N_RANKS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Coalesced unpack of SoA [N_RANKS*T, K] scores into [T, N_RANKS*K] (no ids copy)."""
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    total_k = N_RANKS * topk
+    for r in tl.static_range(N_RANKS):
+        src_row = r * num_tokens + row
+        score = tl.load(
+            gathered_scores_ptr + src_row * gathered_scores_stride + offs,
+            mask=mask,
+            other=-float("inf"),
+        )
+        dst_off = row * total_k + r * topk + offs
+        tl.store(scores_ptr + dst_off, score, mask=mask)
+
+
+@triton.jit
+def _gather_dcp_global_ids_soa_kernel(
+    gathered_ids_ptr,
+    gathered_ids_stride,
+    sel_pos_ptr,
+    sel_stride,
+    out_ptr,
+    out_stride,
+    num_tokens,
+    topk,
+    BLOCK_K: tl.constexpr,
+):
+    """Gather winning global IDs directly from AllGather SoA [N_RANKS*T, K] buffer."""
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    pos = tl.load(sel_pos_ptr + row * sel_stride + offs, mask=mask, other=-1)
+    valid = mask & (pos >= 0)
+    safe_pos = tl.where(valid, pos, 0)
+    rank_idx = safe_pos // topk
+    col_idx = safe_pos - rank_idx * topk
+    src_row = rank_idx * num_tokens + row
+    gid = tl.load(
+        gathered_ids_ptr + src_row * gathered_ids_stride + col_idx,
+        mask=valid,
+        other=-1,
+    )
+    tl.store(out_ptr + row * out_stride + offs, tl.where(valid, gid, -1), mask=mask)
+
+
+@triton.jit
+def _unpack_dcp_topk_candidates_kernel(
+    gathered_ptr,
+    scores_ptr,
+    ids_ptr,
+    num_tokens,
+    topk,
+    N_RANKS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Unpack [N_RANKS, T, K, 2] int32 directly into contiguous [T, N_RANKS*K] scores & ids."""
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = offs < topk
+    total_k = N_RANKS * topk
+    for r in tl.static_range(N_RANKS):
+        src_base = ((r * num_tokens + row) * topk + offs) * 2
+        score_bits = tl.load(gathered_ptr + src_base, mask=mask, other=0)
+        gid = tl.load(gathered_ptr + src_base + 1, mask=mask, other=-1)
+        score_f32 = score_bits.to(tl.float32, bitcast=True)
+        dst_off = row * total_k + r * topk + offs
+        tl.store(
+            scores_ptr + dst_off, score_f32.to(scores_ptr.dtype.element_ty), mask=mask
+        )
+        tl.store(ids_ptr + dst_off, gid, mask=mask)
+
+
+def _get_dcp_topk_spans(
+    device: torch.device, num_tokens: int, total_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, num_tokens, total_k)
+    cached = _DCP_TOPK_SPAN_CACHE.get(key)
+    if cached is None:
+        zero_ks = torch.zeros((num_tokens,), dtype=torch.int32, device=device)
+        all_ke = torch.full((num_tokens,), total_k, dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _DCP_TOPK_SPAN_CACHE[key] = (zero_ks, all_ke)
+        return zero_ks, all_ke
+    return cached
+
+
+def _dcp_empty_score_dtype(q: torch.Tensor, kv_cache: torch.Tensor) -> torch.dtype:
+    """Resolve the logits dtype other DCP ranks use when a local shard is empty."""
+    if q.dtype is torch.int8 or kv_cache.dtype == torch.uint8:
+        return torch.bfloat16
+    return q.dtype
+
+
 def _merge_dcp_topk_global_ilu(
     logits: torch.Tensor | None,
     topk_indices: torch.Tensor,
@@ -109,13 +273,17 @@ def _merge_dcp_topk_global_ilu(
     dcp_rank: int,
     dcp_world_size: int,
     cp_interleave: int = 1,
+    score_dtype: torch.dtype | None = None,
 ) -> None:
     """Exact global top-K merge across DCP ranks without CuteDSL.
 
-    Packs each rank's local ``(score, global_id)`` candidates, exchanges them
-    with one ``all_gather``, runs ``ixfops.dsa_update_topk_indices`` on the
-    ``dcp_world_size * topk_tokens`` candidates, and writes global token ids
-    (``-1`` for padding) back into ``topk_indices`` in place.
+    Packs each rank's local ``(score, global_id)`` candidates in coalesced SoA
+    layout (compact native BF16/FP16 scores + int32 ids saving 25% AllGather
+    volume when scores are 16-bit and ``topk_tokens`` is even), exchanges them
+    with one zero-copy ``dim=0`` ``all_gather``, unpacks into contiguous
+    ``[T, N_RANKS*K]`` scores + ids, runs ``ixfops.dsa_update_topk_indices``,
+    and writes global token ids (``-1`` for padding) back into ``topk_indices``
+    in place.
     """
     if dcp_world_size <= 1:
         return
@@ -126,47 +294,127 @@ def _merge_dcp_topk_global_ilu(
     from vllm.distributed import get_dcp_group
 
     device = topk_indices.device
-    packed = torch.empty((num_tokens, topk_tokens, 2), dtype=torch.int32, device=device)
-    block_k = 128
+    resolved_dtype = (
+        score_dtype
+        if score_dtype is not None
+        else (
+            logits.dtype
+            if (logits is not None and logits.dtype in (torch.bfloat16, torch.float16))
+            else torch.float32
+        )
+    )
+    use_compact_16b = (
+        resolved_dtype in (torch.bfloat16, torch.float16) and (topk_tokens % 2) == 0
+    )
+    block_k = 256 if topk_tokens >= 256 else 128
     grid = (num_tokens, (topk_tokens + block_k - 1) // block_k)
-    if logits is None or logits.shape[1] == 0:
-        packed[..., 0].view(torch.float32).fill_(-float("inf"))
-        packed[..., 1].fill_(-1)
-    else:
-        _pack_dcp_topk_candidates_kernel[grid](
-            logits,
-            logits.stride(0),
-            topk_indices,
-            topk_indices.stride(0),
-            packed,
-            packed.stride(0),
+    total_k = dcp_world_size * topk_tokens
+    zero_ks, all_ke = _get_dcp_topk_spans(device, num_tokens, total_k)
+    sel_pos = torch.empty((num_tokens, topk_tokens), dtype=torch.int32, device=device)
+
+    if use_compact_16b:
+        half_k = topk_tokens // 2
+        packed = torch.empty(
+            (num_tokens, half_k + topk_tokens), dtype=torch.int32, device=device
+        )
+        packed_scores = packed[:, :half_k].view(resolved_dtype)
+        packed_ids = packed[:, half_k:]
+        if logits is None or logits.shape[1] == 0:
+            packed_scores.fill_(-float("inf"))
+            packed_ids.fill_(-1)
+        else:
+            _pack_dcp_topk_candidates_soa_kernel[grid](
+                logits,
+                logits.stride(0),
+                topk_indices,
+                topk_indices.stride(0),
+                packed_scores,
+                packed_scores.stride(0),
+                packed_ids,
+                packed_ids.stride(0),
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                CP_INTERLEAVE=cp_interleave,
+                BLOCK_K=block_k,
+            )
+        gathered = get_dcp_group().all_gather(packed, dim=0)
+        gathered_scores = gathered[:, :half_k].view(resolved_dtype)
+        gathered_ids = gathered[:, half_k:]
+        scores_all = torch.empty(
+            (num_tokens, total_k), dtype=resolved_dtype, device=device
+        )
+        _unpack_dcp_topk_scores_soa_kernel[grid](
+            gathered_scores,
+            gathered_scores.stride(0),
+            scores_all,
+            num_tokens,
             topk_tokens,
-            dcp_rank,
-            dcp_world_size,
-            CP_INTERLEAVE=cp_interleave,
+            N_RANKS=dcp_world_size,
             BLOCK_K=block_k,
         )
-
-    gathered = get_dcp_group().all_gather(packed, dim=1)
-    total_k = dcp_world_size * topk_tokens
-    scores_all = gathered[..., 0].contiguous().view(torch.float32)
-    ids_all = gathered[..., 1].contiguous()
-
-    zero_ks = torch.zeros((num_tokens,), dtype=torch.int32, device=device)
-    all_ke = torch.full((num_tokens,), total_k, dtype=torch.int32, device=device)
-    sel_pos = torch.empty((num_tokens, topk_tokens), dtype=torch.int32, device=device)
-    ixfops.dsa_update_topk_indices(scores_all, zero_ks, all_ke, topk_tokens, sel_pos)
-
-    _gather_dcp_global_ids_kernel[grid](
-        ids_all,
-        ids_all.stride(0),
-        sel_pos,
-        sel_pos.stride(0),
-        topk_indices,
-        topk_indices.stride(0),
-        topk_tokens,
-        BLOCK_K=block_k,
-    )
+        ixfops.dsa_update_topk_indices(
+            scores_all, zero_ks, all_ke, topk_tokens, sel_pos
+        )
+        _gather_dcp_global_ids_soa_kernel[grid](
+            gathered_ids,
+            gathered_ids.stride(0),
+            sel_pos,
+            sel_pos.stride(0),
+            topk_indices,
+            topk_indices.stride(0),
+            num_tokens,
+            topk_tokens,
+            BLOCK_K=block_k,
+        )
+    else:
+        packed = torch.empty(
+            (num_tokens, topk_tokens, 2), dtype=torch.int32, device=device
+        )
+        if logits is None or logits.shape[1] == 0:
+            packed[..., 0].view(torch.float32).fill_(-float("inf"))
+            packed[..., 1].fill_(-1)
+        else:
+            _pack_dcp_topk_candidates_kernel[grid](
+                logits,
+                logits.stride(0),
+                topk_indices,
+                topk_indices.stride(0),
+                packed,
+                packed.stride(0),
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                CP_INTERLEAVE=cp_interleave,
+                BLOCK_K=block_k,
+            )
+        gathered = get_dcp_group().all_gather(packed, dim=0)
+        scores_all = torch.empty(
+            (num_tokens, total_k), dtype=resolved_dtype, device=device
+        )
+        ids_all = torch.empty((num_tokens, total_k), dtype=torch.int32, device=device)
+        _unpack_dcp_topk_candidates_kernel[grid](
+            gathered,
+            scores_all,
+            ids_all,
+            num_tokens,
+            topk_tokens,
+            N_RANKS=dcp_world_size,
+            BLOCK_K=block_k,
+        )
+        ixfops.dsa_update_topk_indices(
+            scores_all, zero_ks, all_ke, topk_tokens, sel_pos
+        )
+        _gather_dcp_global_ids_kernel[grid](
+            ids_all,
+            ids_all.stride(0),
+            sel_pos,
+            sel_pos.stride(0),
+            topk_indices,
+            topk_indices.stride(0),
+            topk_tokens,
+            BLOCK_K=block_k,
+        )
 
 
 def _pad_dim0_indexer(
@@ -740,6 +988,18 @@ def _indexer_logits_and_topk(
             logger.info_once(
                 "FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)"
             )
+        mqa_extra_kwargs = {}
+        if (
+            q.dtype == torch.int8
+            and not is_prefill
+            and candidate_blocks is None
+            and owned_logits is None
+            and previous_extent is None
+        ):
+            # Decode top-k (dsa_update_topk_indices) only reads [0, valid_len)
+            # and _pack_dcp_topk_candidates_kernel only reads local_idx >= 0,
+            # so skipping exterior -inf fill is exact for both DCP=1 and DCP>1.
+            mqa_extra_kwargs["mask_invalid"] = False
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,
@@ -757,6 +1017,7 @@ def _indexer_logits_and_topk(
             previous_extent=eff_previous_extent,
             kv_scales=kv_scales,
             packed_queries=is_prefill or packed_queries,
+            **mqa_extra_kwargs,
         )
         _two_level_filter(
             logits,
@@ -909,6 +1170,7 @@ def ilu_sparse_attn_indexer(
                         dcp_rank,
                         dcp_world_size,
                         cp_interleave,
+                        score_dtype=_dcp_empty_score_dtype(q, kv_cache),
                     )
                 continue
             if (
@@ -983,6 +1245,7 @@ def ilu_sparse_attn_indexer(
                     dcp_rank,
                     dcp_world_size,
                     cp_interleave,
+                    score_dtype=_dcp_empty_score_dtype(q, kv_cache),
                 )
             else:
                 topk_indices_buffer[:num_decode_tokens].fill_(-1)

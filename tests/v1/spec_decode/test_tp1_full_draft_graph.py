@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import requires_cuda
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_iluvatar.models.glm_loop.mtp import _GlmLoopMTPInnerModel
@@ -36,7 +37,6 @@ def _make_speculator(tp_size: int | None, *, fused_multi_step: bool = True):
 
 
 def test_tp1_capture_preserves_fused_multi_step_and_skips_option_b(monkeypatch):
-    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
     sp = _make_speculator(tp_size=1, fused_multi_step=True)
     observed = {}
@@ -61,7 +61,6 @@ def test_tp1_capture_preserves_fused_multi_step_and_skips_option_b(monkeypatch):
 def test_tp_gt1_or_disabled_option_b_disables_fused_multi_step(
     monkeypatch, tp_size, env_val
 ):
-    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", env_val)
     sp = _make_speculator(tp_size=tp_size, fused_multi_step=True)
     observed = {}
@@ -84,7 +83,6 @@ def test_tp_gt1_or_disabled_option_b_disables_fused_multi_step(
 
 
 def test_multi_step_decode_tp1_vs_tp2(monkeypatch):
-    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
     tail_calls = []
 
@@ -444,16 +442,14 @@ def test_tp1_full_draft_graph_ivcore11_and_missing_fused_attr(monkeypatch):
     from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import speculator
 
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
-    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: False)
     s = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(tensor_parallel_size=1, worker_cls="auto")
         )
     )
-    assert speculator._use_tp1_full_draft_graph(s) is False
+    assert speculator._use_tp1_full_draft_graph(s) is True
 
     # Missing use_fused_multi_step_decode must not raise AttributeError.
-    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
     called = []
     wrapped_capture = speculator.make_capture(
         lambda self, *a, **k: called.append("orig")
@@ -595,3 +591,337 @@ def test_fp8_moe_native_platform_mrv1_mtp_and_mode_dtype_guards(monkeypatch):
     assert cfg_fp16.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
     assert cfg_fp16.compilation_config.cudagraph_capture_sizes == []
     assert cfg_fp16.compilation_config.max_cudagraph_capture_size == 0
+
+
+def test_local_argmax_reduction_auto_enable_and_safety_guards(monkeypatch):
+    monkeypatch.delenv("VLLM_ILU_DRAFT_LOCAL_ARGMAX", raising=False)
+    model_with_top = SimpleNamespace(get_top_tokens=lambda h: h)
+
+    # Safe greedy draft -> enabled
+    sp = SimpleNamespace(
+        use_local_argmax_reduction=False,
+        draft_logits=None,
+        speculative_config=SimpleNamespace(draft_sample_method="greedy"),
+        use_acceptance_estimator=False,
+        acceptance_estimator=None,
+        draft_watermarker=None,
+        model=model_with_top,
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp) is True
+    assert sp.use_local_argmax_reduction is True
+
+    # Guard: draft_logits present -> disabled
+    sp2 = SimpleNamespace(
+        **{
+            **sp.__dict__,
+            "use_local_argmax_reduction": False,
+            "draft_logits": torch.empty(1),
+        }
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp2) is False
+    assert sp2.use_local_argmax_reduction is False
+
+    # Guard: probabilistic draft -> disabled
+    sp3 = SimpleNamespace(
+        **{
+            **sp.__dict__,
+            "use_local_argmax_reduction": False,
+            "speculative_config": SimpleNamespace(draft_sample_method="probabilistic"),
+        }
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp3) is False
+
+    # Guard: acceptance_estimator / draft_watermarker -> disabled
+    sp4 = SimpleNamespace(
+        **{
+            **sp.__dict__,
+            "use_local_argmax_reduction": False,
+            "acceptance_estimator": object(),
+        }
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp4) is False
+    sp5 = SimpleNamespace(
+        **{
+            **sp.__dict__,
+            "use_local_argmax_reduction": False,
+            "draft_watermarker": object(),
+        }
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp5) is False
+
+    # Guard: env opt-out -> disabled
+    monkeypatch.setenv("VLLM_ILU_DRAFT_LOCAL_ARGMAX", "0")
+    sp6 = SimpleNamespace(**{**sp.__dict__, "use_local_argmax_reduction": False})
+    assert speculator._maybe_enable_local_argmax_reduction(sp6) is False
+
+
+def test_dcp_fused_multi_step_support_detection():
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+        IluFlashMLASparseMetadataBuilder,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepseekV32IndexerMetadataBuilder,
+    )
+
+    sparse_b = object.__new__(IluFlashMLASparseMetadataBuilder)
+    sparse_b.compress_ratio = 1
+    sparse_b.pcp_world_size = 1
+    sparse_b.dcp_world_size = 2
+    sparse_b.is_deepseek_v4 = False
+
+    idx_b = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    idx_b.compress_ratio = 1
+    idx_b.pcp_world_size = 1
+    idx_b.dcp_world_size = 2
+    idx_b.device = torch.device("cuda")
+    idx_b.cu_seqlens_kv_buffer = torch.empty(1)
+
+    sp = SimpleNamespace(
+        num_speculative_steps=5,
+        attn_groups=[
+            [
+                SimpleNamespace(
+                    supports_draft_decode_metadata_update=False,
+                    metadata_builders=[sparse_b],
+                    get_metadata_builder=lambda ubatch_id=0: sparse_b,
+                ),
+                SimpleNamespace(
+                    supports_draft_decode_metadata_update=False,
+                    metadata_builders=[idx_b],
+                    get_metadata_builder=lambda ubatch_id=0: idx_b,
+                ),
+            ]
+        ],
+    )
+    assert speculator._can_enable_dcp_fused_multi_step_decode(sp) is True
+
+    # PCP > 1 must be rejected.
+    idx_b.pcp_world_size = 2
+    assert speculator._can_enable_dcp_fused_multi_step_decode(sp) is False
+
+
+def test_propose_fused_all_steps_copies_num_rejected_and_returns_early(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_NCCL_FULL_DRAFT_GRAPH", "1")
+    monkeypatch.setenv("IXFORMER_COMM_ALL_GATHER_ALGO", "NCCL")
+    replayed = []
+    after_step0_called = []
+
+    def orig_replay(desc):
+        replayed.append(desc.num_reqs)
+
+    mgr = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL, run_fullgraph=orig_replay)
+    sp = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(tensor_parallel_size=16)
+        ),
+        _fused_all_steps_active=True,
+        prefill_cudagraph_manager=mgr,
+        pcp_manager=None,
+        _cg_num_rejected=torch.full((4,), -1, dtype=torch.int32),
+        draft_tokens=torch.tensor(
+            [[10, 11, 12], [20, 21, 22], [30, 31, 32], [0, 0, 0]], dtype=torch.int64
+        ),
+    )
+
+    def orig_propose(self, input_batch, *args, **kwargs):
+        self.prefill_cudagraph_manager.run_fullgraph(SimpleNamespace(num_reqs=4))
+        after_step0_called.append(True)
+        return self.draft_tokens[: input_batch.num_reqs]
+
+    num_rej = torch.tensor([2, 0, 1], dtype=torch.int32)
+    out = speculator.make_propose(orig_propose)(
+        sp,
+        SimpleNamespace(num_reqs=3),
+        None,  # attn_metadata
+        None,  # slot_mappings
+        None,  # last_hidden_states
+        None,  # aux_hidden_states
+        None,  # num_sampled
+        num_rej,  # num_rejected (positional index 5)
+    )
+    assert replayed == [4]
+    assert after_step0_called == []
+    assert mgr.run_fullgraph is orig_replay
+    assert sp._cg_num_rejected[:3].tolist() == [2, 0, 1]
+    assert out.tolist() == [[10, 11, 12], [20, 21, 22], [30, 31, 32]]
+
+
+@requires_cuda
+@pytest.mark.parametrize("dcp_ws,cp_interleave", [(1, 1), (2, 1), (2, 64)])
+@pytest.mark.parametrize("live_reqs,padded_reqs", [(4, 4), (3, 4), (1, 8), (0, 4)])
+def test_update_dcp_indexer_decode_metadata_matches_reference(
+    dcp_ws, cp_interleave, live_reqs, padded_reqs
+):
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        _dcp_local_lengths,
+        kv_spans_from_batches_device,
+    )
+
+    dev = torch.device("cuda")
+    for dcp_rank in range(dcp_ws):
+        qsl_list = list(range(live_reqs + 1)) + [live_reqs] * (padded_reqs - live_reqs)
+        qsl = torch.tensor(qsl_list, dtype=torch.int32, device=dev)
+        # Deliberately set non-zero stale seq_lens on padded rows to simulate
+        # _update_draft_inputs_kernel incrementing padded rows in-graph.
+        raw_lens = [101 + 37 * i for i in range(live_reqs)] + [3] * (
+            padded_reqs - live_reqs
+        )
+        seq_lens = torch.tensor(raw_lens, dtype=torch.int32, device=dev)
+        dcp_local_buf = torch.full((padded_reqs,), -7, dtype=torch.int32, device=dev)
+
+        dec = SimpleNamespace(
+            cu_seqlens_q=torch.empty(padded_reqs + 1, dtype=torch.int32, device=dev),
+            cu_seqlens_kv=torch.empty(padded_reqs + 1, dtype=torch.int32, device=dev),
+            per_req_decode_lens=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+            seq_lens=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+            decode_lens=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+            cu_seqlen_ks=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+            cu_seqlen_ke=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+            valid_lens=torch.empty(padded_reqs, dtype=torch.int32, device=dev),
+        )
+        md = SimpleNamespace(
+            decode=dec,
+            num_decodes=padded_reqs,
+            query_start_loc=qsl,
+            seq_lens=seq_lens,
+        )
+        builder = SimpleNamespace(
+            dcp_world_size=dcp_ws,
+            dcp_rank=dcp_rank,
+            cp_kv_cache_interleave_size=cp_interleave,
+        )
+
+        speculator.update_dcp_indexer_decode_metadata(
+            builder, md, dcp_local_seq_lens=dcp_local_buf
+        )
+
+        # Expected clean seq_lens (padded rows zeroed)
+        clean_seq = torch.tensor(
+            raw_lens[:live_reqs] + [0] * (padded_reqs - live_reqs),
+            dtype=torch.int32,
+            device=dev,
+        )
+        ref_local = _dcp_local_lengths(clean_seq, dcp_ws, dcp_rank, cp_interleave).to(
+            torch.int32
+        )
+        ref_cu_kv = torch.zeros(padded_reqs + 1, dtype=torch.int32, device=dev)
+        torch.cumsum(ref_local, dim=0, dtype=torch.int32, out=ref_cu_kv[1:])
+        ref_ks = torch.zeros(padded_reqs, dtype=torch.int32, device=dev)
+        ref_ke = torch.zeros(padded_reqs, dtype=torch.int32, device=dev)
+        if live_reqs > 0:
+            ks_live, ke_live = kv_spans_from_batches_device(
+                qsl,
+                clean_seq,
+                torch.arange(1, padded_reqs + 1, dtype=torch.int32, device=dev),
+                live_reqs,
+                compress_ratio=1,
+                dcp_world_size=dcp_ws,
+                dcp_rank=dcp_rank,
+                cp_interleave=cp_interleave,
+            )
+            ref_ks[:live_reqs] = ks_live
+            ref_ke[:live_reqs] = ke_live
+
+        assert torch.equal(seq_lens, clean_seq)
+        assert torch.equal(dec.cu_seqlens_q, qsl)
+        assert torch.equal(dec.seq_lens, ref_local)
+        assert torch.equal(dcp_local_buf, ref_local)
+        assert torch.equal(dec.cu_seqlens_kv, ref_cu_kv)
+        assert torch.equal(dec.cu_seqlen_ks, ref_ks)
+        assert torch.equal(dec.cu_seqlen_ke, ref_ke)
+        assert torch.equal(dec.valid_lens, ref_ke - ref_ks)
+        assert dec.per_req_decode_lens.tolist() == [1] * live_reqs + [0] * (
+            padded_reqs - live_reqs
+        )
+
+
+@requires_cuda
+@pytest.mark.parametrize("live_reqs,padded_reqs", [(4, 4), (3, 4), (0, 4)])
+def test_prepare_fused_step0_to_decode_matches_upstream(live_reqs, padded_reqs):
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+        prepare_decode_inputs,
+    )
+
+    dev = torch.device("cuda")
+    max_model_len = 256
+    idx_mapping = torch.tensor(
+        [10 + i for i in range(live_reqs)] + [-1] * (padded_reqs - live_reqs),
+        dtype=torch.int32,
+        device=dev,
+    )
+    draft_tokens = torch.tensor(
+        [[100 + i, 0, 0] for i in range(padded_reqs)], dtype=torch.int64, device=dev
+    )
+    target_seq_lens = torch.tensor(
+        [50, 255, 120, 80][:live_reqs] + [0] * (padded_reqs - live_reqs),
+        dtype=torch.int32,
+        device=dev,
+    )
+    num_rejected = torch.tensor(
+        [2, 0, 5, 1][:live_reqs] + [0] * (padded_reqs - live_reqs),
+        dtype=torch.int32,
+        device=dev,
+    )
+    init_positions = torch.tensor(
+        [47, 255, 114, 78][:live_reqs] + [99] * (padded_reqs - live_reqs),
+        dtype=torch.int64,
+        device=dev,
+    )
+    init_sample_pos = init_positions + 1
+
+    buf = SimpleNamespace(
+        input_ids=torch.zeros(padded_reqs, dtype=torch.int32, device=dev),
+        positions=init_positions.clone(),
+        query_start_loc=torch.full(
+            (padded_reqs + 1,), -1, dtype=torch.int32, device=dev
+        ),
+        seq_lens=target_seq_lens.clone(),
+    )
+    sample_src = init_sample_pos.clone()
+    req_id_0 = torch.full((padded_reqs,), -1, dtype=torch.int32, device=dev)
+    req_id_1 = torch.full((padded_reqs,), -1, dtype=torch.int32, device=dev)
+
+    speculator.prepare_fused_step0_to_decode(
+        idx_mapping,
+        draft_tokens,
+        num_rejected,
+        buf,
+        sample_src,
+        padded_reqs,
+        max_model_len,
+        advance_draft_positions=True,
+        req_id_buffers=[req_id_0, req_id_1],
+    )
+
+    ref_buf = SimpleNamespace(
+        input_ids=torch.zeros(padded_reqs, dtype=torch.int32, device=dev),
+        positions=init_positions.clone(),
+        query_start_loc=torch.full(
+            (padded_reqs + 1,), -1, dtype=torch.int32, device=dev
+        ),
+        seq_lens=target_seq_lens.clone(),
+    )
+    ref_sample_src = init_sample_pos.clone()
+    if live_reqs > 0:
+        prepare_decode_inputs(
+            draft_tokens[:live_reqs, 0],
+            target_seq_lens[:live_reqs],
+            num_rejected[:live_reqs],
+            ref_buf,
+            ref_sample_src,
+            max_model_len,
+            padded_reqs,
+            advance_draft_positions=True,
+        )
+        assert torch.equal(buf.input_ids[:live_reqs], ref_buf.input_ids[:live_reqs])
+        assert torch.equal(buf.positions[:live_reqs], ref_buf.positions[:live_reqs])
+        assert torch.equal(sample_src[:live_reqs], ref_sample_src[:live_reqs])
+        assert torch.equal(buf.seq_lens, ref_buf.seq_lens)
+        assert torch.equal(buf.query_start_loc, ref_buf.query_start_loc)
+    else:
+        assert buf.seq_lens.tolist() == [0] * padded_reqs
+        assert buf.query_start_loc.tolist() == [0] * (padded_reqs + 1)
+
+    expected_req_ids = list(range(live_reqs)) + [0] * (padded_reqs - live_reqs)
+    assert req_id_0.tolist() == expected_req_ids
+    assert req_id_1.tolist() == expected_req_ids

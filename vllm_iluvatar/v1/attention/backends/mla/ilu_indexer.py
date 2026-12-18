@@ -165,20 +165,25 @@ def split_indexer_prefill_chunks(
     workspace_size: int,
     max_logits_bytes: int,
     request_offset: int = 0,
+    logits_elem_bytes: int = 4,
+    subchunk_q_align: int = 1,
 ) -> list[tuple[slice, slice]]:
     """
     Split prefill requests into chunks for the sparse indexer, respecting:
     - N constraint: total_seq_lens <= workspace_size (existing O(N) workspace)
-    - Logits constraint: M * N * 4 <= max_logits_bytes
+    - Logits constraint: M * N * logits_elem_bytes <= max_logits_bytes
 
     When a single request-level chunk still exceeds the logits budget,
-    sub-chunks on the query dimension (M) to bound peak memory.
+    sub-chunks on the query dimension (M) to bound peak memory. When
+    ``subchunk_q_align > 1`` and splitting is required, rounds ``max_q`` down
+    to a multiple of ``subchunk_q_align`` (when >= align) to avoid tail waves.
 
     Returns list of (req_slice, query_slice) tuples.
     """
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    max_logits_elems = max_logits_bytes // 4
+    elem_bytes = max(1, int(logits_elem_bytes))
+    max_logits_elems = max(1, max_logits_bytes // elem_bytes)
     end = 0
 
     while end < n:
@@ -205,6 +210,8 @@ def split_indexer_prefill_chunks(
             continue
         req_slice = slice(start + request_offset, end + request_offset)
         max_q = max(1, max_logits_elems // chunk_n) if chunk_n > 0 else chunk_m
+        if subchunk_q_align > 1 and chunk_m > max_q and max_q >= subchunk_q_align:
+            max_q = (max_q // subchunk_q_align) * subchunk_q_align
         for q_off in range(0, chunk_m, max_q):
             sub_m = min(max_q, chunk_m - q_off)
             chunks.append((req_slice, slice(q_off, q_off + sub_m)))
@@ -802,18 +809,30 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 None,
             ),
         }
+        _corex_arch = getattr(torch, "corex_arch", None)
+        _idx_kv_dtype = indexer_kv_dtype_for_config(self.vllm_config)
+        # INT8 paged MQA logits writes BF16 (2 bytes/elem) instead of FP32.
+        # On ivcore11 (16 SMs, 32 CTAs/wave, 8 queries/CTA -> 256 queries/wave),
+        # aligning subchunk M down to 256 avoids under-filled wave tails.
+        self._prefill_logits_elem_bytes = 2 if _idx_kv_dtype == "int8" else 4
+        self._prefill_subchunk_q_align = (
+            256 if (_idx_kv_dtype == "int8" and _corex_arch == "ivcore11") else 1
+        )
         self._fused_glm5next_decode_metadata = (
             self.device.type == "cuda"
-            and getattr(torch, "corex_arch", None) == "ivcore30"
             and self.dcp_world_size == 1
             and self.pcp_world_size == 1
             and (
                 (
-                    bool(_model_types & {"glm5_next", "glm5_next_text", "glm5next"})
+                    _corex_arch == "ivcore30"
+                    and bool(_model_types & {"glm5_next", "glm5_next_text", "glm5next"})
                     and self.compress_ratio == 4
                 )
                 or (
-                    bool(_model_types & {"glm_loop", "glm_loop_text", "glm_loop_mtp"})
+                    _corex_arch in ("ivcore11", "ivcore30")
+                    and bool(
+                        _model_types & {"glm_loop", "glm_loop_text", "glm_loop_mtp"}
+                    )
                     and self.compress_ratio == 1
                     and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META
                 )
@@ -1670,6 +1689,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 self.max_prefill_buffer_size,
                 max_logits_bytes,
                 request_offset=num_decodes,
+                logits_elem_bytes=getattr(self, "_prefill_logits_elem_bytes", 4),
+                subchunk_q_align=getattr(self, "_prefill_subchunk_q_align", 1),
             )
             chunks = [
                 self.build_one_prefill_chunk(

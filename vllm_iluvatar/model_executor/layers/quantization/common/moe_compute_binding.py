@@ -125,10 +125,12 @@ def pad_online_w4a8_config(config, unpadded, selection):
 
     logical_width = config.intermediate if unpadded is None else unpadded
     layout = selection.layout
-    w13 = W4A8GroupGemmInfo(layout, config.hidden, 2 * logical_width)
+    # Online IxInfer W4A8 uses per-channel scales (group_size=-1), whose
+    # kernels accept K >= 64 (NN) and K >= 128 (TN) without padding up to 256.
+    w13 = W4A8GroupGemmInfo(layout, config.hidden, 2 * logical_width, group_size=-1)
+    w2 = W4A8GroupGemmInfo(layout, logical_width, config.hidden, group_size=-1)
     if layout == "TN":
         # Pad the two gate/up halves equally when the fused N needs alignment.
-        w2 = W4A8GroupGemmInfo(layout, logical_width, config.hidden)
         return replace(
             config,
             intermediate=w13.pad_n // 2,
@@ -137,11 +139,13 @@ def pad_online_w4a8_config(config, unpadded, selection):
             w2_n_padded=w2.pad_n,
         )
 
-    # A 64-aligned W2 K also aligns the fused W13 N (2 * K) to 128.
-    w2 = W4A8GroupGemmInfo(layout, config.intermediate, config.hidden)
+    # Keep W13 N aligned to 128 (each half to 64) without inflating W13 beyond
+    # W13's own alignment if W2 K ever differs.
+    runtime_intermediate = w13.pad_n // 2
     return replace(
         config,
-        intermediate=w2.pad_k,
+        intermediate=runtime_intermediate,
+        w2_k_padded=w2.pad_k if w2.pad_k != runtime_intermediate else None,
         w13_k_padded=w13.pad_k,
         w2_n_padded=w2.pad_n,
     )
@@ -326,6 +330,19 @@ class MoEComputeBindingMixin:
     ) -> bool:
         """Layer-level eligibility check for ``IluMoERunner`` packed INT8 decode."""
         return self.supports_packed_int8_decode and self._compute.hidden == hidden_size
+
+    @property
+    def supports_prequantized_input(self) -> bool:
+        if self._compute is None or not self._compute.supports_prequantized_int8:
+            return False
+        return (
+            self._compute.selection.layout == "NN"
+            or self.moe.num_experts >= 2 * self.moe.ep_size
+        )
+
+    @property
+    def supports_packed_int8_input(self) -> bool:
+        return self.supports_prequantized_input
 
     def _select_compute(self):
         if self.selection is None:

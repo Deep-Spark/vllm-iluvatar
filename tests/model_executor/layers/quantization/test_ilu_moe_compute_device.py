@@ -884,3 +884,111 @@ def test_w4a8_prequantized_input_packet_and_norm_tuple(limit):
     assert torch.equal(logits, unpacked_logits)
     actual = method.apply(layer, packed, weights, ids, None, residual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["NN", "TN"])
+def test_ixinfer_w4a8_narrow_intermediate_n128(layout):
+    """Verify TP16 NO-EP N_inter=128 loads with zero 2x weight padding and runs prefill/decode."""
+    arch = cuda_arch()
+    if arch != "ivcore11":
+        pytest.skip("ixinfer_w4a8 NN/TN v2 narrow-K test targets ivcore11")
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEWeights,
+        make_moe_compute,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_online_w4a8_config,
+    )
+
+    torch.manual_seed(128)
+    h, intermediate, experts, rows, topk = 512, 128, 16, 6, 4
+    selection = MoEComputeSelection("ixinfer_w4a8", layout, arch)
+    cfg = pad_online_w4a8_config(
+        MoEComputeConfig(h, intermediate, experts, experts), intermediate, selection
+    )
+    assert cfg.intermediate == 128
+    assert cfg.w2_k == 128
+    compute = make_moe_compute(cfg, selection)
+    spec = compute.weight_spec
+    w13_shape, w13s_shape = spec.shapes(experts, 2 * cfg.intermediate, cfg.w13_k)
+    w2_shape, w2s_shape = spec.shapes(experts, cfg.w2_n, cfg.w2_k)
+    if layout == "NN":
+        assert w13_shape == (experts, h, intermediate)
+        assert w2_shape == (experts, intermediate, h // 2)
+    else:
+        assert w13_shape == (experts, 2 * intermediate, h // 2)
+        assert w2_shape == (experts, h, intermediate // 2)
+
+    w13 = torch.empty(w13_shape, device="cuda", dtype=spec.weight_dtype)
+    w13_s = torch.empty(w13s_shape, device="cuda", dtype=spec.scale_dtype)
+    w2 = torch.empty(w2_shape, device="cuda", dtype=spec.weight_dtype)
+    w2_s = torch.empty(w2s_shape, device="cuda", dtype=spec.scale_dtype)
+    wf = "ixinfer_nn" if layout == "NN" else "ixinfer_tn"
+    for e in range(experts):
+        r13 = (torch.randn(2 * intermediate, h, device="cuda") * 2).to(
+            torch.float8_e4m3fn
+        )
+        s13 = torch.full((2 * intermediate // 128, h // 128), 0.01, device="cuda")
+        ops.fp8_block_to_w4a8(r13, s13, w13[e], w13_s[e], weight_format=wf)
+        r2 = (torch.randn(h, intermediate, device="cuda") * 2).to(torch.float8_e4m3fn)
+        s2 = torch.full((h // 128, intermediate // 128), 0.01, device="cuda")
+        ops.fp8_block_to_w4a8(r2, s2, w2[e], w2_s[e], weight_format=wf)
+    runtime = MoEWeights(spec, w13, w13_s, w2, w2_s)
+    compute.validate_weights(runtime)
+
+    # Verify both prefill (group_gemm) and decode (group_gemv) execute cleanly at K=128.
+    topk_ids = torch.randint(0, experts, (rows, topk), device="cuda", dtype=torch.int32)
+    x = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16)
+    for is_decode in (False, True):
+        idx_out = ops.moe_compute_token_index_ep(
+            topk_ids=topk_ids,
+            num_experts=experts,
+            start_expert_id=0,
+            end_expert_id=experts,
+            graph_safe=is_decode,
+            return_dense_expert_sizes=is_decode,
+        )
+        inv, order, counts, host_counts, _ = idx_out[:5]
+        dense = idx_out[5] if is_decode else None
+        q1, sc1 = ops.moe_expand_input_dynamic_scaled_int8(
+            hidden_states=x,
+            dst_to_src=order,
+            dst_tokens=rows * topk,
+            topk=topk,
+            src_to_dst=inv,
+            output_format=int(is_decode),
+            check_valid=is_decode,
+        )
+        inter = compute.gemm(
+            runtime,
+            q1,
+            sc1,
+            "w13",
+            counts if is_decode else host_counts,
+            torch.bfloat16,
+            decode=is_decode,
+            dense=dense if is_decode else None,
+        )
+        assert inter.shape == (rows * topk, 2 * intermediate)
+        assert torch.isfinite(inter).all()
+        q2, sc2 = ops.swiglu_limit_dynamic_scaled_int8(
+            input=inter,
+            limit=float("inf"),
+            output_format=int(is_decode),
+            dst_to_src=order,
+            check_valid=is_decode,
+        )
+        out = compute.gemm(
+            runtime,
+            q2,
+            sc2,
+            "w2",
+            counts if is_decode else host_counts,
+            torch.bfloat16,
+            decode=is_decode,
+            order=order,
+            dense=dense if is_decode else None,
+        )
+        assert out.shape == (rows * topk, h)
+        assert torch.isfinite(out).all()

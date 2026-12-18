@@ -348,8 +348,16 @@ class IluWorker(Worker):
                 install_prompt_score_update(self.model_runner)
                 install_draft_kv_hooks(self.model_runner)
         parallel = self.vllm_config.parallel_config
+        _hf_cfg = getattr(self.vllm_config.model_config, "hf_config", None)
+        _is_glm_loop = getattr(_hf_cfg, "model_type", None) in (
+            "glm_loop",
+            "glm_moe_dsa_loop",
+        ) or any(
+            a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
+            for a in (getattr(_hf_cfg, "architectures", None) or ())
+        )
         if (
-            is_ilu_dsv41_model_config(self.vllm_config.model_config)
+            (is_ilu_dsv41_model_config(self.vllm_config.model_config) or _is_glm_loop)
             and parallel.enable_expert_parallel
             and parallel.data_parallel_size > 1
         ):
@@ -973,6 +981,17 @@ class IluWorker(Worker):
                 layer._fp8_kv_scale_calibration_enabled = enabled
 
     def sample_tokens(self, grammar_output):
+        if getattr(self, "_pp_send_work", None) and not getattr(
+            self, "_pp_defer_send_wait", False
+        ):
+            # Order the non-last PP rank's async pp_group send on main_stream
+            # before PPHandler.receive launches broadcast_group recv on
+            # broadcast_stream. Without this wait, both NCCL communicators
+            # become runnable concurrently on PP0 with a circular dependency
+            # through PP1 (PP1 waits for PP0's send before reaching broadcast).
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
         controller = getattr(self.model_runner, "_ilu_dp_vocab_projection", None)
         if (
             controller is None
@@ -1017,26 +1036,80 @@ class IluWorker(Worker):
                 _execute_with_received_pp_tensors, self.model_runner, original
             )
         try:
+            from vllm_iluvatar.models.glm_loop.loop_pipeline import (
+                get_glm_loop_pp_plan,
+                loop_subring_pipeline_scope,
+                should_use_loop_subring_pipeline,
+                subring_pp_exchange,
+            )
+
+            model = getattr(self.model_runner, "model", None)
+            subring_chunks = (
+                should_use_loop_subring_pipeline(
+                    self.vllm_config, model, scheduler_output
+                )
+                if rows > 0 and model is not None
+                else 0
+            )
+            subring_plan = get_glm_loop_pp_plan(model) if subring_chunks > 0 else None
+
             send_schema = getattr(self, "_pp_send_schema", None)
             recv_schema = getattr(self, "_pp_recv_schema", None)
-            if rows > 0 and (send_schema is not None or recv_schema is not None):
-                from vllm.distributed import get_pp_group
+            if subring_plan is not None:
+                # Only outer boundary hops (prelude->first_loop, last_loop->coda)
+                # use schema exchange; internal loop hops run inside forward().
+                if not subring_plan.is_first_loop_rank:
+                    recv_schema = None
+                if not subring_plan.is_last_loop_rank:
+                    send_schema = None
 
-                defer = bool(getattr(self, "_pp_defer_send_wait", False))
-                pending = defer_pp_send_wait(self) if defer else ()
-                with schema_pp_exchange(
-                    get_pp_group(),
-                    rows,
-                    self.device,
-                    send_schema=send_schema,
-                    recv_schema=recv_schema,
-                    pending=pending,
-                    retain_send=defer,
-                ):
-                    result = self._run_execute_model(scheduler_output)
-            else:
-                if getattr(self, "_pp_deferred_sends", None):
-                    drain_pp_send_wait(self)
+            with ExitStack() as pp_stack:
+                raw_pp_recv = None
+                raw_pp_send = None
+                if subring_plan is not None:
+                    from vllm.distributed import get_pp_group
+
+                    _pp = get_pp_group()
+                    raw_pp_recv = _pp.irecv_tensor_dict
+                    raw_pp_send = _pp.isend_tensor_dict
+
+                if rows > 0 and (send_schema is not None or recv_schema is not None):
+                    from vllm.distributed import get_pp_group
+
+                    defer = bool(getattr(self, "_pp_defer_send_wait", False))
+                    pending = defer_pp_send_wait(self) if defer else ()
+                    pp_stack.enter_context(
+                        schema_pp_exchange(
+                            get_pp_group(),
+                            rows,
+                            self.device,
+                            send_schema=send_schema,
+                            recv_schema=recv_schema,
+                            pending=pending,
+                            retain_send=defer,
+                        )
+                    )
+                else:
+                    if getattr(self, "_pp_deferred_sends", None):
+                        drain_pp_send_wait(self)
+
+                if subring_plan is not None:
+                    from vllm.distributed import get_pp_group
+
+                    pp_stack.enter_context(
+                        subring_pp_exchange(
+                            get_pp_group(),
+                            subring_plan,
+                            rows,
+                            model,
+                            self.model_config.dtype,
+                            self.device,
+                            raw_recv=raw_pp_recv,
+                            raw_send=raw_pp_send,
+                        )
+                    )
+                    pp_stack.enter_context(loop_subring_pipeline_scope(subring_chunks))
+
                 result = self._run_execute_model(scheduler_output)
             if replay is not None and result is not None:
                 replay.finish_step()

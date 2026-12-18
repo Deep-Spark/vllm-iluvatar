@@ -19,6 +19,7 @@ Override summary (each marked with ``# [ILU override]`` in-line):
   do_naive_dispatch_combine         drop supports_internal_mk check
   _kernel_handles_own_dispatch      new property (monolithic W16A16 guard)
   _ilu_fused_ep_combine + helpers   5 collectives per layer -> 2 (PCP/tuple safe)
+  _ilu_hier_ep_combine + helpers    hierarchical TP-RS -> DP-RS -> TP-AG combine
 """
 
 from __future__ import annotations
@@ -189,6 +190,24 @@ class IluMoERunner(MoERunner):
                 )
             finally:
                 self._ilu_in_fused_ep_combine = False
+        if self._ilu_hier_ep_combine:
+            if isinstance(hidden_states, tuple):
+                assert len(hidden_states) == 3, (
+                    "Expected hidden_states tuple of "
+                    "(quantized_output, output_scales, fp_output)"
+                )
+                shared_experts_input = (
+                    *hidden_states[:2],
+                    hidden_states[-1].dtype,
+                )
+                hidden_states = hidden_states[-1]
+                hidden_states, _ = super().apply_routed_input_transform(hidden_states)
+                return self._forward_hier_ep_combine(
+                    hidden_states, router_logits, input_ids, shared_experts_input
+                )
+            return self._forward_hier_ep_combine(
+                hidden_states, router_logits, input_ids, None
+            )
 
         if not isinstance(hidden_states, tuple):
             return super().forward(hidden_states, router_logits, input_ids)
@@ -257,12 +276,14 @@ class IluMoERunner(MoERunner):
     def _apply_quant_method(
         self,
         hidden_states: torch.Tensor | tuple[torch.Tensor, int, torch.dtype],
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
         shared_output: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         pre_routed: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        fuse_shared_output: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         # shared_output: already joined (AG path). shared_experts_overlapping:
         # launched on aux and still in flight; caller joins after routed.
@@ -278,7 +299,11 @@ class IluMoERunner(MoERunner):
             ilu_envs.VLLM_ILU_TP16_FP32_REDUCE and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
         )
         can_fused_shared_output = (
-            experts_order == SharedExpertsOrder.NO_OVERLAP
+            (
+                experts_order == SharedExpertsOrder.NO_OVERLAP
+                or (shared_ready and fuse_shared_output)
+            )
+            and not self.routed_experts.quant_method.is_monolithic
             and self.moe_config.in_dtype != torch.float16
             and not self.do_naive_dispatch_combine
             # Routed tokens are gathered across PCP; shared experts stay local.
@@ -303,6 +328,8 @@ class IluMoERunner(MoERunner):
         else:
             if pre_routed is not None:
                 topk_weights, topk_ids = pre_routed
+            elif precomputed_topk is not None:
+                topk_weights, topk_ids = precomputed_topk
             else:
                 topk_weights, topk_ids = self.router.select_experts(
                     hidden_states=(
@@ -316,7 +343,9 @@ class IluMoERunner(MoERunner):
                 )
 
             fused_shared_output = (
-                self._shared_experts.output if can_fused_shared_output else None
+                (shared_output if shared_ready else self._shared_experts.output)
+                if can_fused_shared_output
+                else None
             )
 
             fused_out = self.routed_experts.forward_modular(
@@ -336,7 +365,7 @@ class IluMoERunner(MoERunner):
             )
 
         if shared_ready:
-            return shared_output, fused_out
+            return (None if can_fused_shared_output else shared_output), fused_out
 
         if shared_experts_overlapping:
             # Caller owns end_dispatch / wait; do not re-launch shared here.
@@ -409,6 +438,19 @@ class IluMoERunner(MoERunner):
                 torch.empty((0, 1), device=hidden_states.device, dtype=torch.float32),
                 hidden_states.dtype,
             )
+        if (
+            self.routed_input_transform is None
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                lookup_activation_prequant,
+            )
+
+            hit = lookup_activation_prequant(hidden_states)
+            if hit is not None:
+                q_pre, s_pre = hit
+                if q_pre.dtype == torch.int8 and s_pre.dtype == torch.float32:
+                    return q_pre, s_pre.reshape(-1, 1), hidden_states.dtype
         import ixformer.inference.functions as ixfops
 
         q, scale = ixfops.scaled_int8_quant(hidden_states)
@@ -535,6 +577,19 @@ class IluMoERunner(MoERunner):
             return self._forward_impl_decode_packed_fp8(
                 hidden_states, shared_experts_input, schedule_shared
             )
+        if (
+            packed_int8
+            and input_ids is None
+            and ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and not self.routed_experts.quant_method.is_monolithic
+        ):
+            routed_res = self._try_forward_impl_decode_packed_routed_int8(
+                hidden_states, shared_experts_input, schedule_shared
+            )
+            if routed_res is not None:
+                return routed_res
         # AG_SHARED_OVERLAP only covers dispatch. On DP=1/PCP=1 there is no
         # collective dispatch, so join-before-experts hides nothing; use
         # SHARED_ROUTED_OVERLAP to keep shared on aux through routed compute.
@@ -546,6 +601,7 @@ class IluMoERunner(MoERunner):
             and self._shared_routed_overlap_enabled
             and not has_collective_dispatch
         )
+        precomputed_topk = None
         if gate_after_dispatch:
             router_logits = None
         elif self.gate is not None:
@@ -553,7 +609,22 @@ class IluMoERunner(MoERunner):
                 self._maybe_fuse_gate_weights()
                 router_logits = F.linear(hidden_states, self._combined_gate_weight)
             else:
-                router_logits, _ = self.gate(hidden_states)
+                if (
+                    not has_collective_dispatch
+                    and not self.routed_experts.quant_method.is_monolithic
+                    and input_ids is None
+                ):
+                    precomputed_topk = self._try_fused_router_gate_topk(
+                        hidden_states,
+                        topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    )
+                if precomputed_topk is not None:
+                    router_logits = None
+                    logger.info_once(
+                        "MoERunner fused router_gate_topk=True (ixmm, local)"
+                    )
+                else:
+                    router_logits, _ = self.gate(hidden_states)
 
         prequant_fp8 = (
             not decode_only
@@ -643,6 +714,10 @@ class IluMoERunner(MoERunner):
                     input_ids=input_ids,
                     shared_output=shared_output,
                     shared_experts_overlapping=local_shared_routed_overlap,
+                    precomputed_topk=precomputed_topk,
+                    fuse_shared_output=(
+                        shared_output is not None and not has_collective_dispatch
+                    ),
                 )
             if local_shared_routed_overlap:
                 shared_output = self._shared_experts.end_dispatch(stream)
@@ -690,7 +765,7 @@ class IluMoERunner(MoERunner):
             gate is None
             or self._fse_fuse_gate
             or self.routed_experts.custom_routing_function is not None
-            or gate.bias is not None
+            or getattr(gate, "bias", None) is not None
         ):
             return None
         weight = getattr(gate, "weight", None)
@@ -976,6 +1051,106 @@ class IluMoERunner(MoERunner):
                 return shared_output, combined
             return combined
 
+    def _try_forward_impl_decode_packed_routed_int8(
+        self,
+        hidden_states: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+        schedule_shared: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+        """DP>1 decode: fuse local router_gate_topk + 16B-aligned INT8/TopK AG packet."""
+        import ixformer.inference.functions as ixfops
+
+        if not (
+            hasattr(ixfops, "pack_routed_int8_packet")
+            and hasattr(ixfops, "unpack_routed_int8_packet")
+        ):
+            return None
+        if (hidden_states.shape[1] % 16) != 0:
+            return None
+        fused_route = self._try_fused_router_gate_topk(
+            hidden_states, topk_indices_dtype=torch.int32
+        )
+        if fused_route is None:
+            return None
+        local_tw, local_ti = fused_route
+        quant_hidden = self._prepare_routed_input(
+            hidden_states, shared_experts_input, fp8=False
+        )
+        q, scale, compute_dtype = quant_hidden
+        shared_tensor = (
+            shared_experts_input[0]
+            if isinstance(shared_experts_input, tuple)
+            else shared_experts_input
+        )
+        if (
+            self._shared_can_reuse_routed_quant()
+            and shared_tensor is not None
+            and shared_tensor.shape == q.shape
+        ):
+            shared_experts_input = quant_hidden
+
+        from .ilu_int8_router_pack import (
+            pack_routed_int8_input,
+            unpack_routed_int8_input,
+        )
+
+        with self._sequence_parallel_context():
+            dp_metadata = get_forward_context().dp_metadata
+            assert dp_metadata is not None
+            sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
+            assert sizes is not None
+            group = get_dp_group()
+            if sizes[group.rank_in_group] != q.shape[0]:
+                raise ValueError(
+                    "Packed routed INT8 AG sizes do not match DP contribution"
+                )
+
+            stream = None
+            if schedule_shared:
+                stream = self._shared_experts.begin_dispatch(
+                    shared_experts_input,
+                    overlap=self._ag_shared_overlap_enabled,
+                )
+            defer_shared_join = (
+                schedule_shared
+                and stream is not None
+                and self._ag_shared_overlap_enabled
+                and ilu_envs.VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN
+            )
+            packet, layout = pack_routed_int8_input(q, scale, local_tw, local_ti)
+            gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
+            shared_output = None
+            if schedule_shared and not defer_shared_join:
+                shared_output = self._shared_experts.end_dispatch(stream)
+            quantized, global_tw, global_ti = unpack_routed_int8_input(
+                gathered, layout, compute_dtype
+            )
+            target_idx_dtype = self._quant_method.topk_indices_dtype
+            if target_idx_dtype is not None and global_ti.dtype != target_idx_dtype:
+                global_ti = global_ti.to(dtype=target_idx_dtype)
+            _, fused_out = self._apply_quant_method(
+                hidden_states=quantized,
+                router_logits=None,
+                shared_experts_input=shared_experts_input,
+                input_ids=None,
+                shared_output=shared_output,
+                shared_experts_overlapping=defer_shared_join,
+                precomputed_topk=(global_tw, global_ti),
+            )
+            logger.info_once(
+                "MoERunner phase=decode, packed_routed_int8=True (ixmm router_gate_topk), "
+                "shared_overlap=%s, defer_shared_join=%s",
+                self._ag_shared_overlap_enabled,
+                defer_shared_join,
+            )
+            combined = self._maybe_combine(
+                None if defer_shared_join else shared_output, fused_out
+            )
+            if defer_shared_join:
+                shared_output = self._shared_experts.end_dispatch(stream)
+                return shared_output, combined
+            return combined
+
     def _dispatch_packed_int8(self, hidden_states, router_logits, input_ids):
         from .ilu_int8_router_pack import pack_router_input, unpack_router_input
 
@@ -988,6 +1163,7 @@ class IluMoERunner(MoERunner):
         sizes = get_forward_context().dp_metadata.get_chunk_sizes_across_dp_rank()
         if len(sizes) != group.world_size or sizes[group.rank_in_group] != q.shape[0]:
             raise ValueError("Packed AG sizes do not match the DP contribution")
+        logger.info_once("MoERunner packed INT8 decode dispatch active")
         packet, layout = pack_router_input(q, scale, router_logits, input_ids)
         gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
         return unpack_router_input(gathered, layout, dtype)
@@ -1003,8 +1179,8 @@ class IluMoERunner(MoERunner):
             and self.moe_config.moe_parallel_config.use_ep
             and self.moe_config.pcp_size == 1
             and self.moe_config.tp_size == 1
-            # Expert TP is always one under EP; also exclude attention TP.
-            and self.moe_config.ep_size == self.moe_config.dp_size
+            # Expert TP is always one under EP; allow both TP=1 and DP x TP = EP.
+            and self.moe_config.ep_size >= self.moe_config.dp_size
             and not self.moe_config.is_sequence_parallel
             and not self._ilu_elastic_ep
             and not self._fse_fuse_gate
@@ -1072,7 +1248,11 @@ class IluMoERunner(MoERunner):
         shared_output: torch.Tensor | None,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor | None, torch.Tensor]:
-        if self.do_naive_dispatch_combine and not self._kernel_handles_own_dispatch:
+        if (
+            self.do_naive_dispatch_combine
+            and not self._kernel_handles_own_dispatch
+            and not self._ilu_hier_ep_combine
+        ):
             hidden_states = get_ep_group().combine(
                 hidden_states, self.moe_config.is_sequence_parallel
             )
@@ -1342,7 +1522,8 @@ class IluMoERunner(MoERunner):
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        """``_forward_impl`` with a 1-tensor DP gather and no combine."""
+        """``_forward_impl`` with a 1-tensor DP gather (packed INT8 on decode),
+        optional shared-expert AG overlap, and no DP combine (caller runs EP AR)."""
         dp_group = get_dp_group()
         sizes = self._ilu_dp_chunk_sizes()
         assert sizes[dp_group.rank_in_group] == hidden_states.shape[0], (
@@ -1351,6 +1532,14 @@ class IluMoERunner(MoERunner):
         decode_only = self._ilu_is_all_ranks_decode_only()
         use_packed_int8_decode = self._ilu_can_use_packed_int8_decode(
             hidden_states, input_ids, sizes, decode_only
+        )
+        packed_int8_prequant = (
+            not use_packed_int8_decode
+            and decode_only
+            and not self._fse_fuse_gate
+            and self._can_pack_int8_dispatch()
+            and getattr(self._quant_method, "supports_prequantized_input", False)
+            is True
         )
 
         # Do not overlap shared_experts with DP all_gatherv on aux stream when
@@ -1364,11 +1553,35 @@ class IluMoERunner(MoERunner):
             self._shared_experts is not None
             and not self._fse_fuse_gate
             and not shared_has_collective
-            and (self._ag_shared_overlap_enabled or self._shared_routed_overlap_enabled)
+            and (
+                packed_int8_prequant
+                or self._ag_shared_overlap_enabled
+                or self._shared_routed_overlap_enabled
+            )
         )
         local_shared_routed_overlap = (
-            schedule_shared and self._shared_routed_overlap_enabled
+            schedule_shared
+            and not packed_int8_prequant
+            and self._shared_routed_overlap_enabled
         )
+
+        if packed_int8_prequant:
+            assert self.gate is not None
+            router_logits, _ = self.gate(hidden_states)
+            hidden_states = self._prepare_routed_input(
+                hidden_states, shared_experts_input, fp8=False
+            )
+            shared_tensor = (
+                shared_experts_input[0]
+                if isinstance(shared_experts_input, tuple)
+                else shared_experts_input
+            )
+            if (
+                self._shared_can_reuse_routed_quant()
+                and shared_tensor is not None
+                and shared_tensor.shape == hidden_states[0].shape
+            ):
+                shared_experts_input = hidden_states
 
         with self._sequence_parallel_context():
             assert self.gate is not None
@@ -1376,7 +1589,11 @@ class IluMoERunner(MoERunner):
             if schedule_shared:
                 stream = self._shared_experts.begin_dispatch(
                     shared_experts_input,
-                    overlap=True,
+                    overlap=(
+                        self._ag_shared_overlap_enabled
+                        if packed_int8_prequant
+                        else True
+                    ),
                 )
             if use_packed_int8_decode:
                 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (  # noqa: E501
@@ -1423,6 +1640,23 @@ class IluMoERunner(MoERunner):
                 )
                 if local_shared_routed_overlap:
                     shared_output = self._shared_experts.end_dispatch(stream)
+            elif packed_int8_prequant:
+                hidden_states, router_logits, input_ids = self._dispatch_packed_int8(
+                    hidden_states, router_logits, input_ids
+                )
+                shared_output = (
+                    self._shared_experts.end_dispatch(stream)
+                    if schedule_shared
+                    else None
+                )
+                with _gathered_router_padding(get_forward_context(), dp_group, sizes):
+                    shared_output, fused_output = self._apply_quant_method(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        shared_experts_input=shared_experts_input,
+                        input_ids=input_ids,
+                        shared_output=shared_output,
+                    )
             else:
                 if input_ids is not None and self._ilu_router_reads_input_ids:
                     hidden_states, input_ids = dp_group.all_gatherv(
@@ -1552,6 +1786,142 @@ class IluMoERunner(MoERunner):
                 result = tp_group.all_reduce(result)
             if shared_already_reduced:
                 result = result + shared_output
+
+        if og_hidden_dim_post_xform is not None:
+            result = result[..., :og_hidden_dim_post_xform]
+        return result
+
+    # ------------------------------------------------------------------
+    # [ILU addition] hierarchical EP combine (TP-RS -> DP-RS -> TP-AG)
+    # ------------------------------------------------------------------
+    # Reduces routed (+ shared) partials along hidden_dim inside the fast
+    # intra-node TP/PXB island first, cutting cross-node DP reduce-scatter
+    # traffic by TPx (8x on TP8, 16x on TP16), then all-gathers along
+    # hidden_dim inside TP. Composes with packed INT8 decode AG dispatch
+    # and shared-expert overlap. Opt in with ``VLLM_ILU_HIER_EP_COMBINE=1``.
+    @property
+    def _ilu_hier_ep_combine(self) -> bool:
+        cached = self.__dict__.get("_ilu_hier_ep_combine_cached")
+        if cached is None:
+            cached = self._ilu_compute_hier_ep_combine()
+            self.__dict__["_ilu_hier_ep_combine_cached"] = cached
+        return cached
+
+    def _ilu_compute_hier_ep_combine(self) -> bool:
+        if not ilu_envs.VLLM_ILU_HIER_EP_COMBINE or self._ilu_fused_ep_combine:
+            return False
+
+        moe = self.moe_config
+        tp_size = get_tp_group().world_size
+        reasons: list[str] = []
+        if tp_size <= 1:
+            reasons.append(f"tp_size={tp_size}")
+        if getattr(moe, "dp_size", 1) <= 1:
+            reasons.append(f"dp_size={getattr(moe, 'dp_size', 1)}")
+        if getattr(moe, "ep_size", 1) != getattr(moe, "dp_size", 1) * tp_size:
+            reasons.append("ep_ne_dp_x_tp")
+        if getattr(moe, "hidden_dim", 0) % tp_size != 0:
+            reasons.append("hidden_not_div_tp")
+        if getattr(self, "_ilu_elastic_ep", False):
+            reasons.append("elastic_ep")
+        if getattr(getattr(moe, "moe_parallel_config", None), "enable_eplb", False):
+            reasons.append("eplb")
+        if not self.do_naive_dispatch_combine:
+            reasons.append("not_naive_dispatch_combine")
+        if self._kernel_handles_own_dispatch:
+            reasons.append("kernel_owns_dispatch")
+        if getattr(self, "_fused_output_is_reduced", False):
+            reasons.append("fused_output_already_reduced")
+        if getattr(moe, "is_sequence_parallel", False):
+            reasons.append("sequence_parallel")
+        if getattr(moe, "pcp_size", 1) != 1:
+            reasons.append(f"pcp_size={getattr(moe, 'pcp_size', 1)}")
+        if moe.in_dtype == torch.float16:
+            reasons.append("fp16_shared_scaling")
+        if self._is_unquantized_fused_moe_method():
+            reasons.append("unquantized_output_scale")
+        if getattr(self, "routed_output_transform", None) is not None:
+            reasons.append("routed_output_transform")
+        if getattr(moe, "skip_final_all_reduce", False):
+            reasons.append("skip_final_all_reduce")
+        if isinstance(getattr(self, "router", None), ZeroExpertRouter):
+            reasons.append("zero_expert_router")
+        if getattr(self, "is_monolithic", False):
+            reasons.append("monolithic_quant_method")
+
+        enabled = not reasons
+        if enabled:
+            logger.info_once(
+                "ILU hierarchical EP combine enabled (TP=%d, DP=%d, EP=%d)",
+                tp_size,
+                moe.dp_size,
+                moe.ep_size,
+            )
+        else:
+            logger.debug(
+                "ILU hierarchical EP combine disabled (%s)", ", ".join(reasons)
+            )
+        return enabled
+
+    def _forward_hier_ep_combine(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if shared_experts_input is None:
+            hidden_states, shared_experts_input = self.apply_routed_input_transform(
+                hidden_states
+            )
+
+        pad_input = (
+            None if isinstance(shared_experts_input, tuple) else shared_experts_input
+        )
+        hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = (
+            self._maybe_pad_hidden_states(pad_input, hidden_states)
+        )
+
+        result = self._forward_entry(
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids,
+            self._encode_layer_name(),
+            self.moe_config.hidden_dim_unpadded
+            if self._quant_method.has_unpadded_output
+            else 0,
+        )
+
+        shared_output, fused_output = _unpack(result)
+        fused_output = cast(torch.Tensor, fused_output)
+        assert not isinstance(fused_output, UnfinalizedMoEOutput), (
+            "hierarchical EP combine requires a materialized routed output"
+        )
+
+        if og_hidden_dim_pre_xform is not None:
+            fused_output = fused_output[..., :og_hidden_dim_pre_xform]
+        fused_output = fused_output.contiguous()
+
+        sizes = self._ilu_dp_chunk_sizes()
+        dp_group = get_dp_group()
+        tp_group = get_tp_group()
+        dp_rank = dp_group.rank_in_group
+        start = sum(sizes[:dp_rank])
+        end = start + sizes[dp_rank]
+        assert fused_output.shape[0] == sum(sizes), (
+            f"{fused_output.shape[0]} != {sum(sizes)}"
+        )
+
+        if shared_output is not None:
+            fused_output[start:end] += shared_output
+
+        # Step 1: Intra-island TP reduce-scatter along hidden dim -> [M_global, H/TP]
+        rs_tp = tp_group.reduce_scatter(fused_output, dim=-1).contiguous()
+        # Step 2: Cross-island DP reduce-scatter along token dim -> [M_dp, H/TP] (TPx less RDMA!)
+        rs_dp = dp_group.reduce_scatterv(rs_tp, dim=0, sizes=sizes)
+        # Step 3: Intra-island TP all-gather along hidden dim -> [M_dp, H]
+        result = tp_group.all_gather(rs_dp, dim=-1)
 
         if og_hidden_dim_post_xform is not None:
             result = result[..., :og_hidden_dim_post_xform]

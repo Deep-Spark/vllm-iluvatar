@@ -122,6 +122,8 @@ def cache_kind_from_layer_name(layer_name: str) -> str:
         kind = "mamba_cache"
     else:
         kind = "unknown"
+    if is_mtp_kv_layer_name(base_name):
+        kind = f"mtp_{kind}"
     return f"{kind}_scales" if is_scale else kind
 
 
@@ -166,6 +168,67 @@ def iter_region_identity_groups(
     return [(ident, sorted(gids)) for ident, gids in grouped.items()]
 
 
+def is_mtp_kv_layer_name(
+    layer_name: str, target_total_layers: int | None = None
+) -> bool:
+    if (
+        "draft_model" in layer_name
+        or ".mtp_block." in layer_name
+        or ".mtp.layers." in layer_name
+    ):
+        return True
+    if target_total_layers is not None:
+        try:
+            return extract_layer_index(layer_name) >= target_total_layers
+        except (AssertionError, ValueError):
+            return False
+    return False
+
+
+def layer_indices_in_regions(
+    layer_region_ids: dict[str, list[int]] | None,
+    *,
+    exclude_mtp: bool = True,
+    kv_layer_end: int | None = None,
+) -> set[int]:
+    indices: set[int] = set()
+    for layer_name in layer_region_ids or {}:
+        if exclude_mtp and is_mtp_kv_layer_name(layer_name, kv_layer_end):
+            continue
+        try:
+            idx = extract_layer_index(layer_name)
+        except (AssertionError, ValueError):
+            continue
+        if kv_layer_end is not None and idx >= kv_layer_end:
+            continue
+        indices.add(idx)
+    return indices
+
+
+def region_ids_for_layer_set(
+    layer_region_ids: dict[str, list[int]],
+    layer_indices: set[int],
+    *,
+    exclude_mtp: bool = True,
+) -> list[int]:
+    selected: list[int] = []
+    layers: list[tuple[int, str, list[int]]] = []
+    for layer_name, region_ids in layer_region_ids.items():
+        if exclude_mtp and is_mtp_kv_layer_name(layer_name):
+            continue
+        try:
+            layer_idx = extract_layer_index(layer_name)
+        except (AssertionError, ValueError):
+            continue
+        if layer_idx in layer_indices:
+            layers.append((layer_idx, layer_name, region_ids))
+    for _, _, region_ids in sorted(layers):
+        for region_id in region_ids:
+            if region_id not in selected:
+                selected.append(region_id)
+    return selected
+
+
 def region_ids_for_layer_range(
     layer_region_ids: dict[str, list[int]],
     layer_start: int,
@@ -174,6 +237,8 @@ def region_ids_for_layer_range(
     selected: list[int] = []
     layers: list[tuple[int, str, list[int]]] = []
     for layer_name, region_ids in layer_region_ids.items():
+        if is_mtp_kv_layer_name(layer_name):
+            continue
         try:
             layer_idx = extract_layer_index(layer_name)
         except (AssertionError, ValueError):
@@ -188,7 +253,7 @@ def region_ids_for_layer_range(
 
 
 def region_ids_for_mtp_layers(
-    layer_region_ids: dict[str, list[int]], target_total_layers: int
+    layer_region_ids: dict[str, list[int]], target_total_layers: int | None
 ) -> list[int]:
     """Return MTP draft KV regions appended outside the target PP partition."""
     selected: list[int] = []
@@ -198,12 +263,7 @@ def region_ids_for_mtp_layers(
             layer_idx = extract_layer_index(layer_name)
         except (AssertionError, ValueError):
             continue
-        if (
-            layer_idx >= target_total_layers
-            or "draft_model" in layer_name
-            or ".mtp_block." in layer_name
-            or ".mtp.layers." in layer_name
-        ):
+        if is_mtp_kv_layer_name(layer_name, target_total_layers):
             layers.append((layer_idx, layer_name, region_ids))
     for _, _, region_ids in sorted(layers):
         for region_id in region_ids:
@@ -277,6 +337,7 @@ def pair_hma_transfer_regions(
     *,
     overlap_start: int | None = None,
     overlap_end: int | None = None,
+    overlap_layers: set[int] | None = None,
     strict_identity_set: bool = False,
 ) -> tuple[list[RegionPairing], list[int], list[int]]:
     """Pair local and remote semantic regions into 4-tuple ``RegionPairing``s."""
@@ -295,11 +356,13 @@ def pair_hma_transfer_regions(
     ]
 
     def in_overlap(ident: str) -> bool:
-        if overlap_start is None or overlap_end is None:
-            return True
         layer_str = ident.split(":", 1)[0]
         layer_idx = int(layer_str)
         if layer_idx < 0:
+            return True
+        if overlap_layers is not None:
+            return layer_idx in overlap_layers
+        if overlap_start is None or overlap_end is None:
             return True
         return overlap_start <= layer_idx < overlap_end
 
@@ -783,33 +846,71 @@ def select_pp_regions_and_pairings(
     remote_start, remote_end = pp_layer_range(
         remote_pp_split, remote_pp_rank, remote_layer_region_ids
     )
-    raw_overlap_start = max(local_start, remote_start)
-    raw_overlap_end = min(local_end, remote_end)
-    if raw_overlap_start >= raw_overlap_end:
-        raise RuntimeError(
-            "Heterogeneous PP handshake selected a remote PP stage "
-            "with no overlapping layers: "
-            f"local=[{local_start}, {local_end}), "
-            f"remote=[{remote_start}, {remote_end})."
-        )
-
-    if local_kv_layer_end is not None:
-        local_end = min(local_end, local_kv_layer_end)
-    if remote_kv_layer_end is not None:
-        remote_end = min(remote_end, remote_kv_layer_end)
-    overlap_start = max(local_start, remote_start)
-    overlap_end = min(local_end, remote_end)
     num_groups = len(local_region_ids_by_group)
     empty_groups = [np.asarray([], dtype=np.int64) for _ in range(num_groups)]
-    if overlap_start >= overlap_end:
-        return empty_groups, empty_groups, [], [], [], True
 
-    selected_local_region_ids = region_ids_for_layer_range(
-        local_layer_region_ids, overlap_start, overlap_end
+    # Detect non-contiguous / looped-PP layouts (e.g. GLM-5.4 Loop stages
+    # owning {22..26, 50..54} and Coda stages whose virtual indices {78..105}
+    # differ from physical pp_split offsets) via exact registered layer sets.
+    local_layer_set = layer_indices_in_regions(
+        local_layer_region_ids, kv_layer_end=local_kv_layer_end
     )
-    selected_remote_region_ids = region_ids_for_layer_range(
-        remote_layer_region_ids, overlap_start, overlap_end
+    remote_layer_set = layer_indices_in_regions(
+        remote_layer_region_ids, kv_layer_end=remote_kv_layer_end
     )
+    is_non_contiguous = bool(local_layer_set and remote_layer_set) and (
+        (max(local_layer_set) - min(local_layer_set) + 1 != len(local_layer_set))
+        or (max(remote_layer_set) - min(remote_layer_set) + 1 != len(remote_layer_set))
+        or (local_layer_set != set(range(local_start, local_end)))
+        or (remote_layer_set != set(range(remote_start, remote_end)))
+    )
+
+    overlap_layers: set[int] | None = None
+    if is_non_contiguous:
+        overlap_layers = local_layer_set.intersection(remote_layer_set)
+        if not overlap_layers:
+            if allow_empty_skipped_overlap:
+                return empty_groups, empty_groups, [], [], [], True
+            raise RuntimeError(
+                "Heterogeneous PP handshake selected a remote PP stage "
+                "with no overlapping layers: "
+                f"local={sorted(local_layer_set)}, "
+                f"remote={sorted(remote_layer_set)}."
+            )
+        overlap_start = min(overlap_layers)
+        overlap_end = max(overlap_layers) + 1
+        selected_local_region_ids = region_ids_for_layer_set(
+            local_layer_region_ids, overlap_layers
+        )
+        selected_remote_region_ids = region_ids_for_layer_set(
+            remote_layer_region_ids, overlap_layers
+        )
+    else:
+        raw_overlap_start = max(local_start, remote_start)
+        raw_overlap_end = min(local_end, remote_end)
+        if raw_overlap_start >= raw_overlap_end:
+            raise RuntimeError(
+                "Heterogeneous PP handshake selected a remote PP stage "
+                "with no overlapping layers: "
+                f"local=[{local_start}, {local_end}), "
+                f"remote=[{remote_start}, {remote_end})."
+            )
+
+        if local_kv_layer_end is not None:
+            local_end = min(local_end, local_kv_layer_end)
+        if remote_kv_layer_end is not None:
+            remote_end = min(remote_end, remote_kv_layer_end)
+        overlap_start = max(local_start, remote_start)
+        overlap_end = min(local_end, remote_end)
+        if overlap_start >= overlap_end:
+            return empty_groups, empty_groups, [], [], [], True
+
+        selected_local_region_ids = region_ids_for_layer_range(
+            local_layer_region_ids, overlap_start, overlap_end
+        )
+        selected_remote_region_ids = region_ids_for_layer_range(
+            remote_layer_region_ids, overlap_start, overlap_end
+        )
 
     extra_overlap = False
     if (
@@ -817,8 +918,16 @@ def select_pp_regions_and_pairings(
         and local_pp_rank == len(local_pp_split.split(",")) - 1
         and remote_pp_rank == len(remote_pp_split.split(",")) - 1
     ):
-        local_total_layers = sum(int(x) for x in local_pp_split.split(","))
-        remote_total_layers = sum(int(x) for x in remote_pp_split.split(","))
+        local_total_layers = (
+            None
+            if is_non_contiguous
+            else sum(int(x) for x in local_pp_split.split(","))
+        )
+        remote_total_layers = (
+            None
+            if is_non_contiguous
+            else sum(int(x) for x in remote_pp_split.split(","))
+        )
         local_extra_region_ids = region_ids_for_mtp_layers(
             local_layer_region_ids, local_total_layers
         )
@@ -864,6 +973,7 @@ def select_pp_regions_and_pairings(
             num_groups=num_groups,
             overlap_start=None if extra_overlap else overlap_start,
             overlap_end=None if extra_overlap else overlap_end,
+            overlap_layers=None if extra_overlap else overlap_layers,
         )
         if allow_empty_skipped_overlap and not pairings:
             return empty_groups, empty_groups, [], [], [], True

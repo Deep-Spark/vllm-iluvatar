@@ -316,13 +316,170 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
                 },
                 (4096, 2048): {
                     "format": "NN",
-                    "func": [(0, w8a8_gemv), (2, w8a8_gemm)],
+                    "func": [(0, w8a8_gemm)],
                 },
                 (24576, 4096): {
                     "format": "NN",
                     "func": [(0, w8a8_gemv), (17, w8a8_gemm)],
                 },
                 (4096, 12288): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # GLM-5.4 (hidden=6144, q_lora=2048, kv_lora=512, TP1/TP2/TP4/TP8/TP16):
+                # Measured on BI-V150S (ivcore11): w8a8_gemm (NN) beats w8a8_gemv by
+                # 1.6x-2.3x across M=1..48 on all shapes below.
+                # Replicated projections (fused_qkv_a_proj, indexer wk).
+                (2624, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (128, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Attention q_b_proj: TP16 / TP8 / TP2 / TP1 (TP4 (4096,2048) above).
+                (1024, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (2048, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (8192, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (16384, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (768, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (1536, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Attention o_proj: TP16 / TP8 / TP4 / TP2 / TP1.
+                (6144, 1024): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 2048): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 4096): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 8192): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 16384): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Shared experts gate_up_proj & down_proj: TP16 / TP8 / TP4 / TP2 / TP1.
+                (256, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (512, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (1024, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (2048, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (4096, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 128): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 256): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 512): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # Dense MLP gate_up_proj & down_proj + MTP eh_proj: TP16 / TP8 / TP4 / TP2 / TP1.
+                (1536, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (3072, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (12288, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (24576, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 768): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 1536): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 3072): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (6144, 12288): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                # GLM-5.4 draft W8A8 lm_head (vocab=154880, hidden=6144): TP16/TP8/TP4/TP2/TP1 + 64-padded N.
+                (9680, 6144): {
+                    "format": "TN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (9728, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (19360, 6144): {
+                    "format": "TN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (19392, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (38720, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (77440, 6144): {
+                    "format": "NN",
+                    "func": [(0, w8a8_gemm)],
+                },
+                (154880, 6144): {
                     "format": "NN",
                     "func": [(0, w8a8_gemm)],
                 },
@@ -737,9 +894,22 @@ class IluW8A8OnlineLinearMethod(LinearMethodBase):
         rows = weight.shape[0] if self.quantized_rows is None else self.quantized_rows
         if not 0 < rows <= weight.shape[0]:
             raise ValueError("Quantized row count must be within the projection weight")
-        weight_fp32 = weight[:rows].float()
-        scale = weight_fp32.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127
-        quantized = (weight_fp32 / scale).round().clamp(-127, 127).to(torch.int8)
+        # Quantize in row chunks to avoid 3x full-matrix FP32 transient peak
+        # on large vocabulary heads (e.g. [77440, 6144] -> ~5.4 GiB peak).
+        quantized = torch.empty(
+            (rows, weight.shape[1]), dtype=torch.int8, device=weight.device
+        )
+        scale = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+        chunk_rows = 4096
+        for start in range(0, rows, chunk_rows):
+            end = min(start + chunk_rows, rows)
+            w_chunk = weight[start:end].float()
+            s_chunk = w_chunk.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127.0
+            scale[start:end].copy_(s_chunk)
+            quantized[start:end].copy_(
+                (w_chunk / s_chunk).round().clamp(-127, 127).to(torch.int8)
+            )
+            del w_chunk, s_chunk
         if self.quantized_rows is not None:
             layer.register_buffer(
                 "bf16_tail_weight", weight[rows:].contiguous().clone()
@@ -755,7 +925,25 @@ class IluW8A8OnlineLinearMethod(LinearMethodBase):
         """Return the W8A8 output and optional BF16 tail for a 2D input."""
         if flat.ndim != 2:
             raise ValueError("Online W8A8 projection parts require a 2D input")
-        output = self.scheme.apply_weights(layer, flat, bias=None)
+        w8a8_in = flat
+        if (
+            self.quantized_rows is None
+            and flat.is_cuda
+            and flat.is_contiguous()
+            and flat.dtype == torch.bfloat16
+        ):
+            from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                lookup_activation_prequant,
+            )
+
+            prequant = lookup_activation_prequant(flat)
+            if (
+                prequant is not None
+                and prequant[0].dtype == torch.int8
+                and prequant[0].shape == flat.shape
+            ):
+                w8a8_in = (prequant[0], prequant[1], flat.dtype)
+        output = self.scheme.apply_weights(layer, w8a8_in, bias=None)
         tail = None
         if self.quantized_rows is not None:
             if flat.is_cuda and self.scheme.arch in ("ivcore30", "ivcore11"):

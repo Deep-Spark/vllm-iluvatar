@@ -1,24 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Iluvatar ``AutoRegressiveSpeculator`` Option B draft-decode override.
+"""Iluvatar ``AutoRegressiveSpeculator`` draft CUDA graph & DCP fusion overrides.
 
 Corresponds to: vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py ::
-``AutoRegressiveSpeculator.__init__`` / ``capture`` / ``_multi_step_decode``
+``AutoRegressiveSpeculator.__init__`` / ``capture`` / ``propose`` /
+``_multi_step_decode`` / ``init_cudagraph_manager``
 
-The first draft step and subsequent non-fused decode steps capture the model
-forward but sample eagerly after FULL graph replay. Capturing the TP logits
-all_gather during draft graph memory profiling can corrupt later target output.
-The first step saves the selected LM-head inputs, recurrent state and positions.
-Subsequent steps reuse the same LM-head input buffer. Both paths sample only
-the live requests, even when the captured batch includes padding.
-
-Option B still alternates a captured graph replay with an eager all_gather
-tail on the same ixfd communicator. ``make_init_cudagraph_manager`` /
-``make_capture_eager`` add an escape hatch: with
-``speculative_config.enforce_eager`` the draft runs without any CUDA graph, so
-that alternation disappears while the target keeps its decode graph. The
-community ``AutoRegressiveSpeculator`` derives the draft graph mode purely from
-the target's and never reads ``enforce_eager``; ``DFlashSpeculator`` already has
-the equivalent override.
+Provides four coordinated capabilities on Iluvatar GPUs:
+1. Option B graph-safe draft decode when TP>1 uses ixfd all_gather (captures
+   model forward only and runs sampling eagerly in the tail).
+2. Full draft CUDA graph capture when TP=1 or when TP>1 uses graph-safe NCCL
+   all_gather (``VLLM_ILU_NCCL_FULL_DRAFT_GRAPH=1`` +
+   ``IXFORMER_COMM_ALL_GATHER_ALGO=NCCL``), including DCP-aware in-graph
+   attention metadata updates for ``IluFlashMLASparseMetadataBuilder`` and
+   ``IluDeepseekV32IndexerMetadataBuilder`` (enabling
+   ``use_fused_multi_step_decode=True`` under DCP >= 1).
+3. All-step single CUDA graph fusion (Step 0 prefill + in-graph transition +
+   Steps 1..K-1 fused decode in one graph replay) during FULL uniform decode,
+   eliminating inter-step eager kernels and multi-graph launch overhead while
+   retaining the (K-1)-step fused decode graph for non-FULL Step-0 fallbacks.
+4. Automatic greedy local argmax reduction (``use_local_argmax_reduction=True``)
+   whenever the draft model implements ``get_top_tokens`` and draft sampling is
+   pure greedy without draft logits, acceptance estimation, or watermarking.
 
 Baseline : v0.31.0 (db9527a468)
 """
@@ -26,33 +28,94 @@ Baseline : v0.31.0 (db9527a468)
 from __future__ import annotations
 
 import functools
+import os
+import types
 from collections.abc import Callable
 from typing import Any
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    prepare_inputs_to_capture,
+)
+from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+    SpeculatorCudaGraphManager,
+)
 from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     update_draft_inputs,
 )
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
 logger = init_logger(__name__)
 
-# Module-level arch predicate so CPU unit tests can monkeypatch it.
-_is_ivcore30_fn = is_ivcore30
+
+class _FusedAllStepsCompleted(Exception):
+    """Internal control-flow signal: all draft steps ran inside the Step-0 graph."""
 
 
 def _use_tp1_full_draft_graph(speculator: Any) -> bool:
-    """True when TP=1 on ivcore30 can capture the full draft routine without Option B."""
+    """True when draft routine can be captured end-to-end without Option B eager tail.
+
+    Always enabled for TP=1 (no logits all_gather). Also opt-in for TP>1 when
+    ``VLLM_ILU_NCCL_FULL_DRAFT_GRAPH=1`` and ``IXFORMER_COMM_ALL_GATHER_ALGO=NCCL``
+    (pure NCCL all_gather, bypassing ixfd).
+    """
     vllm_config = getattr(speculator, "vllm_config", None)
     parallel_config = getattr(vllm_config, "parallel_config", None)
+    tp = getattr(parallel_config, "tensor_parallel_size", None)
+    if tp == 1 and ilu_envs.VLLM_ILU_TP1_FULL_DRAFT_GRAPH:
+        return True
+    return bool(
+        tp is not None
+        and tp > 1
+        and ilu_envs.VLLM_ILU_NCCL_FULL_DRAFT_GRAPH
+        and os.environ.get("IXFORMER_COMM_ALL_GATHER_ALGO", "").upper() == "NCCL"
+    )
+
+
+def _maybe_enable_local_argmax_reduction(speculator: Any) -> bool:
+    """Enable greedy vocab-parallel local argmax when mathematically exact and safe."""
+    if not ilu_envs.VLLM_ILU_DRAFT_LOCAL_ARGMAX:
+        return False
+    if getattr(speculator, "use_local_argmax_reduction", False):
+        return True
+    if getattr(speculator, "draft_logits", None) is not None:
+        return False
+    spec_cfg = getattr(speculator, "speculative_config", None)
+    if getattr(spec_cfg, "draft_sample_method", "greedy") == "probabilistic":
+        return False
+    if (
+        getattr(speculator, "use_acceptance_estimator", False)
+        or getattr(speculator, "acceptance_estimator", None) is not None
+        or getattr(speculator, "draft_watermarker", None) is not None
+    ):
+        return False
+    model = getattr(speculator, "model", None)
+    if not callable(getattr(model, "get_top_tokens", None)):
+        return False
+    speculator.use_local_argmax_reduction = True
+    logger.info_once(
+        "AutoRegressiveSpeculator: enabled local argmax reduction for greedy "
+        "draft sampling (%s.get_top_tokens)",
+        type(model).__name__,
+    )
+    return True
+
+
+def _is_ilu_dcp_indexer_builder(builder: Any) -> bool:
+    """True for uncompressed CUDA IluDeepseekV32IndexerMetadataBuilder (DCP >= 1)."""
     return (
-        getattr(parallel_config, "tensor_parallel_size", None) == 1
-        and _is_ivcore30_fn()
-        and ilu_envs.VLLM_ILU_TP1_FULL_DRAFT_GRAPH
+        type(builder).__name__ == "IluDeepseekV32IndexerMetadataBuilder"
+        and getattr(builder, "compress_ratio", 0) == 1
+        and getattr(builder, "pcp_world_size", 0) == 1
+        and getattr(builder, "dcp_world_size", 0) >= 1
+        and getattr(getattr(builder, "device", None), "type", None) == "cuda"
+        and hasattr(builder, "cu_seqlens_kv_buffer")
     )
 
 
@@ -82,8 +145,598 @@ def _uses_in_graph_local_argmax(speculator: Any) -> bool:
     )
 
 
+def _is_ilu_dcp_flashmla_sparse_builder(builder: Any) -> bool:
+    """True for uncompressed IluFlashMLASparseMetadataBuilder (DCP >= 1)."""
+    return (
+        type(builder).__name__ == "IluFlashMLASparseMetadataBuilder"
+        and getattr(builder, "compress_ratio", 0) == 1
+        and getattr(builder, "pcp_world_size", 0) == 1
+        and getattr(builder, "dcp_world_size", 0) >= 1
+        and not getattr(builder, "is_deepseek_v4", False)
+    )
+
+
+def _get_attn_group_builder(attn_group: Any) -> Any:
+    """Return the primary AttentionMetadataBuilder of an AttentionGroup."""
+    get_builder = getattr(attn_group, "get_metadata_builder", None)
+    if callable(get_builder):
+        try:
+            return get_builder()
+        except Exception:
+            return None
+    builders = getattr(attn_group, "metadata_builders", None)
+    if builders:
+        return builders[0]
+    return getattr(attn_group, "metadata_builder", None)
+
+
+def _supports_ilu_dcp_draft_decode_update(attn_group: Any) -> bool:
+    """True if an AttentionGroup supports in-graph draft decode metadata updates."""
+    if getattr(attn_group, "supports_draft_decode_metadata_update", False):
+        return True
+    builder = _get_attn_group_builder(attn_group)
+    if builder is None:
+        return False
+    return _is_ilu_dcp_flashmla_sparse_builder(builder) or _is_ilu_dcp_indexer_builder(
+        builder
+    )
+
+
+def _can_enable_dcp_fused_multi_step_decode(speculator: Any) -> bool:
+    """True when all draft attn groups support in-graph updates (including DCP)."""
+    if getattr(speculator, "num_speculative_steps", 1) <= 1:
+        return False
+    attn_groups_nested = getattr(speculator, "attn_groups", None)
+    if not attn_groups_nested:
+        return False
+    groups = [g for groups in attn_groups_nested for g in groups]
+    if not groups:
+        return False
+    return all(_supports_ilu_dcp_draft_decode_update(g) for g in groups)
+
+
+def _use_fused_all_steps_draft_graph(speculator: Any) -> bool:
+    """True when Step 0 + Steps 1..K-1 can be captured into ONE single CUDA graph."""
+    if not ilu_envs.VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH:
+        return False
+    if not _use_tp1_full_draft_graph(speculator):
+        return False
+    if not getattr(speculator, "use_fused_multi_step_decode", False):
+        return False
+    if getattr(speculator, "num_speculative_steps", 1) <= 1:
+        return False
+    if getattr(speculator, "pcp_manager", None) is not None:
+        return False
+    if getattr(speculator, "dp_size", 1) != 1:
+        return False
+    prefill_mgr = getattr(speculator, "prefill_cudagraph_manager", None)
+    decode_mgr = getattr(speculator, "decode_cudagraph_manager", None)
+    if (
+        prefill_mgr is None
+        or decode_mgr is None
+        or prefill_mgr.cudagraph_mode == CUDAGraphMode.NONE
+    ):
+        return False
+    if not getattr(speculator, "attn_groups", None) or not getattr(
+        speculator, "target_attn_groups", None
+    ):
+        return False
+    return hasattr(speculator, "block_tables") and hasattr(speculator, "input_buffers")
+
+
+@triton.jit
+def _dcp_local_len_triton(
+    length,
+    DCP_WS: tl.constexpr,
+    dcp_rank,
+    CP_INTERLEAVE: tl.constexpr,
+):
+    if DCP_WS <= 1:
+        return tl.maximum(length, 0)
+    if CP_INTERLEAVE == 1:
+        return tl.where(length > 0, (length + (DCP_WS - 1 - dcp_rank)) // DCP_WS, 0)
+    group = DCP_WS * CP_INTERLEAVE
+    full = (length // group) * CP_INTERLEAVE
+    rem = (length % group) - dcp_rank * CP_INTERLEAVE
+    rem = tl.maximum(tl.minimum(rem, CP_INTERLEAVE), 0)
+    return tl.where(length > 0, full + rem, 0)
+
+
+@triton.jit(do_not_specialize=["B", "dcp_rank"])
+def _update_dcp_indexer_decode_metadata_kernel(
+    Q,
+    S,
+    dcp_local_ptr,
+    CQ,
+    CK,
+    PerReq,
+    Comp,
+    Legacy,
+    KS,
+    KE,
+    Valid,
+    B,
+    dcp_rank,
+    DCP_WS: tl.constexpr,
+    CP_INTERLEAVE: tl.constexpr,
+    FLAT: tl.constexpr,
+    HAS_DCP_LOCAL: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    """Single-CTA in-place update of indexer decode metadata for DCP >= 1.
+
+    Designed for uniform 1-token-per-request draft decode (``P == B``) where
+    padded CUDA-graph rows have ``q_len == 0``. Clamps padded ``seq_lens`` back
+    to 0 so ``_update_draft_inputs_kernel`` incrementing padded rows inside a
+    captured graph cannot leak non-zero KV spans into ``cu_seqlens_kv``.
+    """
+    reqs = tl.arange(0, BLOCK_B)
+    mask_b = reqs < B
+    base = tl.load(Q)
+    starts = tl.load(Q + reqs, mask_b, base) - base
+    ends = tl.load(Q + reqs + 1, mask_b, base) - base
+    q_lens = ends - starts
+    live = mask_b & (q_lens > 0)
+
+    raw_seq = tl.load(S + reqs, mask_b, 0)
+    seq = tl.where(live, tl.maximum(raw_seq, 0), 0)
+    tl.store(S + reqs, seq, mask_b)
+
+    local_seq = _dcp_local_len_triton(seq, DCP_WS, dcp_rank, CP_INTERLEAVE)
+
+    tl.store(CQ, 0)
+    tl.store(CQ + reqs + 1, ends, mask_b)
+    tl.store(PerReq + reqs, q_lens, mask_b)
+    tl.store(Comp + reqs, local_seq, mask_b)
+    if HAS_DCP_LOCAL:
+        tl.store(dcp_local_ptr + reqs, local_seq, mask_b)
+    if not FLAT:
+        tl.store(Legacy + reqs, q_lens, mask_b)
+    else:
+        tl.store(Legacy + reqs, 1, mask_b)
+
+    kv_ends = tl.cumsum(tl.where(mask_b, local_seq, 0), axis=0)
+    kv_starts = kv_ends - local_seq
+    tl.store(CK, 0)
+    tl.store(CK + reqs + 1, kv_ends, mask_b)
+
+    tl.store(KS + reqs, tl.where(live, kv_starts, 0), mask_b)
+    tl.store(KE + reqs, tl.where(live, kv_ends, 0), mask_b)
+    tl.store(Valid + reqs, tl.where(live, local_seq, 0), mask_b)
+
+
+def update_dcp_indexer_decode_metadata(
+    builder: Any,
+    metadata: Any,
+    dcp_local_seq_lens: torch.Tensor | None = None,
+) -> None:
+    """In-place graph-safe update of ``IluDeepseekV32IndexerMetadata.decode``."""
+    dec = getattr(metadata, "decode", None)
+    num_decodes = int(getattr(metadata, "num_decodes", 0))
+    if dec is None or num_decodes <= 0:
+        return
+    assert dec.per_req_decode_lens is not None
+    assert dec.valid_lens.numel() == num_decodes, (
+        f"DCP draft decode updater expects 1 token per request "
+        f"(valid_lens={dec.valid_lens.numel()} vs num_decodes={num_decodes})"
+    )
+    block_b = triton.next_power_of_2(max(num_decodes, 1))
+    has_dcp_local = dcp_local_seq_lens is not None
+    dcp_local_arg = dcp_local_seq_lens if has_dcp_local else dec.seq_lens
+    _update_dcp_indexer_decode_metadata_kernel[(1,)](
+        metadata.query_start_loc[: num_decodes + 1],
+        metadata.seq_lens[:num_decodes],
+        dcp_local_arg,
+        dec.cu_seqlens_q,
+        dec.cu_seqlens_kv,
+        dec.per_req_decode_lens,
+        dec.seq_lens,
+        dec.decode_lens,
+        dec.cu_seqlen_ks,
+        dec.cu_seqlen_ke,
+        dec.valid_lens,
+        num_decodes,
+        int(getattr(builder, "dcp_rank", 0)),
+        DCP_WS=int(getattr(builder, "dcp_world_size", 1)),
+        CP_INTERLEAVE=int(getattr(builder, "cp_kv_cache_interleave_size", 1)),
+        FLAT=(dec.decode_lens.numel() != num_decodes),
+        HAS_DCP_LOCAL=has_dcp_local,
+        BLOCK_B=block_b,
+        num_warps=4,
+    )
+
+
+def _update_draft_decode_metadata_all(
+    speculator: Any,
+    attn_metadata: dict[str, Any] | None,
+) -> None:
+    """Update all draft attention groups' decode metadata in-place (DCP-aware)."""
+    if attn_metadata is None:
+        return
+    attn_groups = [g for groups in speculator.attn_groups for g in groups]
+    dcp_local_buf = (
+        speculator.input_buffers.dcp_local_seq_lens
+        if getattr(speculator, "dcp_size", 1) > 1
+        else None
+    )
+    dcp_local_updated = False
+    for attn_group in attn_groups:
+        builder = _get_attn_group_builder(attn_group)
+        if _is_ilu_dcp_indexer_builder(builder):
+            md = None
+            for layer_name in attn_group.layer_names:
+                md = attn_metadata.get(layer_name)
+                if md is not None:
+                    break
+            if md is not None:
+                update_dcp_indexer_decode_metadata(
+                    builder,
+                    md,
+                    dcp_local_seq_lens=None if dcp_local_updated else dcp_local_buf,
+                )
+                if dcp_local_buf is not None:
+                    dcp_local_updated = True
+        elif _is_ilu_dcp_flashmla_sparse_builder(builder):
+            # IluFlashMLASparseMetadata aliases input_buffers.seq_lens and
+            # block_tables.slot_mappings directly; no additional update needed.
+            continue
+        else:
+            attn_group.update_draft_decode_metadata(attn_metadata)
+
+
+@triton.jit(do_not_specialize=["num_reqs_padded", "max_model_len"])
+def _prepare_fused_step0_to_decode_kernel(
+    idx_mapping_ptr,
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    num_rejected_ptr,
+    input_ids_ptr,
+    positions_ptr,
+    sample_src_positions_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    req_id_ptr_0,
+    req_id_ptr_1,
+    num_reqs_padded,
+    max_model_len,
+    HAS_REQ_ID_0: tl.constexpr,
+    HAS_REQ_ID_1: tl.constexpr,
+    ADVANCE_DRAFT_POSITIONS: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+):
+    """In-graph transition from Step-0 draft prefill to Step-1 draft decode.
+
+    Infers live request count directly from ``idx_mapping[:R] >= 0`` without
+    CPU-GPU synchronization, populates Step-1 ``input_ids`` / ``positions`` /
+    ``sample_src_positions`` / ``seq_lens`` / ``query_start_loc``, and updates
+    draft ``req_id_per_token`` buffers so padded rows remain harmless no-ops.
+    """
+    idx = tl.arange(0, BLOCK_Q)
+    mask_r = idx < num_reqs_padded
+    mask_q = idx <= num_reqs_padded
+
+    req_slot = tl.load(idx_mapping_ptr + idx, mask_r, -1)
+    is_live = mask_r & (req_slot >= 0)
+    live_count = tl.sum(is_live.to(tl.int32), axis=0)
+
+    # query_start_loc[:R+1] = [0, 1, ..., live_count, live_count, ..., live_count]
+    tl.store(query_start_loc_ptr + idx, tl.minimum(idx, live_count), mask_q)
+
+    # Draft token 0 -> Step-1 input_id.
+    draft_tok = tl.load(draft_tokens_ptr + idx * draft_tokens_stride, mask_r, 0)
+    tl.store(input_ids_ptr + idx, draft_tok, mask_r)
+
+    # Advance sampling position key.
+    sample_pos = tl.load(sample_src_positions_ptr + idx, mask_r, 0)
+    tl.store(sample_src_positions_ptr + idx, sample_pos + 1, mask_r)
+
+    # Compute Step-1 seq_lens and positions.
+    # prepare_prefill_inputs already wrote target_seq_lens into seq_lens_ptr
+    # and Step 0 (_prefill) does not modify self.input_buffers.seq_lens.
+    target_sl = tl.load(seq_lens_ptr + idx, mask_r, 0)
+    num_rej = tl.load(num_rejected_ptr + idx, mask_r, 0)
+    sl = tl.maximum(target_sl - num_rej, 0)
+
+    if ADVANCE_DRAFT_POSITIONS:
+        pos = tl.load(positions_ptr + idx, mask_r, 0)
+        pos = tl.minimum(pos + 1, max_model_len - 1)
+        tl.store(positions_ptr + idx, tl.where(is_live, pos, 0), mask_r)
+        sl = tl.minimum(sl + 1, max_model_len)
+    tl.store(seq_lens_ptr + idx, tl.where(is_live, sl, 0), mask_r)
+
+    req_id_val = tl.where(is_live, idx, 0).to(tl.int32)
+    if HAS_REQ_ID_0:
+        tl.store(req_id_ptr_0 + idx, req_id_val, mask_r)
+    if HAS_REQ_ID_1:
+        tl.store(req_id_ptr_1 + idx, req_id_val, mask_r)
+
+
+@triton.jit(do_not_specialize=["num_reqs_padded"])
+def _fill_req_id_from_idx_mapping_kernel(
+    idx_mapping_ptr,
+    req_id_ptr,
+    num_reqs_padded,
+    BLOCK_R: tl.constexpr,
+):
+    idx = tl.arange(0, BLOCK_R)
+    mask_r = idx < num_reqs_padded
+    is_live = mask_r & (tl.load(idx_mapping_ptr + idx, mask_r, -1) >= 0)
+    tl.store(req_id_ptr + idx, tl.where(is_live, idx, 0).to(tl.int32), mask_r)
+
+
+def _collect_decode_req_id_buffers(
+    decode_attn_metadata: dict[str, Any] | None, num_reqs_padded: int
+) -> list[torch.Tensor]:
+    """Collect unique persistent ``req_id_per_token`` / ``token_to_req_indices`` views."""
+    if decode_attn_metadata is None:
+        return []
+    seen_ptrs: set[int] = set()
+    buffers: list[torch.Tensor] = []
+    for md in decode_attn_metadata.values():
+        if md is None:
+            continue
+        for attr in ("req_id_per_token", "token_to_req_indices"):
+            t = getattr(md, attr, None)
+            if (
+                isinstance(t, torch.Tensor)
+                and t.is_cuda
+                and t.dtype == torch.int32
+                and t.numel() >= num_reqs_padded
+            ):
+                ptr = t.data_ptr()
+                if ptr not in seen_ptrs:
+                    seen_ptrs.add(ptr)
+                    buffers.append(t)
+    return buffers
+
+
+def prepare_fused_step0_to_decode(
+    idx_mapping: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_rejected: torch.Tensor,
+    input_buffers: Any,
+    sample_src_positions: torch.Tensor,
+    num_reqs_padded: int,
+    max_model_len: int,
+    *,
+    advance_draft_positions: bool = True,
+    req_id_buffers: list[torch.Tensor] | None = None,
+) -> None:
+    """Launch the 1-CTA in-graph transition kernel from Step 0 to Step 1."""
+    req_bufs = req_id_buffers or []
+    has_0 = len(req_bufs) >= 1
+    has_1 = len(req_bufs) >= 2
+    dummy_buf = input_buffers.query_start_loc
+    block_q = triton.next_power_of_2(max(num_reqs_padded + 1, 2))
+    _prepare_fused_step0_to_decode_kernel[(1,)](
+        idx_mapping,
+        draft_tokens,
+        draft_tokens.stride(0),
+        num_rejected,
+        input_buffers.input_ids,
+        input_buffers.positions,
+        sample_src_positions,
+        input_buffers.query_start_loc,
+        input_buffers.seq_lens,
+        req_bufs[0] if has_0 else dummy_buf,
+        req_bufs[1] if has_1 else dummy_buf,
+        num_reqs_padded,
+        max_model_len,
+        HAS_REQ_ID_0=has_0,
+        HAS_REQ_ID_1=has_1,
+        ADVANCE_DRAFT_POSITIONS=advance_draft_positions,
+        BLOCK_Q=block_q,
+        num_warps=4,
+    )
+    for extra_buf in req_bufs[2:]:
+        _fill_req_id_from_idx_mapping_kernel[(1,)](
+            idx_mapping,
+            extra_buf,
+            num_reqs_padded,
+            BLOCK_R=block_q,
+            num_warps=4,
+        )
+
+
+def _ilu_generate_fused_drafts(
+    self: Any,
+    num_reqs: int,
+    num_tokens_padded: int,
+    attn_metadata: dict[str, Any] | None,
+    slot_mappings: dict[str, torch.Tensor] | None,
+    num_tokens_across_dp: torch.Tensor | None,
+    cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+) -> None:
+    """DCP-aware ``_generate_fused_drafts`` updating attention metadata in-graph."""
+    idx_mapping = self.idx_mapping[:num_reqs]
+    positions = self.input_buffers.positions[:num_reqs]
+    query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+
+    for step in range(1, self.num_speculative_steps):
+        self.current_draft_step.fill_(step)
+        self._generate_draft(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        if (
+            step < self.num_speculative_steps - 1
+            and attn_metadata is not None
+            and self.advance_draft_positions
+        ):
+            self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                num_tokens_padded,
+            )
+            _update_draft_decode_metadata_all(self, attn_metadata)
+
+
+def _prefill_and_fused_decode(
+    self: Any,
+    num_reqs: int,
+    num_tokens: int,
+    prefill_attn_metadata: dict[str, Any] | None,
+    prefill_slot_mappings: dict[str, torch.Tensor] | None,
+    prefill_num_tokens_across_dp: torch.Tensor | None,
+    decode_attn_metadata: dict[str, Any] | None,
+    decode_slot_mappings: dict[str, torch.Tensor] | None,
+    decode_num_tokens_across_dp: torch.Tensor | None,
+    cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.FULL,
+) -> None:
+    """All-step single-graph draft routine: Step 0 + transition + Steps 1..K-1."""
+    req_id_buffers = _collect_decode_req_id_buffers(decode_attn_metadata, num_reqs)
+
+    self.on_prefill_begin(num_reqs)
+    self._prefill(
+        num_reqs,
+        num_tokens,
+        prefill_attn_metadata,
+        prefill_slot_mappings,
+        num_tokens_across_dp=prefill_num_tokens_across_dp,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
+    )
+    self.on_prefill_end(num_reqs)
+
+    self.on_multi_step_decode_begin(num_reqs)
+    try:
+        prepare_fused_step0_to_decode(
+            self.idx_mapping,
+            self.draft_tokens,
+            self._cg_num_rejected,
+            self.input_buffers,
+            self.sample_src_positions,
+            num_reqs,
+            self.max_model_len,
+            advance_draft_positions=self.advance_draft_positions,
+            req_id_buffers=req_id_buffers,
+        )
+        if decode_attn_metadata is not None:
+            self.block_tables.compute_slot_mappings(
+                self.idx_mapping[:num_reqs],
+                self.input_buffers.query_start_loc[: num_reqs + 1],
+                self.input_buffers.positions[:num_reqs],
+                num_reqs,
+            )
+            _update_draft_decode_metadata_all(self, decode_attn_metadata)
+        self._generate_fused_drafts(
+            num_reqs,
+            num_reqs,
+            decode_attn_metadata,
+            decode_slot_mappings,
+            decode_num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+    finally:
+        self.on_multi_step_decode_end(num_reqs)
+
+
+def _capture_prefill_with_fused_all_steps(speculator: Any) -> None:
+    """Capture FULL prefill descriptors as all-step single graphs, others as Step 0."""
+    mgr = speculator.prefill_cudagraph_manager
+    assert mgr is not None
+    if mgr.use_breakable_cg:
+        mgr.init_breakable_cg_runner(speculator.model)
+
+    def create_forward_fn(
+        desc: BatchExecutionDescriptor,
+        warmup: bool,
+    ) -> Callable[[CUDAGraphMode], None]:
+        num_tokens = desc.num_tokens
+        num_reqs = desc.num_reqs or min(num_tokens, mgr.max_num_reqs)
+        prefill_num_tokens_across_dp = (
+            torch.full((mgr.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
+            if mgr.dp_size > 1
+            else None
+        )
+        if desc.cg_mode == CUDAGraphMode.FULL:
+            # Build draft-decode metadata FIRST (populates self.input_buffers &
+            # draft attn_groups persistent buffers), then target Step-0 metadata
+            # SECOND (populates target_input_buffers & shared slot_mappings).
+            decode_attn_metadata, decode_slot_mappings = prepare_inputs_to_capture(
+                num_reqs,
+                num_reqs,
+                speculator.model_state,
+                speculator.input_buffers,
+                speculator.block_tables,
+                speculator.attn_groups,
+                speculator.kv_cache_config,
+                full_cudagraph=True,
+                max_query_len=1,
+            )
+            prefill_attn_metadata, prefill_slot_mappings = prepare_inputs_to_capture(
+                num_reqs,
+                num_tokens,
+                speculator.model_state,
+                speculator.target_input_buffers,
+                speculator.block_tables,
+                speculator.target_attn_groups,
+                speculator.kv_cache_config,
+                full_cudagraph=True,
+                max_query_len=desc.max_query_len or desc.uniform_token_count,
+            )
+            decode_num_tokens_across_dp = (
+                torch.full((mgr.dp_size,), num_reqs, dtype=torch.int32, device="cpu")
+                if mgr.dp_size > 1
+                else None
+            )
+            # Reset mutable draft state before each warmup / capture pass so
+            # warmup mutations never bleed into the captured graph.
+            speculator.input_buffers.positions[:num_tokens].zero_()
+            speculator.input_buffers.input_ids[:num_tokens].zero_()
+            speculator.current_draft_step.zero_()
+            speculator._cg_num_rejected.zero_()
+            speculator.last_token_indices.zero_()
+            speculator.idx_mapping.zero_()
+            return lambda cg_mode: _prefill_and_fused_decode(
+                speculator,
+                num_reqs,
+                num_tokens,
+                prefill_attn_metadata,
+                prefill_slot_mappings,
+                prefill_num_tokens_across_dp,
+                decode_attn_metadata,
+                decode_slot_mappings,
+                decode_num_tokens_across_dp,
+                cg_mode,
+            )
+
+        prefill_attn_metadata, prefill_slot_mappings = prepare_inputs_to_capture(
+            num_reqs,
+            num_tokens,
+            speculator.model_state,
+            speculator.target_input_buffers,
+            speculator.block_tables,
+            speculator.target_attn_groups,
+            speculator.kv_cache_config,
+            full_cudagraph=False,
+            max_query_len=desc.max_query_len or desc.uniform_token_count,
+        )
+        return lambda cg_mode: speculator._prefill(
+            num_reqs,
+            num_tokens,
+            prefill_attn_metadata,
+            prefill_slot_mappings,
+            prefill_num_tokens_across_dp,
+            cg_mode,
+        )
+
+    # Delegate directly to CudaGraphManager.capture (parent of SpeculatorCudaGraphManager).
+    desc_msg = (
+        f"Capturing {speculator.num_speculative_steps}-step fused draft CUDA graphs"
+    )
+    if isinstance(mgr, SpeculatorCudaGraphManager):
+        super(SpeculatorCudaGraphManager, mgr).capture(create_forward_fn, desc_msg)
+    else:
+        super(type(mgr), mgr).capture(create_forward_fn, desc_msg)
+
+
 def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
-    """Wrap ``__init__`` to allocate the two persistent graph-output buffers."""
+    """Wrap ``__init__`` to allocate persistent graph buffers."""
 
     @functools.wraps(orig_init)
     def __init__(self, vllm_config, device):  # type: ignore[no-redef]
@@ -102,23 +755,82 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
         self._cg_out_hidden = torch.zeros(
             self.max_num_reqs, self.hidden_size, dtype=self.dtype, device=device
         )
+        self._cg_num_rejected = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._fused_all_steps_active = False
 
     return __init__
 
 
 def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
-    """Stage first and later step outputs during capture; keep eager callbacks intact."""
+    """Enable DCP fused multi-step / all-step single-graph capture, or Option B."""
 
     @functools.wraps(orig_capture)
     def capture(self):  # type: ignore[no-redef]
-        # Under TP=1, compute_logits performs no ixfd TP all_gather, so the full
-        # _generate_draft / _generate_fused_drafts routine (including sample_draft
-        # + update_draft_inputs) is 100% CUDA-graph-safe with zero eager tail.
-        fused_multi_step = getattr(self, "use_fused_multi_step_decode", False)
+        _maybe_enable_local_argmax_reduction(self)
+
+        # Under TP=1 or graph-safe NCCL all_gather, the full draft loop
+        # (including sample_draft + update_draft_inputs) is 100% graph-safe.
         if _use_tp1_full_draft_graph(self):
+            dcp_supported = _can_enable_dcp_fused_multi_step_decode(self)
+            if (
+                not getattr(self, "use_fused_multi_step_decode", False)
+                and dcp_supported
+            ):
+                self.use_fused_multi_step_decode = True
+                logger.info_once(
+                    "AutoRegressiveSpeculator: enabled DCP-aware fused "
+                    "multi-step draft decode (%d steps)",
+                    self.num_speculative_steps,
+                )
+            if getattr(self, "use_fused_multi_step_decode", False) and dcp_supported:
+                self._generate_fused_drafts = types.MethodType(
+                    _ilu_generate_fused_drafts, self
+                )
+
+            if _use_fused_all_steps_draft_graph(self):
+                self._fused_all_steps_active = True
+                logger.info_once(
+                    "AutoRegressiveSpeculator: %d-step fused single-graph draft "
+                    "CUDA graph active (fused_multi_step=True, local_argmax=%s)",
+                    self.num_speculative_steps,
+                    getattr(self, "use_local_argmax_reduction", False),
+                )
+                self.last_token_indices.zero_()
+                self.idx_mapping.zero_()
+                self.current_draft_step.zero_()
+                self._cg_num_rejected.zero_()
+
+                # 1. Capture ALL steps (Step 0 + transition + Steps 1..K-1) for FULL
+                #    prefill descriptors; non-FULL descriptors remain Step-0 only.
+                _capture_prefill_with_fused_all_steps(self)
+
+                # 2. Also capture the Tier-1 (Steps 1..K-1) fused decode graph so
+                #    mixed prefill/decode batches (eager Step 0) still run Steps 1..K-1
+                #    in a single fused graph.
+                self.on_multi_step_decode_begin(self.max_num_reqs)
+                try:
+                    assert self.decode_cudagraph_manager is not None
+                    self.decode_cudagraph_manager.capture(
+                        self._generate_fused_drafts,
+                        self.model_state,
+                        self.input_buffers,
+                        self.block_tables,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        progress_bar_desc="Capturing fused decode CUDA graphs",
+                    )
+                finally:
+                    self.on_multi_step_decode_end(self.max_num_reqs)
+                return
+
+            self._fused_all_steps_active = False
             logger.info_once(
-                "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active (fused_multi_step=%s)",
-                fused_multi_step,
+                "AutoRegressiveSpeculator: TP=1 full draft CUDA graph active "
+                "(fused_multi_step=%s, local_argmax=%s)",
+                getattr(self, "use_fused_multi_step_decode", False),
+                getattr(self, "use_local_argmax_reduction", False),
             )
             return orig_capture(self)
         if _uses_in_graph_local_argmax(self):
@@ -127,7 +839,8 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
         # per-step decode graph replay (_multi_step_decode). Fused multi-step
         # decode would loop _generate_draft_graph_part inside one graph without
         # sampling or updating draft_tokens[:, 1:]. Disable it for TP>1 Option B.
-        if fused_multi_step:
+        self._fused_all_steps_active = False
+        if getattr(self, "use_fused_multi_step_decode", False):
             logger.info_once(
                 "AutoRegressiveSpeculator: disabling fused multi-step draft decode under TP>1 Option B"
             )
@@ -183,13 +896,57 @@ def _prefill_graph_part(
     self.sample_src_positions[:num_reqs].copy_(positions + 1)
 
 
+def _extract_propose_runtime_args(args: tuple[Any, ...], kwargs: dict[str, Any]):
+    """Extract (num_rejected, dummy_run, skip_attn_for_dummy_run) from propose call."""
+    # Positional layout after (self, input_batch):
+    # 0: attn_metadata, 1: slot_mappings, 2: last_hidden_states,
+    # 3: aux_hidden_states, 4: num_sampled, 5: num_rejected, ...
+    # 11: dummy_run, 12: skip_attn_for_dummy_run
+    num_rejected = kwargs.get("num_rejected", args[5] if len(args) > 5 else None)
+    dummy_run = kwargs.get("dummy_run", args[11] if len(args) > 11 else False)
+    skip_attn = kwargs.get(
+        "skip_attn_for_dummy_run", args[12] if len(args) > 12 else False
+    )
+    return num_rejected, bool(dummy_run), bool(skip_attn)
+
+
 def make_propose(orig_propose):
-    """Sample the first token after FULL replay, using the live request count."""
+    """Route FULL uniform decode to the all-step fused graph, or Option B tail."""
 
     @functools.wraps(orig_propose)
     def propose(self, input_batch, *args, **kwargs):
+        _maybe_enable_local_argmax_reduction(self)
+
         if _use_tp1_full_draft_graph(self):
+            mgr = getattr(self, "prefill_cudagraph_manager", None)
+            num_rejected, dummy_run, skip_attn = _extract_propose_runtime_args(
+                args, kwargs
+            )
+            if (
+                getattr(self, "_fused_all_steps_active", False)
+                and mgr is not None
+                and mgr.cudagraph_mode != CUDAGraphMode.NONE
+                and getattr(self, "pcp_manager", None) is None
+                and num_rejected is not None
+                and not (dummy_run and skip_attn)
+            ):
+                orig_replay = mgr.run_fullgraph
+
+                def replay_all_steps(desc):
+                    n = input_batch.num_reqs
+                    self._cg_num_rejected[:n].copy_(num_rejected)
+                    orig_replay(desc)
+                    raise _FusedAllStepsCompleted()
+
+                mgr.run_fullgraph = replay_all_steps
+                try:
+                    return orig_propose(self, input_batch, *args, **kwargs)
+                except _FusedAllStepsCompleted:
+                    return self.draft_tokens[: input_batch.num_reqs]
+                finally:
+                    mgr.run_fullgraph = orig_replay
             return orig_propose(self, input_batch, *args, **kwargs)
+
         mgr = self.prefill_cudagraph_manager
         if (
             mgr is None
@@ -294,7 +1051,7 @@ def _generate_draft_graph_part(
     """Graph-captured part of ``_generate_draft``: ``_prepare_eplb_forward`` +
     ``_run_model`` only (collectives here are in-place all_reduce, graph-safe)
     and a copy of the two hidden-state outputs into persistent buffers. The TP
-    all_gather (in ``compute_logits``) is deliberately excluded — it is not
+    all_gather (in ``compute_logits``) is deliberately excluded 鈥?it is not
     graph-safe on ixfd and runs eager in ``_generate_draft_tail``.
     """
     self._prepare_eplb_forward(num_reqs)

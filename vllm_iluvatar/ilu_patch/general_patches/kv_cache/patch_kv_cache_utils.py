@@ -159,6 +159,14 @@ def _apply() -> None:
             "_project_kv_cache_groups_to_worker",
             wrap_project(project_fn),
         )
+    groups_fn = getattr(community, "get_kv_cache_groups", None)
+    wrap_groups = getattr(impl, "make_get_kv_cache_groups", None)
+    if groups_fn is not None and wrap_groups is not None:
+        p.rebind_module_func(
+            community,
+            "get_kv_cache_groups",
+            wrap_groups(groups_fn),
+        )
     if quantized_cache:
         p.rebind_module_func(
             community, "_pool_bytes_per_block", impl._ilu_pool_bytes_per_block

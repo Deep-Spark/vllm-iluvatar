@@ -333,6 +333,47 @@ def _make_iluvatar_platform():
             """
             from math import lcm
 
+            from vllm_iluvatar.config.ilu_kv import (
+                get_int8_kv_descriptor,
+                get_int8_kv_plan,
+                refresh_target_kv_cache_context,
+            )
+
+            cache_config = getattr(vllm_config, "cache_config", None)
+            int8_plan = get_int8_kv_plan(vllm_config)
+            if int8_plan is not None:
+                super().update_block_size_for_backend(vllm_config)
+                descriptor = get_int8_kv_descriptor(int8_plan.architecture)
+                if (
+                    cache_config is not None
+                    and descriptor is not None
+                    and descriptor.hybrid_aligner is not None
+                ):
+                    indexer_align = cls._get_indexer_block_alignment(vllm_config) or 1
+                    match_unit = getattr(cache_config, "prefix_match_unit", None) or 1
+                    align_unit = lcm(indexer_align, match_unit)
+                    if align_unit > 1 and cache_config.block_size % align_unit != 0:
+                        prev_block_size = cache_config.block_size
+                        step = align_unit
+                        if cache_config.mamba_cache_mode == "all":
+                            mamba_chunk = (
+                                cache_config.mamba_block_size
+                                if cache_config.user_specified_mamba_block_size
+                                else vllm_config.model_config.get_mamba_chunk_size()
+                            )
+                            if mamba_chunk:
+                                step = lcm(step, mamba_chunk)
+                        aligned = step * ((prev_block_size + step - 1) // step)
+                        if cache_config.mamba_block_size == prev_block_size:
+                            cache_config.mamba_block_size = aligned
+                        if getattr(cache_config, "mamba_page_size_padded", None) is not None:
+                            cache_config.mamba_page_size_padded = (
+                                cache_config.mamba_page_size_padded // prev_block_size
+                            ) * aligned
+                        cache_config.block_size = aligned
+                refresh_target_kv_cache_context(vllm_config)
+                return
+
             from vllm.utils.math_utils import cdiv
 
             from vllm_iluvatar.models.glm5next.attention import (
@@ -340,7 +381,6 @@ def _make_iluvatar_platform():
                 is_glm5next_config,
             )
 
-            cache_config = getattr(vllm_config, "cache_config", None)
             if cache_config is None or not is_glm5next_config(vllm_config):
                 super().update_block_size_for_backend(vllm_config)
                 return
@@ -377,6 +417,25 @@ def _make_iluvatar_platform():
                         cache_config.mamba_page_size_padded // prev_block_size
                     ) * aligned
                 cache_config.block_size = aligned
+
+        @classmethod
+        def _align_hybrid_block_size(cls, vllm_config, backend_cls) -> None:
+            from vllm_iluvatar.config.ilu_kv import (
+                get_int8_kv_descriptor,
+                get_int8_kv_plan,
+            )
+
+            plan = get_int8_kv_plan(vllm_config)
+            if plan is not None:
+                descriptor = get_int8_kv_descriptor(plan.architecture)
+                if descriptor is not None and descriptor.hybrid_aligner is not None:
+                    descriptor.hybrid_aligner(
+                        vllm_config,
+                        plan,
+                        cls._get_indexer_block_alignment(vllm_config),
+                    )
+                    return
+            super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         @classmethod
         def check_and_update_config(cls, vllm_config) -> None:
@@ -666,6 +725,13 @@ def _make_iluvatar_platform():
                                 compilation_config.compile_sizes = [
                                     s for s in compile_sizes if s not in dropped
                                 ]
+            from vllm_iluvatar.config.ilu_kv import (
+                apply_draft_kv_cache_policy,
+                resolve_int8_kv_plan,
+            )
+
+            int8_kv_plan = resolve_int8_kv_plan(vllm_config)
+            apply_draft_kv_cache_policy(vllm_config, int8_kv_plan)
             is_glm5next = False
             if model_config is not None and cache_config is not None:
                 try:
@@ -682,6 +748,7 @@ def _make_iluvatar_platform():
                 if is_glm5next and cache_config.cache_dtype not in (
                     "auto",
                     "bfloat16",
+                    "int8",
                 ):
                     if cache_config.cache_dtype in ("fp8", "fp8_e4m3"):
                         cache_config._ilu_glm5next_fp8_kv = True
@@ -696,7 +763,7 @@ def _make_iluvatar_platform():
                     cache_config.cache_dtype = "auto"
 
             super().check_and_update_config(vllm_config)
-            if is_glm5next and cache_config is not None:
+            if is_glm5next and cache_config is not None and int8_kv_plan is None:
                 from math import lcm
 
                 from vllm_iluvatar.ilu_util.arch import is_ivcore30

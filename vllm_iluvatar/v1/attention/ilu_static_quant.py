@@ -314,9 +314,22 @@ def load_static_v_scales(
             f"scale file, got VLLM_ILU_FLASH_ATTN_V_SCALE_PATH={scale_path!r}"
         )
     raw = torch.load(scale_path, map_location="cpu")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"Invalid KVINT8 V scale file: {scale_path}")
     tp_rank = get_tp_group().rank_in_group
     tp_world = get_tp_group().world_size
-    raw_num_kv_heads = raw[next(iter(raw))].shape[0]
+    first_tensor = raw[next(iter(raw))]
+    if first_tensor.ndim != 2:
+        raise ValueError(
+            f"KVINT8 v_scale tensor must be 2D [num_kv_heads, head_size], "
+            f"got shape {tuple(first_tensor.shape)}"
+        )
+    raw_num_kv_heads = first_tensor.shape[0]
+    if raw_num_kv_heads < num_kv_heads or raw_num_kv_heads % num_kv_heads != 0:
+        raise ValueError(
+            f"KVINT8 v_scale TP mismatch: file has {raw_num_kv_heads} KV heads, "
+            f"which is not divisible by local num_kv_heads={num_kv_heads}"
+        )
     tp_slices = raw_num_kv_heads // num_kv_heads
 
     logger.info(
@@ -325,7 +338,7 @@ def load_static_v_scales(
         "tp_rank=%d/%d, tp_slices=%d",
         scale_path,
         len(raw),
-        list(raw[next(iter(raw))].shape),
+        list(first_tensor.shape),
         raw_num_kv_heads,
         num_kv_heads,
         head_size,
@@ -336,6 +349,11 @@ def load_static_v_scales(
 
     scales: dict[str, torch.Tensor] = {}
     for key, full in raw.items():
+        if full.ndim != 2 or full.shape != (raw_num_kv_heads, head_size):
+            raise ValueError(
+                f"KVINT8 v_scale entry {key!r} has shape {tuple(full.shape)}, "
+                f"expected ({raw_num_kv_heads}, {head_size})"
+            )
         part = full.float().view(tp_slices, num_kv_heads, head_size)[
             tp_rank % tp_slices
         ]

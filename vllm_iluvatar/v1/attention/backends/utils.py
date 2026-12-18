@@ -15,6 +15,34 @@ def make_resolve_kv_cache_layout(original):
 
     @wraps(original)
     def resolve_kv_cache_layout(vllm_config, supported_layouts, kv_cache_specs=None):
+        from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+        plan = get_int8_kv_plan(vllm_config)
+        required_layout = None if plan is None else plan.kv_layout
+        if required_layout is not None:
+            explicit = vllm_config.cache_config.kv_cache_layout
+            explicit_name = getattr(explicit, "name", explicit)
+            if explicit is not None and explicit_name != required_layout:
+                raise ValueError(
+                    f"{plan.model_id} INT8 KV requires layout {required_layout}, "
+                    f"got {explicit_name}"
+                )
+            if supported_layouts and all(supported_layouts):
+                if any(required_layout not in names for names in supported_layouts):
+                    raise ValueError(
+                        f"{plan.model_id} INT8 KV requires {required_layout} on every "
+                        f"pipeline stage, got {supported_layouts}"
+                    )
+                supported_layouts = [[required_layout] for _ in supported_layouts]
+            result = original(vllm_config, supported_layouts, kv_cache_specs)
+            resolved = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            if resolved.name != required_layout:
+                raise ValueError(
+                    f"{plan.model_id} INT8 KV requires layout {required_layout}, "
+                    f"resolved {resolved.name}"
+                )
+            return result
+
         # Keep the upstream cached-result and missing-worker error paths.
         if (
             vllm_config.cache_config.kv_cache_layout is not None

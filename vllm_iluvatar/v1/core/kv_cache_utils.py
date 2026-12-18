@@ -48,6 +48,7 @@ from vllm.v1.core.kv_cache_utils import (
     may_override_num_blocks,
 )
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -326,6 +327,196 @@ class _OrderedWorkerSpecs:
 _ordered_worker_specs: ContextVar[_OrderedWorkerSpecs | None] = ContextVar(
     "ilu_fp8_ordered_worker_specs", default=None
 )
+_pp_worker_layer_sets: ContextVar[tuple[frozenset[str], ...] | None] = ContextVar(
+    "ilu_pp_worker_layer_sets", default=None
+)
+
+
+def _group_layer_spec(group: KVCacheGroupSpec, layer_name: str) -> KVCacheSpec:
+    spec = group.kv_cache_spec
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return spec.kv_cache_specs[layer_name]
+    return spec
+
+
+def _is_circular_buffer_group(group: KVCacheGroupSpec) -> bool:
+    spec = group.kv_cache_spec
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return bool(spec.kv_cache_specs) and isinstance(
+            spec.first_spec, CircularBufferSpec
+        )
+    return isinstance(spec, CircularBufferSpec)
+
+
+def _matches_declared_circular_role(
+    group: KVCacheGroupSpec, role: str | None
+) -> bool:
+    if not role or not _is_circular_buffer_group(group):
+        return False
+    for name in group.layer_names:
+        spec = _group_layer_spec(group, name)
+        declared = getattr(spec, "kv_cache_grouping_role", None) or getattr(
+            spec, "cache_role", None
+        )
+        if declared != role:
+            return False
+    return bool(group.layer_names)
+
+
+def apply_pp_circular_group_policy(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroupSpec],
+    worker_layer_sets: tuple[frozenset[str], ...] | None,
+) -> list[KVCacheGroupSpec]:
+    """Opt-in pre-projection PP split for declared packed-INT8 circular groups.
+
+    Only triggers when ALL four conditions hold:
+      1. Selected instance-level INT8 ``KvPlan`` explicitly enables
+         ``pp_circular_split_enabled``.
+      2. Actual pipeline parallelism is active (``pp_size > 1`` and multiple
+         distinct stage layer sets are present).
+      3. Resolved KV cache layout is block-outermost (``BLNHC``).
+      4. The group is a multi-layer ``CircularBufferSpec`` matching the plan's
+         declared ``circular_split_role`` and exceeding a stage's non-circular
+         block width anchor.
+
+    Uses ``dataclasses.replace`` so every group metadata field is preserved in
+    original order. Non-INT8 (BF16/FP8) and PP=1 runs are never touched.
+    """
+    from vllm_iluvatar.config.ilu_kv import get_int8_kv_plan
+
+    plan = get_int8_kv_plan(vllm_config)
+    if plan is None or not plan.pp_circular_split_enabled:
+        return groups
+
+    parallel = getattr(vllm_config, "parallel_config", None)
+    pp_size = int(getattr(parallel, "pipeline_parallel_size", 1) or 1)
+    if pp_size <= 1 or not groups or not worker_layer_sets or len(worker_layer_sets) <= 1:
+        return groups
+
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    resolve_layout = getattr(cache_cfg, "get_resolved_kv_cache_layout", None)
+    layout = resolve_layout() if callable(resolve_layout) else None
+    if layout is None or layout.name != plan.kv_layout or not layout.is_block_outermost:
+        raise ValueError(
+            f"{plan.model_id} INT8 PP circular grouping requires {plan.kv_layout}, "
+            f"got {getattr(layout, 'name', None)}"
+        )
+
+    role = plan.circular_split_role
+    if not any(
+        len(g.layer_names) > 1 and _matches_declared_circular_role(g, role)
+        for g in groups
+    ):
+        return groups
+
+    stage_anchors: list[int] = []
+    for stage_layers in worker_layer_sets:
+        anchor = 0
+        for group in groups:
+            if _is_circular_buffer_group(group):
+                continue
+            group_bytes = sum(
+                _group_layer_spec(group, name).page_size_bytes
+                for name in group.layer_names
+                if name in stage_layers
+            )
+            if group_bytes > anchor:
+                anchor = group_bytes
+        stage_anchors.append(anchor)
+
+    changed = False
+    result: list[KVCacheGroupSpec] = []
+    for group in groups:
+        if not (
+            len(group.layer_names) > 1
+            and _matches_declared_circular_role(group, role)
+        ):
+            result.append(group)
+            continue
+        oversized = any(
+            anchor > 0
+            and sum(
+                _group_layer_spec(group, name).page_size_bytes
+                for name in group.layer_names
+                if name in stage_layers
+            )
+            > anchor
+            for stage_layers, anchor in zip(worker_layer_sets, stage_anchors)
+        )
+        if not oversized:
+            result.append(group)
+            continue
+        changed = True
+        for name in group.layer_names:
+            layer_spec = _group_layer_spec(group, name)
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
+                split_spec: KVCacheSpec | None = UniformTypeKVCacheSpecs.from_specs(
+                    {name: layer_spec}
+                )
+                assert split_spec is not None
+            else:
+                split_spec = layer_spec
+            result.append(
+                replace(group, layer_names=[name], kv_cache_spec=split_spec)
+            )
+
+    if changed:
+        logger.info(
+            "Split opted-in INT8 CircularBufferSpec groups for PP BLNHC "
+            "packing: %d -> %d groups (role=%s, stage_anchors=%s)",
+            len(groups),
+            len(result),
+            role,
+            stage_anchors,
+        )
+    return result
+
+
+def make_get_kv_cache_groups(
+    original: Callable[..., list[KVCacheGroupSpec]],
+) -> Callable[..., list[KVCacheGroupSpec]]:
+    """Wrap global KV cache grouping with companion-tag protection and PP split."""
+
+    @wraps(original)
+    def get_kv_cache_groups(
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
+        from vllm_iluvatar.v1.core.companion_kv import companion_planes_for_spec
+
+        companion_tags = {
+            name: getattr(spec, "cache_dtype_str", None)
+            for name, spec in kv_cache_spec.items()
+            if companion_planes_for_spec(spec)
+        }
+        if companion_tags:
+            sched_cfg = getattr(vllm_config, "scheduler_config", None)
+            if getattr(sched_cfg, "disable_hybrid_kv_cache_manager", False):
+                raise ValueError(
+                    "Contiguous INT8 companion planes do not support "
+                    "--disable-hybrid-kv-cache-manager because unifying "
+                    "heterogeneous specs strips companion-plane metadata"
+                )
+        groups = original(vllm_config, kv_cache_spec)
+        if companion_tags:
+            for group in groups:
+                for name in group.layer_names:
+                    expected_tag = companion_tags.get(name)
+                    if expected_tag is None:
+                        continue
+                    grouped_spec = _group_layer_spec(group, name)
+                    actual_tag = getattr(grouped_spec, "cache_dtype_str", None)
+                    if actual_tag != expected_tag:
+                        raise ValueError(
+                            f"KV cache grouping stripped companion tag for {name!r}: "
+                            f"expected {expected_tag!r}, got {actual_tag!r}"
+                        )
+        return apply_pp_circular_group_policy(
+            vllm_config, groups, _pp_worker_layer_sets.get()
+        )
+
+    return get_kv_cache_groups
 
 
 def make_project_kv_cache_groups_to_worker(
@@ -678,6 +869,27 @@ def make_get_kv_cache_configs(
         kv_cache_specs: list[dict[str, KVCacheSpec]],
         available_memory: list[int],
     ) -> list[KVCacheConfig]:
+        from vllm_iluvatar.v1.core.companion_kv import (
+            has_companion_planes_in_specs,
+            reserve_companion_plane_memory,
+        )
+
+        parallel = getattr(vllm_config, "parallel_config", None)
+        pp_size = int(getattr(parallel, "pipeline_parallel_size", 1) or 1)
+        stage_sets = (
+            tuple(
+                dict.fromkeys(
+                    frozenset(spec)
+                    for spec in kv_cache_specs
+                    if isinstance(spec, dict)
+                )
+            )
+            if pp_size > 1
+            else ()
+        )
+        pp_token = _pp_worker_layer_sets.set(
+            stage_sets if len(stage_sets) > 1 else None
+        )
         wire = use_fp8_ds_mla_wire_staging(vllm_config) or use_host_staging_wire(
             vllm_config
         )
@@ -687,13 +899,21 @@ def make_get_kv_cache_configs(
             else None
         )
         try:
-            if plan is None:
-                configs = original(vllm_config, kv_cache_specs, available_memory)
+            def _run_base(cfg, specs, mem):
+                if plan is None:
+                    return original(cfg, specs, mem)
+                return plan(original, cfg, specs, mem)
+
+            if has_companion_planes_in_specs(kv_cache_specs):
+                configs = reserve_companion_plane_memory(
+                    _run_base, vllm_config, kv_cache_specs, available_memory
+                )
             else:
-                configs = plan(original, vllm_config, kv_cache_specs, available_memory)
+                configs = _run_base(vllm_config, kv_cache_specs, available_memory)
         finally:
             if token is not None:
                 _ordered_worker_specs.reset(token)
+            _pp_worker_layer_sets.reset(pp_token)
 
         if wire:
             for config in configs:

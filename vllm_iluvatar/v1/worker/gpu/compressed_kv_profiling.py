@@ -27,7 +27,12 @@ def _override_runner_attribute(runner, name, value):
 
 @contextmanager
 def compressed_kv_profiling(
-    runner, fmt, *, workspace_bytes: int, prefill_producer: bool
+    runner,
+    fmt,
+    *,
+    workspace_bytes: int,
+    prefill_producer: bool,
+    companion_kv: bool = False,
 ):
     """Supply sidecars only while this runner profiles a minimal graph cache.
 
@@ -55,21 +60,23 @@ def compressed_kv_profiling(
             raise RuntimeError("Compressed KV profiling is already active")
         state = None
         index_state = None
+        companion_state = None
         owners = []
 
         @wraps(original_initialize)
         def initialize(config, is_profiling=False, kv_cache_allocation_context=None):
-            nonlocal state, index_state
+            nonlocal state, index_state, companion_state
             if is_profiling:
                 if owners:
                     raise RuntimeError("Profiling KV cache was initialized twice")
                 if any(
                     getattr(layer, "compressed_kv_workspace", None) is not None
                     or getattr(layer, "kv_cache_scales", None) is not None
+                    or getattr(layer, "ilu_kv_companion_planes", None) is not None
                     for layer in context.values()
                 ):
                     raise RuntimeError(
-                        "Profiling cannot replace a live compressed KV cache"
+                        "Profiling cannot replace a live compressed or companion KV cache"
                     )
                 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
                     IndexerScaleState,
@@ -82,6 +89,48 @@ def compressed_kv_profiling(
                         index_layout, runner.device, context
                     )
                     owners.append(index_state)
+                if companion_kv:
+                    if fmt is not None:
+                        raise ValueError(
+                            "Contiguous INT8 companion planes cannot be combined with "
+                            "DS41 compressed main KV"
+                        )
+                    from vllm_iluvatar.v1.core.companion_kv import (
+                        initialize_companion_kv_atomic,
+                    )
+
+                    def _init_primary_for_profiling():
+                        res = original_initialize(
+                            config,
+                            is_profiling=is_profiling,
+                            kv_cache_allocation_context=kv_cache_allocation_context,
+                        )
+                        if index_state is not None:
+                            index_planes = tuple(index_state.scales.values())
+                            runner.kv_caches.extend(index_planes)
+                            runner._init_kv_zero_meta()
+                            from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+                                extend_kv_zeroer,
+                            )
+
+                            extend_kv_zeroer(
+                                runner.kv_block_zeroer,
+                                config.num_blocks,
+                                index_planes,
+                            )
+                        return res
+
+                    companion_state, result = initialize_companion_kv_atomic(
+                        config,
+                        vllm_config=runner.vllm_config,
+                        model_runner=runner,
+                        device=runner.device,
+                        forward_context=context,
+                        init_primary=_init_primary_for_profiling,
+                    )
+                    if companion_state is not None:
+                        owners.append(companion_state)
+                    return result
                 if fmt is not None:
                     state = CompressedKVState(
                         plan_scale_layout(config, fmt),
@@ -100,18 +149,20 @@ def compressed_kv_profiling(
             if is_profiling:
                 if state is not None:
                     runner.kv_caches.extend(state.scales.values())
-                extra_planes = tuple(index_state.scales.values()) if index_state else ()
-                runner.kv_caches.extend(extra_planes)
+                extra_tuple = (
+                    tuple(index_state.scales.values()) if index_state else ()
+                )
+                runner.kv_caches.extend(extra_tuple)
                 runner._init_kv_zero_meta()
                 if state is not None:
-                    state.bind_zeroer(runner.kv_block_zeroer, extra_planes)
-                elif index_state is not None:
+                    state.bind_zeroer(runner.kv_block_zeroer, extra_tuple)
+                elif extra_tuple:
                     from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
                         extend_kv_zeroer,
                     )
 
                     extend_kv_zeroer(
-                        runner.kv_block_zeroer, config.num_blocks, extra_planes
+                        runner.kv_block_zeroer, config.num_blocks, extra_tuple
                     )
             return result
 

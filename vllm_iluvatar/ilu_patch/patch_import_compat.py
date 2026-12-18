@@ -329,6 +329,11 @@ def _install_import_shims() -> None:
     install_all()
 
 
+def _register_paged_int8_config_hook() -> None:
+    """Register the thin CLI 'int8' literal hook in isolation from other shims."""
+    import vllm_iluvatar.ilu_patch.patch_paged_int8_config  # noqa: F401
+
+
 def _register_import_hooks() -> None:
     # Register post-import splat hooks (e.g. vllm._custom_ops) so ILU overrides
     # apply the moment the target community module finishes importing — early
@@ -445,6 +450,12 @@ def apply() -> None:
         _ensure_symm_mem_ops_registered()
         _stub_symmetric_memory()
         _disable_unsupported_symmetric_memory()
+        try:
+            _register_paged_int8_config_hook()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "ILU paged INT8 cache dtype hook registration failed"
+            )
         _patch_minimax_m3_nvidia_entrypoints()
         _install_import_shims()
         _register_import_hooks()

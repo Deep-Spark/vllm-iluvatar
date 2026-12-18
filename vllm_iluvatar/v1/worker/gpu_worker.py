@@ -127,6 +127,9 @@ class IluWorker(Worker):
             report_worker_malloc_tail_pad_status,
         )
 
+        from vllm_iluvatar.config.ilu_kv import restore_int8_kv_plan_on_worker
+
+        restore_int8_kv_plan_on_worker(self.vllm_config)
         report_worker_malloc_tail_pad_status()
         from vllm_iluvatar.runtime_extensions import run_worker_init_hooks
 
@@ -362,10 +365,12 @@ class IluWorker(Worker):
             )
 
     def load_model(self, *args, **kwargs):
+        from vllm_iluvatar.config.ilu_kv import restore_int8_kv_plan_on_worker
         from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
             worker_projection_backend_policy,
         )
 
+        restore_int8_kv_plan_on_worker(self.vllm_config)
         if self._projection_backend_scope is not None:
             return self._load_model_with_ilu_config(*args, **kwargs)
         with ExitStack() as scope:
@@ -673,6 +678,7 @@ class IluWorker(Worker):
         return orig_cls
 
     def determine_available_memory(self) -> int:
+        from vllm_iluvatar.config.ilu_kv import verify_int8_kv_plan_on_worker
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CacheBudget,
             main_kv_format,
@@ -681,6 +687,14 @@ class IluWorker(Worker):
             workspace_bytes_for_config,
         )
 
+        int8_kv_plan = verify_int8_kv_plan_on_worker(self.vllm_config)
+        uses_companion_kv = bool(
+            int8_kv_plan is not None and int8_kv_plan.uses_companion_planes
+        )
+        if uses_companion_kv and not self.vllm_config.use_v2_model_runner:
+            raise NotImplementedError(
+                "Contiguous INT8 companion-plane KV cache requires model runner V2"
+            )
         fmt = main_kv_format()
         if fmt is not None:
             self._validate_compressed_kv_runner()
@@ -752,9 +766,11 @@ class IluWorker(Worker):
             from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout
 
             profiling = nullcontext()
-            if indexer_kv_layout() == "split":
+            if indexer_kv_layout() == "split" or uses_companion_kv:
                 if not self.vllm_config.use_v2_model_runner:
-                    raise ValueError("Split indexer KV requires model runner V2")
+                    raise ValueError(
+                        "Split indexer or companion INT8 KV requires model runner V2"
+                    )
                 from vllm_iluvatar.v1.worker.gpu.compressed_kv_profiling import (
                     compressed_kv_profiling,
                 )
@@ -764,6 +780,7 @@ class IluWorker(Worker):
                     None,
                     workspace_bytes=0,
                     prefill_producer=prefill_producer_for_config(self.vllm_config),
+                    companion_kv=uses_companion_kv,
                 )
             cq_profile = (
                 self._cq_worker_state.observe_profile_graphs(self.model_runner)
@@ -787,63 +804,30 @@ class IluWorker(Worker):
                     if hasattr(self, "available_kv_cache_memory_bytes"):
                         self.available_kv_cache_memory_bytes = available
             self._indexer_kv_available_memory = available
+            self._companion_kv_available_memory = available
             return available
         finally:
             self.model_runner.__class__ = orig_cls
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        from vllm_iluvatar.config.ilu_kv import verify_int8_kv_plan_on_worker
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import main_kv_format
         from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
             IndexerScaleState,
             extend_kv_zeroer,
             plan_indexer_scales,
         )
+        from vllm_iluvatar.v1.core.companion_kv import (
+            initialize_companion_kv_atomic,
+            plan_companion_planes,
+        )
 
+        verify_int8_kv_plan_on_worker(self.vllm_config)
         index_layout = plan_indexer_scales(kv_cache_config)
         index_state = None
-        if index_layout.placements:
-            if not self.vllm_config.use_v2_model_runner:
-                raise ValueError("Split indexer KV requires model runner V2")
-            if getattr(self, "_indexer_kv_state", None) is not None:
-                raise RuntimeError("Split indexer KV cache is already initialized")
-            with self._maybe_get_memory_pool_context(tag="kv_cache"):
-                index_state = IndexerScaleState(
-                    index_layout,
-                    self.device,
-                    self.vllm_config.compilation_config.static_forward_context,
-                )
-            self._indexer_kv_state = index_state
-            logger.info(
-                "Split INT8 indexer scales: bytes=%d owners=%d blocks=%d",
-                index_layout.nbytes,
-                len(index_layout.placements),
-                index_layout.num_blocks,
-            )
+        companion_state = None
 
-        fmt = main_kv_format()
-        orig_cls = self._try_replace_model_runner_class()
-        try:
-            if fmt is not None:
-                self._initialize_compressed_kv(kv_cache_config, fmt)
-            else:
-                if index_state is not None:
-                    payload = {t.size for t in kv_cache_config.kv_cache_tensors}
-                    if (
-                        len(payload) != 1
-                        or payload.pop() + index_layout.nbytes
-                        > self._indexer_kv_available_memory
-                    ):
-                        raise ValueError("Split indexer exceeds its profiled budget")
-                super().initialize_from_config(kv_cache_config)
-                if index_state is not None:
-                    self.model_runner.kv_caches.extend(index_state.scales.values())
-                    if self.model_runner.kv_block_zeroer is None:
-                        self.model_runner._init_kv_zero_meta()
-                    extend_kv_zeroer(
-                        self.model_runner.kv_block_zeroer,
-                        index_layout.num_blocks,
-                        index_state.scales.values(),
-                    )
+        def _finish_kv_initialization() -> None:
             if isinstance(self.model_runner, _gpu_model_runner.GPUModelRunner):
                 from vllm_iluvatar.v1.worker.gpu.model_runner import (
                     IluvatarGPUModelRunner,
@@ -855,7 +839,94 @@ class IluWorker(Worker):
                     self.model_runner.register_kv_cache_copy_views()
                 warmup_topp_split_kernels(self.model_runner)
             self._initialize_prefix_cache()
+
+        fmt = main_kv_format()
+        orig_cls = self._try_replace_model_runner_class()
+        try:
+            if index_layout.placements:
+                if not self.vllm_config.use_v2_model_runner:
+                    raise ValueError("Split indexer KV requires model runner V2")
+                if getattr(self, "_indexer_kv_state", None) is not None:
+                    raise RuntimeError("Split indexer KV cache is already initialized")
+                with self._maybe_get_memory_pool_context(tag="kv_cache"):
+                    index_state = IndexerScaleState(
+                        index_layout,
+                        self.device,
+                        self.vllm_config.compilation_config.static_forward_context,
+                    )
+                self._indexer_kv_state = index_state
+                logger.info(
+                    "Split INT8 indexer scales: bytes=%d owners=%d blocks=%d",
+                    index_layout.nbytes,
+                    len(index_layout.placements),
+                    index_layout.num_blocks,
+                )
+
+            if fmt is not None:
+                if plan_companion_planes(kv_cache_config).layer_to_slot:
+                    raise ValueError(
+                        "Contiguous INT8 companion planes cannot be combined with "
+                        "DS41 compressed main KV"
+                    )
+                self._initialize_compressed_kv(kv_cache_config, fmt)
+                _finish_kv_initialization()
+            else:
+                if index_state is not None:
+                    payload = {t.size for t in kv_cache_config.kv_cache_tensors}
+                    if (
+                        len(payload) != 1
+                        or payload.pop() + index_layout.nbytes
+                        > self._indexer_kv_available_memory
+                    ):
+                        raise ValueError("Split indexer exceeds its profiled budget")
+                if getattr(self, "_companion_kv_state", None) is not None and (
+                    plan_companion_planes(kv_cache_config).layer_to_slot
+                ):
+                    raise RuntimeError("Companion KV cache is already initialized")
+
+                def _init_primary_and_indexer() -> None:
+                    super(IluWorker, self).initialize_from_config(kv_cache_config)
+                    if index_state is not None:
+                        self.model_runner.kv_caches.extend(index_state.scales.values())
+                        if self.model_runner.kv_block_zeroer is None:
+                            self.model_runner._init_kv_zero_meta()
+                        extend_kv_zeroer(
+                            self.model_runner.kv_block_zeroer,
+                            index_layout.num_blocks,
+                            index_state.scales.values(),
+                        )
+
+                companion_state, _ = initialize_companion_kv_atomic(
+                    kv_cache_config,
+                    vllm_config=self.vllm_config,
+                    model_runner=self.model_runner,
+                    device=self.device,
+                    forward_context=(
+                        self.vllm_config.compilation_config.static_forward_context
+                    ),
+                    init_primary=_init_primary_and_indexer,
+                    finalize=_finish_kv_initialization,
+                    available_memory=getattr(
+                        self, "_companion_kv_available_memory", None
+                    ),
+                    extra_bytes=index_layout.nbytes if index_state is not None else 0,
+                    pool_context=lambda: self._maybe_get_memory_pool_context(
+                        tag="kv_cache"
+                    ),
+                )
+                if companion_state is not None:
+                    self._companion_kv_state = companion_state
+                    logger.info(
+                        "Contiguous INT8 companion planes: bytes=%d slots=%d layers=%d blocks=%d",
+                        companion_state.layout.nbytes,
+                        len(companion_state.layout.slots),
+                        len(companion_state.layout.layer_to_slot),
+                        companion_state.layout.num_blocks,
+                    )
         except BaseException:
+            if companion_state is not None:
+                companion_state.release()
+                self._companion_kv_state = None
             if index_state is not None:
                 index_state.release()
                 self._indexer_kv_state = None
@@ -1207,6 +1278,10 @@ class IluWorker(Worker):
             if index_state is not None:
                 index_state.release()
                 self._indexer_kv_state = None
+            companion_state = getattr(self, "_companion_kv_state", None)
+            if companion_state is not None:
+                companion_state.release()
+                self._companion_kv_state = None
             self.model_runner.__class__ = orig_cls
 
     def execute_dummy_batch(self):

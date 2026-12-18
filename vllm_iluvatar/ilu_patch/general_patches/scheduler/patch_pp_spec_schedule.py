@@ -3,11 +3,38 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
 from vllm_iluvatar.ilu_patch import general_patch as p
+
+
+from . import ScheduleTransform, SourceEdit
+
+# PP can advance the computed position until its sampled token comes back.
+# A negative budget must take the same path as a zero budget.
+_IDLE_CHECK = re.compile(r"(?m)^(?P<indent>[ \t]*)if num_new_tokens == 0:")
+_IDLE_CHECK_FIXED = re.compile(r"(?m)^[ \t]*if num_new_tokens <= 0:")
+
+
+def _validate_idle_guard(source: str) -> None:
+    if _IDLE_CHECK.search(source) or not _IDLE_CHECK_FIXED.search(source):
+        raise RuntimeError("Expected Scheduler.schedule nonpositive token budget guards")
+
+
+def _plan_idle_guard(source: str) -> tuple[SourceEdit, ...]:
+    edits = tuple(
+        SourceEdit(match.start(), match.end(), match["indent"] + "if num_new_tokens <= 0:")
+        for match in _IDLE_CHECK.finditer(source)
+    )
+    if not edits:
+        _validate_idle_guard(source)
+    return edits
+
+
+SCHEDULE_TRANSFORM = ScheduleTransform(plan=_plan_idle_guard, validate=_validate_idle_guard)
 
 
 def _align_computed_for_drafts(scheduler: Any, draft_token_ids: Any) -> None:

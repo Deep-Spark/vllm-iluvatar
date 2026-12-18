@@ -12,7 +12,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -239,6 +239,8 @@ class PreparationSelectionTest(unittest.TestCase):
             "zero",
             "too_many",
             "cache",
+            "partial",
+            "mirror",
             "weight",
             "disabled",
             "unknown_binary",
@@ -261,14 +263,15 @@ class PreparationSelectionTest(unittest.TestCase):
                 "attn_metadata": SimpleNamespace(
                     block_size=32 if reason == "block" else 64
                 ),
-                # Forward binds ``kv_bound = attn_kv.numel() > 0`` before this
-                # predicate; AST eval needs the same name.
-                "kv_bound": reason != "cache",
+                "write_kv": SimpleNamespace(numel=lambda r=reason: int(r != "cache")),
+                "targets": (object(), object()) if reason == "mirror" else None,
                 "torch": SimpleNamespace(
                     bfloat16="bf16",
                     cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),
                 ),
             }
+            ns["num_write_rows"] = ns["num_actual_toks"] - int(reason == "partial")
+            ns["can_fuse_write"] = self.predicate(path, "can_fuse_write", ns)
             with self.subTest(reason=reason):
                 self.assertEqual(
                     self.predicate(path, "use_decode_prepare", ns), reason == "eligible"
@@ -289,32 +292,15 @@ class PreparationSelectionTest(unittest.TestCase):
             for n in ast.walk(tree)
             if isinstance(n, ast.Assign)
             and any(
-                isinstance(t, ast.Name) and t.id == "use_decode_prepare"
-                for t in n.targets
+                isinstance(t, ast.Name) and t.id == "can_fuse_write" for t in n.targets
             )
         )
         ns = {
-            "self": SimpleNamespace(
-                use_fp8_attn=True,
-                _decode_prepare_enabled=True,
-                _fp8_kv_scale_frozen=True,
-            ),
-            "is_ivcore30": lambda: True,
             "use_pcp": True,
-            "kv_rms_weight": object(),
-            "q": SimpleNamespace(dtype="bf16"),
             "num_actual_toks": 1,
-            "attn_metadata": SimpleNamespace(
-                block_size=64,
-                pcp_world_size=2,
-                num_decode_tokens=1,
-                slot_mapping=SimpleNamespace(numel=lambda: 2),
-            ),
-            "kv_bound": True,
-            "torch": SimpleNamespace(
-                bfloat16="bf16",
-                cuda=SimpleNamespace(is_current_stream_capturing=lambda: False),
-            ),
+            "num_write_rows": 1,
+            "write_kv": SimpleNamespace(numel=lambda: 1),
+            "targets": None,
         }
         self.assertFalse(eval(compile(ast.Expression(node), path, "eval"), ns))
 
@@ -333,6 +319,192 @@ class PreparationSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "PCP selected local-only"):
             if eval(compile(ast.Expression(mutant), path, "eval"), ns):
                 raise AssertionError("PCP selected local-only glm_dsa_prepare")
+
+
+class PrefillQPackTest(unittest.TestCase):
+    path = ROOT / "vllm_iluvatar/models/glm_moe_dsa/attention.py"
+
+    @classmethod
+    def setUpClass(cls):
+        tree = ast.parse(cls.path.read_text())
+        cls.sparse, cls.outer = [
+            next(
+                node
+                for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == name
+            )
+            for name in ("IluGlmMoeDsaSparseMLA", "IluGlmMoeDsaMLAAttention")
+        ]
+
+    def method(self, owner, name):
+        return next(
+            node
+            for node in owner.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        )
+
+    def execute(self, nodes, namespace):
+        exec(
+            compile(
+                ast.Module(body=nodes, type_ignores=[]),
+                str(self.path),
+                "exec",
+                flags=__future__.annotations.compiler_flag,
+            ),
+            namespace,
+        )
+
+    def test_request_guard(self):
+        meta = dict(
+            num_prefills=1,
+            num_decode_tokens=0,
+            pcp_world_size=1,
+            block_size=64,
+            num_actual_tokens=8,
+        )
+        ns = {"torch": SimpleNamespace(bfloat16="bf16")}
+        self.execute([self.method(self.sparse, "_can_fuse_prefill_q_pack")], ns)
+        for case, changes in (
+            ("eligible", {}),
+            ("off", {}),
+            ("unfrozen", {}),
+            ("dtype", {}),
+            ("empty_cache", {}),
+            ("mixed", {"num_decode_tokens": 1}),
+            ("decode", {"num_prefills": 0}),
+            ("pcp", {"pcp_world_size": 2}),
+            ("page", {"block_size": 16}),
+            ("empty_tokens", {"num_actual_tokens": 0}),
+            ("overflow", {"num_actual_tokens": 9}),
+        ):
+            with self.subTest(case=case):
+                metadata = SimpleNamespace(**(meta | changes))
+                model = SimpleNamespace(
+                    prefix="layer",
+                    _fp8_kv_scale_frozen=case != "unfrozen",
+                    _prefill_q_pack_no_kv_slots=None
+                    if case == "off"
+                    else SimpleNamespace(numel=lambda: 8),
+                    kv_cache=SimpleNamespace(
+                        numel=lambda key=case: 0 if key == "empty_cache" else 40960
+                    ),
+                )
+                q = SimpleNamespace(dtype="fp32" if case == "dtype" else "bf16")
+                self.assertEqual(
+                    ns["_can_fuse_prefill_q_pack"](model, q, metadata),
+                    case == "eligible",
+                )
+
+    def test_forward_preserves_stock_kv(self):
+        # Run both model forwards. Views keep identity so we can distinguish
+        # normalized KV and real slot IDs from their raw and masked counterparts.
+        def view(name):
+            tensor = MagicMock(name=name)
+            tensor.__getitem__.return_value = tensor
+            for op in ("view", "unsqueeze", "squeeze", "flatten"):
+                getattr(tensor, op).return_value = tensor
+            return tensor
+
+        raw, normed, k_rope, pos, q, q_nope, q_rope, real_slots = map(
+            view, ("raw", "normed", "k_rope", "pos", "q", "q_nope", "q_rope", "slots")
+        )
+        q.shape = (2, 64, 192)
+        q.split.return_value = (q_nope, q_rope)
+        q_nope.stride.side_effect = {0: 64 * 512, 1: 512}.__getitem__
+        q_nope.view.return_value = q_nope
+        metadata = SimpleNamespace(
+            num_actual_tokens=2,
+            pcp_world_size=1,
+            slot_mapping=real_slots,
+            block_size=64,
+        )
+        from contextlib import nullcontext
+
+        kernel = Mock()
+        ns = {
+            "nullcontext": nullcontext,
+            "get_forward_context": lambda: SimpleNamespace(attn_metadata=metadata),
+            "ixf_ops": kernel,
+            "logger": Mock(),
+            "_fuse_q_a_norm_quant": Mock(),
+        }
+        self.execute([self.method(self.sparse, "forward")], ns)
+        sparse_forward = ns["forward"]
+        self.execute([self.method(self.outer, "forward")], ns)
+        outer = Mock()
+        outer.indexer = None
+        outer.q_b_proj.return_value = (q,)
+        projection = Mock()
+        projection.split.return_value = (object(), raw, k_rope, None)
+        outer.fused_qkv_a_proj.return_value = (projection,)
+        outer.kv_a_layernorm.return_value = normed
+        outer.o_proj.return_value = (object(),)
+        sparse = outer.mla_attn
+        sparse._decode_prepare_enabled = sparse.use_rms_rope_fp8_kv_fusion = False
+        sparse.kv_cache.numel.return_value = 40960
+        sparse.hisparse_read_enabled.return_value = False
+        sparse.begin_hisparse_kv_write.return_value = SimpleNamespace(
+            cache=None,
+            attn_kv=sparse.kv_cache,
+            write_kv=sparse.kv_cache,
+            write_slots=real_slots,
+            num_write_rows=2,
+        )
+        sparse._kv_write_targets.return_value = [(sparse.kv_cache, real_slots)]
+        sparse._prefill_q_pack_no_kv_slots = [-1, -1, -1]
+        (
+            sparse.num_heads,
+            sparse.qk_rope_head_dim,
+            sparse.kv_lora_rank,
+            sparse.v_head_dim,
+        ) = 64, 64, 512, 128
+        sparse._k_up_proj.return_value = q_nope
+        sparse.use_fp8_attn = True
+        sparse.rotary_emb.side_effect = lambda positions, qr, kr: (qr, kr)
+        sparse.side_effect = lambda *args, **kwargs: sparse_forward(
+            sparse, *args, **kwargs
+        )
+        ns["is_ivcore30"] = lambda: True
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                outer.reset_mock()
+                kernel.reset_mock()
+                sparse._can_fuse_prefill_q_pack.return_value = enabled
+                ns["forward"](outer, pos, object())
+                outer.kv_a_layernorm.assert_called_once_with(raw)
+                kernel.rms_norm.assert_not_called()
+                kernel.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert.assert_not_called()
+                kernel.glm_dsa_fp8_kv_insert.assert_called_once_with(
+                    normed,
+                    k_rope,
+                    sparse.kv_cache,
+                    real_slots,
+                    sparse._k_scale,
+                    metadata.block_size,
+                )
+                if enabled:
+                    sparse.rotary_emb.assert_not_called()
+                    kernel.glm_dsa_prepare.assert_called_once_with(
+                        q_nope,
+                        q_rope,
+                        k_rope,
+                        normed,
+                        outer.kv_a_layernorm.weight,
+                        sparse.kv_cache,
+                        [-1, -1],
+                        pos,
+                        sparse.rotary_emb._match_cos_sin_cache_dtype.return_value,
+                        sparse._k_scale,
+                    )
+                    prepared = kernel.glm_dsa_prepare.return_value
+                else:
+                    sparse.rotary_emb.assert_called_once_with(pos, q_rope, k_rope)
+                    kernel.glm_dsa_prepare.assert_not_called()
+                    prepared = None
+                sparse._sparse_attend.assert_called_once_with(
+                    q_nope, q_rope, sparse.kv_cache, metadata, prepared, hisparse=False
+                )
+                sparse.end_hisparse_kv_write.assert_called_once_with(None)
 
 
 if __name__ == "__main__":

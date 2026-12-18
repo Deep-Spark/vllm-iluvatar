@@ -81,7 +81,13 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
 
     events = []
     x = torch.zeros(1, 3)
-    mla = Mock(side_effect=lambda *args: events.append("attention"))
+
+    def attend(*args, prefill_q_pack_weight=None):
+        if model == "glm_dsa_fp8":
+            assert prefill_q_pack_weight is layer.kv_a_layernorm.weight
+        events.append("attention")
+
+    mla = Mock(side_effect=attend)
     mla.use_rms_rope_fp8_kv_fusion = mla._decode_prepare_enabled = False
     layer = SimpleNamespace(
         fused_qkv_a_proj=lambda x: (x,),
@@ -92,7 +98,14 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
         qk_head_dim=1,
         q_a_layernorm=lambda x: x,
         q_b_proj=lambda x: (x,),
-        indexer=(lambda *args: events.append("indexer")) if has_indexer else None,
+        indexer=(
+            Mock(
+                wq_b=torch.nn.Identity(),
+                side_effect=lambda *args: events.append("indexer"),
+            )
+            if has_indexer
+            else None
+        ),
         skip_topk=skip_topk,
         rotary_emb=None,
         indexer_rope_emb=None,
@@ -101,7 +114,7 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
             invalidate=lambda: events.append("invalidate")
         ),
         mla_attn=mla,
-        kv_a_layernorm=lambda x: x,
+        kv_a_layernorm=Mock(weight=torch.ones(1), side_effect=lambda x: x),
         o_proj=lambda x: (x,),
     )
     if model == "glm_dsa_fp8":

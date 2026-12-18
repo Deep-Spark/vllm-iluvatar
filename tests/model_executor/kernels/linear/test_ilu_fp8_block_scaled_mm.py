@@ -377,6 +377,45 @@ def test_apply_block_scaled_mm_gemv_nt_v2_unquantized(monkeypatch):
     assert gemv["output"] is not None
 
 
+def test_apply_block_scaled_mm_reuses_gemv_quant_only_in_scope(monkeypatch):
+    import ixformer.inference.functions as ixfops
+
+    packs = []
+    seen = []
+
+    def fake_nt_v2(x):
+        a = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+        scales = x.new_ones(x.shape[0], dtype=torch.float32)
+        packs.append(a)
+        return a, scales, x.shape[0]
+
+    def fake_gemv(a, b, a_scales, b_scales, output, **kwargs):
+        assert kwargs == {"format": "TN_V2", "backend": "ixmm"}
+        seen.append(a)
+
+    monkeypatch.setattr(mod, "_nt_v2_gemv_ready", lambda _ixfops: True)
+    monkeypatch.setattr(ixfops, "fp8_per_token_dynamic_scaled_nt_v2", fake_nt_v2)
+    monkeypatch.setattr(ixfops, "fp8_per_channel_gemv", fake_gemv)
+
+    kernel = _make_kernel(128, 128, torch.bfloat16)
+    a = torch.empty(4, 128, dtype=torch.bfloat16)
+    other = torch.empty_like(a)
+    b1 = torch.empty(64, 128, dtype=torch.float8_e4m3fn)
+    b2 = torch.empty(128, 128, dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="exit scope"), mod.reuse_fp8_gemv_quant(a):
+        kernel.apply_block_scaled_mm(a, b1, a.new_empty(0), torch.ones(64))
+        kernel.apply_block_scaled_mm(a.view_as(a), b2, a.new_empty(0), torch.ones(128))
+        kernel.apply_block_scaled_mm(other, b2, a.new_empty(0), torch.ones(128))
+        raise ValueError("exit scope")
+    kernel.apply_block_scaled_mm(a, b1, a.new_empty(0), torch.ones(64))
+
+    assert len(packs) == 3
+    assert len(seen) == 4
+    assert seen[0] is seen[1] is packs[0]
+    assert seen[2] is packs[1]
+    assert seen[3] is packs[2]
+
+
 def test_apply_block_scaled_mm_falls_back_when_nt_v2_api_missing(monkeypatch):
     """Shape gate passes but nt_v2 helper absent → plain quant + mm."""
     import ixformer.inference.functions as ixfops

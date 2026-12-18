@@ -115,6 +115,33 @@ Full Attention 的 INT8 KV Cache 量化在使用时有以下约束，将在后�
 
 ---
 
+### 3.2 GLM DSA 的索引缓存
+
+`GlmMoeDsaForCausalLM` 和 `IluGlmMoeDsaForCausalLM` 的索引缓存通过
+`VLLM_ILU_INDEXER_KV_DTYPE` 选择精度，只支持 `bf16`（默认）和 `fp8`，
+独立于 `--kv-cache-dtype`。该环境变量也会影响其他模型，请按服务设置。
+
+FP8 索引要求 ivcore30、32 或 64 个索引头、每头 128 维，并且 ixformer
+提供原生 `hy4_indexer_k_fp8_insert`。每个 token 占 132 字节，页内先存
+每行 128 字节的 K，再集中存放每行的 FP32 缩放值。FP8 模式会自动跳过
+只写 BF16 的索引准备融合。条件不满足时初始化会报错。
+
+切换精度时，预填充和解码服务须使用相同设置并重启。若使用 Mooncake，
+两种布局对应不同的缓存命名空间。回退时设置 `VLLM_ILU_INDEXER_KV_DTYPE=bf16`。
+
+### 3.3 GLM DSA 的预填充 Q 打包
+
+使用 FP8 MLA 时，设置 `VLLM_ILU_GLM_DSA_PREPARE_FUSION=0` 关闭解码准备融合后，
+纯预填充批次仍可自动在一次调用中完成 Q/K 旋转位置编码和 Q 打包。
+该路径要求 ivcore30 和 ixformer 原生 `glm_dsa_prepare` 算子，并满足以下条件。
+
+- Q 为 BF16，本地 Q 头数为 32 或 64，KV 低秩维度为 512，RoPE 维度为 64。
+- 缓存块大小为 64 个 token，KV 缩放值已冻结，未启用预填充上下文并行（PCP）。
+- 批次中没有解码 token，实际 token 数在 1 到 `min(max_num_batched_tokens, 65535)` 之间。
+- 全部有效行写入同一个 KV 缓存目标。只写部分行或需要镜像写入时跳过该优化。
+
+归一化后的 KV 仍由常规写入算子保存。
+
 ## 4. 如何量化 Full Attention
 
 vLLM 社区通常使用 `llm-compressor` 基于校准数据集统计 scale。Iluvatar 则通过环境变量开启 scale 采集逻辑：启动 vLLM 服务后，使用校准数据集发送推理请求，即可完成 V scale 的统计与导出。

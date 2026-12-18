@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for GLM DSA fp8 packed MLA wiring (scale / kv_spec / dispatch)."""
+"""GLM DSA FP8 packed MLA tests for scale, cache layout and dispatch."""
 
 from __future__ import annotations
 
@@ -115,6 +115,41 @@ def test_resolve_fp8_kv_scale_online_default(monkeypatch):
     assert source == "online_amax"
 
 
+@pytest.mark.parametrize(
+    "raw", ["0", "-1", "NaN", "inf", "-inf", "1e-50", "1e-39", "1e-14", "1e39", "bad"]
+)
+def test_fp8_kv_scale_rejects_invalid_override(monkeypatch, raw):
+    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raw)
+    with pytest.raises(ValueError, match="VLLM_ILU_GLM_DSA_FP8_KV_SCALE"):
+        attn_mod._resolve_glm_dsa_fp8_kv_scale("model.layers.0.self_attn.attn")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        True,
+        0,
+        -0.1,
+        1e-50,
+        1e-14,
+        {"kv": 1e-14},
+        1e39,
+        {"kv": False},
+        {"kv": None},
+        {"kv": "nan"},
+        {"kv": "inf"},
+        {"kv": 10**400},
+    ],
+)
+def test_fp8_kv_scale_rejects_invalid_table_entry(tmp_path, raw):
+    path = tmp_path / "scales.json"
+    path.write_text(json.dumps({"layers.0": 0.1, "layers.1": raw}), encoding="utf-8")
+    with pytest.raises(
+        ValueError, match=r"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH.*layers\.1"
+    ):
+        attn_mod._load_glm_dsa_fp8_kv_scale_table(str(path))
+
+
 def test_load_fp8_kv_scale_table_rejects_bad_shape(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
@@ -211,6 +246,35 @@ def test_maybe_init_fp8_kv_scale_freezes_from_amax(monkeypatch):
     assert float(mla._k_scale.item()) == pytest.approx(0.2)
 
 
+def test_fp8_kv_scale_matches_native_minimum():
+    floor = torch.tensor(1e-12, dtype=torch.float32)
+    above = torch.nextafter(floor, torch.ones_like(floor))
+    below = torch.nextafter(floor, torch.zeros_like(floor))
+    for value in (1e-12, floor.item(), above.item()):
+        assert attn_mod._checked_fp8_kv_scale(str(value), "test") == value
+    with pytest.raises(ValueError, match="KV scale"):
+        attn_mod._checked_fp8_kv_scale(below.item(), "test")
+
+
+@pytest.mark.parametrize("amax", [torch.finfo(torch.float32).tiny, 4.48e-12])
+@pytest.mark.parametrize("loop", [False, True])
+def test_online_kv_scale_does_not_freeze_underflow(monkeypatch, amax, loop):
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
+
+    cls = GlmLoopSparseMLA if loop else attn_mod.IluGlmMoeDsaSparseMLA
+    mla = object.__new__(cls)
+    mla.prefix = "model.layers.0.self_attn.attn"
+    mla._fp8_kv_scale_frozen = False
+    mla._k_scale = torch.ones(1, dtype=torch.float32)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    mla._maybe_init_fp8_kv_scale(torch.full((1, 512), amax))
+    assert not mla._fp8_kv_scale_frozen
+    assert mla._k_scale.item() == 1.0
+    mla._maybe_init_fp8_kv_scale(torch.full((1, 512), 7.0))
+    assert mla._fp8_kv_scale_frozen
+    assert mla._k_scale.item() == 7.0 / 448
+
+
 def test_maybe_init_fp8_kv_scale_skips_during_capture(monkeypatch):
     mla = _sparse_mla_stub(
         num_heads=8, use_fp8=True, prefix="model.layers.0.self_attn.attn"
@@ -281,6 +345,116 @@ def test_forward_fp8_calibration_filters_invalid_slots(monkeypatch, pcp_size, sl
     assert mla._fp8_kv_scale_frozen is (slots[1] >= 0)
 
 
+@pytest.mark.parametrize("mirror,rows", [(False, 2), (True, 2), (False, 1)])
+def test_hisparse_glm_write_and_mixed_attend(monkeypatch, mirror, rows):
+    mla = _sparse_mla_stub(num_heads=16, use_fp8=True, prefix="attn")
+    mla.qk_nope_head_dim = mla.kv_lora_rank = mla.v_head_dim = 512
+    mla.qk_rope_head_dim = 64
+    mla.use_rms_rope_fp8_kv_fusion = True
+    mla._decode_prepare_enabled = mla._fp8_kv_scale_frozen = True
+    mla._k_scale = torch.ones(1)
+    mla.kv_cache = torch.empty(0)
+    mla.rotary_emb = Mock(side_effect=lambda pos, q, k: (q + 1, k + 1))
+    mla._k_up_proj = mla._v_up_proj = lambda x: x
+    mla._sparse_mla_kernel_fp8 = Mock(side_effect=lambda q, *args, **kwargs: q)
+    mla.hisparse_read_enabled = lambda: True
+    primary = torch.zeros((1, 64, 640), dtype=torch.uint8)
+    secondary = torch.zeros_like(primary)
+    slots = torch.tensor([3, 4])[:rows]
+    mirror_slots = torch.tensor([7, 8])[:rows]
+    cache = SimpleNamespace(
+        runtime=SimpleNamespace(is_group_leader=False),
+        view=SimpleNamespace(cache=primary),
+        dummy_batch=False,
+        write_target=lambda *_: (primary, slots, rows),
+        mirror_write_target=Mock(
+            return_value=(secondary, mirror_slots) if mirror else None
+        ),
+        finish_kv_update=Mock(),
+    )
+    mla.hisparse_cache = cache
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        pcp_world_size=1,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([0, 1]),
+        block_size=64,
+    )
+    monkeypatch.setattr(
+        attn_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
+    )
+    monkeypatch.setattr(attn_mod, "is_ivcore30", lambda: True)
+    packed = (torch.arange(2), torch.arange(2) + 5)
+    ops = Mock()
+    ops.rms_norm.side_effect = lambda x, *_: x + 2
+    ops.glm_dsa_prepare.return_value = packed
+    monkeypatch.setattr(attn_mod, "ixf_ops", ops)
+    q = torch.zeros((2, 16, 576), dtype=torch.bfloat16)
+    mla.forward(
+        q,
+        q.new_zeros((2, 512)),
+        q.new_zeros((2, 64)),
+        torch.arange(2),
+        q.new_ones(512),
+        1e-6,
+    )
+    cache.finish_kv_update.assert_called_once()
+    cache.mirror_write_target.assert_called_once_with(rows)
+    fused = not mirror and rows == 2
+    if fused:
+        mla.rotary_emb.assert_not_called()
+        ops.glm_dsa_prepare.assert_called_once()
+        assert ops.glm_dsa_prepare.call_args.args[5] is primary
+        assert ops.glm_dsa_prepare.call_args.args[6] is slots
+        ops.glm_dsa_fp8_kv_insert.assert_not_called()
+    else:
+        mla.rotary_emb.assert_called_once()
+        ops.rms_norm.assert_called_once()
+        ops.glm_dsa_prepare.assert_not_called()
+        ops.fused_glm_dsa_rmsnorm_rope_fp8_kv_insert.assert_not_called()
+        writes = ops.glm_dsa_fp8_kv_insert.call_args_list
+        assert len(writes) == 1 + int(mirror)
+        assert writes[0].args[2] is primary and writes[0].args[3] is slots
+        assert writes[0].args[0].size(0) == rows
+        assert torch.all(writes[0].args[0] == 2)
+        assert torch.all(writes[0].args[1] == 1)
+        if mirror:
+            assert writes[1].args[2] is secondary and writes[1].args[3] is mirror_slots
+            assert writes[1].args[1] is writes[0].args[1]
+    calls = mla._sparse_mla_kernel_fp8.call_args_list
+    assert len(calls) == 2
+    for i, mode in enumerate(("decode", "prefill")):
+        assert calls[i].kwargs == {"hisparse": mode, "topk_offset": i}
+        assert calls[i].args[2] is primary
+        if fused:
+            for actual, expected in zip(calls[i].args[4], packed):
+                torch.testing.assert_close(actual, expected[i : i + 1])
+        else:
+            assert calls[i].args[4] is None
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_hisparse_glm_topk_ready_including_reuse(monkeypatch, skip):
+    layer = Mock()
+    layer.skip_topk = skip
+    layer.q_lora_rank = layer.kv_lora_rank = layer.qk_rope_head_dim = 1
+    layer.num_local_heads = layer.qk_head_dim = 1
+    layer.fused_qkv_a_proj.output_padding_size = 0
+    layer.fused_qkv_a_proj.return_value = (torch.zeros(2, 3),)
+    layer.q_b_proj.return_value = (torch.ones(2, 1),)
+    layer.o_proj.return_value = (torch.ones(2, 1),)
+    layer.mla_attn.use_rms_rope_fp8_kv_fusion = False
+    layer.mla_attn._decode_prepare_enabled = False
+    ready = Mock()
+    monkeypatch.setattr(attn_mod, "_fuse_q_a_norm_quant", lambda *args: None)
+    monkeypatch.setattr(attn_mod, "can_reuse_fp8_gemv_quant", lambda *args: False)
+    monkeypatch.setattr(attn_mod, "notify_logical_topk_ready_if_hisparse", ready)
+    attn_mod.IluGlmMoeDsaMLAAttention.forward(layer, torch.arange(2), torch.ones(2, 1))
+    ready.assert_called_once_with(layer.mla_attn)
+    assert layer.indexer.call_count == int(not skip)
+    assert layer.topk_convert_cache.invalidate.call_count == int(not skip)
+
+
 @pytest.mark.parametrize("fail_warmup", [False, True])
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_worker_warmup_calibration_scope(monkeypatch, fail_warmup, pcp_size):
@@ -328,6 +502,7 @@ def _make_sparse_mla(
     op_available=None,
     num_heads=64,
     pcp_size=1,
+    max_batched_tokens=8192,
 ):
     """Exercise the actual constructor, including TP1's 64 local heads."""
     monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", env_enabled)
@@ -342,6 +517,7 @@ def _make_sparse_mla(
         "get_current_vllm_config",
         lambda: SimpleNamespace(
             compilation_config=SimpleNamespace(static_forward_context={}),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=max_batched_tokens),
             parallel_config=SimpleNamespace(
                 prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1
             ),
@@ -367,6 +543,28 @@ def _make_sparse_mla(
         prefix="model.layers.0.self_attn.attn",
     )
     return mla
+
+
+@pytest.mark.parametrize("limit", [1, 65535, 65536])
+@pytest.mark.parametrize("available", [True, False])
+def test_prefill_q_pack_slot_capacity(monkeypatch, limit, available):
+    from vllm import envs
+
+    monkeypatch.setattr(envs, "VLLM_ILU_GLM_DSA_PREPARE_FUSION", False)
+    monkeypatch.setattr(attn_mod, "is_ivcore30", lambda: True)
+    native = (
+        SimpleNamespace(glm_dsa_prepare=object()) if available else SimpleNamespace()
+    )
+    monkeypatch.setattr(torch.ops, "_ixformer_C", native)
+    mla = _make_sparse_mla(monkeypatch, max_batched_tokens=limit, env_enabled=False)
+    slots = mla._prefill_q_pack_no_kv_slots
+    if not available:
+        assert slots is None
+        return
+    assert slots.shape == (min(limit, 65535),)
+    assert slots.device == mla._k_scale.device and slots.dtype == torch.long
+    assert (slots == -1).all()
+    assert "_prefill_q_pack_no_kv_slots" not in mla.state_dict()
 
 
 @pytest.mark.parametrize(
@@ -537,6 +735,75 @@ def test_tp1_kv_fusion_forward_and_graph(monkeypatch, cuda_device):
         assert output.shape == (tokens, 64 * 256)
 
 
+@pytest.mark.parametrize("heads", [32, 64])
+@pytest.mark.parametrize("tokens", [1, 17, 129])
+@torch.inference_mode()
+def test_prefill_q_pack_matches_split_ops(monkeypatch, cuda_device, heads, tokens):
+    """Pack Q with negative slots, then insert the normalized KV exactly once."""
+    if not attn_mod.is_ivcore30():
+        pytest.skip("GLM DSA prefill Q packing requires ivcore30")
+    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_PREPARE_FUSION", False)
+    mla = _make_sparse_mla(
+        monkeypatch, num_heads=heads, max_batched_tokens=tokens, env_enabled=False
+    ).to(cuda_device)
+    gen = torch.Generator(device=cuda_device).manual_seed(47)
+
+    def rand(*shape):
+        return torch.randn(
+            shape, generator=gen, device=cuda_device, dtype=torch.bfloat16
+        )
+
+    # A quarter turn gives an exact BF16 reference for interleaved RoPE.
+    def rotate(x):
+        return torch.stack((-x[..., 1::2], x[..., 0::2]), dim=-1).flatten(-2)
+
+    q, k, kv = rand(tokens, heads, 256), rand(tokens, 64), rand(tokens, 512)
+    projected = rand(heads, tokens, 512).transpose(0, 1)
+    positions = torch.arange(tokens, device=cuda_device)
+    slots = positions.flip(0)
+    metadata = SimpleNamespace(
+        num_actual_tokens=tokens,
+        num_prefills=1,
+        num_decode_tokens=0,
+        pcp_world_size=1,
+        block_size=64,
+        slot_mapping=slots,
+    )
+    monkeypatch.setattr(
+        attn_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
+    )
+    cos_sin = q.new_zeros((tokens, 64))
+    cos_sin[:, 32:] = 1
+    mla.rotary_emb._match_cos_sin_cache_dtype = lambda q: cos_sin
+    mla._k_up_proj = lambda q: projected
+    mla._v_up_proj = lambda x: x[..., :256]
+    mla._sparse_mla_kernel_fp8 = Mock(side_effect=lambda q, *args: q)
+    mla.kv_cache = q.new_full(((tokens + 63) // 64, 64, 640), 91, dtype=torch.uint8)
+    expected_kv = mla.kv_cache.clone()
+    packed = q.new_empty((tokens, heads, 640), dtype=torch.uint8)
+    scales = q.new_empty((tokens, heads), dtype=torch.float32)
+    ixf_ops.glm_dsa_fp8_q_pack(
+        projected.contiguous(), rotate(q[..., 192:]), packed, scales
+    )
+    ixf_ops.glm_dsa_fp8_kv_insert(
+        kv, rotate(k).unsqueeze(1), expected_kv, slots, mla._k_scale, 64
+    )
+    prepare = ixf_ops.glm_dsa_prepare
+
+    def check_prepare(*args, **kwargs):
+        assert (args[6] == -1).all()
+        result = prepare(*args, **kwargs)
+        assert (mla.kv_cache == 91).all()
+        return result
+
+    monkeypatch.setattr(ixf_ops, "glm_dsa_prepare", check_prepare)
+    mla(q, kv, k, positions, prefill_q_pack_weight=rand(512))
+    prepared = mla._sparse_mla_kernel_fp8.call_args.args[4]
+    assert prepared is not None
+    torch.testing.assert_close(prepared, (packed, scales), atol=0, rtol=0)
+    assert torch.equal(mla.kv_cache, expected_kv)
+
+
 @pytest.mark.parametrize("frozen", [False, True])
 def test_pcp_never_arms_local_kv_fusion(monkeypatch, frozen):
     mla = _make_sparse_mla(
@@ -555,10 +822,8 @@ def test_pcp_never_arms_local_kv_fusion(monkeypatch, frozen):
 def test_decode_prepare_head_support(monkeypatch, heads, enabled, use_fp8):
     from vllm import envs as opt
 
-    from vllm_iluvatar.ilu_util import arch
-
     monkeypatch.setattr(opt, "VLLM_ILU_GLM_DSA_PREPARE_FUSION", enabled)
-    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attn_mod, "is_ivcore30", lambda: True)
     mla = _make_sparse_mla(
         monkeypatch, num_heads=heads, use_fp8_attn=use_fp8, env_enabled=False
     )

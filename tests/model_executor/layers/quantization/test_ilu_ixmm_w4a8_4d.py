@@ -37,7 +37,9 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe impor
 )
 
 
-def _make_backend(arch: str, *, hidden: int = 6144, intermediate: int = 2048, experts: int = 2):
+def _make_backend(
+    arch: str, *, hidden: int = 6144, intermediate: int = 2048, experts: int = 2
+):
     cfg = MoEComputeConfig(
         hidden=hidden,
         intermediate=intermediate,
@@ -55,9 +57,15 @@ def _make_layer_and_weights(
     e = backend.local_num_experts
     h, i = backend.hidden, backend.intermediate
     w13 = torch.randint(-128, 128, (e, h, i), generator=g, dtype=torch.int8).to(device)
-    w13_s = (torch.rand((e, 1, 2 * i), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(device)
-    w2 = torch.randint(-128, 128, (e, i, h // 2), generator=g, dtype=torch.int8).to(device)
-    w2_s = (torch.rand((e, 1, h), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(device)
+    w13_s = (
+        torch.rand((e, 1, 2 * i), generator=g, dtype=torch.float32) * 0.05 + 0.01
+    ).to(device)
+    w2 = torch.randint(-128, 128, (e, i, h // 2), generator=g, dtype=torch.int8).to(
+        device
+    )
+    w2_s = (torch.rand((e, 1, h), generator=g, dtype=torch.float32) * 0.05 + 0.01).to(
+        device
+    )
 
     layer = torch.nn.Module()
     layer.register_parameter("w13_weight", torch.nn.Parameter(w13, requires_grad=False))
@@ -87,9 +95,7 @@ def test_validate_weights_4d_arch_contract():
 
     bad_w13 = torch.zeros((2, 8, 2048, 128), dtype=torch.int8)
     with pytest.raises(ValueError, match="expected weight"):
-        be30.validate_weights(
-            MoEWeights(be30.weight_spec, bad_w13, w13_s, w2_4d, w2_s)
-        )
+        be30.validate_weights(MoEWeights(be30.weight_spec, bad_w13, w13_s, w2_4d, w2_s))
 
     # Small-N (<2048) and small-K (<256) 4D weights must be rejected consistently with preswizzle
     be_small_n = _make_backend("ivcore30", hidden=1024, intermediate=512, experts=2)
@@ -113,7 +119,6 @@ def test_w4a8_nn_weight_kn_and_roundtrip_cpu():
 
 @requires_cuda
 def test_preswizzle_gating_rules_and_in_place_replacement():
-
     # ivcore30 eligible GLM-5.4 shape -> 4D and replaces layer Parameters in-place
     be30 = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=2)
     layer, weights_3d = _make_layer_and_weights(be30, device="cuda")
@@ -150,7 +155,6 @@ def test_preswizzle_gating_rules_and_in_place_replacement():
         assert maybe_preswizzle_w4a8_4d(w, arch="ivcore30") is w
 
 
-
 @requires_corex30
 def test_ixmm_backend_4d_standard_and_batched_exact_parity():
     be = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=4)
@@ -178,9 +182,7 @@ def test_ixmm_backend_4d_standard_and_batched_exact_parity():
     out_3d = be.run_standard(
         x, weights_3d_copy, topk_weights, topk_ids, None, workspace=ws
     )
-    out_4d = be.run_standard(
-        x, weights_4d, topk_weights, topk_ids, None, workspace=ws
-    )
+    out_4d = be.run_standard(x, weights_4d, topk_weights, topk_ids, None, workspace=ws)
     assert torch.equal(out_4d, out_3d)
 
     # 2. Batched path parity
@@ -257,10 +259,20 @@ def test_nn_moe_method_and_batched_experts_4d_exact_parity():
         method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
 
     rng = torch.Generator(device="cpu").manual_seed(41)
-    w13_3d = torch.randint(-128, 128, (experts, hidden, inter), generator=rng, dtype=torch.int8).cuda()
-    w2_3d = torch.randint(-128, 128, (experts, inter, hidden // 2), generator=rng, dtype=torch.int8).cuda()
-    w13_s = (torch.rand((experts, 1, 2 * inter), generator=rng, dtype=torch.float32) * 0.05 + 0.01).cuda()
-    w2_s = (torch.rand((experts, 1, hidden), generator=rng, dtype=torch.float32) * 0.05 + 0.01).cuda()
+    w13_3d = torch.randint(
+        -128, 128, (experts, hidden, inter), generator=rng, dtype=torch.int8
+    ).cuda()
+    w2_3d = torch.randint(
+        -128, 128, (experts, inter, hidden // 2), generator=rng, dtype=torch.int8
+    ).cuda()
+    w13_s = (
+        torch.rand((experts, 1, 2 * inter), generator=rng, dtype=torch.float32) * 0.05
+        + 0.01
+    ).cuda()
+    w2_s = (
+        torch.rand((experts, 1, hidden), generator=rng, dtype=torch.float32) * 0.05
+        + 0.01
+    ).cuda()
     layer.w13_weight.data.copy_(w13_3d)
     layer.w2_weight.data.copy_(w2_3d)
     layer.w13_weight_scale.data.copy_(w13_s)

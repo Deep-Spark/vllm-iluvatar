@@ -41,12 +41,12 @@ def test_post_ln_pack_dtype_isolation():
     )
     assert fp8_mm.lookup_moe_post_ln_pack(hidden) is not None
     assert (
-        fp8_mm.lookup_moe_post_ln_pack(
-            hidden, expected_pack_dtype=torch.float8_e4m3fn
-        )
+        fp8_mm.lookup_moe_post_ln_pack(hidden, expected_pack_dtype=torch.float8_e4m3fn)
         is not None
     )
-    assert fp8_mm.lookup_moe_post_ln_pack(hidden, expected_pack_dtype=torch.int8) is None
+    assert (
+        fp8_mm.lookup_moe_post_ln_pack(hidden, expected_pack_dtype=torch.int8) is None
+    )
 
     fp8_mm.register_moe_post_ln_pack(hidden, pack, q_sh, s_sh, pack_dtype=torch.int8)
     assert (
@@ -54,9 +54,7 @@ def test_post_ln_pack_dtype_isolation():
         is not None
     )
     assert (
-        fp8_mm.lookup_moe_post_ln_pack(
-            hidden, expected_pack_dtype=torch.float8_e4m3fn
-        )
+        fp8_mm.lookup_moe_post_ln_pack(hidden, expected_pack_dtype=torch.float8_e4m3fn)
         is None
     )
     fp8_mm.unregister_moe_post_ln_pack(hidden)
@@ -97,7 +95,8 @@ def test_moe_compute_binding_supports_decode_packed_int8_routed_dispatch():
     )
     assert _DummyMethod(be_w4a8_30).supports_decode_packed_int8_routed_dispatch is True
     assert (
-        _DummyMethod(be_w4a8_30_pad).supports_decode_packed_int8_routed_dispatch is False
+        _DummyMethod(be_w4a8_30_pad).supports_decode_packed_int8_routed_dispatch
+        is False
     )
     assert _DummyMethod(be_w4a8_11).supports_decode_packed_int8_routed_dispatch is False
     assert _DummyMethod(None).supports_decode_packed_int8_routed_dispatch is False
@@ -125,16 +124,32 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
     be = make_moe_compute(cfg, MoEComputeSelection("ixmm_w4a8", "NN", "ivcore30"))
 
     rng = torch.Generator(device="cpu").manual_seed(47)
-    w13 = torch.randint(-128, 128, (local_e, hidden, inter), generator=rng, dtype=torch.int8).cuda()
-    w13_s = (torch.rand((local_e, 1, 2 * inter), generator=rng, dtype=torch.float32) * 0.02 + 0.005).cuda()
-    w2 = torch.randint(-128, 128, (local_e, inter, hidden // 2), generator=rng, dtype=torch.int8).cuda()
-    w2_s = (torch.rand((local_e, 1, hidden), generator=rng, dtype=torch.float32) * 0.02 + 0.005).cuda()
+    w13 = torch.randint(
+        -128, 128, (local_e, hidden, inter), generator=rng, dtype=torch.int8
+    ).cuda()
+    w13_s = (
+        torch.rand((local_e, 1, 2 * inter), generator=rng, dtype=torch.float32) * 0.02
+        + 0.005
+    ).cuda()
+    w2 = torch.randint(
+        -128, 128, (local_e, inter, hidden // 2), generator=rng, dtype=torch.int8
+    ).cuda()
+    w2_s = (
+        torch.rand((local_e, 1, hidden), generator=rng, dtype=torch.float32) * 0.02
+        + 0.005
+    ).cuda()
     layer = torch.nn.Module()
     layer.register_parameter("w13_weight", torch.nn.Parameter(w13, requires_grad=False))
-    layer.register_parameter("w13_weight_scale", torch.nn.Parameter(w13_s, requires_grad=False))
+    layer.register_parameter(
+        "w13_weight_scale", torch.nn.Parameter(w13_s, requires_grad=False)
+    )
     layer.register_parameter("w2_weight", torch.nn.Parameter(w2, requires_grad=False))
-    layer.register_parameter("w2_weight_scale", torch.nn.Parameter(w2_s, requires_grad=False))
-    weights = be.prepare_runtime_weights(layer, MoEWeights.from_layer(layer, be.weight_spec))
+    layer.register_parameter(
+        "w2_weight_scale", torch.nn.Parameter(w2_s, requires_grad=False)
+    )
+    weights = be.prepare_runtime_weights(
+        layer, MoEWeights.from_layer(layer, be.weight_spec)
+    )
     assert weights.w13_weight.ndim == 4 and weights.w2_weight.ndim == 4
 
     # 1. Post-LN fused dual quant (INT8 pack_local + FP8 shared_prequant)
@@ -199,7 +214,9 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
             local_e, dtype=torch.int32, device="cuda"
         )
 
-    ws = be.workspace_spec(m * top_k, torch.bfloat16, batched=False).allocate(normed.device)
+    ws = be.workspace_spec(m * top_k, torch.bfloat16, batched=False).allocate(
+        normed.device
+    )
     out_unpacked = torch.empty((m, hidden), dtype=torch.bfloat16, device="cuda")
     be.run_standard(
         pack_ref[:, :hidden].contiguous(),
@@ -211,7 +228,10 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
         output=out_unpacked,
         quantized_input=(
             pack_ref[:, :hidden].contiguous(),
-            pack_ref[:, hidden : hidden + 4].contiguous().view(torch.float32).reshape(-1),
+            pack_ref[:, hidden : hidden + 4]
+            .contiguous()
+            .view(torch.float32)
+            .reshape(-1),
         ),
     )
 
@@ -241,8 +261,19 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
     method = _Binding(be, weights)
     fake_layer = SimpleNamespace(
         expert_map=expert_map,
-        forward_modular=lambda x, topk_weights, topk_ids, shared_experts, shared_experts_input: method.apply(
-            fake_layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+        forward_modular=lambda x,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input: (
+            method.apply(
+                fake_layer,
+                x,
+                topk_weights,
+                topk_ids,
+                shared_experts,
+                shared_experts_input,
+            )
         ),
     )
     out_fallback = apply_packed_fp8_experts(
@@ -354,6 +385,7 @@ def test_runner_fused_router_gate_topk_direct_strided_pack():
     from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
         GroupedTopKRouter,
     )
+
     from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
         IluMoERunner,
     )
@@ -361,7 +393,9 @@ def test_runner_fused_router_gate_topk_direct_strided_pack():
     m, hidden, num_experts, top_k = 6, 6144, 64, 8
     rng = torch.Generator(device="cpu").manual_seed(61)
     hidden_states = torch.randn((m, hidden), generator=rng, dtype=torch.bfloat16).cuda()
-    gate_w = torch.randn((num_experts, hidden), generator=rng, dtype=torch.bfloat16).cuda()
+    gate_w = torch.randn(
+        (num_experts, hidden), generator=rng, dtype=torch.bfloat16
+    ).cuda()
     bias = torch.randn((num_experts,), generator=rng, dtype=torch.float32).cuda()
 
     class _StubRouter(GroupedTopKRouter):

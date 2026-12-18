@@ -832,6 +832,9 @@ def test_handshake_enforces_compat_hash_under_heterogeneous_pp_hma(
             _target_pp_ranks=lambda *_a, **_kw: [0],
             _validate_wire_compatibility=lambda _meta: None,
         )
+        hs._registration_stages = (
+            lambda rps, rsplit: HandshakeMixin._registration_stages(hs, rps, rsplit)
+        )
         return HandshakeMixin._fetch_and_validate_handshake(
             hs,
             "127.0.0.1",

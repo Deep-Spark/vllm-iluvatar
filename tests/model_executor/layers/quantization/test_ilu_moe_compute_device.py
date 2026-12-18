@@ -882,3 +882,90 @@ def test_w4a8_prequantized_input_packet_and_norm_tuple(limit):
     assert torch.equal(logits, unpacked_logits)
     actual = method.apply(layer, packed, weights, ids, None, residual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+@pytest.mark.parametrize("activation", ["swigluoai", "swigluoai_uninterleave"])
+@pytest.mark.parametrize("intermediate", [256, 320])
+def test_ixinfer_w4a8_batched_swigluoai_matches_standard_and_cudagraph(
+    activation, intermediate, monkeypatch
+):
+    from vllm_iluvatar.ilu_util.arch import cuda_arch
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import ilu_ixinfer_w4a8
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEComputeSelection,
+        MoEWeights,
+        make_moe_compute,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_online_w4a8_config,
+    )
+
+    if cuda_arch() != "ivcore11":
+        pytest.skip("IxInfer NN v2 batched GEMV is ivcore11-only")
+
+    torch.manual_seed(42)
+    hidden, experts, capacity = 512, 2, 6
+    selection = MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11")
+    cfg = pad_online_w4a8_config(
+        MoEComputeConfig(
+            hidden,
+            intermediate,
+            experts,
+            experts,
+            activation=activation,
+            limit=7.0,
+            alpha=1.702,
+            beta=1.0,
+        ),
+        intermediate,
+        selection,
+    )
+    compute = make_moe_compute(cfg, selection)
+    compute.validate_batched_activation()
+
+    tensors = []
+    for n, k in (
+        (2 * compute.intermediate, compute.config.w13_k),
+        (compute.config.w2_n, compute.config.w2_k),
+    ):
+        w_shape, s_shape = compute.weight_spec.shapes(experts, n, k)
+        w = torch.empty(w_shape, device="cuda", dtype=torch.int8)
+        s = torch.empty(s_shape, device="cuda", dtype=torch.float32)
+        for expert in range(experts):
+            raw = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+            blk_s = torch.full(((n + 127) // 128, (k + 127) // 128), 0.01, device="cuda")
+            ops.fp8_block_to_w4a8(raw, blk_s, w[expert], s[expert], weight_format="ixinfer_nn")
+        tensors.extend((w, s))
+    weights = MoEWeights(compute.weight_spec, *tensors)
+    compute.validate_weights(weights)
+
+    counts = torch.tensor([3, 4], device="cuda", dtype=torch.int32)
+    batched_x = torch.randn((experts, capacity, hidden), device="cuda", dtype=torch.bfloat16)
+    out = torch.zeros_like(batched_x)
+    ws = compute.workspace_spec(experts * capacity, batched_x.dtype, batched=True).allocate("cuda")
+
+    compute.run_batched(batched_x, weights, None, counts, output=out, workspace=ws)
+
+    ctx = SimpleNamespace(attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=7))
+    monkeypatch.setattr(ilu_ixinfer_w4a8, "get_forward_context", lambda: ctx)
+    flat_active = torch.cat([batched_x[0, :3], batched_x[1, :4]], dim=0)
+    topk_ids = torch.tensor([[0], [0], [0], [1], [1], [1], [1]], device="cuda", dtype=torch.int32)
+    topk_weights = torch.ones((7, 1), device="cuda", dtype=torch.float32)
+    std_ws = compute.workspace_spec(7, flat_active.dtype).allocate("cuda")
+    expected = compute.run_standard(
+        flat_active, weights, topk_weights, topk_ids, None, workspace=std_ws
+    )
+    actual_active = torch.cat([out[0, :3], out[1, :4]], dim=0)
+    torch.testing.assert_close(actual_active, expected, rtol=1e-2, atol=2e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compute.run_batched(batched_x, weights, None, counts, output=out, workspace=ws)
+    batched_x.mul_(0.5)
+    graph.replay()
+    flat_active2 = torch.cat([batched_x[0, :3], batched_x[1, :4]], dim=0)
+    expected2 = compute.run_standard(
+        flat_active2, weights, topk_weights, topk_ids, None, workspace=std_ws
+    )
+    actual_active2 = torch.cat([out[0, :3], out[1, :4]], dim=0)
+    torch.testing.assert_close(actual_active2, expected2, rtol=1e-2, atol=2e-2)

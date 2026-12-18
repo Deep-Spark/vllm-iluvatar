@@ -13,9 +13,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
-    compute_nixl_compatibility_hash,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_attention_spec,
     _is_ssm_spec,
@@ -80,16 +77,8 @@ class RegistrationMixin:
         return is_virtual_packed_layout(self.kv_cache_config, kv_caches)
 
     def _compute_push_compat_hash(self) -> str:
-        if getattr(self, "dsv41_layout", None) is not None or getattr(
-            self, "_has_mamba", False
-        ):
-            return compute_ilu_push_compatibility_hash(
-                self.vllm_config,
-                transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
-            )
-        return compute_nixl_compatibility_hash(
+        return compute_ilu_push_compatibility_hash(
             self.vllm_config,
-            self.backend_name,
             transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
         )
 

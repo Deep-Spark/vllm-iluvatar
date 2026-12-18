@@ -32,6 +32,7 @@
   日志 `V4.1 native packed FP8 dispatch active` 表示已启用。
   设置 `VLLM_ILU_V41_PACKED_FP8_DISPATCH=0` 并重启可关闭打包。
 - 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
+- 运行镜像按目标架构安装 `dsv41_kernels`，构建阶段检查原生主库加载并记录算子源码版本。
 - 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。
 - 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。
 - 新增 DeepSeek-V4 Flash FP8 的 DSpark draft model，以及 KV cache 跨距校验。

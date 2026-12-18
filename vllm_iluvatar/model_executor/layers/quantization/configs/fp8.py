@@ -230,14 +230,18 @@ class IluFp8Config(Fp8Config):
                         get_moe_backend,
                     )
 
+                    device_arch = cuda_arch()
                     selection = select_four_bit_expert_compute(
-                        cuda_arch(), moe_mode, source="block-FP8"
+                        device_arch, moe_mode, source="block-FP8"
                     )
                     weight_spec = get_moe_backend(selection).weight_specs[
                         selection.layout
                     ]
                     validate_moe_quant_method(
-                        "block-FP8", weight_spec.format_id, quant_method
+                        "block-FP8",
+                        weight_spec.format_id,
+                        quant_method,
+                        arch=device_arch,
                     )
                 return IluFp8MoEMethod(self, layer), "quantized"
         return super().get_quant_method(layer, prefix), "quantized"

@@ -103,9 +103,7 @@ def unswizzle_w4a8_4d(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _replace_layer_weight(
-    layer, attr_name: str, tensor: torch.Tensor
-) -> torch.Tensor:
+def _replace_layer_weight(layer, attr_name: str, tensor: torch.Tensor) -> torch.Tensor:
     """Replace a layer weight parameter/buffer so the old layout is freed immediately."""
     if layer is None or not hasattr(layer, attr_name):
         return tensor

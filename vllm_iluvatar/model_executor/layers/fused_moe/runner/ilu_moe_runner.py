@@ -821,9 +821,7 @@ class IluMoERunner(MoERunner):
         topk_ids = (
             topk_ids_out
             if use_out
-            else torch.empty(
-                (m, top_k), dtype=torch.int32, device=hidden_states.device
-            )
+            else torch.empty((m, top_k), dtype=torch.int32, device=hidden_states.device)
         )
         ixmm.router_gate_topk(
             hidden_states,
@@ -883,9 +881,7 @@ class IluMoERunner(MoERunner):
         payload_dtype = torch.int8 if is_int8_routed else torch.float8_e4m3fn
         router_top_k = int(getattr(self.router, "top_k", 0))
         pre_pack = (
-            lookup_moe_post_ln_pack(
-                hidden_states, expected_pack_dtype=payload_dtype
-            )
+            lookup_moe_post_ln_pack(hidden_states, expected_pack_dtype=payload_dtype)
             if router_top_k > 0
             else None
         )

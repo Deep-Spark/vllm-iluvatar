@@ -197,7 +197,10 @@ class DPVocabController:
         self._pair_projections = 0
         try:
             yield
-            if self._pair_projections != self._expected_projections or self.pending_target:
+            if (
+                self._pair_projections != self._expected_projections
+                or self.pending_target
+            ):
                 raise RuntimeError(
                     "Vocabulary pair requires target and draft projections"
                 )

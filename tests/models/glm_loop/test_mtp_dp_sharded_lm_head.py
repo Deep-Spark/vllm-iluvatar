@@ -123,6 +123,7 @@ def test_patch_autoregressive_speculator_registers_cleanly(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
         AutoRegressiveSpeculator,
     )
+
     from vllm_iluvatar.ilu_patch.general_patches.spec_decode import (
         patch_autoregressive_speculator,
     )
@@ -186,10 +187,10 @@ def test_make_capture_enables_lockstep_warmup_flag(monkeypatch):
 
 
 def test_shared_lm_head_defers_fp8_proxy_until_target_attached(monkeypatch):
-    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
     from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
         IluFp8Config,
     )
+    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
 
     monkeypatch.setattr(mtp_mod, "is_ivcore30", lambda: True)
     monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
@@ -260,11 +261,14 @@ def test_get_top_tokens_uses_eager_fallback_outside_capture(monkeypatch):
 
 
 @requires_cuda
-@pytest.mark.parametrize("dp_size,vocab_size,num_local", [(4, 4096, 3), (16, 154880, 2)])
+@pytest.mark.parametrize(
+    "dp_size,vocab_size,num_local", [(4, 4096, 3), (16, 154880, 2)]
+)
 def test_dp_sharded_fp8_lm_head_exact_argmax_vs_full_logits(
     dp_size, vocab_size, num_local
 ):
     from vllm.config import VllmConfig, set_current_vllm_config
+
     from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
         IluFp8Config,
     )
@@ -275,7 +279,9 @@ def test_dp_sharded_fp8_lm_head_exact_argmax_vs_full_logits(
     torch.manual_seed(42 + dp_size)
     device = torch.device("cuda")
     hidden_size = 256 if vocab_size == 4096 else 6144
-    weight = (torch.randn(vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.05)
+    weight = (
+        torch.randn(vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.05
+    )
     head = SimpleNamespace(weight=weight, tp_size=1, shard_indices=(0, vocab_size, 0))
     quant_config = IluFp8Config(is_checkpoint_fp8_serialized=True)
 
@@ -338,6 +344,7 @@ def test_dp_sharded_fp8_lm_head_exact_argmax_vs_full_logits(
 @requires_cuda
 def test_dp_sharded_fp8_lm_head_cuda_graph_capture_and_replay():
     from vllm.config import VllmConfig, set_current_vllm_config
+
     from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
         IluFp8Config,
     )
@@ -352,7 +359,9 @@ def test_dp_sharded_fp8_lm_head_cuda_graph_capture_and_replay():
     hidden_size = 256
     num_local = 3
 
-    weight = torch.randn(vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.05
+    weight = (
+        torch.randn(vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.05
+    )
     head = SimpleNamespace(weight=weight, tp_size=1, shard_indices=(0, vocab_size, 0))
     quant_config = IluFp8Config(is_checkpoint_fp8_serialized=True)
 

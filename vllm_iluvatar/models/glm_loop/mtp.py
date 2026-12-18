@@ -108,13 +108,13 @@ class _Fp8DraftLMHeadProxy:
             self.dp_size = dp_group.world_size
             self.dp_rank = dp_group.rank_in_group
             self.dp_comm = dp_comm
-            weight_src = head.weight.data[self.vocab_start : self.vocab_end].contiguous()
+            weight_src = head.weight.data[
+                self.vocab_start : self.vocab_end
+            ].contiguous()
         else:
             weight_src = head.weight.data
 
-        self.output_size_per_partition, self.input_size_per_partition = (
-            weight_src.shape
-        )
+        self.output_size_per_partition, self.input_size_per_partition = weight_src.shape
         self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(weight_src)
         self.weight_scale = scale.reshape(-1)
         self._can_use_gemm = self.tp_size > 1
@@ -379,6 +379,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
     def prepare_fp8_draft_lm_head(self, *, only_loaded: bool = False) -> None:
         """Build (or finalize after target_lm_head attachment) FP8 draft LM head proxies."""
         from vllm.distributed import parallel_state as pstate
+
         from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
             IluFp8Config,
         )
@@ -393,16 +394,18 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 
         lp = self.logits_processor
         can_shard_lp = (
-            not lp.logits_as_input
-            and lp.soft_cap is None
-            and lp.scale == 1.0
+            not lp.logits_as_input and lp.soft_cap is None and lp.scale == 1.0
         )
         dp_group = getattr(pstate, "_DP", None) if can_shard_lp else None
         loaded_layers = getattr(self, "_loaded_lm_head_layers", set())
         all_sharded = True
         for layer_key, layer in self.model.layers.items():
+            head = layer.shared_head.head
+            weight = getattr(head, "weight", None)
             existing = getattr(layer, "_fp8_head_proxy", None)
-            if existing is not None:
+            if existing is not None and getattr(
+                existing, "_source_weight_id", None
+            ) in (None, id(weight)):
                 if not existing.is_dp_sharded:
                     all_sharded = False
                 continue
@@ -410,8 +413,6 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                 # Defer until load_eagle_model attaches target_lm_head to sh.head.
                 all_sharded = False
                 continue
-            head = layer.shared_head.head
-            weight = getattr(head, "weight", None)
             if (
                 weight is not None
                 and weight.is_cuda
@@ -429,9 +430,8 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     )
                     else None
                 )
-                proxy = _Fp8DraftLMHeadProxy(
-                    head, self.quant_config, dp_group=use_dp
-                )
+                proxy = _Fp8DraftLMHeadProxy(head, self.quant_config, dp_group=use_dp)
+                proxy._source_weight_id = id(weight)
                 layer._fp8_head_proxy = proxy
                 if proxy.is_dp_sharded:
                     logger.info_once(
@@ -450,9 +450,7 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     )
             else:
                 all_sharded = False
-        self.supports_dp_sharded_top_tokens = (
-            len(self.model.layers) > 0 and all_sharded
-        )
+        self.supports_dp_sharded_top_tokens = len(self.model.layers) > 0 and all_sharded
 
     def process_weights_after_loading(self):
         for layer in self.model.layers.values():
@@ -497,7 +495,9 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     loaded_heads.add(layer)
                     yield f"model.layers.{layer}.shared_head.head.weight", lm_head
 
-        loaded = load_decoder_weights(self, draft_weights(), self.config.n_routed_experts)
+        loaded = load_decoder_weights(
+            self, draft_weights(), self.config.n_routed_experts
+        )
         self._loaded_lm_head_layers = loaded_heads
         return loaded
 

@@ -4459,3 +4459,52 @@ def test_missing_remote_host_port_and_full_hit_fallback():
     res_empty = w2.get_transfer_results()
     assert res_empty.failed_recving == {"req-empty-blks"}
     assert res_empty.finished_recving == {"req-empty-blks"}
+
+
+def test_push_compat_hash_is_speculator_and_backend_agnostic():
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    def _make_cfg(
+        *,
+        model="MiniMax-M3.1-Flash",
+        dtype="torch.bfloat16",
+        cache_dtype="bfloat16",
+        spec=None,
+    ):
+        model_cfg = SimpleNamespace(
+            model=model,
+            dtype=dtype,
+            get_total_num_kv_heads=lambda: 4,
+            get_head_size=lambda: 128,
+            get_total_num_hidden_layers=lambda: 60,
+        )
+        return SimpleNamespace(
+            model_config=model_cfg,
+            cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+            speculative_config=spec,
+        )
+
+    def _make_worker(cfg, backend_name):
+        w = object.__new__(RegistrationMixin)
+        w.vllm_config = cfg
+        w.backend_name = backend_name
+        w.dsv41_layout = None
+        w._has_mamba = False
+        w._TRANSFER_MODE = "push"
+        return w
+
+    prefill_w = _make_worker(_make_cfg(spec=None), "FLASH_ATTN")
+    decode_w = _make_worker(
+        _make_cfg(spec=SimpleNamespace(method="dspark", num_speculative_tokens=5)),
+        "TRITON_ATTN",
+    )
+    assert prefill_w._compute_push_compat_hash() == decode_w._compute_push_compat_hash()
+
+    wrong_dtype_w = _make_worker(_make_cfg(cache_dtype="fp8"), "TRITON_ATTN")
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != wrong_dtype_w._compute_push_compat_hash()
+    )

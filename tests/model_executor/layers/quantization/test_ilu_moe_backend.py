@@ -689,9 +689,9 @@ def test_activation_at_binding(monkeypatch, activation, batched, backend_name):
         num_dispatchers=lambda: 1,
     )
     monkeypatch.setattr(FusedMoEExpertsModular, "__init__", lambda self, *args: None)
-    unsupported = activation.startswith("swigluoai") or (
-        activation == "swiglustep" and backend_name == "ixinfer_w4a8"
-    )
+    unsupported = (
+        activation.startswith("swigluoai") and backend_name == "ixmm_fp4fp8"
+    ) or (activation == "swiglustep" and backend_name == "ixinfer_w4a8")
     if batched and unsupported:
         with pytest.raises(
             NotImplementedError, match=f"batched experts do not support {activation}"

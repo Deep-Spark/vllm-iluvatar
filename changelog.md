@@ -14,6 +14,23 @@
 
 ### Added
 
+- DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
+  eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
+  `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。
+  `VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS=all` 允许各跳协商预填充 INT8
+  传输。收端缺少解码能力时保留 BF16，布局不匹配或显存不足时回退到原通信路径。
+  通过启动日志 `packed async PP exchange active` 确认命中。
+  设置 `VLLM_ILU_PP_PACKED_EXCHANGE=0` 并重启可关闭打包传输。
+- DeepSeek V4.1 支持在 FP4/FP8 MoE 展开前量化，设置
+  `IXFORMER_V41_PREFILL_MOE_QUANT_ONCE=1` 后对 4096 至 16384 行、
+  隐藏维度 5120、Top-K 为 6 的 BF16 输入生效。取消该变量并重启可回退。
+  TP1 的 KV 生产端支持共享专家融合 SwiGLU 和 FP8 量化。
+- DeepSeek V4.1 在 TG300 上支持 DP4×TP2 原生 FP8 路由打包。使用
+  ixMM FP4/FP8 专家和等长 Decode 批次时，同时设置
+  `VLLM_ILU_V41_PACKED_FP8_DISPATCH=1` 和 `VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT=1`，
+  主模型 Top-6 和草稿模型 Top-3 可复用 DP8 的原生打包路径。
+  日志 `V4.1 native packed FP8 dispatch active` 表示已启用。
+  设置 `VLLM_ILU_V41_PACKED_FP8_DISPATCH=0` 并重启可关闭打包。
 - 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
 - 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。
 - 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。

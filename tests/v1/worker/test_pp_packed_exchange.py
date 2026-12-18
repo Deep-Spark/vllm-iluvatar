@@ -280,20 +280,26 @@ def test_auxiliary_fields_and_receiver_without_int8(monkeypatch):
         assert packed.prefill == packed.base
 
 
-@pytest.mark.parametrize("failure", ["schema", "memory", None])
+@pytest.mark.parametrize(
+    "failure", ["schema", "memory", "other_model", "sync", "spec", "off", "arch", None]
+)
 def test_worker_preserves_full_buffers_on_fallback(monkeypatch, failure):
     from vllm import distributed
     from vllm.sequence import IntermediateTensors
 
     from vllm_iluvatar import envs
+    from vllm_iluvatar.models.deepseek_v41 import model as v41
+    from vllm_iluvatar.models.deepseek_v41.vl_model import IluDeepseekV41VLForCausalLM
     from vllm_iluvatar.v1.worker import gpu_worker
 
-    monkeypatch.setattr(gpu_worker, "is_ivcore30", lambda: True)
-    monkeypatch.setattr(gpu_worker, "is_ilu_dsv41_model_config", lambda _: True)
-    monkeypatch.setenv("VLLM_ILU_PP_SYNC_SENDRECV", "0")
+    monkeypatch.setattr(gpu_worker, "is_ivcore11", lambda: False)
+    monkeypatch.setattr(gpu_worker, "is_ivcore30", lambda: failure != "arch")
+    monkeypatch.setattr(v41, "is_ivcore30", lambda: failure != "arch")
+    monkeypatch.setenv("VLLM_ILU_PP_SYNC_SENDRECV", "1" if failure == "sync" else "0")
     monkeypatch.delenv("VLLM_ILU_PP_PACKED_EXCHANGE", raising=False)
     assert not envs.VLLM_ILU_PP_PACKED_EXCHANGE
-    monkeypatch.setenv("VLLM_ILU_PP_PACKED_EXCHANGE", "1")
+    if failure != "off":
+        monkeypatch.setenv("VLLM_ILU_PP_PACKED_EXCHANGE", "1")
     group = _group(1)
     group.cpu_group = None
     group.is_last_rank = True
@@ -310,7 +316,17 @@ def test_worker_preserves_full_buffers_on_fallback(monkeypatch, failure):
             )
         }
     )
-    model = torch.nn.Identity()
+
+    class PackedModel(torch.nn.Identity):
+        get_packed_pp_exchange = staticmethod(
+            IluDeepseekV41VLForCausalLM.get_packed_pp_exchange
+        )
+
+    assert (
+        PackedModel.get_packed_pp_exchange
+        is v41.IluDeepseekV41ForCausalLM.get_packed_pp_exchange
+    )
+    model = torch.nn.Identity() if failure == "other_model" else PackedModel()
     model.make_empty_intermediate_tensors = lambda **kw: kw["batch_size"]
     runner = SimpleNamespace(
         intermediate_tensors=original, model=model, _dummy_run=lambda *a, **kw: None
@@ -319,13 +335,25 @@ def test_worker_preserves_full_buffers_on_fallback(monkeypatch, failure):
         model_runner=runner,
         device=torch.device("cuda"),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
-        vllm_config=SimpleNamespace(speculative_config=None),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        vllm_config=SimpleNamespace(
+            speculative_config=object() if failure == "spec" else None
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=2, tensor_parallel_size=1
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
         _eager_pp_direct_input_supported=lambda: True,
     )
 
+    calls = []
+
     def gather(results, info, group):
+        if not isinstance(info, dict):
+            calls.append("capability")
+            results[:] = [info, info]
+            return
+        calls.append("schema")
+        assert failure in (None, "schema", "memory")
         results[0] = dict(
             info, send_schema=None if failure == "schema" else info["recv_schema"]
         )
@@ -336,9 +364,65 @@ def test_worker_preserves_full_buffers_on_fallback(monkeypatch, failure):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 2 << 30))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     gpu_worker.IluWorker._configure_eager_pp_exchange(worker)
+    if failure in ("arch", "other_model"):
+        assert calls == []
+    elif failure in ("off", "spec", "sync"):
+        assert calls == ["capability"]
+    else:
+        assert calls == ["capability", "schema"]
     if failure is not None:
         assert worker._pp_packed_exchange is None
         assert runner.intermediate_tensors is original
     else:
         assert isinstance(worker._pp_packed_exchange, PackedPPExchange)
         assert runner.intermediate_tensors == 16
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_pp4_one_disabled_rank_skips_probe_on_all_ranks(monkeypatch, rank):
+    from vllm import distributed
+
+    from vllm_iluvatar.models.deepseek_v41 import model as v41
+    from vllm_iluvatar.v1.worker import gpu_worker
+
+    monkeypatch.setattr(gpu_worker, "is_ivcore11", lambda: False)
+    monkeypatch.setattr(gpu_worker, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(v41, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_PP_SYNC_SENDRECV", "0")
+    monkeypatch.setenv("VLLM_ILU_PP_PACKED_EXCHANGE", "0" if rank == 2 else "1")
+    pp = _group(rank, size=4)
+    pp.cpu_group = object()
+    pp.use_cpu_custom_send_recv = False
+    monkeypatch.setattr(distributed, "get_pp_group", lambda: pp)
+
+    class PackedModel(torch.nn.Identity):
+        get_packed_pp_exchange = staticmethod(
+            v41.IluDeepseekV41ForCausalLM.get_packed_pp_exchange
+        )
+
+    model = PackedModel()
+    original = object()
+    runner = SimpleNamespace(
+        model=model, intermediate_tensors=original, _dummy_run=pytest.fail
+    )
+    worker = SimpleNamespace(
+        model_runner=runner,
+        device=torch.device("cuda"),
+        vllm_config=SimpleNamespace(speculative_config=None),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=4, tensor_parallel_size=1
+        ),
+        _eager_pp_direct_input_supported=lambda: True,
+    )
+    enabled = [True, True, False, True]
+
+    def gather(results, local, group):
+        assert group is pp.cpu_group and local is enabled[rank]
+        results[:] = enabled
+
+    with patch.object(gpu_worker.dist, "all_gather_object", side_effect=gather) as vote:
+        gpu_worker.IluWorker._configure_eager_pp_exchange(worker)
+    vote.assert_called_once()
+    assert worker._pp_packed_exchange is None
+    assert worker._pp_send_schema is worker._pp_recv_schema is None
+    assert runner.intermediate_tensors is original

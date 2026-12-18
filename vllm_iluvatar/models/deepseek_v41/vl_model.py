@@ -131,6 +131,9 @@ class IluDeepseekV41VLForCausalLM(
     # positions (all carrying image_token_id, see community
     # ``common/mm_preprocess.py``).
     requires_raw_input_tokens = True
+    get_packed_pp_exchange = staticmethod(
+        IluDeepseekV41ForCausalLM.get_packed_pp_exchange
+    )
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

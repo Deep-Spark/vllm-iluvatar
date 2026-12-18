@@ -77,6 +77,13 @@ def test_moe_selects_runner_from_quant_method(
     quant = object.__new__(IluW4A8NNMoEMethod) if converted else object()
     runner = torch.nn.Module()
     runner._quant_method = quant
+    runner.routed_experts = torch.nn.Module()
+    monkeypatch.setenv(
+        "IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1" if not converted else "0"
+    )
+    monkeypatch.setattr(
+        mod.IluDeepseekV41MoE, "_uses_forward_dp_ep", lambda self: False
+    )
     runner.moe_config = SimpleNamespace(
         moe_parallel_config=SimpleNamespace(all2all_backend="allgather_reducescatter")
     )
@@ -118,6 +125,7 @@ def test_moe_selects_runner_from_quant_method(
     )
     moe = mod.IluDeepseekV41MoE(config)
     assert shared.fuse_prefill_activation is expect_prefill_fusion
+    assert runner.routed_experts.ilu_quantize_before_expand is (not converted)
     assert moe._use_moe_runner == (converted and override is None)
     assert moe.reuse_norm_quant == (converted and override is None)
     assert enabled == ([True] if converted else [])

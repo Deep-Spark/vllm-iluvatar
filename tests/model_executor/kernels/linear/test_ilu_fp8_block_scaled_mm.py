@@ -614,7 +614,14 @@ def test_shared_prefill_clamped_swiglu_down_projection(monkeypatch, rows, fused_
     scales = torch.rand(channels, device="cuda", generator=rng)
     layer = _make_layer(w, scales)
     kernel = _make_kernel(128, 128, torch.bfloat16)
-    layer.quant_method = types.SimpleNamespace(fp8_linear=kernel)
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.deepseek_v41_linear import (
+        IluDeepseekV41FP8LinearMethod,
+    )
+
+    method = object.__new__(IluDeepseekV41FP8LinearMethod)
+    method.fp8_linear = kernel
+    method._bf16 = method.int8_scheme = None
+    layer.quant_method = method
     layer.tp_size, layer.reduce_results, layer.bias = 1, False, None
     layer.forward = lambda a: (kernel.apply_block_scaled_mm(a, w, None, scales), None)
 
@@ -649,6 +656,10 @@ def test_shared_prefill_clamped_swiglu_down_projection(monkeypatch, rows, fused_
     assert calls == ["ixformer_perf"] * fused_calls
     assert torch.equal(actual, reference)
 
+    for field in ("_bf16", "int8_scheme"):
+        setattr(method, field, object())
+        assert method.try_apply_clamped_swiglu(layer, x, 10.0) is None
+        setattr(method, field, None)
     layer.tp_size = 2
     assert kernel.apply_clamped_swiglu(layer, x, 10.0) is None
     layer.tp_size = 1

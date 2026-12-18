@@ -191,46 +191,57 @@ class IluWorker(Worker):
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
         self._pp_packed_exchange = None
+        parallel = self.parallel_config
         if (
-            not self._eager_pp_direct_input_supported()
-            or getattr(self.device, "type", None) != "cuda"
+            getattr(parallel, "pipeline_parallel_size", 1) <= 1
+            or parallel.tensor_parallel_size != 1
         ):
             return
-        from vllm_iluvatar import envs as ilu_envs
 
-        packed = (
-            is_ivcore30()
-            and not ilu_envs.VLLM_ILU_PP_SYNC_SENDRECV
-            and ilu_envs.VLLM_ILU_PP_PACKED_EXCHANGE
-            and is_ilu_dsv41_model_config(self.model_config)
-            and self.vllm_config.speculative_config is None
-        )
+        runner = self.model_runner
+        model = getattr(runner, "model", None)
+        # The top-level model class is shared across PP stages. Its static
+        # provider declares capability independently of rank-local flags.
+        provider = getattr(type(model), "get_packed_pp_exchange", None)
+        packed = is_ivcore30() and callable(provider)
         if not packed and not is_ivcore11():
             return
-        parallel = self.parallel_config
-        runner = self.model_runner
-        if (
-            parallel.tensor_parallel_size != 1
-            or getattr(runner, "is_pooling_model", False)
-            or getattr(runner, "is_encoder_decoder", False)
-            or getattr(runner, "use_aux_hidden_state_outputs", False)
-            or getattr(
+
+        supported = (
+            self._eager_pp_direct_input_supported()
+            and getattr(self.device, "type", None) == "cuda"
+            and not getattr(runner, "is_pooling_model", False)
+            and not getattr(runner, "is_encoder_decoder", False)
+            and not getattr(runner, "use_aux_hidden_state_outputs", False)
+            and not getattr(
                 getattr(runner, "pp_handler", None), "aux_hidden_state_relay_keys", None
             )
-            or not callable(getattr(runner, "model", None))
-            or not callable(getattr(runner, "_dummy_run", None))
-        ):
+            and callable(model)
+            and callable(getattr(model, "register_forward_hook", None))
+            and callable(getattr(runner, "_dummy_run", None))
+        )
+        if not packed and not supported:
             return
 
         from vllm.distributed import get_pp_group
         from vllm.sequence import IntermediateTensors
 
         pp = get_pp_group()
-        model = runner.model
-        if packed and pp.use_cpu_custom_send_recv:
-            return
-        if not hasattr(model, "register_forward_hook"):
-            return
+        if packed:
+            # Even a disabled rank must vote before the first dummy forward.
+            exchange = (
+                provider(self.vllm_config)
+                if supported and not pp.use_cpu_custom_send_recv
+                else None
+            )
+            enabled = [False] * pp.world_size
+            dist.all_gather_object(enabled, exchange is not None, group=pp.cpu_group)
+            if not all(enabled):
+                if pp.is_first_rank and any(enabled):
+                    logger.warning(
+                        "Packed PP disabled: inconsistent rank support %s", enabled
+                    )
+                return
 
         probe_tokens = max(
             2,
@@ -293,18 +304,7 @@ class IluWorker(Worker):
             "free_bytes": int(free_bytes),
         }
         if packed:
-            from vllm_iluvatar.models.deepseek_v41._packed_pp import (
-                PackedPPExchange,
-                int8_prefill_schema,
-            )
-            from vllm_iluvatar.models.deepseek_v41._prefill_pp_codec import (
-                codec_available,
-            )
-
-            local_info["can_decode_int8"] = codec_available()
-            local_info["int8_send_schema"] = int8_prefill_schema(
-                send_schema, pp, ilu_envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS
-            )
+            local_info.update(exchange.local_capabilities(send_schema, pp))
         gathered: list[dict] = [None] * pp.world_size  # type: ignore[list-item]
         dist.all_gather_object(gathered, local_info, group=pp.cpu_group)
 
@@ -320,7 +320,7 @@ class IluWorker(Worker):
             runner, "max_num_tokens", self.scheduler_config.max_num_batched_tokens
         )
         if packed:
-            self._pp_packed_exchange = PackedPPExchange.negotiate(
+            self._pp_packed_exchange = exchange.negotiate(
                 self.device, pp, gathered, max_tokens
             )
             if self._pp_packed_exchange is None:
@@ -1092,10 +1092,8 @@ class IluWorker(Worker):
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None
         if getattr(self, "_pp_packed_exchange", None) is not None:
-            logger.info(
-                "ILU packed PP exchange stats: %s", self._pp_packed_exchange.stats
-            )
-            self._pp_packed_exchange.drain_sends()
+            self._pp_packed_exchange.close()
+            self._pp_packed_exchange = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()

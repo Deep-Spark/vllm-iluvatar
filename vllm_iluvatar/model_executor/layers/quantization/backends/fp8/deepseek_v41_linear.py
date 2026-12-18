@@ -225,6 +225,14 @@ class IluDeepseekV41FP8LinearMethod(IluFp8LinearMethod):
             return
         super().process_weights_after_loading(layer)
 
+    def try_apply_clamped_swiglu(
+        self, layer: torch.nn.Module, gate_up: torch.Tensor, limit: float
+    ) -> torch.Tensor | None:
+        if self._bf16 is not None or self.int8_scheme is not None:
+            return None
+        apply_fused = getattr(self.fp8_linear, "apply_clamped_swiglu", None)
+        return apply_fused(layer, gate_up, limit) if apply_fused is not None else None
+
     def apply(
         self,
         layer: torch.nn.Module,

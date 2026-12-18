@@ -7,6 +7,7 @@ import logging
 import sys
 from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -456,6 +457,32 @@ def test_pp_exchange_schema_and_drain(monkeypatch):
     assert all(w.recorded_streams == ["stream0"] for w in wrapped.values())
 
 
+def test_ivcore11_non_eager_pp_skips_negotiation(monkeypatch):
+    import vllm_iluvatar.v1.worker.gpu_worker as gw
+
+    monkeypatch.setattr(gw, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(gw, "is_ivcore30", lambda: False)
+    pp = SimpleNamespace(world_size=2, cpu_group="cpu_g")
+    distributed = ModuleType("vllm.distributed")
+    distributed.get_pp_group = lambda: pp
+    sequence = ModuleType("vllm.sequence")
+    sequence.IntermediateTensors = object
+    monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+    monkeypatch.setitem(sys.modules, "vllm.sequence", sequence)
+    worker = _make_worker(SimpleNamespace(model=None))
+    worker.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=2, tensor_parallel_size=1
+    )
+    worker._eager_pp_direct_input_supported = lambda: False
+    gather = Mock()
+    monkeypatch.setattr(gw.dist, "all_gather_object", gather)
+
+    worker._configure_eager_pp_exchange()
+    gather.assert_not_called()
+    assert worker._pp_send_schema is worker._pp_recv_schema is None
+    assert worker._pp_packed_exchange is None
+
+
 @pytest.mark.parametrize(
     "fresh_alloc,free_bytes,schema_match,expected_active,expected_defer",
     [
@@ -481,6 +508,7 @@ def test_configure_eager_pp_exchange_negotiation(
     monkeypatch.setitem(sys.modules, "vllm.config.compilation", vllm_comp_mod)
 
     monkeypatch.setattr(gw, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(gw, "is_ivcore30", lambda: False)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (free_bytes, 32 << 30))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
@@ -554,6 +582,8 @@ def test_configure_eager_pp_exchange_negotiation(
     monkeypatch.setitem(sys.modules, "vllm.distributed", vllm_dist)
 
     def fake_all_gather_object(dst, local_val, group=None):
+        assert group == pp.cpu_group
+        assert isinstance(local_val, dict)
         dst[0] = {
             "send_schema": (("h", (16,), torch.bfloat16),),
             "recv_schema": None,
@@ -571,7 +601,8 @@ def test_configure_eager_pp_exchange_negotiation(
             }
         )
 
-    monkeypatch.setattr(gw.dist, "all_gather_object", fake_all_gather_object)
+    gather = Mock(side_effect=fake_all_gather_object)
+    monkeypatch.setattr(gw.dist, "all_gather_object", gather)
 
     class Runner:
         decode_query_len = 1
@@ -613,6 +644,7 @@ def test_configure_eager_pp_exchange_negotiation(
     )
 
     worker._configure_eager_pp_exchange()
+    gather.assert_called_once()
     assert (worker._pp_recv_schema is not None) is expected_active
     assert worker._pp_defer_send_wait is expected_defer
     assert worker.model_runner.intermediate_tensors.tensors["h"].shape[0] == 16

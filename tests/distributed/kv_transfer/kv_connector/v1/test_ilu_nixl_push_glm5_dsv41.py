@@ -4462,12 +4462,19 @@ def test_missing_remote_host_port_and_full_hit_fallback():
     assert res_empty.failed_recving == {"req-empty-blks"}
     assert res_empty.finished_recving == {"req-empty-blks"}
 
+
 def test_push_compat_hash_is_speculator_and_backend_agnostic():
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
         RegistrationMixin,
     )
 
-    def _make_cfg(*, model="MiniMax-M3.1-Flash", dtype="torch.bfloat16", cache_dtype="bfloat16", spec=None):
+    def _make_cfg(
+        *,
+        model="MiniMax-M3.1-Flash",
+        dtype="torch.bfloat16",
+        cache_dtype="bfloat16",
+        spec=None,
+    ):
         model_cfg = SimpleNamespace(
             model=model,
             dtype=dtype,
@@ -4499,4 +4506,7 @@ def test_push_compat_hash_is_speculator_and_backend_agnostic():
     assert prefill_w._compute_push_compat_hash() == decode_w._compute_push_compat_hash()
 
     wrong_dtype_w = _make_worker(_make_cfg(cache_dtype="fp8"), "TRITON_ATTN")
-    assert prefill_w._compute_push_compat_hash() != wrong_dtype_w._compute_push_compat_hash()
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != wrong_dtype_w._compute_push_compat_hash()
+    )

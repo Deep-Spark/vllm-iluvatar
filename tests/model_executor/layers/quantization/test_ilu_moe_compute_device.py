@@ -883,6 +883,7 @@ def test_w4a8_prequantized_input_packet_and_norm_tuple(limit):
     actual = method.apply(layer, packed, weights, ids, None, residual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+
 @pytest.mark.parametrize("activation", ["swigluoai", "swigluoai_uninterleave"])
 @pytest.mark.parametrize("intermediate", [256, 320])
 def test_ixinfer_w4a8_batched_swigluoai_matches_standard_and_cudagraph(
@@ -933,23 +934,33 @@ def test_ixinfer_w4a8_batched_swigluoai_matches_standard_and_cudagraph(
         s = torch.empty(s_shape, device="cuda", dtype=torch.float32)
         for expert in range(experts):
             raw = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
-            blk_s = torch.full(((n + 127) // 128, (k + 127) // 128), 0.01, device="cuda")
-            ops.fp8_block_to_w4a8(raw, blk_s, w[expert], s[expert], weight_format="ixinfer_nn")
+            blk_s = torch.full(
+                ((n + 127) // 128, (k + 127) // 128), 0.01, device="cuda"
+            )
+            ops.fp8_block_to_w4a8(
+                raw, blk_s, w[expert], s[expert], weight_format="ixinfer_nn"
+            )
         tensors.extend((w, s))
     weights = MoEWeights(compute.weight_spec, *tensors)
     compute.validate_weights(weights)
 
     counts = torch.tensor([3, 4], device="cuda", dtype=torch.int32)
-    batched_x = torch.randn((experts, capacity, hidden), device="cuda", dtype=torch.bfloat16)
+    batched_x = torch.randn(
+        (experts, capacity, hidden), device="cuda", dtype=torch.bfloat16
+    )
     out = torch.zeros_like(batched_x)
-    ws = compute.workspace_spec(experts * capacity, batched_x.dtype, batched=True).allocate("cuda")
+    ws = compute.workspace_spec(
+        experts * capacity, batched_x.dtype, batched=True
+    ).allocate("cuda")
 
     compute.run_batched(batched_x, weights, None, counts, output=out, workspace=ws)
 
     ctx = SimpleNamespace(attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=7))
     monkeypatch.setattr(ilu_ixinfer_w4a8, "get_forward_context", lambda: ctx)
     flat_active = torch.cat([batched_x[0, :3], batched_x[1, :4]], dim=0)
-    topk_ids = torch.tensor([[0], [0], [0], [1], [1], [1], [1]], device="cuda", dtype=torch.int32)
+    topk_ids = torch.tensor(
+        [[0], [0], [0], [1], [1], [1], [1]], device="cuda", dtype=torch.int32
+    )
     topk_weights = torch.ones((7, 1), device="cuda", dtype=torch.float32)
     std_ws = compute.workspace_spec(7, flat_active.dtype).allocate("cuda")
     expected = compute.run_standard(

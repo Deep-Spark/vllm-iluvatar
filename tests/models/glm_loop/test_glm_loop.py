@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from conftest import requires_cuda
 from vllm import ModelRegistry
 from vllm import distributed as dist
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
@@ -972,7 +973,16 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
     calls = []
 
     def attend(
-        q, rows, ids, lengths, scale, *, return_lse, q_scale=None, kv_scale=None
+        q,
+        rows,
+        ids,
+        lengths,
+        scale,
+        *,
+        return_lse,
+        q_scale=None,
+        kv_scale=None,
+        **_kwargs,
     ):
         calls.append(rows[ids[0, : lengths[0]], 0].tolist())
         return q.new_zeros((*q.shape[:2], config.kv_lora_rank)), q.new_zeros(
@@ -988,7 +998,7 @@ def test_strided_kv_remapping_uses_each_bank_stride(tiny_engine_config, monkeypa
     q_pe = torch.zeros(1, 16, config.qk_rope_head_dim)
     window._forward_cuda(q_nope, q_pe, None, None, md, {"source": md}, step)
     assert calls == [[0, 12 * width], [8 * width, width]]
-    assert set(step.indices[id(buffer)]) == {(id(md), 6, 1)}
+    assert set(step.indices[id(buffer)]) == {(id(md), 6, 1, 0)}
     assert set(step.window_indices) == {(id(md), 4)}
 
 
@@ -1207,3 +1217,143 @@ def test_mixed_fp8_dense_and_w4a8_nn_experts(
     assert hasattr(l0.self_attn.kv_b_proj, "W_UK_T")
     assert not hasattr(l0.self_attn.kv_b_proj, "weight")
     assert not hasattr(l0.self_attn.kv_b_proj, "weight_scale_inv")
+
+
+@torch.inference_mode()
+def test_ivcore11_int8_kv_b_proj_prepare_absorbed_weights():
+    """Verify ivcore11 w8a8_int8 transposed [K, N] kv_b_proj dequantization."""
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopAttention
+
+    torch.manual_seed(1111)
+    heads, nope, value, kv_rank = 4, 192, 256, 512
+    n_out = heads * (nope + value)
+    w_nk_int8 = torch.randint(-120, 121, (n_out, kv_rank), dtype=torch.int8)
+    scale = torch.rand(n_out, dtype=torch.float32) * 0.02 + 1e-4
+    expected_bf16 = (w_nk_int8.float() * scale.unsqueeze(-1)).to(torch.bfloat16)
+    exp_k, exp_v = expected_bf16.view(heads, nope + value, kv_rank).split(
+        (nope, value), dim=1
+    )
+
+    proj = torch.nn.Module()
+    proj.weight = torch.nn.Parameter(w_nk_int8.t().contiguous(), requires_grad=False)
+    proj.register_buffer("weight_scale", scale.clone())
+
+    stub = SimpleNamespace(
+        indexer=None,
+        kv_b_proj=proj,
+        heads=heads,
+        nope=nope,
+        value=value,
+        kv_rank=kv_rank,
+        prepare_indexer_weights=lambda: None,
+    )
+    GlmLoopAttention.prepare_absorbed_weights(stub)
+    assert not hasattr(proj, "weight")
+    assert not hasattr(proj, "weight_scale")
+    assert proj.W_UK_T.dtype == torch.bfloat16
+    assert proj.W_UV.dtype == torch.bfloat16
+    assert torch.equal(proj.W_UK_T, exp_k.contiguous())
+    assert torch.equal(proj.W_UV, exp_v.transpose(1, 2).contiguous())
+
+
+def test_int8_prefill_compact_deduplicates_shared_prefix():
+    from vllm_iluvatar.models.glm_loop.attention import (
+        GlmLoopAttentionStep,
+        _get_int8_prefill_compact,
+    )
+
+    # 4 concurrent requests sharing 60 prefix blocks + 4 unique suffix blocks each
+    # (total 256 logical blocks -> 76 unique physical blocks).
+    shared = torch.arange(10, 70, dtype=torch.int32)
+    bt = torch.zeros((4, 68), dtype=torch.int32)
+    for r in range(4):
+        bt[r, :60] = shared
+        bt[r, 60:64] = torch.arange(100 + r * 4, 104 + r * 4, dtype=torch.int32)
+    md = SimpleNamespace(
+        block_size=64,
+        block_table=bt,
+        seq_lens=torch.full((4,), 64 * 64, dtype=torch.int32),
+    )
+
+    res = _get_int8_prefill_compact(md, torch.device("cpu"), skip_zero_blocks=False)
+    total_blks, unique_ids, compact_bt = res
+    assert total_blks == 76
+    assert unique_ids.numel() == 76
+    for r in range(4):
+        reconstructed = unique_ids[compact_bt[r, :64].long()]
+        assert torch.equal(reconstructed, bt[r, :64])
+
+    # Cached reuse returns the exact same tuple without recomputing.
+    assert _get_int8_prefill_compact(md, torch.device("cpu")) is res
+
+    # SWA skip_zero_blocks=True skips block 0 and deduplicates non-zero blocks.
+    bt_swa = torch.zeros((2, 16), dtype=torch.int32)
+    bt_swa[0, 10:14] = torch.tensor([5, 6, 7, 8], dtype=torch.int32)
+    bt_swa[1, 10:14] = torch.tensor([5, 6, 9, 10], dtype=torch.int32)
+    md_swa = SimpleNamespace(
+        block_size=64,
+        block_table=bt_swa,
+        seq_lens=torch.full((2,), 14 * 64, dtype=torch.int32),
+    )
+    n_swa, ids_swa, cbt_swa = _get_int8_prefill_compact(
+        md_swa, torch.device("cpu"), skip_zero_blocks=True
+    )
+    assert n_swa == 6
+    assert torch.equal(ids_swa[cbt_swa[0, 10:14].long()], bt_swa[0, 10:14])
+    assert torch.equal(ids_swa[cbt_swa[1, 10:14].long()], bt_swa[1, 10:14])
+
+    step = GlmLoopAttentionStep(rope=None)
+    assert isinstance(step.int8_prefill_indices, dict)
+    assert isinstance(step.int8_dual_prefill_indices, dict)
+
+
+@requires_cuda
+def test_int8_prefill_indices_step_cache_cuda(cuda_device):
+    from vllm_iluvatar.models.glm_loop.attention import (
+        GlmLoopAttentionStep,
+        _get_int8_prefill_compact,
+        _get_int8_prefill_indices,
+    )
+
+    bs = 64
+    bt = torch.tensor(
+        [[10, 11, 12], [10, 11, 15]], dtype=torch.int32, device=cuda_device
+    )
+    md = SimpleNamespace(
+        block_size=bs,
+        block_table=bt,
+        seq_lens=torch.tensor([192, 192], dtype=torch.int32, device=cuda_device),
+        req_id_per_token=torch.tensor(
+            [0, 0, 1, 1], dtype=torch.int32, device=cuda_device
+        ),
+    )
+    n_blks, unique_ids, compact_bt = _get_int8_prefill_compact(md, cuda_device)
+    assert n_blks == 4  # blocks {10, 11, 12, 15} deduplicated from 6 -> 4
+
+    topk_buf = torch.tensor(
+        [
+            [0, 64, 128, 191, -1, -1, -1, -1],
+            [1, 65, 129, 190, 2, 66, 130, 189],
+            [0, 64, 128, 191, -1, -1, -1, -1],
+            [3, 67, 131, 188, 4, 68, 132, 187],
+        ],
+        dtype=torch.int32,
+        device=cuda_device,
+    )
+    step = GlmLoopAttentionStep(rope=None)
+    idx1, len1, full1 = _get_int8_prefill_indices(
+        md, compact_bt, topk_buf, 4, bs, step, need_all_full=False
+    )
+    assert full1 is None
+    assert len1.tolist() == [4, 8, 4, 8]
+    # Verify physical block correspondence for req 0 & req 1
+    assert unique_ids[idx1[0, :4] // bs].tolist() == [10, 11, 12, 12]
+    assert unique_ids[idx1[2, :4] // bs].tolist() == [10, 11, 15, 15]
+
+    # Second call with same topk_buf reuses cached tensors and lazily populates all_full
+    idx2, len2, full2 = _get_int8_prefill_indices(
+        md, compact_bt, topk_buf, 4, bs, step, need_all_full=True
+    )
+    assert idx2 is idx1
+    assert len2 is len1
+    assert full2 is False

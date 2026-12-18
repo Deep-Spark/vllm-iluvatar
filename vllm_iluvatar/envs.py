@@ -458,6 +458,10 @@ if TYPE_CHECKING:
     VLLM_ILU_COMPACT_RAGGED_GATHER: bool = False
     VLLM_ILU_DP_VOCAB_GROUP_SIZE: int = 0
     VLLM_ILU_FUSE_EP_COMBINE: bool = False
+    VLLM_ILU_HIER_EP_COMBINE: bool = False
+    # Explicit CoreX 5.0.1 libnccl.so.5.0.0.2289 workaround: isolate one ixfd
+    # communicator per captured multi-node FULL CUDA graph (strongstream.cc).
+    VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM: bool = False
     VLLM_ILU_E25_COMPACT_ENGRAM: bool = False
     VLLM_ILU_DS41_DECODE_KV_RESTORE: bool = False
     VLLM_ILU_DS41_GROUPED_INT8_O_PROJ: bool = True
@@ -496,6 +500,7 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_MOE_PREPARE_FUSION: bool = False
     VLLM_ILU_GLM_DSA_PREPARE_FUSION: bool = False
     VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV: bool = True
+    VLLM_ILU_GLM_DSA_INT8_KV: bool = False
     VLLM_ILU_GLM_MTP_FP8_LM_HEAD: bool = True
     VLLM_ILU_GLM_DSA_FP8_ABSORB_UP: bool = True
     VLLM_ILU_MOE_DECODE_PREQUANT_FP8: bool = True
@@ -564,6 +569,10 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND: bool = True
     # GLM-Loop & spec-decode fusion knobs.
     VLLM_ILU_GLM_LOOP_FUSED_SWA: bool = True
+    VLLM_ILU_GLM_LOOP_UNION_G4: str = "off"
+    VLLM_ILU_GLM_LOOP_UNION_G6: str = "auto"
+    VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE: bool = True
+    VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS: int = 1024
     VLLM_ILU_FUSE_INDEXER_WK_WP: bool = True
     VLLM_ILU_GLM_LOOP_1K_PREPARE: bool = True
     VLLM_ILU_GLM_DSA_FUSED_KV_UP: bool = True
@@ -571,7 +580,11 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_FUSED_INPUT_LN_FP8: bool = True
     VLLM_ILU_GLM_FUSED_POST_LN_PACK: bool = True
     VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN: bool = True
+    VLLM_ILU_GLM_MTP_SHARE_INDEX: bool = True
     VLLM_ILU_TP1_FULL_DRAFT_GRAPH: bool = True
+    VLLM_ILU_NCCL_FULL_DRAFT_GRAPH: bool = False
+    VLLM_ILU_DRAFT_LOCAL_ARGMAX: bool = True
+    VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH: bool = True
     # Empty when unset; call sites use is_set / ilu_nixl_common.addrs helpers
     # (not these stubs) so multi-machine PD does not dial localhost by accident.
     VLLM_ILU_NIXL_PROXY_ADDR: str = ""
@@ -596,6 +609,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
+    VLLM_ILU_PP_DECODE_MICROBATCH: bool = True
     VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P: bool = False
     VLLM_ILU_PP_SYNC_SENDRECV: bool = True
 
@@ -1039,6 +1053,10 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ": _bool_reader(
         "VLLM_ILU_GLM5NEXT_TRITON_FG_PROJ", "1"
     ),
+    "VLLM_ILU_HIER_EP_COMBINE": _bool_reader("VLLM_ILU_HIER_EP_COMBINE", "0"),
+    "VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM": _bool_reader(
+        "VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM", "0"
+    ),
     "VLLM_ILU_E25_COMPACT_ENGRAM": _bool_reader(
         "VLLM_ILU_E25_COMPACT_ENGRAM", "0", raise_error=True
     ),
@@ -1165,6 +1183,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_PP_MAX_CONCURRENT_BATCHES": _int_reader(
         "VLLM_ILU_PP_MAX_CONCURRENT_BATCHES", 0, minimum=0
     ),
+    "VLLM_ILU_PP_DECODE_MICROBATCH": _bool_reader("VLLM_ILU_PP_DECODE_MICROBATCH", "1"),
     "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P": _bool_reader(
         "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0"
     ),
@@ -1182,6 +1201,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV": _bool_reader(
         "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", "1"
     ),
+    "VLLM_ILU_GLM_DSA_INT8_KV": _bool_reader("VLLM_ILU_GLM_DSA_INT8_KV", "0"),
     "VLLM_ILU_MOE_DECODE_PREQUANT_FP8": _bool_reader(
         "VLLM_ILU_MOE_DECODE_PREQUANT_FP8", "1"
     ),
@@ -1272,6 +1292,18 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     # GLM-Loop & spec-decode fusion knobs.
     "VLLM_ILU_GLM_LOOP_FUSED_SWA": _bool_reader("VLLM_ILU_GLM_LOOP_FUSED_SWA", "1"),
+    "VLLM_ILU_GLM_LOOP_UNION_G4": _str_reader(
+        "VLLM_ILU_GLM_LOOP_UNION_G4", "off", lower=True
+    ),
+    "VLLM_ILU_GLM_LOOP_UNION_G6": _str_reader(
+        "VLLM_ILU_GLM_LOOP_UNION_G6", "auto", lower=True
+    ),
+    "VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE": _bool_reader(
+        "VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE", "1"
+    ),
+    "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS": _int_reader(
+        "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "1024"
+    ),
     "VLLM_ILU_FUSE_INDEXER_WK_WP": _bool_reader("VLLM_ILU_FUSE_INDEXER_WK_WP", "1"),
     "VLLM_ILU_GLM_LOOP_1K_PREPARE": _bool_reader("VLLM_ILU_GLM_LOOP_1K_PREPARE", "1"),
     "VLLM_ILU_GLM_DSA_FUSED_KV_UP": _bool_reader("VLLM_ILU_GLM_DSA_FUSED_KV_UP", "1"),
@@ -1287,7 +1319,15 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN": _bool_reader(
         "VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN", "1"
     ),
+    "VLLM_ILU_GLM_MTP_SHARE_INDEX": _bool_reader("VLLM_ILU_GLM_MTP_SHARE_INDEX", "1"),
     "VLLM_ILU_TP1_FULL_DRAFT_GRAPH": _bool_reader("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1"),
+    "VLLM_ILU_NCCL_FULL_DRAFT_GRAPH": _bool_reader(
+        "VLLM_ILU_NCCL_FULL_DRAFT_GRAPH", "0"
+    ),
+    "VLLM_ILU_DRAFT_LOCAL_ARGMAX": _bool_reader("VLLM_ILU_DRAFT_LOCAL_ARGMAX", "1"),
+    "VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH": _bool_reader(
+        "VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH", "1"
+    ),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE": _str_reader("VLLM_ILU_GLM_DSA_FP8_KV_SCALE"),
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"

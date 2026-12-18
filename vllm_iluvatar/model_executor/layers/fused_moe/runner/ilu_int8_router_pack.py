@@ -14,6 +14,12 @@ class RouterPacketLayout:
     ids_dtype: torch.dtype | None
 
 
+@dataclass(frozen=True)
+class RoutedInt8PacketLayout:
+    hidden: int
+    top_k: int
+
+
 def pack_router_input(q, scales, logits, input_ids=None):
     packet = ixfops.pack_router_packet(
         q.contiguous(),
@@ -39,3 +45,22 @@ def unpack_router_input(packet, layout, compute_dtype):
         scale = packet[:, layout.hidden : layout.hidden + 4].clone().view(torch.float32)
         quantized = (q, scale, compute_dtype)
     return quantized, logits, ids
+
+
+def pack_routed_int8_input(q, scales, topk_weights, topk_ids):
+    packet = ixfops.pack_routed_int8_packet(
+        q.contiguous(),
+        scales.contiguous(),
+        topk_weights.contiguous(),
+        topk_ids.contiguous(),
+    )
+    return packet, RoutedInt8PacketLayout(q.shape[1], topk_weights.shape[1])
+
+
+def unpack_routed_int8_input(packet, layout, compute_dtype):
+    topk_weights, topk_ids = ixfops.unpack_routed_int8_packet(
+        packet, layout.hidden, layout.top_k
+    )
+    # Routed INT8 packets are always 16-byte aligned; expand reads q and scale in-place.
+    quantized = (packet.view(torch.int8), layout.hidden, compute_dtype)
+    return quantized, topk_weights, topk_ids

@@ -34,7 +34,8 @@ def _apply() -> None:
     from vllm_iluvatar import envs as ilu_envs
 
     depth = ilu_envs.VLLM_ILU_PP_MAX_CONCURRENT_BATCHES
-    if depth <= 0:
+    disable_decode_microbatch = not ilu_envs.VLLM_ILU_PP_DECODE_MICROBATCH
+    if depth <= 0 and not disable_decode_microbatch:
         return
 
     original = VllmConfig.max_concurrent_batches.fget
@@ -54,7 +55,8 @@ def _apply() -> None:
             and self.scheduler_config.async_scheduling
             and self.use_v2_model_runner
         ):
-            return max(original_depth, depth)
+            base = 2 if disable_decode_microbatch else original_depth
+            return max(base, depth) if depth > 0 else base
         return original_depth
 
     wrapped_prop = property(max_concurrent_batches)
@@ -64,8 +66,16 @@ def _apply() -> None:
         ["max_concurrent_batches"],
         strict=True,
     )
+    # [ILU override] Adjust async V2 PP queue depth for coalesced decode or queue floor.
     VllmConfig.max_concurrent_batches = wrapped_prop  # type: ignore[method-assign]
-    logger.info("ILU async PP max_concurrent_batches floor: %d", depth)
+    if disable_decode_microbatch:
+        logger.info(
+            "ILU async PP single-microbatch coalesced decode active "
+            "(max_concurrent_batches=%d)",
+            max(2, depth) if depth > 0 else 2,
+        )
+    else:
+        logger.info("ILU async PP max_concurrent_batches floor: %d", depth)
 
 
 def register() -> None:

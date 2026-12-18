@@ -295,12 +295,18 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
 
     @property
     def supports_prequantized_input(self):
+        if self._compute is not None:
+            return super().supports_prequantized_input
         # Available before weight loading, when models choose fused norm output.
         from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
             get_moe_backend,
         )
 
-        return get_moe_backend(self._select_compute()).supports_prequantized_int8
+        sel = self._select_compute()
+        attr = getattr(get_moe_backend(sel), "supports_prequantized_int8", False)
+        if isinstance(attr, property):
+            return sel.arch == "ivcore11" and sel.layout in ("NN", "TN")
+        return bool(attr)
 
     @property
     def supports_packed_int8_input(self):

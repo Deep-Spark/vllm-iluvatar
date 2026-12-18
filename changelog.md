@@ -19,6 +19,10 @@
 - 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。
 - 新增 DeepSeek-V4 Flash FP8 的 DSpark draft model，以及 KV cache 跨距校验。
 - 新增 DeepSeek-V4 Flash 社区 block-outermost KV 布局 CPU 回归测试。
+- V2 runner 在 DP 大于 1 且开启合并调度同步时，可设置
+  `VLLM_ILU_DP_GATHER_BROADCAST=1`，由根进程收集各 rank 的调度列后广播。
+  默认值为 `0`，沿用 AllReduce。同一 DP 组的设置须一致。
+  [DP/EP 指南](docs/guides/5-how-to-use-dp-ep.md) 介绍了启动检查和回退方法。
 - 将 DeepSeek-V4 / V4.1 插件适配到 vLLM 0.31，并打通 sparse SWA
   bounded replay（`replay_start`）。
 - DeepSeek-V4 FP8 原生 MXFP4（f4f8）routed experts 在
@@ -67,11 +71,13 @@
   缺 SERVER 在 scheduler 打一次 warning（不再拖到首个请求才失败）。
 - `VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2` 默认开启；`opt_nixl` 与 push/pull 共用
   `is_dsv41_config` + 同一套 gate：显式 `0` 可关掉。P/D 两侧需同时升级或同时设置。
-- Mooncake / live indexer 共用 `indexer_kv_dtype_for_config()`：按
-  `architectures`∈`GLM5NEXT_ARCHS` 选 GLM5Next 解析器，否则走
-  `indexer_kv_dtype()`（默认 `fp8`）。`VLLM_ILU_INDEXER_KV_DTYPE` 主要是
-  GLM5Next 开关；显式设置时 V4.1/DS4 路径也会认。升级后 namespace 可能变化，
-  旧 cache 会 miss。
+- **(迁移)** Mooncake 和运行时索引缓存通过 `indexer_kv_dtype_for_config()`
+  按模型架构选择精度。GLM DSA 仅支持 `bf16`（默认）和 `fp8`，可通过
+  `VLLM_ILU_INDEXER_KV_DTYPE` 设置，与 `--kv-cache-dtype` 独立。
+  Mooncake 缓存键现在使用 GLM DSA 的实际索引精度。即使沿用默认配置，
+  升级后也可能无法命中旧缓存，需要重新预热。预填充和解码端须使用相同的索引精度。
+  GLM5Next 沿用专用解析规则。V4.1/DS4 仍优先使用专用设置，
+  其次使用显式设置的 `VLLM_ILU_INDEXER_KV_DTYPE`，默认使用 `fp8`。
 - **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
 - **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
   请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。

@@ -444,6 +444,17 @@ rank 同步。`patch_core.py` 只在本变量大于 0 且
 TP 大于 1 时，目标头在同一 TP 分片对应的 DP 组内投影，草稿头保留
 原有的 TP 分片计算。
 
+GLM FP8 MTP 在 ivcore30 上需要启用
+`VLLM_ILU_GLM_MTP_FP8_LM_HEAD=1`（默认），并关闭草稿模型的本地 argmax
+归约（`use_local_argmax_reduction=False`）。
+DSpark 只支持 TP=1，要求目标和草稿共享同一份未量化的词表权重，
+且未启用草稿 top-k 头。
+
+冷启动时，DP 大于 1 的 worker 会在创建词表子组前，通过各自的 DP CPU
+进程组核对配置。关闭调度列收集与广播也会执行此检查。TP 大于 1 时，
+每个 TP 分片对应的 DP 组独立检查。若任一组失败，应终止整个任务并统一
+修正配置后重启。弹性扩容时，只加载占位权重的新 worker 会跳过这次检查。
+
 启动前统一设置同一 DP 组的开关、MTP 步数和容量。遇到
 `Incompatible DP collective settings` 时，优先检查各 rank 输出的本地错误、
 权重布局和缩放张量。采样或草稿投影出错会中止本轮并向上抛出异常。

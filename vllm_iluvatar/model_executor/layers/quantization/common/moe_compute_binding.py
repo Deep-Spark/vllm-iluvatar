@@ -340,15 +340,19 @@ class MoEComputeBindingMixin:
             )
 
             options = moe_compute_options(source=self.compute_source)
+            device_arch = cuda_arch()
             selection = select_four_bit_expert_compute(
-                cuda_arch(),
+                device_arch,
                 options.get("mode", "auto"),
                 source=self.compute_source,
             )
             quant_method = options.get("quant_method", "legacy")
             weight_spec = get_moe_backend(selection).weight_specs[selection.layout]
             validate_moe_quant_method(
-                self.compute_source, weight_spec.format_id, quant_method
+                self.compute_source,
+                weight_spec.format_id,
+                quant_method,
+                arch=device_arch if self.compute_source != "MXFP4" else None,
             )
             self.selection = selection
             self.quant_method = quant_method

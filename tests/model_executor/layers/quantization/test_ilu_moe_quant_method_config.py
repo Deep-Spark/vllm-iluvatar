@@ -292,6 +292,17 @@ def test_fp8_config_rejects_removed_store_dtype_w4a8_nn():
         )
 
 
+def test_fp8_config_ivcore30_mse_error_only_recommends_ixmm_w4a8_nn(monkeypatch):
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "0")
+    with (
+        config_entry(IluFp8Config, "block-FP8", "mse") as (config, layer),
+        pytest.raises(ValueError, match="requires ixmm_w4a8_nn") as exc_info,
+    ):
+        config.get_quant_method(layer, PREFIX)
+    assert "ixinfer_w4a8_" not in str(exc_info.value)
+
+
 def test_deepseek_v4_fp8_config_outside_vllm_config_does_not_crash():
     cfg = IluDeepseekV4FP8Config.from_config(
         {

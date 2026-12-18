@@ -85,7 +85,13 @@ def reject_non_legacy_moe_quant_method(
     return options
 
 
-def validate_moe_quant_method(source: str, format_id: str, quant_method: str) -> str:
+def validate_moe_quant_method(
+    source: str,
+    format_id: str,
+    quant_method: str,
+    *,
+    arch: str | None = None,
+) -> str:
     """Validate that (source, format_id) supports quant_method."""
     if quant_method not in _MOE_QUANT_METHODS:
         raise ValueError(f"Unsupported ilu_compute.moe.quant_method: {quant_method!r}")
@@ -99,6 +105,11 @@ def validate_moe_quant_method(source: str, format_id: str, quant_method: str) ->
         for (src, fmt), methods in _MOE_QUANT_METHOD_SUPPORT.items()
         if src == source and quant_method in methods
     )
+    if arch is not None and arch in _EXPERT_MODES:
+        arch_modes = _EXPERT_MODES[arch]
+        arch_formats = tuple(fmt for fmt in formats_for_method if fmt in arch_modes)
+        if arch_formats:
+            formats_for_method = arch_formats
     if len(formats_for_method) == 1:
         raise ValueError(
             f"ilu_compute.moe.quant_method={quant_method!r} for {source} "

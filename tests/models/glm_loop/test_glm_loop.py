@@ -1357,3 +1357,121 @@ def test_int8_prefill_indices_step_cache_cuda(cuda_device):
     assert idx2 is idx1
     assert len2 is len1
     assert full2 is False
+
+
+@requires_cuda
+def test_int8_prefill_fused_direct_read_matches_fallback_cuda(cuda_device):
+    import ixformer.inference.functions as ixf_ops
+
+    from vllm_iluvatar.models.glm_loop.attention import (
+        _GLM_DSA_INT8_ROW_BYTES,
+        _INT8_PREFILL_BF16_SCRATCH,
+        GlmLoopAttentionStep,
+        _get_int8_prefill_compact,
+        _get_int8_prefill_indices,
+        flat_kv_row_view,
+    )
+
+    if not hasattr(ixf_ops, "sparse_flash_attn_int8_kv"):
+        pytest.skip("sparse_flash_attn_int8_kv not available in ixformer")
+
+    torch.manual_seed(123)
+    bs = 64
+    num_blocks = 8
+    tokens = 64
+    h_q = 32
+    topk = 128
+    sm_scale = 1.0 / (576**0.5)
+
+    # Pack random BF16 KV into [num_blocks, bs, 624] uint8 group-64 INT8 cache
+    kv_bf16_raw = torch.randn(
+        num_blocks * bs, 576, dtype=torch.bfloat16, device=cuda_device
+    )
+    kv_f = kv_bf16_raw.float().view(num_blocks * bs, 9, 64)
+    scales = (kv_f.abs().amax(dim=-1).clamp(min=1e-12) / 127.0).float()
+    q_i8 = torch.clamp(torch.round(kv_f / scales.unsqueeze(-1)), -127, 127).to(
+        torch.int8
+    )
+    kv_cache = torch.zeros(
+        (num_blocks, bs, _GLM_DSA_INT8_ROW_BYTES), dtype=torch.uint8, device=cuda_device
+    )
+    kv_flat = kv_cache.view(num_blocks * bs, _GLM_DSA_INT8_ROW_BYTES)
+    kv_flat[:, :576] = q_i8.view(num_blocks * bs, 576).view(torch.uint8)
+    kv_flat[:, 576:612] = scales.view(torch.uint8)
+
+    # Non-contiguous physical block table
+    bt = torch.tensor([[5, 2, 7, 1, 4, 0]], dtype=torch.int32, device=cuda_device)
+    md = SimpleNamespace(
+        block_size=bs,
+        block_table=bt,
+        seq_lens=torch.tensor([6 * bs], dtype=torch.int32, device=cuda_device),
+        req_id_per_token=torch.zeros(tokens, dtype=torch.int32, device=cuda_device),
+    )
+    raw_idx = torch.randint(
+        0, 6 * bs, (tokens, topk), dtype=torch.int32, device=cuda_device
+    )
+    raw_idx[0, 48:] = -1  # partial valid prefix
+    q_in = torch.randn(tokens, h_q, 576, dtype=torch.bfloat16, device=cuda_device)
+
+    # Direct-read fused path via flat_kv_row_view (zero BF16 scratch allocation)
+    _INT8_PREFILL_BF16_SCRATCH.clear()
+    kv_rows, stride = flat_kv_row_view(kv_cache, bs)
+    from vllm_iluvatar.models.glm_loop.attention import _global_indices
+
+    phys_idx, phys_lens = _global_indices(md, raw_idx, stride)
+    out_fused = ixf_ops.sparse_flash_attn_int8_kv(
+        q_in,
+        kv_rows.unsqueeze(1),
+        phys_idx.unsqueeze(1),
+        sm_scale,
+        topk_length=phys_lens,
+    )
+    assert cuda_device not in _INT8_PREFILL_BF16_SCRATCH
+
+    # Fallback dequant + BF16 sparse_flash_attn path
+    step = GlmLoopAttentionStep(rope=None)
+    total_blks, block_ids, compact_bt = _get_int8_prefill_compact(md, cuda_device)
+    kv_deq = ixf_ops.glm_dsa_dequant_paged_int8(kv_cache, block_ids).view(
+        total_blks * bs, 1, 576
+    )
+    c_idx, c_lens, _ = _get_int8_prefill_indices(
+        md, compact_bt, raw_idx, tokens, bs, step, need_all_full=False
+    )
+    out_fallback = ixf_ops.sparse_flash_attn(
+        q_in,
+        kv_deq,
+        c_idx.unsqueeze(1),
+        sm_scale,
+        v_head_dim=512,
+        topk_length=c_lens,
+    )
+    assert (out_fused.float() - out_fallback.float()).abs().max().item() < 0.05
+
+    # Cycle-1 dual-bank fused direct-read with partial Bank-A prefix (all_full_a=False)
+    kv_cache_b = kv_cache.flip(0).contiguous()
+    kv_b, stride_b = flat_kv_row_view(kv_cache_b, bs)
+    raw_idx_b = torch.randint(
+        0, 6 * bs, (tokens, 64), dtype=torch.int32, device=cuda_device
+    )
+    phys_idx_b, phys_lens_b = _global_indices(md, raw_idx_b, stride_b)
+    out_dual = ixf_ops.sparse_flash_attn_int8_kv(
+        q_in,
+        kv_rows.unsqueeze(1),
+        phys_idx.unsqueeze(1),
+        sm_scale,
+        topk_length=phys_lens,
+        extra_kv=kv_b.unsqueeze(1),
+        extra_indices=phys_idx_b.unsqueeze(1),
+        extra_topk_length=phys_lens_b,
+    )
+    out_dual_ref = ixf_ops.ref_sparse_flash_attn_int8_kv(
+        q_in,
+        kv_rows.unsqueeze(1),
+        phys_idx.unsqueeze(1),
+        sm_scale,
+        topk_length=phys_lens,
+        extra_kv=kv_b.unsqueeze(1),
+        extra_indices=phys_idx_b.unsqueeze(1),
+        extra_topk_length=phys_lens_b,
+    )
+    assert (out_dual.float() - out_dual_ref.float()).abs().max().item() < 0.05

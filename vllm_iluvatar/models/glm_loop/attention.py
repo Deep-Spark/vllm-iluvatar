@@ -2438,6 +2438,24 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         ):
             import ixformer.inference.functions as _ixf_sfa
 
+            if (
+                hasattr(_ixf_sfa, "sparse_flash_attn_int8_kv")
+                and q_in.dtype == torch.bfloat16
+                and kv_rows.dtype == torch.uint8
+                and kv_rows.shape[-1] == _GLM_DSA_INT8_ROW_BYTES
+            ):
+                indices, lengths = self._prefix_indices(md, tokens, step, stride)
+                logger.info_once(
+                    "GLM-Loop ivcore11 fused direct-read INT8 KV sparse_flash_attn_int8_kv active for prefill"
+                )
+                out = _ixf_sfa.sparse_flash_attn_int8_kv(
+                    q_in,
+                    kv_rows.unsqueeze(1),
+                    indices.unsqueeze(1),
+                    float(self.scale),
+                    topk_length=lengths,
+                )
+                return _pad_output(out[:, :h_local], total_tokens)
             if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
                 _ixf_sfa, "glm_dsa_dequant_paged_int8"
             ):
@@ -2844,6 +2862,37 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
             ):
                 import ixformer.inference.functions as _ixf_sfa
 
+                if (
+                    hasattr(_ixf_sfa, "sparse_flash_attn_int8_kv")
+                    and q_loc.dtype == torch.bfloat16
+                    and kv_a.dtype == torch.uint8
+                    and kv_a.shape[-1] == _GLM_DSA_INT8_ROW_BYTES
+                ):
+                    kv_b, stride_b = flat_kv_row_view(self.kv_cache, md.block_size)
+                    if (
+                        kv_b.dtype == torch.uint8
+                        and kv_b.shape[-1] == _GLM_DSA_INT8_ROW_BYTES
+                    ):
+                        indices_a, lengths_a = source._prefix_indices(
+                            source_md, tokens, step, stride_a
+                        )
+                        indices_b, lengths_b = self._window_indices(
+                            md, tokens, step, stride_b
+                        )
+                        logger.info_once(
+                            "GLM-Loop ivcore11 Cycle-1 fused direct-read dual-bank sparse_flash_attn_int8_kv active for prefill"
+                        )
+                        out_sfa = _ixf_sfa.sparse_flash_attn_int8_kv(
+                            q_loc,
+                            kv_a.unsqueeze(1),
+                            indices_a.unsqueeze(1),
+                            float(self.scale),
+                            topk_length=lengths_a,
+                            extra_kv=kv_b.unsqueeze(1),
+                            extra_indices=indices_b.unsqueeze(1),
+                            extra_topk_length=lengths_b,
+                        )
+                        return _pad_output(out_sfa[:, :h_local], total_tokens)
                 if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
                     _ixf_sfa, "glm_dsa_dequant_paged_int8"
                 ):

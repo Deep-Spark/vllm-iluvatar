@@ -199,6 +199,48 @@ class HandshakeMixin:
             d_start = d_end
         return True
 
+    def _registration_stages(self, remote_pp_size, remote_pp_split):
+        if remote_pp_size == 1:
+            remote_pp_ranks = [0]
+        elif remote_pp_split:
+            remote_pp_ranks = self._target_pp_ranks(
+                self.pp_split,
+                self.pp_rank,
+                remote_pp_split,
+                getattr(self, "layer_region_ids", None),
+            )
+        elif remote_pp_size == self.pp_world_size:
+            remote_pp_ranks = [self.pp_rank]
+        else:
+            raise RuntimeError(
+                "IluNixlPush heterogeneous PP handshake requires "
+                "the remote pp_split metadata."
+            )
+        return remote_pp_ranks
+
+    def _registration_has_other_sender(self, data):
+        if not self._is_tp_leader_for_remote(
+            int(data["remote_tp_size"]), int(data.get("remote_dcp_size", 1))
+        ):
+            return True
+        if getattr(self, "pp_world_size", 1) <= 1 or not self.pp_split:
+            return False
+        # This is only a pre-handshake safety check on the model thread.
+        # Leave invalid topology to the per-request async handshake failure.
+        split = data.get("remote_pp_split", "")
+        if not isinstance(split, str):
+            return True
+        try:
+            stages = self._registration_stages(
+                int(data.get("remote_pp_size", 1)), split
+            )
+            return any(
+                not self._is_pp_leader_for_remote_stage(stage, split)
+                for stage in stages
+            )
+        except (RuntimeError, ValueError, TypeError, IndexError):
+            return True
+
     # --- D-side PUSH_REG & Heartbeat (Single-Owner Writer Thread) ------ #
 
     def _send_registration_to_p(
@@ -552,22 +594,7 @@ class HandshakeMixin:
 
         assert self.transfer_topo is not None
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
-        if remote_pp_size == 1:
-            remote_pp_ranks = [0]
-        elif remote_pp_split:
-            remote_pp_ranks = self._target_pp_ranks(
-                self.pp_split,
-                self.pp_rank,
-                remote_pp_split,
-                getattr(self, "layer_region_ids", None),
-            )
-        elif remote_pp_size == self.pp_world_size:
-            remote_pp_ranks = [self.pp_rank]
-        else:
-            raise RuntimeError(
-                "IluNixlPush heterogeneous PP handshake requires "
-                "the remote pp_split metadata."
-            )
+        remote_pp_ranks = self._registration_stages(remote_pp_size, remote_pp_split)
 
         fetched: list[tuple[int, int, int, IluNixlPushAgentMetadata]] = []
         path = make_zmq_path("tcp", host, port)
@@ -775,7 +802,7 @@ class HandshakeMixin:
                 writers = recovery.peer_writers.setdefault(engine_id, set())
                 for key, _, _, meta in fetched_ranks:
                     writer = getattr(meta, "registration_writer", True)
-                    if getattr(meta, "supports_registration_ack", False):
+                    if getattr(meta, "supports_sequenced_registration_ack", False):
                         capabilities[key] = writer
                     else:
                         capabilities.pop(key, None)

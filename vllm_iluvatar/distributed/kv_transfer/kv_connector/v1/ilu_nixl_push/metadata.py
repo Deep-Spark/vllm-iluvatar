@@ -211,7 +211,7 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     compress_ratios: list[int] | None = None
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"
-    supports_registration_ack: bool = False
+    supports_sequenced_registration_ack: bool = False
     registration_writer: bool = True
     supports_remote_block_starts: bool = True
     group_is_ssm: list[bool] | None = None

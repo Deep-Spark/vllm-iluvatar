@@ -200,7 +200,7 @@ class RegistrationMixin:
             ),
             main_kv_format=main_kv_fmt,
             indexer_kv_layout=idx_kv_layout,
-            supports_registration_ack=bool(
+            supports_sequenced_registration_ack=bool(
                 getattr(getattr(self, "_recovery", None), "limit", 0)
             ),
             registration_writer=not (

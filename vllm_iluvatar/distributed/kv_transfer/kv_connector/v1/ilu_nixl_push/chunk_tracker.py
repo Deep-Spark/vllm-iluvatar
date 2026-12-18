@@ -454,18 +454,19 @@ class ChunkTrackerMixin:
             len(notif),
         )
         if reg_data.get("cancel_active_recv"):
-            if reliable and recovery.accept(reg_data, notif):
+            receipt = recovery.accept(reg_data, notif) if reliable else None
+            if reliable and receipt is None:
                 return
             cancel_fn = getattr(self, "_handle_d_cancel_active_recv_on_writer", None)
             if callable(cancel_fn):
-                cancel_fn(rid, reg_data)
+                cancel_fn(rid, reg_data, receipt=receipt)
             return
         if not reg_data.get("notify_release_only"):
             cancelled_fn = getattr(self, "_is_cancelled_d_reg", None)
             if callable(cancelled_fn) and cancelled_fn(key):
                 self._push_obs_stats().skipped_redundant_push_regs += 1
                 return
-            if reliable and recovery.accept(reg_data, notif):
+            if reliable and recovery.accept(reg_data, notif) is None:
                 return
             tombstone_fn = getattr(self, "_consume_aborted_req_tombstone", None)
             if callable(tombstone_fn):

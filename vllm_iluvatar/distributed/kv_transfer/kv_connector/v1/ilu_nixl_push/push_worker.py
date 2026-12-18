@@ -115,6 +115,7 @@ class DecodeCancellation:
     registration: dict[str, Any]
     received_at: float
     drained: bool = False
+    draining: bool = False
 
 
 def _infer_pp_split(vllm_config) -> str:
@@ -480,7 +481,12 @@ class IluNixlPushConnectorWorkerMixin(
             for rid, reg in metadata.push_registrations.items():
                 epoch = recovery._allocation_epoch(reg)
                 if epoch and not reg.get("notify_release_only"):
-                    recovery.activate(rid, epoch, deadline)
+                    recovery.activate(
+                        rid,
+                        epoch,
+                        deadline,
+                        shared=self._registration_has_other_sender(reg),
+                    )
         super().start_load_kv(metadata)
         if metadata.reqs_to_send:
             hard_deadlines = getattr(self, "_lease_hard_deadlines", None)
@@ -3413,12 +3419,22 @@ class IluNixlPushConnectorWorkerMixin(
         record = cancellations.get(key)
         if record is None:
             return False
-        if record.drained and (
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            recovery.expire_cancellations()
+            return key in cancellations
+        if not record.draining and (
             time.perf_counter() - record.received_at > self._aborted_tombstone_ttl()
         ):
             cancellations.pop(key, None)
             return False
         return True
+
+    def _retain_d_cancellation(self, record):
+        record.received_at = time.perf_counter()
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            recovery.retain_cancellation(registration_key(record.registration))
 
     def _cancel_producer_locked(self, reg_data):
         key = registration_key(reg_data)
@@ -3434,10 +3450,18 @@ class IluNixlPushConnectorWorkerMixin(
             inflight = {
                 req
                 for req, target in self._inflight_send_targets.items()
-                if self._sending_transfers.get(req)
-                and target[:2] == key[:2]
-                and key[2] is None
+                if self._sending_transfers.get(req) and target[:2] == key[:2]
             }
+            # An unbound epoch must not adopt an old handle from the same
+            # decode route. A handle with no target cannot prove absence either.
+            unknown = set()
+            if key[2] is not None:
+                unknown = inflight | {
+                    req
+                    for req, handles in self._sending_transfers.items()
+                    if handles and req not in self._inflight_send_targets
+                }
+                inflight = set()
             known = set(self._chunk_open) | self._sending_transfers.keys()
         known.update(self._producer_peer_index.match_all(lookup))
         known.update(self._finished_blocks_index.match_all(lookup))
@@ -3461,6 +3485,8 @@ class IluNixlPushConnectorWorkerMixin(
             )
             or self._registration_targets_producer(reg_data, req)
         }
+        if unknown - matches:
+            return None, True
         if len(matches) == 1:
             return matches.pop(), True
         alias_keys = set(request_id_match_keys(lookup))
@@ -3470,13 +3496,15 @@ class IluNixlPushConnectorWorkerMixin(
         return None, has_local_candidate
 
     def _finish_d_cancellation(self, record):
+        record.draining = False
         record.drained = True
+        self._retain_d_cancellation(record)
         self._emit_cancel_ack_on_writer(
             record.registration["request_id"], reg=record.registration
         )
 
     def _handle_d_cancel_active_recv_on_writer(
-        self, rid: str, reg_data: dict[str, Any]
+        self, rid: str, reg_data: dict[str, Any], *, receipt=None
     ) -> None:
         """Fence the exact decode registration and ACK only after its producer drains."""
         self._ensure_req_indices()
@@ -3484,21 +3512,24 @@ class IluNixlPushConnectorWorkerMixin(
         if self._is_cancelled_d_reg(key):
             self._push_obs_stats().skipped_redundant_push_regs += 1
             record = self._cancelled_d_regs[key]
+            if key[2] is not None and (
+                record.registration["reg_seq"] != reg_data["reg_seq"]
+                or record.registration.get("producer_request_id")
+                != reg_data.get("producer_request_id")
+            ):
+                return
             if record.drained:
                 if key[2] is not None:
                     self._finish_d_cancellation(record)
+                else:
+                    self._retain_d_cancellation(record)
                 return
-            if record in getattr(self, "_draining_d_cancels", {}).values():
+            if record.draining:
                 return
         else:
             if not hasattr(self, "_cancelled_d_regs"):
                 self._cancelled_d_regs = {}
             now = time.perf_counter()
-            if len(self._cancelled_d_regs) >= 4096:
-                cutoff = now - self._aborted_tombstone_ttl()
-                for stale, previous in list(self._cancelled_d_regs.items()):
-                    if previous.drained and previous.received_at < cutoff:
-                        self._cancelled_d_regs.pop(stale)
             record = DecodeCancellation(reg_data, now)
             self._cancelled_d_regs[key] = record
 
@@ -3515,7 +3546,18 @@ class IluNixlPushConnectorWorkerMixin(
                 and registration_key(staged) == key
             )
             self._drop_pending_registration_locked(reg_data)
-            if producer is None and not (retired or fenced_unmatched):
+            # A validated cancel-only receipt plus the exact fence installed
+            # above prevents late registrations, including relayed copies.
+            cancel_only = (
+                not possible_producer
+                and staged is None
+                and receipt is not None
+                and receipt.cancelled
+                and not receipt.accepted
+                and receipt.lookup == lookup
+            )
+            if producer is None and not (retired or fenced_unmatched or cancel_only):
+                self._retain_d_cancellation(record)
                 return
             if producer is not None:
                 self._stop_producer_locked(producer)
@@ -3526,6 +3568,7 @@ class IluNixlPushConnectorWorkerMixin(
             if has_inflight:
                 if not hasattr(self, "_draining_d_cancels"):
                     self._draining_d_cancels = {}
+                record.draining = True
                 self._draining_d_cancels[producer] = record
                 self._cancel_ack_inflight_sends.add(producer)
                 return

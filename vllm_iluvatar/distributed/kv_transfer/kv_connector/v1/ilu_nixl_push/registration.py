@@ -82,8 +82,18 @@ class RegistrationMixin:
 
     def _compute_push_compat_hash(self) -> str:
         transfer_mode = getattr(self, "_TRANSFER_MODE", "push")
-        if getattr(self, "dsv41_layout", None) is not None or getattr(
-            self, "_has_mamba", False
+        hf_cfg = getattr(
+            getattr(self.vllm_config, "model_config", None), "hf_config", None
+        )
+        is_multi_backend_or_indexer = (
+            len(getattr(self, "attn_backends", ()) or ()) > 1
+            or bool(getattr(hf_cfg, "index_n_heads", None))
+            or getattr(hf_cfg, "model_type", None) == "glm_loop"
+        )
+        if (
+            getattr(self, "dsv41_layout", None) is not None
+            or getattr(self, "_has_mamba", False)
+            or is_multi_backend_or_indexer
         ):
             return compute_ilu_push_compatibility_hash(
                 self.vllm_config,

@@ -171,6 +171,77 @@ def triton_glm_mrope(
 
 
 # ---------------------------------------------------------------------------
+# 2b. Page-grouped INT8 Indexer K-cache quantize-and-insert (for PCP > 1)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _indexer_k_int8_insert_kernel(
+    k_ptr,
+    k_stride_t,
+    cache_ptr,
+    cache_stride_b,
+    slots_ptr,
+    block_size,
+    D: tl.constexpr,
+):
+    """Quantize pre-normed, pre-rotated K [N, 128] into page-grouped 132B INT8 cache."""
+    t = tl.program_id(0)
+    slot = tl.load(slots_ptr + t).to(tl.int64)
+    if slot < 0:
+        return
+    offs = tl.arange(0, D)
+    x = tl.load(k_ptr + t * k_stride_t + offs).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
+    safe_max = tl.where(amax > 1e-12, amax, 1e-12)
+    scale = safe_max * (1.0 / 127.0)
+    inv_s = 127.0 / safe_max
+    scaled = x * inv_s
+    # Round-to-nearest-even matching __float2int_rn and clamp to [-127, 127].
+    q = tl.extra.cuda.libdevice.rint(scaled)
+    q = tl.where(q > 127.0, 127.0, tl.where(q < -127.0, -127.0, q)).to(tl.int8)
+    blk = slot // block_size
+    off = slot - blk * block_size
+    page = cache_ptr + blk * cache_stride_b
+    tl.store(page + off * D + offs, q.to(tl.uint8, bitcast=True))
+    scale_bits = scale.to(tl.int32, bitcast=True)
+    scale_base = page + block_size * D + off * 4
+    tl.store(scale_base + 0, (scale_bits & 0xFF).to(tl.uint8))
+    tl.store(scale_base + 1, ((scale_bits >> 8) & 0xFF).to(tl.uint8))
+    tl.store(scale_base + 2, ((scale_bits >> 16) & 0xFF).to(tl.uint8))
+    tl.store(scale_base + 3, ((scale_bits >> 24) & 0xFF).to(tl.uint8))
+
+
+def triton_indexer_k_int8_insert(
+    k: torch.Tensor,
+    k_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Quantize ``k [N, 128]`` and scatter into page-grouped ``[B, BS, 132]`` uint8 cache."""
+    tokens = int(min(k.shape[0], slot_mapping.numel()))
+    if tokens == 0 or k_cache.numel() == 0:
+        return
+    assert k.shape[-1] == 128, f"Expected indexer K width 128, got {k.shape[-1]}"
+    assert (
+        k_cache.dtype == torch.uint8 and k_cache.ndim == 3 and k_cache.shape[2] == 132
+    )
+    k_2d = k[:tokens] if k.stride(-1) == 1 else k[:tokens].contiguous()
+    slots = slot_mapping.reshape(-1)[:tokens]
+    if not slots.is_contiguous():
+        slots = slots.contiguous()
+    _indexer_k_int8_insert_kernel[(tokens,)](
+        k_2d,
+        k_2d.stride(0),
+        k_cache,
+        k_cache.stride(0),
+        slots,
+        int(k_cache.shape[1]),
+        D=128,
+        num_warps=2,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 3. Zero-allocation in-place empty-row neutralization & bank/DCP LSE merges
 # ---------------------------------------------------------------------------
 
@@ -286,7 +357,7 @@ def _merge_banks_lse_weights_kernel(
     base = tl.where(both_empty, 0.0, mx)
     wa = tl.where(a_empty, 0.0, tl.exp2(la - base))
     wb = tl.where(b_empty, 0.0, tl.exp2(lb - base))
-    denom = tl.maximum(wa + wb, 1e-38)
+    denom = tl.maximum(wa + wb, tl.full((BLOCK_T,), 1e-38, tl.float32))
     lse_merged = tl.where(both_empty, -float("inf"), base + tl.log2(denom))
     tl.store(la_ptr + h * la_stride_h + t * la_stride_t, lse_merged, mask=m)
     inv_d = 1.0 / denom
@@ -335,6 +406,71 @@ def _merge_rows_2d_kernel(
     tl.store(oa_ptr + oa_offs, merged.to(oa_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _fused_merge_banks_rows_kernel(
+    out_a_ptr,
+    oa_stride_t,
+    oa_stride_h,
+    lse_a_ptr,
+    la_stride_h,
+    la_stride_t,
+    out_b_ptr,
+    ob_stride_t,
+    ob_stride_h,
+    lse_b_ptr,
+    lb_stride_h,
+    lb_stride_t,
+    out_dst_ptr,
+    od_stride_t,
+    od_stride_h,
+    lse_dst_ptr,
+    ld_stride_h,
+    ld_stride_t,
+    heads,
+    WRITE_LSE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Single-kernel log2-LSE bank merge (eliminates wa/wb allocs & clones for decode)."""
+    pid = tl.program_id(0)
+    t = pid // heads
+    h = pid - t * heads
+
+    z = tl.zeros((1,), tl.int32)
+    la = tl.load(lse_a_ptr + h * la_stride_h + t * la_stride_t + z).to(tl.float32)
+    lb = tl.load(lse_b_ptr + h * lb_stride_h + t * lb_stride_t + z).to(tl.float32)
+    la = tl.where((la != la) | (la == float("inf")), -float("inf"), la)
+    lb = tl.where((lb != lb) | (lb == float("inf")), -float("inf"), lb)
+
+    m = tl.maximum(la, lb)
+    both_empty = m == -float("inf")
+    safe_m = tl.where(both_empty, 0.0, m)
+    ea = tl.where(la == -float("inf"), 0.0, tl.exp2(la - safe_m))
+    eb = tl.where(lb == -float("inf"), 0.0, tl.exp2(lb - safe_m))
+    s = ea + eb
+    denom = tl.maximum(s, tl.full((1,), 1e-38, tl.float32))
+    wa = tl.where(both_empty, 0.0, ea / denom)
+    wb = tl.where(both_empty, 0.0, eb / denom)
+    if WRITE_LSE:
+        lse_m = tl.where(both_empty, -float("inf"), safe_m + tl.log2(denom))
+        tl.store(lse_dst_ptr + h * ld_stride_h + t * ld_stride_t + z, lse_m)
+
+    d = tl.arange(0, BLOCK_D)
+    dm = d < D
+    a = tl.load(
+        out_a_ptr + t * oa_stride_t + h * oa_stride_h + d, mask=dm, other=0.0
+    ).to(tl.float32)
+    b = tl.load(
+        out_b_ptr + t * ob_stride_t + h * ob_stride_h + d, mask=dm, other=0.0
+    ).to(tl.float32)
+    merged = tl.where(wa == 0.0, 0.0, a * wa) + tl.where(wb == 0.0, 0.0, b * wb)
+    tl.store(
+        out_dst_ptr + t * od_stride_t + h * od_stride_h + d,
+        merged.to(out_dst_ptr.dtype.element_ty),
+        mask=dm,
+    )
+
+
 def merge_banks_with_lse(
     out_a: torch.Tensor,
     lse_a: torch.Tensor,
@@ -342,13 +478,48 @@ def merge_banks_with_lse(
     lse_b: torch.Tensor,
     *,
     inplace: bool = True,
+    need_lse: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact log2-domain online softmax merge returning ``(out, lse_log2)``.
 
     When ``inplace=True`` (default), executes in-place into ``(out_a, lse_a)``
     on CUDA at ~97% of HBM bandwidth (~2.65 ms vs 47.2 ms for 16K x 64 x 512).
+    For decode shapes (``T * H <= 512``), uses a single fused kernel with zero
+    intermediate ``wa/wb`` buffers or clones.
     """
     if out_a.is_cuda and out_a.numel() > 0:
+        tokens, heads, dim = out_a.shape
+        num_rows = tokens * heads
+        if num_rows <= 512:
+            out_dst = out_a if inplace else torch.empty_like(out_a)
+            lse_dst = lse_a if (inplace or not need_lse) else torch.empty_like(lse_a)
+            block_d = triton.next_power_of_2(dim)
+            _fused_merge_banks_rows_kernel[(num_rows,)](
+                out_a,
+                out_a.stride(0),
+                out_a.stride(1),
+                lse_a,
+                lse_a.stride(0),
+                lse_a.stride(1),
+                out_b,
+                out_b.stride(0),
+                out_b.stride(1),
+                lse_b,
+                lse_b.stride(0),
+                lse_b.stride(1),
+                out_dst,
+                out_dst.stride(0),
+                out_dst.stride(1),
+                lse_dst,
+                lse_dst.stride(0),
+                lse_dst.stride(1),
+                heads,
+                WRITE_LSE=need_lse,
+                D=dim,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            return out_dst, lse_dst
         if not inplace:
             out_a = out_a.clone()
             lse_a = lse_a.clone()
@@ -456,7 +627,7 @@ def _dcp_lse_factors_kernel(
         v = tl.where((v != v) | (v == float("inf")), -float("inf"), v)
         acc += tl.where(v == -float("inf"), 0.0, tl.exp2(v - safe_max))
 
-    denom = tl.maximum(acc, 1e-38)
+    denom = tl.maximum(acc, tl.full((BLOCK_T,), 1e-38, tl.float32))
     lse_merged = tl.where(all_empty, -float("inf"), safe_max + tl.log2(denom))
     tl.store(
         lse_out_ptr + h * lse_out_stride_h + t * lse_out_stride_t, lse_merged, mask=m
@@ -551,6 +722,129 @@ def correct_dcp_out_inplace(
         num_warps=4,
     )
     return out, lse_out
+
+
+@triton.jit
+def _fused_dcp_correct_and_transpose_kernel(
+    out_ptr,
+    out_stride_t,
+    out_stride_h,
+    lses_ptr,
+    lses_stride_n,
+    lses_stride_h,
+    lses_stride_t,
+    out_rs_ptr,
+    lse_out_ptr,
+    lse_out_stride_h,
+    lse_out_stride_t,
+    T,
+    dcp_rank,
+    N_RANKS: tl.constexpr,
+    H_LOC: tl.constexpr,
+    WRITE_LSE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Fuse N-rank log2-LSE merge, scaling, and [T, N*H_loc, D] -> [N, T, H_loc, D] layout."""
+    pid = tl.program_id(0)
+    H = N_RANKS * H_LOC
+    t = pid // H
+    h = pid - t * H
+    r_dst = h // H_LOC
+    h_in_r = h - r_dst * H_LOC
+
+    # Use 1D [1] tensors for LSE math so ivcore11 Triton lowers exp2/log2/where identically to vector path.
+    z = tl.zeros((1,), tl.int32)
+    base_ht = h * lses_stride_h + t * lses_stride_t + z
+    lse_self = tl.load(lses_ptr + dcp_rank * lses_stride_n + base_ht).to(tl.float32)
+    lse_self = tl.where(
+        (lse_self != lse_self) | (lse_self == float("inf")), -float("inf"), lse_self
+    )
+    lse_max = tl.full((1,), -float("inf"), tl.float32)
+    for r in tl.static_range(N_RANKS):
+        v = tl.load(lses_ptr + r * lses_stride_n + base_ht).to(tl.float32)
+        v = tl.where((v != v) | (v == float("inf")), -float("inf"), v)
+        lse_max = tl.maximum(lse_max, v)
+
+    all_empty = lse_max == -float("inf")
+    safe_max = tl.where(all_empty, 0.0, lse_max)
+    acc = tl.zeros((1,), tl.float32)
+    for r in tl.static_range(N_RANKS):
+        v = tl.load(lses_ptr + r * lses_stride_n + base_ht).to(tl.float32)
+        v = tl.where((v != v) | (v == float("inf")), -float("inf"), v)
+        acc += tl.where(v == -float("inf"), 0.0, tl.exp2(v - safe_max))
+
+    denom = tl.maximum(acc, tl.full((1,), 1e-38, tl.float32))
+    lse_merged = tl.where(all_empty, -float("inf"), safe_max + tl.log2(denom))
+    if WRITE_LSE:  # noqa: SIM102
+        if r_dst == dcp_rank:
+            tl.store(
+                lse_out_ptr + h_in_r * lse_out_stride_h + t * lse_out_stride_t + z,
+                lse_merged,
+            )
+
+    self_empty = (lse_self == -float("inf")) | all_empty
+    factor = tl.where(self_empty, 0.0, tl.exp2(lse_self - lse_merged))
+
+    d = tl.arange(0, BLOCK_D)
+    dm = d < D
+    x = tl.load(
+        out_ptr + t * out_stride_t + h * out_stride_h + d, mask=dm, other=0.0
+    ).to(tl.float32)
+    y = tl.where(self_empty, 0.0, x * factor).to(out_rs_ptr.dtype.element_ty)
+    dst_row = (r_dst * T + t) * H_LOC + h_in_r
+    tl.store(out_rs_ptr + dst_row * D + d, y, mask=dm)
+
+
+def correct_dcp_out_for_reduce_scatter(
+    out: torch.Tensor,
+    lses: torch.Tensor,
+    dcp_rank: int,
+    h_local: int,
+    *,
+    need_lse: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Scale ``out`` [T, N*H_loc, D] by DCP log2-LSE weights and pack into ``[N, T, H_loc, D]``.
+
+    The output layout is ready for zero-copy ``dcp_group.reduce_scatter(out_rs, dim=0).squeeze(0)``.
+    When ``need_lse=True``, returns the local rank's merged log2 LSE slice ``[H_loc, T]``.
+    """
+    n_ranks, heads, tokens = lses.shape
+    dim = out.shape[2]
+    assert heads == n_ranks * h_local
+    out_rs = torch.empty(
+        (n_ranks, tokens, h_local, dim), dtype=out.dtype, device=out.device
+    )
+    lse_local = (
+        torch.empty((h_local, tokens), dtype=torch.float32, device=out.device)
+        if need_lse
+        else torch.empty((1, 1), dtype=torch.float32, device=out.device)
+    )
+    num_rows = tokens * heads
+    if num_rows > 0:
+        block_d = triton.next_power_of_2(dim)
+        _fused_dcp_correct_and_transpose_kernel[(num_rows,)](
+            out,
+            out.stride(0),
+            out.stride(1),
+            lses,
+            lses.stride(0),
+            lses.stride(1),
+            lses.stride(2),
+            out_rs,
+            lse_local,
+            lse_local.stride(0),
+            lse_local.stride(1),
+            tokens,
+            dcp_rank,
+            N_RANKS=n_ranks,
+            H_LOC=h_local,
+            WRITE_LSE=need_lse,
+            D=dim,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+    return out_rs, (lse_local if need_lse else None)
 
 
 # ---------------------------------------------------------------------------

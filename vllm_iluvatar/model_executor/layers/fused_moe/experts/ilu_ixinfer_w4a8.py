@@ -68,11 +68,12 @@ class IxInferW4A8Backend(MoEComputeBackend):
     }
 
     # ``moe_w4a8_group_gemm`` / ``moe_w4a8_group_gemv`` shape rules per weight
-    # layout, as ``(N multiple, K multiple)``; both also need ``K >= 256``. The
-    # kernels enforce exactly this and say so when they refuse -- the same
-    # bounds ``compressed_tensors/ilu_utils.py`` W4A8GroupGemmInfo pads to.
+    # layout for per-channel (``group_size=-1``) W4A8, as ``(N multiple, K multiple)``.
+    # With ``group_size=-1``, libcuinfer drops to STAGE=1 when ``K < 256``, so
+    # the real kernel lower bound is ``K >= BLOCK_SIZE_K`` (64 for NN, 128 for TN)
+    # -- the same bounds ``W4A8GroupGemmInfo(..., group_size=-1)`` pads to.
     _SHAPE_RULES = {"NN": (128, 64), "TN": (16, 128)}
-    _MIN_K = 256
+    _MIN_K = {"NN": 64, "TN": 128}
 
     def __init__(self, config, selection):
         super().__init__(config, selection)
@@ -136,6 +137,18 @@ class IxInferW4A8Backend(MoEComputeBackend):
         """Accept packed INT8 decode packets via the IXMM NN EP decode path."""
         return self.supports_ixmm_decode
 
+    @property
+    def supports_prequantized_int8(self) -> bool:
+        """Accept prequantized/packed INT8 inputs for both Prefill (format=0) and Decode GEMV (format=1)."""
+        return (
+            self.selection.arch == "ivcore11"
+            and self.selection.layout in ("NN", "TN")
+            and self.pack_version == 2
+            and self.config.w13_k == self.hidden
+            and self.hidden % 128 == 0
+            and (self.selection.layout == "NN" or self.local_num_experts >= 2)
+        )
+
     # [ILU override] MoEComputeBackend.dimension_error -- delta: the rule the
     # W4A8 kernels actually enforce, instead of the weight spec's single 256.
     # That scalar is a proxy: it is sufficient but not necessary, and it turns
@@ -150,15 +163,16 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 f"{cls.name} runtime hidden dimensions are smaller than logical hidden"
             )
         n_multiple, k_multiple = cls._SHAPE_RULES[layout]
+        min_k = cls._MIN_K[layout]
         for projection, n, k in (
             ("w13", 2 * config.intermediate, config.w13_k),
             ("w2", config.w2_n, config.w2_k),
         ):
-            if n % n_multiple or k % k_multiple or k < cls._MIN_K:
+            if n % n_multiple or k % k_multiple or k < min_k:
                 return (
                     f"{cls.name} {layout} requires {projection} N % "
                     f"{n_multiple} == 0 and K % {k_multiple} == 0 with K >= "
-                    f"{cls._MIN_K}; got N={n}, K={k}"
+                    f"{min_k}; got N={n}, K={k}"
                 )
         return None
 
@@ -419,7 +433,9 @@ class IxInferW4A8Backend(MoEComputeBackend):
     ):
         if quantized_input is not None:
             if not (
-                self.supports_packed_int8_prefill or self.supports_packed_int8_decode
+                self.supports_packed_int8_prefill
+                or self.supports_packed_int8_decode
+                or self.supports_prequantized_int8
             ):
                 raise ValueError(
                     f"{self.__class__.__name__} ({self.selection.arch}/"
@@ -428,20 +444,33 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 )
             if not (isinstance(quantized_input, tuple) and len(quantized_input) == 2):
                 raise ValueError(
-                    "quantized_input must be a (packet, packed_scale_offset) tuple"
+                    "quantized_input must be a (q_or_packet, scale_or_offset) tuple"
                 )
-            source, packed_scale_offset = quantized_input
+            source, source_scale = quantized_input
+            packed_q = type(source_scale) is int
             if (
                 not isinstance(source, torch.Tensor)
                 or source.dtype != torch.int8
                 or source.ndim != 2
                 or not source.is_contiguous()
-                or type(packed_scale_offset) is not int
-                or packed_scale_offset != self.hidden
-                or source.shape[1] < self.hidden + 4
-                or source.shape[1] % 16 != 0
             ):
-                raise ValueError("Invalid packed INT8 prefill quantized_input")
+                raise ValueError("Invalid INT8 quantized_input tensor")
+            if packed_q:
+                if (
+                    source_scale != self.hidden
+                    or source.shape[1] < self.hidden + 4
+                    or source.shape[1] % 16 != 0
+                ):
+                    raise ValueError("Invalid packed INT8 quantized_input")
+            elif (
+                not self.supports_prequantized_int8
+                or source.shape[1] != self.hidden
+                or not isinstance(source_scale, torch.Tensor)
+                or source_scale.dtype != torch.float32
+                or source_scale.device != source.device
+                or source_scale.numel() != source.shape[0]
+            ):
+                raise ValueError("Invalid unpacked INT8 quantized_input")
             if x.shape[0] != source.shape[0]:
                 raise ValueError("quantized_input row count must match x")
             if output is None:
@@ -481,11 +510,22 @@ class IxInferW4A8Backend(MoEComputeBackend):
             and 0 < x.shape[0] <= 512
             and output_dtype == torch.bfloat16
         )
-        if decode and quantized_input is not None and not use_ixmm_decode:
-            raise ValueError(
-                "Packed INT8 routed rows require eager Prefill/Mixed or "
-                "supported EP IXMM Decode"
-            )
+        if decode and quantized_input is not None:
+            is_packed_q = type(quantized_input[1]) is int
+            if is_packed_q:
+                if not (
+                    use_ixmm_decode
+                    or (self.supports_prequantized_int8 and expert_map is not None)
+                ):
+                    raise ValueError(
+                        "Packed INT8 routed rows require eager Prefill/Mixed or "
+                        "supported EP Decode"
+                    )
+            elif not self.supports_prequantized_int8:
+                raise ValueError(
+                    "Prequantized INT8 decode requires ivcore11 W4A8 v2 with "
+                    "128-aligned hidden size"
+                )
         if use_ixmm_decode:
             return self._run_ep_packed_ixmm_decode(
                 x,
@@ -529,10 +569,39 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 **padding_args,
             )
         else:
-            source, packed_scale_offset = quantized_input
-            q, scale = expand_packed_routed_rows(
-                source, packed_scale_offset, inverse, rows, topk_ids.shape[-1]
-            )
+            source, source_scale = quantized_input
+            out_fmt = int(gemv)
+            if type(source_scale) is int:
+                if out_fmt == 0:
+                    q, scale = expand_packed_routed_rows(
+                        source, source_scale, inverse, rows, topk_ids.shape[-1]
+                    )
+                else:
+                    q = source.new_empty((rows, self.hidden), dtype=torch.int8)
+                    scale = source.new_empty(rows, dtype=torch.float32)
+                    ops.moe_expand_input_ep(
+                        hidden_states=source,
+                        src_to_expert_row=inverse,
+                        expand_tokens=rows,
+                        topk=topk_ids.shape[-1],
+                        output=q,
+                        output_scale=scale,
+                        packed_scale_offset=source_scale,
+                        output_format=out_fmt,
+                    )
+            else:
+                q = source.new_empty((rows, self.hidden), dtype=torch.int8)
+                scale = source.new_empty(rows, dtype=torch.float32)
+                ops.moe_expand_input_ep(
+                    hidden_states=source,
+                    src_to_expert_row=inverse,
+                    expand_tokens=rows,
+                    topk=topk_ids.shape[-1],
+                    output=q,
+                    input_scale=source_scale.reshape(-1),
+                    output_scale=scale,
+                    output_format=out_fmt,
+                )
         selected_counts = counts if decode else host_counts
         if use_v4_w13 and q.ndim == 2 and q.is_contiguous() and q.shape[0] == rows:
             intermediate = eager_v4_fc1(weights, q, scale, counts, output_dtype)
@@ -572,7 +641,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         return ops.moe_output_reduce_sum(
             input=out.view(x.shape[0], topk_ids.shape[-1], self.hidden),
             topk_weight=topk_weights,
-            mask=inverse == -1,
+            mask=inverse,
             scaling_factor=self.output_scale,
             output=output,
             extra_residual=residual,

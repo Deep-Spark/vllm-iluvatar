@@ -194,6 +194,22 @@ class IluFp8LinearMethod(Fp8LinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.int8_scheme is not None:
+            if (
+                not isinstance(x, tuple)
+                and x.is_contiguous()
+                and x.dtype == torch.bfloat16
+            ):
+                from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                    _lookup_activation_prequant,
+                )
+
+                prequant = _lookup_activation_prequant(x)
+                if prequant is not None and prequant[0].dtype == torch.int8:
+                    qx, sx = prequant
+                    if qx.shape == x.shape:
+                        return self.int8_scheme.apply_weights(
+                            layer, (qx, sx, x.dtype), bias
+                        )
             return self.int8_scheme.apply_weights(layer, x, bias)
         if self.block_quant:
             return super().apply(layer, x, bias)

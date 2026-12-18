@@ -7,7 +7,18 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
-from vllm.config import VllmConfig
+from vllm import envs as vllm_envs
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe.layer import (
@@ -25,8 +36,17 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsMRoPE
-from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsMRoPE,
+    SupportsPP,
+)
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    is_pp_missing_parameter,
+    maybe_prefix,
+)
 from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar import envs as ilu_envs
@@ -40,7 +60,14 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
     uses_fp8_activation_prequant,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    _DECODE_EP_BACKEND,
+    IluFusedMoEEP,
+    decode_graph_token_capacities,
     set_max_num_seqs_from_config,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    enable_ixmm_ll_decode,
+    is_target_backbone_moe_layer,
 )
 
 from .attention import (
@@ -53,6 +80,12 @@ from .attention import (
 )
 from .kernels import enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
+from .loop_pipeline import (
+    current_loop_subring_chunks,
+    slice_attn_metadata_for_subring,
+    split_subring_token_ranges,
+)
+from .pp_plan import GlmLoopPPPlan, build_glm_loop_pp_plan
 
 logger = init_logger(__name__)
 
@@ -91,9 +124,17 @@ class GlmLoopMLP(nn.Module):
 
     def forward(self, hidden):
         gate_up = unquantized_linear(self.gate_up_proj, hidden)
-        fp32_red = hidden.is_cuda and ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+        if isinstance(hidden, tuple):
+            is_cuda = hidden[0].is_cuda
+            is_cpu = hidden[0].device.type == "cpu"
+            out_dtype = hidden[2]
+        else:
+            is_cuda = hidden.is_cuda
+            is_cpu = hidden.device.type == "cpu"
+            out_dtype = hidden.dtype
+        fp32_red = is_cuda and ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
         if (
-            hidden.is_cuda
+            is_cuda
             and not fp32_red
             and ilu_envs.VLLM_ILU_GLM_FUSED_MLP_SWIGLU_FP8
             and is_ivcore30()
@@ -122,7 +163,34 @@ class GlmLoopMLP(nn.Module):
             finally:
                 unregister_activation_prequant(act_key)
 
-        if hidden.device.type == "cpu":
+        if (
+            is_cuda
+            and not fp32_red
+            and not is_ivcore30()
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and (gate_up.shape[1] % 16) == 0
+            and getattr(getattr(self.down_proj, "weight", None), "dtype", None)
+            == torch.int8
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            logger.info_once(
+                "GlmLoopMLP: using ivcore11 fused silu_and_mul_quant (INT8) + down_proj prequant"
+            )
+            tokens = gate_up.shape[0]
+            inter = gate_up.shape[1] // 2
+            q_act, s_act = ixf_ops.silu_and_mul_quant(gate_up)
+            act_key = gate_up.view(-1)[: tokens * inter].view(tokens, inter)
+            register_activation_prequant(act_key, q_act, s_act)
+            try:
+                return unquantized_linear(self.down_proj, act_key)
+            finally:
+                unregister_activation_prequant(act_key)
+
+        if is_cpu:
             gate, up = gate_up.chunk(2, dim=-1)
             activated = F.silu(gate) * up
         elif fp32_red:
@@ -131,17 +199,19 @@ class GlmLoopMLP(nn.Module):
         else:
             activated = self.act_fn(gate_up)
         out = row_parallel_fp8_block_scaled_fp32(
-            self.down_proj, activated, out_dtype=hidden.dtype
+            self.down_proj, activated, out_dtype=out_dtype
         )
         if out is not None:
             return out
         return unquantized_linear(self.down_proj, activated)
 
 
-class GlmLoopMoE(nn.Module):
+class GlmLoopMoE(nn.Module, IluFusedMoEEP):
     def __init__(self, vllm_config, config, prefix, *, quant_prefix=None):
         super().__init__()
         qprefix = quant_prefix or prefix
+        parallel_config = vllm_config.parallel_config
+        tp_size = get_tensor_model_parallel_world_size()
         self.gate = GateLinear(
             config.hidden_size,
             config.n_routed_experts,
@@ -151,6 +221,10 @@ class GlmLoopMoE(nn.Module):
         )
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
+        )
+        # Opt in to packed INT8 EP dispatch when VLLM_ILU_V41_PACKED_INT8_DISPATCH is set.
+        self.gate.packed_int8_dispatch_enabled = (
+            lambda: ilu_envs.VLLM_ILU_V41_PACKED_INT8_DISPATCH
         )
         self.shared_experts = (
             GlmLoopMLP(
@@ -183,11 +257,77 @@ class GlmLoopMoE(nn.Module):
         )
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.routed_scaling_factor
+        self._ll_shared_dispatch_overlap_enabled = True
+        self.init_ep()
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        if routed_experts is not None:
+            moe_cfg = self.experts.moe_config
+            if (
+                self._uses_forward_dp_ep()
+                and ilu_envs.VLLM_ILU_DISABLE_DEEPEP
+                and (
+                    _DECODE_EP_BACKEND == "deepep_low_latency"
+                    or (
+                        _DECODE_EP_BACKEND is None
+                        and moe_cfg.moe_parallel_config.all2all_backend
+                        == "deepep_low_latency"
+                    )
+                )
+                and parallel_config.enable_expert_parallel
+                and moe_cfg.ep_size in (2, 4, 8, 16)
+                and moe_cfg.pcp_size == 1
+                and parallel_config.expert_placement_strategy == "linear"
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_eplb
+                and is_target_backbone_moe_layer(prefix, config)
+                and self.shared_experts is not None
+            ):
+                enable_ixmm_ll_decode(
+                    routed_experts,
+                    decode_graph_token_capacities(vllm_config, tp_size),
+                )
+
+    def _uses_forward_dp_ep(self) -> bool:
+        quant = self.experts._quant_method
+        quant = getattr(quant, "old_quant_method", quant)
+        parallel = self.experts.moe_config.moe_parallel_config
+        if (
+            getattr(quant, "supports_prequantized_input", False)
+            and not _DECODE_EP_BACKEND
+            and parallel.all2all_backend
+            in ("allgather_reducescatter", "ag-rs", "ag_rs")
+        ):
+            return False
+        return self._should_use_forward_dp_ep()
+
+    @eager_break_during_capture
+    def _forward_moe_eager(self, hidden: torch.Tensor, out: torch.Tensor) -> None:
+        """Run general/EP MoE eagerly under PIECEWISE CUDA graphs (D2H expert sizes)."""
+        if self._uses_forward_dp_ep():
+            res = self.forward_dp_ep(hidden)
+        else:
+            res = self.experts(hidden_states=hidden, router_logits=hidden)
+        if res.dtype != out.dtype:
+            res = res.to(out.dtype)
+        out.copy_(res)
 
     def forward(self, hidden):
         if hidden.device.type == "cpu":
             return self._forward_cpu(hidden)
-        out = self.experts(hidden_states=hidden, router_logits=hidden)
+        cap = BreakableCUDAGraphCapture.current()
+        if (
+            cap is not None
+            and cap._capturing
+            and not getattr(cap, "_ilu_loop_break_only", False)
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):
+            out = torch.empty_like(hidden)
+            self._forward_moe_eager(hidden, out)
+            return out
+        if self._uses_forward_dp_ep():
+            out = self.forward_dp_ep(hidden)
+        else:
+            out = self.experts(hidden_states=hidden, router_logits=hidden)
         return out if out.dtype == hidden.dtype else out.to(hidden.dtype)
 
     def _forward_cpu(self, hidden):
@@ -322,6 +462,69 @@ class GlmLoopDecoderLayer(nn.Module):
             register_activation_prequant(hidden, h_fp8, h_scale)
             h_fp8_registered = True
             h_prequant_refs = (hidden, h_fp8, h_scale)
+        elif (
+            hidden.is_cuda
+            and not is_ivcore30()
+            and hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and hidden.shape[0] > 0
+            and hidden.is_contiguous()
+            and (hidden.shape[1] % 8) == 0
+            and (
+                residual is None
+                or (
+                    residual.is_contiguous()
+                    and residual.dtype == torch.bfloat16
+                    and residual.shape == hidden.shape
+                )
+            )
+            and getattr(
+                getattr(self.self_attn.fused_qkv_a_proj, "weight", None), "dtype", None
+            )
+            == torch.int8
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            logger.info_once(
+                "GlmLoopDecoderLayer: using ivcore11 fused residual_rmsnorm_with_quant (INT8, fused extra_add)"
+            )
+            fused_extra = None
+            if extra_add is not None:
+                if (
+                    residual is not None
+                    and extra_add.is_cuda
+                    and extra_add.is_contiguous()
+                    and extra_add.dtype == hidden.dtype
+                    and extra_add.shape == hidden.shape
+                ):
+                    fused_extra = extra_add
+                else:
+                    hidden = hidden + extra_add
+            if residual is None:
+                residual = hidden
+                h_int8, hidden_norm, _, h_scale = ixf_ops.residual_rmsnorm_with_quant(
+                    hidden,
+                    self.input_layernorm.weight.data,
+                    residual=None,
+                    eps=float(self.input_layernorm.variance_epsilon),
+                    return_normed=True,
+                )
+                hidden = hidden_norm
+            else:
+                h_int8, hidden_norm, residual, h_scale = (
+                    ixf_ops.residual_rmsnorm_with_quant(
+                        hidden,
+                        self.input_layernorm.weight.data,
+                        residual=residual,
+                        residual_bias=fused_extra,
+                        eps=float(self.input_layernorm.variance_epsilon),
+                        return_normed=True,
+                    )
+                )
+                hidden = hidden_norm
+            register_activation_prequant(hidden, h_int8, h_scale)
+            h_fp8_registered = True
+            h_prequant_refs = (hidden, h_int8, h_scale)
         else:
             if extra_add is not None:
                 hidden = hidden + extra_add
@@ -383,8 +586,49 @@ class GlmLoopDecoderLayer(nn.Module):
                 logger.info_once(
                     "GlmLoopDecoderLayer: fused post_attention_layernorm + FP8 pack_local + shared_prequant active"
                 )
+        post_int8_registered = False
+        post_int8_refs = None
         if not moe_pack_registered:
-            hidden, residual = self.post_attention_layernorm(hidden, residual)
+            _mlp_gate_up = (
+                getattr(getattr(self.mlp, "shared_experts", None), "gate_up_proj", None)
+                if self.is_moe
+                else getattr(self.mlp, "gate_up_proj", None)
+            )
+            if (
+                hidden.is_cuda
+                and residual is not None
+                and not is_ivcore30()
+                and hidden.dtype == torch.bfloat16
+                and residual.dtype == torch.bfloat16
+                and hidden.ndim == 2
+                and hidden.shape[0] > 0
+                and hidden.is_contiguous()
+                and residual.is_contiguous()
+                and residual.shape == hidden.shape
+                and (hidden.shape[1] % 8) == 0
+                and getattr(getattr(_mlp_gate_up, "weight", None), "dtype", None)
+                == torch.int8
+            ):
+                import ixformer.inference.functions as ixf_ops
+
+                h_int8, hidden_norm, residual, h_scale = (
+                    ixf_ops.residual_rmsnorm_with_quant(
+                        hidden,
+                        self.post_attention_layernorm.weight.data,
+                        residual=residual,
+                        eps=float(self.post_attention_layernorm.variance_epsilon),
+                        return_normed=True,
+                    )
+                )
+                hidden = hidden_norm
+                register_activation_prequant(hidden, h_int8, h_scale)
+                post_int8_registered = True
+                post_int8_refs = (hidden, h_int8, h_scale)
+                logger.info_once(
+                    "GlmLoopDecoderLayer: using ivcore11 fused post_attention residual_rmsnorm_with_quant (INT8)"
+                )
+            else:
+                hidden, residual = self.post_attention_layernorm(hidden, residual)
 
         try:
             hidden = self.mlp(hidden)
@@ -392,6 +636,9 @@ class GlmLoopDecoderLayer(nn.Module):
             if moe_pack_registered:
                 unregister_moe_post_ln_pack(moe_pack_refs[0])
                 del moe_pack_refs
+            if post_int8_registered:
+                unregister_activation_prequant(post_int8_refs[0])
+                del post_int8_refs
         return hidden, residual
 
 
@@ -438,9 +685,7 @@ def _enter_region(hidden, residual, state, gate):
     if state.cycle_input is not None:
         hidden = state.cycle_input + state.beta * (hidden - state.cycle_input)
     if gate is not None:
-        state.beta = torch.sigmoid(
-            gate(F.rms_norm(hidden, (hidden.size(-1),), eps=1e-6))
-        )
+        state.beta = torch.sigmoid(gate(F.rms_norm(hidden, (hidden.size(-1),))))
         state.cycle_input = hidden.clone()
     return hidden
 
@@ -454,33 +699,93 @@ def _allocate_topk(vllm_config, config, device):
     )
 
 
+def _resolve_pp_rank_and_size(vllm_config) -> tuple[int, int]:
+    pp_size = getattr(
+        getattr(vllm_config, "parallel_config", None), "pipeline_parallel_size", 1
+    )
+    if pp_size <= 1:
+        return 0, 1
+    try:
+        pp_group = get_pp_group()
+        return pp_group.rank_in_group, pp_group.world_size
+    except Exception:
+        return 0, 1
+
+
 class GlmLoopModel(nn.Module):
     def __init__(self, vllm_config, prefix):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.layout = layout = GlmLoopLayout.from_config(config)
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size, config.hidden_size
+        pp_rank, pp_size = _resolve_pp_rank_and_size(vllm_config)
+        self.pp_plan: GlmLoopPPPlan = build_glm_loop_pp_plan(
+            layout,
+            config.indexer_types,
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+            partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
         )
-        self.norm = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        if self.pp_plan.is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size, config.hidden_size
+            )
+            device = self.embed_tokens.weight.device
+        else:
+            self.embed_tokens = PPMissingLayer()
+            device = torch.empty(0).device
+
+        if self.pp_plan.is_last_rank:
+            self.norm = GlmLoopRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        else:
+            self.norm = PPMissingLayer()
+
         self.rotary_emb = GlmLoopRotaryEmbedding(
             config, vllm_config.model_config.max_model_len
         )
-        self.loop_damp_gates = nn.ModuleList(
-            nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
-        )
+        if self.pp_plan.owns_loop_gates:
+            self.loop_damp_gates = nn.ModuleList(
+                nn.Linear(config.hidden_size, 1) for _ in range(layout.cycles)
+            )
+        else:
+            self.loop_damp_gates = PPMissingLayer()
 
         anchors = layout.index_anchors(config.indexer_types)
         retained = set(anchors[layout.first_loop_end : layout.first_coda_slot])
-        device = self.embed_tokens.weight.device
+        owned_slots = set(self.pp_plan.owned_slots)
         common_buffer = _allocate_topk(vllm_config, config, device)
+        needed_retained = {anchors[s] for s in owned_slots if anchors[s] in retained}
+        if (
+            self.pp_plan.entry_anchor is not None
+            and self.pp_plan.entry_anchor in retained
+        ):
+            needed_retained.add(self.pp_plan.entry_anchor)
+        if (
+            self.pp_plan.exit_anchor is not None
+            and self.pp_plan.exit_anchor in retained
+        ):
+            needed_retained.add(self.pp_plan.exit_anchor)
         retained_buffers = {
             anchor: _allocate_topk(vllm_config, config, device)
-            for anchor in sorted(retained)
+            for anchor in sorted(needed_retained)
         }
+        self._entry_topk_buffer = (
+            retained_buffers.get(self.pp_plan.entry_anchor, common_buffer)
+            if self.pp_plan.recvs_topk
+            else None
+        )
+        self._exit_topk_buffer = (
+            retained_buffers.get(self.pp_plan.exit_anchor, common_buffer)
+            if self.pp_plan.sends_topk
+            else None
+        )
+
         self.layers = nn.ModuleList()
         for slot, anchor in enumerate(anchors):
+            if slot not in owned_slots:
+                self.layers.append(PPMissingLayer())
+                continue
             physical = layout.slot_to_physical(slot)
             layer_prefix = f"{prefix}.layers.{slot}"
             if layout.first_loop_end <= slot < layout.first_coda_slot:
@@ -498,6 +803,23 @@ class GlmLoopModel(nn.Module):
                     quant_prefix=f"{prefix}.layers.{physical}",
                 )
             self.layers.append(layer)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        tensors: dict[str, torch.Tensor] = {
+            "hidden_states": torch.empty(
+                (batch_size, self.config.hidden_size), dtype=dtype, device=device
+            ),
+            "residual": torch.empty(
+                (batch_size, self.config.hidden_size), dtype=dtype, device=device
+            ),
+        }
+        if self.pp_plan.recvs_topk:
+            tensors["topk_indices"] = torch.empty(
+                (batch_size, self.config.index_topk), dtype=torch.int32, device=device
+            )
+        return IntermediateTensors(tensors)
 
     def _make_step(
         self, positions: torch.Tensor, hidden: torch.Tensor
@@ -518,31 +840,24 @@ class GlmLoopModel(nn.Module):
             )
         return GlmLoopAttentionStep(self.rotary_emb(positions))
 
-    def forward(
-        self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
-    ):
-        num_tokens = (
-            input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
-        )
-        _dev_t = input_ids if inputs_embeds is None else inputs_embeds
-        if num_tokens >= 2048 and _dev_t.is_cuda:
-            ensure_driver_free_vram(
-                _dev_t.device,
-                1024 * 1024 * 1024,
-                min_cached_unused_bytes=512 * 1024 * 1024,
-            )
-
-        hidden = (
-            self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        )
-        residual = None
-        step = self._make_step(positions, hidden)
-
-        state = GlmLoopRegionState()
+    def _run_slot_sequence(
+        self,
+        slots: Iterable[int],
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        step: GlmLoopAttentionStep,
+        state: GlmLoopRegionState | None,
+        *,
+        handle_region_boundaries: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        slot_list = tuple(slots)
         pending_extra = None
-        num_slots = len(self.layers)
-        for slot, layer in enumerate(self.layers):
-            if (region := self.layout.region_boundary_index(slot)) is not None:
+        for idx, slot in enumerate(slot_list):
+            layer = self.layers[slot]
+            if (
+                handle_region_boundaries
+                and (region := self.layout.region_boundary_index(slot)) is not None
+            ):
                 if pending_extra is not None:
                     hidden = hidden + pending_extra
                     pending_extra = None
@@ -551,14 +866,23 @@ class GlmLoopModel(nn.Module):
                     if region < self.layout.cycles
                     else None
                 )
+                assert state is not None
                 hidden = _enter_region(hidden, residual, state, gate)
                 residual = None
+            next_slot = slot_list[idx + 1] if (idx + 1) < len(slot_list) else None
             defer_shared = (
                 layer.is_moe
+                and not (
+                    isinstance(layer.mlp, GlmLoopMoE)
+                    and layer.mlp._uses_forward_dp_ep()
+                )
                 and hidden.is_cuda
                 and hidden.dtype == torch.bfloat16
-                and (slot + 1) < num_slots
-                and self.layout.region_boundary_index(slot + 1) is None
+                and next_slot is not None
+                and (
+                    not handle_region_boundaries
+                    or self.layout.region_boundary_index(next_slot) is None
+                )
             )
             moe_runner = getattr(layer.mlp, "experts", None) if defer_shared else None
             can_defer = moe_runner is not None and hasattr(
@@ -574,17 +898,753 @@ class GlmLoopModel(nn.Module):
                 pending_extra = (
                     moe_runner.end_deferred_shared_add() if can_defer else None
                 )
-
         if pending_extra is not None:
             hidden = hidden + pending_extra
-            pending_extra = None
+        return hidden, residual
 
-        if self.layout.first_coda_slot == self.layout.effective_layers:
-            hidden = _enter_region(hidden, residual, state, None)
-            out = self.norm(hidden)
-        else:
-            out = self.norm(hidden, residual)[0]
+    @eager_break_during_capture
+    def _loop_send_c0_eager(
+        self,
+        hidden: torch.Tensor,
+        residual: torch.Tensor,
+        dst: int,
+        include_topk: bool,
+        num_tokens: int,
+    ) -> None:
+        from vllm_iluvatar.v1.worker.gpu.cudagraph_utils import is_in_cudagraph_capture
+
+        if is_in_cudagraph_capture():
+            return
+        pp_group = get_pp_group()
+        tp_group = get_tp_group()
+        c_dict = self._pack_intermediate(
+            hidden,
+            residual,
+            include_topk=include_topk,
+            num_tokens=num_tokens,
+        )
+        pp_group.send_tensor_dict(c_dict, dst=dst, all_gather_group=tp_group)
+
+    @eager_break_during_capture
+    def _loop_recv_cycle_eager(
+        self,
+        src: int,
+        hidden_out: torch.Tensor,
+        residual_out: torch.Tensor,
+        lci_out: torch.Tensor | None,
+        beta_out: torch.Tensor | None,
+    ) -> None:
+        from vllm_iluvatar.v1.worker.gpu.cudagraph_utils import is_in_cudagraph_capture
+
+        if is_in_cudagraph_capture():
+            return
+        pp_group = get_pp_group()
+        tp_group = get_tp_group()
+        c_in = pp_group.recv_tensor_dict(src=src, all_gather_group=tp_group)
+        assert c_in is not None
+        h_src = c_in["hidden_states"]
+        r_src = c_in["residual"]
+        n = min(h_src.shape[0], hidden_out.shape[0])
+        hidden_out[:n].copy_(h_src[:n])
+        residual_out[:n].copy_(r_src[:n])
+        if lci_out is not None and c_in.get("loop_cycle_input") is not None:
+            l_src = c_in["loop_cycle_input"]
+            lci_out[:n].copy_(l_src[:n])
+        if beta_out is not None and c_in.get("loop_beta") is not None:
+            b_src = c_in["loop_beta"]
+            beta_out[:n].copy_(b_src[:n])
+
+    @eager_break_during_capture
+    def _loop_send_recv_eager(
+        self,
+        hidden_send: torch.Tensor,
+        residual_send: torch.Tensor,
+        dst: int,
+        include_topk: bool,
+        num_tokens: int,
+        src: int,
+        hidden_out: torch.Tensor,
+        residual_out: torch.Tensor,
+        lci_out: torch.Tensor | None,
+        beta_out: torch.Tensor | None,
+    ) -> None:
+        """Combined cycle-boundary PP send+recv in one eager break (2 CGs/rank)."""
+        from vllm_iluvatar.v1.worker.gpu.cudagraph_utils import is_in_cudagraph_capture
+
+        if is_in_cudagraph_capture():
+            # Zero output slots outside capture so downstream graph capture sees
+            # finite values without emitting runtime memset kernels.
+            hidden_out.zero_()
+            residual_out.zero_()
+            if lci_out is not None:
+                lci_out.zero_()
+            if beta_out is not None:
+                beta_out.zero_()
+            return
+        pp_group = get_pp_group()
+        tp_group = get_tp_group()
+        c_dict = self._pack_intermediate(
+            hidden_send,
+            residual_send,
+            include_topk=include_topk,
+            num_tokens=num_tokens,
+        )
+        pp_group.send_tensor_dict(c_dict, dst=dst, all_gather_group=tp_group)
+        c_in = pp_group.recv_tensor_dict(src=src, all_gather_group=tp_group)
+        assert c_in is not None
+        h_src = c_in["hidden_states"]
+        r_src = c_in["residual"]
+        n = min(h_src.shape[0], hidden_out.shape[0])
+        hidden_out[:n].copy_(h_src[:n])
+        residual_out[:n].copy_(r_src[:n])
+        if lci_out is not None and c_in.get("loop_cycle_input") is not None:
+            l_src = c_in["loop_cycle_input"]
+            lci_out[:n].copy_(l_src[:n])
+        if beta_out is not None and c_in.get("loop_beta") is not None:
+            b_src = c_in["loop_beta"]
+            beta_out[:n].copy_(b_src[:n])
+
+    def _pack_intermediate(
+        self,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        *,
+        include_topk: bool,
+        num_tokens: int,
+        extra: dict[str, torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {
+            "hidden_states": hidden,
+            "residual": residual if residual is not None else torch.zeros_like(hidden),
+        }
+        if include_topk and self._exit_topk_buffer is not None:
+            out["topk_indices"] = self._exit_topk_buffer[:num_tokens].contiguous()
+        if extra:
+            out.update(extra)
         return out
+
+    def _make_subring_step(
+        self,
+        full_step: GlmLoopAttentionStep,
+        start: int,
+        end: int,
+    ) -> GlmLoopAttentionStep:
+        length = end - start
+        cos_sin = (
+            full_step.cos_sin[start:end] if full_step.cos_sin is not None else None
+        )
+        cos_sin_fp32 = (
+            full_step.cos_sin_fp32[start:end]
+            if full_step.cos_sin_fp32 is not None
+            else None
+        )
+        token_pos = (
+            full_step.token_pos[:length] if full_step.token_pos is not None else None
+        )
+        rope = cos_sin if isinstance(full_step.rope, torch.Tensor) else full_step.rope
+        return GlmLoopAttentionStep(
+            rope,
+            cos_sin=cos_sin,
+            cos_sin_fp32=cos_sin_fp32,
+            token_pos=token_pos,
+            topk_offset=start,
+        )
+
+    def _pack_subring_intermediate(
+        self,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        *,
+        include_topk: bool,
+        start: int,
+        end: int,
+        extra: dict[str, torch.Tensor] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {
+            "hidden_states": hidden.contiguous(),
+            "residual": (
+                residual.contiguous()
+                if residual is not None
+                else torch.zeros_like(hidden)
+            ),
+        }
+        if include_topk and self._exit_topk_buffer is not None:
+            out["topk_indices"] = self._exit_topk_buffer[start:end].contiguous()
+        if extra:
+            for k, v in extra.items():
+                out[k] = v.contiguous()
+        return out
+
+    def _forward_multi_stage_subring_pipelined(
+        self,
+        num_chunks: int,
+        num_tokens: int,
+        hidden: torch.Tensor,
+        residual: torch.Tensor | None,
+        step: GlmLoopAttentionStep,
+    ) -> torch.Tensor | IntermediateTensors:
+        """Execute a 2-cycle multi-stage loop with M == R pipelined micro-chunks."""
+        plan = self.pp_plan
+        pp_group = get_pp_group()
+        tp_group = get_tp_group()
+        fwd_ctx = get_forward_context()
+        orig_attn_metadata = fwd_ctx.attn_metadata
+        assert isinstance(orig_attn_metadata, dict)
+
+        ranges = split_subring_token_ranges(num_tokens, num_chunks, align=64)
+        chunk_mds = [
+            slice_attn_metadata_for_subring(orig_attn_metadata, s, e) for s, e in ranges
+        ]
+        chunk_steps = [self._make_subring_step(step, s, e) for s, e in ranges]
+
+        logger.info_once(
+            "GLM-Loop sub-ring micro-chunk pipelining active (R=%d, M=%d, T=%d)",
+            plan.last_loop_rank - plan.first_loop_rank + 1,
+            num_chunks,
+            num_tokens,
+        )
+
+        try:
+            if plan.is_first_loop_rank:
+                states = [GlmLoopRegionState() for _ in range(num_chunks)]
+                # Cycle 0: inject chunks 0 .. M-1 into the loop sub-ring
+                for c, (s, e) in enumerate(ranges):
+                    fwd_ctx.attn_metadata = chunk_mds[c]
+                    h_c = hidden[s:e].contiguous()
+                    r_c = None if residual is None else residual[s:e].contiguous()
+                    if plan.prelude_slots:
+                        h_c, r_c = self._run_slot_sequence(
+                            plan.prelude_slots,
+                            h_c,
+                            r_c,
+                            chunk_steps[c],
+                            states[c],
+                            handle_region_boundaries=False,
+                        )
+                    h_c = _enter_region(h_c, r_c, states[c], self.loop_damp_gates[0])
+                    r_c = None
+                    h_c, r_c = self._run_slot_sequence(
+                        plan.cycle0_slots,
+                        h_c,
+                        r_c,
+                        chunk_steps[c],
+                        states[c],
+                        handle_region_boundaries=False,
+                    )
+                    c0_dict = self._pack_subring_intermediate(
+                        h_c,
+                        r_c,
+                        include_topk=plan.sends_topk,
+                        start=s,
+                        end=e,
+                    )
+                    pp_group.send_tensor_dict(
+                        c0_dict, dst=plan.pp_rank + 1, all_gather_group=tp_group
+                    )
+
+                # Cycle 1: receive looped chunks from last_loop_rank and push forward
+                c1_slots = plan.later_cycle_slots(1)
+                for c, (s, e) in enumerate(ranges):
+                    c_in = pp_group.recv_tensor_dict(
+                        src=plan.last_loop_rank, all_gather_group=tp_group
+                    )
+                    assert c_in is not None
+                    fwd_ctx.attn_metadata = chunk_mds[c]
+                    h_c = c_in["hidden_states"]
+                    r_c = c_in["residual"]
+                    h_c = _enter_region(h_c, r_c, states[c], self.loop_damp_gates[1])
+                    r_c = None
+                    h_c, r_c = self._run_slot_sequence(
+                        c1_slots,
+                        h_c,
+                        r_c,
+                        chunk_steps[c],
+                        None,
+                        handle_region_boundaries=False,
+                    )
+                    assert (
+                        states[c].cycle_input is not None and states[c].beta is not None
+                    )
+                    c1_dict = self._pack_subring_intermediate(
+                        h_c,
+                        r_c,
+                        include_topk=False,
+                        start=s,
+                        end=e,
+                        extra={
+                            "loop_cycle_input": states[c].cycle_input,
+                            "loop_beta": states[c].beta,
+                        },
+                    )
+                    pp_group.send_tensor_dict(
+                        c1_dict, dst=plan.pp_rank + 1, all_gather_group=tp_group
+                    )
+
+                # Outer Worker isend is bypassed by subring_pp_exchange.
+                return IntermediateTensors(
+                    {"hidden_states": hidden[:0], "residual": hidden[:0]}
+                )
+
+            if not plan.is_last_loop_rank:
+                # Interior loop rank: stream Cycle 0 then Cycle 1 chunk-by-chunk
+                for c, (s, e) in enumerate(ranges):
+                    c_in = pp_group.recv_tensor_dict(
+                        src=plan.pp_rank - 1, all_gather_group=tp_group
+                    )
+                    assert c_in is not None
+                    if plan.recvs_topk and self._entry_topk_buffer is not None:
+                        self._entry_topk_buffer[s:e].copy_(c_in["topk_indices"])
+                    fwd_ctx.attn_metadata = chunk_mds[c]
+                    h_c, r_c = self._run_slot_sequence(
+                        plan.cycle0_slots,
+                        c_in["hidden_states"],
+                        c_in["residual"],
+                        chunk_steps[c],
+                        None,
+                        handle_region_boundaries=False,
+                    )
+                    c0_dict = self._pack_subring_intermediate(
+                        h_c,
+                        r_c,
+                        include_topk=plan.sends_topk,
+                        start=s,
+                        end=e,
+                    )
+                    pp_group.send_tensor_dict(
+                        c0_dict, dst=plan.pp_rank + 1, all_gather_group=tp_group
+                    )
+
+                c1_slots = plan.later_cycle_slots(1)
+                for c, (s, e) in enumerate(ranges):
+                    c_in = pp_group.recv_tensor_dict(
+                        src=plan.pp_rank - 1, all_gather_group=tp_group
+                    )
+                    assert c_in is not None
+                    fwd_ctx.attn_metadata = chunk_mds[c]
+                    h_c, r_c = self._run_slot_sequence(
+                        c1_slots,
+                        c_in["hidden_states"],
+                        c_in["residual"],
+                        chunk_steps[c],
+                        None,
+                        handle_region_boundaries=False,
+                    )
+                    c1_dict = self._pack_subring_intermediate(
+                        h_c,
+                        r_c,
+                        include_topk=False,
+                        start=s,
+                        end=e,
+                        extra={
+                            "loop_cycle_input": c_in["loop_cycle_input"],
+                            "loop_beta": c_in["loop_beta"],
+                        },
+                    )
+                    pp_group.send_tensor_dict(
+                        c1_dict, dst=plan.pp_rank + 1, all_gather_group=tp_group
+                    )
+
+                return IntermediateTensors(
+                    {"hidden_states": hidden[:0], "residual": hidden[:0]}
+                )
+
+            # last_loop_rank: buffer previous Cycle-0 output and send immediately
+            # after receiving the next chunk to break the synchronous ring cycle.
+            pending_loopback: dict[str, torch.Tensor] | None = None
+            for c, (s, e) in enumerate(ranges):
+                c_in = pp_group.recv_tensor_dict(
+                    src=plan.pp_rank - 1, all_gather_group=tp_group
+                )
+                assert c_in is not None
+                if pending_loopback is not None:
+                    pp_group.send_tensor_dict(
+                        pending_loopback,
+                        dst=plan.first_loop_rank,
+                        all_gather_group=tp_group,
+                    )
+                    pending_loopback = None
+                if plan.recvs_topk and self._entry_topk_buffer is not None:
+                    self._entry_topk_buffer[s:e].copy_(c_in["topk_indices"])
+                fwd_ctx.attn_metadata = chunk_mds[c]
+                h_c, r_c = self._run_slot_sequence(
+                    plan.cycle0_slots,
+                    c_in["hidden_states"],
+                    c_in["residual"],
+                    chunk_steps[c],
+                    None,
+                    handle_region_boundaries=False,
+                )
+                pending_loopback = self._pack_subring_intermediate(
+                    h_c,
+                    r_c,
+                    include_topk=False,
+                    start=s,
+                    end=e,
+                )
+
+            c1_slots = plan.later_cycle_slots(1)
+            out_h = torch.empty(
+                (num_tokens, hidden.shape[1]), dtype=hidden.dtype, device=hidden.device
+            )
+            out_r = torch.zeros_like(out_h)
+            for c, (s, e) in enumerate(ranges):
+                c_in = pp_group.recv_tensor_dict(
+                    src=plan.pp_rank - 1, all_gather_group=tp_group
+                )
+                assert c_in is not None
+                if pending_loopback is not None:
+                    pp_group.send_tensor_dict(
+                        pending_loopback,
+                        dst=plan.first_loop_rank,
+                        all_gather_group=tp_group,
+                    )
+                    pending_loopback = None
+                fwd_ctx.attn_metadata = chunk_mds[c]
+                h_c, r_c = self._run_slot_sequence(
+                    c1_slots,
+                    c_in["hidden_states"],
+                    c_in["residual"],
+                    chunk_steps[c],
+                    None,
+                    handle_region_boundaries=False,
+                )
+                exit_state = GlmLoopRegionState(
+                    cycle_input=c_in["loop_cycle_input"],
+                    beta=c_in["loop_beta"],
+                )
+                h_c = _enter_region(h_c, r_c, exit_state, None)
+                r_c = None
+                if plan.coda_slots:
+                    h_c, r_c = self._run_slot_sequence(
+                        plan.coda_slots,
+                        h_c,
+                        r_c,
+                        chunk_steps[c],
+                        None,
+                        handle_region_boundaries=False,
+                    )
+                out_h[s:e].copy_(h_c)
+                if r_c is not None:
+                    out_r[s:e].copy_(r_c)
+
+            if plan.is_last_rank:
+                out = (
+                    self.norm(out_h, out_r)[0] if plan.coda_slots else self.norm(out_h)
+                )
+                return out
+            return IntermediateTensors(
+                self._pack_intermediate(
+                    out_h,
+                    out_r,
+                    include_topk=plan.sends_topk,
+                    num_tokens=num_tokens,
+                )
+            )
+        finally:
+            fwd_ctx.attn_metadata = orig_attn_metadata
+
+    def forward(
+        self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
+    ):
+        plan = self.pp_plan
+        if plan.is_first_rank:
+            num_tokens = (
+                input_ids.shape[0] if inputs_embeds is None else inputs_embeds.shape[0]
+            )
+            _dev_t = input_ids if inputs_embeds is None else inputs_embeds
+        else:
+            assert intermediate_tensors is not None
+            num_tokens = intermediate_tensors["hidden_states"].shape[0]
+            _dev_t = intermediate_tensors["hidden_states"]
+
+        if num_tokens >= 2048 and _dev_t.is_cuda:
+            ensure_driver_free_vram(
+                _dev_t.device,
+                1024 * 1024 * 1024,
+                min_cached_unused_bytes=512 * 1024 * 1024,
+            )
+        if plan.is_first_rank:
+            hidden = (
+                self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            )
+            residual = None
+        else:
+            assert intermediate_tensors is not None
+            hidden = intermediate_tensors["hidden_states"]
+            residual = intermediate_tensors["residual"]
+            if plan.recvs_topk and self._entry_topk_buffer is not None:
+                self._entry_topk_buffer[:num_tokens].copy_(
+                    intermediate_tensors["topk_indices"][:num_tokens]
+                )
+        step = self._make_step(positions, hidden)
+
+        # Fast path for PP=1 and non-multi-stage-loop PP ranks.
+        if not plan.in_multi_stage_loop:
+            state = GlmLoopRegionState()
+            hidden, residual = self._run_slot_sequence(
+                plan.owned_slots,
+                hidden,
+                residual,
+                step,
+                state,
+                handle_region_boundaries=True,
+            )
+            if not plan.is_last_rank:
+                return IntermediateTensors(
+                    self._pack_intermediate(
+                        hidden,
+                        residual,
+                        include_topk=plan.sends_topk,
+                        num_tokens=num_tokens,
+                    )
+                )
+            if self.layout.first_coda_slot == self.layout.effective_layers:
+                hidden = _enter_region(hidden, residual, state, None)
+                out = self.norm(hidden)
+            else:
+                out = self.norm(hidden, residual)[0]
+            return out
+
+        # Multi-stage Looped-PP execution:
+        # Cycle 0 forwards inside the loop sub-ring and loops back
+        # last_loop_rank -> first_loop_rank; Cycle (cycles - 1) returns via
+        # vLLM's standard Worker isend/irecv to the next rank.
+        from vllm_iluvatar.v1.worker.gpu.cudagraph_utils import is_in_cudagraph_capture
+
+        cap = BreakableCUDAGraphCapture.current()
+        use_breakable_loop = (
+            cap is not None
+            and cap._capturing
+            and (
+                getattr(cap, "_ilu_loop_break_only", False)
+                or (
+                    is_forward_context_available()
+                    and get_forward_context().cudagraph_runtime_mode
+                    != CUDAGraphMode.FULL
+                )
+            )
+        )
+        is_dummy = (
+            not is_forward_context_available()
+            or get_forward_context().attn_metadata is None
+            or (not use_breakable_loop and is_in_cudagraph_capture())
+        )
+        subring_chunks = current_loop_subring_chunks()
+        if subring_chunks >= 2 and not is_dummy and not use_breakable_loop:
+            return self._forward_multi_stage_subring_pipelined(
+                subring_chunks, num_tokens, hidden, residual, step
+            )
+
+        pp_group = None if (is_dummy or use_breakable_loop) else get_pp_group()
+        tp_group = None if (is_dummy or use_breakable_loop) else get_tp_group()
+        state = GlmLoopRegionState() if plan.is_first_loop_rank else None
+
+        # Leading prelude layers on first_loop_rank (e.g., mixed PP=2 "42,36").
+        if plan.prelude_slots:
+            hidden, residual = self._run_slot_sequence(
+                plan.prelude_slots,
+                hidden,
+                residual,
+                step,
+                state,
+                handle_region_boundaries=False,
+            )
+
+        # Cycle 0
+        if plan.is_first_loop_rank:
+            hidden = _enter_region(hidden, residual, state, self.loop_damp_gates[0])
+            residual = None
+        hidden, residual = self._run_slot_sequence(
+            plan.cycle0_slots,
+            hidden,
+            residual,
+            step,
+            state,
+            handle_region_boundaries=False,
+        )
+        dst0 = plan.first_loop_rank if plan.is_last_loop_rank else (plan.pp_rank + 1)
+        src_loop = (
+            plan.last_loop_rank if plan.is_first_loop_rank else (plan.pp_rank - 1)
+        )
+        loop_cycle_input: torch.Tensor | None = None
+        loop_beta: torch.Tensor | None = None
+
+        if use_breakable_loop:
+            res_c0 = residual if residual is not None else torch.zeros_like(hidden)
+            hidden_in = torch.empty_like(hidden)
+            residual_in = torch.empty_like(hidden)
+            if not plan.is_first_loop_rank:
+                lci_in = torch.empty_like(hidden)
+                beta_in = torch.empty(
+                    (num_tokens, 1), dtype=hidden.dtype, device=hidden.device
+                )
+            else:
+                lci_in = None
+                beta_in = None
+            self._loop_send_recv_eager(
+                hidden,
+                res_c0,
+                dst0,
+                plan.sends_topk and not plan.is_last_loop_rank,
+                num_tokens,
+                src_loop,
+                hidden_in,
+                residual_in,
+                lci_in,
+                beta_in,
+            )
+            hidden = hidden_in
+            residual = residual_in
+            if not plan.is_first_loop_rank:
+                loop_cycle_input = lci_in
+                loop_beta = beta_in
+        elif not is_dummy:
+            assert pp_group is not None
+            c0_dict = self._pack_intermediate(
+                hidden,
+                residual,
+                include_topk=(plan.sends_topk and not plan.is_last_loop_rank),
+                num_tokens=num_tokens,
+            )
+            pp_group.send_tensor_dict(c0_dict, dst=dst0, all_gather_group=tp_group)
+
+        # Later cycles 1 .. cycles - 1
+        for cycle in range(1, self.layout.cycles):
+            if not use_breakable_loop:
+                if not is_dummy:
+                    assert pp_group is not None
+                    c_in = pp_group.recv_tensor_dict(
+                        src=src_loop, all_gather_group=tp_group
+                    )
+                    assert c_in is not None
+                    hidden = c_in["hidden_states"]
+                    residual = c_in["residual"]
+                    if not plan.is_first_loop_rank:
+                        loop_cycle_input = c_in.get("loop_cycle_input")
+                        loop_beta = c_in.get("loop_beta")
+                else:
+                    if not plan.is_first_loop_rank:
+                        loop_cycle_input = hidden
+                        loop_beta = torch.zeros(
+                            (num_tokens, 1), dtype=hidden.dtype, device=hidden.device
+                        )
+
+            if plan.is_first_loop_rank:
+                assert state is not None
+                hidden = _enter_region(
+                    hidden, residual, state, self.loop_damp_gates[cycle]
+                )
+                residual = None
+                loop_cycle_input = state.cycle_input
+                loop_beta = state.beta
+
+            hidden, residual = self._run_slot_sequence(
+                plan.later_cycle_slots(cycle),
+                hidden,
+                residual,
+                step,
+                None,
+                handle_region_boundaries=False,
+            )
+
+            is_final_cycle = cycle == self.layout.cycles - 1
+            if not is_final_cycle:
+                dst_c = (
+                    plan.first_loop_rank
+                    if plan.is_last_loop_rank
+                    else (plan.pp_rank + 1)
+                )
+                if use_breakable_loop:
+                    res_cc = (
+                        residual if residual is not None else torch.zeros_like(hidden)
+                    )
+                    hidden_in = torch.empty_like(hidden)
+                    residual_in = torch.empty_like(hidden)
+                    if not plan.is_first_loop_rank:
+                        lci_in = torch.empty_like(hidden)
+                        beta_in = torch.empty(
+                            (num_tokens, 1), dtype=hidden.dtype, device=hidden.device
+                        )
+                    else:
+                        lci_in = None
+                        beta_in = None
+                    self._loop_send_recv_eager(
+                        hidden,
+                        res_cc,
+                        dst_c,
+                        False,
+                        num_tokens,
+                        src_loop,
+                        hidden_in,
+                        residual_in,
+                        lci_in,
+                        beta_in,
+                    )
+                    hidden = hidden_in
+                    residual = residual_in
+                    if not plan.is_first_loop_rank:
+                        loop_cycle_input = lci_in
+                        loop_beta = beta_in
+                elif not is_dummy:
+                    assert pp_group is not None
+                    pp_group.send_tensor_dict(
+                        self._pack_intermediate(
+                            hidden,
+                            residual,
+                            include_topk=False,
+                            num_tokens=num_tokens,
+                        ),
+                        dst=dst_c,
+                        all_gather_group=tp_group,
+                    )
+                continue
+
+            # Final cycle handoff to trailing coda or next rank (via Worker.execute_model).
+            if plan.is_last_loop_rank:
+                exit_state = GlmLoopRegionState(
+                    cycle_input=loop_cycle_input, beta=loop_beta
+                )
+                hidden = _enter_region(hidden, residual, exit_state, None)
+                residual = None
+                if plan.coda_slots:
+                    hidden, residual = self._run_slot_sequence(
+                        plan.coda_slots,
+                        hidden,
+                        residual,
+                        step,
+                        None,
+                        handle_region_boundaries=False,
+                    )
+                if plan.is_last_rank:
+                    out = (
+                        self.norm(hidden, residual)[0]
+                        if plan.coda_slots
+                        else self.norm(hidden)
+                    )
+                    return out
+                return IntermediateTensors(
+                    self._pack_intermediate(
+                        hidden,
+                        residual,
+                        include_topk=plan.sends_topk,
+                        num_tokens=num_tokens,
+                    )
+                )
+
+            assert loop_cycle_input is not None and loop_beta is not None
+            return IntermediateTensors(
+                self._pack_intermediate(
+                    hidden,
+                    residual,
+                    include_topk=False,
+                    num_tokens=num_tokens,
+                    extra={
+                        "loop_cycle_input": loop_cycle_input,
+                        "loop_beta": loop_beta,
+                    },
+                )
+            )
+        raise RuntimeError("Unreachable loop exit in GlmLoopModel.forward")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_decoder_weights(self, weights, self.config.n_routed_experts)
@@ -626,6 +1686,8 @@ def load_decoder_weights(module, weights, num_experts):
 
     for name, value in weights:
         if name.endswith("rotary_emb.inv_freq"):
+            continue
+        if is_pp_missing_parameter(name, module):
             continue
         if name in params:
             parameter = params[name]
@@ -726,7 +1788,9 @@ class GlmLoopMoEModel(MixtureOfExperts):
 
 def set_glm_loop_moe_layers(model, layers):
     unique = dict.fromkeys(
-        layer.mlp for layer in layers if isinstance(layer.mlp, GlmLoopMoE)
+        layer.mlp
+        for layer in layers
+        if hasattr(layer, "mlp") and isinstance(layer.mlp, GlmLoopMoE)
     )
     for mlp in unique:
         routed = getattr(mlp.experts, "routed_experts", None)
@@ -735,7 +1799,7 @@ def set_glm_loop_moe_layers(model, layers):
     model._set_moe_parameters(model.config, [mlp.experts for mlp in unique])
 
 
-class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
+class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
     packed_modules_mapping = _PACKED
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -744,8 +1808,21 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         self.config = vllm_config.model_config.hf_text_config
         self.model = GlmLoopModel(vllm_config, maybe_prefix(prefix, "model"))
         set_glm_loop_moe_layers(self, self.model.layers)
-        self.lm_head = ParallelLMHead(self.config.vocab_size, self.config.hidden_size)
-        self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        if self.model.pp_plan.is_last_rank:
+            self.lm_head = ParallelLMHead(
+                self.config.vocab_size, self.config.hidden_size
+            )
+            self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        else:
+            self.lm_head = PPMissingLayer()
+            self.logits_processor = None
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
+
+    @property
+    def uses_breakable_full_cudagraph(self) -> bool:
+        return bool(self.model.pp_plan.in_multi_stage_loop)
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)
@@ -756,15 +1833,18 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states):
+        if self.logits_processor is None:
+            return None
         return _compute_logits(self.logits_processor, self.lm_head, hidden_states)
 
     def process_weights_after_loading(self):
         for layer in self.model.layers:
-            layer.self_attn.prepare_absorbed_weights()
+            if hasattr(layer, "self_attn"):
+                layer.self_attn.prepare_absorbed_weights()
 
     def get_expert_mapping(self):
         return fused_moe_make_expert_params_mapping(
@@ -788,7 +1868,4 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 def register_model():
     from vllm import ModelRegistry
 
-    ModelRegistry.register_model(
-        "GlmLoopForCausalLM",
-        "vllm_iluvatar.models.glm_loop.model:GlmLoopForCausalLM",
-    )
+    ModelRegistry.register_model("GlmLoopForCausalLM", GlmLoopForCausalLM)

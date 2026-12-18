@@ -28,10 +28,12 @@ from ..ilu_nixl_common.semantic_pairing import (
     effective_overlap_pp_count,
     filter_group_region_ids,
     iter_region_identity_groups,
+    layer_indices_in_regions,
     overlap_pp_count,
     pair_hma_transfer_regions,
     pp_layer_range,
     region_ids_for_layer_range,
+    region_ids_for_layer_set,
     regions_by_id,
     target_pp_ranks,
     transfer_identity,
@@ -139,6 +141,7 @@ class IluNixlXferPlanMixin:
         *,
         overlap_start: int | None = None,
         overlap_end: int | None = None,
+        overlap_layers: set[int] | None = None,
     ) -> tuple[list[RegionPairing], list[int], list[int]]:
         return pair_hma_transfer_regions(
             selected_local_region_ids,
@@ -148,6 +151,7 @@ class IluNixlXferPlanMixin:
             num_groups=num_groups,
             overlap_start=overlap_start,
             overlap_end=overlap_end,
+            overlap_layers=overlap_layers,
         )
 
     @classmethod
@@ -785,31 +789,62 @@ class IluNixlXferPlanMixin:
         remote_start, remote_end = self._pp_layer_range(
             remote_pp_split_eff, remote_pp_rank, nixl_agent_meta.layer_region_ids
         )
-        if max(local_start, remote_start) >= min(local_end, remote_end):
-            raise RuntimeError(
-                "Heterogeneous PP handshake selected a remote PP stage "
-                "with no overlapping layers: "
-                f"local=[{local_start}, {local_end}), "
-                f"remote=[{remote_start}, {remote_end})."
-            )
-
         kv_layer_end = getattr(nixl_agent_meta, "kv_layer_end", None)
-        if kv_layer_end is not None:
-            remote_end = min(remote_end, kv_layer_end)
-        overlap_start = max(local_start, remote_start)
-        overlap_end = min(local_end, remote_end)
         num_groups = len(self.region_ids_by_group)
         empty_groups = [np.asarray([], dtype=np.int64) for _ in range(num_groups)]
-        if overlap_start >= overlap_end:
-            return empty_groups, empty_groups, [], [], [], True
 
-        selected_local_region_ids = self._region_ids_for_layer_range(
-            self.layer_region_ids, overlap_start, overlap_end
+        # Detect non-contiguous / looped-PP layouts (e.g. GLM-5.4 Loop stages
+        # owning {26..30, 54..58}) via the exact registered layer sets.
+        local_layer_set = layer_indices_in_regions(self.layer_region_ids)
+        remote_layer_set = layer_indices_in_regions(
+            nixl_agent_meta.layer_region_ids, kv_layer_end=kv_layer_end
         )
-        assert nixl_agent_meta.layer_region_ids is not None
-        selected_remote_region_ids = self._region_ids_for_layer_range(
-            nixl_agent_meta.layer_region_ids, overlap_start, overlap_end
+        is_non_contiguous = bool(local_layer_set and remote_layer_set) and (
+            (max(local_layer_set) - min(local_layer_set) + 1 != len(local_layer_set))
+            or (
+                max(remote_layer_set) - min(remote_layer_set) + 1
+                != len(remote_layer_set)
+            )
+            or (local_layer_set != set(range(local_start, local_end)))
+            or (remote_layer_set != set(range(remote_start, remote_end)))
         )
+
+        overlap_layers: set[int] | None = None
+        if is_non_contiguous:
+            overlap_layers = local_layer_set.intersection(remote_layer_set)
+            if not overlap_layers:
+                return empty_groups, empty_groups, [], [], [], True
+            overlap_start = min(overlap_layers)
+            overlap_end = max(overlap_layers) + 1
+            selected_local_region_ids = region_ids_for_layer_set(
+                self.layer_region_ids, overlap_layers
+            )
+            assert nixl_agent_meta.layer_region_ids is not None
+            selected_remote_region_ids = region_ids_for_layer_set(
+                nixl_agent_meta.layer_region_ids, overlap_layers
+            )
+        else:
+            if max(local_start, remote_start) >= min(local_end, remote_end):
+                raise RuntimeError(
+                    "Heterogeneous PP handshake selected a remote PP stage "
+                    "with no overlapping layers: "
+                    f"local=[{local_start}, {local_end}), "
+                    f"remote=[{remote_start}, {remote_end})."
+                )
+            if kv_layer_end is not None:
+                remote_end = min(remote_end, kv_layer_end)
+            overlap_start = max(local_start, remote_start)
+            overlap_end = min(local_end, remote_end)
+            if overlap_start >= overlap_end:
+                return empty_groups, empty_groups, [], [], [], True
+
+            selected_local_region_ids = self._region_ids_for_layer_range(
+                self.layer_region_ids, overlap_start, overlap_end
+            )
+            assert nixl_agent_meta.layer_region_ids is not None
+            selected_remote_region_ids = self._region_ids_for_layer_range(
+                nixl_agent_meta.layer_region_ids, overlap_start, overlap_end
+            )
         if not selected_remote_region_ids:
             remote_skip_layers = getattr(nixl_agent_meta, "skip_layers", None)
             if not selected_local_region_ids and (
@@ -851,6 +886,7 @@ class IluNixlXferPlanMixin:
                     num_groups=num_groups,
                     overlap_start=overlap_start,
                     overlap_end=overlap_end,
+                    overlap_layers=overlap_layers,
                 )
             )
             compact_remote_map = {

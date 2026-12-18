@@ -965,7 +965,8 @@ def test_backend_packed_prefill_capability_flags():
     ixmm = _make_backend(IxMMW4A8Backend, "ivcore11", "NN")
 
     assert nn_v2.supports_packed_int8_prefill is True
-    assert nn_v2.supports_prequantized_int8 is False
+    assert nn_v2.supports_prequantized_int8 is True
+    assert nn_v1.supports_prequantized_int8 is False
     assert padded_nn_v2.supports_packed_int8_prefill is False
     assert tn_v2_11.supports_packed_int8_prefill is True
     assert tn_v2_single_local.supports_packed_int8_prefill is False

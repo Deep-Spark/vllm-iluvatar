@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from conftest import requires_cuda
 
 from tests.conftest import requires_corex30
 from vllm_iluvatar import envs as ilu_envs
@@ -304,3 +305,136 @@ def test_deferred_shared_add_rejects_zero_expert_router():
     assert out_shared is shared
     assert out_routed is routed
     assert runner._ilu_deferred_shared_output is None
+
+
+@requires_cuda
+def test_routed_int8_packet_roundtrip_and_layout():
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_int8_router_pack import (
+        RoutedInt8PacketLayout,
+        pack_routed_int8_input,
+        unpack_routed_int8_input,
+    )
+
+    torch.manual_seed(21)
+    q = torch.randint(-128, 128, (8, 6144), dtype=torch.int8, device="cuda")
+    scale = torch.randn((8,), dtype=torch.float32, device="cuda")
+    tw = torch.randn((8, 8), dtype=torch.float32, device="cuda")
+    ti = torch.randint(0, 256, (8, 8), dtype=torch.int32, device="cuda")
+
+    packet, layout = pack_routed_int8_input(q, scale, tw, ti)
+    assert layout == RoutedInt8PacketLayout(hidden=6144, top_k=8)
+    assert packet.shape == (8, 6224)
+
+    quantized, out_tw, out_ti = unpack_routed_int8_input(packet, layout, torch.bfloat16)
+    assert quantized[0].dtype == torch.int8
+    assert quantized[1] == 6144
+    assert quantized[2] == torch.bfloat16
+    assert torch.equal(out_tw.view(torch.int32), tw.view(torch.int32))
+    assert torch.equal(out_ti, ti)
+
+
+def test_dp_packed_routed_int8_dispatch_and_fallback(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_int8_router_pack,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as runner_mod,
+    )
+
+    runner = object.__new__(IluMoERunner)
+    runner._try_fused_router_gate_topk = lambda *a, **kw: None
+    assert (
+        runner._try_forward_impl_decode_packed_routed_int8(
+            torch.zeros((4, 6144), dtype=torch.bfloat16), None, False
+        )
+        is None
+    )
+
+    seen = {}
+    local_tw = torch.ones((2, 8), dtype=torch.float32)
+    local_ti = torch.arange(16, dtype=torch.int32).view(2, 8)
+    q = torch.zeros((2, 6144), dtype=torch.int8)
+    scale = torch.ones((2,), dtype=torch.float32)
+    fake_packet = torch.zeros((2, 6224), dtype=torch.uint8)
+    fake_gathered = torch.zeros((4, 6224), dtype=torch.uint8)
+    fake_layout = ilu_int8_router_pack.RoutedInt8PacketLayout(hidden=6144, top_k=8)
+    global_tw = torch.ones((4, 8), dtype=torch.float32)
+    global_ti = torch.arange(32, dtype=torch.int32).view(4, 8)
+
+    class _FakeGroup:
+        rank_in_group = 0
+        world_size = 2
+
+        def all_gatherv(self, tensor, dim=0, sizes=None):
+            seen["ag_shape"] = tuple(tensor.shape)
+            seen["ag_sizes"] = list(sizes)
+            return fake_gathered
+
+    class _FakeShared:
+        def begin_dispatch(self, x, overlap=False):
+            seen["shared_overlap"] = overlap
+            return "fake_stream"
+
+        def end_dispatch(self, stream):
+            seen["shared_end_stream"] = stream
+            return torch.full((2, 6144), 2.0, dtype=torch.bfloat16)
+
+    runner._try_fused_router_gate_topk = lambda x, topk_indices_dtype=None: (
+        local_tw,
+        local_ti,
+    )
+    runner._prepare_routed_input = lambda h, sh, fp8=False: (q, scale, torch.bfloat16)
+    runner._shared_can_reuse_routed_quant = lambda: True
+    runner._sequence_parallel_context = lambda: nullcontext()
+    runner._shared_experts = _FakeShared()
+    runner._ag_shared_overlap_enabled = True
+    runner.routed_experts = SimpleNamespace(
+        quant_method=SimpleNamespace(topk_indices_dtype=torch.int32)
+    )
+
+    def _fake_apply(**kw):
+        seen["apply_kw"] = kw
+        return None, torch.ones((4, 6144), dtype=torch.bfloat16)
+
+    runner._apply_quant_method = _fake_apply
+    runner._maybe_combine = lambda sh, fused: fused[:2]
+
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN", True)
+    monkeypatch.setattr(runner_mod, "get_dp_group", lambda: _FakeGroup())
+    monkeypatch.setattr(
+        runner_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(get_chunk_sizes_across_dp_rank=lambda: [2, 2])
+        ),
+    )
+    monkeypatch.setattr(
+        ilu_int8_router_pack,
+        "pack_routed_int8_input",
+        lambda *a, **kw: (fake_packet, fake_layout),
+    )
+    monkeypatch.setattr(
+        ilu_int8_router_pack,
+        "unpack_routed_int8_input",
+        lambda pkt, lay, dt: (
+            (pkt.view(torch.int8), lay.hidden, dt),
+            global_tw,
+            global_ti,
+        ),
+    )
+
+    out = runner._try_forward_impl_decode_packed_routed_int8(
+        torch.zeros((2, 6144), dtype=torch.bfloat16),
+        torch.zeros((2, 6144), dtype=torch.bfloat16),
+        True,
+    )
+    assert isinstance(out, tuple) and len(out) == 2
+    assert seen["ag_shape"] == (2, 6224)
+    assert seen["ag_sizes"] == [2, 2]
+    assert seen["shared_overlap"] is True
+    assert seen["shared_end_stream"] == "fake_stream"
+    assert seen["apply_kw"]["router_logits"] is None
+    assert seen["apply_kw"]["shared_experts_overlapping"] is True
+    assert seen["apply_kw"]["precomputed_topk"] == (global_tw, global_ti)

@@ -355,3 +355,33 @@ def test_split_prefill_chunks_no_local_queries(seq_lens):
         )
         == []
     )
+
+
+def test_split_indexer_prefill_chunks_int8_bf16_wave_aligned():
+    # 110K context with 128 MiB BF16 (2 B/elem) logits budget and 256-query wave alignment:
+    # max_q = floor(67,108,864 / 112,640) = 595 -> aligned down to 512 -> exact 4 x 512 chunks.
+    chunks = split_indexer_prefill_chunks(
+        torch.tensor([112640], dtype=torch.int32),
+        torch.tensor([2048], dtype=torch.int32),
+        workspace_size=131072,
+        max_logits_bytes=128 * 1024 * 1024,
+        logits_elem_bytes=2,
+        subchunk_q_align=256,
+    )
+    assert chunks == [
+        (slice(0, 1), slice(0, 512)),
+        (slice(0, 1), slice(512, 1024)),
+        (slice(0, 1), slice(1024, 1536)),
+        (slice(0, 1), slice(1536, 2048)),
+    ]
+
+    # When chunk_m <= max_q (400 <= 595), do not split unnecessarily.
+    no_split = split_indexer_prefill_chunks(
+        torch.tensor([112640], dtype=torch.int32),
+        torch.tensor([400], dtype=torch.int32),
+        workspace_size=131072,
+        max_logits_bytes=128 * 1024 * 1024,
+        logits_elem_bytes=2,
+        subchunk_q_align=256,
+    )
+    assert no_split == [(slice(0, 1), slice(0, 400))]

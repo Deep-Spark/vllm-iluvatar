@@ -421,3 +421,201 @@ def test_indexer_logits_and_topk_skips_fused_mqa_topk_by_default(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK", "1")
     sparse_attn_indexer._indexer_logits_and_topk(**kwargs)
     assert len(fused_calls) == 2
+
+
+@pytest.mark.parametrize("dcp_world_size", [2, 4])
+@pytest.mark.parametrize("cp_interleave", [1, 64])
+@pytest.mark.parametrize("score_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_merge_dcp_topk_global_ilu_compact_soa_exact_parity(
+    monkeypatch, cuda_device, dcp_world_size, cp_interleave, score_dtype
+):
+    """Verify compact 16-bit SoA and FP32 DCP global top-k merge parity."""
+    import vllm.distributed as vllm_dist
+
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer
+
+    torch.manual_seed(1234)
+    num_tokens = 6
+    topk = 256
+    local_len = 512
+
+    rank_logits = [
+        torch.randn((num_tokens, local_len), dtype=score_dtype, device=cuda_device)
+        for _ in range(dcp_world_size)
+    ]
+    # Simulate one empty-context rank (logits=None) on rank 1 when dcp=2 on row 0..5?
+    # Keep normal scores here and exercise partial -1 local_idx padding on row 0.
+    rank_local_topk = []
+    for r in range(dcp_world_size):
+        idx = torch.topk(rank_logits[r].float(), topk, dim=-1).indices.to(torch.int32)
+        idx[0, topk // 2 :] = -1
+        rank_local_topk.append(idx)
+
+    # Precompute expected global (score, gid) per row from all ranks.
+    all_scores_ref = []
+    all_gids_ref = []
+    for r in range(dcp_world_size):
+        idx = rank_local_topk[r]
+        valid = idx >= 0
+        safe_idx = idx.clamp(min=0).long()
+        sc = rank_logits[r].gather(1, safe_idx).float()
+        sc = torch.where(valid, sc, torch.full_like(sc, float("-inf")))
+        if cp_interleave == 1:
+            gid = torch.where(valid, idx * dcp_world_size + r, torch.full_like(idx, -1))
+        else:
+            group = dcp_world_size * cp_interleave
+            gid = torch.where(
+                valid,
+                (idx // cp_interleave) * group
+                + r * cp_interleave
+                + (idx % cp_interleave),
+                torch.full_like(idx, -1),
+            )
+        all_scores_ref.append(sc)
+        all_gids_ref.append(gid)
+    merged_scores_ref = torch.cat(all_scores_ref, dim=1)
+    merged_gids_ref = torch.cat(all_gids_ref, dim=1)
+
+    # First run each rank's pack independently via a fake DCP group that gathers all ranks.
+    packed_by_rank = [None] * dcp_world_size
+
+    class _CaptureGroup:
+        def __init__(self, r):
+            self.r = r
+
+        def all_gather(self, tensor, dim=0):
+            assert dim == 0
+            packed_by_rank[self.r] = tensor.clone()
+            return torch.cat([tensor] * dcp_world_size, dim=0)
+
+    # Capture each rank's packed tensor.
+    for r in range(dcp_world_size):
+        monkeypatch.setattr(vllm_dist, "get_dcp_group", lambda _r=r: _CaptureGroup(_r))
+        buf = rank_local_topk[r].clone()
+        sparse_attn_indexer._merge_dcp_topk_global_ilu(
+            rank_logits[r],
+            buf,
+            topk,
+            dcp_rank=r,
+            dcp_world_size=dcp_world_size,
+            cp_interleave=cp_interleave,
+        )
+
+    # Verify compact 16-bit payload is 25% smaller than FP32 AoS.
+    if score_dtype in (torch.bfloat16, torch.float16):
+        assert packed_by_rank[0].shape == (num_tokens, topk // 2 + topk)
+    else:
+        assert packed_by_rank[0].shape == (num_tokens, topk, 2)
+
+    gathered_real = torch.cat(packed_by_rank, dim=0)
+
+    class _ReplayGroup:
+        def all_gather(self, tensor, dim=0):
+            assert dim == 0
+            assert tensor.shape == packed_by_rank[0].shape
+            return gathered_real
+
+    monkeypatch.setattr(vllm_dist, "get_dcp_group", lambda: _ReplayGroup())
+    out_buf = rank_local_topk[0].clone()
+    sparse_attn_indexer._merge_dcp_topk_global_ilu(
+        rank_logits[0],
+        out_buf,
+        topk,
+        dcp_rank=0,
+        dcp_world_size=dcp_world_size,
+        cp_interleave=cp_interleave,
+    )
+
+    for row in range(num_tokens):
+        valid_gids = out_buf[row][out_buf[row] >= 0]
+        assert torch.unique(valid_gids).numel() == valid_gids.numel()
+        # Map returned gids back to their scores in merged_scores_ref.
+        gid_to_score = {
+            int(g): float(s)
+            for g, s in zip(
+                merged_gids_ref[row].tolist(), merged_scores_ref[row].tolist()
+            )
+            if g >= 0
+        }
+        got_scores = sorted(
+            [
+                gid_to_score[int(g)] if int(g) >= 0 else float("-inf")
+                for g in out_buf[row].tolist()
+            ],
+            reverse=True,
+        )
+        ref_scores = sorted(
+            torch.topk(merged_scores_ref[row], topk).values.tolist(),
+            reverse=True,
+        )
+        assert got_scores == ref_scores
+
+
+def test_merge_dcp_topk_global_ilu_empty_local_shard_soa(monkeypatch, cuda_device):
+    """Empty DCP rank (logits=None) matches non-empty rank's compact 16-bit SoA shape."""
+    import vllm.distributed as vllm_dist
+
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer
+
+    torch.manual_seed(42)
+    num_tokens, topk, local_len = 4, 128, 256
+    logits_r0 = torch.randn(
+        (num_tokens, local_len), dtype=torch.bfloat16, device=cuda_device
+    )
+    topk_r0 = torch.topk(logits_r0.float(), topk, dim=-1).indices.to(torch.int32)
+    topk_r1 = torch.full((num_tokens, topk), -1, dtype=torch.int32, device=cuda_device)
+
+    empty_dtype = sparse_attn_indexer._dcp_empty_score_dtype(
+        torch.empty((1,), dtype=torch.int8, device=cuda_device),
+        torch.empty((1,), dtype=torch.int8, device=cuda_device),
+    )
+    assert empty_dtype is torch.bfloat16
+
+    packed_by_rank = [None, None]
+
+    class _Cap:
+        def __init__(self, r):
+            self.r = r
+
+        def all_gather(self, t, dim=0):
+            packed_by_rank[self.r] = t.clone()
+            return torch.cat([t, t], dim=0)
+
+    monkeypatch.setattr(vllm_dist, "get_dcp_group", lambda: _Cap(0))
+    sparse_attn_indexer._merge_dcp_topk_global_ilu(
+        logits_r0, topk_r0.clone(), topk, dcp_rank=0, dcp_world_size=2, cp_interleave=1
+    )
+    monkeypatch.setattr(vllm_dist, "get_dcp_group", lambda: _Cap(1))
+    sparse_attn_indexer._merge_dcp_topk_global_ilu(
+        None,
+        topk_r1.clone(),
+        topk,
+        dcp_rank=1,
+        dcp_world_size=2,
+        cp_interleave=1,
+        score_dtype=empty_dtype,
+    )
+    assert (
+        packed_by_rank[0].shape
+        == packed_by_rank[1].shape
+        == (num_tokens, topk // 2 + topk)
+    )
+
+    gathered = torch.cat(packed_by_rank, dim=0)
+
+    class _Replay:
+        def all_gather(self, t, dim=0):
+            return gathered
+
+    monkeypatch.setattr(vllm_dist, "get_dcp_group", lambda: _Replay())
+    out = topk_r1.clone()
+    sparse_attn_indexer._merge_dcp_topk_global_ilu(
+        None,
+        out,
+        topk,
+        dcp_rank=1,
+        dcp_world_size=2,
+        cp_interleave=1,
+        score_dtype=empty_dtype,
+    )
+    assert torch.equal(out.sort(dim=-1).values, (topk_r0 * 2).sort(dim=-1).values)

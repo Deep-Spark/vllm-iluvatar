@@ -55,12 +55,13 @@ class W4A8GroupGemmInfo(GemmInfo):
         format_str: str,
         k: int,
         n: int,
+        group_size: int | None = None,
     ):
         """
         w4a8
         group gemm
         TN: K % 128 == 0 && K >= 256。如果groupsize = -1，则K >= 128
-        NN: N % 128 == 0 && K % 64 == 0 && K >= 256
+        NN: N % 128 == 0 && K % 64 == 0 && K >= 256。如果groupsize = -1，则K >= 64
 
         group gemv
         TN: K % 128 == 0 && N % 16 == 0 (TODO: any N to support)
@@ -68,14 +69,15 @@ class W4A8GroupGemmInfo(GemmInfo):
         """
         super().__init__(format_str=format_str, k=k, n=n)
 
+        per_channel = group_size == -1
         if self.format_str == "TN":
             self.pad_k = align_up(k, 128)
-            self.pad_k = max(256, self.pad_k)
+            self.pad_k = max(128 if per_channel else 256, self.pad_k)
             self.pad_n = align_up(n, 16)
         elif self.format_str == "NN":
             self.pad_k = align_up(k, 64)
             self.pad_n = align_up(n, 128)
-            self.pad_k = max(256, self.pad_k)
+            self.pad_k = max(64 if per_channel else 256, self.pad_k)
 
         logger.info_once(
             f"[W4A8GroupGemmInfo] format: {format_str}, k: {k} -> {self.pad_k}, n: {n} -> {self.pad_n}"

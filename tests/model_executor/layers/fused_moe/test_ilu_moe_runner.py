@@ -1408,3 +1408,179 @@ def test_online_quant_w4a8_packed_int8_decode_routing(
     else:
         fused_mock.assert_not_called()
         base_mock.assert_called_once()
+
+
+def test_hier_ep_combine_three_step_reduction():
+    """Verify TP-RS -> DP-RS -> TP-AG matches global routed+shared sum."""
+    runner = _make_stub_runner(has_shared_experts=True)
+    runner.moe_config.dp_size = 2
+    runner.moe_config.ep_size = 4
+    runner.moe_config.hidden_dim = 8
+    runner.moe_config.hidden_dim_unpadded = 8
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.skip_final_all_reduce = False
+    runner.moe_config.moe_parallel_config.enable_eplb = False
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts.quant_method.has_unpadded_output = False
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner._ilu_elastic_ep = False
+    runner.layer_name = "layer0"
+    runner.router = MagicMock()
+    runner.__dict__["_ilu_fused_ep_combine_cached"] = False
+    runner.__dict__.pop("_ilu_hier_ep_combine_cached", None)
+
+    tp_group = MagicMock()
+    tp_group.world_size = 2
+    dp_group = MagicMock()
+    dp_group.world_size = 2
+    dp_group.rank_in_group = 1
+
+    tp_group.reduce_scatter.side_effect = lambda t, dim=-1: t[..., :4] * 2
+    dp_group.reduce_scatterv.side_effect = lambda t, dim=0, sizes=None: t[2:4] * 2
+    tp_group.all_gather.side_effect = lambda t, dim=-1: torch.cat([t, t], dim=-1)
+
+    shared = torch.ones((2, 8), dtype=torch.bfloat16)
+    fused = torch.full((4, 8), 3.0, dtype=torch.bfloat16)
+    runner._forward_entry = MagicMock(return_value=(shared, fused))
+    runner._ilu_dp_chunk_sizes = MagicMock(return_value=[2, 2])
+    runner.apply_routed_input_transform = lambda h: (h, h)
+    runner._maybe_pad_hidden_states = lambda p, h: (h, None, None)
+
+    mod = "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner"
+    with (
+        patch(f"{mod}.ilu_envs.VLLM_ILU_HIER_EP_COMBINE", True),
+        patch(f"{mod}.get_tp_group", return_value=tp_group),
+        patch(f"{mod}.get_dp_group", return_value=dp_group),
+        patch.object(
+            IluMoERunner,
+            "_fused_output_is_reduced",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+        patch.object(
+            IluMoERunner,
+            "_kernel_handles_own_dispatch",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+    ):
+        assert runner._ilu_hier_ep_combine is True
+        out = runner._forward_hier_ep_combine(
+            torch.zeros((2, 8), dtype=torch.bfloat16), None, None, None
+        )
+    assert out.shape == (2, 8)
+    assert torch.allclose(out, torch.full((2, 8), 16.0, dtype=torch.bfloat16))
+
+
+def test_fused_ep_combine_composes_packed_int8_and_shared_overlap():
+    """Fused EP combine composes packed INT8 decode AG with aux-stream shared overlap."""
+    from types import SimpleNamespace
+
+    runner = _make_stub_runner(has_shared_experts=True)
+    runner.moe_config.dp_size = 2
+    runner.moe_config.ep_size = 4
+    runner.moe_config.pcp_size = 1
+    runner.moe_config.tp_size = 1
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.moe_parallel_config.use_ep = True
+    runner.routed_experts.quant_method.supports_prequantized_input = True
+    runner.routed_experts.quant_method.supports_packed_int8_input = True
+    runner.routed_experts.custom_routing_function = None
+    runner.routed_input_transform = None
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = True
+    runner._sequence_parallel_context = nullcontext
+
+    x = torch.ones((2, 16), dtype=torch.bfloat16)
+    q = torch.ones((2, 16), dtype=torch.int8)
+    s = torch.ones((2, 1), dtype=torch.float32)
+    shared_out = torch.full((2, 16), 2.0, dtype=torch.bfloat16)
+    routed_out = torch.full((4, 16), 3.0, dtype=torch.bfloat16)
+    events = []
+
+    runner.gate = MagicMock(
+        return_value=(torch.zeros((2, 4), dtype=torch.float32), None)
+    )
+    runner.gate.out_dtype = torch.float32
+    runner.gate.gather_before_gate = False
+    runner._can_pack_int8_dispatch = MagicMock(return_value=True)
+    runner._prepare_routed_input = MagicMock(return_value=(q, s, torch.bfloat16))
+    runner._shared_can_reuse_routed_quant = MagicMock(return_value=False)
+
+    def _begin(inp, *, overlap):
+        events.append(("begin_shared", overlap))
+        return "aux_stream"
+
+    def _dispatch(h, logits, ids):
+        events.append(("packed_ag",))
+        return h, logits, ids
+
+    def _end(stream):
+        events.append(("end_shared", stream))
+        return shared_out
+
+    def _apply(**kw):
+        events.append(("apply", kw["shared_output"] is shared_out))
+        return kw["shared_output"], routed_out
+
+    runner._shared_experts.begin_dispatch.side_effect = _begin
+    runner._dispatch_packed_int8 = _dispatch
+    runner._shared_experts.end_dispatch.side_effect = _end
+    runner._apply_quant_method = _apply
+
+    dp_group = MagicMock()
+    dp_group.rank_in_group = 0
+    dp_meta = SimpleNamespace(
+        all_ranks_decode_only=True,
+        num_tokens_across_dp_cpu=torch.tensor([2, 2]),
+    )
+    mod = "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner"
+    with (
+        patch(f"{mod}.get_dp_group", return_value=dp_group),
+        patch(f"{mod}.get_tp_group", return_value=SimpleNamespace(world_size=1)),
+        patch(
+            f"{mod}.get_forward_context",
+            return_value=SimpleNamespace(dp_metadata=dp_meta),
+        ),
+        patch(f"{mod}._gathered_router_padding", return_value=nullcontext()),
+    ):
+        s_ret, r_ret = runner._forward_impl_fused_ep_combine(x, None, x, None)
+    assert s_ret is shared_out
+    assert r_ret is routed_out
+    assert events == [
+        ("begin_shared", True),
+        ("packed_ag",),
+        ("end_shared", "aux_stream"),
+        ("apply", True),
+    ]
+
+
+def test_local_precomputed_shared_fuses_into_routed_reduce():
+    runner = _make_stub_runner()
+    runner.moe_config.pcp_size = 1
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = False
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_output_transform = None
+    runner.router = MagicMock()
+    runner.router.select_experts.return_value = (
+        torch.ones(6, 8),
+        torch.zeros(6, 8, dtype=torch.int32),
+    )
+    local_shared = torch.full((6, 6144), 5, dtype=torch.bfloat16)
+    routed = torch.full((6, 6144), 7, dtype=torch.bfloat16)
+    runner.routed_experts.forward_modular.return_value = routed
+    runner._maybe_apply_shared_experts = MagicMock()
+
+    shared, output = runner._apply_quant_method(
+        routed,
+        torch.zeros(6, 8),
+        None,
+        shared_output=local_shared,
+        fuse_shared_output=True,
+    )
+    assert shared is None
+    assert output is routed
+    call_kw = runner.routed_experts.forward_modular.call_args.kwargs
+    assert call_kw["shared_experts_input"] is local_shared
+    runner._maybe_apply_shared_experts.assert_not_called()

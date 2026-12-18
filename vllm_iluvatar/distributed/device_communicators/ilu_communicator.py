@@ -13,6 +13,8 @@ Registered via IluPlatform.get_device_communicator_cls().
 """
 
 import math
+import socket
+import weakref
 
 import ixformer.distributed as ixfd
 import torch
@@ -22,10 +24,76 @@ from vllm.distributed.device_communicators.cuda_communicator import (
     CudaCommunicator,
 )
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.logger import init_logger
 
 from vllm_iluvatar import envs
 
 from .compact_ragged import compact_all_gather, compact_gather_beneficial
+
+logger = init_logger(__name__)
+
+# Explicit opt-in workaround for CoreX 5.0.1 libnccl.so.5.0.0.2289 (ixccl 2.28.9)
+# multi-node strongstream.cc:314/383 bug where reusing one cross-node ncclComm
+# across >1 CUDA graphs (or mixing eager after capture) deadlocks or raises
+# ixErrorStreamCaptureInvalidated. Remove once CoreX SDK fixes strongstream.cc.
+_MULTINODE_CAPTURE_COMMS: list[weakref.ref["IluCommunicator"]] = []
+
+
+def _host_boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            boot_id = f.read().strip()
+            if boot_id:
+                return boot_id
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
+def _live_multinode_capture_comms() -> list["IluCommunicator"]:
+    live: list[IluCommunicator] = []
+    kept: list[weakref.ref[IluCommunicator]] = []
+    for ref in _MULTINODE_CAPTURE_COMMS:
+        obj = ref()
+        if obj is not None and obj._eager_ixfd_group is not None:
+            live.append(obj)
+            kept.append(ref)
+    _MULTINODE_CAPTURE_COMMS[:] = kept
+    return live
+
+
+def begin_multinode_graph_capture(*, throwaway: bool) -> bool:
+    if not envs.VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM:
+        return False
+    comms = _live_multinode_capture_comms()
+    return bool(comms)
+
+
+def destroy_throwaway_multinode_graph_comms() -> None:
+    if not envs.VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM:
+        return
+    for comm in _live_multinode_capture_comms():
+        comm._destroy_throwaway_graph_comms()
+
+
+def prepare_next_multinode_graph_comm(*, throwaway: bool) -> None:
+    comms = _live_multinode_capture_comms()
+    if not comms:
+        return
+    names = []
+    for comm in comms:
+        comm.prepare_isolated_graph_comm(throwaway=throwaway)
+        names.append(comm.unique_name)
+    logger.info_once(
+        "ILU multi-node CUDA graph isolated comm active "
+        "(CoreX 5.0.1 libnccl strongstream.cc workaround): groups=%s",
+        tuple(names),
+    )
+
+
+def end_multinode_graph_capture() -> None:
+    for comm in _live_multinode_capture_comms():
+        comm.clear_active_capture_comm()
 
 
 def _as_gather_bytes(t: torch.Tensor) -> tuple[torch.Tensor, torch.dtype | None]:
@@ -64,14 +132,37 @@ class IluCommunicator(CudaCommunicator):
         self.is_stateless_group = _world.pg_map.get(cpu_group, None) is None
         self.use_vllm_comm = self.use_vllm_comm and not self.is_stateless_group
 
+        self._capture_ixfd_group = None
+        self._graph_ixfd_groups: list[int] = []
+        self._throwaway_graph_ixfd_groups: list[int] = []
+        self._is_multinode = False
         if (
             self.use_vllm_comm
             and device_group is not None
             and not self.is_stateless_group
         ):
-            self.ixfd_group = ixfd.init_comm_with_store(device_group)
+            self._eager_ixfd_group = ixfd.init_comm_with_store(device_group)
         else:
-            self.ixfd_group = None
+            self._eager_ixfd_group = None
+
+        if (
+            envs.VLLM_ILU_MULTINODE_GRAPH_ISOLATED_COMM
+            and self._eager_ixfd_group is not None
+            and self.world_size > 1
+            and self.cpu_group is not None
+        ):
+            boot_ids = [None] * self.world_size
+            torch.distributed.all_gather_object(
+                boot_ids, _host_boot_id(), group=self.cpu_group
+            )
+            self._is_multinode = len(set(boot_ids)) > 1
+            prefix = (unique_name or "").split(":")[0]
+            register_group = prefix in ("dp", "tp", "pp", "pcp", "dcp") or (
+                prefix == "ep"
+                and (envs.VLLM_ILU_FUSE_EP_COMBINE or envs.VLLM_ILU_MOE_EP_RS_TP_AG)
+            )
+            if self._is_multinode and register_group:
+                _MULTINODE_CAPTURE_COMMS.append(weakref.ref(self))
 
         if self.use_all2all:
             if self.all2all_backend in ("naive", "allgather_reducescatter"):
@@ -98,6 +189,54 @@ class IluCommunicator(CudaCommunicator):
                 self.all2all_manager = DeepEPLLAll2AllManager(
                     self.cpu_group, tcp_store_group
                 )
+
+    @property
+    def ixfd_group(self):
+        cap = getattr(self, "_capture_ixfd_group", None)
+        if (
+            cap is not None
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            return cap
+        return getattr(self, "_eager_ixfd_group", None)
+
+    @ixfd_group.setter
+    def ixfd_group(self, value) -> None:
+        self._eager_ixfd_group = value
+
+    def _create_isolated_ixfd_group(self) -> int:
+        from ixformer._C._distributed import comm as ccomm
+
+        obj = [ccomm.create_nccl_unique_id() if self.rank_in_group == 0 else None]
+        torch.distributed.broadcast_object_list(
+            obj, src=self.ranks[0], group=self.cpu_group
+        )
+        comm = ccomm.init_communicator_by_nccl_id(
+            obj[0], self.world_size, self.rank_in_group, 0, None
+        )
+        # Warm up outside stream capture so NCCL lazily connects proxy channels
+        # before CUDA graph capture begins.
+        buf = torch.ones(4, dtype=torch.bfloat16, device=self.device)
+        ixfd.all_reduce(buf, group=comm, async_op=True)
+        torch.cuda.synchronize(self.device)
+        return comm
+
+    def prepare_isolated_graph_comm(self, *, throwaway: bool) -> None:
+        comm = self._create_isolated_ixfd_group()
+        self._capture_ixfd_group = comm
+        if throwaway:
+            self._throwaway_graph_ixfd_groups.append(comm)
+        else:
+            self._graph_ixfd_groups.append(comm)
+
+    def clear_active_capture_comm(self) -> None:
+        self._capture_ixfd_group = None
+
+    def _destroy_throwaway_graph_comms(self) -> None:
+        for g in self._throwaway_graph_ixfd_groups:
+            ixfd.destroy_process_group(g)
+        self._throwaway_graph_ixfd_groups.clear()
 
     # ------------------------------------------------------------------
     # Communication primitives — override with ixfd
@@ -464,9 +603,15 @@ class IluCommunicator(CudaCommunicator):
         )
 
     def destroy(self):
-        if self.ixfd_group is not None and not self.is_stateless_group:
-            ixfd.destroy_process_group(self.ixfd_group)
-            self.ixfd_group = None
+        self._capture_ixfd_group = None
+        if not self.is_stateless_group:
+            self._destroy_throwaway_graph_comms()
+            for g in self._graph_ixfd_groups:
+                ixfd.destroy_process_group(g)
+            self._graph_ixfd_groups.clear()
+            if self._eager_ixfd_group is not None:
+                ixfd.destroy_process_group(self._eager_ixfd_group)
+                self._eager_ixfd_group = None
         super().destroy()
 
 

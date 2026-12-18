@@ -96,7 +96,14 @@ def main_kv_format():
 def format_factors() -> dict[str, Any]:
     from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_format_factors
 
-    factors = indexer_format_factors()
+    factors = dict(indexer_format_factors())
+    if envs.VLLM_ILU_GLM_DSA_INT8_KV:
+        factors["glm_dsa_int8_kv"] = "i8g64_624b_v1"
+    if (
+        envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
+        and envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
+    ):
+        factors["glm_indexer_kv_dtype"] = "int8_page_grouped_132b_v1"
     fmt = main_kv_format()
     if fmt is None:
         return factors

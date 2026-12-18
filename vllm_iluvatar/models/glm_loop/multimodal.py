@@ -20,6 +20,7 @@ from vllm.model_executor.models.glm4_1v import (
     Glm4vDummyInputsBuilder,
     Glm4vForConditionalGeneration,
 )
+from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -288,8 +289,10 @@ class GlmLoopProcessingInfo(Glm5NextProcessingInfo):
     info=GlmLoopProcessingInfo,
     dummy_inputs=Glm4vDummyInputsBuilder,
 )
-class GlmLoopForConditionalGeneration(Glm4vForConditionalGeneration, GlmLoopMoEModel):
-    supports_pp = False
+class GlmLoopForConditionalGeneration(
+    Glm4vForConditionalGeneration, SupportsPP, GlmLoopMoEModel
+):
+    supports_pp = True
     supports_mm_device_do_normalize = False
     packed_modules_mapping = GlmLoopForCausalLM.packed_modules_mapping
     hf_to_vllm_mapper = WeightsMapper(
@@ -307,16 +310,25 @@ class GlmLoopForConditionalGeneration(Glm4vForConditionalGeneration, GlmLoopMoEM
         self.config = vllm_config.model_config.hf_config
         self.model_config = vllm_config.model_config
         self.multimodal_config = self.model_config.multimodal_config
-        self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
-        self.is_multimodal_pruning_enabled = (
-            self.multimodal_config.is_multimodal_pruning_enabled()
+        self.language_model_only = bool(
+            getattr(self.multimodal_config, "language_model_only", False)
         )
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = GlmLoopVisionTransformer(
-                self.config.vision_config,
-                maybe_prefix(prefix, "visual"),
-                use_data_parallel=self.use_data_parallel,
+        if self.language_model_only:
+            self.use_data_parallel = False
+            self.is_multimodal_pruning_enabled = False
+            self.visual = None
+            self._tower_model_names = []
+        else:
+            self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
+            self.is_multimodal_pruning_enabled = (
+                self.multimodal_config.is_multimodal_pruning_enabled()
             )
+            with self._mark_tower_model(vllm_config, {"image", "video"}):
+                self.visual = GlmLoopVisionTransformer(
+                    self.config.vision_config,
+                    maybe_prefix(prefix, "visual"),
+                    use_data_parallel=self.use_data_parallel,
+                )
         with self._mark_language_model(vllm_config):
             self.language_model = GlmLoopForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
@@ -325,6 +337,13 @@ class GlmLoopForConditionalGeneration(Glm4vForConditionalGeneration, GlmLoopMoEM
         self._set_moe_parameters(
             self.config.text_config, self.language_model.moe_layers
         )
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
+
+    @property
+    def uses_breakable_full_cudagraph(self) -> bool:
+        return bool(self.language_model.uses_breakable_full_cudagraph)
 
     def update_physical_experts_metadata(
         self, num_physical_experts, num_local_physical_experts
@@ -356,9 +375,10 @@ class GlmLoopForConditionalGeneration(Glm4vForConditionalGeneration, GlmLoopMoEM
         return self.language_model.get_expert_mapping()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return AutoWeightsLoader(self).load_weights(
-            weights, mapper=self.hf_to_vllm_mapper
-        )
+        mapper = self.hf_to_vllm_mapper
+        if self.language_model_only:
+            mapper = mapper | WeightsMapper(orig_to_new_prefix={"visual.": None})
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
 
 def register_model():

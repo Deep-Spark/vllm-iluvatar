@@ -11,6 +11,8 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 
+from vllm_iluvatar import envs as ilu_envs
+
 from .layout import GlmLoopLayout, expand_glm_loop_config
 
 
@@ -93,6 +95,7 @@ class GlmLoopTextConfig(PreTrainedConfig):
     loop_swa_window: int = 128
     loop_kv_cache_swa: bool = False
     num_nextn_predict_layers: int = 1
+    index_share_for_mtp_iteration: bool | None = None
     position_embedding_type: str = "mrope-interleave"
     rope_interleave: bool = True
     indexer_rope_interleave: bool = True
@@ -128,6 +131,13 @@ class GlmLoopTextConfig(PreTrainedConfig):
         self.head_dim = self.qk_rope_head_dim
         if self.layer_types is None:
             self.layer_types = ["indexed_attention"] * self.num_hidden_layers
+        if (
+            ilu_envs.is_set("VLLM_ILU_GLM_MTP_SHARE_INDEX")
+            or self.index_share_for_mtp_iteration is None
+        ):
+            self.index_share_for_mtp_iteration = bool(
+                ilu_envs.VLLM_ILU_GLM_MTP_SHARE_INDEX
+            )
         super().__post_init__(**kwargs)
 
     def validate_layer_type(self):

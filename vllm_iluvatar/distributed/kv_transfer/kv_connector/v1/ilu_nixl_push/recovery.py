@@ -864,6 +864,9 @@ class RegistrationRecovery:
                         self.w._pending_d_registrations.pop(rid, None)
                         self.w._pending_reg_index.discard(rid)
 
+    def sequence_expired(self, engine, sequence):
+        return sequence <= self._cancel_floor.get(engine, 0)
+
     def accept(self, data, wire) -> Receipt | None:
         """Return a validated receipt, or consume invalid/duplicate messages."""
         w = self.w
@@ -893,17 +896,10 @@ class RegistrationRecovery:
             return None
         now = time.perf_counter()
         self._expire_receipts(now)
-        if sequence <= self._cancel_floor.get(eid, 0):
-            # Never let a stale cancel claim a newly scheduled producer.
-            # A long-running WRITE can still need a cancel or repeated ACK,
-            # even after a later sequence has advanced the floor.
-            if not cancel:
-                return None
-            previous = w._cancelled_d_regs.get(key)
-            if previous is None or not (previous.draining or previous.drained):
-                with w._chunk_lock:
-                    if key not in w._producer_ids:
-                        return None
+        # Expired registrations cannot start writes. A delayed first CANCEL
+        # still needs the writer's binding and in-flight checks before ACK.
+        if not cancel and self.sequence_expired(eid, sequence):
+            return None
         digest = hashlib.blake2s(wire, digest_size=16).digest()
         prev = self.receipts.get(key)
         if prev:

@@ -1704,3 +1704,83 @@ def test_expired_later_cancel_does_not_mask_bound_write(monkeypatch):
         stop_reaping(p)
     p._handle_push_reg_notif(wire)
     assert b.results[1, "CANCEL"] == 3 and not p._draining_d_cancels
+
+
+@pytest.mark.parametrize("case", ["retired", "unseen", "staged"])
+def test_first_cancel_delivered_after_later_sequence_expires(monkeypatch, case):
+    b = Bus(monkeypatch)
+    p = b.ps[1] if case == "retired" else remove_local_producer(b)
+    rec = b.d._recovery
+    epoch = b.data["reg_epoch"]
+    b.d._max_lease_duration = p._max_lease_duration = 510
+    rec.interval = 60 if case == "retired" else 200
+    b.lose_done = {1}
+    if case != "retired":
+        b.drop = {1}
+        b.permanent = case == "unseen"
+
+    # Drop the first CANCEL, then the first ACK, forcing a normal retry
+    # and a relay. Both happen after a later sequence has expired.
+    cancels, acks = [], []
+    send, receive = b.send, b.receive
+
+    def send_with_loss(rank, notif_msg):
+        if rank == 1 and b.t >= 480:
+            msg = decode_push_reg_wire(notif_msg[len(PUSH_REG_NOTIF_PREFIX) :])
+            assert msg["cancel_active_recv"] and msg["reg_epoch"] == epoch
+            cancels.append(b.t)
+            if len(cancels) == 1:
+                return
+        send(rank, notif_msg)
+
+    def receive_with_loss(rank, wire):
+        if rank == 1 and b.t >= 480 and wire.startswith(recovery.REG_RESULT):
+            acks.append(b.t)
+            if len(acks) == 1:
+                return
+        receive(rank, wire)
+
+    b.send = b.d.nixl_wrapper.send_notif = send_with_loss
+    b.receive = receive_with_loss
+    b.start()
+    b.t = 1
+    p._handle_push_reg_notif(
+        registration_wire(
+            dict(b.cancel_data(), request_id="later", reg_epoch="b" * 32, reg_seq=2)
+        )
+    )
+    if case == "retired":
+        b.t = 200
+        b.blocks([1])
+        assert b.writes == {1: 1}
+        done = Event()
+        start_reaping(monkeypatch, p, done)
+        try:
+            done.set()
+            wait_for(lambda: not p._writer_done_sending.empty())
+        finally:
+            stop_reaping(p)
+        p._evict_finished_request(RID)
+        assert (b.d.engine_id, RID, epoch) in p._retired_regs
+    else:
+        b.tick(200)
+        b.tick(400)
+        assert b.sent[1] == (3 if case == "unseen" else 2)
+        assert (RID in p._pending_d_registrations) == (case == "staged")
+
+    b.tick(480)
+    assert rec.pending[RID].cancelled == {3, 5, 7}
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    b.t = 511
+    p._recovery.progress()
+    assert p._recovery._cancel_floor[b.d.engine_id] == 2
+    b.tick(480 + rec.interval)
+    assert rec.safety.empty()
+    b.tick(480 + 2 * rec.interval)
+    assert cancels == [480, 480 + rec.interval, 480 + 2 * rec.interval]
+    assert acks == cancels[1:] and b.relay[-1] == [1]
+    assert rec.safety.get_nowait() == (RID, epoch, True)
+    assert not rec.draining and RID not in p._pending_d_registrations
+    p._handle_push_reg_notif(b.tx[1])
+    assert RID not in p._pending_d_registrations

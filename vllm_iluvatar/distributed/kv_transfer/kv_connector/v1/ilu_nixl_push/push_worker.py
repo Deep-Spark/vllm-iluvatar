@@ -3436,7 +3436,7 @@ class IluNixlPushConnectorWorkerMixin(
         if recovery is not None:
             recovery.retain_cancellation(registration_key(record.registration))
 
-    def _cancel_producer_locked(self, reg_data):
+    def _cancel_producer_locked(self, reg_data, *, exact_only=False):
         key = registration_key(reg_data)
         bound = self._producer_ids.get(key)
         if bound is not None:
@@ -3483,13 +3483,15 @@ class IluNixlPushConnectorWorkerMixin(
                 req in self._chunk_registrations
                 and registration_key(self._chunk_registrations[req]) == key
             )
-            or self._registration_targets_producer(reg_data, req)
+            or (not exact_only and self._registration_targets_producer(reg_data, req))
         }
         if unknown - matches:
             return None, True
         if len(matches) == 1:
             return matches.pop(), True
         alias_keys = set(request_id_match_keys(lookup))
+        if exact_only:
+            alias_keys.update(request_id_match_keys(rid))
         has_local_candidate = bool(
             self._stopped_producer_index.match_all(lookup)
         ) or any(alias_keys.intersection(request_id_match_keys(req)) for req in known)
@@ -3531,11 +3533,17 @@ class IluNixlPushConnectorWorkerMixin(
                 self._cancelled_d_regs = {}
             now = time.perf_counter()
             record = DecodeCancellation(reg_data, now)
-            self._cancelled_d_regs[key] = record
 
+        # Expiry fences the old wire, but does not prove the WRITE drained.
+        # A reused name alone cannot bind this CANCEL to a new producer.
+        expired = receipt is not None and self._recovery.sequence_expired(
+            receipt.engine, receipt.sequence
+        )
         with self._chunk_lock:
-            producer, possible_producer = self._cancel_producer_locked(reg_data)
             retired = key in self._retired_regs
+            producer, possible_producer = self._cancel_producer_locked(
+                reg_data, exact_only=expired or retired
+            )
             lookup = reg_data.get("producer_request_id") or rid
             staged = self._pending_d_registrations.get(lookup)
             # An exact previously staged registration that never acquired a
@@ -3546,8 +3554,8 @@ class IluNixlPushConnectorWorkerMixin(
                 and registration_key(staged) == key
             )
             self._drop_pending_registration_locked(reg_data)
-            # A validated cancel-only receipt plus the exact fence installed
-            # above prevents late registrations, including relayed copies.
+            # An unbound receipt can be acknowledged only with no possible
+            # producer or outstanding handle for this identity.
             cancel_only = (
                 not possible_producer
                 and staged is None
@@ -3556,7 +3564,12 @@ class IluNixlPushConnectorWorkerMixin(
                 and not receipt.accepted
                 and receipt.lookup == lookup
             )
-            if producer is None and not (retired or fenced_unmatched or cancel_only):
+            proven = producer is not None or retired or fenced_unmatched or cancel_only
+            if expired and not proven:
+                return
+            # Install the exact fence before replying, including for relays.
+            self._cancelled_d_regs[key] = record
+            if not proven:
                 self._retain_d_cancellation(record)
                 return
             if producer is not None:

@@ -97,6 +97,7 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
     #     and decode alike), so there is no dense MHA prefill to offer.
     masked_mha_available: ClassVar[bool] = False
     supports_dense_mha_prefill: ClassVar[bool] = False
+    _fp8_kv_scale_calibration_enabled: bool = True
 
     def __init__(self, *args, **kwargs) -> None:
         # ``MLAAttention`` passes the sink through the impl kwargs as ``sinks``;
@@ -107,6 +108,8 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         sinks = kwargs.pop("sinks", None)
         self.use_fp8_attn = bool(kwargs.pop("hyv4_use_fp8_attn", False))
         self._fp8_kv_scale_frozen = bool(kwargs.pop("hyv4_fp8_kv_scale_frozen", False))
+        self._kv_norm = kwargs.pop("hyv4_kv_norm", None)
+        self._decode_width = kwargs.pop("hyv4_decode_width", 1)
         self.prefix = str(kwargs.pop("hyv4_fp8_prefix", ""))
         self._topk_cache: HYV4TopkIndexCache | None = kwargs.pop(
             "topk_index_cache", None
@@ -270,7 +273,11 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         k_scale: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if self._fp8_kv_scale_frozen or kv_c.numel() == 0:
+        if (
+            not self._fp8_kv_scale_calibration_enabled
+            or self._fp8_kv_scale_frozen
+            or kv_c.numel() == 0
+        ):
             return
         if torch.cuda.is_current_stream_capturing():
             return
@@ -279,19 +286,43 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         abs_kv = kv_c.detach().float().abs()
         abs_kv = abs_kv.masked_fill(slot_mapping.reshape(-1, 1) < 0, 0.0)
         amax = float(abs_kv.amax())
-        if not math.isfinite(amax) or amax <= 0.0:
+        if not math.isfinite(amax):
+            # Returning here would let the caller insert this batch at the
+            # initial scale=1.0 while a later batch freezes amax/448, so these
+            # rows would be read back at a scale they were not written with.
+            raise RuntimeError(
+                f"HYV4 DSA fp8 KV calibration for {self.prefix} saw a "
+                f"non-finite activation (amax={amax}); refusing to write the "
+                "KV cache at an uncalibrated scale."
+            )
+        if amax <= 0.0:
+            # All-zero rows are scale-invariant, so leave the layer unfrozen
+            # and let a later batch with real activations set the scale.
             return
-        scale = amax / _HYV4_DSA_FP8_E4M3_MAX
+        valid_slots = int((slot_mapping >= 0).sum())
+        scale_amax = amax
+        if self._kv_norm is not None and valid_slots <= self._decode_width:
+            # A single decode's worth of samples can severely underestimate
+            # later prefills. The cached latent is RMSNorm(x) * weight, so
+            # |kv[i]| <= sqrt(hidden_dim) * |weight[i]| for every input.
+            # Reserve that range before the first write; never rescale live KV.
+            weight = self._kv_norm.weight.detach()
+            bound = math.sqrt(weight.numel()) * float(weight.abs().amax())
+            if not math.isfinite(bound):
+                raise RuntimeError(f"Non-finite HYV4 KV norm bound for {self.prefix}")
+            scale_amax = max(amax, bound)
+        scale = scale_amax / _HYV4_DSA_FP8_E4M3_MAX
         k_scale.fill_(scale)
         self._fp8_kv_scale_frozen = True
         logger.info(
             "HYV4 DSA fp8 KV scale for %s frozen online = %.8g "
-            "(amax/448, amax=%.8g, valid_slots=%d/%d)",
+            "(amax=%.8g, valid_slots=%d/%d, scale_amax=%.8g)",
             self.prefix,
             scale,
             amax,
-            int((slot_mapping >= 0).sum()),
+            valid_slots,
             slot_mapping.numel(),
+            scale_amax,
         )
 
     def do_kv_cache_update(

@@ -66,7 +66,7 @@ def _config(
             kv_connector_extra_config={
                 "connectors": [
                     {
-                        "kv_connector": "OptNixlConnector",
+                        "kv_connector": "IluNixlPushConnector",
                         "kv_role": "kv_producer",
                     },
                     {
@@ -97,7 +97,7 @@ def _kv_config(num_blocks: int, total_size: int) -> SimpleNamespace:
             {"connectors": [{"kv_connector": "OffloadingConnector"}]},
             True,
         ),
-        ("OptNixlConnector", {}, False),
+        ("IluNixlPushConnector", {}, False),
         (None, None, False),
     ],
 )
@@ -372,7 +372,7 @@ def test_local_offloading_ignores_pp_handshake_without_state() -> None:
     assert vars(connector) == state_before
 
 
-def test_multi_connector_fanout_preserves_opt_nixl_pp_metadata() -> None:
+def test_multi_connector_fanout_preserves_nixl_pp_metadata() -> None:
     class PPAwareFake:
         received = None
 

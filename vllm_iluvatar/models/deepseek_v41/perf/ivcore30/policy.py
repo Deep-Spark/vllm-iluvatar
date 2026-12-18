@@ -17,7 +17,7 @@ def is_tg300_push_pd_role(
 
     Uses :func:`iter_configured_kv_connectors` to inspect nested
     ``MultiConnector`` trees so unrelated connectors (for example pure
-    ``IluMooncakeStoreConnector`` or ``OptNixlConnector``) are rejected.
+    ``IluMooncakeStoreConnector`` or ``IluNixlPullConnector``) are rejected.
     """
     if vllm_config is None or role not in ("producer", "consumer"):
         return False

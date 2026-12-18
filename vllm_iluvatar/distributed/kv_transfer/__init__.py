@@ -28,11 +28,6 @@ _ILU_KV_CONNECTORS = (
         "IluNixlPushConnector",
     ),
     (
-        "OptNixlConnector",
-        "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl",
-        "OptNixlConnector",
-    ),
-    (
         "IluMooncakeStoreConnector",
         "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake",
         "IluMooncakeStoreConnector",

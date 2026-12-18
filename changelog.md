@@ -37,6 +37,7 @@
 
 ### Removed
 
+- 移除 `OptNixlConnector`（`vllm_iluvatar/distributed/kv_transfer/kv_connector/v1/opt_nixl/`）及其专属环境变量 `VLLM_ILU_NIXL_SCHEDULER_ADDR`、`VLLM_ILU_NIXL_FORCE_PER_RANK_SEND` 与 `VLLM_ILU_NIXL_UCX_PROVIDER`；PD 场景请改用 `IluNixlPushConnector` / `IluNixlPullConnector` / `IluNixlConnector`。
 - 移除已弃用且不再参与推理的环境变量 `VLLM_ILU_MIX_QUANTIZATION_TYPE`
   （含旧名 `VLLM_MIX_QUANTIZATION_TYPE`）、`VLLM_ILU_DS4_MQA_QUANT_TYPE`、
   `VLLM_ILU_NIXL_HOST_DTYPE`、`VLLM_ILU_NIXL_WRITE_USE_HOST_BUFFER` 和

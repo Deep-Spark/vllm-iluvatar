@@ -231,7 +231,7 @@ def test_rejects_non_push_multiconnector(tmp_path, monkeypatch) -> None:
         kv_role="kv_producer",
         kv_extra={
             "connectors": [
-                {"kv_connector": "OptNixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "IluNixlPullConnector", "kv_role": "kv_producer"},
                 {"kv_connector": "IluMooncakeStoreConnector", "kv_role": "kv_both"},
             ]
         },

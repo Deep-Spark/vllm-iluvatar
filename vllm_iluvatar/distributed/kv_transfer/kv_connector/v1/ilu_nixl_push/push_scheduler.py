@@ -211,6 +211,7 @@ class IluNixlPushConnectorScheduler(
         )
 
         self._reg_retries, _ = recovery_config(transfer_cfg)
+        self._reg_seq = 0
         self._reg_allocations = {}
         self._producer_peers = {}
         self._reg_isolated = {}
@@ -441,6 +442,10 @@ class IluNixlPushConnectorScheduler(
             and pending["decode_tp_size"] <= int(pending["remote_tp_size"])
             and self.vllm_config.parallel_config.pipeline_parallel_size == 1
         ):
+            # The random epoch identifies the allocation. The sequence orders
+            # retirements within this decoder engine, independent of peer clocks.
+            self._reg_seq += 1
+            pending["reg_seq"] = self._reg_seq
             pending["reg_epoch"] = allocation_epoch
             pending["producer_request_id"] = params.get("remote_request_id")
         staged_map = getattr(self, "_pending_reg_staged_at", None)

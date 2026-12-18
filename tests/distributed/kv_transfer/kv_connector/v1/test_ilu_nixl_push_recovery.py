@@ -4,6 +4,7 @@
 from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from threading import Event, Thread
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -21,6 +22,7 @@ from tests.distributed.kv_transfer.kv_connector.v1.test_ilu_nixl_push_cancel imp
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.types import (
     decode_push_reg_wire,
     encode_push_reg_wire,
+    format_push_notif,
     parse_push_notif,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
@@ -28,8 +30,14 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import 
     push_worker,
     recovery,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.connector import (
+    IluNixlPushConnector,
+)
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
     ChunkPushReqMeta,
+    IluNixlPushAgentMetadata,
+    IluNixlPushConnectorMetadata,
+    NixlAgentMetadata,
     RegistrationSafety,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
@@ -82,6 +90,7 @@ class Bus:
             w._ensure_handshake = lambda *a, **kw: None
             w._engine_last_active = {}
         d = self.d
+        d._push_reg_retried_reqs = set()
         d._remote_agents = {"eng-p0": {i: i for i in range(8)}}
         d.nixl_wrapper = NS(send_notif=self.send)
         d._recovery._relay_executor = NS(submit=self.forward)
@@ -106,6 +115,7 @@ class Bus:
         if retries:
             d._recovery.peers["eng-p0"] = {i: i in WRITERS for i in range(8)}
             self.data["reg_epoch"] = self.data["allocation_epoch"]
+            self.data["reg_seq"] = 1
         for i, w in enumerate(self.ps):
             w.pp_rank = i
             w.pp_world_size = 8
@@ -340,9 +350,8 @@ def test_old_peer_does_not_receive_epoch(monkeypatch):
     b.start()
     assert not b.d._recovery.pending[RID].reliable
     for raw in b.tx.values():
-        assert "reg_epoch" not in decode_push_reg_wire(
-            raw[len(PUSH_REG_NOTIF_PREFIX) :]
-        )
+        wire = decode_push_reg_wire(raw[len(PUSH_REG_NOTIF_PREFIX) :])
+        assert not {"reg_epoch", "reg_seq", "producer_request_id"} & wire.keys()
     assert not b.acks
 
 
@@ -893,7 +902,9 @@ def test_source_expiry_cannot_race_unpublished_write_handle(monkeypatch):
     b.lose_done = {1}
     entered, submit, completed = Event(), Event(), Event()
     original = p.nixl_wrapper.transfer
-    monkeypatch.setattr(push_worker, "time", NS(perf_counter=lambda: b.t))
+    clock = Mock(wraps=push_worker.time)
+    clock.perf_counter.side_effect = lambda: b.t
+    monkeypatch.setattr(push_worker, "time", clock)
 
     def transport(handle):
         entered.set()
@@ -1084,3 +1095,612 @@ def test_nixl_sender_identity_across_binding_types(
     assert not rec._legacy_receives
     if not state.reliable:
         assert set(rec._legacy_retired) == {(RID, names[i].encode()) for i in WRITERS}
+
+
+def legacy_result(rid, rank, status="OK"):
+    return format_push_notif(rid, 1, len(WRITERS), src_pp=rank, src_tp=0, status=status)
+
+
+def test_default_legacy_steady_state_across_lease_windows(monkeypatch):
+    b = Bus(monkeypatch, 0)
+    d, rec = b.d, b.d._recovery
+    d._max_lease_duration = lease = d._push_registration_timeout + 30
+    assert lease == 510 and not rec.limit
+    sent = Counter()
+    targets = {rank: f"agent-{rank}" for rank in WRITERS}
+
+    def send(target, notif_msg):
+        sent[target] += 1
+
+    d.nixl_wrapper.send_notif = send
+    rate = 40
+    # More than two full retention windows, crossing the former 65,536
+    # (request, writer) ceiling at 409.6s before the first expiry at 510s.
+    for i in range(2 * lease * rate + 1):
+        b.t = i / rate
+        rid = f"{RID}-{i}"
+        epoch = f"{i:032x}"
+        data = dict(
+            b.data, request_id=rid, allocation_epoch=epoch, local_block_ids=[[1]]
+        )
+        rec.activate(rid, epoch, b.t + 480)
+        rec.start(data, targets)
+        assert d._failed_recv_reqs.empty(), (i, b.t)
+        state = rec.pending[rid]
+        for rank in WRITERS:
+            assert rec.consume(legacy_result(rid, rank), targets[rank])
+        assert state.settled and rec.terminals.get_nowait() == (state, False)
+        rec.finished(rid, False)
+        if i == lease * rate - 1:
+            assert (f"{RID}-0", b"agent-1") in rec._legacy_retired
+        # Allow one step for rounding of i / rate + lease.
+        if i > lease * rate:
+            assert (
+                f"{RID}-{i - lease * rate - 1}",
+                b"agent-1",
+            ) not in rec._legacy_retired
+    assert sent == {target: i + 1 for target in targets.values()}
+    assert not rec.pending and not rec.draining and not rec._legacy_receives
+
+
+def test_legacy_capacity_waits_without_evicting_live_history(monkeypatch):
+    monkeypatch.setattr(recovery, "MAX_RECORDS", 1)
+    b = Bus(monkeypatch, 0)
+    d, rec = b.d, b.d._recovery
+    d._max_lease_duration = 510
+    d.nixl_wrapper.send_notif = Mock()
+    targets = {rank: rank for rank in WRITERS}
+    rec.start(b.data, targets)
+    assert d.nixl_wrapper.send_notif.call_count == 4
+    rec.finished(RID, False)
+    b.t = 50
+    for rid in ("waiting", "aborted"):
+        rec.activate(rid, "b", b.t + 480)
+        rec.start(dict(b.data, request_id=rid, allocation_epoch="b"), targets)
+    assert d._failed_recv_reqs.empty()
+    rec.finished("aborted", True)
+    b.tick(509)
+    assert d.nixl_wrapper.send_notif.call_count == 4
+    assert set(rec._legacy_retired) == {(RID, rank) for rank in WRITERS}
+    # Registration inbox runs before progress. A fresh arrival at expiry
+    # cannot overtake the already queued allocation.
+    b.t = 510
+    rec.activate("new", "c", 990)
+    rec.start(dict(b.data, request_id="new", allocation_epoch="c"), targets)
+    b.tick(510)
+    assert d.nixl_wrapper.send_notif.call_count == 8
+    assert set(rec.pending) == {"waiting"}
+    assert not rec._legacy_retired and not rec.draining and rec.safety.empty()
+
+
+def apply_worker_safety(d, scheduler, finished):
+    d._worker_global_rank = 0
+    meta = IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=d))
+    scheduler._apply_registration_safety(
+        NS(finished_recving=finished, kv_connector_worker_meta=meta)
+    )
+
+
+@pytest.mark.parametrize("failure", ["conflict", "no_writer", "handshake"])
+def test_unpublished_failure_never_pins_scheduler_blocks(monkeypatch, failure):
+    b = Bus(monkeypatch, 0)
+    d, rec = b.d, b.d._recovery
+    if failure == "conflict":
+        b.start()
+        rec.finished(RID, False)
+        b.data["allocation_epoch"] = "b" * 32
+        rec.activate(RID, b.data["allocation_epoch"], 480)
+    elif failure == "no_writer":
+        rec.peer_writers["eng-p0"] = set()
+    else:
+        d._log_failure = Mock()
+        failed = Future()
+        failed.set_exception(RuntimeError("handshake"))
+        d._ensure_handshake = Mock(return_value=failed)
+    d.nixl_wrapper.send_notif = Mock()
+    scheduler = _make_push_scheduler()
+    pool = scheduler._reg_block_pool = Mock()
+    scheduler._reg_allocations = {RID: (b.data["allocation_epoch"], (object(),))}
+    scheduler._reg_isolated = {}
+    b.start()
+    result = d.get_transfer_results()
+    assert result.finished_recving == result.failed_recving == {RID}
+    apply_worker_safety(d, scheduler, result.finished_recving)
+    b.tick(1100)
+    apply_worker_safety(d, scheduler, set())
+    d.nixl_wrapper.send_notif.assert_not_called()
+    assert not rec.pending and not rec.draining
+    assert not scheduler._reg_allocations and not scheduler._reg_isolated
+    pool.touch.assert_not_called()
+    pool.free_blocks.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["cancel", "exception", "follower"])
+def test_possible_publication_pins_until_all_writers_cancel(monkeypatch, failure):
+    b = Bus(monkeypatch, 0)
+    d, rec = b.d, b.d._recovery
+    if failure == "exception":
+        d.xfer_stats.record_failed_notification = Mock()
+        d._log_failure = Mock()
+        d.nixl_wrapper.send_notif = Mock(side_effect=RuntimeError("ambiguous send"))
+    else:
+        d.nixl_wrapper.send_notif = Mock()
+    if failure == "follower":
+        d.world_size, d.tp_rank = 2, 1
+        b.data["decode_tp_size"] = 2
+    b.start()
+    if failure == "exception":
+        assert d.nixl_wrapper.send_notif.call_count == 1
+    else:
+        assert d.nixl_wrapper.send_notif.call_count == (
+            0 if failure == "follower" else 8
+        )
+        d._failed_recv_reqs.put(RID)
+    result = d.get_transfer_results()
+    epoch = b.data["allocation_epoch"]
+    assert result.finished_recving == result.failed_recving == {RID}
+    scheduler = _make_push_scheduler()
+    pool = scheduler._reg_block_pool = Mock()
+    blocks = (object(),)
+    scheduler._reg_allocations = {RID: (epoch, blocks)}
+    scheduler._reg_isolated = {}
+    apply_worker_safety(d, scheduler, result.finished_recving)
+    pool.touch.assert_called_once_with(blocks)
+    d.nixl_wrapper.send_notif = Mock()
+    b.tick(1)
+    assert rec.draining[RID, epoch].cancelling
+    for rank in WRITERS:
+        pool.free_blocks.assert_not_called()
+        assert rec.consume(legacy_result(RID, rank, "CANCEL"), rank)
+        apply_worker_safety(d, scheduler, set())
+    pool.free_blocks.assert_called_once_with(blocks)
+    assert not scheduler._reg_isolated and not rec.draining
+
+
+def test_legacy_same_id_drains_and_expires_per_source(monkeypatch):
+    b = Bus(monkeypatch, 0)
+    d, rec = b.d, b.d._recovery
+    d._max_lease_duration = 510
+    d.nixl_wrapper.send_notif = Mock()
+    first = {rank: f"first-{rank}" for rank in WRITERS}
+    second = {rank: f"second-{rank}" for rank in WRITERS}
+    rec.start(b.data, first)
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, "a" * 32, False)
+    b.tick(1)
+    rec.activate(RID, "b", 480)
+    rec.start(dict(b.data, allocation_epoch="b"), second)
+    for rank in WRITERS:
+        assert rec.consume(legacy_result(RID, rank, "CANCEL"), first[rank])
+    assert rec.safety.get_nowait() == (RID, "a" * 32, True)
+    assert not rec.pending[RID].completed and not rec.pending[RID].cancelling
+    b.t = 30
+    rec.finished(RID, False)
+    b.t = 510
+    rec.activate(RID, "c", 990)
+    rec.start(dict(b.data, allocation_epoch="c"), first)
+    assert d._failed_recv_reqs.get_nowait() == RID
+    rec.finished(RID, True)
+    assert rec.safety.empty()
+    b.t = 511
+    rec.activate(RID, "d", 991)
+    rec.start(dict(b.data, allocation_epoch="d"), first)
+    for rank in WRITERS:
+        assert rec.consume(legacy_result(RID, rank), second[rank])
+    assert not rec.pending[RID].completed
+    assert set(rec._legacy_retired) == {
+        (RID, name.encode()) for name in second.values()
+    }
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_failed_rehandshake_cannot_forget_first_send(monkeypatch, retries):
+    b = Bus(monkeypatch, retries)
+    d, rec = b.d, b.d._recovery
+    d.xfer_stats.record_failed_notification = Mock()
+    d._log_failure = Mock()
+    d._evict_invalidated_remote_engine = Mock(return_value=True)
+    d.nixl_wrapper.send_notif = Mock(
+        side_effect=RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+    )
+    retry = Future()
+    d._ensure_handshake = Mock(side_effect=[None, retry])
+    b.start()
+    d.nixl_wrapper.send_notif.assert_called_once()
+    retry.set_exception(RuntimeError("handshake"))
+    result = d.get_transfer_results()
+    assert result.finished_recving == result.failed_recving == {RID}
+    epoch = b.data["allocation_epoch"]
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    d.nixl_wrapper.send_notif = Mock()
+    b.tick(1)
+    assert rec.draining[RID, epoch].cancelling
+    b.tick(1100)
+    assert rec.safety.empty()
+
+
+def remove_local_producer(b, rank=1):
+    p = b.ps[rank]
+    p._producer_peers.pop(b.producer)
+    p._producer_peer_index.discard(b.producer)
+    p._reqs_to_process.remove(b.producer)
+    return p
+
+
+def test_lost_registration_without_local_producer_fences_and_acks(monkeypatch):
+    b = Bus(monkeypatch)
+    p = remove_local_producer(b)
+    b.drop, b.permanent = {1}, True
+    b.start()
+    for t in (1, 2, 3):
+        b.tick(t)
+    assert b.sent[1] == 3 and b.relay == [[1]]
+    assert b.d._recovery.pending[RID].cancelled == set(WRITERS)
+    assert b.results[1, "CANCEL"] == 1
+    result = b.d.get_transfer_results()
+    assert result.finished_recving == result.failed_recving == {RID}
+    p._producer_peers[RID] = b.d.engine_id
+    p._producer_peer_index.add(RID)
+    p._reqs_to_process.add(RID)
+    p._handle_push_reg_notif(b.tx[1])
+    b.blocks([1])
+    p._handle_push_reg_notif(registration_wire(b.cancel_data()))
+    assert b.results[1, "CANCEL"] == 2
+    assert not b.writes and not p._pending_d_registrations
+    b.tick(5000)
+    assert not b.d._recovery.draining and b.d._recovery.safety.empty()
+
+
+def test_cancel_with_only_ambiguous_handle_cannot_ack(monkeypatch):
+    b = Bus(monkeypatch)
+    p = remove_local_producer(b)
+    p._sending_transfers["opaque"] = [11]
+    p._inflight_send_targets["opaque"] = (b.d.engine_id, RID, [0])
+    wire = registration_wire(b.cancel_data())
+    for t in (0, 1, 5000):
+        b.t = t
+        p._recovery.progress()
+        p._handle_push_reg_notif(wire)
+        assert b.results[1, "CANCEL"] == 0
+        assert p._sending_transfers["opaque"] == [11]
+
+
+def test_cancel_expiry_across_4096_and_renewed_fence(monkeypatch):
+    b = Bus(monkeypatch)
+    p = remove_local_producer(b)
+    p._max_lease_duration = 510
+    clock = Mock(wraps=push_worker.time)
+    clock.perf_counter.side_effect = lambda: b.t
+    monkeypatch.setattr(push_worker, "time", clock)
+    cancel = b.cancel_data()
+    first = registration_wire(cancel)
+    p._handle_push_reg_notif(first)
+    for i in range(4100):
+        data = dict(
+            cancel, request_id=f"absent-{i}", reg_epoch=f"{i:032x}", reg_seq=i + 2
+        )
+        p._handle_push_reg_notif(registration_wire(data))
+    assert len(p._cancelled_d_regs) == 4101
+    assert not getattr(p, "_draining_d_cancels", {})
+    b.t = 500
+    p._handle_push_reg_notif(first)
+    b.t = 1009
+    p._recovery.progress()
+    p._handle_push_reg_notif(registration_wire(b.data))
+    assert not p._pending_d_registrations and not b.writes
+    assert len(p._cancelled_d_regs) == 1
+    b.t = 10000
+    p._recovery.progress()
+    assert not p._recovery.receipts and not p._cancelled_d_regs
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_cancel_expiry_never_releases_live_write(monkeypatch, retries):
+    b = Bus(monkeypatch, retries)
+    p = b.ps[1]
+    clock = Mock(wraps=push_worker.time)
+    clock.perf_counter.side_effect = lambda: b.t
+    monkeypatch.setattr(push_worker, "time", clock)
+    b.lose_done = {1}
+    b.start()
+    b.blocks([1])
+    assert b.writes == {1: 1}
+    wire = registration_wire(b.cancel_data())
+    b.d._send_registration_to_p(RID, b.cancel_data())
+    b.t = 10000
+    p._recovery.progress()
+    assert p._cancelled_d_regs and RID in p._draining_d_cancels
+    p._handle_push_reg_notif(wire)
+    p._handle_push_reg_notif(b.tx[1])
+    assert not b.results[1, "CANCEL"] and b.writes == {1: 1}
+    completed = Event()
+    start_reaping(monkeypatch, p, completed)
+    try:
+        completed.set()
+        wait_for(lambda: b.results[1, "CANCEL"] == 1)
+    finally:
+        stop_reaping(p)
+    assert not p._draining_d_cancels
+    p._recovery.progress()
+    assert len(p._cancelled_d_regs) == 1
+    b.t = 20000
+    p._recovery.progress()
+    assert not p._cancelled_d_regs
+
+
+@pytest.mark.parametrize("bad_split", ["", "2,2,invalid,2"])
+def test_bad_pp_topology_isolated_to_registration(monkeypatch, bad_split):
+    b = Bus(monkeypatch, 0)
+    d = b.d
+    d.pp_world_size, d.pp_rank, d.pp_split = 2, 0, "4,4"
+    d._remote_agents["eng-p0"] = {1: 1, 3: 3}
+    d.nixl_wrapper.send_notif = Mock()
+    d._log_failure = Mock()
+    bad_handshake = Future()
+    d._ensure_handshake = lambda eid, *a, **kw: (
+        bad_handshake if eid == "broken" else None
+    )
+    metadata = IluNixlPushConnectorMetadata()
+    metadata.push_registrations["bad"] = dict(
+        b.data,
+        request_id="bad",
+        remote_engine_id="broken",
+        remote_pp_size=4,
+        remote_pp_split=bad_split,
+        allocation_epoch="x",
+    )
+    metadata.push_registrations[RID] = dict(b.data, remote_pp_split="1,1,1,1,1,1,1,1")
+    d.start_load_kv(metadata)
+    while not d._reg_send_inbox.empty():
+        d._send_registration_to_p(*d._reg_send_inbox.get_nowait())
+    bad_handshake.set_exception(RuntimeError("invalid remote PP topology"))
+    assert d._failed_recv_reqs.get_nowait() == "bad"
+    assert d._failed_recv_reqs.empty()
+    assert d._recovery.pending[RID].send_ranks == {1, 3}
+    assert d.nixl_wrapper.send_notif.call_count == 2
+    d._recovery.finished("bad", True)
+    assert d._recovery.safety.get_nowait() == ("bad", "x", False)
+
+
+def test_shared_tp_capacity_drains_both_decoders_after_write(monkeypatch):
+    monkeypatch.setattr(recovery, "MAX_RECORDS", 1)
+    b = Bus(monkeypatch, 0)
+    b.data["decode_tp_size"] = 2
+    workers = (b.d, _make_d_worker())
+    epoch = b.data["allocation_epoch"]
+    for rank, d in enumerate(workers):
+        d.world_size, d.tp_rank, d._worker_global_rank = 2, rank, rank
+        d.kv_transfer_config.kv_connector_extra_config = {}
+        d._ensure_handshake = b.d._ensure_handshake
+        d._remote_agents = b.d._remote_agents
+        d._recovery = rec = recovery.RegistrationRecovery(d)
+        rec.peer_writers["eng-p0"] = set(WRITERS)
+        d.nixl_wrapper = NS(send_notif=Mock())
+        rec.activate("old", "old-epoch", 480)
+        d._send_registration_to_p(
+            "old", dict(b.data, request_id="old", allocation_epoch="old-epoch")
+        )
+        rec.finished("old", False)
+        assert rec._legacy_retired
+        meta = IluNixlPushConnectorMetadata()
+        meta.push_registrations[RID] = b.data
+        d.start_load_kv(meta)
+
+    # Both ranks already have a full lease window. Only the leader publishes.
+    b.d.nixl_wrapper.send_notif = b.send
+    for d in workers:
+        d._send_registration_to_p(*d._reg_send_inbox.get_nowait())
+    assert b.sent == Counter(range(8))
+    workers[1].nixl_wrapper.send_notif.assert_not_called()
+    b.lose_done = {7}
+    b.blocks([7])
+    assert b.writes == {7: 1}
+    for pp, p in enumerate(b.ps):
+        p._remote_agents["eng-d0"] = {0: 0, 1: 1}
+        p.nixl_wrapper.send_notif = lambda target, notif_msg, pp=pp: (
+            workers[target]._recovery.consume(notif_msg, pp)
+        )
+
+    scheduler = _make_push_scheduler()
+    pool = scheduler._reg_block_pool = Mock()
+    blocks = (object(),)
+    scheduler._reg_allocations, scheduler._reg_isolated = {RID: (epoch, blocks)}, {}
+
+    def update(finished):
+        a, b_meta = (
+            IluNixlPushConnector.build_connector_worker_meta(NS(connector_worker=d))
+            for d in workers
+        )
+        scheduler._apply_registration_safety(
+            NS(finished_recving=finished, kv_connector_worker_meta=a.aggregate(b_meta))
+        )
+
+    for d in workers:
+        d._recovery.finished(RID, True)
+    update({RID})
+    pool.touch.assert_called_once_with(blocks)
+    for d in reversed(workers):
+        d._recovery.progress()
+    for d in workers:
+        assert d._recovery.draining[RID, epoch].cancelled == {1, 3, 5}
+    pool.free_blocks.assert_not_called()
+    completed = Event()
+    start_reaping(monkeypatch, b.ps[7], completed)
+    try:
+        completed.set()
+        wait_for(lambda: all(not d._recovery.safety.empty() for d in workers))
+        update(set())
+        pool.free_blocks.assert_called_once_with(blocks)
+    finally:
+        stop_reaping(b.ps[7])
+    assert not scheduler._reg_isolated
+    b.t = 1500
+    for d in workers:
+        d._recovery.progress()
+        assert not d._recovery.draining and not d._recovery._legacy_retired
+
+
+def test_cancel_only_receipt_when_registration_table_full(monkeypatch):
+    monkeypatch.setattr(recovery, "MAX_RECORDS", 1)
+    b = Bus(monkeypatch)
+    p = remove_local_producer(b)
+    other = dict(b.data, request_id="other", reg_epoch="c" * 32, reg_seq=2)
+    p._handle_push_reg_notif(registration_wire(other))
+    assert len(p._recovery.receipts) == 1
+    acks = []
+    original = b.receive
+
+    def receive(rank, wire):
+        if rank == 1 and wire.startswith(recovery.REG_RESULT):
+            acks.append(wire)
+            if len(acks) < 3:
+                return
+        original(rank, wire)
+
+    b.receive = receive
+    b.start()
+    for t in (1, 2, 3, 4, 5):
+        b.tick(t)
+    assert b.sent[1] == len(acks) == 3 and b.relay == [[1], [1]]
+    assert b.d._recovery.pending[RID].cancelled == set(WRITERS)
+    assert len(p._recovery.receipts) == 1
+    assert RID not in p._pending_d_registrations
+    b.d._recovery.finished(RID, True)
+    b.tick(5000)
+    assert not b.d._recovery.draining and b.d._recovery.safety.empty()
+    p._recovery.progress()
+    p._handle_push_reg_notif(b.tx[1])
+    b.blocks([1])
+    assert not b.writes
+
+
+def scheduler_registration(sched, b, rid, producer):
+    request = NS(
+        request_id=rid,
+        num_prompt_tokens=128,
+        kv_transfer_params=dict(
+            do_remote_prefill=True,
+            remote_engine_id="eng-p0",
+            remote_request_id=producer,
+            remote_host="127.0.0.1",
+            remote_port=6600,
+            tp_size=1,
+            pp_size=8,
+        ),
+    )
+    blocks = NS(
+        get_unhashed_block_ids_all_groups=lambda: ((1,),),
+        blocks=((NS(is_null=False, block_hash=None),),),
+    )
+    sched.update_state_after_alloc(request, blocks, num_external_tokens=128)
+    data = sched.build_connector_meta(NS()).push_registrations[rid]
+    return dict(
+        data,
+        local_block_ids=b.data["local_block_ids"],
+        remote_block_starts=b.data["remote_block_starts"],
+    )
+
+
+def test_cancel_sequence_fences_expired_replay_and_allows_new_epoch(monkeypatch):
+    b = Bus(monkeypatch)
+    p = remove_local_producer(b)
+    p._max_lease_duration = 510
+    scheduler = _make_push_scheduler()
+    scheduler._reg_retries = 2
+    scheduler._reg_seq = 0
+    sibling = scheduler_registration(scheduler, b, "sibling", "sibling")
+    old = scheduler_registration(scheduler, b, RID, RID)
+    rec = b.d._recovery
+    packets = []
+    b.d.nixl_wrapper.send_notif = lambda target, notif_msg: (
+        packets.append(notif_msg) if target == 1 else None
+    )
+    rec.activate(RID, old["allocation_epoch"], 480)
+    b.d._send_registration_to_p(RID, old)
+    b.d._send_registration_to_p(
+        RID, dict(old, cancel_active_recv=True, notify_release_only=True)
+    )
+    original, cancel = packets
+    p._handle_push_reg_notif(cancel)
+    assert b.results[1, "CANCEL"] == 1
+    # The next-lower allocation can still arrive within the same lease.
+    b.t = 300
+    p._handle_push_reg_notif(rec._registration_wire(sibling, True))
+    assert "sibling" in p._pending_d_registrations
+    b.t = 510.1
+    p._recovery.progress()
+    p._producer_peers[RID] = b.d.engine_id
+    p._producer_peer_index.add(RID)
+    p._reqs_to_process.add(RID)
+    b.blocks([1])
+    p._handle_push_reg_notif(original)
+    p._recovery.enqueue("relay", original)
+    p._recovery.progress()
+    p._handle_push_reg_notif(cancel)
+    assert RID not in p._stopped_producers and b.results[1, "CANCEL"] == 1
+    assert not b.writes and not p._cancelled_d_regs
+    new = scheduler_registration(scheduler, b, "successor", RID)
+    assert sibling["reg_seq"] < old["reg_seq"] < new["reg_seq"]
+    assert old["reg_epoch"] != new["reg_epoch"]
+    p._handle_push_reg_notif(rec._registration_wire(new, True))
+    assert b.writes == {1: 1}
+
+
+def test_sequenced_ack_capability_downgrades_in_both_directions():
+    @dataclass
+    class PreviousPeer(NixlAgentMetadata):
+        supports_registration_ack: bool = False
+
+    fields = dict(
+        engine_id="p",
+        agent_metadata=b"meta",
+        kv_caches_base_addr=[1000],
+        device_id=0,
+        num_blocks=4,
+        block_lens=[4096],
+        block_strides=[4096],
+        kv_cache_layout="LBNHC",
+        block_size=128,
+        ssm_sizes=(0, 0),
+        attn_backend_name="FLASHMLA_SPARSE",
+        physical_blocks_per_logical_kv_block=1,
+    )
+    prior = PreviousPeer(**fields, supports_registration_ack=True)
+    current = IluNixlPushAgentMetadata(
+        **fields, supports_sequenced_registration_ack=True
+    )
+    encode, decode = msgspec.msgpack.encode, msgspec.msgpack.decode
+    assert decode(encode(current))["supports_sequenced_registration_ack"]
+    assert not decode(encode(current), type=PreviousPeer).supports_registration_ack
+    assert not decode(
+        encode(prior), type=IluNixlPushAgentMetadata
+    ).supports_sequenced_registration_ack
+
+
+def test_expired_later_cancel_does_not_mask_bound_write(monkeypatch):
+    b = Bus(monkeypatch)
+    p = b.ps[1]
+    b.lose_done = {1}
+    b.start()
+    b.blocks([1])
+    assert b.writes == {1: 1}
+    later = dict(b.cancel_data(), request_id="later", reg_epoch="b" * 32, reg_seq=2)
+    p._handle_push_reg_notif(registration_wire(later))
+    assert b.results[1, "CANCEL"] == 1
+    b.t = 1000
+    p._recovery.progress()
+    assert not p._cancelled_d_regs and not p._recovery.receipts
+    b.d._send_registration_to_p(RID, b.cancel_data())
+    assert RID in p._draining_d_cancels
+    wire = registration_wire(b.cancel_data())
+    p._handle_push_reg_notif(wire)
+    assert b.results[1, "CANCEL"] == 1
+    completed = Event()
+    start_reaping(monkeypatch, p, completed)
+    try:
+        completed.set()
+        wait_for(lambda: b.results[1, "CANCEL"] == 2)
+    finally:
+        stop_reaping(p)
+    p._handle_push_reg_notif(wire)
+    assert b.results[1, "CANCEL"] == 3 and not p._draining_d_cancels

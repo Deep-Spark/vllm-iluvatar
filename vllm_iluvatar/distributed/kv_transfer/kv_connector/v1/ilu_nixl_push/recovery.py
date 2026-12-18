@@ -8,7 +8,7 @@ import math
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,7 +23,7 @@ from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_path
 
 from ..ilu_nixl_common.types import encode_push_reg_wire, parse_push_notif
-from .chunk_tracker import registration_key
+from .chunk_tracker import RegistrationKey, registration_key
 from .handshake import is_nixl_peer_invalid_error
 
 logger = init_logger(__name__)
@@ -76,6 +76,7 @@ class Registration:
     detached: bool = False
     drain_deadline: float = math.inf
     terminal_queued: bool = False
+    rehandshaking: bool = False
 
     @property
     def missing(self):
@@ -104,6 +105,7 @@ class Receipt:
     digest: bytes
     lookup: str
     expires: float
+    sequence: int
     cancelled: bool = False
     accepted: bool = False
 
@@ -167,13 +169,24 @@ class RegistrationRecovery:
         self.pending: dict[str, Registration] = {}
         self.draining: dict[tuple[str, str], Registration] = {}
         self._legacy_receives: dict[tuple[str, bytes], Registration] = {}
-        self._legacy_retired: OrderedDict[tuple[str, bytes], float] = OrderedDict()
-        self.receipts: OrderedDict[tuple[str, str, str | None], Receipt] = OrderedDict()
+        # One reservation per allocation, independent of writer fan-out.
+        # Keep the exact sender index through drain and the full late-packet
+        # window. Only the expiry queue needs ordering.
+        self._legacy_retired: set[tuple[str, bytes]] = set()
+        self._legacy_expiry: deque[tuple[float, tuple[tuple[str, bytes], ...]]] = (
+            deque()
+        )
+        self._legacy_inflight = 0
+        self._legacy_waiting: OrderedDict[str, Registration] = OrderedDict()
+        self.receipts: OrderedDict[RegistrationKey, Receipt] = OrderedDict()
+        self._cancel_expiry: OrderedDict[RegistrationKey, float] = OrderedDict()
+        self._cancel_floor: dict[str, int] = {}
         self.inbox = queue.SimpleQueue()
         self.terminals = queue.SimpleQueue()
         self.safety = queue.SimpleQueue()
         self._lock = threading.RLock()
         self.active: dict[str, str] = {}
+        self._unpublished: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
         self._relay_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="nixl-push-relay"
@@ -181,8 +194,14 @@ class RegistrationRecovery:
         self._relay_slots = threading.BoundedSemaphore(MAX_RELAY_JOBS)
         self.next_tick = math.inf
 
-    def activate(self, rid, epoch, deadline):
+    def activate(self, rid, epoch, deadline, *, shared=False):
         with self._lock:
+            # Only the exclusive publisher can prove that no writer has seen
+            # these pages. Repeated activation must not erase a previous send.
+            if shared:
+                self._unpublished.pop(rid, None)
+            elif self.active.get(rid) != epoch:
+                self._unpublished[rid] = epoch
             self.active[rid] = epoch
             self._deadlines[rid] = deadline
 
@@ -196,6 +215,7 @@ class RegistrationRecovery:
         wire_data.pop("allocation_epoch", None)
         if not reliable:
             wire_data.pop("reg_epoch", None)
+            wire_data.pop("reg_seq", None)
             wire_data.pop("producer_request_id", None)
         return PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(wire_data)
 
@@ -224,7 +244,7 @@ class RegistrationRecovery:
         with self._lock:
             return self._start(data, targets, send_ranks)
 
-    def _start(self, data, targets, send_ranks):
+    def _start(self, data, targets, send_ranks, *, queued=False):
         rid = data["request_id"]
         engine = data["remote_engine_id"]
         epoch = self._allocation_epoch(data)
@@ -234,6 +254,7 @@ class RegistrationRecovery:
                 self.cancel(state, "scheduler")
                 return True
             if epoch and self.active.get(rid) == epoch and state is None:
+                self._legacy_waiting.pop(rid, None)
                 self._deadlines[rid] = -math.inf
             return epoch is not None
         if not epoch or data.get("notify_release_only"):
@@ -243,7 +264,15 @@ class RegistrationRecovery:
                 "Discard stale registration before send req=%s epoch=%s", rid, epoch
             )
             return True
-        if rid in self.pending:
+        previous = self.pending.get(rid)
+        if previous is not None and not (
+            previous.rehandshaking
+            and previous.epoch == epoch
+            and not previous.cancelling
+            and not previous.settled
+        ):
+            return True
+        if rid in self._legacy_waiting:
             return True
         now = time.perf_counter()
         deadline = self._deadlines.get(
@@ -254,6 +283,8 @@ class RegistrationRecovery:
         )
         if send_ranks is None:
             send_ranks = set(targets)
+        if send_ranks != targets.keys():
+            self._unpublished.pop(rid, None)
         caps = self.peers.get(engine, {})
         reliable = bool(
             self.limit
@@ -274,10 +305,13 @@ class RegistrationRecovery:
         if not reliable:
             candidates = {(rid, _agent_key(targets[rank])) for rank in writers}
             self._expire_legacy_receipts(now)
-            if (
-                candidates & self._legacy_receives.keys()
-                or candidates & self._legacy_retired.keys()
-                or len(self._legacy_retired) + len(candidates) > MAX_RECORDS
+            if any(
+                key in self._legacy_retired
+                or (
+                    key in self._legacy_receives
+                    and self._legacy_receives[key] is not previous
+                )
+                for key in candidates
             ):
                 logger.warning(
                     "PUSH_REG cannot disambiguate legacy receive req=%s", rid
@@ -299,9 +333,23 @@ class RegistrationRecovery:
         )
         if self.active.get(rid) != epoch or now >= deadline:
             return True
-        self.pending[rid] = state
+        if previous is not None:
+            self._unbind_legacy(previous)
         if not reliable:
+            # Independent workers cannot queue a shared publication: the
+            # leader could time out without sending while followers are
+            # already waiting for its cancellation. Retain these by lease.
+            if (
+                self.w.world_size <= int(data["remote_tp_size"])
+                and getattr(self.w, "pp_world_size", 1) == 1
+                and self._unpublished.get(rid) == epoch
+                and (self._legacy_full() or (self._legacy_waiting and not queued))
+            ):
+                self._legacy_waiting[rid] = state
+                return True
+            self._legacy_inflight += 1
             self._legacy_receives.update((key, state) for key in candidates)
+        self.pending[rid] = state
         if send_ranks:
             self._send(state, send_ranks, now)
         else:
@@ -346,6 +394,8 @@ class RegistrationRecovery:
                     state, cancelling, generation, time.perf_counter()
                 ):
                     return False
+                if not cancelling:
+                    self._unpublished.pop(rid, None)
                 sock.send(body, flags=zmq.DONTWAIT)
                 self.w._push_obs_stats().registration_relays += len(keys)
                 logger.debug(
@@ -432,6 +482,10 @@ class RegistrationRecovery:
                     len(wire),
                     state.attempts,
                 )
+                # Transport failure may follow submission. Invalidate the
+                # proof before entering NIXL, including on the first rank.
+                if not cancelling:
+                    self._unpublished.pop(data["request_id"], None)
                 w.nixl_wrapper.send_notif(state.targets[key], notif_msg=wire)
                 sent_any = True
             except Exception as e:
@@ -453,13 +507,15 @@ class RegistrationRecovery:
                     and state.send_ranks == state.targets.keys()
                 ):
                     rid = data["request_id"]
-                    self.pending.pop(rid)
-                    for rank in state.writers:
-                        self._legacy_receives.pop(
-                            (rid, _agent_key(state.targets[rank])), None
-                        )
-                    if disconnected and w._retry_invalidated_registration(rid, data):
-                        return
+                    # Retain the old identity until the replacement actually
+                    # starts. If re-handshake fails, finished() must still be
+                    # able to drain the original attempt.
+                    state.next_send = math.inf
+                    if disconnected:
+                        state.rehandshaking = True
+                        if w._retry_invalidated_registration(rid, data):
+                            return
+                        state.rehandshaking = False
                     w._push_reg_retried_reqs.discard(rid)
                     w._failed_recv_reqs.put(rid)
                     return
@@ -499,7 +555,9 @@ class RegistrationRecovery:
                 elif now >= state.deadline:
                     self.cancel(state, "receive deadline")
                 elif (
-                    self._generation(state.data["remote_engine_id"]) != state.generation
+                    not state.rehandshaking
+                    and self._generation(state.data["remote_engine_id"])
+                    != state.generation
                 ):
                     self.cancel(state, "peer generation changed")
             expiry = state.drain_deadline if state.cancelling else state.deadline
@@ -538,11 +596,21 @@ class RegistrationRecovery:
                 self._ack(*value)
         with self._lock:
             now = time.perf_counter()
+            self._expire_legacy_receipts(now)
+            while self._legacy_waiting and not self._legacy_full():
+                rid, state = self._legacy_waiting.popitem(last=False)
+                if not self.registration_current(state.data):
+                    continue
+                if state.generation != self._generation(state.data["remote_engine_id"]):
+                    self.w._failed_recv_reqs.put(rid)
+                    continue
+                self._start(state.data, state.targets, state.send_ranks, queued=True)
             if self.next_tick <= now:
                 self._tick(now)
-            return (
-                None if math.isinf(self.next_tick) else max(0.0, self.next_tick - now)
-            )
+            wake = self.next_tick
+            if self._legacy_waiting and self._legacy_expiry:
+                wake = min(wake, self._legacy_expiry[0][0])
+            return None if math.isinf(wake) else max(0.0, wake - now)
 
     def finished(self, rid, failed):
         with self._lock:
@@ -550,13 +618,17 @@ class RegistrationRecovery:
             self._deadlines.pop(rid, None)
             if epoch is None:
                 return
+            unpublished = self._unpublished.pop(rid, None) == epoch
+            self._legacy_waiting.pop(rid, None)
             state = self.pending.get(rid)
             if state is None or state.epoch != epoch:
-                if failed:
+                if failed and not unpublished:
                     self.safety.put((rid, epoch, False))
                 return
             self.pending.pop(rid)
-            if failed and not state.settled:
+            if unpublished:
+                self._unbind_legacy(state)
+            elif failed and not state.settled:
                 logger.error("PUSH_REG isolate pending DMA %s", state.snapshot())
                 self.safety.put((rid, epoch, False))
                 state.detached = True
@@ -566,22 +638,32 @@ class RegistrationRecovery:
             else:
                 self._retire_legacy(state)
 
+    def _legacy_full(self):
+        return self._legacy_inflight + len(self._legacy_expiry) >= MAX_RECORDS
+
     def _expire_legacy_receipts(self, now):
-        while self._legacy_retired:
-            if next(iter(self._legacy_retired.values())) > now:
-                break
-            self._legacy_retired.popitem(last=False)
+        while self._legacy_expiry and self._legacy_expiry[0][0] <= now:
+            _, keys = self._legacy_expiry.popleft()
+            self._legacy_retired.difference_update(keys)
+
+    def _unbind_legacy(self, state):
+        if state.reliable:
+            return ()
+        self._legacy_inflight -= 1
+        rid = state.data["request_id"]
+        keys = tuple((rid, _agent_key(state.targets[rank])) for rank in state.writers)
+        for key in keys:
+            self._legacy_receives.pop(key)
+        if self._legacy_waiting:
+            self.w._push_writer_wake.set()
+        return keys
 
     def _retire_legacy(self, state):
-        if state.reliable:
-            return
-        deadline = time.perf_counter() + self.w._max_lease_duration
-        rid = state.data["request_id"]
-        for rank in state.writers:
-            key = rid, _agent_key(state.targets[rank])
-            if self._legacy_receives.get(key) is state:
-                self._legacy_receives.pop(key)
-                self._legacy_retired[key] = deadline
+        keys = self._unbind_legacy(state)
+        if keys:
+            deadline = time.perf_counter() + self.w._max_lease_duration
+            self._legacy_retired.update(keys)
+            self._legacy_expiry.append((deadline, keys))
 
     def deliver_terminals(self):
         """Deliver one scoped terminal event after checking the live allocation."""
@@ -732,7 +814,39 @@ class RegistrationRecovery:
             else:
                 self._queue_terminal(state, state.cancelling)
 
+    def retain_cancellation(self, key):
+        # Start a full window from the last cancellation or WRITE drain,
+        # independent of when a registration receipt may have been created.
+        expires = time.perf_counter() + max(
+            self.w._max_lease_duration,
+            self.w._push_registration_timeout,
+            self.w._aborted_tombstone_ttl(),
+        )
+        self._cancel_expiry[key] = expires
+        self._cancel_expiry.move_to_end(key)
+        self.next_tick = min(self.next_tick, expires)
+
+    def expire_cancellations(self):
+        now = time.perf_counter()
+        while self._cancel_expiry:
+            key, deadline = next(iter(self._cancel_expiry.items()))
+            if deadline > now:
+                self.next_tick = min(self.next_tick, deadline)
+                break
+            self._cancel_expiry.pop(key)
+            record = self.w._cancelled_d_regs.get(key)
+            if record is not None and not record.draining:
+                # Advance only after a full lease. Other live registrations
+                # from the same engine may arrive out of order before then.
+                if key[2] is not None:
+                    self._cancel_floor[key[0]] = max(
+                        self._cancel_floor.get(key[0], 0),
+                        record.registration["reg_seq"],
+                    )
+                self.w._cancelled_d_regs.pop(key)
+
     def _expire_receipts(self, now):
+        self.expire_cancellations()
         while self.receipts:
             key, record = next(iter(self.receipts.items()))
             if record.expires > now:
@@ -750,17 +864,22 @@ class RegistrationRecovery:
                         self.w._pending_d_registrations.pop(rid, None)
                         self.w._pending_reg_index.discard(rid)
 
-    def accept(self, data, wire):
-        """Return True to consume a duplicate/conflict before any producer mutation."""
+    def accept(self, data, wire) -> Receipt | None:
+        """Return a validated receipt, or consume invalid/duplicate messages."""
         w = self.w
         rid = data["request_id"]
         key = registration_key(data)
         epoch = data.get("reg_epoch")
+        sequence = data.get("reg_seq")
         cancel = bool(data.get("cancel_active_recv"))
         eid = data.get("decode_engine_id")
+        lookup = data.get("producer_request_id") or rid
         if (
             not isinstance(epoch, str)
             or len(epoch) != 32
+            or type(sequence) is not int
+            or sequence <= 0
+            or not isinstance(eid, str)
             or not eid
             or data.get("remote_engine_id") != w.engine_id
             or not data.get("decode_host")
@@ -771,44 +890,57 @@ class RegistrationRecovery:
             and (not data.get("local_block_ids") or data.get("notify_release_only"))
         ):
             logger.error("Reject invalid PUSH_REG req=%s", rid)
-            return True
+            return None
         now = time.perf_counter()
         self._expire_receipts(now)
+        if sequence <= self._cancel_floor.get(eid, 0):
+            # Never let a stale cancel claim a newly scheduled producer.
+            # A long-running WRITE can still need a cancel or repeated ACK,
+            # even after a later sequence has advanced the floor.
+            if not cancel:
+                return None
+            previous = w._cancelled_d_regs.get(key)
+            if previous is None or not (previous.draining or previous.drained):
+                with w._chunk_lock:
+                    if key not in w._producer_ids:
+                        return None
         digest = hashlib.blake2s(wire, digest_size=16).digest()
         prev = self.receipts.get(key)
         if prev:
-            if not cancel and not prev.cancelled and prev.digest != digest:
+            if (
+                prev.sequence != sequence
+                or prev.lookup != lookup
+                or not cancel
+                and not prev.cancelled
+                and prev.digest != digest
+            ):
                 logger.error(
                     "PUSH_REG identity or block conflict req=%s epoch=%s", rid, epoch
                 )
-                return True
+                return None
             if cancel:
                 prev.cancelled = True
-                return False
+                return prev
             if not prev.cancelled and not prev.accepted:
-                return False
+                return prev
             if not prev.cancelled:
                 self._ack(data, prev)
             w._push_obs_stats().skipped_redundant_push_regs += 1
-            return True
-        if len(self.receipts) >= MAX_RECORDS:
-            if cancel:
-                return False
-            logger.error("PUSH_REG receipt cache full, rejecting req=%s", rid)
-            return True
+            return None
         expires = now + max(w._max_lease_duration, w._push_registration_timeout)
         record = Receipt(
-            epoch,
-            eid,
-            rid,
-            digest,
-            data.get("producer_request_id") or rid,
-            expires,
-            cancelled=cancel,
+            epoch, eid, rid, digest, lookup, expires, sequence, cancelled=cancel
         )
+        if cancel:
+            # The worker installs an independent cancellation fence before
+            # replying, even if every registration slot is already occupied.
+            return record
+        if len(self.receipts) >= MAX_RECORDS:
+            logger.error("PUSH_REG receipt cache full, rejecting req=%s", rid)
+            return None
         self.receipts[key] = record
         self.next_tick = min(self.next_tick, expires)
-        return False
+        return record
 
     def acknowledge(self, data):
         record = self.receipts[registration_key(data)]

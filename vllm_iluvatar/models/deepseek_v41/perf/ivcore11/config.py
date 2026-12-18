@@ -34,6 +34,8 @@ dsv41_prefill_attn_opt_enabled = _bool_reader(DSV41_PREFILL_ATTN_OPT_ENV, "1")
 DSV41_PREFILL_INDEXER_OPT_ENV = "VLLM_ILU_DSV41_PREFILL_INDEXER_OPT"
 dsv41_prefill_indexer_opt_enabled = _bool_reader(DSV41_PREFILL_INDEXER_OPT_ENV, "1")
 
+DSV41_W8A8_GEMM_FORMAT_ENV = "VLLM_ILU_DSV41_W8A8_GEMM_FORMAT"
+
 DSV41_DECODE_KVMEM_CAL_ENV = "VLLM_ILU_DSV41_DECODE_KVMEM_CAL"
 dsv41_decode_kvmem_cal_enabled = _bool_reader(DSV41_DECODE_KVMEM_CAL_ENV, "1")
 
@@ -701,6 +703,43 @@ def resolve_attn_role_backend(config, prefix: str, hf_config) -> tuple[str, bool
     return "ixformer_mla", use_wqb
 
 
+def dsv41_w8a8_gemm_format() -> str | None:
+    """Return explicit W8A8 weight layout ('NN' or 'TN') for DeepSeek V4.1 ivcore11, or None ('auto')."""
+    raw = (os.environ.get(DSV41_W8A8_GEMM_FORMAT_ENV) or "").strip().upper()
+    if not raw or raw == "AUTO":
+        return None
+    if raw in ("NN", "TN"):
+        return raw
+    raise ValueError(
+        f"Invalid {DSV41_W8A8_GEMM_FORMAT_ENV}={raw!r}; expected 'auto', 'NN', or 'TN'"
+    )
+
+
+def apply_w8a8_gemm_format(module) -> int:
+    """Apply explicit W8A8 layout override to all INT8 linear/grouped-BMM submodules."""
+    fmt = dsv41_w8a8_gemm_format()
+    if fmt is None:
+        return 0
+    from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
+        IluV4W8A8BMMLinearMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    updated = 0
+    for sub in module.modules():
+        scheme = getattr(sub, "scheme", None)
+        if isinstance(scheme, IluCompressedTensorsW8A8Int8):
+            scheme.format_override = fmt
+            updated += 1
+        qmethod = getattr(sub, "quant_method", None)
+        if isinstance(qmethod, IluV4W8A8BMMLinearMethod):
+            qmethod.gemm_format = fmt
+            updated += 1
+    return updated
+
+
 def resolve_mhc_role_backend(
     config,
     prefix: str,
@@ -730,6 +769,7 @@ def log_role_backend_summary(config, hf_config, prefix: str = "language_model") 
     )
     idx_mode = resolve_indexer_role_backend(config, sample_attn_prefix, hf_config)
     mhc_mode = resolve_mhc_role_backend(config, sample_layer_prefix, hf_config)
+    w8a8_fmt = dsv41_w8a8_gemm_format() or "auto"
     summary = {
         "pid": os.getpid(),
         "role": role,
@@ -739,10 +779,11 @@ def log_role_backend_summary(config, hf_config, prefix: str = "language_model") 
         "wqb_small_m_opt": wqb_opt,
         "indexer_backend": idx_mode,
         "mhc_backend": mhc_mode,
+        "w8a8_gemm_format": w8a8_fmt,
     }
     logger.info_once(
         "DeepSeek V4.1 ivcore11 dispatch: role=%s, topology=%s, "
-        "moe=%s, attn=%s (wqb_opt=%s), indexer=%s, mhc=%s",
+        "moe=%s, attn=%s (wqb_opt=%s), indexer=%s, mhc=%s, w8a8_gemm_format=%s",
         role,
         topo,
         moe_mode,
@@ -750,6 +791,7 @@ def log_role_backend_summary(config, hf_config, prefix: str = "language_model") 
         wqb_opt,
         idx_mode,
         mhc_mode,
+        w8a8_fmt,
     )
     attest_dir = os.environ.get("VLLM_ILU_DSV41_PREFILL_ATTEST_DIR", "").strip()
     if attest_dir:
@@ -790,6 +832,8 @@ def register_compile_factor(config=None) -> None:
         envs.environment_variables[DSV41_PREFILL_INDEXER_OPT_ENV] = (
             dsv41_prefill_indexer_opt_enabled
         )
+    if os.environ.get(DSV41_W8A8_GEMM_FORMAT_ENV) is not None:
+        envs.environment_variables[DSV41_W8A8_GEMM_FORMAT_ENV] = dsv41_w8a8_gemm_format
     if config is None or is_decode_target_501_config(config):
         envs.environment_variables[DSV41_DECODE_INDEXER_OPT_ENV] = (
             dsv41_decode_indexer_opt_enabled

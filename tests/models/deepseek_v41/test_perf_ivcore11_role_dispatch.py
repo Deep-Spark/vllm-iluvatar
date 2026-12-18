@@ -264,3 +264,61 @@ def test_prefill_indexer_isolated_from_decode_and_attest_includes_mode(
     assert any("write" in f for f in files)
     assert any("consumer" in f for f in files)
     p501._ATTESTED_KEYS.clear()
+
+
+def test_dsv41_w8a8_gemm_format_selection(monkeypatch):
+    from compressed_tensors.quantization import QuantizationStrategy
+    from torch import nn
+
+    from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
+        IluV4W8A8BMMLinearMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+        IluCompressedTensorsW8A8Int8,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config as pcfg
+
+    monkeypatch.delenv(pcfg.DSV41_W8A8_GEMM_FORMAT_ENV, raising=False)
+    assert pcfg.dsv41_w8a8_gemm_format() is None
+
+    scheme = IluCompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        ilu_params={
+            "mixed_strategy": "CHANNEL",
+            "gemm_format": "TN",
+            "gemm_mode": "PERF",
+        },
+    )
+    scheme.arch = "ivcore11"
+    linear = nn.Module()
+    linear.scheme = scheme
+    wo_a = nn.Module()
+    wo_a.quant_method = IluV4W8A8BMMLinearMethod(None, {"bmm_w8a8_gemm_format": "NN"})
+    model = nn.Module()
+    model.linear = linear
+    model.wo_a = wo_a
+
+    # Default ('auto') preserves perf_table NN layout and wo_a NN layout.
+    assert pcfg.apply_w8a8_gemm_format(model) == 0
+    assert scheme._choose_format(32768, 1280) == "NN"
+    assert wo_a.quant_method.gemm_format == "NN"
+
+    # Explicit TN applies uniformly without requiring kv_producer.
+    monkeypatch.setenv(pcfg.DSV41_W8A8_GEMM_FORMAT_ENV, "tn")
+    assert pcfg.dsv41_w8a8_gemm_format() == "TN"
+    assert pcfg.apply_w8a8_gemm_format(model) == 2
+    assert scheme._choose_format(32768, 1280) == "TN"
+    assert scheme._choose_format(5120, 8192) == "TN"
+    assert wo_a.quant_method.gemm_format == "TN"
+
+    # Explicit NN overrides back to NN; invalid values raise ValueError.
+    monkeypatch.setenv(pcfg.DSV41_W8A8_GEMM_FORMAT_ENV, "NN")
+    assert pcfg.apply_w8a8_gemm_format(model) == 2
+    assert scheme._choose_format(32768, 1024) == "NN"
+    assert wo_a.quant_method.gemm_format == "NN"
+
+    monkeypatch.setenv(pcfg.DSV41_W8A8_GEMM_FORMAT_ENV, "INVALID")
+    with pytest.raises(ValueError, match=pcfg.DSV41_W8A8_GEMM_FORMAT_ENV):
+        pcfg.dsv41_w8a8_gemm_format()

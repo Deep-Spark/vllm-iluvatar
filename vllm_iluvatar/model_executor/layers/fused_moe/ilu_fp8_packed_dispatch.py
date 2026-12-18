@@ -246,26 +246,30 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     tp_size = get_tensor_model_parallel_world_size()
     quant = runner._quant_method
     top_k = getattr(runner.moe_config, "experts_per_token", 0)
-    if len(sizes) == 8:
+    # Both TP layouts use the same routed packet. The legacy Triton layout
+    # only supports top-6 and must never be used for the draft model.
+    native = (
+        hasattr(ops, "moe_ep_pack_fp8_routed")
+        and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
+        and hasattr(layer, "forward_modular")
+    )
+    rows = sizes[0]
+    if group.world_size != len(sizes) or not (0 < rows <= 256 and top_k in (3, 6)):
+        return None
+    if len(sizes) == 8 and tp_size == 1:
+        if not native:
+            return None
+    elif len(sizes) == 4 and tp_size == 2:
+        native = native and envs.VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT
         if not (
-            tp_size == 1
-            and group.world_size == 8
-            and 0 < sizes[0] <= 256
-            and top_k in (3, 6)
-            and hasattr(ops, "moe_ep_pack_fp8_routed")
-            and hasattr(ops, "moe_ep_unpack_fp8_routed_meta")
+            type(quant).__name__ == "IluMxfp4MoEMethod"
+            and layer.w13_weight.dtype == torch.uint8
+            and group.device_communicator is not None
+            and group.device_communicator.ixfd_group is not None
+            and (native or (24 <= rows <= 96 and top_k == _TOP_K))
         ):
             return None
-    elif not (
-        len(sizes) == 4
-        and tp_size == 2
-        and 24 <= sizes[0] <= 96
-        and top_k == _TOP_K
-        and type(quant).__name__ == "IluMxfp4MoEMethod"
-        and layer.w13_weight.dtype == torch.uint8
-        and group.device_communicator is not None
-        and group.device_communicator.ixfd_group is not None
-    ):
+    else:
         return None
     # A rank-local stride must not choose a different collective from peers.
     # Normalize locally instead of taking a rank-local BF16 fallback.
@@ -281,12 +285,14 @@ def maybe_packed_experts(owner, hidden_states, input_ids, ctx, group, sizes):
     )
     local_expert_indices = local_expert_indices.to(torch.int32).contiguous()
     local_weights = local_weights.float().contiguous()
-    if tp_size == 1:
+    if native:
         packet, _, _ = ops.moe_ep_pack_fp8_routed(
             hidden_states, local_weights, local_expert_indices
         )
         gathered = group.all_gatherv(packet, dim=0, sizes=sizes)
-        logger.info_once("V4.1 DP8 packed FP8 dispatch active")
+        logger.info_once(
+            "V4.1 native packed FP8 dispatch active (TP%d, top-%d)", tp_size, top_k
+        )
         return apply_packed_fp8_experts(
             layer, gathered, _HIDDEN_SIZE, top_k, hidden_states.dtype
         )

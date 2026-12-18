@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.v1.worker.pp_exchange import (
     Schema,
     schema_pp_exchange,
@@ -83,6 +84,19 @@ class PackedPPExchange:
         self._recv_slot: int = 0
 
         self.stats = {"sends": 0, "recvs": 0, "fallbacks": 0}
+
+    @staticmethod
+    def local_capabilities(send_schema: Schema | None, pp) -> dict:
+        return {
+            "can_decode_int8": codec.codec_available(),
+            "int8_send_schema": int8_prefill_schema(
+                send_schema, pp, envs.VLLM_ILU_V41_PREFILL_PP_QUANT_SENDERS
+            ),
+        }
+
+    def close(self) -> None:
+        self.drain_sends()
+        logger.info("ILU packed PP exchange stats: %s", self.stats)
 
     @classmethod
     def negotiate(cls, device, pp, gathered, max_tokens):

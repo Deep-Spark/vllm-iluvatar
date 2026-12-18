@@ -7,6 +7,7 @@ import logging
 
 import pytest
 import torch
+from conftest import requires_corex30
 from vllm.model_executor import parameter as parameter_module
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.parameter import ModelWeightParameter
@@ -294,3 +295,32 @@ def test_is_layer_skipped_matches_draft_style_ignore_for_vl_prefix():
         layer, "language_model.model.layers.45.mtp_block.self_attn.g_proj"
     )
     assert isinstance(method, UnquantizedLinearMethod)
+
+
+@requires_corex30
+def test_online_shared_expert_clamped_swiglu(monkeypatch):
+    import ixformer.inference.functions as ops
+
+    if not hasattr(ops, "clamped_swiglu_bf16_fp8"):
+        pytest.skip("requires fused clamped SwiGLU")
+    method = _method()
+    layer = _layer("model.layers.0.mlp.shared_experts.down_proj")
+    layer.tp_size, layer.reduce_results, layer.bias = 1, False, None
+    monkeypatch.setattr(ilu_fp8, "initialize_online_processing", lambda layer: None)
+    method.create_weights(
+        layer, 256, [256], 256, 256, torch.bfloat16, weight_loader=_copy_loader
+    )
+    layer.weight = _materialized_weight(layer.weight, "cuda", torch.float8_e4m3fn)
+    gen = torch.Generator(device="cuda").manual_seed(428)
+    weight = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16, generator=gen)
+    layer.weight.weight_loader(layer.weight, weight)
+    method.process_weights_after_loading(layer)
+    x = torch.randn((768, 512), device="cuda", dtype=torch.bfloat16, generator=gen)
+    assert method.try_apply_clamped_swiglu(layer, x[:767], 10.0) is None
+    x[0].zero_()
+    x[1].mul_(32)
+    ref = method.apply(layer, ops.silu_and_mul_with_clamp(x, limit=10.0))
+    fused = method.try_apply_clamped_swiglu(layer, x, 10.0)
+    assert fused is not None and torch.equal(ref, fused)
+    layer._ilu_fp8_online_fallback_reason = "unsupported shard"
+    assert method.try_apply_clamped_swiglu(layer, x, 10.0) is None

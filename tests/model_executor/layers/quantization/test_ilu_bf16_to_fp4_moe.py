@@ -159,6 +159,9 @@ def test_compute_config_forwards_swigluoai_clamp():
     assert cfg.limit == 7.0
     assert cfg.alpha == 1.702
     assert cfg.beta == 1.0
+    assert not cfg.quantize_before_expand
+    layer.ilu_quantize_before_expand = True
+    assert method._compute_config(layer).quantize_before_expand
 
 
 def test_apply_delegates_to_bound_run_standard():

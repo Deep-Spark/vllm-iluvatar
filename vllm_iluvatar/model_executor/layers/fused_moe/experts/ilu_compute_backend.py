@@ -78,6 +78,7 @@ class MoEComputeConfig:
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
     ep_size: int | None = None
+    quantize_before_expand: bool = False
 
     @property
     def w13_k(self):

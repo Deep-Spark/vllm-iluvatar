@@ -7,6 +7,7 @@ checkpoints reach this class through that wrapper with the tower stubbed out.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 from contextlib import ExitStack, nullcontext
@@ -184,6 +185,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+            self.shared_experts.fuse_prefill_activation = (
+                tp_size == 1
+                and vllm_config.lora_config is None
+                and vllm_config.kv_transfer_config is not None
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+            )
 
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
             IluW4A8NNMoEMethod,
@@ -253,6 +260,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         routed_experts = getattr(self.experts, "routed_experts", None)
         if routed_experts is not None:
             routed_experts._ilu_v41_skip_sort_supported = True
+            routed_experts.ilu_quantize_before_expand = (
+                os.getenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE") == "1"
+            )
             moe_cfg = self.experts.moe_config
             if (
                 self._uses_forward_dp_ep()
@@ -1473,6 +1483,20 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
     # ``inputs_embeds``: both the MoE image routing and the engram hashing read
     # raw ids. ``IluDeepseekV41ModelState`` forwards them past the first PP rank.
     requires_raw_input_tokens = True
+
+    @staticmethod
+    def get_packed_pp_exchange(vllm_config: VllmConfig):
+        """Offer packed transport only for non-speculative asynchronous PP."""
+        if (
+            not is_ivcore30()
+            or ilu_envs.VLLM_ILU_PP_SYNC_SENDRECV
+            or not ilu_envs.VLLM_ILU_PP_PACKED_EXCHANGE
+            or vllm_config.speculative_config is not None
+        ):
+            return None
+        from ._packed_pp import PackedPPExchange
+
+        return PackedPPExchange
 
     def forward(
         self,

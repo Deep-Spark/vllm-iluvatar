@@ -105,6 +105,24 @@ def test_grouped_swa_updates_live_buffers(n, q, w):
 @pytest.mark.skipif(
     not is_ivcore30(), reason="native FP8 KV insertion requires ivcore30"
 )
+def test_grouped_context_kv_avoids_double_rounding():
+    # The first pair yields +/-1.064453125. BF16 would round to the E4M3
+    # midpoint +/-1.0625 and then to +/-1.0 instead of +/-1.125.
+    kv = torch.zeros((1, 512), dtype=torch.bfloat16, device="cuda")
+    kv[0, 448:452] = torch.tensor([1, -1, -1, -1], device="cuda")
+    trig = torch.zeros((1, 64), device="cuda", dtype=torch.float32)
+    trig[:, :32] = 0.998046875
+    trig[:, 32:] = 0.06640625
+    cache = torch.zeros((1, 8, 512), device="cuda").to(torch.float8_e4m3fn)
+    slots = torch.zeros(1, device="cuda", dtype=torch.int32)
+    pos = torch.zeros(1, device="cuda", dtype=torch.int64)
+    store_context([(kv, cache, slots, trig, 1.0)], pos)
+    assert cache[0, 0, 448:452].float().tolist() == [1.125, -0.9375, -0.9375, -1.125]
+
+
+@pytest.mark.skipif(
+    not is_ivcore30(), reason="native FP8 KV insertion requires ivcore30"
+)
 @pytest.mark.parametrize("n,count", [(7, 1), (120, 3), (121, 3)])
 def test_grouped_context_kv_bytes(n, count):
     dev = "cuda"

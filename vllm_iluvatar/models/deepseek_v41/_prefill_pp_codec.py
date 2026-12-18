@@ -10,6 +10,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
 from vllm_iluvatar.distributed.parallel_state import uses_sync_pp_transport
 
 _BLOCK_SIZE = 512
+MIN_QUANT_ROWS = 129
 _DIRECT_KEYS = frozenset(("hidden_states", "prefill_pp_scale"))
 
 
@@ -39,10 +40,10 @@ def receive_plan(metadata, all_gather_size: int):
         return (), None
     if all_gather_size != 1:
         raise RuntimeError("DeepSeek V4.1 compressed prefill PP requires TP1")
-    return _DIRECT_KEYS, _decode_hidden_states
+    return _DIRECT_KEYS, decode_payload
 
 
-def _decode_hidden_states(tensors: dict) -> None:
+def decode_payload(tensors: dict) -> None:
     tensors["hidden_states"] = decode(
         tensors["hidden_states"], tensors.pop("prefill_pp_scale")
     )
@@ -66,39 +67,55 @@ def is_pure_prefill(attn_metadata: object, num_tokens: int) -> bool:
     )
 
 
+def sender_enabled(senders: str, rank: int) -> bool:
+    return senders == "all" or str(rank) in (r.strip() for r in senders.split(","))
+
+
+def scale_width(shape: tuple[int, ...]) -> int:
+    """Number of INT8 scales per token, or zero for an unsupported row."""
+    width, remainder = divmod(prod(shape), _BLOCK_SIZE)
+    return 0 if remainder else width
+
+
+def codec_available() -> bool:
+    ops = torch.ops._ixformer_C
+    return hasattr(ops, "v41_pp_quant_int8") and hasattr(ops, "v41_pp_dequant_int8")
+
+
 def maybe_encode_hidden_states(tensors: dict, senders: str, pp_group) -> None:
     """Replace the PP payload only when the native per-token codec can encode it."""
     x = tensors["hidden_states"]
-    if senders != "all" and str(pp_group.rank_in_group) not in (
-        rank.strip() for rank in senders.split(",")
-    ):
+    if not sender_enabled(senders, pp_group.rank_in_group):
         return
     if (
         not _supports_codec(pp_group)
         or getattr(pp_group.isend_tensor_dict, "_ilu_fixed_schema", False)
         or not x.is_cuda
         or x.ndim < 2
-        or x.shape[0] <= 128
+        or x.shape[0] < MIN_QUANT_ROWS
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
     ):
         return
-    row = prod(x.shape[1:])
+    width = scale_width(x.shape[1:])
     if (
-        row == 0
-        or row % _BLOCK_SIZE
+        not width
         or x.numel() // _BLOCK_SIZE > 2**31 - 1
         or x.data_ptr() % 16
         or not is_pure_prefill(get_forward_context().attn_metadata, x.shape[0])
-        or not hasattr(torch.ops._ixformer_C, "v41_pp_quant_int8")
-        or not hasattr(torch.ops._ixformer_C, "v41_pp_dequant_int8")
+        or not codec_available()
     ):
         return
+    encode_payload(tensors)
+
+
+def encode_payload(tensors: dict) -> None:
+    """Encode a validated TP1 payload with one scale per block."""
+    x = tensors["hidden_states"]
+    width = scale_width(x.shape[1:])
     # Token stays the leading dimension for IntermediateTensors slicing.
     out = torch.empty_like(x, dtype=torch.int8)
-    scales = torch.empty(
-        (x.shape[0], row // _BLOCK_SIZE), device=x.device, dtype=torch.float32
-    )
+    scales = torch.empty((x.shape[0], width), device=x.device, dtype=torch.float32)
     torch.ops._ixformer_C.v41_pp_quant_int8(x, out, scales)
     tensors["hidden_states"] = out
     tensors["prefill_pp_scale"] = scales

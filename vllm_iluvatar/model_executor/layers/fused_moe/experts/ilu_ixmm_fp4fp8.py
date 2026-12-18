@@ -6,6 +6,7 @@ import inspect
 import ixformer.inference.functions as ops
 import torch
 from vllm.logger import init_logger
+from vllm.utils.func_utils import supports_kw
 
 from .ilu_compute_backend import (
     ROUTED_PACKED_TAG,
@@ -50,6 +51,27 @@ _V41_DECODE = {"max_rows": 768, "hidden": 5120, "top_k": 6}
 # GLM-5.4 FP4xFP8 decode under EP=16 (up to 128 global reqs * 6 = 768 tokens * 8 = 6144 rows):
 # mode=1 (1-kernel F4F8GraphTile small_m) loops BMO for any m and cuts ~25-33 us/layer vs mode=0.
 _GLM54_DECODE = {"max_rows": 8192, "hidden": 6144, "top_k": 8}
+
+
+def expand_routed_fp8(
+    expand,
+    hidden_states: torch.Tensor,
+    dst_to_src: torch.Tensor,
+    top_k: int,
+    src_to_dst: torch.Tensor,
+    *,
+    quantize_before_expand: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Leave scatter eligibility to IxFormer once the map is worth passing."""
+    # On TG300 the optional map adds ~3 us of eager argument checks at 16/128
+    # rows. By 256 rows that cost is hidden by the GPU work.
+    if (
+        quantize_before_expand
+        and hidden_states.shape[0] >= 256
+        and supports_kw(expand, "src_to_dst")
+    ):
+        return expand(hidden_states, dst_to_src, top_k, src_to_dst=src_to_dst)
+    return expand(hidden_states, dst_to_src, top_k)
 
 
 @register_moe_backend
@@ -203,8 +225,13 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 group_layout=layout,
             )
             if quantized_input is None:
-                q, scale = ops.moe_expand_input_dynamic_scaled_fp8(
-                    x, order, topk_ids.shape[-1]
+                q, scale = expand_routed_fp8(
+                    ops.moe_expand_input_dynamic_scaled_fp8,
+                    x,
+                    order,
+                    topk_ids.shape[-1],
+                    inverse,
+                    quantize_before_expand=self.config.quantize_before_expand,
                 )
             elif type(quantized_input[1]) is int or (
                 quantized_input[0].is_contiguous()

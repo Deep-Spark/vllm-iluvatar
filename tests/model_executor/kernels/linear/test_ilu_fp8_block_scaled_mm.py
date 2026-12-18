@@ -29,7 +29,7 @@ import types
 
 import pytest
 import torch
-from conftest import requires_cuda
+from conftest import requires_corex30, requires_cuda
 from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
     Fp8BlockScaledMMLinearKernel,
 )
@@ -592,3 +592,76 @@ def test_is_supported_true_on_device(cuda_device, monkeypatch):
     ok, reason = IluFp8BlockScaledMMKernel.is_supported()
     assert ok is True
     assert reason is None
+
+
+@requires_corex30
+@pytest.mark.parametrize("rows,fused_calls", [(127, 0), (128, 1), (129, 1)])
+def test_shared_prefill_clamped_swiglu_down_projection(monkeypatch, rows, fused_calls):
+    import ixformer.inference.functions as ixfops
+
+    from vllm_iluvatar.models.deepseek_v4.model import IluDeepseekV4Fp8MLP
+
+    rng = torch.Generator(device="cuda").manual_seed(42)
+    channels = 256
+    x = torch.randn(
+        (rows, channels * 2), dtype=torch.bfloat16, device="cuda", generator=rng
+    )
+    x[0].zero_()
+    x[1].mul_(32)
+    w = torch.randn((channels, channels), device="cuda", generator=rng).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.rand(channels, device="cuda", generator=rng)
+    layer = _make_layer(w, scales)
+    kernel = _make_kernel(128, 128, torch.bfloat16)
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.deepseek_v41_linear import (
+        IluDeepseekV41FP8LinearMethod,
+    )
+
+    method = object.__new__(IluDeepseekV41FP8LinearMethod)
+    method.fp8_linear = kernel
+    method._bf16 = method.int8_scheme = None
+    layer.quant_method = method
+    layer.tp_size, layer.reduce_results, layer.bias = 1, False, None
+    layer.forward = lambda a: (kernel.apply_block_scaled_mm(a, w, None, scales), None)
+
+    class Activation:
+        fuse_quant = False
+        alpha, beta, swiglu_limit = 1, 0, 10.0
+
+        def __call__(self, x):
+            return ixfops.silu_and_mul_with_clamp(x, limit=self.swiglu_limit)
+
+    mlp = types.SimpleNamespace(
+        gate_up_proj=lambda x: (x, None),
+        act_fn=Activation(),
+        down_proj=layer,
+        fuse_prefill_activation=False,
+    )
+    reference = IluDeepseekV4Fp8MLP.forward(mlp, x)
+    original = getattr(ixfops, "clamped_swiglu_bf16_fp8", None)
+    if original is None:
+        mlp.fuse_prefill_activation = True
+        assert torch.equal(IluDeepseekV4Fp8MLP.forward(mlp, x), reference)
+        return
+    calls = []
+
+    def recorded(*args, **kwargs):
+        calls.append(kwargs["backend"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ixfops, "clamped_swiglu_bf16_fp8", recorded)
+    mlp.fuse_prefill_activation = True
+    actual = IluDeepseekV4Fp8MLP.forward(mlp, x)
+    assert calls == ["ixformer_perf"] * fused_calls
+    assert torch.equal(actual, reference)
+
+    for field in ("_bf16", "int8_scheme"):
+        setattr(method, field, object())
+        assert method.try_apply_clamped_swiglu(layer, x, 10.0) is None
+        setattr(method, field, None)
+    layer.tp_size = 2
+    assert kernel.apply_clamped_swiglu(layer, x, 10.0) is None
+    layer.tp_size = 1
+    monkeypatch.delattr(ixfops, "clamped_swiglu_bf16_fp8")
+    assert torch.equal(IluDeepseekV4Fp8MLP.forward(mlp, x), reference)

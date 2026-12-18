@@ -46,18 +46,26 @@ def test_switches_are_runtime_readers_with_legacy_precedence(name, monkeypatch):
     assert getattr(envs, name) is True
 
 
+@pytest.mark.parametrize(("dp", "tp"), [(4, 2), (8, 1)])
 @pytest.mark.parametrize(("route", "top_k"), [("plain", 3), ("hash", 6), ("vision", 6)])
-def test_dp8_routes_before_gather_and_consumes_mainline_packet(
-    monkeypatch, route, top_k
+def test_decode_routes_before_gather_and_consumes_mainline_packet(
+    monkeypatch, route, top_k, dp, tp
 ):
     from vllm_iluvatar.model_executor.layers.fused_moe import (
         ilu_fp8_packed_dispatch as packed,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        IluMxfp4MoEMethod,
     )
     from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41MoE
 
     owner = IluDeepseekV41MoE.__new__(IluDeepseekV41MoE)
     torch.nn.Module.__init__(owner)
-    layer = SimpleNamespace(forward_modular=Mock())
+    quant = IluMxfp4MoEMethod.__new__(IluMxfp4MoEMethod)
+    quant.ilu_compute_backend = "ixmm_fp4fp8"
+    layer = SimpleNamespace(
+        forward_modular=Mock(), w13_weight=torch.empty(1, dtype=torch.uint8)
+    )
     router = SimpleNamespace(
         _hash_indices_table=True if route == "hash" else None,
         bias_vl=True if route == "vision" else None,
@@ -67,7 +75,7 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
         routed_experts=layer,
         router=router,
         gate=lambda x: (x, None),
-        _quant_method=SimpleNamespace(ilu_compute_backend="ixmm_fp4fp8"),
+        _quant_method=quant,
         moe_config=SimpleNamespace(
             experts_per_token=top_k,
             is_sequence_parallel=False,
@@ -76,9 +84,12 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
     )
     ctx = SimpleNamespace(dp_metadata=SimpleNamespace(all_ranks_decode_only=True))
     group = SimpleNamespace(
-        world_size=8, all_gatherv=Mock(side_effect=lambda x, **kw: x.repeat(8, 1))
+        world_size=dp,
+        device_communicator=Mock(),
+        all_gatherv=Mock(side_effect=lambda x, **kw: x.repeat(dp, 1)),
     )
-    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(packed, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setenv("VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT", "1")
     for name in ("moe_ep_pack_fp8_routed", "moe_ep_unpack_fp8_routed_meta"):
         op = getattr(packed.ops, name)
         monkeypatch.setattr(packed.ops, name, partial(op, backend="torch"))
@@ -90,22 +101,46 @@ def test_dp8_routes_before_gather_and_consumes_mainline_packet(
     router.select_experts.return_value = weights, ids
     # A ragged step must fall back on all ranks before any collective or routing.
     assert (
-        packed.maybe_packed_experts(owner, x, tokens, ctx, group, [1] + [2] * 7) is None
+        packed.maybe_packed_experts(owner, x, tokens, ctx, group, [1] + [2] * (dp - 1))
+        is None
     )
     router.select_experts.assert_not_called()
     group.all_gatherv.assert_not_called()
-    result = packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * 8)
+    if tp == 2:
+        for rows in (0, 257):
+            invalid = x.new_empty((rows, HIDDEN_SIZE))
+            assert (
+                packed.maybe_packed_experts(
+                    owner, invalid, None, ctx, group, [rows] * dp
+                )
+                is None
+            )
+        with monkeypatch.context() as patch:
+            patch.setenv("VLLM_ILU_V41_PACKED_FP8_FUSED_QUANT", "0")
+            assert (
+                packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * dp)
+                is None
+            )
+        with monkeypatch.context() as patch:
+            patch.delattr(packed.ops, "moe_ep_unpack_fp8_routed_meta")
+            assert (
+                packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * dp)
+                is None
+            )
+        router.select_experts.assert_not_called()
+        group.all_gatherv.assert_not_called()
+    result = packed.maybe_packed_experts(owner, x, tokens, ctx, group, [2] * dp)
     assert result is layer.forward_modular.return_value
     assert router.select_experts.call_args.kwargs["input_ids"] is (
         None if route == "plain" else tokens
     )
-    assert group.all_gatherv.call_args.kwargs == {"dim": 0, "sizes": [2] * 8}
+    assert group.all_gatherv.call_args.kwargs == {"dim": 0, "sizes": [2] * dp}
     args = layer.forward_modular.call_args.kwargs
     rows, offset, dtype = args["x"]
     assert offset == HIDDEN_SIZE and dtype == x.dtype
-    assert rows.shape[0] == 16 and rows.dtype == torch.float8_e4m3fn
-    torch.testing.assert_close(args["topk_ids"], ids.repeat(8, 1))
-    torch.testing.assert_close(args["topk_weights"], weights.repeat(8, 1))
+    assert rows.shape[0] == 2 * dp and rows.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(args["topk_ids"], ids.repeat(dp, 1))
+    torch.testing.assert_close(args["topk_weights"], weights.repeat(dp, 1))
 
 
 @pytest.mark.parametrize(("dp", "tp"), [(1, 8), (2, 4), (4, 2), (8, 1), (16, 1)])
@@ -242,3 +277,39 @@ def test_expand_quantized_rows_preserves_routes_and_padding(strided):
     expected_scales = torch.where(mapping >= 0, scales[tokens], 1.0)
     assert torch.equal(output.view(torch.uint8), expected)
     assert torch.equal(output_scales, expected_scales)
+
+
+@requires_corex30
+@pytest.mark.parametrize(("rows", "top_k"), [(6, 6), (20, 3), (24, 6), (96, 6)])
+def test_tp2_native_packet_graph_replay(rows, top_k):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fp8_packed_dispatch as packed,
+    )
+
+    x = torch.randn((rows, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(rows, top_k, device="cuda")
+    ids = torch.randint(128, (rows, top_k), device="cuda", dtype=torch.int32)
+
+    def roundtrip():
+        packet, _, _ = packed.ops.moe_ep_pack_fp8_routed(x, weights, ids)
+        w, i = packed.ops.moe_ep_unpack_fp8_routed_meta(packet, HIDDEN_SIZE, top_k)
+        return packet, w, i
+
+    roundtrip()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        packet, w, i = roundtrip()
+    for _ in range(2):
+        x.normal_()
+        x[0].zero_()
+        ids.random_(0, 128)
+        ids[0].fill_(-1)
+        weights.uniform_()
+        graph.replay()
+        assert torch.equal(i, ids)
+        assert torch.equal(w, weights)
+        scales = packet[:, HIDDEN_SIZE : HIDDEN_SIZE + 4].view(torch.float32)
+        ref = (x.float().abs().amax(1, keepdim=True) / 448).clamp_min(1e-12)
+        torch.testing.assert_close(scales, ref, rtol=2e-6, atol=0)
+        expected = (x.float() / scales).clamp(-448, 448).to(torch.float8_e4m3fn)
+        assert torch.equal(packet[:, :HIDDEN_SIZE], expected.view(torch.int8))

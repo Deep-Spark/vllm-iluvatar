@@ -42,17 +42,9 @@ def _insert(
                 cs = trigs[i] + pos * trig_strides[i]
                 c = tl.load(cs + j - 224, mask=tail, other=1.0)
                 s = tl.load(cs + 32 + j - 224, mask=tail, other=0.0)
-                # Match the native path's BF16 rounding between RoPE and E4M3.
-                xe = (
-                    tl.where(tail, tl.fma(x, c, -y * s), x)
-                    .to(tl.bfloat16)
-                    .to(tl.float32)
-                )
-                yo = (
-                    tl.where(tail, tl.fma(y, c, x * s), y)
-                    .to(tl.bfloat16)
-                    .to(tl.float32)
-                )
+                # Match ixformer: keep RoPE in FP32 until the E4M3 store.
+                xe = tl.where(tail, tl.fma(x, c, -y * s), x)
+                yo = tl.where(tail, tl.fma(y, c, x * s), y)
                 offset = (slot // pages[i]) * block_strides[i] + (slot % pages[i]) * 512
                 dst = caches[i] + offset + 2 * j
                 tl.store(

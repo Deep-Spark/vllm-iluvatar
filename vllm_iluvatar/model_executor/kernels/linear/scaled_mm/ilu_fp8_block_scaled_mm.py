@@ -817,6 +817,26 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             bs_safe.copy_(bs_gd)
             layer.bmm_bs = bs_safe
 
+    def apply_clamped_swiglu(
+        self, layer: torch.nn.Module, gate_up: torch.Tensor, limit: float
+    ) -> torch.Tensor | None:
+        """Use the down projection's per-channel weights with a prequantized activation."""
+        import ixformer.inference.functions as ixfops
+
+        from vllm_iluvatar.model_executor.layers.quantization.common.fp8_input import (
+            try_quantize_clamped_swiglu,
+        )
+
+        params = self._get_layer_params(layer)
+        if params.block_scale.ndim != 1:
+            return None
+        act = try_quantize_clamped_swiglu(layer, gate_up, limit)
+        if act is None:
+            return None
+        return ixfops.fp8_per_channel_mm(
+            act.values, params.weight, act.scales.view(-1), params.block_scale
+        ).to(self.config.out_dtype)
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,

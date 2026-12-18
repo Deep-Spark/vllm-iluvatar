@@ -90,7 +90,13 @@ def _shared_layer_eligible(layer: Any) -> bool:
 
 @torch.no_grad()
 def prepare_shared_panels(model: torch.nn.Module) -> int:
-    """Pack shared-expert panel weights and scratch OUTSIDE CUDA Graph capture."""
+    """Pack or in-place refresh shared-expert panels OUTSIDE CUDA Graph capture.
+
+    When ``_iv11_panel_buffers`` already exists with matching shape/dtype/device
+    (e.g. after ``finish_weight_update`` / ``reload_weights``), the packed
+    weight tensors are updated in place via ``.copy_()`` so already-captured
+    FULL CUDA graphs keep reading valid device addresses with the new weights.
+    """
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "prepare_shared_panels must be called outside CUDA Graph capture"
@@ -99,18 +105,39 @@ def prepare_shared_panels(model: torch.nn.Module) -> int:
     count = 0
     for mod in model.modules():
         shared = getattr(mod, "shared_experts", None)
-        if shared is None or not _shared_layer_eligible(shared):
+        if shared is None:
+            continue
+        if not _shared_layer_eligible(shared):
+            if hasattr(shared, "_iv11_panel_buffers"):
+                delattr(shared, "_iv11_panel_buffers")
             continue
         g, d = shared.gate_up_proj, shared.down_proj
         dev = g.weight.device
-        shared._iv11_panel_buffers = (
-            iv11.shared_expert.pack_shared_panel(g.weight.data),
-            iv11.shared_expert.pack_shared_panel(d.weight.data),
-            torch.empty((2, 12, 2304), device=dev, dtype=torch.int32),
-            torch.empty((12, 1152), device=dev, dtype=torch.int8),
-            torch.empty((12,), device=dev, dtype=torch.float32),
-            torch.empty((12, 5120), device=dev, dtype=torch.bfloat16),
-        )
+        new_wg = iv11.shared_expert.pack_shared_panel(g.weight.data)
+        new_wd = iv11.shared_expert.pack_shared_panel(d.weight.data)
+        existing = getattr(shared, "_iv11_panel_buffers", None)
+        if (
+            existing is not None
+            and len(existing) == 6
+            and existing[0].shape == new_wg.shape
+            and existing[0].dtype == new_wg.dtype
+            and existing[0].device == new_wg.device
+            and existing[1].shape == new_wd.shape
+            and existing[1].dtype == new_wd.dtype
+            and existing[1].device == new_wd.device
+            and all(buf.device == dev for buf in existing[2:])
+        ):
+            existing[0].copy_(new_wg)
+            existing[1].copy_(new_wd)
+        else:
+            shared._iv11_panel_buffers = (
+                new_wg,
+                new_wd,
+                torch.empty((2, 12, 2304), device=dev, dtype=torch.int32),
+                torch.empty((12, 1152), device=dev, dtype=torch.int8),
+                torch.empty((12,), device=dev, dtype=torch.float32),
+                torch.empty((12, 5120), device=dev, dtype=torch.bfloat16),
+            )
         count += 1
     return count
 

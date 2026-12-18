@@ -101,6 +101,14 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         sampler._iv11_bs2_smem_topp_wrapped = True
 
     def on_model_loaded(self, runner) -> None:
+        from vllm_iluvatar.models.deepseek_v41.model_state import (
+            prepare_dspark_ixmm_ll_decode,
+        )
+
+        # Prepare DSpark IXMM LL decode before BS2 initialization (which packs
+        # draft shared panels / context-KV) and even when BS2 is disabled.
+        prepare_dspark_ixmm_ll_decode(runner)
+
         from .bs2 import bs2_enabled
 
         if not bs2_enabled():

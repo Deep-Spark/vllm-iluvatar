@@ -362,15 +362,6 @@ class IluWorker(Worker):
             prepare_model_decode(
                 self.model_runner.get_model(), get_ep_group(), get_tp_group()
             )
-            if (
-                envs.VLLM_ILU_V41_IXMM_LL_DECODE
-                and envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK
-                and getattr(self.model_runner, "speculator", None) is not None
-                and getattr(self.model_runner.speculator, "model", None) is not None
-            ):
-                prepare_model_decode(
-                    self.model_runner.speculator.model, get_ep_group(), get_tp_group()
-                )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

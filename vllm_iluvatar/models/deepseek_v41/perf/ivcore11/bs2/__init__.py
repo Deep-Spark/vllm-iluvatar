@@ -7,7 +7,6 @@ Activated strictly when ``VLLM_ILU_DSV41_PERF=1`` AND
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from vllm.logger import init_logger
@@ -232,7 +231,17 @@ def validate_bs2_config(vllm_config: Any, *, is_draft: bool = False) -> None:
 
 
 def register_bs2_compile_factors() -> None:
-    """Register BS2 compile-affecting env readers with vLLM's compile_factors."""
+    """Register BS2 compile-affecting env readers with vLLM's compile_factors.
+
+    Under FULL CUDA Graph capture (``CompilationMode.NONE``), graphs are
+    re-captured on every startup. Under ``torch.compile`` (``VLLM_COMPILE``)
+    with a persistent compile cache, ``router._resolve_prune_params()`` reads
+    the 12 router pruning knobs during tracing and chooses between the lossless
+    and pruned custom ops with constant parameters. Registering all BS2
+    sub-switches and all 12 router pruning readers here (only when BS2 is
+    enabled) ensures default ``BS2=0`` ``compile_factors()`` stay untouched
+    while switching any pruning knob produces a distinct compile-cache key.
+    """
     from vllm import envs as community_envs
 
     community_envs.environment_variables[BS2_ENABLED_ENV] = bs2_enabled
@@ -240,6 +249,17 @@ def register_bs2_compile_factors() -> None:
         (BS2_DIRECT_WOB_POST_ENV, bs2_direct_wob_post_enabled),
         (BS2_SMEM_TOPP_ENV, bs2_smem_topp_enabled),
         (BS2_REPLICA_PLAN_ENV, bs2_replica_plan_path),
+        (BS2_ROUTER_CORE_MIN_K_ENV, bs2_router_core_min_k),
+        (BS2_ROUTER_CORE_THRESH_ENV, bs2_router_core_thresh),
+        (BS2_ROUTER_CORE_LO_ENV, bs2_router_core_lo),
+        (BS2_ROUTER_CORE_HI_ENV, bs2_router_core_hi),
+        (BS2_ROUTER_DEEP_MIN_K_ENV, bs2_router_deep_min_k),
+        (BS2_ROUTER_DEEP_THRESH_ENV, bs2_router_deep_thresh),
+        (BS2_ROUTER_DEEP_LO_ENV, bs2_router_deep_lo),
+        (BS2_ROUTER_DEEP_HI_ENV, bs2_router_deep_hi),
+        (BS2_ROUTER_MID_MIN_K_ENV, bs2_router_mid_min_k),
+        (BS2_ROUTER_MID_THRESH_ENV, bs2_router_mid_thresh),
+        (BS2_ROUTER_MID_LO_ENV, bs2_router_mid_lo),
+        (BS2_ROUTER_MID_HI_ENV, bs2_router_mid_hi),
     ):
-        if os.environ.get(env_name) is not None:
-            community_envs.environment_variables[env_name] = reader
+        community_envs.environment_variables[env_name] = reader

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -164,6 +165,7 @@ def test_bs2_defers_501_decode_bindings_and_keeps_gpu_worker_decoupled(monkeypat
     assert "perf.ivcore11" not in gpu_worker_src
     assert "perf_ivcore11" not in gpu_worker_src
     assert "VLLM_ILU_DSV41_IVCORE11_BS2" not in gpu_worker_src
+    assert "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK" not in gpu_worker_src
 
 
 def test_validate_bs2_config_fail_fast_checks(monkeypatch):
@@ -1163,3 +1165,392 @@ def test_mhc_final_collapse_norm_none_weight_and_v4_rebind_on_gpu(
         assert p13.data_ptr() == w28.data_ptr()
     finally:
         invalidate_v4_weight(p13)
+
+
+def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
+    from vllm import distributed as vllm_dist
+
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_ixmm_ll_decode as ll_mod,
+    )
+    from vllm_iluvatar.models.deepseek_v41 import model_state as base_ms
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model_state as iv11_ms,
+    )
+
+    class IluDSparkV41DraftModel:
+        pass
+
+    class OtherDraftModel:
+        pass
+
+    events: list[tuple[str, Any]] = []
+    monkeypatch.setattr(vllm_dist, "get_ep_group", lambda: "EP")
+    monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: "TP")
+    monkeypatch.setattr(
+        ll_mod,
+        "prepare_model_decode",
+        lambda model, ep, tp: events.append(("prepare_model_decode", model, ep, tp)),
+    )
+    monkeypatch.setattr(
+        bs2_rt,
+        "initialize_bs2_runtime",
+        lambda runner: events.append(("initialize_bs2_runtime", runner)),
+    )
+
+    def make_runner(
+        *,
+        ep: bool = True,
+        dp: int = 8,
+        draft_model: Any = None,
+        spec_method: str = "dspark",
+    ):
+        return SimpleNamespace(
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(
+                    enable_expert_parallel=ep,
+                    data_parallel_size=dp,
+                ),
+                speculative_config=SimpleNamespace(
+                    method=spec_method,
+                    use_dspark=lambda: spec_method == "dspark",
+                ),
+            ),
+            speculator=SimpleNamespace(model=draft_model)
+            if draft_model is not None
+            else None,
+        )
+
+    draft = IluDSparkV41DraftModel()
+    iv11_state = object.__new__(iv11_ms.IluDeepseekV41ModelState)
+    base_state = object.__new__(base_ms.IluDeepseekV41ModelState)
+
+    # 1. BS2=1 + DSPARK=1: DSpark IXMM LL decode MUST run strictly BEFORE BS2 init.
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1")
+    events.clear()
+    runner = make_runner(draft_model=draft)
+    iv11_state.on_model_loaded(runner)
+    assert events == [
+        ("prepare_model_decode", draft, "EP", "TP"),
+        ("initialize_bs2_runtime", runner),
+    ]
+
+    # 2. Standalone DSPARK=1 with BS2=0: MUST NOT be skipped by BS2 early return.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    events.clear()
+    iv11_state.on_model_loaded(runner)
+    assert events == [("prepare_model_decode", draft, "EP", "TP")]
+
+    # 3. Base model_state (PERF=0 / ivcore30 CQModelState parent) with DSPARK=1.
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "0")
+    events.clear()
+    base_state.on_model_loaded(runner)
+    assert events == [("prepare_model_decode", draft, "EP", "TP")]
+
+    # 4. Negative controls: EP off, DP<=1, IXMM off, DSPARK off, non-DSpark draft/spec.
+    for kw, env_override in (
+        ({"ep": False, "draft_model": draft}, {}),
+        ({"dp": 1, "draft_model": draft}, {}),
+        ({"draft_model": draft}, {"VLLM_ILU_V41_IXMM_LL_DECODE": "0"}),
+        ({"draft_model": draft}, {"VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK": "0"}),
+        ({"draft_model": OtherDraftModel()}, {}),
+        ({"draft_model": draft, "spec_method": "mtp"}, {}),
+    ):
+        monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+        monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1")
+        for k, v in env_override.items():
+            monkeypatch.setenv(k, v)
+        events.clear()
+        iv11_state.on_model_loaded(make_runner(**kw))
+        assert events == [], f"unexpected events for {kw} / {env_override}: {events}"
+
+
+def test_bs2_router_pruning_compile_factors_isolate_cache_keys(monkeypatch, tmp_path):
+    import hashlib
+    import json
+
+    from vllm import envs as community_envs
+
+    def factors_digest() -> tuple[dict[str, Any], str]:
+        factors = community_envs.compile_factors()
+        digest = hashlib.sha256(
+            json.dumps(factors, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        return factors, digest
+
+    saved_env_vars = dict(community_envs.environment_variables)
+    monkeypatch.setattr(community_envs, "environment_variables", dict(saved_env_vars))
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+
+    # 1. With BS2 disabled, register_compile_factor leaves BS2 & router keys absent.
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    iv11_config.register_compile_factor(None)
+    off_factors, _ = factors_digest()
+    assert bs2.BS2_ENABLED_ENV not in off_factors
+    assert bs2.BS2_ROUTER_CORE_MIN_K_ENV not in off_factors
+
+    # 2. With BS2 enabled, all 12 router pruning env vars participate in compile_factors().
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    bs2.register_bs2_compile_factors()
+    default_factors, default_digest = factors_digest()
+    expected_router_keys = (
+        bs2.BS2_ROUTER_CORE_MIN_K_ENV,
+        bs2.BS2_ROUTER_CORE_THRESH_ENV,
+        bs2.BS2_ROUTER_CORE_LO_ENV,
+        bs2.BS2_ROUTER_CORE_HI_ENV,
+        bs2.BS2_ROUTER_DEEP_MIN_K_ENV,
+        bs2.BS2_ROUTER_DEEP_THRESH_ENV,
+        bs2.BS2_ROUTER_DEEP_LO_ENV,
+        bs2.BS2_ROUTER_DEEP_HI_ENV,
+        bs2.BS2_ROUTER_MID_MIN_K_ENV,
+        bs2.BS2_ROUTER_MID_THRESH_ENV,
+        bs2.BS2_ROUTER_MID_LO_ENV,
+        bs2.BS2_ROUTER_MID_HI_ENV,
+    )
+    for key in expected_router_keys:
+        assert key in default_factors
+
+    # Explicit lossless defaults share the same cache key as unset defaults.
+    monkeypatch.setenv(bs2.BS2_ROUTER_CORE_MIN_K_ENV, "6")
+    monkeypatch.setenv(bs2.BS2_ROUTER_CORE_THRESH_ENV, "0.0")
+    _, explicit_default_digest = factors_digest()
+    assert explicit_default_digest == default_digest
+
+    # Switching pruning configs while sharing the same VLLM_CACHE_ROOT yields
+    # distinct compile-cache keys (preventing stale cache hits).
+    digests = {"default": default_digest}
+    for label, overrides in (
+        (
+            "core_prune",
+            {
+                bs2.BS2_ROUTER_CORE_MIN_K_ENV: "4",
+                bs2.BS2_ROUTER_CORE_THRESH_ENV: "0.05",
+            },
+        ),
+        (
+            "core_range",
+            {
+                bs2.BS2_ROUTER_CORE_MIN_K_ENV: "4",
+                bs2.BS2_ROUTER_CORE_THRESH_ENV: "0.05",
+                bs2.BS2_ROUTER_CORE_LO_ENV: "6",
+                bs2.BS2_ROUTER_CORE_HI_ENV: "24",
+            },
+        ),
+        (
+            "deep_prune",
+            {
+                bs2.BS2_ROUTER_DEEP_MIN_K_ENV: "3",
+                bs2.BS2_ROUTER_DEEP_THRESH_ENV: "0.02",
+            },
+        ),
+        (
+            "mid_prune",
+            {
+                bs2.BS2_ROUTER_MID_MIN_K_ENV: "4",
+                bs2.BS2_ROUTER_MID_THRESH_ENV: "0.03",
+            },
+        ),
+    ):
+        for k in expected_router_keys:
+            monkeypatch.delenv(k, raising=False)
+        for k, v in overrides.items():
+            monkeypatch.setenv(k, v)
+        _, d = factors_digest()
+        digests[label] = d
+    assert len(set(digests.values())) == len(digests)
+
+
+@requires_corex11
+def test_weight_reload_preserves_cudagraph_buffers_for_shared_panel_and_dspark_on_gpu(
+    monkeypatch, require_dsv41_kernels_ivcore11
+):
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (  # noqa: E501
+        IluCompressedTensorsW8A8Int8,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        dspark as iv11_dspark,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model as iv11_model,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import (
+        shared_expert as bs2_shared,
+    )
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    dev = torch.device("cuda:0")
+
+    def make_w8a8_linear(
+        weight: torch.Tensor, scale: torch.Tensor, *, fmt: str, **extra
+    ) -> torch.nn.Module:
+        mod = torch.nn.Module()
+        mod.weight = torch.nn.Parameter(weight, requires_grad=False)
+        mod.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+        mod.bias = None
+        scheme = object.__new__(IluCompressedTensorsW8A8Int8)
+        scheme.is_static_input_scheme = False
+        scheme.input_symmetric = True
+        scheme.format = fmt
+        scheme._get_layer_params = lambda layer: (
+            layer.weight,
+            layer.weight_scale,
+            None,
+            None,
+            None,
+        )
+        mod.scheme = scheme
+        for k, v in extra.items():
+            setattr(mod, k, v)
+        return mod
+
+    def make_shared_container(seed: int) -> tuple[torch.nn.Module, torch.nn.Module]:
+        gen = torch.Generator(device=dev).manual_seed(seed)
+        g_w = torch.randint(
+            -40, 41, (5120, 2304), dtype=torch.int8, device=dev, generator=gen
+        )
+        g_s = torch.rand((2304,), dtype=torch.float32, device=dev, generator=gen) * 0.02
+        d_w = torch.randint(
+            -40, 41, (1152, 5120), dtype=torch.int8, device=dev, generator=gen
+        )
+        d_s = torch.rand((5120,), dtype=torch.float32, device=dev, generator=gen) * 0.02
+        shared = torch.nn.Module()
+        shared.gate_up_proj = make_w8a8_linear(g_w, g_s, fmt="NN")
+        shared.down_proj = make_w8a8_linear(
+            d_w, d_s, fmt="NN", reduce_results=False, input_is_parallel=True
+        )
+        shared.act_fn = SimpleNamespace(fuse_quant=True, swiglu_limit=10.0)
+        wrapper = torch.nn.Module()
+        wrapper.shared_experts = shared
+        return wrapper, shared
+
+    # 1. Target shared-expert panel: capture CUDA Graph -> hot weight reload -> replay SAME graph.
+    target_mod, shared = make_shared_container(seed=101)
+    assert bs2_shared.prepare_shared_panels(target_mod) == 1
+    orig_ptrs = tuple(t.data_ptr() for t in shared._iv11_panel_buffers)
+
+    gen_x = torch.Generator(device=dev).manual_seed(7)
+    x_static = torch.randn(
+        (12, 5120), dtype=torch.bfloat16, device=dev, generator=gen_x
+    )
+    eager_before = bs2_shared.forward_shared_panel(shared, x_static)
+    assert eager_before is not None
+    eager_before = eager_before.clone()
+
+    # Warm up and capture FULL CUDA Graph over forward_shared_panel.
+    torch.cuda.synchronize(dev)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        graph_out = bs2_shared.forward_shared_panel(shared, x_static)
+    assert graph_out is not None
+    g.replay()
+    torch.cuda.synchronize(dev)
+    torch.testing.assert_close(graph_out, eager_before, rtol=0, atol=0)
+
+    # Simulate hot weight update (in-place parameter copy) + _ilu_on_weight_reload().
+    gen_new = torch.Generator(device=dev).manual_seed(202)
+    shared.gate_up_proj.weight.data.copy_(
+        torch.randint(
+            -40, 41, (5120, 2304), dtype=torch.int8, device=dev, generator=gen_new
+        )
+    )
+    shared.down_proj.weight.data.copy_(
+        torch.randint(
+            -40, 41, (1152, 5120), dtype=torch.int8, device=dev, generator=gen_new
+        )
+    )
+    shared.gate_up_proj.weight_scale.data.copy_(
+        torch.rand((2304,), dtype=torch.float32, device=dev, generator=gen_new) * 0.03
+    )
+    shared.down_proj.weight_scale.data.copy_(
+        torch.rand((5120,), dtype=torch.float32, device=dev, generator=gen_new) * 0.03
+    )
+    iv11_model.IluDeepseekV41ForCausalLM._ilu_on_weight_reload(target_mod)
+
+    # Device addresses of packed weights and scratch buffers must be preserved.
+    assert tuple(t.data_ptr() for t in shared._iv11_panel_buffers) == orig_ptrs
+
+    # Replay the EXACT SAME captured graph (no recapture) and compare to new eager output.
+    g.replay()
+    torch.cuda.synchronize(dev)
+    graph_after = graph_out.clone()
+    eager_after = bs2_shared.forward_shared_panel(shared, x_static)
+    assert eager_after is not None
+    eager_after = eager_after.clone()
+    assert not torch.allclose(graph_after, eager_before, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(graph_after, eager_after, rtol=0, atol=0)
+
+    # 2. DSpark draft reload: shared panel + TN _iv11_w_nn + _iv11_ctx_kv_pack keep addresses
+    #    and update contents in place.
+    draft_shared_wrap, draft_shared = make_shared_container(seed=303)
+    draft_inner = torch.nn.Module()
+    draft_inner.layers = torch.nn.ModuleList()
+    gen_d = torch.Generator(device=dev).manual_seed(404)
+    for _ in range(3):
+        layer = torch.nn.Module()
+        w_tn = torch.randint(
+            -30, 31, (1792, 5120), dtype=torch.int8, device=dev, generator=gen_d
+        )
+        ws = torch.rand((1792,), dtype=torch.float32, device=dev, generator=gen_d)
+        attn = torch.nn.Module()
+        attn.kv_cache_dtype = "auto"
+        attn.hidden_size = 5120
+        attn.q_lora_rank = 1280
+        attn.head_dim = 512
+        attn.fused_wqa_wkv = make_w8a8_linear(w_tn, ws, fmt="TN")
+        attn.kv_norm = torch.nn.Module()
+        attn.kv_norm.weight = torch.nn.Parameter(
+            torch.randn((512,), dtype=torch.bfloat16, device=dev, generator=gen_d),
+            requires_grad=False,
+        )
+        layer.attn = attn
+        draft_inner.layers.append(layer)
+    draft_outer = torch.nn.Module()
+    draft_outer.model = draft_inner
+    draft_outer.moe = draft_shared_wrap
+
+    assert bs2_shared.prepare_shared_panels(draft_outer) == 1
+    assert bs2_idx.prepare_dspark_context_kv_pack(draft_outer) is True
+    draft_panel_ptrs = tuple(t.data_ptr() for t in draft_shared._iv11_panel_buffers)
+    draft_wnn_ptrs = tuple(
+        layer.attn.fused_wqa_wkv._iv11_w_nn.data_ptr() for layer in draft_inner.layers
+    )
+    draft_pack_ptrs = tuple(t.data_ptr() for t in draft_inner._iv11_ctx_kv_pack)
+
+    # Update DSpark weights in place and call DSpark _ilu_on_weight_reload().
+    for idx_l, layer in enumerate(draft_inner.layers):
+        layer.attn.fused_wqa_wkv.weight.data.fill_(idx_l + 7)
+        layer.attn.fused_wqa_wkv.weight_scale.data.fill_(float(idx_l + 2))
+        layer.attn.kv_norm.weight.data.fill_(float(idx_l + 3))
+    draft_shared.gate_up_proj.weight.data.fill_(5)
+    draft_shared.down_proj.weight.data.fill_(3)
+    iv11_dspark.IluDSparkV41DraftModel._ilu_on_weight_reload(draft_outer)
+
+    assert (
+        tuple(t.data_ptr() for t in draft_shared._iv11_panel_buffers)
+        == draft_panel_ptrs
+    )
+    assert (
+        tuple(
+            layer.attn.fused_wqa_wkv._iv11_w_nn.data_ptr()
+            for layer in draft_inner.layers
+        )
+        == draft_wnn_ptrs
+    )
+    assert tuple(t.data_ptr() for t in draft_inner._iv11_ctx_kv_pack) == draft_pack_ptrs
+    wkv_joined, ws_joined, norm_joined = draft_inner._iv11_ctx_kv_pack
+    for idx_l, layer in enumerate(draft_inner.layers):
+        assert torch.all(layer.attn.fused_wqa_wkv._iv11_w_nn == (idx_l + 7))
+        assert torch.all(wkv_joined[:, idx_l * 512 : (idx_l + 1) * 512] == (idx_l + 7))
+        assert torch.all(ws_joined[idx_l * 512 : (idx_l + 1) * 512] == float(idx_l + 2))
+        assert torch.all(norm_joined[idx_l] == float(idx_l + 3))

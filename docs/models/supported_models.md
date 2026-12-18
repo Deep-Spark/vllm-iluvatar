@@ -30,4 +30,4 @@
 
 ## BI-V150S (`ivcore11`) DeepSeek-V4.1-Flash BS2 低延迟优化
 
-在 16× BI-V150S（`TP=2, PP=1, DP=8, EP=16`）解码节点上，可通过统一的 `VLLM_ILU_DSV41_PERF=1` 与 `VLLM_ILU_DSV41_IVCORE11_BS2=1`（按需叠加 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=1`）启用 `models/deepseek_v41/perf/ivcore11/bs2` 算子链路。默认配置完全无损；需配套 `ds4.1f-iluvatar` `main`（`>= 479a2ad`，含 `dsv41_kernels.ivcore11`）及支持 V4 / `swiglu_quant` 的 `ixmm`。
+在 16× BI-V150S（`TP=2, PP=1, DP=8, EP=16`）解码节点上，默认关闭 `VLLM_ILU_DSV41_IVCORE11_BS2=0` 时不改变原有执行链路；可通过统一的 `VLLM_ILU_DSV41_PERF=1` 与 `VLLM_ILU_DSV41_IVCORE11_BS2=1`（按需叠加 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=1`）启用 `models/deepseek_v41/perf/ivcore11/bs2` 算子链路。开启 BS2 且保持各子开关默认值时（即不开启可选的 Router 剪枝等近似项）为无损配置；可选的三段 Router 剪枝开关（`VLLM_ILU_DSV41_ROUTER_{CORE,DEEP,MID}_{MIN_K,THRESH,LO,HI}`）默认关闭，开启后会改变参与计算的路由专家集合，属于有损近似加速选项，需按需显式开启并单独评估精度。该链路需配套 `ds4.1f-iluvatar` `main`（`>= 479a2ad`，含 `dsv41_kernels.ivcore11`）及支持 V4 / `swiglu_quant` 的 `ixmm`。

@@ -47,6 +47,60 @@ logger = init_logger(__name__)
 RAW_INPUT_IDS_KWARG = "raw_input_ids"
 
 
+def _is_dspark_v41_draft_model(draft_model: Any, vllm_config: Any) -> bool:
+    """Return True when ``draft_model`` is a DeepSeek-V4.1 DSpark draft model."""
+    if draft_model is None:
+        return False
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is not None:
+        use_dspark = getattr(spec_cfg, "use_dspark", None)
+        is_dspark_spec = (
+            bool(use_dspark())
+            if callable(use_dspark)
+            else getattr(spec_cfg, "method", None) == "dspark"
+        )
+        if not is_dspark_spec:
+            return False
+    cls_names = {cls.__name__ for cls in type(draft_model).__mro__}
+    return bool(
+        cls_names & {"IluDSparkV41DraftModel", "DSparkV41DraftModel", "CQDraftModel"}
+    )
+
+
+def prepare_dspark_ixmm_ll_decode(runner: Any) -> bool:
+    """Initialize IXMM low-latency decode for an eligible DSpark draft model.
+
+    Lives in DeepSeek-V4.1 model state rather than the shared ``IluWorker`` so
+    DSpark-specific draft preparation stays model-scoped, executes before BS2
+    runtime initialization, and also runs when ``VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK``
+    is enabled standalone with BS2 disabled.
+    """
+    import vllm_iluvatar.envs as ilu_envs
+
+    vllm_config = getattr(runner, "vllm_config", None)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if (
+        parallel is None
+        or not parallel.enable_expert_parallel
+        or parallel.data_parallel_size <= 1
+        or not ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE
+        or not ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK
+    ):
+        return False
+    speculator = getattr(runner, "speculator", None)
+    draft_model = getattr(speculator, "model", None)
+    if not _is_dspark_v41_draft_model(draft_model, vllm_config):
+        return False
+    from vllm.distributed import get_ep_group, get_tp_group
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        prepare_model_decode,
+    )
+
+    prepare_model_decode(draft_model, get_ep_group(), get_tp_group())
+    return True
+
+
 class IluDeepseekV41ModelState(DeepseekV41ModelState):
     """V4.1 raw-token forwarding and optional producer-prefix lifecycle."""
 
@@ -104,6 +158,9 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
             models[0].consumer_prefix_state = context
         self.prefix_state = context
         return context
+
+    def on_model_loaded(self, runner) -> None:
+        prepare_dspark_ixmm_ll_decode(runner)
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)

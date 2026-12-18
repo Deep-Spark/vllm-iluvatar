@@ -414,15 +414,19 @@ class IluDSparkV41DraftModel(nn.Module):
         if not bs2_enabled():
             return
         from .bs2.attention_indexer import (
-            invalidate_attention_indexer_caches,
             prepare_dspark_context_kv_pack,
+            refresh_attention_indexer_caches,
         )
-        from .bs2.shared_expert import invalidate_shared_panels, prepare_shared_panels
+        from .bs2.shared_expert import prepare_shared_panels
 
-        invalidate_attention_indexer_caches(self)
-        invalidate_shared_panels(self)
+        # Refresh derived weight buffers in place so captured draft CUDA graphs
+        # continue reading the same device addresses after hot weight updates.
+        refresh_attention_indexer_caches(self)
         prepare_shared_panels(self)
-        prepare_dspark_context_kv_pack(self)
+        if not prepare_dspark_context_kv_pack(self):
+            inner = getattr(self, "model", self)
+            if hasattr(inner, "_iv11_ctx_kv_pack"):
+                delattr(inner, "_iv11_ctx_kv_pack")
 
     def forward(
         self,

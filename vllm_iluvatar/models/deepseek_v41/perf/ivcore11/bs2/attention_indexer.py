@@ -12,12 +12,56 @@ from . import bs2_enabled, load_ivcore11_kernels
 
 
 def invalidate_attention_indexer_caches(model: torch.nn.Module) -> None:
-    """Drop transposed NN weights and joined context-KV packs on weight reload."""
+    """Drop transposed NN weights and joined context-KV packs on shutdown/teardown."""
     for mod in model.modules():
         if hasattr(mod, "_iv11_w_nn"):
             delattr(mod, "_iv11_w_nn")
         if hasattr(mod, "_iv11_ctx_kv_pack"):
             delattr(mod, "_iv11_ctx_kv_pack")
+
+
+@torch.no_grad()
+def refresh_attention_indexer_caches(model: torch.nn.Module) -> int:
+    """Refresh cached ``_iv11_w_nn`` views in place on weight reload.
+
+    Preserves the device address of every existing ``_iv11_w_nn`` buffer so
+    previously captured CUDA graphs keep reading valid memory after hot weight
+    updates without requiring graph recapture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "refresh_attention_indexer_caches must be called outside CUDA Graph capture"
+        )
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (  # noqa: E501
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    refreshed = 0
+    for mod in model.modules():
+        w_nn = getattr(mod, "_iv11_w_nn", None)
+        if not isinstance(w_nn, torch.Tensor):
+            continue
+        scheme = _w8a8_scheme(mod)
+        if (
+            type(scheme) is not IluCompressedTensorsW8A8Int8
+            or getattr(scheme, "format", "") != "TN"
+        ):
+            delattr(mod, "_iv11_w_nn")
+            continue
+        w, _, _, _, _ = scheme._get_layer_params(mod)
+        if (
+            isinstance(w, torch.Tensor)
+            and w.is_cuda
+            and w.dtype == w_nn.dtype
+            and w.device == w_nn.device
+            and w.ndim == 2
+            and tuple(w.shape) == (w_nn.shape[1], w_nn.shape[0])
+        ):
+            w_nn.copy_(w.t())
+            refreshed += 1
+        else:
+            delattr(mod, "_iv11_w_nn")
+    return refreshed
 
 
 def _w8a8_scheme(linear: Any) -> Any:
@@ -397,11 +441,27 @@ def prepare_dspark_context_kv_pack(dspark_model: Any) -> bool:
         wkv_ws.append(w_nn[:, 1280:])
         wkv_ss.append(ws.reshape(-1)[1280:])
         norm_ws.append(nw.reshape(512))
-    inner._iv11_ctx_kv_pack = (
+    new_pack = (
         torch.cat(wkv_ws, dim=1).contiguous(),
         torch.cat(wkv_ss, dim=0).contiguous(),
         torch.stack(norm_ws, dim=0).contiguous(),
     )
+    existing = getattr(inner, "_iv11_ctx_kv_pack", None)
+    if (
+        existing is not None
+        and len(existing) == 3
+        and all(
+            isinstance(old, torch.Tensor)
+            and old.shape == new.shape
+            and old.dtype == new.dtype
+            and old.device == new.device
+            for old, new in zip(existing, new_pack)
+        )
+    ):
+        for old, new in zip(existing, new_pack):
+            old.copy_(new)
+    else:
+        inner._iv11_ctx_kv_pack = new_pack
     return True
 
 

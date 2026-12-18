@@ -374,3 +374,66 @@ def test_mtp_dequant_passes_through_unpaired_halves_and_rejects_bad_shapes():
     ]
     with pytest.raises(RuntimeError, match="dequant shape mismatch"):
         list(_dequant_w8a8_dense_mtp_weights(iter(mismatched), CPU))
+
+
+@pytest.mark.parametrize("draft_record", [True, False])
+def test_default_prefix_mtp_binds_canonical_static_v_scale(monkeypatch, tmp_path, draft_record):
+    import json
+    from contextlib import nullcontext
+
+    from vllm_iluvatar.config.ilu_kv import KvPlan, _CACHE_PLANS
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.step5 import fp8_attention, int8_attention, model, mtp
+    from vllm_iluvatar.models.step5.kv_descriptor import MR_INT8_GQA_STATIC_V
+
+    def init_base(self, **params):
+        nn.Module.__init__(self)
+        self.head_dim = 192
+        self.rope_theta = 10000.0
+        self.qkv_proj = SimpleNamespace(params_dtype=torch.bfloat16)
+        self.attn = SimpleNamespace(
+            impl=SimpleNamespace(num_heads=4, num_kv_heads=1, head_size=192, scale=1.0)
+        )
+
+    monkeypatch.setattr(fp8_attention, "sparse_fp8_enabled", lambda: False)
+    monkeypatch.setattr(model.IluStep3p5Attention, "__init__", init_base)
+    monkeypatch.setattr(model, "Step5MLP", lambda **_kw: nn.Identity())
+    monkeypatch.setattr(model, "get_rope", lambda **_kw: nn.Identity())
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(int8_attention, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mtp, "validate_step5_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mtp, "set_current_vllm_config", lambda _cfg: nullcontext())
+    monkeypatch.setattr(mtp, "ReplicatedLinear", lambda *_a, **_kw: nn.Identity())
+    monkeypatch.setattr(mtp, "Step5VocabParallelEmbedding", lambda *_a: nn.Identity())
+    monkeypatch.setattr(mtp, "Step5LogitsProcessor", lambda *_a: nn.Identity())
+    monkeypatch.setattr(
+        mtp, "Step5MTPOutputHead", lambda *_a: SimpleNamespace(head=nn.Identity())
+    )
+
+    shard = tmp_path / "tp0"
+    shard.mkdir()
+    (shard / "91.json").write_text(json.dumps({"v_scale": [[1.0] * 192]}), encoding="utf-8")
+    if draft_record:
+        (shard / "mtp.92.json").write_text(
+            json.dumps({"v_scale": [[2.0] * 192]}), encoding="utf-8"
+        )
+    plan = KvPlan(
+        model_id="step5", architecture="Step5ForCausalLM",
+        layout_kind="gqa_companion_planes", cache_dtype_tag=MR_INT8_GQA_STATIC_V,
+        supported_archs=("ivcore11",), required_l2_capabilities=("decode_gqa_mr_int8_d192",),
+        block_size=16, scale_mode="static", scale_path=str(tmp_path),
+    )
+    target = config()
+    target.head_dim = 192
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=target),
+        cache_config=SimpleNamespace(cache_dtype="int8", block_size=16),
+        quant_config=None,
+    )
+    _CACHE_PLANS.set(cfg.cache_config, plan)
+    draft = Step5MTP(vllm_config=cfg)
+    attn = draft.model.layers["92"].mtp_block.self_attn.attn
+    assert attn.impl.prefix == "model.layers.92.self_attn.attn"
+    attn.bind_companion_kv_caches({"v_cache": torch.empty(1)})
+    expected = torch.full((1, 192), 2.0 if draft_record else 1.0)
+    torch.testing.assert_close(attn.impl._static_v_scale, expected)

@@ -204,16 +204,19 @@ def test_watermark_rejects_missing_or_changed_anchor(upstream_schedule, replacem
         rule.validate(source)
 
 
-@pytest.mark.parametrize("condition", ["== 0", "<= 0", "< 1"])
-def test_schedule_preserves_upstream_idle_guard(
-    condition, upstream_schedule, schedule_rules
-):
-    guard = f"if num_new_tokens {condition}:"
-    source = textwrap.dedent(upstream_schedule).replace(
-        "if num_new_tokens == 0:", guard
-    )
+def test_schedule_skips_nonpositive_token_budgets(upstream_schedule, schedule_rules):
+    source = textwrap.dedent(upstream_schedule)
+    old = "if num_new_tokens == 0:"
+    fixed = "if num_new_tokens <= 0:"
+    count = source.count(old) + source.count(fixed)
+    assert count > 0 and draft.SCHEDULE_TRANSFORM in schedule_rules
+
     patched = patch._compose(source, schedule_rules)
-    assert patched.count(guard) == source.count(guard) > 0
+    assert old not in patched and patched.count(fixed) == count
+    assert draft.SCHEDULE_TRANSFORM.plan(patched) == ()
+    assert patch._compose(source.replace(old, fixed), schedule_rules) == patched
+    with pytest.raises(RuntimeError, match="nonpositive token budget"):
+        patch._compose(patched.replace(fixed, "if num_new_tokens < 1:"), (draft.SCHEDULE_TRANSFORM,))
 
 
 def test_no_transforms_leave_schedule_untouched(isolated_scheduler):
@@ -343,9 +346,10 @@ def test_schedule_and_prefill_cleanup_share_one_install(
     assert Scheduler._free_request is cleanup
     assert cleanup is free
     rewritten = installed._ilu_schedule_source
-    assert rewritten.count("if num_new_tokens == 0:") == original.count(
-        "if num_new_tokens == 0:"
-    )
+    old = "if num_new_tokens == 0:"
+    fixed = "if num_new_tokens <= 0:"
+    assert old not in rewritten
+    assert rewritten.count(fixed) == original.count(old) + original.count(fixed)
     assert rewritten.count("_ilu_ready_replay_throttle") == 1
     assert rewritten.count("_ilu_waiting_kv_budget(") == 1
     if order == "no_model":

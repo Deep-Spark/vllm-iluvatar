@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -93,9 +92,7 @@ def test_indexer_forward_uses_dense_out_for_multi_head(monkeypatch):
         out.fill_(7)
         return out
 
-    fake_ixfops = MagicMock()
-    fake_ixfops.minimax_m3_index_decode.side_effect = fake_decode
-    monkeypatch.setattr(m3_indexer, "ixfops", fake_ixfops)
+    monkeypatch.setattr(m3_indexer, "decode_with_workspace", fake_decode)
 
     md = m3_indexer.IluMiniMaxM3IndexerMetadata(
         seq_lens=torch.ones(1, dtype=torch.int32),

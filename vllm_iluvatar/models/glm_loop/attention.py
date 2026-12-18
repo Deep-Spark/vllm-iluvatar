@@ -2438,6 +2438,16 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
         ):
             import ixformer.inference.functions as _ixf_sfa
 
+            # Prefer paged block dequant + BF16 sparse_flash_attn as primary prefill
+            # path: per-block FP32-scale dequant amortizes across all s_q query tiles
+            # (1.37x-1.59x faster than inline FP32-scale dequant in sparse_flash_attn_int8_kv
+            # for prefill chunks s_q >= 256). Keep sparse_flash_attn_int8_kv as zero-scratch
+            # fallback when dequant + BF16 sparse_flash_attn is unavailable.
+            if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
+                _ixf_sfa, "glm_dsa_dequant_paged_int8"
+            ):
+                out = self._attend_int8_prefill_sfa(q_in, md, tokens, h_local, step)
+                return _pad_output(out[:, :h_local], total_tokens)
             if (
                 hasattr(_ixf_sfa, "sparse_flash_attn_int8_kv")
                 and q_in.dtype == torch.bfloat16
@@ -2455,11 +2465,6 @@ class GlmLoopSparseMLA(nn.Module, AttentionLayerBase):
                     float(self.scale),
                     topk_length=lengths,
                 )
-                return _pad_output(out[:, :h_local], total_tokens)
-            if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
-                _ixf_sfa, "glm_dsa_dequant_paged_int8"
-            ):
-                out = self._attend_int8_prefill_sfa(q_in, md, tokens, h_local, step)
                 return _pad_output(out[:, :h_local], total_tokens)
         indices, lengths = self._prefix_indices(md, tokens, step, stride)
         out = _attend_ixattn(
@@ -2862,6 +2867,18 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
             ):
                 import ixformer.inference.functions as _ixf_sfa
 
+                # Prefer dual-bank paged dequant + BF16 sparse_flash_attn when Bank-A
+                # prefix is full (1.33x-1.51x faster on s_q >= 512); fall back to fused
+                # dual-bank sparse_flash_attn_int8_kv for partial-prefix chunks (when
+                # _attend_int8_dual_prefill_sfa returns None) or when dequant is absent.
+                if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
+                    _ixf_sfa, "glm_dsa_dequant_paged_int8"
+                ):
+                    out_sfa = self._attend_int8_dual_prefill_sfa(
+                        q_loc, source, source_md, md, tokens, h_local, step
+                    )
+                    if out_sfa is not None:
+                        return _pad_output(out_sfa[:, :h_local], total_tokens)
                 if (
                     hasattr(_ixf_sfa, "sparse_flash_attn_int8_kv")
                     and q_loc.dtype == torch.bfloat16
@@ -2892,14 +2909,6 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
                             extra_indices=indices_b.unsqueeze(1),
                             extra_topk_length=lengths_b,
                         )
-                        return _pad_output(out_sfa[:, :h_local], total_tokens)
-                if hasattr(_ixf_sfa, "sparse_flash_attn") and hasattr(
-                    _ixf_sfa, "glm_dsa_dequant_paged_int8"
-                ):
-                    out_sfa = self._attend_int8_dual_prefill_sfa(
-                        q_loc, source, source_md, md, tokens, h_local, step
-                    )
-                    if out_sfa is not None:
                         return _pad_output(out_sfa[:, :h_local], total_tokens)
             kv_b, stride_b = flat_kv_row_view(self.kv_cache, md.block_size)
             if _can_use_fused_dual_ixattn(

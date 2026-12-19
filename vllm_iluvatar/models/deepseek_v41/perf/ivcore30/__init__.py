@@ -73,6 +73,10 @@ def cq_decoder_layer(vllm_config):
                 "V4.1 CQ performance mode requires four- or five-token DSpark "
                 "for TG300 Push-PD kv_consumer"
             )
+        if 3 in allowed_k:
+            raise ValueError(
+                "V4.1 CQ performance mode requires three- or five-token DSpark"
+            )
         raise ValueError("V4.1 CQ performance mode requires five-token DSpark")
     if vllm_config.cache_config.cache_dtype != "fp8_e4m3":
         raise ValueError("V4.1 CQ performance mode requires FP8 E4M3 KV cache")

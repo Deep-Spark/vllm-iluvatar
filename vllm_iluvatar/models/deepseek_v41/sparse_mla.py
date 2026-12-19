@@ -230,6 +230,26 @@ class IluDeepseekV4SparseMLAMetadataBuilder(
             (max_num_batched_tokens,), -1, dtype=torch.int64, device=device
         )
 
+    def _compute_compressed_slot_mapping(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        block_size: int,
+        clamp_pages: bool,
+    ) -> torch.Tensor:
+        cm = common_attn_metadata
+        return get_compressed_slot_mapping(
+            cm.num_actual_tokens,
+            cm.slot_mapping,
+            cm.query_start_loc,
+            cm.seq_lens,
+            cm.block_table_tensor.clamp(min=0)
+            if clamp_pages
+            else cm.block_table_tensor,
+            block_size,
+            self.compress_ratio,
+            out=self.compressed_slot_mapping_buffer,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -241,19 +261,12 @@ class IluDeepseekV4SparseMLAMetadataBuilder(
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
-            slot_mapping = get_compressed_slot_mapping(
-                cm.num_actual_tokens,
-                cm.slot_mapping,
-                cm.query_start_loc,
-                cm.seq_lens,
-                (
-                    cm.block_table_tensor
-                    if getattr(self, "compressed_kv_format", None) is not None
-                    else cm.block_table_tensor.clamp(min=0)
-                ),
-                _spec_compressed_block_size(self.kv_cache_spec, self.compress_ratio),
-                self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+            block_size = _spec_compressed_block_size(
+                self.kv_cache_spec, self.compress_ratio
+            )
+            clamp_pages = getattr(self, "compressed_kv_format", None) is None
+            slot_mapping = self._compute_compressed_slot_mapping(
+                cm, block_size, clamp_pages
             )
 
         valid_slots = self.compressed_slot_mapping_buffer[: cm.slot_mapping.numel()]

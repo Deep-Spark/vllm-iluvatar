@@ -295,7 +295,7 @@ def test_perf_registration_once_and_scoped(monkeypatch):
         assert len(registry.register_model.call_args_list) == 5
         ilu_register._register_models()
         assert Config._resolve_mm_embedding_inputs is wrapped
-        assert len(settings._READERS) == 8
+        assert len(settings._READERS) == 10
         assert envs.environment_variables == settings._READERS
 
     default = "vllm_iluvatar.v1.worker.gpu_worker.IluWorker"
@@ -387,3 +387,116 @@ def test_target_model_and_state_are_selected_per_instance(monkeypatch):
             prod.make_empty_intermediate_tensors
             is prod.language_model.make_empty_intermediate_tensors
         )
+
+
+def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import dspark_steps
+
+    cfg_ep8_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
+    cfg_ep8_k4 = _make_vllm_config(kv_connector=None, spec_k=4)
+    cfg_ep16_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
+    cfg_ep16_k3.parallel_config.data_parallel_size = 16
+    cfg_tp2_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
+    cfg_tp2_k3.parallel_config.tensor_parallel_size = 2
+    cfg_no_ep_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
+    cfg_no_ep_k3.parallel_config.enable_expert_parallel = False
+    cfg_pd_k3 = _make_vllm_config(spec_k=3)
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_ALLOW_MTP3", raising=False)
+    assert dspark_steps(cfg_ep8_k3) == (5,)
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_ALLOW_MTP3", "true")
+    with (
+        patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True),
+        patch("vllm.envs.VLLM_ILU_DECODE_EP_BACKEND", None, create=True),
+    ):
+        assert dspark_steps(cfg_ep8_k3) == (3, 5)
+        assert dspark_steps(cfg_ep16_k3) == (5,)
+        assert dspark_steps(cfg_tp2_k3) == (5,)
+        assert dspark_steps(cfg_no_ep_k3) == (5,)
+        assert dspark_steps(cfg_pd_k3) == (4, 5)
+
+        cfg_ep8_k3.cache_config.cache_dtype = "auto"
+        with pytest.raises(ValueError, match="FP8 E4M3 KV cache"):
+            cq_decoder_layer(cfg_ep8_k3)
+
+        with pytest.raises(ValueError, match="three- or five-token DSpark"):
+            cq_decoder_layer(cfg_ep8_k4)
+
+
+def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
+    import sys
+
+    fake_ep_comm = object()
+    fake_pkg = SimpleNamespace(ep_comm=fake_ep_comm, routed_expert=object())
+    if "dsv41_kernels.ivcore30" not in sys.modules:
+        monkeypatch.setitem(
+            sys.modules, "dsv41_kernels", SimpleNamespace(ivcore30=fake_pkg)
+        )
+        monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore30", fake_pkg)
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
+    assert ep_p2p.load_ep_p2p_ops() is None
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "0")
+    assert ep_p2p.load_ep_p2p_ops() is None
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "1")
+    assert ep_p2p.load_ep_p2p_ops() is ep_p2p.ep_comm
+
+
+def test_cq_decode_meta_backends_are_scoped_to_cq_subclasses() -> None:
+    from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import CQAttention
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decode_meta import (
+        CQFlashMLABackend,
+        CQFlashMLAMetadataBuilder,
+        CQIndexerBackend,
+        CQIndexerMetadataBuilder,
+        CQIndexerRatio2Backend,
+        bind_cq_indexer_backend,
+    )
+    from vllm_iluvatar.models.deepseek_v41.sparse_mla import (
+        IluDeepseekV4FlashMLABackend,
+        IluDeepseekV4FlashMLAMetadataBuilder,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepseekV41IndexerBackend,
+        IluDeepseekV41IndexerMetadataBuilder,
+        IluDeepseekV41IndexerRatio2Backend,
+    )
+
+    # Default V4.1 attention / indexer stay strictly on baseline builders (no PERF coupling).
+    assert IluDeepseekV41Attention.backend_cls is IluDeepseekV4FlashMLABackend
+    assert IluDeepseekV4FlashMLABackend.get_builder_cls() is IluDeepseekV4FlashMLAMetadataBuilder
+    assert IluDeepseekV41IndexerBackend.get_builder_cls() is IluDeepseekV41IndexerMetadataBuilder
+    assert IluDeepseekV41IndexerRatio2Backend.get_builder_cls() is IluDeepseekV41IndexerMetadataBuilder
+
+    # CQAttention uses CQ-scoped backend & metadata builder subclasses.
+    assert CQAttention.backend_cls is CQFlashMLABackend
+    assert CQFlashMLABackend.get_builder_cls() is CQFlashMLAMetadataBuilder
+    assert issubclass(CQFlashMLABackend, IluDeepseekV4FlashMLABackend)
+    assert CQIndexerBackend.get_builder_cls() is CQIndexerMetadataBuilder
+    assert CQIndexerRatio2Backend.get_builder_cls() is CQIndexerMetadataBuilder
+    assert issubclass(CQIndexerBackend, IluDeepseekV41IndexerBackend)
+    assert issubclass(CQIndexerRatio2Backend, IluDeepseekV41IndexerRatio2Backend)
+
+    # bind_cq_indexer_backend binds per-instance k_cache.get_attn_backend cleanly.
+    k_cache_r1 = SimpleNamespace(compress_ratio=1, get_attn_backend=lambda: IluDeepseekV41IndexerBackend)
+    k_cache_r2 = SimpleNamespace(compress_ratio=2, get_attn_backend=lambda: IluDeepseekV41IndexerRatio2Backend)
+    bind_cq_indexer_backend(k_cache_r1)
+    bind_cq_indexer_backend(k_cache_r2)
+    with patch(
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decode_meta.indexer_kv_dtype",
+        return_value="fp8",
+    ):
+        assert k_cache_r1.get_attn_backend() is CQIndexerBackend
+        assert k_cache_r2.get_attn_backend() is CQIndexerBackend
+    with patch(
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decode_meta.indexer_kv_dtype",
+        return_value="int8",
+    ):
+        assert k_cache_r1.get_attn_backend() is CQIndexerBackend
+        assert k_cache_r2.get_attn_backend() is CQIndexerRatio2Backend

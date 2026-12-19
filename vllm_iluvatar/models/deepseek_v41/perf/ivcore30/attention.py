@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused physical-page FP8 decode and grouped INT8 WO-A input for CQ."""
 
+from typing import ClassVar
+
 import torch
 from dsv41_kernels.ivcore30 import attention_reader, attention_writer, shared_expert
 from ixformer.inference.functions.models import deepseek_v41 as ixfops
@@ -8,12 +10,14 @@ from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized
     GroupedInt8AttentionOutput,
 )
 from vllm import _custom_ops as vllm_ops
+from vllm.v1.attention.backend import AttentionBackend
 
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_w8a8 import (
     IluFp8ToW8A8Int8OnlineLinearMethod,
 )
 
 from .attention_forward import CQAttentionForward, _quantized_fp8_query
+from .decode_meta import CQFlashMLABackend, bind_cq_indexer_backend
 from .query_insert import is_deferred_query, project_and_insert
 from .shared_expert import _nn_params, has_n32_weights, prepare_n32_weights
 
@@ -150,11 +154,14 @@ def _cq_qkv_insert(
 
 
 class CQAttention(CQAttentionForward):
+    backend_cls: ClassVar[type[AttentionBackend]] = CQFlashMLABackend
     _cq_qkv_insert = staticmethod(_cq_qkv_insert)
     _cq_project_q_and_insert = project_and_insert
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        if self.indexer is not None:
+            bind_cq_indexer_backend(self.indexer.k_cache)
         self._fmha_woa = (
             self._grouped_int8_o_proj
             and self.kv_cache_dtype == "fp8_e4m3"

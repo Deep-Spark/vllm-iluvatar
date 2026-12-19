@@ -6,18 +6,21 @@ from __future__ import annotations
 import atexit
 import contextlib
 import os
-from functools import cache, lru_cache
+from functools import cache
 
 import torch
 import torch.distributed as dist
 from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 from vllm.logger import init_logger
 
+from . import settings
+
 logger = init_logger(__name__)
 
 _STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
 _NUM_BANKS = 4
 _MAX_LOCAL_TOKENS = 256
+_LOGGED_DISABLED = False
 
 
 @cache
@@ -25,8 +28,16 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
 
-@lru_cache(maxsize=1)
 def load_ep_p2p_ops():
+    global _LOGGED_DISABLED
+    if not settings.VLLM_ILU_DSV41_EP_P2P:
+        if not _LOGGED_DISABLED:
+            _LOGGED_DISABLED = True
+            logger.info(
+                "CQ EP P2P disabled by default (set VLLM_ILU_DSV41_EP_P2P=1 to enable); "
+                "using collective AllGather/ReduceScatter dispatch and combine"
+            )
+        return None
     return ep_comm
 
 

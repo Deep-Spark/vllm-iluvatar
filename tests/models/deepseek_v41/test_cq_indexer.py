@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.conftest import COREX30_AVAILABLE
+from tests.conftest import COREX30_AVAILABLE, requires_corex30
 
 if not COREX30_AVAILABLE:
     pytest.skip("requires a CoreX30 device", allow_module_level=True)
@@ -11,8 +11,7 @@ pytest.importorskip("dsv41_kernels.ivcore30")
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import indexer
 
 
-def make_args(rows, width, device):
-    queries = 6
+def make_args(rows, width, device, queries=6):
     requests = rows // queries
 
     def zeros(*shape):
@@ -58,7 +57,7 @@ def make_args(rows, width, device):
         ({}, 4, True),
         ({}, 2, True),
         ({}, 3, False),
-        ({}, 8, False),
+        ({}, 8, True),
         ({"candidate_write": True}, 0, False),
         ({"topk_tokens": 128}, 0, False),
         ({"initialized_decode": True}, 0, False),
@@ -160,11 +159,75 @@ def test_c160_candidate_physical_pages(monkeypatch):
     ],
 )
 def test_dense_decode_physical_pages(monkeypatch, page, rows):
+    _check_dense_physical_pages(monkeypatch, page, rows, queries=6)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize("rows", [4, 8, 16, 32, 64, 128])
+def test_four_query_dense_physical_pages(monkeypatch, page, rows):
+    _check_dense_physical_pages(monkeypatch, page, rows, queries=4)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+def test_four_query_candidate_rows4(monkeypatch):
+    rows, width = 4, 131072
+    args = make_args(rows, width, "cuda", queries=4)
+    args["q"].view(torch.uint8)[:, 0, 0] = 0x38
+    records = args["kv_cache"].view(-1, 128 * 132)
+    records[:, : 128 * 128].view(-1, 128, 128)[:, :, 0] = 0x38
+    scale = records[:, 128 * 128 :].view(torch.float32)
+    scale.fill_(1)
+    scale[:4].fill_(2)
+    pages = torch.arange(width // 128, device="cuda", dtype=torch.int32)
+    args["block_table"][0] = pages
+    args["candidate_blocks"][:] = torch.arange(
+        2047, -1, -1, dtype=torch.int32, device="cuda"
+    )
+    real = indexer.sparse_indexer.candidate_mqa_topk_out
+    calls = []
+
+    def select(*a):
+        calls.append(a[-1])
+        return real(*a)
+
+    monkeypatch.setattr(indexer.sparse_indexer, "candidate_mqa_topk_out", select)
+    indexer.decode_score_and_select(**args)
+    assert calls == [True]
+    expected = torch.arange(512, device="cuda", dtype=torch.int32).expand(rows, 512)
+    torch.testing.assert_close(
+        args["topk_indices_buffer"].sort(dim=1).values, expected, rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize(
+    "rows,token_slices,block_slices",
+    [(4, 4, 4), (12, 4, 4), (32, 4, 2), (48, 2, 2), (64, 4, 0), (128, 0, 4)],
+)
+def test_four_query_dense_fallback(monkeypatch, rows, token_slices, block_slices):
+    width = 128 * 1024
+    args = make_args(rows, width, "cuda", queries=4)
+    args["candidate_write"] = True
+    monkeypatch.setattr(
+        indexer.sparse_indexer,
+        "topk_slices",
+        lambda n, size: token_slices if size == width else block_slices,
+    )
+    monkeypatch.setattr(
+        indexer.sparse_indexer,
+        "dense_mqa_scores_out",
+        lambda *a: pytest.fail("unsupported layout reached Dense MQA"),
+    )
+    assert not indexer._dense_scores(**args)
+
+
+def _check_dense_physical_pages(monkeypatch, page, rows, queries):
     width = page * 1024
-    args = make_args(rows, width, "cuda")
+    args = make_args(rows, width, "cuda", queries)
     storage = torch.zeros((1024, page, 132), dtype=torch.uint8, device="cuda")
     pages = torch.arange(1024, dtype=torch.int32, device="cuda")
-    table = pages.repeat(rows // 6, 1)
+    table = pages.repeat(rows // queries, 1)
     table[1::2] = pages.roll(512 // page)
     args.update(kv_cache=storage, block_table=table, candidate_write=(page == 128))
     if page == 64:
@@ -187,7 +250,7 @@ def test_dense_decode_physical_pages(monkeypatch, page, rows):
     monkeypatch.setattr(indexer.sparse_indexer, "dense_mqa_scores_out", score)
     indexer.decode_score_and_select(**args)
     assert calls == [True]
-    offset = (torch.arange(rows, device="cuda") // 6 % 2)[:, None] * 512
+    offset = (torch.arange(rows, device="cuda") // queries % 2)[:, None] * 512
     expected = offset + torch.arange(512, device="cuda")[None, :]
     torch.testing.assert_close(
         args["topk_indices_buffer"].sort(dim=1).values, expected.int(), rtol=0, atol=0
@@ -330,3 +393,153 @@ def test_indexer_fastpath_falls_back_on_unaligned_q_or_logits(monkeypatch):
     )
     indexer.decode_score_and_select(**args_dense)
     assert fallback_calls == ["dense_fb"]
+
+
+@requires_corex30
+@pytest.mark.parametrize("num_reqs,q_len,ratio", [(1, 4, 2), (8, 4, 1), (32, 6, 2)])
+def test_cq_decode_spans_and_compressed_slots_helpers(num_reqs, q_len, ratio):
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        get_compressed_slot_mapping,
+    )
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import decode_meta
+
+    device = torch.device("cuda")
+    t = num_reqs * q_len
+    qsl_cpu = torch.arange(0, t + 1, q_len, dtype=torch.int32)
+    qsl = qsl_cpu.to(device)
+    seq = torch.arange(
+        q_len + 10, q_len + 10 + num_reqs * 7, 7, dtype=torch.int32, device=device
+    )
+    block_table = torch.arange(num_reqs * 8, dtype=torch.int32, device=device).view(
+        num_reqs, 8
+    )
+    builder = SimpleNamespace(
+        compress_ratio=ratio,
+        dcp_world_size=1,
+        max_decode_context_len=65536,
+        supports_draft_decode_metadata_update=False,
+        cu_seqlens_q_buffer=torch.zeros(num_reqs + 4, dtype=torch.int32, device=device),
+        cu_seqlens_kv_buffer=torch.zeros(
+            num_reqs + 4, dtype=torch.int32, device=device
+        ),
+        cu_seqlen_ks_buffer=torch.zeros(t + 8, dtype=torch.int32, device=device),
+        cu_seqlen_ke_buffer=torch.zeros(t + 8, dtype=torch.int32, device=device),
+        valid_lens_buffer=torch.zeros(t + 8, dtype=torch.int32, device=device),
+        decode_compressed_seq_lens_buffer=torch.zeros(
+            num_reqs + 4, dtype=torch.int32, device=device
+        ),
+        per_req_decode_lens_buffer=torch.full(
+            (num_reqs + 4,), q_len, dtype=torch.int32, device=device
+        ),
+        uniform_score_offsets={q_len: qsl},
+    )
+    cm = SimpleNamespace(
+        causal=True,
+        max_query_len=q_len,
+        num_actual_tokens=t,
+        num_reqs=num_reqs,
+        seq_lens=seq,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl_cpu,
+        block_table_tensor=block_table,
+    )
+    meta_cls = lambda **kw: SimpleNamespace(**kw)
+    decode_lens = torch.full((t,), 1, dtype=torch.int32, device=device)
+
+    res = decode_meta.try_decode_indexer_spans(
+        builder, cm, num_reqs, decode_lens, t, meta_cls
+    )
+    assert res is not None
+    assert res.decode_is_uniform is True
+    assert res.score_q_is_complete is True
+    assert res.uniform_score_q is not None
+    assert torch.equal(res.cu_seqlens_q, qsl)
+    exp_compact = torch.div(seq, ratio, rounding_mode="floor")
+    exp_kv = torch.cat(
+        [
+            torch.zeros(1, dtype=torch.int32, device=device),
+            exp_compact.cumsum(0, dtype=torch.int32),
+        ]
+    )
+    assert torch.equal(res.cu_seqlens_kv, exp_kv)
+    # Verify exact elementwise ks, ke, valid_lens, and seq_lens against independent reference.
+    exp_ks = torch.empty((t,), dtype=torch.int32, device=device)
+    exp_ke = torch.empty((t,), dtype=torch.int32, device=device)
+    exp_valid = torch.empty((t,), dtype=torch.int32, device=device)
+    for r in range(num_reqs):
+        b, e = r * q_len, (r + 1) * q_len
+        prefix = int(exp_kv[r].item())
+        length = int(seq[r].item())
+        for i in range(b, e):
+            pos = max(0, length - e + i + 1) // ratio
+            exp_ks[i] = prefix
+            exp_ke[i] = prefix + pos
+            exp_valid[i] = pos
+    assert torch.equal(res.cu_seqlen_ks, exp_ks)
+    assert torch.equal(res.cu_seqlen_ke, exp_ke)
+    assert torch.equal(res.valid_lens, exp_valid)
+    assert torch.equal(res.seq_lens, exp_compact if ratio > 1 else seq)
+
+    # Capturing mode, non-uniform qsl, and overlapping output buffers must fall back cleanly.
+    assert (
+        decode_meta.try_decode_indexer_spans(
+            builder, cm, num_reqs, decode_lens, t, meta_cls, capturing=True
+        )
+        is None
+    )
+    bad_qsl_cpu = qsl_cpu.clone()
+    bad_qsl_cpu[-1] += 1
+    cm_nonuniform = SimpleNamespace(**{**vars(cm), "query_start_loc_cpu": bad_qsl_cpu})
+    assert (
+        decode_meta.try_decode_indexer_spans(
+            builder, cm_nonuniform, num_reqs, decode_lens, t, meta_cls
+        )
+        is None
+    )
+    builder_overlap = SimpleNamespace(
+        **{**vars(builder), "cu_seqlen_ke_buffer": builder.cu_seqlen_ks_buffer}
+    )
+    assert (
+        decode_meta.try_decode_indexer_spans(
+            builder_overlap, cm, num_reqs, decode_lens, t, meta_cls
+        )
+        is None
+    )
+
+    # Compressed slot mapping matches upstream Triton get_compressed_slot_mapping bit-exact
+    # for both clamp_pages=True and clamp_pages=False (including negative padding page IDs).
+    if ratio > 1:
+        src = torch.arange(100, 100 + t, dtype=torch.int64, device=device)
+        src[::5] = -1
+        bt_neg = block_table.clone()
+        bt_neg[0, 0] = -1
+        for clamp_pages in (True, False):
+            out_fast = torch.full((t + 16,), 999, dtype=torch.int64, device=device)
+            out_ref = torch.full((t + 16,), 999, dtype=torch.int64, device=device)
+            got = decode_meta.compressed_slot_mapping(
+                get_compressed_slot_mapping,
+                t,
+                src,
+                qsl,
+                seq,
+                bt_neg,
+                64,
+                ratio,
+                out=out_fast,
+                clamp_pages=clamp_pages,
+            )
+            ref = get_compressed_slot_mapping(
+                t,
+                src,
+                qsl,
+                seq,
+                bt_neg.clamp(min=0) if clamp_pages else bt_neg,
+                64,
+                ratio,
+                out=out_ref,
+            )
+            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+            torch.testing.assert_close(out_fast, out_ref, rtol=0, atol=0)

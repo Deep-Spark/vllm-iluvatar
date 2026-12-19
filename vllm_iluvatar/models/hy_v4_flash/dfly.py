@@ -21,6 +21,27 @@ from .norm import sum_rms_norm
 from .quantization import PACKED_LINEAR_PROJECTIONS
 
 
+def _fill_dummy_weights(module: nn.Module) -> None:
+    """Fill DFly tensors the way DummyModelLoader fills the target.
+
+    DFly is built after the target load, so DummyModelLoader never walks it.
+    Scale-named floats are then clamped to positive finite values for the
+    ivcore11 block-FP8 → INT8 conversion.
+    """
+    from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+
+    for layer in module.modules():
+        for name, tensor in get_layer_tensors(layer).items():
+            if name in layer._non_persistent_buffers_set:
+                continue
+            initialize_single_dummy_weight(tensor)
+            if "scale" in name and tensor.is_floating_point():
+                weight_utils.sanitize_dummy_scale(tensor.data)
+
+
 @triton.jit
 def _pack_kv(
     CACHE,
@@ -319,9 +340,11 @@ class DFly(nn.Module):
         self.confidence_head = nn.Module()
         self.confidence_head.proj = nn.Linear(3072, 1)
         # Real loads: target.bind_checkpoint_source() set directory/weight_map.
-        # Dummy bringup never binds — keep module-init tensors (same as Engram).
+        # Dummy bringup never binds; fill finite dummy tensors, then convert.
         # Real mode with unbound source must raise (do not silently skip).
-        if not weight_utils.is_dummy_load():
+        if weight_utils.is_dummy_load():
+            _fill_dummy_weights(self)
+        else:
             directory = getattr(target, "directory", None)
             weight_map = getattr(target, "weight_map", None)
             if directory is None or weight_map is None:

@@ -3,8 +3,9 @@
 
 MXFP8 is block-FP8 on a ``[1, 32]`` grid, so the loader reuses the block-FP8
 staging and the ``fp8_block_to_w4a8`` converter; what is specific to MXFP8 is
-the UE8M0 scale decode and the ivcore11-only dispatch. Both are covered here,
-the conversion end to end against the converter's own torch reference.
+the UE8M0 scale decode and the ivcore11-only dispatch. Legacy load matches the
+converter torch reference; humming / MSE load matches one native conversion of
+the same decoded expert.
 """
 
 import pytest
@@ -347,7 +348,6 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
     import inspect
 
     from ixformer.inference import functions as ops
-    from ixformer.inference.backend_registry import registry
 
     from tests.model_executor.layers.quantization.test_block_fp8_loader import (
         _W4A8_MODE_TO_FMT,
@@ -385,7 +385,8 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
     finally:
         session.close()
     weights = loader.finalize()
-    ref = registry.get_reference_impl("fp8_block_to_w4a8")
+    # Loader coverage: UE8M0 decode + shard writes must match one native
+    # conversion of the same expert. humming / MSE vs torch live in ixformer.
     fmt = _W4A8_MODE_TO_FMT[spec.format_id]
     for group in ("w13", "w2"):
         src, scales = _local_source(source, group, local, 1, 1)
@@ -393,7 +394,7 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
         actual_scale = getattr(weights, group + "_weight_scale")
         expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
         for e in range(local):
-            ref(
+            ops.fp8_block_to_w4a8(
                 src[e].cuda(),
                 scales[e].cuda(),
                 expected[e],
@@ -401,6 +402,7 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
                 block_shape=MXFP8_BLOCK_SHAPE,
                 weight_format=fmt,
                 quant_method=method,
+                backend="ixformer_native",
             )
         _assert_w4a8_conversion_matches(
             actual, actual_scale, expected, es, fmt=fmt, method=method

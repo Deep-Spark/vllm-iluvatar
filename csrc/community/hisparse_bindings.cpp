@@ -35,13 +35,25 @@ TORCH_LIBRARY_FRAGMENT(_C_cache_ops, m) {
             "Tensor miss_counts) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, m) {
+namespace {
+void register_hisparse_device_ops(torch::Library& m) {
     m.impl("hisparse_resolve_residency",
            &vllm_iluvatar::hisparse_resolve_residency);
     m.impl("hisparse_invalidate_written_slots",
            &vllm_iluvatar::hisparse_invalidate_written_slots);
     m.impl("hisparse_gather_plan", &vllm_iluvatar::hisparse_gather_plan);
     m.impl("hisparse_gather_compact", &vllm_iluvatar::hisparse_gather_compact);
+}
+
+}  // namespace
+
+TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, m) {
+    register_hisparse_device_ops(m);
+}
+
+// CoreX can expose GPU tensors through the Iluvatar PrivateUse1 backend.
+TORCH_LIBRARY_IMPL(_C_cache_ops, PrivateUse1, m) {
+    register_hisparse_device_ops(m);
 }
 
 TORCH_LIBRARY_IMPL(_C_cache_ops, Meta, m) {

@@ -338,101 +338,50 @@ def _fp8_mla_get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpe
 
 
 @triton.jit
-def _pack_hisparse_fp8(
-    ids,
+def _compact_hisparse_token_indices(
+    indices,
     out,
-    starts,
-    row_stride,
+    kv,
+    row_stride: tl.constexpr,
     width: tl.constexpr,
-    pools: tl.constexpr,
+    padded_width: tl.constexpr,
     block: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if row == 0:
+        # HiSparse reserves block 0 in both resident and staging pools.
+        # IxAttn may load row 0 in masked lanes, so keep it finite on replay.
+        tl.store(kv + tl.arange(0, 512), 0)
     col = tl.arange(0, block)
-    idx = tl.load(ids + row * row_stride + col, mask=col < width, other=-1)
+    idx = tl.load(indices + row * row_stride + col, mask=col < width, other=-1)
     valid = idx >= 0
     prefix = tl.cumsum(valid.to(tl.int32), 0)
     count = tl.sum(valid.to(tl.int32), 0)
-    pool = tl.arange(0, block // 4)
+    # Valid entries keep their order. Every other column writes zero after
+    # the valid prefix, including padding to IxAttn's 64-index alignment.
+    dst = tl.where(valid, prefix - 1, count + col - prefix)
     tl.store(
-        starts + row * pools + pool,
-        tl.where(pool * 4 < count, row * width + pool * 4, -1),
-        mask=pool < pools,
+        out + row * padded_width + dst,
+        tl.where(valid, idx, 0),
+        mask=col < padded_width,
     )
-    # Compact holes before gathering the individual 512-byte rows.
-    tl.store(out + row * width + prefix - 1, idx, mask=valid)
 
 
-@triton.jit
-def _direct_hisparse_pools(
-    ids,
-    starts,
-    row_stride,
-    width: tl.constexpr,
-    pools: tl.constexpr,
-    block: tl.constexpr,
-):
-    # Paged prefill preserves four-token alignment, including the partial tail.
-    row = tl.program_id(0)
-    col = tl.arange(0, block)
-    idx = tl.load(ids + row * row_stride + 4 * col, mask=4 * col < width, other=-1)
-    valid = idx >= 0
-    prefix = tl.cumsum(valid.to(tl.int32), 0)
-    tl.store(starts + row * pools + prefix - 1, idx, mask=valid)
-
-
-@triton.jit
-def _gather_hisparse_rows(
-    kv, ordered, lengths, packed, width: tl.constexpr, tile: tl.constexpr
-):
-    row = tl.program_id(0)
-    start = tl.program_id(1) * tile
-    count = tl.load(lengths + row)
-    if start < count:
-        cols = start + tl.arange(0, tile)
-        valid = cols < count
-        src = tl.load(ordered + row * width + cols, mask=valid, other=0)
-        byte = tl.arange(0, 512)
-        data = tl.load(
-            kv + src[:, None].to(tl.int64) * 512 + byte[None, :],
-            mask=valid[:, None],
-            other=0,
-        )
-        tl.store(
-            packed + (row * width + cols[:, None]) * 512 + byte[None, :],
-            data,
-            mask=cols[:, None] < ((count + 3) // 4 * 4),
-        )
-
-
-def _hisparse_pool4_inputs(kv, indices, lengths, *, paged):
-    n, width = indices.shape
-    pools = cdiv(width, 256) * 64
-    starts = indices.new_empty((n, 1, pools))
-    cache = kv.view(-1, 1, 512)
-    if paged:
-        starts.fill_(-1)
-        _direct_hisparse_pools[(n,)](
-            indices, starts, indices.stride(0), width, pools, next_power_of_2(pools)
-        )
-        return cache, starts
-
-    # Hot slots may be independently evicted. Gather only the active prefix.
-    ordered = torch.empty_like(indices, memory_format=torch.contiguous_format)
-    _pack_hisparse_fp8[(n,)](
+def _hisparse_token_indices(indices: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+    """Compact physical top-k indices and clear the reserved KV row."""
+    rows, width = indices.shape
+    padded_width = cdiv(width, 64) * 64
+    out = indices.new_empty((rows, 1, padded_width))
+    _compact_hisparse_token_indices[(rows,)](
         indices,
-        ordered,
-        starts,
+        out,
+        kv.view(torch.uint8),
         indices.stride(0),
         width,
-        pools,
-        next_power_of_2(max(256, width)),
+        padded_width,
+        next_power_of_2(padded_width),
     )
-    packed = cache.new_empty((n * width, 1, 512))
-    _gather_hisparse_rows[(n, cdiv(width, 16))](
-        cache.view(torch.uint8), ordered, lengths, packed.view(torch.uint8), width, 16
-    )
-    return packed, starts
+    return out
 
 
 def _fp8_mla_forward_mqa(
@@ -446,7 +395,7 @@ def _fp8_mla_forward_mqa(
     backend: str | None = None,
     positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Sparse MLA over E4M3 query and latent cache via ixattn kpool=4."""
+    """Sparse MLA over E4M3 queries and latents with IxAttn."""
     num_tokens = q.shape[0]
     if num_tokens == 0:
         return q
@@ -464,37 +413,19 @@ def _fp8_mla_forward_mqa(
 
         def attend(rows, kv, indices, lengths, *, backend):
             offset = (rows.storage_offset() - q.storage_offset()) // q.stride(0)
-            # Large resident prefills and host-staged prefills use a block
-            # table. Short resident batches can still go through swap_in.
-            paged = offset >= attn_metadata.num_decode_tokens and (
-                offset > 0
-                or not layer.hisparse_cache.all_context_pages_resident
-                or rows.shape[0] > self.index_group.physical_topk_indices.shape[0]
+            n = rows.shape[0]
+            ixfops.flash_mla_sparse_fwd(
+                q=q_fp8[offset : offset + n],
+                kv=kv.view(-1, 1, 512),
+                indices=_hisparse_token_indices(indices.view(n, -1), kv),
+                sm_scale=self.softmax_scale,
+                topk_length=lengths,
+                output=rows,
+                kpool=1,
+                q_scale=q_scale[offset : offset + n],
+                kv_scale=_resolve_fp8_kv_scale(layer, scratch),
+                backend=backend or "ixattn",
             )
-            width = indices.shape[-1]
-            chunk = rows.shape[0] if paged else 64
-            for start in range(0, rows.shape[0], chunk):
-                out = rows[start : start + chunk]
-                n = out.shape[0]
-                packed, pools = _hisparse_pool4_inputs(
-                    kv,
-                    indices[start : start + n].reshape(n, width),
-                    lengths[start : start + n],
-                    paged=paged,
-                )
-                pos = offset + start
-                ixfops.flash_mla_sparse_fwd(
-                    q=q_fp8[pos : pos + n],
-                    kv=packed,
-                    indices=pools,
-                    sm_scale=self.softmax_scale,
-                    topk_length=lengths[start : start + n],
-                    output=out,
-                    kpool=4,
-                    q_scale=q_scale[pos : pos + n],
-                    kv_scale=_resolve_fp8_kv_scale(layer, scratch),
-                    backend=backend or "ixattn",
-                )
             return rows
 
         return self._forward_hisparse(
@@ -610,7 +541,7 @@ def _fp8_mla_forward_full(
 
 
 def install_glm5next_fp8_mla(layer, vllm_config: VllmConfig) -> None:
-    """Route one validated NoPE MLA layer onto ixattn's kpool=4 FP8 forward."""
+    """Route one validated NoPE MLA layer onto IxAttn FP8 forward."""
     impl = layer.impl
     logger.info_once(
         "GLM5Next E4M3 MLA installed, heads=%d, hisparse=%s",

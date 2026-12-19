@@ -58,7 +58,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
     requires_activation_limit = False
     priority = 20
     supported_layouts = {"ivcore11": ("NN", "TN"), "ivcore30": ("TN",)}
-    supported_batched_activations = ("silu", "swiglu")
+    supported_batched_activations = ("silu", "swiglu", *_SWIGLUOAI_ACTIVATIONS)
     supported_activations = ("silu", "swiglu", _SWIGLUSTEP, *_SWIGLUOAI_ACTIVATIONS)
     weight_specs = {
         layout: MoEWeightSpec(
@@ -210,7 +210,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         quant_args = dict(
             output_format=int(decode and self.pack_version == 2),
             dst_to_src=order,
-            check_valid=decode,
+            check_valid=bool(decode and order is not None),
         )
         if self.config.w2_k != self.intermediate:
             quant_args["output_padding"] = self.config.w2_k - self.intermediate
@@ -632,22 +632,25 @@ class IxInferW4A8Backend(MoEComputeBackend):
             )
             del q, scale
         workspace.release("input", "input_scale")
-        if self.config.w2_k != self.intermediate:
-            # Grouped GEMV reorders INT8 columns during quantization. Pad the
-            # two BF16 halves before quantization to preserve that layout.
-            intermediate = torch.nn.functional.pad(
-                intermediate.view(-1, 2, self.intermediate),
-                (0, self.config.w2_k - self.intermediate),
-            ).flatten(1)
-        q, scale = ops.moe_group_gemv_swiglu_quant(
-            input=intermediate,
-            expert_num_tokens=counts,
-            max_num_tokens_per_expert=capacity,
-            # The grouped kernel uses -1 to disable clamping.
-            limit=-1.0 if self.limit is None else self.limit,
-        )
+        if self.config.activation in _SWIGLUOAI_ACTIVATIONS:
+            q, scale = self._activation_quant(intermediate, None, True, workspace)
+        else:
+            if self.config.w2_k != self.intermediate:
+                # Grouped GEMV reorders INT8 columns during quantization. Pad the
+                # two BF16 halves before quantization to preserve that layout.
+                intermediate = torch.nn.functional.pad(
+                    intermediate.view(-1, 2, self.intermediate),
+                    (0, self.config.w2_k - self.intermediate),
+                ).flatten(1)
+            q, scale = ops.moe_group_gemv_swiglu_quant(
+                input=intermediate,
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+                # The grouped kernel uses -1 to disable clamping.
+                limit=-1.0 if self.limit is None else self.limit,
+            )
         del intermediate
-        workspace.release("gemm1")
+        workspace.release("gemm1", _INTERLEAVED)
         output_rows = output.reshape(-1, output.shape[-1])
         needs_crop = self.config.w2_n != self.hidden
         gemm_output = (

@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
     NixlHandshakePayload,
     ReqId,
+    _get_speculative_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HeartbeatInfo as NixlHeartbeatInfo,
@@ -243,6 +244,15 @@ def compute_ilu_push_compatibility_hash(
         "is_hma_enabled": is_hma_enabled,
         "transfer_mode": transfer_mode,
     }
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if (
+        spec_cfg is not None
+        and getattr(spec_cfg, "method", None) not in ("dspark", "mtp")
+        and callable(getattr(spec_cfg, "use_eagle", None))
+    ):
+        spec_factors = _get_speculative_compatibility_factors(vllm_config)
+        if spec_factors is not None:
+            factors["speculative_config"] = spec_factors
     factors.update(format_factors())
     return hash_factors(factors)
 

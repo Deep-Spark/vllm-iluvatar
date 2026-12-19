@@ -4459,3 +4459,272 @@ def test_missing_remote_host_port_and_full_hit_fallback():
     res_empty = w2.get_transfer_results()
     assert res_empty.failed_recving == {"req-empty-blks"}
     assert res_empty.finished_recving == {"req-empty-blks"}
+
+
+def _make_push_compat_cfg(
+    *,
+    model: str = "MiniMax-M3.1-Flash",
+    dtype: Any = torch.bfloat16,
+    cache_dtype: str = "bfloat16",
+    disable_hma: bool = True,
+    spec: Any = None,
+) -> SimpleNamespace:
+    model_cfg = SimpleNamespace(
+        model=model,
+        dtype=dtype,
+        get_total_num_kv_heads=lambda: 4,
+        get_head_size=lambda: 128,
+        get_total_num_hidden_layers=lambda: 60,
+    )
+    return SimpleNamespace(
+        model_config=model_cfg,
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=disable_hma),
+        speculative_config=spec,
+    )
+
+
+def _make_spec_cfg(
+    *,
+    method: str,
+    draft_model: str = "draft-v1",
+    revision: str | None = "rev1",
+    code_revision: str | None = None,
+    parallel_drafting: bool = False,
+    kv_cache_dtype: str | None = None,
+    aux_layers: list[int] | None = None,
+    num_speculative_tokens: int = 5,
+) -> SimpleNamespace:
+    hf_cfg = SimpleNamespace()
+    if aux_layers is not None:
+        hf_cfg.eagle_aux_hidden_state_layer_ids = aux_layers
+    return SimpleNamespace(
+        method=method,
+        num_speculative_tokens=num_speculative_tokens,
+        use_eagle=lambda: method in ("eagle", "eagle3", "mtp", "dflash", "dspark"),
+        parallel_drafting=parallel_drafting,
+        kv_cache_dtype=kv_cache_dtype,
+        draft_model_config=SimpleNamespace(
+            model=draft_model,
+            revision=revision,
+            code_revision=code_revision,
+            hf_config=hf_cfg,
+        ),
+    )
+
+
+def _make_push_reg_worker(
+    cfg: SimpleNamespace,
+    backend_name: str = "FLASH_ATTN",
+    *,
+    has_mamba: bool = False,
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    w = object.__new__(RegistrationMixin)
+    w.vllm_config = cfg
+    w.backend_name = backend_name
+    w.dsv41_layout = None
+    w._has_mamba = has_mamba
+    w._TRANSFER_MODE = "push"
+    return w
+
+
+def test_push_compat_hash_preserves_rolling_upgrade_and_dspark_interop():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        compute_nixl_compatibility_hash,
+    )
+
+    base_cfg = _make_push_compat_cfg(spec=None)
+    legacy_main_hash = compute_nixl_compatibility_hash(
+        base_cfg,
+        "FLASH_ATTN",
+        transfer_mode="push",
+    )
+    prefill_w = _make_push_reg_worker(base_cfg, "FLASH_ATTN")
+    decode_dspark_w = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            spec=_make_spec_cfg(method="dspark", aux_layers=[2, 30, 58])
+        ),
+        "FLASH_ATTN",
+    )
+    # Non-speculative hash matches main's upstream NIXL push hash bit-for-bit,
+    # and decode-only DSpark matches both new and pre-upgrade non-spec peers.
+    assert prefill_w._compute_push_compat_hash() == legacy_main_hash
+    assert decode_dspark_w._compute_push_compat_hash() == legacy_main_hash
+
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != _make_push_reg_worker(base_cfg, "TRITON_ATTN")._compute_push_compat_hash()
+    )
+    assert (
+        prefill_w._compute_push_compat_hash()
+        != _make_push_reg_worker(
+            _make_push_compat_cfg(cache_dtype="fp8"), "FLASH_ATTN"
+        )._compute_push_compat_hash()
+    )
+
+
+@pytest.mark.parametrize("has_mamba", [False, True])
+def test_push_compat_hash_rejects_incompatible_eagle_with_identical_shapes(
+    has_mamba: bool,
+):
+    base_eagle = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            disable_hma=not has_mamba,
+            spec=_make_spec_cfg(
+                method="eagle3",
+                draft_model="eagle-v1",
+                revision="r1",
+                aux_layers=[2, 16, 30],
+                kv_cache_dtype=None,
+            ),
+        ),
+        has_mamba=has_mamba,
+    )
+    base_hash = base_eagle._compute_push_compat_hash()
+
+    # Explicit draft kv_cache_dtype matching target cache_dtype stays compatible.
+    same_eff_dtype = _make_push_reg_worker(
+        _make_push_compat_cfg(
+            disable_hma=not has_mamba,
+            spec=_make_spec_cfg(
+                method="eagle3",
+                draft_model="eagle-v1",
+                revision="r1",
+                aux_layers=[2, 16, 30],
+                kv_cache_dtype="bfloat16",
+            ),
+        ),
+        has_mamba=has_mamba,
+    )
+    assert same_eff_dtype._compute_push_compat_hash() == base_hash
+
+    incompatible_specs = [
+        None,
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v2",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r2",
+            aux_layers=[2, 16, 30],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[4, 20, 40],
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+            parallel_drafting=True,
+        ),
+        _make_spec_cfg(
+            method="eagle3",
+            draft_model="eagle-v1",
+            revision="r1",
+            aux_layers=[2, 16, 30],
+            kv_cache_dtype="fp8",
+        ),
+    ]
+    for bad_spec in incompatible_specs:
+        peer = _make_push_reg_worker(
+            _make_push_compat_cfg(disable_hma=not has_mamba, spec=bad_spec),
+            has_mamba=has_mamba,
+        )
+        assert peer._compute_push_compat_hash() != base_hash
+
+
+def test_dspark_draft_layers_excluded_from_push_pairing_unlike_eagle():
+    import numpy as np
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.semantic_pairing import (
+        select_pp_regions_and_pairings,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_worker import (
+        IluNixlPushWorkerMixin,
+    )
+
+    layer_region_ids = {
+        "model.layers.0.self_attn.attn": [0],
+        "model.layers.1.self_attn.attn": [1],
+        "draft_model.model.layers.0.self_attn.attn": [2],
+        "draft_model.model.layers.2.self_attn.attn": [3],
+    }
+    group_region_ids = [
+        np.array([0, 1], dtype=np.int64),
+        np.array([2, 3], dtype=np.int64),
+    ]
+    kv_groups = [
+        SimpleNamespace(
+            is_eagle_group=False,
+            layer_names=[
+                "model.layers.0.self_attn.attn",
+                "model.layers.1.self_attn.attn",
+            ],
+        ),
+        SimpleNamespace(
+            is_eagle_group=True,
+            layer_names=[
+                "draft_model.model.layers.0.self_attn.attn",
+                "draft_model.model.layers.2.self_attn.attn",
+            ],
+        ),
+    ]
+
+    def _worker_with_method(method: str):
+        w = object.__new__(IluNixlPushWorkerMixin)
+        w.vllm_config = SimpleNamespace(
+            speculative_config=_make_spec_cfg(method=method)
+        )
+        w.kv_cache_config = SimpleNamespace(kv_cache_groups=kv_groups)
+        return w
+
+    dspark_w = _worker_with_method("dspark")
+    eagle_w = _worker_with_method("eagle3")
+    assert dspark_w._mtp_enabled() is False
+    assert eagle_w._mtp_enabled() is True
+
+    _, _, dspark_local, dspark_remote, _, _ = select_pp_regions_and_pairings(
+        local_pp_split="2",
+        local_pp_rank=0,
+        local_layer_region_ids=layer_region_ids,
+        local_region_ids_by_group=group_region_ids,
+        local_transfer_regions=None,
+        remote_pp_split="2",
+        remote_pp_rank=0,
+        remote_layer_region_ids=layer_region_ids,
+        remote_region_ids_by_group=group_region_ids,
+        remote_transfer_regions=None,
+        is_hma_required=False,
+        include_final_stage_extra_layers=dspark_w._mtp_enabled(),
+    )
+    assert dspark_local == [0, 1]
+    assert dspark_remote == [0, 1]
+
+    _, _, eagle_local, eagle_remote, _, _ = select_pp_regions_and_pairings(
+        local_pp_split="2",
+        local_pp_rank=0,
+        local_layer_region_ids=layer_region_ids,
+        local_region_ids_by_group=group_region_ids,
+        local_transfer_regions=None,
+        remote_pp_split="2",
+        remote_pp_rank=0,
+        remote_layer_region_ids=layer_region_ids,
+        remote_region_ids_by_group=group_region_ids,
+        remote_transfer_regions=None,
+        is_hma_required=False,
+        include_final_stage_extra_layers=eagle_w._mtp_enabled(),
+    )
+    assert eagle_local == [0, 1, 2, 3]
+    assert eagle_remote == [0, 1, 2, 3]

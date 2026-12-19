@@ -81,6 +81,14 @@ class IluNixlPushWorkerMixin:
         return pp_layer_range(pp_split, pp_rank, layer_region_ids)
 
     def _mtp_enabled(self) -> bool:
+        speculative_config = getattr(
+            getattr(self, "vllm_config", None), "speculative_config", None
+        )
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "method", None) == "dspark"
+        ):
+            return False
         kv_cache_config = getattr(self, "kv_cache_config", None)
         for group in getattr(kv_cache_config, "kv_cache_groups", ()):
             layer_names = getattr(group, "layer_names", ())
@@ -91,12 +99,10 @@ class IluNixlPushWorkerMixin:
                 for layer_name in layer_names
             ):
                 return True
-        speculative_config = getattr(
-            getattr(self, "vllm_config", None), "speculative_config", None
+        return (
+            speculative_config is not None
+            and getattr(speculative_config, "method", None) == "mtp"
         )
-        return speculative_config is not None and getattr(
-            speculative_config, "method", None
-        ) in ("mtp", "dspark")
 
     @classmethod
     def _target_pp_ranks(

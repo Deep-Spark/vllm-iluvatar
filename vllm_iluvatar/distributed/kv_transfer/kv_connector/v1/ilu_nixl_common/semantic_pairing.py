@@ -166,6 +166,14 @@ def iter_region_identity_groups(
     return [(ident, sorted(gids)) for ident, gids in grouped.items()]
 
 
+def _is_extra_spec_layer_name(layer_name: str) -> bool:
+    return (
+        "draft_model" in layer_name
+        or ".mtp_block." in layer_name
+        or ".mtp.layers." in layer_name
+    )
+
+
 def region_ids_for_layer_range(
     layer_region_ids: dict[str, list[int]],
     layer_start: int,
@@ -174,6 +182,8 @@ def region_ids_for_layer_range(
     selected: list[int] = []
     layers: list[tuple[int, str, list[int]]] = []
     for layer_name, region_ids in layer_region_ids.items():
+        if _is_extra_spec_layer_name(layer_name):
+            continue
         try:
             layer_idx = extract_layer_index(layer_name)
         except (AssertionError, ValueError):
@@ -198,12 +208,7 @@ def region_ids_for_mtp_layers(
             layer_idx = extract_layer_index(layer_name)
         except (AssertionError, ValueError):
             continue
-        if (
-            layer_idx >= target_total_layers
-            or "draft_model" in layer_name
-            or ".mtp_block." in layer_name
-            or ".mtp.layers." in layer_name
-        ):
+        if layer_idx >= target_total_layers or _is_extra_spec_layer_name(layer_name):
             layers.append((layer_idx, layer_name, region_ids))
     for _, _, region_ids in sorted(layers):
         for region_id in region_ids:

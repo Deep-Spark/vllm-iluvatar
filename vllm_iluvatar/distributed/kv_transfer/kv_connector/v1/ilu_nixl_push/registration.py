@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import msgspec
@@ -80,17 +81,30 @@ class RegistrationMixin:
         return is_virtual_packed_layout(self.kv_cache_config, kv_caches)
 
     def _compute_push_compat_hash(self) -> str:
+        transfer_mode = getattr(self, "_TRANSFER_MODE", "push")
         if getattr(self, "dsv41_layout", None) is not None or getattr(
             self, "_has_mamba", False
         ):
             return compute_ilu_push_compatibility_hash(
                 self.vllm_config,
-                transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
+                transfer_mode=transfer_mode,
+            )
+        cfg = self.vllm_config
+        spec_cfg = getattr(cfg, "speculative_config", None)
+        if getattr(spec_cfg, "method", None) == "dspark":
+            # DSpark draft layers are decode-local and excluded from Push
+            # extra-layer pairing (_mtp_enabled() is False), so omit
+            # speculative_config to match a non-speculative Prefill peer.
+            cfg = SimpleNamespace(
+                model_config=getattr(cfg, "model_config", None),
+                cache_config=getattr(cfg, "cache_config", None),
+                scheduler_config=getattr(cfg, "scheduler_config", None),
+                speculative_config=None,
             )
         return compute_nixl_compatibility_hash(
-            self.vllm_config,
+            cfg,
             self.backend_name,
-            transfer_mode=getattr(self, "_TRANSFER_MODE", "push"),
+            transfer_mode=transfer_mode,
         )
 
     def _new_push_transfer_topology(self) -> TransferTopology:

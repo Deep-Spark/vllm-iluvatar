@@ -410,58 +410,6 @@ _W4A8_MODE_TO_FMT = {
 }
 
 
-def _unpack_w4a8_expert(packed: torch.Tensor, fmt: str) -> torch.Tensor:
-    """Unpack one expert INT4 TN/NN packed tensor to signed [N, K] float32."""
-    p = packed.cpu().to(torch.uint8)
-    lo = (p & 15).to(torch.int8)
-    hi = ((p >> 4) & 15).to(torch.int8)
-    lo = torch.where(lo >= 8, lo - 16, lo)
-    hi = torch.where(hi >= 8, hi - 16, hi)
-    if fmt == "ixinfer_tn":
-        n, half_k = p.shape
-        return (
-            torch.stack(
-                (lo.view(n, half_k // 16, 16), hi.view(n, half_k // 16, 16)),
-                dim=2,
-            )
-            .reshape(n, half_k * 2)
-            .float()
-        )
-    k, half_n = p.shape
-    n = half_n * 2
-    tiles = torch.stack((lo, hi), dim=0).view(2, k // 32, 2, 16, n // 32, 16)
-    return tiles.permute(4, 2, 5, 1, 0, 3).reshape(n, k).float()
-
-
-def _assert_w4a8_conversion_matches(
-    actual: torch.Tensor,
-    actual_scale: torch.Tensor,
-    expected: torch.Tensor,
-    expected_scale: torch.Tensor,
-    *,
-    fmt: str,
-    method: str,
-) -> None:
-    if method == "humming":
-        assert torch.equal(actual, expected)
-        torch.testing.assert_close(actual_scale, expected_scale, rtol=1e-5, atol=1e-7)
-        return
-    assert actual.dtype == torch.int8
-    assert actual.shape == expected.shape
-    assert torch.isfinite(actual_scale).all()
-    torch.testing.assert_close(actual_scale, expected_scale, rtol=2e-2, atol=1e-5)
-    scale_mult = 18.0 if fmt in ("ixinfer_tn", "ixinfer_nn") else 1.0
-    for e in range(actual.shape[0]):
-        q_act = _unpack_w4a8_expert(actual[e], fmt)
-        q_exp = _unpack_w4a8_expert(expected[e], fmt)
-        s_act = actual_scale[e].cpu().float().reshape(-1, 1) * scale_mult
-        s_exp = expected_scale[e].cpu().float().reshape(-1, 1) * scale_mult
-        deq_act = q_act * s_act
-        deq_exp = q_exp * s_exp
-        rel_diff = (deq_act - deq_exp).abs().mean() / (deq_exp.abs().mean() + 1e-6)
-        assert float(rel_diff) < 0.05
-
-
 @pytest.mark.parametrize(
     "mode",
     [
@@ -476,7 +424,6 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
     import inspect
 
     from ixformer.inference import functions as ops
-    from ixformer.inference.backend_registry import registry
 
     from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute
     from vllm_iluvatar.ilu_util.arch import cuda_arch
@@ -511,7 +458,8 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
     finally:
         session.close()
     weights = loader.finalize()
-    ref = registry.get_reference_impl("fp8_block_to_w4a8")
+    # Compare the loaded shards with a direct conversion of the checkpoint.
+    # The Torch converter uses different rounding and MSE arithmetic.
     fmt = _W4A8_MODE_TO_FMT[spec.format_id]
     for group in ("w13", "w2"):
         src = source[group]
@@ -520,7 +468,7 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
         actual_scale = getattr(weights, group + "_weight_scale")
         expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
         for e in range(local):
-            ref(
+            ops.fp8_block_to_w4a8(
                 src[e].cuda(),
                 scales[e].cuda(),
                 expected[e],
@@ -528,7 +476,7 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
                 block_shape=(128, 128),
                 weight_format=fmt,
                 quant_method=method,
+                backend="ixformer_native",
             )
-        _assert_w4a8_conversion_matches(
-            actual, actual_scale, expected, es, fmt=fmt, method=method
-        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual_scale, es, rtol=0, atol=0)

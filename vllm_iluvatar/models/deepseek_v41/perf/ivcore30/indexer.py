@@ -119,7 +119,10 @@ def _candidate_scores(
     if not _matrix(ids, (rows, 2048), device):
         return False
     slices = sparse_indexer.topk_slices(rows, width)
-    if slices not in (0, 2, 4):
+    # CQ fused kernels implement 4-slice (row_order=False) and 1-slice row-per-block
+    # (row_order=True) tie ordering. Dispatching slices=2 (rows=33..48) and slices=8
+    # (rows<=4) with row_order=True preserves set-exact Top-512 while avoiding fallback.
+    if slices not in (0, 2, 4, 8):
         return False
     sparse_indexer.candidate_mqa_topk_out(
         q,
@@ -190,7 +193,7 @@ def _dense_scores(
 ):
     if (
         (candidate_blocks is not None and not candidate_write)
-        or max_q_len != 6
+        or max_q_len not in (4, 6)
         or topk_tokens != 512
         or not q.is_cuda
         or initialized_decode
@@ -210,8 +213,10 @@ def _dense_scores(
         in ((64, False, False), (128, True, True))
         and (page == 64 or candidate_block_size == 8)
         and width == page * 1024
-        and 6 <= rows <= 256
-        and rows == 6 * requests
+        and 4 <= rows <= 256
+        and rows == max_q_len * requests
+        # Intentionally restricted to benchmarked EP8 MTP-3 bucket sizes (C++ supports any 4*R <= 256).
+        and (max_q_len == 6 or rows in (4, 8, 16, 32, 64, 128))
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
         and q.data_ptr() % 64 == 0
         and kv_cache.device == device
@@ -245,6 +250,10 @@ def _dense_scores(
 
     tokens = sparse_indexer.topk_slices(rows, width)
     blocks = sparse_indexer.topk_slices(rows, width // 8)
+    if max_q_len == 4:
+        expected_slices = (8, 8) if rows == 4 else ((4, 4) if rows <= 32 else (0, 0))
+        if (tokens, blocks) != expected_slices:
+            return False
     full_six_query = rows in (102, 120) and tokens == 0 and (page == 64 or blocks == 0)
 
     candidates = None
@@ -252,7 +261,7 @@ def _dense_scores(
         candidates = candidate_blocks[token_start:token_end]
         if not _dense(candidates, torch.int32, (rows, 2048), device):
             return False
-    if tokens not in (0, 2, 4) or blocks not in (0, 2, 4):
+    if tokens not in (0, 2, 4, 8) or blocks not in (0, 2, 4, 8):
         return False
     if logits is None:
         logits = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
@@ -266,6 +275,7 @@ def _dense_scores(
         pooled = torch.empty((rows, width // 8), dtype=torch.bfloat16, device=device)
         bounds = torch.empty((2, rows), dtype=torch.int32, device=device)
         sparse_indexer.dense_mqa_scores_out(*score_args, pooled, bounds)
+        # Map slices != 4 (0, 2, 8) to 1-slice row_order=True for set-exact Top-512.
         sparse_indexer.dense_mqa_select_out(
             logits,
             cu_seqlen_ks,

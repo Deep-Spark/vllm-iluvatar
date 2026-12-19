@@ -6,6 +6,8 @@ from vllm import envs
 from vllm_iluvatar.envs import _bool_reader, _int_reader, _str_reader
 
 _READERS = {
+    "VLLM_ILU_DSV41_ALLOW_MTP3": _bool_reader("VLLM_ILU_DSV41_ALLOW_MTP3", "0"),
+    "VLLM_ILU_DSV41_EP_P2P": _bool_reader("VLLM_ILU_DSV41_EP_P2P", "0"),
     "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K": _bool_reader(
         "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K", "1"
     ),

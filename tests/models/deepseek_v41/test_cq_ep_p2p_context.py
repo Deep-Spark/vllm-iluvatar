@@ -27,6 +27,10 @@ def test_context_ownership_retry_and_teardown(monkeypatch, require_dsv41_kernels
     create = Mock(side_effect=[None, a0, b0, a1])
     monkeypatch.setattr(ep_p2p.EpP2PContext, "try_create", create)
     get = ep_p2p.get_ep_p2p_context
+    monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
+    assert get(group_a, 24, 6) is None
+    assert create.call_count == 0
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "1")
     assert get(group_a, 24, 6) is None
     assert get(group_a, 24, 6) is a0
     assert get(group_a, 24, 6) is a0

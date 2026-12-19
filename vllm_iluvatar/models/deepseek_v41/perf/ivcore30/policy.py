@@ -58,4 +58,13 @@ def cq_pd_consumer_dspark_flex_k_eligible(vllm_config: Any | None) -> bool:
 
 
 def dspark_steps(config):
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        bool(settings.VLLM_ILU_DSV41_ALLOW_MTP3)
+        and getattr(config, "kv_transfer_config", None) is None
+        and getattr(parallel, "tensor_parallel_size", None) == 1
+        and getattr(parallel, "data_parallel_size", None) == 8
+        and getattr(parallel, "enable_expert_parallel", False)
+    ):
+        return (3, 5)
     return (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)

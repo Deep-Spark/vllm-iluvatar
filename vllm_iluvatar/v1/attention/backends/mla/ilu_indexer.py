@@ -1571,6 +1571,22 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 seq_lens = self.decode_seq_lens_buffer[:num_decodes]
             return seq_lens, block_table, decode_lens, num_decodes, requires_padding
 
+    def _compute_compressed_slot_mapping(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        indexer_block_table: torch.Tensor,
+    ) -> torch.Tensor:
+        return get_compressed_slot_mapping(
+            common_attn_metadata.num_actual_tokens,
+            common_attn_metadata.slot_mapping,
+            common_attn_metadata.query_start_loc,
+            common_attn_metadata.seq_lens,
+            indexer_block_table.clamp(min=0),
+            self.kv_cache_spec.num_states,
+            self.compress_ratio,
+            out=self.compressed_slot_mapping_buffer,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -1608,15 +1624,8 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     out=indexer_block_table,
                 )
             padded_num_tokens = common_attn_metadata.slot_mapping.shape[0]
-            get_compressed_slot_mapping(
-                common_attn_metadata.num_actual_tokens,
-                common_attn_metadata.slot_mapping,
-                common_attn_metadata.query_start_loc,
-                common_attn_metadata.seq_lens,
-                indexer_block_table.clamp(min=0),
-                self.kv_cache_spec.num_states,
-                self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+            self._compute_compressed_slot_mapping(
+                common_attn_metadata, indexer_block_table
             )
             # Expose the full CUDA-graph padded length (padding rows stay -1).
             slot_mapping = self.compressed_slot_mapping_buffer[:padded_num_tokens]

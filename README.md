@@ -101,8 +101,8 @@ serving — see the comments at the top of the `Dockerfile`.
 The documentation is a MkDocs project (`mkdocs.yaml`) published through Read the Docs.
 
 - [User guide](docs/getting_started/quickstart.md) — installation, quick start, models, and release notes
-- [Plugin design](docs/design/iluvatar_plugin_design.md)
-- [Development setup](docs/guides/7-how-to-set-up-the-dev-environment.md)
+- [Plugin design](docs/design/0-iluvatar-plugin-design.md)
+- [Development and review](AGENTS.md) — [guides](docs/guides/index.md) and [PR preparation](docs/guides/9-how-to-prepare-and-review-a-pull-request.md)
 - [Model integration](docs/guides/2-how-to-quickly-adapt-a-community-model.md)
 - [Quantization](docs/guides/8-how-to-use-iluvatar-runtime-quant-via-additional-config.md)
 - [Distributed inference](docs/guides/5-how-to-use-dp-ep.md)

@@ -154,6 +154,10 @@ Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请�
 
 注册函数放在 `distributed.kv_transfer` 包内，由 `register_general()` 的第三步 `apply_kv_transfer_registrations()` 调用。它集中使用 vLLM 官方 `KVConnectorFactory.register_connector` 注册 pull / push connector 名称，使 `--kv-transfer-config '{"kv_connector":"IluNixlConnector", ...}'`、`IluNixlPullConnector` 或 `IluNixlPushConnector` 都能解析到插件实现。各 connector 包内不再保留单独的 `nixl_patch.py` 注册入口，避免重复注册。
 
+#### 请求重入与异步写入
+
+改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。
+
 ---
 
 ## 3. WheelWithStartupPatch 设计逻辑
@@ -308,6 +312,10 @@ spawn worker 子进程路径:
 - `general_patches/models/deepseek_v41/patch_prefix_replay_alignment.py` 维护回放对齐的源码替换与校验。实例初始化时，`patch_scheduler_init.py` 只为符合条件的 DSV4.1 实例绑定策略。策略检查完整远端异步命中、Connector 能力、请求标识和本地边界。未绑定策略或条件不满足时沿用上游整块对齐。
 - 验证时在独立进程加载完整插件，记录最终调用链。重复注册后检查入口对象不变、包装没有增加、导入别名指向正确。比较各功能单独启用、共同启用、关闭及非目标场景的结果和副作用，涉及异常清理时补测失败路径。
 
+#### 升级与移除时的复核
+
+记录适配的上游来源、引入原因和移除条件。按目标锁定版本复核受影响的覆盖，即使该文件没有随升级修改。除 §2.6 的签名检查外，核对参数语义、状态和失败清理，不能仅刷新指纹或关闭校验。移除前以原故障和相邻正常输入确认上游已覆盖所需能力。
+
 ### 4.4 示例：general patch
 
 general patch 示范 copy / rebind 写法，均经 `general_patch` 脚手架 + `ilu_patch/general_patches/` 自动发现接入。下表「实现 / 接线」列分别给出 override 实现文件与集中接线文件：
@@ -344,7 +352,7 @@ PP 同步接收允许模型在自己的 PP 组实例上提供 `_ilu_pp_receive_p
 
 当社区把某个算子（`RMSNorm` 等）建成 `CustomOp` 时，vLLM 提供官方 OOT 扩展点 `CustomOp.register_oot`：可用一个子类替换社区实现，**无需 monkey patch、无社区源码改动**。本章讲算子这一路径；模型注册见第 6 章，二者同由 `ilu_register/` 编排。
 
-未量化 MoE 的 OOT 接入、权重生命周期、TN/NN 执行路径与精度契约见 [BF16 MoE 设计](bf16_moe_design.md)。
+未量化 MoE 的 OOT 接入、权重生命周期、TN/NN 执行路径与精度契约见 [BF16 MoE 设计](3-bf16-moe-design.md)。
 
 ### 5.1 ilu_register 编排概览（第 5、6、8 章共用）
 
@@ -479,6 +487,8 @@ if model_config.tokenizer_mode == "auto" and any(
 ### 6.6 其他已接入模型与新增指南
 
 除 qwen3（§6.4，覆盖社区已有架构）和 deepseek_v41（§6.5，全新 arch）外，当前还接入了以下模型：`deepseek_v4`、`deepseek_v32`、`hy_v3`、`hy_v4`、`qwen2_5_vl`、`qwen3_moe`、`qwen3_vl_moe`、`glm_moe_dsa`、`glm5next`、`minimax_m3`。它们分别属于上述两类范式之一。
+
+已有模型增加专属加速路径时，先查[模型专属 perf 隔离与性能验证](5-model-perf-isolation-and-measurement.md)。
 
 新增模型的具体步骤参见：
 
@@ -871,6 +881,12 @@ ruff 的规则集与上游对齐，定义在 `pyproject.toml` 的 `[tool.ruff.li
 ### 13.3 纯 Python 机制写 CPU-only 用例
 
 不依赖 GPU 的机制（如 `rebind_module_func` 的传播 / 身份匹配、签名校验）应写成 CPU-only 用例，无卡环境也能跑通。例：`tests/v1/attention/backends/test_fa_utils_patch.py` 用合成伪模块验证 `rebind_module_func` 同时改到源模块与已 `from-import` 的拷贝引用、且按身份不误伤同名异物。
+
+### 13.4 按行为选择验证层次
+
+设备计算变更给目标设备数值对照，加载变化检查真实权重或代表性分片，通信变化验证对应多进程或多卡路径，服务或模型对外行为变化给最小端到端样例。模拟和静态检查只证明所覆盖的机制，不能代替实际通信、图重放或端到端结果。可能阻塞的并发测试设置超时，失败后释放进程和资源。
+
+先复用命中目标路径且断言有效的用例与执行记录。回归证据和数值参考见[运行时契约](4-runtime-contracts-and-validation.md) R5。
 
 ## 14. DSpark context 与模型部署资源
 

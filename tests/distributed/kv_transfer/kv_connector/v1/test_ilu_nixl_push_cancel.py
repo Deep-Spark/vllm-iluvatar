@@ -62,6 +62,7 @@ def _make_push_scheduler(*, role: str = "kv_consumer") -> IluNixlPushConnectorSc
     sched.use_host_buffer = False
     sched._kv_lease_duration = 480
     sched._push_registration_timeout = 480.0
+    sched._reg_allocations = {}
     sched._init_proxy_registration()
     sched._reqs_need_recv = {}
     sched._remote_block_starts = {}
@@ -141,7 +142,8 @@ def _make_p_worker() -> IluNixlPushConnectorWorker:
     w._deferred_push_inbox = queue.Queue()
     w._finished_blocks_inbox = queue.Queue()
     w._evict_finished_inbox = queue.Queue()
-    w._lease_err_inbox = queue.Queue()
+    w._source_retire_inbox = queue.Queue()
+    w._source_draining = {}
     w._abort_err_inbox = queue.Queue()
     w._deferred_abort_err_inbox = queue.Queue()
     w._deferred_cancel_ack_inbox = queue.Queue()
@@ -237,6 +239,7 @@ def test_p_abort_after_push_reg_emits_fast_err_and_evicts():
 
     meta = IluNixlPushConnectorMetadata()
     meta.reqs_not_processed = {"cmpl-req1-4e5f6a7b"}
+    meta.producer_peers["cmpl-req1-4e5f6a7b"] = "eng-d0"
     w.start_load_kv(meta)
 
     rid, is_chunk = w._abort_err_inbox.get_nowait()
@@ -264,12 +267,12 @@ def test_p_abort_before_push_reg_tombstone_replies_fast_err_once():
     assert sent_errs == []
 
     # D's PUSH_REG arrives later over UCX: must immediately reply :ERR, not park.
-    reg = _sample_push_reg("cmpl-race-33334444")
+    reg = _sample_push_reg("cmpl-race-11112222")
     notif = PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg)
     w._handle_push_reg_notif(notif)
     assert sent_errs == [
-        ("cmpl-race-33334444", "eng-d0", 0),
-        ("cmpl-race-33334444", "eng-d0", 1),
+        ("cmpl-race-11112222", "eng-d0", 0),
+        ("cmpl-race-11112222", "eng-d0", 1),
     ]
     assert not w._pending_d_registrations
 
@@ -309,6 +312,8 @@ def test_p_abort_cold_start_triggers_full_handshake_then_deferred_err():
 
     reg = _sample_push_reg("cmpl-cold-1234abcd")
     w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg))
+    w._producer_peers["cmpl-cold-5678ef01"] = "eng-d0"
+    w._producer_peer_index.add("cmpl-cold-5678ef01")
     w._handle_aborted_send_on_writer("cmpl-cold-5678ef01", is_chunk_aborted=False)
 
     # Must request full handshake (notif_agents_only=False) so later WRITEs work.
@@ -510,7 +515,12 @@ def test_d_aborted_recv_fast_err_releases_immediately_skips_invalid_blocks_and_d
             "pp_size": 1,
         },
     )
-    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((4, 5, 6),))
+    blocks = SimpleNamespace(
+        get_unhashed_block_ids_all_groups=lambda: ((4, 5, 6),),
+        blocks=(
+            tuple(SimpleNamespace(is_null=False, block_hash=None) for _ in range(3)),
+        ),
+    )
     d_sched.update_state_after_alloc(req, blocks, num_external_tokens=128)
     meta_alloc = d_sched.build_connector_meta(SimpleNamespace())
     assert req_id in meta_alloc.reqs_to_recv
@@ -578,7 +588,12 @@ def test_d_cancel_active_recv_releases_when_p_never_saw_request_and_requires_pp_
             "pp_size": 2,
         },
     )
-    blocks = SimpleNamespace(get_unhashed_block_ids_all_groups=lambda: ((7, 8),))
+    blocks = SimpleNamespace(
+        get_unhashed_block_ids_all_groups=lambda: ((7, 8),),
+        blocks=(
+            tuple(SimpleNamespace(is_null=False, block_hash=None) for _ in range(2)),
+        ),
+    )
     d_sched.update_state_after_alloc(req, blocks, num_external_tokens=128)
     meta_alloc = d_sched.build_connector_meta(SimpleNamespace())
 
@@ -736,6 +751,7 @@ def test_d_cancel_active_recv_skips_write_if_p_finishes_later(monkeypatch):
     w._has_draining_or_stuck_sessions = lambda: False
 
     req_id = "cmpl-unilat-99887766"
+    w._reqs_to_process.add(req_id)
     cancel_reg = _sample_push_reg(req_id, notify_release_only=True)
     cancel_reg["cancel_active_recv"] = True
     w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel_reg))
@@ -828,6 +844,7 @@ def test_deferred_push_inbox_skips_write_after_cancel_or_abort(monkeypatch):
     w._has_draining_or_stuck_sessions = lambda: False
 
     req_cancel = "cmpl-uaf-11112222"
+    w._reqs_to_process.add(req_cancel)
     cancel_reg = _sample_push_reg(req_cancel, notify_release_only=True)
     cancel_reg["cancel_active_recv"] = True
     w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel_reg))
@@ -900,7 +917,7 @@ def test_chunked_push_abort_pp2_uses_quorum_cancel_and_handles_missing_target(
     req_id = "cmpl-notgt-12345678"
     w._reqs_to_send[req_id] = 1e9
     w._sending_transfers[req_id] = [777]
-    w._req_peer_targets["cmpl-notgt"] = ("eng-d0", req_id)
+    w._req_peer_targets[req_id] = ("eng-d0", req_id)
     w._cancel_ack_inflight_sends.add(req_id)
 
     thread = threading.Thread(target=w._push_writer_loop, daemon=True)
@@ -930,11 +947,11 @@ def test_chunked_push_abort_pp2_uses_quorum_cancel_and_handles_missing_target(
     assert late_cancels == []
     w2._handle_push_reg_notif(
         PUSH_REG_NOTIF_PREFIX
-        + encode_push_reg_wire(_sample_push_reg("cmpl-latechunk-bbbb2222"))
+        + encode_push_reg_wire(_sample_push_reg("cmpl-latechunk-aaaa1111"))
     )
     assert late_cancels == [
-        ("cmpl-latechunk-bbbb2222", "eng-d0", 0),
-        ("cmpl-latechunk-bbbb2222", "eng-d0", 1),
+        ("cmpl-latechunk-aaaa1111", "eng-d0", 0),
+        ("cmpl-latechunk-aaaa1111", "eng-d0", 1),
     ]
     assert late_errs == []
 
@@ -966,6 +983,7 @@ def test_chunked_push_unilateral_d_cancel_drops_subsequent_chunks_and_frees_p():
     w._host_staging_producer = False
 
     req_id = "cmpl-chunkcancel-1234abcd"
+    w._reqs_to_process.add(req_id)
     cancel_reg = _sample_push_reg(req_id, notify_release_only=True)
     cancel_reg["cancel_active_recv"] = True
     w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(cancel_reg))
@@ -1031,6 +1049,7 @@ def test_cancelled_handshake_future_does_not_raise_in_abort_or_cancel_callbacks(
     assert fut_err.cancel() is True
 
     reg2 = _sample_push_reg("cmpl-hs-33334444", notify_release_only=True)
+    w._reqs_to_process.add(reg2["request_id"])
     reg2["cancel_active_recv"] = True
     w._handle_push_reg_notif(PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg2))
     assert fut_cancel.cancel() is True
@@ -1156,8 +1175,8 @@ def test_inflight_chunk_cancel_clears_registrations_and_bypasses_open_suppressio
     )
     w._arm_one_chunk_request(p_req_id, cm1)
     assert (p_req_id, 1) not in w._chunk_plans
-    assert (p_req_id, 1) in w._chunk_pending
-    assert p_req_id in w._chunk_open
+    assert (p_req_id, 1) not in w._chunk_pending
+    assert p_req_id not in w._chunk_open
 
     thread = threading.Thread(target=w._push_writer_loop, daemon=True)
     thread.start()

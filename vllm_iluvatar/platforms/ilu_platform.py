@@ -514,9 +514,7 @@ def _make_iluvatar_platform():
                                 or ""
                             ).lower()
                         is_block_fp8 = (
-                            "fp8" in qmethod
-                            and store_dtype not in ("mxfp4", "w4a8_nn")
-                            and bool(wbs)
+                            "fp8" in qmethod and store_dtype != "mxfp4" and bool(wbs)
                         )
                     elif quant_config is not None:
                         is_block_fp8 = "fp8" in type(

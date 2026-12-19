@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise quant_method through the public Config entry, including fallbacks."""
 
+import importlib
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,7 +28,6 @@ CONFIGS = [IluFp8Config, IluDeepseekV4FP8Config, IluDeepseekV41FP8Config]
 PREFIX = "model.layers.1.ffn.experts"
 FALLBACKS = [
     (IluFp8Config, "FP8"),
-    (IluFp8Config, "block-FP8"),
     (IluDeepseekV4FP8Config, "block-FP8"),
     (IluDeepseekV4FP8Config, "NVFP4"),
     (IluDeepseekV41FP8Config, "block-FP8"),
@@ -65,7 +65,14 @@ def config_entry(config_cls, source, method, *, skipped=False, mode=None):
     quant = config_cls.from_config(checkpoint)
     layer = RoutedExperts.__new__(RoutedExperts)
     torch.nn.Module.__init__(layer)
-    layer.moe_config = SimpleNamespace(max_capture_size=1)
+    layer.moe_config = SimpleNamespace(
+        max_capture_size=1,
+        intermediate_size_per_partition=256,
+        hidden_dim=256,
+        tp_size=1,
+        is_lora_enabled=False,
+        moe_backend="auto",
+    )
     with set_current_vllm_config(config):
         yield quant, layer
 
@@ -80,6 +87,11 @@ def fallback_factory(monkeypatch, config_cls, source):
     elif config_cls is IluFp8Config and source == "block-FP8":
         target = "vllm_iluvatar.model_executor.layers.quantization.configs.fp8.IluFp8MoEMethod"
     else:
+        # Ensure subclasses of Fp8MoEMethod are imported before monkeypatching
+        # the base class; otherwise lazy import inside IluFp8Config binds a Mock.
+        importlib.import_module(
+            "vllm_iluvatar.model_executor.layers.quantization.backends.fp8.block_scaled_moe"
+        )
         target = "vllm.model_executor.layers.quantization.fp8.Fp8MoEMethod"
     factory = Mock(return_value=object())
     monkeypatch.setattr(target, factory)
@@ -96,7 +108,7 @@ def test_config_rejects_quant_method_before_fallback(
         config_entry(config_cls, source, method) as (config, layer),
         pytest.raises(
             ValueError,
-            match=f"quant_method={method!r} requires MXFP4 weights, got {source}",
+            match=f"quant_method={method!r} is not supported for {source}",
         ),
     ):
         config.get_quant_method(layer, PREFIX)
@@ -197,3 +209,109 @@ def test_moe_quant_method_does_not_validate_linear_source(monkeypatch, config_cl
     with config_entry(config_cls, "block-FP8", "mse", skipped=True) as (config, _):
         method = config.get_quant_method(object.__new__(LinearBase), PREFIX)
     assert isinstance(method, UnquantizedLinearMethod)
+
+
+@pytest.mark.parametrize(
+    "device_arch,mode,method",
+    [
+        ("ivcore30", "ixmm_w4a8_nn", "humming"),
+        ("ivcore30", "ixmm_w4a8_nn", "mse"),
+        ("ivcore11", None, "humming"),
+        ("ivcore11", None, "mse"),
+        ("ivcore11", "ixinfer_w4a8_tn_v2", "mse"),
+        ("ivcore11", "ixmm_w4a8_nn", "mse"),
+    ],
+)
+def test_fp8_config_accepts_block_fp8_w4a8_quant_methods(
+    monkeypatch, device_arch, mode, method
+):
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "0")
+    with config_entry(IluFp8Config, "block-FP8", method, mode=mode) as (config, layer):
+        selected = config.get_quant_method(layer, PREFIX)
+        assert isinstance(selected, IluFp8MoEMethod)
+        selected._select_compute()
+        assert selected.quant_method == method
+
+
+@pytest.mark.parametrize(
+    "device_arch,mode,method,native_fp8",
+    [
+        ("ivcore30", None, "mse", False),
+        ("ivcore30", "ixmm_fp4fp8", "humming", False),
+        ("ivcore30", "ixmm_w4a8_nn", "mse_rescaled", False),
+        ("ivcore11", None, "mse_rescaled", False),
+        ("ivcore30", None, "mse", True),
+    ],
+)
+def test_fp8_config_rejects_incompatible_block_fp8_quant_method(
+    monkeypatch, device_arch, mode, method, native_fp8
+):
+    monkeypatch.setattr(arch, "cuda_arch", lambda: device_arch)
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1" if native_fp8 else "0")
+    factory = fallback_factory(monkeypatch, IluFp8Config, "block-FP8")
+    with (
+        config_entry(IluFp8Config, "block-FP8", method, mode=mode) as (config, layer),
+        pytest.raises(ValueError, match="quant_method"),
+    ):
+        config.get_quant_method(layer, PREFIX)
+    factory.assert_not_called()
+
+
+def test_fp8_config_explicit_w4a8_mode_with_mse_overrides_native_fp8_env(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "1")
+    with config_entry(IluFp8Config, "block-FP8", "mse", mode="ixmm_w4a8_nn") as (
+        config,
+        layer,
+    ):
+        selected = config.get_quant_method(layer, PREFIX)
+        assert isinstance(selected, IluFp8MoEMethod)
+        selected._select_compute()
+        assert selected.selection.name == "ixmm_w4a8"
+        assert selected.quant_method == "mse"
+
+
+def test_fp8_config_rejects_removed_store_dtype_w4a8_nn():
+    with pytest.raises(ValueError, match="w4a8_nn"):
+        IluFp8Config.from_config(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "store_dtype": "w4a8_nn",
+            }
+        )
+
+
+def test_fp8_config_ivcore30_mse_error_only_recommends_ixmm_w4a8_nn(monkeypatch):
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    monkeypatch.setenv("VLLM_ILU_FP8_MOE_NATIVE", "0")
+    with (
+        config_entry(IluFp8Config, "block-FP8", "mse") as (config, layer),
+        pytest.raises(ValueError, match="requires ixmm_w4a8_nn") as exc_info,
+    ):
+        config.get_quant_method(layer, PREFIX)
+    assert "ixinfer_w4a8_" not in str(exc_info.value)
+
+
+def test_deepseek_v4_fp8_config_outside_vllm_config_does_not_crash():
+    cfg = IluDeepseekV4FP8Config.from_config(
+        {
+            "quant_method": "deepseek_v4_fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        }
+    )
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = SimpleNamespace(max_capture_size=0, use_deepep_ht_kernels=False)
+    method = cfg.get_quant_method(layer, "model.layers.3.mlp.experts")
+    assert isinstance(method, IluMxfp4MoEMethod)

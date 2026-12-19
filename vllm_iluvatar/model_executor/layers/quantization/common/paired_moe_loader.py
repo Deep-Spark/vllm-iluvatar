@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Source-independent paired expert loading and final parameter ownership."""
 
+import inspect
 from functools import lru_cache
 
 import torch
@@ -23,6 +24,24 @@ def _native_converter(name):
             f"Expert loading requires native {name}; install the matching IxFormer build"
         )
     return getattr(ops, name)
+
+
+def require_quant_method_converter(op_name: str, *, converter_fn=None):
+    converter = converter_fn if converter_fn is not None else _native_converter(op_name)
+    try:
+        parameter = inspect.signature(converter).parameters.get("quant_method")
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is None or parameter.kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        raise RuntimeError(
+            f"Non-legacy quantization requires an ixformer {op_name} "
+            "converter with a quant_method keyword; "
+            "upgrade ixformer before loading weights"
+        )
+    return converter
 
 
 class ExpertUploadBuffer:

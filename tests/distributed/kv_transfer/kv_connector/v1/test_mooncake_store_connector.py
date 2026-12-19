@@ -6,7 +6,7 @@ Covers:
   2. LookupKey protocol codec & per-engine IPC socket isolation.
   3. Deterministic topology namespace & paired DSv4.1 (`i4g32`/`i8g64`, split INT8
      indexer, SWA exclusion, forwarder skip_layers) + TP-sharded/Mamba layouts.
-  4. KVConnectorFactory registration, MultiConnector + OptNixlConnector +
+  4. KVConnectorFactory registration, MultiConnector + IluNixlPushConnector +
      prefix_state compatibility, and PP handshake fanout.
   5. 2P cross-Prefill DRAM offload & bit-exact restore (async & sync load),
      BlockPool pinning, KV events, stats, and reset_cache.
@@ -993,7 +993,7 @@ def test_nonuniform_pp_owners_tp_sharding_and_mamba() -> None:
             kv_role="kv_producer",
             kv_connector_extra_config={
                 "connectors": [
-                    {"kv_connector": "OptNixlConnector", "kv_role": "kv_producer"},
+                    {"kv_connector": "IluNixlPushConnector", "kv_role": "kv_producer"},
                     {"kv_connector": "IluMooncakeStoreConnector", "kv_role": "kv_both"},
                 ]
             },
@@ -1148,7 +1148,7 @@ def test_factory_registration_and_multiconnector_compat() -> None:
             kv_connector_extra_config={
                 "connectors": [
                     {
-                        "kv_connector": "OptNixlConnector",
+                        "kv_connector": "IluNixlPushConnector",
                         "kv_role": "kv_producer",
                         "kv_connector_extra_config": {},
                     },
@@ -1162,7 +1162,7 @@ def test_factory_registration_and_multiconnector_compat() -> None:
         )
     )
     resolved = prefix_transfer_config(multi_vllm_cfg)
-    assert resolved is not None and resolved.kv_connector == "OptNixlConnector"
+    assert resolved is not None and resolved.kv_connector == "IluNixlPushConnector"
 
     sentinel = object()
     attach_prefix_state(SimpleNamespace(sub_connectors=[fake_nixl, conn]), sentinel)
@@ -1632,11 +1632,9 @@ def test_pressure_recovery_preemption_and_load_errors(tmp_path, monkeypatch) -> 
         worker.shutdown()
 
 
-def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
-    tmp_path, monkeypatch
-) -> None:
+def test_multi_connector_kv_events_zmq_and_pd_discovery(tmp_path, monkeypatch) -> None:
     """Verify MultiConnector + KVOutputAggregator + ZmqEventPublisher (tcp://0.0.0.0:0)
-    end-to-end event forwarding, multi-step PP quorum, and OptNixl node_info discovery."""
+    end-to-end event forwarding, multi-step PP quorum, and PD node_info discovery."""
     import msgspec
     import zmq
     from vllm.config.kv_events import KVEventsConfig
@@ -1654,7 +1652,7 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
     from vllm_iluvatar.distributed.kv_transfer.multi_connector_kv_events import (
         _LAST_BOUND_BY_DP_RANK,
         MultiKVConnectorEvents,
-        build_opt_nixl_mooncake_node_info,
+        build_mooncake_node_info,
     )
     from vllm_iluvatar.ilu_patch.general_patches.kv_transfer.patch_multi_connector_kv_events import (
         register as register_multi_kv_events_patch,
@@ -1673,7 +1671,7 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
             kv_connector_extra_config={
                 "connectors": [
                     {
-                        "kv_connector": "OptNixlConnector",
+                        "kv_connector": "IluNixlPushConnector",
                         "kv_role": "kv_producer",
                         "kv_connector_extra_config": {},
                     },
@@ -1706,7 +1704,7 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
             is_kv_consumer=True,
             kv_connector_extra_config={
                 "connectors": [
-                    {"kv_connector": "OptNixlConnector", "kv_role": "kv_consumer"},
+                    {"kv_connector": "IluNixlPushConnector", "kv_role": "kv_consumer"},
                     {
                         "kv_connector": "IluMooncakeStoreConnector",
                         "kv_role": "kv_consumer",
@@ -1719,12 +1717,12 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
     configure_kv_transfer(cons_cfg)
     assert cons_cfg.kv_events_config.enable_kv_cache_events is False
 
-    # 2. Ephemeral ZmqEventPublisher (tcp://0.0.0.0:0) + OptNixl node_info resolution
+    # 2. Ephemeral ZmqEventPublisher (tcp://0.0.0.0:0) + PD node_info resolution
     saved_bound_dp0 = _LAST_BOUND_BY_DP_RANK.get(0)
     pub = EventPublisherFactory.create(prod_cfg.kv_events_config, data_parallel_rank=0)
     sub = zmq.Context.instance().socket(zmq.SUB)
     try:
-        node_info = build_opt_nixl_mooncake_node_info(prod_cfg, "127.0.0.1:5170")
+        node_info = build_mooncake_node_info(prod_cfg, "127.0.0.1:5170")
         assert node_info["kv_offload_shared"] == "cluster"
         assert node_info["shared_kv_pool_host"] == "10.100.0.131"
         assert node_info["shared_kv_pool_prefer_same_node"] is True
@@ -1737,8 +1735,8 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
         assert bound_port > 0
 
         # 2b. Child temp_config produced by MultiConnector._get_connector_classes_and_configs
-        # replaces kv_transfer_config with only OptNixlConnector; verify sibling Mooncake
-        # topology metadata is still preserved for OptNixlScheduler registration.
+        # replaces kv_transfer_config with only IluNixlPushConnector; verify sibling Mooncake
+        # topology metadata is still preserved for PD proxy registration.
         from vllm.config.kv_transfer import KVTransferConfig
 
         multi_parent_cfg = SimpleNamespace(
@@ -1754,11 +1752,9 @@ def test_multi_connector_kv_events_zmq_and_opt_nixl_discovery(
             multi_parent_cfg
         )
         assert len(child_entries) == 2
-        opt_nixl_child_cfg = child_entries[0][1]
-        assert opt_nixl_child_cfg.kv_transfer_config.kv_connector == "OptNixlConnector"
-        child_node_info = build_opt_nixl_mooncake_node_info(
-            opt_nixl_child_cfg, "127.0.0.1:5170"
-        )
+        nixl_child_cfg = child_entries[0][1]
+        assert nixl_child_cfg.kv_transfer_config.kv_connector == "IluNixlPushConnector"
+        child_node_info = build_mooncake_node_info(nixl_child_cfg, "127.0.0.1:5170")
         assert child_node_info["kv_offload_shared"] == "cluster"
         assert child_node_info["shared_kv_pool_host"] == "10.100.0.131"
         assert child_node_info["shared_kv_pool_prefer_same_node"] is True
@@ -2091,12 +2087,12 @@ def test_glm53_flash_kpool_mamba_hybrid_support() -> None:
     assert ns_fp8 != ns_bf16
 
 
-def test_opt_nixl_node_info_offload_shared_and_metrics_edge_cases(
+def test_mooncake_node_info_offload_shared_and_metrics_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_iluvatar.distributed.kv_transfer.multi_connector_kv_events import (
         _resolve_mooncake_metrics_url,
-        build_opt_nixl_mooncake_node_info,
+        build_mooncake_node_info,
     )
 
     # 1. Wildcard master_addr rewrites to server_host instead of 0.0.0.0.
@@ -2115,14 +2111,14 @@ def test_opt_nixl_node_info_offload_shared_and_metrics_edge_cases(
         "VLLM_ILU_KV_POOL_METRICS_URL", "http://10.100.0.141:9005/metrics"
     )
     non_mc_cfg = SimpleNamespace(kv_transfer_config=None, kv_events_config=None)
-    info = build_opt_nixl_mooncake_node_info(non_mc_cfg, "10.100.0.141:5170")
+    info = build_mooncake_node_info(non_mc_cfg, "10.100.0.141:5170")
     assert info["kv_offload_shared"] == "node"
     assert info["shared_kv_pool_host"] == "10.100.0.141"
     assert info["shared_kv_pool_metrics_url"] == "http://10.100.0.141:9005/metrics"
 
     # 3. Unrecognized kv_offload_shared falls back safely to default ("worker").
     monkeypatch.setenv("VLLM_ILU_KV_OFFLOAD_SHARED", "invalid_scope")
-    info_bad = build_opt_nixl_mooncake_node_info(non_mc_cfg, "10.100.0.141:5170")
+    info_bad = build_mooncake_node_info(non_mc_cfg, "10.100.0.141:5170")
     assert info_bad["kv_offload_shared"] == "worker"
     assert "shared_kv_pool_host" not in info_bad
     assert "shared_kv_pool_metrics_url" not in info_bad

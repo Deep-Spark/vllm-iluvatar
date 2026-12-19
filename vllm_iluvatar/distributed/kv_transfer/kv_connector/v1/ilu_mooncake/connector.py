@@ -4,7 +4,7 @@
 Supports both standard vLLM attention/hybrid models and DeepSeek-V4.1-Flash
 (paired compressed MLA KV + FP16 scales, split INT8 indexer K + FP32 scales,
 bounded-replay SWA, non-uniform PP=8 partitions, and MultiConnector composition
-with OptNixlConnector on Prefill nodes).
+with IluNixlPushConnector on Prefill nodes).
 """
 
 from __future__ import annotations
@@ -289,13 +289,13 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
-        """Ignore sibling OptNixlConnector handshake metadata in MultiConnector."""
+        """Ignore sibling NIXL connector handshake metadata in MultiConnector."""
         del metadata
 
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
-        """Ignore sibling OptNixlConnector PP handshake metadata in MultiConnector."""
+        """Ignore sibling NIXL connector PP handshake metadata in MultiConnector."""
         del metadata
 
     # ============================================================

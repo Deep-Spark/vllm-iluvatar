@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NIXL_CONNECTOR_VERSION,
     NixlAgentMetadata,
@@ -93,6 +94,10 @@ class PushObservabilityStats:
     skipped_redundant_push_regs: int = 0
     completed_early_buffered: int = 0
     lease_renewal_capped: int = 0
+    registration_acks: int = 0
+    registration_retries: int = 0
+    registration_relays: int = 0
+    registration_cancels: int = 0
 
     def record_wait_push_reg(self, wait_ms: float) -> None:
         if wait_ms < 0.0:
@@ -112,6 +117,10 @@ class PushObservabilityStats:
 
     def snapshot(self) -> dict[str, int | float]:
         return {
+            "registration_acks": self.registration_acks,
+            "registration_retries": self.registration_retries,
+            "registration_relays": self.registration_relays,
+            "registration_cancels": self.registration_cancels,
             "wait_push_reg_count": self.wait_push_reg_count,
             "wait_push_reg_avg_ms": (
                 self.wait_push_reg_total_ms / self.wait_push_reg_count
@@ -133,6 +142,16 @@ class PushObservabilityStats:
             "completed_early_buffered": self.completed_early_buffered,
             "lease_renewal_capped": self.lease_renewal_capped,
         }
+
+
+@dataclass
+class RegistrationSafety(KVConnectorWorkerMetadata):
+    # request, allocation epoch, decoder worker, confirmed drained
+    events: set[tuple[str, str, int, bool]] = field(default_factory=set)
+
+    def aggregate(self, other):
+        assert isinstance(other, RegistrationSafety)
+        return RegistrationSafety(self.events | other.events)
 
 
 @dataclass
@@ -192,6 +211,8 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     compress_ratios: list[int] | None = None
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"
+    supports_sequenced_registration_ack: bool = False
+    registration_writer: bool = True
     supports_remote_block_starts: bool = True
     group_is_ssm: list[bool] | None = None
 
@@ -273,6 +294,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
     def __init__(self) -> None:
         super().__init__()
         self.reqs_to_send_chunked: dict[ReqId, ChunkPushReqMeta] = {}
+        self.producer_peers: dict[ReqId, str] = {}
         # ``(engine_id, teardown_id)`` pairs so workers can ignore stale
         # disconnect metadata after a peer has already torn down / reconnected.
         self.disconnected_engines: tuple[tuple[str, int], ...] = ()

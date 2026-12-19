@@ -298,8 +298,13 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
         num_qps_per_rank = None
 
         if self.internode and not envs.VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE:
+            import deep_ep
+
             num_rdma_bytes = num_nvl_bytes
-            num_qps_per_rank = self.num_sms // 2
+            # Internode HT requires one QP per channel or at least one per
+            # SM. Use the Buffer's actual SM count for separate data and
+            # head-update QPs. The manager's default (20) can differ.
+            num_qps_per_rank = deep_ep.Buffer.num_sms
         else:
             num_rdma_bytes = 0
             num_qps_per_rank = 1

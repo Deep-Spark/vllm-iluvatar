@@ -82,6 +82,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     """
 
     compute_source = "MXFP4"
+    quant_method = "legacy"
 
     # [ILU override] Mxfp4MoEMethod.__init__ — delta: skip the parent body (it
     # calls select_deepseek_v4_mxfp4_moe_backend, which off ROCm either returns

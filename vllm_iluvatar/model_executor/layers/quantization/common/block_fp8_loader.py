@@ -6,6 +6,7 @@ from math import gcd
 
 import torch
 
+from vllm_iluvatar.config.ilu_compute import validate_moe_quant_method
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     MoEWeightSpec,
 )
@@ -14,7 +15,11 @@ from vllm_iluvatar.model_executor.layers.quantization.conversions.fp8_to_fp4 imp
     convert_to_ix30_fp4,
 )
 
-from .paired_moe_loader import PairedMoEWeightLoader, _native_converter
+from .paired_moe_loader import (
+    PairedMoEWeightLoader,
+    _native_converter,
+    require_quant_method_converter,
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,7 @@ class BlockFp8LoadSpec:
     w13_k_padded: int | None = None
     w2_n_padded: int | None = None
     w2_k_padded: int | None = None
+    quant_method: str = "legacy"
 
 
 class BlockFp8WeightLoader(PairedMoEWeightLoader):
@@ -256,7 +262,12 @@ class BlockFp8WeightLoader(PairedMoEWeightLoader):
 class BlockFp8ToW4A8Loader(BlockFp8WeightLoader):
     def __init__(self, weight_spec, load_spec):
         super().__init__(weight_spec, load_spec)
-        _native_converter("fp8_block_to_w4a8")
+        validate_moe_quant_method(
+            self.source_name, weight_spec.format_id, load_spec.quant_method
+        )
+        converter = _native_converter("fp8_block_to_w4a8")
+        if load_spec.quant_method != "legacy":
+            require_quant_method_converter("fp8_block_to_w4a8", converter_fn=converter)
 
     def convert_shard(self, weight, scale, target, target_scale):
         fmt = {
@@ -272,6 +283,11 @@ class BlockFp8ToW4A8Loader(BlockFp8WeightLoader):
             target_scale,
             block_shape=self._conversion_block,
             weight_format=fmt,
+            **(
+                {"quant_method": self.load_spec.quant_method}
+                if self.load_spec.quant_method != "legacy"
+                else {}
+            ),
             backend="ixformer_native",
         )
 
@@ -279,6 +295,9 @@ class BlockFp8ToW4A8Loader(BlockFp8WeightLoader):
 class BlockFp8ToFP4FP8Loader(BlockFp8WeightLoader):
     def __init__(self, weight_spec, load_spec):
         super().__init__(weight_spec, load_spec)
+        validate_moe_quant_method(
+            self.source_name, weight_spec.format_id, load_spec.quant_method
+        )
         if any(
             n % 128 == 0 and k % 256 == 0
             for n, k, _, _ in (self._local_geometry(group) for group in ("w13", "w2"))

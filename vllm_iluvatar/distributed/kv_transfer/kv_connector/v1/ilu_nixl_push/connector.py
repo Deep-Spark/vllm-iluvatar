@@ -160,6 +160,23 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def bind_gpu_block_pool(self, gpu_block_pool) -> None:
+        super().bind_gpu_block_pool(gpu_block_pool)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler._reg_block_pool = gpu_block_pool
+
+    def build_connector_worker_meta(self):
+        from .metadata import RegistrationSafety
+
+        recovery = getattr(self.connector_worker, "_recovery", None)
+        if recovery is None or recovery.safety.empty():
+            return None
+        events = set()
+        while not recovery.safety.empty():
+            rid, epoch, safe = recovery.safety.get_nowait()
+            events.add((rid, epoch, self.connector_worker._worker_global_rank, safe))
+        return RegistrationSafety(events)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self.connector_worker, IluNixlPushConnectorWorker)

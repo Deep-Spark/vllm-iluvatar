@@ -6,10 +6,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.handshake_validation import (
-    validate_descriptor_geometry,
-)
-from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.opt_nixl.memory_registration import (
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.memory_registration import (
     MemoryRegistrationPlanner,
     TensorRegistration,
 )
@@ -38,7 +35,6 @@ def test_bf16_multiple_owner_views_share_one_registered_allocation(block_outer):
     spec = MLAAttentionSpec(
         block_size=rows, num_kv_heads=1, head_size=width, dtype=torch.bfloat16
     )
-    registrations = []
     for index, name in enumerate(("a", "b")):
         cache = torch.as_strided(
             raw.view(torch.bfloat16),
@@ -53,16 +49,6 @@ def test_bf16_multiple_owner_views_share_one_registered_allocation(block_outer):
         assert geometry.registration_nbytes == size
         assert geometry.payload_segments == ((index * owner_stride, page_bytes),)
         assert geometry.descriptor_span <= size
-        registrations.append(geometry)
-    validate_descriptor_geometry(
-        local_ptr=[0, 0],
-        remote_ptr=[0, 0],
-        local_desc=[r.payload_segments for r in registrations],
-        remote_desc=[r.payload_segments for r in registrations],
-        local_block_len=[block_stride] * 2,
-        remote_block_len=[block_stride] * 2,
-        layer_desc=[spec] * 2,
-    )
 
 
 def test_overlay_alias_has_identical_address_geometry():
@@ -109,16 +95,3 @@ def test_tensor_stride_disagreement_is_rejected():
     )
     with pytest.raises(ValueError, match="allocation size|stride disagreement"):
         planner.describe(layer_name="layer", tensor=cache, spec=spec, num_blocks=3)
-
-
-def test_descriptor_geometry_retains_cross_block_bounds_check():
-    with pytest.raises(ValueError, match="exceeds block stride"):
-        validate_descriptor_geometry(
-            local_ptr=[0],
-            remote_ptr=[0],
-            local_desc=[[(3 * 64 + 32, 40)]],
-            remote_desc=[[(0, 40)]],
-            local_block_len=[64],
-            remote_block_len=[64],
-            layer_desc=[None],
-        )

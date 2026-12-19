@@ -124,9 +124,6 @@ class _FakeWorker(IluNixlPushConnectorWorkerMixin):
     def _log_failure(self, **kwargs) -> None:
         return None
 
-    def _ensure_req_indices(self) -> None:
-        self._pending_reg_index = set()
-
     def _cleanup_remote_engine(
         self, engine_id: str, *, log_eviction: bool = True
     ) -> None:

@@ -2,14 +2,14 @@
 
 On DeepSeek V4.1, reuse the producer's complete layer 0–20 state for D's
 128/129-token tail replay, then execute layers 21–39 normally. Ordinary KV
-transfer, cache publication and receive ownership stay in OptNixl. The original
-vLLM scheduler and vllm-router are not modified.
+transfer, cache publication and receive ownership stay in the Iluvatar NIXL
+connector. The original vLLM scheduler and vllm-router are not modified.
 
 ## Standard lifecycle
 
 Use `vllm serve ...` (or `python -m vllm.entrypoints.cli.main serve ...`) with the
-normal Iluvatar platform plugin and OptNixl connector. No special worker class,
-engine entry point, Python proxy or separate state process is needed.
+normal Iluvatar platform plugin and Iluvatar NIXL connector. No special worker
+class, engine entry point, Python proxy or separate state process is needed.
 
 The supported V4.1 V2-runner PD configuration enables reuse automatically. To
 perform a diagnostic comparison, set
@@ -55,7 +55,7 @@ reported at configuration time.
 
 Each P engine currently resides on one host. Its local workers export pinned
 CPU shards; a thread owned by the existing P connector scheduler assembles them.
-D pulls immutable packets through that P's already registered OptNixl side
+D pulls immutable packets through that P's already registered NIXL side
 channel. Multiple P engines use their own identities/endpoints. P and D can run
 on separate machines: they need no shared filesystem, shared `/dev/shm`, shared
 nonce or extra network port. Addresses must be mutually reachable, and the

@@ -4,10 +4,39 @@
 from vllm.config import get_current_vllm_config
 
 _MOE_QUANT_METHODS = ("legacy", "humming", "mse", "mse_rescaled")
+_MXFP4_DIRECT_QUANT_FORMATS = (
+    "ixinfer_w4a8_nn_v2",
+    "ixinfer_w4a8_tn_v2",
+    "ixmm_w4a8_nn",
+)
+_W4A8_FORMAT_IDS = (
+    "ixmm_w4a8_nn",
+    "ixinfer_w4a8_nn_v2",
+    "ixinfer_w4a8_tn_v2",
+    "ixinfer_w4a8_nn_v1",
+)
+# Declarative capability matrix: (checkpoint source, target weight format_id)
+# -> supported ilu_compute.moe.quant_method values. Any pair absent from this
+# table permits only "legacy".
+_MOE_QUANT_METHOD_SUPPORT: dict[tuple[str, str], tuple[str, ...]] = {
+    **{
+        ("MXFP4", fmt): ("legacy", "humming", "mse", "mse_rescaled")
+        for fmt in _MXFP4_DIRECT_QUANT_FORMATS
+    },
+    **{
+        (source, fmt): ("legacy", "humming", "mse")
+        for source in ("block-FP8", "MXFP8")
+        for fmt in _W4A8_FORMAT_IDS
+    },
+}
+_MOE_QUANT_METHOD_SOURCES = frozenset(source for source, _ in _MOE_QUANT_METHOD_SUPPORT)
 
 
 def compute_options(section: str) -> dict:
-    config = get_current_vllm_config()
+    try:
+        config = get_current_vllm_config()
+    except AssertionError:
+        return {}
     raw = (config.additional_config or {}).get("ilu_compute", {})
     if not isinstance(raw, dict):
         raise ValueError("ilu_compute must be an object")
@@ -41,13 +70,74 @@ def has_moe_compute_override() -> bool:
     )
 
 
+def reject_non_legacy_moe_quant_method(
+    *, source: str, reason: str | None = None
+) -> dict:
+    """Reject non-legacy quant_method before delegating to a non-converting path."""
+    options = compute_options("moe")
+    method = options.get("quant_method", "legacy")
+    if method != "legacy":
+        detail = f" ({reason})" if reason else ""
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={method!r} is not supported for "
+            f"{source}{detail}"
+        )
+    return options
+
+
+def validate_moe_quant_method(
+    source: str,
+    format_id: str,
+    quant_method: str,
+    *,
+    arch: str | None = None,
+) -> str:
+    """Validate that (source, format_id) supports quant_method."""
+    if quant_method not in _MOE_QUANT_METHODS:
+        raise ValueError(f"Unsupported ilu_compute.moe.quant_method: {quant_method!r}")
+    if quant_method == "legacy":
+        return quant_method
+    allowed = _MOE_QUANT_METHOD_SUPPORT.get((source, format_id), ("legacy",))
+    if quant_method in allowed:
+        return quant_method
+    formats_for_method = tuple(
+        fmt
+        for (src, fmt), methods in _MOE_QUANT_METHOD_SUPPORT.items()
+        if src == source and quant_method in methods
+    )
+    if arch is not None and arch in _EXPERT_MODES:
+        arch_modes = _EXPERT_MODES[arch]
+        arch_formats = tuple(fmt for fmt in formats_for_method if fmt in arch_modes)
+        if arch_formats:
+            formats_for_method = arch_formats
+    if len(formats_for_method) == 1:
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={quant_method!r} for {source} "
+            f"requires {formats_for_method[0]}, got {format_id}"
+        )
+    if formats_for_method:
+        supported = ", ".join(formats_for_method)
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={quant_method!r} for {source} "
+            f"requires one of ({supported}), got {format_id}"
+        )
+    if len(allowed) > 1:
+        raise ValueError(
+            f"ilu_compute.moe.quant_method={quant_method!r} is not supported "
+            f"for {source} ({format_id}); supported: {allowed}"
+        )
+    raise ValueError(
+        f"ilu_compute.moe.quant_method={quant_method!r} is not supported for {source}"
+    )
+
+
 def moe_compute_options(*, source: str) -> dict:
     options = compute_options("moe")
     method = options.get("quant_method", "legacy")
-    if method != "legacy" and source != "MXFP4":
+    if method != "legacy" and source not in _MOE_QUANT_METHOD_SOURCES:
         raise ValueError(
-            f"ilu_compute.moe.quant_method={method!r} requires MXFP4 weights, "
-            f"got {source}"
+            f"ilu_compute.moe.quant_method={method!r} is not supported for "
+            f"{source}; supported sources: {tuple(sorted(_MOE_QUANT_METHOD_SOURCES))}"
         )
     return options
 
@@ -93,7 +183,9 @@ def native_ple_backend() -> str:
 
 def native_moe_compute():
     """The expert compute for a native checkpoint, or ``None`` to stay W16A16."""
-    mode = moe_compute_options(source="native BF16/FP16").get("mode", "auto")
+    mode = reject_non_legacy_moe_quant_method(source="native BF16/FP16").get(
+        "mode", "auto"
+    )
     if mode == NATIVE_PRECISION_MODE:
         return None
     return select_four_bit_expert_compute("ivcore11", mode, source="native BF16/FP16")

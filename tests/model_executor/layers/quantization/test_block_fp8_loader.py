@@ -297,3 +297,238 @@ def test_direct_parameter_writes_and_upload_cleanup(tmp_path, monkeypatch, fail)
         slots = list(session.buffers.values())
         session.close()
     assert all(slot.host is slot.gpu is slot.conversion is None for slot in slots)
+
+
+@pytest.mark.parametrize("method", ["legacy", "humming", "mse"])
+@pytest.mark.parametrize(
+    "format_id,layout,mult,expected_fmt",
+    [
+        ("ixmm_w4a8_nn", "NN", 1, "ixmm_nn"),
+        ("ixinfer_w4a8_nn_v2", "NN", 18, "ixinfer_nn"),
+        ("ixinfer_w4a8_tn_v2", "TN", 18, "ixinfer_tn"),
+        ("ixinfer_w4a8_nn_v1", "NN", 1, "ixinfer_nn_v1"),
+    ],
+)
+def test_block_fp8_loader_passes_quant_method_when_non_legacy(
+    monkeypatch, method, format_id, layout, mult, expected_fmt
+):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader as module,
+    )
+
+    def convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        block_shape,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(convert)
+    monkeypatch.setattr(module, "_native_converter", lambda _: converter)
+    spec = MoEWeightSpec(format_id, layout, torch.int8, code_multiplier=mult)
+    loader = make_block_fp8_loader(
+        spec, BlockFp8LoadSpec(1, 256, 256, (128, 128), quant_method=method)
+    )
+    loader._conversion_block = (128, 128)
+    inputs = tuple(object() for _ in range(4))
+    loader.convert_shard(*inputs)
+    expected_kwargs = {
+        "block_shape": (128, 128),
+        "weight_format": expected_fmt,
+        "backend": "ixformer_native",
+    }
+    if method != "legacy":
+        expected_kwargs["quant_method"] = method
+    converter.assert_called_once_with(*inputs, **expected_kwargs)
+
+
+@pytest.mark.parametrize("method", ["legacy", "humming", "mse"])
+def test_block_fp8_loader_checks_old_converter_before_allocating(monkeypatch, method):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader as module,
+    )
+
+    def old_convert(
+        weight, scale, target, target_scale, *, block_shape, weight_format, backend
+    ):
+        pass
+
+    converter = create_autospec(old_convert)
+    monkeypatch.setattr(module, "_native_converter", lambda _: converter)
+    spec = MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)
+    load_spec = BlockFp8LoadSpec(1, 256, 256, (128, 128), quant_method=method)
+    if method == "legacy":
+        loader = make_block_fp8_loader(spec, load_spec)
+        loader._conversion_block = (128, 128)
+        inputs = tuple(object() for _ in range(4))
+        loader.convert_shard(*inputs)
+        converter.assert_called_once_with(
+            *inputs,
+            block_shape=(128, 128),
+            weight_format="ixmm_nn",
+            backend="ixformer_native",
+        )
+    else:
+        with pytest.raises(
+            RuntimeError, match="upgrade ixformer before loading weights"
+        ):
+            make_block_fp8_loader(spec, load_spec)
+        converter.assert_not_called()
+
+
+def test_block_fp8_loader_rejects_unsupported_quant_method_and_format():
+    fp4_spec = MoEWeightSpec(
+        "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
+    )
+    with pytest.raises(ValueError, match="quant_method"):
+        make_block_fp8_loader(
+            fp4_spec, BlockFp8LoadSpec(1, 256, 256, (128, 128), quant_method="mse")
+        )
+    w4a8_spec = MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)
+    with pytest.raises(ValueError, match="not supported"):
+        make_block_fp8_loader(
+            w4a8_spec,
+            BlockFp8LoadSpec(1, 256, 256, (128, 128), quant_method="mse_rescaled"),
+        )
+
+
+_W4A8_MODE_TO_FMT = {
+    "ixmm_w4a8_nn": "ixmm_nn",
+    "ixinfer_w4a8_nn_v2": "ixinfer_nn",
+    "ixinfer_w4a8_tn_v2": "ixinfer_tn",
+    "ixinfer_w4a8_nn_v1": "ixinfer_nn_v1",
+}
+
+
+def _unpack_w4a8_expert(packed: torch.Tensor, fmt: str) -> torch.Tensor:
+    """Unpack one expert INT4 TN/NN packed tensor to signed [N, K] float32."""
+    p = packed.cpu().to(torch.uint8)
+    lo = (p & 15).to(torch.int8)
+    hi = ((p >> 4) & 15).to(torch.int8)
+    lo = torch.where(lo >= 8, lo - 16, lo)
+    hi = torch.where(hi >= 8, hi - 16, hi)
+    if fmt == "ixinfer_tn":
+        n, half_k = p.shape
+        return (
+            torch.stack(
+                (lo.view(n, half_k // 16, 16), hi.view(n, half_k // 16, 16)),
+                dim=2,
+            )
+            .reshape(n, half_k * 2)
+            .float()
+        )
+    k, half_n = p.shape
+    n = half_n * 2
+    tiles = torch.stack((lo, hi), dim=0).view(2, k // 32, 2, 16, n // 32, 16)
+    return tiles.permute(4, 2, 5, 1, 0, 3).reshape(n, k).float()
+
+
+def _assert_w4a8_conversion_matches(
+    actual: torch.Tensor,
+    actual_scale: torch.Tensor,
+    expected: torch.Tensor,
+    expected_scale: torch.Tensor,
+    *,
+    fmt: str,
+    method: str,
+) -> None:
+    if method == "humming":
+        assert torch.equal(actual, expected)
+        torch.testing.assert_close(actual_scale, expected_scale, rtol=1e-5, atol=1e-7)
+        return
+    assert actual.dtype == torch.int8
+    assert actual.shape == expected.shape
+    assert torch.isfinite(actual_scale).all()
+    torch.testing.assert_close(actual_scale, expected_scale, rtol=2e-2, atol=1e-5)
+    scale_mult = 18.0 if fmt in ("ixinfer_tn", "ixinfer_nn") else 1.0
+    for e in range(actual.shape[0]):
+        q_act = _unpack_w4a8_expert(actual[e], fmt)
+        q_exp = _unpack_w4a8_expert(expected[e], fmt)
+        s_act = actual_scale[e].cpu().float().reshape(-1, 1) * scale_mult
+        s_exp = expected_scale[e].cpu().float().reshape(-1, 1) * scale_mult
+        deq_act = q_act * s_act
+        deq_exp = q_exp * s_exp
+        rel_diff = (deq_act - deq_exp).abs().mean() / (deq_exp.abs().mean() + 1e-6)
+        assert float(rel_diff) < 0.05
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ixmm_w4a8_nn",
+        "ixinfer_w4a8_nn_v2",
+        "ixinfer_w4a8_tn_v2",
+        "ixinfer_w4a8_nn_v1",
+    ],
+)
+@pytest.mark.parametrize("method", ["humming", "mse"])
+def test_native_load_w4a8_quant_method(tmp_path, mode, method):
+    import inspect
+
+    from ixformer.inference import functions as ops
+    from ixformer.inference.backend_registry import registry
+
+    from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute
+    from vllm_iluvatar.ilu_util.arch import cuda_arch
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        get_moe_backend,
+    )
+
+    arch = cuda_arch()
+    if arch not in ("ivcore11", "ivcore30") or not torch.cuda.is_available():
+        pytest.skip("requires a supported Iluvatar GPU")
+    if arch == "ivcore30" and mode != "ixmm_w4a8_nn":
+        pytest.skip(f"{mode} is only supported on ivcore11")
+    if "quant_method" not in inspect.signature(ops.fp8_block_to_w4a8).parameters:
+        pytest.skip("installed ixformer fp8_block_to_w4a8 lacks quant_method")
+    selection = select_four_bit_expert_compute(arch, mode, source="block-FP8")
+    spec = get_moe_backend(selection).weight_specs[selection.layout]
+    local, h, m = 2, 256, 256
+    layer = torch.nn.Module()
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e
+    loader = make_block_fp8_loader(
+        spec, BlockFp8LoadSpec(local, h, m, (128, 128), quant_method=method)
+    )
+    with torch.device("cuda"):
+        loader.create_weights(layer, {})
+    source, refs = _checkpoint(tmp_path, local, h, m, 1, torch.float32, True)
+    session = PairedLoadSession({loader: "experts"})
+    session.bind()
+    try:
+        _route(layer, refs, session, local, whole=True)
+        with torch.device("cuda"):
+            session.finish()
+    finally:
+        session.close()
+    weights = loader.finalize()
+    ref = registry.get_reference_impl("fp8_block_to_w4a8")
+    fmt = _W4A8_MODE_TO_FMT[spec.format_id]
+    for group in ("w13", "w2"):
+        src = source[group]
+        scales = source[group + "_scale"].float()
+        actual = getattr(weights, group + "_weight")
+        actual_scale = getattr(weights, group + "_weight_scale")
+        expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
+        for e in range(local):
+            ref(
+                src[e].cuda(),
+                scales[e].cuda(),
+                expected[e],
+                es[e],
+                block_shape=(128, 128),
+                weight_format=fmt,
+                quant_method=method,
+            )
+        _assert_w4a8_conversion_matches(
+            actual, actual_scale, expected, es, fmt=fmt, method=method
+        )

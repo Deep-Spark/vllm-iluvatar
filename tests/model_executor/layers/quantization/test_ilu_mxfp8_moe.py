@@ -283,3 +283,125 @@ def test_both_mxfp8_configs_share_one_expert_method():
 
     assert IluMxFp8Config.FusedMoEMethodCls is IluMxFp8MoEMethod
     assert IluModelOptMxFp8Config.FusedMoEMethodCls is IluMxFp8MoEMethod
+
+
+@pytest.mark.parametrize("method", ["humming", "mse"])
+def test_mxfp8_loader_supports_w4a8_quant_method(monkeypatch, method):
+    from unittest.mock import create_autospec
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader as module,
+    )
+
+    def convert(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        block_shape,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        pass
+
+    converter = create_autospec(convert)
+    monkeypatch.setattr(module, "_native_converter", lambda _: converter)
+    spec = MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)
+    loader = make_mxfp8_loader(
+        spec, BlockFp8LoadSpec(1, 256, 256, MXFP8_BLOCK_SHAPE, quant_method=method)
+    )
+    loader._conversion_block = MXFP8_BLOCK_SHAPE
+    inputs = tuple(object() for _ in range(4))
+    loader.convert_shard(*inputs)
+    converter.assert_called_once_with(
+        *inputs,
+        block_shape=MXFP8_BLOCK_SHAPE,
+        weight_format="ixmm_nn",
+        quant_method=method,
+        backend="ixformer_native",
+    )
+
+    fp4_spec = MoEWeightSpec(
+        "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
+    )
+    with pytest.raises(ValueError, match="quant_method"):
+        make_mxfp8_loader(
+            fp4_spec,
+            BlockFp8LoadSpec(1, 256, 256, MXFP8_BLOCK_SHAPE, quant_method=method),
+        )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ixmm_w4a8_nn",
+        "ixinfer_w4a8_nn_v2",
+        "ixinfer_w4a8_tn_v2",
+        "ixinfer_w4a8_nn_v1",
+    ],
+)
+@pytest.mark.parametrize("method", ["humming", "mse"])
+def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
+    import inspect
+
+    from ixformer.inference import functions as ops
+    from ixformer.inference.backend_registry import registry
+
+    from tests.model_executor.layers.quantization.test_block_fp8_loader import (
+        _W4A8_MODE_TO_FMT,
+        _assert_w4a8_conversion_matches,
+    )
+    from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute
+    from vllm_iluvatar.ilu_util.arch import cuda_arch
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        get_moe_backend,
+    )
+
+    arch = cuda_arch()
+    if arch not in ("ivcore11", "ivcore30") or not torch.cuda.is_available():
+        pytest.skip("requires a supported Iluvatar GPU")
+    if arch == "ivcore30" and mode != "ixmm_w4a8_nn":
+        pytest.skip(f"{mode} is only supported on ivcore11")
+    if "quant_method" not in inspect.signature(ops.fp8_block_to_w4a8).parameters:
+        pytest.skip("installed ixformer fp8_block_to_w4a8 lacks quant_method")
+    selection = select_four_bit_expert_compute(arch, mode, source="MXFP8")
+    spec = get_moe_backend(selection).weight_specs[selection.layout]
+    local, h, m = 2, 256, 256
+    layer = _layer(local, 1)
+    loader = make_mxfp8_loader(
+        spec, BlockFp8LoadSpec(local, h, m, MXFP8_BLOCK_SHAPE, quant_method=method)
+    )
+    with torch.device("cuda"):
+        loader.create_weights(layer, {})
+    source, refs = _checkpoint(tmp_path, local, h, m, 1)
+    session = PairedLoadSession({loader: "experts"})
+    session.bind()
+    try:
+        _route(layer, refs, session, local)
+        with torch.device("cuda"):
+            session.finish()
+    finally:
+        session.close()
+    weights = loader.finalize()
+    ref = registry.get_reference_impl("fp8_block_to_w4a8")
+    fmt = _W4A8_MODE_TO_FMT[spec.format_id]
+    for group in ("w13", "w2"):
+        src, scales = _local_source(source, group, local, 1, 1)
+        actual = getattr(weights, group + "_weight")
+        actual_scale = getattr(weights, group + "_weight_scale")
+        expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
+        for e in range(local):
+            ref(
+                src[e].cuda(),
+                scales[e].cuda(),
+                expected[e],
+                es[e],
+                block_shape=MXFP8_BLOCK_SHAPE,
+                weight_format=fmt,
+                quant_method=method,
+            )
+        _assert_w4a8_conversion_matches(
+            actual, actual_scale, expected, es, fmt=fmt, method=method
+        )

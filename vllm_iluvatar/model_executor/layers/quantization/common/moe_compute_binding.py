@@ -332,14 +332,30 @@ class MoEComputeBindingMixin:
             from vllm_iluvatar.config.ilu_compute import (
                 moe_compute_options,
                 select_four_bit_expert_compute,
+                validate_moe_quant_method,
             )
             from vllm_iluvatar.ilu_util.arch import cuda_arch
+            from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+                get_moe_backend,
+            )
 
-            self.selection = select_four_bit_expert_compute(
-                cuda_arch(),
-                moe_compute_options(source=self.compute_source).get("mode", "auto"),
+            options = moe_compute_options(source=self.compute_source)
+            device_arch = cuda_arch()
+            selection = select_four_bit_expert_compute(
+                device_arch,
+                options.get("mode", "auto"),
                 source=self.compute_source,
             )
+            quant_method = options.get("quant_method", "legacy")
+            weight_spec = get_moe_backend(selection).weight_specs[selection.layout]
+            validate_moe_quant_method(
+                self.compute_source,
+                weight_spec.format_id,
+                quant_method,
+                arch=device_arch if self.compute_source != "MXFP4" else None,
+            )
+            self.selection = selection
+            self.quant_method = quant_method
         return self.selection
 
     def _compute_config(self, layer):

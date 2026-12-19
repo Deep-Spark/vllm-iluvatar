@@ -114,12 +114,12 @@ def test_push_pd_role_accepts_direct_and_multi_with_push_connector() -> None:
 
 
 def test_push_pd_role_rejects_non_push_multiconnector_and_mixed_mode() -> None:
-    cfg_mooncake_opt = _make_vllm_config(
+    cfg_mooncake_pull = _make_vllm_config(
         kv_connector="MultiConnector",
         kv_role="kv_consumer",
         kv_extra={
             "connectors": [
-                {"kv_connector": "OptNixlConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "IluNixlPullConnector", "kv_role": "kv_consumer"},
                 {"kv_connector": "IluMooncakeStoreConnector", "kv_role": "kv_both"},
             ]
         },
@@ -129,7 +129,7 @@ def test_push_pd_role_rejects_non_push_multiconnector_and_mixed_mode() -> None:
     cfg_other_model = _make_vllm_config(model_type="qwen3")
 
     with patch("vllm_iluvatar.ilu_util.arch.is_ivcore30", return_value=True):
-        assert is_tg300_push_pd_role(cfg_mooncake_opt, role="consumer") is False
+        assert is_tg300_push_pd_role(cfg_mooncake_pull, role="consumer") is False
         assert is_tg300_push_pd_role(cfg_standalone, role="consumer") is False
         assert is_tg300_push_pd_role(cfg_both, role="consumer") is False
         assert is_tg300_push_pd_role(cfg_both, role="producer") is False
@@ -202,7 +202,7 @@ def test_text_only_pd_consumer_compat_patch(arch) -> None:
     # Other models, multimodal mode, EC transfer, or producers delegate to upstream.
     for cfg in (
         _make_vllm_config(model_type="qwen3", kv_role="kv_consumer"),
-        _make_vllm_config(kv_connector="OptNixlConnector"),
+        _make_vllm_config(kv_connector="IluNixlPullConnector"),
         _make_vllm_config(enable_mm_embeds=True),
         _make_vllm_config(kv_role="kv_consumer", language_model_only=False),
         _make_vllm_config(kv_role="kv_consumer", ec_transfer_config=SimpleNamespace()),

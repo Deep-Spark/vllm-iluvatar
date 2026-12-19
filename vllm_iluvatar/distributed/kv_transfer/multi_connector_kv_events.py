@@ -3,13 +3,13 @@
 
 Bridges three gaps for multi-node Prefill sharing Mooncake KVCacheStorage:
   1. Wraps per-child ``KVConnectorKVEvents`` inside ``MultiKVConnectorEvents``
-     so ``MultiConnector([OptNixlConnector, IluMooncakeStoreConnector])``
+     so ``MultiConnector([IluNixlPushConnector, IluMooncakeStoreConnector])``
      forwards ``IluMooncakeStoreKVEvents`` through ``KVOutputAggregator`` to
      ``Scheduler`` / ``ZmqEventPublisher``.
   2. Supports ``tcp://0.0.0.0:0`` ephemeral all-interface ZMQ PUB binding and
      records the OS-assigned port per ``KVEventsConfig`` / ``dp_rank`` so
      multiple Prefill engines on the same host never collide on port 5557.
-  3. Auto-populates OptNixl ``node_info`` with Mooncake store locality and the
+  3. Auto-populates PD proxy ``node_info`` with Mooncake store locality and the
      reachable ``kv_events_endpoint`` so ``vllm-router`` subscribes
      automatically upon Prefill registration.
 """
@@ -283,7 +283,7 @@ def multi_get_connector_classes_and_configs(
     shallow copy of ``vllm_config`` per child and overwrites its
     ``kv_transfer_config`` with the single child connector's config. Attaching
     the enclosing parent ``kv_transfer_config`` allows sibling connectors (such
-    as ``OptNixlConnector``) to inspect Mooncake offload topology metadata.
+    as ``IluNixlPushConnector``) to inspect Mooncake offload topology metadata.
     """
     result = origin_fn(vllm_config)
     parent_kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
@@ -519,11 +519,11 @@ def _resolve_mooncake_metrics_url(
     return f"http://{formatted}:{port}/metrics"
 
 
-def build_opt_nixl_mooncake_node_info(
+def build_mooncake_node_info(
     vllm_config: Any,
     server_addr: str,
 ) -> dict[str, Any]:
-    """Build optional KV-offload sharing & KV-event fields for OptNixl ``PUT_NODE_META_MSG``.
+    """Build optional KV-offload sharing & KV-event fields for PD ``PUT_NODE_META_MSG``.
 
     Publishes the unified ``kv_offload_shared`` scope (``"worker"``, ``"node"``,
     or ``"cluster"``) alongside ``shared_kv_pool_*`` fields.
@@ -603,10 +603,10 @@ def update_kv_offload_node_info(
     """Update ``node_info`` with shared KV-offload topology and KV-event fields.
 
     Shared entry point for all PD proxy registration paths (e.g.
-    ``OptNixlConnector``, ``IluNixlPushConnector``, and future connectors).
+    ``IluNixlPushConnector`` and future connectors).
     Updates ``node_info`` in place and returns it.
     """
     raw_addr = server_addr if server_addr is not None else node_info.get("server_addr")
     resolved_addr = str(raw_addr or "")
-    node_info.update(build_opt_nixl_mooncake_node_info(vllm_config, resolved_addr))
+    node_info.update(build_mooncake_node_info(vllm_config, resolved_addr))
     return node_info

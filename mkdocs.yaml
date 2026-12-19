@@ -64,6 +64,7 @@ theme:
     - toc.follow
 
 hooks:
+  - docs/mkdocs/hooks/design_redirects.py
   - docs/mkdocs/hooks/remove_announcement.py
   - docs/mkdocs/hooks/url_schemes.py
   - docs/mkdocs/hooks/doc_sources.py

@@ -14,6 +14,8 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 )
 from vllm.scalar_type import scalar_types
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
 if TYPE_CHECKING:
     from ...configs.awq import IluAutoAWQConfig
 
@@ -53,6 +55,9 @@ class IluAWQMarlinLinearMethod(BaseAWQLinearMethod):
             params_dtype=params_dtype,
             **extra_weight_attrs,
         )
+        # Upstream still allocates int32 qweight/qzeros as ``empty``; dummy
+        # CUDA fill skips integers. Neutralize after the parent registers.
+        weight_utils.neutralize_dummy_params(layer)
         output_size_per_partition = sum(output_partition_sizes)
         group_size = (
             self.quant_config.group_size

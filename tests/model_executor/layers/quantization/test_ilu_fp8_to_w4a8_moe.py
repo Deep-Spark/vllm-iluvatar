@@ -312,6 +312,28 @@ def feed(layer, tensor, shard, expert, scale=False):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@_requires_ivcore30
+def test_dummy_load_skips_fp8_coverage(monkeypatch):
+    """``--load-format dummy`` never streams shards; finalize must still bind."""
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    layer, method = select()
+    with torch.device("cuda"):
+        method.create_weights(
+            layer, 2, 256, 2048, torch.bfloat16, weight_loader=layer.weight_loader
+        )
+    assert not method._converted
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    layer.w2_weight_scale.data.fill_(-1.0)
+    method.process_weights_after_loading(layer)
+    assert method._finalized
+    assert torch.isfinite(layer.w13_weight_scale).all()
+    assert (layer.w13_weight_scale >= 1e-8).all()
+    assert not hasattr(layer, "w13_weight_scale_inv")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("tp,rank", [(1, 0), (2, 0), (2, 1), (4, 3), (8, 7), (16, 15)])
 @pytest.mark.parametrize("scale_first", [False, True])
 @_requires_ivcore30

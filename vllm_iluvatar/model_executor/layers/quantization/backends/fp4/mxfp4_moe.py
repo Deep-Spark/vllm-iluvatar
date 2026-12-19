@@ -47,7 +47,6 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
-from vllm.config import get_current_vllm_config_or_none
 
 # Same import surface community ``quantization/mxfp4.py:8-15`` uses -- the
 # package root, not the defining modules, which is what keeps this free of the
@@ -59,6 +58,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
@@ -178,18 +178,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
             raise ValueError(
                 "MXFP4 streaming requires unpadded bias-free gated experts"
             )
-        config = get_current_vllm_config_or_none()
-        if config is not None:
-            fmt = config.load_config.load_format
-            if str(getattr(fmt, "value", fmt)) not in (
-                "auto",
-                "safetensors",
-                "pt",
-                "npcache",
-            ):
-                raise ValueError(
-                    "MXFP4 streaming requires a sequential checkpoint loader"
-                )
+        weight_utils.require_non_streaming_load(where="MXFP4 streaming")
         backend = make_moe_compute(self._compute_config(layer), self.selection)
         validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
         validate_contiguous_expert_map(backend, layer, num_experts, self.moe)

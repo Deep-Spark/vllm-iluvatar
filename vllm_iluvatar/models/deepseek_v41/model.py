@@ -61,6 +61,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
     enable_ixmm_ll_decode,
     is_target_backbone_moe_layer,
 )
+from vllm_iluvatar.models.common.dummy_side_tables import DummySideTablesMixin
 from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8ForCausalLM,
     IluDeepseekV4Fp8MLP,
@@ -1457,9 +1458,17 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             ):
                 continue
             layer.engram.load_from_checkpoint(self.model_path)
+        for engram in self._engram_layers():
+            if engram.wkv_weight is None:
+                raise RuntimeError(
+                    f"Engram layer {engram.layer_id}: wkv_weight missing after "
+                    "load_from_checkpoint (refusing silent disable)"
+                )
 
 
-class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
+class IluDeepseekV41ForCausalLM(
+    DummySideTablesMixin, IluDeepseekV4Fp8ForCausalLM, SupportsEagle3
+):
     """DeepSeek-V4.1-Flash on Iluvatar, raw FP8 checkpoint."""
 
     is_attention_free = False

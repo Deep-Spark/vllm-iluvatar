@@ -22,6 +22,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.scalar_type import scalar_types
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (  # noqa: E501
     W4A8GemmInfo,
     pad_tensor,
@@ -150,7 +151,9 @@ class IluCompressedTensorsW4A8Int(CompressedTensorsScheme):
             # Checkpoint is kernel-packed NN ``[K, N/2]``. PackedvLLMParameter
             # halves fused QKV / gate_up shard offsets along output_dim.
             weight = PackedvLLMParameter(
-                data=torch.empty(self.gemm_info.get_weight_shape(), dtype=torch.int8),
+                data=weight_utils.alloc_for_load(
+                    self.gemm_info.get_weight_shape(), torch.int8
+                ),
                 input_dim=0,
                 output_dim=1,
                 packed_dim=1,
@@ -159,7 +162,9 @@ class IluCompressedTensorsW4A8Int(CompressedTensorsScheme):
             )
         else:
             weight = ModelWeightParameter(
-                data=torch.empty(self.gemm_info.get_weight_shape(), dtype=torch.int8),
+                data=weight_utils.alloc_for_load(
+                    self.gemm_info.get_weight_shape(), torch.int8
+                ),
                 input_dim=0,
                 output_dim=1,
                 weight_loader=weight_loader,
@@ -169,14 +174,18 @@ class IluCompressedTensorsW4A8Int(CompressedTensorsScheme):
         # WEIGHT SCALE
         if self.strategy == QuantizationStrategy.CHANNEL:
             weight_scale = ChannelQuantScaleParameter(
-                data=torch.empty((self.gemm_info.get_n(), 1), dtype=torch.float32),
+                data=weight_utils.alloc_for_load(
+                    (self.gemm_info.get_n(), 1), torch.float32, scale=True
+                ),
                 output_dim=0,
                 weight_loader=weight_loader,
             )
         else:
             assert self.strategy == QuantizationStrategy.TENSOR
             weight_scale = PerTensorScaleParameter(
-                data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
+                data=weight_utils.alloc_for_load(
+                    (len(output_partition_sizes),), torch.float32, scale=True
+                ),
                 weight_loader=weight_loader,
             )
         layer.register_parameter("weight_scale", weight_scale)

@@ -61,6 +61,8 @@ class IluW8A8Int8LinearMethod(LinearMethodBase):
         raise NotImplementedError
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Dense Linear: always run real quantize (upstream DummyModelLoader
+        # style). Not carve-out (3) — layer is small vs MoE unpack OOM.
         qweight, channel_scale = self._quantize(layer)
         replace_parameter(layer, "weight", qweight)
         layer.register_parameter(

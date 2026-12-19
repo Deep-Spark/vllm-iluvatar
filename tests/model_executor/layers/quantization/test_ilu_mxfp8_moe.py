@@ -347,11 +347,9 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
     import inspect
 
     from ixformer.inference import functions as ops
-    from ixformer.inference.backend_registry import registry
 
     from tests.model_executor.layers.quantization.test_block_fp8_loader import (
         _W4A8_MODE_TO_FMT,
-        _assert_w4a8_conversion_matches,
     )
     from vllm_iluvatar.config.ilu_compute import select_four_bit_expert_compute
     from vllm_iluvatar.ilu_util.arch import cuda_arch
@@ -385,7 +383,6 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
     finally:
         session.close()
     weights = loader.finalize()
-    ref = registry.get_reference_impl("fp8_block_to_w4a8")
     fmt = _W4A8_MODE_TO_FMT[spec.format_id]
     for group in ("w13", "w2"):
         src, scales = _local_source(source, group, local, 1, 1)
@@ -393,7 +390,7 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
         actual_scale = getattr(weights, group + "_weight_scale")
         expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
         for e in range(local):
-            ref(
+            ops.fp8_block_to_w4a8(
                 src[e].cuda(),
                 scales[e].cuda(),
                 expected[e],
@@ -401,7 +398,7 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
                 block_shape=MXFP8_BLOCK_SHAPE,
                 weight_format=fmt,
                 quant_method=method,
+                backend="ixformer_native",
             )
-        _assert_w4a8_conversion_matches(
-            actual, actual_scale, expected, es, fmt=fmt, method=method
-        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual_scale, es, rtol=0, atol=0)

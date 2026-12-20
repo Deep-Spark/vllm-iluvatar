@@ -181,8 +181,8 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             routed_expert.swizzle_n32(layer.w2_weight_scale.detach())
         )
         start = layer.moe_config.ep_rank * n
-        if (layer.top_k == 6 and layer.global_num_experts == 384 and n == 24) or (
-            layer.top_k == 3 and layer.global_num_experts == 128 and n == 8
+        if (layer.top_k == 6 and layer.global_num_experts == 384 and n in (24, 48)) or (
+            layer.top_k == 3 and layer.global_num_experts == 128 and n in (8, 16)
         ):
             if layer.top_k == 6:
                 # Slot 63 marks a non-local expert. A replication count of one

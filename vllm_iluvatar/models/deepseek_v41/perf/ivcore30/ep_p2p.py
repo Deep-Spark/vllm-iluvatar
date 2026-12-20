@@ -120,6 +120,10 @@ class EpP2PContext:
         return [value for value, _ in all_results]
 
     def _alloc_local(self):
+        # Report the veto through the existing initialization vote: a local
+        # early return would strand peers in the slab-handle exchange.
+        if settings.DSV41_FORCE_COLLECTIVE_EP:
+            raise _PeerInitializationError("DSV41_FORCE_COLLECTIVE_EP requested")
         dptr, fd, size, handle = self.ops.alloc_cumem_slab(
             self.world_size, self.dev_idx
         )

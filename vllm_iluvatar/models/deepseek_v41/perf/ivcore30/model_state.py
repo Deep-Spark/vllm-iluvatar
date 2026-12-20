@@ -40,15 +40,20 @@ class CQModelState(IluDeepseekV41ModelState):
                 model_specific_attn_metadata=model_specific_attn_metadata,
             )
 
-        n, t = input_batch.num_reqs, input_batch.num_tokens
+        real_n, real_t = input_batch.num_reqs, input_batch.num_tokens
+        n = input_batch.num_reqs_after_padding
+        t = input_batch.num_tokens_after_padding
         if (
             cudagraph_mode != CUDAGraphMode.FULL
             or for_capture
             or ubatch_idx
-            or n != input_batch.num_reqs_after_padding
-            or t != input_batch.num_tokens_after_padding
-            or not n
-            or not t
+            or not real_n
+            or not real_t
+            or n < real_n
+            or t < real_t
+            or len(input_batch.query_start_loc_np) < n + 1
+            or input_batch.query_start_loc.shape[0] < n + 1
+            or input_batch.seq_lens.shape[0] < n
             or input_batch.is_prefilling_np.any()
             or model_specific_attn_metadata is not None
             or self._replay is None
@@ -68,8 +73,11 @@ class CQModelState(IluDeepseekV41ModelState):
         from . import swa_groups
 
         # The inherited V4.1 state writes replay starts into this stable buffer.
-        # Always let it prepare the live anchor and handle prefix reuse itself.
-        replay = ReplayAttnMetadata(self._replay_start[:n]) if self._replay[0] else None
+        # On pure decode (is_prefilling_np all False), replay starts are zero for
+        # both real and padded requests; NativeRefresh binds immutable zeros.
+        replay = (
+            ReplayAttnMetadata(self._replay_start[:real_n]) if self._replay[0] else None
+        )
         query_len = input_batch.max_query_len
         if query_len is None:
             query_len = input_batch.num_scheduled_tokens.max().item()
@@ -77,11 +85,12 @@ class CQModelState(IluDeepseekV41ModelState):
             num_reqs=n,
             num_tokens=t,
             max_query_len=query_len,
+            pure_decode=True,
             query_start_loc_cpu=torch.from_numpy(
                 input_batch.query_start_loc_np[: n + 1]
             ),
             query_start_loc_gpu=input_batch.query_start_loc[: n + 1],
-            seq_lens=input_batch.seq_lens,
+            seq_lens=input_batch.seq_lens[:n],
             slot_mappings=slot_mappings,
             block_tables=block_tables,
             attn_groups=attn_groups,

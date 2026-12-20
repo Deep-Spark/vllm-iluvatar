@@ -17,10 +17,12 @@ def layout(tensor):
 
 def eligible_inputs(kw, replay_type):
     n, t, q = kw["num_reqs"], kw["num_tokens"], kw["max_query_len"]
+    pure_decode = bool(kw.get("pure_decode", False))
     if (
         not n
+        or not t
         or not q
-        or t != n * q
+        or (not pure_decode and t != n * q)
         or kw.get("for_cudagraph_capture")
         or kw.get("ubatch_idx")
         or kw.get("causal", True) is not True
@@ -38,11 +40,17 @@ def eligible_inputs(kw, replay_type):
         return False
     extra = kw.get("model_specific_attn_metadata")
     if extra is not None and (
-        type(extra) is not replay_type or extra.replay_start.numel() < n
+        type(extra) is not replay_type
+        or (not pure_decode and extra.replay_start.numel() < n)
     ):
         return False
     qsl = kw["query_start_loc_cpu"].numpy()
-    return len(qsl) == n + 1 and qsl[0] == 0 and np.all(np.diff(qsl) == q)
+    if len(qsl) != n + 1 or qsl[0] != 0:
+        return False
+    diffs = np.diff(qsl)
+    if pure_decode:
+        return bool(np.all((diffs >= 0) & (diffs <= q)) and int(qsl[-1]) <= t)
+    return bool(np.all(diffs == q))
 
 
 class DecodeGroups:
@@ -84,15 +92,18 @@ class DecodeGroups:
 
     def signature(self, kw):
         extra = kw.get("model_specific_attn_metadata")
+        pure_decode = bool(kw.get("pure_decode", False))
         return (
             kw["num_reqs"],
+            kw["num_tokens"],
             kw["max_query_len"],
+            pure_decode,
             id(kw["kv_cache_config"]),
             torch.cuda.current_stream(kw["seq_lens"].device).cuda_stream,
             layout(kw["query_start_loc_gpu"]),
             layout(kw["seq_lens"]),
             layout(kw["slot_mappings"]),
-            layout(extra.replay_start) if extra is not None else None,
+            None if (pure_decode or extra is None) else layout(extra.replay_start),
             tuple(
                 (
                     layout(kw["block_tables"][i]),
@@ -103,7 +114,9 @@ class DecodeGroups:
                     layout(b.is_valid_token),
                     layout(b.decode_swa_indices),
                     layout(b.decode_swa_lens),
-                    layout(b.no_replay_start) if extra is None else None,
+                    layout(b.no_replay_start)
+                    if (pure_decode or extra is None)
+                    else None,
                 )
                 for i, _, b in self.selected
             ),
@@ -111,10 +124,15 @@ class DecodeGroups:
 
     def run(self, original, kw):
         tokens = kw["num_tokens"]
-        if not self.selected:
+        num_reqs = kw["num_reqs"]
+        if not self.selected or any(
+            kw["max_query_len"] > b.decode_threshold for _, _, b in self.selected
+        ):
             return original(**kw)
+        pure_decode = bool(kw.get("pure_decode", False))
+        plan_key = (num_reqs, tokens)
         signature = self.signature(kw)
-        plan = self.plans.get(tokens)
+        plan = self.plans.get(plan_key)
         if plan is not None and signature == plan[0]:
             _, native, entries, req_ptr = plan
             result = original(**dict(kw, attn_groups=self.filtered))
@@ -132,15 +150,33 @@ class DecodeGroups:
                         result[name] = m
                 return result
 
-        self.plans.pop(tokens, None)
+        self.plans.pop(plan_key, None)
         result = original(**kw)
         req_ptr = result[self.anchor].token_to_req_indices.data_ptr()
         rows, entries = [], []
         extra = kw.get("model_specific_attn_metadata")
         for i, names, b in self.selected:
             m = result[names[0]]
+            if pure_decode:
+                allowed_replay_ptrs = {b.no_replay_start.data_ptr()}
+                buf = getattr(b, "_replay_start_buffer", None)
+                if buf is not None:
+                    allowed_replay_ptrs.add(buf.data_ptr())
+                if extra is not None:
+                    allowed_replay_ptrs.add(extra.replay_start.data_ptr())
+                replay_ok = (
+                    b.no_replay_start.numel() >= num_reqs
+                    and m.replay_start.data_ptr() in allowed_replay_ptrs
+                )
+                replay_tensor = b.no_replay_start
+            else:
+                expected_replay = (
+                    b.no_replay_start if extra is None else extra.replay_start
+                )
+                replay_ok = m.replay_start.data_ptr() == expected_replay.data_ptr()
+                replay_tensor = None
             if (
-                m.num_decodes != kw["num_reqs"]
+                m.num_decodes != num_reqs
                 or m.num_prefills
                 or m.num_decode_tokens != tokens
                 or m.causal is not True
@@ -150,19 +186,18 @@ class DecodeGroups:
                     for key, value in vars(m).items()
                     if key.startswith("tile_sched_")
                 )
-                or m.replay_start.data_ptr()
-                != (
-                    b.no_replay_start if extra is None else extra.replay_start
-                ).data_ptr()
+                or not replay_ok
             ):
                 return result
-            rows.append((kw["slot_mappings"][i], b, m))
             template = copy(m)
+            if replay_tensor is not None:
+                template.replay_start = replay_tensor
             template.flashinfer_sparse_index_cache = {}
+            rows.append((kw["slot_mappings"][i], b, template))
             entries.append((names, template))
         try:
             native = NativeRefresh(rows, tokens)
         except UnsupportedLayout:
             return result
-        self.plans[tokens] = (signature, native, entries, req_ptr)
+        self.plans[plan_key] = (signature, native, entries, req_ptr)
         return result

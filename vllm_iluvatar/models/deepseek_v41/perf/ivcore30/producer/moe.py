@@ -11,7 +11,48 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 impor
 )
 
 
-def bind_moe(experts, kernels):
+def _bind_w2(compute):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
+    )
+
+    if type(compute) is not IxMMW4A8Backend or compute.selection.layout != "NN":
+        return
+    try:
+        from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v2
+    except (ImportError, OSError):
+        return
+    if callable(gemm_i4_i8_fp16_graph_group_v2):
+        compute.gemm = partial(_w2, gemm_i4_i8_fp16_graph_group_v2, compute.gemm)
+
+
+def _w2(kernel, original, weights, x, scale, prefix, layout, output=None, mode=None):
+    # IxMMW4A8Backend has already validated the NN packed weights and layout.
+    if (
+        prefix != "w2"
+        or output is None
+        or x.ndim != 2
+        or x.shape[0] < 4096
+        or x.dtype != torch.int8
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or output.dtype != torch.bfloat16
+        or not output.is_contiguous()
+        or output.device != x.device
+    ):
+        return original(weights, x, scale, prefix, layout, output, mode=mode)
+    kernel(
+        x,
+        weights.w2_weight,
+        scale.reshape(-1).contiguous(),
+        weights.w2_weight_scale.flatten(1),
+        layout,
+        output,
+    )
+    return output
+
+
+def bind_moe(experts, kernels, *, w2_v2=False):
     quant = experts._quant_method
     quant = getattr(quant, "old_quant_method", quant)
     bind = getattr(quant, "_bind_compute", None)
@@ -21,8 +62,10 @@ def bind_moe(experts, kernels):
     def bind_expansion(*args, **kwargs):
         result = bind(*args, **kwargs)
         compute = quant._compute
-        if type(compute) is IxMMFP4FP8Backend:
+        if kernels is not None and type(compute) is IxMMFP4FP8Backend:
             compute.run_standard = partial(_run, compute, kernels, compute.run_standard)
+        elif w2_v2:
+            _bind_w2(compute)
         return result
 
     # Weight finalization binds compute before communication captures it.

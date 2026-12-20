@@ -13,6 +13,8 @@ from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     _two_level_filter,
 )
 
+from . import settings
+
 
 def _dense(tensor, dtype, shape, device):
     return (
@@ -83,7 +85,11 @@ def _candidate_scores(
         1 <= rows <= 256
         and 1 <= max_q_len <= 6
         and rows == requests * max_q_len
-        and 65536 <= width <= 131072
+        # Older CQ wheels only implement the original 64K-128K interval.
+        and (
+            65536 <= width <= 131072
+            or (8 <= width <= 1048576 and settings.VLLM_ILU_DSV41_EXTENDED_INDEXER)
+        )
         and width % 8 == 0
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
         and q.data_ptr() % 64 == 0
@@ -106,13 +112,6 @@ def _candidate_scores(
             for t in (cu_seqlen_ks, cu_seqlen_ke, valid_lens)
         )
         and _dense(topk_indices_buffer, torch.int32, (rows, 512), device)
-        and (
-            logits is None
-            or (
-                _dense(logits, torch.bfloat16, (rows, width), device)
-                and logits.data_ptr() % 16 == 0
-            )
-        )
     ):
         return False
     ids = candidate_blocks[token_start:token_end]
@@ -122,7 +121,7 @@ def _candidate_scores(
     # CQ fused kernels implement 4-slice (row_order=False) and 1-slice row-per-block
     # (row_order=True) tie ordering. Dispatching slices=2 (rows=33..48) and slices=8
     # (rows<=4) with row_order=True preserves score-exact Top-512 while avoiding fallback.
-    if slices not in (0, 2, 4, 8):
+    if width <= 131072 and slices not in (0, 2, 4, 8):
         return False
     sparse_indexer.candidate_mqa_topk_out(
         q,
@@ -137,7 +136,7 @@ def _candidate_scores(
         topk_indices_buffer,
         max_q_len,
         width,
-        slices != 4,
+        width > 131072 or slices != 4,
     )
     return True
 

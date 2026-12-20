@@ -59,6 +59,12 @@ class CQForCausalLM(IluDeepseekV41VLForCausalLM):
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        if getattr(
+            getattr(vllm_config, "engram_config", None), "dp_shared_memory", False
+        ):
+            from .engram import bind_shared_load
+
+            bind_shared_load(self.language_model)
         # ``load_weights`` resolves HF names into this wrapper's namespace up
         # front, so the text model's own mapper must be a no-op: its suffix
         # rules are not idempotent ("lm_head.weight".endswith("head.weight")

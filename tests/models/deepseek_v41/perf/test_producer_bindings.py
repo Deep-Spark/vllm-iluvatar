@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import prefill, settings
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.producer import (
     attention,
@@ -245,3 +246,97 @@ def test_alternate_schedule_preserves_shared_metadata(monkeypatch):
     assert built.prefill.chunks is ordinary
     assert built.prefill.producer_chunks == ["optimized"]
     assert builder.build_one_prefill_chunk.call_args.args[1] == slice(0, 2048)
+
+
+@pytest.mark.parametrize(
+    "enabled,available", [(False, True), (True, False), (True, True)]
+)
+def test_w2_v2_binds_only_selected_instance(monkeypatch, enabled, available):
+    import sys
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
+    )
+
+    kernel = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "ixmm.gemm.i4_i8_fp16",
+        NS(gemm_i4_i8_fp16_graph_group_v2=kernel) if available else NS(),
+    )
+    compute = object.__new__(IxMMW4A8Backend)
+    compute.selection = NS(layout="NN")
+    original = compute.gemm = Mock(return_value="base")
+    quant = NS(_bind_compute=Mock(), _compute=compute)
+    moe.bind_moe(NS(_quant_method=quant), None, w2_v2=enabled)
+    quant._bind_compute()
+    if not enabled or not available:
+        assert compute.gemm is original
+        return
+    x = Mock(is_cuda=True, ndim=2, shape=(4095, 256), dtype=torch.int8, device="cuda")
+    output = Mock(dtype=torch.bfloat16, device=x.device)
+    weights = NS(w2_weight=object(), w2_weight_scale=torch.ones(2, 1, 8))
+    scale = torch.ones(4096, 1)
+    assert compute.gemm(weights, x, scale, "w2", 11, output) == "base"
+    x.shape = (4096, 256)
+    assert compute.gemm(weights, x, scale, "w13", 11, output) == "base"
+    assert compute.gemm(weights, x, scale, "w2", 11) == "base"
+    kernel.assert_not_called()
+    assert compute.gemm(weights, x, scale, "w2", 11, output) is output
+    args = kernel.call_args.args
+    assert args[0] is x and args[1] is weights.w2_weight
+    assert args[2].shape == (4096,) and args[3].shape == (2, 8)
+    assert args[4:] == (11, output)
+    kernel.side_effect = RuntimeError("launch")
+    with pytest.raises(RuntimeError, match="launch"):
+        compute.gemm(weights, x, scale, "w2", 11, output)
+    assert original.call_count == 3
+
+
+def test_wo_slim_wheel_and_mixed_decode_keep_original():
+    original = Mock(return_value="base")
+    attn = NS(
+        _project_attention_output=original,
+        _uses_fused_inverse_rope=lambda: False,
+        _uses_prefill_fp8_o_proj=lambda _: True,
+        _num_decode_tokens=lambda _: 1,
+    )
+    attention.bind_wo(attn, NS())
+    assert attn._project_attention_output is original
+    ops = Mock()
+    attention.bind_wo(attn, ops)
+    assert attn._project_attention_output(torch.empty(256), None) == "base"
+    ops.maybe_prefill_inv_rope_grouped_fp8_quant.assert_not_called()
+
+
+@requires_corex30
+def test_w2_v2_group_layout_and_per_channel_scales():
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+        IxMMW4A8Backend,
+    )
+
+    ixmm = pytest.importorskip("ixmm.gemm.i4_i8_fp16")
+    if not hasattr(ixmm, "gemm_i4_i8_fp16_graph_group_v2"):
+        pytest.skip("requires grouped W4A8 V2")
+    compute = object.__new__(IxMMW4A8Backend)
+    compute.selection = NS(layout="NN")
+    compute.gemm = Mock(side_effect=AssertionError("unexpected fallback"))
+    moe._bind_w2(compute)
+
+    m, k, n = 4096, 256, 512
+    layout = torch.tensor(
+        [[0, 1024, 1], [1024, m, 0]], dtype=torch.int32, device="cuda"
+    )
+    x = torch.ones((m, k), dtype=torch.int8, device="cuda")
+    scale = torch.ones(m, device="cuda")
+    scale[::2] = 0.25
+    logical = torch.ones((2, k, n), dtype=torch.int8, device="cuda")
+    logical[1].fill_(-2)
+    ws = torch.ones((2, n), device="cuda")
+    ws[:, 1::2] = 0.5
+    weights = NS(w2_weight=ixmm.preswizzle_w4a8_weight(logical), w2_weight_scale=ws)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    assert compute.gemm(weights, x, scale, "w2", layout, out) is out
+    expected = k * scale[:, None] * ws[0]
+    expected[:1024].mul_(-2)
+    torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)

@@ -7,6 +7,7 @@ from vllm.sequence import IntermediateTensors
 from ....attention import IluDeepseekV41Attention
 from ....engram import EngramEmbedding
 from ....model import IluDeepseekV41ForCausalLM, IluDeepseekV41Model, IluDeepseekV41MoE
+from .. import settings
 from ..prefill import eager_requested, load_kernels
 from .attention import bind_attention
 from .decoder import ProducerDecoderLayer
@@ -22,17 +23,22 @@ class ProducerModel(IluDeepseekV41Model):
         super().__init__(vllm_config=producer_config(vllm_config), prefix=prefix)
         self.eager_pp_exchange = eager_requested(vllm_config)
         ops = load_kernels(torch.device("cuda", torch.cuda.current_device()))
-        if ops is None:
+        w2_v2 = settings.VLLM_ILU_W4A8_PREFILL_W2_V2
+        if ops is None and not w2_v2:
             return
         for module in self.modules():
-            if isinstance(module, ProducerDecoderLayer) and ops.mhc_active():
+            if isinstance(module, IluDeepseekV41MoE):
+                kernels = ops if ops is not None and ops.moe_b1_active() else None
+                if kernels is not None or w2_v2:
+                    bind_moe(module.experts, kernels, w2_v2=w2_v2)
+            elif ops is None:
+                continue
+            elif isinstance(module, ProducerDecoderLayer) and ops.mhc_active():
                 module.prefill_mhc = ops.maybe_prefill_mhc_post_pre
             elif isinstance(module, IluDeepseekV41Attention):
                 bind_attention(module, ops)
             elif isinstance(module, EngramEmbedding) and ops.engram_active():
                 bind_lookup(module, ops)
-            elif isinstance(module, IluDeepseekV41MoE) and ops.moe_b1_active():
-                bind_moe(module.experts, ops)
 
     def _forward(self, *args, **kwargs):
         output = super()._forward(*args, **kwargs)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for V4.1 CQ EP16 Target+Draft OnlineEPLB integration."""
+"""Unit tests for V4.1 CQ EP8/EP16 Target+Draft OnlineEPLB integration."""
 
 from __future__ import annotations
 
@@ -906,3 +906,165 @@ def test_histogram_reads_unsigned_counter(monkeypatch, require_dsv41_kernels):
         online_eplb._maybe_rebalance_group(
             [layer], [], None, 0, 2, 6, 24, 32, 1, 0, 0, False, "target", 0
         )
+
+
+def test_ep8_online_eplb_eligibility_and_table_build(monkeypatch):
+    import numpy as np
+    import vllm.envs as envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+        cq_online_eplb_eligible,
+        online_eplb,
+    )
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_ONLINE_EPLB", raising=False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", raising=False)
+
+    cfg_dp8 = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    cfg_dp8.parallel_config.data_parallel_size = 8
+    assert cq_online_eplb_eligible(cfg_dp8)
+
+    cfg_dp4 = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    cfg_dp4.parallel_config.data_parallel_size = 4
+    assert not cq_online_eplb_eligible(cfg_dp4)
+
+    assert online_eplb._eplb_extra_slots(8) == 4
+    assert online_eplb._eplb_extra_slots(16) == 8
+    monkeypatch.setenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", "2")
+    assert online_eplb._eplb_extra_slots(8) == 2
+    monkeypatch.setenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", "99")
+    assert online_eplb._eplb_extra_slots(8) == 63 - 48
+    monkeypatch.delenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", raising=False)
+
+    # Target EP8: 384 experts, 48 perm + 4 extra = 52 slots/rank (<= 63)
+    counts = np.full((384,), 5, dtype=np.int64)
+    counts[:4] = 800
+    replicas, rank_slots, metas, max_c = online_eplb.build_eplb_tables(
+        counts,
+        total_sampled_tokens=1000,
+        target_ep_tokens=512.0,
+        perm_per_rank=48,
+        slots_per_rank=52,
+        meta_width=384,
+    )
+    assert len(rank_slots) == 8
+    assert metas.shape == (8, 384)
+    assert all(len(s) <= 52 for s in rank_slots)
+    assert any(len(replicas[e]) > 1 for e in range(4))
+    for r in range(8):
+        assert rank_slots[r][:48] == list(range(r * 48, (r + 1) * 48))
+
+    # Draft EP8: 128 experts, 16 perm + 4 extra = 20 slots/rank
+    d_counts = np.full((128,), 5, dtype=np.int64)
+    d_counts[:2] = 600
+    d_rep, d_slots, d_metas, _ = online_eplb.build_eplb_tables(
+        d_counts,
+        total_sampled_tokens=1000,
+        target_ep_tokens=256.0,
+        perm_per_rank=16,
+        slots_per_rank=20,
+        meta_width=384,
+    )
+    assert len(d_slots) == 8
+    assert d_metas.shape == (8, 384)
+    assert all(len(s) <= 20 for s in d_slots)
+    assert any(len(d_rep[e]) > 1 for e in range(2))
+
+
+@requires_corex30
+@pytest.mark.parametrize(
+    "top_k,global_experts,local_experts,expect_registered",
+    [
+        (6, 384, 48, True),
+        (3, 128, 16, True),
+    ],
+)
+def test_ep8_process_weights_registers_online_eplb(
+    monkeypatch, top_k, global_experts, local_experts, expect_registered
+):
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    import vllm.envs as envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    vllm_cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    vllm_cfg.parallel_config.data_parallel_size = 8
+
+    registered = []
+    fake_eplb = SimpleNamespace(register_layer=lambda layer: registered.append(layer))
+
+    class _CudaMarkedMetaParam(torch.nn.Parameter):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    layer = torch.nn.Module()
+    layer.layer_name = "test_moe_ep8"
+    layer.top_k = top_k
+    layer.global_num_experts = global_experts
+    layer.local_num_experts = local_experts
+    layer.moe_config = SimpleNamespace(ep_rank=0)
+    layer.w13_weight = _CudaMarkedMetaParam(
+        torch.empty((local_experts, 5120, 2304), dtype=torch.int8, device="meta"),
+        requires_grad=False,
+    )
+    layer.w2_weight = _CudaMarkedMetaParam(
+        torch.empty((local_experts, 2304, 2560), dtype=torch.int8, device="meta"),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.empty((local_experts, 4608), dtype=torch.float32, device="meta"),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.empty((local_experts, 5120), dtype=torch.float32, device="meta"),
+        requires_grad=False,
+    )
+
+    method = object.__new__(re_mod.CQOnlineW4A8)
+    method._converted = set()
+    with (
+        patch.object(re_mod.IluMxfp4ToW4A8NNMoEMethod, "process_weights_after_loading"),
+        patch.object(
+            re_mod.routed_expert,
+            "pack_moe_w13_panels",
+            side_effect=lambda w, allow_any_experts=True: torch.empty(
+                (w.shape[0], 9, 5120, 256), dtype=torch.int8, device="meta"
+            ),
+        ),
+        patch.object(
+            re_mod.routed_expert,
+            "pack_moe_w2",
+            side_effect=lambda w, allow_any_experts=True: torch.empty(
+                (w.shape[0], 10, 2304, 256), dtype=torch.int8, device="meta"
+            ),
+        ),
+        patch.object(re_mod.routed_expert, "swizzle_n32", side_effect=lambda t: t),
+        patch("vllm.config.get_current_vllm_config", return_value=vllm_cfg),
+        patch.object(re_mod, "online_eplb", fake_eplb),
+    ):
+        method.process_weights_after_loading(layer)
+
+    assert registered == ([layer] if expect_registered else [])
+
+
+def test_replica_slot_disagreement_precedes_allocation(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb as eplb
+
+    monkeypatch.setattr(eplb, "_INITIALIZED", False)
+    monkeypatch.setattr(eplb, "_LAYERS", [SimpleNamespace(local_num_experts=48)])
+    monkeypatch.setattr(eplb, "_DRAFT_LAYERS", [])
+    monkeypatch.setattr(eplb, "_group_registry_signature", lambda layers: 17)
+
+    def reduce(tensor, *, op, group):
+        if op == eplb.dist.ReduceOp.MAX:
+            tensor[-1] += 1
+
+    monkeypatch.setattr(eplb.dist, "all_reduce", reduce)
+    eplb.init_eplb_buffers(SimpleNamespace(world_size=8, cpu_group=object()))
+    assert not eplb._INITIALIZED and not eplb._LAYERS

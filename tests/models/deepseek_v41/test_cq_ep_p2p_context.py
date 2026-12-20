@@ -63,7 +63,9 @@ def test_invalid_world_size_never_allocates(monkeypatch, require_dsv41_kernels):
     ops.alloc_cumem_slab.assert_not_called()
 
 
-@pytest.mark.parametrize("phase", ["alloc", "import", "table", "register", None])
+@pytest.mark.parametrize(
+    "phase", ["veto", "alloc", "import", "table", "register", None]
+)
 @pytest.mark.parametrize("direct", [True, False])
 def test_peer_init_faults_release_each_resource_once(
     monkeypatch, require_dsv41_kernels, phase, direct
@@ -76,6 +78,13 @@ def test_peer_init_faults_release_each_resource_once(
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
 
     local = threading.local()
+
+    class Settings:
+        @property
+        def DSV41_FORCE_COLLECTIVE_EP(self):
+            return phase == "veto" and local.rank == 2
+
+    monkeypatch.setattr(ep_p2p, "settings", Settings())
     size = 3
     group = SimpleNamespace(cpu_group=object(), world_size=size)
     barrier = threading.Barrier(size, timeout=5)

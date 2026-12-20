@@ -13,6 +13,8 @@ import torch.distributed as dist
 from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 from vllm.logger import init_logger
 
+from . import settings
+
 logger = init_logger(__name__)
 
 _STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
@@ -109,6 +111,10 @@ class EpP2PContext:
         return [value for value, _ in all_results]
 
     def _alloc_local(self):
+        # Report the veto through the existing initialization vote: a local
+        # early return would strand peers in the slab-handle exchange.
+        if settings.DSV41_FORCE_COLLECTIVE_EP:
+            raise _PeerInitializationError("DSV41_FORCE_COLLECTIVE_EP requested")
         dptr, fd, size, handle = self.ops.alloc_cumem_slab(
             self.world_size, self.dev_idx
         )

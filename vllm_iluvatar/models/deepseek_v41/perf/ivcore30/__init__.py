@@ -86,7 +86,7 @@ def cq_decoder_layer(vllm_config):
 
 
 def cq_online_eplb_eligible(vllm_config) -> bool:
-    """Return True iff vllm_config matches the supported EP16 CQ online EPLB setup."""
+    """Return True iff vllm_config matches the supported EP8/EP16 CQ online EPLB setup."""
     import os
 
     if (
@@ -108,7 +108,7 @@ def cq_online_eplb_eligible(vllm_config) -> bool:
         or comp is None
         or model_cfg is None
         or not getattr(vllm_config, "use_v2_model_runner", False)
-        or getattr(parallel, "data_parallel_size", None) != 16
+        or getattr(parallel, "data_parallel_size", None) not in (8, 16)
         or getattr(parallel, "tensor_parallel_size", None) != 1
         or getattr(parallel, "pipeline_parallel_size", None) != 1
         or not getattr(parallel, "enable_expert_parallel", False)

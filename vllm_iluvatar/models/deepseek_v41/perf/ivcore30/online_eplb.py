@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Online cost-model-gated dynamic EPLB for EP16 (Target 24+8 slots and Draft 8+8 slots per GPU)."""
+"""Cost-model gated online EPLB for EP8 and EP16 target and draft experts."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
-from . import cq_online_eplb_eligible
+from . import cq_online_eplb_eligible, settings
 
 logger = init_logger(__name__)
 
@@ -21,6 +21,18 @@ R_MAX = 8
 DRAFT_SLOTS = 16
 DRAFT_R_MAX = 8
 _MAX_EPLB_SLOTS = 63
+
+
+def _eplb_extra_slots(world_size: int) -> int:
+    """Return extra replica slots per GPU (default 8 on EP16, 4 on EP8)."""
+    default = R_MAX if world_size >= 16 else 4
+    extra = settings.VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS
+    if extra is None:
+        extra = default
+    perm_max = 384 // max(1, world_size)
+    return max(1, min(extra, _MAX_EPLB_SLOTS - perm_max))
+
+
 _N13_I32 = (9 * 5120 * 256) // 4
 _NS13_I32 = 4608
 _N2_I32 = (10 * 2304 * 256) // 4
@@ -32,6 +44,10 @@ _DRAFT_LAYERS: list[torch.nn.Module] = []
 _INITIALIZED = False
 _MY_RANK = 0
 _DP_GROUP = None
+_PERM_TARGET = 24
+_SLOTS_TARGET = SLOTS
+_PERM_DRAFT = 8
+_SLOTS_DRAFT = DRAFT_SLOTS
 _STAGE_I32: torch.Tensor | None = None
 _REPLAY_STEP = 0
 _EVAL_WINDOW_STEPS = 0
@@ -143,8 +159,20 @@ class _CQWorkerState:
             ep_device_comm = getattr(get_ep_group(), "device_communicator", None)
             pynccl = getattr(ep_device_comm, "pynccl_comm", None)
             prep_op = getattr(ep_comm, "prepare_moe_eplb", None)
-            target_lo = 16 if cached_context(self.group, 24, 6) is not None else 0
-            draft_lo = 48 if cached_context(self.group, 8, 3) is not None else 0
+            world_size = int(self.group.world_size)
+            perm_t = 384 // world_size
+            perm_d = 128 // world_size
+            extra_slots = _eplb_extra_slots(world_size)
+            target_lo = (
+                (16 if world_size >= 16 else 32)
+                if cached_context(self.group, perm_t, 6) is not None
+                else 0
+            )
+            draft_lo = (
+                (48 if world_size >= 16 else 256)
+                if cached_context(self.group, perm_d, 3) is not None
+                else 0
+            )
 
             capture_sizes = (
                 getattr(self.config.compilation_config, "cudagraph_capture_sizes", None)
@@ -171,8 +199,8 @@ class _CQWorkerState:
 
             # Each replica uses one packed W13/W2 slot and its scales.
             slot_bytes = _STAGE_LEN * 4
-            net_bytes = (target_count + draft_count) * 8 * slot_bytes
-            peak_margin = (24 if target_count else 8) * slot_bytes + (20 << 20)
+            net_bytes = (target_count + draft_count) * extra_slots * slot_bytes
+            peak_margin = (perm_t if target_count else perm_d) * slot_bytes + (20 << 20)
             has_six_arity = prep_op is not None and _op_supports_call(prep_op, 6)
             capture_reserve = (16 << 20 if target_count else 0) + (
                 (16 << 20 if has_six_arity else 96 << 20) if draft_count else 0
@@ -206,6 +234,7 @@ class _CQWorkerState:
             _DRAFT_LAYERS.clear()
         with DeviceMemoryProfiler(torch.device("cuda", self.device_index)) as memory:
             init_eplb_buffers(self.group)
+        torch.cuda.empty_cache()
         consumed = int(memory.consumed_memory)
         if hasattr(runner, "model_memory_usage"):
             runner.model_memory_usage = max(0, runner.model_memory_usage + consumed)
@@ -298,6 +327,7 @@ class _CQWorkerState:
 
 def reset_eplb_state() -> None:
     global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32
+    global _PERM_TARGET, _SLOTS_TARGET, _PERM_DRAFT, _SLOTS_DRAFT
     global _REPLAY_STEP, _EVAL_WINDOW_STEPS, _STEPS_SINCE_EVAL, _DRAFT_WINDOW_STEPS
     global _REGIME_EP_TOKENS, _LAST_PROBED_EP_TOKENS, _LAST_PROBED_DRAFT_TOKENS
     global _PENDING_SHIFT_DIR, _PENDING_SHIFT_STREAK, _REGIME_CONFIRM_DUE
@@ -320,6 +350,10 @@ def reset_eplb_state() -> None:
     _MY_RANK = 0
     _DP_GROUP = None
     _STAGE_I32 = None
+    _PERM_TARGET = 24
+    _SLOTS_TARGET = SLOTS
+    _PERM_DRAFT = 8
+    _SLOTS_DRAFT = DRAFT_SLOTS
     _REPLAY_STEP = 0
     _EVAL_WINDOW_STEPS = 0
     _DRAFT_WINDOW_STEPS = 0
@@ -346,9 +380,11 @@ def register_layer(layer: torch.nn.Module) -> None:
     top_k = getattr(layer, "top_k", 0)
     g_exp = getattr(layer, "global_num_experts", 0)
     l_exp = getattr(layer, "local_num_experts", 0)
-    if top_k == 6 and g_exp == 384 and l_exp == 24 and layer not in _LAYERS:
+    if top_k == 6 and g_exp == 384 and l_exp in (24, 48) and layer not in _LAYERS:
         _LAYERS.append(layer)
-    elif top_k == 3 and g_exp == 128 and l_exp == 8 and layer not in _DRAFT_LAYERS:
+    elif (
+        top_k == 3 and g_exp == 128 and l_exp in (8, 16) and layer not in _DRAFT_LAYERS
+    ):
         _DRAFT_LAYERS.append(layer)
 
 
@@ -377,7 +413,7 @@ def _eval_plan_max_cost(
     eff_c = [
         _slot_cost_scalar(float(scaled[e]) / len(replicas[e])) for e in range(n_exp)
     ]
-    rank_c = [0.0] * 16
+    rank_c = [0.0] * len(rank_slots)
     for e in range(n_exp):
         c = eff_c[e]
         if c > 0.0:
@@ -394,12 +430,15 @@ def _build_metas_i32(
     meta_width: int = 384,
 ) -> np.ndarray:
     n_exp = len(replicas)
-    for r in range(16):
+    world_size = len(rank_slots)
+    for r in range(world_size):
         if len(rank_slots[r]) > _MAX_EPLB_SLOTS:
             raise ValueError(
                 f"EPLB slot count {len(rank_slots[r])} exceeds max {_MAX_EPLB_SLOTS}"
             )
-    metas = np.full((16, meta_width), (1 << 10) | (15 << 6) | 63, dtype=np.uint32)
+    metas = np.full(
+        (world_size, meta_width), (1 << 10) | (15 << 6) | 63, dtype=np.uint32
+    )
     denom = max(1.0, float(total_sampled_tokens))
     h4096_arr = np.minimum(
         32767, np.rint(4096.0 * counts.astype(np.float64) / denom).astype(np.uint32)
@@ -420,12 +459,13 @@ def _eval_plan_active_cost(
     work_ep_tokens: float,
     packet_ep_tokens: float,
     replicas: list[list[int]],
+    world_size: int = 16,
 ) -> float:
     n_exp = len(replicas)
     denom = max(1.0, float(total_sampled_tokens))
     pkt_int = max(1, int(round(packet_ep_tokens)))
     scale_f = float(work_ep_tokens) / denom
-    rank_c = [0.0] * 16
+    rank_c = [0.0] * world_size
     for e in range(n_exp):
         max_rep = len(replicas[e])
         if max_rep <= 1:
@@ -485,30 +525,38 @@ def build_eplb_tables(
             f"slots_per_rank={slots_per_rank} exceeds max {_MAX_EPLB_SLOTS}"
         )
     n_exp = int(counts.shape[0])
+    world_size = n_exp // perm_per_rank
+    if world_size <= 0 or world_size * perm_per_rank != n_exp:
+        raise ValueError(
+            f"n_exp={n_exp} must be divisible by perm_per_rank={perm_per_rank}"
+        )
     r_max = slots_per_rank - perm_per_rank
     scale_f = float(target_ep_tokens) / max(1.0, float(total_sampled_tokens))
     scaled = [float(counts[e]) * scale_f for e in range(n_exp)]
 
     replicas: list[list[int]] = [[e // perm_per_rank] for e in range(n_exp)]
     active: list[list[int]] = [
-        list(range(r * perm_per_rank, (r + 1) * perm_per_rank)) for r in range(16)
+        list(range(r * perm_per_rank, (r + 1) * perm_per_rank))
+        for r in range(world_size)
     ]
-    extra_slots: list[list[int]] = [[] for _ in range(16)]
+    extra_slots: list[list[int]] = [[] for _ in range(world_size)]
     eff = list(scaled)
     ec = [_slot_cost_scalar(v) for v in eff]
-    costs = [sum(ec[e] for e in active[r]) for r in range(16)]
-    locked = [False] * 16
+    costs = [sum(ec[e] for e in active[r]) for r in range(world_size)]
+    locked = [False] * world_size
 
-    for _ in range(16 * r_max):
+    for _ in range(world_size * r_max):
         sr = -1
         sr_c = -1.0
-        for r in range(16):
+        for r in range(world_size):
             if not locked[r] and costs[r] > sr_c:
                 sr_c = costs[r]
                 sr = r
         if sr < 0:
             break
-        cand_e = [e for e in active[sr] if eff[e] > 64.0 and len(replicas[e]) < 16]
+        cand_e = [
+            e for e in active[sr] if eff[e] > 64.0 and len(replicas[e]) < world_size
+        ]
         cand_e.sort(key=lambda e: (-eff[e], e))
 
         moved = False
@@ -516,7 +564,7 @@ def build_eplb_tables(
             reps = replicas[e]
             dr = -1
             dr_c = 1e18
-            for r in range(16):
+            for r in range(world_size):
                 if len(extra_slots[r]) < r_max and r not in reps and costs[r] < dr_c:
                     dr_c = costs[r]
                     dr = r
@@ -537,7 +585,7 @@ def build_eplb_tables(
                 costs[dr] = new_dr_c
                 eff[e] = new_eff
                 ec[e] = new_c
-                for r in range(16):
+                for r in range(world_size):
                     locked[r] = False
                 moved = True
                 break
@@ -545,16 +593,16 @@ def build_eplb_tables(
             locked[sr] = True
 
     if allow_migration:
-        for _ in range(16 * r_max):
+        for _ in range(world_size * r_max):
             sr = 0
             sr_c = costs[0]
-            for r in range(1, 16):
+            for r in range(1, world_size):
                 if costs[r] > sr_c:
                     sr_c = costs[r]
                     sr = r
             dr = -1
             dr_c = 1e18
-            for r in range(16):
+            for r in range(world_size):
                 if r != sr and len(extra_slots[r]) < r_max and costs[r] < dr_c:
                     dr_c = costs[r]
                     dr = r
@@ -589,11 +637,11 @@ def build_eplb_tables(
 
     rank_slots = [
         list(range(r * perm_per_rank, (r + 1) * perm_per_rank)) + extra_slots[r]
-        for r in range(16)
+        for r in range(world_size)
     ]
 
     if prev_rank_slots is not None:
-        for r in range(16):
+        for r in range(world_size):
             extras = rank_slots[r][perm_per_rank:]
             if not extras:
                 continue
@@ -727,6 +775,9 @@ def _allocate_eplb_layer(layer, meta, slots, permanent, device):
         setattr(layer, attr, allocation)
     layer._eplb_meta = new_meta
     layer._eplb_hist = hist
+    # Release freed compact-weight segments immediately so the next layer's smaller
+    # w2 allocation cannot split and permanently strand ~259 MiB holes per layer.
+    torch.cuda.empty_cache()
 
 
 def _restore_eplb_weights():
@@ -752,18 +803,44 @@ def _init_all_ranks_ready(dp_group, error) -> bool:
 
 def init_eplb_buffers(dp_group) -> None:
     global _INITIALIZED, _MY_RANK, _DP_GROUP, _STAGE_I32, _CUR_PLANS, _DRAFT_CUR_PLANS
+    global _PERM_TARGET, _SLOTS_TARGET, _PERM_DRAFT, _SLOTS_DRAFT
     if _INITIALIZED:
         return
-    if dp_group.world_size != 16:
+    if dp_group.world_size not in (8, 16):
         return
+    world_size = int(dp_group.world_size)
+    perm_t = 384 // world_size
+    perm_d = 128 // world_size
+    extra = _eplb_extra_slots(world_size)
+    slots_t = perm_t + extra
+    slots_d = perm_d + extra
+
+    def _layer_local_exp(layer: torch.nn.Module) -> int:
+        n_loc = getattr(layer, "local_num_experts", None)
+        if n_loc is not None:
+            return int(n_loc)
+        w13 = getattr(layer, "w13_weight", None)
+        return int(w13.shape[0]) if w13 is not None and w13.ndim >= 1 else 0
+
+    _LAYERS[:] = [layer for layer in _LAYERS if _layer_local_exp(layer) == perm_t]
+    _DRAFT_LAYERS[:] = [
+        layer for layer in _DRAFT_LAYERS if _layer_local_exp(layer) == perm_d
+    ]
 
     sig_t = _group_registry_signature(_LAYERS) if _LAYERS else 0
     sig_d = _group_registry_signature(_DRAFT_LAYERS) if _DRAFT_LAYERS else 0
-    local_info = [len(_LAYERS), sig_t, len(_DRAFT_LAYERS), sig_d]
+    local_info = [len(_LAYERS), sig_t, len(_DRAFT_LAYERS), sig_d, extra]
     t_min = torch.tensor(local_info, dtype=torch.int64, device="cpu")
     t_max = t_min.clone()
     dist.all_reduce(t_min, op=dist.ReduceOp.MIN, group=dp_group.cpu_group)
     dist.all_reduce(t_max, op=dist.ReduceOp.MAX, group=dp_group.cpu_group)
+    if t_min[4].item() != t_max[4].item():
+        logger.warning(
+            "CQ online EPLB disabled: replica slot counts differ across ranks"
+        )
+        _LAYERS.clear()
+        _DRAFT_LAYERS.clear()
+        return
     if (
         int(t_min[1].item()) == 0
         or int(t_min[0].item()) != int(t_max[0].item())
@@ -788,19 +865,19 @@ def init_eplb_buffers(dp_group) -> None:
     try:
         with torch.no_grad():
             if _LAYERS:
-                meta = _make_identity_meta(384, 24, _MY_RANK, dev)
+                meta = _make_identity_meta(384, perm_t, _MY_RANK, dev)
                 for layer in _LAYERS:
-                    _allocate_eplb_layer(layer, meta, SLOTS, 24, dev)
+                    _allocate_eplb_layer(layer, meta, slots_t, perm_t, dev)
             if _DRAFT_LAYERS:
-                meta = _make_identity_meta(128, 8, _MY_RANK, dev)
+                meta = _make_identity_meta(128, perm_d, _MY_RANK, dev)
                 for layer in _DRAFT_LAYERS:
-                    _allocate_eplb_layer(layer, meta, DRAFT_SLOTS, 8, dev)
+                    _allocate_eplb_layer(layer, meta, slots_d, perm_d, dev)
             _STAGE_I32 = torch.zeros((_STAGE_LEN,), dtype=torch.int32, device=dev)
             from vllm.distributed import get_ep_group
 
             pynccl = get_ep_group().device_communicator.pynccl_comm
             assert pynccl is not None and not pynccl.disabled
-            chk_perm = 24 if _LAYERS else 8
+            chk_perm = perm_t if _LAYERS else perm_d
             if _MY_RANK == 0:
                 _pack_expert_into_stage(_STAGE_I32, anchor_layer, 0, chk_perm)
             torch.cuda.current_stream(dev).synchronize()
@@ -827,12 +904,16 @@ def init_eplb_buffers(dp_group) -> None:
         torch.cuda.empty_cache()
         return
 
-    id_rep_t = [[e // 24] for e in range(384)]
-    id_slots_t = [list(range(r * 24, (r + 1) * 24)) for r in range(16)]
+    _PERM_TARGET = perm_t
+    _SLOTS_TARGET = slots_t
+    _PERM_DRAFT = perm_d
+    _SLOTS_DRAFT = slots_d
+    id_rep_t = [[e // perm_t] for e in range(384)]
+    id_slots_t = [list(range(r * perm_t, (r + 1) * perm_t)) for r in range(world_size)]
     _CUR_PLANS = [(id_rep_t, id_slots_t) for _ in _LAYERS]
 
-    id_rep_d = [[e // 8] for e in range(128)]
-    id_slots_d = [list(range(r * 8, (r + 1) * 8)) for r in range(16)]
+    id_rep_d = [[e // perm_d] for e in range(128)]
+    id_slots_d = [list(range(r * perm_d, (r + 1) * perm_d)) for r in range(world_size)]
     _DRAFT_CUR_PLANS = [(id_rep_d, id_slots_d) for _ in _DRAFT_LAYERS]
 
     torch.cuda.synchronize(dev)
@@ -840,8 +921,8 @@ def init_eplb_buffers(dp_group) -> None:
     _INITIALIZED = True
     if _MY_RANK == 0:
         print(
-            f"[OnlineEPLB] Initialized {len(_LAYERS)} target layers (32 slots/GPU) + "
-            f"{len(_DRAFT_LAYERS)} draft layers (16 slots/GPU, stage_i32={_STAGE_LEN}) self-check OK",
+            f"[OnlineEPLB] Initialized EP{world_size} {len(_LAYERS)} target layers ({slots_t} slots/GPU) + "
+            f"{len(_DRAFT_LAYERS)} draft layers ({slots_d} slots/GPU, stage_i32={_STAGE_LEN}) self-check OK",
             flush=True,
         )
 
@@ -900,7 +981,7 @@ def _apply_group_plans(
         for li, layer in enumerate(layers):
             replicas, rank_slots, metas_i32, weights_changed = new_plans[li]
             total_slots_used += sum(
-                len(rank_slots[r]) - perm_per_rank for r in range(16)
+                len(rank_slots[r]) - perm_per_rank for r in range(len(rank_slots))
             )
             if weights_changed:
                 updated_layers += 1
@@ -908,7 +989,9 @@ def _apply_group_plans(
                 _relocate_resident_slots(
                     layer, old_slots[_MY_RANK], rank_slots[_MY_RANK], perm_per_rank
                 )
-                old_resident = [set(old_slots[r][perm_per_rank:]) for r in range(16)]
+                old_resident = [
+                    set(old_slots[r][perm_per_rank:]) for r in range(len(old_slots))
+                ]
                 remote_experts = [
                     e
                     for e in range(n_exp)
@@ -1063,10 +1146,20 @@ def _maybe_rebalance_group(
             )
             regressed = any(
                 _eval_plan_active_cost(
-                    hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep
+                    hist_np[li],
+                    tot_tok,
+                    work_ep_tokens,
+                    pkt_ep,
+                    rep,
+                    world_size=n_exp // perm_per_rank,
                 )
                 > _eval_plan_active_cost(
-                    hist_np[li], tot_tok, work_ep_tokens, pkt_ep, cur_rep
+                    hist_np[li],
+                    tot_tok,
+                    work_ep_tokens,
+                    pkt_ep,
+                    cur_rep,
+                    world_size=n_exp // perm_per_rank,
                 )
                 * 1.01
                 for pkt_ep in check_pkts
@@ -1087,10 +1180,20 @@ def _maybe_rebalance_group(
                 )
                 regressed_s = any(
                     _eval_plan_active_cost(
-                        hist_np[li], tot_tok, work_ep_tokens, pkt_ep, rep_s
+                        hist_np[li],
+                        tot_tok,
+                        work_ep_tokens,
+                        pkt_ep,
+                        rep_s,
+                        world_size=n_exp // perm_per_rank,
                     )
                     > _eval_plan_active_cost(
-                        hist_np[li], tot_tok, work_ep_tokens, pkt_ep, cur_rep
+                        hist_np[li],
+                        tot_tok,
+                        work_ep_tokens,
+                        pkt_ep,
+                        cur_rep,
+                        world_size=n_exp // perm_per_rank,
                     )
                     * 1.01
                     for pkt_ep in check_pkts_s
@@ -1290,8 +1393,8 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
                 _LAST_EP_TOKENS,
                 384,
                 6,
-                24,
-                SLOTS,
+                _PERM_TARGET,
+                _SLOTS_TARGET,
                 target_steps,
                 target_ep,
                 target_ep,
@@ -1316,8 +1419,8 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             _DRAFT_LAST_EP_TOKENS,
             128,
             3,
-            8,
-            DRAFT_SLOTS,
+            _PERM_DRAFT,
+            _SLOTS_DRAFT,
             draft_steps,
             float(probed_draft_ep),
             max(target_ep, float(probed_draft_ep)),

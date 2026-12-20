@@ -295,7 +295,21 @@ def test_perf_registration_once_and_scoped(monkeypatch):
         assert len(registry.register_model.call_args_list) == 5
         ilu_register._register_models()
         assert Config._resolve_mm_embedding_inputs is wrapped
-        assert len(settings._READERS) == 8
+        assert set(settings._READERS) == {
+            "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K",
+            "VLLM_ILU_EAGER_PP_EXCHANGE_IVCORE30",
+            "VLLM_ILU_PREFILL_OPS_300",
+            "VLLM_ILU_PREFILL_OPS_300_STRICT",
+            "VLLM_ILU_PREFILL_MHC_FUSE_300",
+            "VLLM_ILU_PREFILL_ENGRAM_OPT_300",
+            "VLLM_ILU_PREFILL_ENGRAM_CTAS",
+            "VLLM_ILU_PREFILL_OPS_300_LIB_DIR",
+            "VLLM_ILU_DSV41_EXTENDED_INDEXER",
+            "VLLM_ILU_W4A8_PREFILL_W2_V2",
+            "DSV41_SERIAL_ENGRAM",
+            "DSV41_FORCE_COLLECTIVE_EP",
+            "VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS",
+        }
         assert envs.environment_variables == settings._READERS
 
     default = "vllm_iluvatar.v1.worker.gpu_worker.IluWorker"

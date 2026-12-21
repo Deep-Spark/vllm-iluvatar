@@ -22,6 +22,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    preswizzle_w4a8_nn_layer_weights,
+)
 from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     resolve_ep_expert_counts,
@@ -177,6 +180,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
                 pad_value=1,
                 log_prefix=f"[w4a8_nn][{prefix}][weight_scale]",
             )
+        preswizzle_w4a8_nn_layer_weights(layer, arch="ivcore30")
 
     def apply(
         self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input

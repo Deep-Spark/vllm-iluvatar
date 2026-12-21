@@ -93,6 +93,7 @@ class GlmLoopTextConfig(PreTrainedConfig):
     loop_swa_window: int = 128
     loop_kv_cache_swa: bool = False
     num_nextn_predict_layers: int = 1
+    index_share_for_mtp_iteration: bool = False
     position_embedding_type: str = "mrope-interleave"
     rope_interleave: bool = True
     indexer_rope_interleave: bool = True

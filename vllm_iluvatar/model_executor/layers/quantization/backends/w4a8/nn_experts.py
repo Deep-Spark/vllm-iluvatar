@@ -8,6 +8,9 @@ from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import MoEActivation
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    w4a8_nn_weight_kn,
+)
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_batch_experts import (
     BaseBatchExperts,
 )
@@ -54,6 +57,25 @@ class _NNExpertsInit:
         self.w13_input_scale = self.w2_input_scale = None
         self.runner_scaling_factor = runner_scaling_factor
         self.gemm1_info, self.gemm2_info = gemm1_info, gemm2_info
+
+    def moe_problem_size(
+        self,
+        a1: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> tuple[int, int, int, int, int]:
+        """Support both 3D [E, K, N/2] and 4D [E, N/512, K, 256] NN weights."""
+        a1 = a1.reshape(-1, a1.shape[-1])
+        _, w1_n = w4a8_nn_weight_kn(w1)
+        w4a8_nn_weight_kn(w2)
+        return (
+            int(w1.size(0)),
+            int(a1.size(0)),
+            int(w1_n),
+            int(a1.size(-1)),
+            int(topk_ids.size(1)),
+        )
 
 
 class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
@@ -129,12 +151,14 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
             x, a1q_scale = ixff.scaled_int8_quant(x)
         if a1q_scale is None or a1q_scale.numel() != rows:
             raise ValueError("NN LL INT8 input requires one activation scale per row")
-        if x.shape[-1] != w1.shape[1]:
+        w1_k, w1_n = w4a8_nn_weight_kn(w1)
+        w2_k, w2_n = w4a8_nn_weight_kn(w2)
+        if x.shape[-1] != w1_k:
             raise ValueError("NN LL dispatch hidden width must match W13 K")
 
-        if w1.shape[-1] * 2 != self.gemm1_info.get_n():
+        if w1_n != self.gemm1_info.get_n():
             raise NotImplementedError("NN LL W13 requires an unpadded output width")
-        if w2.shape[-1] * 2 != out.shape[-1]:
+        if w2_n != out.shape[-1]:
             raise NotImplementedError("NN LL W2 must write the final output directly")
         if not a1q_scale.is_contiguous():
             raise ValueError("NN LL requires contiguous activation scales")
@@ -147,7 +171,7 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
             max_num_tokens_per_expert=max_num_tokens_per_expert,
             backend="ixformer_perf",
         )
-        act = torch.empty((rows, w1.shape[-1] * 2), dtype=output.dtype, device=x.device)
+        act = torch.empty((rows, w1_n), dtype=output.dtype, device=x.device)
         ixff.moe_w4a8_group_gemm_ixmm(
             a=x,
             weight=w1,
@@ -159,7 +183,7 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
         )
         # Grouped activation visits valid rows directly, without GEMV reordering.
         # Quantize before W2 K padding so padding does not affect scales.
-        padding = w2.shape[1] - act.shape[-1] // 2
+        padding = w2_k - act.shape[-1] // 2
         act, scale = ixff.moe_group_gemm_swiglu_quant(
             input=act,
             expert_num_tokens=expert_num_tokens,

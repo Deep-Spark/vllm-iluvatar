@@ -152,6 +152,10 @@ def make_hf_config_override(
                     "architectures": ["GlmLoopMTPModel"],
                     "num_hidden_layers": physical_layers,
                     "n_predict": text.num_nextn_predict_layers,
+                    "index_share_for_mtp_iteration": bool(
+                        getattr(text, "index_share_for_mtp_iteration", False)
+                        or getattr(hf_config, "index_share_for_mtp_iteration", False)
+                    ),
                 }
             )
             if getattr(hf_config, "quantization_config", None) is not None:

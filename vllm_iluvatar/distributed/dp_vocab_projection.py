@@ -44,7 +44,13 @@ class DPVocabProjection:
     """
 
     def __init__(
-        self, weight: torch.Tensor, capacity: int, ranks: list[int], group_size: int
+        self,
+        weight: torch.Tensor,
+        capacity: int,
+        ranks: list[int],
+        group_size: int,
+        *,
+        use_ixf_linear_for_small_m: bool = False,
     ) -> None:
         if (
             weight.ndim != 2
@@ -60,6 +66,7 @@ class DPVocabProjection:
         if weight.shape[0] % group_size:
             raise ValueError("Vocabulary rows must divide evenly across the subgroup")
         self.capacity = capacity
+        self.use_ixf_linear_for_small_m = use_ixf_linear_for_small_m
         self.group_size = group_size
         self.vocab_size, self.hidden_size = weight.shape
         self.dtype, self.device = weight.dtype, weight.device
@@ -122,8 +129,13 @@ class DPVocabProjection:
         if hidden.shape[0] < capacity:
             inputs[hidden.shape[0] :].zero_()
         dist.all_gather_into_tensor(gathered, inputs, group=self.group)
+        use_ixf_linear = (
+            gathered.shape[0] <= 256
+            if getattr(self, "use_ixf_linear_for_small_m", False)
+            else gathered.shape[0] > 64
+        )
         if (
-            gathered.shape[0] > 64
+            use_ixf_linear
             and gathered.is_cuda
             and gathered.dtype in (torch.float16, torch.bfloat16)
         ):
@@ -158,7 +170,8 @@ class DPVocabController:
         ):
             raise ValueError("Dynamic capacity requires maxseq*(K+1), K>=1")
         self.projector = projector
-        self.heads = (target_head, draft_head)
+        self.heads = (target_head,) if draft_head is None else (target_head, draft_head)
+        self._expected_projections = 1 if draft_head is None else 2
         self.pending_target = False
         self.per_request_bound = per_request_bound
         self.dynamic_capacity_supported = dynamic_capacity_supported
@@ -196,7 +209,10 @@ class DPVocabController:
         self._pair_projections = 0
         try:
             yield
-            if self._pair_projections != 2 or self.pending_target:
+            if (
+                self._pair_projections != self._expected_projections
+                or self.pending_target
+            ):
                 raise RuntimeError(
                     "Vocabulary pair requires target and draft projections"
                 )
@@ -208,7 +224,7 @@ class DPVocabController:
     def project(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if self._pair_capacity is None:
             return self.projector.project(hidden, weight)
-        if self._pair_projections >= 2:
+        if self._pair_projections >= self._expected_projections:
             raise RuntimeError("Unexpected extra vocabulary projection in one pair")
         self._pair_projections += 1
         return self.projector.project(hidden, weight, capacity=self._pair_capacity)
@@ -325,7 +341,7 @@ def _enable_scoped_head_dispatch() -> None:
 def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     """Install the opt-in policy after all target and draft weights are loaded.
 
-    The supported contract is V2 DSpark, TP1/PP1, independent draft eager.
+    The supported contract is V2 DSpark (independent draft eager) or target-only AutoRegressiveSpeculator, TP1/PP1.
     Prompt-logprob projections outside the sampler scope retain the original
     implementation. The whole fixed-size subgroup is initialized collectively
     before memory profiling so its buffers are included in the KV budget.
@@ -335,32 +351,48 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     if get_tp_group().world_size != 1 or get_pp_group().world_size != 1:
         raise ValueError("DP vocabulary projection requires TP1 and PP1")
     draft = runner.speculator
-    if (
-        draft is None
-        or draft.__class__.__name__ != "DSparkSpeculator"
-        or not draft.speculative_config.enforce_eager
-        or draft._draft_topk is not None
-    ):
-        raise ValueError(
-            "DP vocabulary projection requires an eager DSpark draft without top-k heads"
-        )
     language = getattr(runner.model, "language_model", runner.model)
-    target_head, draft_head = language.lm_head, draft.model.lm_head
-    for head in (target_head, draft_head):
+    target_head = language.lm_head
+    if draft is not None and draft.__class__.__name__ == "DSparkSpeculator":
+        if not draft.speculative_config.enforce_eager or draft._draft_topk is not None:
+            raise ValueError(
+                "DP vocabulary projection requires an eager DSpark draft without top-k heads"
+            )
+        draft_head = draft.model.lm_head
+        for head in (target_head, draft_head):
+            if not isinstance(
+                head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+            ):
+                raise ValueError(
+                    "DP vocabulary projection preserves unquantized head weights"
+                )
+        if target_head.weight.data_ptr() != draft_head.weight.data_ptr():
+            raise ValueError(
+                "Target and draft must share the replicated vocabulary weight"
+            )
+    elif draft is not None and any(
+        c.__name__ == "AutoRegressiveSpeculator" for c in type(draft).__mro__
+    ):
+        draft_head = None
         if not isinstance(
-            head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+            target_head.quant_method,
+            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
         ):
             raise ValueError(
-                "DP vocabulary projection preserves unquantized head weights"
+                "DP vocabulary projection preserves unquantized target head weights"
             )
-    if target_head.weight.data_ptr() != draft_head.weight.data_ptr():
-        raise ValueError("Target and draft must share the replicated vocabulary weight")
+    else:
+        raise ValueError(
+            "DP vocabulary projection requires DSparkSpeculator or AutoRegressiveSpeculator"
+        )
     if language.logits_processor.head_dtype not in (None, target_head.weight.dtype):
         raise ValueError("DP vocabulary projection preserves the checkpoint head dtype")
     capacity = runner.scheduler_config.max_num_seqs * (draft.num_speculative_steps + 1)
     owner = DPVocabProjection(
         target_head.weight, capacity, list(get_dp_group().ranks), group_size
     )
+    if draft_head is None:
+        owner.use_ixf_linear_for_small_m = True
     owner.project(owner.dummy, target_head.weight)
     torch.cuda.synchronize()
     # Ray's compiled DAG can bypass Worker.sample_tokens. Keep one common
@@ -381,7 +413,8 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     )
     _enable_scoped_head_dispatch()
     runner.sample = controller.wrap_sample(runner.sample)
-    draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
+    if draft_head is not None:
+        draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
     draft.propose = controller.wrap_propose(draft.propose)
     runner._ilu_dp_vocab_projection = controller
     logger.info(

@@ -7,15 +7,20 @@ from dataclasses import replace
 
 import ixformer.inference.functions as ops
 import torch
+from vllm.logger import init_logger
 
+import vllm_iluvatar.envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 
 from .ilu_compute_backend import (
+    ROUTED_PACKED_TAG,
     MoEComputeBackend,
     MoEWeights,
     MoEWeightSpec,
     register_moe_backend,
 )
+
+logger = init_logger(__name__)
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
 _IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
@@ -28,6 +33,107 @@ _UINT32_MAX = (1 << 32) - 1
 _V4_WEIGHT_REGISTRY: dict[
     int, tuple[weakref.ref[torch.Tensor], torch.Tensor, int, tuple[int, int]]
 ] = {}
+
+# Match ixmm LaunchW4A8GraphWide512 physical dispatch criteria on ivcore30:
+# 4D [E, N/512, K, 256] narrows ldb from N/2 to 256B for BN=512 (N >= 2048,
+# N % 512 == 0, K >= 256, K % 64 == 0). Smaller N uses BN=256 and stays 3D.
+_W4A8_PANEL4D_N = 512
+_W4A8_PANEL4D_BYTES = _W4A8_PANEL4D_N // 2
+_W4A8_PANEL4D_MIN_N = 2048
+_W4A8_PANEL4D_MIN_K = 256
+
+
+def w4a8_nn_weight_kn(weight: torch.Tensor) -> tuple[int, int]:
+    """Return logical (k, n) for a 3D [E, K, N/2] or 4D [E, N/512, K, 256] weight."""
+    if weight.ndim == 3:
+        return int(weight.shape[1]), int(weight.shape[2]) * 2
+    if (
+        weight.ndim == 4
+        and weight.shape[3] == _W4A8_PANEL4D_BYTES
+        and weight.shape[1] > 0
+    ):
+        return int(weight.shape[2]), int(weight.shape[1]) * _W4A8_PANEL4D_N
+    raise ValueError(
+        "Expected 3D [E, K, N/2] or 4D [E, N/512, K, 256] W4A8 NN weight, "
+        f"got {tuple(weight.shape)}"
+    )
+
+
+def _is_panel4d_shape(n: int, k: int) -> bool:
+    """True when (N, K) meets ivcore30 ixmm Wide512 4D panel-512 dispatch criteria."""
+    return (
+        n >= _W4A8_PANEL4D_MIN_N
+        and n % _W4A8_PANEL4D_N == 0
+        and k >= _W4A8_PANEL4D_MIN_K
+        and k % 64 == 0
+    )
+
+
+def maybe_preswizzle_w4a8_4d(
+    weight: torch.Tensor, *, arch: str = "ivcore30"
+) -> torch.Tensor:
+    """Transpose eligible 3D [E, K, N/2] CUDA weights to 4D [E, N/512, K, 256]."""
+    if (
+        arch != "ivcore30"
+        or weight.ndim != 3
+        or weight.dtype != torch.int8
+        or not weight.is_cuda
+        or not weight.is_contiguous()
+    ):
+        return weight
+    experts, k, half_n = weight.shape
+    n = half_n * 2
+    if not _is_panel4d_shape(n, k):
+        return weight
+    return (
+        weight.view(experts, k, n // _W4A8_PANEL4D_N, _W4A8_PANEL4D_BYTES)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+    )
+
+
+def unswizzle_w4a8_4d(weight: torch.Tensor) -> torch.Tensor:
+    """Convert 4D [E, N/512, K, 256] weights back to 3D [E, K, N/2]."""
+    if weight.ndim != 4:
+        return weight
+    experts, panels, k, panel_bytes = weight.shape
+    return (
+        weight.permute(0, 2, 1, 3)
+        .reshape(experts, k, panels * panel_bytes)
+        .contiguous()
+    )
+
+
+def _replace_layer_weight(layer, attr_name: str, tensor: torch.Tensor) -> torch.Tensor:
+    """Replace a layer weight parameter/buffer so the old layout is freed immediately."""
+    if layer is None or not hasattr(layer, attr_name):
+        return tensor
+    current = getattr(layer, attr_name)
+    if isinstance(current, torch.nn.Parameter):
+        param = torch.nn.Parameter(tensor, requires_grad=False)
+        layer.register_parameter(attr_name, param)
+        return param
+    if attr_name in getattr(layer, "_buffers", ()):
+        layer.register_buffer(attr_name, tensor)
+        return tensor
+    setattr(layer, attr_name, tensor)
+    return tensor
+
+
+def preswizzle_w4a8_nn_layer_weights(
+    layer, *, arch: str = "ivcore30"
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place replace layer w13_weight/w2_weight with 4D panel-512 on ivcore30."""
+    if not ilu_envs.VLLM_ILU_MOE_W4A8_PANEL4D:
+        return layer.w13_weight, layer.w2_weight
+    out = []
+    for attr_name in ("w13_weight", "w2_weight"):
+        current = getattr(layer, attr_name)
+        swizzled = maybe_preswizzle_w4a8_4d(current, arch=arch)
+        if swizzled is not current:
+            current = _replace_layer_weight(layer, attr_name, swizzled)
+        out.append(current)
+    return out[0], out[1]
 
 
 def _load_ixmm_graph_group_gemm():
@@ -255,17 +361,37 @@ def _w4a8_nn_grouped_support_error(
             "grouped swiglu_quant requires intermediate in "
             f"{allowed_widths}, got {cfg.intermediate}"
         )
-    expected_w13 = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
-    expected_w2 = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
-    if tuple(weights.w13_weight.shape) != expected_w13:
+    expected_w13_3d = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
+    expected_w13_4d = (
+        (
+            cfg.local_num_experts,
+            (2 * cfg.intermediate) // _W4A8_PANEL4D_N,
+            cfg.hidden,
+            _W4A8_PANEL4D_BYTES,
+        )
+        if _is_panel4d_shape(2 * cfg.intermediate, cfg.hidden)
+        else None
+    )
+    expected_w2_3d = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
+    expected_w2_4d = (
+        (
+            cfg.local_num_experts,
+            cfg.hidden // _W4A8_PANEL4D_N,
+            cfg.intermediate,
+            _W4A8_PANEL4D_BYTES,
+        )
+        if _is_panel4d_shape(cfg.hidden, cfg.intermediate)
+        else None
+    )
+    if tuple(weights.w13_weight.shape) not in (expected_w13_3d, expected_w13_4d):
         return (
             f"unexpected FC1 packed weight shape {tuple(weights.w13_weight.shape)}, "
-            f"expected {expected_w13}"
+            f"expected {expected_w13_3d}"
         )
-    if tuple(weights.w2_weight.shape) != expected_w2:
+    if tuple(weights.w2_weight.shape) not in (expected_w2_3d, expected_w2_4d):
         return (
             f"unexpected FC2 packed weight shape {tuple(weights.w2_weight.shape)}, "
-            f"expected {expected_w2}"
+            f"expected {expected_w2_3d}"
         )
     if ixmm_swiglu is not None:
         backend._ixmm_swiglu_quant = ixmm_swiglu
@@ -300,11 +426,18 @@ def _prepare_ixmm_nn_weights(
     if multiplier != 1:
         w13_scale = w13_scale * multiplier
         w2_scale = w2_scale * multiplier
+    # ixmm graph_group_v1 (FC1) accepts 4D weights natively; fused
+    # groupgemm_combine_token_w4i_a8i_bf16 (FC2) requires 3D [E, K, N/2].
+    w2_weight = (
+        unswizzle_w4a8_4d(weights.w2_weight)
+        if weights.w2_weight.ndim == 4
+        else weights.w2_weight
+    )
     return MoEWeights(
         IxMMW4A8Backend.weight_specs["NN"],
         weights.w13_weight,
         w13_scale.contiguous(),
-        weights.w2_weight,
+        w2_weight,
         w2_scale.contiguous(),
     )
 
@@ -456,6 +589,76 @@ class IxMMW4A8Backend(MoEComputeBackend):
             and self.config.w13_k == self.hidden
         )
 
+    def validate_weights(self, weights):
+        if weights.spec != self.weight_spec:
+            raise ValueError(
+                f"Expected {self.weight_spec.format_id}, got {weights.spec.format_id}"
+            )
+        device = weights.w13_weight.device
+        allow_4d = self.selection.arch == "ivcore30"
+        for prefix, n, k in (
+            ("w13", 2 * self.intermediate, self.config.w13_k),
+            ("w2", self.config.w2_n, self.config.w2_k),
+        ):
+            w = getattr(weights, prefix + "_weight")
+            s = getattr(weights, prefix + "_weight_scale")
+            expected_w, expected_s = self.weight_spec.shapes(
+                self.local_num_experts, n, k
+            )
+            valid_w_shapes = (expected_w,)
+            if allow_4d and _is_panel4d_shape(n, k):
+                valid_w_shapes = (
+                    expected_w,
+                    (
+                        self.local_num_experts,
+                        n // _W4A8_PANEL4D_N,
+                        k,
+                        _W4A8_PANEL4D_BYTES,
+                    ),
+                )
+            if tuple(w.shape) not in valid_w_shapes or tuple(s.shape) != expected_s:
+                raise ValueError(
+                    f"{prefix}: expected weight {expected_w}, scale {expected_s}; "
+                    f"got {tuple(w.shape)}, {tuple(s.shape)}"
+                )
+            if (
+                w.dtype != self.weight_spec.weight_dtype
+                or s.dtype != self.weight_spec.scale_dtype
+            ):
+                raise TypeError(
+                    f"{prefix}: invalid weight/scale dtype for {self.weight_spec.format_id}"
+                )
+            if (
+                w.device != device
+                or s.device != device
+                or not w.is_contiguous()
+                or not s.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{prefix}: weights/scales must be contiguous on one device"
+                )
+
+    def prepare_runtime_weights(self, layer, weights: MoEWeights) -> MoEWeights:
+        if self.selection.arch != "ivcore30" or not ilu_envs.VLLM_ILU_MOE_W4A8_PANEL4D:
+            return weights
+        updated = {}
+        for attr_name in ("w13_weight", "w2_weight"):
+            current = getattr(weights, attr_name)
+            swizzled = maybe_preswizzle_w4a8_4d(current, arch=self.selection.arch)
+            if swizzled is not current:
+                if layer is not None and getattr(layer, attr_name, None) is current:
+                    swizzled = _replace_layer_weight(layer, attr_name, swizzled)
+                updated[attr_name] = swizzled
+        if not updated:
+            return weights
+        return MoEWeights(
+            weights.spec,
+            updated.get("w13_weight", weights.w13_weight),
+            weights.w13_weight_scale,
+            updated.get("w2_weight", weights.w2_weight),
+            weights.w2_weight_scale,
+        )
+
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):
         weight = getattr(weights, prefix + "_weight")
         if prefix == "w13" and is_v4_weight(weight):
@@ -498,55 +701,85 @@ class IxMMW4A8Backend(MoEComputeBackend):
         k = topk_ids.shape[-1]
         start, end = self.local_range(expert_map)
         layout = workspace.get("layout")
-        mapping = workspace.get("mapping")
-        index_fn = (
-            ops.moe_compute_token_index_ep_packed_for_decode
-            if (
-                self.selection.arch == "ivcore11"
-                and expert_map is not None
-                and 0 < x.shape[0] <= 512
+        routed_packed = (
+            quantized_input is not None
+            and len(quantized_input) == 3
+            and quantized_input[2] == ROUTED_PACKED_TAG
+        )
+        if routed_packed:
+            source, source_scale, _ = quantized_input
+            q = workspace.get("input")
+            scale = workspace.get("input_scale").reshape(-1)
+            logger.info_once(
+                "IxMMW4A8Backend: using 2-kernel moe_ep_unpack_index_expand (INT8)"
             )
-            else ops.moe_compute_token_index_ep_packed
-        )
-        inverse, _, routing_weights, offsets, _, valid = index_fn(
-            topk_ids=topk_ids.to(torch.int32),
-            num_experts=self.global_num_experts,
-            start_expert_id=start,
-            end_expert_id=end,
-            topk_weights=topk_weights,
-            graph_safe=True,
-            group_layout=layout,
-            packed_to_expert_row=mapping,
-        )
-        padded_hidden = self.config.w13_k != self.hidden
-        q = (
-            torch.empty(
-                (topk_ids.numel(), self.hidden), device=x.device, dtype=torch.int8
+            topk_weights, inverse, _, layout, _, scale = (
+                ops.moe_ep_unpack_index_expand_fp8(
+                    source.view(torch.int8),
+                    source_scale,
+                    k,
+                    start,
+                    self.local_num_experts,
+                    expert_map=expert_map,
+                    group_layout=layout,
+                    topk_weights_out=topk_weights,
+                    q_out=q.view(torch.float8_e4m3fn),
+                    scale_out=scale,
+                )
             )
-            if padded_hidden
-            else workspace.get("input")
-        )
-        scale = workspace.get("input_scale").reshape(-1)
-        # BI150 uses the separate quantize and EP expand kernels.
-        if self.selection.arch == "ivcore11" and quantized_input is None:
-            quantized_input = ops.scaled_int8_quant(x)
-        if quantized_input is None:
-            ops.moe_expand_input_ep_dynamic_scaled_int8(x, inverse, q, scale, topk=k)
+            valid = layout[-1:, 1].contiguous()
         else:
-            source, source_scale = quantized_input
-            packed = type(source_scale) is int
-            ops.moe_expand_input_ep(
-                hidden_states=source,
-                src_to_expert_row=inverse,
-                expand_tokens=topk_ids.numel(),
-                topk=k,
-                output=q,
-                output_scale=scale,
-                input_scale=None if packed else source_scale,
-                packed_scale_offset=source_scale if packed else None,
+            mapping = workspace.get("mapping")
+            index_fn = (
+                ops.moe_compute_token_index_ep_packed_for_decode
+                if (
+                    self.selection.arch == "ivcore11"
+                    and expert_map is not None
+                    and 0 < x.shape[0] <= 512
+                )
+                else ops.moe_compute_token_index_ep_packed
             )
-        if padded_hidden:
-            q = torch.nn.functional.pad(q, (0, self.config.w13_k - self.hidden))
+            inverse, _, routing_weights, offsets, _, valid = index_fn(
+                topk_ids=topk_ids.to(torch.int32),
+                num_experts=self.global_num_experts,
+                start_expert_id=start,
+                end_expert_id=end,
+                topk_weights=topk_weights,
+                graph_safe=True,
+                group_layout=layout,
+                packed_to_expert_row=mapping,
+            )
+            padded_hidden = self.config.w13_k != self.hidden
+            q = (
+                torch.empty(
+                    (topk_ids.numel(), self.hidden), device=x.device, dtype=torch.int8
+                )
+                if padded_hidden
+                else workspace.get("input")
+            )
+            scale = workspace.get("input_scale").reshape(-1)
+            # BI150 uses the separate quantize and EP expand kernels.
+            if self.selection.arch == "ivcore11" and quantized_input is None:
+                quantized_input = ops.scaled_int8_quant(x)
+            if quantized_input is None:
+                ops.moe_expand_input_ep_dynamic_scaled_int8(
+                    x, inverse, q, scale, topk=k
+                )
+            else:
+                source, source_scale = quantized_input
+                packed = type(source_scale) is int
+                ops.moe_expand_input_ep(
+                    hidden_states=source,
+                    src_to_expert_row=inverse,
+                    expand_tokens=topk_ids.numel(),
+                    topk=k,
+                    output=q,
+                    output_scale=scale,
+                    input_scale=None if packed else source_scale,
+                    packed_scale_offset=source_scale if packed else None,
+                )
+            if padded_hidden:
+                q = torch.nn.functional.pad(q, (0, self.config.w13_k - self.hidden))
         intermediate = workspace.get("gemm1")
         self.gemm(weights, q, scale, "w13", layout, intermediate)
         del q, scale
@@ -571,6 +804,15 @@ class IxMMW4A8Backend(MoEComputeBackend):
         workspace.release("input", "input_scale")
         if self.config.w2_n != self.hidden:
             out = out[:, : self.hidden].contiguous()
+        if routed_packed:
+            return ops.moe_gather_output_reduce_sum(
+                out,
+                topk_weights.float().contiguous(),
+                inverse,
+                output=output,
+                extra_residual=residual,
+                scaling_factor=self.output_scale,
+            )
         return ops.moe_output_reduce_sum_ep(
             input=out,
             token_row_offsets=offsets,

@@ -827,7 +827,7 @@ def _make_iluvatar_platform():
                 if (
                     env.startswith("VLLM_")
                     and env not in known
-                    and env not in envs._ILU_SCOPED_ENV_VARS
+                    and not envs.is_scoped_env(env)
                 ):
                     if hard_fail:
                         raise ValueError(

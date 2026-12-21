@@ -1,9 +1,9 @@
-"""Pin the pre-refactor tokenizer mapping and hash values for both variants."""
+"""Pin the pre-refactor tokenizer mapping and hash values."""
 
-import pytest
 import torch
 
 from vllm_iluvatar.models.deepseek_v41 import engram
+from vllm_iluvatar.models.deepseek_v41.engram import IluEngram
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import engram as engram_iv11
 
 
@@ -24,12 +24,25 @@ class _Tokenizer:
         return f"byte-{idx}"
 
 
-@pytest.mark.parametrize("variant", [engram, engram_iv11])
-def test_engram_initialization(variant):
-    mapping, size = variant.build_compressed_token_map(_Tokenizer())
+def test_ivcore11_engram_reexports_parent_hash_helpers():
+    assert engram_iv11.build_compressed_token_map is engram.build_compressed_token_map
+    assert engram_iv11.compute_hash_multipliers is engram.compute_hash_multipliers
+
+
+def test_engram_dummy_forward_is_identity():
+    layer = object.__new__(IluEngram)
+    layer._dummy_storage = True
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    out, extra = layer.forward(hidden, torch.zeros(2, 3, dtype=torch.long))
+    assert out is hidden
+    assert extra is None
+
+
+def test_engram_initialization():
+    mapping, size = engram.build_compressed_token_map(_Tokenizer())
     assert mapping == [0, 0, 1, 1, 2, 3]
     assert size == 4
-    actual = variant.compute_hash_multipliers([1, 2], 3, size)
+    actual = engram.compute_hash_multipliers([1, 2], 3, size)
     expected = torch.tensor(
         [
             [1898406915353658309, 119898250459655815, 890828962367240933],

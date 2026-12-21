@@ -951,6 +951,25 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def _prepare_moe_native_routers(self) -> None:
+        """Build the router's kernel-layout copies after weights are final.
+
+        The router needs transposed BF16 buffers before its first forward, not
+        only after a real checkpoint load: ``--load-format dummy`` fills random
+        weights without calling ``load_weights``.
+        """
+        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
+            if layer.use_moe and not getattr(
+                layer.moe.gate, "_native_weights_ready", False
+            ):
+                layer.moe.gate.prepare_native_weights()
+
+    def process_weights_after_loading(self) -> None:
+        original = getattr(super(), "process_weights_after_loading", None)
+        if original is not None:
+            original()
+        self._prepare_moe_native_routers()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def cpu_sources():
             iterator = iter(weights)
@@ -973,9 +992,6 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             raise ValueError(
                 f"Step5 checkpoint parameters not loaded: {sorted(missing)}"
             )
-        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
-            if layer.use_moe:
-                layer.moe.gate.prepare_native_weights()
         exempt = set(exemptions)
         cpu_parameters = [
             name

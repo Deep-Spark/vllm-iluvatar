@@ -29,6 +29,8 @@ class FlashEngram(nn.Module):
         )
         self.register_buffer("lookup_table", None, persistent=False)
         self.owned_table = None
+        # ``--load-format dummy`` never hits load_map / map_flash_table.
+        self._dummy_storage = False
         h = config.hidden_size
         self.lookup_per_head_norms = nn.ModuleList(nn.RMSNorm(96) for _ in sizes)
         self.key_projs = nn.ModuleList(nn.Linear(1536, h) for _ in range(4))
@@ -50,7 +52,13 @@ class FlashEngram(nn.Module):
         )
         self.lookup_table = value.to(self.sizes.device)
 
+    def ensure_dummy_storage(self):
+        """Dummy bringup: forward is identity (no ~189 GiB tables)."""
+        self._dummy_storage = True
+
     def forward(self, hidden, triplets):
+        if self._dummy_storage:
+            return hidden
         ids = torch.empty(
             (hidden.shape[0], 16), dtype=torch.int32, device=hidden.device
         )

@@ -74,6 +74,13 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        from ..ilu_nixl_common.qwen4_pd import qwen4_compress_ratio
+
+        if qwen4_compress_ratio(vllm_config) > 1:
+            raise ValueError(
+                "IluNixlPushConnector does not implement Qwen4 PD keep / "
+                "QSA-group truncation. Use IluNixlConnector."
+            )
         self.dsv41_layout = resolve_dsv41_layout(vllm_config)
         validate_decode_pp_split(vllm_config, self.dsv41_layout)
         is_consumer = (

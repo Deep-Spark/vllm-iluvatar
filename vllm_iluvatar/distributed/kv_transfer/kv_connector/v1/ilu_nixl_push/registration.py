@@ -371,6 +371,18 @@ class RegistrationMixin:
                 "_ssm_region_indices empty; local Mamba descriptors need "
                 "every hybrid SSM region"
             )
+        if getattr(self, "_has_mamba", False) and self._ssm_region_indices:
+            conv_size, ssm_size = self._mamba_ssm_size
+            by_id = {int(region.region_id): region for region in self.transfer_regions}
+            for region_id in self._ssm_region_indices:
+                region = by_id[region_id]
+                tail = int(region.block_len) - int(conv_size) - int(ssm_size)
+                if tail > 0:
+                    raise RuntimeError(
+                        "IluNixlPushConnector does not transfer packed mamba "
+                        f"page tails (region={region_id} tail={tail}B). "
+                        "Use IluNixlConnector for Qwen4 PLE windows."
+                    )
         self.region_mem_types = [backing_memory_type] * self.num_regions
         self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
         self._mixed_mem_types = False

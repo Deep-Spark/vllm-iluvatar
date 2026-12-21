@@ -398,6 +398,15 @@ def test_glm5next_fp8_attn_config_and_compact_pools(monkeypatch):
     assert attn_mod.glm5next_fp8_attn_enabled_for_config(cfg_fp8_cli) is True
     assert attn_mod.glm5next_topk_buffer_width(cfg_fp8_cli, 2048, 4) == 512
 
+    cfg_pd = _config("auto", index_kpool=4)
+    cfg_pd.model_config.architectures = ["Glm5NextForConditionalGeneration"]
+    cfg_pd.kv_transfer_config = SimpleNamespace(kv_role="kv_producer")
+    monkeypatch.setenv("VLLM_ILU_GLM5_FP8_ATTN", "1")
+    assert attn_mod._glm5next_fp8_mla_unmet_reason(cfg_pd) == (
+        "PD currently requires BF16 GLM5Next MLA"
+    )
+    assert attn_mod.glm5next_fp8_attn_enabled_for_config(cfg_pd) is False
+
 
 def test_ixattn_pool4_query_row_limit():
     from vllm_iluvatar.models.glm5next.attention import (

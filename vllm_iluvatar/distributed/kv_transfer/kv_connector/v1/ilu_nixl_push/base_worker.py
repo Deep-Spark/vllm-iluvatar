@@ -632,6 +632,18 @@ class IluNixlPushWorkerMixin:
             parts.append(
                 self._stack_descs(ssm_addrs, ssm_size, nixl_agent_meta.device_id)
             )
+            if virtual_packed and region is not None:
+                remote_tail = (
+                    int(region.block_len)
+                    - int(nixl_agent_meta.ssm_sizes[0])
+                    - int(nixl_agent_meta.ssm_sizes[1])
+                )
+                if remote_tail > 0:
+                    raise RuntimeError(
+                        "IluNixlPushConnector does not transfer packed mamba "
+                        f"page tails (region={region_id} tail={remote_tail}B). "
+                        "Use IluNixlConnector for Qwen4 PLE windows."
+                    )
         return np.concatenate(parts) if parts else np.empty((0, 3), dtype=np.uint64)
 
     def _register_pp_remote_xfer_handle(
@@ -924,7 +936,6 @@ class IluNixlPushWorkerMixin:
             num_local_groups=num_groups,
             group_spec_types=getattr(self, "_group_spec_types", None),
             ssm_region_indices=getattr(self, "_ssm_region_indices", None),
-            num_local_regions=getattr(self, "num_regions", len(self.transfer_regions)),
             overlap_start=overlap_start
             if require_glm_state or not extra_overlap
             else None,

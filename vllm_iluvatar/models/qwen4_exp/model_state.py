@@ -46,6 +46,8 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_iluvatar.ilu_util import is_pd_endpoint
+
 from .indexer import QSAPoolCarry
 
 logger = init_logger(__name__)
@@ -65,6 +67,10 @@ class Qwen4ExpModelState(MambaHybridModelState):
         self._align_layout = None
         self._align_block_size = 0
         self._apc = bool(vllm_config.cache_config.enable_prefix_caching)
+        # PD decode admits a request whose prompt KV was pulled from the
+        # prefiller, so num_computed_tokens is already nonzero while the kit
+        # keeps prefix caching off. That resume is not a cache hit.
+        self._pd_kv = is_pd_endpoint(vllm_config)
         self._compress_ratio = int(
             vllm_config.model_config.hf_text_config.indexer_compress_ratio
         )
@@ -204,14 +210,25 @@ class Qwen4ExpModelState(MambaHybridModelState):
             # resumes with no partially accumulated compression group: zeroing
             # the QSA carry below is the restore. The PLE window resumes from
             # its GDN-page snapshot and needs no per-request reset here.
-            assert self._apc, "nonzero resume requires prefix caching"
-            assert num_computed % self._compress_ratio == 0, (
-                f"Qwen4Exp QSA resume needs a compression-group boundary, got "
-                f"num_computed_tokens={num_computed} with "
-                f"compress_ratio={self._compress_ratio}"
-            )
+            # PD remote prefill is the other nonzero resume: the kit disables
+            # prefix caching. The Ilu NIXL scheduler rounds the prefiller keep
+            # count down to a QSA group boundary, so zeroing the carry is the
+            # restore. The boundary check below rejects any other resume.
+            if not self._apc and not self._pd_kv:
+                raise RuntimeError(
+                    "Qwen4Exp nonzero resume requires prefix caching or a "
+                    "PD KV connector"
+                )
+            if num_computed % self._compress_ratio:
+                raise RuntimeError(
+                    f"Qwen4Exp QSA resume needs a compression-group boundary, "
+                    f"got num_computed_tokens={num_computed} with "
+                    f"compress_ratio={self._compress_ratio}"
+                )
         if self.qsa_carry is not None:
             self.qsa_carry.acc[:, req_index].zero_()
+            if self.qsa_carry.raw_history is not None:
+                self.qsa_carry.raw_history[:, req_index].zero_()
 
     def preprocess_state(
         self,

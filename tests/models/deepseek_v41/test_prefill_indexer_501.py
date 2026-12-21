@@ -365,8 +365,227 @@ def test_prefill_indexer_501_gpu_chains_and_multi_chunk(monkeypatch, tmp_path):
         ov_c = sum(
             len(set(o_c_ref[r].tolist()) & set(o_c_cnd[r].tolist())) for r in range(16)
         ) / (16 * TOPK)
-        assert ov_w >= 0.990, (kv_len, ov_w)
+        # Verify exact top-k BF16 value multiset and strictly-above-threshold indices
+        # (deterministic tie-break order on equal BF16 boundary logits differs between
+        # smallest-index 1-pass shortlist and thread-strided ixformer scan).
+        logits_w = torch.empty((16, kv_len), device="cuda", dtype=torch.bfloat16)
+        dsv41_idx.dsa_indexer_mqa_logits_split(
+            q_s[:16].contiguous(),
+            torch.tensor([0, 16], device="cuda", dtype=torch.int32),
+            torch.tensor([0, kv_len], device="cuda", dtype=torch.int32),
+            kv_vals,
+            kv_scales,
+            ch.block_table,
+            w_s[:16].contiguous(),
+            max_q_len=16,
+            max_kv_len=kv_len,
+            valid_lens=ch.valid_lens[:16].contiguous(),
+            logits=logits_w,
+        )
+        for r in range(16):
+            rv = logits_w[r, o_w_ref[r].long()].sort(descending=True).values
+            cv = logits_w[r, o_w_cnd[r].long()].sort(descending=True).values
+            assert torch.equal(cv, rv), (kv_len, r)
+            threshold = rv[-1]
+            r_gt = {idx for idx in o_w_ref[r].tolist() if logits_w[r, idx] > threshold}
+            c_gt = {idx for idx in o_w_cnd[r].tolist() if logits_w[r, idx] > threshold}
+            assert c_gt == r_gt, (kv_len, r)
+        assert ov_w >= 0.985, (kv_len, ov_w)
         assert ov_c >= 0.985, (kv_len, ov_c)
         assert ((o_c_cnd >= 0) & (o_c_cnd < kv_len)).all()
 
     assert list(tmp_path.glob("prefill-indexer-*.json"))
+
+
+@pytest.mark.skipif(
+    not _has_dsv41_indexer(), reason="Requires BI-V150S CUDA + dsv41_ops + ixformer"
+)
+@torch.inference_mode()
+def test_onepass_shortlist_topk_and_deep_kv_mqa_exactness():
+    from dsv41_kernels.ivcore11 import sparse_indexer as dsv41_idx
+
+    torch.manual_seed(20261216)
+    TOPK = 512
+
+    # 1. 1-pass SLB shortlist topk (n=65536 and n=131072): normal, causal small,
+    #    all-constant fallback, and reject_neginf edge cases + determinism.
+    for n in (65536, 131072):
+        m = 64
+        logits = torch.randn((m, n), device="cuda", dtype=torch.bfloat16)
+        # Row 0: small causal cur_len <= SL_CAP (2048)
+        # Row 1: cur_len <= TOPK (300)
+        # Row 2: cur_len == 0
+        # Row 3: all identical values (forces in-kernel exact radix4 fallback!)
+        # Row 4: mostly -inf (< 512 finite values) for reject_neginf
+        # Row 5: all -inf for reject_neginf
+        logits[3].fill_(1.5)
+        logits[4].fill_(float("-inf"))
+        logits[4, 100:237] = torch.linspace(
+            0.1, 10.0, 137, device="cuda", dtype=torch.bfloat16
+        )
+        logits[5].fill_(float("-inf"))
+
+        ks = torch.zeros((m,), device="cuda", dtype=torch.int32)
+        ke = torch.full((m,), n, device="cuda", dtype=torch.int32)
+        ke[0] = 2048
+        ke[1] = 300
+        ke[2] = 0
+        ke[6] = 10000  # mid causal cur_len > SL_CAP
+
+        out1 = torch.full((m, TOPK), -99, device="cuda", dtype=torch.int32)
+        out2 = torch.full((m, TOPK), -99, device="cuda", dtype=torch.int32)
+        dsv41_idx.dsa_update_topk_indices(logits, ks, ke, TOPK, out1)
+        dsv41_idx.dsa_update_topk_indices(logits, ks, ke, TOPK, out2)
+        # Launch-to-launch determinism
+        assert torch.equal(out1, out2), f"non-deterministic topk at n={n}"
+
+        for r in (0, 1, 2, 3, 6, 7, 15, 63):
+            context_len = int(ke[r].item())
+            if context_len == 0:
+                assert (out1[r] == -1).all()
+            elif context_len <= TOPK:
+                assert out1[r, :context_len].tolist() == list(range(context_len))
+                assert (out1[r, context_len:] == -1).all()
+            else:
+                idx = out1[r].long()
+                assert (idx >= 0).all() and (idx < context_len).all()
+                assert idx.unique().numel() == TOPK, f"duplicate indices row {r}"
+                ref_vals = logits[r, :context_len].float().topk(TOPK).values
+                got_vals = logits[r, idx].float().sort(descending=True).values
+                assert torch.equal(got_vals, ref_vals), f"value mismatch row {r} n={n}"
+
+        # reject_neginf=True check on rows 4 & 5
+        out_nf = torch.full((m, TOPK), -99, device="cuda", dtype=torch.int32)
+        dsv41_idx.dsa_update_topk_indices(
+            logits, ks, ke, TOPK, out_nf, reject_neginf=True
+        )
+        assert out_nf[4, :137].tolist() == list(range(100, 237))
+        assert (out_nf[4, 137:] == -1).all()
+        assert (out_nf[5] == -1).all()
+
+    # 2. COAL64 epilogue + selective deep-KV PartitionN (Q=512, KV=131072):
+    #    verify exact parity with reference math on sampled rows.
+    Q, KV, H, D, BS = 512, 131072, 32, 128, 64
+    pages = KV // BS
+    q_i8 = torch.randint(-30, 31, (Q, H, D), device="cuda", dtype=torch.int8)
+    w_f32 = (torch.rand((Q, H), device="cuda", dtype=torch.float32) * 0.02).contiguous()
+    kv_vals = torch.randint(
+        -30, 31, (pages, BS, D), device="cuda", dtype=torch.int8
+    ).view(torch.uint8)
+    kv_scales = (
+        torch.rand((pages, BS), device="cuda", dtype=torch.float32) * 0.005 + 0.001
+    ).contiguous()
+    bt = torch.arange(pages, device="cuda", dtype=torch.int32).unsqueeze(0)
+    cq = torch.tensor([0, Q], device="cuda", dtype=torch.int32)
+    ck = torch.tensor([0, KV], device="cuda", dtype=torch.int32)
+    valid_lens = torch.linspace(1024, KV, Q, device="cuda").to(torch.int32)
+    valid_lens[-1] = KV - 17  # non-aligned tail
+    logits_out = torch.full((Q, KV), float("-inf"), device="cuda", dtype=torch.bfloat16)
+    dsv41_idx.dsa_indexer_mqa_logits_split(
+        q_i8,
+        cq,
+        ck,
+        kv_vals,
+        kv_scales,
+        bt,
+        w_f32,
+        max_q_len=Q,
+        max_kv_len=KV,
+        valid_lens=valid_lens,
+        logits=logits_out,
+    )
+    keys_f = kv_vals.view(KV, D).view(torch.int8).float()
+    scales_f = kv_scales.view(KV)
+    for r in (0, 17, 255, Q - 1):
+        end = int(valid_lens[r].item())
+        exp = ((q_i8[r].float() @ keys_f[:end].T).relu() * w_f32[r, :, None]).sum(
+            0
+        ) * scales_f[:end]
+        torch.testing.assert_close(
+            logits_out[r, :end].float(), exp, rtol=0.008, atol=0.0005
+        )
+        assert logits_out[r, end:].isneginf().all()
+
+
+def test_perf_indexer_fast_prefill_chunks_exact_parity():
+    """Zero-sync single-H2D _build_prefill_chunks_fast must match build_one_prefill_chunk."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.indexer import (
+        IluDeepseekV41IndexerMetadataBuilder,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        split_indexer_prefill_chunks,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    for compress_ratio in (1, 2):
+        builder = object.__new__(IluDeepseekV41IndexerMetadataBuilder)
+        builder.device = device
+        builder.compress_ratio = compress_ratio
+        builder.dcp_world_size = 1
+        builder.dcp_rank = 0
+        builder.cp_kv_cache_interleave_size = 1
+        builder.max_prefill_buffer_size = 262144
+        builder._prefill_ring_size = 2
+        builder._prefill_ring_idx = 0
+        builder._prefill_pin_ring = None
+        builder._empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+
+        # Case 1 (slot 0, pre-growth): single long request split into M-subchunks
+        # Case 2 (slot 1, pre-growth): multi-request ragged batch (wraps idx -> 0)
+        # Case 3 (slot 0 wraparound + growth): >16384 ints forces slot-0 resize to 32768
+        # Case 4 (slot 1 wraparound, pre-growth cap): ragged batch on unresized slot 1
+        # Case 5 (slot 0 post-growth reuse): smaller batch reuses resized slot 0
+        cases = (
+            ([4096], [200000], 1, (16384, 16384)),
+            ([512, 1024, 256, 768], [32768, 65536, 4096, 131072], 0, (16384, 16384)),
+            ([4096, 4096], [16384, 16384], 1, (32768, 16384)),
+            ([256, 512], [8192, 16384], 0, (32768, 16384)),
+            ([1024], [32768], 1, (32768, 16384)),
+        )
+        for q_lens, seq_lens, exp_next_idx, exp_caps in cases:
+            qsl_cpu = torch.tensor(
+                [0] + list(torch.tensor(q_lens).cumsum(0).tolist()), dtype=torch.int32
+            )
+            sl_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+            comp_sl = sl_cpu // compress_ratio if compress_ratio > 1 else sl_cpu
+            bt = torch.arange(
+                len(seq_lens) * 16, dtype=torch.int32, device=device
+            ).view(len(seq_lens), 16)
+            specs = split_indexer_prefill_chunks(
+                comp_sl,
+                torch.tensor(q_lens, dtype=torch.int32),
+                builder.max_prefill_buffer_size,
+                192 * 1024 * 1024,
+                request_offset=0,
+                logits_elem_bytes=2,
+            )
+            ref = [
+                builder.build_one_prefill_chunk(
+                    rs, qs, qsl_cpu, sl_cpu, bt, skip_kv_gather=qs.start > 0
+                )
+                for rs, qs in specs
+            ]
+            fast = builder._build_prefill_chunks_fast(specs, qsl_cpu, sl_cpu, bt)
+            assert builder._prefill_ring_idx == exp_next_idx
+            assert builder._prefill_pin_ring is not None
+            for slot_i, exp_cap in enumerate(exp_caps):
+                pin_cpu, _, gpu_buf, _ = builder._prefill_pin_ring[slot_i]
+                assert pin_cpu.numel() == exp_cap
+                assert gpu_buf.numel() == exp_cap
+            assert len(fast) == len(ref)
+            for f, r in zip(fast, ref):
+                assert torch.equal(f.cu_seqlen_ks, r.cu_seqlen_ks)
+                assert torch.equal(f.cu_seqlen_ke, r.cu_seqlen_ke)
+                assert torch.equal(f.valid_lens, r.valid_lens)
+                assert torch.equal(f.cu_seq_lens, r.cu_seq_lens)
+                assert torch.equal(f.cu_seqlens_q, r.cu_seqlens_q)
+                assert torch.equal(f.block_table, r.block_table)
+                assert int(f.total_seq_lens) == int(r.total_seq_lens)
+                assert f.token_start == r.token_start and f.token_end == r.token_end
+                assert f.num_reqs == r.num_reqs
+                assert f.max_context_len == r.max_context_len
+                assert f.max_q_len == r.max_q_len
+                assert f.skip_kv_gather == r.skip_kv_gather
+                assert f.context_lower_bound == r.context_lower_bound
+                assert f.cu_seqlens_q_cpu == r.cu_seqlens_q_cpu
+                assert f.seq_lens_comp_cpu == r.seq_lens_comp_cpu

@@ -214,6 +214,36 @@ class DecodeMhc501Ops:
             comb.contiguous(),
         )
 
+    def hc_post_with_sqrsum(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not (
+            self._is_target_residual(residual)
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and post.is_cuda
+            and post.dtype == torch.float32
+            and comb.is_cuda
+            and comb.dtype == torch.float32
+        ):
+            if self._attest is not None:
+                self._attest.record(
+                    "fallback", residual.shape[0] if residual.ndim >= 1 else 0
+                )
+            return baseline_mhc.hc_post_with_sqrsum(x, residual, post, comb)
+        if self._attest is not None:
+            self._attest.record("hc_post_with_sqrsum", residual.shape[0])
+        return dsv41_mhc.post_with_sqrsum(
+            x.contiguous(),
+            residual.contiguous(),
+            post.contiguous(),
+            comb.contiguous(),
+        )
+
     def hc_post_sqrsum(
         self,
         x: torch.Tensor,

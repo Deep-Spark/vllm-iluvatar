@@ -2,17 +2,22 @@
 """INT8 indexer metadata with the same compressed-page view as the shared worker."""
 
 from dataclasses import replace
+from typing import Any
 
+import numpy as np
 import torch
 from vllm import envs
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
+    IluDeepseekV32IndexerPrefillChunkMetadata,
     IluDeepseekV32IndexerPrefillMetadata,
     _indexer_page_size,
+    _prefill_context_lower_bound,
     split_indexer_prefill_chunks,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
@@ -26,6 +31,14 @@ from .config import resolve_indexer_role_backend
 
 
 class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
+    _prefill_ring_size: int = 4
+    _prefill_ring_idx: int = 0
+    _prefill_pin_ring: (
+        list[tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]]
+        | None
+    ) = None
+    _empty_i32: torch.Tensor | None = None
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
         self._fuse_decode_metadata = bool(layer_names) and (
@@ -34,6 +47,270 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
             )
             == "decode_indexer_501"
         )
+        pp_size = (
+            getattr(
+                getattr(vllm_config, "parallel_config", None),
+                "pipeline_parallel_size",
+                1,
+            )
+            or 1
+        )
+        max_conc = int(getattr(vllm_config, "max_concurrent_batches", 0) or 0)
+        self._prefill_ring_size = max(4, max_conc + 1, int(pp_size) + 2)
+        self._prefill_ring_idx = 0
+        self._prefill_pin_ring = None
+        self._empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
+
+    def _ensure_prefill_pin_ring(
+        self, min_ints: int
+    ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]:
+        use_pin = self.device.type == "cuda"
+        if self._prefill_pin_ring is None:
+            init_cap = max(16384, 1 << max(0, min_ints - 1).bit_length())
+            ring: list[
+                tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.cuda.Event | None]
+            ] = []
+            for _ in range(self._prefill_ring_size):
+                pin_cpu = torch.empty(init_cap, dtype=torch.int32, pin_memory=use_pin)
+                gpu_buf = torch.empty(init_cap, dtype=torch.int32, device=self.device)
+                ev = torch.cuda.Event() if use_pin else None
+                ring.append((pin_cpu, pin_cpu.numpy(), gpu_buf, ev))
+            self._prefill_pin_ring = ring
+
+        slot_idx = self._prefill_ring_idx
+        self._prefill_ring_idx = (slot_idx + 1) % self._prefill_ring_size
+        pin_cpu, pin_np, gpu_buf, ev = self._prefill_pin_ring[slot_idx]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        if min_ints > pin_cpu.numel():
+            new_cap = 1 << (min_ints - 1).bit_length()
+            pin_cpu = torch.empty(new_cap, dtype=torch.int32, pin_memory=use_pin)
+            pin_np = pin_cpu.numpy()
+            gpu_buf = torch.empty(new_cap, dtype=torch.int32, device=self.device)
+            self._prefill_pin_ring[slot_idx] = (pin_cpu, pin_np, gpu_buf, ev)
+        return pin_cpu, pin_np, gpu_buf, ev
+
+    def _build_prefill_chunks_fast(
+        self,
+        chunk_specs: list[tuple[slice, slice]],
+        query_start_loc_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        indexer_block_table: torch.Tensor,
+    ) -> list[IluDeepseekV32IndexerPrefillChunkMetadata]:
+        """Zero-sync, single-H2D prefill chunk metadata builder.
+
+        Avoids per-subchunk pageable blocking ``torch.tensor([0, sub_m], device=cuda)``,
+        per-chunk transient ``.pin_memory()`` allocations, redundant ``kv_spans_from_batches``
+        recomputation across M-subchunks, and per-chunk GPU subtraction kernels.
+        """
+        if not chunk_specs:
+            return []
+        compress_ratio = self.compress_ratio
+        qsl_np = query_start_loc_cpu.numpy().astype(np.int64, copy=False)
+        sl_np = seq_lens_cpu.numpy().astype(np.int64, copy=False)
+
+        req_info: dict[tuple[int, int], dict[str, Any]] = {}
+        total_ints = 0
+        chunk_q_plans: list[
+            tuple[tuple[int, int], slice, bool, int, np.ndarray | None, list[int], int]
+        ] = []
+
+        for req_slice, query_slice in chunk_specs:
+            rk = (req_slice.start, req_slice.stop)
+            info = req_info.get(rk)
+            if info is None:
+                rs, re = rk
+                num_reqs = re - rs
+                q_np = qsl_np[rs : re + 1] - qsl_np[rs]
+                L_uncomp_np = sl_np[rs:re]
+                L_comp_np = (
+                    L_uncomp_np // compress_ratio if compress_ratio > 1 else L_uncomp_np
+                )
+                total_seq_lens = int(L_comp_np.sum())
+                assert total_seq_lens <= self.max_prefill_buffer_size
+                cu_seq_lens_np = np.empty(num_reqs + 1, dtype=np.int32)
+                cu_seq_lens_np[0] = 0
+                np.cumsum(L_comp_np, out=cu_seq_lens_np[1:])
+                max_context_len = int(L_comp_np.max())
+                seq_lens_comp_cpu = [int(x) for x in L_comp_np.tolist()]
+                full_q = int(q_np[-1])
+                token_start = int(qsl_np[rs])
+
+                if full_q == 0:
+                    ks_np = np.empty(0, dtype=np.int32)
+                    ke_np = np.empty(0, dtype=np.int32)
+                    valid_np = ke_np
+                    ks_all_zero = True
+                elif num_reqs == 1:
+                    ks_np = np.zeros(full_q, dtype=np.int32)
+                    base = int(L_uncomp_np[0]) - full_q + 1
+                    pos = base + np.arange(full_q, dtype=np.int64)
+                    if compress_ratio > 1:
+                        pos //= compress_ratio
+                    ke_np = pos.astype(np.int32)
+                    valid_np = ke_np
+                    ks_all_zero = True
+                else:
+                    counts = q_np[1:] - q_np[:-1]
+                    kv_starts = np.cumsum(L_comp_np) - L_comp_np
+                    batch_id = np.repeat(np.arange(num_reqs, dtype=np.int64), counts)
+                    ks_i64 = kv_starts[batch_id]
+                    L_exp = np.repeat(L_uncomp_np, counts)
+                    m_exp = np.repeat(counts, counts)
+                    q_exp = np.repeat(q_np[:-1], counts)
+                    pos_within = np.arange(full_q, dtype=np.int64) - q_exp + 1
+                    local_pos = L_exp - m_exp + pos_within
+                    if compress_ratio > 1:
+                        local_pos //= compress_ratio
+                    ks_np = ks_i64.astype(np.int32)
+                    ke_np = (ks_i64 + local_pos).astype(np.int32)
+                    valid_np = local_pos.astype(np.int32)
+                    ks_all_zero = False
+
+                info = {
+                    "req_slice": req_slice,
+                    "num_reqs": num_reqs,
+                    "q_np": q_np,
+                    "full_q": full_q,
+                    "token_start": token_start,
+                    "total_seq_lens": total_seq_lens,
+                    "cu_seq_lens_np": cu_seq_lens_np,
+                    "max_context_len": max_context_len,
+                    "seq_lens_comp_cpu": seq_lens_comp_cpu,
+                    "ks_np": ks_np,
+                    "ke_np": ke_np,
+                    "valid_np": valid_np,
+                    "ks_all_zero": ks_all_zero,
+                }
+                req_info[rk] = info
+                total_ints += len(cu_seq_lens_np) + full_q * (2 if ks_all_zero else 3)
+
+            full_q = info["full_q"]
+            sub_m = int(query_slice.stop - query_slice.start)
+            is_full = query_slice.start == 0 and query_slice.stop == full_q
+            if is_full:
+                q_np = info["q_np"]
+                cu_q_cpu = [int(x) for x in q_np.tolist()]
+                cu_q_np = q_np.astype(np.int32)
+                max_q_len = int((q_np[1:] - q_np[:-1]).max())
+                total_ints += len(cu_q_np)
+            else:
+                cu_q_cpu = [0, sub_m]
+                cu_q_np = None
+                max_q_len = sub_m
+                total_ints += 2
+            chunk_q_plans.append(
+                (rk, query_slice, is_full, sub_m, cu_q_np, cu_q_cpu, max_q_len)
+            )
+
+        pin_cpu, pin_np, gpu_buf, slot_ev = self._ensure_prefill_pin_ring(total_ints)
+
+        off = 0
+        for info in req_info.values():
+            csl = info["cu_seq_lens_np"]
+            n_csl = len(csl)
+            pin_np[off : off + n_csl] = csl
+            info["csl_slice"] = (off, off + n_csl)
+            off += n_csl
+
+            fq = info["full_q"]
+            if fq > 0:
+                pin_np[off : off + fq] = info["ks_np"]
+                info["ks_off"] = off
+                off += fq
+                pin_np[off : off + fq] = info["ke_np"]
+                info["ke_off"] = off
+                off += fq
+                if info["ks_all_zero"]:
+                    info["val_off"] = info["ke_off"]
+                else:
+                    pin_np[off : off + fq] = info["valid_np"]
+                    info["val_off"] = off
+                    off += fq
+            else:
+                info["ks_off"] = info["ke_off"] = info["val_off"] = 0
+
+        cu_q_slices: list[tuple[int, int]] = []
+        for _, _, is_full, sub_m, cu_q_np, _, _ in chunk_q_plans:
+            if is_full:
+                assert cu_q_np is not None
+                n_cq = len(cu_q_np)
+                pin_np[off : off + n_cq] = cu_q_np
+                cu_q_slices.append((off, off + n_cq))
+                off += n_cq
+            else:
+                pin_np[off] = 0
+                pin_np[off + 1] = sub_m
+                cu_q_slices.append((off, off + 2))
+                off += 2
+
+        gpu_slice = gpu_buf[:off]
+        gpu_slice.copy_(pin_cpu[:off], non_blocking=True)
+        if slot_ev is not None:
+            slot_ev.record()
+
+        if self._empty_i32 is None or self._empty_i32.device != self.device:
+            self._empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
+        token_to_seq = self._empty_i32
+
+        chunks: list[IluDeepseekV32IndexerPrefillChunkMetadata] = []
+        for (
+            rk,
+            query_slice,
+            _is_full,
+            sub_m,
+            _cu_q_np,
+            cu_q_cpu,
+            max_q_len,
+        ), (cq_s, cq_e) in zip(chunk_q_plans, cu_q_slices):
+            info = req_info[rk]
+            req_slice = info["req_slice"]
+            qs, qe = query_slice.start, query_slice.stop
+            csl_s, csl_e = info["csl_slice"]
+            num_reqs = info["num_reqs"]
+            max_context_len = info["max_context_len"]
+
+            context_lower_bound = 0
+            if (
+                max_context_len >= 8192
+                and max_q_len > 8
+                and sub_m == num_reqs * max_q_len
+                and cdiv(max_q_len, 8) * num_reqs <= 10
+            ):
+                prefill_qsl = (
+                    query_start_loc_cpu[req_slice.start : req_slice.stop + 1]
+                    - query_start_loc_cpu[req_slice.start]
+                )
+                context_lower_bound = _prefill_context_lower_bound(
+                    prefill_qsl,
+                    seq_lens_cpu[req_slice],
+                    query_slice,
+                    compress_ratio,
+                )
+
+            chunks.append(
+                IluDeepseekV32IndexerPrefillChunkMetadata(
+                    cu_seqlen_ks=gpu_slice[info["ks_off"] + qs : info["ks_off"] + qe],
+                    cu_seqlen_ke=gpu_slice[info["ke_off"] + qs : info["ke_off"] + qe],
+                    valid_lens=gpu_slice[info["val_off"] + qs : info["val_off"] + qe],
+                    cu_seq_lens=gpu_slice[csl_s:csl_e],
+                    token_to_seq=token_to_seq,
+                    total_seq_lens=info["total_seq_lens"],
+                    cu_seqlens_q=gpu_slice[cq_s:cq_e],
+                    block_table=indexer_block_table[req_slice],
+                    token_start=info["token_start"] + qs,
+                    token_end=info["token_start"] + qe,
+                    num_reqs=num_reqs,
+                    max_context_len=max_context_len,
+                    max_q_len=max_q_len,
+                    max_kv_len=max_context_len,
+                    skip_kv_gather=qs > 0,
+                    context_lower_bound=context_lower_bound,
+                    cu_seqlens_q_cpu=cu_q_cpu,
+                    seq_lens_comp_cpu=info["seq_lens_comp_cpu"],
+                )
+            )
+        return chunks
 
     def _build_v41_fused_decode_metadata(
         self, common_attn_metadata, num_decodes, num_decode_tokens
@@ -163,17 +440,25 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
                 request_offset=num_decodes,
                 logits_elem_bytes=2,
             )
-            chunks = [
-                self.build_one_prefill_chunk(
-                    req_slice,
-                    query_slice,
+            if self.dcp_world_size == 1:
+                chunks = self._build_prefill_chunks_fast(
+                    chunk_specs,
                     query_start_loc_cpu,
                     seq_lens_cpu,
                     indexer_block_table,
-                    skip_kv_gather=query_slice.start > 0,
                 )
-                for req_slice, query_slice in chunk_specs
-            ]
+            else:
+                chunks = [
+                    self.build_one_prefill_chunk(
+                        req_slice,
+                        query_slice,
+                        query_start_loc_cpu,
+                        seq_lens_cpu,
+                        indexer_block_table,
+                        skip_kv_gather=query_slice.start > 0,
+                    )
+                    for req_slice, query_slice in chunk_specs
+                ]
             prefill_metadata = IluDeepseekV32IndexerPrefillMetadata(
                 chunks=chunks,
             )

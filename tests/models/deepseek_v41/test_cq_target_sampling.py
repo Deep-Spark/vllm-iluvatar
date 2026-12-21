@@ -116,7 +116,8 @@ def test_target_vocab_priority(monkeypatch, default_vllm_config, steps, enabled)
     cq.assert_called_once_with(runner, None, batch, None)
 
 
-def test_target_vocab_execute_exception_clears_capacity(monkeypatch, default_vllm_config):
+@pytest.mark.parametrize("idle", [False, True])
+def test_target_vocab_execute_clears_capacity(monkeypatch, default_vllm_config, idle):
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
@@ -124,6 +125,7 @@ def test_target_vocab_execute_exception_clears_capacity(monkeypatch, default_vll
     )
 
     from vllm_iluvatar.models.deepseek_v41 import target_vocab
+    from vllm_iluvatar.v1.worker.idle_dummy_state import idle_dummy_batch_scope
 
     group = Mock(world_size=8, rank_in_group=0)
     group.device_communicator.all_gather_into_tensor = Mock()
@@ -141,10 +143,13 @@ def test_target_vocab_execute_exception_clears_capacity(monkeypatch, default_vll
         logits_indices=torch.arange(4, dtype=torch.int32),
     )
 
-    def failing_exec():
+    def execute():
         st = target_vocab.active_step.get()
         state_holder.append(st)
         st.capacity_now = 4
+        if idle:
+            st.project = Mock()
+            return "idle"
         raise RuntimeError("boom")
 
     runner = make_runner()
@@ -156,13 +161,50 @@ def test_target_vocab_execute_exception_clears_capacity(monkeypatch, default_vll
     runner.model.lm_head = head
     runner.model.logits_processor = LogitsProcessor(128)
     runner.gather_batch_req_state = lambda scheduler_output, dummy_run: (None, 4)
-    runner.execute_model = failing_exec
+    runner.execute_model = execute
     target_vocab.install_target_vocab(runner)
 
-    with pytest.raises(RuntimeError, match="boom"):
-        runner.execute_model()
+    if idle:
+        with idle_dummy_batch_scope():
+            assert runner.execute_model() == "idle"
+        state_holder[-1].project.assert_called_once_with(4, use_dspark=False)
+    else:
+        with pytest.raises(RuntimeError, match="boom"):
+            runner.execute_model()
+    assert target_vocab.active_step.get() is None
     assert state_holder[-1].capacity_now == 0
     assert runner.sample(None, batch_obj, None) == "original"
+
+
+@requires_corex30
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+@pytest.mark.parametrize("cap,dp_size", [(24, 8), (12, 16)])
+def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
+    from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
+
+    def gather(dst, src):
+        if src.ndim == 2:
+            assert not src.count_nonzero().item()
+            dst.zero_()
+            dst[-1, :2] = 1
+
+    group = SimpleNamespace(
+        world_size=dp_size,
+        rank_in_group=0,
+        device_communicator=SimpleNamespace(all_gather_into_tensor=gather),
+    )
+    runner = SimpleNamespace(
+        vllm_config=default_vllm_config,
+        rejection_sampler=SimpleNamespace(num_speculative_steps=5),
+    )
+    runner.vllm_config.scheduler_config.max_num_seqs = cap // 6
+    weight = torch.zeros((256 * dp_size, 5120), dtype=torch.bfloat16, device="cuda")
+    weight[0, 0] = weight[255, 0] = 1
+    weight[255, 1] = 2**-9  # 1 + 2^-9 and 1 tie after BF16 rounding.
+    tv = TargetVocab(runner, weight, group)
+    tv.send.fill_(1)
+    _, rows = tv.project(cap, use_dspark=True)
+    assert (~tv.keys[rows - 1].item() & 0xFFFFFFFF) == 255
 
 
 @requires_corex30
@@ -249,6 +291,7 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
     )
     tv = TargetVocab(runner, weight, group)
     assert tv.can_use_dspark(cap, cap * dp_size)
+    assert tv.partial.shape[0] >= cap * dp_size
 
     for r in range(dp_size):
         rank_box[0] = r

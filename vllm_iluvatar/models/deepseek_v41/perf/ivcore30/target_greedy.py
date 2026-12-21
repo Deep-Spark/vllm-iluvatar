@@ -11,7 +11,6 @@ from dsv41_kernels.ivcore30 import dspark
 
 _MAX_FAST_TOKENS = 256
 _FUSED_MAX_TOKENS = 64
-_SHARDED_FUSED_MAX_M = 96
 
 
 def _device_index(device: torch.device) -> int:

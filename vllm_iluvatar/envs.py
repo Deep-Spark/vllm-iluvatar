@@ -47,7 +47,8 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
@@ -1428,27 +1429,74 @@ _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
         "VLLM_ILU_DSV41_P21_PREFETCH_POLL_MS",
         "VLLM_ILU_DSV41_P21_ENDPOINT_IDLE_SEC",
         "VLLM_ILU_DSV41_P21_UNAVAILABLE_MAX",
-        # BI-V150S (ivcore11) BS2 low-latency decode sub-switches (scoped to
-        # models/deepseek_v41/perf/ivcore11/bs2 under VLLM_ILU_DSV41_PERF=1).
-        "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK",
-        "VLLM_ILU_DSV41_IVCORE11_BS2",
-        "VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST",
-        "VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP",
-        "VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN",
-        "VLLM_ILU_DSV41_ROUTER_CORE_MIN_K",
-        "VLLM_ILU_DSV41_ROUTER_CORE_THRESH",
-        "VLLM_ILU_DSV41_ROUTER_CORE_LO",
-        "VLLM_ILU_DSV41_ROUTER_CORE_HI",
-        "VLLM_ILU_DSV41_ROUTER_DEEP_MIN_K",
-        "VLLM_ILU_DSV41_ROUTER_DEEP_THRESH",
-        "VLLM_ILU_DSV41_ROUTER_DEEP_LO",
-        "VLLM_ILU_DSV41_ROUTER_DEEP_HI",
-        "VLLM_ILU_DSV41_ROUTER_MID_MIN_K",
-        "VLLM_ILU_DSV41_ROUTER_MID_THRESH",
-        "VLLM_ILU_DSV41_ROUTER_MID_LO",
-        "VLLM_ILU_DSV41_ROUTER_MID_HI",
     }
 )
+
+_MODEL_SCOPED_ENV_VARS_LOADED = False
+
+
+def register_scoped_env_vars(names: Iterable[str]) -> frozenset[str]:
+    """Register model-scoped ``VLLM_ILU_*`` env var names for ``validate_environ``.
+
+    Names registered here are accepted by ``IluPlatform.validate_environ``
+    without entering global ``vllm.envs.environment_variables`` or perturbing
+    default ``compile_factors()``.
+    """
+    global _ILU_SCOPED_ENV_VARS
+    validated: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not name.startswith("VLLM_ILU_"):
+            raise ValueError(
+                f"Scoped env var must be a 'VLLM_ILU_*' string, got {name!r}"
+            )
+        validated.append(name)
+    if validated:
+        _ILU_SCOPED_ENV_VARS = _ILU_SCOPED_ENV_VARS | frozenset(validated)
+    return _ILU_SCOPED_ENV_VARS
+
+
+def _parse_scoped_env_file(path: Path) -> tuple[str, ...]:
+    """Extract literal ``SCOPED_ENV_VARS`` tuple/list/set without importing the module."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in tree.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            if isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        if target_name == "SCOPED_ENV_VARS" and value_node is not None:
+            raw = ast.literal_eval(value_node)
+            if not isinstance(raw, (tuple, list, set, frozenset)):
+                raise ValueError(f"{path}: SCOPED_ENV_VARS must be a string sequence")
+            return tuple(raw)
+    return ()
+
+
+def load_model_scoped_env_vars(*, force: bool = False) -> frozenset[str]:
+    """Discover and register ``scoped_envs.py`` declarations under ``models/``.
+
+    Reads ``SCOPED_ENV_VARS`` via AST parsing so ``validate_environ()`` can
+    accept model-scoped switches before model loading without importing model
+    or ``perf`` packages.
+    """
+    global _MODEL_SCOPED_ENV_VARS_LOADED
+    if _MODEL_SCOPED_ENV_VARS_LOADED and not force:
+        return _ILU_SCOPED_ENV_VARS
+    models_root = Path(__file__).resolve().parent / "models"
+    if models_root.is_dir():
+        discovered: list[str] = []
+        for path in sorted(models_root.rglob("scoped_envs.py")):
+            discovered.extend(_parse_scoped_env_file(path))
+        if discovered:
+            register_scoped_env_vars(discovered)
+    _MODEL_SCOPED_ENV_VARS_LOADED = True
+    return _ILU_SCOPED_ENV_VARS
 
 
 # After apply(), attribute access goes through vllm.envs so community
@@ -1601,6 +1649,7 @@ def apply() -> None:
     envs.environment_variables["IXFORMER_PROJECTION_RUNTIME_OVERRIDES"] = (
         _ixformer_projection_runtime_overrides
     )
+    load_model_scoped_env_vars()
     _applied = True
     logger.debug(
         "ILU envs: registered %d canonical + %d legacy-alias + "

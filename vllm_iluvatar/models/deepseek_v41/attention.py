@@ -876,6 +876,26 @@ class IluDeepseekV41SWACache(IluDeepseekV4SWACache):
             state.ensure_cache()
 
 
+Fp8QueryBuffers = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+Fp8QueryScratch = dict[tuple[torch.device, torch.Size], Fp8QueryBuffers]
+
+
+def _fp8_query_buffers(
+    output: torch.Tensor, shared: Fp8QueryScratch | None
+) -> Fp8QueryBuffers:
+    key = (output.device, output.shape)
+    if shared is not None and key in shared:
+        return shared[key]
+    buffers = (
+        torch.empty_like(output, dtype=torch.float8_e4m3fn),
+        torch.empty(output.shape[0], dtype=torch.float32, device=output.device),
+        torch.empty(256, dtype=torch.float32, device=output.device),
+    )
+    if shared is not None:
+        shared[key] = buffers
+    return buffers
+
+
 class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     """Q/KV/O projections, vLLM-owned caches, and the sparse MLA forward.
 
@@ -909,6 +929,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         is_kv_sender: bool = False,
         kv_source_override: int | None = None,
         defer_o_proj_reduce: bool = False,
+        fp8_query_scratch: Fp8QueryScratch | None = None,
     ) -> None:
         super().__init__()
         self._defer_o_proj_reduce = defer_o_proj_reduce
@@ -1294,12 +1315,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         self.kv_page_alignment = 512 if self.kv_cache_dtype == "fp8_e4m3" else 576
         self.kv_scale = 1.0
         if self.kv_cache_dtype == "fp8_e4m3":
-            self._q_fp8_pt = torch.empty_like(self._attn_out, dtype=torch.float8_e4m3fn)
-            self._q_scale_pt = torch.empty(
-                self._attn_out.shape[0], dtype=torch.float32, device=device
-            )
-            self._q_quant_workspace_pt = torch.empty(
-                256, dtype=torch.float32, device=device
+            self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = (
+                _fp8_query_buffers(self._attn_out, fp8_query_scratch)
             )
 
         swa_bounded_replay = _resolve_swa_bounded_replay(cache_config, vllm_config)

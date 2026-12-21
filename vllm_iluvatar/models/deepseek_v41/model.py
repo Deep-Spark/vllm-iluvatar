@@ -17,7 +17,7 @@ from itertools import islice
 import torch
 from torch import nn
 from vllm import envs
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -69,7 +69,10 @@ from vllm_iluvatar.models.deepseek_v4.model import (
     _make_fp8_weights_mapper,
 )
 from vllm_iluvatar.models.deepseek_v41 import mhc
-from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
+from vllm_iluvatar.models.deepseek_v41.attention import (
+    Fp8QueryScratch,
+    IluDeepseekV41Attention,
+)
 from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
 from vllm_iluvatar.models.deepseek_v41.engram import (
     EngramLayout,
@@ -321,6 +324,39 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         ).view(shape)
 
 
+def _model_fp8_query_scratch(config: VllmConfig) -> Fp8QueryScratch | None:
+    # Allocate one set per model and query shape for the sequential eager path.
+    # Each layer finishes reading its Q on the compute stream before the next
+    # layer writes. Ubatching and graph execution have different lifetimes.
+    if not ilu_envs.VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH:
+        return None
+    parallel = config.parallel_config
+    kv = config.kv_transfer_config
+    if (
+        is_ivcore30()
+        and parallel.enable_expert_parallel
+        and (
+            parallel.data_parallel_size,
+            parallel.tensor_parallel_size,
+            parallel.pipeline_parallel_size,
+        )
+        == (8, 1, 1)
+        and not parallel.use_ubatching
+        and config.compilation_config.mode == CompilationMode.NONE
+        and config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        and (
+            kv is None
+            or (
+                kv.kv_connector == "OffloadingConnector"
+                and kv.is_kv_producer
+                and not kv.is_kv_consumer
+            )
+        )
+    ):
+        return {}
+    return None
+
+
 class IluDeepseekV41DecoderLayer(nn.Module):
     """Independent V4.1 decoder layer with optional Engram write."""
 
@@ -336,6 +372,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         is_kv_forwarder: bool = False,
         is_kv_sender: bool = False,
         kv_source_override: int | None = None,
+        fp8_query_scratch: Fp8QueryScratch | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -353,6 +390,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             is_kv_sender=is_kv_sender,
             kv_source_override=kv_source_override,
             defer_o_proj_reduce=self._fuse_attn_allreduce_post,
+            fp8_query_scratch=fp8_query_scratch,
         )
         self.ffn = (
             PPMissingLayer()
@@ -820,6 +858,8 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         # pass it along.
         self.relays_kv = plan.sends_kv and self.kv_sender_layer is None
 
+        fp8_query_scratch = _model_fp8_query_scratch(vllm_config)
+
         def build(layer_id: int) -> nn.Module:
             real_source = None
             if (
@@ -836,6 +876,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 is_kv_forwarder=layer_id == plan.forwarder,
                 is_kv_sender=layer_id == self.kv_sender_layer,
                 kv_source_override=local_kv_source(layer_id, real_source, plan),
+                fp8_query_scratch=fp8_query_scratch,
             )
 
         self.layers = nn.ModuleList(

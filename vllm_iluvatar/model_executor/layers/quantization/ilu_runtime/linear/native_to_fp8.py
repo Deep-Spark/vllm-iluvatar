@@ -23,6 +23,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import
     _IXMM_FP8_GEMV_MAX_M,
     _can_fuse_bf16_fp8_gemv,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.fp8_input import (
     IluFP8Input,
 )
@@ -301,6 +302,54 @@ class IluFp8PerChannelOnlineLinearMethod(OnlineLinearBase):
             layer._already_called_process_weights_after_loading = True
             return
 
+        expected_scale_shape = (layer.output_size_per_partition,)
+
+        def _ensure_weight_scale() -> torch.nn.Parameter:
+            scale = getattr(layer, "weight_scale", None)
+            if scale is None:
+                scale = torch.nn.Parameter(
+                    torch.empty(
+                        expected_scale_shape,
+                        dtype=torch.float32,
+                        device=layer.weight.device,
+                    ),
+                    requires_grad=False,
+                )
+                layer.register_parameter("weight_scale", scale)
+                return scale
+            if (
+                tuple(scale.shape) != expected_scale_shape
+                or scale.dtype != torch.float32
+                or scale.device != layer.weight.device
+            ):
+                raise RuntimeError(
+                    f"{getattr(layer, 'prefix', '<unknown>')}: invalid reusable "
+                    f"weight_scale shape/dtype/device: {tuple(scale.shape)}, "
+                    f"{scale.dtype}, {scale.device}"
+                )
+            return scale
+
+        # Carve-outs (1)+(2): DummyModelLoader never calls weight_loader, so
+        # BF16 staging was never allocated. Keep the already-materialized FP8
+        # weight; bind a sanitized scale (no VRAM skip-convert needed).
+        if weight_utils.is_dummy_load():
+            if layer.weight.is_meta:
+                raise RuntimeError(
+                    f"{getattr(layer, 'prefix', '<unknown>')}: dummy FP8 "
+                    "bringup expected DummyModelLoader to materialize "
+                    "layer.weight (still meta)"
+                )
+            weight_scale = _ensure_weight_scale()
+            weight_utils.sanitize_dummy_scale(weight_scale.data)
+            weight_scale.ilu_derived_at_load = True
+            layer.__dict__.pop("_ilu_fp8_staging", None)
+            # Match the real path: GEMM/GEMV is selected only after a
+            # successful FP8 contract is bound. Shape fallback already
+            # returned above.
+            layer._can_use_gemm = True
+            layer._already_called_process_weights_after_loading = True
+            return
+
         staging_by_name = layer.__dict__.get("_ilu_fp8_staging")
         staging = (
             staging_by_name.get("weight") if isinstance(staging_by_name, dict) else None
@@ -318,40 +367,18 @@ class IluFp8PerChannelOnlineLinearMethod(OnlineLinearBase):
                 f"{staging.stride()=}"
             )
 
-        expected_scale_shape = (layer.output_size_per_partition,)
-        weight_scale = getattr(layer, "weight_scale", None)
-        if weight_scale is None:
-            weight_scale = torch.nn.Parameter(
-                torch.empty(
-                    expected_scale_shape,
-                    dtype=torch.float32,
-                    device=layer.weight.device,
-                ),
-                requires_grad=False,
-            )
-            layer.register_parameter("weight_scale", weight_scale)
-        elif (
-            tuple(weight_scale.shape) != expected_scale_shape
-            or weight_scale.dtype != torch.float32
-            or weight_scale.device != layer.weight.device
-        ):
-            raise RuntimeError(
-                f"{getattr(layer, 'prefix', '<unknown>')}: invalid reusable "
-                f"weight_scale shape/dtype/device: {tuple(weight_scale.shape)}, "
-                f"{weight_scale.dtype}, {weight_scale.device}"
-            )
-
+        weight_scale = _ensure_weight_scale()
         weight_ptr = layer.weight.data_ptr()
         fp8_per_token_dynamic_scaled(
             staging,
             fp8_output=layer.weight.data,
-            output_scales=layer.weight_scale.data,
+            output_scales=weight_scale.data,
         )
         if layer.weight.data_ptr() != weight_ptr:
             raise RuntimeError("online FP8 quantization replaced the weight buffer")
 
         # This scale is generated from BF16 staging, never loaded from checkpoint.
-        layer.weight_scale.ilu_derived_at_load = True
+        weight_scale.ilu_derived_at_load = True
         staging_by_name.pop("weight")
         if not staging_by_name:
             layer.__dict__.pop("_ilu_fp8_staging", None)

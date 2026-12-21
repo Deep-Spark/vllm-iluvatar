@@ -222,7 +222,7 @@ def test_fragmented_and_tp_loaders_quantize_only_after_assembly(
     assert torch.equal(layer.weight_scale, expected_scale)
 
 
-def test_missing_staging_fails_instead_of_silent_fp8_cast():
+def test_missing_staging_fails_instead_of_silent_fp8_cast(monkeypatch):
     method = _method()
     layer = _layer()
     layer.orig_dtype = torch.bfloat16
@@ -231,9 +231,114 @@ def test_missing_staging_fails_instead_of_silent_fp8_cast():
     layer.weight = torch.nn.Parameter(
         torch.empty((32, 64), dtype=torch.float8_e4m3fn), requires_grad=False
     )
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: False)
 
     with pytest.raises(RuntimeError, match="staging weight is missing"):
         method.process_weights_after_loading(layer)
+
+
+def test_dummy_missing_staging_skips_online_quant(monkeypatch):
+    """Dummy: no weight_loader → no staging; sanitize scale, keep FP8 weight."""
+    method = _method()
+    layer = _layer()
+    monkeypatch.setattr(ilu_fp8, "initialize_online_processing", lambda layer: None)
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    monkeypatch.setattr(
+        ilu_fp8,
+        "fp8_per_token_dynamic_scaled",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("dummy must skip quant")),
+    )
+    method.create_weights(
+        layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[32],
+        input_size=64,
+        output_size=32,
+        params_dtype=torch.bfloat16,
+        weight_loader=_copy_loader,
+    )
+    meta_weight = layer.weight
+    layer.weight = _materialized_weight(meta_weight, "cpu", torch.float8_e4m3fn)
+    # Mimic DummyModelLoader: never call weight_loader, jump to process.
+    assert "_ilu_fp8_staging" not in layer.__dict__
+
+    method.process_weights_after_loading(layer)
+
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert hasattr(layer, "weight_scale")
+    assert layer.weight_scale.shape == (32,)
+    assert torch.isfinite(layer.weight_scale).all()
+    assert (layer.weight_scale >= 1e-8).all()
+    assert getattr(layer.weight_scale, "ilu_derived_at_load", False)
+    assert getattr(layer, "_can_use_gemm", False)
+    assert "_ilu_fp8_staging" not in layer.__dict__
+
+
+def test_dummy_meta_weight_raises(monkeypatch):
+    """Dummy must not mark GEMM-ready while the FP8 weight is still meta."""
+    method = _method()
+    layer = _layer()
+    monkeypatch.setattr(ilu_fp8, "initialize_online_processing", lambda layer: None)
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    method.create_weights(
+        layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[32],
+        input_size=64,
+        output_size=32,
+        params_dtype=torch.bfloat16,
+        weight_loader=_copy_loader,
+    )
+    assert layer.weight.is_meta
+    with pytest.raises(RuntimeError, match="still meta"):
+        method.process_weights_after_loading(layer)
+
+
+def test_dummy_loader_drives_online_layerwise_path():
+    """``DummyModelLoader.load_weights`` materializes, fills, unwraps, processes."""
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+    from vllm_iluvatar.model_executor.layers.quantization.common import load_mode
+
+    method = _method()
+    layer = _layer()
+    layer.quant_method = method
+    method.create_weights(
+        layer,
+        input_size_per_partition=64,
+        output_partition_sizes=[32],
+        input_size=64,
+        output_size=32,
+        params_dtype=torch.bfloat16,
+        weight_loader=_copy_loader,
+    )
+    assert layer.weight.is_meta
+    assert get_layerwise_info(layer).can_load()
+
+    loader = DummyModelLoader(LoadConfig(load_format="dummy"))
+    load_mode.reset_load_mode()
+    load_mode.bind_load_mode(loader)
+    model = torch.nn.Sequential(layer)
+    loader.load_weights(model, None)
+
+    assert not layer.weight.is_meta
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert hasattr(layer, "weight_scale")
+    assert torch.isfinite(layer.weight_scale).all()
+    assert getattr(layer, "_can_use_gemm", False)
+    assert getattr(layer, "_already_called_process_weights_after_loading", False)
+    assert not get_layerwise_info(layer).can_load()
+    assert (
+        getattr(layer.weight.weight_loader, "__name__", "") != "online_process_loader"
+    )
 
 
 def test_config_dispatches_online_and_preserves_ignored_layers(monkeypatch):

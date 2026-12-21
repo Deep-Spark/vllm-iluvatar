@@ -12,6 +12,9 @@
 # IluFp8PerChannelOnlineLinearMethod，native BF16 -> per-channel FP8。
 # Routed experts：GLM-5.2 的 weight_load 骨架，native BF16 -> ix30 FP4
 # （先按 128x128 块转成 FP8 再 pack；峰值只有一个 expert 的 BF16）。
+# w13 要等同一 expert 的 w1 与 w3 都到齐才转换；未配对 w1 计入
+# max_pending_shards（默认 8）。顺序 loader 下 MiniMax 盘上是 expert 内
+# w1/w2/w3 相邻。all-w1-then-all-w3 会在第 9 个未配对 w1 失败。
 #
 # 未列进 targets 的模块保持 BF16：embedding、lm_head、router gate、vision。
 additional-config:

@@ -124,6 +124,25 @@ class IluMxFp8ToW8A8Int8LinearMethod(LinearMethodBase):
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = sum(output_partition_sizes)
         layer.orig_dtype = params_dtype
+        from vllm_iluvatar.model_executor.layers.quantization.common import (
+            weight_utils,
+        )
+
+        # Carve-out (3): allocate INT8 contract directly — skip MXFP8 source.
+        if weight_utils.is_dummy_load():
+            n = sum(output_partition_sizes)
+            k = input_size_per_partition
+            # Device comes from ``load_model``'s ambient ``target_device``.
+            publish_int8_weights(
+                layer,
+                weight_utils.alloc_for_load((n, k), torch.int8),
+                weight_utils.alloc_for_load((n, 1), torch.float32, scale=True),
+            )
+            layer.scheme = self.scheme
+            weight_utils.neutralize_dummy_params(layer)
+            layer._ilu_dummy_contract = True
+            return
+
         SCHEME_FOR[kMxfp8Static].create_weights(
             layer,
             WEIGHT,
@@ -134,6 +153,19 @@ class IluMxFp8ToW8A8Int8LinearMethod(LinearMethodBase):
         layer.scheme = self.scheme
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm_iluvatar.model_executor.layers.quantization.common import (
+            weight_utils,
+        )
+
+        if weight_utils.is_dummy_load():
+            if not getattr(layer, "_ilu_dummy_contract", False):
+                raise RuntimeError(
+                    "MXFP8 dummy bringup expected create_weights to allocate "
+                    "INT8 contract shapes (_ilu_dummy_contract missing)"
+                )
+            self.scheme.process_weights_after_loading(layer)
+            return
+
         weight, scale = quantize_fp8_block_to_w8a8_int8(
             layer.weight.data,
             layer.weight_scale.data.view(_E8M0),

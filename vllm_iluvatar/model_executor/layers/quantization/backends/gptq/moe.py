@@ -26,6 +26,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     resolve_ep_expert_counts,
     validate_non_empty_ep_shards,
@@ -231,11 +232,13 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         extra_weight_attrs.update({"quant_method": strategy, "is_transposed": True})
         # Fused gate_up_proj (column parallel)
         w13_qweight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                hidden_size // self.quant_config.pack_factor,
-                2 * intermediate_size_per_partition,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    hidden_size // self.quant_config.pack_factor,
+                    2 * intermediate_size_per_partition,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
@@ -243,11 +246,13 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_qweight, extra_weight_attrs)
         # down_proj (row parallel)
         w2_qweight = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                intermediate_size_per_partition // self.quant_config.pack_factor,
-                hidden_size,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    intermediate_size_per_partition // self.quant_config.pack_factor,
+                    hidden_size,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
@@ -255,11 +260,14 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_qweight, extra_weight_attrs)
         # up_proj scales
         w13_scales = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                scales_size13,
-                2 * intermediate_size_per_partition,
-                dtype=params_dtype,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    scales_size13,
+                    2 * intermediate_size_per_partition,
+                ),
+                params_dtype,
+                scale=True,
             ),
             requires_grad=False,
         )
@@ -267,35 +275,46 @@ class IluAutoGPTQMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w13_scales, extra_weight_attrs)
         # down_proj scales
         w2_scales = torch.nn.Parameter(
-            torch.empty(num_experts, scales_size2, hidden_size, dtype=params_dtype),
+            weight_utils.alloc_for_load(
+                (num_experts, scales_size2, hidden_size),
+                params_dtype,
+                scale=True,
+            ),
             requires_grad=False,
         )
         layer.register_parameter("w2_scales", w2_scales)
         set_weight_attrs(w2_scales, extra_weight_attrs)
-        # up_proj scales
+        # up_proj zeros
         w13_qzeros = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                scales_size13,
-                2 * intermediate_size_per_partition // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    scales_size13,
+                    2
+                    * intermediate_size_per_partition
+                    // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
         layer.register_parameter("w13_qzeros", w13_qzeros)
         set_weight_attrs(w13_qzeros, extra_weight_attrs)
-        # down_proj scales
+        # down_proj zeros
         w2_qzeros = torch.nn.Parameter(
-            torch.empty(
-                num_experts,
-                scales_size2,
-                hidden_size // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    scales_size2,
+                    hidden_size // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             requires_grad=False,
         )
         layer.register_parameter("w2_qzeros", w2_qzeros)
         set_weight_attrs(w2_qzeros, extra_weight_attrs)
+        weight_utils.neutralize_dummy_params(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         is_a_8bit = self.input_dtype is not None and self.input_dtype.itemsize == 1

@@ -63,6 +63,7 @@ def dspark_steps(config):
         bool(settings.VLLM_ILU_DSV41_ALLOW_MTP3)
         and getattr(config, "kv_transfer_config", None) is None
         and getattr(parallel, "tensor_parallel_size", None) == 1
+        and getattr(parallel, "pipeline_parallel_size", None) == 1
         and getattr(parallel, "data_parallel_size", None) == 8
         and getattr(parallel, "enable_expert_parallel", False)
     ):

@@ -68,6 +68,7 @@ def test_instance_sampling(monkeypatch, requests, rows):
 
 @pytest.mark.parametrize("steps,enabled", [(3, True), (5, True), (5, False)])
 def test_target_vocab_priority(monkeypatch, default_vllm_config, steps, enabled):
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm import envs
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -176,8 +177,59 @@ def test_target_vocab_execute_clears_capacity(monkeypatch, default_vllm_config, 
     assert runner.sample(None, batch_obj, None) == "original"
 
 
+def test_install_target_vocab_skips_when_merge_dp_sync_disabled(
+    monkeypatch, default_vllm_config
+):
+    from vllm import envs
+
+    from vllm_iluvatar.models.deepseek_v41 import target_vocab
+
+    monkeypatch.setenv("VLLM_ILU_MERGE_DP_SYNC", "0")
+    monkeypatch.delitem(vars(envs), "VLLM_ILU_MERGE_DP_SYNC", raising=False)
+    ctor = Mock(side_effect=AssertionError("TargetVocab should not be constructed"))
+    monkeypatch.setattr(target_vocab, "TargetVocab", ctor)
+    runner = make_runner()
+    runner.vllm_config = default_vllm_config
+    runner.vllm_config.parallel_config.data_parallel_size = 8
+    target_vocab.install_target_vocab(runner)
+    ctor.assert_not_called()
+
+
+def test_target_vocab_syncs_dspark_fallback_across_ranks(
+    monkeypatch, default_vllm_config
+):
+    from vllm_iluvatar.models.deepseek_v41 import target_vocab
+
+    class _FakePG:
+        pass
+
+    monkeypatch.setattr(target_vocab.TargetVocab, "_init_dspark", lambda self: object())
+    monkeypatch.setattr(target_vocab.dist, "ProcessGroup", _FakePG)
+    monkeypatch.setattr(target_vocab.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        target_vocab.dist,
+        "all_reduce",
+        lambda t, op=None, group=None: t.zero_(),
+    )
+    group = SimpleNamespace(
+        world_size=8,
+        rank_in_group=1,
+        cpu_group=_FakePG(),
+        device_communicator=SimpleNamespace(all_gather_into_tensor=Mock()),
+    )
+    runner = SimpleNamespace(
+        vllm_config=default_vllm_config,
+        rejection_sampler=SimpleNamespace(num_speculative_steps=3),
+    )
+    tv = target_vocab.TargetVocab(
+        runner, torch.empty((128, 8), dtype=torch.bfloat16), group
+    )
+    assert tv._dspark is None
+    assert tv.fused_limit == 0
+    assert tv.partial is None
+
+
 @requires_corex30
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
 @pytest.mark.parametrize("cap,dp_size", [(24, 8), (12, 16)])
 def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
     from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
@@ -208,9 +260,10 @@ def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
 
 
 @requires_corex30
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
-@pytest.mark.parametrize("cap,dp_size", [(4, 8), (16, 8)])
+@pytest.mark.parametrize("cap,dp_size", [(4, 8), (16, 8), (68, 8)])
 def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size):
+    import ixformer.inference.functions as ixfops
+
     from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -219,28 +272,30 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
     vocab = 16160 * dp_size
     hidden_dim = 5120
 
-    # Local 1-GPU simulation of all 8 DP ranks sharing a single device.
+    # Local 1-GPU simulation of all DP ranks with distinct rows & non-identity indices.
     weight = (
-        torch.randn((vocab, hidden_dim), dtype=torch.bfloat16, device=device, generator=gen)
+        torch.randn(
+            (vocab, hidden_dim), dtype=torch.bfloat16, device=device, generator=gen
+        )
         * 0.05
     )
     num_reqs = cap // width
-    hidden = torch.randn((cap, hidden_dim), dtype=torch.bfloat16, device=device, generator=gen)
-    logits_indices = torch.arange(cap, dtype=torch.int32, device=device)
+    pool_len = cap + 5
+    logits_indices = torch.randperm(pool_len, device=device, generator=gen)[:cap].to(
+        torch.int32
+    )
     cu_num_logits = torch.arange(0, cap + 1, width, dtype=torch.int32, device=device)
+    hidden_pools = [
+        torch.randn(
+            (pool_len, hidden_dim), dtype=torch.bfloat16, device=device, generator=gen
+        )
+        for _ in range(dp_size)
+    ]
+    gathered = torch.cat(
+        [pool.index_select(0, logits_indices) for pool in hidden_pools], dim=0
+    )
 
-    # Craft draft tokens so requests exercise 0-accept, partial-accept (1, 2), and full-accept (3).
-    exact_argmax = torch.matmul(hidden.float(), weight.float().t()).argmax(dim=-1).to(torch.int32)
-    input_ids = torch.full((cap,), 17, dtype=torch.int32, device=device)
-    for req in range(num_reqs):
-        accept_n = req % width  # 0, 1, 2, 3 across requests
-        base = req * width
-        for step in range(accept_n):
-            input_ids[base + step + 1] = exact_argmax[base + step]
-        if accept_n < width - 1:
-            input_ids[base + accept_n + 1] = (exact_argmax[base + accept_n] + 1) % vocab
-
-    positions = torch.arange(10, 10 + cap, dtype=torch.int64, device=device)
+    positions = torch.arange(10, 10 + pool_len, dtype=torch.int64, device=device)
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device)
     seq_lens = torch.full((num_reqs,), 32, dtype=torch.int32, device=device)
     prefill_len = torch.full((num_reqs,), 4, dtype=torch.int32, device=device)
@@ -248,15 +303,16 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
         num_reqs=num_reqs,
         has_prefill=False,
         cu_num_logits=cu_num_logits,
-        input_ids=input_ids,
+        input_ids=torch.full((pool_len,), 17, dtype=torch.int32, device=device),
         positions=positions,
         logits_indices=logits_indices,
         idx_mapping=idx_mapping,
         seq_lens=seq_lens,
     )
 
-    gathered = hidden.repeat(dp_size, 1)
-    dspark_key_buf = torch.empty((dp_size * cap * dp_size,), dtype=torch.int64, device=device)
+    dspark_key_buf = torch.empty(
+        (dp_size * cap * dp_size,), dtype=torch.int64, device=device
+    )
     triton_key_buf = torch.empty_like(dspark_key_buf)
     key_dtypes_seen: dict[bool, set[torch.dtype]] = {True: set(), False: set()}
 
@@ -267,12 +323,15 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
             self._mode_flag = mode_flag
 
         def all_gather_into_tensor(self, dst, src):
+            r = self._rank_box[0]
             if src.ndim == 2:
+                torch.testing.assert_close(
+                    src, gathered[r * cap : (r + 1) * cap], rtol=0, atol=0
+                )
                 dst.copy_(gathered)
                 return
             key_dtypes_seen[self._mode_flag].add(src.dtype)
             assert dst.dtype == src.dtype == torch.int32
-            r = self._rank_box[0]
             chunk = src.numel()
             self._key_buf.view(torch.int32)[r * chunk : (r + 1) * chunk].copy_(src)
             dst.copy_(self._key_buf.view(torch.int32))
@@ -283,7 +342,7 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
         rejection_sampler=SimpleNamespace(num_speculative_steps=width - 1),
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len)),
     )
-    runner.vllm_config.scheduler_config.max_num_seqs = 32
+    runner.vllm_config.scheduler_config.max_num_seqs = max(32, num_reqs)
     group = SimpleNamespace(
         world_size=dp_size,
         rank_in_group=0,
@@ -291,30 +350,55 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
     )
     tv = TargetVocab(runner, weight, group)
     assert tv.can_use_dspark(cap, cap * dp_size)
-    assert tv.partial.shape[0] >= cap * dp_size
 
     for r in range(dp_size):
         rank_box[0] = r
         tv.rank = r
         tv.comm = _SimComm(rank_box, dspark_key_buf, True)
-        _, total_rows = tv.project(cap, hidden, batch, use_dspark=True)
+        _, total_rows = tv.project(cap, hidden_pools[r], batch, use_dspark=True)
         tv.comm = _SimComm(rank_box, triton_key_buf, False)
-        tv.project(cap, hidden, batch, use_dspark=False)
+        tv.project(cap, hidden_pools[r], batch, use_dspark=False)
 
     assert key_dtypes_seen == {True: {torch.int32}, False: {torch.int32}}
-    tv.rank = 0
-    out_d, s_d, rej_d = tv.verify(
-        runner, batch, dspark_key_buf, cap, total_rows, use_dspark=True
-    )
-    out_t, s_t, rej_t = tv.verify(
-        runner, batch, triton_key_buf, cap, total_rows, use_dspark=False
-    )
-    torch.testing.assert_close(out_d.sampled_token_ids, out_t.sampled_token_ids, rtol=0, atol=0)
-    torch.testing.assert_close(s_d, s_t, rtol=0, atol=0)
-    torch.testing.assert_close(rej_d, rej_t, rtol=0, atol=0)
-    if num_reqs >= 4:
-        assert s_d.tolist()[:4] == [1, 2, 3, 4]
-        assert rej_d.tolist()[:4] == [3, 2, 1, 0]
+    for verify_rank in (0, dp_size - 1):
+        rank_hidden = gathered[verify_rank * cap : (verify_rank + 1) * cap]
+        exact_argmax = (
+            (
+                torch.matmul(rank_hidden.float(), weight.float().t())
+                if cap <= tv.fused_limit
+                else ixfops.linear(rank_hidden, weight)
+            )
+            .argmax(dim=-1)
+            .to(torch.int32)
+        )
+        input_ids = torch.full((pool_len,), 17, dtype=torch.int32, device=device)
+        for req in range(num_reqs):
+            accept_n = req % width
+            base = req * width
+            for step in range(accept_n):
+                input_ids[int(logits_indices[base + step + 1].item())] = exact_argmax[
+                    base + step
+                ]
+            if accept_n < width - 1:
+                input_ids[int(logits_indices[base + accept_n + 1].item())] = (
+                    exact_argmax[base + accept_n] + 1
+                ) % vocab
+        batch.input_ids = input_ids
+        tv.rank = verify_rank
+        out_d, s_d, rej_d = tv.verify(
+            runner, batch, dspark_key_buf, cap, total_rows, use_dspark=True
+        )
+        out_t, s_t, rej_t = tv.verify(
+            runner, batch, triton_key_buf, cap, total_rows, use_dspark=False
+        )
+        torch.testing.assert_close(
+            out_d.sampled_token_ids, out_t.sampled_token_ids, rtol=0, atol=0
+        )
+        torch.testing.assert_close(s_d, s_t, rtol=0, atol=0)
+        torch.testing.assert_close(rej_d, rej_t, rtol=0, atol=0)
+        if num_reqs >= 4:
+            assert s_d.tolist()[:4] == [1, 2, 3, 4]
+            assert rej_d.tolist()[:4] == [3, 2, 1, 0]
 
 
 @pytest.mark.parametrize(
@@ -427,7 +511,6 @@ def test_target_greedy_fastpath_accepts_oot_ilu_logits_processor_and_rejects_sub
 
 
 @requires_corex30
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
 def test_dense_target_buffer_reserved_once_and_scoped():
     pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.target_greedy import (

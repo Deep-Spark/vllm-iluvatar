@@ -398,6 +398,8 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
     cfg_ep16_k3.parallel_config.data_parallel_size = 16
     cfg_tp2_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
     cfg_tp2_k3.parallel_config.tensor_parallel_size = 2
+    cfg_pp2_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
+    cfg_pp2_k3.parallel_config.pipeline_parallel_size = 2
     cfg_no_ep_k3 = _make_vllm_config(kv_connector=None, spec_k=3)
     cfg_no_ep_k3.parallel_config.enable_expert_parallel = False
     cfg_pd_k3 = _make_vllm_config(spec_k=3)
@@ -413,6 +415,7 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
         assert dspark_steps(cfg_ep8_k3) == (3, 5)
         assert dspark_steps(cfg_ep16_k3) == (5,)
         assert dspark_steps(cfg_tp2_k3) == (5,)
+        assert dspark_steps(cfg_pp2_k3) == (5,)
         assert dspark_steps(cfg_no_ep_k3) == (5,)
         assert dspark_steps(cfg_pd_k3) == (4, 5)
 
@@ -425,16 +428,7 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
 
 
 def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
-    import sys
-
-    fake_ep_comm = object()
-    fake_pkg = SimpleNamespace(ep_comm=fake_ep_comm, routed_expert=object())
-    if "dsv41_kernels.ivcore30" not in sys.modules:
-        monkeypatch.setitem(
-            sys.modules, "dsv41_kernels", SimpleNamespace(ivcore30=fake_pkg)
-        )
-        monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore30", fake_pkg)
-
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
 
     monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
@@ -448,6 +442,7 @@ def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
 
 
 def test_cq_decode_meta_backends_are_scoped_to_cq_subclasses() -> None:
+    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import CQAttention
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decode_meta import (
@@ -470,9 +465,18 @@ def test_cq_decode_meta_backends_are_scoped_to_cq_subclasses() -> None:
 
     # Default V4.1 attention / indexer stay strictly on baseline builders (no PERF coupling).
     assert IluDeepseekV41Attention.backend_cls is IluDeepseekV4FlashMLABackend
-    assert IluDeepseekV4FlashMLABackend.get_builder_cls() is IluDeepseekV4FlashMLAMetadataBuilder
-    assert IluDeepseekV41IndexerBackend.get_builder_cls() is IluDeepseekV41IndexerMetadataBuilder
-    assert IluDeepseekV41IndexerRatio2Backend.get_builder_cls() is IluDeepseekV41IndexerMetadataBuilder
+    assert (
+        IluDeepseekV4FlashMLABackend.get_builder_cls()
+        is IluDeepseekV4FlashMLAMetadataBuilder
+    )
+    assert (
+        IluDeepseekV41IndexerBackend.get_builder_cls()
+        is IluDeepseekV41IndexerMetadataBuilder
+    )
+    assert (
+        IluDeepseekV41IndexerRatio2Backend.get_builder_cls()
+        is IluDeepseekV41IndexerMetadataBuilder
+    )
 
     # CQAttention uses CQ-scoped backend & metadata builder subclasses.
     assert CQAttention.backend_cls is CQFlashMLABackend
@@ -484,8 +488,12 @@ def test_cq_decode_meta_backends_are_scoped_to_cq_subclasses() -> None:
     assert issubclass(CQIndexerRatio2Backend, IluDeepseekV41IndexerRatio2Backend)
 
     # bind_cq_indexer_backend binds per-instance k_cache.get_attn_backend cleanly.
-    k_cache_r1 = SimpleNamespace(compress_ratio=1, get_attn_backend=lambda: IluDeepseekV41IndexerBackend)
-    k_cache_r2 = SimpleNamespace(compress_ratio=2, get_attn_backend=lambda: IluDeepseekV41IndexerRatio2Backend)
+    k_cache_r1 = SimpleNamespace(
+        compress_ratio=1, get_attn_backend=lambda: IluDeepseekV41IndexerBackend
+    )
+    k_cache_r2 = SimpleNamespace(
+        compress_ratio=2, get_attn_backend=lambda: IluDeepseekV41IndexerRatio2Backend
+    )
     bind_cq_indexer_backend(k_cache_r1)
     bind_cq_indexer_backend(k_cache_r2)
     with patch(

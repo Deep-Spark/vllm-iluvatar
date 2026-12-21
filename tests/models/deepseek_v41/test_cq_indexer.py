@@ -162,14 +162,14 @@ def test_dense_decode_physical_pages(monkeypatch, page, rows):
     _check_dense_physical_pages(monkeypatch, page, rows, queries=6)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@requires_corex30
 @pytest.mark.parametrize("page", [64, 128])
 @pytest.mark.parametrize("rows", [4, 8, 16, 32, 64, 128])
 def test_four_query_dense_physical_pages(monkeypatch, page, rows):
     _check_dense_physical_pages(monkeypatch, page, rows, queries=4)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@requires_corex30
 def test_four_query_candidate_rows4(monkeypatch):
     rows, width = 4, 131072
     args = make_args(rows, width, "cuda", queries=4)
@@ -200,7 +200,7 @@ def test_four_query_candidate_rows4(monkeypatch):
     )
 
 
-@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@requires_corex30
 @pytest.mark.parametrize(
     "rows,token_slices,block_slices",
     [(4, 4, 4), (12, 4, 4), (32, 4, 2), (48, 2, 2), (64, 4, 0), (128, 0, 4)],
@@ -520,7 +520,7 @@ def test_cq_decode_spans_and_compressed_slots_helpers(num_reqs, q_len, ratio):
             out_fast = torch.full((t + 16,), 999, dtype=torch.int64, device=device)
             out_ref = torch.full((t + 16,), 999, dtype=torch.int64, device=device)
             got = decode_meta.compressed_slot_mapping(
-                get_compressed_slot_mapping,
+                lambda *a, **kw: pytest.fail("unexpected fallback"),
                 t,
                 src,
                 qsl,

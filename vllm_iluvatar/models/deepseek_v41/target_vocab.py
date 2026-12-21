@@ -6,6 +6,7 @@ from functools import wraps
 import ixformer.inference.functions as ixfops
 import numpy as np
 import torch
+import torch.distributed as dist
 import triton
 import triton.language as tl
 from vllm.distributed import get_dp_group
@@ -119,6 +120,16 @@ class TargetVocab:
         self.keys = weight.new_empty((rows,), dtype=torch.int64)
         self.all_keys = self.keys.new_empty((rows * self.size,))
         self._dspark = self._init_dspark()
+        cpu_group = getattr(group, "cpu_group", None)
+        if (
+            self.size > 1
+            and isinstance(cpu_group, dist.ProcessGroup)
+            and dist.is_initialized()
+        ):
+            agree = torch.tensor([int(self._dspark is not None)], dtype=torch.int32)
+            dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=cpu_group)
+            if not agree.item():
+                self._dspark = None
         self.fused_limit = 0
         self.partial = None
         if self._dspark is not None:
@@ -198,9 +209,7 @@ class TargetVocab:
             return False
         if not use_dspark:
             return True
-        prefill_len = getattr(
-            getattr(runner, "req_states", None), "prefill_len", None
-        )
+        prefill_len = getattr(getattr(runner, "req_states", None), "prefill_len", None)
         prefill_gpu = getattr(prefill_len, "gpu", None)
         cu_num_logits = getattr(batch, "cu_num_logits", None)
         if (
@@ -394,6 +403,11 @@ def install_target_vocab(runner):
     )
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+    from vllm_iluvatar import envs as ilu_envs
+
+    if not ilu_envs.VLLM_ILU_MERGE_DP_SYNC:
+        return
 
     cfg = runner.vllm_config.parallel_config
     language = getattr(runner.model, "language_model", runner.model)

@@ -55,6 +55,9 @@ from ..ilu_nixl_common.fp8_hetero.wire_layout import (
 )
 from ..ilu_nixl_common.fp8_hetero.xfer_trace import ENABLED as TRACE
 from ..ilu_nixl_common.fp8_hetero.xfer_trace import trace
+from ..ilu_nixl_common.kernel_sync import (
+    has_mixed_transfer_attention_manager_blocks,
+)
 from ..ilu_nixl_common.types import (
     format_push_notif,
     parse_push_notif,
@@ -421,6 +424,12 @@ class IluNixlPushConnectorWorkerMixin(
     def _sync_block_size_with_kernel(self) -> None:
         self._scheduler_block_size = self.block_size
         if getattr(self, "dsv41_layout", None) is not None:
+            self._logical_num_blocks = self.num_blocks
+            self._physical_blocks_per_logical_kv_block = 1
+            return
+        # Same mixed-manager skip as IluNixlRegistrationMixin: P/D must agree
+        # on whether kernel sync ran, otherwise handshake block sizes diverge.
+        if has_mixed_transfer_attention_manager_blocks(self.kv_cache_config):
             self._logical_num_blocks = self.num_blocks
             self._physical_blocks_per_logical_kv_block = 1
             return

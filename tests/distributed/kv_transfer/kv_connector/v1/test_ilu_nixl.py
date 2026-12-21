@@ -41,6 +41,16 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pp_utils imp
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_scheduler import (
     IluNixlPullConnectorScheduler,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.registration_mixin import (
+    IluNixlRegistrationMixin,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.kernel_sync import (
+    has_mixed_transfer_attention_manager_blocks,
+    transfer_attention_manager_block_sizes,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+    IluNixlPushConnectorWorkerMixin,
+)
 
 
 class _FakeUpstreamNixlWorker:
@@ -2785,3 +2795,189 @@ def test_ilu_nixl_pull_worker_sync_real_parent_idle_and_failed_reqs():
     assert w._invalid_block_ids.get_nowait() == {21, 22}
     assert w._invalid_block_ids.empty()
 
+
+def _attn_group(name: str, spec) -> KVCacheGroupSpec:
+    return KVCacheGroupSpec([name], spec)
+
+
+def _step5_mixed_transfer_config(*, page_size_padded: int = 24576):
+    swa = FullAttentionSpec(
+        block_size=32,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=192,
+        dtype=torch.uint8,
+        page_size_padded=page_size_padded,
+    )
+    sparse = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=192,
+        dtype=torch.uint8,
+        page_size_padded=page_size_padded,
+    )
+    csa = MLAAttentionSpec(
+        block_size=768,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.uint8,
+        tokens_per_state=8,
+        page_size_padded=page_size_padded,
+    )
+    ring = CircularBufferSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=512,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    groups = (
+        _attn_group("layers.0.swa", swa),
+        _attn_group("layers.1.sparse", sparse),
+        _attn_group("layers.1.csa", csa),
+        _attn_group("layers.1.ring", ring),
+    )
+    return SimpleNamespace(transfer_groups=groups, kv_cache_groups=list(groups))
+
+
+def _glm_uniform_attention_transfer_config():
+    mla = MLAAttentionSpec(
+        block_size=2304,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+    )
+    indexer = MLAAttentionSpec(
+        block_size=2304,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+    )
+    attn = UniformTypeKVCacheSpecs.from_specs(
+        {"layers.3.attn": mla, "layers.3.indexer": indexer}
+    )
+    assert attn is not None
+    tail = KpoolTailSpec(
+        block_size=8,
+        num_kv_heads=2,
+        head_size=128,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        sliding_window=8,
+        page_size_padded=mla.page_size_bytes,
+    )
+    mamba = MambaSpec(
+        shapes=((256, 3), (16, 64, 64)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        block_size=16384,
+        page_size_padded=mla.page_size_bytes,
+    )
+    groups = (
+        KVCacheGroupSpec(["layers.3.attn", "layers.3.indexer"], attn),
+        _attn_group("layers.3.tail", tail),
+        _attn_group("layers.0.mamba", mamba),
+    )
+    return SimpleNamespace(transfer_groups=groups, kv_cache_groups=list(groups))
+
+
+class _KernelSyncParent:
+    def _sync_block_size_with_kernel(self) -> None:
+        self.super_sync_called = True
+        self._logical_num_blocks = self.num_blocks
+        self._physical_blocks_per_logical_kv_block = 36
+        self.block_size = 64
+        self.num_blocks *= 36
+
+
+class _PullKernelSyncWorker(IluNixlRegistrationMixin, _KernelSyncParent):
+    pass
+
+
+class _PushKernelSyncWorker(IluNixlPushConnectorWorkerMixin, _KernelSyncParent):
+    pass
+
+
+def _kernel_sync_worker(cls, kv_cache_config, *, dsv41: bool = False):
+    worker = cls.__new__(cls)
+    worker.vllm_config = SimpleNamespace(model_config=None)
+    worker.kv_cache_config = kv_cache_config
+    worker.block_size = 768
+    worker.num_blocks = 24590
+    worker.super_sync_called = False
+    worker._physical_blocks_per_logical_kv_block = 1
+    if dsv41:
+        worker.dsv41_layout = object()
+        worker.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+            )
+        )
+    return worker
+
+
+def test_mixed_manager_blocks_use_tokens_not_page_bytes():
+    cfg = _step5_mixed_transfer_config()
+    page_sizes = {
+        group.kv_cache_spec.page_size_bytes
+        for group in cfg.transfer_groups
+        if not isinstance(group.kv_cache_spec, CircularBufferSpec)
+    }
+    assert page_sizes == {24576}
+    assert transfer_attention_manager_block_sizes(cfg) == frozenset({16, 32, 768})
+    assert has_mixed_transfer_attention_manager_blocks(cfg)
+
+
+def test_glm_scratch_groups_do_not_count_as_mixed_attention_blocks():
+    cfg = _glm_uniform_attention_transfer_config()
+    raw_sizes = {group.kv_cache_spec.block_size for group in cfg.transfer_groups}
+    assert raw_sizes == {2304, 8, 16384}
+    assert transfer_attention_manager_block_sizes(cfg) == frozenset({2304})
+    assert not has_mixed_transfer_attention_manager_blocks(cfg)
+
+
+@pytest.mark.parametrize("worker_cls", [_PullKernelSyncWorker, _PushKernelSyncWorker])
+def test_mixed_attention_manager_blocks_skip_kernel_sync(worker_cls):
+    worker = _kernel_sync_worker(worker_cls, _step5_mixed_transfer_config())
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker._scheduler_block_size == 768
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._logical_num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1
+
+
+@pytest.mark.parametrize("worker_cls", [_PullKernelSyncWorker, _PushKernelSyncWorker])
+def test_glm_uniform_attention_blocks_still_run_kernel_sync(worker_cls):
+    worker = _kernel_sync_worker(worker_cls, _glm_uniform_attention_transfer_config())
+    worker.block_size = 2304
+    worker.num_blocks = 1338
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is True
+    assert worker._scheduler_block_size == 2304
+    assert worker.block_size == 64
+    assert worker.num_blocks == 1338 * 36
+
+
+def test_dsv41_kernel_sync_still_keeps_ratio_one_on_pull_worker():
+    worker = _kernel_sync_worker(
+        _PullKernelSyncWorker, _step5_mixed_transfer_config(), dsv41=True
+    )
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1
+
+
+def test_dsv41_kernel_sync_still_keeps_ratio_one_on_push_worker():
+    worker = _kernel_sync_worker(
+        _PushKernelSyncWorker, _step5_mixed_transfer_config(), dsv41=True
+    )
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1

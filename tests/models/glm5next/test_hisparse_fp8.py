@@ -92,3 +92,71 @@ def test_hisparse_fp8_dispatch_uses_original_kv(monkeypatch):
         assert call["q_scale"].data_ptr() == q_scale[offset:].data_ptr()
         assert call["kv_scale"] is kv_scale
         assert call["topk_length"].tolist() == [64] * rows.shape[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("heads", [16, 32, 64])
+def test_hisparse_fp8_ixattn_replay(heads):
+    """Replay sparse MLA with new physical rows and a poisoned null row."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.glm5next import attention
+
+    if not attention.is_ivcore30():
+        pytest.skip("FP8 NoPE MLA requires ivcore30")
+
+    sizes = [1, 3, 63, 64, 65]
+    n = len(sizes)
+    rng = torch.Generator(device="cuda").manual_seed(1)
+    query = torch.randn(n, heads, 512, device="cuda", generator=rng).bfloat16()
+    q = torch.empty_like(query)
+    kv = torch.randn(512, 1, 512, device="cuda", generator=rng).to(torch.float8_e4m3fn)
+    ids = torch.full((n, 2176), -1, device="cuda", dtype=torch.int32)
+    lengths = torch.tensor(sizes, device="cuda", dtype=torch.int32)
+    for i, size in enumerate(sizes):
+        # Leave holes between valid entries, including across the 64-token tile.
+        physical = torch.randperm(511, device="cuda", generator=rng)[:size] + 1
+        ids[i, : 2 * size : 2] = physical
+
+    def dispatch(rows, cache, metadata, backend, attend):
+        return attend(rows, cache, ids, lengths, backend=backend)
+
+    q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((n, heads), device="cuda")
+    impl = SimpleNamespace(
+        _fp8_mla_scratch={
+            "q_fp8": q_fp8,
+            "q_scale": scales,
+            "unit_kv_scale": torch.ones(1, device="cuda"),
+        },
+        _forward_hisparse=dispatch,
+        softmax_scale=1 / 16,
+    )
+    layer = SimpleNamespace(hisparse_cache=object())
+
+    def run():
+        q.copy_(query)  # Forward overwrites the query with the attention output.
+        attention._fp8_mla_forward_mqa(impl, q, kv, None, layer)
+
+    def check():
+        assert torch.isfinite(q).all()
+        decoded = q_fp8.float() * scales.unsqueeze(-1)
+        cache = kv.float()[:, 0]
+        for i, size in enumerate(sizes):
+            values = cache[ids[i, : 2 * size : 2].long()]
+            scores = decoded[i] @ values.T * impl.softmax_scale
+            ref = scores.softmax(-1) @ values
+            # Allow FP8 attention rounding while checking each head independently.
+            error = torch.linalg.vector_norm(q[i].float() - ref, dim=-1)
+            assert torch.all(error < 0.08 * torch.linalg.vector_norm(ref, dim=-1))
+
+    run()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    ids.copy_(torch.where(ids > 0, 512 - ids, ids))
+    kv[0].view(torch.uint8).fill_(0x7F)  # E4M3 NaN in masked lanes.
+    graph.replay()
+    assert torch.count_nonzero(kv[0].view(torch.uint8)) == 0
+    check()

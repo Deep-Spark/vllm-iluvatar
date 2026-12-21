@@ -372,7 +372,12 @@ def test_swa_capture_dummy_never_writes_null_page(monkeypatch):
     monkeypatch.setattr(
         IluDeepseekSparseSWAMetadataBuilder,
         "build",
-        lambda self, prefix, cm, fast, replay_start=None: cm,
+        lambda self,
+        prefix,
+        cm,
+        fast,
+        replay_start=None,
+        _skip_decode_swa_kernel=False: cm,
     )
     result = builder.build(0, cm)
     assert result.slot_mapping.tolist() == [-1, -1, 64, -1]

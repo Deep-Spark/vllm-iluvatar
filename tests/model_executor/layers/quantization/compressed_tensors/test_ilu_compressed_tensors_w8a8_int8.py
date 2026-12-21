@@ -219,6 +219,83 @@ def test_ivcore11_flash_wq_b_wo_b_perf_table_is_tn():
     assert scheme._choose_format(4096, 4096) == "NN"
 
 
+@pytest.mark.parametrize(
+    "in_out_features",
+    # (k, n) with one dimension not divisible by 64
+    [
+        (160, 4096),
+        (4096, 12),
+    ],
+)
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("test_dtype", [torch.bfloat16])
+def test_IluCompressedTensorsW8A8Int8_forced_nn_unaligned_fallback(
+    in_out_features: tuple[int, int],
+    with_bias: bool,
+    test_dtype: torch.dtype,
+):
+    torch.manual_seed(0)
+    in_features, out_features = in_out_features
+    if skip_case and in_out_features in [(4096, 12), (4096, 8)]:
+        pytest.skip(f"skip case: {in_out_features}, error on ivcore30")
+
+    layer = _DummyLinear(logical_widths=[out_features])
+    scheme = IluCompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        ilu_params={
+            "mixed_strategy": "CHANNEL",
+            "gemm_format": "TN",
+            "gemm_mode": "PERF",
+        },
+    )
+    scheme.format_override = "NN"
+    scheme.create_weights(
+        layer=layer,
+        output_partition_sizes=[out_features],
+        input_size_per_partition=in_features,
+        params_dtype=test_dtype,
+        weight_loader=lambda *_args, **_kwargs: None,
+    )
+    _set_quantized_weight_params(
+        layer,
+        in_out_features,
+        strategy=QuantizationStrategy.CHANNEL,
+        dtype=test_dtype,
+        has_bias=with_bias,
+    )
+    layer = layer.cuda()
+    weight_ref = layer.weight.detach().clone()
+    w_scale_ref = layer.weight_scale.detach().clone()
+    bias_ref = layer.bias.detach().clone() if with_bias else None
+
+    scheme.process_weights_after_loading(layer)
+    assert scheme.format == "TN"
+    assert scheme.gemm_info.format_str == "TN"
+
+    for m in (1, 16, 64):
+        x = torch.randn(m, in_features, dtype=test_dtype, device="cuda")
+        out = scheme.apply_weights(layer, x, layer.bias)
+        x_q, x_s, x_zp = ops.scaled_int8_quant(
+            x.contiguous(), None, None, symmetric=True
+        )
+        assert x_zp is None
+        ref = torch.empty((m, out_features), dtype=test_dtype, device=x.device)
+        ref_w8a8(
+            input=x_q,
+            weight=weight_ref,
+            i_scales=x_s,
+            w_scales=w_scale_ref,
+            output=ref,
+            format="TN",
+            bias=bias_ref,
+        )
+        assert out.shape == (m, out_features)
+        assert out.dtype == test_dtype
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.skipif(COMPILED_CUDA_ARCH != "ivcore30", reason="CQ W8A8 dispatch")
 @pytest.mark.parametrize(
     "shape,k,prequantized,dtype,with_bias,replay",

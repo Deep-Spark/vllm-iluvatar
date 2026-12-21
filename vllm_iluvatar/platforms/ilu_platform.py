@@ -821,12 +821,9 @@ def _make_iluvatar_platform():
             from vllm import envs as community_envs
 
             known = community_envs.environment_variables
+            scoped = envs.load_model_scoped_env_vars()
             for env in os.environ:
-                if (
-                    env.startswith("VLLM_")
-                    and env not in known
-                    and env not in envs._ILU_SCOPED_ENV_VARS
-                ):
+                if env.startswith("VLLM_") and env not in known and env not in scoped:
                     if hard_fail:
                         raise ValueError(
                             f"Unknown vLLM environment variable detected: {env}"

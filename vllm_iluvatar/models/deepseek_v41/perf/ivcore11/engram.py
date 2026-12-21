@@ -595,6 +595,11 @@ class IluEngram(nn.Module):
         # anywhere on the path. See ``load_from_checkpoint`` for which record
         # is in play.
         if self.wkv_scale is None:
+            from .bs2.runtime import try_engram_g4_project
+
+            g4_out = try_engram_g4_project(self, hidden_states, rows)
+            if g4_out is not None:
+                return g4_out
             x = rows.flatten(-2)
             if (
                 self.use_decode_linear

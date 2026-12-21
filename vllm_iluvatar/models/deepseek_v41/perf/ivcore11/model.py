@@ -67,6 +67,7 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 
 from . import mhc
 from .attention import IluDeepseekV41Attention
+from .bs2 import bs2_dspark_ixmm_ll_decode_enabled, bs2_enabled
 from .config import (
     decode_ll_uses_nvsm,
     dsv41_p21_producer_full_l20_enabled,
@@ -276,13 +277,225 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and parallel_config.expert_placement_strategy == "linear"
                 and not parallel_config.use_ubatching
                 and not parallel_config.enable_eplb
-                and is_target_backbone_moe_layer(prefix, config)
+                and (
+                    is_target_backbone_moe_layer(prefix, config)
+                    or bs2_dspark_ixmm_ll_decode_enabled()
+                )
                 and self.shared_experts is not None
             ):
-                enable_ixmm_ll_decode(
-                    routed_experts,
-                    decode_graph_token_capacities(vllm_config, tp_size),
+                caps = (
+                    decode_graph_token_capacities(vllm_config, tp_size)
+                    if is_target_backbone_moe_layer(prefix, config)
+                    else (1, 2, 3, 4, 6, 9, 12)
                 )
+                enable_ixmm_ll_decode(routed_experts, caps)
+
+        if bs2_enabled() and self.shared_experts is not None:
+            self._wrap_bs2_shared_experts()
+
+    def _wrap_bs2_shared_experts(self) -> None:
+        import functools
+
+        shared = self.shared_experts
+        if shared is None or getattr(shared, "_iv11_bs2_panel_wrapped", False):
+            return
+        orig_forward = shared.forward
+
+        @functools.wraps(orig_forward)
+        def _bs2_shared_forward(x):
+            from .bs2.shared_expert import forward_shared_panel
+
+            fast = forward_shared_panel(shared, x)
+            if fast is not None:
+                return fast
+            return orig_forward(x)
+
+        shared.forward = _bs2_shared_forward
+        shared._iv11_bs2_panel_wrapped = True
+
+    def forward_dp_ep_deep_ep(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        enable_fused_ag_ar: bool = True,
+        moe_kernel=None,
+        shared_gate_up_input=None,
+    ) -> torch.Tensor:
+        if not bs2_enabled():
+            return super().forward_dp_ep_deep_ep(
+                hidden_states,
+                input_ids=input_ids,
+                enable_fused_ag_ar=enable_fused_ag_ar,
+                moe_kernel=moe_kernel,
+                shared_gate_up_input=shared_gate_up_input,
+            )
+
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+            VLLM_ILU_DEEPEP_USE_SCATTER,
+            VLLM_ILU_LL_FUSED_AG_AR,
+        )
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+            select_ixmm_ll_decode,
+        )
+
+        from .bs2.moe import bs2_ixmm_ll_forward
+
+        org_shape = hidden_states.shape
+        flat_hidden = hidden_states.reshape(-1, org_shape[-1])
+        runner = self.experts
+        moe_config = runner.moe_config
+        quant_method = runner._quant_method
+        if (
+            moe_config.pcp_size > 1
+            or moe_kernel is not None
+            or runner.routed_experts.apply_router_weight_on_input
+            or (
+                not quant_method.skip_forward_padding
+                and moe_config.hidden_dim != flat_hidden.shape[-1]
+            )
+            or runner.shared_experts is None
+        ):
+            return super().forward_dp_ep_deep_ep(
+                hidden_states,
+                input_ids=input_ids,
+                enable_fused_ag_ar=enable_fused_ag_ar,
+                moe_kernel=moe_kernel,
+                shared_gate_up_input=shared_gate_up_input,
+            )
+
+        tp = get_tensor_model_parallel_world_size()
+        use_fused_ag_ar = enable_fused_ag_ar and VLLM_ILU_LL_FUSED_AG_AR
+        scatter = tp > 1 and (VLLM_ILU_DEEPEP_USE_SCATTER or use_fused_ag_ar)
+        rows = flat_hidden.shape[0]
+        chunk = (rows + tp - 1) // tp if scatter else rows
+        ixmm = select_ixmm_ll_decode(self, flat_hidden, chunk)
+        if ixmm is None:
+            return super().forward_dp_ep_deep_ep(
+                hidden_states,
+                input_ids=input_ids,
+                enable_fused_ag_ar=enable_fused_ag_ar,
+                moe_kernel=moe_kernel,
+                shared_gate_up_input=shared_gate_up_input,
+            )
+
+        flat_input_ids = self._flatten_input_ids_for_moe(input_ids, org_shape)
+        routed_in, routed_shared_input = runner.apply_routed_input_transform(
+            flat_hidden
+        )
+        shared_experts_input = (
+            routed_shared_input if routed_shared_input is not None else flat_hidden
+        )
+        runner.routed_experts._ensure_moe_quant_config_init()
+
+        ctx = get_forward_context()
+        s_in = (
+            shared_experts_input
+            if shared_gate_up_input is None
+            else shared_gate_up_input
+        )
+        pending_shared = None
+        side = None
+        side_forked = False
+        try:
+            if torch.cuda.is_current_stream_capturing():
+                from .bs2.shared_expert import get_shared_side_stream
+
+                side = get_shared_side_stream(routed_in.device)
+                if side is not None:
+                    cur = torch.cuda.current_stream(routed_in.device)
+                    side.wait_stream(cur)
+                    side_forked = True
+                    for tensor in s_in if isinstance(s_in, tuple) else (s_in,):
+                        if isinstance(tensor, torch.Tensor):
+                            tensor.record_stream(side)
+                    with torch.cuda.stream(side):
+                        s_out = runner.shared_experts._layer(s_in)
+                    pending_shared = (s_out, side)
+
+            gate_mod = runner.gate if runner.gate is not None else self.gate
+            router_input_ids = self._router_input_ids(runner, flat_input_ids)
+            from .bs2.router import try_fused_gate_route
+
+            layer_name = getattr(
+                runner,
+                "layer_name",
+                getattr(
+                    self,
+                    "layer_name",
+                    getattr(runner.routed_experts, "layer_name", ""),
+                ),
+            )
+            fused_route = try_fused_gate_route(
+                routed_in,
+                gate_mod,
+                runner.router,
+                ctx,
+                layer_name,
+                input_ids=router_input_ids,
+            )
+            if fused_route is not None:
+                topk_weights, topk_ids = fused_route
+            else:
+                router_logits, _ = gate_mod(routed_in)
+                topk_weights, topk_ids = runner.router.select_experts(
+                    hidden_states=routed_in,
+                    router_logits=router_logits,
+                    topk_indices_dtype=torch.int32,
+                    input_ids=router_input_ids,
+                )
+
+            full_topk_ids = topk_ids
+            tp_chunk_sizes = None
+            routed_shard = routed_in
+            weights_shard = topk_weights
+            ids_shard = topk_ids
+            if scatter:
+                tp_rank = get_tensor_model_parallel_rank()
+                base_chunk = rows // tp
+                extra = rows % tp
+                tp_chunk_sizes = [
+                    base_chunk + (1 if r < extra else 0) for r in range(tp)
+                ]
+                start = sum(tp_chunk_sizes[:tp_rank])
+                end = start + tp_chunk_sizes[tp_rank]
+                routed_shard = routed_in[start:end]
+                weights_shard = topk_weights[start:end]
+                ids_shard = topk_ids[start:end]
+
+            state, capacity = ixmm
+            out = bs2_ixmm_ll_forward(
+                runner.routed_experts,
+                state,
+                capacity,
+                routed_shard,
+                ids_shard,
+                weights_shard,
+                runner.shared_experts._layer,
+                s_in,
+                state.compute.output_scale,
+                tp_chunk_sizes,
+                get_tp_group(),
+                use_fused_ag_ar=use_fused_ag_ar,
+                full_topk_ids=full_topk_ids,
+                pending_shared=pending_shared,
+            )
+            pending_shared = None
+            side_forked = False
+        finally:
+            if pending_shared is not None:
+                cur = torch.cuda.current_stream(routed_in.device)
+                cur.wait_stream(pending_shared[1])
+                pending_shared[0].record_stream(cur)
+            elif side_forked and side is not None:
+                cur = torch.cuda.current_stream(routed_in.device)
+                cur.wait_stream(side)
+
+        assert runner.routed_output_transform is None, (
+            "not support routed_output_transform"
+        )
+        return runner._maybe_add_zero_expert_output(out).view(org_shape)
 
     def _uses_forward_dp_ep(self) -> bool:
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
@@ -504,21 +717,64 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             else:
                 sqrsum = None
 
-        attn_post, attn_comb, h, attn_pre, _, _ = self._hc_pre_mixes(
-            residual,
-            "attn",
-            self.hc_attn_fn,
-            self.hc_attn_scale,
-            self.hc_attn_base,
-            pre_mix,
-            sqrsum,
-            self.attn_norm,
-        )
         step_kv_only = getattr(self, "producer_kv_only", False) or (
             ffn_rows is not None
             and len(ffn_rows) == 0
             and dsv41_p21_step_kv_only_enabled()
         )
+
+        bs2_active = bs2_enabled()
+        attn_boundary = None
+        if (
+            bs2_active
+            and not step_kv_only
+            and valid_prefix is None
+            and sqrsum is not None
+        ):
+            from .bs2.mhc_post import MhcCollapseBoundary
+
+            cached_attn = self._hc_fn_io_cache.get("attn")
+            if cached_attn is None or cached_attn.dtype != residual.dtype:
+                cached_attn = self.hc_attn_fn.to(residual.dtype).contiguous()
+                self._hc_fn_io_cache["attn"] = cached_attn
+            b_attn = MhcCollapseBoundary()
+            started = b_attn.start(
+                lambda: self._mhc.hc_pre_mixes(
+                    residual,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    pre_mix,
+                    norm_eps=self.rms_norm_eps,
+                    hc_mult=self.hc_mult,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                    hc_eps=self.hc_eps,
+                    post_mult=self.hc_post_alpha,
+                    hc_fn_io=cached_attn,
+                    sqrsum=sqrsum,
+                    layer_norm_weight=None,
+                    layer_norm_eps=self.rms_norm_eps,
+                ),
+                residual,
+                pre_mix,
+                sqrsum,
+                self.attn_norm.weight,
+                self.rms_norm_eps,
+            )
+            if started is not None:
+                attn_post, attn_comb, h, attn_pre = started
+                attn_boundary = b_attn
+        if attn_boundary is None:
+            attn_post, attn_comb, h, attn_pre, _, _ = self._hc_pre_mixes(
+                residual,
+                "attn",
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                pre_mix,
+                sqrsum,
+                self.attn_norm,
+            )
         if step_kv_only:
             # Only a discarded producer token consumes this placeholder (either
             # static producer_kv_only without P21, or a non-tail P21 chunk whose
@@ -538,17 +794,48 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     )
                 )
             return h, residual, attn_post, attn_comb, attn_pre
-        if valid_prefix is None:
-            h = self.attn(positions, h, None)
-        else:
-            # Padded ranks still participate in MoE collectives, but never issue
-            # attention/cache writes for rows that have no local request.
-            if valid_prefix:
-                h[:valid_prefix].copy_(
-                    self.attn(positions[:valid_prefix], h[:valid_prefix], None)
+
+        wob_post = None
+        if bs2_active and valid_prefix is None and self._fuse_attn_allreduce_post:
+            from .bs2.runtime import get_bs2_runtime
+
+            wob_post = get_bs2_runtime().direct_wob
+            if wob_post is not None:
+                wob_post.begin(
+                    self.layer_id,
+                    residual,
+                    attn_post,
+                    attn_comb,
+                    wo_b_linear=self.attn.wo_b,
                 )
-            h[valid_prefix:].zero_()
-        if self._fuse_attn_allreduce_post:
+        try:
+            if valid_prefix is None:
+                h = self.attn(positions, h, None)
+            else:
+                # Padded ranks still participate in MoE collectives, but never issue
+                # attention/cache writes for rows that have no local request.
+                if valid_prefix:
+                    h[:valid_prefix].copy_(
+                        self.attn(positions[:valid_prefix], h[:valid_prefix], None)
+                    )
+                h[valid_prefix:].zero_()
+            if attn_boundary is not None:
+                attn_boundary.join()
+                attn_boundary = None
+            consumed = (
+                wob_post.consume(h, residual, attn_post, attn_comb, self.layer_id)
+                if wob_post is not None
+                else None
+            )
+        finally:
+            if attn_boundary is not None:
+                attn_boundary.join()
+            if wob_post is not None:
+                wob_post.reset_layer()
+
+        if consumed is not None:
+            residual, attn_sqrsum = consumed
+        elif self._fuse_attn_allreduce_post:
             residual, attn_sqrsum = self._mhc.allreduce_hc_post(
                 h,
                 residual,
@@ -564,21 +851,67 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         reuse_ffn_quant = (
             getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
         )
-        ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
-            residual,
-            "ffn",
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-            attn_sqrsum,
-            self.ffn_norm,
-            want_int8=reuse_ffn_quant,
-        )
-        if ffn_rows is None:
-            h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
-        else:
-            h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        ffn_boundary = None
+        h_quant = h_scale = None
+        if (
+            bs2_active
+            and not reuse_ffn_quant
+            and ffn_rows is None
+            and attn_sqrsum is not None
+        ):
+            from .bs2.mhc_post import MhcCollapseBoundary
+
+            cached_ffn = self._hc_fn_io_cache.get("ffn")
+            if cached_ffn is None or cached_ffn.dtype != residual.dtype:
+                cached_ffn = self.hc_ffn_fn.to(residual.dtype).contiguous()
+                self._hc_fn_io_cache["ffn"] = cached_ffn
+            b_ffn = MhcCollapseBoundary()
+            started_ffn = b_ffn.start(
+                lambda: self._mhc.hc_pre_mixes(
+                    residual,
+                    self.hc_ffn_fn,
+                    self.hc_ffn_scale,
+                    self.hc_ffn_base,
+                    attn_pre,
+                    norm_eps=self.rms_norm_eps,
+                    hc_mult=self.hc_mult,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                    hc_eps=self.hc_eps,
+                    post_mult=self.hc_post_alpha,
+                    hc_fn_io=cached_ffn,
+                    sqrsum=attn_sqrsum,
+                    layer_norm_weight=None,
+                    layer_norm_eps=self.rms_norm_eps,
+                ),
+                residual,
+                attn_pre,
+                attn_sqrsum,
+                self.ffn_norm.weight,
+                self.rms_norm_eps,
+            )
+            if started_ffn is not None:
+                ffn_post, ffn_comb, h, ffn_pre = started_ffn
+                ffn_boundary = b_ffn
+        if ffn_boundary is None:
+            ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
+                residual,
+                "ffn",
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+                attn_sqrsum,
+                self.ffn_norm,
+                want_int8=reuse_ffn_quant,
+            )
+        try:
+            if ffn_rows is None:
+                h = self.ffn((h_quant, h_scale, h) if reuse_ffn_quant else h, input_ids)
+            else:
+                h = self._forward_tail_ffn(h, input_ids, ffn_rows)
+        finally:
+            if ffn_boundary is not None:
+                ffn_boundary.join()
         return h, residual, ffn_post, ffn_comb, ffn_pre
 
     def _forward_tail_ffn(self, h, input_ids, rows):
@@ -1316,16 +1649,49 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 # hc stream, so folding it is what the next layer would do first.
                 # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                 # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                aux_hidden_states.append(
-                    self._mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
-                        dim=1
-                    )
-                )
+                aux_h = None
+                if bs2_enabled():
+                    from .bs2.attention_indexer import try_hc_post_mean
+
+                    aux_h = try_hc_post_mean(hidden_states, residual, post_mix, res_mix)
+                if aux_h is None:
+                    aux_h = self._mhc.hc_post(
+                        hidden_states, residual, post_mix, res_mix
+                    ).mean(dim=1)
+                aux_hidden_states.append(aux_h)
+
+        pp_group = get_pp_group()
+        fused_final = None
+        if (
+            bs2_enabled()
+            and pp_group.is_last_rank
+            and self.producer_prefix_state is None
+        ):
+            from .bs2.attention_indexer import try_mhc_final_collapse
+
+            fused_final = try_mhc_final_collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+                want_aux=False,
+            )
+        if fused_final is not None:
+            hidden_states = fused_final[0]
+            aux_hidden_states = (
+                self.collect_remote_aux_hidden_states(intermediate_tensors)
+                + aux_hidden_states
+            )
+            if aux_hidden_states:
+                return hidden_states, aux_hidden_states
+            return hidden_states
 
         hidden_states = self._mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
-        pp_group = get_pp_group()
         if not pp_group.is_last_rank:
             tensors = {"hidden_states": hidden_states, "pre_mix": pre_mix}
             num_tokens = positions.shape[0]
@@ -1405,13 +1771,58 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         lookback_token_ids: torch.Tensor | None = None,
         raw_input_ids: torch.Tensor | None = None,
     ):
-        return self.model(
+        out = self.model(
             input_ids if input_ids is not None else raw_input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
+        if bs2_enabled():
+            hs = out[0] if isinstance(out, tuple) else out
+            if isinstance(hs, torch.Tensor):
+                from .bs2.runtime import run_ingraph_target_lm_head
+
+                run_ingraph_target_lm_head(self, hs)
+        return out
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if bs2_enabled():
+            from .bs2.runtime import consume_precomputed_target_local_logits
+
+            fast = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=False
+            )
+            if fast is not None:
+                return fast
+        return super().compute_logits(hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if bs2_enabled():
+            from .bs2.runtime import consume_precomputed_target_local_logits
+
+            fast = consume_precomputed_target_local_logits(
+                self, hidden_states, local_only=True
+            )
+            if fast is not None:
+                return fast
+        parent = getattr(super(), "compute_logits_local", None)
+        if callable(parent):
+            return parent(hidden_states)
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def _ilu_on_weight_reload(self) -> None:
+        if not bs2_enabled():
+            return
+        from .bs2.attention_indexer import refresh_attention_indexer_caches
+        from .bs2.mhc_post import refresh_mhc_fn_io_caches
+        from .bs2.shared_expert import prepare_shared_panels
+
+        # Refresh cached transposed/packed/mHC-IO buffers in place so already-captured
+        # FULL CUDA graphs keep reading valid addresses with updated weights.
+        refresh_attention_indexer_caches(self)
+        refresh_mhc_fn_io_caches(self)
+        prepare_shared_panels(self)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Keep only the text target weights for migration step one."""

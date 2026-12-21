@@ -196,6 +196,15 @@ class IluDSparkV41Model(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mappings: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_dspark_context_kv
+
+            if try_dspark_context_kv(
+                self, main_x, context_positions, context_slot_mappings
+            ):
+                return
         # Context projection uses the same combined target states in all layers.
         quant_x: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
         for i, layer in enumerate(self.layers):
@@ -288,6 +297,23 @@ class IluDSparkV41Model(nn.Module):
                 res_mix,
                 residual,
             )
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_mhc_final_collapse
+
+            fused = try_mhc_final_collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                None,
+                self.rms_norm_eps,
+                want_aux=False,
+            )
+            if fused is not None:
+                return fused[0]
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         return mhc.hc_pre(hidden_states, pre_mix)
 
@@ -330,6 +356,10 @@ class IluDSparkV41DraftModel(nn.Module):
         )
 
         register_compile_factor(vllm_config)
+        from .bs2 import bs2_enabled, validate_bs2_config
+
+        if bs2_enabled():
+            validate_bs2_config(vllm_config, is_draft=True)
         set_max_num_seqs(_decode_max_tokens_per_rank_from_config(vllm_config))
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -377,6 +407,28 @@ class IluDSparkV41DraftModel(nn.Module):
         self.model.precompute_and_store_context_kv(
             main_x, context_positions, context_slot_mappings
         )
+
+    def _ilu_on_weight_reload(self) -> None:
+        from .bs2 import bs2_enabled
+
+        if not bs2_enabled():
+            return
+        from .bs2.attention_indexer import (
+            prepare_dspark_context_kv_pack,
+            refresh_attention_indexer_caches,
+        )
+        from .bs2.mhc_post import refresh_mhc_fn_io_caches
+        from .bs2.shared_expert import prepare_shared_panels
+
+        # Refresh derived weight buffers in place so captured draft CUDA graphs
+        # continue reading the same device addresses after hot weight updates.
+        refresh_attention_indexer_caches(self)
+        refresh_mhc_fn_io_caches(self)
+        prepare_shared_panels(self)
+        if not prepare_dspark_context_kv_pack(self):
+            inner = getattr(self, "model", self)
+            if hasattr(inner, "_iv11_ctx_kv_pack"):
+                delattr(inner, "_iv11_ctx_kv_pack")
 
     def forward(
         self,

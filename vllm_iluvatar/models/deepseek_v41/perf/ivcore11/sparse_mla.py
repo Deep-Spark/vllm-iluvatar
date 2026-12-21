@@ -128,19 +128,22 @@ class IluDeepseekV41SparseSWAMetadataBuilder(
                         out_lens=self.decode_swa_lens,
                     )
             else:
-                self._compute_swa_decode_indices_and_lens(
-                    swa_indices=self.decode_swa_indices,
-                    swa_lens=self.decode_swa_lens,
-                    window_size=self.window_size,
-                    query_start_loc=query_start_loc,
-                    seq_lens=seq_lens,
-                    token_to_req_indices=token_to_req_indices,
-                    is_valid_token=is_valid_token,
-                    block_table=block_table,
-                    block_size=self.block_size,
-                    num_decode_tokens=num_decode_tokens,
-                    replay_start=replay_start,
-                )
+                if getattr(self, "_iv11_bs2_swa_spans_ready", False):
+                    self._iv11_bs2_swa_spans_ready = False
+                else:
+                    self._compute_swa_decode_indices_and_lens(
+                        swa_indices=self.decode_swa_indices,
+                        swa_lens=self.decode_swa_lens,
+                        window_size=self.window_size,
+                        query_start_loc=query_start_loc,
+                        seq_lens=seq_lens,
+                        token_to_req_indices=token_to_req_indices,
+                        is_valid_token=is_valid_token,
+                        block_table=block_table,
+                        block_size=self.block_size,
+                        num_decode_tokens=num_decode_tokens,
+                        replay_start=replay_start,
+                    )
 
         deepseek_v4_fields = self._build_ilu_deepseek_v4_metadata(
             num_decodes,

@@ -12,6 +12,7 @@ import re
 from collections.abc import Iterable
 from contextlib import ExitStack, nullcontext
 from copy import copy
+from functools import partial
 from itertools import islice
 
 import torch
@@ -858,7 +859,11 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         # pass it along.
         self.relays_kv = plan.sends_kv and self.kv_sender_layer is None
 
-        fp8_query_scratch = _model_fp8_query_scratch(vllm_config)
+        make_layer = self.decoder_layer_cls
+        if make_layer is IluDeepseekV41DecoderLayer:
+            scratch = _model_fp8_query_scratch(vllm_config)
+            if scratch is not None:
+                make_layer = partial(make_layer, fp8_query_scratch=scratch)
 
         def build(layer_id: int) -> nn.Module:
             real_source = None
@@ -869,14 +874,13 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             ):
                 eligible = [s for s in kv_sources if s <= layer_id]
                 real_source = max(eligible) if eligible else None
-            return self.decoder_layer_cls(
+            return make_layer(
                 vllm_config,
                 prefix=f"{prefix}.layers.{layer_id}",
                 topk_indices_buffer=self.topk_indices_buffer,
                 is_kv_forwarder=layer_id == plan.forwarder,
                 is_kv_sender=layer_id == self.kv_sender_layer,
                 kv_source_override=local_kv_source(layer_id, real_source, plan),
-                fp8_query_scratch=fp8_query_scratch,
             )
 
         self.layers = nn.ModuleList(

@@ -111,3 +111,40 @@ def test_reject_disabled_graph_compilation_and_other_arch(enabled, monkeypatch):
     monkeypatch.setattr(model, "is_ivcore30", lambda: True)
     monkeypatch.setattr(model.ilu_envs, "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH", False)
     assert model._model_fp8_query_scratch(cfg) is None
+
+
+def test_layer_builder_preserves_cq_constructor_and_shares_only_base_layers(
+    enabled, monkeypatch
+):
+    from inspect import signature
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decoder import CQDecoderForward
+
+    cfg = _config()
+    pp = SimpleNamespace(world_size=1, rank_in_group=0)
+    holder = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=2, compress_ratios=(0, 0)),
+        topk_indices_buffer=None,
+    )
+    monkeypatch.setattr(
+        model, "get_offloader", lambda: SimpleNamespace(wrap_modules=list)
+    )
+    signature_cq = signature(CQDecoderForward.__init__)
+
+    def make_cq(*args, **kwargs):
+        signature_cq.bind(object(), *args, **kwargs)
+        return torch.nn.Identity()
+
+    holder.decoder_layer_cls = make_cq
+    model.IluDeepseekV41Model._build_layers(holder, cfg, "model", pp)
+    assert len(holder.layers) == 2
+    pools = []
+
+    def init_base(layer, *args, fp8_query_scratch, **kwargs):
+        torch.nn.Module.__init__(layer)
+        pools.append(fp8_query_scratch)
+
+    monkeypatch.setattr(model.IluDeepseekV41DecoderLayer, "__init__", init_base)
+    holder.decoder_layer_cls = model.IluDeepseekV41DecoderLayer
+    model.IluDeepseekV41Model._build_layers(holder, cfg, "model", pp)
+    assert len(pools) == 2 and pools[0] is pools[1] and pools[0] is not None

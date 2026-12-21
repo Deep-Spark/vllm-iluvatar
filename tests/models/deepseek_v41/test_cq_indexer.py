@@ -64,10 +64,16 @@ def make_args(rows, width, device):
         ({"initialized_decode": True}, 0, False),
         ({"packed_queries": True}, 0, False),
         ({"max_q_len": 4}, 0, False),
-        ({"max_context_len": 32768}, 0, False),
+        ({"max_context_len": 32768}, 0, True),
+        ({"max_context_len": 1048576}, 8, True),
+        ({"max_context_len": 1048576}, 4, True),
+        ({"max_context_len": 1048575}, 4, False),
+        ({"max_context_len": 1048584}, 4, False),
+        ({"max_context_len": 2097152}, 0, False),
     ],
 )
 def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
+    monkeypatch.setattr(indexer.settings, "VLLM_ILU_DSV41_EXTENDED_INDEXER", True)
     args = make_args(120, 65536, "cpu")
 
     class QueryMetadata:
@@ -99,12 +105,19 @@ def test_c160_candidate_dispatch(monkeypatch, change, slices, selected):
             {"scores": logits, "topk_indices_buffer": out}
         ),
     )
+    if selected and not 65536 <= args["max_context_len"] <= 131072:
+        with monkeypatch.context() as disabled:
+            disabled.setattr(indexer.settings, "VLLM_ILU_DSV41_EXTENDED_INDEXER", False)
+            indexer.decode_score_and_select(**args)
+            assert calls.pop()["topk_indices_buffer"] is args["topk_indices_buffer"]
     indexer.decode_score_and_select(**args)
     assert len(calls) == 1
     if selected:
         assert calls[0][0] is args["q"]
         assert calls[0][-4] is args["topk_indices_buffer"]
-        assert calls[0][-3:] == (6, 65536, slices != 4)
+        expected_width = args["max_context_len"]
+        expected_fast = (slices != 4) or (expected_width > 131072)
+        assert calls[0][-3:] == (6, expected_width, expected_fast)
     else:
         assert calls[0]["topk_indices_buffer"] is args["topk_indices_buffer"]
 
@@ -330,3 +343,54 @@ def test_indexer_fastpath_falls_back_on_unaligned_q_or_logits(monkeypatch):
     )
     indexer.decode_score_and_select(**args_dense)
     assert fallback_calls == ["dense_fb"]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+def test_candidate_physical_pages_wide_1m(monkeypatch):
+    """Verify D1-1 wide-context (1M) candidate MQA + top-k fastpath on CQ GPU."""
+    monkeypatch.setattr(indexer.settings, "VLLM_ILU_DSV41_EXTENDED_INDEXER", True)
+    rows, width = 10, 1048576
+    queries = 5
+    requests = rows // queries
+    args = make_args(rows, 65536, "cuda")
+    args["max_q_len"] = queries
+    args["max_kv_len"] = width
+    args["max_context_len"] = width
+    args["cu_seqlens_q"] = (
+        torch.arange(requests + 1, device="cuda", dtype=torch.int32) * queries
+    )
+    args["cu_seqlens_kv"] = (
+        torch.arange(requests + 1, device="cuda", dtype=torch.int32) * 16384
+    )
+    args["cu_seqlen_ke"] = torch.full((rows,), 16384, dtype=torch.int32, device="cuda")
+    args["valid_lens"] = torch.full((rows,), 16384, dtype=torch.int32, device="cuda")
+    args["block_table"] = torch.zeros(
+        (requests, width // 128), dtype=torch.int32, device="cuda"
+    )
+    pages = torch.arange(16384 // 128, device="cuda", dtype=torch.int32)
+    args["block_table"][0, : pages.numel()] = pages
+    args["block_table"][1, : pages.numel()] = pages.roll(4)
+    args["q"].view(torch.uint8)[:, 0, 0] = 0x38
+    records = args["kv_cache"].view(-1, 128 * 132)
+    records[:, : 128 * 128].view(-1, 128, 128)[:, :, 0] = 0x38
+    scale = records[:, 128 * 128 :].view(torch.float32)
+    scale.fill_(1)
+    scale[:4].fill_(2)
+    args["candidate_blocks"][:] = torch.arange(
+        2047, -1, -1, dtype=torch.int32, device="cuda"
+    )
+    real = indexer.sparse_indexer.candidate_mqa_topk_out
+    calls = []
+
+    def select(*call_args):
+        calls.append(call_args[-2:])
+        return real(*call_args)
+
+    monkeypatch.setattr(indexer.sparse_indexer, "candidate_mqa_topk_out", select)
+    indexer.decode_score_and_select(**args)
+    assert len(calls) == 1 and calls[0][0] == width
+    offset = (torch.arange(rows, device="cuda") // queries % 2)[:, None] * 512
+    expected = (offset + torch.arange(512, device="cuda")[None, :]).int()
+    torch.testing.assert_close(
+        args["topk_indices_buffer"].sort(dim=1).values, expected, rtol=0, atol=0
+    )

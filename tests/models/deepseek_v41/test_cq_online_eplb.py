@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for V4.1 CQ EP16 Target+Draft OnlineEPLB integration."""
+"""Unit tests for V4.1 CQ EP8/EP16 Target+Draft OnlineEPLB integration."""
 
 from __future__ import annotations
 
@@ -495,7 +495,7 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
     )
 
 
-def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
+def _mock_eplb_worker(monkeypatch, *, layers, draft_layers, world_size=16):
     from dsv41_kernels.ivcore30 import ep_comm
     from vllm import envs
     from vllm.config.compilation import CUDAGraphMode
@@ -522,7 +522,7 @@ def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
         ),
     )
 
-    dp_group = SimpleNamespace(world_size=16, cpu_group=object())
+    dp_group = SimpleNamespace(world_size=world_size, cpu_group=object())
     ep_group = SimpleNamespace(
         device_communicator=SimpleNamespace(pynccl_comm=SimpleNamespace(disabled=False))
     )
@@ -531,6 +531,7 @@ def _mock_eplb_worker(monkeypatch, *, layers, draft_layers):
     worker = object.__new__(gpu_worker.IluWorker)
     worker.vllm_config = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
     worker.parallel_config = worker.vllm_config.parallel_config
+    worker.parallel_config.data_parallel_size = world_size
     worker.use_v2_model_runner = True
     worker._cq_worker_state = online_eplb.CQWorkerState(worker.vllm_config)
     return worker, dp_group
@@ -906,3 +907,330 @@ def test_histogram_reads_unsigned_counter(monkeypatch, require_dsv41_kernels):
         online_eplb._maybe_rebalance_group(
             [layer], [], None, 0, 2, 6, 24, 32, 1, 0, 0, False, "target", 0
         )
+
+
+def test_ep8_online_eplb_eligibility_and_table_build(monkeypatch):
+    import numpy as np
+    import vllm.envs as envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+        cq_online_eplb_eligible,
+        online_eplb,
+    )
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_ONLINE_EPLB", raising=False)
+    monkeypatch.delenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", raising=False)
+
+    cfg_dp8 = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    cfg_dp8.parallel_config.data_parallel_size = 8
+    assert not cq_online_eplb_eligible(cfg_dp8)
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
+    assert cq_online_eplb_eligible(cfg_dp8)
+
+    cfg_dp4 = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    cfg_dp4.parallel_config.data_parallel_size = 4
+    assert not cq_online_eplb_eligible(cfg_dp4)
+
+    assert online_eplb._eplb_extra_slots(8) == 4
+    assert online_eplb._eplb_extra_slots(16) == 8
+    monkeypatch.setenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", "2")
+    assert online_eplb._eplb_extra_slots(8) == 2
+    monkeypatch.setenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", "99")
+    assert online_eplb._eplb_extra_slots(8) == 63 - 48
+    monkeypatch.delenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", raising=False)
+
+    # Target EP8: 384 experts, 48 perm + 4 extra = 52 slots/rank (<= 63)
+    counts = np.full((384,), 5, dtype=np.int64)
+    counts[:4] = 800
+    replicas, rank_slots, metas, max_c = online_eplb.build_eplb_tables(
+        counts,
+        total_sampled_tokens=1000,
+        target_ep_tokens=512.0,
+        perm_per_rank=48,
+        slots_per_rank=52,
+        meta_width=384,
+    )
+    assert len(rank_slots) == 8
+    assert metas.shape == (8, 384)
+    assert all(len(s) <= 52 for s in rank_slots)
+    assert any(len(replicas[e]) > 1 for e in range(4))
+    for r in range(8):
+        assert rank_slots[r][:48] == list(range(r * 48, (r + 1) * 48))
+
+    # Draft EP8: 128 experts, 16 perm + 4 extra = 20 slots/rank
+    d_counts = np.full((128,), 5, dtype=np.int64)
+    d_counts[:2] = 600
+    d_rep, d_slots, d_metas, _ = online_eplb.build_eplb_tables(
+        d_counts,
+        total_sampled_tokens=1000,
+        target_ep_tokens=256.0,
+        perm_per_rank=16,
+        slots_per_rank=20,
+        meta_width=384,
+    )
+    assert len(d_slots) == 8
+    assert d_metas.shape == (8, 384)
+    assert all(len(s) <= 20 for s in d_slots)
+    assert any(len(d_rep[e]) > 1 for e in range(2))
+
+
+@requires_corex30
+@pytest.mark.parametrize(
+    "top_k,global_experts,local_experts,expect_registered",
+    [
+        (6, 384, 48, True),
+        (3, 128, 16, True),
+    ],
+)
+def test_ep8_process_weights_registers_online_eplb(
+    monkeypatch, top_k, global_experts, local_experts, expect_registered
+):
+    pytest.importorskip("dsv41_kernels.ivcore30")
+    import vllm.envs as envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    vllm_cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    vllm_cfg.parallel_config.data_parallel_size = 8
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
+
+    registered = []
+    fake_eplb = SimpleNamespace(register_layer=lambda layer: registered.append(layer))
+
+    class _CudaMarkedMetaParam(torch.nn.Parameter):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    layer = torch.nn.Module()
+    layer.layer_name = "test_moe_ep8"
+    layer.top_k = top_k
+    layer.global_num_experts = global_experts
+    layer.local_num_experts = local_experts
+    layer.moe_config = SimpleNamespace(ep_rank=0)
+    layer.w13_weight = _CudaMarkedMetaParam(
+        torch.empty((local_experts, 5120, 2304), dtype=torch.int8, device="meta"),
+        requires_grad=False,
+    )
+    layer.w2_weight = _CudaMarkedMetaParam(
+        torch.empty((local_experts, 2304, 2560), dtype=torch.int8, device="meta"),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.empty((local_experts, 4608), dtype=torch.float32, device="meta"),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.empty((local_experts, 5120), dtype=torch.float32, device="meta"),
+        requires_grad=False,
+    )
+
+    method = object.__new__(re_mod.CQOnlineW4A8)
+    method._converted = set()
+    with (
+        patch.object(re_mod.IluMxfp4ToW4A8NNMoEMethod, "process_weights_after_loading"),
+        patch.object(
+            re_mod.routed_expert,
+            "pack_moe_w13_panels",
+            side_effect=lambda w, allow_any_experts=True: torch.empty(
+                (w.shape[0], 9, 5120, 256), dtype=torch.int8, device="meta"
+            ),
+        ),
+        patch.object(
+            re_mod.routed_expert,
+            "pack_moe_w2",
+            side_effect=lambda w, allow_any_experts=True: torch.empty(
+                (w.shape[0], 10, 2304, 256), dtype=torch.int8, device="meta"
+            ),
+        ),
+        patch.object(re_mod.routed_expert, "swizzle_n32", side_effect=lambda t: t),
+        patch("vllm.config.get_current_vllm_config", return_value=vllm_cfg),
+        patch.object(re_mod, "online_eplb", fake_eplb),
+    ):
+        method.process_weights_after_loading(layer)
+
+    assert registered == ([layer] if expect_registered else [])
+
+
+def test_replica_slot_disagreement_precedes_allocation(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb as eplb
+
+    monkeypatch.setattr(eplb, "_INITIALIZED", False)
+    monkeypatch.setattr(eplb, "_LAYERS", [SimpleNamespace(local_num_experts=48)])
+    monkeypatch.setattr(eplb, "_DRAFT_LAYERS", [])
+    monkeypatch.setattr(eplb, "_group_registry_signature", lambda layers: 17)
+
+    def reduce(tensor, *, op, group):
+        if op == eplb.dist.ReduceOp.MAX:
+            tensor[-1] += 1
+
+    monkeypatch.setattr(eplb.dist, "all_reduce", reduce)
+    eplb.init_eplb_buffers(SimpleNamespace(world_size=8, cpu_group=object()))
+    assert not eplb._INITIALIZED and not eplb._LAYERS
+
+
+@pytest.mark.parametrize(
+    "value", [None, "", "0", " 0 ", "false", "off", "1", "true", "on"]
+)
+def test_online_eplb_switch(monkeypatch, value):
+    from vllm import envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import cq_online_eplb_eligible
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
+    name = "VLLM_ILU_DSV41_ONLINE_EPLB"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+    explicit = value in ("1", "true", "on")
+    assert cq_online_eplb_eligible(cfg) == (not value or explicit)
+    cfg.parallel_config.data_parallel_size = 8
+    assert cq_online_eplb_eligible(cfg) == explicit
+
+
+def test_ep8_default_keeps_worker_reload(monkeypatch, require_dsv41_kernels):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_ONLINE_EPLB", raising=False)
+    worker, _ = _mock_eplb_worker(monkeypatch, layers=[], draft_layers=[], world_size=8)
+    vote = Mock()
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", vote)
+    state = worker._cq_worker_state
+    monkeypatch.setattr(
+        state, "_reservation", Mock(side_effect=AssertionError("disabled"))
+    )
+    assert state.reserve_memory(SimpleNamespace(), 16 << 30) == 0
+    assert vote.call_count == 1 and vote.call_args.args[0].item() == 0
+    reload = Mock()
+    monkeypatch.setattr(Worker, "reload_weights", reload)
+    monkeypatch.setattr(worker, "get_model", lambda: None)
+    worker.reload_weights()
+    reload.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "target,draft,p2p,expected",
+    [
+        (None, None, False, (False, False)),
+        (40, 0, True, (False, False)),
+        (47, 39, False, (False, False)),
+        (48, 39, False, (True, False)),
+        (47, 40, False, (False, True)),
+        (48, 40, False, (True, True)),
+        (48, 40, True, (True, False)),
+        (513, 257, False, (False, False)),
+    ],
+)
+def test_ep8_reserves_only_reachable_graphs(
+    monkeypatch, require_dsv41_kernels, target, draft, p2p, expected
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
+    worker, group = _mock_eplb_worker(
+        monkeypatch,
+        layers=[SimpleNamespace()],
+        draft_layers=[SimpleNamespace()],
+        world_size=8,
+    )
+    monkeypatch.setattr(
+        ep_p2p, "cached_context", lambda *args: object() if p2p else None
+    )
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    monkeypatch.setattr(
+        "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage", lambda self: 0
+    )
+
+    def manager(rows):
+        if rows is None:
+            return SimpleNamespace(run_fullgraph=Mock())
+        desc = SimpleNamespace(num_tokens=rows, uniform_token_count=4)
+        return SimpleNamespace(
+            run_fullgraph=Mock(), _capture_descs={CUDAGraphMode.FULL: [desc]}
+        )
+
+    runner = SimpleNamespace(
+        cudagraph_manager=manager(target),
+        speculator=SimpleNamespace(query_cudagraph_manager=manager(draft)),
+        initialize_kv_cache=Mock(),
+    )
+    # A configured size alone does not imply that either manager can replay it.
+    worker.vllm_config.compilation_config.cudagraph_capture_sizes = [256]
+    state = worker._cq_worker_state
+    with state.observe_profile_graphs(runner):
+        runner.initialize_kv_cache()
+    runner.cudagraph_manager = runner.speculator = None
+
+    def init(owner):
+        assert group is owner
+        assert (bool(online_eplb._LAYERS), bool(online_eplb._DRAFT_LAYERS)) == expected
+        online_eplb._INITIALIZED = True
+
+    init_mock = Mock(side_effect=init)
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", init_mock)
+    assert state.reserve_memory(runner, 16 << 30) == sum(expected) * (16 << 20)
+    assert init_mock.call_count == int(any(expected))
+    assert state.active == any(expected)
+
+
+def _single_rank_veto(rank, path):
+    import os
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from vllm import envs
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
+
+    dist.init_process_group(
+        "gloo", init_method=path, rank=rank, world_size=8, timeout=timedelta(seconds=30)
+    )
+    try:
+        cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
+        cfg.parallel_config.data_parallel_size = 8
+        group = SimpleNamespace(world_size=8, cpu_group=dist.group.WORLD)
+        with (
+            patch.dict(
+                vars(envs), VLLM_ILU_DSV41_PERF=True, VLLM_ENABLE_STARTUP_PLAN=False
+            ),
+            patch.dict(
+                os.environ, VLLM_ILU_DSV41_ONLINE_EPLB="off" if rank == 7 else "1"
+            ),
+            patch("vllm.distributed.get_dp_group", return_value=group),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(online_eplb, "_LAYERS", []),
+            patch.object(online_eplb, "_DRAFT_LAYERS", []),
+        ):
+            state = online_eplb._CQWorkerState(cfg)
+            state._reservation = Mock(return_value=(0, None, 16 << 20))
+            assert state.reserve_memory(None, 16 << 30) == 0
+            assert state._reservation.call_count == int(rank != 7)
+            assert not state.active
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_single_rank_eplb_veto(tmp_path):
+    # CPU-only group. No device or model initialization in the children.
+    torch.multiprocessing.start_processes(
+        _single_rank_veto,
+        args=((tmp_path / "vote").as_uri(),),
+        nprocs=8,
+        start_method="forkserver",
+    )

@@ -32,6 +32,8 @@ def _isolate_registration_globals(monkeypatch):
 @pytest.mark.parametrize(
     "enabled,architecture",
     [
+        (None, "ivcore30"),
+        (False, "ivcore30"),
         (False, "ivcore11"),
         (True, "ivcore10"),
         (True, None),
@@ -55,7 +57,20 @@ def test_model_override_is_scoped(monkeypatch, enabled, architecture):
     monkeypatch.setattr(
         ilu_register, "_iter_package_modules", lambda pkg: [ordinary, dspark, vl_model]
     )
-    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1" if enabled else "0")
+    if enabled is None:
+        monkeypatch.delenv("VLLM_ILU_DSV41_PERF", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1" if enabled else "0")
+    if architecture == "ivcore30":
+        import sys
+
+        # An attempted import here fails even if another test cached the package.
+        monkeypatch.setitem(sys.modules, "vllm_iluvatar.models.deepseek_v41.perf", None)
+        monkeypatch.setenv("VLLM_ILU_W4A8_PREFILL_W2_V2", "1")
+        monkeypatch.setenv("DSV41_SERIAL_ENGRAM", "1")
+        monkeypatch.setenv("VLLM_ILU_DSV41_EXTENDED_INDEXER", "1")
+        monkeypatch.setenv("DSV41_FORCE_COLLECTIVE_EP", "1")
+        monkeypatch.setenv("VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS", "2")
     monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
     ilu_envs.disable_envs_cache()
     ilu_envs.apply()

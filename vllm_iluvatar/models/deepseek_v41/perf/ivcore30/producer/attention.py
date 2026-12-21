@@ -8,6 +8,7 @@ from vllm import envs
 
 from ....attention import _tiled_index_rows, indexer_kv_dtype
 from .indexer import bind_indexer
+from .wo import bind_wo
 
 
 def _insert(attn, ops, original, q, kv, positions, attn_metadata):
@@ -92,6 +93,8 @@ def _fmha(
 
 
 def bind_attention(attn, ops):
+    if envs.VLLM_ILU_V41_PREFILL_FP8_O_PROJ:
+        bind_wo(attn, ops)
     if ops.qwrite_active():
         attn._fused_qnorm_rope_kv_insert = partial(
             _insert, attn, ops, attn._fused_qnorm_rope_kv_insert

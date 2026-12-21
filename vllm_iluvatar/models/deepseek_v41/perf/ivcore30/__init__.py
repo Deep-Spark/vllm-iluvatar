@@ -3,6 +3,8 @@
 
 from vllm import envs
 
+from vllm_iluvatar import envs as ilu_envs
+
 from .policy import (
     cq_pd_consumer_dspark_flex_k_eligible,
     dspark_steps,
@@ -86,12 +88,21 @@ def cq_decoder_layer(vllm_config):
 
 
 def cq_online_eplb_eligible(vllm_config) -> bool:
-    """Return True iff vllm_config matches the supported EP16 CQ online EPLB setup."""
-    import os
+    """Local opt-in for layer registration. EP16 keeps its original default."""
+    return (
+        cq_online_eplb_supported(vllm_config)
+        and ilu_envs.VLLM_ILU_DSV41_ONLINE_EPLB
+        and (
+            vllm_config.parallel_config.data_parallel_size == 16
+            or ilu_envs.is_set("VLLM_ILU_DSV41_ONLINE_EPLB")
+        )
+    )
 
+
+def cq_online_eplb_supported(vllm_config) -> bool:
+    """Group-wide configuration only. A rank-local switch cannot bypass the vote."""
     if (
         vllm_config is None
-        or os.environ.get("VLLM_ILU_DSV41_ONLINE_EPLB", "1") == "0"
         or not getattr(envs, "VLLM_ILU_DSV41_PERF", False)
         or getattr(envs, "VLLM_ENABLE_STARTUP_PLAN", False)
     ):
@@ -108,7 +119,7 @@ def cq_online_eplb_eligible(vllm_config) -> bool:
         or comp is None
         or model_cfg is None
         or not getattr(vllm_config, "use_v2_model_runner", False)
-        or getattr(parallel, "data_parallel_size", None) != 16
+        or getattr(parallel, "data_parallel_size", None) not in (8, 16)
         or getattr(parallel, "tensor_parallel_size", None) != 1
         or getattr(parallel, "pipeline_parallel_size", None) != 1
         or not getattr(parallel, "enable_expert_parallel", False)

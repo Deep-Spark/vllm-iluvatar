@@ -115,12 +115,13 @@ def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
     Uses ``architectures`` (same predicate as GLM5Next platform checks), not
     ``model_type`` string prefixes, so composite / renamed configs stay aligned.
     """
-    from vllm_iluvatar.models.glm5next.attention import (
-        is_glm5next_config,
-        resolve_glm5next_indexer_kv_dtype,
-    )
+    from vllm_iluvatar.models.glm5next.state_layout import is_glm5next_config
 
     if is_glm5next_config(vllm_config):
+        from vllm_iluvatar.models.glm5next.attention import (
+            resolve_glm5next_indexer_kv_dtype,
+        )
+
         return resolve_glm5next_indexer_kv_dtype(
             getattr(vllm_config, "quant_config", None)
         )

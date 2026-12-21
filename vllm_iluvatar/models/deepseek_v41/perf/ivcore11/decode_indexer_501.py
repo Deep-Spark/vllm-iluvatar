@@ -26,6 +26,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 
 from .indexer_501_common import (
     _can_use_501_split_int8,
+    _run_dsv41_logits_chunk,
     _select_candidate_blocks_501,
 )
 
@@ -205,52 +206,25 @@ def ilu_dsv41_decode_indexer_501(
                 and candidate_write
                 and candidate_block_size == 8
             ):
-                logits = dsv41_idx.dsa_indexer_mqa_logits_split(
-                    q_chunk,
-                    chunk.cu_seqlens_q,
-                    chunk.cu_seq_lens,
-                    kv_cache,
-                    kv_scales,
-                    chunk.block_table,
-                    w_chunk,
-                    max_q_len=chunk.max_q_len,
-                    max_kv_len=chunk.max_kv_len,
-                    max_context_len=chunk.max_context_len,
-                    valid_lens=chunk.valid_lens,
-                    bounded=True,
-                )
-                row_ke = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
-                _select_candidate_blocks_501(
-                    logits, row_ke, candidate_blocks[t0:t1], scratch=None
-                )
-                dsv41_idx.dsa_update_topk_indices(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_tokens,
-                    out_chunk,
+                _run_dsv41_logits_chunk(
+                    chunk=chunk,
+                    q_chunk=q_chunk,
+                    w_chunk=w_chunk,
+                    out_chunk=out_chunk,
+                    kv_cache=kv_cache,
+                    kv_scales=kv_scales,
+                    topk_tokens=topk_tokens,
+                    candidate_blocks_chunk=candidate_blocks[t0:t1],
                 )
             elif candidate_blocks is None:
-                logits = dsv41_idx.dsa_indexer_mqa_logits_split(
-                    q_chunk,
-                    chunk.cu_seqlens_q,
-                    chunk.cu_seq_lens,
-                    kv_cache,
-                    kv_scales,
-                    chunk.block_table,
-                    w_chunk,
-                    max_q_len=chunk.max_q_len,
-                    max_kv_len=chunk.max_kv_len,
-                    max_context_len=chunk.max_context_len,
-                    valid_lens=chunk.valid_lens,
-                    bounded=True,
-                )
-                dsv41_idx.dsa_update_topk_indices(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_tokens,
-                    out_chunk,
+                _run_dsv41_logits_chunk(
+                    chunk=chunk,
+                    q_chunk=q_chunk,
+                    w_chunk=w_chunk,
+                    out_chunk=out_chunk,
+                    kv_cache=kv_cache,
+                    kv_scales=kv_scales,
+                    topk_tokens=topk_tokens,
                 )
             else:
                 return ilu_sparse_attn_indexer(

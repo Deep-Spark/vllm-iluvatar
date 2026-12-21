@@ -34,7 +34,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadata,
 )
 
-from .indexer_501_common import _can_use_501_split_int8, _select_candidate_blocks_501
+from .indexer_501_common import _can_use_501_split_int8, _run_dsv41_logits_chunk
 
 logger = init_logger(__name__)
 
@@ -49,15 +49,11 @@ _ATTESTED_KEYS: set[tuple[int, str, str, str]] = set()
 def _should_use_dsv41_plain_prefill(rows: int, max_kv_len: int) -> bool:
     """Return True iff ``dsv41_ops`` beats stock ``ixformer`` on plain split-INT8 prefill.
 
-    On BI-V150S (``operator-replay/indexer_and_misc.json``), ``dsv41_ops`` is
-    faster by -1.7% to -16.0% everywhere except two narrow regimes where
-    ``ixformer`` is slightly faster by ~2.7%~3.5%:
-      1. medium query chunks on short KV: ``128 <= rows <= 512`` and ``max_kv_len <= 4096``;
-      2. ``65536 <= max_kv_len < 131072`` (e.g. ``81920`` states).
+    On BI-V150S, ``dsv41_ops`` is faster everywhere except one narrow short-KV
+    regime where ``ixformer`` is slightly faster:
+      - medium query chunks on short KV: ``128 <= rows <= 512`` and ``max_kv_len <= 4096``.
     """
-    if 128 <= rows <= 512 and max_kv_len <= 4096:
-        return False
-    return not 65536 <= max_kv_len < 131072
+    return not (128 <= rows <= 512 and max_kv_len <= 4096)
 
 
 def _maybe_attest_prefill_indexer(
@@ -266,30 +262,15 @@ def ilu_dsv41_prefill_indexer_501(
                 and candidate_write
                 and candidate_block_size == 8
             ):
-                logits = dsv41_idx.dsa_indexer_mqa_logits_split(
-                    q_chunk,
-                    chunk.cu_seqlens_q,
-                    chunk.cu_seq_lens,
-                    kv_cache,
-                    kv_scales,
-                    chunk.block_table,
-                    w_chunk,
-                    max_q_len=chunk.max_q_len,
-                    max_kv_len=chunk.max_kv_len,
-                    max_context_len=chunk.max_context_len,
-                    valid_lens=chunk.valid_lens,
-                    bounded=True,
-                )
-                row_ke = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
-                _select_candidate_blocks_501(
-                    logits, row_ke, candidate_blocks[t0:t1], scratch=None
-                )
-                dsv41_idx.dsa_update_topk_indices(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_tokens,
-                    out_chunk,
+                _run_dsv41_logits_chunk(
+                    chunk=chunk,
+                    q_chunk=q_chunk,
+                    w_chunk=w_chunk,
+                    out_chunk=out_chunk,
+                    kv_cache=kv_cache,
+                    kv_scales=kv_scales,
+                    topk_tokens=topk_tokens,
+                    candidate_blocks_chunk=candidate_blocks[t0:t1],
                 )
                 _maybe_attest_prefill_indexer(
                     prefix=k_cache_prefix,
@@ -300,26 +281,14 @@ def ilu_dsv41_prefill_indexer_501(
                 )
             elif candidate_blocks is None:
                 if _should_use_dsv41_plain_prefill(rows, chunk.max_kv_len):
-                    logits = dsv41_idx.dsa_indexer_mqa_logits_split(
-                        q_chunk,
-                        chunk.cu_seqlens_q,
-                        chunk.cu_seq_lens,
-                        kv_cache,
-                        kv_scales,
-                        chunk.block_table,
-                        w_chunk,
-                        max_q_len=chunk.max_q_len,
-                        max_kv_len=chunk.max_kv_len,
-                        max_context_len=chunk.max_context_len,
-                        valid_lens=chunk.valid_lens,
-                        bounded=True,
-                    )
-                    dsv41_idx.dsa_update_topk_indices(
-                        logits,
-                        chunk.cu_seqlen_ks,
-                        chunk.cu_seqlen_ke,
-                        topk_tokens,
-                        out_chunk,
+                    _run_dsv41_logits_chunk(
+                        chunk=chunk,
+                        q_chunk=q_chunk,
+                        w_chunk=w_chunk,
+                        out_chunk=out_chunk,
+                        kv_cache=kv_cache,
+                        kv_scales=kv_scales,
+                        topk_tokens=topk_tokens,
                     )
                     _maybe_attest_prefill_indexer(
                         prefix=k_cache_prefix,

@@ -167,11 +167,12 @@ def split_indexer_prefill_chunks(
     request_offset: int = 0,
     logits_elem_bytes: int = 4,
     subchunk_q_align: int = 1,
+    logits_width_align: int = 1,
 ) -> list[tuple[slice, slice]]:
     """
     Split prefill requests into chunks for the sparse indexer, respecting:
     - N constraint: total_seq_lens <= workspace_size (existing O(N) workspace)
-    - Logits constraint: M * N * logits_elem_bytes <= max_logits_bytes
+    - Logits constraint: M * aligned(N, logits_width_align) * logits_elem_bytes <= max_logits_bytes
 
     When a single request-level chunk still exceeds the logits budget,
     sub-chunks on the query dimension (M) to bound peak memory. When
@@ -180,10 +181,21 @@ def split_indexer_prefill_chunks(
 
     Returns list of (req_slice, query_slice) tuples.
     """
+    if logits_elem_bytes <= 0:
+        raise ValueError(f"logits_elem_bytes must be positive, got {logits_elem_bytes}")
+    if logits_width_align <= 0:
+        raise ValueError(
+            f"logits_width_align must be positive, got {logits_width_align}"
+        )
+
+    def _aligned_width(width: int) -> int:
+        if width <= 0 or logits_width_align == 1:
+            return width
+        return cdiv(width, logits_width_align) * logits_width_align
+
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    elem_bytes = max(1, int(logits_elem_bytes))
-    max_logits_elems = max(1, max_logits_bytes // elem_bytes)
+    max_logits_elems = max_logits_bytes // int(logits_elem_bytes)
     end = 0
 
     while end < n:
@@ -192,7 +204,10 @@ def split_indexer_prefill_chunks(
         while end < n:
             q, s = query_lens_cpu[end].item(), seq_lens_cpu[end].item()
             new_m, new_n = chunk_m + q, chunk_n + s
-            if new_n <= workspace_size and new_m * new_n <= max_logits_elems:
+            if (
+                new_n <= workspace_size
+                and new_m * _aligned_width(new_n) <= max_logits_elems
+            ):
                 chunk_m, chunk_n = new_m, new_n
                 end += 1
             else:
@@ -209,7 +224,8 @@ def split_indexer_prefill_chunks(
         if chunk_m == 0:
             continue
         req_slice = slice(start + request_offset, end + request_offset)
-        max_q = max(1, max_logits_elems // chunk_n) if chunk_n > 0 else chunk_m
+        aligned_n = _aligned_width(chunk_n)
+        max_q = max(1, max_logits_elems // aligned_n) if aligned_n > 0 else chunk_m
         if subchunk_q_align > 1 and chunk_m > max_q and max_q >= subchunk_q_align:
             max_q = (max_q // subchunk_q_align) * subchunk_q_align
         for q_off in range(0, chunk_m, max_q):

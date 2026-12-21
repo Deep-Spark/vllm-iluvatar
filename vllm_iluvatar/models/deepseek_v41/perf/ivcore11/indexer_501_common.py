@@ -45,13 +45,64 @@ def _select_candidate_blocks_501(
         r1 = min(rows, r0 + _TOPK_SHORTLIST_CHUNK)
         scores = logits.new_empty((r1 - r0, stride))[:, :nblocks]
         bounds = torch.empty((2, r1 - r0), dtype=torch.int32, device=logits.device)
-        dsv41_idx.v41_candidate_block_scores_bounded(
-            logits[r0:r1], None, row_ke[r0:r1], 8, 1, scores, bounds
-        )
+        try:
+            dsv41_idx.v41_candidate_block_scores_bounded(
+                logits[r0:r1], None, row_ke[r0:r1], 8, 1, scores, bounds
+            )
+            dsv41_idx.dsa_update_topk_indices(
+                scores, bounds[0], bounds[1], 2048, out[r0:r1]
+            )
+            dsv41_idx.v41_finalize_bounded_candidates(scores, bounds, out[r0:r1])
+        finally:
+            del scores, bounds
+
+
+def _run_dsv41_logits_chunk(
+    *,
+    chunk,
+    q_chunk: torch.Tensor,
+    w_chunk: torch.Tensor,
+    out_chunk: torch.Tensor,
+    kv_cache: torch.Tensor,
+    kv_scales: torch.Tensor,
+    topk_tokens: int,
+    candidate_blocks_chunk: torch.Tensor | None = None,
+) -> None:
+    """Compute one split-INT8 chunk and drop ``logits`` before returning.
+
+    Keeping ``logits`` inside this per-chunk scope (with explicit ``del`` in
+    ``finally``) guarantees consecutive long-context prefill and Decode SWA
+    replay chunks never hold two full logits buffers simultaneously.
+    """
+    logits = dsv41_idx.dsa_indexer_mqa_logits_split(
+        q_chunk,
+        chunk.cu_seqlens_q,
+        chunk.cu_seq_lens,
+        kv_cache,
+        kv_scales,
+        chunk.block_table,
+        w_chunk,
+        max_q_len=chunk.max_q_len,
+        max_kv_len=chunk.max_kv_len,
+        max_context_len=chunk.max_context_len,
+        valid_lens=chunk.valid_lens,
+        bounded=True,
+    )
+    try:
+        if candidate_blocks_chunk is not None:
+            row_ke = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
+            _select_candidate_blocks_501(
+                logits, row_ke, candidate_blocks_chunk, scratch=None
+            )
         dsv41_idx.dsa_update_topk_indices(
-            scores, bounds[0], bounds[1], 2048, out[r0:r1]
+            logits,
+            chunk.cu_seqlen_ks,
+            chunk.cu_seqlen_ke,
+            topk_tokens,
+            out_chunk,
         )
-        dsv41_idx.v41_finalize_bounded_candidates(scores, bounds, out[r0:r1])
+    finally:
+        del logits
 
 
 def _can_use_501_split_int8(

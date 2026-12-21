@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """INT8 indexer metadata with the same compressed-page view as the shared worker."""
 
+import os
 from dataclasses import replace
 
 import torch
+from vllm import envs
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -22,6 +24,26 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 
 from .config import is_producer, resolve_indexer_role_backend
+
+_DEFAULT_UPSTREAM_MAX_LOGITS_MB = 512
+_IVCORE11_PRODUCER_DEFAULT_MAX_LOGITS_MB = 32
+_IVCORE11_DEFAULT_MAX_LOGITS_MB = 64
+
+
+def _resolve_prefill_max_logits_bytes(vllm_config: Any) -> int:
+    configured = int(envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB)
+    explicit_env = bool(os.environ.get("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "").strip())
+    if explicit_env or configured != _DEFAULT_UPSTREAM_MAX_LOGITS_MB:
+        return configured * 1024 * 1024
+    # On 32 GiB BI-V150 PP1/PP3 stages, unconfigured upstream 512 MiB (or
+    # 188-192 MiB BF16 logits buffers) exceeds the 44-78 MiB free VRAM headroom
+    # and triggers XID 47 OOM during warmup or long C48 prefill.
+    cap_mb = (
+        _IVCORE11_PRODUCER_DEFAULT_MAX_LOGITS_MB
+        if is_producer(vllm_config)
+        else _IVCORE11_DEFAULT_MAX_LOGITS_MB
+    )
+    return cap_mb * 1024 * 1024
 
 
 class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
@@ -141,9 +163,7 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
-            max_logits_bytes = (
-                (128 if is_producer(self.vllm_config) else 512) * 1024 * 1024
-            )
+            max_logits_bytes = _resolve_prefill_max_logits_bytes(self.vllm_config)
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
@@ -155,12 +175,16 @@ class IluDeepseekV41IndexerMetadataBuilder(MainIndexerMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
+            # Split-INT8 indexer scores into BF16 logits (2 bytes/elem), with
+            # both dsv41_kernels and ixformer padding row stride to 32 columns.
             chunk_specs = split_indexer_prefill_chunks(
                 compressed_seq_lens_cpu[num_decodes:],
                 prefill_query_lens_cpu,
                 self.max_prefill_buffer_size,
                 max_logits_bytes,
                 request_offset=num_decodes,
+                logits_elem_bytes=2,
+                logits_width_align=32,
             )
             chunks = [
                 self.build_one_prefill_chunk(

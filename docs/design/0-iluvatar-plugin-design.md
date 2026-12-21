@@ -299,8 +299,8 @@ spawn worker 子进程路径:
 
 #### 同一个上游符号只保留一个全局 Patch 注册入口
 
-- 按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
-- `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型专用逻辑、开关和退出条件各自保留。
+- 统一安装仅约束全局改写，策略按职责独立维护。按上游定义位置和实际绑定对象查重。新增或移植前，查找直接赋值、`setattr`、`rebind_module_func`、装饰器和动态源码替换。已有入口时，在该处组合功能。通过同一次 rebind 同步导入别名算一次注册。单个实例的包装、不同方法和测试桩单独判断。
+- `register_once(__name__, ...)` 按模块名去重。两个模块各注册一次仍会重复改写同一符号。由一个入口保存原始实现、明确执行顺序并安装一次，禁止依赖文件扫描顺序或跨模块调用 `register()` 来拼接包装。模型侧控制专属策略的启用与退出。
 - `Scheduler.__init__` 由 `general_patches/models/patch_scheduler_init.py` 统一包装。原始初始化成功后，依次执行 `models/glm5next/eagle_proof_lru.py` 和 `models/deepseek_v41/indexer_prefix_cache.py` 的实例配置。GLM5Next 开关关闭或上游查找方法指纹不匹配时，仅跳过 GLM5Next 优化。
 - `general_patches/scheduler/patch_pp_spec_schedule.py` 独立注册 `Scheduler.update_draft_token_ids`，处理 PP 推测解码的草稿与 bonus 行对齐。调度时沿用上游的非负预算保护。
 - `Scheduler.schedule` 使用两阶段注册。扫描时，普通模块仍调用 `register()`。调度规则模块只声明 `SCHEDULE_TRANSFORM`，提供修改区间、最终校验及可选的运行时辅助函数。收集器按模块全名去重，规则仅在本次扫描有效。
@@ -876,7 +876,7 @@ ruff 的规则集与上游对齐，定义在 `pyproject.toml` 的 `[tool.ruff.li
 
 ### 13.2 仅硬件用 skip gating
 
-唯一允许 skip 的是**物理 CUDA / Iluvatar 设备不在**：数值 / kernel 用例确实无法在无卡机跑。统一用 [tests/conftest.py](../../tests/conftest.py) 的 `requires_cuda` mark 与 `cuda_device` fixture（内部 `torch.cuda.is_available()` 判定）gating。
+仅在缺少用例所需的设备、架构或硬件能力时跳过。优先复用 [tests/conftest.py](../../tests/conftest.py) 中的 `requires_cuda`、`requires_corex30` 等标记，按需使用 `cuda_device`。构建与设备不匹配或受支持路径执行失败时应报错。
 
 ### 13.3 纯 Python 机制写 CPU-only 用例
 
@@ -886,7 +886,7 @@ ruff 的规则集与上游对齐，定义在 `pyproject.toml` 的 `[tool.ruff.li
 
 设备计算变更给目标设备数值对照，加载变化检查真实权重或代表性分片，通信变化验证对应多进程或多卡路径，服务或模型对外行为变化给最小端到端样例。模拟和静态检查只证明所覆盖的机制，不能代替实际通信、图重放或端到端结果。可能阻塞的并发测试设置超时，失败后释放进程和资源。
 
-先复用命中目标路径且断言有效的用例与执行记录。回归证据和数值参考见[运行时契约](4-runtime-contracts-and-validation.md) R5。
+用例复用与数值参考见[运行时契约](4-runtime-contracts-and-validation.md) R5。
 
 ## 14. DSpark context 与模型部署资源
 

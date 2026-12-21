@@ -440,6 +440,12 @@ def slice_scheduler_output_new_reqs(scheduler: Any, scheduler_output: Any) -> No
         return
     uses_mrope = bool(getattr(scheduler, "model_uses_mrope", False))
 
+    config = vllm_config.model_config
+    hf = getattr(config, "hf_text_config", None) or getattr(config, "hf_config", None)
+    hf = getattr(hf, "text_config", hf)
+    history = max(
+        _PREFIX_SLICE_LOOKBACK_MARGIN, getattr(hf, "engram_max_ngram_size", 1) - 1
+    )
     for data in new_reqs:
         request = requests_map.get(data.req_id)
         if request is None:
@@ -453,7 +459,7 @@ def slice_scheduler_output_new_reqs(scheduler: Any, scheduler_output: Any) -> No
         ncomp = data.num_computed_tokens
         rstart = getattr(request, "replay_start", 0)
         anchor = min(ncomp, rstart) if rstart > 0 else ncomp
-        offset = max(0, anchor - _PREFIX_SLICE_LOOKBACK_MARGIN)
+        offset = max(0, anchor - history)
         if offset <= 0:
             continue
 

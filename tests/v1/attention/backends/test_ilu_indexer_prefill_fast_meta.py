@@ -272,3 +272,27 @@ def test_patch_dsv41_attn_step_cache_rebinds_from_imports(monkeypatch):
         assert fake_mod.build_attn_metadata is attn_utils.build_attn_metadata
     finally:
         sys.modules.pop(fake_mod_name, None)
+
+
+def test_overlapping_step_contexts_keep_their_own_metadata():
+    from contextlib import ExitStack
+    from contextvars import Context
+
+    from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
+        attn_metadata_step_scope,
+        get_attn_step_cache,
+        get_replay_start_cpu,
+        replay_start_cpu_scope,
+    )
+
+    contexts = [Context(), Context()]
+    stacks = [ExitStack(), ExitStack()]
+    for i, (ctx, stack) in enumerate(zip(contexts, stacks)):
+        ctx.run(stack.enter_context, attn_metadata_step_scope())["group"] = i
+        ctx.run(stack.enter_context, replay_start_cpu_scope(torch.tensor([i])))
+    for i, (ctx, stack) in enumerate(zip(contexts, stacks)):
+        assert ctx.run(get_attn_step_cache) == {"group": i}
+        assert ctx.run(get_replay_start_cpu).item() == i
+        ctx.run(stack.close)
+        assert ctx.run(get_attn_step_cache) is None
+        assert ctx.run(get_replay_start_cpu) is None

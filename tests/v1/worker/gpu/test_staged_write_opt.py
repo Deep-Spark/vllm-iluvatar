@@ -595,6 +595,26 @@ def test_schedule_transform_preserves_signature_and_connector_input():
     assert seen == [False, True, True]
 
 
+def test_engram_history_survives_slot_reuse():
+    from vllm.v1.core.sched.output import NewRequestData
+
+    req = _make_fake_request(prompt_len=320, num_computed_tokens=240, replay_start=200)
+    cfg = _make_fake_vllm_config()
+    cfg.model_config.hf_text_config.engram_max_ngram_size = 97
+    data = NewRequestData.from_request(
+        req, block_ids=([0],), prefill_token_ids=list(req.prompt_token_ids)
+    )
+    slice_scheduler_output_new_reqs(
+        _make_fake_scheduler(req, vllm_config=cfg),
+        SimpleNamespace(scheduled_new_reqs=[data]),
+    )
+    tail = data.prefill_token_ids
+    assert isinstance(tail, SlicedPrefillTokens)
+    slot = np.full(len(tail), -1, dtype=np.int32)
+    slot[tail.offset :] = tail.tokens
+    assert slot[200 - 96 : 240].tolist() == req.prompt_token_ids[104:240]
+
+
 def test_longcat_prefix_hit_keeps_full_tokens_for_ngram_context(monkeypatch):
     """LongCat-Flash-Lite restores N-gram context via prefill_token_ids[lo:ncomp]."""
     from vllm.v1.core.sched.output import NewRequestData

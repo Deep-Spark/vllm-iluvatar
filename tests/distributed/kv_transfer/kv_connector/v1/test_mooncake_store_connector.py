@@ -2523,6 +2523,15 @@ def test_idle_get_finished_holds_recv_until_bind(monkeypatch, tmp_path) -> None:
         recv_t.finish_request("req-idle-hold", failed=False)
         recv_t._add_load_error_block_ids([7, 8])
 
+        from vllm_iluvatar.v1.worker.gpu_worker import (
+            _poll_kv_connector_output_after_dummy,
+        )
+
+        runner = SimpleNamespace(kv_connector=SimpleNamespace(kv_connector=worker_conn))
+        idle = _poll_kv_connector_output_after_dummy(runner).kv_connector_output
+        assert not idle.finished_recving and not idle.failed_recving
+        assert not idle.invalid_block_ids
+
         # Connector path without bind (dummy harvest).
         assert not worker_conn.has_connector_metadata()
         idle_xfer = worker_conn.get_transfer_results(set())

@@ -67,6 +67,8 @@ def _apply() -> None:
 
     p.rebind_module_func(attn_utils, "build_attn_metadata", build_attn_metadata)
 
+    if not ilu_envs.VLLM_ILU_V41_SWA_FAST_META:
+        return
     try:
         from vllm.models.deepseek_v41.nvidia.model_state import (
             DeepseekV41ModelState,

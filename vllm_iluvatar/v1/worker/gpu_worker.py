@@ -1247,7 +1247,7 @@ def _resolve_active_kv_connector(model_runner):
     return get_kv_transfer_group() if has_kv_transfer_group() else None
 
 
-def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
+def _bind_empty_dummy_connector_metadata(kv_connector, cleanup: ExitStack) -> None:
     """Bind empty metadata on sub-connectors that require it during dummy poll.
 
     ``IluWorker.execute_dummy_batch`` invokes ``get_transfer_results(set())``
@@ -1256,8 +1256,7 @@ def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
     ``isinstance(self._connector_metadata, OffloadingConnectorMetadata)`` even
     though ``OffloadingConnectorWorker.get_finished`` does not read it.
     Temporarily bind an empty ``OffloadingConnectorMetadata`` (including inside
-    a ``MultiConnector``) and return the bound connectors so the caller clears
-    them in ``finally``.
+    a ``MultiConnector``) and register cleanup for each successful bind.
     """
     offloading_pair = None
     try:
@@ -1269,22 +1268,6 @@ def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
         )
 
         offloading_pair = (OffloadingConnector, OffloadingConnectorMetadata)
-    except ImportError:
-        pass
-
-    ilu_mooncake_pair = None
-    try:
-        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.connector import (
-            IluMooncakeStoreConnector,
-        )
-        from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
-            MooncakeStoreConnectorMetadata as IluMooncakeStoreConnectorMetadata,
-        )
-
-        ilu_mooncake_pair = (
-            IluMooncakeStoreConnector,
-            IluMooncakeStoreConnectorMetadata,
-        )
     except ImportError:
         pass
 
@@ -1301,33 +1284,25 @@ def _bind_empty_dummy_connector_metadata(kv_connector) -> list:
     except ImportError:
         pass
 
-    bound: list = []
-
     def _visit(conn) -> None:
         if offloading_pair is not None and isinstance(conn, offloading_pair[0]):
             if not conn.has_connector_metadata():
                 conn.bind_connector_metadata(
                     offloading_pair[1](load_jobs={}, store_jobs={})
                 )
-                bound.append(conn)
-            return
-        if ilu_mooncake_pair is not None and isinstance(conn, ilu_mooncake_pair[0]):
-            if not conn.has_connector_metadata():
-                conn.bind_connector_metadata(ilu_mooncake_pair[1](set(), set()))
-                bound.append(conn)
+                cleanup.callback(conn.clear_connector_metadata)
             return
         if upstream_mooncake_pair is not None and isinstance(
             conn, upstream_mooncake_pair[0]
         ):
             if not conn.has_connector_metadata():
                 conn.bind_connector_metadata(upstream_mooncake_pair[1](set(), set()))
-                bound.append(conn)
+                cleanup.callback(conn.clear_connector_metadata)
             return
         for child in getattr(conn, "_connectors", ()) or ():
             _visit(child)
 
     _visit(kv_connector)
-    return bound
 
 
 def _poll_kv_connector_output_after_dummy(model_runner):
@@ -1337,8 +1312,8 @@ def _poll_kv_connector_output_after_dummy(model_runner):
     import torch
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
-    bound = _bind_empty_dummy_connector_metadata(kv_connector)
-    try:
+    with ExitStack() as cleanup:
+        _bind_empty_dummy_connector_metadata(kv_connector, cleanup)
         with torch.inference_mode():
             transfer_results = kv_connector.get_transfer_results(set())
             invalid_block_ids = kv_connector.get_block_ids_with_load_errors()
@@ -1351,9 +1326,6 @@ def _poll_kv_connector_output_after_dummy(model_runner):
             kv_cache_events=kv_connector.get_kv_connector_kv_cache_events(),
             kv_connector_worker_meta=kv_connector.build_connector_worker_meta(),
         )
-    finally:
-        for conn in bound:
-            conn.clear_connector_metadata()
     return ModelRunnerOutput.with_kv_conn_output_only(kv_output)
 
 

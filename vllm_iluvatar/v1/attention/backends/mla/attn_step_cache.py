@@ -17,45 +17,46 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import torch
 
-_STEP_CACHE: dict[Any, Any] | None = None
-_REPLAY_START_CPU: torch.Tensor | None = None
+_STEP_CACHE: ContextVar[dict[Any, Any] | None] = ContextVar(
+    "v41_attn_step", default=None
+)
+_REPLAY_START_CPU: ContextVar[torch.Tensor | None] = ContextVar(
+    "v41_replay_start", default=None
+)
 
 
 def get_attn_step_cache() -> dict[Any, Any] | None:
     """Return the active step-scoped cache dict, or None outside a step."""
-    return _STEP_CACHE
+    return _STEP_CACHE.get()
 
 
 def get_replay_start_cpu() -> torch.Tensor | None:
     """Return the host-side replay_start tensor for the active step, if any."""
-    return _REPLAY_START_CPU
+    return _REPLAY_START_CPU.get()
 
 
 @contextmanager
 def attn_metadata_step_scope() -> Iterator[dict[Any, Any]]:
     """Create a fresh step-scoped cache for one ``build_attn_metadata`` call."""
-    global _STEP_CACHE
-    prev = _STEP_CACHE
     cache: dict[Any, Any] = {}
-    _STEP_CACHE = cache
+    token = _STEP_CACHE.set(cache)
     try:
         yield cache
     finally:
-        _STEP_CACHE = prev
+        _STEP_CACHE.reset(token)
 
 
 @contextmanager
 def replay_start_cpu_scope(tensor: torch.Tensor | None) -> Iterator[None]:
     """Publish host-side ``replay_start`` for ``DeepseekV41ModelState.prepare_attn``."""
-    global _REPLAY_START_CPU
-    prev = _REPLAY_START_CPU
-    _REPLAY_START_CPU = tensor
+    token = _REPLAY_START_CPU.set(tensor)
     try:
         yield
     finally:
-        _REPLAY_START_CPU = prev
+        _REPLAY_START_CPU.reset(token)

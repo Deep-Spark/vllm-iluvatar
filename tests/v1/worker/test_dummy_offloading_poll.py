@@ -98,10 +98,11 @@ def _make_stub_ilu_mooncake_connector(
         kv_send_thread = None
 
         def get_transfer_results(
-            self, finished_req_ids: set[str], metadata: MooncakeStoreConnectorMetadata
+            self,
+            finished_req_ids: set[str],
+            metadata: MooncakeStoreConnectorMetadata | None,
         ):
-            assert isinstance(metadata, MooncakeStoreConnectorMetadata)
-            assert metadata.preempted_req_ids == set()
+            assert metadata is None
             return KVConnectorTransferResults(
                 finished_sending=set(finished_sending or ()),
                 finished_recving=set(),

@@ -124,8 +124,6 @@ def _apply() -> None:
             baseline_is_hash=True,
         )
 
-    buffer_utils.UvaBufferPool.copy_to_uva_chunks = copy_to_uva_chunks  # type: ignore[attr-defined]
-
     swt_overrides = make_staged_write_tensor_overrides(buffer_utils)
     p.check_signatures(
         buffer_utils.StagedWriteTensor,
@@ -133,8 +131,6 @@ def _apply() -> None:
         list(swt_overrides.keys()),
         strict=True,
     )
-    for name, fn in swt_overrides.items():
-        setattr(buffer_utils.StagedWriteTensor, name, fn)
 
     fsw_overrides = make_fused_staged_writer_overrides(buffer_utils)
     p.check_signatures(
@@ -143,10 +139,14 @@ def _apply() -> None:
         list(fsw_overrides.keys()),
         strict=True,
     )
+    nrd_overrides = make_new_request_data_overrides(sched_output)
+
+    buffer_utils.UvaBufferPool.copy_to_uva_chunks = copy_to_uva_chunks  # type: ignore[attr-defined]
+    for name, fn in swt_overrides.items():
+        setattr(buffer_utils.StagedWriteTensor, name, fn)
     for name, fn in fsw_overrides.items():
         setattr(buffer_utils.FusedStagedWriter, name, fn)
 
-    nrd_overrides = make_new_request_data_overrides(sched_output)
     sched_output.NewRequestData.prompt_len = nrd_overrides["prompt_len"]  # type: ignore[assignment]
 
 

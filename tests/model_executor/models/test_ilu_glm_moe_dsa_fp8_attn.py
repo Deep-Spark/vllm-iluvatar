@@ -610,6 +610,9 @@ def test_worker_warmup_preserves_calibration_state(
 
     monkeypatch.setattr(Worker, "compile_or_warm_up_model", warmup)
     worker = object.__new__(IluWorker)
+    worker.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, tensor_parallel_size=1
+    )
     worker.model_runner = SimpleNamespace(
         model=SimpleNamespace(modules=lambda: [target]),
         get_draft_model=lambda: SimpleNamespace(modules=lambda: [target, draft]),

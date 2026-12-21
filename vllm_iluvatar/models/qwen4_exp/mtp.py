@@ -20,7 +20,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -236,19 +236,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
         # Checkpoint rows are BF16 and the quant ignore matches ``mtp.*``.
         # Pass no quant config so a target regex cannot claim these projections.
-        self.fc_embedding = ColumnParallelLinear(
+        self.fc_embedding = ReplicatedLinear(
             self.hidden_size,
             self.hidden_size,
-            gather_output=True,
             bias=False,
             return_bias=False,
             quant_config=None,
             prefix=f"{prefix}.fc_embedding",
         )
-        self.fc_hidden = ColumnParallelLinear(
+        self.fc_hidden = ReplicatedLinear(
             self.hidden_size,
             self.hidden_size,
-            gather_output=True,
             bias=False,
             return_bias=False,
             quant_config=None,
@@ -315,6 +313,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def set_qsa_carry_persist(self, enabled: bool) -> None:
+        """Toggle QSA carry persistence across MTP draft layers."""
+        for layer in self.layers.values():
+            indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+            carry = getattr(indexer, "pool_carry", None)
+            if carry is not None:
+                carry.persist_enabled = enabled
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -357,18 +363,30 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 self.num_mtp_layers,
             )
         ]
-        hidden_states, block_output, injection = layer(
-            hidden_states=hidden_states,
-            prev_block_output=prev_block_output,
-            prev_injection=prev_injection,
-            positions=positions,
-            input_ids=None,
-            query_start_loc=None,
-            ngram_context=None,
-            ple_conv_state=None,
-            ple_state_indices=None,
-            state_indices=None,
-        )
+        # Multi-step draft decode (spec_step_idx > 0) runs on unverified tokens;
+        # keep the committed prefill QSA carry page untouched for KV push.
+        indexer = getattr(layer.self_attn, "indexer", None)
+        carry = getattr(indexer, "pool_carry", None)
+        suppress_persist = spec_step_idx > 0 and carry is not None
+        prev_persist = carry.persist_enabled if suppress_persist else True
+        if suppress_persist:
+            carry.persist_enabled = False
+        try:
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=prev_block_output,
+                prev_injection=prev_injection,
+                positions=positions,
+                input_ids=None,
+                query_start_loc=None,
+                ngram_context=None,
+                ple_conv_state=None,
+                ple_state_indices=None,
+                state_indices=None,
+            )
+        finally:
+            if suppress_persist:
+                carry.persist_enabled = prev_persist
         if not get_pp_group().is_last_rank:
             hidden_states = layer.mlp_hyper_connection.combine(
                 hidden_states, block_output, injection
@@ -384,6 +402,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
 
 class Qwen4ExpMTP(LocalArgmaxMixin, nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
+    # Validated for greedy vocab-parallel local argmax and TP>1 in-graph
+    # all_reduce via IluLogitsProcessor on ivcore11.
+    supports_draft_local_argmax: bool = True
+    supports_in_graph_local_argmax: bool = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -439,6 +461,9 @@ class Qwen4ExpMTP(LocalArgmaxMixin, nn.Module, SupportsPP, Qwen4ExpMixtureOfExpe
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_qsa_carry_persist(self, enabled: bool) -> None:
+        self.model.set_qsa_carry_persist(enabled)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -464,6 +489,14 @@ class Qwen4ExpMTP(LocalArgmaxMixin, nn.Module, SupportsPP, Qwen4ExpMixtureOfExpe
     ) -> torch.Tensor | None:
         del spec_step_idx
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor:
+        del spec_step_idx
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         num_hidden_layers = int(self.config.num_hidden_layers)

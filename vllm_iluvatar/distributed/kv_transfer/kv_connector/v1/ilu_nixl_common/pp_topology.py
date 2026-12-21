@@ -28,7 +28,11 @@ def is_mtp_layer_name(
     when a looped target model's effective virtual layer index collides with
     the MTP physical layer index (such as layer 78 in GLM-5.4).
     """
-    if is_eagle_group or any(marker in layer_name for marker in _MTP_NAME_MARKERS):
+    if (
+        is_eagle_group
+        or layer_name.startswith("mtp.")
+        or any(marker in layer_name for marker in _MTP_NAME_MARKERS)
+    ):
         return True
     if target_total_layers is not None:
         with suppress(AssertionError, ValueError):

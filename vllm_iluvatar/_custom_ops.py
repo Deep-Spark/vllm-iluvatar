@@ -413,6 +413,11 @@ def topk_softmax(
     e_score_correction_bias: torch.Tensor | None = None,
     is_padding: torch.Tensor | None = None,
 ) -> None:
+    orig_topk_ids = topk_ids
+    if orig_topk_ids.dtype != torch.int32 or not orig_topk_ids.is_contiguous():
+        topk_ids = torch.empty(
+            orig_topk_ids.shape, dtype=torch.int32, device=orig_topk_ids.device
+        )
     ixf_ops.moe_fused_topk_bias(
         gating_output=gating_output,
         topk=topk_weights.shape[-1],
@@ -424,6 +429,8 @@ def topk_softmax(
         topk_ids=topk_ids,
     )
     _mask_topk_padding(topk_weights, topk_ids, is_padding)
+    if topk_ids is not orig_topk_ids:
+        orig_topk_ids.copy_(topk_ids)
 
 
 def topk_sigmoid(
@@ -436,6 +443,11 @@ def topk_sigmoid(
     routed_scaling_factor: float = 1.0,
     is_padding: torch.Tensor | None = None,
 ) -> None:
+    orig_topk_ids = topk_ids
+    if orig_topk_ids.dtype != torch.int32 or not orig_topk_ids.is_contiguous():
+        topk_ids = torch.empty(
+            orig_topk_ids.shape, dtype=torch.int32, device=orig_topk_ids.device
+        )
     ixf_ops.moe_fused_topk_bias(
         gating_output=gating_output,
         topk=topk_weights.shape[-1],
@@ -447,6 +459,8 @@ def topk_sigmoid(
         topk_ids=topk_ids,
     )
     _mask_topk_padding(topk_weights, topk_ids, is_padding)
+    if topk_ids is not orig_topk_ids:
+        orig_topk_ids.copy_(topk_ids)
 
 
 def _take_v41_image_token_flag(ctx) -> bool:

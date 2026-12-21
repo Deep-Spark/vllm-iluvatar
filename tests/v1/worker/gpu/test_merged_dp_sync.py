@@ -709,3 +709,163 @@ def test_validate_dp_sync_config_dspark_ignores_glm_fp8_mtp_flag(monkeypatch):
     monkeypatch.setattr(merged.dist, "all_gather_object", _two_rank_gather(r1_bad))
     with pytest.raises(ValueError, match="Incompatible DP collective"):
         merged.validate_dp_sync_config(cfg0, runner0)
+
+
+def test_drafter_reusing_non_decode_target_dp_sync_keeps_decode_only_false(
+    monkeypatch,
+):
+    from dataclasses import replace
+
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+
+    # Simulate _dummy_run(num_tokens=1952, num_reqs=32): uniform_token_count=61
+    # across all DP ranks, while the target explicitly voted uniform_decode=False.
+    target_sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([1952, 1952]),
+        uniform_token_count=61,
+        eager=True,
+        num_reqs=32,
+    )
+    object.__setattr__(target_sync, "_ilu_all_ranks_decode_only", False)
+
+    # Draft _prefill reuses target_sync directly and omits uniform_decode:
+    # must preserve False rather than routing 1952 tokens into NVSM LL decode.
+    _, prefill_sync = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        32,
+        1952,
+        61,
+        dp_size=2,
+        dp_rank=0,
+        need_eager=True,
+        dp_sync=target_sync,
+    )
+    assert prefill_sync is target_sync
+    assert published == [False]
+
+    # Draft _multi_step_decode builds a 1-token-per-req DPSyncState via replace():
+    # must be treated as uniform decode.
+    decode_sync = replace(
+        target_sync,
+        num_tokens_across_dp=torch.tensor([32, 32]),
+        uniform_token_count=1,
+        eager=False,
+    )
+    manager = SimpleNamespace(
+        dispatch=lambda *args, **kwargs: Desc(
+            cg_mode=Mode.FULL, num_tokens=32, num_reqs=32
+        )
+    )
+    _, returned_decode = dp_utils.dispatch_cg_and_sync_dp(
+        manager,
+        32,
+        32,
+        1,
+        dp_size=2,
+        dp_rank=0,
+        dp_sync=decode_sync,
+    )
+    assert returned_decode is decode_sync
+    assert published == [False, True]
+
+
+def test_target_decode_vote_still_vetoed_when_dp_ranks_disagree_on_query_len(
+    monkeypatch,
+):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+
+    # Both ranks voted uniform_decode=True, so merged_dp_sync initially stamped
+    # True, but Rank 0 has 4 spec tokens/req while Rank 1 has 1 token/req so
+    # synced.uniform_token_count fell back to None -> decode_only MUST be False.
+    disagreed_sync = upstream.DPSyncState(
+        num_tokens_across_dp=torch.tensor([8, 2]),
+        uniform_token_count=None,
+        eager=True,
+        num_reqs=2,
+    )
+    object.__setattr__(disagreed_sync, "_ilu_all_ranks_decode_only", True)
+    monkeypatch.setattr(
+        upstream,
+        "sync_cudagraph_and_dp_padding",
+        lambda *args, **kwargs: (
+            Desc(cg_mode=Mode.NONE, num_tokens=8, num_reqs=2),
+            disagreed_sync,
+        ),
+    )
+
+    _, synced = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        2,
+        8,
+        4,
+        dp_size=2,
+        dp_rank=0,
+        need_eager=True,
+        uniform_decode=True,
+        dp_sync=None,
+    )
+    assert synced is disagreed_sync
+    assert published == [False]
+    assert getattr(synced, "_ilu_all_ranks_decode_only", None) is False
+
+
+@pytest.mark.parametrize("target_decode_vote", [False, True])
+def test_ubatch_return_path_stamps_decode_only_and_guards_drafter_reuse(
+    monkeypatch, target_decode_vote
+):
+    original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
+    monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
+    monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: None))
+    monkeypatch.setattr(
+        merged, "get_dp_group", lambda: SimpleNamespace(cpu_group="test")
+    )
+    monkeypatch.setattr(merged, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(merged, "check_ubatch_thresholds", lambda *_a, **_k: True)
+    monkeypatch.setattr(merged, "get_num_ubatches", lambda _cfg: 2)
+
+    uniform_tok = 1 if target_decode_vote else 64
+    total_tok = 32 * uniform_tok
+
+    def reduce(tensor, group):
+        tensor[:, 1] = tensor[:, 0]
+
+    monkeypatch.setattr(merged.dist, "all_reduce", reduce)
+    ubatch_desc, ubatch_sync = merged.sync_cudagraph_and_dp_padding(
+        cudagraph_manager=None,
+        desired_batch_desc=Desc(cg_mode=Mode.NONE, num_tokens=total_tok, num_reqs=32),
+        num_tokens=total_tok,
+        num_reqs=32,
+        uniform_token_count=uniform_tok,
+        dp_size=2,
+        dp_rank=0,
+        max_query_len=uniform_tok,
+        parallel_config=SimpleNamespace(),
+        allow_ubatching=True,
+        uniform_decode=target_decode_vote,
+    )
+    assert ubatch_desc.num_ubatches == 2
+    assert ubatch_sync is not None
+    assert (
+        getattr(ubatch_sync, "_ilu_all_ranks_decode_only", None) is target_decode_vote
+    )
+
+    published = []
+    monkeypatch.setattr(dp_utils, "set_last_all_ranks_decode_only", published.append)
+    _, reused = dp_utils.dispatch_cg_and_sync_dp(
+        None,
+        32,
+        total_tok,
+        uniform_tok,
+        dp_size=2,
+        dp_rank=0,
+        need_eager=True,
+        dp_sync=ubatch_sync,
+    )
+    assert reused is ubatch_sync
+    assert published == [target_decode_vote]

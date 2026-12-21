@@ -216,11 +216,17 @@ def _ssm_base_column(
     num_fa_regions: int,
     regions_per_layer: int,
     num_fa_components: int = 1,
+    active_regions_per_layer: int | None = None,
 ) -> np.ndarray:
     if len(region_ids) == 0:
         return np.empty((0, 1), dtype=np.int64)
     num_logical_blocks = num_physical_blocks // physical_blocks_per_logical
-    sub = np.arange(regions_per_layer, dtype=np.int64)[None, :]
+    active = (
+        regions_per_layer
+        if active_regions_per_layer is None
+        else active_regions_per_layer
+    )
+    sub = np.arange(active, dtype=np.int64)[None, :]
     bases = (
         num_fa_regions * num_fa_components * num_physical_blocks
         + (np.asarray(region_ids, dtype=np.int64)[:, None] * regions_per_layer + sub)
@@ -269,11 +275,17 @@ def compile_xfer_plan(
     pairings: list[RegionPairing] | None = None,
     local_region_ids_by_group: list[np.ndarray] | None = None,
     remote_region_ids_by_group: list[np.ndarray] | None = None,
+    num_mamba_aux_states: int = 0,
+    skip_mamba_aux: bool = False,
 ) -> CompiledXferPlan:
     """Compile static descriptor base matrices for one ``(engine_id, remote_key)``."""
-    regions_per_ssm_layer = (
+    base_ssm_subs = (
         len(conv_decomp.local_conv_offsets) + 1 if conv_decomp is not None else 0
     )
+    local_regions_per_ssm = (
+        base_ssm_subs + int(num_mamba_aux_states) if conv_decomp is not None else 0
+    )
+    active_regions_per_ssm = base_ssm_subs if skip_mamba_aux else local_regions_per_ssm
     buckets: list[CompiledGroupBucket] = []
 
     if routes is not None:
@@ -294,14 +306,15 @@ def compile_xfer_plan(
                     local_num_blocks,
                     local_physical_per_logical,
                     num_local_fa_regions,
-                    regions_per_ssm_layer,
+                    local_regions_per_ssm,
+                    active_regions_per_layer=active_regions_per_ssm,
                 )
                 r_bases = _ssm_base_column(
                     route.remote_desc_region_ids,
                     remote_num_blocks,
                     remote_physical_per_logical,
                     eff_remote_fa,
-                    regions_per_ssm_layer,
+                    active_regions_per_ssm,
                 )
             else:
                 l_bases = _fa_base_column(
@@ -365,14 +378,15 @@ def compile_xfer_plan(
                     local_num_blocks,
                     local_physical_per_logical,
                     num_local_fa_regions,
-                    regions_per_ssm_layer,
+                    local_regions_per_ssm,
+                    active_regions_per_layer=active_regions_per_ssm,
                 )
                 r_bases = _ssm_base_column(
                     remote_reg_arr,
                     remote_num_blocks,
                     remote_physical_per_logical,
                     eff_remote_fa,
-                    regions_per_ssm_layer,
+                    active_regions_per_ssm,
                 )
             else:
                 l_bases = _fa_base_column(
@@ -426,14 +440,15 @@ def compile_xfer_plan(
                 local_num_blocks,
                 local_physical_per_logical,
                 num_local_fa_regions,
-                regions_per_ssm_layer,
+                local_regions_per_ssm,
+                active_regions_per_layer=active_regions_per_ssm,
             )
             r_bases = _ssm_base_column(
                 r_regs,
                 remote_num_blocks,
                 remote_physical_per_logical,
                 eff_remote_fa,
-                regions_per_ssm_layer,
+                active_regions_per_ssm,
             )
         else:
             l_bases = _fa_base_column(

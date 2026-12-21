@@ -12,6 +12,17 @@ from vllm_iluvatar.model_executor.layers.quantization.conversions.native_to_int8
 )
 
 
+def resolve_num_speculative_tokens(vllm_config: VllmConfig) -> int:
+    """Return the active speculative token count (0 when disabled)."""
+
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is not None:
+        spec_val = getattr(spec_cfg, "num_speculative_tokens", None)
+        if spec_val is not None:
+            return max(int(spec_val), 0)
+    return max(int(getattr(vllm_config, "num_speculative_tokens", 0) or 0), 0)
+
+
 def ple_conv_window_state_shape(
     vllm_config: VllmConfig,
 ) -> tuple[int, int] | None:
@@ -28,7 +39,26 @@ def ple_conv_window_state_shape(
     state_len = (int(text_config.ple_conv_kernel_size) - 1) * int(
         text_config.ngram_size
     )
-    return channels, state_len + getattr(vllm_config, "num_speculative_tokens", 0)
+    return channels, state_len + resolve_num_speculative_tokens(vllm_config)
+
+
+def qsa_carry_window_state_shape(
+    vllm_config: VllmConfig,
+) -> tuple[int, int] | None:
+    """Return the GDN-page-backed QSA tail-carry shape when a KV connector is active."""
+
+    if getattr(vllm_config, "kv_transfer_config", None) is None:
+        return None
+    text_config = vllm_config.model_config.hf_text_config
+    if getattr(text_config, "indexer_n_heads", None) is None:
+        return None
+    compress_ratio = int(getattr(text_config, "indexer_compress_ratio", 0) or 0)
+    head_dim = int(getattr(text_config, "indexer_head_dim", 0) or 0)
+    if compress_ratio <= 1 or head_dim <= 0:
+        return None
+    num_spec = resolve_num_speculative_tokens(vllm_config)
+    rows = 2 + (compress_ratio + num_spec if num_spec > 0 else 0)
+    return rows, head_dim
 
 
 @dataclass(frozen=True)

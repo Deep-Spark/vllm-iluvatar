@@ -23,13 +23,21 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     _is_ssm_spec,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    KpoolTailSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
+from vllm_iluvatar.models.glm5next.state_layout import (
+    encode_state_metadata,
+    is_glm5next_config,
+)
 
 from ..ilu_nixl_common.dsv41 import (
     resolve_quantized_kv_format,
@@ -38,6 +46,7 @@ from ..ilu_nixl_common.dsv41 import (
 )
 from ..ilu_nixl_common.fp8_hetero.wire_layout import subpage_ratio_for
 from ..ilu_nixl_common.memory_registration import validate_registered_allocation_alias
+from ..ilu_nixl_common.pp_topology import is_mtp_layer_name
 from ..ilu_nixl_common.semantic_pairing import regions_by_id
 from ..ilu_nixl_common.virtual_packed_reg import (
     append_paired_scale_regions,
@@ -272,6 +281,7 @@ class RegistrationMixin:
             ),
             supports_remote_block_starts=True,
             group_is_ssm=group_is_ssm,
+            mamba_aux_sizes=self._resolve_mamba_aux_sizes(),
         )
         assert self.compat_hash is not None
         spec = self.vllm_config.speculative_config
@@ -697,9 +707,361 @@ class RegistrationMixin:
         ) = self.register_local_xfer_handler(self.block_size)
         return True
 
+    def _resolve_mamba_aux_sizes(self) -> tuple[int, ...]:
+        return resolve_mamba_aux_sizes(self)
+
+    @staticmethod
+    def _padded_hma_layer_sort_key(layer_name: str) -> tuple[bool, int, str]:
+        is_extra = is_mtp_layer_name(layer_name)
+        try:
+            layer_idx = extract_layer_index(layer_name)
+        except (AssertionError, ValueError):
+            layer_idx = 0
+        return (is_extra, layer_idx, layer_name)
+
+    def _normalize_padded_hma_kv_caches(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+    ) -> tuple[dict[str, torch.Tensor], dict[int, int]]:
+        """Normalize or defer padded HMA side-caches without clobbering shared pools.
+
+        When a compressed side-cache (such as Qwen4Exp ``QSACompressedKeyCache``)
+        declares ``page_size_padded`` to unify ``block_size`` across HMA groups,
+        each block occupies ``payload_bytes < block_stride``:
+        - If the view owns a distinct ``base_addr``, wrap it to its allocated
+          ``(num_blocks, block_stride)`` byte span for upstream partitioning and
+          shrink ``block_len_per_layer`` back to ``payload_bytes``.
+        - If the view shares ``base_addr`` with a full-page or Mamba sibling in
+          the same HMA ``KVCacheTensor`` pool, defer it out of upstream base-addr
+          deduplication and append a dedicated virtual FA region with
+          ``block_len = payload_bytes`` and ``block_stride = block_stride`` so
+          full-page attention blocks keep their full ``block_stride`` transfer
+          length while the side-cache transfers only ``payload_bytes``.
+        """
+        self._deferred_padded_hma_regions = []
+        self._explicit_layer_region_id = {}
+        if (
+            getattr(self, "use_host_buffer", False)
+            or getattr(self, "_is_csa_linear", False)
+            or is_glm5next_config(getattr(self, "vllm_config", None))
+            or not kv_caches
+        ):
+            return kv_caches, {}
+        layer_specs = getattr(self, "_layer_specs", {}) or {}
+        kv_cfg = getattr(self, "kv_cache_config", None)
+        group_by_layer = getattr(kv_cfg, "transfer_group_index_by_layer", {}) or {}
+        transfer_groups = getattr(kv_cfg, "transfer_groups", ()) or ()
+        default_logical_blocks = int(
+            getattr(kv_cfg, "num_blocks", getattr(self, "_logical_num_blocks", 0)) or 0
+        )
+        phys_ratio = int(getattr(self, "_physical_blocks_per_logical_kv_block", 1) or 1)
+        if default_logical_blocks <= 0 or phys_ratio <= 0:
+            return kv_caches, {}
+
+        default_mem_type = getattr(self, "nixl_memory_type", "VRAM")
+        non_padded_addrs: set[int] = set()
+        covered_storages: dict[tuple[int, str, bool], int] = {}
+        padded_candidates: list[
+            tuple[
+                str,
+                torch.Tensor,
+                Any,
+                int | None,
+                bool,
+                int,
+                int,
+                int,
+                Any,
+                int,
+                int,
+                str,
+                bool,
+            ]
+        ] = []
+        normalized: dict[str, torch.Tensor] = {}
+        padded_block_len_by_addr: dict[int, int] = {}
+        changed = False
+
+        for layer_name, cache in kv_caches.items():
+            spec = layer_specs.get(layer_name)
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.kv_cache_specs.get(layer_name)
+            group_idx = group_by_layer.get(layer_name)
+            is_host_resident = bool(
+                group_idx is not None
+                and group_idx < len(transfer_groups)
+                and getattr(transfer_groups[group_idx], "host_resident", False)
+            )
+            mem_type = "DRAM" if cache.device.type == "cpu" else default_mem_type
+            storage = cache.untyped_storage()
+            storage_nbytes = int(storage.nbytes())
+            skey = (int(storage.data_ptr()), mem_type, is_host_resident)
+            is_candidate_spec = (
+                spec is not None
+                and not isinstance(spec, (MambaSpec, KpoolTailSpec, CircularBufferSpec))
+                and (
+                    getattr(spec, "page_size_padded", None) is not None
+                    or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                )
+            )
+            if not is_candidate_spec or cache.ndim < 2:
+                normalized[layer_name] = cache
+                if spec is not None:
+                    non_padded_addrs.add(int(cache.data_ptr()))
+                    covered_storages[skey] = max(
+                        covered_storages.get(skey, 0), storage_nbytes
+                    )
+                continue
+
+            logical_blocks = (
+                int(getattr(kv_cfg, "hisparse_host_num_blocks", 0) or 0)
+                if is_host_resident
+                else default_logical_blocks
+            )
+            expected_blocks = logical_blocks * phys_ratio
+            if expected_blocks <= 0 or int(cache.shape[0]) != expected_blocks:
+                normalized[layer_name] = cache
+                non_padded_addrs.add(int(cache.data_ptr()))
+                covered_storages[skey] = max(
+                    covered_storages.get(skey, 0), storage_nbytes
+                )
+                continue
+
+            elem_size = cache.element_size()
+            block_stride = int(cache.stride(0)) * elem_size
+            payload_bytes = int(cache[0].numel()) * elem_size
+            byte_offset = int(cache.storage_offset()) * elem_size
+            span_end = byte_offset + expected_blocks * block_stride
+            is_padded_view = (
+                getattr(spec, "page_size_padded", None) is not None
+                and 0 < payload_bytes < block_stride
+            )
+            # An unpadded full-page MLA side-cache (e.g. Qwen4Exp QSA with
+            # enable_prefix_caching=False) can share base_addr with a non-MLA
+            # FullAttention/Mamba primary in the same HMA KVCacheTensor pool.
+            # Deferring it avoids corrupting the primary's _region_is_mla flag.
+            is_unpadded_mla_view = (
+                getattr(spec, "page_size_padded", None) is None
+                and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                and 0 < payload_bytes == block_stride
+            )
+            if (
+                cache[0].is_contiguous()
+                and (is_padded_view or is_unpadded_mla_view)
+                and storage_nbytes >= span_end
+            ):
+                padded_candidates.append(
+                    (
+                        layer_name,
+                        cache,
+                        spec,
+                        group_idx,
+                        is_host_resident,
+                        expected_blocks,
+                        payload_bytes,
+                        block_stride,
+                        storage,
+                        storage_nbytes,
+                        byte_offset,
+                        mem_type,
+                        is_padded_view,
+                    )
+                )
+            else:
+                normalized[layer_name] = cache
+                non_padded_addrs.add(int(cache.data_ptr()))
+                covered_storages[skey] = max(
+                    covered_storages.get(skey, 0), storage_nbytes
+                )
+
+        padded_candidates.sort(
+            key=lambda item: self._padded_hma_layer_sort_key(item[0])
+        )
+        padded_primary_sig_by_addr: dict[int, tuple[int, int, int, bool, str]] = {}
+        deferred_by_sig: dict[
+            tuple[int, int, int, int, bool, str],
+            tuple[list[str], list[int]],
+        ] = {}
+
+        for (
+            layer_name,
+            cache,
+            spec,
+            group_idx,
+            is_host_resident,
+            expected_blocks,
+            payload_bytes,
+            block_stride,
+            storage,
+            storage_nbytes,
+            byte_offset,
+            mem_type,
+            is_padded_view,
+        ) in padded_candidates:
+            base_addr = int(cache.data_ptr())
+            is_mla = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+            sig = (payload_bytes, block_stride, expected_blocks, is_mla, mem_type)
+            skey = (int(storage.data_ptr()), mem_type, is_host_resident)
+            storage_covered = covered_storages.get(skey, 0) >= storage_nbytes
+            has_conflicting_primary = base_addr in non_padded_addrs or (
+                base_addr in padded_primary_sig_by_addr
+                and padded_primary_sig_by_addr[base_addr] != sig
+            )
+            if has_conflicting_primary:
+                if not storage_covered:
+                    raise RuntimeError(
+                        f"Padded HMA side-cache {layer_name!r} shares base_addr "
+                        f"{base_addr:#x} with a conflicting primary view whose "
+                        "storage is not covered for deferred registration."
+                    )
+                full_sig = (
+                    base_addr,
+                    payload_bytes,
+                    block_stride,
+                    expected_blocks,
+                    is_mla,
+                    mem_type,
+                )
+                members, gids = deferred_by_sig.setdefault(full_sig, ([], []))
+                members.append(layer_name)
+                if group_idx is not None and int(group_idx) not in gids:
+                    gids.append(int(group_idx))
+                changed = True
+                continue
+
+            if not is_padded_view:
+                normalized[layer_name] = cache
+                padded_primary_sig_by_addr[base_addr] = sig
+                covered_storages[skey] = max(
+                    covered_storages.get(skey, 0), storage_nbytes
+                )
+                continue
+
+            full_view = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+                storage,
+                byte_offset,
+                (expected_blocks, block_stride),
+                (block_stride, 1),
+            )
+            normalized[layer_name] = full_view
+            padded_primary_sig_by_addr[base_addr] = sig
+            padded_block_len_by_addr[base_addr] = payload_bytes
+            covered_storages[skey] = max(covered_storages.get(skey, 0), storage_nbytes)
+            changed = True
+
+        self._deferred_padded_hma_regions = [
+            (*full_sig, members, gids)
+            for full_sig, (members, gids) in deferred_by_sig.items()
+        ]
+        return (normalized if changed else kv_caches), padded_block_len_by_addr
+
+    def _apply_padded_hma_block_lens(self, base_addresses: list[int]) -> None:
+        padded_by_addr = getattr(self, "_padded_block_len_by_addr", None)
+        if not padded_by_addr:
+            return
+        for region_idx, base_addr in enumerate(base_addresses):
+            payload_len = padded_by_addr.get(int(base_addr))
+            if payload_len is not None and region_idx < len(self.block_len_per_layer):
+                self.block_len_per_layer[region_idx] = payload_len
+
+    def _append_deferred_padded_hma_regions(self) -> None:
+        deferred = getattr(self, "_deferred_padded_hma_regions", None) or []
+        self._padded_block_len_by_addr = {}
+        if not deferred:
+            return
+        base_addrs = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        if getattr(self, "_has_mamba", False) and not getattr(
+            self, "_ssm_region_indices", None
+        ):
+            self._ssm_region_indices = list(range(len(base_addrs)))
+        explicit_map: dict[str, int] = {}
+        region_members = getattr(self, "region_members", None)
+        track_members = isinstance(region_members, list) and len(region_members) == len(
+            base_addrs
+        )
+        appended_region_indices: list[int] = []
+        appended_region_names: list[str] = []
+        appended_region_group_ids: list[int] = []
+
+        for (
+            base_addr,
+            payload_bytes,
+            block_stride,
+            expected_blocks,
+            is_mla,
+            mem_type,
+            member_layers,
+            group_ids,
+        ) in deferred:
+            region_idx = len(base_addrs)
+            reg_blocks = int(expected_blocks)
+            group_id = int(group_ids[0]) if len(group_ids) == 1 else -1
+            base_addrs.append(int(base_addr))
+            self.block_len_per_layer.append(int(payload_bytes))
+            self.block_stride_per_layer.append(int(block_stride))
+            self.region_num_blocks.append(reg_blocks)
+            self.region_group_ids.append(group_id)
+            self.region_names.append(member_layers[0])
+            self.region_mem_types.append(mem_type)
+            self._region_is_mla.append(bool(is_mla))
+            if track_members:
+                region_members.append(list(member_layers))
+            for layer_name in member_layers:
+                explicit_map[layer_name] = region_idx
+                appended_region_indices.append(region_idx)
+                appended_region_names.append(layer_name)
+                appended_region_group_ids.append(group_id)
+
+        self._explicit_layer_region_id = explicit_map
+        self.num_regions = len(base_addrs)
+        raw_xfer_indices = getattr(self, "_transfer_layer_region_indices", None)
+        if raw_xfer_indices:
+            prev_len = len(raw_xfer_indices)
+            raw_xfer_names = getattr(self, "_transfer_layer_names", None)
+            if raw_xfer_names is not None and len(raw_xfer_names) == prev_len:
+                self._transfer_layer_names = (
+                    *tuple(raw_xfer_names),
+                    *appended_region_names,
+                )
+            raw_xfer_gids = getattr(self, "_transfer_layer_group_ids", None)
+            if raw_xfer_gids is not None and len(raw_xfer_gids) == prev_len:
+                self._transfer_layer_group_ids = (
+                    *tuple(raw_xfer_gids),
+                    *appended_region_group_ids,
+                )
+            self._transfer_layer_region_indices = (
+                *tuple(int(i) for i in raw_xfer_indices),
+                *appended_region_indices,
+            )
+        xfer_indices = getattr(self, "_transfer_layer_region_indices", ())
+        xfer_region_num_blocks = (
+            [self.region_num_blocks[i] for i in xfer_indices]
+            if xfer_indices
+            else list(self.region_num_blocks)
+        )
+        self.num_descs = sum(xfer_region_num_blocks)
+        self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
+        self._mixed_mem_types = len(set(self.region_mem_types)) > 1
+        if hasattr(self, "dst_region_num_blocks"):
+            self.dst_region_num_blocks[self.engine_id] = list(xfer_region_num_blocks)
+            self.dst_region_group_ids[self.engine_id] = list(self.region_group_ids)
+            self.dst_uses_region_group_mapping[self.engine_id] = (
+                self._uses_region_group_mapping
+            )
+            self.dst_region_mem_types[self.engine_id] = list(self.region_mem_types)
+
+        old_handle = self.src_xfer_handles_by_block_size.pop(self.block_size, None)
+        if old_handle is not None:
+            self.nixl_wrapper.release_dlist_handle(old_handle)
+        (
+            self.src_xfer_handles_by_block_size[self.block_size],
+            self.src_blocks_data,
+        ) = self.register_local_xfer_handler(self.block_size)
+
     def _build_fa_local(
         self, base_addresses: list[int], block_size_ratio: int
     ) -> np.ndarray:
+        self._apply_padded_hma_block_lens(base_addresses)
         if getattr(self, "_virtual_packed_regions", False):
             if block_size_ratio != 1:
                 raise ValueError(
@@ -772,31 +1134,72 @@ class RegistrationMixin:
         nixl_agent_meta: IluNixlPushAgentMetadata,
         block_size_ratio: int,
     ) -> np.ndarray:
-        if not self.packed_block_stride:
-            return super()._build_fa_remote(plan, nixl_agent_meta, block_size_ratio)
-        fa_group_idx = next(
-            i
-            for i, spec_type in enumerate(self._group_spec_types)
-            if _is_attention_spec(spec_type)
+        assert self.transfer_topo is not None
+        assert nixl_agent_meta.kv_caches_base_addr, (
+            "Remote KV cache base addresses must not be empty."
         )
+        first_attn_idx = next(
+            i for i, t in enumerate(self._group_spec_types) if _is_attention_spec(t)
+        )
+        fa_group_idx = _sharded_attention_group_idx(self._group_spec_types)
         split_reads = len(plan.source_ranks_per_group[fa_group_idx])
-        block_arange = np.arange(nixl_agent_meta.num_blocks, dtype=np.uint64)
+        if (
+            not self.packed_block_stride
+            and fa_group_idx == first_attn_idx
+            and split_reads > 0
+        ):
+            return super()._build_fa_remote(plan, nixl_agent_meta, block_size_ratio)
+        if self.packed_block_stride:
+            block_arange = np.arange(nixl_agent_meta.num_blocks, dtype=np.uint64)
+            parts = []
+            for region_id, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
+                replicated = self._is_region_replicated(region_id)
+                block_len = self.block_len_per_layer[region_id]
+                remote_block_len = block_len // block_size_ratio
+                if block_size_ratio > 1:
+                    block_len = remote_block_len
+                if replicated or split_reads == 0:
+                    num_reads = 1
+                    rank_offset = 0
+                else:
+                    num_reads = split_reads
+                    rank_offset = plan.rank_offset_factor * remote_block_len
+                transfer_len = block_len // num_reads
+                addrs = (
+                    base_addr
+                    + rank_offset
+                    + block_arange * nixl_agent_meta.packed_block_stride
+                )
+                parts.append(
+                    self._stack_descs(addrs, transfer_len, nixl_agent_meta.device_id)
+                )
+            return np.concatenate(parts)
+
+        region_num_blocks = nixl_agent_meta.region_num_blocks or [
+            nixl_agent_meta.num_blocks
+        ] * len(nixl_agent_meta.kv_caches_base_addr)
+        block_strides = nixl_agent_meta.block_strides or nixl_agent_meta.block_lens
+        xfer_indices = getattr(self, "_transfer_layer_region_indices", ())
+        use_layer_name_routing = len(xfer_indices) == len(
+            nixl_agent_meta.kv_caches_base_addr
+        )
         parts = []
-        for region_id, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
-            replicated = self._is_region_replicated(region_id)
-            block_len = self.block_len_per_layer[region_id]
-            remote_block_len = block_len // block_size_ratio
+        for i, base_addr in enumerate(nixl_agent_meta.kv_caches_base_addr):
+            local_region = xfer_indices[i] if use_layer_name_routing else i
+            replicated = self._is_region_replicated(local_region)
+            local_block_len = self.block_len_per_layer[local_region]
+            remote_kv_block_len = local_block_len // block_size_ratio
             if block_size_ratio > 1:
-                block_len = remote_block_len
-            transfer_len = block_len // (1 if replicated else split_reads)
-            rank_offset = (
-                0 if replicated else plan.rank_offset_factor * remote_block_len
-            )
-            addrs = (
-                base_addr
-                + rank_offset
-                + block_arange * nixl_agent_meta.packed_block_stride
-            )
+                local_block_len = remote_kv_block_len
+            if replicated or split_reads == 0:
+                num_reads = 1
+                rank_offset = 0
+            else:
+                num_reads = split_reads
+                rank_offset = plan.rank_offset_factor * remote_kv_block_len
+            transfer_len = local_block_len // num_reads
+            block_arange = np.arange(region_num_blocks[i], dtype=np.uint64)
+            addrs = base_addr + rank_offset + block_arange * block_strides[i]
             parts.append(
                 self._stack_descs(addrs, transfer_len, nixl_agent_meta.device_id)
             )
@@ -1231,14 +1634,23 @@ class RegistrationMixin:
             self._start_push_writer()
             return
 
+        reg_kv_caches, self._padded_block_len_by_addr = (
+            self._normalize_padded_hma_kv_caches(active_kv_caches)
+        )
+
         # The upstream push wrapper starts its writer before returning.
         # Keep the agent on this thread until our handshake is complete.
         original_pp_size = self.pp_size
         self.pp_size = 1
         try:
-            NixlBaseConnectorWorker.register_kv_caches(self, active_kv_caches)
+            NixlBaseConnectorWorker.register_kv_caches(self, reg_kv_caches)
         finally:
             self.pp_size = original_pp_size
+        if self._padded_block_len_by_addr:
+            self._apply_padded_hma_block_lens(
+                self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+            )
+        self._append_deferred_padded_hma_regions()
         if self._mixed_mem_types:
             raise NotImplementedError(
                 "NixlPushConnector does not support mixed-memory KV caches"
@@ -1258,9 +1670,74 @@ class RegistrationMixin:
         self.transfer_regions = self._build_hma_transfer_regions(
             self.layer_region_ids, self.region_ids_by_group
         )
-        self._local_desc_cumsum = exclusive_cumsum(
-            [region.num_blocks or self.num_blocks for region in self.transfer_regions]
-        )
+        xfer_indices = getattr(self, "_transfer_layer_region_indices", ())
+        if xfer_indices and len(self.transfer_regions) == self.num_regions:
+            layer_offsets = exclusive_cumsum(
+                [self.region_num_blocks[i] for i in xfer_indices]
+            )
+            region_offsets = np.zeros(len(self.transfer_regions), dtype=np.int64)
+            seen_rids: set[int] = set()
+            for pos, rid in enumerate(xfer_indices):
+                if rid not in seen_rids and rid < len(region_offsets):
+                    region_offsets[rid] = layer_offsets[pos]
+                    seen_rids.add(rid)
+            self._local_desc_cumsum = region_offsets
+        else:
+            self._local_desc_cumsum = exclusive_cumsum(
+                [
+                    region.num_blocks or self.num_blocks
+                    for region in self.transfer_regions
+                ]
+            )
         self.compat_hash = self._compute_push_compat_hash()
         self._set_push_handshake_metadata()
         self._start_push_writer()
+
+
+def _sharded_attention_group_idx(
+    group_spec_types: tuple[type[Any], ...] | list[type[Any]],
+) -> int:
+    for idx, spec_type in enumerate(group_spec_types):
+        if _is_attention_spec(spec_type) and not issubclass(
+            spec_type, (MLAAttentionSpec, SlidingWindowMLASpec)
+        ):
+            return idx
+    return next(
+        idx
+        for idx, spec_type in enumerate(group_spec_types)
+        if _is_attention_spec(spec_type)
+    )
+
+
+def resolve_mamba_aux_sizes(worker: Any) -> tuple[int, ...]:
+    cached = getattr(worker, "_mamba_aux_sizes", None)
+    if cached is not None:
+        return cached
+    if not getattr(worker, "_has_mamba", False):
+        return ()
+    layer_specs = getattr(worker, "_layer_specs", None)
+    if not layer_specs:
+        return ()
+    is_csa = bool(getattr(worker, "_is_csa_linear", False))
+    aux_sizes: tuple[int, ...] | None = None
+    for spec in layer_specs.values():
+        if not isinstance(spec, MambaSpec) or (is_csa and spec.tp_replicated):
+            continue
+        spec_aux = (
+            tuple(
+                int(np.prod(shape, dtype=np.int64)) * get_dtype_size(dtype)
+                for shape, dtype in zip(spec.shapes[2:], spec.dtypes[2:], strict=True)
+            )
+            if len(spec.shapes) > 2
+            else ()
+        )
+        if aux_sizes is None:
+            aux_sizes = spec_aux
+        elif spec_aux != aux_sizes:
+            raise ValueError(
+                "Mamba groups must share identical auxiliary state layouts "
+                f"for NIXL Push, got {aux_sizes} and {spec_aux}."
+            )
+    resolved = aux_sizes or ()
+    worker._mamba_aux_sizes = resolved
+    return resolved

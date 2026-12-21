@@ -60,6 +60,12 @@ class QSAPoolCarry:
     raw_history: torch.Tensor | None = None
     """Raw keys retained across rejected drafts, indexed by request slot."""
 
+    host_block_ids: torch.Tensor | None = None
+    """Current GDN Mamba block id per ``[num_qsa_layers, max_num_reqs]`` slot on KV producers."""
+
+    persist_enabled: bool = True
+    """Disabled during unverified multi-step MTP draft decode so committed host pages stay intact."""
+
 
 class QSAIndexer(nn.Module):
     """Replicated Q/K projection plus paged, weight-free QSA selection.
@@ -127,6 +133,7 @@ class QSAIndexer(nn.Module):
         # carry and this layer's row block within it.
         self.pool_carry: QSAPoolCarry | None = None
         self.pool_row = -1
+        self.state_host: nn.Module | None = None
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -175,6 +182,44 @@ class QSAIndexer(nn.Module):
             torch.empty(rows, dtype=torch.int32, device=device),
             torch.empty(rows, dtype=torch.int32, device=device),
         )
+
+    def _persist_carry_to_host(
+        self, carry: QSAPoolCarry, num_reqs: int | None = None
+    ) -> None:
+        host = self.state_host
+        if (
+            host is None
+            or not carry.persist_enabled
+            or carry.host_block_ids is None
+            or carry.state_indices is None
+            or self.pool_row < 0
+        ):
+            return
+        slots_view = (
+            carry.state_indices if num_reqs is None else carry.state_indices[:num_reqs]
+        )
+        slots = slots_view.to(torch.long)
+        valid = slots >= 0
+        safe_slots = slots.clamp(min=0)
+        # Padded/dummy slots (-1) write harmlessly to NULL_BLOCK_ID (0) so
+        # FULL CUDA Graph capture records the scatter without Python branching.
+        blocks = torch.where(
+            valid,
+            carry.host_block_ids[self.pool_row, safe_slots].to(torch.long),
+            0,
+        )
+        acc_bf16 = (
+            carry.acc[self.pool_row, safe_slots]
+            .view(torch.bfloat16)
+            .reshape(-1, 2, self.index_head_dim)
+        )
+        if carry.raw_history is not None:
+            packed = torch.cat(
+                (acc_bf16, carry.raw_history[self.pool_row, safe_slots]), dim=1
+            )
+        else:
+            packed = acc_bf16
+        host.qsa_carry_window[blocks] = packed
 
     def _run_indexer(
         self,
@@ -274,6 +319,9 @@ class QSAIndexer(nn.Module):
     ) -> torch.Tensor:
         """Return fixed-width request-relative token indices padded with ``-1``."""
 
+        # Pre-warm the shared QSA logits scratch during memory profiling
+        # (where attn_metadata is None) so KV cache sizing accounts for it.
+        self._ensure_workspace(hidden_states.device, 0, 1)
         metadata = self._metadata()
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.
@@ -292,6 +340,16 @@ class QSAIndexer(nn.Module):
 
         compressed_metadata = metadata
         num_tokens = compressed_metadata.num_actual_tokens
+        if num_tokens == 0:
+            return (
+                out
+                if out is not None
+                else torch.empty(
+                    (0, self.output_width),
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+            )
         hidden_states = hidden_states[:num_tokens]
         positions = positions[..., :num_tokens]
 
@@ -373,6 +431,11 @@ class QSAIndexer(nn.Module):
                 None if carry is None else carry.state_indices,
                 is_neox_style,
                 backend="ixformer_native",
+            )
+
+        if carry is not None:
+            self._persist_carry_to_host(
+                carry, num_reqs=compressed_metadata.query_start_loc.shape[0] - 1
             )
 
         if self.skip_topk:

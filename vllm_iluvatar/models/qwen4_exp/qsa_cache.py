@@ -591,6 +591,10 @@ class QSAStateBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBHNC,)
 
+    @classmethod
+    def supports_kv_connector(cls) -> bool:
+        return True
+
 
 class _QSAStateCache(nn.Module, AttentionLayerBase):
     supports_dcp = False
@@ -663,11 +667,11 @@ class QSACompressedKeyCache(_QSAStateCache):
         if getattr(self.cache_config, "enable_prefix_caching", False):
             # This group's page is 1/(2 * compress_ratio) of the main KV page,
             # and that ratio is exact, so unify_kv_cache_spec_page_size would
-            # scale this group's block_size up rather than pad its page. Cache
-            # hits round down to the LCM of the group block sizes, so the
-            # scaled block_size drags the LCM past max_model_len and pins the
-            # hit rate at zero. Declaring the padded page keeps block_size
-            # equal to every other group's, at the cost of the padding bytes.
+            # scale this group's block_size up rather than pad its page. Prefix
+            # cache hits round down to the LCM of the group block sizes, so
+            # padding keeps block_size equal when prefix caching is on; when
+            # prefix caching is off (including long-context PD), leaving the
+            # page unpadded cuts QSA KV footprint by 16x at TP=2.
             page_size_padded = _main_attention_page_bytes(vllm_config)
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,

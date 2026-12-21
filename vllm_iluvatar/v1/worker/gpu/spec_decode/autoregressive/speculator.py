@@ -1433,3 +1433,49 @@ def make_capture_eager(orig_capture: Callable[..., None]) -> Callable[..., None]
         orig_capture(self)
 
     return capture
+
+
+def _set_model_qsa_carry_persist(speculator: Any, enabled: bool) -> None:
+    model = getattr(speculator, "model", None)
+    setter = getattr(model, "set_qsa_carry_persist", None)
+    if callable(setter):
+        setter(enabled)
+
+
+def make_on_prefill_begin(orig_fn: Callable[..., None]) -> Callable[..., None]:
+    """Ensure QSA carry persistence is enabled for verified Step-0 draft prefill."""
+
+    @functools.wraps(orig_fn)
+    def on_prefill_begin(self, num_reqs: int) -> None:
+        _set_model_qsa_carry_persist(self, True)
+        orig_fn(self, num_reqs)
+
+    return on_prefill_begin
+
+
+def make_on_multi_step_decode_begin(
+    orig_fn: Callable[..., None],
+) -> Callable[..., None]:
+    """Suppress QSA carry host persistence during unverified Steps 1..K-1."""
+
+    @functools.wraps(orig_fn)
+    def on_multi_step_decode_begin(self, num_reqs: int) -> None:
+        orig_fn(self, num_reqs)
+        _set_model_qsa_carry_persist(self, False)
+
+    return on_multi_step_decode_begin
+
+
+def make_on_multi_step_decode_end(
+    orig_fn: Callable[..., None],
+) -> Callable[..., None]:
+    """Restore QSA carry host persistence after multi-step draft decode."""
+
+    @functools.wraps(orig_fn)
+    def on_multi_step_decode_end(self, num_reqs: int) -> None:
+        try:
+            orig_fn(self, num_reqs)
+        finally:
+            _set_model_qsa_carry_persist(self, True)
+
+    return on_multi_step_decode_end

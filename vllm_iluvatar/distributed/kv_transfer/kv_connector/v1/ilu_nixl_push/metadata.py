@@ -227,6 +227,7 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     registration_writer: bool = True
     supports_remote_block_starts: bool = True
     group_is_ssm: list[bool] | None = None
+    mamba_aux_sizes: tuple[int, ...] = ()
 
 
 def requires_glm_or_pp_topology_compat_hash(vllm_config: Any) -> bool:

@@ -114,6 +114,8 @@ def cache_kind_from_layer_name(layer_name: str) -> str:
     base_name = layer_name.removesuffix(".kv_cache_scales") if is_scale else layer_name
     if ".swa_cache" in base_name:
         kind = "swa_cache"
+    elif ".indexer.compressed_key_cache" in base_name:
+        kind = "qsa_compressed_key_cache"
     elif ".indexer.k_cache" in base_name:
         kind = "indexer_k_cache"
     elif ".indexer.tail_cache" in base_name:
@@ -1239,6 +1241,7 @@ def validate_pp_hma_region_lengths(
     selected_remote_region_ids: list[int],
     block_size_ratio: int,
     tp_ratio: int = 1,
+    kv_head_ratio: int | None = None,
     replicated_region_ids: set[int] | None = None,
     hybrid_mla_mamba: bool = False,
     group_spec_types: tuple[Any, ...] = (),
@@ -1273,13 +1276,23 @@ def validate_pp_hma_region_lengths(
             is_rep = l_rid in replicated_region_ids
         replicated = hybrid_mla_mamba or (not is_ssm and is_rep)
         expected_remote_len = local_block_len // block_size_ratio
+        extra_expected: int | None = None
         if not replicated:
-            expected_remote_len = (
-                local_block_len * tp_ratio
-                if tp_ratio >= 1
-                else local_block_len // (-tp_ratio)
+            ratio = (
+                kv_head_ratio if not is_ssm and kv_head_ratio is not None else tp_ratio
             )
+            expected_remote_len = (
+                local_block_len * ratio if ratio >= 1 else local_block_len // (-ratio)
+            )
+            if is_ssm and kv_head_ratio is not None and kv_head_ratio != tp_ratio:
+                extra_expected = (
+                    local_block_len * kv_head_ratio
+                    if kv_head_ratio >= 1
+                    else local_block_len // (-kv_head_ratio)
+                )
         acceptable = {expected_remote_len, local_block_len}
+        if extra_expected is not None:
+            acceptable.add(extra_expected)
         # Connector block sizes already match (kernel page). Scheduler blocks
         # can still be 4480 vs 640, and one side may register that whole
         # scheduler slot as a single page. Accept the token ratio and the
@@ -1287,6 +1300,31 @@ def validate_pp_hma_region_lengths(
         scales = {1, token_ratio}
         local_region = local_regions.get(l_rid)
         remote_region = remote_regions.get(r_rid)
+        if (
+            not is_ssm
+            and local_region is not None
+            and remote_region is not None
+            and local_region.kernel_blocks == 1
+            and remote_region.kernel_blocks == 1
+            and local_region.block_tokens > 0
+            and remote_region.block_tokens > 0
+        ):
+            # In routes/pairings mode push_worker pairs unsplit regions 1-to-1
+            # without _map_block_ids_for_block_size_ratio; only groups mode
+            # splits one local block into block_size_ratio remote sub-blocks.
+            expected_local_tokens = (
+                remote_region.block_tokens
+                if routes is not None or pairings is not None
+                else remote_region.block_tokens * block_size_ratio
+            )
+            if local_region.block_tokens != expected_local_tokens:
+                raise ValueError(
+                    f"{identity} (local r{l_rid}, remote r{r_rid}): "
+                    "unsplit attention regions require matching scheduler "
+                    f"block_tokens (local={local_region.block_tokens}, "
+                    f"remote={remote_region.block_tokens}, "
+                    f"expected_local={expected_local_tokens})"
+                )
         if (
             not is_ssm
             and local_region is not None

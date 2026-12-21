@@ -292,7 +292,7 @@ def _single_spec_sig(
                 "shapes": spec.shapes,
                 "dtypes": sig["dt"],
             }
-        elif include_state_shapes:
+        elif include_state_shapes or len(spec.shapes) > 2:
             sig["shapes"] = spec.shapes
     return sig
 

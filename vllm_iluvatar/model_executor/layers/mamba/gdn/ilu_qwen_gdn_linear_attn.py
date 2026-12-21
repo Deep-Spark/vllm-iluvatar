@@ -158,6 +158,25 @@ def fused_gdn_gating(
 
     g = torch.empty(batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(batch, num_heads, dtype=b.dtype, device=b.device)
+    if (
+        output_index is None
+        and batch > 0
+        and num_heads > 0
+        and a.is_cuda
+        and b.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and A_log.dtype == torch.float32
+        and dt_bias.dtype in (torch.float32, torch.bfloat16)
+        and a.stride(-1) == 1
+        and b.stride(-1) == 1
+        and (is_ivcore30() or is_ivcore11())
+        and hasattr(ixf_c_ops.infer, "qwen_gdn_gating")
+    ):
+        ixf_c_ops.infer.qwen_gdn_gating(
+            A_log, a, b, dt_bias, g, beta_output, float(beta), float(threshold)
+        )
+        return g, beta_output
     fused_gdn_gating_kernel[grid](
         g,
         beta_output,
@@ -460,6 +479,29 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         return self._output_projection(core_attn_out, z)
 
+    def _can_use_ixformer_rmsnorm_gated(self, x: torch.Tensor, z: torch.Tensor) -> bool:
+        if self._qwen38_kernel() == "ixformer":
+            return True
+        norm = getattr(self, "norm", None)
+        weight = getattr(norm, "weight", None)
+        return (
+            x.is_cuda
+            and z.is_cuda
+            and x.numel() > 0
+            and x.dtype == torch.bfloat16
+            and z.dtype == torch.bfloat16
+            and getattr(self, "head_v_dim", None) == 128
+            and norm is not None
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and getattr(norm, "norm_before_gate", True)
+            and getattr(norm, "group_size", None) is None
+            and x.stride(-1) == 1
+            and z.stride(-1) == 1
+            and is_ivcore11()
+            and hasattr(ixf_c_ops.infer, "qwen_gdn_rmsnorm_gated")
+        )
+
     def _output_projection(
         self,
         core_attn_out: torch.Tensor,
@@ -468,15 +510,20 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         """RMSNormGated + out_proj.
 
         Parent flattens strided ``z`` from ``mixed_qkvz.split`` and copies.
-        The ixformer kernel eats ``[T, Hv, 128]`` with token stride >= Hv*128.
+        The ixformer kernel eats ``[T, Hv, 128]`` with token stride >= Hv*128
+        on both CoreX30 and CoreX11 (BF16, head_v_dim=128).
         """
-        if self._qwen38_kernel() != "ixformer":
+        if not self._can_use_ixformer_rmsnorm_gated(core_attn_out, z):
             return super()._output_projection(core_attn_out, z)
         if z.dim() == 2:
             z = z.view(z.size(0), -1, self.head_v_dim)
         x = core_attn_out
         if x.dim() == 2:
             x = x.view(x.size(0), -1, self.head_v_dim)
+        if self._qwen38_kernel() != "ixformer" and (
+            x.stride(1) != 128 or z.stride(1) != 128
+        ):
+            return super()._output_projection(core_attn_out, z)
         _run_ixformer_rmsnorm_gated(
             x,
             z,

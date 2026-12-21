@@ -109,7 +109,7 @@ class Qwen4ExpQSAIxformerBackend(FlashAttentionBackend):
 
     @classmethod
     def supports_kv_connector(cls) -> bool:
-        return False
+        return True
 
 
 class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
@@ -148,8 +148,14 @@ class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        if kv_cache.numel() == 0 or key.numel() == 0:
+        num_slots = slot_mapping.shape[0]
+        if kv_cache.numel() == 0 or num_slots == 0 or key.numel() == 0:
             return
+        if key.shape[0] > num_slots:
+            key = key[:num_slots]
+            value = value[:num_slots]
+        if not slot_mapping.is_contiguous():
+            slot_mapping = slot_mapping.contiguous()
         # [num_blocks, num_kv_heads, block_size, 2*head] -> token-major K/V.
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         qwen_qsa_kv_store(
@@ -186,6 +192,7 @@ class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
 
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens == 0:
+            output.zero_()
             return output
 
         topk_buffer = getattr(layer, "topk_indices_buffer", None)
@@ -214,6 +221,8 @@ class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
             gate=None if gate is None or gate.numel() == 0 else gate[:num_tokens],
             backend="ixformer_native",
         )
+        if output.shape[0] > num_tokens:
+            output[num_tokens:].zero_()
         return output
 
 

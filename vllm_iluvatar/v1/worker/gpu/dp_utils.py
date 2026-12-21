@@ -34,7 +34,10 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 
 from vllm_iluvatar import envs
-from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
+from vllm_iluvatar.v1.worker.dp_utils import (
+    get_last_all_ranks_decode_only,
+    set_last_all_ranks_decode_only,
+)
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     is_idle_dummy_batch,
     mark_idle_dummy_short_circuited,
@@ -102,7 +105,7 @@ def sync_cudagraph_and_dp_padding(
                 None,
             )
         sync = _ORIGINAL_SYNC
-    return sync(
+    batch_desc, synced = sync(
         cudagraph_manager,
         desired_batch_desc,
         num_tokens,
@@ -116,6 +119,13 @@ def sync_cudagraph_and_dp_padding(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
     )
+    if synced is not None and not hasattr(synced, "_ilu_all_ranks_decode_only"):
+        object.__setattr__(
+            synced,
+            "_ilu_all_ranks_decode_only",
+            bool(get_last_all_ranks_decode_only()),
+        )
+    return batch_desc, synced
 
 
 _ORIGINAL_DISPATCH: Callable[..., Any] | None = None
@@ -141,19 +151,30 @@ def dispatch_cg_and_sync_dp(
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     if _ORIGINAL_DISPATCH is None:
         raise RuntimeError("dispatch_cg_and_sync_dp patch is not installed")
-    # Draft prefill reuses the target's DP sync. Equal query widths can also
-    # come from the initial memory-profiling batch, so require a decode width.
-    # Shorter decode steps and subsequent single-token draft steps also fit.
+    # V2 drafters omit the local vote on reuse. Inherit the target's agreed
+    # decode-only vote when reusing its exact DPSyncState (e.g. uniform-length
+    # prefill / profiling batches), and bound unstamped draft reuse (such as
+    # dataclasses.replace()) to the configured draft decode query width.
+    reused_decode_only = (
+        getattr(dp_sync, "_ilu_all_ranks_decode_only", None)
+        if dp_sync is not None
+        else None
+    )
     if uniform_decode is None:
         decode_query_len = draft_decode_query_len.get()
-        uniform_decode = (
-            dp_size > 1
-            and dp_sync is not None
-            and uniform_token_count is not None
-            and (
-                decode_query_len is None or 0 < uniform_token_count <= decode_query_len
-            )
+        width_ok = (
+            decode_query_len is None
+            or 0 < (uniform_token_count or 0) <= decode_query_len
         )
+        if reused_decode_only is not None:
+            uniform_decode = bool(reused_decode_only) and width_ok
+        else:
+            uniform_decode = (
+                dp_size > 1
+                and dp_sync is not None
+                and uniform_token_count is not None
+                and width_ok
+            )
     batch_desc, synced = _ORIGINAL_DISPATCH(
         cudagraph_manager,
         num_reqs,
@@ -171,6 +192,11 @@ def dispatch_cg_and_sync_dp(
     )
     # Use the returned agreement: a drafter can reuse the target's sync
     # without running another collective. No work returns no sync for DP > 1.
+    agreed_sync_decode_only = (
+        getattr(synced, "_ilu_all_ranks_decode_only", None)
+        if synced is not None
+        else None
+    )
     if dp_size == 1:
         decode_only = bool(uniform_decode)
     else:
@@ -178,6 +204,9 @@ def dispatch_cg_and_sync_dp(
             uniform_decode
             and synced is not None
             and synced.uniform_token_count == uniform_token_count
+            and (agreed_sync_decode_only is None or agreed_sync_decode_only)
         )
+    if synced is not None and dp_sync is None:
+        object.__setattr__(synced, "_ilu_all_ranks_decode_only", decode_only)
     set_last_all_ranks_decode_only(decode_only)
     return batch_desc, synced

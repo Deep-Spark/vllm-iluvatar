@@ -68,7 +68,12 @@ def install_bulk_keys(offload):
         ),
     ):
         try:
-            supported = p.source_sha(inspect.getsource(method)) == expected
+            # getsource unwraps decorators. A wrapped implementation can
+            # have additional observable key or lifecycle semantics.
+            supported = (
+                not hasattr(method, "__wrapped__")
+                and p.source_sha(inspect.getsource(method)) == expected
+            )
         except (OSError, TypeError):
             supported = False
         if not supported:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import wraps
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -86,6 +87,7 @@ def test_custom_key_encoding_before_and_after_install(monkeypatch):
     candidate = scheduler()
     install_bulk_keys(candidate)
 
+    @wraps(original)
     def custom_key(block_hash, group_idx):
         return original(b"tag" + block_hash, group_idx)
 

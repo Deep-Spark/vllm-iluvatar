@@ -625,3 +625,113 @@ def test_worker_warmup_preserves_calibration_state(
         assert layer._fp8_kv_scale_frozen is enabled
         if enabled:
             assert layer._k_scale.item() == pytest.approx(2.0 / 448.0)
+
+
+def test_resolve_fp8_kv_scale_vlm_prefix_validation_and_strict_mtp(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "vlm_scales.json"
+    path.write_text(
+        json.dumps(
+            {
+                "model.layers.0.self_attn.attn": {"kv": 0.05},
+                "language_model.model.layers.1.self_attn.attn": 0.07,
+                "model.layers.78.self_attn.attn": {"kv": 0.6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "", raising=False
+    )
+    monkeypatch.setattr(
+        attn_mod.envs,
+        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH",
+        str(path),
+        raising=False,
+    )
+
+    # VLM language_model.model. prefix matches model. key and vice versa.
+    s0, _ = attn_mod._resolve_glm_dsa_fp8_kv_scale(
+        "language_model.model.layers.0.self_attn.attn"
+    )
+    s1, _ = attn_mod._resolve_glm_dsa_fp8_kv_scale("model.layers.1.self_attn.attn")
+    assert s0 == pytest.approx(0.05)
+    assert s1 == pytest.approx(0.07)
+
+    # Strict looped mode must NOT borrow virtual layer 78 scale for 78.mtp_block.
+    s_mtp, src_mtp = attn_mod._resolve_glm_dsa_fp8_kv_scale(
+        "model.layers.78.mtp_block.self_attn.attn", allow_mtp_fallback=False
+    )
+    assert s_mtp is None
+    assert src_mtp == "online_amax_missing_json_key"
+
+    # Conflicting canonical entries and non-positive values must raise ValueError.
+    conflict_path = tmp_path / "conflict.json"
+    conflict_path.write_text(
+        json.dumps(
+            {
+                "model.layers.0.self_attn.attn": 0.5,
+                "language_model.model.layers.0.self_attn.attn": 0.9,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicting scale entries"):
+        attn_mod._load_glm_dsa_fp8_kv_scale_table(str(conflict_path))
+
+    bad_val_path = tmp_path / "bad_val.json"
+    bad_val_path.write_text(
+        json.dumps({"model.layers.0.self_attn.attn": 0.0}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="finite positive float"):
+        attn_mod._load_glm_dsa_fp8_kv_scale_table(str(bad_val_path))
+
+
+@pytest.mark.parametrize("fail_warmup", [False, True])
+def test_worker_warmup_preserves_glm_loop_calibration_state(monkeypatch, fail_warmup):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    def _make_loop_mla(prefix: str) -> GlmLoopSparseMLA:
+        layer = object.__new__(GlmLoopSparseMLA)
+        torch.nn.Module.__init__(layer)
+        layer.prefix = prefix
+        layer.use_fp8_kv = True
+        layer._fp8_kv_scale_frozen = False
+        layer._fp8_kv_scale_calibration_enabled = True
+        layer.register_buffer("_k_scale", torch.ones((1,), dtype=torch.float32))
+        return layer
+
+    target = _make_loop_mla("language_model.model.layers.0.self_attn.attn")
+    draft = _make_loop_mla("model.layers.78.mtp_block.self_attn.attn")
+    kv = torch.full((2, 512), 2.0)
+    slots = torch.tensor([0, 1])
+
+    def warmup(self):
+        for layer in (target, draft):
+            assert not layer._fp8_kv_scale_calibration_enabled
+            layer._maybe_init_fp8_kv_scale(kv, slots)
+            assert not layer._fp8_kv_scale_frozen
+        if fail_warmup:
+            raise RuntimeError("warmup failed")
+        return "ready"
+
+    monkeypatch.setattr(Worker, "compile_or_warm_up_model", warmup)
+    worker = object.__new__(IluWorker)
+    worker.model_runner = SimpleNamespace(
+        model=SimpleNamespace(modules=lambda: [target]),
+        get_draft_model=lambda: SimpleNamespace(modules=lambda: [draft]),
+    )
+    if fail_warmup:
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            worker.compile_or_warm_up_model()
+    else:
+        assert worker.compile_or_warm_up_model() == "ready"
+    for layer in (target, draft):
+        assert layer._fp8_kv_scale_calibration_enabled is True
+        layer._maybe_init_fp8_kv_scale(kv, slots)
+        assert layer._fp8_kv_scale_frozen is True
+        assert layer._k_scale.item() == pytest.approx(2.0 / 448.0)

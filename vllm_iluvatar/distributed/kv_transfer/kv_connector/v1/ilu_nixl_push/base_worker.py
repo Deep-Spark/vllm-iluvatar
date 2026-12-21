@@ -36,11 +36,16 @@ from ..ilu_nixl_common.dsv41 import (
 )
 from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
 from ..ilu_nixl_common.memory_registration import MemoryRegistrationPlanner
+from ..ilu_nixl_common.pp_topology import (
+    is_mtp_layer_name,
+    parse_pp_stage_layer_sets,
+    pp_total_layers,
+)
 from ..ilu_nixl_common.semantic_pairing import (
     build_mamba_hma_transfer_routes,
     cache_kind_from_layer_name,
     pp_layer_range,
-    region_ids_for_layer_range,
+    region_ids_for_layer_set,
     region_ids_for_mtp_layers,
     regions_by_id,
     select_pp_regions_and_pairings,
@@ -55,6 +60,7 @@ from ..ilu_nixl_common.virtual_packed_reg import (
     layer_specs_for_config,
     layer_to_groups,
     metadata_uses_virtual_packed_regions,
+    transfer_groups_of,
 )
 from .chunk_tracker import canonical_base_req_id
 from .metadata import (
@@ -228,6 +234,7 @@ class IluNixlPushWorkerMixin:
                 region_to_groups[int(region_id)].append(group_idx)
 
         layer_groups = layer_to_groups(self.kv_cache_config)
+        t_groups = transfer_groups_of(self.kv_cache_config)
         layer_specs = layer_specs_for_config(self.kv_cache_config)
         region_num_blocks_list = getattr(self, "region_num_blocks", None)
         default_num_blocks = int(getattr(self, "num_blocks", 0))
@@ -249,7 +256,17 @@ class IluNixlPushWorkerMixin:
                 with suppress(AssertionError, ValueError):
                     layer_indices.append(extract_layer_index(layer_name))
                 cache_kinds.add(cache_kind_from_layer_name(layer_name))
-                ident = transfer_identity(layer_name)
+                ident = transfer_identity(
+                    layer_name,
+                    is_mtp=(
+                        is_mtp_layer_name(layer_name)
+                        or any(
+                            getattr(t_groups[gid], "is_eagle_group", False)
+                            for gid in layer_groups.get(layer_name, [])
+                            if gid < len(t_groups)
+                        )
+                    ),
+                )
                 identities.add(ident)
                 if is_glm5next_config(getattr(self, "vllm_config", None)):
                     layout = registered_layout(
@@ -869,37 +886,50 @@ class IluNixlPushWorkerMixin:
         remote_tp_size: int,
     ) -> tuple[list[HmaTransferRoute], list[int], list[int], list[int]]:
         """Select and validate this peer's logical routes before installing native handles."""
-        local_start, local_end = self._pp_layer_range(
-            self.pp_split, self.pp_rank, self.layer_region_ids
+        local_sets = parse_pp_stage_layer_sets(self.pp_split)
+        remote_sets = parse_pp_stage_layer_sets(nixl_agent_meta.pp_split)
+        local_total = pp_total_layers(self.pp_split)
+        remote_total = pp_total_layers(nixl_agent_meta.pp_split)
+        local_layers = local_sets[self.pp_rank]
+        remote_layers = remote_sets[remote_pp_rank]
+        overlap_layers = local_layers & remote_layers
+        both_last_stage = (
+            self.pp_rank == len(local_sets) - 1
+            and remote_pp_rank == len(remote_sets) - 1
         )
-        remote_start, remote_end = self._pp_layer_range(
-            nixl_agent_meta.pp_split,
-            remote_pp_rank,
-            nixl_agent_meta.layer_region_ids,
+        has_mtp_overlap = bool(
+            both_last_stage
+            and IluNixlPushWorkerMixin._mtp_enabled(self)
+            and self.layer_region_ids
+            and nixl_agent_meta.layer_region_ids
+            and any(
+                is_mtp_layer_name(ln, target_total_layers=local_total)
+                for ln in self.layer_region_ids
+            )
+            and any(
+                is_mtp_layer_name(ln, target_total_layers=remote_total)
+                for ln in nixl_agent_meta.layer_region_ids
+            )
         )
-        overlap_start = max(local_start, remote_start)
-        overlap_end = min(local_end, remote_end)
-        if overlap_start >= overlap_end:
+        if not overlap_layers and not has_mtp_overlap:
             raise RuntimeError(
                 "Heterogeneous PP handshake selected a remote PP stage "
                 "with no overlapping layers: "
-                f"local=[{local_start}, {local_end}), "
-                f"remote=[{remote_start}, {remote_end})."
+                f"local={sorted(local_layers)[:8]}, "
+                f"remote={sorted(remote_layers)[:8]}."
             )
-        raw_selected_local = region_ids_for_layer_range(
-            self.layer_region_ids, overlap_start, overlap_end
+        raw_selected_local = region_ids_for_layer_set(
+            self.layer_region_ids,
+            overlap_layers,
+            target_total_layers=local_total,
         )
-        raw_selected_remote = region_ids_for_layer_range(
-            nixl_agent_meta.layer_region_ids, overlap_start, overlap_end
+        raw_selected_remote = region_ids_for_layer_set(
+            nixl_agent_meta.layer_region_ids,
+            overlap_layers,
+            target_total_layers=remote_total,
         )
         extra_overlap = False
-        if (
-            IluNixlPushWorkerMixin._mtp_enabled(self)
-            and self.pp_rank == len(self.pp_split.split(",")) - 1
-            and remote_pp_rank == len(nixl_agent_meta.pp_split.split(",")) - 1
-        ):
-            local_total = sum(int(x) for x in self.pp_split.split(","))
-            remote_total = sum(int(x) for x in nixl_agent_meta.pp_split.split(","))
+        if IluNixlPushWorkerMixin._mtp_enabled(self) and both_last_stage:
             local_extra = region_ids_for_mtp_layers(self.layer_region_ids, local_total)
             remote_extra = region_ids_for_mtp_layers(
                 nixl_agent_meta.layer_region_ids, remote_total
@@ -925,10 +955,11 @@ class IluNixlPushWorkerMixin:
             group_spec_types=getattr(self, "_group_spec_types", None),
             ssm_region_indices=getattr(self, "_ssm_region_indices", None),
             num_local_regions=getattr(self, "num_regions", len(self.transfer_regions)),
-            overlap_start=overlap_start
-            if require_glm_state or not extra_overlap
-            else None,
-            overlap_end=overlap_end if require_glm_state or not extra_overlap else None,
+            overlap_layers=overlap_layers,
+            allow_mtp_extra=extra_overlap,
+            mtp_target_total_layers=(
+                min(local_total, remote_total) if extra_overlap else None
+            ),
         )
         if require_glm_state:
             by_id = regions_by_id(nixl_agent_meta.transfer_regions)

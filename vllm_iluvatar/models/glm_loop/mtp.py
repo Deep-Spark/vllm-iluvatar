@@ -13,6 +13,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
@@ -76,10 +77,11 @@ class GlmLoopMTPLayer(GlmLoopDecoderLayer):
         super().__init__(
             vllm_config,
             config,
-            prefix,
+            f"{prefix}.mtp_block",
             _allocate_topk(vllm_config, config, device),
             full_indexer=True,
             physical=physical,
+            quant_prefix=prefix,
         )
         hidden = config.hidden_size
         self.enorm = GlmLoopRMSNorm(hidden, eps=config.rms_norm_eps)
@@ -151,7 +153,7 @@ class _GlmLoopMTPInnerModel(nn.Module):
                     buf[:num_slots] = buf[slot_ids]
 
 
-class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
+class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel, SupportsPP):
     packed_modules_mapping = GlmLoopForCausalLM.packed_modules_mapping
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -187,6 +189,17 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
     def _layer(self, spec_step_idx):
         index = spec_step_idx % self.config.num_nextn_predict_layers
         return self.model.layers[str(self.physical_layers + index)]
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, self.config.hidden_size), dtype=dtype, device=device
+                )
+            }
+        )
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)

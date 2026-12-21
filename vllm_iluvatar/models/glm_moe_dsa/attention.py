@@ -209,6 +209,38 @@ def _fuse_q_a_norm_quant(
         return None
 
 
+def canonicalize_glm_dsa_fp8_kv_scale_key(name: str) -> str:
+    """Strip optional leading ``language_model.`` / ``model.`` prefixes.
+
+    Preserves ``.mtp_block.`` markers so looped virtual layer indices
+    (e.g. ``layers.78.self_attn.attn``) never collide with MTP physical
+    layer indices (e.g. ``layers.78.mtp_block.self_attn.attn``).
+    """
+    canon = str(name)
+    while True:
+        if canon.startswith("language_model."):
+            canon = canon[len("language_model.") :]
+        elif canon.startswith("model."):
+            canon = canon[len("model.") :]
+        else:
+            break
+    return canon
+
+
+def _validate_glm_dsa_fp8_kv_scale_value(value: object, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}: expected a finite positive float, got {value!r}")
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{label}: expected a finite positive float, got {value!r}"
+        ) from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{label}: expected a finite positive float, got {value!r}")
+    return parsed
+
+
 @lru_cache(maxsize=4)
 def _load_glm_dsa_fp8_kv_scale_table(path: str) -> dict[str, float]:
     """Load per-layer GLM DSA fp8 KV scales: ``{layer.self_attn.attn: {kv: float}}``."""
@@ -220,21 +252,42 @@ def _load_glm_dsa_fp8_kv_scale_table(path: str) -> dict[str, float]:
             f"object of layer -> {{'kv': float}}, got {type(raw).__name__}"
         )
     out: dict[str, float] = {}
+    canonical_seen: dict[str, tuple[str, float]] = {}
     for key, val in raw.items():
         if isinstance(val, dict) and "kv" in val:
-            out[key] = float(val["kv"])
-        elif isinstance(val, (int, float)):
-            out[key] = float(val)
+            parsed = _validate_glm_dsa_fp8_kv_scale_value(
+                val["kv"],
+                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r} entry {key!r}",
+            )
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            parsed = _validate_glm_dsa_fp8_kv_scale_value(
+                val,
+                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r} entry {key!r}",
+            )
         else:
             raise ValueError(
                 f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: entry "
                 f"{key!r} must be {{'kv': float}} or a float, got {val!r}"
             )
+        canon = canonicalize_glm_dsa_fp8_kv_scale_key(key)
+        prev = canonical_seen.get(canon)
+        if prev is not None and not math.isclose(
+            prev[1], parsed, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            raise ValueError(
+                f"VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH={path!r}: conflicting "
+                f"scale entries for canonical layer {canon!r}: "
+                f"{prev[0]!r}={prev[1]!r} vs {key!r}={parsed!r}"
+            )
+        canonical_seen[canon] = (key, parsed)
+        out[key] = parsed
     logger.info("Loaded %d GLM DSA fp8 KV scales from %s", len(out), path)
     return out
 
 
-def _resolve_glm_dsa_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
+def _resolve_glm_dsa_fp8_kv_scale(
+    prefix: str, *, allow_mtp_fallback: bool = True
+) -> tuple[float | None, str]:
     """Resolve GLM DSA fp8 KV dequant scale for one attention layer.
 
     Priority:
@@ -247,25 +300,80 @@ def _resolve_glm_dsa_fp8_kv_scale(prefix: str) -> tuple[float | None, str]:
     """
     scale_env = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE
     if scale_env:
-        return float(scale_env), "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
+        val = _validate_glm_dsa_fp8_kv_scale_value(
+            scale_env, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
+        )
+        return val, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
 
     path = envs.VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH
     if path:
         table = _load_glm_dsa_fp8_kv_scale_table(path)
-        candidates = [
-            prefix,
-            prefix.removeprefix("model."),
-            f"model.{prefix}" if not prefix.startswith("model.") else prefix,
-        ]
-        for cand in candidates:
+        canon = canonicalize_glm_dsa_fp8_kv_scale_key(prefix)
+        exact_candidates = list(
+            dict.fromkeys(
+                [
+                    prefix,
+                    prefix.removeprefix("model."),
+                    f"model.{prefix}" if not prefix.startswith("model.") else prefix,
+                    canon,
+                    f"model.{canon}",
+                    f"language_model.model.{canon}",
+                ]
+            )
+        )
+        for cand in exact_candidates:
             if cand in table:
                 return table[cand], f"{path}:{cand}"
+        for raw_key, val in table.items():
+            if canonicalize_glm_dsa_fp8_kv_scale_key(raw_key) == canon:
+                return val, f"{path}:{raw_key}"
+
+        un_mtp = prefix.replace(".mtp_block.", ".")
+        if allow_mtp_fallback and un_mtp != prefix:
+            un_mtp_canon = canonicalize_glm_dsa_fp8_kv_scale_key(un_mtp)
+            fallback_candidates = list(
+                dict.fromkeys(
+                    [
+                        un_mtp,
+                        un_mtp.removeprefix("model."),
+                        f"model.{un_mtp}"
+                        if not un_mtp.startswith("model.")
+                        else un_mtp,
+                        un_mtp_canon,
+                        f"model.{un_mtp_canon}",
+                        f"language_model.model.{un_mtp_canon}",
+                    ]
+                )
+            )
+            matched_key: str | None = None
+            for cand in fallback_candidates:
+                if cand in table:
+                    matched_key = cand
+                    break
+            if matched_key is None:
+                for raw_key in table:
+                    if canonicalize_glm_dsa_fp8_kv_scale_key(raw_key) == un_mtp_canon:
+                        matched_key = raw_key
+                        break
+            if matched_key is not None:
+                logger.warning_once(
+                    "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH=%r has no explicit "
+                    "'.mtp_block.' entry for %r; falling back to %r. On looped "
+                    "models where virtual layer indices overlap MTP physical "
+                    "indices, re-calibrate with explicit '.mtp_block.' keys.",
+                    path,
+                    prefix,
+                    matched_key,
+                )
+                return table[matched_key], f"{path}:{matched_key}"
+            exact_candidates.extend(fallback_candidates)
+
         logger.warning(
             "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH=%r has no entry for %r "
             "(tried %s); falling back to online amax/448 calibration",
             path,
             prefix,
-            candidates,
+            list(dict.fromkeys(exact_candidates)),
         )
         return None, "online_amax_missing_json_key"
 
@@ -648,6 +756,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         self.use_fp8_attn = kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_glm_dsa")
         init_scale = 1.0
         self._fp8_kv_scale_frozen = False
+        self._fp8_kv_scale_source = ""
         self._fp8_q_heads = self.num_heads
         if self.use_fp8_attn:
             kv_cache_dtype = "fp8"
@@ -663,6 +772,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 else max(16, (self.num_heads + 15) // 16 * 16)
             )
             resolved, source = _resolve_glm_dsa_fp8_kv_scale(prefix)
+            self._fp8_kv_scale_source = source
             if resolved is not None:
                 init_scale = resolved
                 self._fp8_kv_scale_frozen = True

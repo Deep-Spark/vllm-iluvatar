@@ -313,37 +313,45 @@ def test_scheduler_listener_handles_local_disconnect_all_roundtrip():
     def _fake_worker_ctrl():
         ctx = zmq.Context()
         dealer = ctx.socket(zmq.DEALER)
-        dealer.setsockopt(zmq.LINGER, 0)
-        dealer.setsockopt(zmq.RCVTIMEO, 100)
-        dealer.connect(f"tcp://127.0.0.1:{port}")
-        dealer.send_multipart(
-            (b"", msgspec.msgpack.encode((WORKER_CTRL_REGISTER_MSG, 0)))
-        )
-        frames = dealer.recv_multipart()
-        assert frames[-1] == WORKER_CTRL_REGISTERED_REPLY
-        worker_ready.set()
-        while not stop.is_set():
-            try:
-                frames = dealer.recv_multipart()
-            except zmq.Again:
-                continue
-            msg = msgspec.msgpack.decode(frames[-1])
-            if msg[0] == "disconnect":
-                dead_eid, tid = msg[1]
-                received.append((dead_eid, tid))
-                req = ctx.socket(zmq.REQ)
-                req.setsockopt(zmq.LINGER, 0)
-                req.connect(f"tcp://127.0.0.1:{port}")
-                req.send(
-                    msgspec.msgpack.encode(
-                        (TEARDOWN_COMPLETE_MSG, (dead_eid, 0, tid, 0, "closed"))
-                    )
-                )
-                req.recv()
-                req.close(linger=0)
-                break
-        dealer.close(linger=0)
-        ctx.destroy(linger=0)
+        try:
+            dealer.setsockopt(zmq.LINGER, 0)
+            dealer.setsockopt(zmq.RCVTIMEO, 100)
+            dealer.connect(f"tcp://127.0.0.1:{port}")
+            dealer.send_multipart(
+                (b"", msgspec.msgpack.encode((WORKER_CTRL_REGISTER_MSG, 0)))
+            )
+            frames = dealer.recv_multipart()
+            assert frames[-1] == WORKER_CTRL_REGISTERED_REPLY
+            worker_ready.set()
+            while not stop.is_set():
+                try:
+                    frames = dealer.recv_multipart()
+                except zmq.Again:
+                    continue
+                msg = msgspec.msgpack.decode(frames[-1])
+                if msg[0] == "disconnect":
+                    dead_eid, tid = msg[1]
+                    received.append((dead_eid, tid))
+                    req = ctx.socket(zmq.REQ)
+                    try:
+                        req.setsockopt(zmq.LINGER, 0)
+                        req.setsockopt(zmq.RCVTIMEO, 2000)
+                        req.connect(f"tcp://127.0.0.1:{port}")
+                        req.send(
+                            msgspec.msgpack.encode(
+                                (
+                                    TEARDOWN_COMPLETE_MSG,
+                                    (dead_eid, 0, tid, 0, "closed"),
+                                )
+                            )
+                        )
+                        req.recv()
+                    finally:
+                        req.close(linger=0)
+                    break
+        finally:
+            dealer.close(linger=0)
+            ctx.destroy(linger=0)
 
     wt = threading.Thread(target=_fake_worker_ctrl, daemon=True)
     wt.start()

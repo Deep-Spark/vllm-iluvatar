@@ -68,7 +68,7 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 
 from . import mhc
 from .attention import IluDeepseekV41Attention
-from .bs2 import bs2_enabled, bs2_replica_plan_path
+from .bs2 import bs2_enabled
 from .config import (
     decode_ll_uses_nvsm,
     dsv41_p21_producer_full_l20_enabled,
@@ -338,11 +338,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             VLLM_ILU_LL_FUSED_AG_AR,
         )
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
-            forward as ixmm_ll_forward,
-        )
-        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             select_ixmm_ll_decode,
         )
+
+        from .bs2.moe import bs2_ixmm_ll_forward
 
         org_shape = hidden_states.shape
         flat_hidden = hidden_states.reshape(-1, org_shape[-1])
@@ -467,7 +466,8 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 ids_shard = topk_ids[start:end]
 
             state, capacity = ixmm
-            out = ixmm_ll_forward(
+            out = bs2_ixmm_ll_forward(
+                runner.routed_experts,
                 state,
                 capacity,
                 routed_shard,
@@ -1811,20 +1811,6 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         if callable(parent):
             return parent(hidden_states)
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
-
-    def _ilu_on_ixmm_ll_prepared(self, layers, ep_group, get_state_fn) -> None:
-        if not (bs2_enabled() and bs2_replica_plan_path()):
-            return
-        from .bs2.replica import attach_replica_controller
-        from .bs2.runtime import get_bs2_runtime
-
-        rt = get_bs2_runtime()
-        if rt.replica_controller is not None:
-            rt.replica_controller.close()
-            rt.replica_controller = None
-        rt.replica_controller = attach_replica_controller(
-            layers, ep_group, get_state_fn
-        )
 
     def _ilu_on_weight_reload(self) -> None:
         if not bs2_enabled():

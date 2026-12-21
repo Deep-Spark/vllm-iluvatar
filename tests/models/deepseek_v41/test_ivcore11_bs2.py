@@ -166,6 +166,26 @@ def test_bs2_defers_501_decode_bindings_and_keeps_gpu_worker_decoupled(monkeypat
     assert "perf_ivcore11" not in gpu_worker_src
     assert "VLLM_ILU_DSV41_IVCORE11_BS2" not in gpu_worker_src
     assert "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK" not in gpu_worker_src
+    assert "on_model_loaded" not in gpu_worker_src
+
+    pkg_root = Path(vllm_iluvatar.__file__).resolve().parent
+    ll_decode_src = (
+        pkg_root / "model_executor" / "layers" / "fused_moe" / "ilu_ixmm_ll_decode.py"
+    ).read_text(encoding="utf-8")
+    assert "replica_hook" not in ll_decode_src
+    assert "rebind_layer_weights" not in ll_decode_src
+    assert "pending_shared" not in ll_decode_src
+
+    w4a8_src = (
+        pkg_root
+        / "model_executor"
+        / "layers"
+        / "fused_moe"
+        / "experts"
+        / "ilu_ixmm_w4a8.py"
+    ).read_text(encoding="utf-8")
+    assert "register_v4_weight" not in w4a8_src
+    assert "v4_ops_available" not in w4a8_src
 
 
 def test_validate_bs2_config_fail_fast_checks(monkeypatch):
@@ -657,6 +677,66 @@ def test_bs2_sampling_high_water_workspace_on_gpu(
         # Single high-water entry per device (no unbounded (device, rows) dict).
         assert len(bs2_sampling._HIGH_WATER) == 1
         assert bs2_sampling._HIGH_WATER[0][0] == 12
+
+        # Also verify 12-row BS2 5-step decode hits SMEM top-p directly through
+        # ModelState._wrap_sampler_bf16_smem_top_p even when BF16_SORT/HIST=0.
+        import numpy as np
+
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+            model_state as iv11_ms,
+        )
+
+        monkeypatch.setenv("VLLM_ILU_TOP_P_BF16_SORT", "0")
+        monkeypatch.setenv("VLLM_ILU_TOP_P_BF16_HIST", "0")
+        logits12 = (
+            torch.randn((12, 1024), dtype=torch.bfloat16, device=dev, generator=gen)
+            * 2.0
+        )
+        exp_idx12 = torch.tensor([0] * 6 + [1] * 6, dtype=torch.int32, device=dev)
+        idx_np2 = np.array([0, 1], dtype=np.int32)
+        temps2 = torch.tensor([0.8, 1.0], dtype=torch.float32, device=dev)
+        top_ps2 = torch.tensor([0.9, 0.95], dtype=torch.float32, device=dev)
+        fallback_called = False
+
+        def _fail_fallback(*args, **kwargs):
+            nonlocal fallback_called
+            fallback_called = True
+            raise AssertionError("12-row BS2 decode must hit SMEM top-p, not fallback")
+
+        wrapped_sampler = SimpleNamespace(
+            logitsprocs=SimpleNamespace(all=()),
+            needs_logits_processing=np.array([True, True], dtype=bool),
+            sampling_states=SimpleNamespace(
+                vocab_size=1024,
+                temperature=SimpleNamespace(
+                    gpu=temps2, np=np.array([0.8, 1.0], dtype=np.float32)
+                ),
+                min_p=SimpleNamespace(np=np.array([0.0, 0.0], dtype=np.float32)),
+                top_k=SimpleNamespace(np=np.array([1024, 1024], dtype=np.int32)),
+                top_p=SimpleNamespace(
+                    gpu=top_ps2, np=np.array([0.9, 0.95], dtype=np.float32)
+                ),
+            ),
+            apply_sampling_params=_fail_fallback,
+        )
+        monkeypatch.setattr(
+            bs2_sampling, "can_skip_logits_processors", lambda s, idx: True
+        )
+        iv11_ms.IluDeepseekV41ModelState._wrap_sampler_bf16_smem_top_p(wrapped_sampler)
+        out12 = wrapped_sampler.apply_sampling_params(
+            logits12,
+            exp_idx12,
+            torch.tensor([0, 1], dtype=torch.int32, device=dev),
+            idx_np2,
+            None,
+            None,
+            None,
+            None,
+            skip_top_k_top_p=False,
+        )
+        assert not fallback_called
+        assert out12.shape == (12, 1024) and out12.dtype == torch.float32
+        assert torch.isfinite(out12).any(dim=-1).all()
     finally:
         bs2_sampling.release_sampling_workspaces()
 
@@ -821,15 +901,21 @@ def test_dspark_ll_decode_default_off_and_rebind_and_v4_registry_guards(monkeypa
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
         IxMMW4A8Backend,
-        register_v4_weight,
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
         IxmmLLLayerState,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2.replica import (
         rebind_layer_weights,
+        register_v4_weight,
     )
 
     monkeypatch.delenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", raising=False)
-    assert ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK is False
+    assert bs2.bs2_dspark_ixmm_ll_decode_enabled() is False
+    # Kept out of global envs.py readers so default compile_factors() stay untouched.
+    assert "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK" not in (
+        ilu_envs._ILU_CANONICAL_ONLY_ENV_VARS
+    )
 
     # register_v4_weight rejects CPU / invalid tensors.
     with pytest.raises(ValueError, match="CUDA"):
@@ -868,18 +954,24 @@ def test_dspark_ll_decode_default_off_and_rebind_and_v4_registry_guards(monkeypa
         compute=None,  # type: ignore[arg-type]
         weights=base,
         v4_packed=True,
-        owner_method=method,
-        quant_wrapper=wrapper,
     )
 
     old_ptr = p13.data_ptr()
     w28 = torch.ones((28, 8, 8), dtype=torch.int8)
     layer.w13_weight.data = w28[:24]
-    rebind_layer_weights(layer, state, w13_weight=layer.w13_weight, old_w13_ptr=old_ptr)
+    new_state = rebind_layer_weights(
+        layer,
+        state,
+        owner_method=method,
+        quant_wrapper=wrapper,
+        w13_weight=layer.w13_weight,
+        old_w13_ptr=old_ptr,
+    )
     assert layer.w13_weight is p13
     assert layer.w13_weight.weight_loader is loader_sentinel
+    assert layer._ilu_ixmm_ll_state is new_state
     for w in (
-        state.weights,
+        new_state.weights,
         method._runtime_weights,
         layer._ilu_ixmm_ll_nvsm_weights,
         fe_std.weights,
@@ -1097,11 +1189,13 @@ def test_mhc_final_collapse_norm_none_weight_and_v4_rebind_on_gpu(
         invalidate_v4_weight,
         is_v4_weight,
         is_v4_weight_stale,
-        register_v4_weight,
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
         IxmmLLLayerState,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2.replica import (
         rebind_layer_weights,
+        register_v4_weight,
     )
 
     _clear_bs2_envs(monkeypatch)
@@ -1168,12 +1262,12 @@ def test_mhc_final_collapse_norm_none_weight_and_v4_rebind_on_gpu(
 
 
 def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
+    import torch.distributed as dist
     from vllm import distributed as vllm_dist
 
     from vllm_iluvatar.model_executor.layers.fused_moe import (
         ilu_ixmm_ll_decode as ll_mod,
     )
-    from vllm_iluvatar.models.deepseek_v41 import model_state as base_ms
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
         model_state as iv11_ms,
     )
@@ -1185,8 +1279,10 @@ def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
         pass
 
     events: list[tuple[str, Any]] = []
-    monkeypatch.setattr(vllm_dist, "get_ep_group", lambda: "EP")
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group="CPU_GRP")
+    monkeypatch.setattr(vllm_dist, "get_ep_group", lambda: ep_group)
     monkeypatch.setattr(vllm_dist, "get_tp_group", lambda: "TP")
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(
         ll_mod,
         "prepare_model_decode",
@@ -1219,11 +1315,11 @@ def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
             speculator=SimpleNamespace(model=draft_model)
             if draft_model is not None
             else None,
+            get_model=lambda: None,
         )
 
     draft = IluDSparkV41DraftModel()
     iv11_state = object.__new__(iv11_ms.IluDeepseekV41ModelState)
-    base_state = object.__new__(base_ms.IluDeepseekV41ModelState)
 
     # 1. BS2=1 + DSPARK=1: DSpark IXMM LL decode MUST run strictly BEFORE BS2 init.
     _clear_bs2_envs(monkeypatch)
@@ -1236,7 +1332,7 @@ def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
     runner = make_runner(draft_model=draft)
     iv11_state.on_model_loaded(runner)
     assert events == [
-        ("prepare_model_decode", draft, "EP", "TP"),
+        ("prepare_model_decode", draft, ep_group, "TP"),
         ("initialize_bs2_runtime", runner),
     ]
 
@@ -1244,15 +1340,46 @@ def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
     events.clear()
     iv11_state.on_model_loaded(runner)
-    assert events == [("prepare_model_decode", draft, "EP", "TP")]
+    assert events == [("prepare_model_decode", draft, ep_group, "TP")]
 
-    # 3. Base model_state (PERF=0 / ivcore30 CQModelState parent) with DSPARK=1.
-    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "0")
+    # 3. Full EP consensus: even when local rank is disabled (DSPARK=0 or missing
+    #    draft), it MUST still enter all_gather_object; when peer disagrees, no
+    #    rank enters prepare_model_decode (zero deadlock).
+    vote_log: list[bool] = []
+
+    def fake_all_gather_mismatch(out_list, local_val, group=None):
+        vote_log.append(bool(local_val))
+        out_list[0] = bool(local_val)
+        out_list[1] = not bool(local_val)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_mismatch)
+    for dspark_flag, dm in (("1", draft), ("0", draft), ("1", None)):
+        monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", dspark_flag)
+        events.clear()
+        vote_log.clear()
+        assert (
+            iv11_ms.prepare_dspark_ixmm_ll_decode(make_runner(draft_model=dm)) is False
+        )
+        assert len(vote_log) == 1
+        assert events == []
+
+    # When all EP ranks agree True, prepare_model_decode runs.
+    def fake_all_gather_agree(out_list, local_val, group=None):
+        vote_log.append(bool(local_val))
+        for i in range(len(out_list)):
+            out_list[i] = bool(local_val)
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_agree)
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1")
     events.clear()
-    base_state.on_model_loaded(runner)
-    assert events == [("prepare_model_decode", draft, "EP", "TP")]
+    vote_log.clear()
+    assert iv11_ms.prepare_dspark_ixmm_ll_decode(runner) is True
+    assert vote_log == [True]
+    assert events == [("prepare_model_decode", draft, ep_group, "TP")]
 
-    # 4. Negative controls: EP off, DP<=1, IXMM off, DSPARK off, non-DSpark draft/spec.
+    # 4. Negative controls (non-distributed): EP off, DP<=1, IXMM off, DSPARK off, non-DSpark draft/spec.
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
     for kw, env_override in (
         ({"ep": False, "draft_model": draft}, {}),
         ({"dp": 1, "draft_model": draft}, {}),
@@ -1268,6 +1395,292 @@ def test_model_state_dspark_ixmm_ll_decode_lifecycle_and_ordering(monkeypatch):
         events.clear()
         iv11_state.on_model_loaded(make_runner(**kw))
         assert events == [], f"unexpected events for {kw} / {env_override}: {events}"
+
+
+def test_replica_collective_consensus_and_staged_warmup_prevent_deadlock(
+    monkeypatch, tmp_path
+):
+    import json
+
+    import torch.distributed as dist
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import replica as bs2_rep
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+
+    plan_a = {
+        "layers": [4],
+        "plans": {
+            "4": {"copies": [[0, 1] for _ in range(16)], "table": list(range(384))}
+        },
+    }
+    plan_b = {
+        "layers": [4],
+        "plans": {
+            "4": {"copies": [[2, 3] for _ in range(16)], "table": list(range(384))}
+        },
+    }
+    path_a = tmp_path / "plan_a.json"
+    path_a.write_text(json.dumps(plan_a), encoding="utf-8")
+
+    # 1. Empty replica plan MUST still participate in all_gather_object vote
+    #    (no single-rank early return before collective consensus).
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group="CPU_GRP")
+    votes_seen: list[Any] = []
+
+    def gather_empty_vs_valid(out_list, payload, group=None):
+        votes_seen.append(payload)
+        out_list[0] = payload
+        out_list[1] = (
+            True,
+            (4,),
+            bs2_rep._plan_content_digest(plan_a, {4}),
+            5120,
+            2304,
+            10.0,
+        )
+
+    monkeypatch.setattr(dist, "all_gather_object", gather_empty_vs_valid)
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN", "")
+    assert bs2_rep.attach_replica_controller({}, ep_group) is None
+    assert len(votes_seen) == 1 and votes_seen[0][0] is False
+
+    # 2. Same layer ID {4} but different `copies` across ranks -> digest mismatch
+    #    rejects cleanly BEFORE ReplicaArena allocation / exchange().
+    assert bs2_rep._plan_content_digest(plan_a, {4}) != bs2_rep._plan_content_digest(
+        plan_b, {4}
+    )
+    fake_w = SimpleNamespace(
+        ndim=3, shape=(24, 8, 8), is_cuda=True, device=torch.device("cpu")
+    )
+    fake_state = SimpleNamespace(
+        v4_packed=True,
+        weights=SimpleNamespace(w13_weight=fake_w, w2_weight=fake_w),
+        compute=SimpleNamespace(
+            config=SimpleNamespace(hidden=5120, intermediate=2304, limit=10.0)
+        ),
+    )
+    arena_called = False
+
+    def fail_if_arena(*args, **kwargs):
+        nonlocal arena_called
+        arena_called = True
+        raise AssertionError("ReplicaArena must not be constructed on plan mismatch")
+
+    monkeypatch.setattr(bs2_rep, "ReplicaArena", fail_if_arena)
+    monkeypatch.setattr(bs2_rep, "v4_ops_available", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN", str(path_a))
+
+    def gather_copies_mismatch(out_list, payload, group=None):
+        votes_seen.append(payload)
+        out_list[0] = payload
+        out_list[1] = (
+            True,
+            (4,),
+            bs2_rep._plan_content_digest(plan_b, {4}),
+            5120,
+            2304,
+            10.0,
+        )
+
+    monkeypatch.setattr(dist, "all_gather_object", gather_copies_mismatch)
+    votes_seen.clear()
+    res = bs2_rep.attach_replica_controller(
+        {"layers.4.mlp": (object(),)}, ep_group, lookup=lambda _: fake_state
+    )
+    assert res is None
+    assert arena_called is False
+    assert len(votes_seen) == 1 and votes_seen[0][0] is True
+
+    # 3. Real ReplicaArena._init_and_warmup_workspaces 3-stage voting:
+    #    restore real ReplicaArena class and test Stage 1, Stage 2, and full success.
+    monkeypatch.undo()
+    _clear_bs2_envs(monkeypatch)
+    stage_ops: list[str] = []
+    closed_calls: list[tuple[bool, bool]] = []
+    barriers: list[Any] = []
+
+    def make_test_arena(fail_dispatch: bool, fail_combine: bool) -> Any:
+        arena = object.__new__(bs2_rep.ReplicaArena)
+        arena._closed = False
+        arena._device = torch.device("cpu")
+        arena.addr = 0x4000
+        arena.control = "CPU_GRP"
+        arena.dw = arena.cw = arena.act = arena.sa = arena.hot = arena.route = (
+            arena.out
+        ) = None
+
+        def _combine(*args, **kwargs):
+            stage_ops.append("combine")
+            if fail_combine:
+                raise RuntimeError("combine launch boom")
+
+        arena.combine = _combine
+        arena.close = lambda *, collective=True, sync=True: closed_calls.append(
+            (collective, sync)
+        )
+
+        def _disp_init(dw):
+            stage_ops.append("dispatch_init")
+            if fail_dispatch:
+                raise RuntimeError("dispatch init boom")
+
+        disp = SimpleNamespace(dispatch_low_latency_v2_init=_disp_init)
+        return arena, disp
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda dev=None: SimpleNamespace(
+            synchronize=lambda: stage_ops.append("synchronize")
+        ),
+    )
+    monkeypatch.setattr(dist, "barrier", lambda group=None: barriers.append(group))
+
+    # Stage 1 failure on rank 0 while peer rank 1 succeeds -> Combine NEVER
+    # submitted and close(collective=True, sync=True) runs cleanly.
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out_list, ok, group=None: out_list.__setitem__(
+            slice(None), [bool(ok), True]
+        ),
+    )
+    stage_ops.clear()
+    closed_calls.clear()
+    arena1, disp1 = make_test_arena(fail_dispatch=True, fail_combine=False)
+    with pytest.raises(RuntimeError, match="dispatch_init"):
+        arena1._init_and_warmup_workspaces(
+            ep_group, torch.device("cpu"), disp1, torch.empty(1), torch.empty(1)
+        )
+    assert stage_ops == ["dispatch_init"]
+    assert closed_calls == [(True, True)]
+
+    # Stage 2 asymmetric failure (peer rank 1 submitted Combine, rank 0 failed)
+    # -> synchronize NEVER called, and close(collective=False, sync=False) avoids deadlock.
+    stage_ops.clear()
+    closed_calls.clear()
+    arena2, disp2 = make_test_arena(fail_dispatch=False, fail_combine=True)
+    with pytest.raises(RuntimeError, match="combine warmup launch"):
+        arena2._init_and_warmup_workspaces(
+            ep_group, torch.device("cpu"), disp2, torch.empty(1), torch.empty(1)
+        )
+    assert stage_ops == ["dispatch_init", "combine"]
+    assert closed_calls == [(False, False)]
+
+    # All 3 stages succeed -> dispatch_init, combine, synchronize, barrier in exact order.
+    stage_ops.clear()
+    closed_calls.clear()
+    barriers.clear()
+    arena3, disp3 = make_test_arena(fail_dispatch=False, fail_combine=False)
+    arena3._init_and_warmup_workspaces(
+        ep_group, torch.device("cpu"), disp3, torch.empty(1), torch.empty(1)
+    )
+    assert stage_ops == ["dispatch_init", "combine", "synchronize"]
+    assert closed_calls == []
+    assert barriers == ["CPU_GRP"]
+
+
+def test_smem_top_p_workspace_budget_and_12_row_sampling_entry(monkeypatch):
+    import numpy as np
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model_state as iv11_ms,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import (
+        sampling as bs2_samp,
+    )
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4,
+            max_num_batched_tokens=8192,
+        ),
+        vllm_config=SimpleNamespace(
+            speculative_config=SimpleNamespace(num_speculative_tokens=5)
+        ),
+    )
+
+    # 1. SMEM_TOPP=0 -> 0 rows preallocated (no wasted hist65k VRAM).
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP", "0")
+    assert bs2_samp.resolve_sampling_workspace_rows(runner) == 0
+
+    # 2. SMEM_TOPP=1 -> bounded by max_num_seqs * (1 + n_spec) = 24, NOT 8192.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP", "1")
+    assert bs2_samp.resolve_sampling_workspace_rows(runner) == 24
+
+    # 3. With default VLLM_ILU_TOP_P_BF16_SORT=0 & VLLM_ILU_TOP_P_BF16_HIST=0,
+    #    12-row BS2 5-step decode MUST enter try_bf16_smem_top_p through the
+    #    wrapped sampler.apply_sampling_params entrypoint.
+    monkeypatch.setenv("VLLM_ILU_TOP_P_BF16_SORT", "0")
+    monkeypatch.setenv("VLLM_ILU_TOP_P_BF16_HIST", "0")
+
+    class _FakeCudaBf16Tensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    fake_logits = torch.zeros((12, 65536), dtype=torch.bfloat16).as_subclass(
+        _FakeCudaBf16Tensor
+    )
+    vocab = 65536
+    idx_np = np.array([0, 1], dtype=np.int32)
+    sampler = SimpleNamespace(
+        logitsprocs=SimpleNamespace(all=()),
+        needs_logits_processing=np.array([True, True], dtype=bool),
+        sampling_states=SimpleNamespace(
+            vocab_size=vocab,
+            temperature=SimpleNamespace(np=np.array([0.8, 1.0], dtype=np.float32)),
+            min_p=SimpleNamespace(np=np.array([0.0, 0.0], dtype=np.float32)),
+            top_k=SimpleNamespace(np=np.array([vocab, vocab], dtype=np.int32)),
+            top_p=SimpleNamespace(np=np.array([0.9, 0.95], dtype=np.float32)),
+        ),
+        apply_sampling_params=lambda *args, **kwargs: "FALLBACK",
+    )
+    monkeypatch.setattr(bs2_samp, "can_skip_logits_processors", lambda s, idx: True)
+    hit_rows: list[int] = []
+    monkeypatch.setattr(
+        bs2_samp,
+        "try_bf16_smem_top_p",
+        lambda s, logits, exp_idx: (hit_rows.append(logits.shape[0]) or "SMEM_HIT"),
+    )
+    iv11_ms.IluDeepseekV41ModelState._wrap_sampler_bf16_smem_top_p(sampler)
+    out = sampler.apply_sampling_params(
+        fake_logits,
+        torch.zeros((12,), dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        idx_np,
+        None,
+        None,
+        None,
+        None,
+        skip_top_k_top_p=False,
+    )
+    assert out == "SMEM_HIT"
+    assert hit_rows == [12]
+
+    # Negative control: SMEM_TOPP=0 falls back cleanly to orig_apply.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP", "0")
+    out_off = sampler.apply_sampling_params(
+        fake_logits,
+        torch.zeros((12,), dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        idx_np,
+        None,
+        None,
+        None,
+        None,
+        skip_top_k_top_p=False,
+    )
+    assert out_off == "FALLBACK"
 
 
 def test_bs2_router_pruning_compile_factors_isolate_cache_keys(monkeypatch, tmp_path):

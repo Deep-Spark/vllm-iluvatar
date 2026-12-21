@@ -10,7 +10,7 @@ import os
 import socket
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -156,7 +156,7 @@ class IxmmLLShapeBuffers:
     shared_layout: torch.Tensor | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class IxmmLLLayerState:
     """Bound IXMM LL runtime, W4A8 compute backend, and IXMM-scaled weights."""
 
@@ -164,12 +164,6 @@ class IxmmLLLayerState:
     compute: MoEComputeBackend
     weights: MoEWeights
     v4_packed: bool = False
-    owner_method: Any = None
-    quant_wrapper: Any = None
-    owner: Any = None
-    # Optional Track-B replica hook attached by model-specific perf packages
-    # (exposes ``active_entry(state, ids)`` and ``refresh()``).
-    replica_hook: Any = None
 
 
 @dataclass(frozen=True)
@@ -1388,7 +1382,6 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
         update_v4_weight_scale,
     )
 
-    replica_hooks: dict[int, Any] = {}
     for layer in model.modules():
         state = get_layer_state(layer)
         nvsm_weights = getattr(layer, "_ilu_ixmm_ll_nvsm_weights", None)
@@ -1405,108 +1398,15 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                 w13 = state.weights.w13_weight
                 if is_v4_weight_stale(w13):
                     invalidate_v4_weight(w13)
-                    state.v4_packed = pack_w13_v4_inplace(
-                        w13, state.weights.w13_weight_scale
-                    )
+                    pack_w13_v4_inplace(w13, state.weights.w13_weight_scale)
                 else:
                     update_v4_weight_scale(w13, state.weights.w13_weight_scale)
-            if state.replica_hook is not None:
-                replica_hooks[id(state.replica_hook)] = state.replica_hook
         if nvsm_weights is not None:
             divisor = nvsm_weights.spec.code_multiplier
             for name in ("w13_weight_scale", "w2_weight_scale"):
                 torch.div(
                     getattr(layer, name), divisor, out=getattr(nvsm_weights, name)
                 )
-    for hook in replica_hooks.values():
-        refresh_fn = getattr(hook, "refresh", None)
-        if callable(refresh_fn):
-            refresh_fn()
-    on_reload = getattr(model, "_ilu_on_weight_reload", None)
-    if callable(on_reload):
-        on_reload()
-
-
-def _iter_layer_moe_kernels(
-    layer: Any,
-    owner_method: Any = None,
-    quant_wrapper: Any = None,
-    owner: Any = None,
-):
-    seen: set[int] = set()
-    for holder, attr in (
-        (owner_method, "moe_kernel"),
-        (quant_wrapper, "moe_kernel"),
-        (getattr(layer, "quant_method", None), "moe_kernel"),
-        (owner, "_dp_ep_ll_moe_kernel"),
-    ):
-        kernel = getattr(holder, attr, None) if holder is not None else None
-        if kernel is not None and id(kernel) not in seen:
-            seen.add(id(kernel))
-            yield kernel
-
-
-def rebind_layer_weights(
-    layer: Any,
-    state: IxmmLLLayerState | None = None,
-    *,
-    owner_method: Any = None,
-    quant_wrapper: Any = None,
-    owner: Any = None,
-    w13_weight: torch.Tensor | None = None,
-    w2_weight: torch.Tensor | None = None,
-    old_w13_ptr: int | None = None,
-) -> None:
-    """Propagate updated weight tensors across every MoEWeights view and V4 registry."""
-    from .experts.ilu_compute_backend import MoEWeights
-
-    updates: dict[str, Any] = {}
-    if w13_weight is not None:
-        updates["w13_weight"] = w13_weight
-    if w2_weight is not None:
-        updates["w2_weight"] = w2_weight
-    if not updates:
-        return
-
-    if state is not None:
-        if owner_method is None:
-            owner_method = state.owner_method
-        if quant_wrapper is None:
-            quant_wrapper = state.quant_wrapper
-        if owner is None:
-            owner = state.owner
-        if isinstance(state.weights, MoEWeights):
-            state.weights = replace(state.weights, **updates)
-
-    if owner_method is not None and isinstance(
-        getattr(owner_method, "_runtime_weights", None), MoEWeights
-    ):
-        owner_method._runtime_weights = replace(
-            owner_method._runtime_weights, **updates
-        )
-
-    nvsm_weights = getattr(layer, "_ilu_ixmm_ll_nvsm_weights", None)
-    if isinstance(nvsm_weights, MoEWeights):
-        layer._ilu_ixmm_ll_nvsm_weights = replace(nvsm_weights, **updates)
-
-    for kernel in _iter_layer_moe_kernels(layer, owner_method, quant_wrapper, owner):
-        fused_experts = getattr(kernel, "fused_experts", None)
-        if fused_experts is not None and isinstance(
-            getattr(fused_experts, "weights", None), MoEWeights
-        ):
-            fused_experts.weights = replace(fused_experts.weights, **updates)
-
-    if (
-        state is not None
-        and state.v4_packed
-        and w13_weight is not None
-        and w13_weight.is_cuda
-    ):
-        from .experts.ilu_ixmm_w4a8 import register_v4_weight
-
-        register_v4_weight(
-            w13_weight, state.weights.w13_weight_scale, old_ptr=old_w13_ptr
-        )
 
 
 def _layer_compatibility_error(
@@ -1974,8 +1874,6 @@ def forward(
     tp_group: Any,
     *,
     use_fused_ag_ar: bool = True,
-    full_topk_ids: torch.Tensor | None = None,
-    pending_shared: tuple[torch.Tensor, torch.cuda.Stream] | None = None,
 ) -> torch.Tensor:
     """Overlap shared-expert compute with IXMM transit, then combine TP outputs."""
     runtime = state.runtime
@@ -1994,8 +1892,7 @@ def forward(
     # -> fused_dispatch_recv_shared_fc2 -> V4 FC1 -> swiglu_quant
     # -> combine_v1(hot_first, shared_x=shared_out).
     if (
-        pending_shared is None
-        and tp_chunk_sizes is None
+        tp_chunk_sizes is None
         and tp_world == 1
         and padding == 0
         and getattr(runtime, "has_fused_tp1_shared", False)
@@ -2066,58 +1963,27 @@ def forward(
                     shared_scale=1.0,
                 )
 
-    replica_pair = None
-    replica_hook = state.replica_hook
-    if replica_hook is not None:
-        active_fn = getattr(replica_hook, "active_entry", None)
-        if callable(active_fn):
-            replica_pair = active_fn(state, ids)
+    buffers = runtime.dispatch_send(hidden, ids)
+    shared = shared_layer(shared_input)
+    runtime.dispatch_recv(buffers)
 
-    if replica_pair is not None:
-        arena, entry = replica_pair
-        chunks = (
-            (int(tp_chunk_sizes[0]), int(tp_chunk_sizes[1]))
-            if tp_chunk_sizes is not None and len(tp_chunk_sizes) == 2
-            else None
+    if (
+        tp_chunk_sizes is None
+        and tp_world == 1
+        and padding == 0
+        and getattr(runtime.ops, "combine_supports_shared_x", False)
+    ):
+        return run_routed_experts(
+            buffers,
+            state,
+            ids,
+            weights,
+            shared_x=shared.contiguous(),
+            router_scale=routed_scale,
+            shared_scale=1.0,
         )
-        mapped = arena.plan(entry, ids, full_topk_ids, chunks)
-        arena.start(hidden, mapped)
-        if pending_shared is not None:
-            shared, side_stream = pending_shared
-            cur_stream = torch.cuda.current_stream(shared.device)
-            cur_stream.wait_stream(side_stream)
-            shared.record_stream(cur_stream)
-        else:
-            shared = shared_layer(shared_input)
-        routed = arena.finish(entry, mapped, weights)
-    else:
-        buffers = runtime.dispatch_send(hidden, ids)
-        if pending_shared is not None:
-            shared, side_stream = pending_shared
-            cur_stream = torch.cuda.current_stream(shared.device)
-            cur_stream.wait_stream(side_stream)
-            shared.record_stream(cur_stream)
-        else:
-            shared = shared_layer(shared_input)
-        runtime.dispatch_recv(buffers)
 
-        if (
-            tp_chunk_sizes is None
-            and tp_world == 1
-            and padding == 0
-            and getattr(runtime.ops, "combine_supports_shared_x", False)
-        ):
-            return run_routed_experts(
-                buffers,
-                state,
-                ids,
-                weights,
-                shared_x=shared.contiguous(),
-                router_scale=routed_scale,
-                shared_scale=1.0,
-            )
-
-        routed = run_routed_experts(buffers, state, ids, weights)
+    routed = run_routed_experts(buffers, state, ids, weights)
 
     if (
         tp_chunk_sizes is not None
@@ -2210,12 +2076,11 @@ def prepare_model_decode(model, ep_group, tp_group):
             continue
         if runner.moe_config.in_dtype != torch.bfloat16:
             continue
-        quant_wrapper = getattr(runner, "_quant_method", None)
-        method = getattr(quant_wrapper, "old_quant_method", quant_wrapper)
+        method = getattr(runner._quant_method, "old_quant_method", runner._quant_method)
         compute = getattr(method, "_compute", None)
         weights = getattr(method, "_runtime_weights", None)
         if compute is not None and weights is not None:
-            layers[name] = (routed, compute, weights, method, quant_wrapper, owner)
+            layers[name] = (routed, compute, weights)
 
     enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
     vote = (enabled, tuple(sorted(layers)))
@@ -2229,27 +2094,5 @@ def prepare_model_decode(model, ep_group, tp_group):
                 ep_group.world_size,
             )
         return
-    prepared_layers: dict[str, tuple[Any]] = {}
     for name in vote[1]:
-        routed, compute, weights, method, quant_wrapper, owner = layers.pop(name)
-        maybe_prepare_layer(
-            routed,
-            compute,
-            weights,
-            ep_group=ep_group,
-            tp_group=tp_group,
-        )
-        state = get_layer_state(routed)
-        if state is not None:
-            state.owner_method = method
-            state.quant_wrapper = quant_wrapper
-            state.owner = owner
-        prepared_layers[name] = (routed,)
-    # Drop all temporary references to pre-rebind MoEWeights before hooks run so
-    # hooks (e.g. hot-28 replica expansion) can reclaim old 24-expert storage
-    # immediately per layer without holding a duplicate copy across all layers.
-    layers.clear()
-    del routed, compute, weights, method, quant_wrapper, owner
-    on_prepared = getattr(model, "_ilu_on_ixmm_ll_prepared", None)
-    if callable(on_prepared):
-        on_prepared(prepared_layers, ep_group, get_layer_state)
+        maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)

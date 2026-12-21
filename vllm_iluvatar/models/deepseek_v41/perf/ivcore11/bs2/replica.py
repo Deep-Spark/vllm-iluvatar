@@ -12,23 +12,180 @@ combine v1).
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import re
+import weakref
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
-from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
-    v4_ops_available,
-)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
-    rebind_layer_weights,
+    get_layer_state,
 )
 
 from . import bs2_enabled, bs2_replica_plan_path, load_ivcore11_kernels
+
+
+def v4_ops_available() -> bool:
+    """Return True iff the installed ``ixmm`` exposes V4 FC1 + packing ops."""
+    try:
+        from ixmm.gemm.i4_i8_fp16 import (
+            gemm_i4_i8_fp16_graph_group_v4,
+            pack_w4a8_tiled_weight,
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return False
+    return gemm_i4_i8_fp16_graph_group_v4 is not None and (
+        pack_w4a8_tiled_weight is not None
+    )
+
+
+def register_v4_weight(
+    w: torch.Tensor, scale: torch.Tensor, *, old_ptr: int | None = None
+) -> None:
+    """Register an already-V4-packed tensor after BS2 replica storage expansion."""
+    if (
+        not isinstance(w, torch.Tensor)
+        or not w.is_cuda
+        or not w.is_contiguous()
+        or w.ndim != 3
+        or w.dtype != torch.int8
+        or w.numel() <= 0
+    ):
+        raise ValueError(
+            "register_v4_weight requires a non-empty contiguous CUDA 3D int8 tensor"
+        )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8_mod,
+    )
+
+    if old_ptr is not None and old_ptr != w.data_ptr():
+        w4a8_mod._V4_WEIGHT_REGISTRY.pop(old_ptr, None)
+    w4a8_mod._V4_WEIGHT_REGISTRY[w.data_ptr()] = (
+        weakref.ref(w),
+        scale,
+        w._version,
+        w4a8_mod._v4_weight_fingerprint(w),
+    )
+
+
+def _iter_layer_moe_kernels(
+    layer: Any,
+    owner_method: Any = None,
+    quant_wrapper: Any = None,
+    owner: Any = None,
+):
+    seen: set[int] = set()
+    for holder, attr in (
+        (owner_method, "moe_kernel"),
+        (quant_wrapper, "moe_kernel"),
+        (getattr(layer, "quant_method", None), "moe_kernel"),
+        (owner, "_dp_ep_ll_moe_kernel"),
+    ):
+        kernel = getattr(holder, attr, None) if holder is not None else None
+        if kernel is not None and id(kernel) not in seen:
+            seen.add(id(kernel))
+            yield kernel
+
+
+def rebind_layer_weights(
+    layer: Any,
+    state: Any = None,
+    *,
+    owner_method: Any = None,
+    quant_wrapper: Any = None,
+    owner: Any = None,
+    w13_weight: torch.Tensor | None = None,
+    w2_weight: torch.Tensor | None = None,
+    old_w13_ptr: int | None = None,
+) -> Any:
+    """Propagate expanded replica weights across MoEWeights views and V4 registry.
+
+    Keeps mainline ``IxmmLLLayerState`` frozen by writing a replaced state back
+    onto ``layer._ilu_ixmm_ll_state`` rather than mutating the dataclass.
+    """
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (  # noqa: E501
+        MoEWeights,
+    )
+
+    updates: dict[str, Any] = {}
+    if w13_weight is not None:
+        updates["w13_weight"] = w13_weight
+    if w2_weight is not None:
+        updates["w2_weight"] = w2_weight
+    if not updates:
+        return state
+
+    new_state = state
+    if state is not None and isinstance(getattr(state, "weights", None), MoEWeights):
+        new_state = replace(state, weights=replace(state.weights, **updates))
+        layer._ilu_ixmm_ll_state = new_state
+
+    if owner_method is not None and isinstance(
+        getattr(owner_method, "_runtime_weights", None), MoEWeights
+    ):
+        owner_method._runtime_weights = replace(
+            owner_method._runtime_weights, **updates
+        )
+
+    nvsm_weights = getattr(layer, "_ilu_ixmm_ll_nvsm_weights", None)
+    if isinstance(nvsm_weights, MoEWeights):
+        layer._ilu_ixmm_ll_nvsm_weights = replace(nvsm_weights, **updates)
+
+    for kernel in _iter_layer_moe_kernels(layer, owner_method, quant_wrapper, owner):
+        fused_experts = getattr(kernel, "fused_experts", None)
+        if fused_experts is not None and isinstance(
+            getattr(fused_experts, "weights", None), MoEWeights
+        ):
+            fused_experts.weights = replace(fused_experts.weights, **updates)
+
+    if (
+        new_state is not None
+        and getattr(new_state, "v4_packed", False)
+        and w13_weight is not None
+        and w13_weight.is_cuda
+    ):
+        register_v4_weight(
+            w13_weight, new_state.weights.w13_weight_scale, old_ptr=old_w13_ptr
+        )
+    return new_state
+
+
+def _plan_content_digest(plan: dict[str, Any], selected: set[int]) -> str:
+    """Return a deterministic SHA-256 digest covering all selected layers' copies & tables."""
+    canonical = {
+        str(layer_id): {
+            "copies": plan["plans"][str(layer_id)]["copies"],
+            "table": plan["plans"][str(layer_id)]["table"],
+        }
+        for layer_id in sorted(selected)
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def collect_model_moe_layers(
+    model: torch.nn.Module,
+) -> dict[str, tuple[Any, Any, Any, Any]]:
+    """Discover IXMM-LL-prepared MoE layers on ``model`` without touching common MoE."""
+    layers: dict[str, tuple[Any, Any, Any, Any]] = {}
+    for name, owner in model.named_modules():
+        runner = getattr(owner, "experts", None)
+        routed = getattr(runner, "routed_experts", None)
+        if routed is None or get_layer_state(routed) is None:
+            continue
+        quant_wrapper = getattr(runner, "_quant_method", None)
+        method = getattr(quant_wrapper, "old_quant_method", quant_wrapper)
+        layers[name] = (routed, method, quant_wrapper, owner)
+    return layers
 
 
 def _validate_plan(plan: Any, selected: set[int]) -> bool:
@@ -270,16 +427,61 @@ class ReplicaArena:
         self.sa = new((rows,), torch.float32)
         self.count = new((28,), torch.int32)
         self.out = new((6, self.hidden), torch.bfloat16)
+        self._init_and_warmup_workspaces(
+            group, device, dispatch, warmup_w2, warmup_w2_scale
+        )
 
-        init_err: str | None = None
-        try:
-            dispatch.dispatch_low_latency_v2_init(self.dw)
-            # Pre-warm Combine V1 outside CUDA Graph capture so its one-time
-            # wire cudaMemsetAsync and initial generation advance never enter a
-            # captured graph.
-            empty_ids = torch.full((6, 6), -1, dtype=torch.int32, device=device)
-            empty_gates = torch.zeros((6, 6), dtype=torch.float32, device=device)
-            self.combine(
+    def _init_and_warmup_workspaces(
+        self,
+        group: Any,
+        device: torch.device,
+        dispatch: Any,
+        warmup_w2: torch.Tensor,
+        warmup_w2_scale: torch.Tensor,
+    ) -> None:
+        """Staged 3-phase workspace init + Combine V1 warmup with per-stage voting."""
+
+        def _run_stage(
+            stage_name: str,
+            operation: Callable[[], None],
+            *,
+            collective_op: bool = False,
+            sync_on_close: bool = True,
+        ) -> None:
+            stage_err: str | None = None
+            try:
+                operation()
+            except Exception as exc:
+                stage_err = str(exc)
+            stage_votes: list[Any] = [None] * int(group.world_size)
+            dist.all_gather_object(stage_votes, stage_err is None, group=self.control)
+            if not all(stage_votes):
+                # If some ranks launched a collective NVSHMEM kernel while others
+                # failed to launch, do not block in cudaSynchronize or shmem_free.
+                partial_collective = collective_op and any(stage_votes)
+                self.close(
+                    collective=not partial_collective,
+                    sync=sync_on_close and not partial_collective,
+                )
+                raise RuntimeError(
+                    f"ReplicaArena {stage_name} failed: "
+                    f"{stage_err or 'remote rank failed'}"
+                )
+
+        # Stage 1: Confirm dispatch_init succeeded on every rank before anyone
+        # launches the collective Combine V1 warmup kernel.
+        _run_stage(
+            "dispatch_init",
+            lambda: dispatch.dispatch_low_latency_v2_init(self.dw),
+        )
+
+        # Stage 2: Pre-warm Combine V1 outside CUDA Graph capture; confirm every
+        # rank submitted the kernel before any rank blocks waiting for its barrier.
+        empty_ids = torch.full((6, 6), -1, dtype=torch.int32, device=device)
+        empty_gates = torch.zeros((6, 6), dtype=torch.float32, device=device)
+        _run_stage(
+            "combine warmup launch",
+            lambda: self.combine(
                 self.act,
                 self.sa,
                 warmup_w2,
@@ -290,24 +492,24 @@ class ReplicaArena:
                 empty_gates,
                 self.out,
                 self.cw,
-            )
-            torch.cuda.synchronize(device)
-        except Exception as exc:
-            init_err = str(exc)
-        init_votes: list[Any] = [None] * int(group.world_size)
-        dist.all_gather_object(init_votes, init_err is None, group=self.control)
-        if not all(init_votes):
-            self.close(collective=True)
-            raise RuntimeError(
-                f"ReplicaArena workspace init/warmup failed: {init_err or 'remote rank failed'}"
-            )
+            ),
+            collective_op=True,
+        )
+
+        # Stage 3: Only after every rank submitted Combine V1, synchronize the
+        # stream and verify completion across the group.
+        _run_stage(
+            "combine warmup completion",
+            lambda: torch.cuda.current_stream(device).synchronize(),
+            sync_on_close=False,
+        )
         dist.barrier(group=self.control)
 
-    def close(self, *, collective: bool = True) -> None:
+    def close(self, *, collective: bool = True, sync: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._device.type == "cuda" and torch.cuda.is_available():
+        if sync and self._device.type == "cuda" and torch.cuda.is_available():
             with suppress(Exception):
                 torch.cuda.synchronize(self._device)
         # Clear all tensor views over symmetric memory before releasing it.
@@ -431,32 +633,41 @@ class ReplicaController:
         self._ep_group = ep_group
         self._plan = plan
         self._arena: ReplicaArena | None = arena
-        # Keyed by IxmmLLLayerState object (never raw id(state) across lifetimes).
+        # Keyed by routed_experts module object (never mutates frozen IxmmLLLayerState).
         self._bindings: dict[int, tuple[int, Any, tuple[Any, ...]]] = {}
-        self._states: list[Any] = []
 
-    def bind(self, layer_idx: int, state: Any, entry: tuple[Any, ...]) -> None:
-        self._bindings[id(state)] = (layer_idx, state, entry)
-        self._states.append(state)
-        state.replica_hook = self
+    def bind(self, layer_idx: int, routed: Any, entry: tuple[Any, ...]) -> None:
+        self._bindings[id(routed)] = (layer_idx, routed, entry)
 
     def active_entry(
-        self, state: Any, ids: torch.Tensor
+        self, routed: Any, ids: torch.Tensor
     ) -> tuple[ReplicaArena, tuple[Any, ...]] | None:
         if self._arena is None or ids.shape != (6, 6):
             return None
-        record = self._bindings.get(id(state))
-        if record is None or record[1] is not state:
+        record = self._bindings.get(id(routed))
+        if record is None or record[1] is not routed:
             return None
         return self._arena, record[2]
+
+    def owns_model(self, model: torch.nn.Module) -> bool:
+        if not self._bindings:
+            return False
+        for mod in model.modules():
+            rec = self._bindings.get(id(mod))
+            if rec is not None and rec[1] is mod:
+                return True
+        return False
 
     @torch.inference_mode()
     def refresh(self) -> None:
         if self._arena is None:
             return
-        for layer_idx, state, entry in sorted(
+        for layer_idx, routed, entry in sorted(
             self._bindings.values(), key=lambda rec: rec[0]
         ):
+            state = get_layer_state(routed)
+            if state is None:
+                continue
             inv = self._plan["plans"][str(layer_idx)]
             self._arena.exchange(entry[1], inv)
             self._arena.exchange(entry[3], inv)
@@ -469,38 +680,55 @@ class ReplicaController:
         torch.cuda.synchronize()
         dist.barrier(group=self._ep_group.cpu_group)
 
-    def close(self, *, collective: bool = True) -> None:
-        for state in self._states:
-            if getattr(state, "replica_hook", None) is self:
-                state.replica_hook = None
-        self._states.clear()
+    def close(self, *, collective: bool = True, sync: bool = True) -> None:
         self._bindings.clear()
         if self._arena is not None:
-            self._arena.close(collective=collective)
+            self._arena.close(collective=collective, sync=sync)
             self._arena = None
 
 
 def attach_replica_controller(
-    layers: dict[str, Any],
+    layers_or_model: dict[str, Any] | torch.nn.Module,
     ep_group: Any,
-    lookup: Any,
+    lookup: Any = None,
     *,
     view: Any = _ByteView,
 ) -> ReplicaController | None:
-    """Collectively validate and attach a ``ReplicaController`` to target layers."""
-    if not bs2_enabled() or not bs2_replica_plan_path():
-        return None
-    loaded = _load_plan()
-    active_layers: list[tuple[int, Any, Any]] = []
-    local_ok = loaded is not None and v4_ops_available()
+    """Collectively validate enablement + full plan content, then attach controller.
+
+    Every EP rank always participates in the initial ``all_gather_object`` vote
+    (even when BS2 is off or ``VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN`` is empty)
+    so asymmetric env/plan configuration across ranks cleanly returns ``None``
+    instead of deadlocking in collectives or ``ReplicaArena.exchange()``.
+    """
+    if lookup is None:
+        lookup = get_layer_state
+
+    if isinstance(layers_or_model, torch.nn.Module):
+        layers = collect_model_moe_layers(layers_or_model)
+    else:
+        layers = layers_or_model
+
+    enabled_local = bool(bs2_enabled() and bs2_replica_plan_path())
+    loaded = _load_plan() if enabled_local else None
+    active_layers: list[tuple[int, Any, Any, Any, Any, Any]] = []
+    local_ok = enabled_local and loaded is not None and v4_ops_available()
     plan: dict[str, Any] = {}
     selected: set[int] = set()
     hidden = intermediate = 0
     limit = 10.0
+    plan_digest = ""
     if local_ok and loaded is not None:
         plan, selected = loaded
         for name, item in layers.items():
-            routed = item[0]
+            if isinstance(item, tuple):
+                routed = item[0]
+                owner_method = item[1] if len(item) > 1 else None
+                quant_wrapper = item[2] if len(item) > 2 else None
+                owner = item[3] if len(item) > 3 else None
+            else:
+                routed = item
+                owner_method = quant_wrapper = owner = None
             idx = _which_layer(name, selected)
             state = lookup(routed)
             if idx is None or state is None:
@@ -521,17 +749,25 @@ def attach_replica_controller(
             hidden = int(cfg.hidden)
             intermediate = int(cfg.intermediate)
             limit = float(cfg.limit) if cfg.limit is not None else -1.0
-            active_layers.append((idx, routed, state))
+            active_layers.append(
+                (idx, routed, state, owner_method, quant_wrapper, owner)
+            )
         w13 = w2 = None
         if len(active_layers) != len(selected):
             local_ok = False
+        elif local_ok:
+            plan_digest = _plan_content_digest(plan, selected)
 
-    votes: list[Any] = [None] * int(ep_group.world_size)
-    dist.all_gather_object(
-        votes,
-        (local_ok, tuple(sorted(idx for idx, _, _ in active_layers))),
-        group=ep_group.cpu_group,
+    vote_payload = (
+        local_ok,
+        tuple(sorted(rec[0] for rec in active_layers)) if local_ok else (),
+        plan_digest if local_ok else "",
+        hidden if local_ok else 0,
+        intermediate if local_ok else 0,
+        limit if local_ok else 0.0,
     )
+    votes: list[Any] = [None] * int(ep_group.world_size)
+    dist.all_gather_object(votes, vote_payload, group=ep_group.cpu_group)
     if not all(v[0] for v in votes) or any(v != votes[0] for v in votes):
         return None
     if not active_layers:
@@ -563,7 +799,14 @@ def attach_replica_controller(
     del warmup_w2, warmup_w2_scale
     controller = ReplicaController(ep_group, plan, arena)
     try:
-        for layer_idx, routed, state in active_layers:
+        for (
+            layer_idx,
+            routed,
+            state,
+            owner_method,
+            quant_wrapper,
+            owner,
+        ) in active_layers:
             # Expand w13 and w2 sequentially, swapping Parameter.data in place
             # and rebinding every MoEWeights reference immediately so the old
             # 24-expert storage is reclaimed before the next allocation.
@@ -577,8 +820,14 @@ def attach_replica_controller(
                 routed.w13_weight.data = w28[:24]
             else:
                 routed.w13_weight = torch.nn.Parameter(w28[:24], requires_grad=False)
-            rebind_layer_weights(
-                routed, state, w13_weight=routed.w13_weight, old_w13_ptr=old_w_ptr
+            state = rebind_layer_weights(
+                routed,
+                state,
+                owner_method=owner_method,
+                quant_wrapper=quant_wrapper,
+                owner=owner,
+                w13_weight=routed.w13_weight,
+                old_w13_ptr=old_w_ptr,
             )
             del orig_w
             torch.cuda.empty_cache()
@@ -592,7 +841,14 @@ def attach_replica_controller(
                 routed.w2_weight.data = v28[:24]
             else:
                 routed.w2_weight = torch.nn.Parameter(v28[:24], requires_grad=False)
-            rebind_layer_weights(routed, state, w2_weight=routed.w2_weight)
+            state = rebind_layer_weights(
+                routed,
+                state,
+                owner_method=owner_method,
+                quant_wrapper=quant_wrapper,
+                owner=owner,
+                w2_weight=routed.w2_weight,
+            )
             del orig_v
             torch.cuda.empty_cache()
 
@@ -613,7 +869,7 @@ def attach_replica_controller(
                 v28,
                 _scales(state.weights.w2_weight_scale),
             )
-            controller.bind(layer_idx, state, entry)
+            controller.bind(layer_idx, routed, entry)
         torch.cuda.synchronize(dev)
         torch.cuda.empty_cache()
         dist.barrier(group=ep_group.cpu_group)

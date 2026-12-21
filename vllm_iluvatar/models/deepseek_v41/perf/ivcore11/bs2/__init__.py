@@ -20,6 +20,7 @@ logger = init_logger(__name__)
 # All BS2 sub-switches are registered in vllm_iluvatar.envs._ILU_SCOPED_ENV_VARS
 # so default compile_factors() is unchanged when VLLM_ILU_DSV41_PERF=0.
 BS2_ENABLED_ENV = "VLLM_ILU_DSV41_IVCORE11_BS2"
+BS2_DSPARK_IXMM_LL_DECODE_ENV = "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK"
 BS2_DIRECT_WOB_POST_ENV = "VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST"
 BS2_SMEM_TOPP_ENV = "VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP"
 BS2_REPLICA_PLAN_ENV = "VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN"
@@ -40,6 +41,7 @@ BS2_ROUTER_MID_LO_ENV = "VLLM_ILU_DSV41_ROUTER_MID_LO"
 BS2_ROUTER_MID_HI_ENV = "VLLM_ILU_DSV41_ROUTER_MID_HI"
 
 _bs2_requested = _bool_reader(BS2_ENABLED_ENV, "0")
+bs2_dspark_ixmm_ll_decode_enabled = _bool_reader(BS2_DSPARK_IXMM_LL_DECODE_ENV, "0")
 bs2_direct_wob_post_enabled = _bool_reader(BS2_DIRECT_WOB_POST_ENV, "1")
 bs2_smem_topp_enabled = _bool_reader(BS2_SMEM_TOPP_ENV, "1")
 bs2_replica_plan_path = _str_reader(BS2_REPLICA_PLAN_ENV, "")

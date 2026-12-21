@@ -30,14 +30,90 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.distributed as dist
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.states import RequestState
 
 from .replay import DeepseekV41ModelState
 
+logger = init_logger(__name__)
+
 # The kwarg the model reads when ``input_ids`` has been blanked. Not named
 # ``input_ids``: the runner overwrites that key right after the merge.
 RAW_INPUT_IDS_KWARG = "raw_input_ids"
+
+
+def _is_dspark_v41_draft_model(draft_model: Any, vllm_config: Any) -> bool:
+    """Return True when ``draft_model`` is a DeepSeek-V4.1 DSpark draft model."""
+    if draft_model is None:
+        return False
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is not None:
+        use_dspark = getattr(spec_cfg, "use_dspark", None)
+        is_dspark_spec = (
+            bool(use_dspark())
+            if callable(use_dspark)
+            else getattr(spec_cfg, "method", None) == "dspark"
+        )
+        if not is_dspark_spec:
+            return False
+    cls_names = {cls.__name__ for cls in type(draft_model).__mro__}
+    return bool(
+        cls_names & {"IluDSparkV41DraftModel", "DSparkV41DraftModel", "CQDraftModel"}
+    )
+
+
+def prepare_dspark_ixmm_ll_decode(runner: Any) -> bool:
+    """Collectively confirm DSpark IXMM LL decode enablement across EP, then init.
+
+    Every rank in the EP group votes via ``all_gather_object`` BEFORE any rank
+    returns early on env flags or draft-model detection, preventing peers from
+    deadlocking inside ``prepare_model_decode()`` when switches/models differ.
+    """
+    import vllm_iluvatar.envs as ilu_envs
+
+    from .bs2 import bs2_dspark_ixmm_ll_decode_enabled
+
+    vllm_config = getattr(runner, "vllm_config", None)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if (
+        parallel is None
+        or not parallel.enable_expert_parallel
+        or parallel.data_parallel_size <= 1
+    ):
+        return False
+
+    speculator = getattr(runner, "speculator", None)
+    draft_model = getattr(speculator, "model", None)
+    local_ready = bool(
+        ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE
+        and bs2_dspark_ixmm_ll_decode_enabled()
+        and _is_dspark_v41_draft_model(draft_model, vllm_config)
+    )
+
+    from vllm.distributed import get_ep_group, get_tp_group
+
+    ep_group = get_ep_group()
+    if dist.is_initialized() and getattr(ep_group, "cpu_group", None) is not None:
+        votes: list[Any] = [None] * int(ep_group.world_size)
+        dist.all_gather_object(votes, local_ready, group=ep_group.cpu_group)
+        if not all(votes):
+            if any(votes) and int(ep_group.rank_in_group) == 0:
+                logger.warning(
+                    "Skipping DSpark IXMM LL decode: inconsistent enablement across EP ranks (%s)",
+                    votes,
+                )
+            return False
+    elif not local_ready:
+        return False
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        prepare_model_decode,
+    )
+
+    prepare_model_decode(draft_model, ep_group, get_tp_group())
+    return True
 
 
 class IluDeepseekV41ModelState(DeepseekV41ModelState):
@@ -63,9 +139,7 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
 
         if getattr(sampler, "_iv11_bs2_smem_topp_wrapped", False):
             return
-        from vllm_iluvatar.v1.sample.ops.bf16_top_p import eligible
-
-        from .bs2.sampling import try_bf16_smem_top_p
+        from .bs2.sampling import smem_top_p_eligible, try_bf16_smem_top_p
 
         orig_apply = sampler.apply_sampling_params
 
@@ -81,7 +155,7 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
             seq_lens_upper_bound_np,
             skip_top_k_top_p=False,
         ):
-            if eligible(sampler, logits, idx_mapping_np, skip_top_k_top_p):
+            if smem_top_p_eligible(sampler, logits, idx_mapping_np, skip_top_k_top_p):
                 fast = try_bf16_smem_top_p(sampler, logits, expanded_idx_mapping)
                 if fast is not None:
                     return fast
@@ -100,22 +174,47 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         sampler.apply_sampling_params = _bs2_apply_sampling_params
         sampler._iv11_bs2_smem_topp_wrapped = True
 
-    def on_model_loaded(self, runner) -> None:
-        from vllm_iluvatar.models.deepseek_v41.model_state import (
-            prepare_dspark_ixmm_ll_decode,
-        )
-
-        # Prepare DSpark IXMM LL decode before BS2 initialization (which packs
-        # draft shared panels / context-KV) and even when BS2 is disabled.
+    def _initialize_bs2_lifecycle(self, runner) -> None:
+        # 1. Collectively prepare DSpark IXMM LL decode BEFORE BS2 init and
+        #    even when BS2 is disabled.
         prepare_dspark_ixmm_ll_decode(runner)
 
         from .bs2 import bs2_enabled
 
-        if not bs2_enabled():
-            return
-        from .bs2.runtime import initialize_bs2_runtime
+        rt = None
+        if bs2_enabled():
+            from .bs2.runtime import initialize_bs2_runtime
 
-        initialize_bs2_runtime(runner)
+            rt = initialize_bs2_runtime(runner)
+
+        # 2. Collectively vote on optional BS2 hot-28 replica placement across
+        #    all EP ranks BEFORE any rank skips due to empty plan / BS2=0.
+        vllm_config = getattr(runner, "vllm_config", None)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if (
+            parallel is not None
+            and parallel.enable_expert_parallel
+            and parallel.data_parallel_size > 1
+            and dist.is_initialized()
+        ):
+            from vllm.distributed import get_ep_group
+
+            from .bs2.replica import attach_replica_controller
+            from .bs2.runtime import get_bs2_runtime
+
+            ep_group = get_ep_group()
+            if getattr(ep_group, "cpu_group", None) is not None:
+                model = runner.get_model()
+                if rt is None:
+                    rt = get_bs2_runtime()
+                if rt.replica_controller is not None:
+                    rt.replica_controller.close()
+                    rt.replica_controller = None
+                if model is not None:
+                    rt.replica_controller = attach_replica_controller(model, ep_group)
+
+    def on_model_loaded(self, runner) -> None:
+        self._initialize_bs2_lifecycle(runner)
 
     def shutdown(self) -> None:
         from .bs2.runtime import get_bs2_runtime
@@ -123,6 +222,10 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         get_bs2_runtime().shutdown()
 
     def configure_prefix_reuse(self, runner):
+        # Mainline gpu_worker.load_model() invokes configure_prefix_reuse() right
+        # after prepare_model_decode(), keeping worker lifecycle zero-diff.
+        self._initialize_bs2_lifecycle(runner)
+
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
 
         if not enabled(runner.vllm_config):
@@ -150,6 +253,20 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
 
             context = ConsumerPrefixState(runner, models[0])
             models[0].consumer_prefix_state = context
+        orig_shutdown = getattr(context, "shutdown", None)
+        if callable(orig_shutdown):
+            import functools
+
+            @functools.wraps(orig_shutdown)
+            def _shutdown_with_bs2(*args, **kwargs):
+                try:
+                    self.shutdown()
+                except Exception:
+                    orig_shutdown(*args, **kwargs)
+                    raise
+                return orig_shutdown(*args, **kwargs)
+
+            context.shutdown = _shutdown_with_bs2
         self.prefix_state = context
         return context
 

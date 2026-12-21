@@ -19,7 +19,12 @@ import torch.distributed as dist
 
 from vllm_iluvatar.ilu_patch import general_patch
 
-from . import bs2_direct_wob_post_enabled, bs2_enabled, load_ivcore11_kernels
+from . import (
+    bs2_direct_wob_post_enabled,
+    bs2_enabled,
+    bs2_smem_topp_enabled,
+    load_ivcore11_kernels,
+)
 from .attention_indexer import prepare_dspark_context_kv_pack
 from .candidate_gumbel import get_default_lane_keys, release_default_lane_keys
 from .mhc_post import (
@@ -28,7 +33,11 @@ from .mhc_post import (
     release_mhc_side_streams,
 )
 from .router import preallocate_router_buffers, release_router_buffers
-from .sampling import preallocate_sampling_workspace, release_sampling_workspaces
+from .sampling import (
+    preallocate_sampling_workspace,
+    release_sampling_workspaces,
+    resolve_sampling_workspace_rows,
+)
 from .shared_expert import (
     invalidate_shared_panels,
     preallocate_shared_side_stream,
@@ -1226,6 +1235,56 @@ def _install_runner_patches() -> None:
 
     general_patch.register_once("ivcore11_bs2_gumbel", _patch_gumbel)
 
+    # 6. BS2 weight-reload hook (scoped here so common ilu_ixmm_ll_decode.py stays untouched)
+    def _patch_weight_reload() -> None:
+        from vllm_iluvatar.model_executor.layers.fused_moe import (
+            ilu_ixmm_ll_decode as ll_mod,
+        )
+
+        orig_refresh = ll_mod.refresh_model_decode_scales
+
+        @functools.wraps(orig_refresh)
+        def _bs2_refresh_model_decode_scales(model: torch.nn.Module) -> None:
+            orig_refresh(model)
+            rt = _RUNTIME
+            if not (bs2_enabled() and rt.active):
+                return
+            if rt.replica_controller is not None and rt.replica_controller.owns_model(
+                model
+            ):
+                rt.replica_controller.refresh()
+            on_reload = getattr(model, "_ilu_on_weight_reload", None)
+            if callable(on_reload):
+                on_reload()
+
+        ll_mod.refresh_model_decode_scales = _bs2_refresh_model_decode_scales
+
+    general_patch.register_once("ivcore11_bs2_weight_reload", _patch_weight_reload)
+
+
+_EP_DESTROY_HOOKED_ATTR = "_iv11_bs2_destroy_hooked"
+
+
+def _install_ep_destroy_hook(ep_group: Any) -> None:
+    """Release BS2 NVSHMEM/CUDA resources when ``ep_group.destroy()`` runs on shutdown."""
+    if ep_group is None or getattr(ep_group, _EP_DESTROY_HOOKED_ATTR, False):
+        return
+    orig_destroy = getattr(ep_group, "destroy", None)
+    if not callable(orig_destroy):
+        return
+
+    @functools.wraps(orig_destroy)
+    def _bs2_destroy(*args: Any, **kwargs: Any) -> Any:
+        try:
+            _RUNTIME.shutdown()
+        except Exception:
+            orig_destroy(*args, **kwargs)
+            raise
+        return orig_destroy(*args, **kwargs)
+
+    ep_group.destroy = _bs2_destroy
+    setattr(ep_group, _EP_DESTROY_HOOKED_ATTR, True)
+
 
 def initialize_bs2_runtime(model_runner: Any) -> Bs2RuntimeState:
     """Initialize all BS2 runtime state, groups, buffers, and hooks outside capture."""
@@ -1242,18 +1301,17 @@ def initialize_bs2_runtime(model_runner: Any) -> Bs2RuntimeState:
     preallocate_mhc_side_stream(dev)
     preallocate_shared_side_stream(dev)
 
-    max_tokens = int(
-        getattr(
-            getattr(model_runner, "scheduler_config", None),
-            "max_num_batched_tokens",
-            128,
-        )
-        or 128
-    )
-    preallocate_sampling_workspace(dev, max(24, max_tokens))
+    if bs2_smem_topp_enabled():
+        sample_rows = resolve_sampling_workspace_rows(model_runner)
+        if sample_rows > 0:
+            preallocate_sampling_workspace(dev, sample_rows)
 
     if dist.is_initialized():
         rt.ensure_groups()
+        with suppress(Exception):
+            from vllm.distributed import get_ep_group
+
+            _install_ep_destroy_hook(get_ep_group())
 
     model = model_runner.get_model()
     target_lm_head = None

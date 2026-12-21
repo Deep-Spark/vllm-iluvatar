@@ -68,6 +68,7 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 from . import mhc
 from .attention import IluDeepseekV41Attention
 from .config import (
+    apply_w8a8_gemm_format,
     decode_ll_uses_nvsm,
     dsv41_p21_producer_full_l20_enabled,
     dsv41_p21_step_kv_only_enabled,
@@ -713,6 +714,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             self.embed_tokens = PPMissingLayer()
 
         self._build_layers(vllm_config, prefix, pp)
+        apply_w8a8_gemm_format(self)
         self._build_transfer_buffers(max_tokens)
 
         if pp.is_last_rank:

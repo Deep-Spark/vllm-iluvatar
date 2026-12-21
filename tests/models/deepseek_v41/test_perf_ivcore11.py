@@ -225,6 +225,62 @@ def test_pure_swa_prefill_respects_role_backend_dispatch(monkeypatch):
     attest.assert_called_once_with("ixformer_swa_window_kept")
 
 
+@pytest.mark.parametrize("m", [1, 17])
+def test_w8a8_perf_table_matches_loaded_layout(monkeypatch, m):
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    scheme = IluCompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        ilu_params={
+            "mixed_strategy": "CHANNEL",
+            "gemm_format": "NN",
+            "gemm_mode": "PERF",
+        },
+    )
+    n, k = 1152, 5120
+    scheme.gemm_info = SimpleNamespace(format_str=scheme._choose_format(n, k))
+    assert scheme._get_perf_func(n, k, m) is not None
+
+    scheme.format_override = "TN"
+    scheme.gemm_info.format_str = scheme._choose_format(n, k)
+    assert scheme._get_perf_func(n, k, m) is None
+
+
+def test_w8a8_forced_nn_falls_back_to_tn_for_unaligned_shapes(monkeypatch):
+    from compressed_tensors.quantization import QuantizationStrategy
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    scheme = IluCompressedTensorsW8A8Int8(
+        strategy=QuantizationStrategy.CHANNEL,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        ilu_params={
+            "mixed_strategy": "CHANNEL",
+            "gemm_format": "TN",
+            "gemm_mode": "PERF",
+        },
+    )
+    scheme.format_override = "NN"
+    assert scheme._choose_format(4096, 160) == "TN"
+    assert scheme._choose_format(12, 4096) == "TN"
+    assert scheme._choose_format(5120, 288) == "TN"
+    assert scheme._choose_format(4096, 4096) == "NN"
+    assert scheme._choose_format(32768, 1024) == "NN"
+
+
 def _isolate_registration_globals(monkeypatch):
     from vllm import config as vllm_config_mod
     from vllm import envs as community_envs
@@ -238,6 +294,11 @@ def _isolate_registration_globals(monkeypatch):
         dict(community_envs.environment_variables),
     )
     monkeypatch.setattr(ilu_envs, "_applied", ilu_envs._applied)
+    monkeypatch.setattr(
+        ilu_envs,
+        "_DYNAMIC_SCOPED_ENV_VARS",
+        set(ilu_envs._DYNAMIC_SCOPED_ENV_VARS),
+    )
     monkeypatch.setattr(general_patch, "_APPLIED", set(general_patch._APPLIED))
     monkeypatch.setattr(
         vllm_config_mod.VllmConfig,
@@ -756,11 +817,45 @@ def test_ivcore11_env_vars_use_vllm_ilu_prefix_and_pass_validate_environ(monkeyp
     import re
     from pathlib import Path
 
+    from vllm import ModelRegistry
     from vllm import envs as community_envs
 
     from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar import ilu_register
+    from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import config as iv11_config
     from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    _isolate_registration_globals(monkeypatch)
+    monkeypatch.setattr(ilu_envs, "_DYNAMIC_SCOPED_ENV_VARS", set())
+    ilu_envs.apply()
+
+    # Model-specific switches declared by perf/ivcore11 must stay out of the
+    # static public whitelist and fail strict validation until plugin model
+    # registration runs.
+    for key in iv11_config._DYNAMIC_SCOPED_ENV_VARS:
+        assert key not in ilu_envs._ILU_SCOPED_ENV_VARS, key
+        assert not ilu_envs.is_scoped_env(key), key
+        monkeypatch.setenv(key, "1")
+        with pytest.raises(ValueError, match=key):
+            IluPlatform.validate_environ(hard_fail=True)
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(ValueError, match="VLLM_"):
+        ilu_envs.register_scoped_envs("NOT_VLLM_SCOPED_KEY")
+
+    # Simulate load_general_plugins() -> _register_models() before validate_environ().
+    models: dict[str, str] = {}
+    monkeypatch.setattr(ilu_register, "_OOT_MODEL_PACKAGES", [])
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    ilu_envs.disable_envs_cache()
+    monkeypatch.setattr(ModelRegistry, "register_model", models.__setitem__)
+    ilu_register._register_models()
+
+    # Dynamic scoped registration must not pollute global compile_factors().
+    for key in iv11_config._DYNAMIC_SCOPED_ENV_VARS:
+        assert key not in community_envs.environment_variables, key
 
     perf_dir = Path(iv11_config.__file__).resolve().parent
     env_constants = {
@@ -771,18 +866,14 @@ def test_ivcore11_env_vars_use_vllm_ilu_prefix_and_pass_validate_environ(monkeyp
     assert env_constants
     for key in env_constants:
         assert key.startswith("VLLM_ILU_"), key
-        assert key in ilu_envs._ILU_SCOPED_ENV_VARS, key
+        assert ilu_envs.is_scoped_env(key), key
 
     # Every VLLM_ILU_DSV41_* / VLLM_ILU_DS41_* literal under perf/ivcore11 must
     # be registered so IluPlatform.validate_environ never warns or fails on it.
-    monkeypatch.setattr(
-        community_envs,
-        "environment_variables",
-        dict(community_envs.environment_variables),
-    )
-    ilu_envs.apply()
-    known = set(community_envs.environment_variables) | set(
-        ilu_envs._ILU_SCOPED_ENV_VARS
+    known = (
+        set(community_envs.environment_variables)
+        | set(ilu_envs._ILU_SCOPED_ENV_VARS)
+        | set(ilu_envs._DYNAMIC_SCOPED_ENV_VARS)
     )
     referenced: set[str] = set()
     for py_file in perf_dir.rglob("*.py"):

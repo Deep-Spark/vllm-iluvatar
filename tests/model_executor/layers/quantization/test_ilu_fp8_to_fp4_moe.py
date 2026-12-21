@@ -77,18 +77,25 @@ class _StubRoutedExperts(RoutedExperts):
     the community code under test has to be the real thing.
     """
 
-    def __init__(self, tp_size: int, tp_rank: int, local_experts: dict[int, int]):
+    def __init__(
+        self,
+        tp_size: int,
+        tp_rank: int,
+        local_experts: dict[int, int],
+        hidden: int = HIDDEN,
+        intermediate: int = INTERMEDIATE,
+    ):
         torch.nn.Module.__init__(self)
         self.moe_config = SimpleNamespace(
             is_act_and_mul=True,
             w13_num_shards=2,
             tp_shard_with_padding=False,
-            intermediate_size=INTERMEDIATE,
+            intermediate_size=intermediate,
             has_bias=False,
-            hidden_dim=HIDDEN,
-            hidden_dim_unpadded=HIDDEN,
+            hidden_dim=hidden,
+            hidden_dim_unpadded=hidden,
             intermediate_size_per_partition_unpadded=None,
-            intermediate_size_per_partition=INTERMEDIATE // tp_size,
+            intermediate_size_per_partition=intermediate // tp_size,
             moe_backend="auto",
             num_local_experts=len(local_experts),
             ep_rank=0,
@@ -110,10 +117,20 @@ class _StubRoutedExperts(RoutedExperts):
         self._loaded_expert_biases = set()
 
 
-def _make_layer(method_cls, tp_size, tp_rank, local_experts, **method_kwargs):
+def _make_layer(
+    method_cls,
+    tp_size,
+    tp_rank,
+    local_experts,
+    hidden=HIDDEN,
+    intermediate=INTERMEDIATE,
+    **method_kwargs,
+):
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
-    layer = _StubRoutedExperts(tp_size, tp_rank, local_experts)
+    layer = _StubRoutedExperts(
+        tp_size, tp_rank, local_experts, hidden=hidden, intermediate=intermediate
+    )
     quant_config = Fp8Config(
         is_checkpoint_fp8_serialized=True,
         activation_scheme="dynamic",
@@ -135,8 +152,8 @@ def _make_layer(method_cls, tp_size, tp_rank, local_experts, **method_kwargs):
         method.create_weights(
             layer=layer,
             num_experts=len(local_experts),
-            hidden_size=HIDDEN,
-            intermediate_size_per_partition=INTERMEDIATE // tp_size,
+            hidden_size=hidden,
+            intermediate_size_per_partition=intermediate // tp_size,
             params_dtype=torch.bfloat16,
             weight_loader=layer.weight_loader,
         )
@@ -148,7 +165,9 @@ def _make_layer(method_cls, tp_size, tp_rank, local_experts, **method_kwargs):
 # ---------------------------------------------------------------------------
 
 
-def _make_checkpoint(num_experts=NUM_EXPERTS, seed=0):
+def _make_checkpoint(
+    num_experts=NUM_EXPERTS, seed=0, hidden=HIDDEN, intermediate=INTERMEDIATE
+):
     """One entry per (expert, param) in checkpoint (pre-TP) shapes."""
     g = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -166,14 +185,18 @@ def _make_checkpoint(num_experts=NUM_EXPERTS, seed=0):
         )
 
     bn, bk = BLOCK
+    n_rows = (intermediate + bn - 1) // bn
+    k_cols = (hidden + bk - 1) // bk
+    w2_rows = (hidden + bn - 1) // bn
+    w2_cols = (intermediate + bk - 1) // bk
     ckpt = {}
     for e in range(num_experts):
-        ckpt[(e, "w1", "weight")] = fp8(INTERMEDIATE, HIDDEN)
-        ckpt[(e, "w1", "scale")] = scale(INTERMEDIATE // bn, HIDDEN // bk)
-        ckpt[(e, "w3", "weight")] = fp8(INTERMEDIATE, HIDDEN)
-        ckpt[(e, "w3", "scale")] = scale(INTERMEDIATE // bn, HIDDEN // bk)
-        ckpt[(e, "w2", "weight")] = fp8(HIDDEN, INTERMEDIATE)
-        ckpt[(e, "w2", "scale")] = scale(HIDDEN // bn, INTERMEDIATE // bk)
+        ckpt[(e, "w1", "weight")] = fp8(intermediate, hidden)
+        ckpt[(e, "w1", "scale")] = scale(n_rows, k_cols)
+        ckpt[(e, "w3", "weight")] = fp8(intermediate, hidden)
+        ckpt[(e, "w3", "scale")] = scale(n_rows, k_cols)
+        ckpt[(e, "w2", "weight")] = fp8(hidden, intermediate)
+        ckpt[(e, "w2", "scale")] = scale(w2_rows, w2_cols)
     return ckpt
 
 
@@ -254,18 +277,31 @@ def _assert_params_equal(expected_layer, actual_layer):
 
 
 def _run_both_paths(
-    monkeypatch, tp_size, tp_rank, local_experts, backend, order=None, **online_kwargs
+    monkeypatch,
+    tp_size,
+    tp_rank,
+    local_experts,
+    backend,
+    order=None,
+    hidden=HIDDEN,
+    intermediate=INTERMEDIATE,
+    **online_kwargs,
 ):
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.fp8."
         "get_tensor_model_parallel_world_size",
         lambda: tp_size,
     )
-    ckpt = _make_checkpoint()
+    ckpt = _make_checkpoint(hidden=hidden, intermediate=intermediate)
     order = order or _arrival_order(ckpt)
 
     baseline_layer, baseline_method = _make_layer(
-        IluFp8MoEMethod, tp_size, tp_rank, local_experts
+        IluFp8MoEMethod,
+        tp_size,
+        tp_rank,
+        local_experts,
+        hidden=hidden,
+        intermediate=intermediate,
     )
     _feed(baseline_layer, ckpt, order)
     baseline_method.process_weights_after_loading(baseline_layer)
@@ -275,6 +311,8 @@ def _run_both_paths(
         tp_size,
         tp_rank,
         local_experts,
+        hidden=hidden,
+        intermediate=intermediate,
         converter_backend=backend,
         **online_kwargs,
     )
@@ -368,6 +406,27 @@ def test_loader_matches_with_expert_parallelism(monkeypatch):
     baseline, online, method = _run_both_paths(monkeypatch, 1, 0, local, "torch")
     _assert_params_equal(baseline, online)
     assert method._conversions == 3 * len(local)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("tp_rank", [0, 1, 7])
+def test_unaligned_tp8_intermediate_matches_serialized(monkeypatch, backend, tp_rank):
+    """Step-5 TP8: local I=192 needs gcd-refined scales and runtime pad to 256."""
+    local = {e: e for e in range(NUM_EXPERTS)}
+    baseline, online, method = _run_both_paths(
+        monkeypatch,
+        8,
+        tp_rank,
+        local,
+        backend,
+        hidden=256,
+        intermediate=1536,
+    )
+    _assert_params_equal(baseline, online)
+    assert method._intermediate_size == 192
+    assert method._runtime_intermediate == 256
+    assert method.weight_scale_refine == (2, 2)
+    assert tuple(online.w13_weight.shape[-1:]) == (512,)
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +554,63 @@ def test_missing_scale_is_caught_at_finalisation(monkeypatch):
     _feed(layer, ckpt, order)
     with pytest.raises(RuntimeError, match="never converted"):
         method.process_weights_after_loading(layer)
+
+
+def test_dummy_load_skips_conversion_coverage(monkeypatch):
+    """``--load-format dummy`` never streams shards; finalize must still bind."""
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.fp8."
+        "get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    local = {e: e for e in range(NUM_EXPERTS)}
+    layer, method = _make_layer(
+        IluFp8ToFp4OnlineMoEMethod, 1, 0, local, converter_backend="torch"
+    )
+    # DummyModelLoader fills tensors but never calls weight_loader.
+    assert not method._converted
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    layer.w2_weight_scale.data.fill_(-1.0)
+    method.process_weights_after_loading(layer)
+    assert method._compute is not None
+    assert torch.isfinite(layer.w13_weight_scale).all()
+    assert (layer.w13_weight_scale >= 1e-8).all()
+    assert "w13_weight_scale_inv" not in layer._parameters
+    assert "w2_weight_scale_inv" not in layer._parameters
+
+
+def test_dummy_unaligned_create_allocates_padded_shapes(monkeypatch):
+    """Dummy create must use the same padded FP4 rectangle as a real I=192 load."""
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.fp8."
+        "get_tensor_model_parallel_world_size",
+        lambda: 8,
+    )
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    local = {e: e for e in range(NUM_EXPERTS)}
+    layer, method = _make_layer(
+        IluFp8ToFp4OnlineMoEMethod,
+        8,
+        1,
+        local,
+        hidden=256,
+        intermediate=1536,
+        converter_backend="torch",
+    )
+    assert method._intermediate_size == 192
+    assert method._runtime_intermediate == 256
+    assert tuple(layer.w13_weight.shape) == (NUM_EXPERTS, 128, 512)
+    assert tuple(layer.w2_weight.shape) == (NUM_EXPERTS, 128, 256)
+    assert tuple(layer.w13_weight_scale_inv.shape) == (NUM_EXPERTS, 6, 4)
+    assert tuple(layer.w2_weight_scale_inv.shape) == (NUM_EXPERTS, 4, 3)
+    method.process_weights_after_loading(layer)
+    assert method._compute is not None
+    assert "w13_weight_scale_inv" not in layer._parameters
 
 
 def test_fused_3d_expert_tensor_is_rejected(monkeypatch):

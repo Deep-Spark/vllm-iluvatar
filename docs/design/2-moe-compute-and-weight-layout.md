@@ -170,7 +170,7 @@ FP8 加载阶段以 `w13_weight_scale_inv/w2_weight_scale_inv` 注册 scale 参�
 - **`MoEWeights`**：引用运行时 w13/w2 权重及 scale，不复制权重，不保存 checkpoint。
 - **`MoEComputeConfig`**：保存本层维度、expert 数、EP rank、激活及输出缩放等静态计算信息。
 - **`MoEWorkspaceSpec` / `MoEWorkspace`**：描述并管理一次调用期间的临时空间，按需分配；backend 不把这些空间作为全局或跨层缓存。
-- **`MoEComputeBackend`**：提供层配置与权重校验，约定 `run_standard()` 和 `run_batched()`。
+- **`MoEComputeBackend`**：提供层配置与权重校验，约定 `run_standard()` 和 `run_batched()`。`padded_config(config)` 默认原样返回；需要运行维 pad 的 backend 覆写它，Method 不再维护 backend 名称表。
 - **注册与工厂**：`register_moe_backend` 注册具体类，`select_moe_backend` 返回选择结果，`make_moe_compute` 创建本层实例。
 
 backend 的注册名、架构和布局声明决定其可选范围；注册不等于自动完成所有外部库与原生算子的运行验证。自动选择使用明确的 priority，避免依赖模块导入顺序。MXFP4 的公共 mode 还会在 Method 层进一步限定可选组合。
@@ -179,7 +179,16 @@ backend 的注册名、架构和布局声明决定其可选范围；注册不等
 
 `ilu_ixmm_fp4fp8.py` 的 `IxMMFP4FP8Backend` 继承公共基类，并使用 `@register_moe_backend` 注册。它声明支持 300（`ivcore30`）和 `fp4fp8` 布局，消费 uint8 packed FP4 权重、float32 scale，以及 FP8 激活。
 
-对于单个投影的逻辑尺寸 N×K，运行权重形状为 `[E, Kp/2, N]`，scale 为 `[E, Kp/256, N]`，其中 `Kp=ceil(K/256)*256`。FP4FP8 compute 接受 32 对齐的逻辑维度，激活按运行权重的 Kp 补零；MXFP4 native 源转换仍要求 256 对齐。这里 E 是本地 expert 数；w13 的 N 为两倍 intermediate，w2 的 N 为 hidden。scale 的含义必须与转换算子和计算算子一致。
+对于单个投影的逻辑尺寸 N×K，运行权重形状为 `[E, Kp/2, N]`，scale 为 `[E, Kp/256, N]`，其中 `Kp=ceil(K/256)*256`。FP4FP8 compute 按运行投影检查 32 对齐；激活按运行权重的 Kp 补零，输出再裁回 logical hidden。源 loader 仍按各自几何检查 logical hidden：
+
+| 源 → ix30 | loader / 早期检查 |
+| --- | --- |
+| NVFP4 | 源 K `% 16 == 0`；helper 把 hidden 运行 K/N pad 到 256，624 这类 16 对齐值可以 |
+| block-FP8 | `BlockFp8WeightLoader` 要求 logical hidden / intermediate `% 32 == 0` |
+| MXFP4 | 源 `% 32`，且 `Mxfp4ToIxMMFP4FP8Loader` 还要求 `hidden % 256 == 0` |
+| BF16 online | 转换前 pad N/K 到 256；分配形状仍按该路径 create 约束 |
+
+MXFP4 的 `mxfp4_to_fp4fp8` 只要求 K 为 256 的倍数，因此只 pad K。NVFP4 / block-FP8 转 ix30 时，w13 N=`2*intermediate` 需 256 对齐，所以 intermediate 只需升到 128 的倍数；w2 K 单独 pad 到 256。MiniMax TP8 因此保持 logical intermediate 384、w13 N=768，只把 w2 K 和激活从 384 pad 到 512。hidden 的运行 K/N pad 到 256，logical hidden 不变。Method 取运行维时走 mixin 的 `padded_compute_config`：W4A8 用 `pad_online_w4a8_config`，其余走 `backend.padded_config`；MXFP4 因转换器只要求 K 对齐，ix30 直接走 `pad_ixmm_fp4fp8_k_config`，不用 FP4FP8 的 N pad。NVFP4 在 ix30 目标上会再校验运行 N/K 都是 256 对齐。这里 E 是本地 expert 数；w13 的 N 为两倍 intermediate，w2 的 N 为 hidden。scale 的含义必须与转换算子和计算算子一致。
 
 - **`run_standard()`**：根据 TopK/expert_map 重排 token 并量化，依次执行 W13、带 limit 的激活与再量化、W2，最后完成本地 TopK 加权归约。
 - **`run_batched()`**：接收按 expert 分组的输入和有效 token 数，执行同样的两次投影与激活，写出未加权的 expert 结果。

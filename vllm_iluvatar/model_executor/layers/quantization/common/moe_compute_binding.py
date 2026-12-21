@@ -10,6 +10,8 @@ implement ``create_weights`` / ``process_weights_after_loading`` themselves.
 ``compute_source`` names the source in selection errors.
 """
 
+from dataclasses import replace
+
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -27,6 +29,42 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend i
 )
 
 logger = init_logger(__name__)
+
+_IXMM_FP4_GROUP = 256
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def pad_ixmm_fp4fp8_config(config):
+    """Pad ix30 FP4 runtime dims without widening N more than the converter needs.
+
+    ``nvfp4_to_fp4fp8`` and BF16 ``preprocess_weight_for_ixmm`` need N and K on
+    256. Gate/up halves share the intermediate width, so N alignment is
+    ``intermediate % 128 == 0``. W2 K is padded independently to 256: MiniMax
+    TP8 stays at logical intermediate 384 / w13 N 768 and only pads w2 K to
+    512. Hidden stays logical; GEMM K/N use the 256-aligned runtime widths.
+    """
+    hidden = _align_up(config.hidden, _IXMM_FP4_GROUP)
+    half = _align_up(config.intermediate, _IXMM_FP4_GROUP // 2)
+    w2_k = _align_up(half, _IXMM_FP4_GROUP)
+    return replace(
+        config,
+        intermediate=half,
+        w13_k_padded=None if hidden == config.hidden else hidden,
+        w2_n_padded=None if hidden == config.hidden else hidden,
+        w2_k_padded=None if w2_k == half else w2_k,
+    )
+
+
+def pad_ixmm_fp4fp8_k_config(config):
+    """MXFP4 ix30 only needs K on 256; keep the logical N / intermediate."""
+    w2_k = _align_up(config.intermediate, _IXMM_FP4_GROUP)
+    return replace(
+        config,
+        w2_k_padded=None if w2_k == config.intermediate else w2_k,
+    )
 
 
 def shrink_ll_max_tokens_to_decode(prepare_finalize):
@@ -296,6 +334,15 @@ class MoEComputeBindingMixin:
 
     compute_source = "routed experts"
 
+    def finalize_scales_under_dummy(self, layer, check) -> bool:
+        """Shared carve-outs (1)+(2) for Methods that own this mixin."""
+        from vllm_iluvatar.model_executor.layers.quantization.common.weight_utils import (
+            dummy_guard,
+            moe_scale_data,
+        )
+
+        return dummy_guard(check, *moe_scale_data(layer))
+
     @property
     def is_monolithic(self):
         return False
@@ -357,6 +404,22 @@ class MoEComputeBindingMixin:
             self.selection = selection
             self.quant_method = quant_method
         return self.selection
+
+    def padded_compute_config(self, config, unpadded):
+        """Pad runtime dims for the selected backend.
+
+        W4A8 uses ``pad_online_w4a8_config``. Other backends use
+        ``backend.padded_config``. MXFP4 ix30 overrides the latter because
+        ``mxfp4_to_fp4fp8`` only needs K on 256.
+        """
+        selection = self._select_compute()
+        if selection.name in ("ixinfer_w4a8", "ixmm_w4a8"):
+            return pad_online_w4a8_config(config, unpadded, selection)
+        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+            get_moe_backend,
+        )
+
+        return get_moe_backend(selection).padded_config(config)
 
     def _compute_config(self, layer):
         from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (

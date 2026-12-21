@@ -530,3 +530,229 @@ def test_load_time_fp4_moe_matches_bf16_reference(hidden, inter, experts, monkey
     rel = ((got - ref).norm() / ref.norm().clamp(min=1e-6)).item()
     assert cos > 0.95, f"FP4 MoE decorrelated from BF16 reference: cos={cos:.4f}"
     assert rel < 0.35, f"FP4 MoE relative error too large: {rel:.4f}"
+
+
+def test_convert_native_pads_unaligned_n_and_k(monkeypatch):
+    """Native preprocess wants N and K on 256; convert pads first."""
+    ixfops = pytest.importorskip("ixformer.functions")
+    seen = {}
+
+    def fake_preprocess(packed, scale, backend=None):
+        seen["packed"] = tuple(packed.shape)
+        seen["scale"] = tuple(scale.shape)
+        n = packed.shape[-2]
+        k = packed.shape[-1] * 2
+        return (
+            torch.zeros(packed.shape[0], k // 2, n, dtype=torch.uint8),
+            torch.ones(packed.shape[0], k // 256, n),
+        )
+
+    monkeypatch.setattr(ixfops, "preprocess_weight_for_ixmm", fake_preprocess)
+    weight = torch.ones(200, 192, dtype=torch.bfloat16)
+    converted, scale = convert_native_to_ix30_fp4(weight, backend="torch")
+    assert seen["packed"] == (1, 256, 128)
+    assert seen["scale"] == (1, 256, 8)
+    assert tuple(converted.shape) == (128, 256)
+    assert tuple(scale.shape) == (1, 256)
+
+
+def _align_up(value, alignment):
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _bf16_convert_layer(hidden=256, intermediate=256):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    layer = torch.nn.Module()
+    layer.layer_name = "experts"
+    method = IluFp16ToFp4OnlineMoEMethod(
+        Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=list(BLOCK),
+        ),
+        layer,
+        source=Fp8SourceLayout(format="fp8-block", block_shape=BLOCK),
+    )
+    method.converter_backend = "torch"
+    method._hidden_size = hidden
+    method._intermediate_size = intermediate
+    runtime = _align_up(intermediate, 128)
+    w13_k = _align_up(hidden, 256)
+    w2_n = _align_up(hidden, 256)
+    w2_k = _align_up(runtime, 256)
+    method._runtime_intermediate = runtime
+    method._w13_k = w13_k
+    method._w2_n = w2_n
+    method._w2_k = w2_k
+    layer.register_parameter(
+        "w13_weight",
+        torch.nn.Parameter(
+            torch.zeros(1, w13_k // 2, 2 * runtime, dtype=torch.uint8),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "w13_weight_scale",
+        torch.nn.Parameter(
+            torch.ones(1, w13_k // 256, 2 * runtime),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "w2_weight",
+        torch.nn.Parameter(
+            torch.zeros(1, w2_k // 2, w2_n, dtype=torch.uint8),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "w2_weight_scale",
+        torch.nn.Parameter(
+            torch.ones(1, w2_k // 256, w2_n),
+            requires_grad=False,
+        ),
+    )
+    return method, layer
+
+
+def test_bf16_w13_waits_for_gate_and_up_and_clears_scale_ready(monkeypatch):
+    # MiniMax TP8 half N=384 is not 256-aligned; fused N=768 is.
+    intermediate = 384
+    method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=intermediate)
+    converted = []
+
+    def fake_convert(native, backend=None):
+        converted.append(tuple(native.shape))
+        n, k = native.shape
+        padded_k = (k + 255) // 256 * 256
+        return (
+            torch.zeros(padded_k // 2, n, dtype=torch.uint8),
+            torch.ones(padded_k // 256, n),
+        )
+
+    monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp16_to_fp4.convert_native_to_ix30_fp4",
+        fake_convert,
+    )
+    staging = method._get_staging(layer, "w13", 0)
+    staging[:intermediate].fill_(1)
+    method._scale_ready.add(("w13", 0, "w1"))
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
+    assert converted == []
+    assert ("w13", 0, "w1") in method._weight_ready
+    staging[intermediate:].fill_(2)
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w3")
+    runtime = _align_up(intermediate, 128)
+    assert converted == [(2 * runtime, _align_up(HIDDEN, 256))]
+    assert torch.equal(staging[:intermediate], torch.ones_like(staging[:intermediate]))
+    assert torch.equal(
+        staging[intermediate:], torch.full_like(staging[intermediate:], 2)
+    )
+    assert method._converted >= {("w13", 0, "w1"), ("w13", 0, "w3")}
+    assert not method._weight_ready
+    assert not method._scale_ready
+    assert method._pending_units() == []
+
+
+def test_bf16_waiting_w1_counts_toward_max_pending_shards():
+    method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=384)
+    method.max_pending_shards = 1
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
+    assert method._pending_units() == [("w13", 0, "w1")]
+    with pytest.raises(RuntimeError, match="max_pending_shards"):
+        method._mark_ready(layer, method._weight_ready, "w13", 1, "w1")
+
+
+def test_bf16_expert_adjacent_w1_w3_stays_under_pending_cap():
+    method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=384)
+    method.max_pending_shards = 2
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w3")
+    assert method._pending_units() == []
+
+
+def test_bf16_all_w1_before_any_w3_hits_pending_cap():
+    method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=384)
+    method.max_pending_shards = 8
+    for expert in range(8):
+        method._mark_ready(layer, method._weight_ready, "w13", expert, "w1")
+    assert len(method._pending_units()) == 8
+    with pytest.raises(RuntimeError, match="max_pending_shards"):
+        method._mark_ready(layer, method._weight_ready, "w13", 8, "w1")
+
+
+def test_bf16_w13_places_halves_on_runtime_boundary(monkeypatch):
+    hidden, intermediate = 256, 192
+    method, layer = _bf16_convert_layer(hidden=hidden, intermediate=intermediate)
+    runtime = method._runtime_intermediate
+    assert runtime == 256
+
+    def fake_convert(native, backend=None):
+        n, k = native.shape
+        # Encode the native row index in the packed image so the test can
+        # see which staging rows landed in each runtime half.
+        rows = torch.arange(n, dtype=torch.int32).unsqueeze(1).expand(n, k // 2)
+        weight = (rows % 251).to(torch.uint8).transpose(0, 1).contiguous()
+        scale = torch.arange(n, dtype=torch.float32).unsqueeze(0).expand(k // 256, n)
+        return weight, scale.contiguous()
+
+    monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp16_to_fp4.convert_native_to_ix30_fp4",
+        fake_convert,
+    )
+    staging = method._get_staging(layer, "w13", 0)
+    staging[:intermediate].fill_(1)
+    staging[intermediate:].fill_(2)
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w3")
+
+    fused = method._runtime_w13_native(staging)
+    assert fused.shape == (2 * runtime, hidden)
+    assert torch.equal(fused[:intermediate], staging[:intermediate])
+    assert torch.count_nonzero(fused[intermediate:runtime]) == 0
+    assert torch.equal(fused[runtime : runtime + intermediate], staging[intermediate:])
+    assert torch.count_nonzero(fused[runtime + intermediate :]) == 0
+
+    expected_w, expected_s = fake_convert(fused)
+    assert torch.equal(layer.w13_weight.data[0], expected_w)
+    assert torch.equal(layer.w13_weight_scale.data[0], expected_s)
+    # Gate half occupies [0:runtime]; up half starts at runtime, not at I=192.
+    assert int(layer.w13_weight.data[0][0, 0]) == 0
+    assert int(layer.w13_weight.data[0][0, runtime]) == runtime % 251
+
+
+def test_bf16_w2_pads_native_shard_to_runtime(monkeypatch):
+    hidden, intermediate = 256, 192
+    method, layer = _bf16_convert_layer(hidden=hidden, intermediate=intermediate)
+
+    def fake_convert(native, backend=None):
+        n, k = native.shape
+        rows = torch.arange(n, dtype=torch.int32).unsqueeze(1).expand(n, k // 2)
+        weight = (rows % 251).to(torch.uint8).transpose(0, 1).contiguous()
+        scale = (
+            torch.arange(n, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand(max(k // 256, 1), n)
+        )
+        return weight, scale.contiguous()
+
+    monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp16_to_fp4.convert_native_to_ix30_fp4",
+        fake_convert,
+    )
+    staging = method._get_staging(layer, "w2", 0)
+    staging.copy_(
+        torch.arange(hidden * intermediate, dtype=torch.bfloat16).reshape(
+            hidden, intermediate
+        )
+    )
+    method._mark_ready(layer, method._weight_ready, "w2", 0, "w2")
+
+    padded = method._pad_native_shard(staging, method._w2_n, method._w2_k)
+    assert padded.shape == (method._w2_n, method._w2_k)
+    assert torch.equal(padded[:hidden, :intermediate], staging)
+    assert torch.count_nonzero(padded[:, intermediate:]) == 0
+    expected_w, expected_s = fake_convert(padded)
+    assert torch.equal(layer.w2_weight.data[0], expected_w)
+    assert torch.equal(layer.w2_weight_scale.data[0], expected_s)

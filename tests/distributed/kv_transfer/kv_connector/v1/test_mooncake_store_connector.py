@@ -2529,8 +2529,8 @@ def test_idle_get_finished_holds_recv_until_bind(monkeypatch, tmp_path) -> None:
 
         runner = SimpleNamespace(kv_connector=SimpleNamespace(kv_connector=worker_conn))
         idle = _poll_kv_connector_output_after_dummy(runner).kv_connector_output
-        assert not idle.finished_recving and not idle.failed_recving
-        assert not idle.invalid_block_ids
+        # An empty poll produces the upstream empty ModelRunnerOutput.
+        assert idle is None
 
         # Connector path without bind (dummy harvest).
         assert not worker_conn.has_connector_metadata()

@@ -1,11 +1,228 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression tests for the ivcore11 DeepSeek-V4.1 performance path and arch dispatch."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+
+
+@pytest.mark.parametrize(
+    "rows,noncontiguous,rope,backend",
+    [
+        (32, None, None, "dsv41_swa_prefill_v2"),
+        (65535, None, None, "dsv41_swa_prefill_v2"),
+        (65536, None, None, "ixformer_swa_window_kept"),
+        (32, "query", None, "ixformer_swa_window_kept"),
+        (32, "output", None, "ixformer_swa_window_kept"),
+        (32, None, "fused", "dsv41_swa_prefill_v2"),
+        (32, None, "wide", "dsv41_swa_prefill_v2"),
+        (32, None, "strided", "dsv41_swa_prefill_v2"),
+        (32, None, "bf16", "dsv41_swa_prefill_v2"),
+    ],
+)
+def test_pure_swa_prefill_selects_supported_backend(
+    monkeypatch, rows, noncontiguous, rope, backend
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import attention
+
+    device = "cpu" if noncontiguous else "meta"
+
+    def tensor(name):
+        if name == noncontiguous:
+            return torch.empty(
+                (rows, 512, 64), dtype=torch.bfloat16, device=device
+            ).transpose(1, 2)
+        return torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=device)
+
+    def read_fallback(*, q, output, **kwargs):
+        assert q.is_contiguous()
+        assert output.is_contiguous()
+        output.fill_(1)
+
+    dsv41 = ModuleType("dsv41_kernels.ivcore11.attention_reader")
+    dsv41.ds4_flash_mla_sparse_fwd = Mock()
+    dsv41.ds4_inv_rope = Mock()
+    monkeypatch.setitem(sys.modules, dsv41.__name__, dsv41)
+    ixformer = Mock(side_effect=read_fallback)
+    attest = Mock()
+    monkeypatch.setattr(attention, "flash_mla_sparse_with_kvcache", ixformer)
+    monkeypatch.setattr(attention, "_ATTN_ATTEST_DIR", "enabled")
+    monkeypatch.setattr(attention, "_record_attn_hit", attest)
+
+    layer = SimpleNamespace(
+        compressed_kv_format=None,
+        _use_dsv41_prefill_attn_opt=True,
+        _use_dsv41_decode_wqb_opt=True,
+        swa_cache_layer=SimpleNamespace(
+            kv_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16, device=device)
+        ),
+        scale=512**-0.5,
+        attn_sink=None,
+        _mark_inverse_rope_applied=Mock(),
+    )
+    positions, table = None, None
+    if rope is not None:
+        positions = torch.empty((rows,), dtype=torch.int64, device=device)
+        if rope == "strided":
+            positions = torch.empty((rows, 2), dtype=torch.int64, device=device)[:, 0]
+        width = 128 if rope == "wide" else 64
+        dtype = torch.bfloat16 if rope == "bf16" else torch.float32
+        table = torch.empty((rows, width), dtype=dtype, device=device)
+    out = tensor("output")
+    attention.IluDeepseekV41Attention._sparse_mla(
+        layer,
+        tensor("query"),
+        torch.empty((rows, 1, 64), dtype=torch.int32, device=device),
+        torch.empty(rows, dtype=torch.int32, device=device),
+        None,
+        None,
+        None,
+        out,
+        prefill=True,
+        positions=positions,
+        cos_sin_cache=table,
+    )
+    assert dsv41.ds4_flash_mla_sparse_fwd.call_count == (
+        backend == "dsv41_swa_prefill_v2"
+    )
+    assert ixformer.call_count == (backend == "ixformer_swa_window_kept")
+    attest.assert_called_once_with(backend)
+    if backend == "dsv41_swa_prefill_v2":
+        actual = dsv41.ds4_flash_mla_sparse_fwd.call_args.kwargs
+        fused = rope == "fused"
+        if fused:
+            assert actual["positions"] is positions
+            assert actual["cos_sin_cache"] is table
+            dsv41.ds4_inv_rope.assert_not_called()
+        else:
+            assert "positions" not in actual
+            assert "cos_sin_cache" not in actual
+            if rope is not None:
+                dsv41.ds4_inv_rope.assert_called_once_with(out, positions, table, True)
+            else:
+                dsv41.ds4_inv_rope.assert_not_called()
+        if rope is not None:
+            layer._mark_inverse_rope_applied.assert_called_once_with(True)
+    if noncontiguous:
+        assert (out == 1).all()
+
+
+@pytest.mark.parametrize("with_rope", [False, True])
+def test_pure_swa_prefill_legacy_kernel_omits_inv_rope_kwargs(monkeypatch, with_rope):
+    """Older dsv41_kernels without positions/cos_sin_cache must not TypeError."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import attention
+
+    rows = 32
+    calls: list[dict] = []
+
+    def legacy_ds4_flash_mla_sparse_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        d_v=512,
+        attn_sink=None,
+        topk_length=None,
+        output=None,
+        version=1,
+        return_lse=False,
+    ):
+        calls.append({"version": version, "return_lse": return_lse, "d_v": d_v})
+        return output
+
+    dsv41 = ModuleType("dsv41_kernels.ivcore11.attention_reader")
+    dsv41.ds4_flash_mla_sparse_fwd = legacy_ds4_flash_mla_sparse_fwd
+    dsv41.ds4_inv_rope = Mock()
+    monkeypatch.setitem(sys.modules, dsv41.__name__, dsv41)
+    monkeypatch.setattr(attention, "_SWA_V2_FUSED_INV_ROPE_CACHE", None)
+
+    layer = SimpleNamespace(
+        compressed_kv_format=None,
+        _use_dsv41_prefill_attn_opt=True,
+        _use_dsv41_decode_wqb_opt=True,
+        swa_cache_layer=SimpleNamespace(
+            kv_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16, device="meta")
+        ),
+        scale=512**-0.5,
+        attn_sink=None,
+        _mark_inverse_rope_applied=Mock(),
+    )
+    positions = (
+        torch.empty((rows,), dtype=torch.int64, device="meta") if with_rope else None
+    )
+    table = (
+        torch.empty((rows, 64), dtype=torch.float32, device="meta")
+        if with_rope
+        else None
+    )
+    out = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device="meta")
+    attention.IluDeepseekV41Attention._sparse_mla(
+        layer,
+        torch.empty((rows, 64, 512), dtype=torch.bfloat16, device="meta"),
+        torch.empty((rows, 1, 64), dtype=torch.int32, device="meta"),
+        torch.empty(rows, dtype=torch.int32, device="meta"),
+        None,
+        None,
+        None,
+        out,
+        prefill=True,
+        positions=positions,
+        cos_sin_cache=table,
+    )
+    assert calls == [{"version": 2, "return_lse": False, "d_v": 512}]
+    if with_rope:
+        dsv41.ds4_inv_rope.assert_called_once_with(out, positions, table, True)
+        layer._mark_inverse_rope_applied.assert_called_once_with(True)
+    else:
+        dsv41.ds4_inv_rope.assert_not_called()
+        layer._mark_inverse_rope_applied.assert_not_called()
+
+
+def test_pure_swa_prefill_respects_role_backend_dispatch(monkeypatch):
+    """Non-target roles (_use_dsv41_prefill_attn_opt=False) must stay on ixformer."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import attention
+
+    rows = 32
+    dsv41 = ModuleType("dsv41_kernels.ivcore11.attention_reader")
+    dsv41.ds4_flash_mla_sparse_fwd = Mock()
+    dsv41.ds4_inv_rope = Mock()
+    monkeypatch.setitem(sys.modules, dsv41.__name__, dsv41)
+    ixformer = Mock()
+    attest = Mock()
+    monkeypatch.setenv("VLLM_ILU_DSV41_PREFILL_ATTN_OPT", "1")
+    monkeypatch.setattr(attention, "flash_mla_sparse_with_kvcache", ixformer)
+    monkeypatch.setattr(attention, "_ATTN_ATTEST_DIR", "enabled")
+    monkeypatch.setattr(attention, "_record_attn_hit", attest)
+
+    layer = SimpleNamespace(
+        compressed_kv_format=None,
+        _use_dsv41_prefill_attn_opt=False,
+        _use_dsv41_decode_wqb_opt=True,
+        swa_cache_layer=SimpleNamespace(
+            kv_cache=torch.empty((1, 64, 512), dtype=torch.bfloat16, device="meta")
+        ),
+        scale=512**-0.5,
+        attn_sink=None,
+        _mark_inverse_rope_applied=Mock(),
+    )
+    out = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device="meta")
+    attention.IluDeepseekV41Attention._sparse_mla(
+        layer,
+        torch.empty((rows, 64, 512), dtype=torch.bfloat16, device="meta"),
+        torch.empty((rows, 1, 64), dtype=torch.int32, device="meta"),
+        torch.empty(rows, dtype=torch.int32, device="meta"),
+        None,
+        None,
+        None,
+        out,
+        prefill=True,
+    )
+    dsv41.ds4_flash_mla_sparse_fwd.assert_not_called()
+    ixformer.assert_called_once()
+    attest.assert_called_once_with("ixformer_swa_window_kept")
 
 
 def _isolate_registration_globals(monkeypatch):

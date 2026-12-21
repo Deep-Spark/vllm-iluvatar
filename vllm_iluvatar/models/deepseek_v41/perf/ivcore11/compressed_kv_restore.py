@@ -178,6 +178,7 @@ class CompressedFamilySelection:
     plan: Any
     scratch_bytes: int
     compact_plan: Any = None
+    compact_start: int = 0
     _query_views: dict = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -201,7 +202,16 @@ class CompressedFamilySelection:
             return self._query_views[key]
         view = None
         if self.compact_plan is not None:
-            view = self.compact_plan.for_queries(token_slice)
+            if self.compact_start:
+                start, stop, step = token_slice.indices(self.indices.shape[0])
+                if step != 1 or start < self.compact_start:
+                    view = None
+                else:
+                    view = self.compact_plan.for_queries(
+                        slice(start - self.compact_start, stop - self.compact_start)
+                    )
+            else:
+                view = self.compact_plan.for_queries(token_slice)
         elif self.plan is not None:
             plan = self.plan
             view = plan.for_queries(token_slice)
@@ -385,4 +395,5 @@ def consumer_selection(selection, valid):
         selection.plan,
         selection.scratch_bytes,
         compact_plan=selection.compact_plan,
+        compact_start=selection.compact_start,
     )

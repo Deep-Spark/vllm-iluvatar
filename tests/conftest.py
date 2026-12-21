@@ -16,6 +16,23 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def bind_real_load_mode():
+    """Unit tests skip ``BaseModelLoader.__init__``, so bind real mode.
+
+    ``is_dummy()`` raises when load mode is unbound. Dummy cases bind a
+    ``DummyModelLoader`` or patch ``weight_utils.is_dummy_load``.
+    """
+    from vllm_iluvatar.model_executor.layers.quantization.common.load_mode import (
+        bind_load_mode,
+        reset_load_mode,
+    )
+
+    bind_load_mode(object())
+    yield
+    reset_load_mode()
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--run-legacy-drift",

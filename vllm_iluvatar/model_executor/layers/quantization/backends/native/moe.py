@@ -9,6 +9,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     get_moe_backend,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
@@ -88,10 +89,12 @@ class IluNativeToW4A8MoEMethod(MoEComputeBindingMixin, FusedMoEMethodBase):
         ):
             weight_shape, scale_shape = spec.shapes(num_experts, n, k)
             weight = torch.nn.Parameter(
-                torch.empty(weight_shape, dtype=spec.weight_dtype), requires_grad=False
+                weight_utils.alloc_for_load(weight_shape, spec.weight_dtype),
+                requires_grad=False,
             )
             scale = torch.nn.Parameter(
-                torch.empty(scale_shape, dtype=spec.scale_dtype), requires_grad=False
+                weight_utils.alloc_for_load(scale_shape, spec.scale_dtype, scale=True),
+                requires_grad=False,
             )
             scale.ilu_derived_at_load = True
             layer.register_parameter(f"{group}_weight", weight)
@@ -159,13 +162,14 @@ class IluNativeToW4A8MoEMethod(MoEComputeBindingMixin, FusedMoEMethodBase):
         return load
 
     def process_weights_after_loading(self, layer):
-        from vllm.config import get_current_vllm_config
-
-        if get_current_vllm_config().load_config.load_format != "dummy":
+        def _check_shards() -> None:
             expected = 3 * self._num_experts
             if len(self._loaded) != expected:
                 raise ValueError(
-                    f"{layer.layer_name}: loaded {len(self._loaded)} of {expected} expert shards"
+                    f"{layer.layer_name}: loaded {len(self._loaded)} of "
+                    f"{expected} expert shards"
                 )
+
+        self.finalize_scales_under_dummy(layer, _check_shards)
         self._bind_compute(layer)
         self._loaded.clear()

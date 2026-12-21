@@ -503,14 +503,9 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             mixed_qkv = mixed_qkv.view(mixed_qkv.size(0), -1)
 
         conv_cache = self.kv_cache[0]
-        # The ixformer kernel consumes SD [N, 3, C] directly, including a
-        # padded block stride from the mamba page. Never materialize the full
-        # cache here: that would copy every block on every layer and step.
-        if is_conv_state_dim_first():
-            raise RuntimeError(
-                "Qwen GDN ixformer kernel requires SD conv-state layout; "
-                "dim-first layout would require a full-cache copy"
-            )
+        # ixformer's conv entry dispatches on the state shape: DS [N, C, S]
+        # (NIXL three-read) and SD [N, S, C] are both supported. Pass the page
+        # through unchanged so PD keeps the DS layout.
         conv_state = conv_cache
         ssm_cache = self.kv_cache[1]
         if ssm_cache.dtype not in (torch.float32, torch.bfloat16, torch.float16):

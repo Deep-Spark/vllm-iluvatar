@@ -894,14 +894,16 @@ class FP8DSMLAWireStaging:
         n_pages = destination_block_ids.numel()
         if n_pages == 0:
             return
+        from ..ilu_nixl_common.fp8_zero import zero_cache_rows, zero_tensor
+
         # Fast contiguous slice zeroing when destination_block_ids is 0..n-1.
         if (
             destination_block_ids.device.type == "cpu"
             and destination_block_ids.tolist() == list(range(n_pages))
         ):
-            destination[:n_pages].zero_()
+            zero_tensor(destination[:n_pages])
             return
-        destination.index_fill_(0, destination_block_ids, 0)
+        zero_cache_rows(destination, destination_block_ids)
 
     @staticmethod
     def _valid_entries_for_chunk(

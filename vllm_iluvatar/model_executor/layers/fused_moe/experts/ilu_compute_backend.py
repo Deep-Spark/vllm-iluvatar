@@ -187,6 +187,11 @@ class MoEComputeBackend(ABC):
         return None
 
     @classmethod
+    def padded_config(cls, config):
+        """Runtime dims this backend needs. Default: keep the logical config."""
+        return config
+
+    @classmethod
     def dimension_error(cls, config, layout):
         """Why this layout's kernels cannot take these dimensions, or None.
 

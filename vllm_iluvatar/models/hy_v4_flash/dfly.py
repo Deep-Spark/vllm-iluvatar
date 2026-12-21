@@ -14,9 +14,51 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
 from .attention import BF16_KV_WIDTH, FP8_KV_WIDTH, FlashAttention
 from .norm import sum_rms_norm
 from .quantization import PACKED_LINEAR_PROJECTIONS
+
+
+def _fill_dummy_weights(module: nn.Module) -> None:
+    """Fill DFly tensors the way DummyModelLoader fills the target.
+
+    DFly is built after the target load, so DummyModelLoader never walks it.
+    Scale-named tensors are filled with the dummy neutral value (``1.0`` /
+    UE8M0 ``127``) after meta materialize so ivcore11 block-FP8 → INT8
+    conversion sees a real scale, not a sanitized random.
+    """
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+    from vllm.model_executor.model_loader.reload.meta import materialize_layer
+    from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
+    from vllm.model_executor.model_loader.weight_utils import (
+        initialize_single_dummy_weight,
+    )
+
+    for layer in module.modules():
+        tensors = get_layer_tensors(layer)
+        if any(tensor.is_meta for tensor in tensors.values()):
+            materialize_layer(layer, get_layerwise_info(layer))
+    for layer in module.modules():
+        for name, tensor in get_layer_tensors(layer).items():
+            if name in layer._non_persistent_buffers_set:
+                continue
+            if tensor.is_meta:
+                raise RuntimeError(
+                    "DFly dummy fill cannot materialize meta tensor "
+                    f"{type(layer).__name__}.{name}"
+                )
+            if "scale" in name:
+                if tensor.dtype == torch.uint8:
+                    tensor.data.fill_(127)
+                    tensor.dummy_weight_value = 127
+                    continue
+                if tensor.is_floating_point():
+                    tensor.data.fill_(1.0)
+                    tensor.dummy_weight_value = 1.0
+                    continue
+            initialize_single_dummy_weight(tensor)
 
 
 @triton.jit
@@ -316,7 +358,20 @@ class DFly(nn.Module):
         self.hidden_correction.down_proj = nn.Linear(3072, 3072, bias=False)
         self.confidence_head = nn.Module()
         self.confidence_head.proj = nn.Linear(3072, 1)
-        self.load_checkpoint(target.directory, target.weight_map)
+        # Real loads: target.bind_checkpoint_source() set directory/weight_map.
+        # Dummy bringup never binds; fill finite dummy tensors, then convert.
+        # Real mode with unbound source must raise (do not silently skip).
+        if weight_utils.is_dummy_load():
+            _fill_dummy_weights(self)
+        else:
+            directory = getattr(target, "directory", None)
+            weight_map = getattr(target, "weight_map", None)
+            if directory is None or weight_map is None:
+                raise RuntimeError(
+                    "DFly: checkpoint source not bound "
+                    "(call target.bind_checkpoint_source before constructing DFly)"
+                )
+            self.load_checkpoint(directory, weight_map)
         process_weights_after_loading(
             self, vc.model_config, self.final_norm.weight.device
         )

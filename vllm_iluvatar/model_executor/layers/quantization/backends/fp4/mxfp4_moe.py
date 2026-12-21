@@ -47,7 +47,6 @@ from __future__ import annotations
 from dataclasses import replace
 
 import torch
-from vllm.config import get_current_vllm_config_or_none
 
 # Same import surface community ``quantization/mxfp4.py:8-15`` uses -- the
 # package root, not the defining modules, which is what keeps this free of the
@@ -59,9 +58,10 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
-    pad_online_w4a8_config,
+    pad_ixmm_fp4fp8_k_config,
     validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
@@ -136,15 +136,21 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     def _compute_config(self, layer):
         config = super()._compute_config(layer)
         unpadded = layer.moe_config.intermediate_size_per_partition_unpadded
-        if (
-            self.selection.name == "ixmm_fp4fp8"
-            and unpadded is not None
-            and unpadded != config.intermediate
-        ):
+        if self.selection.name in ("ixinfer_w4a8", "ixmm_w4a8"):
+            return self.padded_compute_config(config, unpadded)
+        if unpadded is not None and unpadded != config.intermediate:
             # Gate/up and activation use the logical width. Only the down
             # projection needs extra K alignment in the weight contract.
-            return replace(config, intermediate=unpadded)
-        return pad_online_w4a8_config(config, unpadded, self.selection)
+            config = replace(config, intermediate=unpadded)
+        # MXFP4 source cannot use the FP4FP8 backend's N pad: the converter
+        # only needs K % 256, and MiniMax-style local N may stay unaligned.
+        if self.selection.name == "ixmm_fp4fp8":
+            return pad_ixmm_fp4fp8_k_config(config)
+        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+            get_moe_backend,
+        )
+
+        return get_moe_backend(self.selection).padded_config(config)
 
     def create_weights(
         self,
@@ -178,18 +184,7 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
             raise ValueError(
                 "MXFP4 streaming requires unpadded bias-free gated experts"
             )
-        config = get_current_vllm_config_or_none()
-        if config is not None:
-            fmt = config.load_config.load_format
-            if str(getattr(fmt, "value", fmt)) not in (
-                "auto",
-                "safetensors",
-                "pt",
-                "npcache",
-            ):
-                raise ValueError(
-                    "MXFP4 streaming requires a sequential checkpoint loader"
-                )
+        weight_utils.require_non_streaming_load(where="MXFP4 streaming")
         backend = make_moe_compute(self._compute_config(layer), self.selection)
         validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
         validate_contiguous_expert_map(backend, layer, num_experts, self.moe)

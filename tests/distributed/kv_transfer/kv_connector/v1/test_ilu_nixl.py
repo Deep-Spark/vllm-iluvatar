@@ -8,7 +8,15 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
     NixlPullConnectorScheduler,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KpoolTailSpec,
+    KVCacheGroupSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl import (
@@ -32,6 +40,16 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pp_utils imp
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_scheduler import (
     IluNixlPullConnectorScheduler,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.registration_mixin import (
+    IluNixlRegistrationMixin,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.kernel_sync import (
+    has_mixed_transfer_attention_manager_blocks,
+    transfer_attention_manager_block_sizes,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+    IluNixlPushConnectorWorkerMixin,
 )
 
 
@@ -529,6 +547,32 @@ def test_mamba_desc_ids_follow_hybrid_kv_component_descriptors():
     )
 
     assert desc_ids.tolist() == [49, 51, 53, 55]
+
+
+def test_mamba_desc_ids_include_packed_page_tail():
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._conv_decomp = SimpleNamespace(local_conv_offsets=[(0, 1)] * 3)
+    worker._mamba_ssm_size = (48, 128)
+    worker._virtual_packed_regions = True
+    worker._ssm_region_indices = [0, 1]
+    worker._group_spec_types = (MambaSpec,)
+    worker.transfer_regions = [
+        SimpleNamespace(region_id=0, block_len=256),
+        SimpleNamespace(region_id=1, block_len=256),
+    ]
+
+    desc_ids = worker._compute_mamba_desc_ids_for_regions(
+        block_ids=[1],
+        region_ids=np.asarray([1], dtype=np.int64),
+        num_physical_blocks=10,
+        physical_blocks_per_logical=5,
+        num_fa_regions=2,
+    )
+
+    # 3 conv + SSM + tail, region 1 starts after five subregions.
+    assert desc_ids.tolist() == [31, 33, 35, 37, 39]
 
 
 def test_align_hma_transfer_regions_by_identity():
@@ -1447,6 +1491,33 @@ def test_glm5_flash_remote_handle_and_read_blocks_filter_non_ssm_regions():
     assert remote_ids == [0, 1, 4, 5, 9, 11, 13, 15]
 
 
+def test_pd_mamba_conv_width_mismatch_raises():
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 4)
+    worker._conv_decomp = SimpleNamespace(
+        local_conv_offsets=[(0, 100), (100, 100), (200, 100)],
+        remote_conv_offsets=lambda offset, tp_ratio: [
+            (0, 100),
+            (100, 100),
+            (200, 100),
+        ],
+    )
+    worker._mamba_ssm_size = (300, 1000)
+    remote_meta = SimpleNamespace(
+        ssm_sizes=(900, 4000),
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=1,
+        block_strides=[65536],
+        block_lens=[65536],
+        transfer_regions=None,
+        kv_caches_base_addr=[1000000],
+        device_id=0,
+    )
+    with pytest.raises(RuntimeError, match="conv-state width mismatch"):
+        worker._build_pp_mamba_remote(remote_meta, [0], remote_tp_size=1)
+
+
 def test_glm5_flash_6_vs_6_hetero_pp_cross_cycle_mounting():
     """Verify 6 vs 6 hetero PP where Mamba layers mount on offset MLA regions."""
     worker = object.__new__(IluNixlWorkerMixin)
@@ -1521,11 +1592,14 @@ def test_glm5_flash_6_vs_6_hetero_pp_cross_cycle_mounting():
     }
 
 
-def test_hma_failed_transfer_invalidates_all_non_empty_local_groups():
+def test_hma_failed_transfer_reports_failed_recv_without_invalid_block_ids():
     import queue
 
     worker = object.__new__(IluNixlWorkerMixin)
     worker._is_hma_required = True
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[object(), object(), object()]
+    )
     worker._invalid_block_ids = queue.Queue()
     worker._failed_recv_reqs = queue.Queue()
     worker._recving_metadata = {
@@ -1536,8 +1610,208 @@ def test_hma_failed_transfer_invalidates_all_non_empty_local_groups():
 
     worker._handle_failed_transfer("req-hma", None)
 
-    assert worker._invalid_block_ids.get_nowait() == {3, 4, 11, 12}
+    assert worker._invalid_block_ids.empty()
     assert worker._failed_recv_reqs.get_nowait() == "req-hma"
+
+
+def test_single_group_failed_transfer_still_invalidates_local_blocks():
+    import queue
+
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._is_hma_required = False
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
+    worker._invalid_block_ids = queue.Queue()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recving_metadata = {"req-fa": SimpleNamespace(local_block_ids=([3, 4],))}
+    worker.xfer_stats = SimpleNamespace(record_failed_transfer=lambda: None)
+    worker.nixl_wrapper = None
+
+    worker._handle_failed_transfer("req-fa", None)
+
+    assert worker._invalid_block_ids.get_nowait() == {3, 4}
+    assert worker._failed_recv_reqs.get_nowait() == "req-fa"
+
+
+def test_packed_mamba_remote_uses_physical_backing_and_byte_offset():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._virtual_packed_regions = True
+
+    regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        ),
+        IluNixlTransferRegion(
+            region_id=1,
+            block_len=256,
+            shared_by=["layers.1.linear_attn"],
+            layer_indices=[1],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=256,
+            block_stride=1024,
+        ),
+    ]
+    worker.transfer_regions = regions
+    worker._ssm_region_indices = [0, 1]
+    peer = SimpleNamespace(
+        ssm_sizes=conv.ssm_sizes,
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024, 1024],
+        block_lens=[256, 256],
+        transfer_regions=regions,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+    )
+
+    descs = worker._build_pp_mamba_remote(peer, [0, 1], remote_tp_size=1)
+    # Two SSM regions × (1 conv + 1 ssm + page tail) × 2 blocks.
+    # Tail starts after conv+ssm: 256 - 48 - 128 = 80 bytes.
+    assert descs.shape == (12, 3)
+    # Region 1 block 0 conv starts at backing + byte_offset.
+    region1_block0 = 10_000 + 256
+    assert int(descs[6, 0]) == region1_block0
+    # Region 1 block 0 tail follows that page's conv+ssm.
+    assert int(descs[10, 0]) == region1_block0 + 48 + 128
+    assert int(descs[10, 1]) == 80
+    # Region 1 block 1 is one packed stride later.
+    assert int(descs[7, 0]) == region1_block0 + 1024
+
+
+def test_packed_mamba_local_covers_every_ssm_region():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._virtual_packed_regions = True
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._logical_num_blocks = 2
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.device_id = 0
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._group_spec_types = (MambaSpec,)
+    worker._ssm_region_indices = [0, 1]
+    worker.transfer_regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        ),
+        IluNixlTransferRegion(
+            region_id=1,
+            block_len=256,
+            shared_by=["layers.1.linear_attn"],
+            layer_indices=[1],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=256,
+            block_stride=1024,
+        ),
+    ]
+
+    descs = worker._build_mamba_local([10_000])
+    # Two SSM regions × (1 conv + 1 ssm + page tail) × 2 blocks.
+    assert descs.shape == (12, 3)
+    assert int(descs[6, 0]) == 10_000 + 256
+    assert int(descs[10, 0]) == 10_000 + 256 + 48 + 128
+    assert int(descs[10, 1]) == 80
+    assert int(descs[7, 0]) == 10_000 + 256 + 1024
+
+
+def _unpacked_mamba_worker(*, ple: bool, block_len: int = 256):
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    shapes = ((8, 3), (4, 8, 8), (16, 2)) if ple else ((8, 3), (4, 8, 8))
+    dtypes = (torch.bfloat16,) * len(shapes)
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._virtual_packed_regions = False
+    worker._has_mamba = True
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._ssm_region_indices = [0]
+    worker.block_len_per_layer = [block_len]
+    worker._layer_specs = {
+        "gdn": MambaSpec(shapes=shapes, dtypes=dtypes, block_size=16),
+    }
+    return worker
+
+
+def test_unpacked_mamba_page_tail_is_rejected():
+    worker = _unpacked_mamba_worker(ple=True)
+    with pytest.raises(RuntimeError, match="page tails"):
+        worker._build_mamba_local([10_000])
+
+
+def test_unpacked_mamba_padding_without_ple_is_allowed():
+    worker = _unpacked_mamba_worker(ple=False)
+    worker._reject_unpacked_mamba_page_tail()
+
+
+def test_unpacked_mamba_empty_ssm_indices_are_rejected():
+    worker = _unpacked_mamba_worker(ple=False)
+    worker._ssm_region_indices = []
+    with pytest.raises(RuntimeError, match="_ssm_region_indices empty"):
+        worker._build_mamba_local([10_000])
+
+
+def test_unpacked_remote_mamba_ple_tail_requires_block_lens():
+    worker = _unpacked_mamba_worker(ple=True)
+    with pytest.raises(RuntimeError, match="block_lens"):
+        worker._reject_unpacked_mamba_page_tail([], [0])
 
 
 def test_draining_session_retains_dlists_until_inflight_read_finishes():
@@ -2520,3 +2794,190 @@ def test_ilu_nixl_pull_worker_sync_real_parent_idle_and_failed_reqs():
     assert done_res.failed_recving == {"req-inflight-exp"}
     assert w._invalid_block_ids.get_nowait() == {21, 22}
     assert w._invalid_block_ids.empty()
+
+
+def _attn_group(name: str, spec) -> KVCacheGroupSpec:
+    return KVCacheGroupSpec([name], spec)
+
+
+def _step5_mixed_transfer_config(*, page_size_padded: int = 24576):
+    swa = FullAttentionSpec(
+        block_size=32,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=192,
+        dtype=torch.uint8,
+        page_size_padded=page_size_padded,
+    )
+    sparse = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=192,
+        head_size_v=192,
+        dtype=torch.uint8,
+        page_size_padded=page_size_padded,
+    )
+    csa = MLAAttentionSpec(
+        block_size=768,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.uint8,
+        tokens_per_state=8,
+        page_size_padded=page_size_padded,
+    )
+    ring = CircularBufferSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=512,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    groups = (
+        _attn_group("layers.0.swa", swa),
+        _attn_group("layers.1.sparse", sparse),
+        _attn_group("layers.1.csa", csa),
+        _attn_group("layers.1.ring", ring),
+    )
+    return SimpleNamespace(transfer_groups=groups, kv_cache_groups=list(groups))
+
+
+def _glm_uniform_attention_transfer_config():
+    mla = MLAAttentionSpec(
+        block_size=2304,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.bfloat16,
+    )
+    indexer = MLAAttentionSpec(
+        block_size=2304,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.uint8,
+        tokens_per_state=4,
+    )
+    attn = UniformTypeKVCacheSpecs.from_specs(
+        {"layers.3.attn": mla, "layers.3.indexer": indexer}
+    )
+    assert attn is not None
+    tail = KpoolTailSpec(
+        block_size=8,
+        num_kv_heads=2,
+        head_size=128,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        sliding_window=8,
+        page_size_padded=mla.page_size_bytes,
+    )
+    mamba = MambaSpec(
+        shapes=((256, 3), (16, 64, 64)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        block_size=16384,
+        page_size_padded=mla.page_size_bytes,
+    )
+    groups = (
+        KVCacheGroupSpec(["layers.3.attn", "layers.3.indexer"], attn),
+        _attn_group("layers.3.tail", tail),
+        _attn_group("layers.0.mamba", mamba),
+    )
+    return SimpleNamespace(transfer_groups=groups, kv_cache_groups=list(groups))
+
+
+class _KernelSyncParent:
+    def _sync_block_size_with_kernel(self) -> None:
+        self.super_sync_called = True
+        self._logical_num_blocks = self.num_blocks
+        self._physical_blocks_per_logical_kv_block = 36
+        self.block_size = 64
+        self.num_blocks *= 36
+
+
+class _PullKernelSyncWorker(IluNixlRegistrationMixin, _KernelSyncParent):
+    pass
+
+
+class _PushKernelSyncWorker(IluNixlPushConnectorWorkerMixin, _KernelSyncParent):
+    pass
+
+
+def _kernel_sync_worker(cls, kv_cache_config, *, dsv41: bool = False):
+    worker = cls.__new__(cls)
+    worker.vllm_config = SimpleNamespace(model_config=None)
+    worker.kv_cache_config = kv_cache_config
+    worker.block_size = 768
+    worker.num_blocks = 24590
+    worker.super_sync_called = False
+    worker._physical_blocks_per_logical_kv_block = 1
+    if dsv41:
+        worker.dsv41_layout = object()
+        worker.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+            )
+        )
+    return worker
+
+
+def test_mixed_manager_blocks_use_tokens_not_page_bytes():
+    cfg = _step5_mixed_transfer_config()
+    page_sizes = {
+        group.kv_cache_spec.page_size_bytes
+        for group in cfg.transfer_groups
+        if not isinstance(group.kv_cache_spec, CircularBufferSpec)
+    }
+    assert page_sizes == {24576}
+    assert transfer_attention_manager_block_sizes(cfg) == frozenset({16, 32, 768})
+    assert has_mixed_transfer_attention_manager_blocks(cfg)
+
+
+def test_glm_scratch_groups_do_not_count_as_mixed_attention_blocks():
+    cfg = _glm_uniform_attention_transfer_config()
+    raw_sizes = {group.kv_cache_spec.block_size for group in cfg.transfer_groups}
+    assert raw_sizes == {2304, 8, 16384}
+    assert transfer_attention_manager_block_sizes(cfg) == frozenset({2304})
+    assert not has_mixed_transfer_attention_manager_blocks(cfg)
+
+
+@pytest.mark.parametrize("worker_cls", [_PullKernelSyncWorker, _PushKernelSyncWorker])
+def test_mixed_attention_manager_blocks_skip_kernel_sync(worker_cls):
+    worker = _kernel_sync_worker(worker_cls, _step5_mixed_transfer_config())
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker._scheduler_block_size == 768
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._logical_num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1
+
+
+@pytest.mark.parametrize("worker_cls", [_PullKernelSyncWorker, _PushKernelSyncWorker])
+def test_glm_uniform_attention_blocks_still_run_kernel_sync(worker_cls):
+    worker = _kernel_sync_worker(worker_cls, _glm_uniform_attention_transfer_config())
+    worker.block_size = 2304
+    worker.num_blocks = 1338
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is True
+    assert worker._scheduler_block_size == 2304
+    assert worker.block_size == 64
+    assert worker.num_blocks == 1338 * 36
+
+
+def test_dsv41_kernel_sync_still_keeps_ratio_one_on_pull_worker():
+    worker = _kernel_sync_worker(
+        _PullKernelSyncWorker, _step5_mixed_transfer_config(), dsv41=True
+    )
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1
+
+
+def test_dsv41_kernel_sync_still_keeps_ratio_one_on_push_worker():
+    worker = _kernel_sync_worker(
+        _PushKernelSyncWorker, _step5_mixed_transfer_config(), dsv41=True
+    )
+    worker._sync_block_size_with_kernel()
+    assert worker.super_sync_called is False
+    assert worker.block_size == 768
+    assert worker.num_blocks == 24590
+    assert worker._physical_blocks_per_logical_kv_block == 1

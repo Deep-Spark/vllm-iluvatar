@@ -506,7 +506,6 @@ def build_mamba_hma_transfer_routes(
     num_local_groups: int = 0,
     group_spec_types: tuple[Any, ...] | None = None,
     ssm_region_indices: list[int] | None = None,
-    num_local_regions: int | None = None,
     overlap_start: int | None = None,
     overlap_end: int | None = None,
 ) -> tuple[
@@ -683,15 +682,12 @@ def build_mamba_hma_transfer_routes(
         reg_id: compact_id for compact_id, reg_id in enumerate(selected_fa_remote_ids)
     }
 
-    total_local_regions = (
-        num_local_regions
-        if num_local_regions is not None
-        else len(local_transfer_regions)
-    )
+    # Empty is valid (FA-only pairing). ``None`` must not fall back to
+    # ``range(total_local_regions)``, which would treat FA regions as SSM.
     local_ssm_regions = (
-        list(ssm_region_indices)
-        if ssm_region_indices
-        else list(range(total_local_regions))
+        [int(reg_id) for reg_id in ssm_region_indices]
+        if ssm_region_indices is not None
+        else []
     )
     local_ssm_slot_map = {
         int(reg_id): slot_idx for slot_idx, reg_id in enumerate(local_ssm_regions)

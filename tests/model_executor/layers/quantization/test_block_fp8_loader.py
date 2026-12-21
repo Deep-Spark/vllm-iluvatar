@@ -547,7 +547,8 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
     finally:
         session.close()
     weights = loader.finalize()
-    ref = registry.get_reference_impl("fp8_block_to_w4a8")
+    # Loader coverage: shard writes must match one native conversion of the
+    # same expert. humming / MSE vs torch live in ixformer.
     fmt = _W4A8_MODE_TO_FMT[spec.format_id]
     for group in ("w13", "w2"):
         src = source[group]
@@ -556,7 +557,7 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
         actual_scale = getattr(weights, group + "_weight_scale")
         expected, es = torch.empty_like(actual), torch.empty_like(actual_scale)
         for e in range(local):
-            ref(
+            ops.fp8_block_to_w4a8(
                 src[e].cuda(),
                 scales[e].cuda(),
                 expected[e],
@@ -564,6 +565,7 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
                 block_shape=(128, 128),
                 weight_format=fmt,
                 quant_method=method,
+                backend="ixformer_native",
             )
         _assert_w4a8_conversion_matches(
             actual,
@@ -576,3 +578,153 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
             scales=scales,
             block_shape=(128, 128),
         )
+
+
+def test_fp8_staging_pads_unaligned_runtime_geometry(monkeypatch):
+    """608/288 is 32-aligned but not converter-aligned; staging must pad N/K."""
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        MoEWeightSpec,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_ixmm_fp4fp8_config,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.paired_moe_loader import (
+        ExpertUploadBuffer,
+    )
+
+    hidden, intermediate = 608, 288
+    padded = pad_ixmm_fp4fp8_config(MoEComputeConfig(hidden, intermediate, 1, 1))
+    spec = MoEWeightSpec(
+        "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
+    )
+    loader = make_block_fp8_loader(
+        spec,
+        BlockFp8LoadSpec(
+            1,
+            hidden,
+            intermediate,
+            (128, 128),
+            runtime_intermediate=padded.intermediate,
+            w13_k_padded=padded.w13_k_padded,
+            w2_n_padded=padded.w2_n_padded,
+            w2_k_padded=padded.w2_k_padded,
+        ),
+    )
+    layer = torch.nn.Module()
+    layer._map_global_expert_id_to_local_expert_id = lambda e: e
+    loader.create_weights(layer, {})
+    loader.bind_upload_buffer(
+        ExpertUploadBuffer(loader.staging_bytes, layer.w13_weight.device)
+    )
+    seen = []
+
+    def capture(weight, scale, target, target_scale):
+        seen.append((weight.detach().clone(), scale.detach().clone()))
+        target.zero_()
+        target_scale.fill_(1)
+
+    monkeypatch.setattr(loader, "convert_shard", capture)
+
+    def load(group, shard, weight, scale):
+        loader.load_shard(group, False, weight, shard, 0)
+        loader.load_shard(group, True, scale, shard, 0)
+
+    def expected_scale(group, source_scale):
+        sliced = loader._slice(source_scale, group, True)
+        n, k, bn, bk = loader._runtime_geometry(group)
+        expected = torch.ones((n + bn - 1) // bn, (k + bk - 1) // bk)
+        expected[: sliced.shape[0], : sliced.shape[1]] = sliced
+        return expected
+
+    w13 = torch.full((intermediate, hidden), 2, dtype=torch.float8_e4m3fn)
+    w13_scale = torch.full(
+        tuple(loader.source_shape("w13", True)),
+        0.5,
+        dtype=torch.float32,
+    )
+    load("w13", "w1", w13, w13_scale)
+    staged_w, staged_s = seen[-1]
+    runtime_n, runtime_k, _, _ = loader._runtime_geometry("w13")
+    assert tuple(staged_w.shape) == (runtime_n, runtime_k) == (384, 768)
+    assert torch.equal(staged_w[:intermediate, :hidden].float(), w13.float())
+    assert torch.count_nonzero(staged_w[intermediate:, :].float()) == 0
+    assert torch.count_nonzero(staged_w[:, hidden:].float()) == 0
+    assert torch.equal(staged_s, expected_scale("w13", w13_scale))
+
+    w2 = torch.full((hidden, intermediate), 3, dtype=torch.float8_e4m3fn)
+    w2_scale = torch.full(
+        tuple(loader.source_shape("w2", True)),
+        0.25,
+        dtype=torch.float32,
+    )
+    load("w2", "w2", w2, w2_scale)
+    staged_w, staged_s = seen[-1]
+    runtime_n, runtime_k, _, _ = loader._runtime_geometry("w2")
+    assert tuple(staged_w.shape) == (runtime_n, runtime_k) == (768, 512)
+    assert torch.equal(staged_w[:hidden, :intermediate].float(), w2.float())
+    assert torch.count_nonzero(staged_w[hidden:, :].float()) == 0
+    assert torch.count_nonzero(staged_w[:, intermediate:].float()) == 0
+    assert torch.equal(staged_s, expected_scale("w2", w2_scale))
+
+
+def test_dummy_fp8_ixmm_allocates_padded_runtime_shapes(monkeypatch):
+    """Dummy FP8 create must allocate the same padded rectangle as a real load."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        get_moe_backend,
+        select_moe_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+        IluFp8MoEMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_ixmm_fp4fp8_config,
+    )
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    hidden, intermediate, experts = 608, 288, 2
+    selection = select_moe_backend("ivcore30", name="ixmm_fp4fp8", layout="fp4fp8")
+    padded = pad_ixmm_fp4fp8_config(
+        MoEComputeConfig(hidden, intermediate, experts, experts)
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(
+        hidden_dim=hidden,
+        hidden_dim_unpadded=hidden,
+        intermediate_size_per_partition=intermediate,
+        intermediate_size_per_partition_unpadded=intermediate,
+        has_bias=False,
+        is_act_and_mul=True,
+        tp_size=1,
+        tp_rank=0,
+        ep_rank=0,
+        ep_size=1,
+    )
+    layer.local_num_experts = layer.global_num_experts = experts
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    layer.expert_map = None
+    method = object.__new__(IluFp8MoEMethod)
+    method.moe = layer.moe_config
+    method.weight_block_size = (128, 128)
+    method._checkpoint_loader = None
+    method.selection = selection
+    method.quant_method = "legacy"
+    method.create_weights(layer, experts, hidden, intermediate, torch.bfloat16)
+    spec = get_moe_backend(selection).weight_specs["fp4fp8"]
+    assert padded.intermediate == 384
+    assert padded.w13_k == 768
+    assert padded.w2_k == 512
+    for group, n, k, scale_name in (
+        ("w13", 2 * padded.intermediate, padded.w13_k, "w13_weight_scale_inv"),
+        ("w2", padded.w2_n, padded.w2_k, "w2_weight_scale_inv"),
+    ):
+        weight_shape, scale_shape = spec.shapes(experts, n, k)
+        assert tuple(getattr(layer, f"{group}_weight").shape) == weight_shape
+        assert tuple(getattr(layer, scale_name).shape) == scale_shape
+    assert tuple(layer.w13_weight.shape) == (experts, 384, 768)
+    assert tuple(layer.w2_weight.shape) == (experts, 256, 768)

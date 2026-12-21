@@ -204,6 +204,8 @@ logger = init_logger(__name__)
 
 
 def _glm5next_fp8_mla_unmet_reason(vllm_config: VllmConfig) -> str | None:
+    from vllm_iluvatar.ilu_util import is_pd_endpoint
+
     if not is_ivcore30() or getattr(torch, "corex_arch", "ivcore30") != "ivcore30":
         return "requires ivcore30"
     if not ixattn_backend.ixattn_available():
@@ -243,6 +245,11 @@ def _glm5next_fp8_mla_unmet_reason(vllm_config: VllmConfig) -> str | None:
             or (num_heads // shard_tp) not in (16, 32, 64)
         ):
             return f"local heads ({num_heads} // tp={shard_tp}) must be 16, 32, or 64"
+    if is_pd_endpoint(vllm_config):
+        # GLM5Next FP8 MLA pages are ``fp8_e4m3``. IluNixl's only FP8 PD
+        # wire is DeepSeek ``fp8_ds_mla`` staging, so both PD ends stay on
+        # BF16 rather than advertising an unverified raw FP8 page copy.
+        return "PD currently requires BF16 GLM5Next MLA"
     return None
 
 

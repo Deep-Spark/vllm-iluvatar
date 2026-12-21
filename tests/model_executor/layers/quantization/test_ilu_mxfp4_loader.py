@@ -829,3 +829,46 @@ def test_ixinfer_nn_v1_mx_shards(source):
         torch.testing.assert_close(actual, w, rtol=0, atol=0)
         torch.testing.assert_close(actual_s, s, rtol=2e-7, atol=0)
     loader.finalize()
+
+
+def test_dummy_mxfp4_ixmm_keeps_logical_n_and_pads_k(monkeypatch):
+    """MXFP4 ix30 dummy allocate must keep N and only pad w2 K to 256."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        IluMxfp4MoEMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    hidden, intermediate, unpadded, experts = 512, 320, 288, 2
+    selection = select_moe_backend("ivcore30", name="ixmm_fp4fp8", layout="fp4fp8")
+    layer = ExpertLayer()
+    layer.moe_config = SimpleNamespace(
+        hidden_dim=hidden,
+        hidden_dim_unpadded=hidden,
+        intermediate_size_per_partition=intermediate,
+        intermediate_size_per_partition_unpadded=unpadded,
+        has_bias=False,
+        is_act_and_mul=True,
+        tp_size=1,
+        tp_rank=0,
+        ep_rank=0,
+        ep_size=1,
+        max_capture_size=16,
+    )
+    layer.local_num_experts = layer.global_num_experts = experts
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    layer.expert_map = None
+    method = IluMxfp4MoEMethod(layer.moe_config, selection)
+    method.create_weights(layer, experts, hidden, intermediate, torch.bfloat16)
+    compute = method._compute_config(layer)
+    spec = get_moe_backend(selection).weight_specs["fp4fp8"]
+    assert compute.intermediate == unpadded
+    assert compute.w2_k == 512
+    assert 2 * compute.intermediate == 576
+    assert tuple(layer.w13_weight.shape) == spec.shapes(experts, 576, hidden)[0]
+    assert tuple(layer.w2_weight.shape) == spec.shapes(experts, hidden, 512)[0]
+    assert tuple(layer.w13_weight.shape) == (experts, 256, 576)
+    assert tuple(layer.w2_weight.shape) == (experts, 256, 512)

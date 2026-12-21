@@ -83,6 +83,40 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         return 2 if skip_sort and rows <= _SKIP_SORT_MAX_ROWS else 3
 
     @classmethod
+    def padded_config(cls, config):
+        from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+            pad_ixmm_fp4fp8_config,
+        )
+
+        return pad_ixmm_fp4fp8_config(config)
+
+    @classmethod
+    def dimension_error(cls, config, layout):
+        """GEMM alignment applies to the runtime projections, not logical hidden.
+
+        Loaders may keep an unaligned logical hidden / intermediate and pad K
+        or N on the packed contract. Checking ``config.hidden % 32`` would
+        reject a legal pad such as hidden 624 -> 768.
+        """
+        spec = cls.weight_specs[layout]
+        if min(config.w13_k, config.w2_n) < config.hidden:
+            return (
+                f"{cls.name} runtime hidden dimensions are smaller than logical hidden"
+            )
+        if config.w2_k < config.intermediate:
+            return f"{cls.name} w2 K is smaller than the logical intermediate width"
+        for projection, n, k in (
+            ("w13", 2 * config.intermediate, config.w13_k),
+            ("w2", config.w2_n, config.w2_k),
+        ):
+            if n % spec.alignment or k % spec.alignment:
+                return (
+                    f"{cls.name} requires {projection} N and K aligned to "
+                    f"{spec.alignment}; got N={n}, K={k}"
+                )
+        return None
+
+    @classmethod
     def support_error(cls, config, selection):
         error = super().support_error(config, selection)
         if error is None and config.activation == _SWIGLUOAI and config.limit is None:
@@ -252,6 +286,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     quantized_input[0], quantized_input[1], order, topk_ids.shape[-1]
                 )
         mode = self._decode_mode(topk_ids.numel(), self.hidden, topk_ids.shape[-1])
+        if q.shape[-1] < self.config.w13_k:
+            q = torch.nn.functional.pad(q, (0, self.config.w13_k - q.shape[-1]))
         intermediate = workspace.get("gemm1")
         self.gemm(
             weights,
@@ -287,6 +323,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         self.gemm(weights, q, scale, "w2", layout, out, mode=mode)
         del q, scale
         workspace.release("input", "input_scale")
+        if out.shape[-1] != self.hidden:
+            out = out[:, : self.hidden].contiguous()
         return ops.moe_gather_output_reduce_sum(
             out,
             topk_weights.float().contiguous(),
@@ -301,6 +339,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         x = x.reshape(-1, x.shape[-1])
         capacity = x.shape[0] // experts
         counts = counts.to(device=x.device, dtype=torch.int32).reshape(-1).contiguous()
+        if x.shape[-1] < self.config.w13_k:
+            x = torch.nn.functional.pad(x, (0, self.config.w13_k - x.shape[-1]))
         if x.dtype != torch.float8_e4m3fn:
             quant = workspace.get("input")
             scales = workspace.get("input_scale")
@@ -328,14 +368,19 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         padded_k = weights.w2_weight.shape[1] * 2
         if q.shape[-1] != padded_k:
             q = torch.nn.functional.pad(q, (0, padded_k - q.shape[-1]))
+        output_rows = output.reshape(-1, output.shape[-1])
+        needs_crop = self.config.w2_n != self.hidden
+        gemm_output = workspace.get("gemm2") if needs_crop else output_rows
         self.gemm(
             weights,
             q,
             scale.reshape(-1),
             "w2",
             layout,
-            output.reshape(-1, output.shape[-1]),
+            gemm_output,
         )
+        if needs_crop:
+            output_rows.copy_(gemm_output[:, : self.hidden])
         return output
 
 
@@ -356,6 +401,14 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
             alignment=64,
         )
     }
+
+    @classmethod
+    def padded_config(cls, config):
+        from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+            pad_ixmm_fp4fp8_k_config,
+        )
+
+        return pad_ixmm_fp4fp8_k_config(config)
 
     @staticmethod
     def _decode_mode(rows, hidden, top_k):

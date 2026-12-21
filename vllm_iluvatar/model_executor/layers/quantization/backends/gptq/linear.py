@@ -23,6 +23,7 @@ from vllm_iluvatar.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 
 if TYPE_CHECKING:
     from ...configs.gptq import IluAutoGPTQConfig
@@ -105,10 +106,12 @@ class IluAutoGPTQLinearMethod(LinearMethodBase):
 
         # Quantized weights
         qweight = PackedvLLMParameter(
-            data=torch.empty(
-                input_size_per_partition // self.quant_config.pack_factor,
-                output_size_per_partition,
-                dtype=torch.int32,
+            data=weight_utils.alloc_for_load(
+                (
+                    input_size_per_partition // self.quant_config.pack_factor,
+                    output_size_per_partition,
+                ),
+                torch.int32,
             ),
             input_dim=0,
             output_dim=1,
@@ -118,18 +121,23 @@ class IluAutoGPTQLinearMethod(LinearMethodBase):
         )
 
         qzeros_args = {
-            "data": torch.empty(
-                scales_and_zp_size,
-                output_size_per_partition // self.quant_config.pack_factor,
-                dtype=torch.int32,
+            "data": weight_utils.alloc_for_load(
+                (
+                    scales_and_zp_size,
+                    output_size_per_partition // self.quant_config.pack_factor,
+                ),
+                torch.int32,
             ),
             "weight_loader": weight_loader,
         }
         weight_scale_args = {
-            "data": torch.empty(
-                scales_and_zp_size,
-                output_size_per_partition,
-                dtype=params_dtype,
+            "data": weight_utils.alloc_for_load(
+                (
+                    scales_and_zp_size,
+                    output_size_per_partition,
+                ),
+                params_dtype,
+                scale=True,
             ),
             "weight_loader": weight_loader,
         }
@@ -158,6 +166,7 @@ class IluAutoGPTQLinearMethod(LinearMethodBase):
         layer.register_parameter("qweight", qweight)
         layer.register_parameter("scales", scales)
         layer.register_parameter("qzeros", qzeros)
+        weight_utils.neutralize_dummy_params(layer)
 
         self.kernel = kernel_type(
             mp_linear_kernel_config,

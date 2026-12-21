@@ -32,9 +32,9 @@ from vllm.model_executor.layers.quantization.modelopt import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
-    pad_online_w4a8_config,
     validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
@@ -50,13 +50,11 @@ from vllm_iluvatar.model_executor.layers.quantization.conversions.nvfp4_to_w4a8 
 # method's chunking (``ilu_mxfp4.py:93``).
 _IXMM_EXPERT_CHUNK = 4
 _NVFP4_GROUP_SIZE = 16
-_IXMM_GROUP_SIZE = 256
 
-# What each conversion target needs of K. The requirement comes from the
-# converter, not the kernel: the ix30 repack groups 256 values per scale and
-# the whole-tensor path does no padding, while ``fp8_block_to_w4a8`` packs
-# nibbles in units of 32.
-_CONVERSION_ALIGNMENT = {"ixmm_fp4fp8": _IXMM_GROUP_SIZE}
+# Checkpoint K must be a multiple of the NVFP4 group. The ix30 converter still
+# wants 256 on both N and K; that contract is reached by padding after load,
+# the same way W4A8 already pads its runtime layout.
+_SOURCE_ALIGNMENT = _NVFP4_GROUP_SIZE
 _W4A8_ALIGNMENT = 32
 
 # Checkpoint scales no converted image references. The globals are folded into
@@ -101,6 +99,13 @@ def preprocess_nvfp4_weight_for_ixmm(
         global_scale,
         backend="ixformer_native",
     )
+
+
+def _runtime_projection_shapes(compute, group):
+    """N/K the selected backend consumes after ``_compute_config`` padding."""
+    if group == "w13":
+        return 2 * compute.intermediate, compute.w13_k
+    return compute.w2_n, compute.w2_k
 
 
 def _get_ilu_output_scale(layer: RoutedExperts) -> float:
@@ -176,14 +181,28 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
     def _compute_config(self, layer):
         config = super()._compute_config(layer)
-        selection = self._select_compute()
-        if selection.name == "ixinfer_w4a8":
-            return pad_online_w4a8_config(
-                config,
-                layer.moe_config.intermediate_size_per_partition_unpadded,
-                selection,
+        padded = self.padded_compute_config(
+            config,
+            layer.moe_config.intermediate_size_per_partition_unpadded,
+        )
+        if self._target_spec().format_id == "ixmm_fp4fp8":
+            # ``nvfp4_to_fp4fp8`` needs N and K on 256. A K-only pad would
+            # leave the converter short even if GEMM accepts 32.
+            widths = (
+                2 * padded.intermediate,
+                padded.w13_k,
+                padded.w2_n,
+                padded.w2_k,
             )
-        return config
+            # ``padded_compute_config`` already aligns these widths to 256.
+            # Keep the check as a backstop if that pad contract changes.
+            if any(width % 256 for width in widths):
+                raise ValueError(
+                    "NVFP4 ix30 requires 256-aligned runtime projections; "
+                    f"got w13 N={widths[0]} K={widths[1]}, "
+                    f"w2 N={widths[2]} K={widths[3]}"
+                )
+        return padded
 
     def _target_spec(self):
         """The weight contract the selected compute backend consumes."""
@@ -196,10 +215,15 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
     @property
     def k_alignment(self):
-        return _CONVERSION_ALIGNMENT.get(self._target_spec().format_id, _W4A8_ALIGNMENT)
+        if self._target_spec().format_id == "ixmm_fp4fp8":
+            return _SOURCE_ALIGNMENT
+        return _W4A8_ALIGNMENT
 
     # [ILU override] ModelOptNvFp4FusedMoE.create_weights — delta: optional
     # host staging and per-local-expert load coverage; reuse community layouts.
+    # Under ``--load-format dummy``, allocate the *final* contract shapes
+    # on the compute device (dummy has no checkpoint to host-stage).
+    # Dummy is one-shot: a later real reload needs a fresh module tree.
     def create_weights(
         self,
         layer,
@@ -227,6 +251,9 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(
                 f"NVFP4 expert K dimensions must be divisible by {self.k_alignment}"
             )
+        if weight_utils.is_dummy_load():
+            self._create_dummy_contract_weights(layer, num_experts)
+            return
         if self.validate_checkpoint:
             original_loader = extra_weight_attrs["weight_loader"]
             layer._ilu_nvfp4_loaded = {}
@@ -259,25 +286,70 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 **extra_weight_attrs,
             )
 
+    def _create_dummy_contract_weights(
+        self,
+        layer,
+        num_experts: int,
+    ) -> None:
+        """Allocate final backend shapes only (carve-out 3 at create_weights).
+
+        Dummy has no checkpoint to stage on host, so ``stage_on_cpu`` is ignored
+        and tensors land on the compute device. Otherwise
+        ``device_loading_context`` would hoist CPU params and copy the same
+        names back to CPU on exit, leaving kernels with host weights.
+        """
+        # ``_compute_config`` pads W4A8 and ix30 runtime dims.
+        compute = self._compute_config(layer)
+        spec = self._target_spec()
+        # Device comes from ``load_model``'s ambient ``target_device``.
+        # Dummy init (zeros + 127/1.0 scale) lives in ``alloc_for_load``.
+        for group in ("w13", "w2"):
+            runtime_n, runtime_k = _runtime_projection_shapes(compute, group)
+            weight_shape, scale_shape = spec.shapes(num_experts, runtime_n, runtime_k)
+            layer.register_parameter(
+                f"{group}_weight",
+                torch.nn.Parameter(
+                    weight_utils.alloc_for_load(weight_shape, spec.weight_dtype),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                f"{group}_weight_scale",
+                torch.nn.Parameter(
+                    weight_utils.alloc_for_load(
+                        scale_shape, spec.scale_dtype, scale=True
+                    ),
+                    requires_grad=False,
+                ),
+            )
+        weight_utils.neutralize_dummy_params(layer)
+        layer._ilu_dummy_contract = True
+
     def _validate_loaded_experts(self, layer):
         if not self.validate_checkpoint:
             return
-        loaded = layer._ilu_nvfp4_loaded
-        expected = {
-            (f"{'w2' if shard == 'w2' else 'w13'}_{kind}", shard)
-            for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale")
-            for shard in ("w1", "w2", "w3")
-        }
-        reference = loaded.get(("w13_weight", "w1"), set())
-        if (
-            set(loaded) != expected
-            or len(reference) != layer.num_experts
-            or any(experts != reference for experts in loaded.values())
-        ):
-            raise ValueError(
-                "Incomplete NVFP4 experts: every local expert requires "
-                "weight/block/global/input scales for w1/w2/w3"
-            )
+
+        # Same idea as paired_moe_loader.finalize / native MoE: dummy bringup
+        # allocates params in create_weights but never fills the coverage map.
+        def _check() -> None:
+            loaded = layer._ilu_nvfp4_loaded
+            expected = {
+                (f"{'w2' if shard == 'w2' else 'w13'}_{kind}", shard)
+                for kind in ("weight", "weight_scale", "weight_scale_2", "input_scale")
+                for shard in ("w1", "w2", "w3")
+            }
+            reference = loaded.get(("w13_weight", "w1"), set())
+            if (
+                set(loaded) != expected
+                or len(reference) != layer.num_experts
+                or any(experts != reference for experts in loaded.values())
+            ):
+                raise ValueError(
+                    "Incomplete NVFP4 experts: every local expert requires "
+                    "weight/block/global/input scales for w1/w2/w3"
+                )
+
+        self.finalize_scales_under_dummy(layer, _check)
 
     # ``is_monolithic``, ``supports_eplb``, ``maybe_make_prepare_finalize``,
     # ``get_fused_moe_quant_config``, ``select_gemm_impl`` and ``apply`` all
@@ -295,6 +367,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
+        dummy = weight_utils.is_dummy_load()
         self._validate_loaded_experts(layer)
         selection = self._select_compute()
         compute = self._compute_config(layer)
@@ -303,6 +376,29 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(error)
         spec = self._target_spec()
 
+        # Carve-out (3): create_weights already allocated final contract shapes
+        # on the compute device, so they never enter ``cpu_params``.
+        if dummy:
+            if not getattr(layer, "_ilu_dummy_contract", False):
+                raise RuntimeError(
+                    "NVFP4 dummy bringup expected create_weights to allocate "
+                    "contract shapes (_ilu_dummy_contract missing)"
+                )
+            self._bind_compute(layer)
+            layer._already_called_process_weights_after_loading = True
+            return
+
+        # Host-staged checkpoint parameters stay on CPU; the derived image must
+        # be built where the compute runs.
+        source_device = layer.w13_weight.device
+        device = (
+            source_device
+            if source_device.type == "cuda"
+            else torch.device("cuda", torch.cuda.current_device())
+        )
+        publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
+
+        # Real checkpoint.
         # A single global scale per expert for w13 (w1 / w3 must match; community
         # warns otherwise at ``modelopt.py:1560-1566``).
         global13 = layer.w13_weight_scale_2
@@ -312,14 +408,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             "w13": global13[:, 0].contiguous(),
             "w2": layer.w2_weight_scale_2.contiguous(),
         }
-        # Host-staged checkpoint parameters stay on CPU; the derived image must
-        # be built where the compute runs.
-        source_device = layer.w13_weight.device
-        device = (
-            source_device
-            if source_device.type == "cuda"
-            else torch.device("cuda", torch.cuda.current_device())
-        )
 
         for group, global_scale in globals_by_group.items():
             weight = getattr(layer, group + "_weight")
@@ -337,13 +425,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 raise ValueError(f"Invalid global scales for {group}_weight")
 
             experts, n, packed_k = weight.shape
-            runtime_n, runtime_k = n, packed_k * 2
-            if selection.name == "ixinfer_w4a8":
-                runtime_n, runtime_k = (
-                    (2 * compute.intermediate, compute.w13_k)
-                    if group == "w13"
-                    else (compute.w2_n, compute.w2_k)
-                )
+            runtime_n, runtime_k = _runtime_projection_shapes(compute, group)
             weight_shape, scale_shape = spec.shapes(experts, runtime_n, runtime_k)
             out_weight = torch.empty(
                 weight_shape, dtype=spec.weight_dtype, device=device
@@ -373,7 +455,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 raise ValueError(f"Invalid or non-finite NVFP4 {group} weights")
             # Host-staged checkpoint parameters are restored to CPU by vLLM's
             # loader context; derived buffers must stay on the compute device.
-            publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
             publish(layer, group + "_weight", out_weight)
             publish(layer, group + "_weight_scale", out_scale)
 

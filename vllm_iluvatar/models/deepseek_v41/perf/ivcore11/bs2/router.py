@@ -124,6 +124,7 @@ def try_fused_gate_route(
         not getattr(router, "renormalize", False)
         or getattr(router, "routed_scaling_factor", 1.0) != 1.5
         or getattr(router, "_hash_indices_table", None) is not None
+        or getattr(router, "capture_fn", None) is not None
     ):
         return None
     bias = getattr(router, "e_score_correction_bias", None)

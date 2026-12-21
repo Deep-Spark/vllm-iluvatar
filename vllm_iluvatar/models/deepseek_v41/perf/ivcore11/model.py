@@ -1815,11 +1815,13 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         if not bs2_enabled():
             return
         from .bs2.attention_indexer import refresh_attention_indexer_caches
+        from .bs2.mhc_post import refresh_mhc_fn_io_caches
         from .bs2.shared_expert import prepare_shared_panels
 
-        # Refresh cached transposed/packed buffers in place so already-captured
+        # Refresh cached transposed/packed/mHC-IO buffers in place so already-captured
         # FULL CUDA graphs keep reading valid addresses with updated weights.
         refresh_attention_indexer_caches(self)
+        refresh_mhc_fn_io_caches(self)
         prepare_shared_panels(self)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

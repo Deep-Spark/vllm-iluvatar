@@ -310,3 +310,37 @@ class MhcCollapseBoundary:
         if self._done is not None and self._parent is not None:
             self._parent.wait_event(self._done)
             self._done = self._parent = self._side = None
+
+
+@torch.no_grad()
+def refresh_mhc_fn_io_caches(model: torch.nn.Module) -> int:
+    """Refresh mHC ``_hc_fn_io_cache`` BF16 copies in place on weight reload.
+
+    Preserves the device address of every cached ``attn`` / ``ffn`` tensor so
+    already-captured FULL CUDA graphs read updated ``hc_attn_fn`` / ``hc_ffn_fn``
+    weights without requiring graph recapture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "refresh_mhc_fn_io_caches must be called outside CUDA Graph capture"
+        )
+    refreshed = 0
+    for mod in model.modules():
+        cache = getattr(mod, "_hc_fn_io_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            continue
+        for key, param_name in (("attn", "hc_attn_fn"), ("ffn", "hc_ffn_fn")):
+            cached = cache.get(key)
+            param = getattr(mod, param_name, None)
+            if not isinstance(cached, torch.Tensor):
+                continue
+            if (
+                isinstance(param, torch.Tensor)
+                and cached.shape == param.shape
+                and cached.device == param.device
+            ):
+                cached.copy_(param.to(dtype=cached.dtype))
+                refreshed += 1
+            else:
+                cache.pop(key, None)
+    return refreshed

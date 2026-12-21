@@ -181,8 +181,22 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
 
         from .bs2 import bs2_enabled
 
+        local_bs2 = bool(bs2_enabled())
+        # Confirm BS2 enablement uniformly across all participating ranks BEFORE
+        # branching into initialize_bs2_runtime() (WORLD collective) vs skipping
+        # straight to attach_replica_controller() (EP CPU group collective).
+        if dist.is_initialized():
+            world_size = int(dist.get_world_size())
+            bs2_votes: list[Any] = [None] * world_size
+            dist.all_gather_object(bs2_votes, local_bs2)
+            if any(bs2_votes) and not all(bs2_votes):
+                raise RuntimeError(
+                    "Inconsistent VLLM_ILU_DSV41_IVCORE11_BS2 across ranks: "
+                    f"{bs2_votes}"
+                )
+
         rt = None
-        if bs2_enabled():
+        if local_bs2:
             from .bs2.runtime import initialize_bs2_runtime
 
             rt = initialize_bs2_runtime(runner)

@@ -2396,3 +2396,347 @@ def test_weight_reload_preserves_cudagraph_buffers_for_shared_panel_and_dspark_o
         assert torch.all(wkv_joined[:, idx_l * 512 : (idx_l + 1) * 512] == (idx_l + 7))
         assert torch.all(ws_joined[idx_l * 512 : (idx_l + 1) * 512] == float(idx_l + 2))
         assert torch.all(norm_joined[idx_l] == float(idx_l + 3))
+
+
+def test_bs2_lifecycle_rejects_inconsistent_bs2_flag_before_runtime_or_replica(
+    monkeypatch,
+):
+    import torch.distributed as dist
+    from vllm import distributed as vllm_dist
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model_state as iv11_ms,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import replica as bs2_rep
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+
+    ep_group = SimpleNamespace(world_size=16, rank_in_group=0, cpu_group="EP_CPU")
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                enable_expert_parallel=True,
+                data_parallel_size=8,
+            )
+        ),
+        get_model=lambda: SimpleNamespace(),
+    )
+    events: list[str] = []
+    monkeypatch.setattr(iv11_ms, "prepare_dspark_ixmm_ll_decode", lambda r: False)
+    monkeypatch.setattr(vllm_dist, "get_ep_group", lambda: ep_group)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 16)
+    monkeypatch.setattr(
+        bs2_rt,
+        "initialize_bs2_runtime",
+        lambda r: (
+            events.append("runtime") or SimpleNamespace(replica_controller=None)
+        ),
+    )
+    monkeypatch.setattr(
+        bs2_rt,
+        "get_bs2_runtime",
+        lambda: SimpleNamespace(replica_controller=None),
+    )
+    monkeypatch.setattr(
+        bs2_rep,
+        "attach_replica_controller",
+        lambda m, ep: (events.append("replica") or None),
+    )
+
+    state = object.__new__(iv11_ms.IluDeepseekV41ModelState)
+
+    # 1. Single rank disabled (rank 15 BS2=0, ranks 0..14 BS2=1): BOTH an enabled
+    #    rank and the disabled rank MUST raise before runtime/world or replica/EP.
+    for local_flag, remote_votes in (
+        ("1", [True] * 14 + [False]),
+        ("0", [True] * 15),
+    ):
+        monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", local_flag)
+        events.clear()
+
+        def _gather_mismatch(out_list, local_val, group=None, _rem=remote_votes):
+            events.append("world_bs2_vote")
+            out_list[:] = [bool(local_val)] + list(_rem)
+
+        monkeypatch.setattr(dist, "all_gather_object", _gather_mismatch)
+        with pytest.raises(
+            RuntimeError, match="Inconsistent VLLM_ILU_DSV41_IVCORE11_BS2"
+        ):
+            state._initialize_bs2_lifecycle(runner)
+        assert events == ["world_bs2_vote"]
+
+    # 2. All ranks enabled -> world_bs2_vote -> runtime -> replica.
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    events.clear()
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out_list, local_val, group=None: (
+            events.append("world_bs2_vote")
+            or out_list.__setitem__(slice(None), [bool(local_val)] * len(out_list))
+        ),
+    )
+    state._initialize_bs2_lifecycle(runner)
+    assert events == ["world_bs2_vote", "runtime", "replica"]
+
+    # 3. All ranks disabled -> world_bs2_vote -> replica (no runtime init).
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    events.clear()
+    state._initialize_bs2_lifecycle(runner)
+    assert events == ["world_bs2_vote", "replica"]
+
+
+def test_router_capture_fn_bypasses_fused_gate_route_and_executes_callback(
+    monkeypatch,
+):
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def as_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    hs = as_cuda(torch.zeros((12, 5120), dtype=torch.bfloat16))
+    gate_mod = SimpleNamespace(
+        weight=as_cuda(torch.zeros((384, 5120), dtype=torch.bfloat16)),
+        bias=None,
+    )
+    bias = as_cuda(torch.zeros((384,), dtype=torch.float32))
+    fused_calls: list[str] = []
+    fake_iv11 = SimpleNamespace(
+        router=SimpleNamespace(
+            make_router_partials=lambda n, dev: torch.zeros((n, 384)),
+            router_gate_project_bs2=lambda *args: fused_calls.append("project"),
+            router_select_bs2=lambda *args: fused_calls.append("select"),
+            router_select_pruned_bs2=lambda *args: fused_calls.append("select_pruned"),
+        )
+    )
+    monkeypatch.setattr(
+        bs2_router, "load_ivcore11_kernels", lambda strict=False: fake_iv11
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setitem(
+        bs2_router._PREALLOC_BUFS,
+        0,
+        (
+            torch.zeros((12, 384)),
+            torch.ones((12, 6), dtype=torch.float32),
+            torch.zeros((12, 6), dtype=torch.int32),
+            torch.zeros((12, 6), dtype=torch.int32),
+        ),
+    )
+
+    try:
+        # 1. Positive control: capture_fn=None hits fused gate+route kernel.
+        router_no_cap = SimpleNamespace(
+            renormalize=True,
+            routed_scaling_factor=1.5,
+            _hash_indices_table=None,
+            e_score_correction_bias=bias,
+            bias_vl=None,
+            capture_fn=None,
+        )
+        fused_calls.clear()
+        res_fused = bs2_router.try_fused_gate_route(
+            hs, gate_mod, router_no_cap, None, "model.layers.1.ffn"
+        )
+        assert res_fused is not None
+        assert fused_calls == ["project", "select"]
+
+        # 2. Negative control: capture_fn set MUST bypass fused op and execute callback
+        #    via select_experts fallback.
+        captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def _capture_cb(w: torch.Tensor, ids: torch.Tensor) -> None:
+            captured.append((w, ids))
+
+        def _fallback_select_experts(**kw):
+            w_out = torch.full((12, 6), 0.25, dtype=torch.float32)
+            ids_out = torch.arange(6, dtype=torch.int32).unsqueeze(0).expand(12, 6)
+            router_with_cap.capture_fn(w_out, ids_out)
+            return w_out, ids_out
+
+        router_with_cap = SimpleNamespace(
+            renormalize=True,
+            routed_scaling_factor=1.5,
+            _hash_indices_table=None,
+            e_score_correction_bias=bias,
+            bias_vl=None,
+            capture_fn=_capture_cb,
+            select_experts=_fallback_select_experts,
+        )
+        fused_calls.clear()
+        res_cap = bs2_router.try_fused_gate_route(
+            hs, gate_mod, router_with_cap, None, "model.layers.1.ffn"
+        )
+        assert res_cap is None
+        assert fused_calls == []
+        # Fallback path runs select_experts and triggers capture_fn.
+        w_fb, ids_fb = router_with_cap.select_experts(hidden_states=hs)
+        assert len(captured) == 1
+        assert torch.equal(captured[0][0], w_fb) and torch.equal(captured[0][1], ids_fb)
+    finally:
+        bs2_router.release_router_buffers()
+
+
+@requires_corex11
+def test_mhc_fn_io_cache_inplace_reload_preserves_cudagraph_on_gpu(
+    monkeypatch, require_dsv41_kernels_ivcore11
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        dspark as iv11_dspark,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import mhc as iv11_mhc
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model as iv11_model,
+    )
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "1")
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    dev = torch.device("cuda:0")
+
+    hc_mult, hidden = 4, 5120
+    mix_hc, hc_dim = (2 + hc_mult) * hc_mult, hc_mult * hidden
+    gen = torch.Generator(device=dev).manual_seed(77)
+
+    layer = torch.nn.Module()
+    layer.hc_attn_fn = torch.nn.Parameter(
+        torch.randn((mix_hc, hc_dim), dtype=torch.float32, device=dev, generator=gen)
+        * 0.05,
+        requires_grad=False,
+    )
+    layer.hc_ffn_fn = torch.nn.Parameter(
+        torch.randn((mix_hc, hc_dim), dtype=torch.float32, device=dev, generator=gen)
+        * 0.05,
+        requires_grad=False,
+    )
+    layer.hc_attn_scale = torch.nn.Parameter(
+        torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device=dev),
+        requires_grad=False,
+    )
+    layer.hc_ffn_scale = torch.nn.Parameter(
+        torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device=dev),
+        requires_grad=False,
+    )
+    layer.hc_attn_base = torch.nn.Parameter(
+        torch.zeros((mix_hc,), dtype=torch.float32, device=dev), requires_grad=False
+    )
+    layer.hc_ffn_base = torch.nn.Parameter(
+        torch.zeros((mix_hc,), dtype=torch.float32, device=dev), requires_grad=False
+    )
+    layer._hc_fn_io_cache = {
+        "attn": layer.hc_attn_fn.to(torch.bfloat16).contiguous(),
+        "ffn": layer.hc_ffn_fn.to(torch.bfloat16).contiguous(),
+    }
+    container = torch.nn.Module()
+    container.layer0 = layer
+
+    orig_attn_ptr = layer._hc_fn_io_cache["attn"].data_ptr()
+    orig_ffn_ptr = layer._hc_fn_io_cache["ffn"].data_ptr()
+
+    x = torch.randn(
+        (12, hc_mult, hidden), dtype=torch.bfloat16, device=dev, generator=gen
+    )
+    pre_in = torch.full((12, hc_mult), 0.25, dtype=torch.float32, device=dev)
+
+    def run_pair(attn_io: torch.Tensor, ffn_io: torch.Tensor):
+        a = iv11_mhc.hc_pre_mixes(
+            x,
+            layer.hc_attn_fn,
+            layer.hc_attn_scale,
+            layer.hc_attn_base,
+            pre_in,
+            norm_eps=1e-6,
+            hc_mult=hc_mult,
+            sinkhorn_iters=20,
+            hc_eps=1e-6,
+            post_mult=2.0,
+            hc_fn_io=attn_io,
+        )
+        f = iv11_mhc.hc_pre_mixes(
+            x,
+            layer.hc_ffn_fn,
+            layer.hc_ffn_scale,
+            layer.hc_ffn_base,
+            pre_in,
+            norm_eps=1e-6,
+            hc_mult=hc_mult,
+            sinkhorn_iters=20,
+            hc_eps=1e-6,
+            post_mult=2.0,
+            hc_fn_io=ffn_io,
+        )
+        return a, f
+
+    # Warm up and capture FULL CUDA Graph reading cached attn & ffn io buffers.
+    eager_before = run_pair(layer._hc_fn_io_cache["attn"], layer._hc_fn_io_cache["ffn"])
+    eager_before = tuple(tuple(t.clone() for t in grp) for grp in eager_before)
+
+    torch.cuda.synchronize(dev)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        graph_out = run_pair(
+            layer._hc_fn_io_cache["attn"], layer._hc_fn_io_cache["ffn"]
+        )
+    g.replay()
+    torch.cuda.synchronize(dev)
+    for g_grp, e_grp in zip(graph_out, eager_before):
+        for gt, et in zip(g_grp, e_grp):
+            torch.testing.assert_close(gt, et, rtol=0, atol=0)
+
+    # Update BOTH hc_attn_fn and hc_ffn_fn in place -> reload -> replay SAME graph.
+    gen2 = torch.Generator(device=dev).manual_seed(99)
+    layer.hc_attn_fn.data.copy_(
+        torch.randn((mix_hc, hc_dim), dtype=torch.float32, device=dev, generator=gen2)
+        * 0.15
+        + 0.1
+    )
+    layer.hc_ffn_fn.data.copy_(
+        torch.randn((mix_hc, hc_dim), dtype=torch.float32, device=dev, generator=gen2)
+        * 0.15
+        - 0.1
+    )
+    iv11_model.IluDeepseekV41ForCausalLM._ilu_on_weight_reload(container)
+
+    # Device addresses MUST be preserved and cache contents MUST match updated weights.
+    assert layer._hc_fn_io_cache["attn"].data_ptr() == orig_attn_ptr
+    assert layer._hc_fn_io_cache["ffn"].data_ptr() == orig_ffn_ptr
+    assert torch.equal(
+        layer._hc_fn_io_cache["attn"], layer.hc_attn_fn.to(torch.bfloat16)
+    )
+    assert torch.equal(layer._hc_fn_io_cache["ffn"], layer.hc_ffn_fn.to(torch.bfloat16))
+
+    # Replay the EXACT SAME CUDA Graph without recapturing and compare to fresh eager.
+    g.replay()
+    torch.cuda.synchronize(dev)
+    graph_after = tuple(tuple(t.clone() for t in grp) for grp in graph_out)
+    eager_fresh = run_pair(
+        layer.hc_attn_fn.to(torch.bfloat16).contiguous(),
+        layer.hc_ffn_fn.to(torch.bfloat16).contiguous(),
+    )
+    for g_grp, b_grp, f_grp in zip(graph_after, eager_before, eager_fresh):
+        # post_mix (index 0) and comb_mix (index 1) depend directly on hc_*_fn.
+        assert not torch.allclose(g_grp[0], b_grp[0], rtol=1e-2, atol=1e-2)
+        for gt, ft in zip(g_grp, f_grp):
+            torch.testing.assert_close(gt, ft, rtol=0, atol=0)
+
+    # Also verify DSpark _ilu_on_weight_reload refreshes _hc_fn_io_cache in place.
+    layer.hc_attn_fn.data.fill_(0.25)
+    layer.hc_ffn_fn.data.fill_(-0.25)
+    iv11_dspark.IluDSparkV41DraftModel._ilu_on_weight_reload(container)
+    assert layer._hc_fn_io_cache["attn"].data_ptr() == orig_attn_ptr
+    assert layer._hc_fn_io_cache["ffn"].data_ptr() == orig_ffn_ptr
+    assert torch.all(layer._hc_fn_io_cache["attn"] == 0.25)
+    assert torch.all(layer._hc_fn_io_cache["ffn"] == -0.25)

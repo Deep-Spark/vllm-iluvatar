@@ -417,11 +417,13 @@ class IluDSparkV41DraftModel(nn.Module):
             prepare_dspark_context_kv_pack,
             refresh_attention_indexer_caches,
         )
+        from .bs2.mhc_post import refresh_mhc_fn_io_caches
         from .bs2.shared_expert import prepare_shared_panels
 
         # Refresh derived weight buffers in place so captured draft CUDA graphs
         # continue reading the same device addresses after hot weight updates.
         refresh_attention_indexer_caches(self)
+        refresh_mhc_fn_io_caches(self)
         prepare_shared_panels(self)
         if not prepare_dspark_context_kv_pack(self):
             inner = getattr(self, "model", self)

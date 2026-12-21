@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_iluvatar.v1.worker.gpu.merged_dp_sync import target_vocab_step as active_step
+from vllm_iluvatar.v1.worker.idle_dummy_state import is_idle_dummy_batch
 
 logger = init_logger(__name__)
 
@@ -78,6 +79,28 @@ def _verify(
     tl.store(rejected + req, tl.where(count == 0, 0, WIDTH - count))
 
 
+_DSPARK_MAX_LOCAL_TOKENS = 256
+_DSPARK_MAX_TOTAL_ROWS = 4096
+
+
+def _load_cq_dspark():
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        return None
+    try:
+        from dsv41_kernels.ivcore30 import dspark
+    except (ImportError, OSError, RuntimeError):
+        return None
+    required = (
+        "gather_rows_bf16",
+        "lm_head_shard_argmax_keys",
+        "row_argmax_bf16_keys",
+        "verify_sharded_keys",
+    )
+    return dspark if all(hasattr(dspark, name) for name in required) else None
+
+
 class TargetVocab:
     def __init__(self, runner, weight, group):
         # Reuse the DP transport initialized by MoE. Direct c10d collectives
@@ -95,8 +118,43 @@ class TargetVocab:
         self.logits = weight.new_empty((rows, self.cols))
         self.keys = weight.new_empty((rows,), dtype=torch.int64)
         self.all_keys = self.keys.new_empty((rows * self.size,))
+        self._dspark = self._init_dspark()
+        self.fused_limit = 0
+        self.partial = None
+        if self._dspark is not None:
+            from .perf.ivcore30.target_greedy import _FUSED_MAX_TOKENS
+
+            # Match the local FP32 argmax range. Rounding logits before
+            # argmax can change the winning token when rows are gathered.
+            self.fused_limit = min(self.capacity, _FUSED_MAX_TOKENS)
+            self.partial = self.keys.new_empty((self.fused_limit * self.size, 64))
         self.vote = self.capacity_now = 0
         self.hit = False
+        self.idle_hit = False
+
+    def _init_dspark(self):
+        weight = self.weight
+        if (
+            not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or weight.shape[1] != 5120
+            or weight.data_ptr() % 64 != 0
+            or self.cols <= 0
+            or (self.cols & 1) != 0
+            or (self.cols * weight.shape[1] * 2) % 64 != 0
+            or not 1 <= self.width <= 16
+            or self.gathered.data_ptr() % 64 != 0
+        ):
+            return None
+        return _load_cq_dspark()
+
+    def can_use_dspark(self, cap: int, rows: int) -> bool:
+        return (
+            self._dspark is not None
+            and 0 < cap <= _DSPARK_MAX_LOCAL_TOKENS
+            and 0 < rows <= _DSPARK_MAX_TOTAL_ROWS
+        )
 
     def local_vote(self, runner, output, batch):
         if (
@@ -117,57 +175,201 @@ class TargetVocab:
             or not np.all(sampler.sampling_states.temperature.np[idx] == 0)
         ):
             return 0
-        return batch.num_tokens
+        return int(batch.num_tokens)
+
+    def can_use_batch(
+        self, runner, hidden, batch, cap: int, *, use_dspark: bool
+    ) -> bool:
+        if (
+            not isinstance(hidden, torch.Tensor)
+            or not hidden.is_cuda
+            or hidden.device != self.weight.device
+            or hidden.ndim != 2
+            or hidden.shape[1] != self.weight.shape[1]
+            or hidden.dtype != self.weight.dtype
+            or batch is None
+            or getattr(batch, "has_prefill", False)
+            or batch.num_reqs <= 0
+            or not isinstance(batch.logits_indices, torch.Tensor)
+            or batch.logits_indices.device != hidden.device
+            or batch.logits_indices.numel() != batch.num_reqs * self.width
+            or batch.logits_indices.numel() > cap
+        ):
+            return False
+        if not use_dspark:
+            return True
+        prefill_len = getattr(
+            getattr(runner, "req_states", None), "prefill_len", None
+        )
+        prefill_gpu = getattr(prefill_len, "gpu", None)
+        cu_num_logits = getattr(batch, "cu_num_logits", None)
+        if (
+            not hidden.is_contiguous()
+            or hidden.data_ptr() % 4 != 0
+            or batch.num_reqs > _DSPARK_MAX_LOCAL_TOKENS
+            or batch.logits_indices.numel() > _DSPARK_MAX_LOCAL_TOKENS
+            or not batch.logits_indices.is_cuda
+            or not batch.logits_indices.is_contiguous()
+            or batch.logits_indices.dtype not in (torch.int32, torch.int64)
+            or cu_num_logits is None
+            or prefill_gpu is None
+        ):
+            return False
+        required = (
+            (cu_num_logits, torch.int32, batch.num_reqs + 1),
+            (batch.input_ids, torch.int32, batch.logits_indices.numel()),
+            (batch.positions, torch.int64, batch.logits_indices.numel()),
+            (batch.idx_mapping, torch.int32, batch.num_reqs),
+            (batch.seq_lens, torch.int32, batch.num_reqs),
+            (prefill_gpu, torch.int32, 1),
+        )
+        return all(
+            isinstance(t, torch.Tensor)
+            and t.ndim == 1
+            and t.is_cuda
+            and t.device == hidden.device
+            and t.dtype == dtype
+            and t.is_contiguous()
+            and t.numel() >= min_len
+            for t, dtype, min_len in required
+        )
+
+    def project(
+        self,
+        cap: int,
+        hidden: torch.Tensor | None = None,
+        batch=None,
+        *,
+        use_dspark: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        rows = self.size * cap
+        send = self.send[:cap]
+        n = 0 if batch is None else int(batch.logits_indices.numel())
+        if n < cap:
+            send[n:].zero_()
+        if n:
+            if use_dspark:
+                self._dspark.gather_rows_bf16(hidden, batch.logits_indices, send, n)
+            else:
+                torch.index_select(hidden, 0, batch.logits_indices, out=send[:n])
+        gathered = self.gathered[:rows]
+        self.comm.all_gather_into_tensor(gathered, send)
+        first = self.rank * self.cols
+        shard = self.weight.narrow(0, first, self.cols)
+        keys = self.keys[:rows]
+        all_keys = self.all_keys[: rows * self.size]
+        if use_dspark:
+            if cap <= self.fused_limit:
+                self._dspark.lm_head_shard_argmax_keys(
+                    gathered,
+                    shard,
+                    self.partial[:rows],
+                    keys,
+                    rows,
+                    self.cols,
+                    first,
+                    64,
+                )
+            else:
+                logits = self.logits[:rows]
+                ixfops.linear(gathered, shard, output=logits)
+                self._dspark.row_argmax_bf16_keys(logits, keys, rows, self.cols, first)
+        else:
+            ixfops.linear(gathered, shard, output=self.logits[:rows])
+            _greedy_key[(rows,)](
+                self.logits,
+                self.keys,
+                self.cols,
+                first,
+                TILE=triton.next_power_of_2(self.cols),
+            )
+        # IX transport uses 32-bit element packing; preserve both words of each int64 key
+        # identically on both cq_dspark and Triton fallback paths.
+        self.comm.all_gather_into_tensor(
+            all_keys.view(torch.int32), keys.view(torch.int32)
+        )
+        return all_keys, rows
+
+    def verify(
+        self,
+        runner,
+        batch,
+        all_keys: torch.Tensor,
+        cap: int,
+        rows: int,
+        *,
+        use_dspark: bool = False,
+    ):
+        n = batch.num_reqs
+        num_tokens = n * self.width
+        out = self.keys.new_empty((n, self.width))
+        sampled = batch.idx_mapping.new_empty((n,), dtype=torch.int32)
+        rejected = torch.empty_like(sampled)
+        if use_dspark:
+            # Note: local_vote rejects has_prefill batches and downstream slices by
+            # out_num_sampled, so chunked-prefill unused tail slots are never read.
+            self._dspark.verify_sharded_keys(
+                all_keys,
+                self.rank * cap,
+                rows,
+                self.size,
+                out,
+                num_tokens,
+                n,
+                self.width,
+                cu_num_logits=batch.cu_num_logits,
+                input_ids=batch.input_ids,
+                positions=batch.positions,
+                logits_indices=batch.logits_indices,
+                idx_mapping=batch.idx_mapping,
+                seq_lens=batch.seq_lens,
+                prefill_len=runner.req_states.prefill_len.gpu,
+                out_num_sampled=sampled,
+                out_num_rejected=rejected,
+            )
+        else:
+            _verify[(n,)](
+                all_keys,
+                batch.input_ids,
+                batch.positions,
+                batch.logits_indices,
+                batch.idx_mapping,
+                runner.req_states.prefill_len.gpu,
+                batch.seq_lens,
+                out,
+                sampled,
+                rejected,
+                self.rank * cap,
+                rows,
+                self.size,
+                self.width,
+                triton.next_power_of_2(self.width),
+            )
+        if not self.hit:
+            self.hit = True
+            logger.info(
+                "Native target vocabulary sharding executed rank=%d/%d rows=%d backend=%s",
+                self.rank,
+                self.size,
+                rows,
+                "cq_dspark" if use_dspark else "triton",
+            )
+        return SamplerOutput(out, None, None, sampled, rejected), sampled, rejected
 
     def sample(self, runner, hidden, batch, cap):
         n = batch.num_reqs
         rows = self.size * cap
         assert batch.logits_indices.numel() == n * self.width <= cap
-        torch.index_select(
-            hidden, 0, batch.logits_indices, out=self.send[: n * self.width]
-        )
-        self.comm.all_gather_into_tensor(self.gathered[:rows], self.send[:cap])
-        shard = self.weight.narrow(0, self.rank * self.cols, self.cols)
-        ixfops.linear(self.gathered[:rows], shard, output=self.logits[:rows])
-        _greedy_key[(rows,)](
-            self.logits,
-            self.keys,
-            self.cols,
-            self.rank * self.cols,
-            TILE=triton.next_power_of_2(self.cols),
-        )
-        self.comm.all_gather_into_tensor(
-            self.all_keys[: rows * self.size], self.keys[:rows]
-        )
-        out = self.keys.new_empty((n, self.width))
-        sampled = batch.idx_mapping.new_empty((n,), dtype=torch.int32)
-        rejected = torch.empty_like(sampled)
-        _verify[(n,)](
-            self.all_keys,
-            batch.input_ids,
-            batch.positions,
-            batch.logits_indices,
-            batch.idx_mapping,
-            runner.req_states.prefill_len.gpu,
-            batch.seq_lens,
-            out,
-            sampled,
-            rejected,
-            self.rank * cap,
-            rows,
-            self.size,
-            self.width,
-            triton.next_power_of_2(self.width),
-        )
-        if not self.hit:
-            self.hit = True
-            logger.info(
-                "Native target vocabulary sharding executed rank=%d/%d rows=%d",
-                self.rank,
-                self.size,
-                rows,
+        # Collective backend selection must be strictly cross-rank symmetric (never rank-local).
+        use_dspark = self.can_use_dspark(cap, rows)
+        if use_dspark and not self.can_use_batch(
+            runner, hidden, batch, cap, use_dspark=True
+        ):
+            raise RuntimeError(
+                "Incompatible local batch layout for symmetric cq_dspark target sampling"
             )
-        return SamplerOutput(out, None, None, sampled, rejected), sampled, rejected
+        all_keys, rows = self.project(cap, hidden, batch, use_dspark=use_dspark)
+        return self.verify(runner, batch, all_keys, cap, rows, use_dspark=use_dspark)
 
 
 def _supports_target_logits(processor) -> bool:
@@ -205,6 +407,7 @@ def install_target_vocab(runner):
         or cfg.decode_context_parallel_size != 1
         or cfg.prefill_context_parallel_size != 1
         or getattr(cfg, "enable_dbo", False)
+        or getattr(runner, "ubatch_runner", None) is not None
         or getattr(runner, "pcp_manager", None) is not None
         or runner.batch_sharder is not None
         or runner.adaptive_verification is not None
@@ -253,7 +456,24 @@ def install_target_vocab(runner):
         state.vote = state.capacity_now = 0
         token = active_step.set(state)
         try:
-            return execute(*args, **kwargs)
+            result = execute(*args, **kwargs)
+            # Runtime idle ranks skip sample(), but still own a vocab shard.
+            if state.capacity_now and is_idle_dummy_batch():
+                cap, state.capacity_now = state.capacity_now, 0
+                with torch.inference_mode():
+                    state.project(
+                        cap, use_dspark=state.can_use_dspark(cap, cap * state.size)
+                    )
+                if not state.idle_hit:
+                    state.idle_hit = True
+                    logger.info(
+                        "Idle target vocabulary shard active rank=%d", state.rank
+                    )
+            return result
+        except BaseException:
+            state.capacity_now = 0
+            state.vote = 0
+            raise
         finally:
             active_step.reset(token)
 

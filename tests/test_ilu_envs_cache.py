@@ -116,7 +116,18 @@ def test_dsv41_perf_requires_supported_arch(
 
     monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", str(int(requested)))
+    monkeypatch.delenv("VLLM_MOE_SKIP_PADDING", raising=False)
+    monkeypatch.delenv("VLLM_ILU_V41_TARGET_VOCAB_GREEDY", raising=False)
+    monkeypatch.delenv("VLLM_V41_TARGET_VOCAB_GREEDY", raising=False)
     ilu_envs.apply()
+    cq = requested and architecture == "ivcore30"
+    assert community_envs.VLLM_MOE_SKIP_PADDING is cq
+    assert community_envs.VLLM_ILU_V41_TARGET_VOCAB_GREEDY is cq
+    monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "0")
+    monkeypatch.setenv("VLLM_ILU_V41_TARGET_VOCAB_GREEDY", "0")
+    ilu_envs.apply()
+    assert not community_envs.VLLM_MOE_SKIP_PADDING
+    assert not community_envs.VLLM_ILU_V41_TARGET_VOCAB_GREEDY
     expected = requested and architecture in ("ivcore11", "ivcore30")
     assert community_envs.VLLM_ILU_DSV41_PERF is expected
     assert ilu_envs.VLLM_ILU_DSV41_PERF is expected

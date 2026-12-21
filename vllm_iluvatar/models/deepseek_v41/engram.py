@@ -265,6 +265,11 @@ class EngramEmbedding(nn.Module):
             device=device,
         )
 
+        if envs.VLLM_ILU_V41_OFFLOAD_ENGRAM_300:
+            from .perf.ivcore30.producer.engram import maybe_bind_offload_lookup
+
+            maybe_bind_offload_lookup(self, vllm_config)
+
     def load_from_checkpoint(self, path, prefix):
         import json
 

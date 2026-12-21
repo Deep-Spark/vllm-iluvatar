@@ -386,3 +386,58 @@ def test_w2_v2_group_layout_and_per_channel_scales():
         quant.gemm2_info, x, scale, weights.w2_weight, ws[:, None], layout, m, out.dtype
     )
     torch.testing.assert_close(actual, out, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"kv_connector": "MultiConnector"},
+        {"kv_connector": "IluNixlPushConnector"},
+        {"is_kv_consumer": True},
+        {"is_kv_producer": False},
+        {"data_parallel_size": 4},
+        {"tensor_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"enable_expert_parallel": False},
+        {"ivcore30": False},
+        {"model_type": "other"},
+    ],
+)
+def test_native_offload_lookup_is_scoped(changes):
+    kv = {
+        "kv_connector": "OffloadingConnector",
+        "is_kv_producer": True,
+        "is_kv_consumer": False,
+    }
+    parallel = {
+        "data_parallel_size": 8,
+        "tensor_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "enable_expert_parallel": True,
+    }
+    for fields in (kv, parallel):
+        fields.update((k, changes[k]) for k in fields.keys() & changes.keys())
+    config = NS(
+        kv_transfer_config=NS(**kv),
+        parallel_config=NS(**parallel),
+        model_config=NS(
+            hf_text_config=NS(model_type=changes.get("model_type", "deepseek_v41"))
+        ),
+    )
+    original = Mock()
+    embedding = NS(_lookup=original)
+    with (
+        patch(
+            "vllm_iluvatar.ilu_util.arch.is_ivcore30",
+            return_value=changes.get("ivcore30", True),
+        ),
+        patch.object(prefill, "load_kernels") as load,
+    ):
+        engram.maybe_bind_offload_lookup(embedding, config)
+        if changes:
+            load.assert_not_called()
+            assert embedding._lookup is original
+        else:
+            load.assert_called_once_with(None, engram_only=True)
+            assert embedding._lookup is not original

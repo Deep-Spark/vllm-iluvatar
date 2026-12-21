@@ -31,8 +31,8 @@ def eager_requested(config):
     )
 
 
-def load_kernels(device):
-    if not _kernels_requested():
+def load_kernels(device, *, engram_only=False):
+    if not engram_only and not _kernels_requested():
         return None
     try:
         from dsv41_kernels.prefill_300 import PrefillKernels
@@ -42,9 +42,9 @@ def load_kernels(device):
         logger.warning("TG300 prefill Tensor API unavailable: %s", exc)
         return None
     return PrefillKernels.for_features(
-        layer1=envs.VLLM_ILU_PREFILL_OPS_300,
-        mhc=envs.VLLM_ILU_PREFILL_MHC_FUSE_300,
-        engram=envs.VLLM_ILU_PREFILL_ENGRAM_OPT_300,
+        layer1=not engram_only and envs.VLLM_ILU_PREFILL_OPS_300,
+        mhc=not engram_only and envs.VLLM_ILU_PREFILL_MHC_FUSE_300,
+        engram=engram_only or envs.VLLM_ILU_PREFILL_ENGRAM_OPT_300,
         lib_dir=envs.VLLM_ILU_PREFILL_OPS_300_LIB_DIR or None,
         strict=envs.VLLM_ILU_PREFILL_OPS_300_STRICT,
         engram_ctas=envs.VLLM_ILU_PREFILL_ENGRAM_CTAS,

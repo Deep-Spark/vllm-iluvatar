@@ -37,7 +37,6 @@ def _apply() -> None:
     from vllm.v1.core import block_pool
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.engine.async_llm import AsyncLLM
-    from vllm.v1.engine.core import EngineCore
     from vllm.v1.engine.output_processor import RequestOutputCollector, RequestState
 
     from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import (
@@ -144,6 +143,12 @@ def _apply() -> None:
             scheduler, groups, lifecycle, offload_turn_hooks
         )
 
+        if getattr(engine, "_ilu_mtp_event_keys", False):
+            return mark_event_keys
+
+    def mark_event_keys(result):
+        result[0]._ilu_mtp_event_keys = True
+
     original_add_stream = AsyncLLM._add_streaming_input_request
 
     @wraps(original_add_stream)
@@ -194,17 +199,6 @@ def _apply() -> None:
         RequestState.apply_streaming_update
     )
 
-    original = EngineCore.preprocess_add_request
+    from ...engine.patch_request_setup import register_request_setup
 
-    @wraps(original)
-    def preprocess(self, request):
-        if not getattr(self, "_ilu_glm_mtp_hasher_checked", False):
-            configure(self)
-            self._ilu_glm_mtp_hasher_checked = True
-        result = original(self, request)
-        if getattr(self, "_ilu_mtp_event_keys", False):
-            result[0]._ilu_mtp_event_keys = True
-        return result
-
-    # [ILU override] EngineCore.preprocess_add_request — delta: configure the GLM scheduler once.
-    EngineCore.preprocess_add_request = preprocess
+    register_request_setup(__name__, configure)

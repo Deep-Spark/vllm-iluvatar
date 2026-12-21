@@ -558,6 +558,7 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_FUSE_FP8_NORM: bool = True
     VLLM_ILU_V41_ALLREDUCE_MHC_POST: bool = True
     VLLM_ILU_V41_OFFLOAD_ENGRAM_300: bool = False
+    VLLM_ILU_V41_PREFIX_HASH_MEMO: bool = False
     VLLM_ILU_V41_INDEXER_FAST_META: bool = False
     VLLM_ILU_V41_SWA_FAST_META: bool = False
     VLLM_ILU_V41_STAGED_WRITE_OPT: bool = False
@@ -1374,6 +1375,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2": _bool_reader(
         "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", "1"
     ),
+    "VLLM_ILU_V41_PREFIX_HASH_MEMO": _bool_reader("VLLM_ILU_V41_PREFIX_HASH_MEMO", "0"),
     "VLLM_ILU_V41_OFFLOAD_ENGRAM_300": _bool_reader(
         "VLLM_ILU_V41_OFFLOAD_ENGRAM_300", "0"
     ),

@@ -71,6 +71,30 @@ def dspark_steps(config):
     return (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)
 
 
+def is_tg300_dp8_offload_producer(config: Any) -> bool:
+    """Direct DP8/EP8 Offload prefill, with TP1 and PP1."""
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    kv = config.kv_transfer_config
+    parallel = config.parallel_config
+    return (
+        kv is not None
+        and kv.kv_connector == "OffloadingConnector"
+        and kv.is_kv_producer
+        and not kv.is_kv_consumer
+        and is_ivcore30()
+        and is_ilu_dsv41_config(config)
+        and parallel.enable_expert_parallel
+        and (
+            parallel.data_parallel_size,
+            parallel.tensor_parallel_size,
+            parallel.pipeline_parallel_size,
+        )
+        == (8, 1, 1)
+    )
+
+
 def cq_ep8_p2p_auto_eligible(vllm_config: Any | None) -> bool:
     """Default EP8 P2P/relay scope: TP1/PP1/EP8, V2, FULL_DECODE_ONLY,
     no ubatching/elastic-EP/EPLB, and five-token DSpark."""

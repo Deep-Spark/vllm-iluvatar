@@ -401,3 +401,22 @@ def test_dp_sharded_fp8_lm_head_cuda_graph_capture_and_replay():
         eager_out = proxy.top_tokens_dp_sharded(new_x)
         torch.cuda.synchronize()
         torch.testing.assert_close(static_out, eager_out, rtol=0, atol=0)
+
+
+def test_make_load_model_passes_allow_dp_shard_flag(monkeypatch):
+    monkeypatch.setattr(speculator, "_is_ivcore30_fn", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
+    seen = []
+
+    sp_full, _ = _make_load_speculator(draft_enforce_eager=False)
+    sp_full.model.prepare_fp8_draft_lm_head = lambda *, allow_dp_shard=True: (
+        seen.append(allow_dp_shard)
+    )
+    speculator.make_load_model(lambda self, tgt: None)(sp_full, "target")
+
+    sp_eager, _ = _make_load_speculator(draft_enforce_eager=True)
+    sp_eager.model.prepare_fp8_draft_lm_head = lambda *, allow_dp_shard=True: (
+        seen.append(allow_dp_shard)
+    )
+    speculator.make_load_model(lambda self, tgt: None)(sp_eager, "target")
+    assert seen == [True, False]

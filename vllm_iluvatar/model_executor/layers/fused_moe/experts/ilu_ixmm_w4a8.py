@@ -9,6 +9,7 @@ import ixformer.inference.functions as ops
 import torch
 from vllm.logger import init_logger
 
+import vllm_iluvatar.envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 
 from .ilu_compute_backend import (
@@ -123,6 +124,8 @@ def preswizzle_w4a8_nn_layer_weights(
     layer, *, arch: str = "ivcore30"
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """In-place replace layer w13_weight/w2_weight with 4D panel-512 on ivcore30."""
+    if not ilu_envs.VLLM_ILU_MOE_W4A8_PANEL4D:
+        return layer.w13_weight, layer.w2_weight
     out = []
     for attr_name in ("w13_weight", "w2_weight"):
         current = getattr(layer, attr_name)
@@ -636,7 +639,7 @@ class IxMMW4A8Backend(MoEComputeBackend):
                 )
 
     def prepare_runtime_weights(self, layer, weights: MoEWeights) -> MoEWeights:
-        if self.selection.arch != "ivcore30":
+        if self.selection.arch != "ivcore30" or not ilu_envs.VLLM_ILU_MOE_W4A8_PANEL4D:
             return weights
         updated = {}
         for attr_name in ("w13_weight", "w2_weight"):

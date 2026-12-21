@@ -358,11 +358,15 @@ class GlmLoopDecoderLayer(nn.Module):
             moe_experts = getattr(self.mlp, "experts", None)
             moe_qm = getattr(moe_experts, "_quant_method", None)
             wants_int8_pack = (
-                getattr(moe_qm, "supports_decode_packed_int8_routed_dispatch", False)
+                ilu_envs.VLLM_ILU_MOE_DECODE_PREQUANT_INT8
+                and getattr(
+                    moe_qm, "supports_decode_packed_int8_routed_dispatch", False
+                )
                 is True
             )
             wants_fp8_pack = (
                 not wants_int8_pack
+                and ilu_envs.VLLM_ILU_MOE_DECODE_PREQUANT_FP8
                 and getattr(moe_qm, "supports_decode_packed_fp8_dispatch", False)
                 is True
             )

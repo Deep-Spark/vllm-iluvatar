@@ -446,6 +446,72 @@ def test_install_accepts_autoregressive_speculator_subclass(monkeypatch):
 
     controller = impl.install_dp_vocab_projection(runner, group_size=4)
     assert controller.heads == (target_head,)
+    assert controller.projector.use_ixf_linear_for_small_m is True
     assert controller._expected_projections == 1
     assert controller.dynamic_capacity_supported is True
     assert not hasattr(runner.speculator, "_sample_sequential")
+
+
+def test_dp_vocab_gemm_threshold_preserves_dspark_and_targets_small_m(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        impl.dist,
+        "all_gather_into_tensor",
+        lambda out, inp, *, group: out.zero_(),
+    )
+    monkeypatch.setattr(
+        impl.dist,
+        "all_to_all_single",
+        lambda out, partial, *, group: out.zero_(),
+    )
+    monkeypatch.setattr(
+        impl.ixfops,
+        "linear",
+        lambda a, b, *, output: (calls.append(("ixf", a.shape[0])), output.zero_())[1],
+    )
+    monkeypatch.setattr(
+        torch,
+        "mm",
+        lambda a, b, *, out: (calls.append(("mm", a.shape[0])), out.zero_())[1],
+    )
+
+    class _FakeCudaBF16(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def _run(use_small_m: bool, gathered_rows: int) -> str:
+        calls.clear()
+        p = impl.DPVocabProjection.__new__(impl.DPVocabProjection)
+        p.group_size = 2
+        p.group_rank = 0
+        p.capacity = gathered_rows // 2
+        p.hidden_size = 4
+        p.shard_rows = 4
+        p.vocab_size = 8
+        p.dtype = torch.bfloat16
+        p.device = torch.device("cpu")
+        p.group = object()
+        p.use_ixf_linear_for_small_m = use_small_m
+        p.input = torch.zeros((p.capacity, 4), dtype=torch.bfloat16)
+        p.gathered = torch.zeros((gathered_rows, 4), dtype=torch.bfloat16).as_subclass(
+            _FakeCudaBF16
+        )
+        p.partial = torch.zeros((gathered_rows, 4), dtype=torch.bfloat16)
+        p.received = torch.zeros((gathered_rows, 4), dtype=torch.bfloat16)
+        w = torch.zeros((8, 4), dtype=torch.bfloat16)
+        h = torch.zeros((1, 4), dtype=torch.bfloat16)
+        p.project(h, w)
+        assert len(calls) == 1
+        return calls[0][0]
+
+    # Default (DSpark): > 64 uses ixfops.linear, <= 64 uses torch.mm.
+    assert _run(False, 32) == "mm"
+    assert _run(False, 64) == "mm"
+    assert _run(False, 128) == "ixf"
+    assert _run(False, 512) == "ixf"
+
+    # Target-only AutoRegressiveSpeculator: <= 256 uses ixfops.linear, > 256 uses torch.mm.
+    assert _run(True, 32) == "ixf"
+    assert _run(True, 256) == "ixf"
+    assert _run(True, 512) == "mm"

@@ -104,7 +104,10 @@ def test_moe_compute_binding_supports_decode_packed_int8_routed_dispatch():
 
 @requires_corex30
 @pytest.mark.parametrize("use_ep", [False, True])
-def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
+def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(
+    monkeypatch, use_ep
+):
+    monkeypatch.setenv("VLLM_ILU_MOE_W4A8_PANEL4D", "1")
     import ixmm
 
     torch.manual_seed(43)
@@ -354,7 +357,7 @@ def test_ixmm_w4a8_routed_packed_matches_unpacked_and_strided_router(use_ep):
     assert not torch.equal(out_graph, out_packed)
 
 
-def test_runner_can_pack_int8_dispatch_default_on():
+def test_runner_can_pack_int8_dispatch_opt_in(monkeypatch):
     from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
         IluMoERunner,
     )
@@ -376,6 +379,9 @@ def test_runner_can_pack_int8_dispatch_default_on():
         routed_experts=SimpleNamespace(custom_routing_function=None),
         do_naive_dispatch_combine=True,
     )
+    monkeypatch.delenv("VLLM_ILU_MOE_DECODE_PREQUANT_INT8", raising=False)
+    assert IluMoERunner._can_pack_fp8_dispatch(runner, input_ids=None) is False
+    monkeypatch.setenv("VLLM_ILU_MOE_DECODE_PREQUANT_INT8", "1")
     assert IluMoERunner._can_pack_fp8_dispatch(runner, input_ids=None) is True
     assert IluMoERunner._can_pack_fp8_dispatch(runner, input_ids=object()) is False
 

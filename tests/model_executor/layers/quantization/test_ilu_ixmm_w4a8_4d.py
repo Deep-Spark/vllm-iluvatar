@@ -118,13 +118,20 @@ def test_w4a8_nn_weight_kn_and_roundtrip_cpu():
 
 
 @requires_cuda
-def test_preswizzle_gating_rules_and_in_place_replacement():
-    # ivcore30 eligible GLM-5.4 shape -> 4D and replaces layer Parameters in-place
+def test_preswizzle_gating_rules_and_in_place_replacement(monkeypatch):
+    # Default-off: without VLLM_ILU_MOE_W4A8_PANEL4D=1, ivcore30 stays 3D.
+    monkeypatch.delenv("VLLM_ILU_MOE_W4A8_PANEL4D", raising=False)
     be30 = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=2)
     layer, weights_3d = _make_layer_and_weights(be30, device="cuda")
     w13_3d_ref = weights_3d.w13_weight.clone()
     w2_3d_ref = weights_3d.w2_weight.clone()
 
+    unchanged = be30.prepare_runtime_weights(layer, weights_3d)
+    assert unchanged is weights_3d
+    assert layer.w13_weight.ndim == 3 and layer.w2_weight.ndim == 3
+
+    # Opt-in VLLM_ILU_MOE_W4A8_PANEL4D=1: eligible ivcore30 shape -> 4D in-place.
+    monkeypatch.setenv("VLLM_ILU_MOE_W4A8_PANEL4D", "1")
     prepared = be30.prepare_runtime_weights(layer, weights_3d)
     assert tuple(prepared.w13_weight.shape) == (2, 8, 6144, 256)
     assert tuple(prepared.w2_weight.shape) == (2, 12, 2048, 256)
@@ -143,6 +150,25 @@ def test_preswizzle_gating_rules_and_in_place_replacement():
     assert tuple(ll_weights.w2_weight.shape) == (2, 2048, 3072)
     assert torch.equal(ll_weights.w2_weight, w2_3d_ref)
 
+    # Reloading 4D layer.w2_weight in-place must refresh the unswizzled 3D LL copy.
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe import ilu_ixmm_ll_decode
+
+    new_w2_3d = w2_3d_ref.bitwise_not()
+    layer.w2_weight.copy_(maybe_preswizzle_w4a8_4d(new_w2_3d, arch="ivcore30"))
+    fake_state = SimpleNamespace(compute=be30, weights=ll_weights, v4_packed=False)
+    layer._ilu_ixmm_ll_state = fake_state
+    orig_get_state = ilu_ixmm_ll_decode.get_layer_state
+    monkeypatch.setattr(
+        ilu_ixmm_ll_decode,
+        "get_layer_state",
+        lambda m: getattr(m, "_ilu_ixmm_ll_state", None),
+    )
+    ilu_ixmm_ll_decode.refresh_model_decode_scales(layer)
+    monkeypatch.setattr(ilu_ixmm_ll_decode, "get_layer_state", orig_get_state)
+    assert torch.equal(ll_weights.w2_weight, new_w2_3d)
+
     # ivcore11 stays 3D (preserves ixinfer_w4a8 batched fallback)
     be11 = _make_backend("ivcore11", hidden=6144, intermediate=2048, experts=2)
     layer11, weights11 = _make_layer_and_weights(be11, device="cuda")
@@ -156,7 +182,8 @@ def test_preswizzle_gating_rules_and_in_place_replacement():
 
 
 @requires_corex30
-def test_ixmm_backend_4d_standard_and_batched_exact_parity():
+def test_ixmm_backend_4d_standard_and_batched_exact_parity(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MOE_W4A8_PANEL4D", "1")
     be = _make_backend("ivcore30", hidden=6144, intermediate=2048, experts=4)
     layer, weights_3d = _make_layer_and_weights(be, device="cuda", seed=19)
     weights_3d_copy = MoEWeights(
@@ -200,7 +227,8 @@ def test_ixmm_backend_4d_standard_and_batched_exact_parity():
 
 
 @requires_corex30
-def test_nn_moe_method_and_batched_experts_4d_exact_parity():
+def test_nn_moe_method_and_batched_experts_4d_exact_parity(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MOE_W4A8_PANEL4D", "1")
     experts, hidden, inter = 4, 6144, 2048
     wq = QuantizationArgs(
         num_bits=4,

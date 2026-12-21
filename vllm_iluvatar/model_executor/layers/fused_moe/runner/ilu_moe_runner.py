@@ -667,7 +667,8 @@ class IluMoERunner(MoERunner):
             is True
         )
         supports_int8 = (
-            getattr(
+            envs.VLLM_ILU_MOE_DECODE_PREQUANT_INT8
+            and getattr(
                 self._quant_method,
                 "supports_decode_packed_int8_routed_dispatch",
                 False,
@@ -871,7 +872,8 @@ class IluMoERunner(MoERunner):
             and shared_experts_input.shape == hidden_states.shape
         )
         is_int8_routed = (
-            getattr(
+            envs.VLLM_ILU_MOE_DECODE_PREQUANT_INT8
+            and getattr(
                 self._quant_method,
                 "supports_decode_packed_int8_routed_dispatch",
                 False,

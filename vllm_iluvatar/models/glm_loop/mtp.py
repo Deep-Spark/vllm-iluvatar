@@ -376,7 +376,9 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
             return proxy.top_tokens_dp_sharded(hidden_states)
         return self.compute_logits(hidden_states, spec_step_idx).argmax(dim=-1)
 
-    def prepare_fp8_draft_lm_head(self, *, only_loaded: bool = False) -> None:
+    def prepare_fp8_draft_lm_head(
+        self, *, only_loaded: bool = False, allow_dp_shard: bool = True
+    ) -> None:
         """Build (or finalize after target_lm_head attachment) FP8 draft LM head proxies."""
         from vllm.distributed import parallel_state as pstate
 
@@ -394,7 +396,10 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
 
         lp = self.logits_processor
         can_shard_lp = (
-            not lp.logits_as_input and lp.soft_cap is None and lp.scale == 1.0
+            allow_dp_shard
+            and not lp.logits_as_input
+            and lp.soft_cap is None
+            and lp.scale == 1.0
         )
         dp_group = getattr(pstate, "_DP", None) if can_shard_lp else None
         loaded_layers = getattr(self, "_loaded_lm_head_layers", set())
@@ -402,10 +407,23 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
         for layer_key, layer in self.model.layers.items():
             head = layer.shared_head.head
             weight = getattr(head, "weight", None)
+            use_dp = (
+                dp_group
+                if (
+                    dp_group is not None
+                    and weight is not None
+                    and weight.ndim == 2
+                    and lp.org_vocab_size == weight.shape[0]
+                    and getattr(head, "bias", None) is None
+                )
+                else None
+            )
             existing = getattr(layer, "_fp8_head_proxy", None)
-            if existing is not None and getattr(
-                existing, "_source_weight_id", None
-            ) in (None, id(weight)):
+            if (
+                existing is not None
+                and getattr(existing, "_source_weight_id", None) in (None, id(weight))
+                and (not existing.is_dp_sharded or allow_dp_shard)
+            ):
                 if not existing.is_dp_sharded:
                     all_sharded = False
                 continue
@@ -421,15 +439,6 @@ class GlmLoopMTPModel(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel):
                 and weight.shape[0] % 32 == 0
                 and weight.shape[1] % 64 == 0
             ):
-                use_dp = (
-                    dp_group
-                    if (
-                        dp_group is not None
-                        and lp.org_vocab_size == weight.shape[0]
-                        and getattr(head, "bias", None) is None
-                    )
-                    else None
-                )
                 proxy = _Fp8DraftLMHeadProxy(head, self.quant_config, dp_group=use_dp)
                 proxy._source_weight_id = id(weight)
                 layer._fp8_head_proxy = proxy

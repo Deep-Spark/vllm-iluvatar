@@ -44,7 +44,13 @@ class DPVocabProjection:
     """
 
     def __init__(
-        self, weight: torch.Tensor, capacity: int, ranks: list[int], group_size: int
+        self,
+        weight: torch.Tensor,
+        capacity: int,
+        ranks: list[int],
+        group_size: int,
+        *,
+        use_ixf_linear_for_small_m: bool = False,
     ) -> None:
         if (
             weight.ndim != 2
@@ -60,6 +66,7 @@ class DPVocabProjection:
         if weight.shape[0] % group_size:
             raise ValueError("Vocabulary rows must divide evenly across the subgroup")
         self.capacity = capacity
+        self.use_ixf_linear_for_small_m = use_ixf_linear_for_small_m
         self.group_size = group_size
         self.vocab_size, self.hidden_size = weight.shape
         self.dtype, self.device = weight.dtype, weight.device
@@ -122,8 +129,13 @@ class DPVocabProjection:
         if hidden.shape[0] < capacity:
             inputs[hidden.shape[0] :].zero_()
         dist.all_gather_into_tensor(gathered, inputs, group=self.group)
-        if (
+        use_ixf_linear = (
             gathered.shape[0] <= 256
+            if getattr(self, "use_ixf_linear_for_small_m", False)
+            else gathered.shape[0] > 64
+        )
+        if (
+            use_ixf_linear
             and gathered.is_cuda
             and gathered.dtype in (torch.float16, torch.bfloat16)
         ):
@@ -379,6 +391,8 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     owner = DPVocabProjection(
         target_head.weight, capacity, list(get_dp_group().ranks), group_size
     )
+    if draft_head is None:
+        owner.use_ixf_linear_for_small_m = True
     owner.project(owner.dummy, target_head.weight)
     torch.cuda.synchronize()
     # Ray's compiled DAG can bypass Worker.sample_tokens. Keep one common

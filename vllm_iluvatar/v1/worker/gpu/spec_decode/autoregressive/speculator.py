@@ -114,15 +114,12 @@ def make_load_model(orig_load_model: Callable[..., None]) -> Callable[..., None]
     @functools.wraps(orig_load_model)
     def load_model(self, target_model):  # type: ignore[no-redef]
         orig_load_model(self, target_model)
-        prepare_fn = getattr(self.model, "prepare_fp8_draft_lm_head", None)
-        if callable(prepare_fn):
-            prepare_fn()
         vllm_config = getattr(self, "vllm_config", None)
         model_config = getattr(vllm_config, "model_config", None)
         draft_eager = getattr(self.speculative_config, "enforce_eager", False) or (
             getattr(model_config, "enforce_eager", False)
         )
-        if (
+        can_auto_local_argmax = (
             not self.use_local_argmax_reduction
             and not draft_eager
             and _use_tp1_full_draft_graph(self)
@@ -131,7 +128,12 @@ def make_load_model(orig_load_model: Callable[..., None]) -> Callable[..., None]
             != "probabilistic"
             and not self.use_acceptance_estimator
             and self.draft_watermarker is None
-            and getattr(self.model, "supports_dp_sharded_top_tokens", False)
+        )
+        prepare_fn = getattr(self.model, "prepare_fp8_draft_lm_head", None)
+        if callable(prepare_fn):
+            prepare_fn(allow_dp_shard=can_auto_local_argmax)
+        if can_auto_local_argmax and getattr(
+            self.model, "supports_dp_sharded_top_tokens", False
         ):
             self.use_local_argmax_reduction = True
             self._validate_local_argmax_reduction()

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_iluvatar.v1.worker.gpu.merged_dp_sync import target_vocab_step as active_step
+from vllm_iluvatar.v1.worker.idle_dummy_state import is_idle_dummy_batch
 
 logger = init_logger(__name__)
 
@@ -80,7 +81,6 @@ def _verify(
 
 _DSPARK_MAX_LOCAL_TOKENS = 256
 _DSPARK_MAX_TOTAL_ROWS = 4096
-_DSPARK_SHARDED_FUSED_MAX_M = 96
 
 
 def _load_cq_dspark():
@@ -119,13 +119,18 @@ class TargetVocab:
         self.keys = weight.new_empty((rows,), dtype=torch.int64)
         self.all_keys = self.keys.new_empty((rows * self.size,))
         self._dspark = self._init_dspark()
-        self.partial = (
-            self.keys.new_empty((_DSPARK_SHARDED_FUSED_MAX_M, 64))
-            if self._dspark is not None
-            else None
-        )
+        self.fused_limit = 0
+        self.partial = None
+        if self._dspark is not None:
+            from .perf.ivcore30.target_greedy import _FUSED_MAX_TOKENS
+
+            # Match the local FP32 argmax range. Rounding logits before
+            # argmax can change the winning token when rows are gathered.
+            self.fused_limit = min(self.capacity, _FUSED_MAX_TOKENS)
+            self.partial = self.keys.new_empty((self.fused_limit * self.size, 64))
         self.vote = self.capacity_now = 0
         self.hit = False
+        self.idle_hit = False
 
     def _init_dspark(self):
         weight = self.weight
@@ -254,7 +259,7 @@ class TargetVocab:
         keys = self.keys[:rows]
         all_keys = self.all_keys[: rows * self.size]
         if use_dspark:
-            if rows <= _DSPARK_SHARDED_FUSED_MAX_M:
+            if cap <= self.fused_limit:
                 self._dspark.lm_head_shard_argmax_keys(
                     gathered,
                     shard,
@@ -451,7 +456,20 @@ def install_target_vocab(runner):
         state.vote = state.capacity_now = 0
         token = active_step.set(state)
         try:
-            return execute(*args, **kwargs)
+            result = execute(*args, **kwargs)
+            # Runtime idle ranks skip sample(), but still own a vocab shard.
+            if state.capacity_now and is_idle_dummy_batch():
+                cap, state.capacity_now = state.capacity_now, 0
+                with torch.inference_mode():
+                    state.project(
+                        cap, use_dspark=state.can_use_dspark(cap, cap * state.size)
+                    )
+                if not state.idle_hit:
+                    state.idle_hit = True
+                    logger.info(
+                        "Idle target vocabulary shard active rank=%d", state.rank
+                    )
+            return result
         except BaseException:
             state.capacity_now = 0
             state.vote = 0

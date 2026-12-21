@@ -347,7 +347,7 @@ def _str_reader(
 # are NOT renamed; we only change their default via os.environ.setdefault.
 #   VLLM_USE_FLASHINFER_SAMPLER       : "1"   -> "0"
 #   VLLM_DISABLE_SHARED_EXPERTS_STREAM: "0"   -> "1"
-#   VLLM_MOE_SKIP_PADDING             : "1"   -> "0"
+#   VLLM_MOE_SKIP_PADDING             : "1"   -> "0" except CQ DSV4.1 perf
 _ILU_DEFAULTS: dict[str, str] = {
     "VLLM_USE_FLASHINFER_SAMPLER": "0",
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": "1",
@@ -386,6 +386,12 @@ def _v41_ixmm_ll_decode_default() -> str:
 _v41_ixmm_ll_decode_enabled = _bool_reader(
     "VLLM_ILU_V41_IXMM_LL_DECODE", _v41_ixmm_ll_decode_default
 )
+
+
+def _cq_dsv41_default() -> str:
+    from vllm_iluvatar.ilu_util import arch
+
+    return "1" if _dsv41_perf_requested() and arch.is_ivcore30() else "0"
 
 
 def _malloc_tail_pad_default() -> str:
@@ -830,7 +836,7 @@ _ILU_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_V41_GROUPED_SWA", "0", legacy=True
     ),
     "VLLM_ILU_V41_TARGET_VOCAB_GREEDY": _bool_reader(
-        "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", "0", legacy=True
+        "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", _cq_dsv41_default, legacy=True
     ),
     "VLLM_ILU_V41_PACKED_FP8_DISPATCH": _bool_reader(
         "VLLM_ILU_V41_PACKED_FP8_DISPATCH", "0", legacy=True
@@ -1570,6 +1576,8 @@ def apply() -> None:
     global _applied
 
     for key, value in _ILU_DEFAULTS.items():
+        if key == "VLLM_MOE_SKIP_PADDING":
+            value = _cq_dsv41_default()
         os.environ.setdefault(key, value)
         logger.debug("ILU envs: setdefault %s=%s", key, value)
 

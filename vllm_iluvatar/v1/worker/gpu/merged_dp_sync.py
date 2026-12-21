@@ -65,7 +65,11 @@ def sync_cudagraph_and_dp_padding(
     tensor[5][dp_rank] = num_reqs
     target = target_vocab_step.get()
     idle = is_idle_dummy_batch()
-    vote = target.vote if target is not None and not idle else 0
+    vote = target.vote if target is not None else 0
+    if idle:
+        # An idle participant contributes no rows. Zero still vetoes sharding
+        # for an unsupported batch or a rank without the projection hook.
+        vote = -1 if target is not None and target.fused_limit else 0
     # Keep the uniform-decode bit independent of target vocabulary participation.
     tensor[6][dp_rank] = int(uniform_decode) | (vote << 1)
     tensor[7][dp_rank] = int(idle)
@@ -76,11 +80,15 @@ def sync_cudagraph_and_dp_padding(
 
     if target is not None:
         votes = tensor[6] >> 1
-        target.capacity_now = (
-            int(votes.max())
-            if vote and not skip_coord and bool(torch.all(votes > 0))
-            else 0
-        )
+        cap = 0
+        if not skip_coord and bool(torch.all(votes != 0)):
+            cap = max(0, int(votes.max()))
+            # Mixed local FP32 and BF16 projections must retain their own precision.
+            if 0 < target.fused_limit < cap and bool(
+                torch.any((votes > 0) & (votes <= target.fused_limit))
+            ):
+                cap = 0
+        target.capacity_now = cap
         target.vote = 0
     if not skip_coord and bool(torch.all(tensor[7] == 1).item()):
         set_last_all_ranks_decode_only(False)

@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
-from . import cq_online_eplb_eligible, settings
+from . import cq_online_eplb_eligible, cq_online_eplb_supported, settings
 
 logger = init_logger(__name__)
 
@@ -21,6 +21,8 @@ R_MAX = 8
 DRAFT_SLOTS = 16
 DRAFT_R_MAX = 8
 _MAX_EPLB_SLOTS = 63
+_MIN_REBAL_EP_TOKENS = 384
+_MIN_DRAFT_EP_TOKENS = 320
 
 
 def _eplb_extra_slots(world_size: int) -> int:
@@ -116,6 +118,31 @@ class _CQWorkerState:
             for manager in (target, draft)
         )
 
+    def _replay_sizes(self, runner):
+        """Use each manager's rounded FULL descriptors, before profiling releases them."""
+        from vllm.config.compilation import CUDAGraphMode
+
+        def sizes(manager, *, draft):
+            if manager is None:
+                return ()
+            descs = getattr(manager, "_capture_descs", None)
+            if descs is not None:
+                return tuple(
+                    desc.num_tokens
+                    for desc in descs.get(CUDAGraphMode.FULL, ())
+                    if draft or getattr(desc, "uniform_token_count", None) is not None
+                )
+            # EP8 must have an actual replayable graph. Keep the legacy EP16
+            # fallback for older managers that expose only configured sizes.
+            if self.group.world_size == 8:
+                return ()
+            return getattr(
+                self.config.compilation_config, "cudagraph_capture_sizes", None
+            )
+
+        target, draft = self._replay_managers(runner)
+        return sizes(target, draft=False), sizes(draft, draft=True)
+
     @contextmanager
     def observe_profile_graphs(self, runner):
         if not self._eplb_registered or not hasattr(runner, "initialize_kv_cache"):
@@ -126,9 +153,7 @@ class _CQWorkerState:
 
         def initialize(*args, **kwargs):
             result = original(*args, **kwargs)
-            self._profile_replay = tuple(
-                manager is not None for manager in self._replay_managers(runner)
-            )
+            self._profile_replay = self._replay_sizes(runner)
             return result
 
         runner.initialize_kv_cache = initialize
@@ -140,17 +165,11 @@ class _CQWorkerState:
             else:
                 runner.initialize_kv_cache = override
 
-    def reserve_memory(self, runner, static_available_bytes: int) -> int:
-        """Agree on EPLB and account for replicas before sizing the KV cache."""
-        if not cq_online_eplb_eligible(self.config):
-            return 0
+    def _reservation(self, runner, static_available_bytes):
         from vllm.distributed import get_ep_group
-        from vllm.utils.mem_utils import DeviceMemoryProfiler
 
         from .ep_p2p import cached_context
 
-        local_ready = False
-        target_lo = draft_lo = capture_reserve = 0
         try:
             from dsv41_kernels.ivcore30 import ep_comm
 
@@ -174,26 +193,20 @@ class _CQWorkerState:
                 else 0
             )
 
-            capture_sizes = (
-                getattr(self.config.compilation_config, "cudagraph_capture_sizes", None)
-                or ()
+            target_sizes, draft_sizes = self._profile_replay or self._replay_sizes(
+                runner
             )
-            target, draft = self._profile_replay or tuple(
-                manager is not None for manager in self._replay_managers(runner)
-            )
-            if (
-                not target
-                or capture_sizes
-                and not any(target_lo < int(size) <= 512 for size in capture_sizes)
-            ):
-                target = False
-            if (
-                not draft
-                or capture_sizes
-                and not any(draft_lo < int(size) <= 256 for size in capture_sizes)
-            ):
-                draft = False
 
+            def reachable(sizes, low, high, threshold):
+                if sizes is None:
+                    return world_size == 16
+                return any(
+                    low < rows <= high and rows * world_size >= threshold
+                    for rows in sizes
+                )
+
+            target = reachable(target_sizes, target_lo, 512, _MIN_REBAL_EP_TOKENS)
+            draft = reachable(draft_sizes, draft_lo, 256, _MIN_DRAFT_EP_TOKENS)
             target_count = len(_LAYERS) if target else 0
             draft_count = len(_DRAFT_LAYERS) if draft else 0
 
@@ -205,7 +218,7 @@ class _CQWorkerState:
             capture_reserve = (16 << 20 if target_count else 0) + (
                 (16 << 20 if has_six_arity else 96 << 20) if draft_count else 0
             )
-            local_ready = bool(
+            if (
                 self._owns_eplb_state()
                 and pynccl is not None
                 and not getattr(pynccl, "disabled", True)
@@ -217,20 +230,45 @@ class _CQWorkerState:
                     net_bytes + peak_margin,
                     net_bytes + capture_reserve + (1 << 30),
                 )
-            )
-        except (ImportError, OSError, RuntimeError, AttributeError):
-            pass
+            ):
+                return (
+                    target_lo if target_count else None,
+                    draft_lo if draft_count else None,
+                    capture_reserve,
+                )
+        except (
+            ImportError,
+            OSError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            logger.debug("CQ online EPLB unavailable: %s", exc)
+        return None
 
-        agree = torch.tensor([int(local_ready)], dtype=torch.int64, device="cpu")
+    def reserve_memory(self, runner, static_available_bytes: int) -> int:
+        """All eligible DP ranks vote, including those with EPLB locally disabled."""
+        if not cq_online_eplb_supported(self.config):
+            return 0
+        from vllm.utils.mem_utils import DeviceMemoryProfiler
+
+        plan = (
+            self._reservation(runner, static_available_bytes)
+            if self._eplb_registered
+            else None
+        )
+        agree = torch.tensor([int(plan is not None)], dtype=torch.int64, device="cpu")
         dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=self.group.cpu_group)
         if int(agree.item()) != 1:
             self._reset_eplb()
             return 0
 
-        self._eplb_registered = True
-        if not target:
+        assert plan is not None
+        target_lo, draft_lo, capture_reserve = plan
+        if target_lo is None:
             _LAYERS.clear()
-        if not draft:
+        if draft_lo is None:
             _DRAFT_LAYERS.clear()
         with DeviceMemoryProfiler(torch.device("cuda", self.device_index)) as memory:
             init_eplb_buffers(self.group)
@@ -1244,7 +1282,6 @@ def _maybe_rebalance_group(
     return cur_plans, last_dist, last_ep_tokens, rebal_cnt
 
 
-_MIN_REBAL_EP_TOKENS = 384
 _PERIODIC_EVAL_STEPS = 512
 
 
@@ -1307,7 +1344,9 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
         if _REPLAY_STEP > 16:
             _clear_histograms(
                 target=_LAST_PROBED_EP_TOKENS < _MIN_REBAL_EP_TOKENS <= ep_tok,
-                draft=_LAST_PROBED_DRAFT_TOKENS < 320 <= probed_draft_ep,
+                draft=_LAST_PROBED_DRAFT_TOKENS
+                < _MIN_DRAFT_EP_TOKENS
+                <= probed_draft_ep,
             )
         _LAST_PROBED_DRAFT_TOKENS = probed_draft_ep
         _LAST_PROBED_EP_TOKENS = ep_tok
@@ -1366,7 +1405,7 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
             local_rows, draft_local_rows
         )
     eff_now = _LAST_PROBED_EP_TOKENS if _LAST_PROBED_EP_TOKENS > 0 else probed_draft_ep
-    if eff_now < _MIN_REBAL_EP_TOKENS and probed_draft_ep < 320:
+    if eff_now < _MIN_REBAL_EP_TOKENS and probed_draft_ep < _MIN_DRAFT_EP_TOKENS:
         # Discard the low-concurrency window without evaluating a new plan.
         _clear_histograms()
         _STEPS_SINCE_EVAL = 0
@@ -1406,7 +1445,7 @@ def on_eplb_replay(local_rows: int, draft_local_rows: int = 0) -> None:
         _EVAL_WINDOW_STEPS = 0
     else:
         _clear_histograms(draft=False)
-    if _DRAFT_LAYERS and probed_draft_ep >= 320:
+    if _DRAFT_LAYERS and probed_draft_ep >= _MIN_DRAFT_EP_TOKENS:
         (
             _DRAFT_CUR_PLANS,
             _DRAFT_LAST_DIST,

@@ -756,6 +756,23 @@ class IluNixlRegistrationMixin:
         self.num_descs = sum(self.region_num_blocks)
         self._local_desc_cumsum = self._exclusive_cumsum(self.region_num_blocks)
         self._virtual_packed_regions = True
+        # Packed registration skips the per-layer MambaSpec walk that fills
+        # ``_ssm_region_indices``. Record SSM regions here so local Mamba
+        # descriptors cover every hybrid state slot, not just backing 0.
+        group_specs = getattr(self, "_group_spec_types", ()) or ()
+        self._ssm_region_indices = [
+            int(region.region_id)
+            for region in self.transfer_regions
+            if any(
+                0 <= int(gid) < len(group_specs) and _is_ssm_spec(group_specs[int(gid)])
+                for gid in getattr(region, "group_ids", ()) or ()
+            )
+        ]
+        if getattr(self, "_has_mamba", False) and not self._ssm_region_indices:
+            raise RuntimeError(
+                "Packed virtual IluNixl registration left _ssm_region_indices "
+                "empty; local Mamba descriptors need every hybrid SSM region"
+            )
 
         self.transfer_topo = self._new_transfer_topology()
         if self._cross_layers_blocks_enabled():

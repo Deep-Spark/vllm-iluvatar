@@ -188,7 +188,6 @@ class IluNixlXferPlanMixin:
             num_local_groups=num_local_groups,
             group_spec_types=getattr(self, "_group_spec_types", None),
             ssm_region_indices=getattr(self, "_ssm_region_indices", None),
-            num_local_regions=getattr(self, "num_regions", len(local_transfer_regions)),
             overlap_start=overlap_start,
             overlap_end=overlap_end,
         )
@@ -311,8 +310,26 @@ class IluNixlXferPlanMixin:
             return np.empty((0, 3), dtype=np.uint64)
         assert self.transfer_topo is not None and self._conv_decomp is not None
         tp_ratio = self.transfer_topo.tp_ratio(remote_tp_size)
+        conv = self._conv_decomp
+        # Descriptor bytes, not extra MambaConvSplitInfo fields: test stubs and
+        # older decomp objects only expose local_conv_offsets.
+        local_conv_bytes = sum(int(size) for _, size in conv.local_conv_offsets)
+        expected_remote_conv = (
+            local_conv_bytes * tp_ratio
+            if tp_ratio >= 1
+            else local_conv_bytes // -tp_ratio
+        )
+        remote_conv_bytes = int(nixl_agent_meta.ssm_sizes[0])
+        if remote_conv_bytes and remote_conv_bytes != expected_remote_conv:
+            raise RuntimeError(
+                "PD mamba conv-state width mismatch: "
+                f"remote={remote_conv_bytes}B expected={expected_remote_conv}B "
+                f"(local_conv={local_conv_bytes}B, tp_ratio={tp_ratio}). "
+                "Both endpoints must allocate the same conv taps; check the "
+                "prefill/decode speculative config."
+            )
         local_offset = self.tp_rank % max(tp_ratio, 1)
-        conv_offsets = self._conv_decomp.remote_conv_offsets(local_offset, tp_ratio)
+        conv_offsets = conv.remote_conv_offsets(local_offset, tp_ratio)
         ssm_read_size = (
             self._mamba_ssm_size[1] if tp_ratio >= 1 else nixl_agent_meta.ssm_sizes[1]
         )
@@ -321,10 +338,35 @@ class IluNixlXferPlanMixin:
         block_arange = np.arange(num_blocks, dtype=np.uint64)
         block_strides = nixl_agent_meta.block_strides or nixl_agent_meta.block_lens
         stack_fn = getattr(self, "_stack_descs", self._stack_descs_static)
+        virtual_packed = self._metadata_uses_virtual_packed_regions(nixl_agent_meta)
+        remote_regions = self._regions_by_id(nixl_agent_meta.transfer_regions)
         parts: list[np.ndarray] = []
         for region_id in selected_remote_region_ids:
-            page_stride = block_strides[region_id] * remote_ratio
-            base_addr = nixl_agent_meta.kv_caches_base_addr[region_id]
+            region = remote_regions.get(region_id)
+            # Packed virtual registration publishes one physical backing;
+            # SSM regions share it and are addressed by physical_backing_id
+            # + byte_offset, matching the FA remote path and the push connector.
+            if virtual_packed:
+                if region is None:
+                    raise RuntimeError(
+                        "Packed remote Mamba descriptor is missing transfer-region "
+                        f"metadata for region {region_id}"
+                    )
+                try:
+                    physical_base = nixl_agent_meta.kv_caches_base_addr[
+                        region.physical_backing_id
+                    ]
+                except IndexError as exc:
+                    raise RuntimeError(
+                        "Packed remote Mamba region references an unavailable "
+                        f"physical backing: region={region_id}, "
+                        f"backing={region.physical_backing_id}"
+                    ) from exc
+                base_addr = int(physical_base) + int(region.byte_offset)
+                page_stride = int(region.block_stride) * remote_ratio
+            else:
+                page_stride = block_strides[region_id] * remote_ratio
+                base_addr = nixl_agent_meta.kv_caches_base_addr[region_id]
             validate_64bit_span(
                 base_addr,
                 max(0, num_blocks * page_stride),
@@ -1505,14 +1547,17 @@ class IluNixlXferPlanMixin:
             failed_req_ids.add(req_id)
         else:
             meta = getattr(self, "_recving_metadata", {}).get(req_id)
-            invalid_queue = getattr(self, "_invalid_block_ids", None)
-            if meta is not None and invalid_queue is not None:
-                dirty_blocks: set[int] = set()
-                for grp in getattr(meta, "local_block_ids", ()) or ():
-                    if grp:
-                        dirty_blocks.update(int(b) for b in grp)
-                if dirty_blocks:
-                    invalid_queue.put(dirty_blocks)
+            if meta is not None and self._should_invalidate_failed_recv_blocks(meta):
+                invalid_queue = getattr(self, "_invalid_block_ids", None)
+                if invalid_queue is not None:
+                    dirty_blocks: set[int] = set()
+                    for grp in self._iter_local_block_id_groups(
+                        getattr(meta, "local_block_ids", ()) or ()
+                    ):
+                        if grp:
+                            dirty_blocks.update(int(b) for b in grp)
+                    if dirty_blocks:
+                        invalid_queue.put(dirty_blocks)
             if hasattr(self, "_failed_recv_reqs"):
                 self._failed_recv_reqs.put(req_id)
 
@@ -1529,6 +1574,34 @@ class IluNixlXferPlanMixin:
             except Exception:
                 return False
         return True
+
+    def _should_invalidate_failed_recv_blocks(self, meta: Any) -> bool:
+        """Single-group non-HMA may recompute via invalid_block_ids.
+
+        Hybrid / multi KV-group schedulers reject a flat invalid-block set
+        (``scheduler._handle_invalid_blocks``). Those failures must travel
+        only through ``failed_recving``.
+        """
+        if getattr(self, "_is_hma_required", False):
+            return False
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        if not groups or len(groups) > 1:
+            return False
+        local_block_ids = getattr(meta, "local_block_ids", ()) or ()
+        if not local_block_ids:
+            return True
+        groups = self._iter_local_block_id_groups(local_block_ids)
+        return len(groups) <= 1
+
+    @staticmethod
+    def _iter_local_block_id_groups(local_block_ids) -> tuple:
+        if not local_block_ids:
+            return ()
+        first = local_block_ids[0]
+        if isinstance(first, (list, tuple)):
+            return tuple(local_block_ids)
+        return (tuple(local_block_ids),)
 
     def _compute_mamba_desc_ids_for_regions(
         self,

@@ -2366,12 +2366,16 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
 
     # Verify side-channel listener waits for all worker ACKs before replying to
     # Router's 2-tuple disconnect message.
+    import socket
+
     sched._teardown_timeout = 5.0
     sched.vllm_config.parallel_config.pipeline_parallel_size = 2
     sched.vllm_config.parallel_config.tensor_parallel_size = 1
     ready = threading.Event()
     stop = threading.Event()
-    port = 39455
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
     t = threading.Thread(
         target=sched._nixl_handshake_listener,
         args=({}, ready, stop, "127.0.0.1", port),
@@ -2379,18 +2383,19 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
     )
     t.start()
     assert ready.wait(timeout=2.0)
+    ctx = zmq.Context()
     try:
-        ctx = zmq.Context()
         router_sock = ctx.socket(zmq.REQ)
+        router_sock.setsockopt(zmq.LINGER, 0)
         router_sock.connect(f"tcp://127.0.0.1:{port}")
-        router_sock.setsockopt(zmq.RCVTIMEO, 2000)
+        router_sock.setsockopt(zmq.RCVTIMEO, 10000)
         router_sock.send(msgspec.msgpack.encode(("disconnect", ["eng-p1", 99])))
 
         # Send ACKs for all expected_workers (2) via side-channel socket.
         for rank in range(2):
             ack_sock = ctx.socket(zmq.REQ)
             ack_sock.setsockopt(zmq.LINGER, 0)
-            ack_sock.setsockopt(zmq.RCVTIMEO, 2000)
+            ack_sock.setsockopt(zmq.RCVTIMEO, 10000)
             ack_sock.connect(f"tcp://127.0.0.1:{port}")
             ack_sock.send(
                 msgspec.msgpack.encode(
@@ -2403,8 +2408,8 @@ def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
         reply = router_sock.recv()
         assert reply == b"teardown_complete"
         router_sock.close(linger=0)
-        ctx.destroy(linger=0)
     finally:
+        ctx.destroy(linger=0)
         stop.set()
         t.join(timeout=2.0)
 

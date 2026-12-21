@@ -356,6 +356,21 @@ class RegistrationMixin:
         self.num_regions = len(self.transfer_regions)
         self.num_descs = sum(self.region_num_blocks)
         self._local_desc_cumsum = exclusive_cumsum(self.region_num_blocks)
+        group_specs = getattr(self, "_group_spec_types", ()) or ()
+        self._ssm_region_indices = [
+            int(region.region_id)
+            for region in self.transfer_regions
+            if any(
+                0 <= int(gid) < len(group_specs) and _is_ssm_spec(group_specs[int(gid)])
+                for gid in getattr(region, "group_ids", ()) or ()
+            )
+        ]
+        if getattr(self, "_has_mamba", False) and not self._ssm_region_indices:
+            raise RuntimeError(
+                "Packed virtual IluNixlPush registration left "
+                "_ssm_region_indices empty; local Mamba descriptors need "
+                "every hybrid SSM region"
+            )
         self.region_mem_types = [backing_memory_type] * self.num_regions
         self._uses_region_group_mapping = len(set(self.region_group_ids)) > 1
         self._mixed_mem_types = False

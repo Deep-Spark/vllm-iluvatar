@@ -13,15 +13,28 @@ from typing import Any
 import numpy as np
 import torch
 from vllm import envs
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    kv_postprocess_blksize_and_layout_on_receive,
+    kv_postprocess_blksize_on_receive,
+    kv_postprocess_layout_on_receive,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
 )
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_iluvatar import envs as ilu_envs
 
 from ..ilu_nixl_common.dsv41 import resolve_dsv41_layout, validate_decode_pp_split
+from ..ilu_nixl_common.fp8_zero import (
+    zero_cache_block_tail,
+)
+from ..ilu_nixl_common.fp8_zero import (
+    zero_cache_rows as _zero_cache_rows,
+)
 from ..ilu_nixl_common.types import (
     HmaTransferRoute as _HmaTransferRoute,
 )
@@ -39,6 +52,8 @@ from .registration_mixin import (
 from .stats import IluNixlKVConnectorStats
 from .xfer_plan_mixin import IluNixlXferPlanMixin, _CompiledDescBucket
 from .zmq_compat import zmq_ctx
+
+logger = init_logger(__name__)
 
 
 class IluNixlWorkerMixin(
@@ -197,6 +212,80 @@ class IluNixlWorkerMixin(
                 "IluNixl FP8 DS MLA wire staging does not support speculative "
                 "prefill-side execution"
             )
+
+    def post_process_device_kv_on_receive(
+        self,
+        block_size_ratio: int,
+        block_ids_list: list[tuple[list[int], int]],
+        convert: bool = True,
+    ) -> None:
+        """Zero untransferred KV tails without an FP8 ``index_fill_``.
+
+        [ILU override] ``post_process_device_kv_on_receive`` — delta: convert
+        still calls community ``kv_postprocess_*``; stale tails use
+        ``zero_cache_rows`` / ``zero_cache_block_tail`` because CoreX has no
+        E4M3 ``index_fill_``. Do not patch ``torch.Tensor`` process-wide.
+        """
+        if len(self.device_kv_caches) == 0:
+            return
+        assert block_size_ratio >= 1, "Only nP < nD supported currently."
+        if not convert:
+            logger.debug(
+                "Post-processing device kv cache on receive by zeroing "
+                "untransferred blocks."
+            )
+        elif self.enable_permute_local_kv and block_size_ratio > 1:
+            logger.debug(
+                "Post-processing device kv cache on receive by converting "
+                "block_size with %sx bigger and permuting layout from HND"
+                " to NHD.",
+                block_size_ratio,
+            )
+        elif self.enable_permute_local_kv:
+            logger.debug(
+                "Post-processing device kv cache on receive by permuting layout"
+                "from HND to NHD."
+            )
+        else:
+            logger.debug(
+                "Post-processing device kv cache on receive by converting "
+                "block_size with %sx bigger.",
+                block_size_ratio,
+            )
+        attn_caches = self._attention_kv_caches
+        device = attn_caches[0].device
+        for block_ids, covered_sub_blocks in block_ids_list:
+            covered_blocks, sub_blocks_in_last = divmod(
+                covered_sub_blocks, block_size_ratio
+            )
+            first_stale = covered_blocks + (1 if sub_blocks_in_last else 0)
+            has_stale = first_stale < len(block_ids)
+            indices = None
+            if convert or has_stale:
+                indices = async_tensor_h2d(block_ids, device, torch.long)
+            if convert:
+                for cache in attn_caches:
+                    if self.enable_permute_local_kv and block_size_ratio > 1:
+                        kv_postprocess_blksize_and_layout_on_receive(
+                            cache, indices, block_size_ratio
+                        )
+                    elif self.enable_permute_local_kv:
+                        kv_postprocess_layout_on_receive(cache, indices)
+                    else:
+                        kv_postprocess_blksize_on_receive(
+                            cache, indices, block_size_ratio
+                        )
+            if sub_blocks_in_last:
+                last_block_id = block_ids[covered_blocks]
+                for cache in attn_caches:
+                    sub_block_tokens = cache.shape[1] // block_size_ratio
+                    zero_from = sub_blocks_in_last * sub_block_tokens
+                    zero_cache_block_tail(cache, last_block_id, zero_from)
+            if has_stale:
+                assert indices is not None
+                stale_ids = indices[first_stale:]
+                for cache in attn_caches:
+                    _zero_cache_rows(cache, stale_ids)
 
     def _compute_compatibility_hash(
         self, _cross_layers_blocks: bool | None = None

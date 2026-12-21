@@ -8,7 +8,15 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
     NixlPullConnectorScheduler,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KpoolTailSpec,
+    KVCacheGroupSpec,
+    MambaSpec,
+    MLAAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl import (
@@ -1447,6 +1455,33 @@ def test_glm5_flash_remote_handle_and_read_blocks_filter_non_ssm_regions():
     assert remote_ids == [0, 1, 4, 5, 9, 11, 13, 15]
 
 
+def test_pd_mamba_conv_width_mismatch_raises():
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 4)
+    worker._conv_decomp = SimpleNamespace(
+        local_conv_offsets=[(0, 100), (100, 100), (200, 100)],
+        remote_conv_offsets=lambda offset, tp_ratio: [
+            (0, 100),
+            (100, 100),
+            (200, 100),
+        ],
+    )
+    worker._mamba_ssm_size = (300, 1000)
+    remote_meta = SimpleNamespace(
+        ssm_sizes=(900, 4000),
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=1,
+        block_strides=[65536],
+        block_lens=[65536],
+        transfer_regions=None,
+        kv_caches_base_addr=[1000000],
+        device_id=0,
+    )
+    with pytest.raises(RuntimeError, match="conv-state width mismatch"):
+        worker._build_pp_mamba_remote(remote_meta, [0], remote_tp_size=1)
+
+
 def test_glm5_flash_6_vs_6_hetero_pp_cross_cycle_mounting():
     """Verify 6 vs 6 hetero PP where Mamba layers mount on offset MLA regions."""
     worker = object.__new__(IluNixlWorkerMixin)
@@ -1521,11 +1556,14 @@ def test_glm5_flash_6_vs_6_hetero_pp_cross_cycle_mounting():
     }
 
 
-def test_hma_failed_transfer_invalidates_all_non_empty_local_groups():
+def test_hma_failed_transfer_reports_failed_recv_without_invalid_block_ids():
     import queue
 
     worker = object.__new__(IluNixlWorkerMixin)
     worker._is_hma_required = True
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[object(), object(), object()]
+    )
     worker._invalid_block_ids = queue.Queue()
     worker._failed_recv_reqs = queue.Queue()
     worker._recving_metadata = {
@@ -1536,8 +1574,26 @@ def test_hma_failed_transfer_invalidates_all_non_empty_local_groups():
 
     worker._handle_failed_transfer("req-hma", None)
 
-    assert worker._invalid_block_ids.get_nowait() == {3, 4, 11, 12}
+    assert worker._invalid_block_ids.empty()
     assert worker._failed_recv_reqs.get_nowait() == "req-hma"
+
+
+def test_single_group_failed_transfer_still_invalidates_local_blocks():
+    import queue
+
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._is_hma_required = False
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
+    worker._invalid_block_ids = queue.Queue()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recving_metadata = {"req-fa": SimpleNamespace(local_block_ids=([3, 4],))}
+    worker.xfer_stats = SimpleNamespace(record_failed_transfer=lambda: None)
+    worker.nixl_wrapper = None
+
+    worker._handle_failed_transfer("req-fa", None)
+
+    assert worker._invalid_block_ids.get_nowait() == {3, 4}
+    assert worker._failed_recv_reqs.get_nowait() == "req-fa"
 
 
 def test_draining_session_retains_dlists_until_inflight_read_finishes():
@@ -2520,3 +2576,4 @@ def test_ilu_nixl_pull_worker_sync_real_parent_idle_and_failed_reqs():
     assert done_res.failed_recving == {"req-inflight-exp"}
     assert w._invalid_block_ids.get_nowait() == {21, 22}
     assert w._invalid_block_ids.empty()
+

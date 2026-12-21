@@ -5,7 +5,9 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -24,6 +26,8 @@ from .ops.replay import (
     _pad_replayed_slots_kernel,
     _prepare_swa_slots_kernel,
 )
+
+logger = init_logger(__name__)
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
@@ -136,12 +140,16 @@ class DeepseekV41ModelState(DefaultModelState):
             model_inputs["lookback_token_ids"] = self.lookback_token_ids
         return model_inputs
 
-    def _prepare_swa_slots(self, slot_mappings, attn_groups):
+    def _swa_slot_builders(self, attn_groups):
         from .sparse_mla import IluDeepseekSparseSWAFlashMLAMetadataBuilder
 
-        if self._swa_plan_groups is not attn_groups:
+        # The slot kernel dereferences raw pointers before DecodeGroups can
+        # check its own cache. Revalidate even if the group list is unchanged.
+        new_groups = self._swa_plan_groups is not attn_groups
+        if new_groups or envs.VLLM_ILU_V41_GROUPED_SWA:
             entries = []
             builders = set()
+            builder_ids = []
             for group_id, groups in enumerate(attn_groups):
                 if len(groups) != 1:
                     continue
@@ -152,6 +160,7 @@ class DeepseekV41ModelState(DefaultModelState):
                     # The builder's output would be shared by two groups.
                     return ()
                 builders.add(builder)
+                builder_ids.append(id(builder))
                 entries.append(
                     (
                         group_id,
@@ -160,24 +169,16 @@ class DeepseekV41ModelState(DefaultModelState):
                         builder.is_valid_token.data_ptr(),
                     )
                 )
-            self._swa_builders = builders
-            self._swa_slot_plan = torch.tensor(
-                entries, device=self.device, dtype=torch.int64
-            )
-            self._swa_plan_groups = attn_groups
-        num_tokens = slot_mappings.shape[1]
-        if self._swa_builders and num_tokens:
-            _prepare_swa_slots_kernel[
-                (len(self._swa_builders), triton.cdiv(num_tokens, 64))
-            ](
-                slot_mappings,
-                slot_mappings.stride(0),
-                self._swa_slot_plan,
-                num_tokens,
-                BLOCK=64,
-            )
-            return self._swa_builders
-        return ()
+            signature = (builder_ids, entries)
+            if new_groups or self._swa_slot_signature != signature:
+                self._swa_slot_plan = torch.tensor(
+                    entries, device=self.device, dtype=torch.int64
+                )
+                self._swa_builders = builders
+                self._swa_plan_groups = attn_groups
+                self._swa_slot_signature = signature
+                self._grouped_swa = None
+        return self._swa_builders
 
     def prepare_attn(
         self,
@@ -202,6 +203,8 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
             )
         window, cacheable_groups = self._replay
+        prepared = ()
+        grouped_slot_plan = None
         if window:
             num_reqs = input_batch.num_reqs
             # Decode rows sit above the hit, so only prefills carry a replay
@@ -230,7 +233,6 @@ class DeepseekV41ModelState(DefaultModelState):
                     BLOCK=1024,
                 )
             assert model_specific_attn_metadata is None
-            prepared = ()
             if (
                 self._batch_swa_slots
                 and not for_capture
@@ -238,17 +240,115 @@ class DeepseekV41ModelState(DefaultModelState):
                 and cudagraph_mode == CUDAGraphMode.FULL
                 and slot_mappings.ndim == 2
                 and slot_mappings.stride(1) == 1
+                and slot_mappings.shape[1]
             ):
-                prepared = self._prepare_swa_slots(slot_mappings, attn_groups)
+                prepared = self._swa_slot_builders(attn_groups)
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start, prepared)
-        return super().prepare_attn(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
-        )
+        prepare = super().prepare_attn
+
+        def build(attn_groups, **_):
+            if prepared:
+                slot_plan = self._swa_slot_plan
+                if grouped_slot_plan is not None and attn_groups is groups.filtered:
+                    # NativeRefresh writes the slots for the skipped builders.
+                    slot_plan = grouped_slot_plan
+                num_tokens = slot_mappings.shape[1]
+                _prepare_swa_slots_kernel[
+                    (slot_plan.shape[0], triton.cdiv(num_tokens, 64))
+                ](
+                    slot_mappings,
+                    slot_mappings.stride(0),
+                    slot_plan,
+                    num_tokens,
+                    BLOCK=64,
+                )
+            return prepare(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
+
+        # Only the target's FULL decode path above prepares slots. Prefix-state
+        # bookkeeping has already run once, outside this builder. Mixed P21
+        # frames and their internal metadata rebuilds must still use all groups.
+        if (
+            not prepared
+            or not envs.VLLM_ILU_V41_GROUPED_SWA
+            or getattr(getattr(self, "prefix_state", None), "_p21_builder_scope", False)
+        ):
+            return build(attn_groups)
+        n, t = input_batch.num_reqs, input_batch.num_tokens
+        if (
+            not n
+            or not t
+            or n != input_batch.num_reqs_after_padding
+            or t != input_batch.num_tokens_after_padding
+            or input_batch.is_prefilling_np[:n].any()
+            or (
+                self.supports_mm_inputs
+                and self.encoder_cache is not None
+                and self.model_config.is_mm_prefix_lm
+            )
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return build(attn_groups)
+        from ...grouped_swa import DecodeGroups, eligible_inputs
+        from .sparse_mla import IluDeepseekSparseSWAFlashMLAMetadataBuilder
+
+        q = input_batch.max_query_len
+        if q is None:
+            q = input_batch.num_scheduled_tokens[:n].max().item()
+        frame = {
+            "num_reqs": n,
+            "num_tokens": t,
+            "max_query_len": q,
+            "query_start_loc_cpu": torch.from_numpy(
+                input_batch.query_start_loc_np[: n + 1]
+            ),
+            "query_start_loc_gpu": input_batch.query_start_loc[: n + 1],
+            "seq_lens": input_batch.seq_lens,
+            "slot_mappings": slot_mappings,
+            "block_tables": block_tables,
+            "attn_groups": attn_groups,
+            "kv_cache_config": kv_cache_config,
+            "model_specific_attn_metadata": model_specific_attn_metadata,
+            "fast_prefill": input_batch.fast_prefill,
+            "rswa_prefix_lens": input_batch.prompt_lens,
+            "dcp_local_seq_lens": input_batch.dcp_local_seq_lens,
+            "dcp_local_seq_lens_cpu_upper_bound": input_batch.dcp_local_seq_lens_cpu_upper_bound,
+        }
+        if not eligible_inputs(frame, ReplayAttnMetadata):
+            return build(attn_groups)
+        # Keep the first SWA builder live for the current token-to-request map.
+        # DecodeGroups validates the frame's buffers before reusing its plan.
+        groups = getattr(self, "_grouped_swa", None)
+        if (
+            groups is None
+            or groups.groups is not attn_groups
+            or groups.topology != groups.group_signature(attn_groups)
+        ):
+            self._grouped_swa = groups = DecodeGroups(
+                attn_groups,
+                (IluDeepseekSparseSWAFlashMLAMetadataBuilder,),
+                single_member_only=True,
+                on_first_replay=lambda: logger.info(
+                    "V4.1 ivcore11 grouped SWA metadata replay active"
+                ),
+            )
+            self._grouped_swa_slot_plan = None
+            if groups.selected:
+                skipped = {i for i, _, _ in groups.selected}
+                _, entries = self._swa_slot_signature
+                self._grouped_swa_slot_plan = torch.tensor(
+                    [row for row in entries if row[0] not in skipped],
+                    device=self.device,
+                    dtype=torch.int64,
+                )
+        grouped_slot_plan = self._grouped_swa_slot_plan
+        return groups.run(build, frame)

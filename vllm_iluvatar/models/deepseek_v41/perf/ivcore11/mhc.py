@@ -142,6 +142,26 @@ def allreduce_hc_post(
     )
 
 
+def hc_post_with_sqrsum(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``hc_post`` that always returns dense 1D ``[T]`` FP32 ``sqrsum``.
+
+    Used at PP stage boundaries so the wire contract carries a fixed
+    ``(batch_size,)`` FP32 tensor for all batch sizes (unlike
+    :func:`hc_post_sqrsum`, which switches to 2D partials for ``T <= 16``).
+    """
+    return ixfops.mhc_post_with_sqrsum(
+        x.contiguous(),
+        residual.contiguous(),
+        post.contiguous(),
+        comb.contiguous(),
+    )
+
+
 def hc_post_sqrsum(
     x: torch.Tensor,
     residual: torch.Tensor,

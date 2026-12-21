@@ -66,9 +66,9 @@ def test_instance_sampling(monkeypatch, requests, rows):
     assert other.sample(None, batch, None) == "original"
 
 
+@pytest.mark.usefixtures("require_dsv41_kernels")
 @pytest.mark.parametrize("steps,enabled", [(3, True), (5, True), (5, False)])
 def test_target_vocab_priority(monkeypatch, default_vllm_config, steps, enabled):
-    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm import envs
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import (

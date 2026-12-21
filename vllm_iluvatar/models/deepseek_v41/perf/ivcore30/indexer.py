@@ -121,7 +121,7 @@ def _candidate_scores(
     slices = sparse_indexer.topk_slices(rows, width)
     # CQ fused kernels implement 4-slice (row_order=False) and 1-slice row-per-block
     # (row_order=True) tie ordering. Dispatching slices=2 (rows=33..48) and slices=8
-    # (rows<=4) with row_order=True preserves set-exact Top-512 while avoiding fallback.
+    # (rows<=4) with row_order=True preserves score-exact Top-512 while avoiding fallback.
     if slices not in (0, 2, 4, 8):
         return False
     sparse_indexer.candidate_mqa_topk_out(
@@ -275,7 +275,7 @@ def _dense_scores(
         pooled = torch.empty((rows, width // 8), dtype=torch.bfloat16, device=device)
         bounds = torch.empty((2, rows), dtype=torch.int32, device=device)
         sparse_indexer.dense_mqa_scores_out(*score_args, pooled, bounds)
-        # Map slices != 4 (0, 2, 8) to 1-slice row_order=True for set-exact Top-512.
+        # Map slices != 4 (0, 2, 8) to 1-slice row_order=True for score-exact Top-512.
         sparse_indexer.dense_mqa_select_out(
             logits,
             cu_seqlen_ks,

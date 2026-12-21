@@ -427,8 +427,8 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
             cq_decoder_layer(cfg_ep8_k4)
 
 
+@pytest.mark.usefixtures("require_dsv41_kernels")
 def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
-    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
 
     monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
@@ -441,8 +441,8 @@ def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
     assert ep_p2p.load_ep_p2p_ops() is ep_p2p.ep_comm
 
 
+@pytest.mark.usefixtures("require_dsv41_kernels")
 def test_cq_decode_meta_backends_are_scoped_to_cq_subclasses() -> None:
-    pytest.importorskip("dsv41_kernels.ivcore30")
     from vllm_iluvatar.models.deepseek_v41.attention import IluDeepseekV41Attention
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import CQAttention
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.decode_meta import (

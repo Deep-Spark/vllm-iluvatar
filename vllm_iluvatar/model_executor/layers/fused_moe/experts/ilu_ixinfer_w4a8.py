@@ -346,10 +346,24 @@ class IxInferW4A8Backend(MoEComputeBackend):
             )
         )
         if quantized_input is not None:
-            source, packed_scale_offset = quantized_input
-            act, scales = expand_packed_routed_rows(
-                source, packed_scale_offset, src, full, topk_ids.shape[-1]
-            )
+            source, source_scale = quantized_input
+            if type(source_scale) is int:
+                act, scales = expand_packed_routed_rows(
+                    source, source_scale, src, full, topk_ids.shape[-1]
+                )
+            else:
+                act = source.new_empty((full, self.hidden), dtype=torch.int8)
+                scales = source.new_empty(full, dtype=torch.float32)
+                ops.moe_expand_input_ep(
+                    hidden_states=source,
+                    src_to_expert_row=src,
+                    expand_tokens=full,
+                    topk=topk_ids.shape[-1],
+                    output=act,
+                    input_scale=source_scale.reshape(-1),
+                    output_scale=scales,
+                    output_format=0,
+                )
         else:
             act, scales = ops.moe_expand_input_dynamic_scaled_int8(
                 hidden_states=x,

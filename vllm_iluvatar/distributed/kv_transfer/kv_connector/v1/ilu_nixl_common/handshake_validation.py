@@ -32,7 +32,7 @@ def validate_indexer_kv_layout(
     remote_engine_id: str,
 ) -> None:
     """Reject split vs legacy indexer planes even when main KV is unquantized."""
-    supported = ("legacy", "split")
+    supported = ("legacy", "legacy_int8", "split")
     for side, value in (("local", local_layout), ("remote", remote_layout)):
         if value not in supported:
             raise RuntimeError(f"Unsupported {side} NIXL indexer KV layout: {value!r}")

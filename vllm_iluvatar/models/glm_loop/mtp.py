@@ -333,6 +333,8 @@ class _GlmLoopMTPInnerModel(nn.Module):
 
 class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
     packed_modules_mapping = GlmLoopForCausalLM.packed_modules_mapping
+    supports_draft_local_argmax = True
+    supports_fused_all_step_draft_graph = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

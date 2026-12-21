@@ -47,6 +47,12 @@ def unpack_router_input(packet, layout, compute_dtype):
     return quantized, logits, ids
 
 
+def has_routed_int8_packet_ops() -> bool:
+    return hasattr(ixfops, "pack_routed_int8_packet") and hasattr(
+        ixfops, "unpack_routed_int8_packet"
+    )
+
+
 def pack_routed_int8_input(q, scales, topk_weights, topk_ids):
     packet = ixfops.pack_routed_int8_packet(
         q.contiguous(),
@@ -64,3 +70,6 @@ def unpack_routed_int8_input(packet, layout, compute_dtype):
     # Routed INT8 packets are always 16-byte aligned; expand reads q and scale in-place.
     quantized = (packet.view(torch.int8), layout.hidden, compute_dtype)
     return quantized, topk_weights, topk_ids
+
+
+_DEFAULT_PACK_ROUTED_INT8_INPUT = pack_routed_int8_input

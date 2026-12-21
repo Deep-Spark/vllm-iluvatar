@@ -364,7 +364,7 @@ def test_layer_limit_reaches_compute_contract(monkeypatch, limit):
     assert config.activation == "swiglustep"
     assert config.limit == limit
     assert config.intermediate == 128
-    assert config.w2_k == 256
+    assert config.w2_k == 128
 
 
 def test_silu_limit_reaches_compute_contract(monkeypatch):
@@ -505,3 +505,33 @@ def test_batched_f4f8_gemv_requires_bounded_expert_rows(
         mode,
         mode,
     ]
+
+
+def test_supports_prequantized_input_rejects_w4a8_nn_v1_before_weight_load(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeSelection,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import (
+        fp8_moe as fp8_moe_mod,
+    )
+
+    method = object.__new__(fp8_moe_mod.IluFp8MoEMethod)
+    method._compute = None
+
+    # v1 NN backend has pack_version == 1 -> must return False before load too.
+    monkeypatch.setattr(
+        method,
+        "_select_compute",
+        lambda: MoEComputeSelection(
+            name="ixinfer_w4a8_nn_v1", layout="NN", arch="ivcore11"
+        ),
+    )
+    assert method.supports_prequantized_input is False
+
+    # v2 TN backend has pack_version == 2 -> returns True before load.
+    monkeypatch.setattr(
+        method,
+        "_select_compute",
+        lambda: MoEComputeSelection(name="ixinfer_w4a8", layout="TN", arch="ivcore11"),
+    )
+    assert method.supports_prequantized_input is True

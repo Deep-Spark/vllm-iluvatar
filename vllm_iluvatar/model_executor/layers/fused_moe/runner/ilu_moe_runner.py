@@ -67,6 +67,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     resolve_ep_rs_tp_ag_groups,
 )
@@ -298,11 +299,16 @@ class IluMoERunner(MoERunner):
         _fp32_shared_unfused = (
             ilu_envs.VLLM_ILU_TP16_FP32_REDUCE and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
         )
+        needs_post_routed_scale = (
+            self._is_unquantized_fused_moe_method()
+            and float(getattr(self.routed_experts, "_ilu_output_scale", 1.0)) != 1.0
+        )
         can_fused_shared_output = (
             (
                 experts_order == SharedExpertsOrder.NO_OVERLAP
                 or (shared_ready and fuse_shared_output)
             )
+            and not needs_post_routed_scale
             and not self.routed_experts.quant_method.is_monolithic
             and self.moe_config.in_dtype != torch.float16
             and not self.do_naive_dispatch_combine
@@ -386,6 +392,7 @@ class IluMoERunner(MoERunner):
                 or self.do_naive_dispatch_combine
                 or self.moe_config.pcp_size > 1
                 or _fp32_shared_unfused
+                or needs_post_routed_scale
             )
         )
 
@@ -613,6 +620,11 @@ class IluMoERunner(MoERunner):
                     not has_collective_dispatch
                     and not self.routed_experts.quant_method.is_monolithic
                     and input_ids is None
+                    and getattr(
+                        self.gate, "supports_local_fused_router_gate_topk", False
+                    )
+                    is True
+                    and is_ivcore11()
                 ):
                     precomputed_topk = self._try_fused_router_gate_topk(
                         hidden_states,
@@ -1058,11 +1070,12 @@ class IluMoERunner(MoERunner):
         schedule_shared: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """DP>1 decode: fuse local router_gate_topk + 16B-aligned INT8/TopK AG packet."""
-        import ixformer.inference.functions as ixfops
+        from . import ilu_int8_router_pack
 
-        if not (
-            hasattr(ixfops, "pack_routed_int8_packet")
-            and hasattr(ixfops, "unpack_routed_int8_packet")
+        if (
+            ilu_int8_router_pack.pack_routed_int8_input
+            is ilu_int8_router_pack._DEFAULT_PACK_ROUTED_INT8_INPUT
+            and not ilu_int8_router_pack.has_routed_int8_packet_ops()
         ):
             return None
         if (hidden_states.shape[1] % 16) != 0:
@@ -1179,8 +1192,8 @@ class IluMoERunner(MoERunner):
             and self.moe_config.moe_parallel_config.use_ep
             and self.moe_config.pcp_size == 1
             and self.moe_config.tp_size == 1
-            # Expert TP is always one under EP; allow both TP=1 and DP x TP = EP.
-            and self.moe_config.ep_size >= self.moe_config.dp_size
+            # Expert TP is always one under EP; also exclude attention TP.
+            and self.moe_config.ep_size == self.moe_config.dp_size
             and not self.moe_config.is_sequence_parallel
             and not self._ilu_elastic_ep
             and not self._fse_fuse_gate
@@ -1913,7 +1926,12 @@ class IluMoERunner(MoERunner):
             f"{fused_output.shape[0]} != {sum(sizes)}"
         )
 
-        if shared_output is not None:
+        shared_already_reduced = (
+            shared_output is not None
+            and tp_group.world_size > 1
+            and self._ilu_shared_experts_reduces_results()
+        )
+        if shared_output is not None and not shared_already_reduced:
             fused_output[start:end] += shared_output
 
         # Step 1: Intra-island TP reduce-scatter along hidden dim -> [M_global, H/TP]
@@ -1922,6 +1940,8 @@ class IluMoERunner(MoERunner):
         rs_dp = dp_group.reduce_scatterv(rs_tp, dim=0, sizes=sizes)
         # Step 3: Intra-island TP all-gather along hidden dim -> [M_dp, H]
         result = tp_group.all_gather(rs_dp, dim=-1)
+        if shared_already_reduced:
+            result = result + shared_output
 
         if og_hidden_dim_post_xform is not None:
             result = result[..., :og_hidden_dim_post_xform]

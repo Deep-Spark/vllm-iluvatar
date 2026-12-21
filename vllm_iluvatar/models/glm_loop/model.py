@@ -226,6 +226,7 @@ class GlmLoopMoE(nn.Module, IluFusedMoEEP):
         self.gate.packed_int8_dispatch_enabled = (
             lambda: ilu_envs.VLLM_ILU_V41_PACKED_INT8_DISPATCH
         )
+        self.gate.supports_local_fused_router_gate_topk = True
         self.shared_experts = (
             GlmLoopMLP(
                 config.hidden_size,

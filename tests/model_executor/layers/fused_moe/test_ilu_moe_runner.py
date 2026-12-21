@@ -1584,3 +1584,119 @@ def test_local_precomputed_shared_fuses_into_routed_reduce():
     call_kw = runner.routed_experts.forward_modular.call_args.kwargs
     assert call_kw["shared_experts_input"] is local_shared
     runner._maybe_apply_shared_experts.assert_not_called()
+
+
+def test_unquantized_routed_output_scale_disables_pre_scale_shared_fusion():
+    runner = _make_stub_runner()
+    runner.moe_config.pcp_size = 1
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = False
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts._ilu_output_scale = 0.5
+    runner._is_unquantized_fused_moe_method = MagicMock(return_value=True)
+    runner.routed_output_transform = None
+    runner.router = MagicMock()
+    runner.router.select_experts.return_value = (
+        torch.ones(6, 8),
+        torch.zeros(6, 8, dtype=torch.int32),
+    )
+    local_shared = torch.full((6, 6144), 5.0, dtype=torch.bfloat16)
+    routed = torch.full((6, 6144), 10.0, dtype=torch.bfloat16)
+    runner.routed_experts.forward_modular.return_value = routed
+
+    shared, output = runner._apply_quant_method(
+        routed,
+        torch.zeros(6, 8),
+        None,
+        shared_output=local_shared,
+        fuse_shared_output=True,
+    )
+    call_kw = runner.routed_experts.forward_modular.call_args.kwargs
+    assert call_kw["shared_experts_input"] is None
+    assert shared is local_shared
+    out_shared, scaled_routed = runner._maybe_apply_routed_scale_to_output(
+        shared, output
+    )
+    combined = scaled_routed + out_shared
+    # Routed(10) * 0.5 + Shared(5) = 10.0 (NOT (10 + 5) * 0.5 = 7.5).
+    assert torch.allclose(combined, torch.full((6, 6144), 10.0, dtype=torch.bfloat16))
+
+
+def test_hier_ep_combine_avoids_tp_rescaling_already_reduced_shared():
+    runner = _make_stub_runner(has_shared_experts=True)
+    runner.moe_config.dp_size = 2
+    runner.moe_config.ep_size = 4
+    runner.moe_config.hidden_dim = 8
+    runner.moe_config.hidden_dim_unpadded = 8
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.skip_final_all_reduce = False
+    runner.moe_config.moe_parallel_config.enable_eplb = False
+    runner.routed_experts.quant_method.is_monolithic = False
+    runner.routed_experts.quant_method.has_unpadded_output = False
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner._ilu_elastic_ep = False
+    runner.layer_name = "layer0"
+    runner.router = MagicMock()
+    runner.__dict__["_ilu_fused_ep_combine_cached"] = False
+    runner.__dict__.pop("_ilu_hier_ep_combine_cached", None)
+
+    tp_group = MagicMock()
+    tp_group.world_size = 2
+    tp_group.reduce_scatter.side_effect = lambda t, dim=-1: t[..., :4] * 2
+    tp_group.all_gather.side_effect = lambda t, dim=-1: torch.cat([t, t], dim=-1)
+
+    dp_group = MagicMock()
+    dp_group.world_size = 2
+    dp_group.rank_in_group = 0
+    dp_group.reduce_scatterv.side_effect = lambda t, dim=0, sizes=None: t[: sizes[0]]
+
+    shared_val = torch.full((2, 8), 3.0, dtype=torch.bfloat16)
+    routed_global = torch.full((4, 8), 5.0, dtype=torch.bfloat16)
+
+    runner._ilu_dp_chunk_sizes = MagicMock(return_value=[2, 2])
+    runner.apply_routed_input_transform = lambda h: (h, h)
+    runner._maybe_pad_hidden_states = lambda p, h: (h, None, None)
+
+    mod = "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner"
+    with (
+        patch(f"{mod}.ilu_envs.VLLM_ILU_HIER_EP_COMBINE", True),
+        patch(f"{mod}.get_tp_group", return_value=tp_group),
+        patch(f"{mod}.get_dp_group", return_value=dp_group),
+        patch.object(
+            IluMoERunner,
+            "_fused_output_is_reduced",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+        patch.object(
+            IluMoERunner,
+            "_kernel_handles_own_dispatch",
+            new_callable=PropertyMock,
+            return_value=False,
+        ),
+    ):
+        # Case 1: shared_experts.reduce_results=True -> already reduced across TP.
+        # Expected: routed(5)*2 + shared(3) = 13 (NOT (5+3)*2 = 16).
+        runner._ilu_shared_experts_reduces_results = MagicMock(return_value=True)
+        runner._forward_entry = MagicMock(
+            return_value=(shared_val.clone(), routed_global.clone())
+        )
+        out_reduced = runner._forward_hier_ep_combine(
+            torch.zeros((2, 8), dtype=torch.bfloat16), None, None, None
+        )
+        assert torch.allclose(
+            out_reduced, torch.full((2, 8), 13.0, dtype=torch.bfloat16)
+        )
+
+        # Case 2: shared_experts.reduce_results=False -> partial sum reduced with routed.
+        # Expected: (routed(5) + shared(3))*2 = 16.
+        runner._ilu_shared_experts_reduces_results = MagicMock(return_value=False)
+        runner._forward_entry = MagicMock(
+            return_value=(shared_val.clone(), routed_global.clone())
+        )
+        out_partial = runner._forward_hier_ep_combine(
+            torch.zeros((2, 8), dtype=torch.bfloat16), None, None, None
+        )
+        assert torch.allclose(
+            out_partial, torch.full((2, 8), 16.0, dtype=torch.bfloat16)
+        )

@@ -109,9 +109,14 @@ def should_use_loop_subring_pipeline(
     if rows < min_tokens:
         return 0
 
-    # Only activate on pure prefill steps (no decode tokens in the batch).
+    # Only activate on pure prefill steps (no decode or MTP-decode tokens).
+    # Match the Indexer decode threshold: 1 token without speculative decoding,
+    # or 1 + num_speculative_tokens when MTP/speculative decoding is enabled.
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    num_spec = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0)
+    decode_max_tokens = 1 + max(0, num_spec)
     num_sched = getattr(scheduler_output, "num_scheduled_tokens", None)
-    if not num_sched or any(int(n) <= 1 for n in num_sched.values()):
+    if not num_sched or any(int(n) <= decode_max_tokens for n in num_sched.values()):
         return 0
 
     # When CUDA graphs are enabled, only activate if this step runs eagerly

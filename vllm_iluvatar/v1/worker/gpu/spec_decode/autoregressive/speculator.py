@@ -95,8 +95,12 @@ def _maybe_enable_local_argmax_reduction(speculator: Any) -> bool:
         or getattr(speculator, "draft_watermarker", None) is not None
     ):
         return False
+    if not is_ivcore11():
+        return False
     model = getattr(speculator, "model", None)
-    if not callable(getattr(model, "get_top_tokens", None)):
+    if getattr(model, "supports_draft_local_argmax", False) is not True or not callable(
+        getattr(model, "get_top_tokens", None)
+    ):
         return False
     speculator.use_local_argmax_reduction = True
     logger.info_once(
@@ -184,6 +188,11 @@ def _supports_ilu_dcp_draft_decode_update(attn_group: Any) -> bool:
 
 def _can_enable_dcp_fused_multi_step_decode(speculator: Any) -> bool:
     """True when all draft attn groups support in-graph updates (including DCP)."""
+    if not is_ivcore11():
+        return False
+    model = getattr(speculator, "model", None)
+    if getattr(model, "supports_fused_all_step_draft_graph", False) is not True:
+        return False
     if getattr(speculator, "num_speculative_steps", 1) <= 1:
         return False
     attn_groups_nested = getattr(speculator, "attn_groups", None)
@@ -197,7 +206,10 @@ def _can_enable_dcp_fused_multi_step_decode(speculator: Any) -> bool:
 
 def _use_fused_all_steps_draft_graph(speculator: Any) -> bool:
     """True when Step 0 + Steps 1..K-1 can be captured into ONE single CUDA graph."""
-    if not ilu_envs.VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH:
+    if not ilu_envs.VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH or not is_ivcore11():
+        return False
+    model = getattr(speculator, "model", None)
+    if getattr(model, "supports_fused_all_step_draft_graph", False) is not True:
         return False
     if not _use_tp1_full_draft_graph(speculator):
         return False

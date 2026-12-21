@@ -604,7 +604,8 @@ def _get_int8_prefill_indices(
     """Convert and cache compact-domain top-k indices per indexer anchor in step."""
     cache = step.int8_prefill_indices if step is not None else None
     offset = step.topk_offset if step is not None else 0
-    key = (id(source_md), id(topk_buf), offset, tokens)
+    buf_ver = step.topk_version(topk_buf) if step is not None else 0
+    key = (id(source_md), id(topk_buf), buf_ver, offset, tokens)
     entry = cache.get(key) if cache is not None else None
     if entry is None:
         req_ids = source_md.req_id_per_token[:tokens]
@@ -1613,6 +1614,23 @@ class GlmLoopAttentionStep:
         self.pcp_req_all = {}
         self.int8_prefill_indices = {}
         self.int8_dual_prefill_indices = {}
+        self.topk_versions: dict[int, int] = {}
+
+    def topk_version(self, buf: torch.Tensor) -> int:
+        return self.topk_versions.get(id(buf), 0)
+
+    def invalidate_topk_buffer(self, buf: torch.Tensor) -> None:
+        buf_id = id(buf)
+        self.topk_versions[buf_id] = self.topk_versions.get(buf_id, 0) + 1
+        self.indices.pop(buf_id, None)
+        for key in [k for k in self.int8_prefill_indices if k[1] == buf_id]:
+            self.int8_prefill_indices.pop(key, None)
+        for key in [
+            k
+            for k in self.int8_dual_prefill_indices
+            if len(k) >= 3 and k[0] != "win" and k[2] == buf_id
+        ]:
+            self.int8_dual_prefill_indices.pop(key, None)
 
 
 def _global_indices(
@@ -2739,6 +2757,7 @@ class GlmLoopLaterCycleSparseMLA(GlmLoopSparseMLA):
             id(source_md),
             id(md),
             id(source.topk_indices),
+            step.topk_version(source.topk_indices),
             step.topk_offset,
             tokens,
             rows_a,
@@ -3447,7 +3466,7 @@ class GlmLoopAttention(nn.Module):
         )
         if self.indexer is not None and not self.skip_topk:
             self.indexer(hidden, qr_in, local_step)
-            local_step.indices.pop(id(self.indexer.topk_indices), None)
+            local_step.invalidate_topk_buffer(self.indexer.topk_indices)
         res = self.attn(
             q_nope,
             c_raw,
@@ -3554,7 +3573,7 @@ class GlmLoopAttention(nn.Module):
                 and not self.skip_topk
             ):
                 self.indexer(hidden, qr_in, step)
-                step.indices.pop(id(self.indexer.topk_indices), None)
+                step.invalidate_topk_buffer(self.indexer.topk_indices)
         finally:
             if qr_key is not None:
                 unregister_activation_prequant(qr_key)

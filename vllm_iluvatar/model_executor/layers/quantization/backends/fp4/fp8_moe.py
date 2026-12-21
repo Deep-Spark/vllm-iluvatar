@@ -314,9 +314,14 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         )
 
         sel = self._select_compute()
-        attr = getattr(get_moe_backend(sel), "supports_prequantized_int8", False)
+        backend_cls = get_moe_backend(sel)
+        attr = getattr(backend_cls, "supports_prequantized_int8", False)
         if isinstance(attr, property):
-            return sel.arch == "ivcore11" and sel.layout in ("NN", "TN")
+            return (
+                sel.arch == "ivcore11"
+                and sel.layout in ("NN", "TN")
+                and getattr(backend_cls, "pack_version", 2) == 2
+            )
         return bool(attr)
 
     @property

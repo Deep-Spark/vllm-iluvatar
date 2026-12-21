@@ -214,3 +214,32 @@ def test_select_pp_regions_empty_remote_producer_stage_is_inactive():
     )
     assert inactive is True
     assert sel_l == [] and sel_r == [] and pairings == []
+
+
+def test_indexer_kv_dtype_int8_wire_tag_and_validation(monkeypatch):
+    import pytest
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common import (
+        dsv41,
+        handshake_validation,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_LAYOUT", "legacy")
+    monkeypatch.delenv("VLLM_ILU_INDEXER_KV_DTYPE", raising=False)
+    assert dsv41.resolve_indexer_kv_layout_name() == "legacy"
+
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "fp8")
+    assert dsv41.resolve_indexer_kv_layout_name() == "legacy"
+
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "int8")
+    assert dsv41.resolve_indexer_kv_layout_name() == "legacy_int8"
+
+    # Symmetric int8 passes; mismatched int8 vs fp8 (legacy) raises even when
+    # main_kv_format="none" and compatibility_hash is skipped for hetero PP.
+    handshake_validation.validate_indexer_kv_layout(
+        "legacy_int8", "legacy_int8", remote_engine_id="peer-int8"
+    )
+    with pytest.raises(RuntimeError, match="indexer KV layout mismatch"):
+        handshake_validation.validate_indexer_kv_layout(
+            "legacy_int8", "legacy", remote_engine_id="peer-fp8"
+        )

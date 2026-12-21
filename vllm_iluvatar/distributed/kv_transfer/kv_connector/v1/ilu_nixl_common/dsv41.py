@@ -85,7 +85,14 @@ def resolve_main_kv_format_name() -> str:
 def resolve_indexer_kv_layout_name() -> str:
     from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout
 
-    return indexer_kv_layout()
+    layout = indexer_kv_layout()
+    if (
+        layout == "legacy"
+        and ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
+        and ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
+    ):
+        return "legacy_int8"
+    return layout
 
 
 @dataclass(frozen=True)

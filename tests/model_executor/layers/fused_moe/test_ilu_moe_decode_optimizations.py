@@ -438,3 +438,155 @@ def test_dp_packed_routed_int8_dispatch_and_fallback(monkeypatch):
     assert seen["apply_kw"]["router_logits"] is None
     assert seen["apply_kw"]["shared_experts_overlapping"] is True
     assert seen["apply_kw"]["precomputed_topk"] == (global_tw, global_ti)
+
+
+def test_ixinfer_w4a8_ep_packed_ixmm_decode_handles_unpacked_fp32_scale(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixinfer_w4a8 as w4a8_mod,
+    )
+
+    calls = []
+    fake_ops = SimpleNamespace(
+        moe_compute_token_index_ep_packed_for_decode=lambda **kw: (
+            torch.zeros((4,), dtype=torch.int32),
+            torch.zeros((4,), dtype=torch.int32),
+            torch.ones((4,), dtype=torch.float32),
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+        ),
+        moe_expand_input_ep=lambda **kw: calls.append(("expand_ep", kw)),
+        moe_w4a8_group_gemm_ixmm=lambda *a, **kw: calls.append(("gemm", kw)),
+        activation_dynamic_scaled_int8=lambda *a, **kw: (
+            torch.zeros((4, 16), dtype=torch.int8),
+            torch.ones((4,), dtype=torch.float32),
+        ),
+        moe_output_reduce_sum_ep=lambda *a, **kw: torch.zeros(
+            (2, 16), dtype=torch.bfloat16
+        ),
+    )
+    monkeypatch.setattr(w4a8_mod, "ops", fake_ops)
+    monkeypatch.setattr(w4a8_mod, "is_v4_weight", lambda w: False)
+
+    exp = object.__new__(w4a8_mod.IxInferW4A8Backend)
+    exp.hidden = 16
+    exp.global_num_experts = 1
+    exp.local_num_experts = 1
+    monkeypatch.setattr(
+        w4a8_mod.IxInferW4A8Backend,
+        "weight_spec",
+        property(lambda self: SimpleNamespace(code_multiplier=1.0)),
+    )
+    exp.config = SimpleNamespace(w13_k=16, w13_n=32, w2_k=16, w2_n=16, intermediate=16)
+    exp.limit = None
+    exp.output_scale = 1.0
+    exp.local_range = lambda emap: (0, 1)
+
+    x = torch.zeros((2, 16), dtype=torch.bfloat16)
+    output = torch.zeros((2, 16), dtype=torch.bfloat16)
+    q = torch.zeros((2, 16), dtype=torch.int8)
+    s = torch.ones((2, 1), dtype=torch.float32)
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((1, 16, 16), dtype=torch.uint8),
+        w2_weight=torch.zeros((1, 16, 8), dtype=torch.uint8),
+        w13_weight_scale=torch.ones((1, 32), dtype=torch.bfloat16),
+        w2_weight_scale=torch.ones((1, 16), dtype=torch.bfloat16),
+    )
+
+    class _WS(dict):
+        def release(self, *names):
+            pass
+
+    workspace = _WS(
+        layout=torch.zeros((8,), dtype=torch.int32),
+        mapping=torch.zeros((4,), dtype=torch.int32),
+        gemm1=torch.zeros((4, 32), dtype=torch.bfloat16),
+        gemm2=torch.zeros((4, 16), dtype=torch.bfloat16),
+        swiglu=torch.zeros((4, 16), dtype=torch.int8),
+        swiglu_scale=torch.ones((4,), dtype=torch.float32),
+    )
+
+    exp._run_ep_packed_ixmm_decode(
+        x=x,
+        weights=weights,
+        topk_weights=torch.ones((2, 2), dtype=torch.float32),
+        topk_ids=torch.zeros((2, 2), dtype=torch.int32),
+        expert_map=torch.zeros((1,), dtype=torch.int32),
+        workspace=workspace,
+        output=output,
+        quantized_input=(q, s),
+    )
+
+    expand_calls = [kw for name, kw in calls if name == "expand_ep"]
+    assert len(expand_calls) == 1
+    assert expand_calls[0]["input_scale"].shape == (2,)
+    assert expand_calls[0]["output_format"] == 0
+
+
+def test_local_fused_router_gate_topk_requires_opt_in_and_ivcore11(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as runner_mod,
+    )
+
+    runner = _make_stub_runner(tp_size=1, ep_size=1, dp_size=1, use_ep=False)
+    runner.moe_config.pcp_size = 1
+    runner.moe_config.dp_size = 1
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.moe_parallel_config.use_all2all_kernels = False
+    runner.moe_config.moe_parallel_config.all2all_backend = "allgather_reducescatter"
+    runner.routed_experts._ensure_moe_quant_config_init = lambda: None
+    runner.routed_experts.quant_method = SimpleNamespace(
+        is_monolithic=False,
+        topk_indices_dtype=torch.int32,
+        supports_prequant_fp8_dispatch=False,
+    )
+    runner._shared_experts = None
+    runner._fse_fuse_gate = False
+    runner._ag_shared_overlap_enabled = False
+    runner._shared_routed_overlap_enabled = False
+    runner.routed_input_transform = None
+    runner.routed_output_transform = None
+    runner._sequence_parallel_context = nullcontext
+    runner._can_pack_int8_dispatch = lambda input_ids: False
+    runner._can_pack_fp8_dispatch = lambda input_ids: False
+    runner._apply_quant_method = lambda **kw: (None, kw["hidden_states"])
+    runner._maybe_combine = lambda shared, out: out
+    monkeypatch.setattr(
+        runner_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=None, attn_metadata=None),
+    )
+
+    called = {"fused": 0}
+    runner._try_fused_router_gate_topk = lambda *a, **kw: (
+        called.__setitem__("fused", called["fused"] + 1) or None
+    )
+
+    class _Gate:
+        def __init__(self, opt_in: bool):
+            if opt_in:
+                self.supports_local_fused_router_gate_topk = True
+
+        def __call__(self, x):
+            return torch.zeros((x.shape[0], 4), dtype=torch.float32), None
+
+    x = torch.zeros((4, 16), dtype=torch.bfloat16)
+
+    # Case 1: without opt-in flag on gate -> never calls fused path.
+    monkeypatch.setattr(runner_mod, "is_ivcore11", lambda: True)
+    runner.gate = _Gate(opt_in=False)
+    runner._forward_impl(x, x, None, None)
+    assert called["fused"] == 0
+
+    # Case 2: with opt-in flag on gate, but non-ivcore11 -> never calls fused path.
+    monkeypatch.setattr(runner_mod, "is_ivcore11", lambda: False)
+    runner.gate = _Gate(opt_in=True)
+    runner._forward_impl(x, x, None, None)
+    assert called["fused"] == 0
+
+    # Case 3: with opt-in flag AND ivcore11 -> invokes fused path.
+    monkeypatch.setattr(runner_mod, "is_ivcore11", lambda: True)
+    runner._forward_impl(x, x, None, None)
+    assert called["fused"] == 1

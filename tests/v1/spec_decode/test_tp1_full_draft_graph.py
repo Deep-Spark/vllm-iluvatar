@@ -595,7 +595,11 @@ def test_fp8_moe_native_platform_mrv1_mtp_and_mode_dtype_guards(monkeypatch):
 
 def test_local_argmax_reduction_auto_enable_and_safety_guards(monkeypatch):
     monkeypatch.delenv("VLLM_ILU_DRAFT_LOCAL_ARGMAX", raising=False)
-    model_with_top = SimpleNamespace(get_top_tokens=lambda h: h)
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: True)
+    model_with_top = SimpleNamespace(
+        get_top_tokens=lambda h: h,
+        supports_draft_local_argmax=True,
+    )
 
     # Safe greedy draft -> enabled
     sp = SimpleNamespace(
@@ -649,13 +653,30 @@ def test_local_argmax_reduction_auto_enable_and_safety_guards(monkeypatch):
     )
     assert speculator._maybe_enable_local_argmax_reduction(sp5) is False
 
+    # Guard: non-opt-in model -> disabled
+    sp_no_optin = SimpleNamespace(
+        **{
+            **sp.__dict__,
+            "use_local_argmax_reduction": False,
+            "model": SimpleNamespace(get_top_tokens=lambda h: h),
+        }
+    )
+    assert speculator._maybe_enable_local_argmax_reduction(sp_no_optin) is False
+
+    # Guard: non-ivcore11 architecture -> disabled
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: False)
+    sp_v300 = SimpleNamespace(**{**sp.__dict__, "use_local_argmax_reduction": False})
+    assert speculator._maybe_enable_local_argmax_reduction(sp_v300) is False
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: True)
+
     # Guard: env opt-out -> disabled
     monkeypatch.setenv("VLLM_ILU_DRAFT_LOCAL_ARGMAX", "0")
     sp6 = SimpleNamespace(**{**sp.__dict__, "use_local_argmax_reduction": False})
     assert speculator._maybe_enable_local_argmax_reduction(sp6) is False
 
 
-def test_dcp_fused_multi_step_support_detection():
+def test_dcp_fused_multi_step_support_detection(monkeypatch):
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: True)
     from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
         IluFlashMLASparseMetadataBuilder,
     )
@@ -677,6 +698,7 @@ def test_dcp_fused_multi_step_support_detection():
     idx_b.cu_seqlens_kv_buffer = torch.empty(1)
 
     sp = SimpleNamespace(
+        model=SimpleNamespace(supports_fused_all_step_draft_graph=True),
         num_speculative_steps=5,
         attn_groups=[
             [
@@ -694,6 +716,15 @@ def test_dcp_fused_multi_step_support_detection():
         ],
     )
     assert speculator._can_enable_dcp_fused_multi_step_decode(sp) is True
+
+    # Non-opt-in model must be rejected.
+    sp_no_optin = SimpleNamespace(**{**sp.__dict__, "model": SimpleNamespace()})
+    assert speculator._can_enable_dcp_fused_multi_step_decode(sp_no_optin) is False
+
+    # Non-ivcore11 architecture must be rejected.
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: False)
+    assert speculator._can_enable_dcp_fused_multi_step_decode(sp) is False
+    monkeypatch.setattr(speculator, "is_ivcore11", lambda: True)
 
     # PCP > 1 must be rejected.
     idx_b.pcp_world_size = 2
@@ -715,6 +746,7 @@ def test_propose_fused_all_steps_copies_num_rejected_and_returns_early(monkeypat
             parallel_config=SimpleNamespace(tensor_parallel_size=16)
         ),
         _fused_all_steps_active=True,
+        num_speculative_steps=3,
         prefill_cudagraph_manager=mgr,
         pcp_manager=None,
         _cg_num_rejected=torch.full((4,), -1, dtype=torch.int32),

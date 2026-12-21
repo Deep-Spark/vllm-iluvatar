@@ -243,6 +243,7 @@ def test_later_cycle_dcp2_bf16_pads_bank_b_query_heads(monkeypatch, h_local):
         return_lse=False,
         q_scale=None,
         kv_scale=None,
+        union_group_size=1,
     ):
         assert q.dtype == torch.bfloat16
         assert q.shape[-1] == 576
@@ -280,18 +281,31 @@ def test_later_cycle_dcp2_bf16_pads_bank_b_query_heads(monkeypatch, h_local):
         ),
     )
 
-    def _cpu_correct_dcp(out_a, lses, dcp_rank):
+    def _cpu_correct_dcp_for_rs(out_a, lses, dcp_rank, h_local, need_lse=False):
         # Pure-PyTorch equivalent for CPU-only test execution.
         # lses: [dcp_size, h_valid, tokens] in base-2 log scale.
+        dcp_size = lses.shape[0]
         lse_max = lses.max(dim=0).values
         weights = torch.exp2(lses - lse_max.unsqueeze(0))
         sum_w = weights.sum(dim=0).clamp_min(1e-30)
         lse_global = lse_max + torch.log2(sum_w)
         factor = (weights[dcp_rank] / sum_w).T.unsqueeze(-1).to(out_a.dtype)
-        return out_a * factor, lse_global
+        corrected = out_a * factor
+        out_rs = (
+            corrected.view(out_a.shape[0], dcp_size, h_local, out_a.shape[-1])
+            .permute(1, 0, 2, 3)
+            .contiguous()
+        )
+        if need_lse:
+            lse_local = lse_global[dcp_rank * h_local : (dcp_rank + 1) * h_local]
+            return out_rs, lse_local
+        return out_rs, None
 
+    monkeypatch.setattr(glm_attn, "_ixattn_sparse_available", lambda: True)
     monkeypatch.setattr(glm_attn, "_attend_ixattn", _strict_ixattn)
-    monkeypatch.setattr(glm_attn, "correct_dcp_out_inplace", _cpu_correct_dcp)
+    monkeypatch.setattr(
+        glm_attn, "correct_dcp_out_for_reduce_scatter", _cpu_correct_dcp_for_rs
+    )
 
     out = later._forward_cuda(q_nope, q_pe, c, pe, later_md, metadata, step)
 

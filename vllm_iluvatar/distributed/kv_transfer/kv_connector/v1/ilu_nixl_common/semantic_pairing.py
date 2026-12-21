@@ -179,11 +179,7 @@ def _is_extra_spec_layer_name(layer_name: str) -> bool:
 def is_mtp_kv_layer_name(
     layer_name: str, target_total_layers: int | None = None
 ) -> bool:
-    if (
-        "draft_model" in layer_name
-        or ".mtp_block." in layer_name
-        or ".mtp.layers." in layer_name
-    ):
+    if _is_extra_spec_layer_name(layer_name):
         return True
     if target_total_layers is not None:
         try:

@@ -635,3 +635,90 @@ def test_int8_prefill_sfa_h8_matches_dsa_sparse_mla(cuda_device):
         out_ref.float().reshape(-1), out_sfa.float().reshape(-1), dim=0
     ).item()
     assert cos > 0.9995
+
+
+def test_should_use_loop_subring_pipeline_rejects_mtp_decode(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.glm_loop.loop_pipeline import (
+        should_use_loop_subring_pipeline,
+    )
+
+    layout = _glm54_layout()
+    plan_pp2 = build_glm_loop_pp_plan(
+        layout,
+        indexer_types=["full"] * 78,
+        pp_rank=2,
+        pp_size=8,
+        partition_str="12,10,10,8,8,10,10,10",
+    )
+    model = SimpleNamespace(
+        language_model=SimpleNamespace(model=SimpleNamespace(pp_plan=plan_pp2))
+    )
+    cfg_mtp3 = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=8,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=[],
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "1024")
+
+    # Pure MTP=3 decode batch (4 tokens/req <= 1 + 3) must be rejected.
+    sched_mtp_decode = SimpleNamespace(
+        total_num_scheduled_tokens=2048,
+        num_scheduled_tokens={f"r{i}": 4 for i in range(512)},
+    )
+    assert should_use_loop_subring_pipeline(cfg_mtp3, model, sched_mtp_decode) == 0
+
+    # Mixed batch with one MTP=3 decode req must be rejected.
+    sched_mtp_mixed = SimpleNamespace(
+        total_num_scheduled_tokens=4096,
+        num_scheduled_tokens={"r0": 4092, "r1": 4},
+    )
+    assert should_use_loop_subring_pipeline(cfg_mtp3, model, sched_mtp_mixed) == 0
+
+    # Pure prefill batch (> 1 + 3 tokens/req) stays enabled.
+    sched_prefill = SimpleNamespace(
+        total_num_scheduled_tokens=4096,
+        num_scheduled_tokens={"r0": 2048, "r1": 2048},
+    )
+    assert should_use_loop_subring_pipeline(cfg_mtp3, model, sched_prefill) == 4
+
+
+def test_glm_loop_attention_step_invalidates_int8_prefill_caches():
+    from vllm_iluvatar.models.glm_loop.attention import GlmLoopAttentionStep
+
+    step = GlmLoopAttentionStep(rope=None)
+    buf = torch.zeros((4, 8), dtype=torch.int32)
+    other_buf = torch.zeros((4, 8), dtype=torch.int32)
+    buf_id = id(buf)
+    other_id = id(other_buf)
+
+    v0 = step.topk_version(buf)
+    assert v0 == 0
+    step.indices[buf_id] = ("cached_indices",)
+    step.indices[other_id] = ("keep_indices",)
+    step.int8_prefill_indices[(1, buf_id, v0, 0, 4)] = ("stale_single",)
+    step.int8_prefill_indices[(1, other_id, 0, 0, 4)] = ("keep_single",)
+    step.int8_dual_prefill_indices[(1, 2, buf_id, v0, 0, 4, 2, 16)] = ("stale_dual",)
+    step.int8_dual_prefill_indices[(1, 2, other_id, 0, 0, 4, 2, 16)] = ("keep_dual",)
+    step.int8_dual_prefill_indices[("win", 2, 4, 16)] = ("keep_win",)
+
+    step.invalidate_topk_buffer(buf)
+
+    assert step.topk_version(buf) == 1
+    assert buf_id not in step.indices
+    assert other_id in step.indices
+    assert (1, buf_id, v0, 0, 4) not in step.int8_prefill_indices
+    assert (1, other_id, 0, 0, 4) in step.int8_prefill_indices
+    assert (1, 2, buf_id, v0, 0, 4, 2, 16) not in step.int8_dual_prefill_indices
+    assert (1, 2, other_id, 0, 0, 4, 2, 16) in step.int8_dual_prefill_indices
+    assert ("win", 2, 4, 16) in step.int8_dual_prefill_indices

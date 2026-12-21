@@ -893,10 +893,40 @@ def test_loop_comm_skipped_in_dummy_and_idle_scopes(monkeypatch, tiny_pp_runtime
     with (
         torch.no_grad(),
         set_forward_context({"layer2": object()}, cfg_r1),
-        pp_transport_mod.suppress_loop_comm_scope(),
+        m_r1.dummy_run_context(),
     ):
+        assert pp_transport_mod.is_loop_comm_suppressed() is True
         out = m_r1(None, positions, intermediate_tensors=inter)
     assert "hidden_states" in out.tensors
+    assert pp_transport_mod.is_loop_comm_suppressed() is False
+
+    # Exception inside dummy_run_context must restore comm state for subsequent real forward.
+    with pytest.raises(RuntimeError, match="dummy failure"), m_r1.dummy_run_context():
+        assert pp_transport_mod.is_loop_comm_suppressed() is True
+        raise RuntimeError("dummy failure")
+    assert pp_transport_mod.is_loop_comm_suppressed() is False
+    # Next real forward outside dummy_run_context performs send_hop/recv_hop normally.
+    sent_hops: list[int] = []
+    recvd_hops: list[int] = []
+    monkeypatch.setattr(
+        fail_grp,
+        "send_tensor_dict",
+        lambda payload, dst, **kw: sent_hops.append(dst),
+    )
+
+    def _recv_hop_stub(src, **kw):
+        recvd_hops.append(src)
+        return {
+            "hidden_states": torch.zeros((4, 32), dtype=torch.float32),
+            "residual": torch.zeros((4, 32), dtype=torch.float32),
+        }
+
+    monkeypatch.setattr(fail_grp, "recv_tensor_dict", _recv_hop_stub)
+    with torch.no_grad(), set_forward_context({"layer2": object()}, cfg_r1):
+        out_real = m_r1(None, positions, intermediate_tensors=inter)
+    assert "hidden_states" in out_real.tensors
+    assert sent_hops == [2]
+    assert recvd_hops == [2]
 
     # P2-1: loopback fast-path with carries_residual=True and missing residual must fail
     # loudly rather than silently diverging onto a different communicator.
@@ -1066,3 +1096,136 @@ def test_non_mtp_speculative_config_does_not_add_mtp_weight_budget():
         gpu_memory_utilization=0.90,
         emit_diagnostics=False,
     )
+
+
+def test_looped_pp_transport_sibling_group_failure_fails_fast(monkeypatch):
+    """P2: sibling loopback group creation failure must fail fast instead of one-sided fallback."""
+    import torch.distributed as dist
+
+    from vllm_iluvatar.models.glm_loop import pp_transport as pp_transport_mod
+
+    plan = build_glm_loop_pp_plan(
+        _glm54_layout(),
+        _glm54_indexer_types(),
+        pp_rank=4,
+        pp_size=16,
+        partition_str="8,6,6,6,4,4,4,4,4,4,4,5,5,5,5,4",
+        vram_bytes=None,
+        emit_diagnostics=False,
+    )
+    assert plan.has_multi_stage_loop
+
+    def _fail_sibling(group_desc=None):
+        raise RuntimeError("injected nccl group error")
+
+    failing_group = SimpleNamespace(
+        rank=4,
+        rank_in_group=4,
+        world_size=16,
+        make_sibling_device_group=_fail_sibling,
+    )
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(pp_transport_mod, "get_pp_group", lambda: failing_group)
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"glm_loop_back.*PP rank 4/16.*global rank 4.*injected nccl group error",
+    ):
+        pp_transport_mod.LoopedPPTransport(plan)
+
+    # Groups without make_sibling_device_group still cleanly leave _loopback_pg as None.
+    no_sibling_group = SimpleNamespace(rank=4, rank_in_group=4, world_size=16)
+    monkeypatch.setattr(pp_transport_mod, "get_pp_group", lambda: no_sibling_group)
+    transport = pp_transport_mod.LoopedPPTransport(plan)
+    assert transport._loopback_pg is None
+
+
+def test_verify_and_update_config_pins_partition_when_vram_probe_unavailable(
+    monkeypatch,
+):
+    """P2: frontend without GPU VRAM probe and GPU worker must resolve the same PP topology."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pp_topology import (
+        resolve_pp_split,
+    )
+    from vllm_iluvatar.models.glm_loop import pp_plan as pp_plan_mod
+    from vllm_iluvatar.models.glm_loop.config import (
+        GlmLoopConfig,
+        GlmLoopModelConfig,
+        register_configs,
+    )
+
+    register_configs()
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    layout = _glm54_layout()
+    idx_types = _glm54_indexer_types()
+    text_cfg = GlmLoopTextConfig(
+        num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_coda_layers=24,
+        loop_cycles=2,
+        indexer_types=idx_types,
+    )
+    hf_cfg = GlmLoopConfig(
+        text_config=text_cfg,
+        quantization_config={"quant_method": "fp8"},
+    )
+
+    for initial_additional_config in (None, {}):
+        # Step 1: Frontend / Scheduler runs verify_and_update_config without GPU visibility.
+        monkeypatch.setattr(
+            pp_plan_mod, "_query_device_total_memory_no_ctx", lambda: None
+        )
+        cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=hf_cfg,
+                hf_text_config=text_cfg,
+                quantization="fp8",
+                enforce_eager=True,
+                multimodal_config=None,
+            ),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=16,
+                tensor_parallel_size=1,
+                data_parallel_size=1,
+                enable_expert_parallel=False,
+            ),
+            cache_config=SimpleNamespace(gpu_memory_utilization=0.90),
+            additional_config=initial_additional_config,
+            speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=5),
+            quant_config=None,
+        )
+        GlmLoopModelConfig.verify_and_update_config(cfg)
+        assert isinstance(cfg.additional_config, dict)
+        pinned = cfg.additional_config.get("glm_loop_pp_partition")
+        assert isinstance(pinned, str) and len(pinned.split(",")) == 16
+
+        scheduler_wire = resolve_pp_split(cfg)
+        scheduler_plan = build_glm_loop_pp_plan(
+            layout,
+            idx_types,
+            pp_rank=4,
+            pp_size=16,
+            vllm_config=cfg,
+            num_mtp_layers=5,
+            emit_diagnostics=False,
+        )
+
+        # Step 2: Worker runs with 72 GiB GPU visibility and must keep identical topology.
+        monkeypatch.setattr(
+            pp_plan_mod, "_query_device_total_memory_no_ctx", lambda: 72 * _GIB
+        )
+        worker_wire = resolve_pp_split(cfg)
+        worker_plan = build_glm_loop_pp_plan(
+            layout,
+            idx_types,
+            pp_rank=4,
+            pp_size=16,
+            vllm_config=cfg,
+            num_mtp_layers=5,
+            emit_diagnostics=False,
+        )
+        assert worker_wire == scheduler_wire
+        assert worker_plan.stage_ranges == scheduler_plan.stage_ranges
+        assert worker_plan.first_loop_rank == scheduler_plan.first_loop_rank
+        assert worker_plan.owned_slots == scheduler_plan.owned_slots

@@ -338,6 +338,9 @@ class GlmLoopForConditionalGeneration(Glm4vForConditionalGeneration, GlmLoopMoEM
             batch_size, dtype, device
         )
 
+    def dummy_run_context(self):
+        return self.language_model.dummy_run_context()
+
     def update_physical_experts_metadata(
         self, num_physical_experts, num_local_physical_experts
     ):

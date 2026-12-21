@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
 
@@ -27,16 +28,59 @@ from .semantic_pairing import cache_kind_from_layer_name, transfer_identity
 from .types import SemanticTransferRegion
 
 
-def _is_mtp_layer_in_groups(
+def _group_is_pure_draft(
+    group: Any,
+    layer_specs: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True iff every layer in an eagle-annotated group is a draft/MTP layer.
+
+    Upstream ``_annotate_eagle_groups()`` marks the entire group holding the
+    trailing MTP layer with ``is_eagle_group=True``; in HMA that group can mix
+    target and MTP layers (and after PP projection a rank's slice can contain
+    only target layers while still carrying ``is_eagle_group=True``).
+    """
+    if not getattr(group, "is_eagle_group", False):
+        return False
+    group_spec = getattr(group, "kv_cache_spec", None)
+    if getattr(group_spec, "non_causal_multi_token_decode", False):
+        return True
+    layer_names = getattr(group, "layer_names", ()) or ()
+    if not layer_names:
+        return False
+    spec_map = (
+        group_spec.kv_cache_specs
+        if isinstance(group_spec, UniformTypeKVCacheSpecs)
+        else (layer_specs or {})
+    )
+    return all(
+        is_mtp_layer_name(name)
+        or getattr(
+            spec_map.get(name, group_spec), "non_causal_multi_token_decode", False
+        )
+        for name in layer_names
+    )
+
+
+def is_mtp_layer_in_groups(
     layer_name: str,
     layer_groups: dict[str, list[int]],
     t_groups: Any,
+    layer_specs: Mapping[str, Any] | None = None,
 ) -> bool:
-    return is_mtp_layer_name(layer_name) or any(
-        getattr(t_groups[gid], "is_eagle_group", False)
+    if is_mtp_layer_name(layer_name):
+        return True
+    if layer_specs is not None and getattr(
+        layer_specs.get(layer_name), "non_causal_multi_token_decode", False
+    ):
+        return True
+    return any(
+        _group_is_pure_draft(t_groups[gid], layer_specs)
         for gid in layer_groups.get(layer_name, [])
         if gid < len(t_groups)
     )
+
+
+_is_mtp_layer_in_groups = is_mtp_layer_in_groups
 
 
 def exclusive_cumsum(counts: list[int]) -> np.ndarray:
@@ -366,7 +410,9 @@ def build_packed_virtual_layout(
             for layer_name in region_layers:
                 ident = transfer_identity(
                     layer_name,
-                    is_mtp=_is_mtp_layer_in_groups(layer_name, layer_groups, t_groups),
+                    is_mtp=is_mtp_layer_in_groups(
+                        layer_name, layer_groups, t_groups, specs
+                    ),
                 )
                 identities.add(ident)
                 for group_idx in layer_groups.get(layer_name, []):
@@ -562,7 +608,9 @@ def append_paired_scale_regions(
             scale_shared_by.append(scale_name)
             ident = transfer_identity(
                 scale_name,
-                is_mtp=_is_mtp_layer_in_groups(layer_name, layer_groups, t_groups),
+                is_mtp=is_mtp_layer_in_groups(
+                    layer_name, layer_groups, t_groups, specs
+                ),
             )
             identities.add(ident)
             for group_idx in layer_groups.get(layer_name, []):

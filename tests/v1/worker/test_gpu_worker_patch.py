@@ -731,3 +731,97 @@ def test_shutdown_stops_ecc_threads(monkeypatch):
         assert worker.base_calls == ["backend shutdown", "shutdown"]
     finally:
         monitor.free()
+
+
+def test_load_model_wraps_dummy_run_with_model_context(monkeypatch):
+    """Model-provided dummy_run_context wraps _dummy_run idempotently and restores on error."""
+    gpu_worker_mod = sys.modules["vllm.v1.worker.gpu_worker"]
+    monkeypatch.setattr(
+        gpu_worker_mod.Worker,
+        "load_model",
+        lambda self, *a, **kw: self.base_calls.append("load"),
+        raising=False,
+    )
+    envs = ModuleType("vllm.envs")
+    envs.VLLM_ILU_DSV41_PERF = False
+    envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE = 0
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_loop")),
+        use_v2_model_runner=True,
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=False, data_parallel_size=1
+        ),
+    )
+
+    # 1. Model with dummy_run_context: idempotent wrap, exception recovery,
+    #    and next real forward observes unsuppressed state.
+    state = {"suppressed": False, "enters": 0}
+    observed_in_dummy: list[bool] = []
+
+    @contextmanager
+    def _suppress_scope():
+        prev = state["suppressed"]
+        state["enters"] += 1
+        state["suppressed"] = True
+        try:
+            yield
+        finally:
+            state["suppressed"] = prev
+
+    class LoopModel:
+        def dummy_run_context(self):
+            return _suppress_scope()
+
+    class RunnerWithCtx:
+        model = LoopModel()
+        model_state = SimpleNamespace()
+
+        def _dummy_run(self, *, fail: bool = False):
+            observed_in_dummy.append(state["suppressed"])
+            if fail:
+                raise RuntimeError("dummy run boom")
+            return "ok"
+
+    runner = RunnerWithCtx()
+    worker = _make_worker(runner)
+    worker.vllm_config = vllm_cfg
+    worker._projection_backend_scope = object()
+
+    worker.load_model()
+    wrapped_once = runner._dummy_run
+    # Repeated initialization must not double-wrap _dummy_run.
+    worker.load_model()
+    assert runner._dummy_run is wrapped_once
+
+    assert state["suppressed"] is False
+    assert runner._dummy_run() == "ok"
+    assert observed_in_dummy == [True]
+    assert state["enters"] == 1
+    assert state["suppressed"] is False
+
+    # Exception inside _dummy_run must still unwind and restore state.
+    with pytest.raises(RuntimeError, match="dummy run boom"):
+        runner._dummy_run(fail=True)
+    assert observed_in_dummy == [True, True]
+    assert state["enters"] == 2
+    assert state["suppressed"] is False
+
+    # 2. Model without dummy_run_context keeps _dummy_run untouched.
+    class PlainRunner:
+        model = SimpleNamespace()
+        model_state = SimpleNamespace()
+
+        def _dummy_run(self):
+            return "plain"
+
+    plain_runner = PlainRunner()
+    orig_bound = plain_runner._dummy_run
+    plain_worker = _make_worker(plain_runner)
+    plain_worker.vllm_config = vllm_cfg
+    plain_worker._projection_backend_scope = object()
+    plain_worker.load_model()
+    assert "_dummy_run" not in vars(plain_runner)
+    assert plain_runner._dummy_run() == orig_bound()

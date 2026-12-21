@@ -57,6 +57,7 @@ from ..ilu_nixl_common.semantic_pairing import (
 from ..ilu_nixl_common.virtual_packed_reg import (
     build_region_ids_by_group,
     exclusive_cumsum,
+    is_mtp_layer_in_groups,
     layer_specs_for_config,
     layer_to_groups,
     metadata_uses_virtual_packed_regions,
@@ -258,13 +259,8 @@ class IluNixlPushWorkerMixin:
                 cache_kinds.add(cache_kind_from_layer_name(layer_name))
                 ident = transfer_identity(
                     layer_name,
-                    is_mtp=(
-                        is_mtp_layer_name(layer_name)
-                        or any(
-                            getattr(t_groups[gid], "is_eagle_group", False)
-                            for gid in layer_groups.get(layer_name, [])
-                            if gid < len(t_groups)
-                        )
+                    is_mtp=is_mtp_layer_in_groups(
+                        layer_name, layer_groups, t_groups, layer_specs
                     ),
                 )
                 identities.add(ident)

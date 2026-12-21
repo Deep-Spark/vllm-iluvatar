@@ -6,12 +6,15 @@
 
 from huggingface_hub.dataclasses import strict
 from transformers import AutoConfig, PreTrainedConfig
+from vllm.logger import init_logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 
 from .layout import GlmLoopLayout, expand_glm_loop_config
+
+logger = init_logger(__name__)
 
 
 @strict
@@ -366,16 +369,26 @@ class GlmLoopModelConfig(VerifyAndUpdateConfig):
                 loop_kv_cache_swa=bool(getattr(text, "loop_kv_cache_swa", False)),
                 emit_diagnostics=False,
             )
-            if (
-                not vllm_envs.VLLM_PP_LAYER_PARTITION
-                and isinstance(vllm_config.additional_config, dict)
-                and "glm_loop_pp_partition" not in vllm_config.additional_config
-            ):
-                total_vram, _ = resolve_device_vram_budget(vllm_config)
-                if total_vram is not None:
-                    vllm_config.additional_config["glm_loop_pp_partition"] = ",".join(
-                        str(e - s) for s, e in plan.stage_ranges
-                    )
+            if not vllm_envs.VLLM_PP_LAYER_PARTITION:
+                if vllm_config.additional_config is None:
+                    vllm_config.additional_config = {}
+                if (
+                    isinstance(vllm_config.additional_config, dict)
+                    and "glm_loop_pp_partition" not in vllm_config.additional_config
+                ):
+                    pinned = ",".join(str(e - s) for s, e in plan.stage_ranges)
+                    total_vram, _ = resolve_device_vram_budget(vllm_config)
+                    if total_vram is None:
+                        logger.warning(
+                            "GPU VRAM detection unavailable during GlmLoop PP "
+                            "auto-partitioning; pinning fallback partition %r in "
+                            "additional_config['glm_loop_pp_partition'] so "
+                            "Scheduler and Workers share the same topology. "
+                            "Set VLLM_PP_LAYER_PARTITION explicitly if worker "
+                            "GPUs have tighter VRAM budgets.",
+                            pinned,
+                        )
+                    vllm_config.additional_config["glm_loop_pp_partition"] = pinned
             if plan.has_multi_stage_loop and not getattr(
                 vllm_config.model_config, "enforce_eager", False
             ):

@@ -2,6 +2,7 @@
 """GLM-5.4 loop execution and physical checkpoint loading."""
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -1005,6 +1006,13 @@ class GlmLoopForCausalLM(nn.Module, GlmLoopTextMRoPE, GlmLoopMoEModel, SupportsP
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors:
         return self.model.make_empty_intermediate_tensors(batch_size, dtype, device)
+
+    def dummy_run_context(self):
+        if self.is_looped_pp:
+            from .pp_transport import suppress_loop_comm_scope
+
+            return suppress_loop_comm_scope()
+        return nullcontext()
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)

@@ -109,24 +109,22 @@ class LoopedPPTransport:
         # ``make_sibling_device_group`` calls ``dist.new_group`` (a world-wide
         # collective), so every PP rank must participate whenever a multi-stage
         # loop exists — not just the ranks inside the loop.
-        if plan.has_multi_stage_loop:
-            try:
-                pp_group = get_pp_group()
-                if (
-                    pp_group.world_size > 1
-                    and dist.is_initialized()
-                    and hasattr(pp_group, "make_sibling_device_group")
-                ):
+        if plan.has_multi_stage_loop and dist.is_initialized():
+            pp_group = get_pp_group()
+            if pp_group.world_size > 1 and hasattr(
+                pp_group, "make_sibling_device_group"
+            ):
+                try:
                     self._loopback_pg = pp_group.make_sibling_device_group(
                         group_desc="glm_loop_back"
                     )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to create sibling loopback ProcessGroup 'glm_loop_back' "
-                    "(%s); falling back to pp_group tensor_dict relay.",
-                    exc,
-                )
-                self._loopback_pg = None
+                except Exception as exc:
+                    global_rank = getattr(pp_group, "rank", "unknown")
+                    raise RuntimeError(
+                        "Failed to create sibling loopback ProcessGroup "
+                        f"'glm_loop_back' on PP rank {plan.pp_rank}/{plan.pp_size} "
+                        f"(global rank {global_rank}): {exc}"
+                    ) from exc
 
     def make_empty_intermediate_tensors(
         self,

@@ -15,7 +15,7 @@ IluWorker — subclass of the community Worker with following overrides:
 from __future__ import annotations
 
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial, wraps
 
 import torch
@@ -341,22 +341,22 @@ class IluWorker(Worker):
 
             self._cq_worker_state = CQWorkerState(self.vllm_config)
         result = super().load_model(*args, **kwargs)
-        if getattr(getattr(self.model_runner, "model", None), "is_looped_pp", False):
+        model = getattr(self.model_runner, "model", None)
+        if callable(getattr(model, "dummy_run_context", None)):
             orig_dummy_run = getattr(self.model_runner, "_dummy_run", None)
             if callable(orig_dummy_run) and not getattr(
-                orig_dummy_run, "_ilu_looped_pp_wrapped", False
+                orig_dummy_run, "_ilu_model_dummy_ctx_wrapped", False
             ):
-                from vllm_iluvatar.models.glm_loop.pp_transport import (
-                    suppress_loop_comm_scope,
-                )
 
                 @wraps(orig_dummy_run)
-                def _looped_pp_dummy_run(*d_args, **d_kwargs):
-                    with suppress_loop_comm_scope():
+                def _model_ctx_dummy_run(*d_args, **d_kwargs):
+                    cur_model = getattr(self.model_runner, "model", None)
+                    ctx_fn = getattr(cur_model, "dummy_run_context", None)
+                    with ctx_fn() if callable(ctx_fn) else nullcontext():
                         return orig_dummy_run(*d_args, **d_kwargs)
 
-                _looped_pp_dummy_run._ilu_looped_pp_wrapped = True
-                self.model_runner._dummy_run = _looped_pp_dummy_run
+                _model_ctx_dummy_run._ilu_model_dummy_ctx_wrapped = True
+                self.model_runner._dummy_run = _model_ctx_dummy_run
         if not self.vllm_config.use_v2_model_runner:
             from vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache import uses_glm_mtp
 
@@ -939,8 +939,15 @@ class IluWorker(Worker):
         return monitor
 
     def compile_or_warm_up_model(self):
-        from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
         from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
+
+        glm_attn_types: tuple[type, ...] = (IluGlmMoeDsaSparseMLA,)
+        try:
+            from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
+        except ImportError:
+            pass
+        else:
+            glm_attn_types = (IluGlmMoeDsaSparseMLA, GlmLoopSparseMLA)
 
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
         # Only real requests may freeze the online scale; restore on failure too.
@@ -951,7 +958,7 @@ class IluWorker(Worker):
             for model in (self.model_runner.model, draft_model)
             if model is not None
             for layer in model.modules()
-            if isinstance(layer, (IluGlmMoeDsaSparseMLA, GlmLoopSparseMLA))
+            if isinstance(layer, glm_attn_types)
         }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)

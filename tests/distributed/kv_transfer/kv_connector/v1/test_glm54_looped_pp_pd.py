@@ -932,3 +932,244 @@ def test_mtp_target_pp_ranks_no_spurious_loop_pairing_and_legacy_mtp_regression(
     assert legacy_pairings is not None
     assert "61:main_mla" in {p.identity for p in legacy_pairings}
     assert len(legacy_pairings) == 32
+
+
+def test_mixed_eagle_group_after_pp_projection_preserves_target_layers(monkeypatch):
+    """P1 regression: mixed eagle-annotated HMA group must not tag target layers as MTP."""
+    import torch
+    from vllm.v1.core.kv_cache_utils import (
+        _annotate_eagle_groups,
+        _project_kv_cache_groups_to_worker,
+    )
+    from vllm.v1.kv_cache_interface import (
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+        UniformTypeKVCacheSpecs,
+    )
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.virtual_packed_reg import (
+        build_region_ids_by_group,
+        is_mtp_layer_in_groups,
+        layer_specs_for_config,
+        layer_to_groups,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_worker import (
+        IluNixlPushWorkerMixin,
+    )
+
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "8,6,6,6,4,4,4,4,4,4,4,5,5,5,5,4")
+    p_cfg = _glm54_mock_vllm_config(pp_size=16, num_spec_tokens=5)
+    d_cfg = _glm54_mock_vllm_config(pp_size=1, num_spec_tokens=5)
+    p_cfg.model_config.hf_text_config.loop_kv_cache_swa = True
+    d_cfg.model_config.hf_text_config.loop_kv_cache_swa = True
+
+    p_wire = resolve_pp_split(p_cfg)
+    d_wire = resolve_pp_split(d_cfg)
+    p_sets = parse_pp_stage_layer_sets(p_wire)
+    idx_types = _glm54_indexer_types()
+
+    full_mla_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8",
+    )
+    swa_mla_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.uint8,
+        sliding_window=4096,
+        cache_dtype_str="fp8",
+    )
+    indexer_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8",
+    )
+
+    # Global GLM-5.4 (loop_kv_cache_swa=True) specs:
+    # - Prelude [0..25], Loop cycle-0 [26..53], Coda [82..105] full MLA + full indexers
+    # - Loop cycle-1 [54..81] SWA MLA (separate group)
+    # - 5 MTP layers [78..82] (.mtp_block.) sharing full MLA spec in group 0
+    global_specs: dict[str, object] = {}
+    full_group_layers: list[str] = []
+    swa_group_layers: list[str] = []
+    for v_idx in range(106):
+        mla_name = f"model.layers.{v_idx}.self_attn.attn"
+        if 54 <= v_idx < 82:
+            global_specs[mla_name] = swa_mla_spec
+            swa_group_layers.append(mla_name)
+        else:
+            global_specs[mla_name] = full_mla_spec
+            full_group_layers.append(mla_name)
+            p_idx = v_idx if v_idx < 54 else v_idx - 28
+            if idx_types[p_idx] == "full":
+                idx_name = f"model.layers.{v_idx}.self_attn.indexer.k_cache"
+                global_specs[idx_name] = indexer_spec
+                full_group_layers.append(idx_name)
+    for m in range(5):
+        mtp_name = f"model.layers.{78 + m}.mtp_block.self_attn.attn"
+        global_specs[mtp_name] = full_mla_spec
+        full_group_layers.append(mtp_name)
+
+    global_groups = [
+        KVCacheGroupSpec(
+            full_group_layers,
+            UniformTypeKVCacheSpecs(
+                block_size=64,
+                kv_cache_specs={n: global_specs[n] for n in full_group_layers},
+            ),
+        ),
+        KVCacheGroupSpec(swa_group_layers, swa_mla_spec),
+    ]
+    eagle_annot_cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            use_eagle_block_drop=lambda: True,
+        )
+    )
+    _annotate_eagle_groups(
+        eagle_annot_cfg,
+        global_specs,
+        global_groups,
+        use_trailing_layer_fallback=True,
+    )
+    # Upstream annotates the entire mixed full-attention group as is_eagle_group=True.
+    assert global_groups[0].is_eagle_group is True
+    assert global_groups[1].is_eagle_group is False
+
+    def _build_worker_layout(worker_layer_names: list[str]):
+        worker_spec = {n: global_specs[n] for n in worker_layer_names}
+        projected = _project_kv_cache_groups_to_worker(global_groups, worker_spec)
+        kv_cfg = SimpleNamespace(kv_cache_groups=projected)
+        lrid = {name: [rid] for rid, name in enumerate(worker_layer_names)}
+        r_by_g = build_region_ids_by_group(kv_cfg, lrid, len(worker_layer_names))
+        worker_stub = SimpleNamespace(
+            kv_cache_config=kv_cfg,
+            num_blocks=64,
+            region_num_blocks=[64] * len(worker_layer_names),
+            block_size=64,
+            block_len_per_layer=[4096] * len(worker_layer_names),
+            device_kv_caches={},
+            vllm_config=None,
+            world_size=1,
+            _conv_decomp=None,
+            _logical_num_blocks=64,
+            _physical_blocks_per_logical_kv_block=1,
+            _region_page_ratios=(),
+            transfer_topo=None,
+            _has_mamba=False,
+            _is_region_replicated=lambda _rid: True,
+        )
+        regs = IluNixlPushWorkerMixin._build_hma_transfer_regions(
+            worker_stub, lrid, r_by_g
+        )
+        return projected, lrid, r_by_g, regs
+
+    d_projected, d_lrid, d_gids, d_regs = _build_worker_layout(list(global_specs))
+    assert d_projected[0].is_eagle_group is True
+
+    # P Rank 0 (layers 0..7: 8 MLA + 4 full indexers = 12 regions, zero MTP layers)
+    # retains is_eagle_group=True after PP projection, yet must pair all 12/12 regions.
+    p0_names = [
+        n
+        for n in global_specs
+        if ".mtp_block." not in n and int(n.split(".")[2]) in p_sets[0]
+    ]
+    p0_proj, p0_lrid, p0_gids, p0_regs = _build_worker_layout(p0_names)
+    assert p0_proj[0].is_eagle_group is True
+    assert all(
+        not ident.split(":", 1)[1].startswith("mtp_")
+        for reg in p0_regs
+        for ident in reg.identities
+    )
+    _, _, _, _, p0_pairings, p0_empty = select_pp_regions_and_pairings(
+        local_pp_split=p_wire,
+        local_pp_rank=0,
+        local_layer_region_ids=p0_lrid,
+        local_region_ids_by_group=p0_gids,
+        remote_pp_split=d_wire,
+        remote_pp_rank=0,
+        remote_layer_region_ids=d_lrid,
+        remote_region_ids_by_group=d_gids,
+        is_hma_required=True,
+        local_transfer_regions=p0_regs,
+        remote_transfer_regions=d_regs,
+        include_final_stage_extra_layers=True,
+    )
+    assert not p0_empty
+    assert len(p0_pairings) == len(p0_names) == 12
+
+    # P Rank 4 (virtual layers 26..29 in mixed eagle group + 54..57 in SWA group,
+    # plus layer 26 full indexer = 9 regions) must pair all 9/9 regions.
+    p4_names = [
+        n
+        for n in global_specs
+        if ".mtp_block." not in n and int(n.split(".")[2]) in p_sets[4]
+    ]
+    p4_proj, p4_lrid, p4_gids, p4_regs = _build_worker_layout(p4_names)
+    assert p4_proj[0].is_eagle_group is True
+    _, _, _, _, p4_pairings, p4_empty = select_pp_regions_and_pairings(
+        local_pp_split=p_wire,
+        local_pp_rank=4,
+        local_layer_region_ids=p4_lrid,
+        local_region_ids_by_group=p4_gids,
+        remote_pp_split=d_wire,
+        remote_pp_rank=0,
+        remote_layer_region_ids=d_lrid,
+        remote_region_ids_by_group=d_gids,
+        is_hma_required=True,
+        local_transfer_regions=p4_regs,
+        remote_transfer_regions=d_regs,
+        include_final_stage_extra_layers=True,
+    )
+    assert not p4_empty
+    assert len(p4_pairings) == len(p4_names) == 9
+    p4_idents = {p.identity for p in p4_pairings}
+    assert {"26:main_mla", "26:indexer_k_cache", "54:main_mla"} <= p4_idents
+
+    # P Rank 15 (Coda layers 102..105 + 1 full indexer + 5 MTP layers) pairs both Coda and MTP.
+    p15_names = [
+        n
+        for n in global_specs
+        if ".mtp_block." in n or int(n.split(".")[2]) in p_sets[15]
+    ]
+    _, p15_lrid, p15_gids, p15_regs = _build_worker_layout(p15_names)
+    _, _, _, _, p15_pairings, p15_empty = select_pp_regions_and_pairings(
+        local_pp_split=p_wire,
+        local_pp_rank=15,
+        local_layer_region_ids=p15_lrid,
+        local_region_ids_by_group=p15_gids,
+        remote_pp_split=d_wire,
+        remote_pp_rank=0,
+        remote_layer_region_ids=d_lrid,
+        remote_region_ids_by_group=d_gids,
+        is_hma_required=True,
+        local_transfer_regions=p15_regs,
+        remote_transfer_regions=d_regs,
+        include_final_stage_extra_layers=True,
+    )
+    assert not p15_empty
+    assert len(p15_pairings) == len(p15_names)
+    p15_idents = {p.identity for p in p15_pairings}
+    assert "102:main_mla" in p15_idents
+    assert "78:mtp_main_mla" in p15_idents
+
+    # Pure draft group (non_causal_multi_token_decode=True) still classifies as MTP/draft.
+    dspark_spec = SimpleNamespace(non_causal_multi_token_decode=True)
+    pure_group = KVCacheGroupSpec(
+        ["model.layers.61.self_attn.attn"],
+        dspark_spec,
+        is_eagle_group=True,
+    )
+    pure_cfg = SimpleNamespace(kv_cache_groups=[pure_group])
+    assert is_mtp_layer_in_groups(
+        "model.layers.61.self_attn.attn",
+        layer_to_groups(pure_cfg),
+        [pure_group],
+        layer_specs_for_config(pure_cfg),
+    )

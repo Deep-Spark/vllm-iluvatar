@@ -32,40 +32,82 @@ class DirectWobPost:
         iv11 = load_ivcore11_kernels(strict=True)
         self._iv11 = iv11
         self._tp_group = tp_group
-        self.rank = dist.get_rank(tp_group)
-        if dist.get_world_size(tp_group) != 2:
+        cpu_group = getattr(tp_group, "cpu_group", tp_group)
+        self._cpu_group = cpu_group
+        self.rank = (
+            int(tp_group.rank_in_group)
+            if hasattr(tp_group, "rank_in_group")
+            else dist.get_rank(cpu_group)
+        )
+        world_size = (
+            int(tp_group.world_size)
+            if hasattr(tp_group, "world_size")
+            else dist.get_world_size(cpu_group)
+        )
+        if world_size != 2:
             raise RuntimeError("DirectWobPost requires TP=2")
         self.dev_idx = int(torch.cuda.current_device())
         device = torch.device("cuda", self.dev_idx)
 
-        self.local_ptr, self.output_addr, handle = iv11.ep_comm.direct_wob_alloc(
-            self.dev_idx
-        )
+        self.local_ptr: int = 0
+        self.output_addr: int = 0
         self.peer_ptr: int = 0
         self._closed = False
+
+        # Stage 1: Locally allocate IPC arena and exchange (ok, handle) across
+        # both TP ranks over the CPU group before either rank opens peer handles.
+        alloc_err: str | None = None
+        local_handle: bytes = b""
         try:
-            handles: list[bytes] = [b""] * 2
-            dist.all_gather_object(handles, bytes(handle.tolist()), group=tp_group)
+            self.local_ptr, self.output_addr, handle = iv11.ep_comm.direct_wob_alloc(
+                self.dev_idx
+            )
+            local_handle = bytes(handle.tolist())
+        except Exception as exc:
+            alloc_err = str(exc)
+
+        alloc_results: list[Any] = [None, None]
+        dist.all_gather_object(
+            alloc_results, (alloc_err is None, local_handle), group=cpu_group
+        )
+        if not all(r[0] for r in alloc_results):
+            self.close()
+            raise RuntimeError(
+                "DirectWobPost allocation failed across TP group: "
+                f"{alloc_err or 'peer rank failed'}"
+            )
+
+        # Stage 2: Open peer handle, reset local state, build arena view, and
+        # negotiate completion across both TP ranks before any barrier.
+        open_err: str | None = None
+        try:
             peer_bytes = torch.tensor(
-                list(handles[1 - self.rank]), dtype=torch.uint8, device="cpu"
+                list(alloc_results[1 - self.rank][1]), dtype=torch.uint8, device="cpu"
             )
             self.peer_ptr = iv11.ep_comm.direct_wob_open_peer(peer_bytes, self.dev_idx)
             iv11.ep_comm.direct_wob_reset(self.local_ptr, 0, self.dev_idx)
             torch.cuda.synchronize(device)
-            dist.barrier(group=tp_group)
-        except Exception:
-            self.close()
-            raise
+            self._backing = _ByteView(self.output_addr, 12 * 5120 * 2)
+            self.arena = (
+                torch.as_tensor(self._backing, device=device)
+                .view(torch.bfloat16)
+                .view(12, 5120)
+            )
+            if self.arena.data_ptr() != self.output_addr:
+                raise RuntimeError("DirectWobPost arena pointer mismatch")
+        except Exception as exc:
+            open_err = str(exc)
 
-        self._backing = _ByteView(self.output_addr, 12 * 5120 * 2)
-        self.arena = (
-            torch.as_tensor(self._backing, device=device)
-            .view(torch.bfloat16)
-            .view(12, 5120)
-        )
-        if self.arena.data_ptr() != self.output_addr:
+        open_results: list[Any] = [None, None]
+        dist.all_gather_object(open_results, open_err is None, group=cpu_group)
+        if not all(open_results):
             self.close()
-            raise RuntimeError("DirectWobPost arena pointer mismatch")
+            raise RuntimeError(
+                "DirectWobPost peer open/reset failed across TP group: "
+                f"{open_err or 'peer rank failed'}"
+            )
+
+        dist.barrier(group=cpu_group)
         self.enabled_layer: int | None = None
         self.pending_layer: int | None = None
 
@@ -245,15 +287,19 @@ class MhcCollapseBoundary:
         pre_mix_in.record_stream(side)
         if isinstance(sqrsum, torch.Tensor):
             sqrsum.record_stream(side)
-        done_event: torch.cuda.Event | None = None
         try:
             with torch.cuda.stream(side):
                 values = project_fn()
-        finally:
+        except Exception:
             done_event = side.record_event()
-            self._done = done_event
-            self._parent = parent
-            self._side = side
+            parent.wait_event(done_event)
+            self._done = self._parent = self._side = None
+            raise
+
+        done_event = side.record_event()
+        self._done = done_event
+        self._parent = parent
+        self._side = side
 
         for val in (values[0], values[1], values[3]):
             if isinstance(val, torch.Tensor):

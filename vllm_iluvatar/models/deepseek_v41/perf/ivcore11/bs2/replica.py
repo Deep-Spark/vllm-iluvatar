@@ -310,8 +310,12 @@ class ReplicaArena:
         hidden: int,
         intermediate: int,
         limit: float,
-        warmup_w2: torch.Tensor,
-        warmup_w2_scale: torch.Tensor,
+        warmup_w2: torch.Tensor | None = None,
+        warmup_w2_scale: torch.Tensor | None = None,
+        warmup_w2_shape: tuple[int, ...] | None = None,
+        warmup_w2_dtype: torch.dtype | None = None,
+        warmup_w2_scale_shape: tuple[int, ...] | None = None,
+        warmup_w2_scale_dtype: torch.dtype | None = None,
         view: Any = _ByteView,
     ) -> None:
         from ixmm import comm
@@ -348,45 +352,109 @@ class ReplicaArena:
         self.cw: torch.Tensor | None = None
         self.mail: torch.Tensor | None = None
 
-        def new(shape, dtype):
-            return torch.zeros(shape, dtype=dtype, device=device)
-
         rows = 28 * 16 * 6
         ds = int(
             dispatch.dispatch_low_latency_v2_workspace_size(6, self.hidden, 16, 28, 6)
         )
         cs = int(comb_size(rows, self.hidden, 6, 6))
         size = ds + cs + 6 * 4096
+
+        # Phase 0: Allocate ALL local scratch and warmup tensors BEFORE any
+        # barrier or shmem_alloc, and confirm success across the entire EP group.
+        local_err: str | None = None
+        w2_buf = warmup_w2
+        w2_scale_buf = warmup_w2_scale
+        empty_ids: torch.Tensor | None = None
+        empty_gates: torch.Tensor | None = None
+        try:
+
+            def new(shape, dtype):
+                return torch.zeros(shape, dtype=dtype, device=device)
+
+            self.epoch = new((1,), torch.int32)
+            self.err = new((1,), torch.int32)
+            self.ids = new((6, 6), torch.int32)
+            self.padded_routes = new((12, 6), torch.int32)
+            self.scale = new((6,), torch.float32)
+            self.raw = new((rows, self.hidden), torch.int8)
+            self.ss = new((rows,), torch.float32)
+            self.nat = new((28, 3), torch.int32)
+            self.nat[:, 2] = torch.arange(28, device=device, dtype=torch.int32)
+            self.hot = self.nat.clone()
+            self.route = new((rows,), torch.int32)
+            self.h = new((rows, 2 * self.intermediate), torch.bfloat16)
+            self.act = new((rows, self.intermediate), torch.int8)
+            self.sa = new((rows,), torch.float32)
+            self.count = new((28,), torch.int32)
+            self.out = new((6, self.hidden), torch.bfloat16)
+            empty_ids = torch.full((6, 6), -1, dtype=torch.int32, device=device)
+            empty_gates = torch.zeros((6, 6), dtype=torch.float32, device=device)
+            if w2_buf is None:
+                if warmup_w2_shape is None or warmup_w2_dtype is None:
+                    raise ValueError("warmup_w2 or warmup_w2_shape/dtype is required")
+                w2_buf = torch.zeros(
+                    warmup_w2_shape, device=device, dtype=warmup_w2_dtype
+                )
+            if w2_scale_buf is None:
+                if warmup_w2_scale_shape is None or warmup_w2_scale_dtype is None:
+                    raise ValueError(
+                        "warmup_w2_scale or warmup_w2_scale_shape/dtype is required"
+                    )
+                w2_scale_buf = torch.ones(
+                    warmup_w2_scale_shape, device=device, dtype=warmup_w2_scale_dtype
+                )
+        except Exception as exc:
+            local_err = str(exc)
+
+        local_votes: list[Any] = [None] * int(group.world_size)
+        dist.all_gather_object(local_votes, local_err is None, group=self.control)
+        if not all(local_votes):
+            self._closed = True
+            raise RuntimeError(
+                "ReplicaArena local workspace allocation failed: "
+                f"{local_err or 'remote rank failed'}"
+            )
+
+        # Phase 1: Collective symmetric heap allocation + alignment consensus.
         torch.cuda.synchronize(device)
         dist.barrier(group=self.control)
-        addr = int(comm.shmem_alloc(size))
-        self.addr = addr
+        alloc_err: str | None = None
+        try:
+            self.addr = int(comm.shmem_alloc(size))
+        except Exception as exc:
+            self.addr = 0
+            alloc_err = str(exc)
         off = (-self.addr) % 4096 if self.addr else -1
         alloc_votes: list[Any] = [None] * int(group.world_size)
-        dist.all_gather_object(alloc_votes, (self.addr != 0, off), group=self.control)
+        dist.all_gather_object(
+            alloc_votes, (alloc_err is None and self.addr != 0, off), group=self.control
+        )
         if not all(v[0] for v in alloc_votes) or any(
             v[1] != alloc_votes[0][1] for v in alloc_votes
         ):
-            # Collectively release symmetric heap on all ranks that allocated.
+            # Collectively release symmetric heap only if every rank allocated.
             self.close(collective=all(v[0] for v in alloc_votes))
             raise RuntimeError(
-                f"ReplicaArena symmetric shmem_alloc({size}) failed or misaligned across EP ranks"
+                f"ReplicaArena symmetric shmem_alloc({size}) failed or misaligned "
+                f"across EP ranks: {alloc_err or 'remote rank failed'}"
             )
 
-        self.base = torch.as_tensor(view(self.addr, size), device=device)
-        co = off + (ds + 4095) // 4096 * 4096
-        wo = co + (cs + 4095) // 4096 * 4096
-        self.dw = self.base[off : off + ds].view(torch.int8)
-        self.cw = self.base[co : co + cs].view(torch.int8)
-        self.mail = self.base[wo : wo + 8192].view(torch.int32)
-        self.mail.zero_()
-
-        pointers: list[int] = []
+        # Phase 2: Build symmetric views, resolve all 16 NVSHMEM peer pointers,
+        # and materialize self.peers under a single collective vote before any
+        # device collective kernel is submitted.
         peer_err: str | None = None
         try:
+            self.base = torch.as_tensor(view(self.addr, size), device=device)
+            co = off + (ds + 4095) // 4096 * 4096
+            wo = co + (cs + 4095) // 4096 * 4096
+            self.dw = self.base[off : off + ds].view(torch.int8)
+            self.cw = self.base[co : co + cs].view(torch.int8)
+            self.mail = self.base[wo : wo + 8192].view(torch.int32)
+            self.mail.zero_()
             pointers = [
                 _resolve_nvshmem_peer_ptr(self.mail.data_ptr(), i) for i in range(16)
             ]
+            self.peers = torch.tensor(pointers, device=device, dtype=torch.int64)
         except Exception as exc:
             peer_err = str(exc)
         peer_votes: list[Any] = [None] * int(group.world_size)
@@ -394,13 +462,11 @@ class ReplicaArena:
         if not all(peer_votes):
             self.close(collective=True)
             raise RuntimeError(
-                f"ReplicaArena nvshmem peer pointer resolution failed: {peer_err or 'remote rank failed'}"
+                "ReplicaArena symmetric view/peer pointer setup failed: "
+                f"{peer_err or 'remote rank failed'}"
             )
 
-        self.peers = torch.tensor(pointers, device=device, dtype=torch.int64)
-        self.epoch = new((1,), torch.int32)
-        self.err = new((1,), torch.int32)
-
+        # Phase 3: Pure-Python TP membership vote (zero device allocation).
         from vllm.distributed import get_tp_group
 
         tp = get_tp_group()
@@ -409,26 +475,22 @@ class ReplicaArena:
             tuple(tp.ranks) == tuple(group.ranks[base_rank : base_rank + 2])
             and self.rank % 2 == tp.rank_in_group
         )
-        membership: list[Any] = [None] * group.world_size
+        membership: list[Any] = [None] * int(group.world_size)
         dist.all_gather_object(membership, topology_ok, group=self.control)
         self.use_pair_routes = all(membership)
 
-        self.ids = new((6, 6), torch.int32)
-        self.padded_routes = new((12, 6), torch.int32)
-        self.scale = new((6,), torch.float32)
-        self.raw = new((rows, self.hidden), torch.int8)
-        self.ss = new((rows,), torch.float32)
-        self.nat = new((28, 3), torch.int32)
-        self.nat[:, 2] = torch.arange(28, device=device, dtype=torch.int32)
-        self.hot = self.nat.clone()
-        self.route = new((rows,), torch.int32)
-        self.h = new((rows, 2 * self.intermediate), torch.bfloat16)
-        self.act = new((rows, self.intermediate), torch.int8)
-        self.sa = new((rows,), torch.float32)
-        self.count = new((28,), torch.int32)
-        self.out = new((6, self.hidden), torch.bfloat16)
+        # Phase 4: Staged collective workspace init & Combine V1 warmup using
+        # pre-allocated empty_ids / empty_gates / warmup buffers.
+        assert empty_ids is not None and empty_gates is not None
+        assert w2_buf is not None and w2_scale_buf is not None
         self._init_and_warmup_workspaces(
-            group, device, dispatch, warmup_w2, warmup_w2_scale
+            group,
+            device,
+            dispatch,
+            w2_buf,
+            w2_scale_buf,
+            empty_ids=empty_ids,
+            empty_gates=empty_gates,
         )
 
     def _init_and_warmup_workspaces(
@@ -438,6 +500,9 @@ class ReplicaArena:
         dispatch: Any,
         warmup_w2: torch.Tensor,
         warmup_w2_scale: torch.Tensor,
+        *,
+        empty_ids: torch.Tensor | None = None,
+        empty_gates: torch.Tensor | None = None,
     ) -> None:
         """Staged 3-phase workspace init + Combine V1 warmup with per-stage voting."""
 
@@ -456,8 +521,9 @@ class ReplicaArena:
             stage_votes: list[Any] = [None] * int(group.world_size)
             dist.all_gather_object(stage_votes, stage_err is None, group=self.control)
             if not all(stage_votes):
-                # If some ranks launched a collective NVSHMEM kernel while others
-                # failed to launch, do not block in cudaSynchronize or shmem_free.
+                # If some ranks submitted a collective NVSHMEM kernel/barrier while
+                # others failed before submitting, neither side may block in
+                # cudaSynchronize or collective shmem_free.
                 partial_collective = collective_op and any(stage_votes)
                 self.close(
                     collective=not partial_collective,
@@ -468,17 +534,21 @@ class ReplicaArena:
                     f"{stage_err or 'remote rank failed'}"
                 )
 
-        # Stage 1: Confirm dispatch_init succeeded on every rank before anyone
-        # launches the collective Combine V1 warmup kernel.
+        if empty_ids is None:
+            empty_ids = torch.full((6, 6), -1, dtype=torch.int32, device=device)
+        if empty_gates is None:
+            empty_gates = torch.zeros((6, 6), dtype=torch.float32, device=device)
+
+        # Stage 1: dispatch_low_latency_v2_init invokes nvshmemx_barrier_on_stream,
+        # so mark collective_op=True to prevent partial-launch close() deadlocks.
         _run_stage(
             "dispatch_init",
             lambda: dispatch.dispatch_low_latency_v2_init(self.dw),
+            collective_op=True,
         )
 
         # Stage 2: Pre-warm Combine V1 outside CUDA Graph capture; confirm every
         # rank submitted the kernel before any rank blocks waiting for its barrier.
-        empty_ids = torch.full((6, 6), -1, dtype=torch.int32, device=device)
-        empty_gates = torch.zeros((6, 6), dtype=torch.float32, device=device)
         _run_stage(
             "combine warmup launch",
             lambda: self.combine(
@@ -496,8 +566,8 @@ class ReplicaArena:
             collective_op=True,
         )
 
-        # Stage 3: Only after every rank submitted Combine V1, synchronize the
-        # stream and verify completion across the group.
+        # Stage 3: Only after every rank submitted Dispatch init and Combine V1,
+        # synchronize the stream and verify completion across the group.
         _run_stage(
             "combine warmup completion",
             lambda: torch.cuda.current_stream(device).synchronize(),
@@ -776,27 +846,18 @@ def attach_replica_controller(
     active_layers.sort(key=lambda x: x[0])
     first_state = active_layers[0][2]
     dev = first_state.weights.w13_weight.device
-    warmup_w2 = torch.zeros(
-        (28, *first_state.weights.w2_weight.shape[1:]),
-        device=dev,
-        dtype=first_state.weights.w2_weight.dtype,
-    )
-    warmup_w2_scale = torch.ones(
-        (28, *first_state.weights.w2_weight_scale.shape[1:]),
-        device=dev,
-        dtype=first_state.weights.w2_weight_scale.dtype,
-    )
     arena = ReplicaArena(
         ep_group,
         dev,
         hidden=hidden,
         intermediate=intermediate,
         limit=limit,
-        warmup_w2=warmup_w2,
-        warmup_w2_scale=warmup_w2_scale,
+        warmup_w2_shape=(28, *first_state.weights.w2_weight.shape[1:]),
+        warmup_w2_dtype=first_state.weights.w2_weight.dtype,
+        warmup_w2_scale_shape=(28, *first_state.weights.w2_weight_scale.shape[1:]),
+        warmup_w2_scale_dtype=first_state.weights.w2_weight_scale.dtype,
         view=view,
     )
-    del warmup_w2, warmup_w2_scale
     controller = ReplicaController(ep_group, plan, arena)
     try:
         for (

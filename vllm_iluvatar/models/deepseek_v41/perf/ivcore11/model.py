@@ -38,7 +38,6 @@ from vllm.model_executor.offloader import get_offloader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_iluvatar import envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
     producer_kv_only_layer,
     producer_last_layer,
@@ -68,7 +67,7 @@ from vllm_iluvatar.v1.worker.prefill_state.configuration import (
 
 from . import mhc
 from .attention import IluDeepseekV41Attention
-from .bs2 import bs2_enabled
+from .bs2 import bs2_dspark_ixmm_ll_decode_enabled, bs2_enabled
 from .config import (
     decode_ll_uses_nvsm,
     dsv41_p21_producer_full_l20_enabled,
@@ -280,7 +279,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and not parallel_config.enable_eplb
                 and (
                     is_target_backbone_moe_layer(prefix, config)
-                    or envs.VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK
+                    or bs2_dspark_ixmm_ll_decode_enabled()
                 )
                 and self.shared_experts is not None
             ):

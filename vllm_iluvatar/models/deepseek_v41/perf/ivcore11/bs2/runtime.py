@@ -478,7 +478,29 @@ def _target_lm_head_contract_ok(causal_lm: Any, hs: torch.Tensor) -> bool:
     return not (
         lp is not None
         and (
-            float(getattr(lp, "scale", 1.0)) != 1.0
+            getattr(lp, "head_dtype", None) not in (None, torch.bfloat16)
+            or float(getattr(lp, "scale", 1.0)) != 1.0
+            or getattr(lp, "soft_cap", None) is not None
+            or bool(getattr(lp, "logits_as_input", False))
+        )
+    )
+
+
+def _draft_logits_processor_contract_ok(draft_model: Any) -> bool:
+    """Verify draft lm_head & LogitsProcessor satisfy unscaled BF16 contract."""
+    lm_head = getattr(draft_model, "lm_head", None)
+    if lm_head is not None and (
+        getattr(lm_head, "bias", None) is not None
+        or getattr(lm_head, "weight_scale", None) is not None
+        or getattr(lm_head, "dtype", None) not in (None, torch.bfloat16)
+    ):
+        return False
+    lp = getattr(draft_model, "logits_processor", None)
+    return not (
+        lp is not None
+        and (
+            getattr(lp, "head_dtype", None) not in (None, torch.bfloat16)
+            or float(getattr(lp, "scale", 1.0)) != 1.0
             or getattr(lp, "soft_cap", None) is not None
             or bool(getattr(lp, "logits_as_input", False))
         )
@@ -610,6 +632,8 @@ def _run_socket8_markov(
     from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
     rt = _RUNTIME
+    if not _draft_logits_processor_contract_ok(speculator.model):
+        return False
     n_spec = int(speculator.num_speculative_steps)
     num_sample = num_reqs * n_spec
     total_reqs = _G4_SIZE * num_reqs
@@ -1001,6 +1025,7 @@ def _install_runner_patches() -> None:
                 or get_tensor_model_parallel_world_size() != 2
                 or self._draft_topk is not None
                 or not ilu_spec._draft_supports_local_logits(self.model)
+                or not _draft_logits_processor_contract_ok(self.model)
                 or self.draft_logits is None
                 or getattr(self, "use_fp64_gumbel", False)
                 or getattr(self, "_d2t_scatter_index", None) is not None
@@ -1327,7 +1352,7 @@ def initialize_bs2_runtime(model_runner: Any) -> Bs2RuntimeState:
 
             tp_grp = get_tp_group()
             if int(tp_grp.world_size) == 2 and rt.direct_wob is None:
-                rt.direct_wob = DirectWobPost(tp_grp.device_group)
+                rt.direct_wob = DirectWobPost(tp_grp)
 
     speculator = getattr(model_runner, "speculator", None)
     if speculator is not None:

@@ -248,6 +248,7 @@ def register_bs2_compile_factors() -> None:
 
     community_envs.environment_variables[BS2_ENABLED_ENV] = bs2_enabled
     for env_name, reader in (
+        (BS2_DSPARK_IXMM_LL_DECODE_ENV, bs2_dspark_ixmm_ll_decode_enabled),
         (BS2_DIRECT_WOB_POST_ENV, bs2_direct_wob_post_enabled),
         (BS2_SMEM_TOPP_ENV, bs2_smem_topp_enabled),
         (BS2_REPLICA_PLAN_ENV, bs2_replica_plan_path),

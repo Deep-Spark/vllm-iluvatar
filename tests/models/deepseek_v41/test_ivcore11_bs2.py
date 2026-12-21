@@ -82,12 +82,23 @@ def test_bs2_env_defaults_are_lossless_and_pass_validate_environ(monkeypatch):
     for lid in range(40):
         assert bs2_router._resolve_prune_params(f"model.layers.{lid}.ffn") == (6, 0.0)
 
-    # All BS2 scoped env vars must be accepted by IluPlatform.validate_environ.
-    for key in _ALL_BS2_ENVS:
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.bs2 import (
+        scoped_envs as bs2_scoped_envs,
+    )
+
+    assert set(bs2_scoped_envs.SCOPED_ENV_VARS) == (
+        set(_ALL_BS2_ENVS) - {"VLLM_ILU_DSV41_PERF"}
+    ) | {bs2.BS2_DSPARK_IXMM_LL_DECODE_ENV}
+    # All BS2 scoped env vars must be accepted by IluPlatform.validate_environ
+    # via generic model scoped-env discovery, while unknown keys still fail.
+    for key in bs2_scoped_envs.SCOPED_ENV_VARS:
         monkeypatch.setenv(
             key, "1" if "THRESH" not in key and "PLAN" not in key else "0"
         )
     IluPlatform.validate_environ(hard_fail=True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_UNKNOWN_BS2_KEY", "1")
+    with pytest.raises(ValueError, match="VLLM_ILU_DSV41_UNKNOWN_BS2_KEY"):
+        IluPlatform.validate_environ(hard_fail=True)
 
 
 @pytest.mark.parametrize(
@@ -186,6 +197,12 @@ def test_bs2_defers_501_decode_bindings_and_keeps_gpu_worker_decoupled(monkeypat
     ).read_text(encoding="utf-8")
     assert "register_v4_weight" not in w4a8_src
     assert "v4_ops_available" not in w4a8_src
+
+    # Shared envs.py must not hardcode V4.1 BS2 / DSpark / Router env names.
+    envs_src = (pkg_root / "envs.py").read_text(encoding="utf-8")
+    assert "VLLM_ILU_DSV41_IVCORE11_BS2" not in envs_src
+    assert "VLLM_ILU_DSV41_ROUTER_" not in envs_src
+    assert "VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK" not in envs_src
 
 
 def test_validate_bs2_config_fail_fast_checks(monkeypatch):
@@ -546,8 +563,70 @@ def test_target_lm_head_contract_prompt_logprobs_and_parity_sync(monkeypatch):
                     scale=1.0, soft_cap=None, logits_as_input=True
                 ),
             ),
+            # BF16 lm_head.weight (no .dtype attr) + FP32 LogitsProcessor.head_dtype MUST reject.
+            SimpleNamespace(
+                lm_head=SimpleNamespace(weight=good_w, bias=None, weight_scale=None),
+                logits_processor=SimpleNamespace(
+                    head_dtype=torch.float32,
+                    scale=1.0,
+                    soft_cap=None,
+                    logits_as_input=False,
+                ),
+            ),
         ):
             assert bs2_rt._target_lm_head_contract_ok(bad_lm, hs) is False
+
+        # Positive control: BF16 lm_head.weight + head_dtype in (None, bf16) passes.
+        for ok_hd in (None, torch.bfloat16):
+            ok_lm = SimpleNamespace(
+                lm_head=SimpleNamespace(weight=good_w, bias=None, weight_scale=None),
+                logits_processor=SimpleNamespace(
+                    head_dtype=ok_hd,
+                    scale=1.0,
+                    soft_cap=None,
+                    logits_as_input=False,
+                ),
+            )
+            assert bs2_rt._target_lm_head_contract_ok(ok_lm, hs) is True
+
+        # Draft logits_processor contract rejects FP32 head_dtype, scale != 1, soft_cap, logits_as_input.
+        for bad_draft_lp in (
+            SimpleNamespace(
+                head_dtype=torch.float32,
+                scale=1.0,
+                soft_cap=None,
+                logits_as_input=False,
+            ),
+            SimpleNamespace(
+                head_dtype=None, scale=0.5, soft_cap=None, logits_as_input=False
+            ),
+            SimpleNamespace(
+                head_dtype=None, scale=1.0, soft_cap=30.0, logits_as_input=False
+            ),
+            SimpleNamespace(
+                head_dtype=None, scale=1.0, soft_cap=None, logits_as_input=True
+            ),
+        ):
+            bad_draft = SimpleNamespace(
+                lm_head=SimpleNamespace(weight=good_w, bias=None, weight_scale=None),
+                logits_processor=bad_draft_lp,
+            )
+            assert bs2_rt._draft_logits_processor_contract_ok(bad_draft) is False
+            # Socket-8 rejects BEFORE any collective call when draft contract fails.
+            fake_spec = SimpleNamespace(model=bad_draft, num_speculative_steps=5)
+            assert (
+                bs2_rt._run_socket8_markov(fake_spec, 2, hs, SimpleNamespace()) is False
+            )
+        good_draft = SimpleNamespace(
+            lm_head=SimpleNamespace(weight=good_w, bias=None, weight_scale=None),
+            logits_processor=SimpleNamespace(
+                head_dtype=torch.bfloat16,
+                scale=1.0,
+                soft_cap=None,
+                logits_as_input=False,
+            ),
+        )
+        assert bs2_rt._draft_logits_processor_contract_ok(good_draft) is True
 
         # 3. Same-parity producer sync broadcasts only the missing slot; single-req
         # batches (len==1) need no broadcast because do_swap routes r0 to r0&1.
@@ -756,6 +835,16 @@ def test_mhc_collapse_boundary_records_event_on_exception_and_record_stream(
 
         # Simulate capturing check so start() executes on the side stream.
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        wait_events: list[Any] = []
+        real_cur = torch.cuda.current_stream(dev)
+        orig_wait = real_cur.wait_event
+
+        def _spy_wait(ev):
+            wait_events.append(ev)
+            return orig_wait(ev)
+
+        monkeypatch.setattr(real_cur, "wait_event", _spy_wait)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: real_cur)
         boundary = bs2_mhc.MhcCollapseBoundary()
         with pytest.raises(RuntimeError, match="boom"):
             boundary.start(
@@ -766,9 +855,9 @@ def test_mhc_collapse_boundary_records_event_on_exception_and_record_stream(
                 nw,
                 1e-6,
             )
-        # Even after project_fn raised, _done must be recorded so join() can synchronize side.
-        assert boundary._done is not None
-        boundary.join()
+        # start() itself MUST wait on the forked side stream before propagating
+        # the exception (callers never assign boundary when start() raises).
+        assert len(wait_events) == 1
         assert boundary._done is None
     finally:
         bs2_mhc.release_mhc_side_streams()
@@ -1540,8 +1629,52 @@ def test_replica_collective_consensus_and_staged_warmup_prevent_deadlock(
     )
     monkeypatch.setattr(dist, "barrier", lambda group=None: barriers.append(group))
 
-    # Stage 1 failure on rank 0 while peer rank 1 succeeds -> Combine NEVER
-    # submitted and close(collective=True, sync=True) runs cleanly.
+    # Stage 1 partial failure (dispatch_init invokes nvshmemx_barrier_on_stream):
+    # BOTH the failing rank (ok=False, peer=True) AND the succeeding rank
+    # (ok=True, peer=False) MUST abort with close(collective=False, sync=False)
+    # without calling combine or synchronize.
+    for local_fail, peer_ok in ((True, True), (False, False)):
+        monkeypatch.setattr(
+            dist,
+            "all_gather_object",
+            lambda out_list, ok, group=None, _p=peer_ok: out_list.__setitem__(
+                slice(None), [bool(ok), _p]
+            ),
+        )
+        stage_ops.clear()
+        closed_calls.clear()
+        arena1, disp1 = make_test_arena(fail_dispatch=local_fail, fail_combine=False)
+        with pytest.raises(RuntimeError, match="dispatch_init"):
+            arena1._init_and_warmup_workspaces(
+                ep_group, torch.device("cpu"), disp1, torch.empty(1), torch.empty(1)
+            )
+        assert stage_ops == ["dispatch_init"]
+        assert closed_calls == [(False, False)]
+
+    # Stage 2 partial failure (both failing rank and succeeding peer):
+    # synchronize MUST NOT be called and close(collective=False, sync=False) runs.
+    for local_fail, peer_ok in ((True, True), (False, False)):
+        stage_num = {"i": 0}
+
+        def _gather_stage2(out_list, ok, group=None, _p=peer_ok, _sn=stage_num):
+            _sn["i"] += 1
+            if _sn["i"] == 1:
+                out_list[:] = [True, True]
+            else:
+                out_list[:] = [bool(ok), _p]
+
+        monkeypatch.setattr(dist, "all_gather_object", _gather_stage2)
+        stage_ops.clear()
+        closed_calls.clear()
+        arena2, disp2 = make_test_arena(fail_dispatch=False, fail_combine=local_fail)
+        with pytest.raises(RuntimeError, match="combine warmup launch"):
+            arena2._init_and_warmup_workspaces(
+                ep_group, torch.device("cpu"), disp2, torch.empty(1), torch.empty(1)
+            )
+        assert stage_ops == ["dispatch_init", "combine"]
+        assert closed_calls == [(False, False)]
+
+    # All 3 stages succeed -> dispatch_init, combine, synchronize, barrier in exact order.
     monkeypatch.setattr(
         dist,
         "all_gather_object",
@@ -1549,29 +1682,6 @@ def test_replica_collective_consensus_and_staged_warmup_prevent_deadlock(
             slice(None), [bool(ok), True]
         ),
     )
-    stage_ops.clear()
-    closed_calls.clear()
-    arena1, disp1 = make_test_arena(fail_dispatch=True, fail_combine=False)
-    with pytest.raises(RuntimeError, match="dispatch_init"):
-        arena1._init_and_warmup_workspaces(
-            ep_group, torch.device("cpu"), disp1, torch.empty(1), torch.empty(1)
-        )
-    assert stage_ops == ["dispatch_init"]
-    assert closed_calls == [(True, True)]
-
-    # Stage 2 asymmetric failure (peer rank 1 submitted Combine, rank 0 failed)
-    # -> synchronize NEVER called, and close(collective=False, sync=False) avoids deadlock.
-    stage_ops.clear()
-    closed_calls.clear()
-    arena2, disp2 = make_test_arena(fail_dispatch=False, fail_combine=True)
-    with pytest.raises(RuntimeError, match="combine warmup launch"):
-        arena2._init_and_warmup_workspaces(
-            ep_group, torch.device("cpu"), disp2, torch.empty(1), torch.empty(1)
-        )
-    assert stage_ops == ["dispatch_init", "combine"]
-    assert closed_calls == [(False, False)]
-
-    # All 3 stages succeed -> dispatch_init, combine, synchronize, barrier in exact order.
     stage_ops.clear()
     closed_calls.clear()
     barriers.clear()
@@ -1582,6 +1692,325 @@ def test_replica_collective_consensus_and_staged_warmup_prevent_deadlock(
     assert stage_ops == ["dispatch_init", "combine", "synchronize"]
     assert closed_calls == []
     assert barriers == ["CPU_GRP"]
+
+    # 4. Real ReplicaArena(...) constructor OOM during Phase 0 (local scratch /
+    #    warmup tensor allocation) MUST fail cleanly via collective vote BEFORE
+    #    entering dist.barrier or shmem_alloc.
+    import sys
+
+    shmem_called = False
+    barrier_called = False
+    fake_dispatch = SimpleNamespace(
+        dispatch_low_latency_v2_workspace_size=lambda *args: 4096,
+        dispatch_low_latency_v2_init=lambda dw: None,
+    )
+    fake_combine = SimpleNamespace(
+        groupgemm_combine_token_w4i_a8i_bf16=lambda *args: None,
+        groupgemm_combine_token_workspace_size=lambda *args: 4096,
+    )
+    fake_swiglu = SimpleNamespace(swiglu_quant=lambda *args: None)
+    fake_fc1 = SimpleNamespace(gemm_i4_i8_fp16_graph_group_v4=lambda *args: None)
+    fake_comm = SimpleNamespace(
+        shmem_alloc=lambda size: (
+            (_ for _ in ()).throw(AssertionError("shmem_alloc must not run"))
+        ),
+        shmem_free=lambda addr: None,
+        dispatch_low_latency_v2=fake_dispatch,
+        groupgemm_combine_token=fake_combine,
+    )
+    fake_ixmm = SimpleNamespace(comm=fake_comm)
+    monkeypatch.setitem(sys.modules, "ixmm", fake_ixmm)
+    monkeypatch.setitem(sys.modules, "ixmm.comm", fake_ixmm.comm)
+    monkeypatch.setitem(sys.modules, "ixmm.comm.dispatch_low_latency_v2", fake_dispatch)
+    monkeypatch.setitem(sys.modules, "ixmm.comm.groupgemm_combine_token", fake_combine)
+    monkeypatch.setitem(
+        sys.modules, "ixmm.fused", SimpleNamespace(swiglu_quant=fake_swiglu)
+    )
+    monkeypatch.setitem(sys.modules, "ixmm.fused.swiglu_quant", fake_swiglu)
+    monkeypatch.setitem(sys.modules, "ixmm.gemm", SimpleNamespace(i4_i8_fp16=fake_fc1))
+    monkeypatch.setitem(sys.modules, "ixmm.gemm.i4_i8_fp16", fake_fc1)
+    monkeypatch.setattr(
+        bs2_rep, "load_ivcore11_kernels", lambda strict=False: SimpleNamespace()
+    )
+
+    ep16 = SimpleNamespace(
+        world_size=16, rank_in_group=0, ranks=list(range(16)), cpu_group="CPU16"
+    )
+    orig_zeros = torch.zeros
+    phase0_votes: list[bool] = []
+
+    def _oom_on_warmup(shape, *args, **kwargs):
+        if tuple(shape) == (28, 4, 4):
+            raise RuntimeError("simulated warmup_w2 OOM")
+        return orig_zeros(shape, *args, **kwargs)
+
+    def _gather_phase0(out_list, ok, group=None):
+        phase0_votes.append(bool(ok))
+        out_list[:] = [bool(ok)] + [True] * (len(out_list) - 1)
+
+    def _fail_barrier(group=None):
+        nonlocal barrier_called
+        barrier_called = True
+        raise AssertionError("barrier must not run after Phase 0 OOM")
+
+    monkeypatch.setattr(torch, "zeros", _oom_on_warmup)
+    monkeypatch.setattr(dist, "all_gather_object", _gather_phase0)
+    monkeypatch.setattr(dist, "barrier", _fail_barrier)
+    with pytest.raises(RuntimeError, match="local workspace allocation failed"):
+        bs2_rep.ReplicaArena(
+            ep16,
+            torch.device("cpu"),
+            hidden=16,
+            intermediate=16,
+            limit=10.0,
+            warmup_w2_shape=(28, 4, 4),
+            warmup_w2_dtype=torch.int8,
+            warmup_w2_scale_shape=(28, 4),
+            warmup_w2_scale_dtype=torch.float32,
+        )
+    assert phase0_votes == [False]
+    assert not shmem_called and not barrier_called
+
+
+def test_direct_wob_post_two_rank_negotiation_on_alloc_and_open_failures(monkeypatch):
+    import torch.distributed as dist
+
+    freed: list[int] = []
+    closed_peers: list[int] = []
+    barriers: list[Any] = []
+
+    def make_fake_iv11(*, fail_alloc: bool = False, fail_open: bool = False):
+        def _alloc(dev_idx):
+            if fail_alloc:
+                raise RuntimeError("alloc boom")
+            return 0x100, 0x200, torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+
+        def _open(peer_bytes, dev_idx):
+            if fail_open:
+                raise RuntimeError("open peer boom")
+            return 0x300
+
+        return SimpleNamespace(
+            ep_comm=SimpleNamespace(
+                direct_wob_alloc=_alloc,
+                direct_wob_open_peer=_open,
+                direct_wob_reset=lambda ptr, val, dev: None,
+                direct_wob_close_peer=lambda ptr, dev: closed_peers.append(ptr),
+                direct_wob_free=lambda ptr, dev: freed.append(ptr),
+            )
+        )
+
+    tp_coord = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group="TP_CPU")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev=None: None)
+    monkeypatch.setattr(dist, "barrier", lambda group=None: barriers.append(group))
+
+    # 1. Rank 0 alloc succeeds, peer rank 1 alloc fails -> rank 0 frees local_ptr
+    #    cleanly and raises without blocking in open_peer or barrier.
+    monkeypatch.setattr(
+        bs2_mhc, "load_ivcore11_kernels", lambda strict=False: make_fake_iv11()
+    )
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda out_list, payload, group=None: out_list.__setitem__(
+            slice(None), [payload, (False, b"")]
+        ),
+    )
+    freed.clear()
+    closed_peers.clear()
+    barriers.clear()
+    with pytest.raises(RuntimeError, match="DirectWobPost allocation failed"):
+        bs2_mhc.DirectWobPost(tp_coord)
+    assert freed == [0x100]
+    assert closed_peers == []
+    assert barriers == []
+
+    # 2. Rank 0 alloc fails, peer rank 1 alloc succeeds -> rank 0 still exchanges
+    #    failure over cpu_group so peer does not hang in all_gather_object.
+    monkeypatch.setattr(
+        bs2_mhc,
+        "load_ivcore11_kernels",
+        lambda strict=False: make_fake_iv11(fail_alloc=True),
+    )
+    seen_groups: list[Any] = []
+
+    def _gather_alloc_fail(out_list, payload, group=None):
+        seen_groups.append(group)
+        out_list[:] = [payload, (True, b"\x01\x02\x03\x04")]
+
+    monkeypatch.setattr(dist, "all_gather_object", _gather_alloc_fail)
+    freed.clear()
+    with pytest.raises(RuntimeError, match="DirectWobPost allocation failed"):
+        bs2_mhc.DirectWobPost(tp_coord)
+    assert seen_groups == ["TP_CPU"]
+    assert freed == []
+
+    # 3. Both allocs succeed, peer open_peer fails -> rank 0 closes opened peer
+    #    and frees local_ptr without entering barrier.
+    monkeypatch.setattr(
+        bs2_mhc, "load_ivcore11_kernels", lambda strict=False: make_fake_iv11()
+    )
+    monkeypatch.setattr(
+        torch,
+        "as_tensor",
+        lambda backing, device=None: SimpleNamespace(
+            view=lambda *a: SimpleNamespace(
+                view=lambda *b: SimpleNamespace(data_ptr=lambda: 0x200)
+            )
+        ),
+    )
+    call_idx = {"n": 0}
+
+    def _gather_open_peer_fail(out_list, payload, group=None):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            out_list[:] = [payload, (True, b"\x01\x02\x03\x04")]
+        else:
+            out_list[:] = [payload, False]
+
+    monkeypatch.setattr(dist, "all_gather_object", _gather_open_peer_fail)
+    freed.clear()
+    closed_peers.clear()
+    barriers.clear()
+    with pytest.raises(RuntimeError, match="DirectWobPost peer open/reset failed"):
+        bs2_mhc.DirectWobPost(tp_coord)
+    assert closed_peers == [0x300]
+    assert freed == [0x100]
+    assert barriers == []
+
+
+def test_dspark_moe_init_uses_scoped_reader_without_attribute_error(monkeypatch):
+    """Regression test for P0 AttributeError on DSpark layers.40..42 MoE init."""
+    from vllm import envs as community_envs
+
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_ixmm_ll_decode as ll_mod,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11 import (
+        model as iv11_model,
+    )
+
+    _clear_bs2_envs(monkeypatch)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_IVCORE11_BS2", "0")
+    monkeypatch.setenv("VLLM_ILU_DECODE_EP_BACKEND", "deepep_low_latency")
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setattr(iv11_model, "_DECODE_EP_BACKEND", "deepep_low_latency")
+    monkeypatch.setattr(iv11_model, "decode_ll_uses_nvsm", lambda: True)
+    monkeypatch.setattr(iv11_model, "is_producer", lambda cfg: False)
+    monkeypatch.setattr(iv11_model, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        iv11_model, "decode_graph_token_capacities", lambda cfg, tp: (6, 12)
+    )
+    monkeypatch.setattr(
+        iv11_model, "resolve_moe_role_backend", lambda cfg, pfx, hf: "ixmm_ll_decode"
+    )
+
+    hf_cfg = SimpleNamespace(
+        n_routed_experts=384,
+        num_experts_per_tok=6,
+        hidden_size=5120,
+        moe_intermediate_size=2304,
+        n_shared_experts=1,
+        hidden_act="silu",
+        norm_topk_prob=True,
+        swiglu_limit=10,
+        hc_mult=4,
+        num_hidden_layers=40,
+        num_nextn_predict_layers=3,
+    )
+    parallel_cfg = SimpleNamespace(
+        tensor_parallel_size=2,
+        pipeline_parallel_size=1,
+        data_parallel_size=8,
+        enable_expert_parallel=True,
+        expert_placement_strategy="linear",
+        use_ubatching=False,
+        enable_eplb=False,
+        eplb_config=SimpleNamespace(num_redundant_experts=0),
+        all2all_backend="deepep_low_latency",
+    )
+    vllm_cfg = SimpleNamespace(
+        parallel_config=parallel_cfg,
+        quant_config=None,
+        kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+        model_config=SimpleNamespace(hf_config=hf_cfg),
+    )
+
+    enabled_calls: list[tuple[Any, tuple[int, ...]]] = []
+    monkeypatch.setattr(
+        iv11_model,
+        "enable_ixmm_ll_decode",
+        lambda routed, caps: enabled_calls.append((routed, tuple(caps))),
+    )
+    monkeypatch.setattr(
+        ll_mod,
+        "enable_ixmm_ll_decode",
+        lambda routed, caps: enabled_calls.append((routed, tuple(caps))),
+    )
+    monkeypatch.setattr(iv11_model, "make_moe_gate", lambda cfg, pfx: torch.nn.Module())
+    monkeypatch.setattr(
+        iv11_model,
+        "IluDeepseekV4Fp8MLP",
+        lambda **kw: SimpleNamespace(
+            down_proj=SimpleNamespace(scheme=None),
+            gate_up_proj=SimpleNamespace(scheme=None),
+            act_fn=SimpleNamespace(enable_fuse_quant=lambda: None),
+            forward=lambda x: x,
+        ),
+    )
+
+    def _fake_factory(**kw):
+        routed = SimpleNamespace(name=kw["prefix"])
+        return SimpleNamespace(
+            _quant_method=None,
+            routed_experts=routed,
+            moe_config=SimpleNamespace(
+                ep_size=16,
+                pcp_size=1,
+                moe_parallel_config=SimpleNamespace(
+                    all2all_backend="deepep_low_latency"
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(iv11_model, "FusedMoEFactory", _fake_factory)
+    monkeypatch.setattr(iv11_model.IluDeepseekV41MoE, "init_ep", lambda self: None)
+    monkeypatch.setattr(
+        iv11_model.IluDeepseekV41MoE, "_uses_forward_dp_ep", lambda self: True
+    )
+
+    # 1. Draft layer (model.layers.40.ffn): unset / "0" -> NO AttributeError and NOT enabled.
+    for val in (None, "0"):
+        if val is None:
+            monkeypatch.delenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", val)
+        enabled_calls.clear()
+        iv11_model.IluDeepseekV41MoE(vllm_cfg, prefix="model.layers.40.ffn")
+        assert enabled_calls == []
+
+    # 2. Draft layer with DSPARK="1" -> enables IXMM LL decode with draft capacities.
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK", "1")
+    enabled_calls.clear()
+    iv11_model.IluDeepseekV41MoE(vllm_cfg, prefix="model.layers.40.ffn")
+    assert len(enabled_calls) == 1
+    assert enabled_calls[0][1] == (1, 2, 3, 4, 6, 9, 12)
+
+    # 3. Target backbone layer keeps decode_graph_token_capacities regardless of DSPARK flag.
+    enabled_calls.clear()
+    iv11_model.IluDeepseekV41MoE(vllm_cfg, prefix="language_model.model.layers.1.ffn")
+    assert len(enabled_calls) == 1
+    assert enabled_calls[0][1] == (6, 12)
+
+    # 4. register_compile_factor registers DSPARK reader when explicitly set (even BS2=0).
+    saved_env_vars = dict(community_envs.environment_variables)
+    monkeypatch.setattr(community_envs, "environment_variables", dict(saved_env_vars))
+    iv11_config.register_compile_factor(None)
+    assert bs2.BS2_DSPARK_IXMM_LL_DECODE_ENV in community_envs.compile_factors()
+    assert community_envs.compile_factors()[bs2.BS2_DSPARK_IXMM_LL_DECODE_ENV] is True
 
 
 def test_smem_top_p_workspace_budget_and_12_row_sampling_entry(monkeypatch):

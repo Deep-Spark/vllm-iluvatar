@@ -15,6 +15,13 @@ from .bs2 import (
     BS2_DIRECT_WOB_POST_ENV as BS2_DIRECT_WOB_POST_ENV,
 )
 from .bs2 import (
+    BS2_DSPARK_IXMM_LL_DECODE_ENV,
+    bs2_dspark_ixmm_ll_decode_enabled,
+    bs2_enabled,
+    register_bs2_compile_factors,
+    validate_bs2_config,
+)
+from .bs2 import (
     BS2_ENABLED_ENV as BS2_ENABLED_ENV,
 )
 from .bs2 import (
@@ -58,11 +65,6 @@ from .bs2 import (
 )
 from .bs2 import (
     BS2_SMEM_TOPP_ENV as BS2_SMEM_TOPP_ENV,
-)
-from .bs2 import (
-    bs2_enabled,
-    register_bs2_compile_factors,
-    validate_bs2_config,
 )
 
 logger = init_logger(__name__)
@@ -857,6 +859,10 @@ def register_compile_factor(config=None) -> None:
     if config is None or is_decode_consumer_501_config(config):
         envs.environment_variables[DSV41_DECODE_ATTN_OPT_ENV] = (
             dsv41_decode_attn_opt_enabled
+        )
+    if os.environ.get(BS2_DSPARK_IXMM_LL_DECODE_ENV) is not None:
+        envs.environment_variables[BS2_DSPARK_IXMM_LL_DECODE_ENV] = (
+            bs2_dspark_ixmm_ll_decode_enabled
         )
     if bs2_enabled():
         register_bs2_compile_factors()

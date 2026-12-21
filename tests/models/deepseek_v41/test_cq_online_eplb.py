@@ -234,6 +234,7 @@ def test_process_weights_registration_gated_by_eligibility(
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
 
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
     vllm_cfg = _make_vllm_config(getattr(CUDAGraphMode, cg_mode_name))
 
@@ -439,6 +440,7 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import cq_online_eplb_eligible
 
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", True)
     monkeypatch.setitem(vars(envs), "VLLM_ENABLE_STARTUP_PLAN", False)
     assert cq_online_eplb_eligible(_make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY))
@@ -487,7 +489,7 @@ def test_worker_eplb_eligibility_opt_out_and_exclusions(monkeypatch):
     assert not cq_online_eplb_eligible(
         _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
     )
-    monkeypatch.delenv("VLLM_ILU_DSV41_ONLINE_EPLB", raising=False)
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
 
     monkeypatch.setattr(envs, "VLLM_ENABLE_STARTUP_PLAN", True, raising=False)
     assert not cq_online_eplb_eligible(
@@ -548,6 +550,7 @@ def test_worker_eplb_lifecycle_kv_deduction_replay_and_shutdown(
     calls = []
     mem_usage = [20 << 30]
     fake_layer = SimpleNamespace(_eplb_w13="w13", _eplb_meta="meta", _eplb_hist="hist")
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
     worker, group = _mock_eplb_worker(
         monkeypatch, layers=[fake_layer], draft_layers=[SimpleNamespace()]
     )
@@ -686,6 +689,7 @@ def test_worker_skips_eplb_on_tight_headroom_or_rank_disagreement(
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     fake_layer = SimpleNamespace(_eplb_meta="m")
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
     worker, group = _mock_eplb_worker(monkeypatch, layers=[fake_layer], draft_layers=[])
     init = Mock()
     monkeypatch.setattr(online_eplb, "init_eplb_buffers", init)
@@ -783,6 +787,7 @@ def test_varlen_target_reserves_only_draft_replicas(monkeypatch, require_dsv41_k
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     draft_layer = SimpleNamespace()
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
     worker, group = _mock_eplb_worker(
         monkeypatch, layers=[object()], draft_layers=[draft_layer]
     )
@@ -1092,18 +1097,21 @@ def test_online_eplb_switch(monkeypatch, value):
         monkeypatch.setenv(name, value)
     cfg = _make_vllm_config(CUDAGraphMode.FULL_DECODE_ONLY)
     explicit = value in ("1", "true", "on")
-    assert cq_online_eplb_eligible(cfg) == (not value or explicit)
+    assert cq_online_eplb_eligible(cfg) == explicit
     cfg.parallel_config.data_parallel_size = 8
     assert cq_online_eplb_eligible(cfg) == explicit
 
 
-def test_ep8_default_keeps_worker_reload(monkeypatch, require_dsv41_kernels):
+@pytest.mark.parametrize("world_size", [8, 16])
+def test_default_keeps_worker_reload(monkeypatch, require_dsv41_kernels, world_size):
     from vllm.v1.worker.gpu_worker import Worker
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb
 
     monkeypatch.delenv("VLLM_ILU_DSV41_ONLINE_EPLB", raising=False)
-    worker, _ = _mock_eplb_worker(monkeypatch, layers=[], draft_layers=[], world_size=8)
+    worker, _ = _mock_eplb_worker(
+        monkeypatch, layers=[], draft_layers=[], world_size=world_size
+    )
     vote = Mock()
     monkeypatch.setattr(online_eplb.dist, "all_reduce", vote)
     state = worker._cq_worker_state

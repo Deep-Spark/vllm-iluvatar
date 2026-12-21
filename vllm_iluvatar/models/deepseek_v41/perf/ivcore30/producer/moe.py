@@ -11,6 +11,14 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 impor
 )
 
 
+def _w2_kernel():
+    try:
+        from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v2 as kernel
+    except (ImportError, OSError):
+        return None
+    return kernel if callable(kernel) else None
+
+
 def _bind_w2(compute):
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
         IxMMW4A8Backend,
@@ -18,43 +26,100 @@ def _bind_w2(compute):
 
     if type(compute) is not IxMMW4A8Backend or compute.selection.layout != "NN":
         return
-    try:
-        from ixmm.gemm.i4_i8_fp16 import gemm_i4_i8_fp16_graph_group_v2
-    except (ImportError, OSError):
-        return
-    if callable(gemm_i4_i8_fp16_graph_group_v2):
-        compute.gemm = partial(_w2, gemm_i4_i8_fp16_graph_group_v2, compute.gemm)
+    kernel = _w2_kernel()
+    if kernel is not None:
+        compute.gemm = partial(_w2, kernel, compute.gemm)
 
 
-def _w2(kernel, original, weights, x, scale, prefix, layout, output=None, mode=None):
-    # IxMMW4A8Backend has already validated the NN packed weights and layout.
-    if (
-        prefix != "w2"
-        or output is None
-        or x.ndim != 2
-        or x.shape[0] < 4096
-        or x.dtype != torch.int8
-        or not x.is_cuda
-        or not x.is_contiguous()
-        or output.dtype != torch.bfloat16
-        or not output.is_contiguous()
-        or output.device != x.device
-    ):
-        return original(weights, x, scale, prefix, layout, output, mode=mode)
+def _supports_w2(x, dtype):
+    return (
+        x.ndim == 2
+        and x.shape[0] >= 4096
+        and x.dtype == torch.int8
+        and x.is_cuda
+        and x.is_contiguous()
+        and dtype == torch.bfloat16
+    )
+
+
+def _run_w2(kernel, x, weight, scale, weight_scale, layout, output):
     kernel(
         x,
-        weights.w2_weight,
+        weight,
         scale.reshape(-1).contiguous(),
-        weights.w2_weight_scale.flatten(1),
+        weight_scale.flatten(1),
         layout,
         output,
     )
     return output
 
 
+def _w2(kernel, original, weights, x, scale, prefix, layout, output=None, mode=None):
+    if (
+        prefix != "w2"
+        or output is None
+        or not _supports_w2(x, output.dtype)
+        or not output.is_contiguous()
+        or output.device != x.device
+    ):
+        return original(weights, x, scale, prefix, layout, output, mode=mode)
+    return _run_w2(
+        kernel, x, weights.w2_weight, scale, weights.w2_weight_scale, layout, output
+    )
+
+
+def _bind_nn_w2(quant):
+    # Online MXFP4 conversion calls the NN method directly, without _bind_compute.
+    kernel = _w2_kernel()
+    if kernel is None:
+        return
+    original = quant._group_gemm
+
+    def group_gemm(
+        gemm_info,
+        act,
+        a_scale,
+        weight,
+        w_scales,
+        group_layout,
+        rows,
+        dtype,
+        output=None,
+    ):
+        if (
+            gemm_info is not quant.gemm2_info
+            or output is not None
+            or rows != act.shape[0]
+            or not _supports_w2(act, dtype)
+        ):
+            return original(
+                gemm_info,
+                act,
+                a_scale,
+                weight,
+                w_scales,
+                group_layout,
+                rows,
+                dtype,
+                output,
+            )
+        out = torch.empty((rows, gemm_info.get_pad_n()), device=act.device, dtype=dtype)
+        return _run_w2(kernel, act, weight, a_scale, w_scales, group_layout, out)
+
+    quant._group_gemm = group_gemm
+
+
 def bind_moe(experts, kernels, *, w2_v2=False):
     quant = experts._quant_method
     quant = getattr(quant, "old_quant_method", quant)
+    if w2_v2:
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+            IluW4A8NNMoEMethod,
+        )
+
+        if isinstance(quant, IluW4A8NNMoEMethod):
+            _bind_nn_w2(quant)
+            return
     bind = getattr(quant, "_bind_compute", None)
     if bind is None:
         return

@@ -293,6 +293,39 @@ def test_w2_v2_binds_only_selected_instance(monkeypatch, enabled, available):
     assert original.call_count == 3
 
 
+@pytest.mark.parametrize(
+    "enabled,available", [(False, True), (True, False), (True, True)]
+)
+def test_online_nn_w2_selection(monkeypatch, enabled, available):
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w4a8_nn import (
+        IluMxfp4ToW4A8NNMoEMethod,
+    )
+
+    quant = object.__new__(IluMxfp4ToW4A8NNMoEMethod)
+    quant.gemm2_info = NS(get_pad_n=lambda: 512)
+    original = quant._group_gemm = Mock(return_value="base")
+    kernel = Mock()
+    monkeypatch.setattr(moe, "_w2_kernel", lambda: kernel if available else None)
+    moe.bind_moe(NS(_quant_method=NS(old_quant_method=quant)), None, w2_v2=enabled)
+    if not enabled or not available:
+        assert quant._group_gemm is original
+        return
+
+    x = Mock(is_cuda=True, ndim=2, shape=(4096, 256), dtype=torch.int8, device="cuda")
+    args = (x, torch.ones(4096), object(), torch.ones(2, 1, 512), object(), 4096)
+    info = quant.gemm2_info
+    assert quant._group_gemm(object(), *args, torch.bfloat16) == "base"
+    assert quant._group_gemm(info, *args, torch.float16) == "base"
+    assert quant._group_gemm(info, *args, torch.bfloat16, object()) == "base"
+    kernel.assert_not_called()
+    with patch.object(torch, "empty", return_value=object()) as allocate:
+        out = quant._group_gemm(info, *args, torch.bfloat16)
+    allocate.assert_called_once_with((4096, 512), device=x.device, dtype=torch.bfloat16)
+    assert out is allocate.return_value
+    assert kernel.call_args.args[-1] is out
+    assert kernel.call_args.args[3].shape == (2, 512)
+
+
 def test_wo_slim_wheel_and_mixed_decode_keep_original():
     original = Mock(return_value="base")
     attn = NS(
@@ -340,3 +373,16 @@ def test_w2_v2_group_layout_and_per_channel_scales():
     expected = k * scale[:, None] * ws[0]
     expected[:1024].mul_(-2)
     torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
+
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w4a8_nn import (
+        IluMxfp4ToW4A8NNMoEMethod,
+    )
+
+    quant = object.__new__(IluMxfp4ToW4A8NNMoEMethod)
+    quant.gemm2_info = NS(get_pad_n=lambda: n)
+    quant._group_gemm = Mock(side_effect=AssertionError("unexpected NN fallback"))
+    moe.bind_moe(NS(_quant_method=quant), None, w2_v2=True)
+    actual = quant._group_gemm(
+        quant.gemm2_info, x, scale, weights.w2_weight, ws[:, None], layout, m, out.dtype
+    )
+    torch.testing.assert_close(actual, out, atol=0, rtol=0)

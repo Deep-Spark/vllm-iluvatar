@@ -6,6 +6,7 @@ from vllm import envs
 from vllm_iluvatar.envs import _bool_reader, _int_reader, _str_reader
 
 _READERS = {
+    "VLLM_ILU_DSV41_SWA_REUSE": _bool_reader("VLLM_ILU_DSV41_SWA_REUSE", "1"),
     "VLLM_ILU_DSV41_EXTENDED_INDEXER": _bool_reader("VLLM_ILU_DSV41_EXTENDED_INDEXER"),
     "VLLM_ILU_W4A8_PREFILL_W2_V2": _bool_reader("VLLM_ILU_W4A8_PREFILL_W2_V2"),
     "DSV41_SERIAL_ENGRAM": _bool_reader("DSV41_SERIAL_ENGRAM"),

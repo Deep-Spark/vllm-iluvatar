@@ -111,6 +111,24 @@ class _Batch:
         )
 
 
+@requires_corex30
+def test_disabled_swa_reuse_uses_original_builder(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import settings
+
+    monkeypatch.setattr(settings, "VLLM_ILU_DSV41_SWA_REUSE", False)
+    batch = _Batch(CQModelState, 5)
+    batch.prepare([64] * 4, 1, capture=True)
+    actual = batch.prepare([125, 251], 20)
+    ref = _Batch(IluDeepseekV41ModelState, 5)
+    ref.prepare([64] * 4, 1, capture=True)
+    expected = ref.prepare([125, 251], 20)
+    assert getattr(batch.state, "_cq_swa_groups", None) is None
+    for key in actual:
+        torch.testing.assert_close(
+            actual[key].decode_swa_lens, expected[key].decode_swa_lens
+        )
+
+
 def _decode_reader(query):
     """Real SWA-only target attention with fixed synthetic KV, queries and head."""
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.attention import CQAttention

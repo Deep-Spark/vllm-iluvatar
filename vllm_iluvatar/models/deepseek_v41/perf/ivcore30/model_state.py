@@ -8,6 +8,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from ...model_state import IluDeepseekV41ModelState
+from . import settings
 
 logger = init_logger(__name__)
 
@@ -46,6 +47,7 @@ class CQModelState(IluDeepseekV41ModelState):
         if (
             cudagraph_mode != CUDAGraphMode.FULL
             or for_capture
+            or not settings.VLLM_ILU_DSV41_SWA_REUSE
             or ubatch_idx
             or not real_n
             or not real_t

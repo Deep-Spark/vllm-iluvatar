@@ -306,6 +306,7 @@ def test_perf_registration_once_and_scoped(monkeypatch):
             "VLLM_ILU_PREFILL_ENGRAM_OPT_300",
             "VLLM_ILU_PREFILL_ENGRAM_CTAS",
             "VLLM_ILU_PREFILL_OPS_300_LIB_DIR",
+            "VLLM_ILU_DSV41_SWA_REUSE",
             "VLLM_ILU_DSV41_EXTENDED_INDEXER",
             "VLLM_ILU_W4A8_PREFILL_W2_V2",
             "DSV41_SERIAL_ENGRAM",

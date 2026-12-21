@@ -92,15 +92,8 @@ def cq_decoder_layer(vllm_config):
 
 
 def cq_online_eplb_eligible(vllm_config) -> bool:
-    """Local opt-in for layer registration. EP16 keeps its original default."""
-    return (
-        cq_online_eplb_supported(vllm_config)
-        and ilu_envs.VLLM_ILU_DSV41_ONLINE_EPLB
-        and (
-            vllm_config.parallel_config.data_parallel_size == 16
-            or ilu_envs.is_set("VLLM_ILU_DSV41_ONLINE_EPLB")
-        )
-    )
+    """Local opt-in for layer registration. All supported ranks still vote."""
+    return cq_online_eplb_supported(vllm_config) and ilu_envs.VLLM_ILU_DSV41_ONLINE_EPLB
 
 
 def cq_online_eplb_supported(vllm_config) -> bool:

@@ -221,6 +221,89 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         # graph captures the backend.
         self._bind_compute(layer, self._checkpoint_loader.finalize())
 
+        import os
+        from dataclasses import replace
+
+        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+
+        nsplit = int(
+            os.environ.get("DP8_P1_NSPLIT_W2") or os.environ.get("P1_NSPLIT_W2", "0")
+        )
+        widths_text = os.environ.get("DP8_P1_NSPLIT_WIDTHS") or os.environ.get(
+            "P1_NSPLIT_WIDTHS", "2048,1792,1280"
+        )
+        from vllm.config import get_current_vllm_config
+
+        budget = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+        large_budget = budget >= 16384
+        small_mode = os.getenv("DP8_SMALL_W2_MODE", "") if budget <= 2560 else ""
+        shared_weight = (
+            large_budget and os.getenv("DP8_LARGE_W2_VIEW") == "1"
+        ) or small_mode == "full"
+        if (
+            large_budget and os.getenv("DP8_LARGE_TWO_STRIPS") == "1"
+        ) or small_mode == "two":
+            nsplit, widths_text = 2, "2048,3072"
+        widths = tuple(int(value) for value in widths_text.split(","))
+        if nsplit and (nsplit, widths) not in (
+            (3, (2048, 1792, 1280)),
+            (2, (2048, 3072)),
+        ):
+            raise ValueError("Unsupported DP8 prefill W2 strip widths")
+        if (
+            nsplit in (2, 3)
+            and dp8_fast_ops.compact_moe_enabled()
+            and self.moe.moe_parallel_config.all2all_backend
+            == "allgather_reducescatter"
+            and self.selection.name == "ixmm_fp4fp8"
+            and self._runtime_weights is not None
+            and self._runtime_weights.w2_weight is not None
+            and self._runtime_weights.w2_weight.shape[-1] == 5120
+        ):
+            from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+                register_w2_strips,
+            )
+
+            w2 = self._runtime_weights.w2_weight
+            s2 = self._runtime_weights.w2_weight_scale
+            strips = []
+            off = 0
+            for width in widths:
+                strips.append(
+                    (
+                        w2[:, :, off : off + width]
+                        if shared_weight
+                        else w2[:, :, off : off + width].contiguous(),
+                        s2[:, :, off : off + width]
+                        if shared_weight
+                        else s2[:, :, off : off + width].contiguous(),
+                        off,
+                        width,
+                    )
+                )
+                off += width
+            free_full = (
+                os.environ.get("P1_FREE_FULL_W2", "1") == "1"
+                and self.moe.moe_parallel_config.all2all_backend
+                == "allgather_reducescatter"
+            )
+            if free_full and not shared_weight:
+                self._runtime_weights = replace(
+                    self._runtime_weights, w2_weight=None, w2_weight_scale=None
+                )
+                if hasattr(layer, "_parameters"):
+                    layer._parameters["w2_weight"] = torch.nn.Parameter(
+                        strips[0][0], requires_grad=False
+                    )
+                    layer._parameters["w2_weight_scale"] = torch.nn.Parameter(
+                        strips[0][1], requires_grad=False
+                    )
+                if hasattr(layer, "_buffers"):
+                    layer._buffers.pop("w2_weight", None)
+                    layer._buffers.pop("w2_weight_scale", None)
+                del w2, s2
+            register_w2_strips(self._runtime_weights, strips)
+
         if self.moe.use_deepep_ht_kernels:
             from vllm.model_executor.layers.fused_moe.all2all_utils import (
                 maybe_make_prepare_finalize,

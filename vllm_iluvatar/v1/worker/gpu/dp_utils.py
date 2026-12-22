@@ -55,12 +55,17 @@ def _publish_all_ranks_decode_only(
     """Agree the per-rank uniform-decode and idle-dummy votes; return True if all idle."""
     bits = torch.zeros((2, dp_size), dtype=torch.int32)
     bits[0, dp_rank] = int(bool(uniform_decode))
+    from ..cq_gc_sync import consume as _gc_consume
+    from ..cq_gc_sync import vote as _gc_vote
+
     bits[1, dp_rank] = int(is_idle_dummy_batch())
     skip_coord = should_skip_dp_coordination()
     if skip_coord:
         bits[:] = bits[:, dp_rank, None]
     else:
+        bits[1, dp_rank] += _gc_vote() << 1
         dist.all_reduce(bits, group=get_dp_group().cpu_group)
+        _gc_consume(bits[1])
     if not skip_coord and _all_ranks_set(bits[1]):
         set_last_all_ranks_decode_only(False)
         mark_idle_dummy_short_circuited()

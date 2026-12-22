@@ -20,6 +20,8 @@ Remove   : when Iluvatar provides compatible router GEMM kernels for these
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -103,13 +105,27 @@ class IluGateLinear(GateLinear):
             import ixformer.inference.functions as ixfops
 
             n = self.weight.shape[0]
+            output = None
             if (
-                hasattr(ixfops, "router_gate_gemm")
-                and n > ilu_envs.VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD
+                x.ndim == 2
+                and x.shape[0] > 512
+                and 128 < n <= 384
+                and x.shape[1] >= 128
+                and x.shape[1] % 32 == 0
+                and os.environ.get("DP8_FAST_OPS", "0") == "1"
             ):
-                output = ixfops.router_gate_gemm(x, self.weight)
-            else:
-                output = ixfops.gemm_bf16_bf16_fp32(x, self.weight, format="TN")
+                from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+
+                if dp8_fast_ops.FAST_ROUTER_GATE:
+                    output = dp8_fast_ops.router_gate_gemm_prefill(x, self.weight)
+            if output is None:
+                if (
+                    hasattr(ixfops, "router_gate_gemm")
+                    and n > ilu_envs.VLLM_ILU_ROUTER_GATE_GEMM_N_THRESHOLD
+                ):
+                    output = ixfops.router_gate_gemm(x, self.weight)
+                else:
+                    output = ixfops.gemm_bf16_bf16_fp32(x, self.weight, format="TN")
             output_bias = self.bias if self.skip_bias_add else None
             return (output, output_bias) if self.return_bias else output
 

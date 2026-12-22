@@ -13,6 +13,7 @@ Registered via IluPlatform.get_device_communicator_cls().
 """
 
 import math
+import os
 import socket
 import weakref
 
@@ -28,6 +29,7 @@ from vllm.logger import init_logger
 
 from vllm_iluvatar import envs
 
+from . import tiled_ragged
 from .compact_ragged import compact_all_gather, compact_gather_beneficial
 
 logger = init_logger(__name__)
@@ -116,6 +118,7 @@ class IluCommunicator(CudaCommunicator):
         tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
+        self._ragged_tile_mb = int(os.getenv("DP8_RAGGED_TILE_MB", "0"))
         self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
         super().__init__(
             cpu_group,
@@ -387,6 +390,14 @@ class IluCommunicator(CudaCommunicator):
                 if restore_dtype is not None:
                     result = result.view(restore_dtype)
                 return result
+            rows = tiled_ragged.rows_per_tile(inp_c, sizes, comm._ragged_tile_mb)
+            if rows and not torch.cuda.is_current_stream_capturing():
+                result = tiled_ragged.all_gather(
+                    inp_c, sizes, comm.rank_in_group, rows, comm.all_gather_into_tensor
+                )
+                return (
+                    result.view(restore_dtype) if restore_dtype is not None else result
+                )
             padded = torch.zeros(
                 (max_size,) + rest, dtype=inp_c.dtype, device=inp_c.device
             )
@@ -481,6 +492,23 @@ class IluCommunicator(CudaCommunicator):
         assert input_tensor.shape[0] == sum(sizes)
         max_size = max(sizes)
         rest = tuple(input_tensor.shape[1:])
+        rows = tiled_ragged.rows_per_tile(input_tensor, sizes, comm._ragged_tile_mb)
+        if rows and not torch.cuda.is_current_stream_capturing():
+
+            def reduce(output, input_chunk):
+                if comm.use_vllm_comm:
+                    ixfd.reduce_scatter_tensor(
+                        output, input_chunk, group=comm.ixfd_group, async_op=True
+                    )
+                else:
+                    torch.distributed.reduce_scatter_tensor(
+                        output, input_chunk, group=comm.device_group
+                    )
+
+            result = tiled_ragged.reduce_scatter(
+                input_tensor, sizes, comm.rank_in_group, rows, reduce
+            )
+            return result.movedim(0, dim).contiguous()
         padded = torch.zeros(
             (world_size * max_size,) + rest,
             dtype=input_tensor.dtype,

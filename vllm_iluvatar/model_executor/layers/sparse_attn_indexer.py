@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import ixformer.inference.functions as ixfops
 import torch
 import torch.distributed as dist
@@ -35,6 +37,11 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 
 logger = init_logger(__name__)
+
+if os.environ.get("DP8_INDEXER_SHORTLIST", "0") == "1":
+    from vllm_iluvatar.models.deepseek_v41.dp8_indexer_shortlist import (
+        indexer_mqa_topk_fp8,
+    )
 
 
 @triton.jit

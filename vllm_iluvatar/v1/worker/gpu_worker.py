@@ -1339,3 +1339,8 @@ def _model_output_has_kv_events(model_output) -> bool:
         or kv_out.failed_recving
         or kv_out.kv_connector_worker_meta
     )
+
+
+from .cq_gc_sync import attach as _attach_sync_gc  # noqa: E402
+
+_attach_sync_gc(IluWorker)

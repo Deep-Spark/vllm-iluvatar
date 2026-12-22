@@ -74,6 +74,13 @@ from vllm_iluvatar.models.deepseek_v41.compressed_kv_restore import (
 from vllm_iluvatar.models.deepseek_v41.compressor import (
     IluDeepseekCompressor,
 )
+from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+    fmhadsa_fast,
+    fmhadsa_fast_inv_rope_fp8,
+    inv_rope_fp8_quant_fast,
+    inv_rope_fp8_quant_tiles,
+    qkv_insert_qquant_fast,
+)
 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
     SPLIT_INDEXER_FORMAT,
     indexer_kv_layout,
@@ -96,6 +103,10 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     indexer_kv_dtype,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import IluDeepseekV4SWACache
+
+_DP8_KV_ONLY_QUERY = os.environ.get("DP8_KV_ONLY_QUERY", "0") == "1"
+_DP8_INVERSE_TILE = int(os.environ.get("DP8_INVERSE_TILE", "0"))
+_DP8_WO_A_IXMM = os.environ.get("DP8_WO_A_IXMM", "0") == "1"
 
 if TYPE_CHECKING:
     from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
@@ -291,6 +302,7 @@ _INDEX_PAGE_ROW_BYTES = 256
 
 _INDEXER_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 _INDEXER_LOGITS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_FP8_Q_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _ATTN_SCRATCH_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
 
 _DBG_TOPK = ilu_envs.VLLM_ILU_V41_DEBUG_TOPK
@@ -1100,6 +1112,11 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         device = current_platform.device_type
         dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else -1
         window_cols = max(256, ((self.window_size + 255) // 256) * 256)
+        self._indexer_before_query = os.getenv("DP8_INDEXER_BEFORE_Q") == "1"
+        self._share_q_projection_output = os.getenv("DP8_SHARED_Q_OUTPUT") == "1"
+        self._reuse_fused_output = (
+            max_tokens == 16384 and os.getenv("DP8_GROUPED_ATTN_OUT") == "1"
+        )
         scratch_key = (
             dev_idx,
             max_tokens,
@@ -1315,9 +1332,21 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         self.kv_page_alignment = 512 if self.kv_cache_dtype == "fp8_e4m3" else 576
         self.kv_scale = 1.0
         if self.kv_cache_dtype == "fp8_e4m3":
-            self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = (
-                _fp8_query_buffers(self._attn_out, fp8_query_scratch)
-            )
+            if fp8_query_scratch is not None:
+                self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = (
+                    _fp8_query_buffers(self._attn_out, fp8_query_scratch)
+                )
+            elif os.getenv("DP8_SHARE_PREFILL_SCRATCH") == "1":
+                q_key = (id(vllm_config), self.kv_cache_dtype, scratch_key)
+                q_buffers = _FP8_Q_SCRATCH.get(q_key)
+                if q_buffers is None:
+                    q_buffers = _fp8_query_buffers(self._attn_out, None)
+                    _FP8_Q_SCRATCH[q_key] = q_buffers
+                self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = q_buffers
+            else:
+                self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = (
+                    _fp8_query_buffers(self._attn_out, None)
+                )
 
         swa_bounded_replay = _resolve_swa_bounded_replay(cache_config, vllm_config)
         self.swa_cache_layer = IluDeepseekV41SWACache(
@@ -1676,6 +1705,270 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
         return self.wo_b(z.flatten(1))
 
+    def begin_prefill_split_prepare(
+        self,
+        num_tokens: int,
+        positions: torch.Tensor,
+        *,
+        cache_only: bool = False,
+    ):
+        """Check eligibility for split-half prefill attention preparation."""
+        if (
+            num_tokens <= 8192
+            or self.kv_cache_dtype != "fp8_e4m3"
+            or self.compressed_kv_format is not None
+            or self.cos_sin.dtype != torch.float32
+            or self.cos_sin.shape[1] != 64
+            or positions.dtype != torch.int64
+            or positions.dim() != 1
+            or positions.shape[0] != num_tokens
+        ):
+            return None
+        if cache_only:
+            if not _DP8_KV_ONLY_QUERY:
+                return None
+        else:
+            if (
+                not self._share_q_projection_output
+                or not envs.VLLM_ILU_V41_FUSED_Q_QUANT
+                or not hasattr(self, "_q_fp8_pt")
+                or not hasattr(self, "_q_scale_pt")
+                or getattr(self, "_grouped_int8_o_proj", False)
+                or getattr(self, "_fuse_query_quant", False)
+            ):
+                return None
+            from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops as _dp8_fast
+
+            if not _dp8_fast.FAST_QKV:
+                return None
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        if (
+            swa_metadata is None
+            or self._num_decode_tokens(num_tokens) != 0
+            or self._covered_tokens(num_tokens) != num_tokens
+        ):
+            return None
+        attn_out = None if cache_only else self._attn_out[:num_tokens]
+        if attn_out is not None and (
+            attn_out.dtype != torch.bfloat16
+            or attn_out.shape[1:] != (64, 512)
+            or not attn_out.is_contiguous()
+        ):
+            return None
+        slots = self._padded_insert_slots(swa_metadata.slot_mapping, num_tokens)
+        if slots.dtype != torch.int64:
+            return None
+        dev = positions.device
+        act_dtype = self._attn_out.dtype
+        kv_score = (
+            torch.empty(
+                (num_tokens, self.compressor.fused_wkv_wgate.weight.shape[0]),
+                dtype=torch.float32,
+                device=dev,
+            )
+            if self.compressor is not None
+            else None
+        )
+        indexer_weights = (
+            torch.empty((num_tokens, self.indexer.n_head), dtype=act_dtype, device=dev)
+            if (not cache_only and self.indexer is not None)
+            else None
+        )
+        qr_full = (
+            torch.empty((num_tokens, self.q_lora_rank), dtype=act_dtype, device=dev)
+            if (not cache_only and self.indexer is not None)
+            else None
+        )
+        q_dummy = (
+            torch.zeros((num_tokens, 1, self.head_dim), dtype=act_dtype, device=dev)
+            if cache_only
+            else None
+        )
+        self._decode_inv_rope_applied = False
+        self._prefill_inv_rope_applied = False
+        self._prefill_fp8_o_proj_cache = None
+        self._prefill_expected_tokens = 0 if cache_only else num_tokens
+        self._prefill_q_source = None
+        return (
+            attn_out,
+            attn_metadata,
+            slots,
+            cache_only,
+            kv_score,
+            indexer_weights,
+            qr_full,
+            q_dummy,
+        )
+
+    def run_prefill_split_slice(
+        self,
+        ctx,
+        start: int,
+        end: int,
+        h_slice: torch.Tensor,
+        h_fp8_slice: torch.Tensor,
+        h_scale_slice: torch.Tensor,
+        pos_slice: torch.Tensor,
+    ) -> None:
+        """Run per-token attention/compressor/indexer input projections + KV/Q insert on [start:end]."""
+        from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+            _Q_PROJECTION_OUTPUT,
+            clear_activation_prequant,
+            register_activation_prequant,
+        )
+
+        (
+            attn_out,
+            _,
+            slots,
+            cache_only,
+            kv_score,
+            indexer_weights,
+            qr_full,
+            q_dummy,
+        ) = ctx
+        if kv_score is not None:
+            kv_score[start:end].copy_(
+                ixfshared.gemm_bf16_bf16_fp32(
+                    h_slice,
+                    self.compressor.fused_wkv_wgate.weight,
+                    format="TN",
+                )
+            )
+        if indexer_weights is not None:
+            w_sl, _ = self.indexer.weights_proj(h_slice)
+            indexer_weights[start:end].copy_(w_sl)
+        register_activation_prequant(h_slice, h_fp8_slice, h_scale_slice)
+        try:
+            qr_kv, _ = self.fused_wqa_wkv(h_slice)
+        finally:
+            clear_activation_prequant()
+        qr, kv = self._split_qkv_and_norm(qr_kv)
+        if cache_only:
+            ixfops.qkv_rope_fp8_pt_insert(
+                q_dummy[start:end],
+                self.swa_cache_layer.kv_cache,
+                kv,
+                slots[start:end],
+                pos_slice,
+                self.cos_sin,
+                kv_scale=self.kv_scale,
+                q_fp8=None,
+                q_scale=None,
+                backend="ixformer_native",
+            )
+            return
+        if qr_full is not None:
+            qr_full[start:end].copy_(qr)
+        out_slice = attn_out[start:end]
+        token = _Q_PROJECTION_OUTPUT.set((qr.data_ptr(), out_slice.flatten(1)))
+        try:
+            q = self._wq_b_proj(qr)
+        finally:
+            _Q_PROJECTION_OUTPUT.reset(token)
+        if q.data_ptr() != out_slice.data_ptr():
+            out_slice.copy_(q)
+            q = out_slice
+        qkv_insert_qquant_fast(
+            q,
+            self._q_fp8_pt[start:end],
+            self._q_scale_pt[start:end],
+            kv,
+            self.swa_cache_layer.kv_cache,
+            slots[start:end],
+            pos_slice,
+            self.cos_sin,
+            float(self.kv_scale),
+        )
+
+    def finish_prefill_split_attn(
+        self,
+        ctx,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Complete prefill compressor/indexer/sparse-MLA attention + output projection after both halves."""
+        (
+            attn_out,
+            attn_metadata,
+            _,
+            cache_only,
+            kv_score,
+            indexer_weights,
+            qr_full,
+            _,
+        ) = ctx
+        latent: torch.Tensor | None = None
+        if self.compressor is not None:
+            latent = self.compressor(
+                kv_score,
+                positions,
+                rotary_emb=self.rotary_emb,
+                row_out=self.main_kv_rows if self.is_kv_sender else None,
+                scale_out=self.main_kv_scale_rows if self.is_kv_sender else None,
+            )
+            self.compressor.insert_cache(
+                latent,
+                positions,
+                self.rotary_emb,
+                row_out=self.main_kv_rows if self.is_kv_sender else None,
+            )
+        if cache_only:
+            if self.indexer is not None and self.indexer.owns_k:
+                self.indexer._produce_k(latent, positions, self.indexer_rotary_emb)
+            if isinstance(attn_metadata, dict) and has_kv_transfer_group():
+                get_kv_transfer_group().save_kv_layer(
+                    self.prefix, self.kv_cache, attn_metadata
+                )
+            logger.info_once(
+                "V4.1 cross-layer split-half cache_only prefill active at %s tokens",
+                positions.shape[0],
+            )
+            return hidden_states
+
+        n = attn_out.shape[0]
+        self._prefill_q_source = (
+            attn_out.data_ptr(),
+            n,
+            attn_out.stride(0) * attn_out.element_size(),
+        )
+        if self.indexer is not None:
+            index_q, _, index_weights_out = self.indexer(
+                qr_full, latent, indexer_weights, positions, self.indexer_rotary_emb
+            )
+            if index_q is not None:
+                self._select_sparse_index(hidden_states, index_q, index_weights_out)
+            del index_q, index_weights_out
+            logger.info_once(
+                "V4.1 cross-layer split-half indexer/compressor prefill attention active at %s tokens",
+                n,
+            )
+        else:
+            logger.info_once(
+                "V4.1 cross-layer split-half prefill attention active at %s tokens",
+                n,
+            )
+        if isinstance(attn_metadata, dict) and has_kv_transfer_group():
+            get_kv_transfer_group().save_kv_layer(
+                self.prefix, self.kv_cache, attn_metadata
+            )
+        self._sparse_indexer_and_attn(
+            hidden_states,
+            None,
+            None,
+            attn_out,
+            None,
+            positions,
+            attn_out,
+        )
+        return self._project_attention_output(attn_out, positions)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1698,6 +1991,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 attn_out[covered:].zero_()
         self._decode_inv_rope_applied = False
         self._prefill_inv_rope_applied = False
+        self._prefill_fp8_o_proj_cache = None
+        self._prefill_expected_tokens = (
+            attn_out.shape[0] - self._num_decode_tokens(attn_out.shape[0])
+            if attn_out is not None
+            else 0
+        )
         projection_input = self._prepare_and_attn(
             hidden_states,
             qr,
@@ -1746,13 +2045,87 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         n_dec = self._num_decode_tokens(attn_out.shape[0])
         n_pref = attn_out.shape[0] - n_dec
         if self._uses_prefill_fp8_o_proj(n_pref):
-            grouped, scales = ixfshared.fused_inv_rope_fp8_quant(
-                attn_out[n_dec:],
-                positions[n_dec:],
-                self.cos_sin,
-                self.n_local_groups,
-            )
-            prefill_out = self._project_grouped_fp8(grouped, scales)
+            source = attn_out[n_dec:]
+            from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops as _dp8_fast
+
+            cached_fp8 = getattr(self, "_prefill_fp8_o_proj_cache", None)
+            self._prefill_fp8_o_proj_cache = None
+            if cached_fp8 is not None and cached_fp8[0].shape[1] == n_pref:
+                grouped, scales = cached_fp8
+            elif (
+                _dp8_fast.FAST_INV_ROPE
+                and self.n_local_groups == 8
+                and source.dtype == torch.bfloat16
+                and source.shape[1:] == (64, 512)
+                and source.is_contiguous()
+                and self.cos_sin.dtype == torch.float32
+                and self.cos_sin.shape[1] == 64
+            ):
+                from ixformer.inference.functions.ops.gemm.fp8.einsum import (
+                    alloc_readsafe_scale,
+                )
+
+                grouped = torch.empty(
+                    (8, n_pref, 4096), device=source.device, dtype=torch.float8_e4m3fn
+                )
+                scales = alloc_readsafe_scale(8, n_pref, device=source.device)
+                inv_rope_fp8_quant_fast(
+                    source, positions[n_dec:], self.cos_sin, grouped, scales
+                )
+            elif (
+                _DP8_INVERSE_TILE == 256
+                and self.n_local_groups == 8
+                and source.dtype == torch.bfloat16
+                and source.shape[1:] == (64, 512)
+                and self.cos_sin.dtype == torch.float32
+                and self.cos_sin.shape[1] == 64
+            ):
+                from ixformer.inference.functions.ops.gemm.fp8.einsum import (
+                    alloc_readsafe_scale,
+                )
+
+                grouped = torch.empty(
+                    (8, n_pref, 4096), device=source.device, dtype=torch.float8_e4m3fn
+                )
+                scales = alloc_readsafe_scale(8, n_pref, device=source.device)
+                inv_rope_fp8_quant_tiles(
+                    source, positions[n_dec:], self.cos_sin, grouped, scales, 256
+                )
+            else:
+                grouped, scales = ixfshared.fused_inv_rope_fp8_quant(
+                    source,
+                    positions[n_dec:],
+                    self.cos_sin,
+                    self.n_local_groups,
+                )
+            if _DP8_WO_A_IXMM:
+                projected = torch.empty(
+                    (n_pref, self.n_local_groups, self.o_lora_rank),
+                    dtype=torch.bfloat16,
+                    device=grouped.device,
+                )
+                ixfshared.fp8_per_channel_mm(
+                    grouped,
+                    self.wo_a.prefill_bmm_b_fp8,
+                    scales,
+                    self.wo_a.prefill_bmm_bs,
+                    output=projected.transpose(0, 1),
+                    backend="ixmm",
+                )
+            else:
+                projected = ixfshared.fp8_per_channel_einsum(
+                    grouped,
+                    self.wo_a.prefill_bmm_b_fp8,
+                    scales,
+                    self.wo_a.prefill_bmm_bs,
+                )
+            _defer_t0 = getattr(self, "_defer_wo_b_t0", 0)
+            if _defer_t0 > 0 and n_dec == 0 and projected.shape[0] > _defer_t0:
+                self._defer_wo_b_t0 = 0
+                flat_proj = projected.flatten(1)
+                self._deferred_wo_b_tail = flat_proj[_defer_t0:]
+                return self.wo_b(flat_proj[:_defer_t0])
+            prefill_out = self.wo_b(projected.flatten(1))
             if n_dec == 0:
                 return prefill_out
             if not self._decode_inv_rope_applied:
@@ -1850,6 +2223,19 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             return fused_query_norm(
                 qr, kv, self.q_norm.weight, self.kv_norm.weight, self.eps
             )
+        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops as _dp8_fast
+
+        if (
+            _dp8_fast.FAST_RMS_NORM_QK
+            and qr.dtype == torch.bfloat16
+            and kv.dtype == torch.bfloat16
+            and qr.is_cuda
+            and qr.stride(-1) == 1
+            and kv.stride(-1) == 1
+        ):
+            return _dp8_fast.rms_norm_qk(
+                qr, kv, self.q_norm.weight, self.kv_norm.weight, self.eps
+            )
         return ixfshared.rms_norm_qk(
             qr, kv, self.q_norm.weight, self.kv_norm.weight, self.eps
         )
@@ -1865,6 +2251,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         attn_metadata: (
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
+        *,
+        quantize_query: bool = True,
     ) -> torch.Tensor:
         """RoPE q in place and publish kv as this layer's window record."""
         self._prefill_q_source = None
@@ -1879,22 +2267,52 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if self.kv_cache_dtype == "fp8_e4m3":
             n = q.shape[0]
             fuse_q = (
-                envs.VLLM_ILU_V41_FUSED_Q_QUANT
+                quantize_query
+                and envs.VLLM_ILU_V41_FUSED_Q_QUANT
                 and hasattr(self, "_q_fp8_pt")
                 and hasattr(self, "_q_scale_pt")
             )
-            ixfops.qkv_rope_fp8_pt_insert(
-                q,
-                self.swa_cache_layer.kv_cache,
-                kv,
-                self._padded_insert_slots(swa_metadata.slot_mapping, n),
-                positions,
-                self.cos_sin,
-                kv_scale=self.kv_scale,
-                q_fp8=self._q_fp8_pt[:n] if fuse_q else None,
-                q_scale=self._q_scale_pt[:n] if fuse_q else None,
-                backend="ixformer_native",
-            )
+            slots = self._padded_insert_slots(swa_metadata.slot_mapping, n)
+            from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops as _dp8_fast
+
+            if (
+                fuse_q
+                and _dp8_fast.FAST_QKV
+                and n > 16
+                and q.dtype == torch.bfloat16
+                and kv.dtype == torch.bfloat16
+                and q.shape[1:] == (64, 512)
+                and q.is_contiguous()
+                and kv.is_contiguous()
+                and self.cos_sin.dtype == torch.float32
+                and self.cos_sin.shape[1] == 64
+                and slots.dtype == torch.int64
+                and positions.dtype == torch.int64
+            ):
+                qkv_insert_qquant_fast(
+                    q,
+                    self._q_fp8_pt[:n],
+                    self._q_scale_pt[:n],
+                    kv,
+                    self.swa_cache_layer.kv_cache,
+                    slots,
+                    positions,
+                    self.cos_sin,
+                    float(self.kv_scale),
+                )
+            else:
+                ixfops.qkv_rope_fp8_pt_insert(
+                    q,
+                    self.swa_cache_layer.kv_cache,
+                    kv,
+                    slots,
+                    positions,
+                    self.cos_sin,
+                    kv_scale=self.kv_scale,
+                    q_fp8=self._q_fp8_pt[:n] if fuse_q else None,
+                    q_scale=self._q_scale_pt[:n] if fuse_q else None,
+                    backend="ixformer_native",
+                )
             if fuse_q:
                 self._prefill_q_source = (
                     q.data_ptr(),
@@ -2004,6 +2422,25 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 row_out=self.main_kv_rows if self.is_kv_sender else None,
             )
 
+        # Indexer selection reads compressed index keys, independently of the
+        # BF16 main-query projection. On long all-prefill batches, finish it
+        # before materializing Q so a 1 GiB Q never overlaps the score workspace.
+        early_selection = (
+            self._indexer_before_query
+            and not cache_only
+            and indexer is not None
+            and kv.shape[0] > 8192
+            and isinstance(attn_metadata, dict)
+            and self._num_decode_tokens(kv.shape[0]) == 0
+        )
+        if early_selection:
+            index_q, _, index_weights_out = indexer(
+                qr, latent, indexer_weights, positions, self.indexer_rotary_emb
+            )
+            if index_q is not None:
+                self._select_sparse_index(hidden_states, index_q, index_weights_out)
+            index_q, index_weights_out = None, None
+
         # A truncated Prefill producer publishes this layer's cache. Its query
         # and scores have no consumer. Keep mixed batches and graph paths intact.
         q = None
@@ -2019,18 +2456,63 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 backend="ixformer_native",
             )
         else:
-            q = self._wq_b_proj(qr)
-            self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
-
-        if indexer is not None:
-            index_q, _, index_weights_out = indexer(
-                qr,
-                latent,
-                indexer_weights,
-                positions,
-                self.indexer_rotary_emb,
-                cache_only=terminal_swa is not None,
+            prune_query = (
+                _DP8_KV_ONLY_QUERY and cache_only and self.kv_cache_dtype == "fp8_e4m3"
             )
+            # Native insertion requires H >= 1; Q is unused on the KV-only path.
+            if prune_query:
+                q = torch.zeros(
+                    (kv.shape[0], 1, self.head_dim), dtype=kv.dtype, device=kv.device
+                )
+            elif (
+                self._share_q_projection_output
+                and not cache_only
+                and out is not None
+                and isinstance(qr, torch.Tensor)
+                and kv.shape[0] > 8192
+                and out.shape[1:] == (64, 512)
+                and out.is_contiguous()
+                and self.kv_cache_dtype == "fp8_e4m3"
+                and self.compressed_kv_format is None
+                and envs.VLLM_ILU_V41_FUSED_Q_QUANT
+                and hasattr(self, "_q_fp8_pt")
+                and isinstance(attn_metadata, dict)
+                and self._num_decode_tokens(kv.shape[0]) == 0
+                and self._covered_tokens(kv.shape[0]) == kv.shape[0]
+            ):
+                from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                    _Q_PROJECTION_OUTPUT,
+                )
+
+                token = _Q_PROJECTION_OUTPUT.set((qr.data_ptr(), out.flatten(1)))
+                try:
+                    q = self._wq_b_proj(qr)
+                finally:
+                    _Q_PROJECTION_OUTPUT.reset(token)
+                if q.data_ptr() == out.data_ptr():
+                    logger.info_once(
+                        "Prefill Wq-B writes the shared attention output at %s tokens",
+                        q.shape[0],
+                    )
+            else:
+                q = self._wq_b_proj(qr)
+            self._fused_qnorm_rope_kv_insert(
+                q, kv, positions, attn_metadata, quantize_query=not prune_query
+            )
+
+        if indexer is not None and not early_selection:
+            if cache_only and terminal_swa is None:
+                if indexer.owns_k:
+                    indexer._produce_k(latent, positions, self.indexer_rotary_emb)
+            else:
+                index_q, _, index_weights_out = indexer(
+                    qr,
+                    latent,
+                    indexer_weights,
+                    positions,
+                    self.indexer_rotary_emb,
+                    cache_only=terminal_swa is not None,
+                )
 
         # Caches for this layer are written. The producer counts one call per
         # layer; the rank send starts only after that count hits zero.
@@ -2185,6 +2667,18 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
         return None
 
+    def _select_sparse_index(self, hidden_states, index_q, index_weights):
+        self.indexer.indexer_op(
+            hidden_states,
+            index_q,
+            None,
+            index_weights,
+        )
+        if _DBG_TOPK and self.topk_indices_buffer is not None:
+            _dbg_topk(self.prefix, index_q, index_weights, self.topk_indices_buffer)
+        if self.compressed_kv_workspace is not None:
+            self.compressed_kv_workspace.restore.invalidate()
+
     def _sparse_indexer_and_attn(
         self,
         hidden_states: torch.Tensor,
@@ -2197,16 +2691,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     ) -> GroupedInt8AttentionOutput | None:
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
-            self.indexer.indexer_op(
-                hidden_states,
-                index_q,
-                None,
-                index_weights,
-            )
-            if _DBG_TOPK and self.topk_indices_buffer is not None:
-                _dbg_topk(self.prefix, index_q, index_weights, self.topk_indices_buffer)
-            if self.compressed_kv_workspace is not None:
-                self.compressed_kv_workspace.restore.invalidate()
+            self._select_sparse_index(hidden_states, index_q, index_weights)
 
         return self.forward_mqa(q, kv, positions, out)
 
@@ -2722,6 +3207,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
             return
         if self.kv_cache_dtype == "fp8_e4m3":
+            fuse_prefill_fp8_o_proj = (
+                prefill
+                and output.shape[0] == getattr(self, "_prefill_expected_tokens", -1)
+                and self._uses_prefill_fp8_o_proj(output.shape[0])
+                and not getattr(self, "_grouped_int8_o_proj", False)
+                and not self._uses_fused_inverse_rope()
+            )
             if prefill:
                 use_fmhadsa = use_fmhadsa and _v41_prefill_fmhadsa()
             elif self._use_decode_fmhadsa(
@@ -2740,6 +3232,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 use_fmhadsa=use_fmhadsa,
                 positions=positions,
                 cos_sin_cache=cos_sin_cache,
+                fuse_prefill_fp8_o_proj=fuse_prefill_fp8_o_proj,
             )
             if inv_rope_done:
                 self._mark_inverse_rope_applied(prefill)
@@ -2882,6 +3375,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         use_fmhadsa: bool = False,
         positions: torch.Tensor | None = None,
         cos_sin_cache: torch.Tensor | None = None,
+        fuse_prefill_fp8_o_proj: bool = False,
     ) -> bool:
         """Return whether the reader applied inverse RoPE to the output."""
         if q.shape[1] not in _PT_MLA_HEADS:
@@ -2899,6 +3393,106 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             sparse_op = ixfops.sparse_mla_fp8_pt_inv_rope
             kwargs = {"positions": positions, "cos_sin_cache": cos_sin_cache}
         else:
+            from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops as _dp8_fast_ops
+
+            if (
+                use_fmhadsa
+                and q.shape[1] == 64
+                and q_fp8.is_contiguous()
+                and output.is_contiguous()
+                and _dp8_fast_ops.FAST_FMHADSA
+            ):
+                tiled_swa = self._tile_window(swa_indices)
+                idx_buf = _dp8_fast_ops.get_scratch(
+                    q.device,
+                    "fmhadsa_idx0",
+                    (tiled_swa.shape[0], tiled_swa.shape[1]),
+                    torch.int32,
+                )
+                tiled_extra = (
+                    None if extra_indices is None else _tiled_index_rows(extra_indices)
+                )
+                eidx_buf = (
+                    None
+                    if tiled_extra is None
+                    else _dp8_fast_ops.get_scratch(
+                        q.device,
+                        "fmhadsa_idx1",
+                        (tiled_extra.shape[0], tiled_extra.shape[1]),
+                        torch.int32,
+                    )
+                )
+                kv_sc_dev = getattr(self, "_fmhadsa_kv_scale_dev", None)
+                if kv_sc_dev is None or kv_sc_dev.device != q.device:
+                    kv_sc_dev = torch.tensor(
+                        [float(self.kv_scale)], device=q.device, dtype=torch.float32
+                    )
+                    self._fmhadsa_kv_scale_dev = kv_sc_dev
+                if (
+                    fuse_prefill_fp8_o_proj
+                    and _dp8_fast_ops.FAST_FMHADSA_FUSED_INV_ROPE
+                    and self.n_local_groups == 8
+                    and q_fp8.shape[0] < 131072
+                    and positions is not None
+                    and positions.is_contiguous()
+                    and self.cos_sin.dtype == torch.float32
+                    and self.cos_sin.shape[1] == 64
+                ):
+                    from ixformer.inference.functions.ops.gemm.fp8.einsum import (
+                        alloc_readsafe_scale,
+                    )
+
+                    n_tok = q_fp8.shape[0]
+                    if self._reuse_fused_output and output.dtype == torch.bfloat16:
+                        # The fused kernel consumes the separate quantized Q and
+                        # produces grouped FP8 directly. This prefill output slice
+                        # has no BF16 reader when the grouped result is cached.
+                        grouped = (
+                            output.view(torch.float8_e4m3fn)
+                            .view(-1)[: 8 * n_tok * 4096]
+                            .view(8, n_tok, 4096)
+                        )
+                    else:
+                        grouped = torch.empty(
+                            (8, n_tok, 4096), device=q.device, dtype=torch.float8_e4m3fn
+                        )
+                    scales = alloc_readsafe_scale(8, n_tok, device=q.device)
+                    fmhadsa_fast_inv_rope_fp8(
+                        q_fp8,
+                        q_scale,
+                        self.swa_cache_layer.kv_cache,
+                        tiled_swa,
+                        idx_buf,
+                        swa_lens,
+                        self.attn_sink,
+                        kv_sc_dev,
+                        extra_cache,
+                        tiled_extra,
+                        eidx_buf,
+                        extra_lens,
+                        positions,
+                        self.cos_sin,
+                        grouped,
+                        scales,
+                    )
+                    self._prefill_fp8_o_proj_cache = (grouped, scales)
+                    return False
+                fmhadsa_fast(
+                    q_fp8,
+                    q_scale,
+                    self.swa_cache_layer.kv_cache,
+                    tiled_swa,
+                    idx_buf,
+                    swa_lens,
+                    self.attn_sink,
+                    kv_sc_dev,
+                    extra_cache,
+                    tiled_extra,
+                    eidx_buf,
+                    extra_lens,
+                    output,
+                )
+                return False
             sparse_op = ixfops.fmhadsa if use_fmhadsa else ixfops.sparse_mla_fp8_pt
             kwargs = {"backend": "ixformer_native"}
         # FMHADSA reads the row stride. The alternate readers require tiled indices.

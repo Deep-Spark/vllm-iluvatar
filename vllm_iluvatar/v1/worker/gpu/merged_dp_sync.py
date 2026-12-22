@@ -68,11 +68,16 @@ def sync_cudagraph_and_dp_padding(
     vote = target.sync_vote(idle=idle) if target is not None else 0
     # Keep the uniform-decode bit independent of target vocabulary participation.
     tensor[6][dp_rank] = int(uniform_decode) | (vote << 1)
+    from ..cq_gc_sync import consume as _gc_consume
+    from ..cq_gc_sync import vote as _gc_vote
+
     tensor[7][dp_rank] = int(idle)
     if skip_coord:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
+        tensor[7][dp_rank] += _gc_vote() << 1
         dist.all_reduce(tensor, group=group)
+        _gc_consume(tensor[7])
 
     if target is not None:
         target.resolve_capacity(None if skip_coord else (tensor[6] >> 1))

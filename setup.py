@@ -323,5 +323,10 @@ setup(
     install_requires=get_requirements(),
     ext_modules=EXT_MODULES,
     cmdclass=CMDCLASS,
-    package_data={"vllm_iluvatar": ["_git_id.py"]},
+    package_data={
+        "vllm_iluvatar": [
+            "_git_id.py",
+            "models/deepseek_v41/dp8_learned_placement.json",
+        ]
+    },
 )

@@ -171,6 +171,7 @@ def split_indexer_prefill_chunks(
     logits_elem_bytes: int = 4,
     subchunk_q_align: int = 1,
     logits_width_align: int = 1,
+    bf16_rectangular: bool = False,
 ) -> list[tuple[slice, slice]]:
     """
     Split prefill requests into chunks for the sparse indexer, respecting:
@@ -198,19 +199,21 @@ def split_indexer_prefill_chunks(
 
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    max_logits_elems = max_logits_bytes // int(logits_elem_bytes)
+    elem_bytes = 2 if bf16_rectangular else max(1, int(logits_elem_bytes))
+    max_logits_elems = max(1, max_logits_bytes // elem_bytes)
     end = 0
 
     while end < n:
         start, chunk_m, chunk_n = end, 0, 0
+        peak_n = 0
 
         while end < n:
             q, s = query_lens_cpu[end].item(), seq_lens_cpu[end].item()
             new_m, new_n = chunk_m + q, chunk_n + s
-            if (
-                new_n <= workspace_size
-                and new_m * _aligned_width(new_n) <= max_logits_elems
-            ):
+            peak = max(peak_n, ((s + 31) // 32) * 32)
+            score_cols = peak if bf16_rectangular else _aligned_width(new_n)
+            if new_n <= workspace_size and new_m * score_cols <= max_logits_elems:
+                peak_n = peak
                 chunk_m, chunk_n = new_m, new_n
                 end += 1
             else:
@@ -220,6 +223,7 @@ def split_indexer_prefill_chunks(
         # on the query dimension.
         if end == start:
             chunk_m, chunk_n = query_lens_cpu[end].item(), seq_lens_cpu[end].item()
+            peak_n = ((chunk_n + 31) // 32) * 32
             end += 1
 
         # DualChunkSwap can leave a PCP rank with only empty segments. There
@@ -227,8 +231,8 @@ def split_indexer_prefill_chunks(
         if chunk_m == 0:
             continue
         req_slice = slice(start + request_offset, end + request_offset)
-        aligned_n = _aligned_width(chunk_n)
-        max_q = max(1, max_logits_elems // aligned_n) if aligned_n > 0 else chunk_m
+        score_cols = peak_n if bf16_rectangular else _aligned_width(chunk_n)
+        max_q = max(1, max_logits_elems // score_cols) if score_cols > 0 else chunk_m
         if subchunk_q_align > 1 and chunk_m > max_q and max_q >= subchunk_q_align:
             max_q = (max_q // subchunk_q_align) * subchunk_q_align
         for q_off in range(0, chunk_m, max_q):
@@ -1970,6 +1974,20 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
             max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            import os as _os
+
+            rect = (
+                _os.getenv("DP8_INDEXER_BF16_RECT") == "1"
+                and self.vllm_config.scheduler_config.max_num_batched_tokens > 8192
+                and isinstance(self, IluDeepseekV41IndexerMetadataBuilder)
+                and _os.getenv("DP8_FAST_OPS") == "1"
+            )
+            if rect and num_prefills > 1:
+                max_logits_bytes = (
+                    int(_os.getenv("DP8_INDEXER_MULTI_MB", "384")) * 1024 * 1024
+                )
+            elif rect and int(prefill_query_lens_cpu.max()) > 8192:
+                rect = False
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
@@ -2007,6 +2025,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.compress_ratio,
                     self.max_prefill_buffer_size,
                     max_logits_bytes,
+                    rect,
                     query_start_loc_cpu.data_ptr(),
                     seq_lens_cpu.data_ptr(),
                     query_start_loc_cpu.numel(),
@@ -2028,6 +2047,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         request_offset=num_decodes,
                         logits_elem_bytes=getattr(self, "_prefill_logits_elem_bytes", 4),
                         subchunk_q_align=getattr(self, "_prefill_subchunk_q_align", 1),
+                        bf16_rectangular=rect,
                     )
                     chunks = self._build_prefill_chunks_fast(
                         chunk_specs,
@@ -2046,6 +2066,7 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     request_offset=num_decodes,
                     logits_elem_bytes=getattr(self, "_prefill_logits_elem_bytes", 4),
                     subchunk_q_align=getattr(self, "_prefill_subchunk_q_align", 1),
+                    bf16_rectangular=rect,
                 )
                 chunks = [
                     self.build_one_prefill_chunk(

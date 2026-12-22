@@ -31,6 +31,9 @@ from vllm.logger import init_logger
 from vllm.utils.func_utils import supports_kw
 
 from vllm_iluvatar import envs
+from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+    engram_gate_collapse_norm_fp8,
+)
 from vllm_iluvatar.models.deepseek_v41.engram_common import (
     build_compressed_token_map as build_compressed_token_map,
 )
@@ -49,6 +52,8 @@ logger = init_logger(f"vllm.{__name__}")
 _FP8_BLOCK = 32
 # Out-of-range hash ids (and DP padding) look up as zeros.
 _DEAD_HASH = -1
+
+_ENGRAM_KV_SCRATCH: dict[tuple, torch.Tensor] = {}
 
 _PREFIX_LOOKUP_PLAN = "_ilu_prefix_engram_lookup"
 
@@ -536,16 +541,16 @@ class IluEngram(nn.Module):
         self.q_weight = read("q_weight").to(device)
         self.k_weight = read("k_weight").to(device)
         self._qk_weight = (self.q_weight.float() * self.k_weight.float()).contiguous()
-        self._kv = (
-            torch.zeros(
-                _max_batched_tokens(),
-                self.wkv_weight.shape[0],
-                dtype=torch.bfloat16,
-                device=device,
-            )
-            if self.wkv_scale is not None
-            else None
-        )
+        self._kv = None
+        if self.wkv_scale is not None:
+            shape = (_max_batched_tokens(), self.wkv_weight.shape[0])
+            share = os.getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
+            key = (id(get_current_vllm_config()), self.wkv_weight.device, shape)
+            self._kv = _ENGRAM_KV_SCRATCH.get(key) if share else None
+            if self._kv is None:
+                self._kv = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+                if share:
+                    _ENGRAM_KV_SCRATCH[key] = self._kv
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Prefetch this replica's heads; across-DP keeps synchronous collectives."""
@@ -633,6 +638,100 @@ class IluEngram(nn.Module):
             x, self.wkv_weight, x_scale, self.wkv_scale, kv, None, backend="ixmm"
         )
         return self._gate(hidden_states, kv)
+
+    def prepare_kv(
+        self,
+        hash_ids: torch.Tensor,
+        token_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Compute Engram KV projection from prefetched hash rows (independent of x/residual)."""
+        rows = self._rows if self._rows is not None else self.embed(hash_ids)
+        if self._rows is not None and self._prefetch_done is not None:
+            self._finish_prefetch()
+            rows = self.embed.gather_tp_rows(rows)
+        self._rows = None
+        if token_mask is not None:
+            if not torch.is_grad_enabled():
+                rows.masked_fill_(~token_mask.view(-1, 1, 1), 0)
+            else:
+                rows = rows.masked_fill(~token_mask.view(-1, 1, 1), 0)
+        if self.wkv_scale is None:
+            return torch.matmul(rows.flatten(-2), self.wkv_weight.t())
+        x_fp8, x_scale = ixfshared.fp8_per_token_dynamic_scaled(rows.flatten(-2))
+        kv = self._kv[: x_fp8.shape[0]]
+        ixfshared.fp8_per_channel_mm(
+            x_fp8,
+            self.wkv_weight,
+            x_scale,
+            self.wkv_scale,
+            kv,
+            None,
+            backend="ixmm",
+        )
+        return kv
+
+    def forward_fused_mhc(
+        self,
+        hidden_states: torch.Tensor,
+        hash_ids: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        pre_mix_in: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_eps: float,
+        skip_bf16_out: bool = False,
+        reuse_owned_post: bool = False,
+        precomputed_kv: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor
+    ]:
+        """Fused engram gate + sqrsum + collapse + RMSNorm + FP8 quant (TP=1 prefill)."""
+        kv = (
+            precomputed_kv
+            if precomputed_kv is not None
+            else self.prepare_kv(hash_ids, token_mask)
+        )
+        if self._qk_weight is None:
+            self._qk_weight = (
+                self.q_weight.float() * self.k_weight.float()
+            ).contiguous()
+
+        x = hidden_states.contiguous()
+        t, _, h = x.shape
+        gate_fn = engram_gate_collapse_norm_fp8
+        if reuse_owned_post:
+            from .engram_post_tile import gate_into_post
+
+            gate_fn = gate_into_post
+            out = x
+            if not getattr(self, "_logged_post_tile", False):
+                logger.info("ENGRAM_TILED_POST_ACTIVE T=%d scratch_rows=256", t)
+                self._logged_post_tile = True
+        else:
+            out = torch.empty_like(x)
+        sqrsum = torch.empty((t,), device=x.device, dtype=torch.float32)
+        h_out = (
+            None
+            if skip_bf16_out
+            else torch.empty((t, h), device=x.device, dtype=x.dtype)
+        )
+        h_fp8 = torch.empty((t, h), device=x.device, dtype=torch.float8_e4m3fn)
+        h_scale = torch.empty((t,), device=x.device, dtype=torch.float32)
+        gate_fn(
+            x,
+            kv.contiguous(),
+            self._qk_weight,
+            pre_mix_in.contiguous(),
+            norm_weight.contiguous(),
+            out,
+            sqrsum,
+            h_out,
+            h_fp8,
+            h_scale,
+            float(self.eps),
+            float(self.clamp_value),
+            float(norm_eps),
+        )
+        return out, sqrsum, h_out, h_fp8, h_scale
 
     def forward(
         self,

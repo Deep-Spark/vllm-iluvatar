@@ -50,6 +50,7 @@ from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     clear_activation_prequant,
     register_activation_prequant,
+    unregister_activation_prequant,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     _DECODE_EP_BACKEND,
@@ -69,12 +70,17 @@ from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8Model,
     _make_fp8_weights_mapper,
 )
-from vllm_iluvatar.models.deepseek_v41 import mhc
+from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops, mhc
 from vllm_iluvatar.models.deepseek_v41.attention import (
     Fp8QueryScratch,
     IluDeepseekV41Attention,
 )
 from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
+from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+    embed_repeat4_norm_fp8_sqrsum,
+    mhc_post_collapse_norm,
+    mhc_sinkhorn_only,
+)
 from vllm_iluvatar.models.deepseek_v41.engram import (
     EngramLayout,
     IluEngram,
@@ -84,6 +90,9 @@ from vllm_iluvatar.models.deepseek_v41.engram import (
     compute_hash_multipliers,
 )
 from vllm_iluvatar.models.deepseek_v41.pp_plan import build_rank_plan, local_kv_source
+from vllm_iluvatar.models.deepseek_v41.prefill_chunks import prefill_chunks
+
+_DP8_MIXED_PREFILL_PACKED = os.environ.get("DP8_MIXED_PREFILL_PACKED", "0") == "1"
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -153,6 +162,92 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
         tp_size = get_tensor_model_parallel_world_size()
+        self._chunked_ce = (
+            os.getenv("DP8_T3_MULTISIZE") == "1" and os.getenv("DP8_T3_CE_AG") == "1"
+        )
+        self._route_history_dir = os.getenv("DP8_PLACEMENT_HISTORY_DIR")
+        self._check_moe_dir = os.getenv("DP8_COMPARE_MOE_DIR")
+        self._pad_mixed_ce = os.getenv("DP8_T3_PAD_MIXED") == "1"
+        self._mid_schedule = int(os.getenv("DP8_8K_LOGICAL_SPLIT", "0"))
+        self._large_schedule = int(os.getenv("DP8_LARGE_LOGICAL_SPLIT", "0"))
+        self._small_schedule = int(os.getenv("DP8_SMALL_LOGICAL_SPLIT", "0"))
+        self._gpu_rows_small = os.getenv("DP8_T3_DEVICE_ROWS_SMALL") == "1"
+        self._chunks_16k: tuple[int, ...] = ()
+        self._small_mode = os.getenv("DP8_T3_4K_MODE", "one")
+        self._fixed_pct = 0
+        self._max_chunk = 0
+        self._single_large = False
+        self._h1_w13_parts = 1
+        self._h0_ring = ""
+        self._pair_8k = False
+        self._plan_4k = ""
+        self._small_bound = 0
+        self._small_full = False
+        self._prefetch_small_layout = False
+        self._prefetch_mid_layout = False
+        if self._chunked_ce:
+            self._chunks_16k = tuple(
+                int(n) for n in os.getenv("DP8_T3_CHUNKS_16K", "7168,9216").split(",")
+            )
+            if (
+                sum(self._chunks_16k) != 16384
+                or len(self._chunks_16k) < 2
+                or any(n < 1024 or n % 256 or n > 10496 for n in self._chunks_16k)
+                or self._small_mode not in ("one", "two", "legacy")
+            ):
+                raise ValueError("Invalid DP8 CE prefill chunk configuration")
+            budget = vllm_config.scheduler_config.max_num_batched_tokens
+            if budget == 4096:
+                self._plan_4k = os.getenv("DP8_4K_EXPERT_PLAN", "")
+                if self._plan_4k not in ("", "split44", "split50", "exact50", "exact1"):
+                    raise ValueError("Unknown 4K expert plan")
+                if self._plan_4k == "exact1":
+                    self._small_mode = "one"
+            self._prefetch_small_layout = (
+                budget <= 2560 and os.getenv("DP8_2K_PREFETCH_LAYOUT") == "1"
+            )
+            self._prefetch_mid_layout = (
+                budget == 8192 and os.getenv("DP8_8K_PREFETCH_LAYOUT") == "1"
+            )
+            if budget == 2048:
+                self._small_bound = int(os.getenv("DP8_2K_BOUND_PERCENT", "0"))
+            self._small_full = (
+                budget <= 2560 and os.getenv("DP8_SMALL_W2_MODE") == "full"
+            )
+            if budget == 16384:
+                self._fixed_pct = int(os.getenv("DP8_16K_FIXED_ROW_CAP_PCT", "0"))
+                self._row_census_layer = extract_layer_index(prefix)
+                self._preserve_row_arena = bool(self._fixed_pct)
+                if self._row_census_layer >= 20:
+                    self._fixed_pct = 0
+
+                if self._fixed_pct and not 100 <= self._fixed_pct <= 800:
+                    raise ValueError("16K row cap percentage must be in [100,800]")
+                self._h1_w13_parts = int(os.getenv("DP8_H1_W13_PARTS", "1"))
+                if self._h1_w13_parts not in (1, 2, 4, 8):
+                    raise ValueError("Invalid H1 expert launch count")
+                self._h0_ring = os.getenv("DP8_H0_RING_MODE", "")
+                if self._h0_ring not in (
+                    "",
+                    "group",
+                    "gather",
+                    "first",
+                    "second",
+                    "priority",
+                ):
+                    raise ValueError(f"Unknown first-half ring mode {self._h0_ring}")
+            self._single_large = (
+                budget == 16384 and os.getenv("DP8_LARGE_SINGLE") == "1"
+            )
+            self._pair_8k = budget == 16384 and os.getenv("DP8_PAIRED_8K") == "1"
+            if self._pair_8k:
+                self._chunks_16k = (3584, 4608, 3584, 4608)
+            self._max_chunk = (
+                16384
+                if self._single_large
+                else (max(self._chunks_16k) if budget > 8192 else min(budget, 4608))
+            )
+        self._dp8_prefill_packed = os.environ.get("DP8_PREFILL_PACKED") == "1"
 
         self.gate = make_moe_gate(config, prefix)
         self.gate.tid2eid = None
@@ -210,7 +305,20 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             self.shared_experts.act_fn.enable_fuse_quant()
 
         eplb_config = parallel_config.eplb_config
+        from .dp8_static_placement import get_placement
+
+        placement = get_placement()
         n_physical_experts = config.n_routed_experts + eplb_config.num_redundant_experts
+        if placement is not None:
+            assert config.n_routed_experts == 384
+            assert (
+                not parallel_config.enable_eplb
+                and eplb_config.num_redundant_experts == 0
+            )
+            # Storage uses physical slots; gate and Top6 remain logical.
+            layer_idx = int(prefix.split("layers.")[1].split(".")[0])
+            placement.ensure_layer(layer_idx)
+            n_physical_experts = placement.physical_experts[layer_idx]
         if n_physical_experts % tp_size != 0:
             raise ValueError(
                 f"n_physical_experts={n_physical_experts} must be divisible "
@@ -219,7 +327,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,
-            num_experts=config.n_routed_experts,
+            num_experts=(
+                n_physical_experts if placement is not None else config.n_routed_experts
+            ),
             top_k=config.num_experts_per_tok,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -241,6 +351,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # FusedMoE runner alone does not dispatch/combine activations across
         # that group on Iluvatar; the platform mixin owns that collective.
         self.init_ep()
+        from .dp8_static_placement import bind_router
+
+        if placement is not None:
+            bind_router(self, prefix)
         quant = self.experts._quant_method
         quant = getattr(quant, "old_quant_method", quant)
         parallel = self.experts.moe_config.moe_parallel_config
@@ -293,10 +407,1362 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     decode_graph_token_capacities(vllm_config, tp_size),
                 )
 
+    def forward_dp_ep_naive(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_gate_up_input: (
+            tuple[torch.Tensor, torch.Tensor, torch.dtype] | None
+        ) = None,
+    ) -> torch.Tensor:
+        from vllm.forward_context import get_forward_context
+
+        _h1_mhc_cb = getattr(self, "_pending_h1_mhc_cb", None)
+        _h1_mhc_t0 = getattr(self, "_pending_h1_mhc_t0", 0)
+        self._pending_h1_mhc_cb = None
+        self._pending_h1_mhc_t0 = 0
+
+        def _flush_h1_mhc() -> None:
+            nonlocal _h1_mhc_cb
+            if _h1_mhc_cb is not None:
+                _cb = _h1_mhc_cb
+                _h1_mhc_cb = None
+                _cb()
+
+        ctx = get_forward_context()
+        if self._fixed_pct and not getattr(self, "_fixed_reserved", False):
+            from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+                _CompactArena,
+                get_w2_strips,
+            )
+
+            from .fixed_rows import reserve
+
+            method = self.experts._quant_method
+            weights = getattr(method, "_runtime_weights", None)
+            strips = get_w2_strips(weights) if weights is not None else None
+            if strips:
+                reserve(
+                    _CompactArena,
+                    dp8_fast_ops,
+                    method._compute,
+                    weights,
+                    strips,
+                    hidden_states.device,
+                    self._chunks_16k,
+                    self._fixed_pct,
+                )
+                self._fixed_reserved = True
+                logger.info_once(
+                    "16K fixed MoE arena reserved before serving; chunks=%s pct=%d",
+                    self._chunks_16k,
+                    self._fixed_pct,
+                )
+        # Profiling can route every dummy token to the same experts. Its
+        # expanded rows can exceed the compact arena; use the chunked path.
+        if (
+            not dp8_fast_ops.compact_moe_enabled()
+            or torch.cuda.is_current_stream_capturing()
+            or ctx.attn_metadata is None
+        ):
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+        nsplit_raw = (
+            os.environ.get("DP8_P1_NSPLIT_W2") or os.environ.get("P1_NSPLIT_W2") or "0"
+        ).strip()
+        widths_env = (
+            os.environ.get("DP8_P1_NSPLIT_WIDTHS")
+            or os.environ.get("P1_NSPLIT_WIDTHS")
+            or "2048,1792,1280"
+        ).strip()
+        if nsplit_raw == "0" or widths_env == "0":
+            nsplit = 0
+        elif widths_env:
+            nsplit = len([x for x in widths_env.split(",") if x.strip()])
+        else:
+            nsplit = int(nsplit_raw) if nsplit_raw else 3
+        if nsplit not in (2, 3) or shared_gate_up_input is not None:
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+
+        runner = self.experts
+        moe_config = runner.moe_config
+        quant_method = runner._quant_method
+        compute = getattr(quant_method, "_compute", None)
+        runtime_weights = getattr(quant_method, "_runtime_weights", None)
+        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+            _CompactArena,
+            get_p1_comm_ctx,
+            get_t3_ce_comm,
+            get_w2_strips,
+        )
+
+        strips = get_w2_strips(runtime_weights) if runtime_weights is not None else None
+        if not (
+            self._dp8_prefill_packed
+            and strips is not None
+            and type(quant_method).__name__ == "IluMxfp4MoEMethod"
+            and getattr(compute, "name", None) == "ixmm_fp4fp8"
+            and getattr(compute, "supports_prequantized_fp8", False)
+            and compute.local_num_experts <= 128
+            and compute.limit is not None
+            and compute.config.activation
+            not in ("swiglustep", "swigluoai_uninterleave")
+            and moe_config.tp_size == 1
+            and moe_config.dp_size == 8
+            and moe_config.ep_size == 8
+            and moe_config.pcp_size == 1
+            and not moe_config.is_sequence_parallel
+            and moe_config.moe_parallel_config.all2all_backend
+            == "allgather_reducescatter"
+            and moe_config.hidden_dim == 5120
+            and moe_config.experts_per_token == 6
+            and runner.routed_input_transform is None
+            and runner.routed_output_transform is None
+            and runner.routed_experts.custom_routing_function is None
+            and not runner._fused_output_is_reduced
+            and not runner._ilu_elastic_ep
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[-1] == 5120
+        ):
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+
+        from vllm.distributed import get_dp_group
+
+        # Pre-initialize T3 CE IPC ring during profile_run (before determine_available_memory
+        # sizes KV cache), so vLLM accounts for the 324 MiB CE IPC + peer mappings up front
+        # and Chunk 1 has zero lazy-init stall. All 8 DP ranks enter forward_dp_ep_naive in lockstep.
+        if os.environ.get("DP8_T3_CE_AG", "0") == "1":
+            _dg = get_dp_group()
+            _ec = getattr(_dg, "device_communicator", None)
+            if (
+                _ec is not None
+                and getattr(_ec, "use_vllm_comm", False)
+                and getattr(_ec, "ixfd_group", None) is not None
+            ):
+                get_t3_ce_comm(_dg, _ec, hidden_states.device, self._max_chunk)
+
+        dp_metadata = ctx.dp_metadata
+        if dp_metadata is None or dp_metadata.all_ranks_decode_only:
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+        raw_sizes = None
+        with dp_metadata.sp_local_sizes(moe_config.sp_size):
+            raw_sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
+            if raw_sizes is not None and len(raw_sizes) == 8:
+                tile = raw_sizes[0]
+                mixed = any(n != tile for n in raw_sizes)
+                padded = (
+                    self._chunked_ce
+                    and self._pad_mixed_ce
+                    and mixed
+                    and min(raw_sizes) >= 1024
+                    and 8192 < max(raw_sizes) <= 16384
+                )
+                if padded:
+                    tile = (max(raw_sizes) + 31) // 32 * 32
+                chunks = (
+                    prefill_chunks(tile, self._chunks_16k, self._small_mode)
+                    if self._chunked_ce
+                    else ()
+                )
+                if self._single_large and 1024 <= tile <= 16384 and tile % 32 == 0:
+                    # Every aligned size in this service uses one AG. A two-half
+                    # consumer must never share this single physical staging slot.
+                    chunks = (tile,)
+            else:
+                chunks, padded, mixed = (), False, False
+            if (
+                raw_sizes is None
+                or len(raw_sizes) != 8
+                or (mixed and not padded)
+                or not (chunks or 4096 <= raw_sizes[0] <= 8192)
+            ):
+                sizes = None
+            else:
+                sizes = raw_sizes
+        if sizes is None:
+            _flush_h1_mhc()
+            if (
+                raw_sizes is not None
+                and sum(raw_sizes) >= 4096
+                and not getattr(self, "_preserve_row_arena", False)
+                and _CompactArena._cache
+            ):
+                _CompactArena.clear_device(hidden_states.device)
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+
+        dist_group = get_dp_group()
+        ep_comm = getattr(dist_group, "device_communicator", None)
+        if (
+            ep_comm is None
+            or not getattr(ep_comm, "use_vllm_comm", False)
+            or getattr(ep_comm, "ixfd_group", None) is None
+        ):
+            _flush_h1_mhc()
+            return super().forward_dp_ep_naive(
+                hidden_states, input_ids, shared_gate_up_input
+            )
+
+        import ixformer.distributed as ixfd
+        import ixformer.inference.functions as ops
+
+        org_shape = hidden_states.shape
+        hs = hidden_states.reshape(-1, 5120).contiguous()
+        flat_input_ids = self._flatten_input_ids_for_moe(input_ids, org_shape)
+        t_local = hs.shape[0]
+        assert t_local == sizes[dist_group.rank_in_group]
+        t_glob = t_local * 8
+
+        runner.routed_experts._ensure_moe_quant_config_init()
+        self._dp8_route_sizes = tuple(sizes)
+        self._dp8_route_source_rank = dist_group.rank_in_group
+
+        gate = runner.gate if runner.gate is not None else self.gate
+        shared_experts = runner.shared_experts
+        shared_fn = shared_experts._layer if shared_experts is not None else None
+        emit_sh_pq = (
+            dp8_fast_ops.FAST_SHARED_PREQUANT
+            and shared_fn is not None
+            and getattr(getattr(shared_fn, "gate_up_proj", None), "weight", None)
+            is not None
+            and shared_fn.gate_up_proj.weight.dtype == torch.float8_e4m3fn
+        )
+        device = hs.device
+        if getattr(self, "_row_census_layer", -1) >= 20:
+            compute._cq_row_origin = (self._row_census_layer, dist_group.rank_in_group)
+        fixed_pct = (
+            self._fixed_pct
+            if not mixed and t_local == 16384 and len(chunks) == 2
+            else 0
+        )
+        h0_ring = (
+            self._h0_ring if not mixed and t_local == 16384 and len(chunks) == 2 else ""
+        )
+        if h0_ring:
+            logger.info_once("DP8_H0_RING_ACTIVE mode=%s chunks=%s", h0_ring, chunks)
+        comm_ctx = (
+            get_p1_comm_ctx(device, priority=-1)
+            if h0_ring == "priority"
+            or (fixed_pct and os.getenv("DP8_16K_NATIVE_BULK") == "1")
+            else get_p1_comm_ctx(device)
+        )
+        compute_stream = torch.cuda.current_stream(device)
+        comm_stream = comm_ctx["stream"]
+
+        use_t3 = (
+            os.environ.get("DP8_T3_CE_AG", "0") == "1"
+            and (padded or t_local % 32 == 0)
+            and (chunks or 4096 <= t_local <= 8192)
+        )
+        ce_comm = (
+            get_t3_ce_comm(dist_group, ep_comm, device, self._max_chunk)
+            if use_t3
+            else None
+        )
+
+        large_legacy = (
+            t_local > 8192
+            and not mixed
+            and len(chunks) == 2
+            and getattr(self, "_row_census_layer", 0) < 20
+            and os.getenv("DP8_LARGE_LEGACY") == "1"
+        )
+        _split_pre_ag0 = (
+            _h1_mhc_cb is not None
+            and large_legacy
+            and ce_comm is not None
+            and t_local == 16384
+            and len(chunks) == 2
+            and chunks[0] == _h1_mhc_t0
+            and hs.data_ptr() == hidden_states.data_ptr()
+            and not self._route_history_dir
+            and not self._pair_8k
+            and os.environ.get("DP8_T3_DIAG", "0") != "1"
+        )
+        if not _split_pre_ag0:
+            _flush_h1_mhc()
+            logits, _ = gate(hs)
+            weights, ids = runner.router.select_experts(
+                hidden_states=hs,
+                router_logits=logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=self._router_input_ids(runner, flat_input_ids),
+            )
+            if self._route_history_dir:
+                from .placement_history import record
+
+                record(
+                    self._route_history_dir,
+                    dist_group.rank_in_group,
+                    runner.layer_name,
+                    sizes,
+                    ids,
+                )
+        if self._pair_8k and ce_comm is not None and not mixed and t_local == 16384:
+            from .paired_prefill import paired_prefill
+
+            deferred = getattr(self, "_pending_deferred_mhc_cb", None)
+            self._pending_deferred_mhc_cb = None
+            logger.info_once("DP8_PAIRED_8K_ACTIVE full=16384 passes=2 split=3584,4608")
+            result = paired_prefill(
+                hs,
+                weights,
+                ids,
+                strips,
+                compute,
+                runtime_weights,
+                runner.routed_experts.expert_map,
+                ep_comm.ixfd_group,
+                ce_comm,
+                comm_ctx,
+                shared_fn,
+                emit_sh_pq,
+                register_activation_prequant,
+                unregister_activation_prequant,
+                deferred,
+                org_shape,
+            )
+            if (
+                len(strips) == 3
+                and dp8_fast_ops.FAST_MHC_STRIPS
+                and not getattr(runner, "zero_expert_num", 0)
+                and len(org_shape) == 2
+            ):
+                return result
+            return runner._maybe_add_zero_expert_output(result.materialize()).view(
+                org_shape
+            )
+
+        if chunks and ce_comm is not None and not large_legacy:
+            offsets = [0]
+            for width in chunks:
+                offsets.append(offsets[-1] + width)
+            weights_f32 = weights.float().contiguous()
+            ids_i32 = ids.int().contiguous()
+
+            large_pair = offsets[-1] > 8192 and len(chunks) == 2
+            prepack_pair = (
+                large_pair
+                and not padded
+                and emit_sh_pq
+                and os.getenv("DP8_PREPACK_SHARED") == "1"
+            )
+            prefetch_routes = (
+                large_pair
+                and os.getenv("DP8_PREFETCH_LAYOUT") == "1"
+                or self._prefetch_small_layout
+                and len(chunks) == 1
+                and offsets[-1] >= 1024
+            )
+            if self._plan_4k == "exact1" and t_local == 4096:
+                prefetch_routes = True
+            if fixed_pct:
+                prefetch_routes = False
+            if self._prefetch_small_layout and prefetch_routes:
+                logger.info_once(
+                    "DP8 exact layout prefetch active in the small one-chunk path"
+                )
+            layouts = {}
+
+            def prefetch(k, handle):
+                if prefetch_routes:
+                    from .prefetch_layout import prepare_chunk
+
+                    layouts[k] = prepare_chunk(
+                        ce_comm,
+                        handle,
+                        k,
+                        runner.routed_experts.expert_map,
+                        compute.local_num_experts,
+                        ops.moe_ep_unpack_fp8_routed_meta,
+                    )
+
+            use_prequant = (
+                (prepack_pair or len(chunks) == 1) and not padded and emit_sh_pq
+            )
+            if use_prequant:
+                q_shared = dp8_fast_ops.get_scratch(
+                    device, "t3_q_sh", (t_local, 5120), torch.float8_e4m3fn
+                )
+                s_shared = dp8_fast_ops.get_scratch(
+                    device, "t3_s_sh", (t_local,), torch.float32
+                )
+
+            def pack_chunk(k):
+                lo, hi = offsets[k : k + 2]
+                staged = ce_comm.prepare_next_ag_input(
+                    (hi - lo, 5184), torch.int8, stream=compute_stream
+                )
+                live = max(0, min(hi, t_local) - lo)
+                if live < hi - lo:
+                    # Zero weights and mark each padding route invalid. The
+                    # receiver can reuse its ordinary device layout and GEMM.
+                    tail = staged[live:]
+                    tail.zero_()
+                    tail[:, 5120 + 16 + 4 * 6 : 5120 + 16 + 8 * 6].fill_(-1)
+                if live:
+                    ops.moe_ep_pack_fp8_routed(
+                        hs[lo : lo + live],
+                        weights_f32[lo : lo + live],
+                        ids_i32[lo : lo + live],
+                        pack_out=staged[:live],
+                        emit_shared_prequant=use_prequant,
+                        q_shared_out=q_shared[lo : lo + live] if use_prequant else None,
+                        s_shared_out=s_shared[lo : lo + live] if use_prequant else None,
+                    )
+                return staged
+
+            def launch_chunk(k, staged=None):
+                if staged is None:
+                    staged = pack_chunk(k)
+                return ce_comm.launch_ag_zero_copy(
+                    staged, stream=compute_stream, input_is_staged=True
+                )
+
+            tail_pct = int(os.getenv("DP8_T3_SHARED_PCT", "100"))
+            share_tail = (
+                (
+                    os.getenv("DP8_RS2_DIRECT") == "1"
+                    or (fixed_pct and os.getenv("DP8_16K_MULTI_TAIL") == "1")
+                )
+                and len(chunks) > 1
+                and offsets[-1] > 8192
+                and shared_fn is not None
+                and 0 < tail_pct < 100
+                and t_local >= 32
+            )
+            pivot = max(16, t_local * tail_pct // 1600 * 16) if share_tail else t_local
+            shared_end = None
+            handle = launch_chunk(0)
+            prefetch(0, handle)
+            second = pack_chunk(1) if prepack_pair else None
+            if use_prequant:
+                register_activation_prequant(hs, q_shared, s_shared)
+            try:
+                shared = (
+                    shared_fn(hs[:pivot] if share_tail else hs)
+                    if shared_fn is not None
+                    else None
+                )
+            finally:
+                if use_prequant:
+                    unregister_activation_prequant(hs)
+            deferred = getattr(self, "_pending_deferred_mhc_cb", None)
+            self._pending_deferred_mhc_cb = None
+            if deferred is not None and not share_tail:
+                deferred()
+            gathered = ce_comm.wait_ag_zero_copy(handle, stream=compute_stream)
+            outputs = []
+            for _, _, _, width in strips:
+                outputs.append(
+                    dp8_fast_ops.get_scratch(
+                        device,
+                        f"t3_chunk_rs_{len(outputs)}",
+                        (offsets[-1], width),
+                        hs.dtype,
+                    )
+                )
+            large_step = offsets[-1] > 8192
+            disjoint = large_step and os.getenv("PREFILL_DUAL_COMBINE") == "1"
+            for k, width in enumerate(chunks):
+                next_handle_box: list[object] = [None]
+
+                def start_next(_k=k, _box=next_handle_box):
+                    # A terminal W2 can overlap the previous ixccl when the
+                    # combine slots differ and there is no further CE AG.
+                    if _k and (_k + 1 < len(chunks) or not disjoint):
+                        for event in comm_ctx["ev_rs"][: len(strips)]:
+                            compute_stream.wait_event(event)
+                    if _k + 1 < len(chunks):
+                        _box[0] = launch_chunk(_k + 1, second if _k == 0 else None)
+                        prefetch(_k + 1, _box[0])
+
+                def join_next(_box=next_handle_box):
+                    nonlocal gathered
+                    gathered = ce_comm.wait_ag_zero_copy(
+                        _box[0],
+                        stream=compute_stream,
+                    )
+
+                # AG1 overlaps all of chunk 0. Later AGs start only after the
+                # preceding RS finishes, while the current chunk runs its W2.
+                if k == 0:
+                    start_next()
+                prepared = layouts.pop(k, None)
+                if prepared is not None:
+                    gw, gi = prepared.weights, prepared.ids
+                else:
+                    gw, gi = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
+                schedule = nullcontext()
+                logical_schedule = (
+                    self._small_schedule
+                    if t_local <= 2560 and len(chunks) == 1
+                    else self._large_schedule
+                    if large_step
+                    else 0
+                )
+                if self._plan_4k == "exact1" and t_local == 4096:
+                    logical_schedule = 2 * 256 + 2
+                if logical_schedule:
+                    from vllm_iluvatar.models.deepseek_v41.small_schedule import (
+                        small_schedule,
+                    )
+
+                    schedule = small_schedule(logical_schedule)
+                one_full = (
+                    self._small_full
+                    and len(chunks) == 1
+                    and runtime_weights.w2_weight is not None
+                )
+                with schedule:
+                    _, shared_end = compute.run_compact_nsplit_rs(
+                        gathered_fp8=gathered.view(torch.float8_e4m3fn),
+                        topk_weights=gw,
+                        topk_ids=gi,
+                        weights=runtime_weights,
+                        expert_map=runner.routed_experts.expert_map,
+                        workspace=None,
+                        comm_ctx=comm_ctx,
+                        ixfd_group=ep_comm.ixfd_group,
+                        t_local=width,
+                        output_dtype=hs.dtype,
+                        chunk_outputs=[
+                            out[offsets[k] : offsets[k + 1]] for out in outputs
+                        ],
+                        last_rs2_comm=(
+                            ce_comm
+                            if k > 0
+                            and k == len(chunks) - 1
+                            and (
+                                os.getenv("PREFILL_H1_RS2_FP32") == "1"
+                                or os.getenv("DP8_RS2_MIXED") in ("last", "all")
+                            )
+                            else None
+                        ),
+                        tiered=large_step and "DP8_TIERED_KIND" in os.environ,
+                        combine_slot=k % 2 if disjoint else None,
+                        h0_mode=h0_ring if k == 0 else "",
+                        w13_parts=(
+                            self._h1_w13_parts
+                            if k == 1
+                            and not mixed
+                            and t_local == 16384
+                            and len(chunks) == 2
+                            else 1
+                        ),
+                        prior_rs=(
+                            comm_ctx["ev_rs"][int(h0_ring == "second")]
+                            if k == 1 and h0_ring in ("first", "second")
+                            else None
+                        ),
+                        prefetched_layout=prepared,
+                        fixed_pct=fixed_pct,
+                        bounded_pct=(
+                            int(os.getenv("DP8_LARGE_BOUNDED_PCT", "0"))
+                            if large_step
+                            else self._small_bound
+                        ),
+                        full_first=(
+                            one_full
+                            or (
+                                k + 1 < len(chunks)
+                                and runtime_weights.w2_weight is not None
+                                and large_step
+                                and os.getenv("DP8_LARGE_W2_VIEW") == "1"
+                            )
+                        ),
+                        bulk=(
+                            k + 1 < len(chunks)
+                            and large_step
+                            and os.getenv("PREFILL_BULK_RS") == "1"
+                        ),
+                        shared_fn=(
+                            shared_fn if share_tail and k + 1 == len(chunks) else None
+                        ),
+                        shared_tail=(
+                            hs[pivot:] if share_tail and k + 1 == len(chunks) else None
+                        ),
+                        deferred_cb=(
+                            deferred if share_tail and k + 1 == len(chunks) else None
+                        ),
+                        before_w2=start_next if k else None,
+                        before_rs=(
+                            join_next
+                            if k + 1 < len(chunks)
+                            else (lambda: None)
+                            if one_full
+                            else None
+                        ),
+                        max_chunk=max(chunks),
+                        worst_case_rows=(
+                            (self._gpu_rows_small and offsets[-1] <= 4608)
+                            or os.getenv("PREFILL_GPU_ROWS_LARGE") == "1"
+                        ),
+                    )
+            for event in comm_ctx["ev_rs"][: len(strips)]:
+                compute_stream.wait_event(event)
+            route = (tuple(chunks), padded)
+            if not hasattr(self, "_logged_chunk_plans"):
+                self._logged_chunk_plans = set()
+            if (
+                route not in self._logged_chunk_plans
+                and len(self._logged_chunk_plans) < 64
+            ):
+                logger.info(
+                    "T3_CE_CHUNKS_ACTIVE layer=%s chunks=%s padded=%s sizes=%s",
+                    runner.layer_name,
+                    chunks,
+                    padded,
+                    sizes,
+                )
+                self._logged_chunk_plans.add(route)
+            result = dp8_fast_ops.FfnStripOutput(
+                rs_strips=[out[:t_local] for out in outputs] if padded else outputs,
+                shared0=shared,
+                shared1=shared_end,
+                t_split=pivot,
+                t_local=t_local,
+                hidden=5120,
+                org_shape=org_shape,
+                dtype=hs.dtype,
+                device=device,
+            )
+            if (
+                self._check_moe_dir
+                and not getattr(self, "_checked_moe", False)
+                and runner.layer_name.endswith(
+                    (".0.ffn.experts", ".9.ffn.experts", ".19.ffn.experts")
+                )
+                and os.path.isfile(os.path.join(self._check_moe_dir, "capture-suffix"))
+            ):
+                # Diagnostic only, after both timed windows. Feed exactly the
+                # same hidden states and token IDs to the deployed fallback.
+                self._checked_moe = True
+                candidate_out = result.materialize().clone()
+                baseline_out = (
+                    super().forward_dp_ep_naive(hidden_states, input_ids).clone()
+                )
+                repeat_out = super().forward_dp_ep_naive(hidden_states, input_ids)
+                from .prefill_quality import compare_moe
+
+                compare_moe(
+                    self._check_moe_dir,
+                    runner.layer_name,
+                    dist_group.rank_in_group,
+                    t_local,
+                    candidate_out,
+                    baseline_out,
+                    repeat_out,
+                )
+                return candidate_out
+            if (
+                len(strips) == 3
+                and dp8_fast_ops.FAST_MHC_STRIPS
+                and not getattr(runner, "zero_expert_num", 0)
+                and len(org_shape) == 2
+            ):
+                return result
+            return runner._maybe_add_zero_expert_output(result.materialize()).view(
+                org_shape
+            )
+
+        if ce_comm is not None:
+            _t3_diag = os.environ.get("DP8_T3_DIAG", "0") == "1"
+            if _t3_diag:
+                import time as _time
+
+                _diag_st = getattr(ce_comm, "_diag_state", None)
+                if _diag_st is None:
+                    _diag_st = {
+                        "evs": [
+                            (
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                            )
+                            for _ in range(20)
+                        ],
+                        "prev_evs": [
+                            (
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                                torch.cuda.Event(enable_timing=True),
+                            )
+                            for _ in range(20)
+                        ],
+                        "layer_idx": 0,
+                        "step": 0,
+                        "has_prev": False,
+                        "fence_ns_start": 0,
+                        "cpu_ns_start": 0,
+                        "prev_fence_ms": 0.0,
+                        "prev_cpu_ms": 0.0,
+                    }
+                    ce_comm._diag_state = _diag_st
+                _li = _diag_st["layer_idx"]
+                if _li == 0:
+                    if _diag_st["has_prev"] and ce_comm.rank == 0:
+                        pe = _diag_st["prev_evs"]
+                        try:
+                            moe_ms = sum(
+                                pe[k][0].elapsed_time(pe[k][3]) for k in range(20)
+                            )
+                            ag0_w_ms = sum(
+                                pe[k][1].elapsed_time(pe[k][2]) for k in range(20)
+                            )
+                            non_moe_ms = sum(
+                                pe[k][3].elapsed_time(pe[k + 1][0]) for k in range(19)
+                            )
+                            span_ms = pe[0][0].elapsed_time(pe[19][3])
+                            logger.info(
+                                "T3_DIAG step=%d span_gpu=%.2fms moe_gpu=%.2fms non_moe_gpu=%.2fms ag0_wait=%.2fms fence_cpu=%.2fms cpu_launch=%.2fms",
+                                _diag_st["step"],
+                                span_ms,
+                                moe_ms,
+                                non_moe_ms,
+                                ag0_w_ms,
+                                _diag_st["prev_fence_ms"],
+                                _diag_st["prev_cpu_ms"],
+                            )
+                        except Exception:
+                            pass
+                    _diag_st["fence_ns_start"] = ce_comm.ag_fence.diag_wait_ns
+                    _diag_st["cpu_ns_start"] = _time.perf_counter_ns()
+                _ev_s, _ev_a0, _ev_a1, _ev_e = _diag_st["evs"][_li]
+                _ev_s.record(compute_stream)
+
+            split_pct = int(os.environ.get("DP8_T3_SPLIT_PCT", "44"))
+            if t_local == 4096 and self._plan_4k in ("split50", "exact50"):
+                split_pct = 50
+            align_tok = 256 if t_local >= 4096 and (t_local % 256 == 0) else 16
+            t0 = ((t_local * split_pct // 100) // align_tok) * align_tok
+            t0 = max(1024, min(5120, t0))
+            t1 = t_local - t0
+            if t1 < 1024 or t1 > 5120:
+                t0 = ((t_local // 2) // 16) * 16
+                t1 = t_local - t0
+
+            if large_legacy:
+                t0, t1 = chunks
+            pct = int(os.environ.get("DP8_T3_SHARED_PCT", "100"))
+            if large_legacy and "DP8_16K_SHARED_PCT" in os.environ:
+                pct = int(os.environ["DP8_16K_SHARED_PCT"])
+                if not 0 < pct <= 100:
+                    raise ValueError("Invalid 16K shared expert split")
+            mhc_s0 = large_legacy and os.environ.get("DP8_T3_MHC_S0", "0") == "1"
+            t_split = (
+                t_local if pct >= 100 else max(16, ((t_local * pct // 100) // 16) * 16)
+            )
+
+            if emit_sh_pq:
+                q_sh = dp8_fast_ops.get_scratch(
+                    device, "t3_q_sh", (t_local, 5120), torch.float8_e4m3fn
+                )
+                s_sh = dp8_fast_ops.get_scratch(
+                    device, "t3_s_sh", (t_local,), torch.float32
+                )
+            else:
+                q_sh = None
+                s_sh = None
+
+            if _split_pre_ag0:
+                hs0 = hs[:t0]
+                logits0, _ = gate(hs0)
+                self._dp8_route_row_offset = 0
+                weights0, ids0 = runner.router.select_experts(
+                    hidden_states=hs0,
+                    router_logits=logits0,
+                    topk_indices_dtype=torch.int32,
+                    input_ids=self._router_input_ids(
+                        runner,
+                        flat_input_ids[:t0] if flat_input_ids is not None else None,
+                    ),
+                )
+                p0_view = ce_comm.prepare_next_ag_input(
+                    (t0, 5184), torch.int8, stream=compute_stream
+                )
+                ops.moe_ep_pack_fp8_routed(
+                    hs0,
+                    weights0.float().contiguous(),
+                    ids0.int().contiguous(),
+                    pack_out=p0_view,
+                    emit_shared_prequant=emit_sh_pq,
+                    q_shared_out=q_sh[:t0] if emit_sh_pq else None,
+                    s_shared_out=s_sh[:t0] if emit_sh_pq else None,
+                )
+                ag0_h = ce_comm.launch_ag_zero_copy(
+                    p0_view, stream=compute_stream, input_is_staged=True
+                )
+                early_layouts = None
+                if not fixed_pct and os.getenv("DP8_16K_NATIVE_LAYOUT") == "1":
+                    from .prefetch_layout import prepare_chunk
+
+                    def stage_metadata(handle, slot):
+                        return prepare_chunk(
+                            ce_comm,
+                            handle,
+                            slot,
+                            runner.routed_experts.expert_map,
+                            compute.local_num_experts,
+                            ops.moe_ep_unpack_fp8_routed_meta,
+                        )
+
+                    early_layouts = [stage_metadata(ag0_h, 0)]
+                # Overlap H1 wo_b + H1 mhc_post_collapse_norm + H1 router + H1 pack
+                # directly behind Zero-SM CE AG(Half 0)!
+                _flush_h1_mhc()
+                hs1 = hs[t0:]
+                logits1, _ = gate(hs1)
+                self._dp8_route_row_offset = t0
+                try:
+                    weights1, ids1 = runner.router.select_experts(
+                        hidden_states=hs1,
+                        router_logits=logits1,
+                        topk_indices_dtype=torch.int32,
+                        input_ids=self._router_input_ids(
+                            runner,
+                            flat_input_ids[t0:] if flat_input_ids is not None else None,
+                        ),
+                    )
+                finally:
+                    self._dp8_route_row_offset = 0
+                p1_view = ce_comm.prepare_next_ag_input(
+                    (t1, 5184), torch.int8, stream=compute_stream
+                )
+                ops.moe_ep_pack_fp8_routed(
+                    hs1,
+                    weights1.float().contiguous(),
+                    ids1.int().contiguous(),
+                    pack_out=p1_view,
+                    emit_shared_prequant=emit_sh_pq,
+                    q_shared_out=q_sh[t0:] if emit_sh_pq else None,
+                    s_shared_out=s_sh[t0:] if emit_sh_pq else None,
+                )
+                logger.info_once("DP8_16K_SPLIT_PRE_AG0_ACTIVE t0=%d t1=%d", t0, t1)
+            else:
+                weights_f32 = weights.float().contiguous()
+                ids_i32 = ids.int().contiguous()
+
+                # Stage 0: Zero-copy split-pack directly into CE AG IPC ring slots!
+                p0_view = ce_comm.prepare_next_ag_input(
+                    (t0, 5184), torch.int8, stream=compute_stream
+                )
+                ops.moe_ep_pack_fp8_routed(
+                    hs[:t0],
+                    weights_f32[:t0],
+                    ids_i32[:t0],
+                    pack_out=p0_view,
+                    emit_shared_prequant=emit_sh_pq,
+                    q_shared_out=q_sh[:t0] if emit_sh_pq else None,
+                    s_shared_out=s_sh[:t0] if emit_sh_pq else None,
+                )
+                ag0_h = ce_comm.launch_ag_zero_copy(
+                    p0_view, stream=compute_stream, input_is_staged=True
+                )
+
+                early_layouts = None
+                exact_4k = t_local == 4096 and self._plan_4k == "exact50"
+                if not fixed_pct and (
+                    exact_4k
+                    or (self._prefetch_mid_layout and t_local > 4608)
+                    or (large_legacy and os.getenv("DP8_16K_NATIVE_LAYOUT") == "1")
+                ):
+                    logger.info_once(
+                        "DP8 exact layout prefetch active in the 8K two-half path"
+                    )
+                    from .prefetch_layout import prepare_chunk
+
+                    def stage_metadata(handle, slot):
+                        return prepare_chunk(
+                            ce_comm,
+                            handle,
+                            slot,
+                            runner.routed_experts.expert_map,
+                            compute.local_num_experts,
+                            ops.moe_ep_unpack_fp8_routed_meta,
+                        )
+
+                    early_layouts = [stage_metadata(ag0_h, 0)]
+
+                # Pack Half 1 + run SharedExperts[:t_split] IN PARALLEL with Zero-SM AG(Half 0)!
+                p1_view = ce_comm.prepare_next_ag_input(
+                    (t1, 5184), torch.int8, stream=compute_stream
+                )
+                ops.moe_ep_pack_fp8_routed(
+                    hs[t0:],
+                    weights_f32[t0:],
+                    ids_i32[t0:],
+                    pack_out=p1_view,
+                    emit_shared_prequant=emit_sh_pq,
+                    q_shared_out=q_sh[t0:] if emit_sh_pq else None,
+                    s_shared_out=s_sh[t0:] if emit_sh_pq else None,
+                )
+
+            shared_out_0 = None
+            shared_tail = None
+            shared_tail_fn = shared_fn
+            if shared_fn is not None:
+
+                def _run_shared_with_pq_t3(x_in, q_in, s_in):
+                    if q_in is not None and s_in is not None:
+                        register_activation_prequant(x_in, q_in, s_in)
+                        try:
+                            return shared_fn(x_in)
+                        finally:
+                            unregister_activation_prequant(x_in)
+                    return shared_fn(x_in)
+
+                if t_split >= t_local:
+                    shared_out_0 = _run_shared_with_pq_t3(hs, q_sh, s_sh)
+                    shared_tail = None
+                else:
+                    shared_out_0 = _run_shared_with_pq_t3(
+                        hs[:t_split],
+                        q_sh[:t_split] if q_sh is not None else None,
+                        s_sh[:t_split] if s_sh is not None else None,
+                    )
+                    shared_tail = hs[t_split:]
+                    if q_sh is not None and s_sh is not None:
+                        q_t = q_sh[t_split:]
+                        s_t = s_sh[t_split:]
+                        shared_tail_fn = (
+                            lambda x_t, _q=q_t, _s=s_t: _run_shared_with_pq_t3(
+                                x_t, _q, _s
+                            )
+                        )
+
+            deferred_cb = getattr(self, "_pending_deferred_mhc_cb", None)
+            self._pending_deferred_mhc_cb = None
+            if mhc_s0 and deferred_cb is not None:
+                deferred_cb()
+                deferred_cb = None
+
+            if _t3_diag:
+                _ev_a0.record(compute_stream)
+            g0 = ce_comm.wait_ag_zero_copy(ag0_h, stream=compute_stream)
+            if _t3_diag:
+                _ev_a1.record(compute_stream)
+            ag1_h = ce_comm.launch_ag_zero_copy(
+                p1_view, stream=compute_stream, input_is_staged=True
+            )
+
+            if early_layouts is not None:
+                early_layouts.append(stage_metadata(ag1_h, 1))
+            schedule = nullcontext()
+            logical_schedule = (
+                self._large_schedule
+                if t_local > 8192
+                else self._mid_schedule
+                if t_local > 4608
+                else 0
+            )
+            if self._plan_4k and t_local == 4096:
+                logical_schedule = 2 * 256 + 2
+                logger.info_once(
+                    "DP8 4K expert plan %s uses halves %d/%d", self._plan_4k, t0, t1
+                )
+            if logical_schedule:
+                from vllm_iluvatar.models.deepseek_v41.small_schedule import (
+                    small_schedule,
+                )
+
+                schedule = small_schedule(logical_schedule)
+            _defer_h1 = (
+                bool(getattr(self, "_defer_h1_wait", False))
+                and t_local == 16384
+                and dp8_fast_ops.FAST_MHC_STRIPS
+                and len(strips) == 3
+                and getattr(runner, "zero_expert_num", 0) == 0
+                and len(org_shape) == 2
+                and (t_split >= t_local or t_split == t0)
+                and not _t3_diag
+            )
+            self._defer_h1_wait = False
+            with schedule:
+                rs_s, shared_out_1 = compute.run_t3_ce_2half_rs(
+                    g0_int8=g0,
+                    ag1_handle=ag1_h,
+                    early_layouts=early_layouts,
+                    fixed_pct=fixed_pct,
+                    ce_comm=ce_comm,
+                    t0=t0,
+                    t1=t1,
+                    topk=6,
+                    weights=runtime_weights,
+                    expert_map=runner.routed_experts.expert_map,
+                    comm_ctx=comm_ctx,
+                    ixfd_group=ep_comm.ixfd_group,
+                    t_local=t_local,
+                    shared_fn=shared_tail_fn,
+                    shared_tail=shared_tail,
+                    deferred_cb=deferred_cb,
+                    output_dtype=hs.dtype,
+                    defer_h1_wait=_defer_h1,
+                )
+
+            if _t3_diag:
+                _ev_e.record(compute_stream)
+                if _li == 19:
+                    _diag_st["prev_fence_ms"] = (
+                        ce_comm.ag_fence.diag_wait_ns - _diag_st["fence_ns_start"]
+                    ) / 1e6
+                    _diag_st["prev_cpu_ms"] = (
+                        _time.perf_counter_ns() - _diag_st["cpu_ns_start"]
+                    ) / 1e6
+                    _diag_st["evs"], _diag_st["prev_evs"] = (
+                        _diag_st["prev_evs"],
+                        _diag_st["evs"],
+                    )
+                    _diag_st["layer_idx"] = 0
+                    _diag_st["step"] += 1
+                    _diag_st["has_prev"] = True
+                else:
+                    _diag_st["layer_idx"] = _li + 1
+
+            if not getattr(self, "_p1p2_nsplit_logged", False):
+                self._p1p2_nsplit_logged = True
+                logger.info(
+                    "T3_CE_2HALF_ACTIVE layer=%s: t0=%d t1=%d h0_full=%d nsplit=%d widths=%s shared_pct=%d mhc_s0=%d strip_asc=%s h0_defer_rs=%s rs2=%s h2r=%s",
+                    runner.layer_name,
+                    t0,
+                    t1,
+                    int(runtime_weights.w2_weight is not None),
+                    nsplit,
+                    [s[3] for s in strips],
+                    pct,
+                    int(mhc_s0),
+                    os.environ.get("DP8_T3_STRIP_ASC", "1"),
+                    os.environ.get("DP8_T3_H0_DEFER_RS", "1"),
+                    os.environ.get("DP8_T3_CE_RS2", "0"),
+                    ce_comm.h2r,
+                )
+
+            if (
+                dp8_fast_ops.FAST_MHC_STRIPS
+                and len(strips) == 3
+                and getattr(runner, "zero_expert_num", 0) == 0
+                and len(org_shape) == 2
+            ):
+                _pend = getattr(compute, "_last_t3_pending", None)
+                compute._last_t3_pending = None
+                if _pend is not None:
+                    _p_evs, _p_t0, _p_h0, _p_h1 = _pend
+                else:
+                    _p_evs, _p_t0, _p_h0, _p_h1 = (), 0, None, None
+                return dp8_fast_ops.FfnStripOutput(
+                    rs_strips=rs_s,
+                    shared0=shared_out_0,
+                    shared1=shared_out_1,
+                    t_split=t_split,
+                    t_local=t_local,
+                    hidden=5120,
+                    org_shape=org_shape,
+                    dtype=hs.dtype,
+                    device=device,
+                    pending_h1_events=_p_evs,
+                    pending_t0=_p_t0,
+                    h0_strips=_p_h0,
+                    h1_strips=_p_h1,
+                )
+
+            final_out = torch.empty((t_local, 5120), device=device, dtype=hs.dtype)
+            off = 0
+            for strip_rs in rs_s:
+                w = strip_rs.shape[-1]
+                if shared_out_0 is not None and shared_out_1 is not None:
+                    torch.add(
+                        strip_rs[:t_split],
+                        shared_out_0[:, off : off + w],
+                        out=final_out[:t_split, off : off + w],
+                    )
+                    torch.add(
+                        strip_rs[t_split:],
+                        shared_out_1[:, off : off + w],
+                        out=final_out[t_split:, off : off + w],
+                    )
+                elif shared_out_0 is not None:
+                    torch.add(
+                        strip_rs,
+                        shared_out_0[:, off : off + w],
+                        out=final_out[:, off : off + w],
+                    )
+                elif shared_out_1 is not None:
+                    torch.add(
+                        strip_rs,
+                        shared_out_1[:, off : off + w],
+                        out=final_out[:, off : off + w],
+                    )
+                else:
+                    final_out[:, off : off + w].copy_(strip_rs)
+                off += w
+            return runner._maybe_add_zero_expert_output(final_out).view(org_shape)
+
+        packet, q_sh, s_sh = ops.moe_ep_pack_fp8_routed(
+            hs,
+            weights.float().contiguous(),
+            ids.int().contiguous(),
+            emit_shared_prequant=emit_sh_pq,
+        )
+
+        buf_ag = _CompactArena.get_storage(
+            device, "p1_ag", t_glob * packet.shape[1] + 4096
+        )
+        gathered, _ = _CompactArena.view_at(
+            buf_ag, 0, (t_glob, packet.shape[1]), packet.dtype
+        )
+
+        # Launch FP8 AllGather asynchronously on comm_stream
+        packet.record_stream(comm_stream)
+        comm_ctx["ev_pack"].record(compute_stream)
+        comm_stream.wait_event(comm_ctx["ev_pack"])
+        with torch.cuda.stream(comm_stream):
+            ixfd.all_gather_into_tensor(
+                gathered, packet, group=ep_comm.ixfd_group, async_op=True
+            )
+        comm_ctx["ev_ag"].record(comm_stream)
+
+        # Overlap first part of shared experts with AllGather, tail with final RS!
+        pct = 25
+        t_split = ((t_local * pct // 100) // 16) * 16
+        shared_out_0 = None
+        shared_tail = None
+        shared_tail_fn = shared_fn
+        if shared_fn is not None:
+
+            def _run_shared_with_pq(x_in, q_in, s_in):
+                if q_in is not None and s_in is not None:
+                    register_activation_prequant(x_in, q_in, s_in)
+                    try:
+                        return shared_fn(x_in)
+                    finally:
+                        unregister_activation_prequant(x_in)
+                return shared_fn(x_in)
+
+            if t_split >= t_local:
+                shared_out_0 = _run_shared_with_pq(hs, q_sh, s_sh)
+                shared_tail = None
+            elif t_split <= 0:
+                shared_out_0 = None
+                shared_tail = hs
+                if q_sh is not None and s_sh is not None:
+                    shared_tail_fn = lambda x_t, _q=q_sh, _s=s_sh: _run_shared_with_pq(
+                        x_t, _q, _s
+                    )
+            else:
+                hs_0 = hs[:t_split]
+                shared_out_0 = _run_shared_with_pq(
+                    hs_0,
+                    q_sh[:t_split] if q_sh is not None else None,
+                    s_sh[:t_split] if s_sh is not None else None,
+                )
+                shared_tail = hs[t_split:]
+                if q_sh is not None and s_sh is not None:
+                    q_t = q_sh[t_split:]
+                    s_t = s_sh[t_split:]
+                    shared_tail_fn = lambda x_t, _q=q_t, _s=s_t: _run_shared_with_pq(
+                        x_t, _q, _s
+                    )
+
+        # Run deferred pre-FFN mHC mix in the AllGather idle gap on compute_stream
+        # (independent of AllGather output) so it does not contend with ReduceScatter.
+        deferred_cb = getattr(self, "_pending_deferred_mhc_cb", None)
+        self._pending_deferred_mhc_cb = None
+        if deferred_cb is not None:
+            deferred_cb()
+            deferred_cb = None
+
+        # Wait for AllGather, then unpack metadata and run compact64k + N-split W2 || RS!
+        compute_stream.wait_event(comm_ctx["ev_ag"])
+        g_weights, g_ids = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
+
+        rs_s, shared_out_1 = compute.run_compact_nsplit_rs(
+            gathered_fp8=gathered.view(torch.float8_e4m3fn),
+            topk_weights=g_weights,
+            topk_ids=g_ids,
+            weights=runtime_weights,
+            expert_map=runner.routed_experts.expert_map,
+            workspace=None,
+            comm_ctx=comm_ctx,
+            ixfd_group=ep_comm.ixfd_group,
+            t_local=t_local,
+            shared_fn=shared_tail_fn,
+            shared_tail=shared_tail,
+            deferred_cb=deferred_cb,
+            output_dtype=hs.dtype,
+        )
+
+        if (
+            dp8_fast_ops.FAST_MHC_STRIPS
+            and len(strips) == 3
+            and getattr(runner, "zero_expert_num", 0) == 0
+            and len(org_shape) == 2
+        ):
+            if not getattr(self, "_p1p2_nsplit_logged", False):
+                self._p1p2_nsplit_logged = True
+                logger.info(
+                    "P1P2_FAST_ACTIVE layer=%s: nsplit=%d widths=%s shared_pct=%d t_local=%d fast_strips=1",
+                    runner.layer_name,
+                    nsplit,
+                    [s[3] for s in strips],
+                    pct,
+                    t_local,
+                )
+            return dp8_fast_ops.FfnStripOutput(
+                rs_strips=rs_s,
+                shared0=shared_out_0,
+                shared1=shared_out_1,
+                t_split=t_split,
+                t_local=t_local,
+                hidden=5120,
+                org_shape=org_shape,
+                dtype=hs.dtype,
+                device=device,
+            )
+
+        # Assemble N-split RS outputs + shared_out directly into final [t_local, 5120]
+        final_out = torch.empty((t_local, 5120), device=device, dtype=hs.dtype)
+        off = 0
+        for strip_rs in rs_s:
+            w = strip_rs.shape[-1]
+            if shared_out_0 is not None and shared_out_1 is not None:
+                torch.add(
+                    strip_rs[:t_split],
+                    shared_out_0[:, off : off + w],
+                    out=final_out[:t_split, off : off + w],
+                )
+                torch.add(
+                    strip_rs[t_split:],
+                    shared_out_1[:, off : off + w],
+                    out=final_out[t_split:, off : off + w],
+                )
+            elif shared_out_0 is not None:
+                torch.add(
+                    strip_rs,
+                    shared_out_0[:, off : off + w],
+                    out=final_out[:, off : off + w],
+                )
+            elif shared_out_1 is not None:
+                torch.add(
+                    strip_rs,
+                    shared_out_1[:, off : off + w],
+                    out=final_out[:, off : off + w],
+                )
+            else:
+                final_out[:, off : off + w].copy_(strip_rs)
+            off += w
+
+        final_out = runner._maybe_add_zero_expert_output(final_out).view(org_shape)
+        if not getattr(self, "_p1p2_nsplit_logged", False):
+            self._p1p2_nsplit_logged = True
+            logger.info(
+                "P1P2_NSPLIT_ACTIVE layer=%s: nsplit=%d widths=%s shared_pct=%d high_prio=%d t_local=%d",
+                runner.layer_name,
+                nsplit,
+                [s[3] for s in strips],
+                pct,
+                0,
+                t_local,
+            )
+        return final_out
+
+    def _dp8_agrs_routed_experts(
+        self, hidden_states, input_ids, ctx, dist_group, sizes
+    ):
+        self._dp8_route_sizes = tuple(sizes)
+        self._dp8_route_source_rank = -1  # Fallback router sees gathered rows.
+        # Preserve the model's existing shared-expert execution and BF16
+        # combine; replace only its gathered routed-expert input path.
+        runner = self.experts
+        config = runner.moe_config
+        compute = getattr(runner._quant_method, "_compute", None)
+        if not (
+            self._dp8_prefill_packed
+            and type(runner._quant_method).__name__ == "IluMxfp4MoEMethod"
+            and getattr(compute, "supports_prequantized_fp8", False)
+            and config.tp_size == 1
+            and config.dp_size == 8
+            and config.ep_size == 8
+            and config.pcp_size == 1
+            and not config.is_sequence_parallel
+            and config.moe_parallel_config.all2all_backend == "allgather_reducescatter"
+            and ctx.dp_metadata is not None
+            and not ctx.dp_metadata.all_ranks_decode_only
+            # Keep decode, dummy and unvalidated tails on the original path.
+            # Local4K..8K gates and TopK match gathered routing on real L0-19 inputs.
+            and len(sizes) == 8
+            and (
+                all(n == 8192 for n in sizes)
+                or (_DP8_MIXED_PREFILL_PACKED and all(4096 <= n <= 8192 for n in sizes))
+            )
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[-1] == 5120
+            and config.experts_per_token == 6
+            and runner.routed_input_transform is None
+            and runner.routed_experts.custom_routing_function is None
+            and not runner._ilu_elastic_ep
+        ):
+            return super()._agrs_routed_experts(
+                hidden_states, input_ids, ctx, dist_group, sizes
+            )
+        import ixformer.inference.functions as ops
+
+        assert hidden_states.shape[0] == sizes[dist_group.rank_in_group]
+        hidden_states = hidden_states.contiguous()
+        gate = runner.gate if runner.gate is not None else self.gate
+        logits, _ = gate(hidden_states)
+        self._dp8_route_source_rank = dist_group.rank_in_group
+        weights, ids = runner.router.select_experts(
+            hidden_states=hidden_states,
+            router_logits=logits,
+            topk_indices_dtype=torch.int32,
+            input_ids=self._router_input_ids(runner, input_ids),
+        )
+        packet, _, _ = ops.moe_ep_pack_fp8_routed(
+            hidden_states,
+            weights.float().contiguous(),
+            ids.int().contiguous(),
+            emit_shared_prequant=False,
+        )
+        gathered = dist_group.all_gatherv(packet, dim=0, sizes=sizes)
+        weights, ids = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
+        result = runner.routed_experts.forward_modular(
+            x=(gathered.view(torch.float8_e4m3fn), 5120, hidden_states.dtype),
+            topk_weights=weights,
+            topk_ids=ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+        if not getattr(self, "_dp8_prefill_logged", False):
+            self._dp8_prefill_logged = True
+            logger.info(
+                "DP8_PREFILL_PACKED_ACTIVE layer=%s: model-side local router; native 5184-byte FP8 packet; unchanged shared experts and BF16 combine",
+                runner.layer_name,
+            )
+        return result
+
     def _uses_forward_dp_ep(self) -> bool:
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
 
     def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
+        if self._dp8_prefill_packed or os.environ.get("DP8_STATIC_PLACEMENT"):
+            return self._dp8_agrs_routed_experts(
+                hidden_states, input_ids, ctx, dist_group, sizes
+            )
         if envs.VLLM_ILU_V41_PACKED_PREFILL_DISPATCH:
             output = maybe_run_packed_prefill_experts(
                 self, hidden_states, input_ids, ctx, dist_group, sizes
@@ -317,7 +1783,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         )
         shape = router_input.shape
         if self._uses_forward_dp_ep():
-            return self.forward_dp_ep(hidden_states, input_ids).view(shape)
+            out = self.forward_dp_ep(hidden_states, input_ids)
+            if isinstance(out, dp8_fast_ops.FfnStripOutput):
+                return out
+            return out.view(shape)
         return self.experts(
             hidden_states=hidden_states,
             router_logits=router_input,
@@ -381,6 +1850,11 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.layer_id = extract_layer_index(prefix)
         self.producer_kv_only = producer_kv_only_layer(vllm_config) == self.layer_id
+        self._reuse_attn_for_ffn = (
+            os.getenv("DP8_FFN_ATTN_SCRATCH") == "1"
+            and vllm_config.scheduler_config.max_num_batched_tokens == 16384
+            and not vllm_config.parallel_config.use_ubatching
+        )
         tp_size = get_tensor_model_parallel_world_size()
         self._fuse_attn_allreduce_post = _allreduce_mhc_post_supported(config, tp_size)
         self.attn = IluDeepseekV41Attention(
@@ -507,6 +1981,66 @@ class IluDeepseekV41DecoderLayer(nn.Module):
             h = norm(h)
         return post, comb, h, pre, h_fp8, h_scale
 
+    def _run_mhc_mix_sinkhorn(
+        self,
+        residual: torch.Tensor,
+        name: str,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        sqrsum: torch.Tensor,
+        *,
+        post_out: torch.Tensor | None = None,
+        comb_out: torch.Tensor | None = None,
+        pre_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cached = self._hc_fn_io_cache.get(name)
+        if cached is None or cached.dtype != residual.dtype:
+            cached = hc_fn.to(residual.dtype).contiguous()
+            self._hc_fn_io_cache[name] = cached
+        t = residual.shape[0]
+        mixes = torch.empty(
+            (t, cached.shape[0]), device=residual.device, dtype=residual.dtype
+        )
+        torch.ops._ixformer_C.linear_ixmm(
+            residual.view(t, self.hc_mult * self.hidden_size),
+            cached,
+            -1,
+            None,
+            mixes,
+            None,
+        )
+        if pre_out is None:
+            pre_out = torch.empty(
+                (t, self.hc_mult), device=residual.device, dtype=torch.float32
+            )
+        if post_out is None:
+            post_out = torch.empty(
+                (t, self.hc_mult), device=residual.device, dtype=torch.float32
+            )
+        if comb_out is None:
+            comb_out = torch.empty(
+                (t, self.hc_mult, self.hc_mult),
+                device=residual.device,
+                dtype=torch.float32,
+            )
+        mhc_sinkhorn_only(
+            mixes,
+            sqrsum,
+            hc_scale,
+            hc_base,
+            pre_out,
+            post_out,
+            comb_out,
+            self.hidden_size,
+            float(self.rms_norm_eps),
+            float(self.hc_eps),
+            float(self.hc_eps),
+            float(self.hc_post_alpha),
+            int(self.hc_sinkhorn_iters),
+        )
+        return post_out, comb_out, pre_out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -521,22 +2055,636 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         cache_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(x, residual, post_mix, res_mix, ffn_pre)``; FFN post is delayed."""
-        # Each post hands the pre that follows it the sum of squares of the
-        # residual it just wrote, so the pre can stream instead of reducing it
-        # again. sqrsum stays None wherever that chain is broken: the first
-        # layer has no post, and engram rewrites the residual after one.
-        sqrsum = None
-        if residual is None:
-            residual = x
-        else:
-            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
-
         try:
             valid_prefix = get_forward_context().additional_kwargs.get(
                 "prefix_decode_tokens"
             )
         except AssertionError:
             valid_prefix = None
+
+        is_strips = isinstance(x, dp8_fast_ops.FfnStripOutput)
+        t_cur = x.t_local if is_strips else x.shape[0]
+        x_dtype = x.dtype
+        x_device = x.device
+
+        use_fast_mhc = (
+            dp8_fast_ops.FAST_MHC
+            and t_cur > 16
+            and x_dtype == torch.bfloat16
+            and self.hc_mult == 4
+            and self.hidden_size % 2 == 0
+            and valid_prefix is None
+            and not self._fuse_attn_allreduce_post
+            and self.attn.fused_wqa_wkv.weight.dtype == torch.float8_e4m3fn
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+        split_attn_done = False
+        _t0_pre_ag0 = 0
+        if use_fast_mhc:
+            if (
+                os.getenv("DP8_16K_SPLIT_PRE_AG0") == "1"
+                and dp8_fast_ops.FAST_MHC_DEFER
+                and t_cur == 16384
+                and ffn_rows is None
+                and not cache_only
+                and not getattr(self, "producer_kv_only", False)
+                and not getattr(self.ffn, "reuse_norm_quant", False)
+                and getattr(self.ffn, "_chunked_ce", False)
+                and len(getattr(self.ffn, "_chunks_16k", ())) == 2
+                and os.getenv("DP8_LARGE_LEGACY") == "1"
+                and not getattr(self.ffn, "_pair_8k", False)
+                and not getattr(self.ffn, "_single_large", False)
+                and int(os.environ.get("DP8_MHC_POST_ROWS", "0")) == 0
+                and not torch.is_grad_enabled()
+            ):
+                _fc_pre = get_forward_context()
+                _dpm_pre = _fc_pre.dp_metadata
+                if (
+                    _fc_pre.attn_metadata is not None
+                    and _dpm_pre is not None
+                    and not _dpm_pre.all_ranks_decode_only
+                    and _dpm_pre.num_tokens_across_dp_cpu is not None
+                    and len(_dpm_pre.num_tokens_across_dp_cpu) == 8
+                    and all(
+                        int(_n) == 16384
+                        for _n in _dpm_pre.num_tokens_across_dp_cpu.tolist()
+                    )
+                ):
+                    _t0_pre_ag0 = int(self.ffn._chunks_16k[0])
+            skip_bf16 = (
+                dp8_fast_ops.FAST_MHC_SKIP_BF16
+                and self.attn.compressor is None
+                and self.attn.indexer is None
+                and not cache_only
+                and not self.producer_kv_only
+            )
+            has_engram = self.engram is not None and self.engram._rows is not None
+            if residual is None and not has_engram:
+                # L0 fast path: embed [T, H] -> residual [T, 4, H], sqrsum, h, h_fp8, h_scale
+                embed_2d = x if x.dim() == 2 else x[:, 0, :].contiguous()
+                residual = torch.empty(
+                    (t_cur, 4, self.hidden_size), device=x_device, dtype=x_dtype
+                )
+                sqrsum = torch.empty((t_cur,), device=x_device, dtype=torch.float32)
+                h_fp8 = torch.empty(
+                    (t_cur, self.hidden_size),
+                    device=x_device,
+                    dtype=torch.float8_e4m3fn,
+                )
+                h_scale = torch.empty((t_cur,), device=x_device, dtype=torch.float32)
+                h_out = (
+                    None
+                    if skip_bf16
+                    else torch.empty(
+                        (t_cur, self.hidden_size), device=x_device, dtype=x_dtype
+                    )
+                )
+                embed_repeat4_norm_fp8_sqrsum(
+                    embed_2d.contiguous(),
+                    self.attn_norm.weight.contiguous(),
+                    residual,
+                    sqrsum,
+                    h_out,
+                    h_fp8,
+                    h_scale,
+                    float(self.rms_norm_eps),
+                )
+                h = (
+                    dp8_fast_ops.get_scratch(
+                        x_device, "dummy_h", (t_cur, self.hidden_size), x_dtype
+                    )
+                    if skip_bf16
+                    else h_out
+                )
+                attn_post, attn_comb, attn_pre = self._run_mhc_mix_sinkhorn(
+                    residual,
+                    "attn",
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    sqrsum,
+                )
+            elif has_engram and not self.engram._shard_keys:
+                # L1 & L14 Engram fast path: overlap engram KV projection (independent of x/residual)
+                # behind deferred Layer L-1 H1 RS before waiting on pending_h1_events!
+                precomputed_kv = None
+                if is_strips and x.pending_h1_events:
+                    precomputed_kv = self.engram.prepare_kv(
+                        self.engram._hash_ids, self.engram._token_mask
+                    )
+                    logger.info_once("DP8_16K_CROSS_LAYER_ENGRAM_ACTIVE T=%d", t_cur)
+                if is_strips:
+                    x = x.materialize()
+                reuse_post = False
+                if residual is None:
+                    residual = (
+                        x
+                        if x.dim() == 3
+                        else x.unsqueeze(-2).repeat(1, 4, 1).contiguous()
+                    )
+                else:
+                    reuse_post = (
+                        t_cur > 8192
+                        and not torch.is_grad_enabled()
+                        and os.environ.get("DP8_ENGRAM_TILE_POST") == "1"
+                    )
+                    if reuse_post:
+                        input_storage = {
+                            z.untyped_storage().data_ptr() for z in (x, residual)
+                        }
+                    residual, _ = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
+                    if reuse_post:
+                        reuse_post = (
+                            residual.untyped_storage().data_ptr() not in input_storage
+                        )
+                residual, sqrsum, h_out, h_fp8, h_scale = self.engram.forward_fused_mhc(
+                    residual,
+                    self.engram._hash_ids,
+                    self.engram._token_mask,
+                    pre_mix,
+                    self.attn_norm.weight,
+                    self.rms_norm_eps,
+                    skip_bf16_out=skip_bf16,
+                    reuse_owned_post=reuse_post,
+                    precomputed_kv=precomputed_kv,
+                )
+                h = (
+                    dp8_fast_ops.get_scratch(
+                        x_device, "dummy_h", (t_cur, self.hidden_size), x_dtype
+                    )
+                    if skip_bf16
+                    else h_out
+                )
+                attn_post, attn_comb, attn_pre = self._run_mhc_mix_sinkhorn(
+                    residual,
+                    "attn",
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    sqrsum,
+                )
+            elif residual is not None and not has_engram:
+                # Normal layer fast path (17/20 layers): fused post(+strips) + collapse + norm + fp8
+                res_out = torch.empty_like(residual)
+                sqrsum = torch.empty((t_cur,), device=x_device, dtype=torch.float32)
+                h_fp8 = torch.empty(
+                    (t_cur, self.hidden_size),
+                    device=x_device,
+                    dtype=torch.float8_e4m3fn,
+                )
+                h_scale = torch.empty((t_cur,), device=x_device, dtype=torch.float32)
+                h_out = (
+                    None
+                    if skip_bf16
+                    else torch.empty(
+                        (t_cur, self.hidden_size), device=x_device, dtype=x_dtype
+                    )
+                )
+                if (
+                    is_strips
+                    and x.pending_h1_events
+                    and x.h0_strips is not None
+                    and x.h1_strips is not None
+                    and 0 < x.pending_t0 < t_cur
+                ):
+                    t0 = int(x.pending_t0)
+                    res_c = residual.contiguous()
+                    post_c = post_mix.contiguous()
+                    comb_c = res_mix.contiguous()
+                    pre_c = pre_mix.contiguous()
+                    norm_c = self.attn_norm.weight.contiguous()
+                    h = (
+                        dp8_fast_ops.get_scratch(
+                            x_device, "dummy_h", (t_cur, self.hidden_size), x_dtype
+                        )
+                        if skip_bf16
+                        else h_out
+                    )
+                    attn_post = torch.empty(
+                        (t_cur, self.hc_mult), device=x_device, dtype=torch.float32
+                    )
+                    attn_comb = torch.empty(
+                        (t_cur, self.hc_mult, self.hc_mult),
+                        device=x_device,
+                        dtype=torch.float32,
+                    )
+                    attn_pre = torch.empty(
+                        (t_cur, self.hc_mult), device=x_device, dtype=torch.float32
+                    )
+                    sh0_a = None if x.shared0 is None else x.shared0[:t0]
+                    sh0_b = (
+                        x.shared1
+                        if x.shared1 is not None
+                        else (None if x.shared0 is None else x.shared0[t0:])
+                    )
+
+                    # Phase A [0:t0]: runs on compute_stream CONCURRENTLY with Layer L H1 RS!
+                    mhc_post_collapse_norm(
+                        None,
+                        x.h0_strips,
+                        sh0_a,
+                        None,
+                        t0,
+                        res_c[:t0],
+                        post_c[:t0],
+                        comb_c[:t0],
+                        pre_c[:t0],
+                        norm_c,
+                        res_out[:t0],
+                        sqrsum[:t0],
+                        None if h_out is None else h_out[:t0],
+                        h_fp8[:t0],
+                        h_scale[:t0],
+                        float(self.rms_norm_eps),
+                    )
+                    self._run_mhc_mix_sinkhorn(
+                        res_out[:t0],
+                        "attn",
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        sqrsum[:t0],
+                        post_out=attn_post[:t0],
+                        comb_out=attn_comb[:t0],
+                        pre_out=attn_pre[:t0],
+                    )
+                    split_attn_ctx = self.attn.begin_prefill_split_prepare(
+                        t_cur,
+                        positions,
+                        cache_only=(
+                            cache_only or getattr(self, "producer_kv_only", False)
+                        ),
+                    )
+                    if split_attn_ctx is not None:
+                        self.attn.run_prefill_split_slice(
+                            split_attn_ctx,
+                            0,
+                            t0,
+                            h[:t0],
+                            h_fp8[:t0],
+                            h_scale[:t0],
+                            positions[:t0],
+                        )
+
+                    # Sync: wait for Layer L H1 RS before consuming [t0:t_cur]
+                    x.wait_pending()
+
+                    # Phase B [t0:t_cur]
+                    mhc_post_collapse_norm(
+                        None,
+                        x.h1_strips,
+                        sh0_b,
+                        None,
+                        t_cur - t0,
+                        res_c[t0:],
+                        post_c[t0:],
+                        comb_c[t0:],
+                        pre_c[t0:],
+                        norm_c,
+                        res_out[t0:],
+                        sqrsum[t0:],
+                        None if h_out is None else h_out[t0:],
+                        h_fp8[t0:],
+                        h_scale[t0:],
+                        float(self.rms_norm_eps),
+                    )
+                    residual = res_out
+                    self._run_mhc_mix_sinkhorn(
+                        residual[t0:],
+                        "attn",
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        sqrsum[t0:],
+                        post_out=attn_post[t0:],
+                        comb_out=attn_comb[t0:],
+                        pre_out=attn_pre[t0:],
+                    )
+                    if split_attn_ctx is not None:
+                        self.attn.run_prefill_split_slice(
+                            split_attn_ctx,
+                            t0,
+                            t_cur,
+                            h[t0:],
+                            h_fp8[t0:],
+                            h_scale[t0:],
+                            positions[t0:],
+                        )
+                        self.attn._defer_wo_b_t0 = _t0_pre_ag0
+                        self.attn._deferred_wo_b_tail = None
+                        try:
+                            h = self.attn.finish_prefill_split_attn(
+                                split_attn_ctx, h, positions
+                            )
+                        finally:
+                            self.attn._defer_wo_b_t0 = 0
+                        split_attn_done = True
+                    logger.info_once(
+                        "DP8_16K_CROSS_LAYER_RS_ACTIVE t0=%d t1=%d split_attn=%s h1_strips=%d",
+                        t0,
+                        t_cur - t0,
+                        split_attn_done,
+                        len(x.h1_strips),
+                    )
+                else:
+                    if is_strips:
+                        x.wait_pending()
+                        mhc_post_collapse_norm(
+                            None,
+                            x.rs_strips,
+                            x.shared0,
+                            x.shared1,
+                            int(x.t_split),
+                            residual.contiguous(),
+                            post_mix.contiguous(),
+                            res_mix.contiguous(),
+                            pre_mix.contiguous(),
+                            self.attn_norm.weight.contiguous(),
+                            res_out,
+                            sqrsum,
+                            h_out,
+                            h_fp8,
+                            h_scale,
+                            float(self.rms_norm_eps),
+                        )
+                    else:
+                        mhc_post_collapse_norm(
+                            x.contiguous(),
+                            [],
+                            None,
+                            None,
+                            0,
+                            residual.contiguous(),
+                            post_mix.contiguous(),
+                            res_mix.contiguous(),
+                            pre_mix.contiguous(),
+                            self.attn_norm.weight.contiguous(),
+                            res_out,
+                            sqrsum,
+                            h_out,
+                            h_fp8,
+                            h_scale,
+                            float(self.rms_norm_eps),
+                        )
+                    residual = res_out
+                    h = (
+                        dp8_fast_ops.get_scratch(
+                            x_device, "dummy_h", (t_cur, self.hidden_size), x_dtype
+                        )
+                        if skip_bf16
+                        else h_out
+                    )
+                    attn_post, attn_comb, attn_pre = self._run_mhc_mix_sinkhorn(
+                        residual,
+                        "attn",
+                        self.hc_attn_fn,
+                        self.hc_attn_scale,
+                        self.hc_attn_base,
+                        sqrsum,
+                    )
+            else:
+                use_fast_mhc = False
+
+        if use_fast_mhc:
+            if cache_only or getattr(self, "producer_kv_only", False):
+                if not split_attn_done:
+                    register_activation_prequant(h, h_fp8, h_scale)
+                    try:
+                        h = self.attn(positions, h, None, cache_only=True)
+                    finally:
+                        clear_activation_prequant()
+                return h, residual, attn_post, attn_comb, attn_pre
+
+            if not split_attn_done:
+                register_activation_prequant(h, h_fp8, h_scale)
+                self.attn._defer_wo_b_t0 = _t0_pre_ag0
+                self.attn._deferred_wo_b_tail = None
+                try:
+                    h = self.attn(positions, h, None)
+                finally:
+                    self.attn._defer_wo_b_t0 = 0
+                    clear_activation_prequant()
+
+            _wo_b_tail = getattr(self.attn, "_deferred_wo_b_tail", None)
+            self.attn._deferred_wo_b_tail = None
+
+            reuse_ffn_quant = (
+                getattr(self.ffn, "reuse_norm_quant", False) and ffn_rows is None
+            )
+            if not reuse_ffn_quant:
+                # The fast attention branches above each produce a privately
+                # owned residual: fresh embedding/post storage, or the Engram
+                # post whose exclusive storage is checked before reuse.
+                post_rows = (
+                    int(os.environ.get("DP8_MHC_POST_ROWS", "0"))
+                    if t_cur > 8192 and not torch.is_grad_enabled()
+                    else 0
+                )
+                res_out = residual if post_rows > 0 else torch.empty_like(residual)
+                attn_sqrsum = torch.empty(
+                    (t_cur,), device=x_device, dtype=torch.float32
+                )
+                h_ffn = torch.empty(
+                    (t_cur, self.hidden_size), device=x_device, dtype=x_dtype
+                )
+                _h1_mhc_refs = None
+                _finish_h1_mhc = None
+                if (
+                    _t0_pre_ag0 > 0
+                    and post_rows == 0
+                    and (
+                        (_wo_b_tail is not None and h.shape[0] == _t0_pre_ag0)
+                        or (_wo_b_tail is None and h.shape[0] == t_cur)
+                    )
+                ):
+                    mhc_post_collapse_norm(
+                        h[:_t0_pre_ag0].contiguous(),
+                        [],
+                        None,
+                        None,
+                        0,
+                        residual[:_t0_pre_ag0].contiguous(),
+                        attn_post[:_t0_pre_ag0].contiguous(),
+                        attn_comb[:_t0_pre_ag0].contiguous(),
+                        attn_pre[:_t0_pre_ag0].contiguous(),
+                        self.ffn_norm.weight.contiguous(),
+                        res_out[:_t0_pre_ag0],
+                        attn_sqrsum[:_t0_pre_ag0],
+                        h_ffn[:_t0_pre_ag0],
+                        None,
+                        None,
+                        float(self.rms_norm_eps),
+                    )
+                    _h1_mhc_refs = [
+                        h if _wo_b_tail is None else None,
+                        _wo_b_tail,
+                        residual,
+                        attn_post,
+                        attn_comb,
+                        attn_pre,
+                    ]
+                    _wo_b_tail = None
+                    h = None
+
+                    def _finish_h1_mhc() -> None:
+                        if not _h1_mhc_refs:
+                            return
+                        _h_full, _tail_proj, _res_old, _ap, _ac, _apr = _h1_mhc_refs
+                        _h1_mhc_refs.clear()
+                        if _tail_proj is not None:
+                            _h1 = self.attn.wo_b(_tail_proj)
+                            del _tail_proj
+                        else:
+                            _h1 = _h_full[_t0_pre_ag0:]
+                        mhc_post_collapse_norm(
+                            _h1.contiguous(),
+                            [],
+                            None,
+                            None,
+                            0,
+                            _res_old[_t0_pre_ag0:].contiguous(),
+                            _ap[_t0_pre_ag0:].contiguous(),
+                            _ac[_t0_pre_ag0:].contiguous(),
+                            _apr[_t0_pre_ag0:].contiguous(),
+                            self.ffn_norm.weight.contiguous(),
+                            res_out[_t0_pre_ag0:],
+                            attn_sqrsum[_t0_pre_ag0:],
+                            h_ffn[_t0_pre_ag0:],
+                            None,
+                            None,
+                            float(self.rms_norm_eps),
+                        )
+
+                    self.ffn._pending_h1_mhc_cb = _finish_h1_mhc
+                    self.ffn._pending_h1_mhc_t0 = _t0_pre_ag0
+                elif post_rows > 0:
+                    if _wo_b_tail is not None:
+                        h = torch.cat((h, self.attn.wo_b(_wo_b_tail)), dim=0)
+                        _wo_b_tail = None
+                    from .mhc_post_rows import into_owned_residual
+
+                    logger.info_once("DP8_MHC_POST_ROWS_ACTIVE rows=%d", post_rows)
+                    into_owned_residual(
+                        h.contiguous(),
+                        residual,
+                        attn_post.contiguous(),
+                        attn_comb.contiguous(),
+                        attn_pre.contiguous(),
+                        self.ffn_norm.weight.contiguous(),
+                        attn_sqrsum,
+                        h_ffn,
+                        float(self.rms_norm_eps),
+                        post_rows,
+                    )
+                else:
+                    if _wo_b_tail is not None:
+                        h = torch.cat((h, self.attn.wo_b(_wo_b_tail)), dim=0)
+                        _wo_b_tail = None
+                    mhc_post_collapse_norm(
+                        h.contiguous(),
+                        [],
+                        None,
+                        None,
+                        0,
+                        residual.contiguous(),
+                        attn_post.contiguous(),
+                        attn_comb.contiguous(),
+                        attn_pre.contiguous(),
+                        self.ffn_norm.weight.contiguous(),
+                        res_out,
+                        attn_sqrsum,
+                        h_ffn,
+                        None,
+                        None,
+                        float(self.rms_norm_eps),
+                    )
+                residual = res_out
+                run_ffn = self.ffn
+                if (
+                    self._reuse_attn_for_ffn
+                    and ffn_rows is None
+                    and hasattr(self.attn, "_q_fp8_pt")
+                    and not torch.is_grad_enabled()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from .ffn_attention_scratch import lend
+
+                    def run_ffn(value, ids):
+                        with lend(self.attn._q_fp8_pt, self.attn._attn_out):
+                            return self.ffn(value, ids)
+
+                    logger.info_once(
+                        "DP8_FFN_ATTN_SCRATCH active after attention output projection"
+                    )
+                if dp8_fast_ops.FAST_MHC_DEFER and ffn_rows is None:
+                    ffn_mix_box: dict[
+                        str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+                    ] = {}
+
+                    def _deferred_ffn_mix() -> None:
+                        ffn_mix_box["res"] = self._run_mhc_mix_sinkhorn(
+                            residual,
+                            "ffn",
+                            self.hc_ffn_fn,
+                            self.hc_ffn_scale,
+                            self.hc_ffn_base,
+                            attn_sqrsum,
+                        )
+
+                    self.ffn._pending_deferred_mhc_cb = _deferred_ffn_mix
+                    h = run_ffn(h_ffn, input_ids)
+                    if _h1_mhc_refs:
+                        self.ffn._pending_h1_mhc_cb = None
+                        _finish_h1_mhc()
+                    if "res" not in ffn_mix_box:
+                        self.ffn._pending_deferred_mhc_cb = None
+                        _deferred_ffn_mix()
+                    ffn_post, ffn_comb, ffn_pre = ffn_mix_box["res"]
+                else:
+                    ffn_post, ffn_comb, ffn_pre = self._run_mhc_mix_sinkhorn(
+                        residual,
+                        "ffn",
+                        self.hc_ffn_fn,
+                        self.hc_ffn_scale,
+                        self.hc_ffn_base,
+                        attn_sqrsum,
+                    )
+                    if ffn_rows is None:
+                        h = run_ffn(h_ffn, input_ids)
+                    else:
+                        h = self._forward_tail_ffn(h_ffn, input_ids, ffn_rows)
+                return h, residual, ffn_post, ffn_comb, ffn_pre
+
+            # INT8 reuse fallback
+            residual, attn_sqrsum = mhc.hc_post_sqrsum(
+                h, residual, attn_post, attn_comb
+            )
+            ffn_post, ffn_comb, h, ffn_pre, h_quant, h_scale = self._hc_pre_mixes(
+                residual,
+                "ffn",
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                attn_pre,
+                attn_sqrsum,
+                self.ffn_norm,
+                want_int8=True,
+            )
+            h = self.ffn((h_quant, h_scale, h), input_ids)
+            return h, residual, ffn_post, ffn_comb, ffn_pre
+
+        if is_strips:
+            x = x.materialize()
+        # Each post hands the pre that follows it the sum of squares of the
+        # residual it just wrote, so the pre can stream instead of reducing it
+        # again. sqrsum stays None wherever that chain is broken: the first
+        # layer has no post, and engram rewrites the residual after one.
+        sqrsum = None
+        if residual is None:
+            residual = x if x.dim() == 3 else x.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        else:
+            residual, sqrsum = mhc.hc_post_sqrsum(x, residual, post_mix, res_mix)
         if self.engram is not None and self.engram._rows is not None:
             if valid_prefix is None:
                 residual, sqrsum = self.engram(
@@ -730,6 +2878,8 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.parallel_config = vllm_config.parallel_config
+        self._sample_prefill = bool(os.getenv("DP8_QUALITY_DIR"))
+        self._sample_suffix_dir = os.getenv("DP8_QUALITY_SUFFIX_DIR")
         self._producer_ffn_layer = (
             producer_last_layer(vllm_config)
             if envs.VLLM_ILU_DS41_PRODUCER_TAIL_FFN
@@ -1349,7 +3499,14 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
-            hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+            if not (
+                dp8_fast_ops.FAST_MHC
+                and hidden_states.dim() == 2
+                and hidden_states.shape[0] > 16
+                and hidden_states.dtype == torch.bfloat16
+                and self.hc_mult == 4
+            ):
+                hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
             pre_mix = self._initial_pre_mix[: hidden_states.shape[0]]
         else:
             assert intermediate_tensors is not None
@@ -1381,11 +3538,31 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             if replay is None
             else replay.context(get_forward_context(), self.parallel_config, full_size)
         )
+        _xlayer_rs = os.getenv("DP8_16K_CROSS_LAYER_RS") == "1"
         with ExitStack() as stack:
             for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer), self.start_layer
             ):
+                if idx == 20 and self._sample_suffix_dir:
+                    from .prefill_quality import sample_suffix
+
+                    sample_suffix(
+                        self._sample_suffix_dir,
+                        positions,
+                        input_ids,
+                        hidden_states,
+                        residual,
+                    )
+                if idx == 20 and self._sample_prefill:
+                    from .prefill_quality import sample_prefix
+
+                    sample_prefix(self, positions, input_ids, hidden_states, residual)
+                    self._sample_prefill = not getattr(
+                        self, "_prefill_sample_done", False
+                    )
                 if tail_context is not None and idx == replay.cut:
+                    if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
+                        hidden_states = hidden_states.materialize()
                     if batch is not None:
                         # Write this source's KV for the whole chunk before narrowing
                         # the attention queries, delayed mHC state, and routing IDs.
@@ -1424,6 +3601,17 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                             workspace.restore.invalidate()
                         early_aux = len(aux_hidden_states)
                     stack.enter_context(override_forward_context(tail_context))
+                if _xlayer_rs and hasattr(layer, "ffn"):
+                    _next = self.layers[idx + 1] if (idx + 1) < self.end_layer else None
+                    layer.ffn._defer_h1_wait = (
+                        _next is not None
+                        and (idx + 1) not in self.aux_hidden_state_layers
+                        and not (
+                            idx + 1 == 20
+                            and (self._sample_suffix_dir or self._sample_prefill)
+                        )
+                        and not (tail_context is not None and (idx + 1) == replay.cut)
+                    )
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
                     hidden_states,
                     positions,
@@ -1439,12 +3627,17 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     # hc stream, so folding it is what the next layer would do first.
                     # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                     # wants -- a plain mean, not the learned ``pre_mix`` collapse.
+                    hs_mat = (
+                        hidden_states.materialize()
+                        if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput)
+                        else hidden_states
+                    )
                     aux_hidden_states.append(
-                        mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
-                            dim=1
-                        )
+                        mhc.hc_post(hs_mat, residual, post_mix, res_mix).mean(dim=1)
                     )
 
+        if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
+            hidden_states = hidden_states.materialize()
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         if self.producer_prefix_state is not None:
             self.producer_prefix_state.capture(self, hidden_states, pre_mix, positions)
@@ -1502,6 +3695,26 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
 
     _forward = _forward_full
 
+    def get_expert_mapping(self):
+        if not os.environ.get("DP8_STATIC_PLACEMENT"):
+            return super().get_expert_mapping()
+        # Checkpoint aliases emitted by the outer loader already name physical
+        # slots, so use identity mappings up to the largest layer namespace.
+        # Only valid per-layer physical aliases are emitted by the loader.
+        from vllm_iluvatar.models.deepseek_v4.model import (
+            fused_moe_make_expert_params_mapping,
+        )
+
+        from .dp8_static_placement import get_placement
+
+        return fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="w1",
+            ckpt_down_proj_name="w2",
+            ckpt_up_proj_name="w3",
+            num_experts=max(get_placement().physical_experts),
+        )
+
     def load_engram_weights(self) -> None:
         """Load the engram tensors that bypass the vLLM weight path."""
         for layer_id in self.engram_layer_ids:
@@ -1552,16 +3765,27 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         lookback_token_ids: torch.Tensor | None = None,
         raw_input_ids: torch.Tensor | None = None,
     ):
-        return self.model(
+        output = self.model(
             input_ids if input_ids is not None else raw_input_ids,
             positions,
             intermediate_tensors,
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
+        if os.getenv("DP8_16K_FIXED_ROW_CAP_PCT"):
+            from .fixed_rows import finish_forward
+
+            finish_forward(positions.device)
+        return output
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Keep only the text target weights for migration step one."""
+        from vllm.distributed import get_ep_group
+
+        from .dp8_static_placement import get_placement
+
+        placement = get_placement()
+        rank = get_ep_group().rank_in_group if placement is not None else None
 
         def text_weights():
             for name, tensor in weights:
@@ -1569,9 +3793,16 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
                     continue
                 if any(part in name for part in self._LOAD_SKIP_SUBSTRS):
                     continue
-                yield name, tensor
+                if placement is not None:
+                    placement.record_weight(name, tensor, rank)
+                    for physical_name in placement.physical_names(name, rank):
+                        yield physical_name, tensor
+                else:
+                    yield name, tensor
 
         loaded = super().load_weights(text_weights())
+        if placement is not None:
+            placement.save_audit(rank)
         if getattr(self.model, "engram_layer_ids", None):
             self.model.load_engram_weights()
         self.model._weights_ready = True

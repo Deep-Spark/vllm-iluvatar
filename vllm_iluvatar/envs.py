@@ -564,6 +564,8 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_INDEXER_FAST_META: bool = False
     VLLM_ILU_V41_SWA_FAST_META: bool = False
     VLLM_ILU_V41_STAGED_WRITE_OPT: bool = False
+    VLLM_ILU_ASYNC_DETOKENIZER: bool = True
+    VLLM_ILU_API_REUSEPORT: bool = True
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
     # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
     VLLM_ILU_FP8_BLOCK_SCALED_NATIVE: bool = False
@@ -1392,6 +1394,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_V41_SWA_FAST_META": _bool_reader("VLLM_ILU_V41_SWA_FAST_META", "0"),
     "VLLM_ILU_V41_STAGED_WRITE_OPT": _bool_reader("VLLM_ILU_V41_STAGED_WRITE_OPT", "0"),
+    "VLLM_ILU_ASYNC_DETOKENIZER": _bool_reader("VLLM_ILU_ASYNC_DETOKENIZER", "1"),
+    "VLLM_ILU_API_REUSEPORT": _bool_reader("VLLM_ILU_API_REUSEPORT", "1"),
     # Mooncake / KV-event (was getenv-only; register for validate_environ).
     "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS": _bool_reader(
         "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS", "1"

@@ -75,7 +75,7 @@ def cq_decoder_layer(vllm_config):
     ):
         if 4 in allowed_k:
             raise ValueError(
-                "V4.1 CQ performance mode requires four- or five-token DSpark "
+                "V4.1 CQ performance mode requires 1..5-token DSpark "
                 "for TG300 Push-PD kv_consumer"
             )
         if 3 in allowed_k:

@@ -51,7 +51,7 @@ def is_tg300_push_pd_role(
 
 
 def cq_pd_consumer_dspark_flex_k_eligible(vllm_config: Any | None) -> bool:
-    """Allow DSpark k in (4, 5) on TG300 Push-PD ``kv_consumer`` unless opted out."""
+    """Allow DSpark k in (1, 2, 3, 4, 5) on TG300 Push-PD ``kv_consumer`` unless opted out."""
     if vllm_config is None or not bool(settings.VLLM_ILU_DSV41_PD_DSPARK_FLEX_K):
         return False
     return is_tg300_push_pd_role(vllm_config, role="consumer")
@@ -68,7 +68,7 @@ def dspark_steps(config):
         and getattr(parallel, "enable_expert_parallel", False)
     ):
         return (3, 5)
-    return (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)
+    return (1, 2, 3, 4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)
 
 
 def is_tg300_dp8_offload_producer(config: Any) -> bool:

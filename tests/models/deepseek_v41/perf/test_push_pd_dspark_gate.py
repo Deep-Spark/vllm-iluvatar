@@ -145,6 +145,7 @@ def test_dspark_flex_k_gate_and_cq_decoder_layer_bounds(monkeypatch) -> None:
     cfg_push_k4 = _make_vllm_config(spec_k=4)
     cfg_push_k5 = _make_vllm_config(spec_k=5)
     cfg_push_k3 = _make_vllm_config(spec_k=3)
+    cfg_push_k6 = _make_vllm_config(spec_k=6)
     cfg_mixed_k4 = _make_vllm_config(kv_connector=None, spec_k=4)
 
     with (
@@ -154,9 +155,9 @@ def test_dspark_flex_k_gate_and_cq_decoder_layer_bounds(monkeypatch) -> None:
         assert cq_pd_consumer_dspark_flex_k_eligible(cfg_push_k4) is True
         assert cq_pd_consumer_dspark_flex_k_eligible(cfg_mixed_k4) is False
 
-        # k=3 must be rejected even on Push-PD consumer with updated message.
-        with pytest.raises(ValueError, match="four- or five-token DSpark"):
-            cq_decoder_layer(cfg_push_k3)
+        # k=6 must be rejected even on Push-PD consumer with updated message.
+        with pytest.raises(ValueError, match="1..5-token DSpark"):
+            cq_decoder_layer(cfg_push_k6)
 
         # Ordinary mixed mode must remain strictly locked to k=5.
         with pytest.raises(ValueError, match="five-token DSpark"):
@@ -168,9 +169,15 @@ def test_dspark_flex_k_gate_and_cq_decoder_layer_bounds(monkeypatch) -> None:
         with pytest.raises(ValueError, match="five-token DSpark"):
             cq_decoder_layer(cfg_push_k4)
 
-        # Re-enabled (default): both k=4 and k=5 pass spec validation (checked via cache error).
+        # Re-enabled (default): k in 1..5 pass spec validation (checked via cache error).
         monkeypatch.delenv("VLLM_ILU_DSV41_PD_DSPARK_FLEX_K", raising=False)
-        for cfg in (cfg_push_k4, cfg_push_k5):
+        for cfg in (
+            _make_vllm_config(spec_k=1),
+            _make_vllm_config(spec_k=2),
+            cfg_push_k3,
+            cfg_push_k4,
+            cfg_push_k5,
+        ):
             cfg.cache_config.cache_dtype = "auto"
             with pytest.raises(ValueError, match="FP8 E4M3 KV cache"):
                 cq_decoder_layer(cfg)
@@ -436,7 +443,7 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
         assert dspark_steps(cfg_tp2_k3) == (5,)
         assert dspark_steps(cfg_pp2_k3) == (5,)
         assert dspark_steps(cfg_no_ep_k3) == (5,)
-        assert dspark_steps(cfg_pd_k3) == (4, 5)
+        assert dspark_steps(cfg_pd_k3) == (1, 2, 3, 4, 5)
 
         cfg_ep8_k3.cache_config.cache_dtype = "auto"
         with pytest.raises(ValueError, match="FP8 E4M3 KV cache"):

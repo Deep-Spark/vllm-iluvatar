@@ -135,13 +135,6 @@ class QSAIndexer(nn.Module):
             cache_config=cache_config,
             vllm_config=vllm_config,
         )
-        self._ws_max_tokens = int(vllm_config.scheduler_config.max_num_batched_tokens)
-        self._ws_max_cols = align_logits_cols(
-            max(1, int(vllm_config.model_config.max_model_len) // self.compress_ratio)
-        )
-        self._logits_ws: torch.Tensor | None = None
-        self._req_ids_ws: torch.Tensor | None = None
-        self._vis_cap_ws: torch.Tensor | None = None
 
     @property
     def output_width(self) -> int:
@@ -170,30 +163,17 @@ class QSAIndexer(nn.Module):
             return None
         return cast(QSAForwardMetadata, metadata[self.compressed_key_cache.prefix])
 
-    def _ensure_workspace(
-        self, device: torch.device, rows: int, cols: int
+    @staticmethod
+    def _allocate_decode_workspace(
+        device: torch.device, rows: int, cols: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # The metadata builder pins the context bound during graph capture
+        # so replay never depends on the prompt used to capture the graph.
         stride = align_logits_cols(max(cols, 1))
-        need_rows = max(rows, self._ws_max_tokens)
-        need_cols = max(stride, self._ws_max_cols)
-        if (
-            self._logits_ws is None
-            or self._logits_ws.device != device
-            or self._logits_ws.shape[0] < need_rows
-            or self._logits_ws.shape[1] < need_cols
-        ):
-            self._logits_ws = torch.empty(
-                (need_rows, need_cols), dtype=torch.bfloat16, device=device
-            )
-            self._req_ids_ws = torch.empty(need_rows, dtype=torch.int32, device=device)
-            self._vis_cap_ws = torch.empty(need_rows, dtype=torch.int32, device=device)
-        assert self._logits_ws is not None
-        assert self._req_ids_ws is not None
-        assert self._vis_cap_ws is not None
         return (
-            self._logits_ws[:rows, :need_cols],
-            self._req_ids_ws[:rows],
-            self._vis_cap_ws[:rows],
+            torch.empty((rows, stride), dtype=torch.bfloat16, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
         )
 
     def _run_indexer(
@@ -211,13 +191,17 @@ class QSAIndexer(nn.Module):
         pos = md.logical_positions
         t2r = md.token_to_req
 
-        if md.prefill is not None:
+        if md.prefill is not None and md.prefill.chunks:
+            # Match vLLM's paged QSA prefill: one budget-sized allocation per
+            # call. Each chunk finishes top-k before the next overwrites it.
+            workspace = q.new_empty((md.prefill.logits_numel,), dtype=torch.bfloat16)
+            req_ws = q.new_empty((md.num_prefill_tokens,), dtype=torch.int32)
+            vis_ws = torch.empty_like(req_ws)
             for chunk in md.prefill.chunks:
                 sl = slice(chunk.token_start, chunk.token_end)
                 t = chunk.token_end - chunk.token_start
-                logits_ws, req_ws, vis_ws = self._ensure_workspace(
-                    q.device, t, chunk.max_context_len
-                )
+                stride = chunk.logits_stride
+                logits = workspace[: t * stride].view(t, stride)
                 if chunk.max_context_len > 0:
                     logits = qwen_qsa_indexer_mqa_logits(
                         q[sl],
@@ -226,7 +210,7 @@ class QSAIndexer(nn.Module):
                         cache,
                         chunk.block_table,
                         chunk.valid_lens,
-                        logits=logits_ws[:t],
+                        logits=logits,
                         max_q_len=chunk.max_q_len,
                         max_kv_len=chunk.max_kv_len,
                         max_context_len=chunk.max_context_len,
@@ -234,8 +218,6 @@ class QSAIndexer(nn.Module):
                         vis_cap=vis_ws[:t],
                         backend="ixformer_native",
                     )
-                else:
-                    logits = logits_ws[:t]
                 qwen_qsa_indexer_topk_expand(
                     logits,
                     chunk.valid_lens,
@@ -247,11 +229,13 @@ class QSAIndexer(nn.Module):
                     out[sl],
                     backend="ixformer_native",
                 )
+            # A mixed batch can reuse the storage for decode on this stream.
+            del logits, workspace, req_ws, vis_ws
 
         if md.num_decodes > 0 and md.decode is not None:
             d = md.decode
             t = md.num_decode_tokens
-            logits_ws, req_ws, vis_ws = self._ensure_workspace(
+            logits_ws, req_ws, vis_ws = self._allocate_decode_workspace(
                 q.device, t, d.max_context_len
             )
             logits = qwen_qsa_indexer_mqa_logits(
@@ -261,12 +245,12 @@ class QSAIndexer(nn.Module):
                 cache,
                 d.block_table,
                 d.valid_lens,
-                logits=logits_ws[:t],
+                logits=logits_ws,
                 max_q_len=d.max_q_len,
                 max_kv_len=d.max_kv_len,
                 max_context_len=d.max_context_len,
-                req_ids=req_ws[:t],
-                vis_cap=vis_ws[:t],
+                req_ids=req_ws,
+                vis_cap=vis_ws,
                 backend="ixformer_native",
             )
             qwen_qsa_indexer_topk_expand(

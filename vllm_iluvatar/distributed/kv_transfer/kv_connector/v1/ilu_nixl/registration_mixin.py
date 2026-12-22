@@ -25,6 +25,9 @@ from ..ilu_nixl_common.dsv41 import (
     resolve_indexer_kv_layout_name,
     resolve_main_kv_format_name,
 )
+from ..ilu_nixl_common.kernel_sync import (
+    has_mixed_transfer_attention_manager_blocks,
+)
 from ..ilu_nixl_common.memory_registration import MemoryRegistrationPlanner
 from ..ilu_nixl_common.semantic_pairing import (
     cache_kind_from_layer_name,
@@ -58,6 +61,14 @@ class IluNixlRegistrationMixin:
     def _sync_block_size_with_kernel(self) -> None:
         self._scheduler_block_size = self.block_size
         if resolve_dsv41_layout(self.vllm_config) is not None:
+            self._logical_num_blocks = self.num_blocks
+            self._physical_blocks_per_logical_kv_block = 1
+            return
+        # Hybrid attention groups that kept distinct manager token spans
+        # (Step-5 SWA 32 / sparse 16 / CSA 768) cannot share one kernel page.
+        # Keep ratio=1 so packed registration uses each layer's manager page.
+        # Read transfer_groups here: _group_spec_types is built after this call.
+        if has_mixed_transfer_attention_manager_blocks(self.kv_cache_config):
             self._logical_num_blocks = self.num_blocks
             self._physical_blocks_per_logical_kv_block = 1
             return
@@ -756,6 +767,23 @@ class IluNixlRegistrationMixin:
         self.num_descs = sum(self.region_num_blocks)
         self._local_desc_cumsum = self._exclusive_cumsum(self.region_num_blocks)
         self._virtual_packed_regions = True
+        # Packed registration skips the per-layer MambaSpec walk that fills
+        # ``_ssm_region_indices``. Record SSM regions here so local Mamba
+        # descriptors cover every hybrid state slot, not just backing 0.
+        group_specs = getattr(self, "_group_spec_types", ()) or ()
+        self._ssm_region_indices = [
+            int(region.region_id)
+            for region in self.transfer_regions
+            if any(
+                0 <= int(gid) < len(group_specs) and _is_ssm_spec(group_specs[int(gid)])
+                for gid in getattr(region, "group_ids", ()) or ()
+            )
+        ]
+        if getattr(self, "_has_mamba", False) and not self._ssm_region_indices:
+            raise RuntimeError(
+                "Packed virtual IluNixl registration left _ssm_region_indices "
+                "empty; local Mamba descriptors need every hybrid SSM region"
+            )
 
         self.transfer_topo = self._new_transfer_topology()
         if self._cross_layers_blocks_enabled():

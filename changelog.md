@@ -14,7 +14,6 @@
 
 ### Added
 
-- DeepSeek-V4.1-Flash 的 ivcore30 可选路径新增需显式开启的 EP8 在线负载均衡（EP16 仍默认开启）、纯 Decode 补齐批次的 SWA 元数据复用、扩展宽度 Indexer、Prefill FP8 输出投影及 W4A8 W2 分派。支持串行加载共享 Engram 和整组回退至集合通信。总开关默认关闭，启用条件及迁移方式见[模型说明](docs/models/supported_models.md#deepseek-v41-flash-在-tg300-上的可选优化)。
 - 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
 - 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。
 - 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。
@@ -22,6 +21,7 @@
 - 新增 DeepSeek-V4 Flash 社区 block-outermost KV 布局 CPU 回归测试。
 - 将 DeepSeek-V4 / V4.1 插件适配到 vLLM 0.31，并打通 sparse SWA
   bounded replay（`replay_start`）。
+- DeepSeek-V4.1-Flash 的 ivcore30 可选路径新增EP8 在线负载均衡（EP8 和 EP16 均默认关闭）、纯 Decode 补齐批次的 SWA 元数据复用、扩展宽度 Indexer、Prefill FP8 输出投影及 W4A8 W2 分派。支持串行加载共享 Engram 和整组回退至集合通信。总开关默认关闭，启用条件及迁移方式见[模型说明](docs/models/supported_models.md#deepseek-v41-flash-在-tg300-上的可选优化)。
 - DeepSeek-V4 FP8 原生 MXFP4（f4f8）routed experts 在
   `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency` 且配置 backend 不是
   `deepep_low_latency` 时走 batched DP+EP：`IluMxfp4MoEMethod` 返回

@@ -39,14 +39,16 @@
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |
-| `DSV41_FORCE_COLLECTIVE_EP` | `0` | 任一 rank 设为 `1` 时整组放弃 EP P2P，使用集合通信。 |
+| `DSV41_FORCE_COLLECTIVE_EP` | `0` | EP P2P 默认关闭。各 rank 一致设置 `VLLM_ILU_DSV41_EP_P2P=1` 后，任一 rank 将 `DSV41_FORCE_COLLECTIVE_EP` 设为 `1` 时整组回退到集合通信。 |
 | `VLLM_ILU_DSV41_ONLINE_EPLB` | `0` | EP8 和 EP16 均需所有 rank 显式设为 `1`。任一 rank 关闭则全组保留静态放置。在线负载均衡激活后不支持原地更新权重，需要热更新时设为 `0`。 |
 | `VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS` | EP8 为 4，EP16 为 8 | 每卡每层的额外副本槽数。EP8 限定为 1–15，EP16 限定为 1–39。实际槽数不一致或显存不足时保留静态放置。 |
 | `VLLM_ILU_DSV41_SWA_REUSE` | `1` | 纯 Decode 图回放复用 SWA 元数据。设为 `0` 时使用原始构建流程。 |
 | `VLLM_ILU_DSV41_EXTENDED_INDEXER` | `0` | 默认保留 64K–128K 候选路径。使用支持扩展宽度的算子库后可设为 `1`，接受 8 到 1048576 且为 8 的倍数的宽度。超过 128K 时按 Top-512 集合验证，索引顺序可能变化。 |
 
-本次适配使用 ds4.1f-iluvatar 31eef25。
-Python 包和原生库需要匹配。旧版部署请保持扩展宽度关闭。
+原性能对照使用 ds4.1f-iluvatar 31eef25。
+与当前主分支一起回归时使用 ds4.1f-iluvatar 6da4016，
+其中包含 Decode 位置区间和压缩槽位映射算子。Python 包和原生库应使用同一提交构建。
+按该版算子库说明，在加载 CoreX 环境后、启动 GPU 进程前设置 `UMD_ENABLEINTERRUPTEVENTRING=0`。旧版部署请保持扩展宽度关闭。
 CQ 的 CUDA Graph 在纯 Decode 时按补齐后的请求数和 token 数复用 SWA 元数据，混入 Prefill 时走原构建流程。
 
 EP8 在线负载均衡要求 TP1、PP1、DP8、V2、FP8 KV 和 `FULL_DECODE_ONLY`。主模型和草稿模型分别检查

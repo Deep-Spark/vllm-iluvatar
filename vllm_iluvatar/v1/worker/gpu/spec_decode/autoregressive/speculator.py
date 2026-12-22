@@ -186,8 +186,18 @@ def _prefill_graph_part(
 def make_propose(orig_propose):
     """Sample the first token after FULL replay, using the live request count."""
 
+    from vllm_iluvatar.v1.worker.gpu.dp_utils import draft_decode_query_len
+
     @functools.wraps(orig_propose)
     def propose(self, input_batch, *args, **kwargs):
+        # The draft graph manager can be absent during memory profiling.
+        token = draft_decode_query_len.set(1 + self.num_speculative_steps)
+        try:
+            return run_propose(self, input_batch, *args, **kwargs)
+        finally:
+            draft_decode_query_len.reset(token)
+
+    def run_propose(self, input_batch, *args, **kwargs):
         if _use_tp1_full_draft_graph(self):
             return orig_propose(self, input_batch, *args, **kwargs)
         mgr = self.prefill_cudagraph_manager

@@ -307,16 +307,19 @@ def test_invalid_reuse_does_not_publish(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "count,agreed,eager,expected",
+    "count,agreed,eager,decode_query_len,expected",
     [
-        (1, 1, False, True),  # Autoregressive decode.
-        (4, 4, True, True),  # Multi-token draft.
-        (1, None, True, False),  # Ranks disagree.
-        (None, None, True, False),  # Mixed prefill and decode.
+        (1, 1, False, 4, True),  # Subsequent draft decode.
+        (2, 2, True, 4, True),  # Shorter verification batch.
+        (4, 4, True, 4, True),  # Full verification width.
+        (64, 64, True, 2, False),  # Uniform, wide profiling prefill.
+        (1, None, True, 4, False),  # Ranks disagree.
+        (None, None, True, 4, False),  # Mixed prefill and decode.
+        (5, 5, True, None, True),  # Non-autoregressive caller keeps its vote.
     ],
 )
 def test_drafter_reuses_dp_sync_without_uniform_decode(
-    monkeypatch, count, agreed, eager, expected
+    monkeypatch, count, agreed, eager, decode_query_len, expected
 ):
     original = dp_utils._ORIGINAL_DISPATCH or upstream.dispatch_cg_and_sync_dp
     monkeypatch.setattr(dp_utils, "_ORIGINAL_DISPATCH", original)
@@ -334,9 +337,16 @@ def test_drafter_reuses_dp_sync_without_uniform_decode(
             cg_mode=Mode.FULL, num_tokens=tokens, num_reqs=2
         )
     )
+    # The draft has no CUDA Graph manager during initial memory profiling.
+    if count == 64:
+        manager = None
     # V2 drafters omit uniform_decode when reusing the target's agreement.
-    _, returned = dp_utils.dispatch_cg_and_sync_dp(
-        manager, 2, tokens, count, dp_size=2, dp_rank=0, dp_sync=sync
-    )
+    token = dp_utils.draft_decode_query_len.set(decode_query_len)
+    try:
+        _, returned = dp_utils.dispatch_cg_and_sync_dp(
+            manager, 2, tokens, count, dp_size=2, dp_rank=0, dp_sync=sync
+        )
+    finally:
+        dp_utils.draft_decode_query_len.reset(token)
     assert returned is sync
     assert published == [expected]

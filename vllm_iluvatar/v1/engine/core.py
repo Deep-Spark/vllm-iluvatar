@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import queue
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING
@@ -416,7 +417,7 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
     return _process_engine_step
 
 
-def _has_nonempty_kv_connector_output(kv_out) -> bool:
+def _kv_connector_output_needs_batch_drain(kv_out) -> bool:
     if kv_out is None:
         return False
     return bool(
@@ -424,12 +425,17 @@ def _has_nonempty_kv_connector_output(kv_out) -> bool:
         or kv_out.finished_recving
         or kv_out.failed_recving
         or kv_out.invalid_block_ids
-        or (
-            kv_out.kv_connector_stats is not None
-            and not kv_out.kv_connector_stats.is_empty()
-        )
         or kv_out.kv_cache_events is not None
         or kv_out.kv_connector_worker_meta is not None
+    )
+
+
+def _has_nonempty_kv_connector_output(kv_out) -> bool:
+    if kv_out is None:
+        return False
+    return _kv_connector_output_needs_batch_drain(kv_out) or (
+        kv_out.kv_connector_stats is not None
+        and not kv_out.kv_connector_stats.is_empty()
     )
 
 
@@ -462,6 +468,26 @@ def _make_base_executor_execute_dummy_batch(orig):
     return execute_dummy_batch
 
 
+def _drain_batch_queue_before_dummy_kv(engine_core) -> None:
+    batch_queue = getattr(engine_core, "batch_queue", None)
+    if not batch_queue:
+        return
+    out_q = getattr(engine_core, "output_queue", None)
+    log_err = getattr(engine_core, "log_error_detail", None)
+    while batch_queue:
+        future, scheduler_output, exec_model_fut = batch_queue.pop()
+        with log_err(scheduler_output) if log_err else nullcontext():
+            prev_output = future.result()
+            if prev_output is None:
+                exec_model_fut.result()
+                raise RuntimeError("unexpected error")
+        engine_core._process_aborts_queue()
+        eco = engine_core.scheduler.update_from_output(scheduler_output, prev_output)
+        if out_q is not None and eco:
+            for item in eco.items():
+                out_q.put_nowait(item)
+
+
 def _make_engine_core_execute_dummy_batch(orig):
     @wraps(orig)
     def execute_dummy_batch(self):
@@ -471,6 +497,8 @@ def _make_engine_core_execute_dummy_batch(orig):
         kv_out = getattr(model_output, "kv_connector_output", None)
         if not _has_nonempty_kv_connector_output(kv_out):
             return model_output
+        if _kv_connector_output_needs_batch_drain(kv_out):
+            _drain_batch_queue_before_dummy_kv(self)
         self._process_aborts_queue()
         eco = self.scheduler.update_from_output(
             SchedulerOutput.make_empty(), model_output

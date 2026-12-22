@@ -115,6 +115,7 @@ class DecodeCancellation:
     received_at: float
     drained: bool = False
     draining: bool = False
+    fenced_pending: bool = False
 
 
 def _infer_pp_split(vllm_config) -> str:
@@ -3466,8 +3467,13 @@ class IluNixlPushConnectorWorkerMixin(
         known.update((lookup, rid))
         for candidate in (lookup, rid):
             if not (
-                candidate in self._reqs_to_send
-                or candidate in self._reqs_to_process
+                (
+                    candidate not in self._stopped_producers
+                    and (
+                        candidate in self._reqs_to_send
+                        or candidate in self._reqs_to_process
+                    )
+                )
                 or candidate in self._producer_peers
                 or candidate in self._push_finished_blocks
                 or candidate in self._chunk_open
@@ -3490,9 +3496,9 @@ class IluNixlPushConnectorWorkerMixin(
         alias_keys = set(request_id_match_keys(lookup))
         if exact_only:
             alias_keys.update(request_id_match_keys(rid))
-        has_local_candidate = bool(
-            self._stopped_producer_index.match_all(lookup)
-        ) or any(alias_keys.intersection(request_id_match_keys(req)) for req in known)
+        has_local_candidate = any(
+            alias_keys.intersection(request_id_match_keys(req)) for req in known
+        )
         return None, has_local_candidate
 
     def _finish_d_cancellation(self, record):
@@ -3544,13 +3550,15 @@ class IluNixlPushConnectorWorkerMixin(
             )
             lookup = reg_data.get("producer_request_id") or rid
             staged = self._pending_d_registrations.get(lookup)
-            # An exact previously staged registration that never acquired a
-            # producer binding cannot have submitted a handle.
-            fenced_unmatched = (
-                not possible_producer
+            if (
+                producer is None
                 and staged is not None
                 and registration_key(staged) == key
-            )
+            ):
+                record.fenced_pending = True
+            # An exact previously staged registration that never acquired a
+            # producer binding cannot have submitted a handle.
+            fenced_unmatched = not possible_producer and record.fenced_pending
             self._drop_pending_registration_locked(reg_data)
             # An unbound receipt can be acknowledged only with no possible
             # producer or outstanding handle for this identity.
@@ -3563,7 +3571,7 @@ class IluNixlPushConnectorWorkerMixin(
                 and receipt.lookup == lookup
             )
             proven = producer is not None or retired or fenced_unmatched or cancel_only
-            if expired and not proven:
+            if expired and not proven and not record.fenced_pending:
                 return
             # Install the exact fence before replying, including for relays.
             self._cancelled_d_regs[key] = record

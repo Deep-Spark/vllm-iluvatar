@@ -222,7 +222,12 @@ class ChunkTrackerMixin:
         self._stopped_producers[req_id] = now
         self._stopped_producer_index.add(req_id)
         self._stopped_producers.move_to_end(req_id)
-        cutoff = now - max(getattr(self, "_kv_lease_duration_cfg", 0), 480)
+        cutoff = now - max(
+            getattr(self, "_kv_lease_duration_cfg", 0),
+            getattr(self, "_max_lease_duration", 0),
+            getattr(self, "_push_registration_timeout", 0),
+            480,
+        )
         while (
             self._stopped_producers
             and next(iter(self._stopped_producers.values())) < cutoff
@@ -1019,9 +1024,12 @@ class ChunkTrackerMixin:
                 self._retired_regs[key] = time.perf_counter()
                 self._retired_regs.move_to_end(key)
                 self._drop_pending_registration_locked(reg)
-            else:
+            elif not has_inflight:
                 pending = self._pending_d_registrations.get(rid)
                 if pending is not None and not pending.get("reg_epoch"):
+                    key = registration_key(pending)
+                    self._retired_regs[key] = time.perf_counter()
+                    self._retired_regs.move_to_end(key)
                     self._drop_pending_registration_locked(pending)
 
         peer_targets = getattr(self, "_req_peer_targets", None)

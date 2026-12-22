@@ -1784,3 +1784,214 @@ def test_first_cancel_delivered_after_later_sequence_expires(monkeypatch, case):
     assert not rec.draining and RID not in p._pending_d_registrations
     p._handle_push_reg_notif(b.tx[1])
     assert RID not in p._pending_d_registrations
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_cancel_after_unmatched_producer_eviction(monkeypatch, retries):
+    b = Bus(monkeypatch, retries)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    for p in b.ps:
+        p._reqs_to_process.discard(RID)
+        p._evict_finished_request(RID)
+    b.start()
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    b.tick(b.t)
+    assert all(b.results[r, "CANCEL"] == 1 for r in WRITERS)
+    assert rec.safety.get_nowait() == (RID, epoch, True)
+    assert not rec.draining
+
+
+def test_legacy_cancel_after_eviction_drops_pending_reg(monkeypatch):
+    b = Bus(monkeypatch, 0)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    b.start()
+    for r in WRITERS:
+        p = b.ps[r]
+        assert RID in p._pending_d_registrations
+        p._reqs_to_process.discard(RID)
+        p._evict_finished_request(RID)
+        assert RID not in p._pending_d_registrations
+        assert (b.d.engine_id, RID, None) in p._retired_regs
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    b.tick(b.t)
+    assert all(b.results[r, "CANCEL"] == 1 for r in WRITERS)
+    assert rec.safety.get_nowait() == (RID, epoch, True)
+    assert not rec.draining
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_drain_unproven_logs_once_at_deadline(monkeypatch, caplog, retries):
+    b = Bus(monkeypatch, retries)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    b.drop = set(WRITERS)
+    b.permanent = True
+    for r in WRITERS:
+        b.ps[r]._handle_push_reg_notif = lambda *a, **kw: None
+    b.start()
+    rec.finished(RID, True)
+    b.tick(0.0)
+    state = rec.draining[RID, epoch]
+    deadline = state.drain_deadline
+    # Drive ticks before deadline until retries exhaust and next_send is inf.
+    while state.next_send < deadline:
+        b.tick(state.next_send)
+    import math
+
+    assert math.isinf(state.next_send)
+    with caplog.at_level("ERROR", logger=recovery.logger.name):
+        b.tick(deadline)
+        b.tick(deadline + 10.0)
+    hits = [
+        r
+        for r in caplog.records
+        if "PUSH_REG drain unproven, keep KV isolated" in r.getMessage()
+    ]
+    assert len(hits) == 1
+    assert state.unproven_logged is True
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_cancel_after_eviction_while_stale_in_reqs_to_send_and_process(
+    monkeypatch, retries
+):
+    b = Bus(monkeypatch, retries)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    for p in b.ps:
+        p._reqs_to_send[RID] = object()
+        p._reqs_to_process.add(RID)
+        p._evict_finished_request(RID)
+        assert RID in p._stopped_producers
+        assert RID in p._reqs_to_send
+        assert RID in p._reqs_to_process
+    b.start()
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    b.tick(b.t)
+    assert all(b.results[r, "CANCEL"] == 1 for r in WRITERS)
+    assert rec.safety.get_nowait() == (RID, epoch, True)
+    assert not rec.draining
+
+
+def test_evict_with_inflight_preserves_legacy_pending_until_drained(monkeypatch):
+    b = Bus(monkeypatch, 0)
+    b.start()
+    p = b.ps[WRITERS[0]]
+    key = (b.d.engine_id, RID, None)
+    assert RID in p._pending_d_registrations
+    assert key not in p._retired_regs
+
+    # With in-flight DMA, eviction must not drop unmatched legacy pending or retire it.
+    p._sending_transfers[RID] = [object()]
+    p._evict_finished_request(RID)
+    assert RID in p._pending_d_registrations
+    assert key not in p._retired_regs
+
+    # Once in-flight DMA clears, eviction retires and drops the legacy pending entry.
+    p._sending_transfers.pop(RID)
+    p._evict_finished_request(RID)
+    assert RID not in p._pending_d_registrations
+    assert key in p._retired_regs
+
+
+def test_cancel_empty_send_ranks_updates_next_tick(monkeypatch, caplog):
+    import math
+
+    b = Bus(monkeypatch, 0)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    b.start()
+    state = rec.pending[RID]
+    state.send_ranks = set()
+    rec.next_tick = math.inf
+    rec.cancel(state, "follower cancel")
+    assert math.isinf(state.next_send)
+    assert rec.next_tick <= state.drain_deadline
+    rec.finished(RID, True)
+    assert rec.safety.get_nowait() == (RID, epoch, False)
+    with caplog.at_level("ERROR", logger=recovery.logger.name):
+        b.tick(state.drain_deadline)
+        b.tick(state.drain_deadline + 10.0)
+    hits = [
+        r
+        for r in caplog.records
+        if "PUSH_REG drain unproven, keep KV isolated" in r.getMessage()
+    ]
+    assert len(hits) == 1
+    assert state.unproven_logged is True
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_cancel_retry_after_active_alias_clears_acks_fenced_pending(
+    monkeypatch, expired
+):
+    rid_a = "chatcmpl-example-11111111"
+    rid_b = "chatcmpl-example-22222222"
+    b = Bus(monkeypatch, 2, rid=rid_b, producer=rid_a)
+    rec = b.d._recovery
+    epoch = b.data["allocation_epoch"]
+    key_b = (b.d.engine_id, rid_b, epoch)
+
+    # Register B while only active alias A exists on Prefill; B stays pending.
+    if expired:
+        b.d._max_lease_duration = 510
+        later_wire = registration_wire(
+            dict(b.cancel_data(), request_id="later", reg_epoch="b" * 32, reg_seq=2)
+        )
+        for r in WRITERS:
+            b.ps[r]._max_lease_duration = 510
+            b.ps[r]._handle_push_reg_notif(later_wire)
+        # Send B slightly later so B stays staged when seq=2 expires at t=510.
+        b.t = 2
+    b.start()
+    for r in WRITERS:
+        p = b.ps[r]
+        assert rid_b in p._pending_d_registrations
+        assert rid_b not in p._producer_peers
+        assert rid_a in p._producer_peers
+        p._reqs_to_send[rid_a] = float("inf")
+
+    if expired:
+        # Advance producer sequence floor so reg_seq=1 is expired on first CANCEL
+        # while B's staged registration is still present.
+        b.t = 510
+        for r in WRITERS:
+            p = b.ps[r]
+            p._recovery.progress()
+            assert p._recovery.sequence_expired(b.d.engine_id, 1)
+            assert rid_b in p._pending_d_registrations
+
+    # First CANCEL while alias A is active: drop B pending, fence it, do NOT ACK.
+    b.results.clear()
+    rec.finished(rid_b, True)
+    assert rec.safety.get_nowait() == (rid_b, epoch, False)
+    b.tick(b.t)
+    assert all(b.results[r, "CANCEL"] == 0 for r in WRITERS)
+    assert rec.safety.empty()
+    assert (rid_b, epoch) in rec.draining
+    assert not b.writes
+    for r in WRITERS:
+        p = b.ps[r]
+        assert rid_b not in p._pending_d_registrations
+        record = p._cancelled_d_regs[key_b]
+        assert record.fenced_pending is True
+        assert not record.drained
+
+        # Subsequent late registration/bind attempt for fenced B must be blocked.
+        p._handle_push_reg_notif(b.tx[r])
+        assert rid_b not in p._pending_d_registrations
+        assert key_b not in p._producer_ids
+
+    # Evict alias A via real eviction path (stale _reqs_to_send/_reqs_to_process remain).
+    for r in WRITERS:
+        b.ps[r]._evict_finished_request(rid_a)
+    b.tick(b.t + rec.interval)
+    assert all(b.results[r, "CANCEL"] == 1 for r in WRITERS)
+    assert rec.safety.get_nowait() == (rid_b, epoch, True)
+    assert not rec.draining
+    assert not b.writes

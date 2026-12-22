@@ -930,7 +930,6 @@ class IluNixlPushWorkerMixin:
             num_local_groups=num_groups,
             group_spec_types=getattr(self, "_group_spec_types", None),
             ssm_region_indices=getattr(self, "_ssm_region_indices", None),
-            num_local_regions=getattr(self, "num_regions", len(self.transfer_regions)),
             overlap_start=overlap_start
             if require_glm_state or not extra_overlap
             else None,

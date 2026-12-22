@@ -101,6 +101,7 @@ def region(ring):
 
 
 def routes(local, remote):
+    is_mamba = any(ident.endswith(":mamba_cache") for ident in local.identities)
     return build_mamba_hma_transfer_routes(
         [0],
         [0],
@@ -110,6 +111,7 @@ def routes(local, remote):
         overlap_end=4,
         num_local_groups=2,
         require_glm_state=True,
+        ssm_region_indices=[local.region_id] if is_mamba else [],
     )[0]
 
 

@@ -614,3 +614,244 @@ def test_scheduling_registration_gates_and_retry(monkeypatch, pp_ms, sync, wait_
     assert Engine.get_kv_cache_group_metadata is EngineCore.get_kv_cache_group_metadata
     patch_core.register()
     assert bindings() == installed
+
+
+def test_execute_dummy_batch_drains_batch_queue_before_kv_harvest():
+    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
+        RegistrationSafety,
+    )
+
+    events_seen = []
+    out_q = queue.SimpleQueue()
+
+    def make_output(safe):
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(
+                kv_connector_worker_meta=RegistrationSafety(
+                    {("req-1", "epoch-1", 0, safe)}
+                )
+            )
+        )
+
+    prev_fut_1 = Future()
+    prev_fut_1.set_result(make_output(False))
+    prev_fut_2 = Future()
+    prev_fut_2.set_result(make_output(False))
+    dummy_out = make_output(True)
+
+    # EngineCore appends new entries on the left and drains from the right (FIFO).
+    queue_entries = deque()
+    queue_entries.appendleft((prev_fut_1, SimpleNamespace(step=1), prev_fut_1))
+    queue_entries.appendleft((prev_fut_2, SimpleNamespace(step=2), prev_fut_2))
+
+    engine = SimpleNamespace(
+        batch_queue=queue_entries,
+        output_queue=out_q,
+        capture_iteration_details=lambda *a: pytest.fail(
+            "drain must not re-enter capture_iteration_details"
+        ),
+        _attach_iteration_details=lambda *a: pytest.fail(
+            "drain must not attach nested iteration details"
+        ),
+        model_executor=SimpleNamespace(execute_dummy_batch=lambda: dummy_out),
+        _process_aborts_queue=lambda: None,
+        scheduler=SimpleNamespace(
+            update_from_output=lambda sched_out, model_out: (
+                events_seen.extend(
+                    sorted(
+                        model_out.kv_connector_output.kv_connector_worker_meta.events
+                    )
+                )
+                or {0: ("step", getattr(sched_out, "step", 0))}
+            )
+        ),
+    )
+
+    wrapper = core._make_engine_core_execute_dummy_batch(lambda _: None)
+    assert wrapper(engine) is dummy_out
+    assert not engine.batch_queue
+    assert events_seen == [
+        ("req-1", "epoch-1", 0, False),
+        ("req-1", "epoch-1", 0, False),
+        ("req-1", "epoch-1", 0, True),
+    ]
+    assert out_q.get_nowait() == (0, ("step", 1))
+    assert out_q.get_nowait() == (0, ("step", 2))
+    assert out_q.get_nowait() == (0, ("step", 0))
+
+    # prev_output is None must invoke exec_model_fut.result() and raise RuntimeError.
+    none_fut = Future()
+    none_fut.set_result(None)
+    exec_fut = Future()
+    exec_fut.set_result(None)
+    exec_calls = []
+
+    class _TrackedExecFut:
+        def result(self):
+            exec_calls.append("called")
+            return exec_fut.result()
+
+    none_engine = SimpleNamespace(
+        batch_queue=deque([(none_fut, SimpleNamespace(step=3), _TrackedExecFut())]),
+        output_queue=queue.SimpleQueue(),
+        model_executor=SimpleNamespace(execute_dummy_batch=lambda: dummy_out),
+        _process_aborts_queue=lambda: pytest.fail("unexpected abort processing"),
+        scheduler=SimpleNamespace(
+            update_from_output=lambda *a: pytest.fail("unexpected scheduler update")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="unexpected error"):
+        wrapper(none_engine)
+    assert exec_calls == ["called"]
+
+    # Empty dummy KV output must leave batch_queue untouched.
+    class _FailIfDrainedFut:
+        def result(self):
+            pytest.fail("unexpected batch_queue drain")
+
+    pending_fut = _FailIfDrainedFut()
+    empty_engine = SimpleNamespace(
+        batch_queue=deque([(pending_fut, SimpleNamespace(step=2), pending_fut)]),
+        output_queue=queue.SimpleQueue(),
+        model_executor=SimpleNamespace(
+            execute_dummy_batch=lambda: ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput()
+            )
+        ),
+        _process_aborts_queue=lambda: pytest.fail("unexpected abort processing"),
+        scheduler=SimpleNamespace(
+            update_from_output=lambda *a: pytest.fail("unexpected scheduler update")
+        ),
+    )
+    wrapper(empty_engine)
+    assert len(empty_engine.batch_queue) == 1
+
+
+def test_execute_dummy_batch_stats_only_skips_batch_queue_drain():
+    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+    class _NonEmptyStats:
+        def is_empty(self):
+            return False
+
+    stats_out = ModelRunnerOutput.with_kv_conn_output_only(
+        KVConnectorOutput(kv_connector_stats=_NonEmptyStats())
+    )
+
+    class _FailIfDrainedFut:
+        def result(self):
+            pytest.fail("unexpected batch_queue drain")
+
+    pending_fut = _FailIfDrainedFut()
+    seen_outputs = []
+    out_q = queue.SimpleQueue()
+    engine = SimpleNamespace(
+        batch_queue=deque([(pending_fut, SimpleNamespace(step=1), pending_fut)]),
+        output_queue=out_q,
+        model_executor=SimpleNamespace(execute_dummy_batch=lambda: stats_out),
+        _process_aborts_queue=lambda: None,
+        scheduler=SimpleNamespace(
+            update_from_output=lambda sched_out, model_out: (
+                seen_outputs.append(model_out) or {0: ("stats", 0)}
+            )
+        ),
+    )
+    wrapper = core._make_engine_core_execute_dummy_batch(lambda _: None)
+    assert wrapper(engine) is stats_out
+    assert len(engine.batch_queue) == 1
+    assert seen_outputs == [stats_out]
+    assert out_q.get_nowait() == (0, ("stats", 0))
+
+
+def test_execute_dummy_batch_delayed_future_and_exception():
+    import threading
+
+    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.metadata import (
+        RegistrationSafety,
+    )
+
+    def make_output(safe):
+        return ModelRunnerOutput.with_kv_conn_output_only(
+            KVConnectorOutput(
+                kv_connector_worker_meta=RegistrationSafety(
+                    {("req-1", "epoch-1", 0, safe)}
+                )
+            )
+        )
+
+    wrapper = core._make_engine_core_execute_dummy_batch(lambda _: None)
+
+    # Delayed head Future resolves on background thread; output delivered exactly once.
+    delayed_fut = Future()
+    dummy_out = make_output(True)
+    events_seen = []
+    out_q = queue.SimpleQueue()
+    delayed_engine = SimpleNamespace(
+        batch_queue=deque([(delayed_fut, SimpleNamespace(step=1), delayed_fut)]),
+        output_queue=out_q,
+        model_executor=SimpleNamespace(execute_dummy_batch=lambda: dummy_out),
+        _process_aborts_queue=lambda: None,
+        scheduler=SimpleNamespace(
+            update_from_output=lambda sched_out, model_out: (
+                events_seen.extend(
+                    sorted(
+                        model_out.kv_connector_output.kv_connector_worker_meta.events
+                    )
+                )
+                or {0: ("step", getattr(sched_out, "step", 0))}
+            )
+        ),
+    )
+
+    def _resolve():
+        import time
+
+        time.sleep(0.02)
+        delayed_fut.set_result(make_output(False))
+
+    t = threading.Thread(target=_resolve)
+    t.start()
+    try:
+        assert wrapper(delayed_engine) is dummy_out
+    finally:
+        t.join(timeout=2.0)
+    assert not delayed_engine.batch_queue
+    assert events_seen == [
+        ("req-1", "epoch-1", 0, False),
+        ("req-1", "epoch-1", 0, True),
+    ]
+    assert out_q.get_nowait() == (0, ("step", 1))
+    assert out_q.get_nowait() == (0, ("step", 0))
+    assert out_q.empty()
+
+    # Head Future raising an exception propagates, logs error detail, and skips dummy update.
+    err_sched = SimpleNamespace(step=2)
+    logged_err_scheds = []
+
+    def _log_err(sched_out):
+        from contextlib import nullcontext
+
+        logged_err_scheds.append(sched_out)
+        return nullcontext()
+
+    sample_fut = Future()
+    sample_fut.set_exception(RuntimeError("worker step boom"))
+    exec_fut = Future()
+    exec_engine = SimpleNamespace(
+        batch_queue=deque([(sample_fut, err_sched, exec_fut)]),
+        output_queue=queue.SimpleQueue(),
+        log_error_detail=_log_err,
+        model_executor=SimpleNamespace(execute_dummy_batch=lambda: dummy_out),
+        _process_aborts_queue=lambda: pytest.fail("unexpected abort processing"),
+        scheduler=SimpleNamespace(
+            update_from_output=lambda *a: pytest.fail("unexpected scheduler update")
+        ),
+    )
+    with pytest.raises(RuntimeError, match="worker step boom"):
+        wrapper(exec_engine)
+    assert logged_err_scheds == [err_sched]
+    assert not exec_fut.done()

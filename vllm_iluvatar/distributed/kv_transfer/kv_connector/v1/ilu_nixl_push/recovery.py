@@ -77,6 +77,7 @@ class Registration:
     drain_deadline: float = math.inf
     terminal_queued: bool = False
     rehandshaking: bool = False
+    unproven_logged: bool = False
 
     @property
     def missing(self):
@@ -543,6 +544,7 @@ class RegistrationRecovery:
             self._send(state, state.send_ranks, time.perf_counter())
         else:
             state.next_send = math.inf
+            self.next_tick = min(self.next_tick, state.drain_deadline)
 
     def _tick(self, now):
         self.next_tick = math.inf
@@ -562,10 +564,11 @@ class RegistrationRecovery:
                     self.cancel(state, "peer generation changed")
             expiry = state.drain_deadline if state.cancelling else state.deadline
             if state.cancelling and now >= expiry:
-                if not math.isinf(state.next_send):
+                if not state.unproven_logged:
                     logger.error(
                         "PUSH_REG drain unproven, keep KV isolated %s", state.snapshot()
                     )
+                    state.unproven_logged = True
                     state.next_send = math.inf
                 continue
             if now >= state.next_send:

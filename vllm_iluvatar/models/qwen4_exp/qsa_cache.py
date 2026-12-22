@@ -206,14 +206,16 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         self.decode_cu_seqlens_q_buffer = torch.empty(
             max_requests + 1, dtype=torch.int32, device=device
         )
-        self.decode_cu_seqlens_kv_buffer = torch.empty(
+        # The first offset is always zero. Keep it across steps so decode
+        # never stages a Python scalar to the device before the prefix sum.
+        self.decode_cu_seqlens_kv_buffer = torch.zeros(
             max_requests + 1, dtype=torch.int32, device=device
         )
         self.decode_valid_lens_buffer = torch.empty(
             max_tokens, dtype=torch.int32, device=device
         )
         # Prefill chunks hold references until the step ends, so each chunk
-        # needs its own cu row. Pools grow once, never torch.zeros+H2D.
+        # needs its own cu row. Both prefix sums keep their leading zero.
         self.prefill_valid_lens_buffer = torch.empty(
             max_tokens, dtype=torch.int32, device=device
         )
@@ -258,9 +260,9 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             self._prefill_cu_kv_pool = []
             q_pool = self._prefill_cu_q_pool
         while len(q_pool) <= chunk_i:
-            q_pool.append(torch.empty(cap, dtype=torch.int32, device=device))
+            q_pool.append(torch.zeros(cap, dtype=torch.int32, device=device))
             self._prefill_cu_kv_pool.append(
-                torch.empty(cap, dtype=torch.int32, device=device)
+                torch.zeros(cap, dtype=torch.int32, device=device)
             )
         return (
             q_pool[chunk_i][: num_reqs + 1],
@@ -350,7 +352,6 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             max_kv = int(kv_cpu.max().item()) if kv_cpu.numel() else 0
             cu_q, cu_kv = self._prefill_cu_pair(chunk_i, n_req, device)
             kv_gpu = torch.div(seq_gpu[req_slice], ratio, rounding_mode="floor")
-            cu_kv[0] = 0
             if n_req:
                 torch.cumsum(kv_gpu, 0, out=cu_kv[1 : n_req + 1])
             full_q = int(qsl_cpu[-1].item())
@@ -359,7 +360,6 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                 qsl_gpu = qsl_gpu_all[req_slice.start : req_slice.stop + 1]
                 if qsl_gpu.dtype != torch.int32:
                     qsl_gpu = qsl_gpu.to(dtype=torch.int32)
-                cu_q[0] = 0
                 if n_req:
                     torch.sub(qsl_gpu[1:], qsl_gpu[:1], out=cu_q[1 : n_req + 1])
                 max_q_len = (
@@ -368,16 +368,11 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                     else 0
                 )
             else:
-                cu_q[0] = 0
-                cu_q[1] = sub_m
+                # A partial query covers one request. The KV prefix sum
+                # already holds its compressed length in the second entry.
+                cu_q[1].fill_(sub_m)
                 cu_q = cu_q[:2]
                 cu_kv = cu_kv[:2]
-                if n_req != 1:
-                    # Sub-query slicing is one oversized request.
-                    kv0 = kv_gpu[:1]
-                    cu_kv[0] = 0
-                    if kv0.numel():
-                        cu_kv[1] = kv0[0]
                 max_q_len = sub_m
             sl = slice(token_start, token_end)
             vis = self._prefill_vis_view(token_start, token_end, device)
@@ -427,9 +422,7 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
         cu_q[: num_decodes + 1].copy_(qsl)
         seq = common_attn_metadata.seq_lens[:num_decodes]
         kv = torch.div(seq, ratio, rounding_mode="floor")
-        cu_kv[0] = 0
-        if num_decodes:
-            torch.cumsum(kv, 0, out=cu_kv[1 : num_decodes + 1])
+        torch.cumsum(kv, 0, out=cu_kv[1 : num_decodes + 1])
         if q_len > num_decodes + 1:
             cu_q[num_decodes + 1 :] = cu_q[num_decodes]
             cu_kv[num_decodes + 1 :] = cu_kv[num_decodes]

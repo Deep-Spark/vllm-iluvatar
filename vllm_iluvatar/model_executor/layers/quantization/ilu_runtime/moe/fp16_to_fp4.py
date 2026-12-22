@@ -5,6 +5,12 @@ GLM's ``IluFp8ToFp4OnlineMoEMethod`` loads serialized block-FP8. MiniMax-M3's
 checkpoint is native BF16 with no ``weight_scale_inv``. This subclass keeps the
 GLM FP4 layout and ``weight_load`` staging, and quantizes each BF16 shard
 straight to MXFP4 (no block-FP8 detour). Parent file is not modified.
+
+w13 converts only after the same expert's w1 and w3 are both staged. Unpaired
+w1 shards count toward ``max_pending_shards`` (default 8). Sequential MiniMax
+files keep w1/w2/w3 adjacent, so the unpaired peak stays under that cap; an
+all-w1-then-all-w3 loader order is rejected rather than pinning every local
+expert. ``enable_multithread_load`` is rejected separately.
 """
 
 from __future__ import annotations
@@ -121,9 +127,20 @@ def convert_native_to_ix30_fp4(
     *,
     backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """BF16 ``[n, k]`` shard -> ix30 ``([k/2, n] uint8, [k/256, n] float32)``."""
+    """BF16 ``[n, k]`` shard -> ix30 ``([kp/2, n] uint8, [kp/256, n] float32)``.
+
+    ``kp = align(k, 256)`` and ``np = align(n, 256)``. Native
+    ``preprocess_weight_for_ixmm`` requires both, so a trailing partial group
+    is zero-padded first. Callers that convert fused gate/up must already
+    place w1 / w3 on the runtime half boundaries ``align(I, 128)``.
+    """
     import ixformer.functions as ixfops
 
+    n, k = weight.shape[-2], weight.shape[-1]
+    padded_n = (n + IX30_GROUP_SIZE - 1) // IX30_GROUP_SIZE * IX30_GROUP_SIZE
+    padded_k = (k + IX30_GROUP_SIZE - 1) // IX30_GROUP_SIZE * IX30_GROUP_SIZE
+    if padded_n != n or padded_k != k:
+        weight = torch.nn.functional.pad(weight, (0, padded_k - k, 0, padded_n - n))
     packed, scale = quantize_native_to_mxfp4(weight)
     ixmm_weight, ixmm_scale = ixfops.preprocess_weight_for_ixmm(
         packed.unsqueeze(0).view(torch.int8),
@@ -282,10 +299,11 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
                 del layer._parameters[name]
             elif hasattr(layer, name):
                 delattr(layer, name)
-        # Parent allocates ix30 scales with ``torch.empty``. Convert writes
-        # every column, but a missed shard used to leave NaN scales that
-        # ``group_gemm_fp4`` turns into NaN logits. Ones are a finite default
-        # until convert overwrites them.
+        # Dummy create already filled neutral scales via parent
+        # ``alloc_for_load(scale=True)``. Real load still starts from
+        # ``torch.empty``; ones are the finite default until convert
+        # overwrites every column (a missed shard used to leave NaN that
+        # ``group_gemm_fp4`` turns into NaN logits).
         layer.w13_weight_scale.data.fill_(1.0)
         layer.w2_weight_scale.data.fill_(1.0)
         logger.info_once(
@@ -297,6 +315,33 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
             tuple(layer.w2_weight.shape),
             getattr(layer, "layer_name", "<moe>"),
         )
+
+    def _pad_native_shard(
+        self, native: torch.Tensor, runtime_n: int, runtime_k: int
+    ) -> torch.Tensor:
+        n, k = int(native.shape[0]), int(native.shape[1])
+        if n == runtime_n and k == runtime_k:
+            return native
+        padded = native.new_zeros((runtime_n, runtime_k))
+        padded[:n, :k].copy_(native)
+        return padded
+
+    def _runtime_w13_native(self, staging: torch.Tensor) -> torch.Tensor:
+        """Place w1 / w3 on ``[0:R]`` / ``[R:2R]`` before fused convert.
+
+        ``convert_native_to_ix30_fp4`` only pads N at the end. Runtime GEMM
+        reads gate from ``[0:R]`` and up from ``[R:2R]`` with
+        ``R = align(I, 128)``. Copying each half into that layout keeps
+        ``I % 128 != 0`` from sliding w3 into the gate half.
+        """
+        intermediate = self._intermediate_size
+        runtime = self._runtime_intermediate
+        fused = staging.new_zeros((2 * runtime, self._w13_k))
+        fused[:intermediate, : staging.shape[1]].copy_(staging[:intermediate])
+        fused[runtime : runtime + intermediate, : staging.shape[1]].copy_(
+            staging[intermediate : 2 * intermediate]
+        )
+        return fused
 
     def _get_staging(
         self, layer: RoutedExperts, group: str, local_expert: int
@@ -333,22 +378,51 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
             return
         ready.add(unit)
         if unit in self._weight_ready:
+            # Native preprocess wants N % 256. A MiniMax TP8 half is N=384, but
+            # fused gate/up is N=768, so wait for both w13 shards.
+            if group == _W13:
+                other = "w3" if shard_id == "w1" else "w1"
+                if (group, local_expert, other) not in self._weight_ready:
+                    self._check_pending(layer)
+                    return
             self._convert(layer, unit)
+
+    def _pending_units(self) -> list[tuple[str, int, str]]:
+        # MiniMax has no scale shards. Parent XOR would treat every staged
+        # BF16 weight as half-loaded; pending here is just unconverted weights.
+        # w13 waits for both w1 and w3 of the same expert, so a loader that
+        # emits every expert's w1 before any w3 still counts toward
+        # max_pending_shards. Sequential / expert-adjacent arrival stays under
+        # the cap; enable_multithread_load is rejected separately.
+        return sorted(self._weight_ready)
+
+    def _check_pending(self, layer: RoutedExperts) -> None:
+        pending = self._pending_units()
+        self._pending_peak = max(self._pending_peak, len(pending))
+        if len(pending) > self.max_pending_shards:
+            raise RuntimeError(
+                f"{getattr(layer, 'layer_name', '<moe>')}: {len(pending)} unpaired "
+                f"BF16 expert shards exceed max_pending_shards="
+                f"{self.max_pending_shards}. MiniMax w13 waits for both w1 and "
+                f"w3 of the same expert, so an all-w1-then-all-w3 loader order "
+                f"pins one staging buffer per waiting shard. Stuck units "
+                f"(group, local_expert, shard): {pending}"
+            )
 
     def _convert(self, layer: RoutedExperts, unit: tuple[str, int, str]) -> None:
         if unit in self._converted:
             return
         group, local_expert, shard_id = unit
         if group == _W13:
-            size = self._intermediate_size
-            offset = 0 if shard_id == "w1" else size
-            native = self._staging[(group, local_expert)].narrow(0, offset, size)
-            out_weight = layer.w13_weight.data[local_expert].narrow(1, offset, size)
-            out_scale = layer.w13_weight_scale.data[local_expert].narrow(
-                1, offset, size
-            )
+            native = self._runtime_w13_native(self._staging[(group, local_expert)])
+            out_weight = layer.w13_weight.data[local_expert]
+            out_scale = layer.w13_weight_scale.data[local_expert]
         else:
-            native = self._staging[(group, local_expert)]
+            native = self._pad_native_shard(
+                self._staging[(group, local_expert)],
+                self._w2_n,
+                self._w2_k,
+            )
             out_weight = layer.w2_weight.data[local_expert]
             out_scale = layer.w2_weight_scale.data[local_expert]
 
@@ -373,12 +447,25 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
                 f"{native.float().abs().max().item():.4g}, "
                 f"backends={backends})"
             )
+        if tmp_weight.shape != out_weight.shape or tmp_scale.shape != out_scale.shape:
+            raise RuntimeError(
+                f"{getattr(layer, 'layer_name', '<moe>')}: ix30 convert shape "
+                f"mismatch for local_expert={local_expert} shard={shard_id}: "
+                f"weight {tuple(tmp_weight.shape)} != {tuple(out_weight.shape)}, "
+                f"scale {tuple(tmp_scale.shape)} != {tuple(out_scale.shape)}"
+            )
         out_weight.copy_(tmp_weight)
         out_scale.copy_(tmp_scale)
 
-        self._weight_ready.discard(unit)
-        self._scale_ready.discard(unit)
-        self._converted.add(unit)
+        done = (
+            [(group, local_expert, "w1"), (group, local_expert, "w3")]
+            if group == _W13
+            else [unit]
+        )
+        for item in done:
+            self._weight_ready.discard(item)
+            self._scale_ready.discard(item)
+            self._converted.add(item)
         self._conversions += 1
         if self._conversions == 1:
             logger.info_once(

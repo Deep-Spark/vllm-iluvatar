@@ -123,6 +123,7 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
         self.arch = cuda_arch()
         self.format = ilu_params.get("gemm_format", "")
         assert self.format in ["TN", "NN"], f"Invalid format:{self.format}"
+        self.format_override: str | None = None
         self.perf_mode = ilu_params.get("gemm_mode", "")
         assert self.perf_mode in ["NORMAL", "PERF"], (
             f"Invalid perf_mode:{self.perf_mode}"
@@ -357,6 +358,18 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
     def _choose_format(self, n: int, k: int) -> str:
         """Choose weight layout format. In PERF mode, use perf_table if shape
         matches; otherwise fall back to auto-selection."""
+        format_override = getattr(self, "format_override", None)
+        if format_override is not None:
+            assert format_override in ("TN", "NN"), f"Invalid format:{format_override}"
+            if format_override == "NN" and (n % 64 != 0 or k % 64 != 0):
+                logger.warning_once(
+                    "[IluCompressedTensorsW8A8Int8] format_override=NN requires "
+                    "64-aligned (n, k), falling back to TN for n=%d k=%d",
+                    n,
+                    k,
+                )
+                return "TN"
+            return format_override
         if self.perf_mode == "PERF":
             entry = self._get_perf_entry(n, k)
             if entry is not None:
@@ -367,9 +380,9 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
 
     def _get_perf_func(self, n: int, k: int, m: int):
         """In PERF mode, select the best kernel for the given m from
-        perf_table.  Returns None when PERF mode is off or shape not in
-        table, signalling the caller to use the default w8a8 path. CQ always
-        uses that public path, independently of its weight layout.
+        perf_table for the loaded weight layout. Returns None when the PERF
+        choice does not apply, signalling the caller to use the default w8a8
+        path. CQ always uses that public path.
 
         ``m`` is the kernel batch after flattening leading dims
         (``numel // k``), not ``x.shape[0]``.
@@ -379,7 +392,7 @@ class IluCompressedTensorsW8A8Int8(CompressedTensorsScheme):
         if self.arch == "ivcore30" or self.perf_mode != "PERF":
             return None
         entry = self._get_perf_entry(n, k)
-        if entry is None:
+        if entry is None or entry["format"] != self.gemm_info.format_str:
             return None
         func_list = entry["func"]
         chosen = None

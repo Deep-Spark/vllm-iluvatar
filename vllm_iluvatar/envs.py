@@ -47,7 +47,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
@@ -1433,6 +1433,29 @@ _ILU_SCOPED_ENV_VARS: frozenset[str] = frozenset(
         "VLLM_ILU_DSV41_P21_UNAVAILABLE_MAX",
     }
 )
+
+# Model/plugin-scoped env var names registered dynamically during plugin
+# loading (before ``IluPlatform.validate_environ`` runs), keeping new
+# model-specific switches out of the static public whitelist above and out of
+# ``vllm.envs.environment_variables`` until opted into ``compile_factors()``.
+_DYNAMIC_SCOPED_ENV_VARS: set[str] = set()
+
+
+def register_scoped_envs(names: Iterable[str]) -> None:
+    """Register scoped ``VLLM_*`` env var names for ``validate_environ``."""
+    if isinstance(names, str):
+        names = (names,)
+    for name in names:
+        if not isinstance(name, str) or not name.startswith("VLLM_"):
+            raise ValueError(
+                f"Scoped env var name must be a 'VLLM_*' string, got {name!r}"
+            )
+        _DYNAMIC_SCOPED_ENV_VARS.add(name)
+
+
+def is_scoped_env(name: str) -> bool:
+    """Return whether ``name`` is in the static or dynamic scoped env set."""
+    return name in _ILU_SCOPED_ENV_VARS or name in _DYNAMIC_SCOPED_ENV_VARS
 
 
 # After apply(), attribute access goes through vllm.envs so community

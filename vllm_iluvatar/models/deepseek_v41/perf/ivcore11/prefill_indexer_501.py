@@ -49,15 +49,11 @@ _ATTESTED_KEYS: set[tuple[int, str, str, str]] = set()
 def _should_use_dsv41_plain_prefill(rows: int, max_kv_len: int) -> bool:
     """Return True iff ``dsv41_ops`` beats stock ``ixformer`` on plain split-INT8 prefill.
 
-    On BI-V150S (``operator-replay/indexer_and_misc.json``), ``dsv41_ops`` is
-    faster by -1.7% to -16.0% everywhere except two narrow regimes where
-    ``ixformer`` is slightly faster by ~2.7%~3.5%:
-      1. medium query chunks on short KV: ``128 <= rows <= 512`` and ``max_kv_len <= 4096``;
-      2. ``65536 <= max_kv_len < 131072`` (e.g. ``81920`` states).
+    On BI-V150S, ``dsv41_ops`` is faster everywhere except one narrow short-KV
+    regime where ``ixformer`` is slightly faster:
+      - medium query chunks on short KV: ``128 <= rows <= 512`` and ``max_kv_len <= 4096``.
     """
-    if 128 <= rows <= 512 and max_kv_len <= 4096:
-        return False
-    return not 65536 <= max_kv_len < 131072
+    return not (128 <= rows <= 512 and max_kv_len <= 4096)
 
 
 def _maybe_attest_prefill_indexer(

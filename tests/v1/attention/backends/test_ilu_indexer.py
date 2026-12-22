@@ -128,6 +128,28 @@ def test_split_indexer_prefill_chunks_respects_workspace_and_logits_budget():
     ]
 
 
+def test_split_indexer_prefill_chunks_respects_logits_elem_bytes():
+    chunks_bf16 = split_indexer_prefill_chunks(
+        seq_lens_cpu=torch.tensor([12]),
+        query_lens_cpu=torch.tensor([4]),
+        workspace_size=16,
+        max_logits_bytes=12 * 4 * 2,
+        logits_elem_bytes=2,
+    )
+    chunks_fp32 = split_indexer_prefill_chunks(
+        seq_lens_cpu=torch.tensor([12]),
+        query_lens_cpu=torch.tensor([4]),
+        workspace_size=16,
+        max_logits_bytes=12 * 4 * 2,
+        logits_elem_bytes=4,
+    )
+    assert [_slice_tuple(chunk) for chunk in chunks_bf16] == [((0, 1), (0, 4))]
+    assert [_slice_tuple(chunk) for chunk in chunks_fp32] == [
+        ((0, 1), (0, 2)),
+        ((0, 1), (2, 4)),
+    ]
+
+
 def test_kv_spans_from_batches_token_domain():
     starts, ends = kv_spans_from_batches(
         start_seq_loc=torch.tensor([0, 2, 5]),

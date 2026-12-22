@@ -178,6 +178,7 @@ def suffix(
     factory_error=None,
     forwarder=False,
     prefill_producer=False,
+    attention_class=IluDeepseekV41Attention,
 ):
     tokens = old + new
     pool = WorkspacePool(
@@ -185,7 +186,7 @@ def suffix(
         prefill_producer=prefill_producer,
     )
     pool.reserve_metadata(2048)
-    owner = IluDeepseekV41Attention.__new__(IluDeepseekV41Attention)
+    owner = attention_class.__new__(attention_class)
     torch.nn.Module.__init__(owner)
     owner.compressed_kv_format = fmt
     owner.kv_cache = torch.zeros(
@@ -260,7 +261,7 @@ def suffix(
     monkeypatch.setattr(attention_mod.ixfops, "global_topk_indices_and_lens", mapper)
     layers = []
     for layer_id in range(21, 40):
-        layer = IluDeepseekV41Attention.__new__(IluDeepseekV41Attention)
+        layer = attention_class.__new__(attention_class)
         torch.nn.Module.__init__(layer)
         layer.compressed_kv_format, layer.compress_ratio = fmt, 1
         layer.is_kv_source = layer.is_kv_forwarder = False
@@ -509,10 +510,12 @@ def compact_sdk(
     class CompactPlan:
         def __init__(self, workspace, indices, scratch_bytes):
             aligned = (scratch_bytes + 255) // 256 * 256
-            self.scratch = workspace[:aligned]
-            end = aligned + indices.numel() * 4
-            self.row_map = workspace[aligned:end].view(torch.int32).view(indices.shape)
-            self.rows = workspace[end : end + 1024].view(torch.bfloat16).view(1, 512)
+            self.rows = workspace[:1024].view(torch.bfloat16).view(1, 512)
+            end = 1024 + indices.numel() * 4
+            self.row_map = workspace[1024:end].view(torch.int32).view(indices.shape)
+            self.query_complete = workspace[end : end + indices.shape[0]]
+            scratch_start = (end + indices.shape[0] + 255) // 256 * 256
+            self.scratch = workspace[scratch_start : scratch_start + aligned]
             self.view_calls = 0
 
         def view(self):
@@ -555,6 +558,9 @@ def compact_sdk(
         calls.prepares.append(plan)
         assert plan.row_map.shape == indices.shape
         assert lengths.shape[0] == indices.shape[0]
+        plan.rows.fill_(1)
+        plan.row_map.zero_()
+        plan.query_complete.fill_(1)
 
     module = ModuleType(
         "ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla_compact"
@@ -616,6 +622,73 @@ def test_decode_standalone_and_mixed_do_not_prepare_compact(
     run(capture=capture)
     assert len(original.prepares) == 5
     assert compact.factories == compact.queries == compact.prepares == []
+
+
+def test_perf_mixed_compact_prefill_survives_decode_scratch_and_family_reuse(
+    monkeypatch,
+):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.attention import (
+        IluDeepseekV41Attention as PerfAttention,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.compressed_kv_restore import (
+        CompressedFamilySelection as PerfSelection,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.compressed_kv_restore import (
+        consumer_selection,
+    )
+
+    pool, _, _, _, outputs, original, run = suffix(
+        I8G64,
+        monkeypatch,
+        old=1,
+        prefill_producer=True,
+        attention_class=PerfAttention,
+    )
+    compact = compact_sdk(monkeypatch)
+    module = sys.modules[
+        "ixformer.inference.functions.models.deepseek_v41.mla_sparse.common.quantized_sparse_mla"
+    ]
+    reader = module.quantized_sparse_mla
+
+    def decode(*args, **kwargs):
+        scratch = kwargs["workspace"]
+        assert scratch is compact.prepares[-1].scratch
+        assert scratch.data_ptr() != pool.tensor.data_ptr()
+        scratch[:513].fill_(0xFF)
+        reader(*args, **kwargs)
+
+    module.quantized_sparse_mla = decode
+    run()
+
+    assert len(compact.prepares) == 5
+    assert not original.prepares
+    assert len(original.readers) == 38
+    assert all(plan.view_calls == 1 for plan in compact.prepares)
+    for prefill, decode_call in zip(original.readers[::2], original.readers[1::2]):
+        view = prefill[1]["workspace"]
+        assert view.source.scratch is decode_call[1]["workspace"]
+    for plan in compact.prepares:
+        assert (plan.rows == 1).all()
+        assert (plan.row_map == 0).all()
+        assert (plan.query_complete == 1).all()
+    for output in outputs:
+        assert (output[:1] == 1).all() and (output[1:] == 4).all()
+
+    selection = PerfSelection(
+        torch.zeros(5, 8, dtype=torch.int32),
+        torch.full((5,), 8, dtype=torch.int32),
+        plan=None,
+        scratch_bytes=compact.prepares[-1].scratch.numel(),
+        compact_plan=compact.prepares[-1],
+        compact_start=1,
+    )
+    masked = consumer_selection(
+        selection, torch.tensor([True, False, True, True, True])
+    )
+    _, lengths, view = masked.for_queries(slice(1, 5))
+    assert masked.compact_start == 1
+    assert lengths.tolist() == [0, 8, 8, 8]
+    assert view.row_map.shape == (4, 1, 8)
 
 
 @pytest.mark.parametrize("fmt", [I8G64, I4G32])

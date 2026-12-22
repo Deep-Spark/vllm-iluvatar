@@ -5,6 +5,10 @@
 def register_model() -> None:
     from vllm import ModelRegistry
 
+    from . import config
+
+    config.register_scoped_envs()
+
     for arch in (
         "DeepseekV41ForCausalLM",
         "IluDeepseekV41ForCausalLM",

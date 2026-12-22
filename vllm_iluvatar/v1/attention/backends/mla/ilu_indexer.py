@@ -165,20 +165,23 @@ def split_indexer_prefill_chunks(
     workspace_size: int,
     max_logits_bytes: int,
     request_offset: int = 0,
+    logits_elem_bytes: int = 4,
 ) -> list[tuple[slice, slice]]:
     """
     Split prefill requests into chunks for the sparse indexer, respecting:
     - N constraint: total_seq_lens <= workspace_size (existing O(N) workspace)
-    - Logits constraint: M * N * 4 <= max_logits_bytes
+    - Logits constraint: M * N * logits_elem_bytes <= max_logits_bytes
 
     When a single request-level chunk still exceeds the logits budget,
     sub-chunks on the query dimension (M) to bound peak memory.
 
     Returns list of (req_slice, query_slice) tuples.
     """
+    if logits_elem_bytes <= 0:
+        raise ValueError(f"logits_elem_bytes must be positive, got {logits_elem_bytes}")
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    max_logits_elems = max_logits_bytes // 4
+    max_logits_elems = max_logits_bytes // logits_elem_bytes
     end = 0
 
     while end < n:

@@ -71,6 +71,10 @@
 - `patch_pynccl_wrapper` 默认设置 `NCCL_RAS_ENABLE=0`（规避 CoreX NCCL warmup 期间 `ras/peers.cc:549` 段错误；作用于 `ivcore11`/`ivcore30` 公共路径，不改变集合通信 kernel）。**回退/覆盖**：启动前显式设置 `NCCL_RAS_ENABLE=1`（需重启 worker）。
 - DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
 
+- GLM-5.2 在 ivcore30 上按投影能力复用 FP8 输入，打包的 FP8 MoE 可在
+  归并时按 DP 行偏移加入共享专家结果。缺少对应能力时保留分步路径。
+  适用条件和回退方法见[支持模型](docs/models/supported_models.md)。
+
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
 - **(迁移)** `apply()` 之后 `vllm_iluvatar.envs.X` 走社区 `vllm.envs`；服务
   `enable_envs_cache()` 后 **`envs.X` 冻结**（再改 OS env 不生效）。`is_set(name)`

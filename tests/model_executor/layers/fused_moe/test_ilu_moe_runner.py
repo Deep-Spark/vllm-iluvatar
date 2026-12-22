@@ -1700,3 +1700,91 @@ def test_hier_ep_combine_avoids_tp_rescaling_already_reduced_shared():
         assert torch.allclose(
             out_partial, torch.full((2, 8), 16.0, dtype=torch.bfloat16)
         )
+
+
+@pytest.mark.parametrize(
+    "reason", [None, "legacy", "pcp", "transform", "large", "fp32", "no_defer"]
+)
+def test_packed_fp8_join_uses_local_dp_interval(monkeypatch, reason):
+    """DP sizes are uneven. Fold once before combine, or keep the old join."""
+    import ixformer.inference.functions as ops
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        ROUTED_PACKED_TAG,
+        PackedSharedResidual,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+        ilu_moe_runner as mod,
+    )
+
+    runner = _make_stub_runner()
+    runner.moe_config.is_sequence_parallel = False
+    runner.moe_config.pcp_size = 2 if reason == "pcp" else 1
+    runner.routed_output_transform = MagicMock() if reason == "transform" else None
+    runner._is_unquantized_fused_moe_method = lambda: False
+    runner._ag_shared_overlap_enabled = True
+    runner._sequence_parallel_context = nullcontext
+    runner.gate = MagicMock()
+    runner.router = MagicMock(top_k=8)
+    runner._try_fused_router_gate_topk = MagicMock(
+        return_value=(torch.ones(2, 8), torch.zeros(2, 8, dtype=torch.int32))
+    )
+    backend = runner.routed_experts.quant_method._compute
+    backend.name = "ixmm_fp4fp8"
+    backend.local_num_experts = 32
+    backend.supports_packed_residual = reason != "legacy"
+    sizes = [3, 2, 60 if reason == "large" else 4]
+    group = MagicMock(rank_in_group=1)
+    group.all_gatherv.return_value = torch.zeros(sum(sizes), 208, dtype=torch.int8)
+    context = MagicMock()
+    context.dp_metadata.get_chunk_sizes_across_dp_rank.return_value = sizes
+    monkeypatch.setattr(mod, "get_forward_context", lambda: context)
+    monkeypatch.setattr(mod, "get_dp_group", lambda: group)
+    monkeypatch.setattr(mod.ilu_envs, "VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND", True)
+    monkeypatch.setattr(
+        mod.ilu_envs, "VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN", reason != "no_defer"
+    )
+    monkeypatch.setattr(mod.ilu_envs, "VLLM_ILU_TP16_FP32_REDUCE", reason == "fp32")
+    monkeypatch.setattr(mod.ilu_envs, "VLLM_ILU_FP8_MOE_NATIVE", False)
+    monkeypatch.setattr(
+        ops, "moe_ep_unpack_index_expand_fp8", MagicMock(), raising=False
+    )
+    monkeypatch.setattr(
+        ops,
+        "moe_ep_pack_fp8_routed",
+        MagicMock(return_value=(torch.zeros(2, 208, dtype=torch.int8), None, None)),
+        raising=False,
+    )
+    x = torch.ones(2, 128, dtype=torch.bfloat16)
+    events = []
+    runner._shared_experts = MagicMock()
+    runner._shared_experts.end_dispatch.side_effect = (
+        lambda stream: events.append("join") or x
+    )
+
+    def modular(*, x, **kwargs):
+        tag = x[-1]
+        events.append("routed")
+        if reason is None:
+            assert isinstance(tag, PackedSharedResidual)
+            assert tag.row_offset == 3
+            tag.join()
+        else:
+            assert tag == ROUTED_PACKED_TAG
+        return torch.ones_like(x[0], dtype=torch.bfloat16)
+
+    runner.routed_experts.forward_modular.side_effect = modular
+
+    def combine(shared, routed):
+        events.append("combine")
+        return (shared, routed) if shared is not None else routed
+
+    runner._maybe_combine = combine
+    shared, _ = runner._forward_impl_decode_packed_fp8(x, None, True)
+    assert (shared is None) == (reason is None)
+    if reason == "no_defer":
+        assert events == ["join", "routed", "combine"]
+    elif reason is None:
+        assert events == ["routed", "join", "combine"]
+    else:
+        assert events == ["routed", "combine", "join"]

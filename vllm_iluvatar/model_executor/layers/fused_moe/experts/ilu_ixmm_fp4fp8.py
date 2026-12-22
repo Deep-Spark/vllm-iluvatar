@@ -2,6 +2,7 @@
 """FP4/FP8 local experts using IxFormer primitives, with device-only routing."""
 
 import inspect
+from functools import cache
 
 import ixformer.inference.functions as ops
 import torch
@@ -12,6 +13,7 @@ from .ilu_compute_backend import (
     ROUTED_PACKED_TAG,
     MoEComputeBackend,
     MoEWeightSpec,
+    PackedSharedResidual,
     register_moe_backend,
 )
 
@@ -72,6 +74,14 @@ def expand_routed_fp8(
     ):
         return expand(hidden_states, dst_to_src, top_k, src_to_dst=src_to_dst)
     return expand(hidden_states, dst_to_src, top_k)
+
+
+@cache
+def _supports_row_offset(fn) -> bool:
+    try:
+        return "extra_residual_row_offset" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 @register_moe_backend
@@ -173,6 +183,10 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             mode=mode,
         )
 
+    @property
+    def supports_packed_residual(self) -> bool:
+        return _supports_row_offset(ops.moe_gather_output_reduce_sum)
+
     def run_standard(
         self,
         x,
@@ -190,12 +204,12 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         if x.shape[0] == 0:
             return self.empty_standard_output(x, output, residual)
         layout = workspace.get("layout")
-        routed_packed = (
-            quantized_input is not None
-            and len(quantized_input) == 3
-            and quantized_input[2] == ROUTED_PACKED_TAG
+        tag = (
+            quantized_input[2]
+            if quantized_input is not None and len(quantized_input) == 3
+            else None
         )
-        if routed_packed:
+        if tag == ROUTED_PACKED_TAG or isinstance(tag, PackedSharedResidual):
             source, source_scale, _ = quantized_input
             q = workspace.get("input")
             scale = workspace.get("input_scale").reshape(-1)
@@ -314,6 +328,11 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         self.gemm(weights, q, scale, "w2", layout, out, mode=mode)
         del q, scale
         workspace.release("input", "input_scale")
+        gather_kwargs = {}
+        if isinstance(tag, PackedSharedResidual):
+            # Join only after W2. Unmodified ixformer versions receive no new keyword.
+            residual = tag.join()
+            gather_kwargs["extra_residual_row_offset"] = tag.row_offset
         return ops.moe_gather_output_reduce_sum(
             out,
             topk_weights.float().contiguous(),
@@ -321,6 +340,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             output=output,
             extra_residual=residual,
             scaling_factor=self.output_scale,
+            **gather_kwargs,
         )
 
     def run_batched(self, x, weights, scale, counts, *, output, workspace):

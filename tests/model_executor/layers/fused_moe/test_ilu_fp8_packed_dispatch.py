@@ -313,3 +313,101 @@ def test_tp2_native_packet_graph_replay(rows, top_k):
         torch.testing.assert_close(scales, ref, rtol=2e-6, atol=0)
         expected = (x.float() / scales).clamp(-448, 448).to(torch.float8_e4m3fn)
         assert torch.equal(packet[:, :HIDDEN_SIZE], expected.view(torch.int8))
+
+
+@requires_corex30
+@pytest.mark.parametrize("offset", [0, 4, 6])
+def test_apply_packed_fp8_experts_forwards_residual_row_offset(monkeypatch, offset):
+    """The shared branch joins once at the requested global row offset."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import ixformer.inference.functions as ops
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_fp4fp8 as mod_exp,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        PackedSharedResidual,
+    )
+
+    tokens, hidden, top_k, experts = 8, 128, 2, 4
+    w = torch.full((tokens, top_k), 0.5, dtype=torch.float32, device="cuda")
+    ids = torch.zeros((tokens, top_k), dtype=torch.int32, device="cuda")
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda")
+    pack, _, _ = ops.moe_ep_pack_fp8_routed(x, w, ids, emit_shared_prequant=False)
+    shared = torch.ones((2, hidden), dtype=torch.bfloat16, device="cuda") * 3.0
+
+    compute = object.__new__(mod_exp.IxMMFP4FP8Backend)
+    compute.config = SimpleNamespace(
+        w13_k=hidden, w2_n=hidden, activation="silu", ep_rank=0
+    )
+    compute.hidden = hidden
+    compute.intermediate = 64
+    compute.local_num_experts = experts
+    compute.global_num_experts = experts
+    compute.start_expert = 0
+    compute.expert_map = None
+    compute.limit = 7.0
+    compute.output_scale = 1.0
+    compute._workspaces = {}
+    compute.gemm = Mock(
+        side_effect=lambda weights, inp, sc, prefix, layout, output=None, mode=None: (
+            output.fill_(1.0)
+        )
+    )
+    compute._activation_quant = Mock(
+        side_effect=lambda inter, order, fp8_output=None: (
+            torch.zeros(
+                (inter.shape[0], 64), dtype=torch.float8_e4m3fn, device=inter.device
+            ),
+            torch.ones((inter.shape[0],), dtype=torch.float32, device=inter.device),
+        )
+    )
+
+    weights = SimpleNamespace(
+        w13_weight=torch.empty((experts, 64), dtype=torch.uint8),
+        w2_weight=torch.empty((experts, 32), dtype=torch.uint8),
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ops, "moe_gather_output_reduce_sum", lambda x, weights: None)
+        assert not compute.supports_packed_residual
+    assert compute.supports_packed_residual
+
+    call_order = []
+    orig_gather = ops.moe_gather_output_reduce_sum
+
+    def spy_gather(*args, **kwargs):
+        call_order.append(("gather", kwargs.get("extra_residual_row_offset")))
+        return orig_gather(*args, **kwargs)
+
+    def shared_end():
+        call_order.append(("shared_end", None))
+        return shared
+
+    monkeypatch.setattr(ops, "moe_gather_output_reduce_sum", spy_gather)
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        MoEComputeBindingMixin,
+    )
+
+    binding = SimpleNamespace(_compute=compute, _runtime_weights=weights)
+    layer = SimpleNamespace(expert_map=None)
+    out = MoEComputeBindingMixin.apply(
+        binding,
+        layer,
+        (
+            pack.view(torch.float8_e4m3fn),
+            hidden,
+            torch.bfloat16,
+            PackedSharedResidual(offset, shared_end),
+        ),
+        torch.empty_like(w),
+        torch.empty_like(ids),
+        None,
+        None,
+    )
+    assert call_order == [("shared_end", None), ("gather", offset)]
+    assert out.shape == (tokens, hidden)
+    expected = torch.ones_like(out)
+    expected[offset : offset + shared.shape[0]] += shared
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)

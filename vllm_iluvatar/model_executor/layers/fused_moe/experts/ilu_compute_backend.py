@@ -3,7 +3,7 @@
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import ClassVar
@@ -14,6 +14,14 @@ from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 
 # Tag carried by pre-packed EP FP8 tuples handed from IluMoERunner to compute backends.
 ROUTED_PACKED_TAG = "routed_packed"
+
+
+@dataclass(frozen=True)
+class PackedSharedResidual:
+    """Packed FP8 tag carrying a local shared branch until the routed gather."""
+
+    row_offset: int
+    join: Callable[[], torch.Tensor]
 
 
 @dataclass(frozen=True)

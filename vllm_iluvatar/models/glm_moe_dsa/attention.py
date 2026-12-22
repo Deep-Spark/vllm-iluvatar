@@ -76,6 +76,14 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
+    Fp8LinearInput,
+    supports_fp8_linear_input,
+)
+from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+    FP8_QUANT_OP,
+    selected_native_backend,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
     IluW8A8Int8LinearBackend,
 )
@@ -162,6 +170,38 @@ def _gather_and_cache_packed_fp8_kv(
         "auto",
         scale,
     )
+
+
+def _can_fuse_q_a_norm_fp8_quant(
+    attn: "IluGlmMoeDsaMLAAttention",
+    q_c: torch.Tensor,
+) -> bool:
+    if (
+        not envs.VLLM_ILU_FUSE_NORM_QUANT
+        or not q_c.is_cuda
+        or q_c.dim() != 2
+        or q_c.dtype != torch.bfloat16
+        or q_c.stride(-1) != 1
+        or q_c.shape[0] <= 0
+        or not 0 < q_c.shape[1] <= 16384
+        or q_c.shape[1] % 8 != 0
+        or q_c.stride(0) % 8 != 0
+        or q_c.data_ptr() % 16 != 0
+    ):
+        return False
+    can_fp8 = getattr(attn, "_can_fuse_q_a_fp8", None)
+    if can_fp8 is None:
+        can_fp8 = (
+            selected_native_backend(FP8_QUANT_OP)
+            and supports_fp8_linear_input(attn.q_b_proj)
+            and (
+                attn.indexer is None
+                or attn.skip_topk
+                or supports_fp8_linear_input(attn.indexer.wq_b)
+            )
+        )
+        attn._can_fuse_q_a_fp8 = can_fp8
+    return can_fp8
 
 
 def _can_fuse_q_a_norm_quant(
@@ -546,7 +586,7 @@ class IluGlmMoeDsaIndexer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        qr: torch.Tensor | DynamicInt8Input,
+        qr: torch.Tensor | DynamicInt8Input | Fp8LinearInput,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
     ) -> torch.Tensor:
@@ -1197,7 +1237,8 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         positions: torch.Tensor,
         kv_rms_weight: torch.Tensor | None = None,
         kv_rms_eps: float | None = None,
-    ) -> torch.Tensor:
+        return_fp8_output: bool = False,
+    ) -> torch.Tensor | Fp8LinearInput:
         """Sparse MLA forward. Returns ``(T, num_heads * v_head_dim)``.
 
         ``kv_c`` is already RMS-normalized unless ``kv_rms_weight`` is provided,
@@ -1442,6 +1483,10 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         )
 
         if num_actual_toks == num_tokens:
+            if return_fp8_output and hasattr(self, "_v_up_proj_fp8"):
+                fp8_out = self._v_up_proj_fp8(attn_out)
+                if fp8_out is not None:
+                    return fp8_out
             return self._v_up_proj(attn_out).reshape(
                 num_tokens, self.num_heads * self.v_head_dim
             )
@@ -1684,9 +1729,20 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             ],
             dim=1,
         )
+        q_projection_input: torch.Tensor | DynamicInt8Input | Fp8LinearInput | None
         q_projection_input = _fuse_q_a_norm_quant(self, q_c)
         if q_projection_input is None:
-            q_projection_input = self.q_a_layernorm(q_c)
+            if _can_fuse_q_a_norm_fp8_quant(self, q_c):
+                q_projection_input = Fp8LinearInput(
+                    *ixf_ops.fp8_per_token_dynamic_scaled(
+                        q_c,
+                        rms_weight=self.q_a_layernorm.weight,
+                        rms_eps=self.q_a_layernorm.variance_epsilon,
+                    )
+                )
+            else:
+                q_projection_input = self.q_a_layernorm(q_c)
+
         q = self.q_b_proj(q_projection_input)[0].view(
             -1, self.num_local_heads, self.qk_head_dim
         )
@@ -1702,6 +1758,15 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
             # event so a captured draft step never waits on the previous graph.
             notify_logical_topk_ready_if_hisparse(self.mla_attn)
 
+        can_fuse_o_proj_fp8 = getattr(self, "_can_fuse_o_proj_fp8", None)
+        if can_fuse_o_proj_fp8 is None:
+            can_fuse_o_proj_fp8 = (
+                envs.VLLM_ILU_FUSE_NORM_QUANT
+                and supports_fp8_linear_input(self.o_proj)
+                and getattr(self.o_proj, "input_is_parallel", False)
+            )
+            self._can_fuse_o_proj_fp8 = can_fuse_o_proj_fp8
+
         if (
             self.mla_attn.use_rms_rope_fp8_kv_fusion
             or self.mla_attn._decode_prepare_enabled
@@ -1713,8 +1778,15 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
                 positions,
                 self.kv_a_layernorm.weight,
                 self.kv_a_layernorm.variance_epsilon,
+                return_fp8_output=can_fuse_o_proj_fp8,
             )
         else:
             kv_c_normed = self.kv_a_layernorm(kv_a)
-            attn_out = self.mla_attn(q, kv_c_normed, k_pe, positions)
+            attn_out = self.mla_attn(
+                q,
+                kv_c_normed,
+                k_pe,
+                positions,
+                return_fp8_output=can_fuse_o_proj_fp8,
+            )
         return self.o_proj(attn_out)[0]

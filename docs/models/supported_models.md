@@ -77,3 +77,18 @@ done
 单独评估 EP8 在线 EPLB 开关时，固定同一组 8 张卡、图尺寸、权重和请求，保持 `VLLM_ILU_DSV41_PERF=1` 且两组均固定 `VLLM_ILU_DSV41_EP_SWAP=0`，
 分别用 `VLLM_ILU_DSV41_ONLINE_EPLB=0` 和 `1` 重启全部 rank。确认实际启用的副本及重排次数，
 记录每卡显存、可用 KV 缓存显存、KV 块数、低并发 TPOT、高并发吞吐、抢占次数和同配置精度。
+
+## GLM-5.2 的 FP8 投影和共享专家
+
+在 ivcore30 上，吸收式 MLA 的 K、V 投影可在每步 1 至 16 个 token 时使用
+BF16 输入的 FP8 einsum。仅当输出投影接受逐行量化输入时，V 投影才直接传递
+连续的 FP8 数据和每行一个 FP32 缩放值。Q 投影和 Indexer 共用量化结果时，
+两端都必须支持该布局。后端、形状或对齐不满足条件时保留分步路径。
+
+使用支持 `extra_residual_row_offset` 的 ixformer 时，打包的 FP8 MoE 可将本地
+共享专家结果加到对应的 token 行。偏移量为前序 DP rank 的 token 数之和。
+旧版接口继续单独合并共享专家。两项能力可用 ixformer `40a2a131` 复现。
+
+验证回退时，可设置 `VLLM_ILU_GLM_DSA_FP8_ABSORB_UP=0` 使用 BF16 吸收投影，
+或设置 `VLLM_ILU_FUSE_NORM_QUANT=0` 关闭 Q 的归一化量化融合。
+切换依赖或配置后需重启 worker、重新加载权重并重新捕图。

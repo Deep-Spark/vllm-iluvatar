@@ -61,7 +61,7 @@ import functools
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
@@ -107,6 +107,25 @@ def _prequant_table() -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
     return table
 
 
+class Fp8LinearInput(NamedTuple):
+    """Row-major FP8 [M, K] and a per-token FP32 scale from a fused producer."""
+
+    values: torch.Tensor
+    scales: torch.Tensor
+
+
+def supports_fp8_linear_input(module: object) -> bool:
+    """Check all consumers before replacing a real BF16 activation."""
+    method = getattr(module, "quant_method", None)
+    return (
+        _is_ivcore30_fn()
+        and not ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE
+        and isinstance(getattr(method, "fp8_linear", None), IluFp8BlockScaledMMKernel)
+        and getattr(method, "block_quant", False)
+        and getattr(method, "int8_scheme", None) is None
+    )
+
+
 def register_activation_prequant(
     a: torch.Tensor, a_fp8: torch.Tensor, a_scale: torch.Tensor
 ) -> None:
@@ -116,7 +135,7 @@ def register_activation_prequant(
 
 
 def unregister_activation_prequant(a: torch.Tensor) -> None:
-    """Drop a single registered pre-quant entry keyed by ``a``."""
+    """Drop a single registered pre-quant entry."""
     table = getattr(_PREQUANT_LOCAL, "entries", None)
     if table:
         table.pop(a.data_ptr(), None)
@@ -836,6 +855,41 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         return ixfops.fp8_per_channel_mm(
             act.values, params.weight, act.scales.view(-1), params.block_scale
         ).to(self.config.out_dtype)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | Fp8LinearInput,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not isinstance(x, Fp8LinearInput):
+            return super().apply_weights(layer, x, bias, **kwargs)
+
+        # A fused producer may have no BF16 result. Consume its output inside
+        # the normal linear call, before TP reduction or indexer side effects.
+        import ixformer.inference.functions as ixfops
+
+        q, scale = x
+        params = self._get_layer_params(layer)
+        weight, weight_scale = params.weight, params.block_scale
+        if (
+            q.ndim != 2
+            or q.dtype != torch.float8_e4m3fn
+            or q.size(1) != weight.size(1)
+            or scale.dtype != torch.float32
+            or scale.shape != (q.size(0),)
+            or not q.is_contiguous()
+            or not scale.is_contiguous()
+            or q.device != scale.device
+            or q.device != weight.device
+            or weight_scale.ndim != 1
+            or weight_scale.numel() != weight.size(0)
+        ):
+            raise ValueError("Invalid FP8 per-token activation or per-channel weight")
+        out = ixfops.fp8_per_channel_mm(q, weight, scale, weight_scale)
+        out = out.to(self.config.out_dtype)
+        return out if bias is None else (out + bias).to(self.config.out_dtype)
 
     def apply_block_scaled_mm(
         self,

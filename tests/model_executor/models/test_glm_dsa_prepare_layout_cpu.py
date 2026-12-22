@@ -133,6 +133,9 @@ class PrepareLayoutCPU(unittest.TestCase):
         )
         for name in ("_build_absorb", "_build_bf16_absorb", "_build_fp8_absorb"):
             setattr(obj, name, MethodType(method(FP8, cls, name, namespace), obj))
+        obj._can_use_fused_bf16_fp8_einsum = method(
+            FP8, cls, "_can_use_fused_bf16_fp8_einsum", namespace
+        )
         obj._build_absorb()
         self.assertEqual(obj.W_UK_S is not None, fp8_absorb)
         actual_k_up = MethodType(method(FP8, cls, "_k_up_proj", namespace), obj)

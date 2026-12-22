@@ -82,6 +82,10 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
+    Fp8LinearInput,
+    supports_fp8_linear_input,
+)
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
     set_max_num_seqs_from_config,
@@ -206,6 +210,12 @@ class IluGlmMoeDsaMLP(nn.Module):
             and not scheme.is_static_input_scheme
             and scheme.input_symmetric
         )
+        self.fuse_act_quant_fp8 = (
+            fuse_act_quant
+            and _fuse_norm_quant_enabled()
+            and supports_fp8_linear_input(self.down_proj)
+            and self.down_proj.input_is_parallel
+        )
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
@@ -215,6 +225,19 @@ class IluGlmMoeDsaMLP(nn.Module):
             x_q, x_s = ixf_ops.silu_and_mul_quant(gate_up)
             # The W8A8 tuple bypasses down_proj's standalone input quantizer.
             x = (x_q, x_s, gate_up.dtype)
+        elif (
+            self.fuse_act_quant_fp8
+            and gate_up.ndim == 2
+            and gate_up.is_contiguous()
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.shape[0] > 0
+            and gate_up.shape[1] % 16 == 0
+        ):
+            import ixformer.inference.functions as ixf_ops
+
+            x = Fp8LinearInput(
+                *ixf_ops.activation_dynamic_scaled_fp8(gate_up, act_type="swiglu")
+            )
         else:
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -423,6 +446,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                fuse_act_quant=True,
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(

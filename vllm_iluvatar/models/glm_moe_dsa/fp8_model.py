@@ -38,14 +38,28 @@ from collections.abc import Iterable
 import torch
 from vllm.logger import init_logger
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
+    supports_fp8_linear_input,
+)
+from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+    selected_native_backend,
+)
 from vllm_iluvatar.models.glm_moe_dsa.fp8_attention import IluGlmMoeDsaFp8MLAAttention
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
     IluGlmMoeDsaForCausalLM,
     IluGlmMoeDsaModel,
+    _fuse_norm_quant_enabled,
 )
 
 logger = init_logger(__name__)
+
+
+def _has_native_fused_add_rms_norm_fp8_quant() -> bool:
+    """Avoid routing fused normalization through a reference-only backend."""
+    return selected_native_backend("fused_add_rms_norm_fp8_quant")
+
 
 _FP8_BLOCK = 128
 _WK_WEIGHT_SUFFIX = ".indexer.wk.weight"
@@ -198,10 +212,120 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
             # Silence here is expensive: an unconverted consumer costs the
             # fused kernel on both norms of every layer it appears in.
             logger.info_once(
-                "GLM-5.2 FP8: taking the split RMSNorm path; these consumers "
+                "GLM-5.2 FP8: skipping INT8 RMSNorm fusion; these consumers "
                 "cannot unpack the INT8 triple: %s",
                 ", ".join(split),
             )
+
+        native_norm_fp8 = is_ivcore30() and _has_native_fused_add_rms_norm_fp8_quant()
+        self._fuse_input_norm_fp8 = (
+            native_norm_fp8
+            and not self.fuse_norm_quant
+            and supports_fp8_linear_input(self.self_attn.fused_qkv_a_proj)
+        )
+        if self.is_moe_layer:
+            shared_fp8 = (
+                self.mlp.shared_experts is not None
+                and supports_fp8_linear_input(self.mlp.shared_experts.gate_up_proj)
+            )
+            routed_fp8 = (
+                getattr(
+                    getattr(self.mlp.experts, "quant_method", None),
+                    "supports_prequant_fp8_dispatch",
+                    False,
+                )
+                is True
+            )
+            self._fuse_post_norm_fp8 = (
+                native_norm_fp8
+                and not self.fuse_norm_quant
+                and (shared_fp8 or routed_fp8)
+            )
+        else:
+            self._fuse_post_norm_fp8 = (
+                native_norm_fp8
+                and not self.fuse_norm_quant
+                and supports_fp8_linear_input(self.mlp.gate_up_proj)
+            )
+
+    @staticmethod
+    def _norm_forward(norm, consumer, x, residual, fuse, *args):
+        if (
+            not fuse
+            or x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.shape[0] <= 0
+            or x.shape[1] % 8
+            or (
+                residual is not None
+                and (
+                    residual.shape != x.shape
+                    or residual.dtype != x.dtype
+                    or not residual.is_contiguous()
+                )
+            )
+        ):
+            if residual is None:
+                normed, residual = norm(x), x
+            else:
+                normed, residual = norm(x, residual)
+            return consumer(*args, normed), residual
+
+        import ixformer.inference.functions as ixf_ops
+
+        from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
+            register_activation_prequant,
+            unregister_activation_prequant,
+        )
+
+        normed, updated, q, scale = ixf_ops.fused_add_rms_norm_fp8_quant(
+            x,
+            norm.weight,
+            norm.variance_epsilon,
+            residual=residual,
+            norm_out=torch.empty_like(x),
+        )
+        register_activation_prequant(normed, q, scale)
+        try:
+            return consumer(*args, normed), x if residual is None else updated
+        finally:
+            unregister_activation_prequant(normed)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.fuse_norm_quant
+            or not (self._fuse_input_norm_fp8 or self._fuse_post_norm_fp8)
+            or not _fuse_norm_quant_enabled()
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] <= 0
+        ):
+            return super().forward(positions, hidden_states, residual)
+
+        hidden_states, residual = self._norm_forward(
+            self.input_layernorm,
+            self.self_attn,
+            hidden_states,
+            residual,
+            self._fuse_input_norm_fp8,
+            positions,
+        )
+        fuse_post = self._fuse_post_norm_fp8 and (
+            not self.is_moe_layer or hidden_states.shape[0] > 16
+        )
+        return self._norm_forward(
+            self.post_attention_layernorm,
+            self.mlp,
+            hidden_states,
+            residual,
+            fuse_post,
+        )
 
 
 class IluGlmMoeDsaFp8Model(IluGlmMoeDsaModel):

@@ -56,11 +56,20 @@ a quarter of the ~14 MiB ``kv_b_proj.weight`` it replaces. Set
 for an A/B.
 """
 
+from functools import cache
+
 import ixformer.inference.functions as ixf_ops
 import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    Fp8LinearInput,
+)
+from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
+    selected_native_backend,
+)
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
     IluGlmMoeDsaMLAAttention,
     IluGlmMoeDsaSparseMLA,
@@ -70,6 +79,12 @@ logger = init_logger(__name__)
 
 _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = float(torch.finfo(_FP8_DTYPE).max)
+
+
+@cache
+def _native_einsum_available(name: str) -> bool:
+    """A Python facade can also be present on a reference-only installation."""
+    return hasattr(ixf_ops, name) and selected_native_backend(name)
 
 
 class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
@@ -247,23 +262,74 @@ class IluGlmMoeDsaFp8SparseMLA(IluGlmMoeDsaSparseMLA):
         self.W_UK_S = None
         self.W_UV_S = None
 
+    @staticmethod
+    def _can_use_fused_bf16_fp8_einsum(x: torch.Tensor, expected_r: int) -> bool:
+        return (
+            x.is_cuda
+            and x.ndim == 3
+            and is_ivcore30()
+            and 1 <= x.shape[0] <= 16
+            and x.dtype == torch.bfloat16
+            and x.shape[2] == expected_r
+            and x.stride(2) == 1
+            and (x.stride(0) % 8) == 0
+            and (x.stride(1) % 8) == 0
+            and x.data_ptr() % 16 == 0
+            and _native_einsum_available("fp8_bf16_per_channel_einsum")
+        )
+
     def _k_up_proj(self, q_nope: torch.Tensor) -> torch.Tensor:
         # (T, H, nope) -> (T, H, lora)
         if self.W_UK_S is None:
             return torch.einsum("thp,hpl->thl", q_nope, self.W_UK)
+        if self._can_use_fused_bf16_fp8_einsum(q_nope, 192):
+            return ixf_ops.fp8_bf16_per_channel_einsum(q_nope, self.W_UK, self.W_UK_S)
         # q_nope is a split view of q, so its head stride is qk_head_dim, not
         # nope; the quant kernel reads it strided rather than forcing a copy.
         a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, q_nope.shape[1])
         return ixf_ops.fp8_per_channel_einsum(a, self.W_UK, a_s, self.W_UK_S)
 
+    def _v_up_proj_fp8(self, x: torch.Tensor) -> Fp8LinearInput | None:
+        """Produce FP8 rows only when the output projection accepts them."""
+        if self.W_UV_S is not None:
+            name = "fp8_bf16_per_channel_einsum_quant"
+            if (
+                self.W_UV.shape[1] != 256
+                or not self._can_use_fused_bf16_fp8_einsum(x, 512)
+                or not _native_einsum_available(name)
+            ):
+                return None
+            return Fp8LinearInput(
+                *ixf_ops.fp8_bf16_per_channel_einsum_quant(x, self.W_UV, self.W_UV_S)
+            )
+
+        if (
+            x.is_cuda
+            and x.ndim == 3
+            and is_ivcore30()
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.W_UV.shape[1] % 8 == 0
+            and x.shape[1] * self.W_UV.shape[1] <= 32768
+            and hasattr(ixf_ops, "fp8_per_token_dynamic_scaled_3d")
+        ):
+            # The 3D facade handles head-major strides and the contiguous fallback.
+            result = torch.einsum("thl,hvl->thv", x, self.W_UV)
+            return Fp8LinearInput(*ixf_ops.fp8_per_token_dynamic_scaled_3d(result))
+        return None
+
     def _v_up_proj(self, x: torch.Tensor, outputs=None) -> torch.Tensor:
         if self.W_UV_S is not None:
-            a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
             out = (
                 outputs.view(*x.shape[:2], self.W_UV.shape[1])
                 if outputs is not None
                 else None
             )
+            if self._can_use_fused_bf16_fp8_einsum(x, 512):
+                result = ixf_ops.fp8_bf16_per_channel_einsum(
+                    x, self.W_UV, self.W_UV_S, out=out
+                )
+                return outputs if outputs is not None else result
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
             result = ixf_ops.fp8_per_channel_einsum(
                 a, self.W_UV, a_s, self.W_UV_S, out=out
             )

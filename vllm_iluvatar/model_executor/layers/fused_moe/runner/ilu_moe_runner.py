@@ -905,6 +905,7 @@ class IluMoERunner(MoERunner):
         )
         from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (  # noqa: E501
             ROUTED_PACKED_TAG,
+            PackedSharedResidual,
         )
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fp8_packed_dispatch import (
             apply_packed_fp8_experts,
@@ -1015,6 +1016,23 @@ class IluMoERunner(MoERunner):
                 and (gathered_pack.shape[1] % 16) == 0
                 and gathered_pack.shape[1] >= hidden_size + 16 + 8 * top_k
             )
+            # Each DP rank owns a disjoint interval. Fold it before the sum
+            # only for small packed batches with no later routed-only transform.
+            fold_shared = (
+                use_fused_unpack
+                and defer_shared_join
+                and compute_dtype == torch.bfloat16
+                and not self.moe_config.is_sequence_parallel
+                and self.moe_config.pcp_size == 1
+                and not self._has_routed_output_transform()
+                and not self._is_unquantized_fused_moe_method()
+                and not (
+                    ilu_envs.VLLM_ILU_TP16_FP32_REDUCE
+                    and not ilu_envs.VLLM_ILU_FP8_MOE_NATIVE
+                )
+                and 0 < gathered_pack.shape[0] * top_k <= 512
+                and getattr(compute_backend, "supports_packed_residual", False) is True
+            )
             if use_fused_unpack:
                 m_glob = int(gathered_pack.shape[0])
                 topk_weights = torch.empty(
@@ -1027,7 +1045,12 @@ class IluMoERunner(MoERunner):
                     gathered_pack.view(torch.float8_e4m3fn),
                     hidden_size,
                     compute_dtype,
-                    ROUTED_PACKED_TAG,
+                    PackedSharedResidual(
+                        sum(sizes[: dist_group.rank_in_group]),
+                        lambda: self._shared_experts.end_dispatch(stream),
+                    )
+                    if fold_shared
+                    else ROUTED_PACKED_TAG,
                 )
                 fused_out = self.routed_experts.forward_modular(
                     x=packed_arg,
@@ -1045,16 +1068,18 @@ class IluMoERunner(MoERunner):
                     compute_dtype,
                 )
             logger.info_once(
-                "MoERunner phase=decode, decode_packed_fp8=True, shared_overlap=%s, defer_shared_join=%s, fused_unpack=%s",
+                "MoERunner phase=decode, decode_packed_fp8=True, shared_overlap=%s, defer_shared_join=%s, fused_unpack=%s, fold_shared=%s",
                 self._ag_shared_overlap_enabled,
                 defer_shared_join,
                 use_fused_unpack,
+                fold_shared,
             )
             combined = self._maybe_combine(
                 None if defer_shared_join else shared_output, fused_out
             )
             if defer_shared_join:
-                shared_output = self._shared_experts.end_dispatch(stream)
+                if not fold_shared:
+                    shared_output = self._shared_experts.end_dispatch(stream)
                 del q_sh, s_sh
                 return shared_output, combined
             return combined

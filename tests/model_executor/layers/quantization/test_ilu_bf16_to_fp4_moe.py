@@ -533,3 +533,73 @@ def test_load_time_fp4_moe_matches_bf16_reference(hidden, inter, experts, monkey
     rel = ((got - ref).norm() / ref.norm().clamp(min=1e-6)).item()
     assert cos > 0.95, f"FP4 MoE decorrelated from BF16 reference: cos={cos:.4f}"
     assert rel < 0.35, f"FP4 MoE relative error too large: {rel:.4f}"
+
+
+def _fp4_dummy_layer(*, bf16: bool):
+    layer = _StubRoutedExperts(1, 0, {i: i for i in range(NUM_EXPERTS)})
+    if not bf16:
+        layer.activation = "silu"
+        layer.swiglu_limit = None
+    return layer
+
+
+def _patch_fp4_dummy_env(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe import (
+        fp8_to_fp4,
+    )
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    monkeypatch.setattr(fp8_to_fp4, "_ixmm_backend_available", lambda: True)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+
+
+@pytest.mark.parametrize("bf16", [False, True])
+def test_fp4_dummy_create_and_finalize(bf16, monkeypatch):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp8_to_fp4 import (
+        IluFp8ToFp4OnlineMoEMethod,
+    )
+
+    _patch_fp4_dummy_env(monkeypatch)
+    layer = _fp4_dummy_layer(bf16=bf16)
+    quant_config = Fp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=list(BLOCK),
+    )
+    method_cls = IluFp16ToFp4OnlineMoEMethod if bf16 else IluFp8ToFp4OnlineMoEMethod
+    method = method_cls(quant_config, layer)
+    method.create_weights(layer, NUM_EXPERTS, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    method.process_weights_after_loading(layer)
+    assert method._compute is not None
+    assert torch.isfinite(layer.w13_weight_scale).all()
+
+
+def test_fp4_real_load_still_requires_converted_shards(monkeypatch):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe import (
+        fp8_to_fp4,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp8_to_fp4 import (
+        IluFp8ToFp4OnlineMoEMethod,
+    )
+
+    monkeypatch.setattr(fp8_to_fp4, "_ixmm_backend_available", lambda: True)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore30")
+    layer = _fp4_dummy_layer(bf16=False)
+    method = IluFp8ToFp4OnlineMoEMethod(
+        Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=list(BLOCK),
+        ),
+        layer,
+    )
+    method.create_weights(layer, NUM_EXPERTS, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    with pytest.raises(RuntimeError, match="never converted"):
+        method.process_weights_after_loading(layer)

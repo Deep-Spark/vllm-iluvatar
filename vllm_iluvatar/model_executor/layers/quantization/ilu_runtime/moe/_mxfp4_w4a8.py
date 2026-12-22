@@ -4,12 +4,12 @@
 from types import SimpleNamespace
 
 import torch
-from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
     IluMxfp4MoEMethod,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 
 
 def _quantize_mxfp4_to_int4(weight, block_scale):
@@ -173,15 +173,7 @@ class _IluMxfp4W4A8Loader:
             # consumer derives expert IDs from ep_rank * local_num_experts.
             if not torch.equal(mapping, expected):
                 raise ValueError("W4A8 EP requires contiguous linear expert placement")
-        config = get_current_vllm_config()
-        fmt = config.load_config.load_format
-        if str(getattr(fmt, "value", fmt)) not in {
-            "auto",
-            "safetensors",
-            "pt",
-            "npcache",
-        }:
-            raise ValueError("MXFP4 streaming conversion requires sequential loading")
+        weight_utils.require_non_streaming_load(where="MXFP4 streaming conversion")
         if self._layer is not None:
             raise RuntimeError(
                 "MXFP4 runtime method cannot be reused for another layer"
@@ -266,10 +258,15 @@ class _IluMxfp4W4A8Loader:
             for e in range(self._num_experts)
             for g, s in (("w13", "w1"), ("w13", "w3"), ("w2", "w2"))
         }
-        if self._converted != expected or self._pending:
-            raise RuntimeError(
-                f"missing MXFP4 expert shards: {sorted(expected - self._converted)[:16]}"
-            )
+
+        def _check_converted() -> None:
+            if self._converted != expected or self._pending:
+                raise RuntimeError(
+                    "missing MXFP4 expert shards: "
+                    f"{sorted(expected - self._converted)[:16]}"
+                )
+
+        weight_utils.dummy_guard(_check_converted, *weight_utils.moe_scale_data(layer))
         super().process_weights_after_loading(layer)
         self._finalized = True
         if self._runtime_context is not None:

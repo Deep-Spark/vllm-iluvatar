@@ -31,6 +31,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear impor
     IluW8A8Int8LinearBackend,
     _w8a8_ixformer_perf,  # noqa: F401
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.w8a8_linear import (
     IluW8A8OnlineLinearMethod,  # noqa: F401
 )
@@ -76,8 +77,8 @@ class IluCompressedTensorsW8A8Int8(IluW8A8Int8LinearBackend, CompressedTensorsSc
 
         # WEIGHT (TN format on disk)
         weight = ModelWeightParameter(
-            data=torch.empty(
-                sum(output_partition_sizes), input_size_per_partition, dtype=torch.int8
+            data=weight_utils.alloc_for_load(
+                (sum(output_partition_sizes), input_size_per_partition), torch.int8
             ),
             input_dim=1,
             output_dim=0,
@@ -89,14 +90,18 @@ class IluCompressedTensorsW8A8Int8(IluW8A8Int8LinearBackend, CompressedTensorsSc
         # WEIGHT SCALE
         if self.strategy == QuantizationStrategy.CHANNEL:
             weight_scale = ChannelQuantScaleParameter(
-                data=torch.empty((sum(output_partition_sizes), 1), dtype=torch.float32),
+                data=weight_utils.alloc_for_load(
+                    (sum(output_partition_sizes), 1), torch.float32, scale=True
+                ),
                 output_dim=0,
                 weight_loader=weight_loader,
             )
         else:
             assert self.strategy == QuantizationStrategy.TENSOR
             weight_scale = PerTensorScaleParameter(
-                data=torch.empty(len(output_partition_sizes), dtype=torch.float32),
+                data=weight_utils.alloc_for_load(
+                    (len(output_partition_sizes),), torch.float32, scale=True
+                ),
                 weight_loader=weight_loader,
             )
         layer.register_parameter("weight_scale", weight_scale)
@@ -106,13 +111,15 @@ class IluCompressedTensorsW8A8Int8(IluW8A8Int8LinearBackend, CompressedTensorsSc
         input_scale = None
         if self.is_static_input_scheme:
             input_scale = BasevLLMParameter(
-                data=torch.empty(1, dtype=torch.float32), weight_loader=weight_loader
+                data=weight_utils.alloc_for_load((1,), torch.float32, scale=True),
+                weight_loader=weight_loader,
             )
             if not self.input_symmetric:
                 # Note: compressed-tensors stores the zp using the same dtype
                 # as the weights. AZP loaded as int8 but used as int32.
                 input_zero_point = BasevLLMParameter(
-                    data=torch.empty(1, dtype=torch.int8), weight_loader=weight_loader
+                    data=weight_utils.alloc_for_load((1,), torch.int8),
+                    weight_loader=weight_loader,
                 )
 
         layer.register_parameter("input_zero_point", input_zero_point)

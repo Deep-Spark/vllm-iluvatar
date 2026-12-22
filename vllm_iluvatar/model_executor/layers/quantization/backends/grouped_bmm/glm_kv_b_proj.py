@@ -14,6 +14,7 @@ import torch
 from vllm.model_executor.layers.linear import LinearMethodBase
 
 from vllm_iluvatar.model_executor.layers.quantization import IluvatarQuantRegistry
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 
 
 @IluvatarQuantRegistry.register_method
@@ -43,7 +44,9 @@ class IluGlmKVBProjW8A16Method(LinearMethodBase):
         weight_loader = extra_weight_attrs.get("weight_loader")
 
         weight = ModelWeightParameter(
-            data=torch.empty(out_total, input_size_per_partition, dtype=torch.int8),
+            data=weight_utils.alloc_for_load(
+                (out_total, input_size_per_partition), torch.int8
+            ),
             input_dim=1,
             output_dim=0,
             weight_loader=weight_loader,
@@ -51,7 +54,7 @@ class IluGlmKVBProjW8A16Method(LinearMethodBase):
         layer.register_parameter("weight", weight)
 
         weight_scale = ChannelQuantScaleParameter(
-            data=torch.empty((out_total, 1), dtype=torch.float32),
+            data=weight_utils.alloc_for_load((out_total, 1), torch.float32, scale=True),
             output_dim=0,
             weight_loader=weight_loader,
         )

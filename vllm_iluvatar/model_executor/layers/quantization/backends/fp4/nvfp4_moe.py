@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
     pad_online_w4a8_config,
@@ -230,6 +231,41 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(
                 f"NVFP4 expert K dimensions must be divisible by {self.k_alignment}"
             )
+        # Carve-out (3): allocate the converted contract; skip NVFP4 source.
+        if weight_utils.is_dummy_load():
+            spec = self._target_spec()
+            compute = self._compute_config(layer)
+            layer.num_experts = num_experts
+            layer.params_dtype = params_dtype
+            for group, n, k in (
+                ("w13", 2 * intermediate_size_per_partition, hidden_size),
+                ("w2", hidden_size, intermediate_size_per_partition),
+            ):
+                runtime_n, runtime_k = n, k
+                if selection.name == "ixinfer_w4a8":
+                    runtime_n, runtime_k = (
+                        (2 * compute.intermediate, compute.w13_k)
+                        if group == "w13"
+                        else (compute.w2_n, compute.w2_k)
+                    )
+                weight_shape, scale_shape = spec.shapes(
+                    num_experts, runtime_n, runtime_k
+                )
+                weight = torch.nn.Parameter(
+                    weight_utils.alloc_for_load(weight_shape, spec.weight_dtype),
+                    requires_grad=False,
+                )
+                scale = torch.nn.Parameter(
+                    weight_utils.alloc_for_load(
+                        scale_shape, spec.scale_dtype, scale=True
+                    ),
+                    requires_grad=False,
+                )
+                scale.ilu_derived_at_load = True
+                layer.register_parameter(f"{group}_weight", weight)
+                layer.register_parameter(f"{group}_weight_scale", scale)
+            weight_utils.neutralize_dummy_params(layer)
+            return
         if self.validate_checkpoint:
             original_loader = extra_weight_attrs["weight_loader"]
             layer._ilu_nvfp4_loaded = {}
@@ -297,6 +333,15 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         )
 
         if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if weight_utils.is_dummy_load():
+
+            def _check_loaded() -> None:
+                self._validate_loaded_experts(layer)
+
+            weight_utils.dummy_guard(_check_loaded, *weight_utils.moe_scale_data(layer))
+            self._bind_compute(layer)
+            layer._already_called_process_weights_after_loading = True
             return
         self._validate_loaded_experts(layer)
         selection = self._select_compute()

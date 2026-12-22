@@ -250,6 +250,37 @@ def test_pair_order_placement_and_finalization(scale_first, ep, fmt):
         load(layer, "w1", 2)
 
 
+def test_disordered_iterator_matches_natural_order():
+    """Multithread file-completion order must not change converted weights."""
+
+    def feed(order, pending):
+        layer, impl = method(pending=pending)
+        for expert, shard, scale in order:
+            assert load(layer, shard, expert, scale=scale)
+        impl.process_weights_after_loading(layer)
+        return layer
+
+    natural = [
+        (expert, shard, scale)
+        for expert in (5, 2)
+        for shard in ("w1", "w2", "w3")
+        for scale in (False, True)
+    ]
+    # Later experts/shards first, then every scale after every weight.
+    disordered = [
+        (expert, shard, False) for expert in (2, 5) for shard in ("w3", "w2", "w1")
+    ]
+    disordered += [
+        (expert, shard, True) for expert in (2, 5) for shard in ("w3", "w2", "w1")
+    ]
+    baseline = feed(natural, pending=8)
+    shuffled = feed(disordered, pending=8)
+    for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        torch.testing.assert_close(
+            getattr(shuffled, name), getattr(baseline, name), atol=0, rtol=0
+        )
+
+
 def test_missing_duplicate_bound_and_nonlocal():
     layer, impl = method(pending=1)
     assert not load(layer, "w1", 99)
@@ -263,6 +294,25 @@ def test_missing_duplicate_bound_and_nonlocal():
         impl.process_weights_after_loading(layer)
     with pytest.raises(RuntimeError, match="not been finalized"):
         impl.apply(layer, None, None, None, None, None)
+
+
+@pytest.mark.parametrize("fmt", ["TN", "NN"])
+def test_dummy_load_skips_mxfp4_coverage(fmt, monkeypatch):
+    """``--load-format dummy`` never streams shards; finalize must still bind."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    if fmt == "NN" and not is_ivcore30():
+        pytest.skip("NN requires ivcore30")
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    layer, impl = method(fmt=fmt)
+    assert not impl._converted
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    layer.w2_weight_scale.data.fill_(-1.0)
+    impl.process_weights_after_loading(layer)
+    assert impl._finalized
+    assert torch.isfinite(layer.w13_weight_scale).all()
+    assert (layer.w13_weight_scale >= 1e-8).all()
 
 
 def test_tp_rejected_before_allocating():
@@ -383,6 +433,56 @@ def test_config_dispatch_and_disabled_preserves_mxfp4(fmt):
     payload = runtime_payload()
     payload["enabled"] = False
     assert isinstance(select(payload), IluMxfp4MoEMethod)
+
+
+def _mxfp4_backend_layer():
+    hidden = intermediate = 256
+    moe = SimpleNamespace(
+        has_bias=False,
+        is_act_and_mul=True,
+        hidden_dim=hidden,
+        hidden_dim_unpadded=hidden,
+        intermediate_size_per_partition=intermediate,
+        intermediate_size_per_partition_unpadded=intermediate,
+        moe_parallel_config=SimpleNamespace(tp_size=1),
+        tp_size=1,
+        tp_rank=0,
+        ep_rank=0,
+        max_capture_size=1,
+        use_deepep_ht_kernels=False,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe
+    layer.local_num_experts = layer.global_num_experts = 2
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        select_moe_backend,
+    )
+
+    selection = select_moe_backend("ivcore11", name="ixinfer_w4a8", layout="NN")
+    return layer, IluMxfp4MoEMethod(moe, selection)
+
+
+def test_mxfp4_backend_dummy_create_and_finalize(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    cfg = VllmConfig()
+    cfg.load_config.load_format = "dummy"
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    layer, method = _mxfp4_backend_layer()
+    with set_current_vllm_config(cfg):
+        method.create_weights(layer, 2, 256, 256, torch.bfloat16)
+        method.process_weights_after_loading(layer)
+    assert method._compute is not None
+
+
+def test_mxfp4_backend_real_load_still_requires_shards():
+    layer, method = _mxfp4_backend_layer()
+    with set_current_vllm_config(VllmConfig()):
+        method.create_weights(layer, 2, 256, 256, torch.bfloat16)
+        with pytest.raises(RuntimeError, match="Missing"):
+            method.process_weights_after_loading(layer)
 
 
 def test_canonical_class_and_config_name():

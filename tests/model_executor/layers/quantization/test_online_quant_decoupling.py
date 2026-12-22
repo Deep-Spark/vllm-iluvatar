@@ -312,6 +312,12 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm_iluvatar.model_executor.layers.quantization.common.load_mode import (
+    bind_load_mode,
+)
+
+# Subprocess skips pytest conftest; MXFP8 Linear process_weights queries is_dummy().
+bind_load_mode(object())
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import (

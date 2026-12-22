@@ -57,6 +57,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout impor
 from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
     repack_w4a8_tn_to_nn,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
     W4A8GroupGemmInfo,
     hidden_padding,
@@ -414,11 +415,13 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
         if self.version == 2:
             if self.group_size != -1:
                 w13_i8_weight_scale = torch.nn.Parameter(
-                    torch.empty(
-                        num_experts,
-                        self.gemm1_info.get_k() // self.group_size,
-                        self.gemm1_info.get_n(),
-                        dtype=torch.int32,
+                    weight_utils.alloc_for_load(
+                        (
+                            num_experts,
+                            self.gemm1_info.get_k() // self.group_size,
+                            self.gemm1_info.get_n(),
+                        ),
+                        torch.int32,
                     ),
                     requires_grad=False,
                 )
@@ -428,15 +431,17 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
 
             if not self.weight_symmetric:
                 w13_i8_weight_zero = torch.nn.Parameter(
-                    torch.empty(
-                        num_experts,
+                    weight_utils.alloc_for_load(
                         (
-                            1
-                            if self.group_size == -1
-                            else self.gemm1_info.get_k() // self.group_size
+                            num_experts,
+                            (
+                                1
+                                if self.group_size == -1
+                                else self.gemm1_info.get_k() // self.group_size
+                            ),
+                            self.gemm1_info.get_n(),
                         ),
-                        self.gemm1_info.get_n(),
-                        dtype=torch.int32,
+                        torch.int32,
                     ),
                     requires_grad=False,
                 )
@@ -446,11 +451,13 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
 
             if self.group_size != -1:
                 w2_i8_weight_scale = torch.nn.Parameter(
-                    torch.empty(
-                        num_experts,
-                        self.gemm2_info.get_k() // self.group_size,
-                        self.gemm2_info.get_n(),
-                        dtype=torch.int32,
+                    weight_utils.alloc_for_load(
+                        (
+                            num_experts,
+                            self.gemm2_info.get_k() // self.group_size,
+                            self.gemm2_info.get_n(),
+                        ),
+                        torch.int32,
                     ),
                     requires_grad=False,
                 )
@@ -460,15 +467,17 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
 
             if not self.weight_symmetric:
                 w2_i8_weight_zero = torch.nn.Parameter(
-                    torch.empty(
-                        num_experts,
+                    weight_utils.alloc_for_load(
                         (
-                            1
-                            if self.group_size == -1
-                            else self.gemm2_info.get_k() // self.group_size
+                            num_experts,
+                            (
+                                1
+                                if self.group_size == -1
+                                else self.gemm2_info.get_k() // self.group_size
+                            ),
+                            self.gemm2_info.get_n(),
                         ),
-                        self.gemm2_info.get_n(),
-                        dtype=torch.int32,
+                        torch.int32,
                     ),
                     requires_grad=False,
                 )
@@ -535,6 +544,8 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
         else:
             layer.w13_input_scale = None
             layer.w2_input_scale = None
+
+        weight_utils.neutralize_dummy_params(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         def _log_prefix(branch: str, tensor_kind: str) -> str:

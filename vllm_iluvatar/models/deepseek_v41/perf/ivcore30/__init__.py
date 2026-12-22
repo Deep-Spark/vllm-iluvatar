@@ -6,6 +6,7 @@ from vllm import envs
 from vllm_iluvatar import envs as ilu_envs
 
 from .policy import (
+    cq_ep8_p2p_auto_eligible,
     cq_pd_consumer_dspark_flex_k_eligible,
     dspark_steps,
     is_tg300_push_pd_role,
@@ -13,7 +14,9 @@ from .policy import (
 
 __all__ = [
     "cq_decoder_layer",
+    "cq_ep8_p2p_auto_eligible",
     "cq_online_eplb_eligible",
+    "cq_online_eplb_supported",
     "cq_pd_consumer_dspark_flex_k_eligible",
     "is_tg300_push_pd_role",
     "register_model",
@@ -91,8 +94,10 @@ def cq_decoder_layer(vllm_config):
     return CQDecoderLayer
 
 
-def cq_online_eplb_eligible(vllm_config) -> bool:
+def cq_online_eplb_eligible(vllm_config, *, swap: bool = False) -> bool:
     """Local opt-in for layer registration. All supported ranks still vote."""
+    if swap:
+        return cq_online_eplb_supported(vllm_config)
     return cq_online_eplb_supported(vllm_config) and ilu_envs.VLLM_ILU_DSV41_ONLINE_EPLB
 
 

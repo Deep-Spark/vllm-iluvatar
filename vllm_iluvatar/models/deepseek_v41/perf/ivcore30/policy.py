@@ -69,3 +69,30 @@ def dspark_steps(config):
     ):
         return (3, 5)
     return (4, 5) if cq_pd_consumer_dspark_flex_k_eligible(config) else (5,)
+
+
+def cq_ep8_p2p_auto_eligible(vllm_config: Any | None) -> bool:
+    """Default EP8 P2P/relay scope: TP1/PP1/EP8, V2, FULL_DECODE_ONLY,
+    no ubatching/elastic-EP/EPLB, and five-token DSpark."""
+    if vllm_config is None:
+        return False
+    from vllm.config.compilation import CUDAGraphMode
+
+    parallel = getattr(vllm_config, "parallel_config", None)
+    comp = getattr(vllm_config, "compilation_config", None)
+    spec = getattr(vllm_config, "speculative_config", None)
+    if parallel is None or comp is None or spec is None:
+        return False
+    return (
+        bool(getattr(vllm_config, "use_v2_model_runner", False))
+        and getattr(parallel, "data_parallel_size", None) == 8
+        and getattr(parallel, "tensor_parallel_size", None) == 1
+        and getattr(parallel, "pipeline_parallel_size", None) == 1
+        and bool(getattr(parallel, "enable_expert_parallel", False))
+        and not getattr(parallel, "use_ubatching", False)
+        and not getattr(parallel, "enable_elastic_ep", False)
+        and not getattr(parallel, "enable_eplb", False)
+        and getattr(comp, "cudagraph_mode", None) == CUDAGraphMode.FULL_DECODE_ONLY
+        and getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "num_speculative_tokens", None) == 5
+    )

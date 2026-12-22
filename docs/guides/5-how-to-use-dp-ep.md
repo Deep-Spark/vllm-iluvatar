@@ -17,6 +17,7 @@ Parallel（EP），重点说明 DeepSeek-V4 的 Hybrid EP 配置、环境变量�
    - [DP 请求分配与 Prefill 同步](#32-dp-请求分配与-prefill-同步)
    - [DP + EP MoE 计算](#33-dp--ep-moe-计算)
    - [LL buffer 容量](#34-ll-buffer-容量)
+   - [V4.1 CQ 通信和在线专家均衡](#35-v41-cq-通信和在线专家均衡)
 4. [推荐启动配置](#4-推荐启动配置)
    - [DP + EP 核心环境变量](#41-dp--ep-核心环境变量)
    - [DP + EP 最小核心服务命令](#42-dp--ep-最小核心服务命令)
@@ -472,6 +473,56 @@ Hybrid LL buffer 使用 `scheduler_config.max_num_seqs` 估算每个 rank 的
 容量过大会浪费数百 MiB 显存，并挤压 KV Cache 或 MoE workspace；容量过小
 则可能造成越界或请求失败。修改 `--max-num-seqs` 后必须重新检查 LL buffer
 和 CUDA Graph capture size。
+
+### 3.5 V4.1 CQ 通信和在线专家均衡
+
+单机 EP8、TP1、PP1、五步 DSpark 文本解码使用 CQ 性能模式、V2 和
+`FULL_DECODE_ONLY` 时，默认按捕获的每卡行数选路。各 rank 保持同样的配置和回放顺序。
+安装配套的 `dsv41_kernels.ivcore30.ep_comm`，无需指定 P2P 开关或卡序。
+
+| 每卡 Target 行数 | Target 通信 |
+| --- | --- |
+| 1–24 | 单跳 P2P |
+| 25–192 | 中继 P2P |
+| 超过 192 | AGRS |
+
+Target 专家布局固定为每卡 48 个主槽。在线主槽交换的资格与通信选路解耦：
+凡捕获了有效紧凑包路由布局（`CQOnlineW4A8` 紧凑包路径支持每卡最多 512 行，含 25–192 行中继图与
+193–512 行较大 AGRS 图）且全局行数达到 768 行（EP8 每卡至少 96 行，对应满批 C128 起）的 Target 图，
+都会参与采样和主槽交换。
+
+Draft 每卡 1–20 行走单跳 P2P，21–192 行在拓扑匹配时走中继 P2P（与 Target 共享同一块 256 MiB
+slab，零新增显存，并在 `owner_w2_and_finish` 内融合 `shared_out`），超过 192 行走 AGRS。
+同时，词表分片采样（`sharded_vocab`）和 Target 校验通信（`target_vocab`）在单卡载荷不大于
+400 KiB 时通过 `ep_comm.relay_allgather` 走 CUMEM P2P（`<= 2 KiB` 单跳单屏障，`> 2 KiB` 3 跳直连），
+更大载荷继续使用 IXCCL。AGRS 为 AllGather 和 ReduceScatter。
+每个满批请求对应 6 行 Target、5 行 Draft。图填充可能使切换点提前。
+跨组 IXLink 直连对端为 rank 异或 4 时自动选 `vote6`，异或 6 时选 `vote6-front`。
+拓扑不匹配时中继回退 AGRS，单跳仍可用。跨机、无法导入共享缓冲区或各卡行数不同时走 AGRS。
+
+- `VLLM_ILU_DSV41_EP_P2P=0` 关闭 P2P 和自动交换，设为 `1` 允许 P2P。
+  `VLLM_ILU_DSV41_EP8_RELAY_PROFILE` 可选 `auto`、`off`、`vote6`、`vote6-front`。
+  `off` 仅关闭中继。
+- EP8 每卡 `max_num_seqs` 达到 16、未显式开启在线 EPLB 时自动启用主槽交换。
+  `VLLM_ILU_DSV41_EP_SWAP=0` 关闭交换，设为 `1` 显式要求交换。
+- EP8 和 EP16 的在线 EPLB 副本均默认关闭，需所有 rank 显式设置
+  `VLLM_ILU_DSV41_ONLINE_EPLB=1` 才激活。策略优先级为：显式
+  `VLLM_ILU_DSV41_EP_SWAP=1` 优先于 Target 在线 EPLB（自动排除 Target 副本注册，
+  Draft 仍可独立选择在线 EPLB）；未显式设置 `VLLM_ILU_DSV41_EP_SWAP` 时，任一 rank
+  显式设置 `VLLM_ILU_DSV41_ONLINE_EPLB=1` 会经全组协商让出 EP8 自动交换，再走全组
+  在线 EPLB 投票。
+
+仅统计全局至少 768 行的 Target 图（满批 C128 起）。内建均衡策略在第 24 次有效回放后首次评估（每层最多 3 对），
+此后每 96 次回放评估一次（每层最多 2 对），最忙卡与平均卡成本比阈值为 1.15。每次取三个同形状样本，间隔最多
+8 步。变形后重新集齐样本，填充超过 10% 的窗口跳过。每个专家按
+`行数 + 32 × ceil(行数 / 64)` 估计成本。交换后，两卡较高成本在每个样本中都需下降超过
+4%。同一轮的专家不重复，下一对按更新后的负载选取。交换包含 W13、W2、量化系数和
+gate 行。EP8/EP16 每卡分别额外预留约 152/288 MiB。更新模型权重需重启服务。
+同分路由及归约顺序可能变化，使用前请验证业务精度。
+
+CQ 的因果解码支持双地址 DSA。算子包提供 `h64_smex_paged_int8_out` 且 SWA 页长为 128
+时，相邻共享层复用本次前向的 TopK 工作区，SWA 仍从本层缓存读取。工作区每行占 256 KiB，
+每卡 192 行时约 48 MiB。旧版算子包沿用原有 reader。
 
 ## 4. 推荐启动配置
 

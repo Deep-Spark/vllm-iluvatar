@@ -19,6 +19,7 @@
 - 新增 `LICENSE`(Apache-2.0)与项目 logo;`pyproject.toml` 声明 `license` 字段。
 - 新增 DeepSeek-V4 Flash FP8 的 DSpark draft model，以及 KV cache 跨距校验。
 - 新增 DeepSeek-V4 Flash 社区 block-outermost KV 布局 CPU 回归测试。
+- DeepSeek-V4.1 CQ 性能模式（`VLLM_ILU_DSV41_PERF=1`）下单机 EP8/TP1/PP1 五步 DSpark 解码默认启用 CUMEM P2P、自动拓扑识别中继（`vote6` / `vote6-front`，Draft 共享 Target 的 256 MiB slab 零新增显存，`<= 400 KiB` 词表分片采样与 Target 校验收集走 `relay_allgather`）、48 主槽在线专家交换（每卡 `max_num_seqs >= 16` 且全局 `rows * world >= 768` 的 Target 满图，含 193–512 行紧凑包 AGRS 图）以及相邻共享层 paged DSA 工作区复用；提供 `VLLM_ILU_DSV41_EP_P2P`、`VLLM_ILU_DSV41_EP8_RELAY_PROFILE`、`VLLM_ILU_DSV41_EP_SWAP` 开关控制，拓扑不匹配、中继初始化失败或旧版算子包时自动回退至单跳 P2P / AGRS / IXCCL。
 - 将 DeepSeek-V4 / V4.1 插件适配到 vLLM 0.31，并打通 sparse SWA
   bounded replay（`replay_start`）。
 - DeepSeek-V4.1-Flash 的 ivcore30 可选路径新增EP8 在线负载均衡（EP8 和 EP16 均默认关闭）、纯 Decode 补齐批次的 SWA 元数据复用、扩展宽度 Indexer、Prefill FP8 输出投影及 W4A8 W2 分派。支持串行加载共享 Engram 和整组回退至集合通信。总开关默认关闭，启用条件及迁移方式见[模型说明](docs/models/supported_models.md#deepseek-v41-flash-在-tg300-上的可选优化)。

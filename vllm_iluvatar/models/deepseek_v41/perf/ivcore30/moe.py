@@ -327,6 +327,11 @@ class CQMoERunner(IluMoERunner):
                 shared_experts=None,
                 shared_experts_input=None,
             )
+            swap = getattr(group, "_cq_swap", None)
+            if swap is not None:
+                layout = vars(layer).pop("_cq_swap_layout", None)
+                if layout is not None and all(n == x.shape[0] for n in sizes):
+                    swap.capture(x.shape[0], self, layout)
             return self._maybe_combine(shared, routed)
 
     def _joint_gate_shared(self, x, shared_input, padding, ids):

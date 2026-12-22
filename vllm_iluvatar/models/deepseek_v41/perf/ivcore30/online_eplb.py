@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cost-model gated online EPLB for EP8 and EP16 target and draft experts."""
+"""CQ worker lifecycle for EP8/16 expert swaps and online replicas."""
 
 from __future__ import annotations
 
 import hashlib
 import time
+import weakref
 from contextlib import contextmanager
 
 import numpy as np
 import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
+
+from vllm_iluvatar import envs as ilu_envs
 
 from . import cq_online_eplb_eligible, cq_online_eplb_supported, settings
 
@@ -43,6 +46,7 @@ _STAGE_LEN = _N13_I32 + _NS13_I32 + _N2_I32 + _NS2_I32
 
 _LAYERS: list[torch.nn.Module] = []
 _DRAFT_LAYERS: list[torch.nn.Module] = []
+_ACTIVE_SWAPS: weakref.WeakSet = weakref.WeakSet()
 _INITIALIZED = False
 _MY_RANK = 0
 _DP_GROUP = None
@@ -97,6 +101,44 @@ class _CQWorkerState:
         self._target_rows = self._draft_rows = 0
         self._hooks = []
         self._profile_replay = None
+        self.swap = None
+        requested = settings.VLLM_ILU_DSV41_EP_SWAP
+        scheduler = getattr(vllm_config, "scheduler_config", None)
+        capacity = getattr(scheduler, "max_num_seqs", 0)
+        spec = getattr(vllm_config, "speculative_config", None)
+        automatic = (
+            requested is None
+            and getattr(self.group, "world_size", 0) == 8
+            and getattr(spec, "num_speculative_tokens", None) == 5
+            and capacity >= 16
+            and settings.VLLM_ILU_DSV41_EP_P2P is not False
+            and cq_online_eplb_eligible(vllm_config, swap=True)
+        )
+        if automatic:
+            from .ep_swap import can_swap
+
+            # Explicit ONLINE_EPLB=1 on any rank collectively yields automatic
+            # EP8 swap so the group can run the EPLB vote cleanly.
+            if ilu_envs.VLLM_ILU_DSV41_ONLINE_EPLB:
+                automatic = can_swap(self.group, False)
+            else:
+                automatic = can_swap(self.group)
+        if requested or automatic:
+            from .ep_swap import SwapBalancer
+
+            if not cq_online_eplb_eligible(vllm_config, swap=True):
+                raise ValueError(
+                    "CQ expert swaps require TP1, EP8/16 and full decode graphs"
+                )
+            if getattr(self.group, "_cq_swap", None) is not None:
+                raise RuntimeError("DP group already owns an expert swap controller")
+            self.swap = SwapBalancer(
+                self.group,
+                torch.device("cuda", self.device_index),
+                _STAGE_LEN,
+            )
+            self.group._cq_swap = self.swap
+            _ACTIVE_SWAPS.add(self.swap)
 
     @staticmethod
     def _replay_managers(runner):
@@ -145,25 +187,35 @@ class _CQWorkerState:
 
     @contextmanager
     def observe_profile_graphs(self, runner):
-        if not self._eplb_registered or not hasattr(runner, "initialize_kv_cache"):
+        track_eplb = self._eplb_registered and hasattr(runner, "initialize_kv_cache")
+        swap = self.swap
+        if not track_eplb and swap is None:
             yield
             return
-        original = runner.initialize_kv_cache
-        override = vars(runner).get("initialize_kv_cache")
+        if swap is not None:
+            prev_accept = swap.accept_captures
+            swap.accept_captures = False
+        if track_eplb:
+            original = runner.initialize_kv_cache
+            override = vars(runner).get("initialize_kv_cache")
 
-        def initialize(*args, **kwargs):
-            result = original(*args, **kwargs)
-            self._profile_replay = self._replay_sizes(runner)
-            return result
+            def initialize(*args, **kwargs):
+                result = original(*args, **kwargs)
+                self._profile_replay = self._replay_sizes(runner)
+                return result
 
-        runner.initialize_kv_cache = initialize
+            runner.initialize_kv_cache = initialize
         try:
             yield
         finally:
-            if override is None:
-                del runner.initialize_kv_cache
-            else:
-                runner.initialize_kv_cache = override
+            if track_eplb:
+                if override is None:
+                    del runner.initialize_kv_cache
+                else:
+                    runner.initialize_kv_cache = override
+            if swap is not None:
+                swap.layouts.clear()
+                swap.accept_captures = prev_accept
 
     def _reservation(self, runner, static_available_bytes):
         from vllm.distributed import get_ep_group
@@ -182,16 +234,37 @@ class _CQWorkerState:
             perm_t = 384 // world_size
             perm_d = 128 // world_size
             extra_slots = _eplb_extra_slots(world_size)
-            target_lo = (
-                (16 if world_size >= 16 else 32)
-                if cached_context(self.group, perm_t, 6) is not None
-                else 0
-            )
-            draft_lo = (
-                (48 if world_size >= 16 else 256)
-                if cached_context(self.group, perm_d, 3) is not None
-                else 0
-            )
+            t_ctx = cached_context(self.group, perm_t, 6)
+            d_ctx = cached_context(self.group, perm_d, 3)
+            if world_size >= 16:
+                target_reserve_lo = 16 if t_ctx is not None else 0
+                target_track_lo = target_reserve_lo
+                draft_reserve_lo = 48 if d_ctx is not None else 0
+                draft_track: int | tuple[tuple[int, int], ...] = draft_reserve_lo
+            else:
+                has_t_relay = bool(getattr(t_ctx, "relay_profile", ""))
+                target_reserve_lo = (
+                    (192 if has_t_relay else 24) if t_ctx is not None else 0
+                )
+                # Once Target EPLB activates (_eplb_meta installed), try_run_ep_p2p_moe
+                # rejects relay (25..192) and routes those graphs through AGRS +
+                # prepare_moe_eplb (recording into _eplb_hist); only 1..24 stay on
+                # direct P2P when a direct context is attached.
+                has_t_direct = t_ctx is not None and (
+                    not has_t_relay or getattr(t_ctx, "direct", None) is not None
+                )
+                target_track_lo = 24 if has_t_direct else 0
+                has_d_relay = bool(getattr(d_ctx, "relay_profile", ""))
+                draft_reserve_lo = (
+                    (192 if has_d_relay else 20) if d_ctx is not None else 0
+                )
+                # Draft P2P does not reject _eplb_meta on relay (21..192), so those
+                # graphs stay off AGRS; if direct init failed, 1..20 fall back to
+                # AGRS + _draft_packet (writing _eplb_hist) and must be tracked too.
+                if has_d_relay and getattr(d_ctx, "direct", None) is None:
+                    draft_track = ((0, 20), (192, 256))
+                else:
+                    draft_track = draft_reserve_lo
 
             target_sizes, draft_sizes = self._profile_replay or self._replay_sizes(
                 runner
@@ -205,8 +278,14 @@ class _CQWorkerState:
                     for rows in sizes
                 )
 
-            target = reachable(target_sizes, target_lo, 512, _MIN_REBAL_EP_TOKENS)
-            draft = reachable(draft_sizes, draft_lo, 256, _MIN_DRAFT_EP_TOKENS)
+            target = (
+                False
+                if self.swap is not None
+                else reachable(
+                    target_sizes, target_reserve_lo, 512, _MIN_REBAL_EP_TOKENS
+                )
+            )
+            draft = reachable(draft_sizes, draft_reserve_lo, 256, _MIN_DRAFT_EP_TOKENS)
             target_count = len(_LAYERS) if target else 0
             draft_count = len(_DRAFT_LAYERS) if draft else 0
 
@@ -232,8 +311,8 @@ class _CQWorkerState:
                 )
             ):
                 return (
-                    target_lo if target_count else None,
-                    draft_lo if draft_count else None,
+                    target_track_lo if target_count else None,
+                    draft_track if draft_count else None,
                     capture_reserve,
                 )
         except (
@@ -266,7 +345,7 @@ class _CQWorkerState:
 
         assert plan is not None
         target_lo, draft_lo, capture_reserve = plan
-        if target_lo is None:
+        if target_lo is None or self.swap is not None:
             _LAYERS.clear()
         if draft_lo is None:
             _DRAFT_LAYERS.clear()
@@ -280,11 +359,17 @@ class _CQWorkerState:
         if not self.active:
             return max(0, consumed)
         self._target_range = (target_lo, 512) if _LAYERS else None
-        self._draft_range = (draft_lo, 256) if _DRAFT_LAYERS else None
+        self._draft_range = (
+            (draft_lo if isinstance(draft_lo, tuple) else (draft_lo, 256))
+            if _DRAFT_LAYERS
+            else None
+        )
         return max(0, consumed) + capture_reserve
 
     def check_weight_reload(self, *, draft: bool = False) -> None:
         owns_replicas = self._draft_range if draft else self._target_range
+        if self.swap is not None and not draft:
+            raise RuntimeError("Restart the worker to reload swapped Target experts")
         if self.active and owns_replicas:
             raise RuntimeError(
                 "In-place weight reload is unsupported while CQ online EPLB is "
@@ -293,11 +378,25 @@ class _CQWorkerState:
 
     def install_replay_hooks(self, runner) -> _CQWorkerState | None:
         """Install per-instance replay accounting after the runner's warmup."""
-        if not self.active:
+        if not self.active and self.swap is None:
             return None
         if self._hooks:
-            return self
+            return self if self.active else None
         target, draft = self._replay_managers(runner)
+        if self.swap is not None:
+            if settings.VLLM_ILU_DSV41_EP_SWAP is None and (
+                target is None or not self.swap.layouts
+            ):
+                if getattr(self.group, "_cq_swap", None) is self.swap:
+                    del self.group._cq_swap
+                _ACTIVE_SWAPS.discard(self.swap)
+                self.swap = None
+                if not self.active:
+                    return None
+            else:
+                self._hooks.append(self.swap.install(target))
+                if not self.active:
+                    return None
         if self._target_range is not None and target is not None:
             self._track_replay(target, self._target_range, draft=False)
         if self._draft_range is not None and draft is not None:
@@ -305,7 +404,9 @@ class _CQWorkerState:
         return self if self._hooks else None
 
     def _track_replay(self, manager, row_range, *, draft: bool) -> None:
-        low, high = row_range
+        ranges = (
+            row_range if row_range and isinstance(row_range[0], tuple) else (row_range,)
+        )
         original = manager.run_fullgraph
         override = vars(manager).get("run_fullgraph")
 
@@ -313,7 +414,7 @@ class _CQWorkerState:
             output = original(desc)
             rows = int(desc.num_tokens)
             if (
-                low < rows <= high
+                any(low < rows <= high for low, high in ranges)
                 and (draft or getattr(desc, "uniform_token_count", None) is not None)
                 and getattr(manager, "_capture_mem_samples", None) is None
                 and getattr(manager, "_graphs_captured", False)
@@ -358,6 +459,11 @@ class _CQWorkerState:
                 else:
                     manager.run_fullgraph = override
         self._hooks.clear()
+        if self.swap is not None:
+            if getattr(self.group, "_cq_swap", None) is self.swap:
+                del self.group._cq_swap
+            _ACTIVE_SWAPS.discard(self.swap)
+            self.swap = None
         self.clear_step()
         self._reset_eplb()
         close_group_contexts(self.group, self.device_index)
@@ -419,7 +525,9 @@ def register_layer(layer: torch.nn.Module) -> None:
     g_exp = getattr(layer, "global_num_experts", 0)
     l_exp = getattr(layer, "local_num_experts", 0)
     if top_k == 6 and g_exp == 384 and l_exp in (24, 48) and layer not in _LAYERS:
-        _LAYERS.append(layer)
+        # Each Target slot has a unique owner when swapping. Draft retains EPLB.
+        if not (settings.VLLM_ILU_DSV41_EP_SWAP or _ACTIVE_SWAPS):
+            _LAYERS.append(layer)
     elif (
         top_k == 3 and g_exp == 128 and l_exp in (8, 16) and layer not in _DRAFT_LAYERS
     ):

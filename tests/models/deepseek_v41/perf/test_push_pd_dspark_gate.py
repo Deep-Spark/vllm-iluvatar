@@ -296,6 +296,8 @@ def test_perf_registration_once_and_scoped(monkeypatch):
         ilu_register._register_models()
         assert Config._resolve_mm_embedding_inputs is wrapped
         assert set(settings._READERS) == {
+            "VLLM_ILU_DSV41_EP8_RELAY_PROFILE",
+            "VLLM_ILU_DSV41_EP_SWAP",
             "VLLM_ILU_DSV41_ALLOW_MTP3",
             "VLLM_ILU_DSV41_EP_P2P",
             "VLLM_ILU_DSV41_PD_DSPARK_FLEX_K",
@@ -445,17 +447,105 @@ def test_allow_mtp3_ep8_standalone_policy(monkeypatch) -> None:
 
 
 @pytest.mark.usefixtures("require_dsv41_kernels")
-def test_ep_p2p_opt_in_env_defaults_to_agrs(monkeypatch) -> None:
-    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p
+def test_ep_p2p_defaults_to_ep8_only(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+        cq_ep8_p2p_auto_eligible,
+        dspark,
+        ep_p2p,
+    )
+
+    def _make_cfg(
+        *,
+        dp=8,
+        tp=1,
+        pp=1,
+        ep=True,
+        ubatch=False,
+        v2=True,
+        cg=CUDAGraphMode.FULL_DECODE_ONLY,
+        method="dspark",
+        steps=5,
+    ):
+        return SimpleNamespace(
+            use_v2_model_runner=v2,
+            parallel_config=SimpleNamespace(
+                data_parallel_size=dp,
+                tensor_parallel_size=tp,
+                pipeline_parallel_size=pp,
+                enable_expert_parallel=ep,
+                use_ubatching=ubatch,
+                enable_elastic_ep=False,
+                enable_eplb=False,
+            ),
+            compilation_config=SimpleNamespace(cudagraph_mode=cg),
+            speculative_config=SimpleNamespace(
+                method=method, num_speculative_tokens=steps
+            ),
+        )
+
+    cfg_ep8_k5 = _make_cfg(steps=5)
+    cfg_ep8_k3 = _make_cfg(steps=3)
+    cfg_ep8_k4 = _make_cfg(steps=4)
+    cfg_ep8_ubatch = _make_cfg(ubatch=True)
+    cfg_ep8_no_cg = _make_cfg(cg=CUDAGraphMode.NONE)
+    cfg_ep8_v1 = _make_cfg(v2=False)
+    cfg_ep16_k5 = _make_cfg(dp=16, steps=5)
+
+    assert cq_ep8_p2p_auto_eligible(cfg_ep8_k5) is True
+    for bad_cfg in (
+        cfg_ep8_k3,
+        cfg_ep8_k4,
+        cfg_ep8_ubatch,
+        cfg_ep8_no_cg,
+        cfg_ep8_v1,
+        cfg_ep16_k5,
+        None,
+    ):
+        assert cq_ep8_p2p_auto_eligible(bad_cfg) is False
 
     monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
-    assert ep_p2p.load_ep_p2p_ops() is None
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k5) is ep_p2p.ep_comm
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k3) is None
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k4) is None
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_ubatch) is None
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_no_cg) is None
+    assert ep_p2p.load_ep_p2p_ops(16, cfg_ep16_k5) is None
 
     monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "0")
-    assert ep_p2p.load_ep_p2p_ops() is None
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k5) is None
 
     monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "1")
-    assert ep_p2p.load_ep_p2p_ops() is ep_p2p.ep_comm
+    assert ep_p2p.load_ep_p2p_ops(16, cfg_ep16_k5) is ep_p2p.ep_comm
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k3) is ep_p2p.ep_comm
+    assert ep_p2p.load_ep_p2p_ops(8, cfg_ep8_k4) is ep_p2p.ep_comm
+
+    # Draft process_weights_after_loading must obey the same full-graph/ubatching/auto scope as Target.
+    monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
+    dp_group = SimpleNamespace(world_size=8, cpu_group=object())
+    monkeypatch.setattr(dspark, "get_dp_group", lambda: dp_group)
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.layer.prepare_cq_layer_weights",
+        lambda layers: None,
+    )
+    get_ctx = Mock()
+    monkeypatch.setattr(ep_p2p, "get_ep_p2p_context", get_ctx)
+
+    for blocked_cfg in (cfg_ep8_no_cg, cfg_ep8_ubatch):
+        draft = dspark.CQDraftModel.__new__(dspark.CQDraftModel)
+        draft._vllm_config = blocked_cfg
+        draft.model = SimpleNamespace(layers=[])
+        draft.process_weights_after_loading()
+    get_ctx.assert_not_called()
+
+    draft_ok = dspark.CQDraftModel.__new__(dspark.CQDraftModel)
+    draft_ok._vllm_config = cfg_ep8_k5
+    draft_ok.model = SimpleNamespace(layers=[])
+    draft_ok.process_weights_after_loading()
+    get_ctx.assert_called_once_with(dp_group, 16, 3, vllm_config=cfg_ep8_k5)
 
 
 @pytest.mark.usefixtures("require_dsv41_kernels")

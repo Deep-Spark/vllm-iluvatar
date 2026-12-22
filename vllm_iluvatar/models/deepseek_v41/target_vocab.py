@@ -103,10 +103,12 @@ def _load_cq_dspark():
 
 
 class TargetVocab:
-    def __init__(self, runner, weight, group):
+    def __init__(self, runner, weight, group, *, all_gather_into=None):
         # Reuse the DP transport initialized by MoE. Direct c10d collectives
         # can lazily allocate a second NCCL communicator during the first sample.
+        self.group = group
         self.comm = group.device_communicator
+        self._all_gather_into = all_gather_into
         self.size, self.rank = group.world_size, group.rank_in_group
         self.width = runner.rejection_sampler.num_speculative_steps + 1
         self.capacity = runner.vllm_config.scheduler_config.max_num_seqs * self.width
@@ -281,7 +283,8 @@ class TargetVocab:
             else:
                 torch.index_select(hidden, 0, batch.logits_indices, out=send[:n])
         gathered = self.gathered[:rows]
-        self.comm.all_gather_into_tensor(gathered, send)
+        gather_into = self._all_gather_into or self.comm.all_gather_into_tensor
+        gather_into(gathered, send)
         first = self.rank * self.cols
         shard = self.weight.narrow(0, first, self.cols)
         keys = self.keys[:rows]
@@ -313,9 +316,7 @@ class TargetVocab:
             )
         # IX transport uses 32-bit element packing; preserve both words of each int64 key
         # identically on both cq_dspark and Triton fallback paths.
-        self.comm.all_gather_into_tensor(
-            all_keys.view(torch.int32), keys.view(torch.int32)
-        )
+        gather_into(all_keys.view(torch.int32), keys.view(torch.int32))
         return all_keys, rows
 
     def verify(
@@ -415,7 +416,7 @@ def _supports_target_logits(processor) -> bool:
     )
 
 
-def install_target_vocab(runner):
+def install_target_vocab(runner, *, all_gather_factory=None):
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
@@ -467,7 +468,10 @@ def install_target_vocab(runner):
     group = get_dp_group()
     if not callable(getattr(group.device_communicator, "all_gather_into_tensor", None)):
         return
-    state = TargetVocab(runner, head.weight, group)
+    all_gather_into = (
+        all_gather_factory(runner, group) if all_gather_factory is not None else None
+    )
+    state = TargetVocab(runner, head.weight, group, all_gather_into=all_gather_into)
     gather, execute, sample = (
         runner.gather_batch_req_state,
         runner.execute_model,

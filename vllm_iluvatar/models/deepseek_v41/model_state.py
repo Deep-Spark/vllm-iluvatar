@@ -67,6 +67,9 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
                 vllm_config, target
             )
 
+    def _target_vocab_all_gather(self, runner, group):
+        return None
+
     def configure_prefix_reuse(self, runner):
         from vllm_iluvatar.v1.worker.prefill_state.configuration import enabled
 
@@ -76,7 +79,9 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         ):
             from .target_vocab import install_target_vocab
 
-            install_target_vocab(runner)
+            install_target_vocab(
+                runner, all_gather_factory=self._target_vocab_all_gather
+            )
         if not enabled(runner.vllm_config):
             return None
         from .model import IluDeepseekV41Model

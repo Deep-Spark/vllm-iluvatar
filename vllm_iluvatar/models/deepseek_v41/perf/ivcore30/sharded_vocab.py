@@ -179,22 +179,43 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
         steps=steps,
     ):
         return False
+    from . import ep_p2p
+
+    def _all_gather(tensor: torch.Tensor) -> torch.Tensor:
+        ctx = (
+            ep_p2p.relay_allgather_context(group, int(tensor.nbytes))
+            if tensor.is_cuda
+            else None
+        )
+        if ctx is not None:
+            src = tensor if tensor.is_contiguous() else tensor.contiguous()
+            if (src.data_ptr() & 3) == 0:
+                out = torch.empty(
+                    (world_size * src.shape[0], *src.shape[1:]),
+                    dtype=src.dtype,
+                    device=src.device,
+                )
+                if (out.data_ptr() & 3) == 0:
+                    ctx.relay_allgather(src, out)
+                    return out
+        return group.all_gather(tensor, dim=0)
+
     total_reqs = world_size * num_reqs
     rank = group.rank_in_group
     width = 129280 // world_size
     start = rank * width
-    query = group.all_gather(model.model.norm(hidden), dim=0)
+    query = _all_gather(model.model.norm(hidden))
     base = F.linear(query, head.weight.narrow(0, start, width)).view(
         total_reqs, steps, width
     )
     anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
-    previous = group.all_gather(anchors, dim=0)
+    previous = _all_gather(anchors)
     exact = ExactShard(dense, start, total_reqs, width=width)
     previous = previous.long()
     ids = torch.empty_like(previous)
     for step in range(steps):
         pairs = exact.run(previous, base[:, step])
-        candidates = group.all_gather(pairs, dim=0)
+        candidates = _all_gather(pairs)
         select(
             candidates,
             table,

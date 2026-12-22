@@ -14,13 +14,14 @@ from dsv41_kernels.ivcore30 import ep_comm, routed_expert
 from vllm.logger import init_logger
 
 from . import settings
+from .policy import cq_ep8_p2p_auto_eligible
+from .routed_experts import _call_grouped_16
 
 logger = init_logger(__name__)
 
 _STATES: dict[tuple[object, int, int, int], EpP2PContext] = {}
 _NUM_BANKS = 4
 _MAX_LOCAL_TOKENS = 256
-_LOGGED_DISABLED = False
 
 
 @cache
@@ -28,17 +29,50 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
 
-def load_ep_p2p_ops():
-    global _LOGGED_DISABLED
-    if not settings.VLLM_ILU_DSV41_EP_P2P:
-        if not _LOGGED_DISABLED:
-            _LOGGED_DISABLED = True
-            logger.info(
-                "CQ EP P2P disabled by default (set VLLM_ILU_DSV41_EP_P2P=1 to enable); "
-                "using collective AllGather/ReduceScatter dispatch and combine"
-            )
-        return None
-    return ep_comm
+def load_ep_p2p_ops(world_size=None, vllm_config=None):
+    enabled = settings.VLLM_ILU_DSV41_EP_P2P
+    if enabled is None:
+        if world_size != 8:
+            return None
+        if vllm_config is None:
+            from vllm.config import get_current_vllm_config
+
+            try:
+                vllm_config = get_current_vllm_config()
+            except AssertionError:
+                return None
+        enabled = cq_ep8_p2p_auto_eligible(vllm_config)
+    return ep_comm if enabled else None
+
+
+def _load_ops(world_size, vllm_config=None):
+    if vllm_config is None:
+        return load_ep_p2p_ops(world_size)
+    return load_ep_p2p_ops(world_size, vllm_config)
+
+
+def _relay_profile(world_size):
+    if world_size != 8:
+        return ""
+    profile = settings.VLLM_ILU_DSV41_EP8_RELAY_PROFILE
+    return "" if profile == "off" else profile
+
+
+def _ep8_path(top_k, rows, profile):
+    """Select the wire protocol from the captured shape on every rank."""
+    if top_k == 3:
+        if rows <= 20:
+            return "direct"
+        if profile and rows <= 192:
+            return "relay"
+        return ""
+    if top_k != 6:
+        return ""
+    if rows <= 24:
+        return "direct"
+    if profile and rows <= 192:
+        return "relay"
+    return ""
 
 
 class _PeerInitializationError(RuntimeError):
@@ -47,14 +81,23 @@ class _PeerInitializationError(RuntimeError):
 
 class EpP2PContext:
     @classmethod
-    def try_create(cls, group, local_experts: int, top_k: int) -> EpP2PContext | None:
+    def try_create(
+        cls,
+        group,
+        local_experts: int,
+        top_k: int,
+        *,
+        vllm_config=None,
+    ) -> EpP2PContext | None:
         pg = getattr(group, "cpu_group", group)
         world_size = (
             group.world_size
             if hasattr(group, "world_size")
             else dist.get_world_size(pg)
         )
-        if not 2 <= world_size <= 16 or load_ep_p2p_ops() is None:
+        if not 2 <= world_size <= 16 or _load_ops(world_size, vllm_config) is None:
+            return None
+        if world_size == 8 and (local_experts, top_k) not in ((48, 6), (16, 3)):
             return None
         try:
             from vllm.distributed.parallel_state import in_the_same_node_as
@@ -64,17 +107,74 @@ class EpP2PContext:
         except ImportError:
             pass
 
+        shared_slabs = None
+        if top_k == 6:
+            profile = _relay_profile(world_size)
+            if profile == "auto":
+                from .ep8_topology import detect_relay
+
+                profile = detect_relay(pg)
+                if not profile:
+                    logger.info(
+                        "No supported EP8 relay topology, using collectives for large batches"
+                    )
+        elif world_size == 8 and (local_experts, top_k) == (16, 3):
+            target_ctx = cached_context(group, 48, 6)
+            if (
+                target_ctx is not None
+                and target_ctx.relay_profile
+                and getattr(target_ctx, "slab_bases", None)
+                and getattr(target_ctx, "slab_bytes", 0)
+            ):
+                profile = target_ctx.relay_profile
+                shared_slabs = (target_ctx.slab_bases, target_ctx.slab_bytes)
+            else:
+                profile = ""
+        else:
+            profile = ""
         try:
-            return cls(group, local_experts, top_k)
+            ctx = cls(
+                group,
+                local_experts,
+                top_k,
+                relay_profile=profile,
+                shared_slabs=shared_slabs,
+                vllm_config=vllm_config,
+            )
+            if profile:
+                # Direct and relay use incompatible slab layouts and sequence counters.
+                try:
+                    ctx.direct = cls(
+                        group, local_experts, top_k, vllm_config=vllm_config
+                    )
+                except _PeerInitializationError as exc:
+                    logger.warning("Small EP8 batches will use collectives: %s", exc)
+            return ctx
         except _PeerInitializationError as exc:
+            if profile:
+                role = "Draft" if shared_slabs is not None else "Target"
+                logger.info(
+                    "EP8 %s relay unavailable, falling back to direct P2P: %s",
+                    role,
+                    exc,
+                )
+                try:
+                    return cls(group, local_experts, top_k, vllm_config=vllm_config)
+                except _PeerInitializationError as direct_exc:
+                    exc = direct_exc
             logger.info("CQ EP P2P unavailable, using collective dispatch: %s", exc)
             return None
 
-    def __init__(self, group, local_experts: int, top_k: int):
-        ops = load_ep_p2p_ops()
-        if ops is None:
-            raise RuntimeError("dsv41_kernels.ivcore30.ep_comm is not loaded")
-        self.ops = ops
+    def __init__(
+        self,
+        group,
+        local_experts: int,
+        top_k: int,
+        *,
+        relay_profile="",
+        shared_slabs=None,
+        vllm_config=None,
+    ):
         self.pg = getattr(group, "cpu_group", group)
         self.my_rank = int(
             group.rank_in_group
@@ -88,20 +188,38 @@ class EpP2PContext:
         )
         if not 2 <= self.world_size <= 16:
             raise ValueError(f"Invalid EP P2P world_size: {self.world_size}")
+        self.ops = _load_ops(self.world_size, vllm_config)
+        if self.ops is None:
+            raise RuntimeError("CQ EP P2P is disabled")
         self.local_experts = int(local_experts)
         self.top_k = int(top_k)
         self.dev_idx = torch.cuda.current_device()
         self.device = torch.device(f"cuda:{self.dev_idx}")
+        self.relay_profile = relay_profile
+        self.direct = None
+        self._owns_slabs = shared_slabs is None
         self._closed = False
         self._alloc_records: list[tuple[int, int, int, int]] = []
+        self.slab_bytes = 0
+        self.bank_counter = 0
+        self.ag_bank_counter = 0
 
         try:
-            meta = self._run_init_stage("allocating local slab", self._alloc_local)
-            self._run_init_stage(
-                "importing peers and initializing the table",
-                self._import_and_init_table,
-                meta,
-            )
+            if shared_slabs is not None:
+                slab_bases, slab_bytes = shared_slabs
+                self._run_init_stage(
+                    "initializing shared relay table",
+                    self._init_table_from_bases,
+                    list(slab_bases),
+                    int(slab_bytes),
+                )
+            else:
+                meta = self._run_init_stage("allocating local slab", self._alloc_local)
+                self._run_init_stage(
+                    "importing peers and initializing the table",
+                    self._import_and_init_table,
+                    meta,
+                )
         except BaseException:
             self.close()
             raise
@@ -124,22 +242,29 @@ class EpP2PContext:
         # early return would strand peers in the slab-handle exchange.
         if settings.DSV41_FORCE_COLLECTIVE_EP:
             raise _PeerInitializationError("DSV41_FORCE_COLLECTIVE_EP requested")
+        kwargs = {"relay": True} if self.relay_profile else {}
         dptr, fd, size, handle = self.ops.alloc_cumem_slab(
-            self.world_size, self.dev_idx
+            self.world_size, self.dev_idx, **kwargs
         )
         self._alloc_records.append((dptr, size, handle, fd))
-        return os.getpid(), fd, size
+        return os.getpid(), fd, size, self.relay_profile
 
     def _import_and_init_table(self, meta):
         slab_bases = []
-        for rank, (pid, fd, size) in enumerate(meta):
+        if any(profile != self.relay_profile for _, _, _, profile in meta):
+            raise ValueError("EP8 relay profile differs across ranks")
+        for rank, (pid, fd, size, _) in enumerate(meta):
             if rank == self.my_rank:
                 dptr = self._alloc_records[0][0]
             else:
                 dptr, handle = self.ops.import_cumem_slab(pid, fd, size, self.dev_idx)
                 self._alloc_records.append((dptr, size, handle, -1))
             slab_bases.append(dptr)
+        self._init_table_from_bases(slab_bases, min(m[2] for m in meta))
+
+    def _init_table_from_bases(self, slab_bases: list[int], slab_bytes: int):
         self.slab_bases = slab_bases
+        self.slab_bytes = int(slab_bytes)
         max_glob = self.world_size * _MAX_LOCAL_TOKENS
         table_bytes = int(self.ops.peer_table_bytes())
         self.hit_masks = [
@@ -174,8 +299,10 @@ class EpP2PContext:
             self.id_eplb_meta: torch.Tensor | None = id_meta
         else:
             self.id_eplb_meta = None
-        self.ops.init_peer_table_from_slabs(
-            self.table_buf,
+        kwargs = {}
+        if self.relay_profile:
+            kwargs = dict(relay_profile=self.relay_profile, slab_bytes=self.slab_bytes)
+        args = (
             slab_bases,
             [int(t.data_ptr()) for t in self.hit_masks],
             [int(t.data_ptr()) for t in self.scratch_bits],
@@ -183,11 +310,21 @@ class EpP2PContext:
             [int(t.data_ptr()) for t in self.num_arrived],
             self.my_rank,
             self.world_size,
-            self.local_experts,
-            self.top_k,
+        )
+        self.ops.init_peer_table_from_slabs(
+            self.table_buf, *args, self.local_experts, self.top_k, **kwargs
         )
         torch.cuda.synchronize(self.device)
+        if self.relay_profile and self.my_rank == 0:
+            if self._owns_slabs:
+                logger.info("EP8 Target relay %s initialized", self.relay_profile)
+            else:
+                logger.info(
+                    "EP8 Draft relay %s initialized (shared 0-byte slab)",
+                    self.relay_profile,
+                )
         self.bank_counter = 0
+        self.ag_bank_counter = 0
         atexit.register(self.close)
 
     def close(self) -> None:
@@ -198,6 +335,17 @@ class EpP2PContext:
         if _STATES.get(key) is self:
             del _STATES[key]
         atexit.unregister(self.close)
+        if getattr(self, "_owns_slabs", True) and getattr(self, "slab_bases", None):
+            for other in list(_STATES.values()):
+                if (
+                    other is not self
+                    and not getattr(other, "_owns_slabs", True)
+                    and getattr(other, "slab_bases", None) == self.slab_bases
+                ):
+                    other.close()
+        if getattr(self, "direct", None) is not None:
+            self.direct.close()
+            self.direct = None
         if self._alloc_records:
             with torch.cuda.device(self.device):
                 with contextlib.suppress(Exception):
@@ -213,6 +361,7 @@ class EpP2PContext:
             "active_toks",
             "num_arrived",
             "id_eplb_meta",
+            "slab_bases",
         ):
             self.__dict__.pop(attr, None)
 
@@ -220,6 +369,14 @@ class EpP2PContext:
         b = self.bank_counter & (_NUM_BANKS - 1)
         self.bank_counter += 1
         return b
+
+    def next_ag_bank(self) -> int:
+        b = self.ag_bank_counter & (_NUM_BANKS - 1)
+        self.ag_bank_counter += 1
+        return b
+
+    def relay_allgather(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        self.ops.relay_allgather(src, dst, self.table_buf, self.next_ag_bank())
 
     def dispatch_expand(self, local_packet: torch.Tensor, bank: int):
         return self.ops.dispatch_expand(
@@ -318,6 +475,52 @@ class EpP2PContext:
         )
 
 
+_RELAY_AG_MAX_BYTES = 409600
+
+
+def relay_allgather_context(
+    group,
+    nbytes: int,
+    max_bytes: int = _RELAY_AG_MAX_BYTES,
+) -> EpP2PContext | None:
+    if (
+        not _STATES
+        or getattr(group, "world_size", 0) != 8
+        or nbytes <= 0
+        or nbytes > max_bytes
+        or (nbytes & 3) != 0
+    ):
+        return None
+    ctx = cached_context(group, 48, 6)
+    if ctx is None or not ctx.relay_profile or not hasattr(ctx.ops, "relay_allgather"):
+        return None
+    return ctx
+
+
+def try_relay_allgather(
+    group,
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    max_bytes: int = _RELAY_AG_MAX_BYTES,
+) -> bool:
+    nbytes = int(src.nbytes)
+    ctx = relay_allgather_context(group, nbytes, max_bytes=max_bytes)
+    if (
+        ctx is None
+        or not src.is_cuda
+        or not dst.is_cuda
+        or src.device != dst.device
+        or not src.is_contiguous()
+        or not dst.is_contiguous()
+        or int(dst.nbytes) != nbytes * 8
+        or (src.data_ptr() & 3) != 0
+        or (dst.data_ptr() & 3) != 0
+    ):
+        return False
+    ctx.relay_allgather(src, dst)
+    return True
+
+
 def cached_context(group, local_experts: int, top_k: int):
     pg = getattr(group, "cpu_group", group)
     return _STATES.get((pg, torch.cuda.current_device(), local_experts, top_k))
@@ -325,15 +528,36 @@ def cached_context(group, local_experts: int, top_k: int):
 
 def close_group_contexts(group, device_index: int) -> None:
     pg = getattr(group, "cpu_group", group)
-    for (owner, device, _, _), context in list(_STATES.items()):
-        if owner is pg and device == device_index:
-            context.close()
+    matches = [
+        context
+        for (owner, device, _, _), context in list(_STATES.items())
+        if owner is pg and device == device_index
+    ]
+    # Close contexts that borrow another context's slabs before releasing the slabs.
+    matches.sort(key=lambda ctx: getattr(ctx, "_owns_slabs", True))
+    for context in matches:
+        context.close()
 
 
-def get_ep_p2p_context(group, local_experts: int, top_k: int) -> EpP2PContext | None:
+def get_ep_p2p_context(
+    group,
+    local_experts: int,
+    top_k: int,
+    *,
+    vllm_config=None,
+) -> EpP2PContext | None:
     ctx = cached_context(group, local_experts, top_k)
-    if ctx is None and load_ep_p2p_ops() is not None:
-        ctx = EpP2PContext.try_create(group, local_experts, top_k)
+    if (
+        ctx is None
+        and _load_ops(getattr(group, "world_size", None), vllm_config) is not None
+    ):
+        ctx = (
+            EpP2PContext.try_create(group, local_experts, top_k)
+            if vllm_config is None
+            else EpP2PContext.try_create(
+                group, local_experts, top_k, vllm_config=vllm_config
+            )
+        )
         if ctx is not None:
             _STATES[(ctx.pg, ctx.dev_idx, local_experts, top_k)] = ctx
     return ctx
@@ -358,7 +582,15 @@ def try_run_ep_p2p_moe(
         return None
     rows = int(prebuilt_packet.size(0))
     top_k = int(runner.router.top_k)
-    if top_k == 6:
+    relay = False
+    if len(sizes) == 8:
+        path = _ep8_path(top_k, rows, _relay_profile(8))
+        if not path:
+            return None
+        relay = path == "relay"
+        disp_max_tok = owner_max_tok = max_handled_tok = 192 if relay else 24
+        expected_global_exp = 384 if top_k == 6 else 128
+    elif top_k == 6:
         disp_max_tok = 16 if len(sizes) >= 16 else 32
         owner_max_tok = 48
         max_handled_tok = max(disp_max_tok, owner_max_tok)
@@ -396,7 +628,9 @@ def try_run_ep_p2p_moe(
 
     dp_group = get_dp_group()
     ctx = cached_context(dp_group, int(layer.local_num_experts), top_k)
-    if ctx is None:
+    if ctx is not None and ctx.relay_profile and not relay:
+        ctx = ctx.direct
+    if ctx is None or bool(ctx.relay_profile) != relay:
         return None
 
     from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
@@ -427,6 +661,8 @@ def try_run_ep_p2p_moe(
             ):
                 return None
 
+        if relay and (not use_panels or n_local != 16):
+            return None
         use_owner_draft = use_panels and rows <= owner_max_tok
         bank = ctx.next_bank()
         dev = prebuilt_packet.device
@@ -467,8 +703,9 @@ def try_run_ep_p2p_moe(
         w13_out = torch.empty((cap_rows, 4608), dtype=torch.bfloat16, device=dev)
         inter_q = torch.empty((cap_rows, 2304), dtype=torch.int8, device=dev)
         inter_s = torch.empty((cap_rows,), dtype=torch.float32, device=dev)
-        global_exp = int(getattr(layer, "global_num_experts", 384))
-        routed_expert.draft_grouped_w13_16(
+        global_exp = int(getattr(layer, "global_num_experts", 128))
+        _call_grouped_16(
+            routed_expert.draft_grouped_w13_16,
             act,
             a_scale,
             w13,
@@ -478,12 +715,16 @@ def try_run_ep_p2p_moe(
             cap_rows,
             use_panels,
             -1,
-            global_exp,
+            global_experts=global_exp,
         )
         routed_expert.draft_routed_swiglu_2304(
             w13_out, valid_rows, inter_q, inter_s, cap_rows, -1
         )
         if use_owner_draft:
+            fused_sh = None
+            if schedule_shared:
+                fused_sh = runner._shared_experts.end_dispatch(sh_stream)
+                schedule_shared = False
             routed_out = ctx.owner_w2_and_finish(
                 inter_q,
                 inter_s,
@@ -496,11 +737,12 @@ def try_run_ep_p2p_moe(
                 bank,
                 rows,
                 _get_ilu_output_scale(layer),
-                None,
+                fused_sh,
             )
         else:
             w2_out = torch.empty((cap_rows, 5120), dtype=torch.bfloat16, device=dev)
-            routed_expert.draft_grouped_w2_16(
+            _call_grouped_16(
+                routed_expert.draft_grouped_w2_16,
                 inter_q,
                 inter_s,
                 w2,
@@ -510,7 +752,7 @@ def try_run_ep_p2p_moe(
                 cap_rows,
                 use_panels,
                 -1,
-                global_exp,
+                global_experts=global_exp,
             )
             routed_out = ctx.combine(
                 w2_out,
@@ -536,6 +778,12 @@ def try_run_ep_p2p_moe(
         2304,
         256,
     )
+    if relay and (
+        not has_panel_w2
+        or n_local != 48
+        or getattr(layer, "_eplb_meta", None) is not None
+    ):
+        return None
     use_owner_w2 = has_panel_w2 and rows <= owner_max_tok
     if rows > disp_max_tok:
         if not use_owner_w2 or prebuilt_packet.data_ptr() % 64 != 0:
@@ -621,6 +869,9 @@ def try_run_ep_p2p_moe(
         for t in (act, a_scale, group_layout, owner_rows, row_weights, valid_rows):
             t.record_stream(main)
 
+    swap = getattr(dp_group, "_cq_swap", None)
+    if swap is not None and torch.cuda.is_current_stream_capturing():
+        swap.capture(rows, runner, group_layout)
     cap_rows = int(act.size(0))
     if w13_w.ndim == 4:
         w13_out = routed_expert.moe_grouped_w13(

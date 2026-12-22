@@ -562,3 +562,206 @@ def test_dense_target_buffer_reserved_once_and_scoped():
     assert not first._dense_bufs
     assert device.index in second._dense_bufs
     second.close()
+
+
+@pytest.mark.parametrize(
+    ("perf_enabled", "dp_size", "sub_switches", "expect_relay"),
+    [
+        (False, 8, False, False),
+        (False, 8, True, False),
+        (True, 16, True, False),
+        (True, 8, False, True),
+    ],
+)
+def test_target_vocab_relay_scoping_and_active_idle_gathers(
+    monkeypatch,
+    default_vllm_config,
+    perf_enabled,
+    dp_size,
+    sub_switches,
+    expect_relay,
+):
+    import sys
+
+    from vllm import envs
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_iluvatar.models.deepseek_v41 import target_vocab
+    from vllm_iluvatar.v1.worker.idle_dummy_state import idle_dummy_batch_scope
+
+    # Base TargetVocab must not import or own CQ ep_p2p relay wiring.
+    assert not hasattr(target_vocab, "ep_p2p")
+
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", perf_enabled)
+    if sub_switches:
+        monkeypatch.setenv("VLLM_ILU_DSV41_EP_P2P", "1")
+        monkeypatch.setenv("VLLM_ILU_DSV41_EP8_RELAY_PROFILE", "vote6")
+    else:
+        monkeypatch.delenv("VLLM_ILU_DSV41_EP_P2P", raising=False)
+        monkeypatch.delenv("VLLM_ILU_DSV41_EP8_RELAY_PROFILE", raising=False)
+
+    comm_calls = []
+
+    def fallback_gather(dst, src):
+        comm_calls.append((tuple(dst.shape), tuple(src.shape), dst.dtype))
+        dst.zero_()
+
+    group = SimpleNamespace(
+        world_size=dp_size,
+        rank_in_group=0,
+        cpu_group=None,
+        device_communicator=SimpleNamespace(all_gather_into_tensor=fallback_gather),
+    )
+    monkeypatch.setattr(target_vocab, "get_dp_group", lambda: group)
+
+    ep_p2p_mod_name = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.ep_p2p"
+    dspark_mod_name = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark"
+    layer_mod_name = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.layer"
+    target_greedy_mod_name = (
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.target_greedy"
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf import ivcore30 as perf_pkg
+
+    # Isolate optional dsv41_kernels-dependent modules so this CPU test works without the package.
+    class _DummyDraft:
+        pass
+
+    class _DummyTargetGreedyState:
+        def reserve_dense(self, *args, **kwargs):
+            return 0
+
+    fake_dspark = SimpleNamespace(
+        CQDraftModel=_DummyDraft,
+        install_draft_sampling=Mock(),
+    )
+    fake_layer = SimpleNamespace(prepare_cq_layer_weights=Mock())
+    fake_target_greedy = SimpleNamespace(
+        _FUSED_MAX_TOKENS=0,
+        _TargetGreedyState=_DummyTargetGreedyState,
+        try_sample_target_greedy=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setitem(sys.modules, dspark_mod_name, fake_dspark)
+    monkeypatch.setitem(sys.modules, layer_mod_name, fake_layer)
+    monkeypatch.setitem(sys.modules, target_greedy_mod_name, fake_target_greedy)
+    monkeypatch.setattr(perf_pkg, "dspark", fake_dspark, raising=False)
+    monkeypatch.setattr(perf_pkg, "layer", fake_layer, raising=False)
+    monkeypatch.setattr(perf_pkg, "target_greedy", fake_target_greedy, raising=False)
+
+    relay_calls = []
+    relay_accept = [True]
+
+    if expect_relay:
+        fake_ep_p2p = SimpleNamespace(
+            load_ep_p2p_ops=lambda ws, cfg=None: object(),
+            _relay_profile=lambda ws: "vote6",
+            try_relay_allgather=lambda g, src, dst: (
+                relay_calls.append((tuple(dst.shape), tuple(src.shape), dst.dtype))
+                or (dst.zero_() is not None and relay_accept[0])
+            ),
+        )
+        monkeypatch.setitem(sys.modules, ep_p2p_mod_name, fake_ep_p2p)
+        monkeypatch.setattr(perf_pkg, "ep_p2p", fake_ep_p2p, raising=False)
+    else:
+        # Must not even touch ep_p2p when PERF is off or DP != 8.
+        poison = SimpleNamespace(
+            load_ep_p2p_ops=Mock(
+                side_effect=AssertionError("ep_p2p must not be called")
+            ),
+            _relay_profile=Mock(
+                side_effect=AssertionError("ep_p2p must not be called")
+            ),
+            try_relay_allgather=Mock(
+                side_effect=AssertionError("ep_p2p must not be called")
+            ),
+        )
+        monkeypatch.setitem(sys.modules, ep_p2p_mod_name, poison)
+        monkeypatch.setattr(perf_pkg, "ep_p2p", poison, raising=False)
+
+    runner = make_runner()
+    runner.vllm_config = default_vllm_config
+    runner.vllm_config.parallel_config.data_parallel_size = dp_size
+    runner.vllm_config.scheduler_config.max_num_seqs = 4
+    runner.speculator = None
+    runner.rejection_sampler.num_speculative_steps = 3
+    runner.gather_batch_req_state = Mock()
+    captured = []
+
+    def fake_execute():
+        st = target_vocab.active_step.get()
+        captured.append(st)
+        return "executed"
+
+    runner.execute_model = fake_execute
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    head.weight = torch.zeros((16 * dp_size, 8), dtype=torch.bfloat16)
+    runner.model.lm_head = head
+    runner.model.logits_processor = LogitsProcessor(16 * dp_size)
+
+    CQModelState.__new__(CQModelState).configure_prefix_reuse(runner)
+    runner.execute_model()
+    state = captured[-1]
+    assert state is not None
+    if not expect_relay:
+        assert state._all_gather_into is None
+        return
+
+    assert state._all_gather_into is not None
+    # Stub linear + Triton kernel so CPU test exercises both hidden and key gathers cleanly.
+    monkeypatch.setattr(
+        target_vocab.ixfops,
+        "linear",
+        lambda x, w, output=None: output.zero_() if output is not None else x,
+    )
+    monkeypatch.setattr(target_vocab, "_greedy_key", {(32,): lambda *a, **kw: None})
+
+    # 1. Active rank: project(cap=4, hidden, batch) issues hidden gather + int32 key gather via relay.
+    batch = SimpleNamespace(logits_indices=torch.arange(4, dtype=torch.int64))
+    hidden = torch.zeros((4, 8), dtype=torch.bfloat16)
+    state.project(4, hidden, batch, use_dspark=False)
+    assert len(relay_calls) == 2 and not comm_calls
+    assert relay_calls[0] == ((32, 8), (4, 8), torch.bfloat16)
+    assert relay_calls[1] == ((512,), (64,), torch.int32)
+
+    # 2. Idle rank via execute_model + idle_dummy_batch_scope: issues both gathers via relay too.
+    relay_calls.clear()
+
+    def idle_execute():
+        st = target_vocab.active_step.get()
+        st.capacity_now = 4
+        return "idle"
+
+    orig_wrapped_exec = runner.execute_model
+    # Re-install with idle_execute underneath so execute_step drives the idle branch.
+    runner2 = make_runner()
+    runner2.vllm_config = default_vllm_config
+    runner2.vllm_config.parallel_config.data_parallel_size = 8
+    runner2.vllm_config.scheduler_config.max_num_seqs = 4
+    runner2.speculator = None
+    runner2.rejection_sampler.num_speculative_steps = 3
+    runner2.gather_batch_req_state = Mock()
+    runner2.execute_model = idle_execute
+    runner2.model.lm_head = head
+    runner2.model.logits_processor = LogitsProcessor(16 * 8)
+    CQModelState.__new__(CQModelState).configure_prefix_reuse(runner2)
+    with idle_dummy_batch_scope():
+        assert runner2.execute_model() == "idle"
+    assert len(relay_calls) == 2 and not comm_calls
+    assert relay_calls[0] == ((32, 8), (4, 8), torch.bfloat16)
+    assert relay_calls[1] == ((512,), (64,), torch.int32)
+
+    # 3. When try_relay_allgather returns False, cleanly falls back to comm.all_gather_into_tensor.
+    relay_calls.clear()
+    relay_accept[0] = False
+    state.project(4, hidden, batch, use_dspark=False)
+    assert len(relay_calls) == 2 and len(comm_calls) == 2
+    assert comm_calls[0] == ((32, 8), (4, 8), torch.bfloat16)
+    assert comm_calls[1] == ((512,), (64,), torch.int32)
+    del orig_wrapped_exec

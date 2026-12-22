@@ -125,6 +125,32 @@ class CQModelState(IluDeepseekV41ModelState):
             )
         return groups.run(build, frame)
 
+    def _target_vocab_all_gather(self, runner, group):
+        from vllm import envs
+
+        if (
+            not getattr(envs, "VLLM_ILU_DSV41_PERF", False)
+            or getattr(group, "world_size", 0) != 8
+        ):
+            return None
+        from . import ep_p2p
+
+        vllm_config = getattr(runner, "vllm_config", None)
+        ops = (
+            ep_p2p.load_ep_p2p_ops(8, vllm_config)
+            if vllm_config is not None
+            else ep_p2p.load_ep_p2p_ops(8)
+        )
+        if ops is None or not ep_p2p._relay_profile(8):
+            return None
+        fallback = group.device_communicator.all_gather_into_tensor
+
+        def all_gather_into(dst: torch.Tensor, src: torch.Tensor) -> None:
+            if not ep_p2p.try_relay_allgather(group, src, dst):
+                fallback(dst, src)
+
+        return all_gather_into
+
     def configure_prefix_reuse(self, runner):
         from vllm import envs
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused physical-page FP8 decode and grouped INT8 WO-A input for CQ."""
 
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import torch
 from dsv41_kernels.ivcore30 import attention_reader, attention_writer, shared_expert
@@ -10,6 +10,7 @@ from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized
     GroupedInt8AttentionOutput,
 )
 from vllm import _custom_ops as vllm_ops
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.attention.backend import AttentionBackend
 
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_w8a8 import (
@@ -20,6 +21,13 @@ from .attention_forward import CQAttentionForward, _quantized_fp8_query
 from .decode_meta import CQFlashMLABackend, bind_cq_indexer_backend
 from .query_insert import is_deferred_query, project_and_insert
 from .shared_expert import _nn_params, has_n32_weights, prepare_n32_weights
+
+
+class _DsaWorkspace(NamedTuple):
+    key: tuple
+    layer_id: int
+    kv: torch.Tensor
+    lengths: torch.Tensor
 
 
 def _index_rows(indices, rows, device, *, local_width=None):
@@ -478,6 +486,58 @@ class CQAttention(CQAttentionForward):
             quantize_output,
         )
 
+    def _dsa_workspace(
+        self, extra, local, req, table, valid, lengths, positions, page, swa_width
+    ):
+        # The causal 128-row decode uses the same token order, validity and
+        # window lengths across layers, even with layer-local metadata buffers.
+        # Only the selected compressed KV is reusable. SWA stays layer-local.
+        ctx = get_forward_context()
+        rows = local.size(0)
+        key = (
+            rows,
+            swa_width,
+            self.kv_source_layer_id,
+            self.index_source_layer_id,
+            self.compress_ratio,
+            extra.data_ptr(),
+            local.data_ptr(),
+            local.stride(0),
+            table.data_ptr(),
+            table.shape,
+            positions.data_ptr(),
+        )
+        prev = getattr(ctx, "_cq_dsa_workspace", None)
+        if prev is None or prev.kv.size(0) != rows or prev.kv.device != extra.device:
+            prev = None
+            kv = extra.new_empty((rows, 512, 512))
+            kv_lens = lengths.new_empty((rows,))
+        else:
+            kv, kv_lens = prev.kv, prev.lengths
+        if (
+            prev is None
+            or prev.key != key
+            or self.layer_id != prev.layer_id + 1
+            or self.is_index_source
+            or self.is_kv_source
+        ):
+            attention_reader.gather_dsa_topk_workspace_out(
+                lengths,
+                extra,
+                local,
+                req,
+                table,
+                valid,
+                page,
+                self.compress_ratio,
+                positions,
+                kv,
+                kv_lens,
+            )
+        ws = _DsaWorkspace(key, self.layer_id, kv, kv_lens)
+        ctx._cq_dsa_workspace = ws
+        return ws
+
     def _local_topk_decode(self, q, extra, positions, swa, main):
         rows, device = q.shape[0], q.device
         if (main.block_size, self.compress_ratio) not in ((128, 2), (128, 1)):
@@ -516,29 +576,63 @@ class CQAttention(CQAttentionForward):
 
         values = torch.empty((8, rows, 4096), device=device, dtype=torch.int8)
         scales = torch.empty((8, rows), device=device, dtype=torch.float32)
-        args = (
-            self.swa_cache_layer.kv_cache,
-            idx,
-            swa.decode_swa_lens,
-            extra,
-            local,
-            req,
-            table,
-            valid,
-            main.block_size // self.compress_ratio,
-            self.compress_ratio,
-            self.attn_sink,
-            self._fmha_kv_scale,
-            positions,
-            self.cos_sin,
-            values,
-            scales,
-        )
-        if is_deferred_query(self, q):
-            attention_reader.h64_from_bf16_out(q, *args)
+        cache = self.swa_cache_layer.kv_cache
+        lengths = swa.decode_swa_lens
+        page = main.block_size // self.compress_ratio
+        deferred = is_deferred_query(self, q)
+        if deferred:
+            query, query_scale = q, None
         else:
             query, query_scale = _quantized_fp8_query(self, q)
-            attention_reader.h64_local_topk_int8_out(query, query_scale, *args)
+
+        if (
+            hasattr(attention_reader, "h64_smex_paged_int8_out")
+            and cache.shape[1] == 128
+            and cache.data_ptr() % 64 == query.data_ptr() % 64 == 0
+            and (not deferred or rows <= 32)
+            and is_forward_context_available()
+        ):
+            ws = self._dsa_workspace(
+                extra, local, req, table, valid, lengths, positions, page, idx.shape[1]
+            )
+            attention_reader.h64_smex_paged_int8_out(
+                query,
+                query_scale,
+                cache,
+                idx,
+                lengths,
+                ws.kv,
+                ws.lengths,
+                self.attn_sink,
+                self._fmha_kv_scale,
+                positions,
+                self.cos_sin,
+                values,
+                scales,
+            )
+        else:
+            args = (
+                cache,
+                idx,
+                lengths,
+                extra,
+                local,
+                req,
+                table,
+                valid,
+                page,
+                self.compress_ratio,
+                self.attn_sink,
+                self._fmha_kv_scale,
+                positions,
+                self.cos_sin,
+                values,
+                scales,
+            )
+            if deferred:
+                attention_reader.h64_from_bf16_out(q, *args)
+            else:
+                attention_reader.h64_local_topk_int8_out(query, query_scale, *args)
         return GroupedInt8AttentionOutput(values, scales, True)
 
     def _grouped_fp8_decode(

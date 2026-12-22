@@ -39,8 +39,8 @@
 | `VLLM_ILU_V41_PREFILL_FP8_O_PROJ` | `0` | 在 Push-PD 的 P 端与 `VLLM_ILU_PREFILL_MHC_FUSE_300=1` 配合使用。纯 Prefill 超过 128 个 token、8 组且 WO-B 为逐通道 FP8 时可用 Tensor 接口。混合批次、需跨卡归约或缺少接口时保留原投影。 |
 | `VLLM_ILU_W4A8_PREFILL_W2_V2` | `0` | 仅 P 端 IxMM W4A8 的 NN 布局，W2 展开后至少 4096 行、输入 INT8 且输出 BF16。在线量化使用 NN 方法分配输出，计算后端复用已有输出缓冲区。旧版 IxMM 缺少 V2 符号时使用原 GEMM。 |
 | `DSV41_SERIAL_ENGRAM` | `0` | 启用 DP 共享内存且所有 rank 都同意时，按 rank 串行加载 Engram 的权重和缩放表。需串行注册的部署请显式设为 `1`。任一 rank 加载失败时整组终止。 |
-| `DSV41_FORCE_COLLECTIVE_EP` | `0` | EP P2P 默认关闭。各 rank 一致设置 `VLLM_ILU_DSV41_EP_P2P=1` 后，任一 rank 将 `DSV41_FORCE_COLLECTIVE_EP` 设为 `1` 时整组回退到集合通信。 |
-| `VLLM_ILU_DSV41_ONLINE_EPLB` | `0` | EP8 和 EP16 均需所有 rank 显式设为 `1`。任一 rank 关闭则全组保留静态放置。在线负载均衡激活后不支持原地更新权重，需要热更新时设为 `0`。 |
+| `DSV41_FORCE_COLLECTIVE_EP` | `0` | 单机 EP8 五步 DSpark 满图默认按行数自动启用 P2P，其他配置需各 rank 显式设置 `VLLM_ILU_DSV41_EP_P2P=1`。任一 rank 将 `DSV41_FORCE_COLLECTIVE_EP` 设为 `1` 时整组回退到集合通信。 |
+| `VLLM_ILU_DSV41_ONLINE_EPLB` | `0` | EP8 和 EP16 均需所有 rank 显式设为 `1`。任一 rank 关闭则全组保留静态放置（五步 EP8 满图 `max_num_seqs >= 16` 时默认自动启用主槽交换；需保留静态放置或原地更新权重时，须同时设置 `VLLM_ILU_DSV41_EP_SWAP=0` 与 `VLLM_ILU_DSV41_ONLINE_EPLB=0`）。未显式设置 `VLLM_ILU_DSV41_EP_SWAP` 时，EP8 显式开启 `ONLINE_EPLB=1` 会让出自动主槽交换；显式设置 `EP_SWAP=1` 时 Target 走主槽交换、Draft 仍独立选择在线 EPLB。 |
 | `VLLM_ILU_DSV41_EPLB_EXTRA_SLOTS` | EP8 为 4，EP16 为 8 | 每卡每层的额外副本槽数。EP8 限定为 1–15，EP16 限定为 1–39。实际槽数不一致或显存不足时保留静态放置。 |
 | `VLLM_ILU_DSV41_SWA_REUSE` | `1` | 纯 Decode 图回放复用 SWA 元数据。设为 `0` 时使用原始构建流程。 |
 | `VLLM_ILU_DSV41_EXTENDED_INDEXER` | `0` | 默认保留 64K–128K 候选路径。使用支持扩展宽度的算子库后可设为 `1`，接受 8 到 1048576 且为 8 的倍数的宽度。超过 128K 时按 Top-512 集合验证，索引顺序可能变化。 |
@@ -53,7 +53,8 @@ CQ 的 CUDA Graph 在纯 Decode 时按补齐后的请求数和 token 数复用 S
 
 EP8 在线负载均衡要求 TP1、PP1、DP8、V2、FP8 KV 和 `FULL_DECODE_ONLY`。主模型和草稿模型分别检查
 可回放的图。主模型每卡至少需要 48 行（全组 384），草稿模型至少需要 40 行（全组 320）。
-只有存在满足门槛且走集合通信的图，才为对应模型预留副本。若 EP8 草稿图全部走 P2P，则不预留草稿副本。
+只有存在满足门槛且走集合通信（单跳 P2P 上限为 Target 24 / Draft 20 行，中继 P2P 上限为 192 行）的图，
+才为对应模型预留副本。若 EP8 草稿图全部走 P2P，则不预留草稿副本。
 
 ### 复现与对照
 
@@ -72,6 +73,6 @@ done
 每次只改变一个子开关，使用独立进程和缓存目录。固定同一组 16 张卡、1017 权重、16K 输入、1K 输出、
 并发 200 和 400 个请求。每组预热 1 轮后测 3 轮，记录准确率、吞吐量、TTFT、TPOT、波动及显存峰值。
 
-单独评估 EP8 时，固定同一组 8 张卡、图尺寸、权重和请求，保持 `VLLM_ILU_DSV41_PERF=1`，
+单独评估 EP8 在线 EPLB 开关时，固定同一组 8 张卡、图尺寸、权重和请求，保持 `VLLM_ILU_DSV41_PERF=1` 且两组均固定 `VLLM_ILU_DSV41_EP_SWAP=0`，
 分别用 `VLLM_ILU_DSV41_ONLINE_EPLB=0` 和 `1` 重启全部 rank。确认实际启用的副本及重排次数，
 记录每卡显存、可用 KV 缓存显存、KV 块数、低并发 TPOT、高并发吞吐、抢占次数和同配置精度。

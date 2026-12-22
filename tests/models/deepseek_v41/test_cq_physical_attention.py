@@ -138,10 +138,7 @@ def test_local_index_matrix_allows_unaligned_strided_views():
     assert _index_rows(indices, 4, indices.device, local_width=128) is None
 
 
-@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
-@pytest.mark.parametrize(("rows", "ratio"), [(1, 1), (96, 2)])
-def test_fused_local_request_pages(rows, ratio):
-    device = torch.device("cuda", torch.cuda.current_device())
+def _make_local_request_page_fixture(device, rows, ratio):
     page = 128 // ratio
     q = torch.zeros((rows, 64, 512), device=device, dtype=torch.bfloat16)
     scale = torch.ones(rows, device=device)
@@ -184,6 +181,16 @@ def test_fused_local_request_pages(rows, ratio):
         num_decode_tokens=rows,
     )
     main = SimpleNamespace(block_size=128, block_table=table)
+    return obj, q, extra, positions, swa, main, window, local, table, req, valid, lens
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize(("rows", "ratio"), [(1, 1), (96, 2)])
+def test_fused_local_request_pages(rows, ratio):
+    device = torch.device("cuda", torch.cuda.current_device())
+    obj, q, extra, positions, swa, main, _, _, table, req, valid, _ = (
+        _make_local_request_page_fixture(device, rows, ratio)
+    )
     result = obj._forward_decode(q, extra, positions, swa, main, quantize_output=True)
     # One SWA value, a zero-valued sink, and two mapped rows when valid.
     contributions = table[req.long()].sum(-1).float()
@@ -192,6 +199,55 @@ def test_fused_local_request_pages(rows, ratio):
     torch.testing.assert_close(
         actual, expected[None, :, None].expand_as(actual), rtol=0.015, atol=1e-6
     )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize(("rows", "ratio"), [(1, 1), (96, 2)])
+def test_fused_local_request_pages_paged_dsa_reuse(monkeypatch, rows, ratio):
+    """The same compressed selection is reused while physical SWA changes."""
+    from unittest.mock import Mock
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import attention
+
+    reader = attention.attention_reader
+    if not hasattr(reader, "h64_smex_paged_int8_out"):
+        pytest.skip("requires h64_smex_paged_int8_out")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    f8 = torch.float8_e4m3fn
+    obj, q, extra, positions, swa, main, window, local, table, req, valid, lens = (
+        _make_local_request_page_fixture(device, rows, ratio)
+    )
+    ctx = SimpleNamespace()
+    monkeypatch.setattr(attention, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(attention, "is_forward_context_available", lambda: True)
+    gather = Mock(wraps=reader.gather_dsa_topk_workspace_out)
+    monkeypatch.setattr(reader, "gather_dsa_topk_workspace_out", gather)
+    obj.kv_source_layer_id = obj.index_source_layer_id = 1
+    obj.is_kv_source = False
+    if rows <= 32:
+        obj._cq_deferred_query = obj._prefill_q_source
+
+    for layer, gathers in ((1, 1), (2, 1), (3, 2), (5, 3)):
+        obj.layer_id = layer
+        obj.is_index_source = layer in (1, 3)
+        swa.decode_swa_lens = lens.clone()
+        swa.token_to_req_indices = req.clone()
+        swa.is_valid_token = valid.clone()
+        obj.swa_cache_layer.kv_cache = torch.full_like(window.float(), layer).to(f8)
+        if layer == 3:
+            local[:, 1] = -1
+        result = obj._forward_decode(
+            q, extra, positions, swa, main, quantize_output=True
+        )
+        assert gather.call_count == gathers
+        count = 2 if layer < 3 else 1
+        contributions = table[req.long(), :count].sum(-1).float()
+        expected = (layer + valid.float() * contributions) / (2 + count * valid.float())
+        actual = result.values.float() * result.scales[:, :, None]
+        torch.testing.assert_close(
+            actual, expected[None, :, None].expand_as(actual), rtol=0.015, atol=1e-6
+        )
 
 
 @pytest.mark.parametrize("fused", [False, True])

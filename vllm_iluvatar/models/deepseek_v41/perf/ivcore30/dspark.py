@@ -299,6 +299,7 @@ class CQDraftModel(IluDSparkV41DraftModel):
         set_max_num_seqs(_decode_max_tokens_per_rank_from_config(vllm_config))
         nn.Module.__init__(self)
         assert vllm_config.speculative_config is not None
+        self._vllm_config = vllm_config
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         self.quant_config = vllm_config.quant_config
@@ -329,16 +330,27 @@ class CQDraftModel(IluDSparkV41DraftModel):
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
 
     def process_weights_after_loading(self) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
         from .layer import prepare_cq_layer_weights
 
         prepare = getattr(self.model, "prepare_context_projection", None)
         if prepare is not None:
             prepare()
         prepare_cq_layer_weights(self.model.layers)
+        cfg = getattr(self, "_vllm_config", None)
+        if (
+            cfg is None
+            or cfg.parallel_config.use_ubatching
+            or cfg.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+        ):
+            return
         try:
             dp_group = get_dp_group()
             if dp_group.world_size in (8, 16):
-                ep_p2p.get_ep_p2p_context(dp_group, 128 // dp_group.world_size, 3)
+                ep_p2p.get_ep_p2p_context(
+                    dp_group, 128 // dp_group.world_size, 3, vllm_config=cfg
+                )
         except (AssertionError, RuntimeError):
             pass
 

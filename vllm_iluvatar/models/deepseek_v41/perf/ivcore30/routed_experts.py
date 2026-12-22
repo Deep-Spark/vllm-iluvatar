@@ -15,7 +15,7 @@ from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.mxfp4_to_w
     IluMxfp4ToW4A8NNMoEMethod,
 )
 
-from . import online_eplb
+from . import online_eplb, settings
 
 logger = init_logger(__name__)
 
@@ -174,6 +174,7 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
         # Preserve registered Parameter identities; keep one storage per operand.
         weight1.data = panels1
         weight2.data = panels2
+        del panels1, panels2
         layer.w13_weight_scale.data.copy_(
             routed_expert.swizzle_n32(layer.w13_weight_scale.detach())
         )
@@ -315,6 +316,15 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
         act, scale, layout, offsets, mapping, weights, valid = prepared
+        if (
+            layer.top_k == 6
+            and torch.cuda.is_current_stream_capturing()
+            and settings.VLLM_ILU_DSV41_EP_SWAP is not False
+        ):
+            from vllm.distributed import get_dp_group
+
+            if getattr(get_dp_group(), "_cq_swap", None) is not None:
+                layer._cq_swap_layout = layout
         projected = self._group_gemm(
             self.gemm1_info,
             act,

@@ -51,7 +51,12 @@ class CQDecoderLayer(CQDecoderForward):
             return
         dp_size = config.parallel_config.data_parallel_size
         if dp_size in (8, 16):
-            ep_p2p.get_ep_p2p_context(get_dp_group(), 384 // dp_size, 6)
+            group = get_dp_group()
+            ep_p2p.get_ep_p2p_context(group, 384 // dp_size, 6, vllm_config=config)
+            if dp_size == 8:
+                # Reserve the Draft slab before checkpoint loading fills the
+                # caching allocator. cuMemCreate cannot reuse cached torch blocks.
+                ep_p2p.get_ep_p2p_context(group, 16, 3, vllm_config=config)
 
     def _prepare_attention(self, x, residual, post_mix, res_mix, pre_mix, valid_prefix):
         shared, routed = x if isinstance(x, tuple) else (None, x)

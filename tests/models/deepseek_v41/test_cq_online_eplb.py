@@ -1130,14 +1130,17 @@ def test_default_keeps_worker_reload(monkeypatch, require_dsv41_kernels, world_s
 @pytest.mark.parametrize(
     "target,draft,p2p,expected",
     [
-        (None, None, False, (False, False)),
-        (40, 0, True, (False, False)),
-        (47, 39, False, (False, False)),
-        (48, 39, False, (True, False)),
-        (47, 40, False, (False, True)),
-        (48, 40, False, (True, True)),
-        (48, 40, True, (True, False)),
-        (513, 257, False, (False, False)),
+        (None, None, None, (False, False)),
+        (40, 0, "direct", (False, False)),
+        (47, 39, None, (False, False)),
+        (48, 39, None, (True, False)),
+        (47, 40, None, (False, True)),
+        (48, 40, None, (True, True)),
+        (48, 40, "direct", (True, True)),
+        (192, 192, "relay", (False, False)),
+        (193, 192, "relay", (True, False)),
+        (192, 193, "relay", (False, True)),
+        (513, 257, None, (False, False)),
     ],
 )
 def test_ep8_reserves_only_reachable_graphs(
@@ -1154,9 +1157,12 @@ def test_ep8_reserves_only_reachable_graphs(
         draft_layers=[SimpleNamespace()],
         world_size=8,
     )
-    monkeypatch.setattr(
-        ep_p2p, "cached_context", lambda *args: object() if p2p else None
+    ctx_obj = (
+        SimpleNamespace(relay_profile="vote6" if p2p == "relay" else "")
+        if p2p
+        else None
     )
+    monkeypatch.setattr(ep_p2p, "cached_context", lambda *args: ctx_obj)
     monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
     monkeypatch.setattr(
         "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage", lambda self: 0
@@ -1192,6 +1198,208 @@ def test_ep8_reserves_only_reachable_graphs(
     assert state.reserve_memory(runner, 16 << 30) == sum(expected) * (16 << 20)
     assert init_mock.call_count == int(any(expected))
     assert state.active == any(expected)
+
+
+@pytest.mark.parametrize("has_direct", [True, False])
+def test_ep8_target_eplb_tracks_relay_fallback_rows_consistently(
+    monkeypatch, require_dsv41_kernels, has_direct
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP_SWAP", "0")
+    layer = SimpleNamespace(
+        top_k=6,
+        global_num_experts=384,
+        local_num_experts=48,
+        w13_input_scale=None,
+        w2_weight=torch.empty((48, 10, 2304, 256), dtype=torch.int8, device="meta"),
+    )
+    worker, group = _mock_eplb_worker(
+        monkeypatch,
+        layers=[layer],
+        draft_layers=[],
+        world_size=8,
+    )
+    relay_ctx = SimpleNamespace(
+        relay_profile="vote6",
+        direct=SimpleNamespace(relay_profile="") if has_direct else None,
+        close=Mock(),
+    )
+    monkeypatch.setattr(ep_p2p, "cached_context", lambda *args: relay_ctx)
+    monkeypatch.setattr(ep_p2p, "_relay_profile", lambda ws: "vote6")
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    monkeypatch.setattr(
+        "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage", lambda self: 0
+    )
+
+    descs = [
+        SimpleNamespace(num_tokens=rows, uniform_token_count=rows)
+        for rows in (24, 96, 240)
+    ]
+    target_mgr = SimpleNamespace(
+        run_fullgraph=lambda desc: desc.num_tokens,
+        _capture_descs={CUDAGraphMode.FULL: descs},
+        _capture_mem_samples=None,
+        _graphs_captured=True,
+    )
+    runner = SimpleNamespace(
+        cudagraph_manager=target_mgr,
+        speculator=None,
+        initialize_kv_cache=Mock(),
+    )
+
+    state = worker._cq_worker_state
+    with state.observe_profile_graphs(runner):
+        runner.initialize_kv_cache()
+
+    def fake_init(owner):
+        assert owner is group
+        layer._eplb_meta = torch.zeros((384,), dtype=torch.int32)
+        online_eplb._INITIALIZED = True
+
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", fake_init)
+    assert state.reserve_memory(runner, 16 << 30) == (16 << 20)
+    assert state.active is True
+    assert state._target_range == ((24 if has_direct else 0), 512)
+
+    # Once _eplb_meta is installed, 96-row Target graphs are rejected from relay
+    # P2P and fall back to AGRS + prepare_moe_eplb (recording into _eplb_hist).
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group)
+    monkeypatch.setattr(ep_p2p, "_STATES", {(group.cpu_group, 0, 48, 6): relay_ctx})
+    moe_runner = SimpleNamespace(
+        router=SimpleNamespace(top_k=6, capture_fn=None),
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
+        routed_experts=layer,
+        _quant_method=None,
+    )
+    pkt_96 = torch.zeros((96, 5184), dtype=torch.int8)
+    assert (
+        ep_p2p.try_run_ep_p2p_moe(moe_runner, pkt_96, None, None, False, [96] * 8)
+        is None
+    )
+
+    # Replay hooks must account for both 96 and 240 (and 24 iff direct P2P is absent).
+    replays = []
+    monkeypatch.setattr(
+        online_eplb, "on_eplb_replay", lambda t, d: replays.append((t, d))
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert state.install_replay_hooks(runner) is state
+    for desc in (descs[1], descs[2], descs[0], descs[1], descs[2]):
+        state.clear_step()
+        target_mgr.run_fullgraph(desc)
+        state.finish_step()
+    expected_replays = (
+        [(96, 0), (240, 0), (96, 0), (240, 0)]
+        if has_direct
+        else [(96, 0), (240, 0), (24, 0), (96, 0), (240, 0)]
+    )
+    assert replays == expected_replays
+    state.close()
+
+
+@pytest.mark.parametrize("has_direct", [True, False])
+def test_ep8_draft_eplb_tracks_small_agrs_fallback_without_direct(
+    monkeypatch, require_dsv41_kernels, has_direct
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import ep_p2p, online_eplb
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_ONLINE_EPLB", "1")
+    monkeypatch.setenv("VLLM_ILU_DSV41_EP_SWAP", "0")
+    draft_layer = SimpleNamespace(
+        top_k=3,
+        global_num_experts=128,
+        local_num_experts=16,
+        swiglu_limit=10,
+        w13_input_scale=None,
+        w13_weight=torch.empty((16, 9, 5120, 256), dtype=torch.int8, device="meta"),
+        w2_weight=torch.empty((16, 10, 2304, 256), dtype=torch.int8, device="meta"),
+    )
+    worker, group = _mock_eplb_worker(
+        monkeypatch,
+        layers=[],
+        draft_layers=[draft_layer],
+        world_size=8,
+    )
+    relay_ctx = SimpleNamespace(
+        relay_profile="vote6",
+        direct=SimpleNamespace(relay_profile="") if has_direct else None,
+        close=Mock(),
+    )
+    monkeypatch.setattr(ep_p2p, "cached_context", lambda *args: relay_ctx)
+    monkeypatch.setattr(ep_p2p, "_relay_profile", lambda ws: "vote6")
+    monkeypatch.setattr(online_eplb.dist, "all_reduce", Mock())
+    monkeypatch.setattr(
+        "vllm.utils.mem_utils.DeviceMemoryProfiler.current_memory_usage", lambda self: 0
+    )
+
+    descs = [SimpleNamespace(num_tokens=rows) for rows in (20, 100, 200)]
+    draft_mgr = SimpleNamespace(
+        run_fullgraph=lambda desc: desc.num_tokens,
+        _capture_descs={CUDAGraphMode.FULL: descs},
+        _capture_mem_samples=None,
+        _graphs_captured=True,
+    )
+    runner = SimpleNamespace(
+        cudagraph_manager=None,
+        speculator=SimpleNamespace(query_cudagraph_manager=draft_mgr),
+        initialize_kv_cache=Mock(),
+    )
+
+    state = worker._cq_worker_state
+    with state.observe_profile_graphs(runner):
+        runner.initialize_kv_cache()
+
+    def fake_init(owner):
+        assert owner is group
+        draft_layer._eplb_meta = torch.zeros((384,), dtype=torch.int32)
+        online_eplb._INITIALIZED = True
+
+    monkeypatch.setattr(online_eplb, "init_eplb_buffers", fake_init)
+    assert state.reserve_memory(runner, 16 << 30) == (16 << 20)
+    assert state.active is True
+    assert state._draft_range == ((192, 256) if has_direct else ((0, 20), (192, 256)))
+
+    # Without direct context, 20-row Draft graphs fall back to AGRS (_draft_packet).
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group)
+    monkeypatch.setattr(ep_p2p, "_STATES", {(group.cpu_group, 0, 16, 3): relay_ctx})
+    moe_runner = SimpleNamespace(
+        router=SimpleNamespace(top_k=3, capture_fn=None),
+        moe_config=SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(enable_eplb=False)
+        ),
+        routed_experts=draft_layer,
+        _quant_method=None,
+    )
+    if not has_direct:
+        pkt_20 = torch.zeros((20, 5184), dtype=torch.int8)
+        assert (
+            ep_p2p.try_run_ep_p2p_moe(moe_runner, pkt_20, None, None, False, [20] * 8)
+            is None
+        )
+
+    replays = []
+    monkeypatch.setattr(
+        online_eplb, "on_eplb_replay", lambda t, d: replays.append((t, d))
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert state.install_replay_hooks(runner) is state
+    for desc in (descs[0], descs[1], descs[2], descs[0], descs[1], descs[2]):
+        state.clear_step()
+        draft_mgr.run_fullgraph(desc)
+        state.finish_step()
+    expected = (
+        [(0, 200), (0, 200)] if has_direct else [(0, 20), (0, 200), (0, 20), (0, 200)]
+    )
+    assert replays == expected
+    state.close()
 
 
 def _single_rank_veto(rank, path):

@@ -6,10 +6,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import torch
-from conftest import requires_cuda
 
-from vllm_iluvatar.models.minimax_m3.w4a8 import attention as m3_attn
-from vllm_iluvatar.models.minimax_m3.w4a8 import (
+from tests.conftest import requires_cuda
+from vllm_iluvatar.models.minimax_m3 import attention as m3_attn
+from vllm_iluvatar.models.minimax_m3 import (
     sparse_attention as m3_sparse,
 )
 
@@ -56,39 +56,6 @@ def test_trampoline_dispatches_to_attention_impl(monkeypatch):
     assert torch.all(out == 1.0)
 
 
-def test_tcu_workspace_reservation_uses_ixformer_size_query(monkeypatch):
-    real_empty = torch.empty
-    sizes: list[tuple] = []
-    queries: list[tuple[int, int, int]] = []
-
-    def _record(*args, **kwargs):
-        sizes.append((args, kwargs))
-        return real_empty(0)
-
-    def _workspace_size(total_q, num_kv_heads, topk):
-        queries.append((total_q, num_kv_heads, topk))
-        return 12345
-
-    impl = m3_sparse.IluMiniMaxM3SparseImpl.__new__(m3_sparse.IluMiniMaxM3SparseImpl)
-    impl.num_kv_heads = 2
-    impl.topk_blocks = 32
-    ref = real_empty(8, 16)
-
-    monkeypatch.setattr(m3_sparse.torch, "empty", _record)
-    monkeypatch.setattr(
-        m3_sparse.ixfops,
-        "minimax_m3_sparse_attn_tcu_workspace_size",
-        _workspace_size,
-    )
-    impl.reserve_tcu_workspace(ref)
-    monkeypatch.undo()
-
-    assert queries == [(8, 2, 32)]
-    assert len(sizes) == 1
-    assert sizes[0][0] == (12345,)
-    assert sizes[0][1]["dtype"] is torch.uint8
-
-
 def test_profile_forward_still_calls_custom_op_and_o_proj(monkeypatch):
     op_calls: list[str] = []
 
@@ -114,7 +81,7 @@ def test_profile_forward_still_calls_custom_op_and_o_proj(monkeypatch):
     monkeypatch.setattr(torch.ops.vllm, "ilu_minimax_m3_sparse_attention", _op)
 
     hidden_states = torch.randn(8, 16)
-    output = m3_attn.IluMiniMaxM3SparseAttention.forward(
+    output = m3_attn.MiniMaxM3SparseAttention.forward(
         _Layer(),
         positions=torch.arange(8),
         hidden_states=hidden_states,
@@ -128,10 +95,10 @@ def test_profile_forward_still_calls_custom_op_and_o_proj(monkeypatch):
 def test_profile_attention_impl_allocates_row_temps_and_reserves_tcu(
     monkeypatch,
 ):
-    refs: list[torch.Tensor] = []
+    refs: list[int] = []
 
     class _Impl:
-        def reserve_tcu_workspace(self, ref):
+        def reserve_prefill_workspace(self, ref):
             refs.append(ref)
 
     class _Layer:
@@ -147,14 +114,14 @@ def test_profile_attention_impl_allocates_row_temps_and_reserves_tcu(
 
     qkv = torch.randn(8, 16)
     out = torch.ones(8, 12)
-    m3_attn.IluMiniMaxM3SparseAttention.attention_impl(
+    m3_attn.MiniMaxM3SparseAttention.attention_impl(
         _Layer(),
         qkv,
         positions=torch.arange(8),
         out=out,
     )
 
-    assert refs == [qkv]
+    assert refs == [8]
     assert torch.count_nonzero(out) == 0
 
 
@@ -163,7 +130,7 @@ def test_prefill_adapters_match_causal_attention_on_device(monkeypatch):
     """Exercise the actual positional arguments with distinct Q/KV head counts."""
     from ixformer.inference.backend_registry import registry
 
-    from vllm_iluvatar.models.minimax_m3.mxfp8 import sparse_attention as mxfp8
+    from vllm_iluvatar.models.minimax_m3 import sparse_attention as mxfp8
 
     assert (
         registry.resolve("minimax_m3_sparse_attn", "ixformer_perf") == "ixformer_perf"
@@ -192,7 +159,7 @@ def test_prefill_adapters_match_causal_attention_on_device(monkeypatch):
     )
     torch.testing.assert_close(out_mx.float(), expected, atol=2e-2, rtol=1e-2)
 
-    metadata = m3_sparse.IluMiniMaxM3SparseMetadata(
+    metadata = m3_sparse.MiniMaxM3SparseMetadata(
         seq_lens=seq,
         max_seq_len=5,
         slot_mapping=torch.tensor([3, 4], device="cuda"),
@@ -201,8 +168,15 @@ def test_prefill_adapters_match_causal_attention_on_device(monkeypatch):
         num_decode_tokens=0,
         num_prefills=1,
         num_prefill_tokens=2,
-        prefill=m3_sparse.IluMiniMaxM3SparsePrefillMetadata(
-            cu, seq, prefix, table, 2, 5
+        prefill=m3_sparse.MiniMaxM3SparsePrefillMetadata(
+            cu,
+            torch.tensor([0, 5], device="cuda", dtype=torch.int32),
+            seq,
+            prefix,
+            table,
+            2,
+            5,
+            1,
         ),
     )
     monkeypatch.setattr(
@@ -210,11 +184,43 @@ def test_prefill_adapters_match_causal_attention_on_device(monkeypatch):
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata={"layer": metadata}),
     )
-    layer = SimpleNamespace(
-        layer_name="layer", indexer=SimpleNamespace(topk_indices_buffer=topk)
-    )
-    impl = object.__new__(m3_sparse.IluMiniMaxM3SparseImpl)
+    layer = SimpleNamespace(layer_name="layer", topk_indices_buffer=topk)
+    impl = object.__new__(m3_sparse.MiniMaxM3SparseIxformerImpl)
     impl.head_size, impl.num_heads, impl.num_kv_heads, impl.scale = 128, 4, 2, scale
+    monkeypatch.setattr(impl, "reserve_prefill_workspace", lambda n: None)
     out_w4 = torch.empty_like(q)
     assert impl.forward(layer, q, kv, out_w4) is out_w4
     torch.testing.assert_close(out_w4.float(), expected, atol=2e-2, rtol=1e-2)
+
+
+def test_sparse_impl_reserves_workspace_from_shared_manager(monkeypatch):
+    impl = object.__new__(m3_sparse.MiniMaxM3SparseIxformerImpl)
+    impl.num_kv_heads = 2
+    impl.topk_blocks = 16
+    seen = {}
+    expected = torch.empty(123, dtype=torch.uint8)
+
+    class FakeWorkspaceManager:
+        def get_simultaneous(self, *specs):
+            seen["specs"] = specs
+            return (expected,)
+
+    def fake_size(total_q, num_kv_heads, topk):
+        seen["size_args"] = (total_q, num_kv_heads, topk)
+        return 123
+
+    monkeypatch.setattr(
+        m3_sparse.ixf_ops,
+        "minimax_m3_sparse_attn_tcu_workspace_size",
+        fake_size,
+    )
+    monkeypatch.setattr(
+        m3_sparse,
+        "current_workspace_manager",
+        lambda: FakeWorkspaceManager(),
+    )
+
+    got = impl.reserve_prefill_workspace(32768)
+    assert got is expected
+    assert seen["size_args"] == (32768, 2, 16)
+    assert seen["specs"] == (((123,), torch.uint8),)

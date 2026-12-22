@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm_iluvatar.models.minimax_m3.w4a8 import indexer as m3_indexer
+from vllm_iluvatar.models.minimax_m3 import indexer as m3_indexer
 
 
 def _device() -> torch.device:
@@ -25,8 +25,10 @@ def _make_indexer(
     heads: int = 4,
     topk: int = 8,
     max_tokens: int = 64,
-) -> m3_indexer.IluMiniMaxM3Indexer:
-    idx = m3_indexer.IluMiniMaxM3Indexer.__new__(m3_indexer.IluMiniMaxM3Indexer)
+) -> m3_indexer.MiniMaxM3IndexerIxformerImpl:
+    idx = m3_indexer.MiniMaxM3IndexerIxformerImpl.__new__(
+        m3_indexer.MiniMaxM3IndexerIxformerImpl
+    )
     idx.num_index_heads = heads
     idx.topk_blocks = topk
     idx.topk_indices_buffer = torch.empty(
@@ -86,7 +88,8 @@ def test_indexer_forward_uses_dense_out_for_multi_head(monkeypatch):
         prefix="layer.attn.index_cache", kv_cache=torch.empty(1)
     )
 
-    def fake_decode(iq, kv, *args, out=None):
+    def fake_decode(iq, kv, *args):
+        out = args[-1]
         assert out is not None
         assert out.is_contiguous()
         assert out.shape == (2, 4, 8)
@@ -95,9 +98,9 @@ def test_indexer_forward_uses_dense_out_for_multi_head(monkeypatch):
 
     fake_ixfops = MagicMock()
     fake_ixfops.minimax_m3_index_decode.side_effect = fake_decode
-    monkeypatch.setattr(m3_indexer, "ixfops", fake_ixfops)
+    monkeypatch.setattr(m3_indexer, "ixf_ops", fake_ixfops)
 
-    md = m3_indexer.IluMiniMaxM3IndexerMetadata(
+    md = m3_indexer.MiniMaxM3IndexerMetadata(
         seq_lens=torch.ones(1, dtype=torch.int32),
         max_seq_len=128,
         slot_mapping=torch.zeros(2, dtype=torch.int64),
@@ -107,7 +110,7 @@ def test_indexer_forward_uses_dense_out_for_multi_head(monkeypatch):
         num_prefills=0,
         num_prefill_tokens=0,
         prefill=None,
-        decode=m3_indexer.IluMiniMaxM3IndexerDecodeMetadata(
+        decode=m3_indexer.MiniMaxM3IndexerDecodeMetadata(
             block_table=torch.zeros(1, 1, dtype=torch.int32),
             seq_lens=torch.ones(1, dtype=torch.int32),
             max_seq_len=128,

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_iluvatar.models.minimax_m3.mxfp8 import model as impl
+from vllm_iluvatar.models.minimax_m3 import model as impl
 
 
 class Decoder(torch.nn.Module):

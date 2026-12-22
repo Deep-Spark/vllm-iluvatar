@@ -62,7 +62,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, get_kv_quant_mode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
-from vllm_iluvatar.models.minimax_m3.mxfp8.attention import MiniMAXGemmaRMSNorm
+from vllm_iluvatar.models.minimax_m3.attention import MiniMAXGemmaRMSNorm
 
 logger = init_logger(__name__)
 

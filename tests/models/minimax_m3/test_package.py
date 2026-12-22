@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 from pathlib import Path
 
 import vllm_iluvatar.ilu_register as ilu_register
@@ -74,3 +75,34 @@ def test_community_config_still_supplies_m3_swiglu_defaults():
     assert defaults["swiglu_alpha"].default == 1.702
     assert defaults["swiglu_beta"].default == 1.0
     assert defaults["swiglu_limit"].default == 7.0
+
+
+def test_only_one_target_registration(monkeypatch):
+    from vllm import ModelRegistry
+
+    from vllm_iluvatar.models.minimax_m3 import model
+
+    calls = []
+    monkeypatch.setattr(
+        ModelRegistry, "register_model", lambda name, path: calls.append((name, path))
+    )
+    model.register_model()
+    assert calls == [
+        (
+            "MiniMaxM3SparseForConditionalGeneration",
+            f"{PACKAGE}.model:MiniMaxM3SparseForConditionalGeneration",
+        ),
+        ("DSparkMiniMaxDraftModel", f"{PACKAGE}.dspark:IluMiniMaxDSparkForCausalLM"),
+    ]
+
+
+def test_w4a8_conversion_targets_registered_model():
+    from vllm import ModelRegistry
+
+    rule = (
+        _REPO_ROOT
+        / "examples/iluvatar-compressed-tensors/rules/minimax/minimax_m31_flash_w4a8.json"
+    )
+    (arch,) = json.loads(rule.read_text())["model_config_patch"]["architectures"]
+    assert arch == "MiniMaxM3SparseForConditionalGeneration"
+    assert arch in ModelRegistry.get_supported_archs()

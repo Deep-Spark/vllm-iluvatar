@@ -7,8 +7,8 @@ import ixformer.inference.functions as ixf
 import pytest
 import torch
 import torch.nn.functional as F
-from conftest import requires_cuda
 
+from tests.conftest import requires_corex30, requires_cuda
 from vllm_iluvatar.model_executor.layers.layernorm import (
     batched_gemma_rms_norm as normalize_context_k,
 )
@@ -49,7 +49,7 @@ def test_strided_context_norm_matches_independent_math_and_native(tokens, heads)
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 17])
-@requires_cuda
+@requires_corex30
 @torch.inference_mode()
 def test_kv_projection_direct_layout_and_strided_cache_writer(tokens):
     torch.manual_seed(4302)
@@ -81,7 +81,8 @@ def test_kv_projection_direct_layout_and_strided_cache_writer(tokens):
     import vllm_iluvatar._C  # noqa: F401
 
     slots = torch.arange(tokens, device="cuda", dtype=torch.int64)
-    slots[0] = -1
+    if tokens > 1:
+        slots[0] = -1
     cache = torch.zeros(2, 1, 128, 256, device="cuda", dtype=torch.float8_e4m3fn)
     gold = cache.clone()
     scale = torch.ones(1, device="cuda")
@@ -96,18 +97,11 @@ def test_kv_projection_direct_layout_and_strided_cache_writer(tokens):
             scale,
             scale,
         )
-        torch.ops._C.reshape_and_cache_fp8(
-            expected[0, layer],
-            expected[1, layer],
-            gold[..., :128],
-            gold[..., 128:],
-            slots,
-            "fp8",
-            scale,
-            scale,
-        )
+        # Reference the projected rows directly so a no-op writer cannot pass.
+        start = 1 if tokens > 1 else 0
+        rows = torch.cat((expected[0, layer], expected[1, layer]), dim=-1)
+        gold[0, 0, start:tokens] = rows[start:, 0].float().to(cache.dtype)
         assert torch.equal(cache.view(torch.int8), gold.view(torch.int8))
-        assert torch.count_nonzero(cache[:, :, 0].float()) == 0
 
 
 @requires_cuda

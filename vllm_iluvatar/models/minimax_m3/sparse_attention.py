@@ -1,17 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Iluvatar MiniMax-M3 mxfp8 sparse attend.
-
-Metadata and its builder come from
-``vllm.models.minimax_m3.common.sparse_attention`` unchanged. What is local
-here is the kernel dispatch: :class:`MiniMaxM3SparseImpl` (community) declares
-``forward`` abstract precisely so each kernel family implements its own, so this
-module subclasses that base rather than the community Triton impl.
-
-Two Iluvatar deltas drive the code below: ixformer wants a contiguous
-token-major ``[Q,H,K]`` top-k (the same layout as the shared buffer), and it
-reads a K/V-split NHD cache instead of the community packed layout. FP8 KV has
-no ixformer path, so the backend advertises BF16 only.
-"""
+"""MiniMax M3 sparse attention for W4A8 and MXFP8."""
 
 from __future__ import annotations
 
@@ -31,7 +19,9 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseMetadataBuilder,
     MiniMaxM3SparsePrefillMetadata,
 )
-from vllm.v1.attention.backend import AttentionLayer
+from vllm.v1.attention.backend import (
+    AttentionLayer,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Re-exported, not just imported: the metadata and its builder are community's,
@@ -57,7 +47,7 @@ __all__ = [
 # accept". ``MiniMaxM3SparseBackend.supported_kv_cache_dtypes`` is what vLLM's
 # cache-dtype resolution reads, ``get_kv_cache_shape`` gates the allocation,
 # ``_check_unquantized_kv`` gates the kernel call, and
-# ``mxfp8.model`` reuses the same list for its init-time guard --
+# ``attention`` reuses the same list for its init-time guard --
 # all four derive from here so they cannot drift apart.
 SUPPORTED_KV_CACHE_DTYPES: tuple[CacheDType, ...] = ("bfloat16",)
 SUPPORTED_KV_CACHE_TORCH_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16,)
@@ -287,3 +277,44 @@ class MiniMaxM3SparseIxformerImpl(MiniMaxM3SparseImpl):
                     workspace=workspace,
                 )
         return output
+
+
+# One sparse block == one KV page (matches ixformer / upstream MiniMax-M3).
+SPARSE_BLOCK_SIZE = 128
+
+
+def resolve_sparse_attention_cfg(config) -> dict[str, int]:
+    """Single source for topk/init/local/block_size used by buffer and impl."""
+    sparse_cfg = config.sparse_attention_config
+    topk_blocks = int(sparse_cfg["sparse_topk_blocks"])
+    init_blocks = int(sparse_cfg.get("sparse_init_block", 0))
+    local_blocks = int(sparse_cfg.get("sparse_local_block", 0))
+    block_size = int(sparse_cfg["sparse_block_size"])
+    if topk_blocks <= 0:
+        raise ValueError(
+            f"MiniMax-M3 sparse_topk_blocks must be > 0, got {topk_blocks}"
+        )
+    if init_blocks < 0 or local_blocks < 0:
+        raise ValueError(
+            "MiniMax-M3 sparse_init_block and sparse_local_block must be "
+            f">= 0, got init={init_blocks} local={local_blocks}"
+        )
+    if init_blocks + local_blocks > topk_blocks:
+        raise ValueError(
+            "MiniMax-M3 sparse_init_block + sparse_local_block "
+            f"({init_blocks}+{local_blocks}) exceeds sparse_topk_blocks="
+            f"{topk_blocks}"
+        )
+    if block_size != SPARSE_BLOCK_SIZE:
+        raise ValueError(
+            f"MiniMax-M3 sparse_block_size must be {SPARSE_BLOCK_SIZE}, "
+            f"got {block_size}"
+        )
+    return {
+        "topk_blocks": topk_blocks,
+        "init_blocks": init_blocks,
+        "local_blocks": local_blocks,
+        "block_size": block_size,
+        "num_index_heads": int(sparse_cfg["sparse_num_index_heads"]),
+        "index_dim": int(sparse_cfg["sparse_index_dim"]),
+    }

@@ -3,13 +3,13 @@
 
 import pytest
 import torch
-from conftest import requires_cuda
 
+from tests.conftest import requires_corex30
 from vllm_iluvatar.model_executor.layers.activation import swigluoai_fp8_linear
-from vllm_iluvatar.models.minimax_m3.mxfp8 import model as model_module
+from vllm_iluvatar.models.minimax_m3 import model as model_module
 
 
-@requires_cuda
+@requires_corex30
 def test_composition_graph_replay_and_empty_input():
     x = torch.randn(8, 768, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(128, 384, device="cuda").to(torch.float8_e4m3fn)

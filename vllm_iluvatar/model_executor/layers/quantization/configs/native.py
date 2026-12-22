@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Default ivcore11 execution policy for native BF16/FP16 checkpoints."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
+from inspect import currentframe
+
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -19,6 +24,58 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.native.moe import
 )
 
 logger = init_logger(__name__)
+
+
+# A composite model can mark several towers in the same construction scope.
+# An empty target tuple means the entire block constructs tower components.
+_tower_scopes: ContextVar[tuple] = ContextVar("ilu_native_tower_scopes", default=())
+
+
+def wrap_mark_tower_model(original):
+    """Preserve vLLM's registration, no-init and offloading contexts."""
+
+    @wraps(original)
+    @contextmanager
+    def mark(self, vllm_config, modalities, *, targets=None):
+        with original(self, vllm_config, modalities, targets=targets) as result:
+            config = getattr(vllm_config, "quant_config", None)
+            if not isinstance(config, IluNativeQuantConfig):
+                yield result
+                return
+            classes = (
+                ()
+                if targets is None
+                else (targets if isinstance(targets, tuple) else (targets,))
+            )
+            token = _tower_scopes.set((*_tower_scopes.get(), (config, classes)))
+            try:
+                yield result
+            finally:
+                _tower_scopes.reset(token)
+
+    return mark
+
+
+def _building_tower(config):
+    for owner, classes in _tower_scopes.get():
+        if owner is not config:
+            continue
+        if not classes:
+            return True
+        # vLLM 0.31 composite models build both decoder and towers inside
+        # this block. Child names are unavailable until after construction.
+        # Only inspect synchronous constructors for explicitly supplied targets.
+        frame = currentframe()
+        try:
+            while frame is not None:
+                if frame.f_code.co_name == "__init__" and isinstance(
+                    frame.f_locals.get("self"), classes
+                ):
+                    return True
+                frame = frame.f_back
+        finally:
+            del frame
+    return False
 
 
 class IluNativeQuantConfig(QuantizationConfig):
@@ -49,6 +106,7 @@ class IluNativeQuantConfig(QuantizationConfig):
             # BMM rather than invoking the Linear method.
             if (
                 backend == "original"
+                or _building_tower(self)
                 or prefix.rsplit(".", 1)[-1] in ("kv_b_proj", "wo_a")
                 or layer.params_dtype not in (torch.bfloat16, torch.float16)
             ):
@@ -62,7 +120,7 @@ class IluNativeQuantConfig(QuantizationConfig):
                     f"{prefix}: native MoE dispatch requires BF16/FP16 weights, "
                     f"got {layer.params_dtype}"
                 )
-            selection = native_moe_compute()
+            selection = None if _building_tower(self) else native_moe_compute()
             if selection is None:
                 layer._ilu_require_native_expert_weights = True
                 return None

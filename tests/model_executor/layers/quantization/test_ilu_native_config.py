@@ -160,3 +160,152 @@ def _layer(cls, params_dtype, **attrs):
     for name, value in attrs.items():
         setattr(layer, name, value)
     return layer
+
+
+@pytest.fixture
+def tower(monkeypatch):
+    from vllm.model_executor.models.interfaces import SupportsMultiModal
+
+    from vllm_iluvatar.ilu_patch.general_patches.quantization import patch_native_tower
+
+    patch_native_tower.register()
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    installed = SupportsMultiModal._mark_tower_model
+    patch_native_tower.register()
+    assert SupportsMultiModal._mark_tower_model is installed
+    _with_compute(monkeypatch, moe={"mode": "ixinfer_w4a8_nn_v2"})
+
+    class Model(torch.nn.Module, SupportsMultiModal):
+        pass
+
+    cfg = _vllm_config(quant_config=mod.IluNativeQuantConfig())
+    mm = SimpleNamespace(mm_encoder_only=False, get_limit_per_prompt=lambda _: 1)
+    cfg.model_config.get_multimodal_config = lambda: mm
+    return Model(), cfg
+
+
+def _linear(config, dtype=torch.bfloat16):
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    return ReplicatedLinear(
+        128,
+        128,
+        params_dtype=dtype,
+        quant_config=config,
+        prefix="arbitrary.fc",
+        disable_tp=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("modalities", ["image", "audio", "video", {"image", "video"}])
+def test_native_tower_dispatch(tower, dtype, modalities):
+    obj, cfg = tower
+    quant = cfg.quant_config
+    with obj._mark_tower_model(cfg, modalities):
+        obj.encoder = _linear(quant, dtype)
+        obj.projector = _linear(quant, dtype)
+        assert isinstance(obj.encoder.quant_method, UnquantizedLinearMethod)
+        assert isinstance(obj.projector.quant_method, UnquantizedLinearMethod)
+        other = mod.IluNativeQuantConfig()
+        assert isinstance(_linear(other).quant_method, IluNativeW8A8Int8LinearMethod)
+    assert obj._tower_model_names == ["encoder", "projector"]
+    assert isinstance(_linear(quant, dtype).quant_method, IluNativeW8A8Int8LinearMethod)
+
+
+def test_native_composite_tower(tower):
+    obj, cfg = tower
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = _linear(cfg.quant_config)
+
+    class Encoder(Block):
+        pass
+
+    class Decoder(Block):
+        pass
+
+    class Projector(Block):
+        pass
+
+    with obj._mark_composite_model(
+        cfg, language_targets=Decoder, tower_targets={"audio": (Encoder, Projector)}
+    ):
+        obj.encoder = Encoder()
+        obj.decoder = Decoder()
+        obj.projector = Projector()
+    assert isinstance(obj.encoder.fc.quant_method, UnquantizedLinearMethod)
+    assert isinstance(obj.projector.fc.quant_method, UnquantizedLinearMethod)
+    assert isinstance(obj.decoder.fc.quant_method, IluNativeW8A8Int8LinearMethod)
+    assert obj._language_model_names == ["decoder"]
+
+
+def test_native_tower_scope_cleanup(tower):
+    obj, cfg = tower
+    quant = cfg.quant_config
+    with (
+        pytest.raises(RuntimeError, match="interrupted"),
+        obj._mark_tower_model(cfg, "audio"),
+    ):
+        with obj._mark_tower_model(cfg, "image"):
+            assert isinstance(_linear(quant).quant_method, UnquantizedLinearMethod)
+        visual = _layer(mod.RoutedExperts, torch.bfloat16, moe_config=object())
+        assert quant.get_quant_method(visual, "experts") is None
+        assert visual._ilu_require_native_expert_weights
+        raise RuntimeError("interrupted")
+    text = _layer(mod.RoutedExperts, torch.bfloat16, moe_config=object())
+    assert isinstance(quant.get_quant_method(text, "experts"), IluNativeToW4A8MoEMethod)
+    assert isinstance(_linear(quant).quant_method, IluNativeW8A8Int8LinearMethod)
+
+
+def test_native_tower_disabled(tower):
+    from vllm.model_executor.models.utils import StageMissingLayer
+
+    obj, cfg = tower
+    cfg.model_config.get_multimodal_config().get_limit_per_prompt = lambda _: 0
+    with obj._mark_tower_model(cfg, "image"):
+        obj.encoder = _linear(cfg.quant_config)
+    assert isinstance(obj.encoder, StageMissingLayer)
+
+
+def test_real_tower_projectors(tower, monkeypatch, default_vllm_config):
+    from vllm.model_executor.models.glmasr import GlmAsrMultiModalProjector
+    from vllm.models.minimax_m3.common import vision_tower
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    obj, cfg = tower
+    quant = cfg.quant_config
+    monkeypatch.setattr(vision_tower, "is_vit_use_data_parallel", lambda: False)
+    audio = SimpleNamespace(
+        audio_config=SimpleNamespace(intermediate_size=128),
+        text_config=SimpleNamespace(hidden_size=128),
+        projector_hidden_act="gelu",
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        with obj._mark_tower_model(cfg, "audio"):
+            obj.audio = GlmAsrMultiModalProjector(audio, quant_config=quant)
+        with obj._mark_tower_model(cfg, {"image", "video"}):
+            obj.video = vision_tower.MiniMaxVLMultiModalProjector(
+                128, 128, None, False, quant_config=quant
+            )
+    for projector in (obj.audio, obj.video):
+        for linear in (projector.linear_1, projector.linear_2):
+            assert isinstance(linear.quant_method, UnquantizedLinearMethod)
+            assert linear.weight.dtype == torch.bfloat16
+
+
+def test_unmarked_and_other_configs_keep_dispatch(tower):
+    obj, cfg = tower
+    config = cfg.quant_config
+    cfg.quant_config = None
+    with obj._mark_tower_model(cfg, "image"):
+        obj.block = _linear(config)
+        assert isinstance(obj.block.quant_method, IluNativeW8A8Int8LinearMethod)
+    layer = _layer(mod.LinearBase, torch.bfloat16)
+    method = config.get_quant_method(layer, "vision_tower.fc")
+    assert isinstance(method, IluNativeW8A8Int8LinearMethod)

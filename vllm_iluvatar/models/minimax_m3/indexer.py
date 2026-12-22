@@ -1,17 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Iluvatar MiniMax-M3 mxfp8 lightning indexer.
-
-Side cache, metadata, and metadata builders come from
-``vllm.models.minimax_m3.common.indexer`` unchanged. What is local here is the
-kernel dispatch itself: :class:`MiniMaxM3IndexerImpl` (community) declares
-``forward`` abstract precisely so each kernel family implements its own, so this
-module subclasses that base rather than the community Triton impl.
-
-ixformer top-k is token-major ``[Q,H,K]``, the same layout as vLLM's persistent
-``topk_indices_buffer``. The adapters pass a contiguous ``[Q,H,K]`` prefix of
-that buffer through as ``out`` so native can write in place.
-The indexer cache is BF16-only: ixformer has no FP8 score path.
-"""
+"""MiniMax M3 indexer for W4A8 and MXFP8."""
 
 from __future__ import annotations
 
@@ -34,7 +22,9 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerPrefillMetadata,
     MiniMaxM3IndexerTritonMetadataBuilder,
 )
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+)
 
 # Re-exported, not just imported: the side cache, metadata and builders are
 # community's, reused verbatim. Naming them here is what keeps this module a
@@ -62,7 +52,7 @@ __all__ = [
 # Single source of truth for the indexer side cache, mirroring
 # ``sparse_attention.SUPPORTED_KV_CACHE_DTYPES``. ``SUPPORTED_INDEXER_KV_DTYPES``
 # is the ``--attention-config indexer_kv_dtype`` spelling checked by the impl and
-# by ``mxfp8.attention``; ``SUPPORTED_INDEXER_CACHE_DTYPES`` is the
+# by ``attention``; ``SUPPORTED_INDEXER_CACHE_DTYPES`` is the
 # ``CacheDType`` spelling vLLM's cache-dtype resolution reads off the backend.
 SUPPORTED_INDEXER_KV_DTYPES: tuple[IndexerKVDType, ...] = ("bf16",)
 SUPPORTED_INDEXER_CACHE_DTYPES: tuple[CacheDType, ...] = ("bfloat16",)
@@ -229,6 +219,18 @@ class MiniMaxM3IndexerIxformerImpl(MiniMaxM3IndexerImpl):
             **kwargs,
         )
 
+    def _dense_topk_out(self, num_tokens: int, *, token_offset: int = 0):
+        if not num_tokens:
+            return None
+        buf = self.topk_indices_buffer
+        if buf is None:
+            raise RuntimeError(
+                "MiniMax-M3 indexer requires a shared topk_indices_buffer"
+            )
+        if token_offset + num_tokens > buf.size(0):
+            raise RuntimeError("MiniMax-M3 topk buffer is too small")
+        return buf[token_offset : token_offset + num_tokens]
+
     def forward(
         self,
         index_query: torch.Tensor,
@@ -247,13 +249,12 @@ class MiniMaxM3IndexerIxformerImpl(MiniMaxM3IndexerImpl):
 
         # Both sides write into the shared token-major topk_indices_buffer
         # (decode at [:num_decode], prefill packed immediately after).
-        buf = self.topk_indices_buffer
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
         if index_md.num_decodes > 0:
             d = index_md.decode
             assert d is not None
-            decode_out = None if buf is None else buf[:num_decode]
+            decode_out = self._dense_topk_out(num_decode)
             decode_topk = minimax_m3_index_decode(
                 iq[:num_decode],
                 kv,
@@ -272,9 +273,7 @@ class MiniMaxM3IndexerIxformerImpl(MiniMaxM3IndexerImpl):
             p = index_md.prefill
             assert p is not None
             n_prefill = index_md.num_prefill_tokens
-            prefill_out = (
-                None if buf is None else buf[num_decode : num_decode + n_prefill]
-            )
+            prefill_out = self._dense_topk_out(n_prefill, token_offset=num_decode)
             if p.max_query_len == 1:
                 # A one-token chunk has the same causal boundary as decode.
                 # Skip the low-parallel score + top-k pair and reuse the

@@ -8,9 +8,9 @@ import inspect
 import pytest
 import torch
 
-from vllm_iluvatar.models.minimax_m3.mxfp8 import indexer as indexer
-from vllm_iluvatar.models.minimax_m3.mxfp8 import sparse_attention as sparse_attention
-from vllm_iluvatar.models.minimax_m3.mxfp8.attention import (
+from vllm_iluvatar.models.minimax_m3 import indexer as indexer
+from vllm_iluvatar.models.minimax_m3 import sparse_attention as sparse_attention
+from vllm_iluvatar.models.minimax_m3.attention import (
     MiniMAXGemmaRMSNorm,
     fused_minimax_m3_qknorm_rope_kv_insert,
 )
@@ -35,7 +35,7 @@ def test_fused_insert_is_not_on_custom_ops():
     assert name not in ilu_ops._ILU_ADDED
     assert not hasattr(ilu_ops, name)
     assert fused_minimax_m3_qknorm_rope_kv_insert.__module__.endswith(
-        "models.minimax_m3.mxfp8.attention"
+        "models.minimax_m3.attention"
     )
 
 
@@ -198,39 +198,6 @@ def test_sparse_attention_passes_token_major_topk(
     assert seen["backend"] == (
         "ixformer_perf" if adapter_name == "minimax_m3_sparse_attn" else None
     )
-
-
-def test_sparse_impl_reserves_workspace_from_shared_manager(monkeypatch):
-    impl = object.__new__(sparse_attention.MiniMaxM3SparseIxformerImpl)
-    impl.num_kv_heads = 2
-    impl.topk_blocks = 16
-    seen = {}
-    expected = torch.empty(123, dtype=torch.uint8)
-
-    class FakeWorkspaceManager:
-        def get_simultaneous(self, *specs):
-            seen["specs"] = specs
-            return (expected,)
-
-    def fake_size(total_q, num_kv_heads, topk):
-        seen["size_args"] = (total_q, num_kv_heads, topk)
-        return 123
-
-    monkeypatch.setattr(
-        sparse_attention.ixf_ops,
-        "minimax_m3_sparse_attn_tcu_workspace_size",
-        fake_size,
-    )
-    monkeypatch.setattr(
-        sparse_attention,
-        "current_workspace_manager",
-        lambda: FakeWorkspaceManager(),
-    )
-
-    got = impl.reserve_prefill_workspace(32768)
-    assert got is expected
-    assert seen["size_args"] == (32768, 2, 16)
-    assert seen["specs"] == (((123,), torch.uint8),)
 
 
 def test_indexer_impl_rejects_fp8_cache_and_non_max_score():

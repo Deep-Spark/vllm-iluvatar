@@ -1,8 +1,2 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Iluvatar OOT MiniMax-M3 model package.
-
-Quant implementations live in subdirectories named after ``quant_method``:
-
-* ``w4a8/`` — ``quant_method: compressed-tensors`` (W4A8)
-* ``mxfp8/`` — MiniMax ``quant_method: mxfp8``
-"""
+"""MiniMax M3 shared model, attention and draft implementations."""

@@ -13,7 +13,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_iluvatar.models.minimax_m3.mxfp8 import fp8_attention as fp8
+from tests.conftest import requires_corex30
+from vllm_iluvatar.models.minimax_m3 import fp8_attention as fp8
 
 
 def _config(max_num_seqs, n_spec=0):
@@ -772,7 +773,7 @@ def test_fixed_kv_scales_load_into_attention_buffers_and_skip_missing_pp_layers(
 ):
     from vllm.model_executor.models.utils import PPMissingLayer
 
-    from vllm_iluvatar.models.minimax_m3.mxfp8.model import MiniMaxM3Model
+    from vllm_iluvatar.models.minimax_m3.model import MiniMaxM3Model
 
     model = MiniMaxM3Model.__new__(MiniMaxM3Model)
     torch.nn.Module.__init__(model)
@@ -807,7 +808,7 @@ def test_fixed_kv_scales_load_into_attention_buffers_and_skip_missing_pp_layers(
             model.load_weights([(name, value)])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CoreX GPU")
+@requires_corex30
 @pytest.mark.parametrize(
     "hq,hk,sparse,layout",
     [

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_iluvatar.models.minimax_m3.w4a8.sparse_attention import (
+from vllm_iluvatar.models.minimax_m3.sparse_attention import (
     resolve_sparse_attention_cfg,
 )
 

@@ -22,8 +22,8 @@ from vllm.model_executor.models.qwen3_dspark import (
     Qwen3DSparkModel,
 )
 
-from .mxfp8.attention import MiniMAXGemmaRMSNorm
-from .mxfp8.model import MiniMaxM3MLP
+from .attention import MiniMAXGemmaRMSNorm
+from .model import MiniMaxM3MLP
 
 logger = init_logger(__name__)
 
@@ -406,12 +406,3 @@ class IluMiniMaxDSparkForCausalLM(Qwen3DSparkForCausalLM):
             self.config.dspark_target_layer_ids,
         )
         return result
-
-
-def register_model():
-    from vllm import ModelRegistry
-
-    ModelRegistry.register_model(
-        "DSparkMiniMaxDraftModel",
-        "vllm_iluvatar.models.minimax_m3.dspark:IluMiniMaxDSparkForCausalLM",
-    )

@@ -14,6 +14,7 @@ def test_padded_prefill_replay_samples_only_live_requests():
     last_hidden = torch.arange(8).reshape(4, 2)
     recurrent = torch.arange(16).reshape(4, 4)
     sp = SimpleNamespace(
+        num_speculative_steps=2,
         last_token_indices=torch.tensor([2, 1, 0]),
         input_buffers=SimpleNamespace(positions=torch.tensor([10, 20, 30, 40])),
         _run_model=lambda *args, **kwargs: (last_hidden, recurrent),

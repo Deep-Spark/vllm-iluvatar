@@ -120,10 +120,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
             device=device,
         )
         self._ple_group_ids: tuple[int, ...] | None = None
-        # Scratch for the per-step n-gram left-context gather (see
-        # _build_ngram_context); sized once so no per-step allocation is needed.
+        # Signed offsets relative to the first token of this step.
         self._ngram_col_offsets = torch.arange(
-            self.ngram_ctx_len, dtype=torch.int32, device=device
+            -self.ngram_ctx_len, 0, dtype=torch.long, device=device
         )
         logger.info_once(
             "Qwen4ExpModelState active (PLE enabled: %d GDN-page window(s), "
@@ -492,12 +491,15 @@ class Qwen4ExpModelState(MambaHybridModelState):
             model_inputs["ple_conv_state"] = None
             return model_inputs
         self._ple_state_indices_ready = False
+        # Both the n-gram lookup and speculative convolution start at the
+        # accepted prefix. Gather it once per step, including after rollback.
+        slots = state_indices[:num_reqs].long()
+        starts = self._ple_start_buf[:padded_num_reqs]
+        active_starts = starts[:num_reqs]
+        active_starts.copy_(req_states.num_computed_tokens.gpu[slots])
         if self.vllm_config.num_speculative_tokens:
-            starts = self._ple_start_buf[:padded_num_reqs]
-            starts.zero_()
-            starts[:num_reqs].copy_(
-                req_states.num_computed_tokens.gpu[state_indices[:num_reqs].long()]
-            )
+            if num_reqs < padded_num_reqs:
+                starts[num_reqs:].zero_()
             model_inputs["ple_starts"] = starts
 
         # Consumed by the PLE conv directly and forwarded to the QSA carry by
@@ -505,9 +507,10 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["state_indices"] = state_indices
         ngram_context = self._ngram_ctx_buf[:padded_num_reqs]
         self._build_ngram_context(
-            state_indices[:num_reqs], req_states, ngram_context[:num_reqs]
+            slots, active_starts, req_states.all_token_ids.gpu, ngram_context[:num_reqs]
         )
-        ngram_context[num_reqs:].fill_(self.ngram_eos_token_id)
+        if num_reqs < padded_num_reqs:
+            ngram_context[num_reqs:].fill_(self.ngram_eos_token_id)
         model_inputs["ngram_context"] = ngram_context
         model_inputs["ple_state_indices"] = self._ple_idx_buf[:, :padded_num_reqs]
         model_inputs["ple_conv_state"] = None
@@ -544,8 +547,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
 
     def _build_ngram_context(
         self,
-        state_indices: torch.Tensor,
-        req_states: RequestState,
+        slots: torch.Tensor,
+        starts: torch.Tensor,
+        all_token_ids: torch.Tensor,
         out: torch.Tensor,
     ) -> torch.Tensor:
         """Left context ``[num_reqs, ngram_size - 1]`` for the n-gram hash.
@@ -560,13 +564,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         """
         if self.ngram_ctx_len == 0:
             return out
-        slots = state_indices.to(torch.long)
-        num_computed = req_states.num_computed_tokens.gpu[slots]
-        # Columns [ncomp - ctx_len, ncomp) of each request's token history.
-        cols = num_computed.unsqueeze(1).to(torch.int64) + (
-            self._ngram_col_offsets.to(torch.int64) - self.ngram_ctx_len
-        )
-        context = req_states.all_token_ids.gpu[slots.unsqueeze(1), cols.clamp_min(0)]
+        cols = starts.unsqueeze(1) + self._ngram_col_offsets
+        context = all_token_ids[slots.unsqueeze(1), cols.clamp_min(0)]
         out.copy_(
             torch.where(cols >= 0, context, self.ngram_eos_token_id).to(torch.int32)
         )

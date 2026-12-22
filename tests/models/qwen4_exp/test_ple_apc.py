@@ -5,7 +5,9 @@
 from math import prod
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
 import torch
 import vllm
 from torch import nn
@@ -322,39 +324,100 @@ def test_dummy_graph_inputs_use_persistent_non_none_buffers(monkeypatch) -> None
         assert second[name].data_ptr() == pointers[name]
 
 
-def test_live_graph_inputs_refresh_padded_tails_in_place(monkeypatch) -> None:
+@pytest.mark.parametrize("draft_length", [0, 1])
+def test_live_graph_inputs_refresh_padded_tails_in_place(
+    monkeypatch, draft_length
+) -> None:
+    # Keep Qwen4's actual buffer initialization, without creating a GPU runner.
+    def init_base(self, vllm_config, model, encoder_cache, device):
+        self.vllm_config = vllm_config
+        self.cache_config = vllm_config.cache_config
+        self.max_num_reqs = 8
+        self.device = device
+        self._align_mode = False
+
+    monkeypatch.setattr(MambaHybridModelState, "__init__", init_base)
     monkeypatch.setattr(
         MambaHybridModelState,
         "prepare_inputs",
         lambda self, input_batch, req_states: {},
     )
-    state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
-    state.ple = object()
+    config = _vllm_config()
+    config.num_speculative_tokens = draft_length
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.block_size = BLOCK_SIZE
+    config.model_config.hf_text_config.indexer_compress_ratio = 4
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    ple = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(ple)
+    ple.layer_idx = 1
+    ple.ple_embedding = SimpleNamespace(eos_token_id=42)
+    state = Qwen4ExpModelState(config, ple, None, torch.device("cpu"))
+    state._state_indices_buf.fill_(99)
+    state._query_start_loc_buf.fill_(99)
+    state._ngram_ctx_buf.fill_(99)
+    state._ple_start_buf.fill_(99)
+    state._ple_idx_buf[0, :4] = torch.tensor([10, 11, 12, 0])
     state._ple_state_indices_ready = True
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
-    state.ngram_ctx_len = 2
-    state.ngram_eos_token_id = 42
-    state._state_indices_buf = torch.full((4,), 99, dtype=torch.int32)
-    state._query_start_loc_buf = torch.full((5,), 99, dtype=torch.int32)
-    state._ngram_ctx_buf = torch.full((4, 2), 99, dtype=torch.int32)
-    state._ple_idx_buf = torch.tensor([[10, 11, 12, 0]], dtype=torch.int32)
-    state._build_ngram_context = lambda state_indices, req_states, out: out.fill_(7)
+
+    # Count actual length gathers even when redundant reads give correct values.
+    lengths = torch.tensor([0, 0, 0, 0, 0, 0, 1, 3], dtype=torch.int32)
+    counts = MagicMock()
+    counts.__getitem__.side_effect = lengths.__getitem__
+    req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=counts),
+        all_token_ids=SimpleNamespace(
+            gpu=torch.arange(40, dtype=torch.int32).view(8, 5)
+        ),
+    )
+    width = 1 + draft_length
     input_batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=4,
         idx_mapping=torch.tensor([5, 6, 7], dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32) * width,
     )
 
-    model_inputs = state.prepare_inputs(input_batch, SimpleNamespace())
+    model_inputs = state.prepare_inputs(input_batch, req_states)
 
+    assert counts.__getitem__.call_count == 1
     assert model_inputs["state_indices"].tolist() == [5, 6, 7, -1]
-    assert model_inputs["query_start_loc"].tolist() == [0, 1, 2, 3, 3]
+    assert model_inputs["query_start_loc"].tolist() == [
+        0,
+        width,
+        2 * width,
+        3 * width,
+        3 * width,
+    ]
     assert model_inputs["ngram_context"].tolist() == [
-        [7, 7],
-        [7, 7],
-        [7, 7],
+        [42, 42],
+        [42, 30],
+        [36, 37],
         [42, 42],
     ]
     assert model_inputs["ple_state_indices"].tolist() == [[10, 11, 12, 0]]
     assert not state._ple_state_indices_ready
+    if not draft_length:
+        assert "ple_starts" not in model_inputs
+        return
+
+    assert model_inputs["ple_starts"].dtype == torch.long
+    assert model_inputs["ple_starts"].tolist() == [0, 1, 3, 0]
+    pointers = {
+        key: model_inputs[key].data_ptr() for key in ("ple_starts", "ngram_context")
+    }
+
+    # Slot 7 moves to row 0. Only one of the two positions advanced, so the
+    # rejected draft (39) must stay outside the new left context.
+    lengths[7] = 4
+    input_batch.num_reqs = 1
+    input_batch.idx_mapping = torch.tensor([7], dtype=torch.int32)
+    input_batch.query_start_loc = torch.tensor([0, 2, 2, 2, 2], dtype=torch.int32)
+    state._ple_state_indices_ready = True
+    state._ple_idx_buf[0, :4] = torch.tensor([12, 0, 0, 0])
+    next_inputs = state.prepare_inputs(input_batch, req_states)
+    assert counts.__getitem__.call_count == 2
+    assert next_inputs["ple_starts"].tolist() == [4, 0, 0, 0]
+    assert next_inputs["ngram_context"].tolist() == [[37, 38]] + [[42, 42]] * 3
+    for key, ptr in pointers.items():
+        assert next_inputs[key].data_ptr() == ptr

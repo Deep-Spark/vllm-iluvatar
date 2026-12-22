@@ -7,11 +7,11 @@ import ctypes as C
 import os
 from functools import lru_cache
 
-from dsv41_kernels.prefill_comm import CeSubmitContext, load_comm_library
-
 
 @lru_cache(maxsize=1)
 def entry():
+    from dsv41_kernels.prefill_comm import CeSubmitContext, load_comm_library
+
     custom = os.environ.get("DP8_CE_SUBMIT_LIB")
     if custom and os.path.isfile(custom):
         fn = C.CDLL(custom).prefill_submit
@@ -25,6 +25,8 @@ def submit(comm, slot, gen, size):
     if not hasattr(comm, "_native_ag_contexts"):
         comm._native_ag_contexts = {}
     if slot not in comm._native_ag_contexts:
+        from dsv41_kernels.prefill_comm import CeSubmitContext
+
         ctx = CeSubmitContext()
         base = slot * comm.ag_slot_bytes
         ns = (comm.nb_w0, comm.nb_w1, comm.nb_n)

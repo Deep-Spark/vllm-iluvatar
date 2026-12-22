@@ -224,10 +224,13 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
         import os
         from dataclasses import replace
 
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-
         nsplit = int(
             os.environ.get("DP8_P1_NSPLIT_W2") or os.environ.get("P1_NSPLIT_W2", "0")
+        )
+        split_requested = bool(
+            nsplit
+            or os.getenv("DP8_LARGE_TWO_STRIPS") == "1"
+            or os.getenv("DP8_SMALL_W2_MODE", "") == "two"
         )
         widths_text = os.environ.get("DP8_P1_NSPLIT_WIDTHS") or os.environ.get(
             "P1_NSPLIT_WIDTHS", "2048,1792,1280"
@@ -250,9 +253,15 @@ class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
             (2, (2048, 3072)),
         ):
             raise ValueError("Unsupported DP8 prefill W2 strip widths")
+        if split_requested and nsplit in (2, 3):
+            from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+
+            compact_enabled = dp8_fast_ops.compact_moe_enabled()
+        else:
+            compact_enabled = False
         if (
-            nsplit in (2, 3)
-            and dp8_fast_ops.compact_moe_enabled()
+            compact_enabled
+            and nsplit in (2, 3)
             and self.moe.moe_parallel_config.all2all_backend
             == "allgather_reducescatter"
             and self.selection.name == "ixmm_fp4fp8"

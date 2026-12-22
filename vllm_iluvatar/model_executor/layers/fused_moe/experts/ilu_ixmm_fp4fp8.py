@@ -11,13 +11,6 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.func_utils import supports_kw
 
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
-    moe_ep_group_layout_fast,
-    moe_expand_input_fast,
-    swiglu_fp8_devrows,
-    swiglu_limit_dynamic_scaled_fp8_valid_persistent,
-)
-
 from .ilu_compute_backend import (
     ROUTED_PACKED_TAG,
     MoEComputeBackend,
@@ -25,6 +18,8 @@ from .ilu_compute_backend import (
     PackedSharedResidual,
     register_moe_backend,
 )
+
+logger = init_logger(__name__)
 
 _DP8_SMALL_FALLBACK = os.environ.get("DP8_T3_SMALL_FALLBACK", "0") == "1"
 _DP8_VALID_ACTIVATION = os.environ.get("DP8_VALID_ACTIVATION", "0") == "1"
@@ -342,11 +337,19 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         """Grouped-GEMM tile mode for this step, or ``None`` to auto-select."""
         from vllm_iluvatar import envs
 
-        matches = rows <= _V41_DECODE["max_rows"] and (hidden, top_k) == (
+        v41_matches = rows <= _V41_DECODE["max_rows"] and (hidden, top_k) == (
             _V41_DECODE["hidden"],
             _V41_DECODE["top_k"],
         )
-        return 1 if envs.VLLM_ILU_V41_DECODE_MOE_MODE1 and matches else None
+        if envs.VLLM_ILU_V41_DECODE_MOE_MODE1 and v41_matches:
+            return 1
+        glm54_matches = rows <= _GLM54_DECODE["max_rows"] and (hidden, top_k) == (
+            _GLM54_DECODE["hidden"],
+            _GLM54_DECODE["top_k"],
+        )
+        if envs.VLLM_ILU_GLM_DECODE_MOE_MODE1 and glm54_matches:
+            return 1
+        return None
 
     def _activation_quant(self, intermediate, order, fp8_output=None):
         """GEMM1 output -> activation -> per-token FP8 for GEMM2."""
@@ -362,8 +365,16 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 fp8_output=fp8_output,
             )
         if self.config.activation == "swiglustep" or self.limit is None:
+            # group_gemm_fp4 only reads active [start, end) rows where dst_to_src >= 0;
+            # skipping dead-row zero fill avoids writing ~93.75% unused tail at EP=16.
+            kwargs: dict[str, object] = {"fp8_output": fp8_output}
+            if _swiglustep_supports_zero_invalid():
+                kwargs["zero_invalid"] = False
             return ops.swiglustep_dynamic_scaled_fp8(
-                intermediate, order, float(self.limit or 0.0), fp8_output=fp8_output
+                intermediate,
+                order,
+                float(self.limit or 0.0),
+                **kwargs,
             )
         return ops.swiglu_limit_dynamic_scaled_fp8(
             intermediate, order, float(self.limit), fp8_output=fp8_output
@@ -451,6 +462,11 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
     ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
         """P1+P2+FastOps prefill path: fast layout/expand/SwiGLU + N-split W2 || RS + RS-tail deferred_cb."""
         from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+            moe_ep_group_layout_fast,
+            moe_expand_input_fast,
+            swiglu_fp8_devrows,
+        )
 
         device = gathered_fp8.device
         t_glob = gathered_fp8.shape[0]
@@ -886,6 +902,11 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         Returns exact FfnStripOutput-compatible `rs_s` (`[t_local, width_i]`) and `shared_out_tail`.
         """
         from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+            moe_ep_group_layout_fast,
+            moe_expand_input_fast,
+            swiglu_fp8_devrows,
+        )
 
         self._last_t3_pending = None
         assert dp8_fast_ops.compact_moe_enabled()
@@ -1373,6 +1394,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     False,
                     rc1,
                 )
+            if fixed_pct:
+                fixed_rows.protect(inv1, layout, total_rows_dev, rc1, ixfd_group)
             q1, _ = _CompactArena.view_at(buf_a, 0, (rc1, w13_k), self.activation_dtype)
             scale1, _ = _CompactArena.view_at(buf_s, 0, (rc1,), torch.float32)
             moe_expand_input_fast(
@@ -1699,10 +1722,11 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             end = min(begin + block_tokens, x.shape[0])
             quantized = None
             if quantized_input is not None:
-                source, scale = quantized_input
+                source, scale = quantized_input[:2]
                 quantized = (
                     source[begin:end],
                     scale if type(scale) is int else scale[begin:end],
+                    *quantized_input[2:],
                 )
             scratch = self.workspace_spec(
                 (end - begin) * topk_ids.shape[-1], output_dtype
@@ -1741,42 +1765,89 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         if x.shape[0] == 0:
             return self.empty_standard_output(x, output, residual)
         layout = workspace.get("layout")
-        inverse, order, layout = ops.moe_compute_token_index_ep_group_layout(
-            topk_ids,
-            0,
-            self.local_num_experts,
-            expert_map=expert_map,
-            group_layout=layout,
+        routed_packed = (
+            quantized_input is not None
+            and len(quantized_input) == 3
+            and quantized_input[2] == ROUTED_PACKED_TAG
         )
-        if quantized_input is None:
-            q, scale = ops.moe_expand_input_dynamic_scaled_fp8(
-                x, order, topk_ids.shape[-1]
-            )
-        elif type(quantized_input[1]) is int or (
-            quantized_input[0].is_contiguous() and quantized_input[1].is_contiguous()
-        ):
-            # The native byte copy visits only local routes, preserving either
-            # the routed packet's inline scale or separate gathered FP8 scales.
-            source, source_scale = quantized_input
-            packed = type(source_scale) is int
+        if routed_packed:
+            source, source_scale, _ = quantized_input
             q = workspace.get("input")
             scale = workspace.get("input_scale").reshape(-1)
-            ops.moe_expand_input_ep(
-                hidden_states=source.view(torch.int8),
-                src_to_expert_row=inverse,
-                expand_tokens=topk_ids.numel(),
-                topk=topk_ids.shape[-1],
-                output=q.view(torch.int8),
-                output_scale=scale,
-                input_scale=None if packed else source_scale,
-                packed_scale_offset=source_scale if packed else None,
+            logger.info_once(
+                "IxMMFP4FP8Backend: using 2-kernel moe_ep_unpack_index_expand_fp8"
+            )
+            topk_weights, inverse, order, layout, q, scale = (
+                ops.moe_ep_unpack_index_expand_fp8(
+                    source.view(torch.int8),
+                    source_scale,
+                    topk_ids.shape[-1],
+                    0,
+                    self.local_num_experts,
+                    expert_map=expert_map,
+                    group_layout=layout,
+                    topk_weights_out=topk_weights,
+                    q_out=q,
+                    scale_out=scale,
+                )
             )
         else:
-            from ..ilu_fp8_packed_dispatch import expand_prequantized_input
-
-            q, scale = expand_prequantized_input(
-                quantized_input[0], quantized_input[1], order, topk_ids.shape[-1]
+            inverse, order, layout = ops.moe_compute_token_index_ep_group_layout(
+                topk_ids,
+                0,
+                self.local_num_experts,
+                expert_map=expert_map,
+                group_layout=layout,
             )
+            if quantized_input is None:
+                q, scale = ops.moe_expand_input_dynamic_scaled_fp8(
+                    x, order, topk_ids.shape[-1]
+                )
+            elif type(quantized_input[1]) is int or (
+                quantized_input[0].is_contiguous()
+                and quantized_input[1].is_contiguous()
+            ):
+                # The native byte copy visits only local routes, preserving either
+                # the routed packet's inline scale or separate gathered FP8 scales.
+                source, source_scale = quantized_input[0], quantized_input[1]
+                packed = type(source_scale) is int
+                q = workspace.get("input")
+                scale = workspace.get("input_scale").reshape(-1)
+                if (
+                    packed
+                    and (source_scale % 16) == 0
+                    and (source.shape[1] % 16) == 0
+                    and hasattr(ops, "moe_ep_expand_packed_fp8_persistent")
+                ):
+                    logger.info_once(
+                        "IxMMFP4FP8Backend: using moe_ep_expand_packed_fp8_persistent"
+                    )
+                    ops.moe_ep_expand_packed_fp8_persistent(
+                        source.view(torch.int8),
+                        order,
+                        layout,
+                        q,
+                        scale,
+                        source_scale,
+                        topk_ids.shape[-1],
+                    )
+                else:
+                    ops.moe_expand_input_ep(
+                        hidden_states=source.view(torch.int8),
+                        src_to_expert_row=inverse,
+                        expand_tokens=topk_ids.numel(),
+                        topk=topk_ids.shape[-1],
+                        output=q.view(torch.int8),
+                        output_scale=scale,
+                        input_scale=None if packed else source_scale,
+                        packed_scale_offset=source_scale if packed else None,
+                    )
+            else:
+                from ..ilu_fp8_packed_dispatch import expand_prequantized_input
+
+                q, scale = expand_prequantized_input(
+                    quantized_input[0], quantized_input[1], order, topk_ids.shape[-1]
+                )
         mode = self._decode_mode(topk_ids.numel(), self.hidden, topk_ids.shape[-1])
         if fixed_gemm_mode is not None:
             mode = fixed_gemm_mode
@@ -1813,7 +1884,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         ):
             # The grouped W2 and gather below consume only valid layout rows.
             # The general activation API retains its zero-filled invalid rows.
-            pass
+            from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+                swiglu_limit_dynamic_scaled_fp8_valid_persistent,
+            )
 
             q, scale = swiglu_limit_dynamic_scaled_fp8_valid_persistent(
                 intermediate, order, float(self.limit), fp8_output=fp8_output

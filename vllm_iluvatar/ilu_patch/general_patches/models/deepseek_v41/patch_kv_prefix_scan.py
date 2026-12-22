@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fast batch full-prefix lookup for FullAttentionManager when DP8_KV_PREFIX_SCAN=1."""
+"""Fast batch full-prefix lookup for FullAttentionManager when DP8_KV_PREFIX_SCAN=1.
+
+Corresponds to: vllm/v1/core/single_type_kv_cache_manager.py
+Target: FullAttentionManager.find_longest_cache_hit
+Baseline: vLLM 0.31.0 at db9527a468
+Why: Long prefix-cached prompts repeat block-hash lookups one block at a time.
+How: Scan complete prefixes in batches while preserving the upstream hit
+    length, alignment, and computed-block results. Unsupported layouts use the
+    original lookup.
+Scope: FullAttentionManager prefix lookup when DP8_KV_PREFIX_SCAN=1.
+Remove: When upstream prefix lookup batches full-prefix block checks.
+"""
 
 from __future__ import annotations
 
@@ -72,15 +83,17 @@ def _cq_read_full_prefix(hashes, limit, groups, block_pool, computed) -> bool:
 def register() -> None:
     if os.getenv("DP8_KV_PREFIX_SCAN") != "1":
         return
+    from vllm_iluvatar.ilu_patch import general_patch as p
 
+    p.register_once(__name__, _apply, detail="batch full-prefix lookup")
+
+
+def _apply() -> None:
     from vllm.utils.math_utils import cdiv
     from vllm.v1.core import single_type_kv_cache_manager as mod
     from vllm.v1.core.kv_cache_utils import BlockHashListWithBlockSize
 
     cls = mod.FullAttentionManager
-    if getattr(cls.find_longest_cache_hit, "_ilu_kv_prefix_scan_patched", False):
-        return
-
     orig_fn = cls.find_longest_cache_hit.__func__
 
     @classmethod
@@ -167,5 +180,4 @@ def register() -> None:
             del computed[num_blocks:]
         return computed_blocks, hit_length
 
-    _patched_find_longest_cache_hit.__func__._ilu_kv_prefix_scan_patched = True  # type: ignore[attr-defined]
     cls.find_longest_cache_hit = _patched_find_longest_cache_hit

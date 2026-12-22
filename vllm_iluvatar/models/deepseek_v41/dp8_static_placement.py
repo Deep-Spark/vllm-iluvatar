@@ -149,6 +149,10 @@ class Placement:
     def ensure_layer(self, layer: int) -> None:
         """Extend beyond the frozen 20-layer table with identity mappings."""
         assert layer >= 0
+        # Target layers occupy 0..39. DSpark draft layers start at 40 and keep
+        # their own expert layout.
+        if layer >= 40:
+            return
         while len(self.forward) <= layer:
             self.extra.append(0)
             self.forward.append(list(range(384)))
@@ -243,7 +247,7 @@ _DEFAULT_PLACEMENT_JSON = (
     Path(__file__).resolve().with_name("dp8_learned_placement.json")
 )
 _DEFAULT_PLACEMENT_SHA256 = (
-    "30bc4e05b47c8b7c803127720af366c273069663de28385bb922d88efa005d10"
+    "0f5300f297a192666c7732b8315cf393eeac3f853a45b01a1d5e6f1d5293ce4d"
 )
 
 

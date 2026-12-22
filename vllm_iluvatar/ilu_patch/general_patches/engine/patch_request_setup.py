@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configure model-specific request handling on the engine's first request.
 
+Corresponds to: vllm/v1/engine/core.py
 Target: vllm.v1.engine.core.EngineCore.preprocess_add_request on vLLM 0.31.
-The engine loads general plugins from inside its constructor. Its request hasher
-and scheduler are both available before preprocessing the first request.
+Baseline: vLLM 0.31.0 at db9527a468
+Why: The engine loads general plugins from inside its constructor. Its request
+    hasher and scheduler are both available before preprocessing the first
+    request. Model-specific setup hooks share this single override.
+How: Run registered setup callbacks once before the first request is
+    preprocessed, then run the output hooks they return after preprocessing.
+Scope: EngineCore request preprocessing for callbacks registered by model patches.
+Remove: When upstream EngineCore provides a request-setup hook after scheduler
+    construction.
 """
 
 from functools import wraps

@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
     attn_metadata_step_scope,
     get_attn_step_cache,
@@ -262,15 +263,20 @@ def test_patch_dsv41_attn_step_cache_rebinds_from_imports(monkeypatch):
     )
 
     monkeypatch.setenv("VLLM_ILU_V41_INDEXER_FAST_META", "1")
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_V41_INDEXER_FAST_META", True)
+    original = attn_utils.build_attn_metadata
     fake_mod_name = "vllm._test_dsv41_attn_step_cache_consumer"
     fake_mod = ModuleType(fake_mod_name)
-    fake_mod.build_attn_metadata = attn_utils.build_attn_metadata
+    fake_mod.build_attn_metadata = original
     sys.modules[fake_mod_name] = fake_mod
     try:
         p._APPLIED.discard(patch_dsv41_attn_step_cache.__name__)
         patch_dsv41_attn_step_cache.register()
+        assert attn_utils.build_attn_metadata is not original
         assert fake_mod.build_attn_metadata is attn_utils.build_attn_metadata
     finally:
+        p.rebind_module_func(attn_utils, "build_attn_metadata", original)
+        p._APPLIED.discard(patch_dsv41_attn_step_cache.__name__)
         sys.modules.pop(fake_mod_name, None)
 
 

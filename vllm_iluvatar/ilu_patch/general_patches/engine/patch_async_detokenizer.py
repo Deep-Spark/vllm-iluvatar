@@ -1,5 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wire nonblocking, exact long-prompt decoding into the async output loop."""
+"""Wire nonblocking, exact long-prompt decoding into the async output loop.
+
+Corresponds to: vllm/v1/engine/detokenizer.py, vllm/v1/engine/async_llm.py
+Target: detokenizer.FastIncrementalDetokenizer, AsyncLLM._run_output_handler
+Baseline: vLLM 0.31.0 at db9527a468
+Why: Long-prompt output detokenization can block the asynchronous output loop.
+How: Replace the incremental detokenizer class in its defining module and bind
+    the copied output loop that prepares detokenizers without blocking.
+Scope: AsyncLLM output processing when VLLM_ILU_ASYNC_DETOKENIZER is enabled
+    (default true) and tokenizers is in [0.22.0, 0.24.0).
+Remove: When upstream vLLM detokenizes long prompts without blocking the output loop.
+Fingerprint: AsyncLLM._run_output_handler
+    af9f4cc5aa44a56f314dce98d058236ac0dc1438c1875d174e69737371452efc
+"""
 
 import inspect
 

@@ -309,16 +309,17 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
         placement = get_placement()
         n_physical_experts = config.n_routed_experts + eplb_config.num_redundant_experts
-        if placement is not None:
-            assert config.n_routed_experts == 384
+        if placement is not None and config.n_routed_experts == 384:
             assert (
                 not parallel_config.enable_eplb
                 and eplb_config.num_redundant_experts == 0
             )
             # Storage uses physical slots; gate and Top6 remain logical.
+            # DSpark draft layers are numbered from 40 and keep their layout.
             layer_idx = int(prefix.split("layers.")[1].split(".")[0])
-            placement.ensure_layer(layer_idx)
-            n_physical_experts = placement.physical_experts[layer_idx]
+            if layer_idx < 40:
+                placement.ensure_layer(layer_idx)
+                n_physical_experts = placement.physical_experts[layer_idx]
         if n_physical_experts % tp_size != 0:
             raise ValueError(
                 f"n_physical_experts={n_physical_experts} must be divisible "
@@ -1759,7 +1760,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
 
     def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
-        if self._dp8_prefill_packed or os.environ.get("DP8_STATIC_PLACEMENT"):
+        from .dp8_static_placement import get_placement
+
+        if self._dp8_prefill_packed or get_placement() is not None:
             return self._dp8_agrs_routed_experts(
                 hidden_states, input_ids, ctx, dist_group, sizes
             )
@@ -3696,7 +3699,9 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
     _forward = _forward_full
 
     def get_expert_mapping(self):
-        if not os.environ.get("DP8_STATIC_PLACEMENT"):
+        from .dp8_static_placement import get_placement
+
+        if get_placement() is None:
             return super().get_expert_mapping()
         # Checkpoint aliases emitted by the outer loader already name physical
         # slots, so use identity mappings up to the largest layer namespace.
@@ -3704,8 +3709,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
         from vllm_iluvatar.models.deepseek_v4.model import (
             fused_moe_make_expert_params_mapping,
         )
-
-        from .dp8_static_placement import get_placement
 
         return fused_moe_make_expert_params_mapping(
             self,

@@ -10,14 +10,14 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from dsv41_kernels import _prefill_libraries as _prefill_libs
-from dsv41_kernels import prefill_dp8_ops as _dp8_ops
 
 
 @lru_cache(maxsize=1)
 def report_active(path: str | None) -> None:
     directory = os.getenv("DP8_IDENTITY_DIR")
     if directory:
+        from dsv41_kernels import _prefill_libraries as _prefill_libs
+
         lib = _prefill_libs.library_path("prefill_dp8_mhc").resolve()
         record = {
             "pid": os.getpid(),
@@ -81,6 +81,8 @@ def apply_owned(
     if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
         return False
     with torch.cuda.device(x.device):
+        from dsv41_kernels import prefill_dp8_ops as _dp8_ops
+
         _dp8_ops.engram_owned_gate(
             x,
             kv,

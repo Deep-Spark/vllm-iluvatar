@@ -58,6 +58,7 @@ viable block-FP8 dense path.
 from __future__ import annotations
 
 import functools
+import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -956,6 +957,8 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
                 and A.shape[0] >= 128
                 and (A.shape[1] % 8 == 0)
                 and A.shape[1] <= 8192
+                and os.environ.get("DP8_FAST_OPS", "0").strip().lower()
+                not in ("", "0", "false", "no", "off")
             ):
                 from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
 

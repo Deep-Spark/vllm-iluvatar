@@ -24,6 +24,13 @@ Scope    : V2 GPU model runner staged writes and prefix-cached
 Remove   : Once upstream vLLM adopts persistent UVA pools for
            StagedWriteTensor/FusedStagedWriter and prefix-cached token tail
            slicing in V2 scheduler/worker.
+Fingerprint:
+  UvaBufferPool.__init__ c6d8be1ab210aa2cacbca5615b297dd9cb6c352f9fbcb2e1ea0588c0ea43a85c
+  StagedWriteTensor.stage_write dd6afc5cef5492a9f766f86ac8f536fb82cf36e8f276788adde0d01d9e485a9a
+  StagedWriteTensor.stage_write_elem 09efe079eae824a797474c051d93224407867844a7b114734ac6c5a14317cafb
+  StagedWriteTensor.apply_write e8fc4184b8a457abfbf938ea6b9d83084aa71fdd7f23a5a37b0205740a499046
+  FusedStagedWriter.apply d87f80a9954973e05f22e4982d5d20d9d82b358595cfce3c16d8b9714f2a87a4
+  _apply_write_kernel 3576b0b2aa832fc2e9c21fa373277c3fd9cee59b80a8c2d461ab9889d53098f4
 """
 
 from __future__ import annotations

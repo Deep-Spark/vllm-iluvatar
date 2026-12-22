@@ -1729,7 +1729,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 return None
         else:
             if (
-                not self._share_q_projection_output
+                not getattr(self, "_share_q_projection_output", False)
                 or not envs.VLLM_ILU_V41_FUSED_Q_QUANT
                 or not hasattr(self, "_q_fp8_pt")
                 or not hasattr(self, "_q_scale_pt")
@@ -2426,7 +2426,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         # BF16 main-query projection. On long all-prefill batches, finish it
         # before materializing Q so a 1 GiB Q never overlaps the score workspace.
         early_selection = (
-            self._indexer_before_query
+            getattr(self, "_indexer_before_query", False)
             and not cache_only
             and indexer is not None
             and kv.shape[0] > 8192
@@ -2465,7 +2465,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     (kv.shape[0], 1, self.head_dim), dtype=kv.dtype, device=kv.device
                 )
             elif (
-                self._share_q_projection_output
+                getattr(self, "_share_q_projection_output", False)
                 and not cache_only
                 and out is not None
                 and isinstance(qr, torch.Tensor)
@@ -2496,23 +2496,24 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     )
             else:
                 q = self._wq_b_proj(qr)
-            self._fused_qnorm_rope_kv_insert(
-                q, kv, positions, attn_metadata, quantize_query=not prune_query
-            )
+            if prune_query:
+                self._fused_qnorm_rope_kv_insert(
+                    q, kv, positions, attn_metadata, quantize_query=False
+                )
+            else:
+                # Preserve the original call signature for implementations that
+                # override this method without the quantize_query argument.
+                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         if indexer is not None and not early_selection:
-            if cache_only and terminal_swa is None:
-                if indexer.owns_k:
-                    indexer._produce_k(latent, positions, self.indexer_rotary_emb)
-            else:
-                index_q, _, index_weights_out = indexer(
-                    qr,
-                    latent,
-                    indexer_weights,
-                    positions,
-                    self.indexer_rotary_emb,
-                    cache_only=terminal_swa is not None,
-                )
+            index_q, _, index_weights_out = indexer(
+                qr,
+                latent,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                cache_only=terminal_swa is not None,
+            )
 
         # Caches for this layer are written. The producer counts one call per
         # layer; the rank send starts only after that count hits zero.

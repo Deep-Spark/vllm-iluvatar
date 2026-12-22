@@ -8,7 +8,27 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from dsv41_kernels import prefill_dp8_ops as _dp8_ops
+
+
+class _LazyPrefillOps:
+    """Load ``dsv41_kernels.prefill_dp8_ops`` on the first operator call.
+
+    Default model modules import this file, and the kernel package is only
+    required when a prefill operator is actually invoked.
+    """
+
+    def __init__(self) -> None:
+        self._module = None
+
+    def __getattr__(self, name: str) -> Any:
+        if self._module is None:
+            from dsv41_kernels import prefill_dp8_ops
+
+            self._module = prefill_dp8_ops
+        return getattr(self._module, name)
+
+
+_dp8_ops = _LazyPrefillOps()
 
 
 def _env_flag(name: str, default: bool) -> bool:

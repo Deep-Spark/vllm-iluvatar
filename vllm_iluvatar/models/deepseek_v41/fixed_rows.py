@@ -7,7 +7,6 @@ import os
 from functools import lru_cache
 
 import torch
-from dsv41_kernels.prefill_row_guard import protect_rows
 
 
 def capacity(tokens: int, topk: int, pct: int) -> int:
@@ -30,6 +29,8 @@ _flags_for_copy = None
 
 def protect(inverse, layout, actual, cap, group):
     global _step_group
+    from dsv41_kernels.prefill_row_guard import protect_rows
+
     used, sticky = _buffers(actual.device)
     protect_rows(inverse, layout, actual, used, sticky, int(cap))
     _step_group = group

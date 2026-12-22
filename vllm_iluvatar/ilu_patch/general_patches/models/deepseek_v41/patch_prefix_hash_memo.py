@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Connect the per-engine hash memo for opt-in TG300 DP8/EP8 Offload producers.
 
+Corresponds to: vllm/v1/engine/core.py, vllm/v1/core/kv_cache_utils.py
 Target: EngineCore.preprocess_add_request and its instance reset_prefix_cache
 on vLLM 0.31. Contextual requests and new suffixes use the stock block hasher.
+Baseline: vLLM 0.31.0 at db9527a468
+Why: Repeated requests with the same long prefix recompute the same block hashes.
+How: Register first-request setup that wraps the stock plain-text request hasher
+    with a per-engine memo and clears that memo after a successful prefix-cache reset.
+Scope: Opt-in through VLLM_ILU_V41_PREFIX_HASH_MEMO, limited to TG300 V4.1
+    DP8/EP8 Offload producers using the stock request block hasher.
+Remove: When upstream request hashing reuses hashes of repeated prefixes.
 """
 
 from functools import wraps

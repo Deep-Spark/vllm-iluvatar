@@ -1,5 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select batched offload key creation for TG300 V4.1 DP8/EP8 producers."""
+"""Select batched offload key creation for TG300 V4.1 DP8/EP8 producers.
+
+Corresponds to:
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+  - vllm/v1/kv_offload/cpu/manager.py
+Target: EngineCore.preprocess_add_request through the shared request setup,
+    and the offload scheduler key creation installed on the first request.
+Baseline: vLLM 0.31.0 at db9527a468
+Why: Long prompts create offload keys and token positions one at a time.
+How: Register a first-request setup that installs batched key creation for
+    matching TG300 V4.1 DP8/EP8 Offload producers.
+Scope: Opt-in through VLLM_ILU_V41_OFFLOAD_BULK_KEYS, limited to the producer
+    configuration checked by is_tg300_dp8_offload_producer.
+Remove: When upstream offload scheduling creates keys in batches.
+"""
 
 from vllm_iluvatar import envs
 

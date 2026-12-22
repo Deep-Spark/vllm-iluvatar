@@ -497,6 +497,32 @@ def test_missing_scale_is_caught_at_finalisation(monkeypatch):
         method.process_weights_after_loading(layer)
 
 
+def test_dummy_load_skips_conversion_coverage(monkeypatch):
+    """``--load-format dummy`` never streams shards; finalize must still bind."""
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.fp8."
+        "get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    local = {e: e for e in range(NUM_EXPERTS)}
+    layer, method = _make_layer(
+        IluFp8ToFp4OnlineMoEMethod, 1, 0, local, converter_backend="torch"
+    )
+    # DummyModelLoader fills tensors but never calls weight_loader.
+    assert not method._converted
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    layer.w2_weight_scale.data.fill_(-1.0)
+    method.process_weights_after_loading(layer)
+    assert method._compute is not None
+    assert torch.isfinite(layer.w13_weight_scale).all()
+    assert (layer.w13_weight_scale >= 1e-8).all()
+    assert "w13_weight_scale_inv" not in layer._parameters
+    assert "w2_weight_scale_inv" not in layer._parameters
+
+
 def test_fused_3d_expert_tensor_is_rejected(monkeypatch):
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.fp8."

@@ -226,3 +226,38 @@ def test_process_weights_publishes_int8_and_drops_the_block_scale(monkeypatch):
     assert tuple(layer.weight_scale.shape) == (64, 1)
     assert layer.weight_scale.dtype is torch.float32
     assert layer.input_scale is None and layer.azp_adj is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dummy_create_allocates_int8_contract(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    method = _select(monkeypatch, "ivcore11", "model.layers.0.mlp.down_proj")
+    layer = nn.Module()
+    with torch.device("cuda"):
+        method.create_weights(
+            layer,
+            input_size_per_partition=128,
+            output_partition_sizes=[64],
+            input_size=128,
+            output_size=64,
+            params_dtype=torch.bfloat16,
+        )
+    assert getattr(layer, "_ilu_dummy_contract", False)
+    assert layer.weight.dtype is torch.int8
+    assert tuple(layer.weight.shape) == (64, 128)
+    assert torch.equal(layer.weight_scale, torch.ones(64, 1, device="cuda"))
+    method.process_weights_after_loading(layer)
+    assert layer.weight.dtype is torch.int8
+    assert layer.weight_scale is not None
+
+
+def test_dummy_process_raises_without_contract(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    method = _select(monkeypatch, "ivcore11", "model.layers.0.mlp.down_proj")
+    layer = nn.Module()
+    with pytest.raises(RuntimeError, match="_ilu_dummy_contract missing"):
+        method.process_weights_after_loading(layer)

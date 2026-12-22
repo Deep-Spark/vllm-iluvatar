@@ -48,6 +48,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from vllm_iluvatar.models.common.dummy_side_tables import DummySideTablesMixin
 from vllm_iluvatar.models.deepseek_v4.model import _make_fp8_weights_mapper
 from vllm_iluvatar.models.deepseek_v41.model import IluDeepseekV41ForCausalLM
 
@@ -118,6 +119,7 @@ def _make_vl_weights_mapper() -> WeightsMapper:
     dummy_inputs=DeepseekV4VLDummyInputsBuilder,
 )
 class IluDeepseekV41VLForCausalLM(
+    DummySideTablesMixin,
     nn.Module,
     SupportsMultiModal,
     SupportsPP,
@@ -355,6 +357,17 @@ class IluDeepseekV41VLForCausalLM(
     # draft to hand a residual to.
 
     # ---- weights ----------------------------------------------------------
+
+    def install_dummy_side_tables(self) -> None:
+        # Top-level registry entry is this VL wrapper; Engram lives on
+        # ``language_model`` (IluDeepseekV41ForCausalLM).
+        install = getattr(self.language_model, "install_dummy_side_tables", None)
+        if install is None:
+            raise RuntimeError(
+                "VL language_model is missing install_dummy_side_tables "
+                f"(got {type(self.language_model).__name__})"
+            )
+        install()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Split the mapped stream into the text model and the tower.

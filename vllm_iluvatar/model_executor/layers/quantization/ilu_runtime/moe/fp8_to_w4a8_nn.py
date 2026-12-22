@@ -24,6 +24,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe impor
     IluW4A8NNMoEMethod,
     validate_nn_pack_version,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
     W4A8GroupGemmInfo,
 )
@@ -178,8 +179,6 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
         params_dtype,
         **attrs,
     ):
-        from vllm.config import get_current_vllm_config
-
         h, i = hidden_size, intermediate_size_per_partition
         moe = layer.moe_config
         if (
@@ -194,20 +193,7 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             )
         if tuple(self.weight_block_size or ()) != (128, 128) or h % 128 or i % 128:
             raise ValueError("W4A8 NN requires 128-aligned block-FP8 TP shards")
-        try:
-            config = get_current_vllm_config()
-        except AssertionError:
-            config = None
-        load_format = getattr(
-            getattr(config, "load_config", None), "load_format", "auto"
-        )
-        if str(getattr(load_format, "value", load_format)) not in {
-            "auto",
-            "safetensors",
-            "pt",
-            "npcache",
-        }:
-            raise ValueError("W4A8 NN streaming conversion requires sequential loading")
+        weight_utils.require_non_streaming_load(where="W4A8 NN streaming conversion")
         self._layer = layer
         self._hidden, self._intermediate, self._num_experts = h, i, num_experts
         self.gemm1_info = W4A8GroupGemmInfo("NN", h, 2 * i)
@@ -223,8 +209,8 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             ("w2", self.gemm2_info, (h // 128, i * moe.tp_size // 128)),
         ):
             weight = torch.nn.Parameter(
-                torch.empty(
-                    num_experts, *info.get_pad_weight_shape(), dtype=torch.int8
+                weight_utils.alloc_for_load(
+                    (num_experts, *info.get_pad_weight_shape()), torch.int8
                 ),
                 requires_grad=False,
             )
@@ -232,7 +218,9 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             set_weight_attrs(weight, attrs)
             weight.weight_loader = self._loader(layer, group, scale=False)
             scale = torch.nn.Parameter(
-                torch.empty(num_experts, 1, info.n, dtype=torch.float32),
+                weight_utils.alloc_for_load(
+                    (num_experts, 1, info.n), torch.float32, scale=True
+                ),
                 requires_grad=False,
             )
             scale.ilu_derived_at_load = True
@@ -359,10 +347,15 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             for e in range(self._num_experts)
             for g, s in (("w13", "w1"), ("w13", "w3"), ("w2", "w2"))
         }
-        if self._converted != expected or self._weights or self._scales:
-            raise RuntimeError(
-                f"missing FP8 expert shards: {sorted(expected - self._converted)[:16]}"
-            )
+
+        def _check_converted() -> None:
+            if self._converted != expected or self._weights or self._scales:
+                raise RuntimeError(
+                    "missing FP8 expert shards: "
+                    f"{sorted(expected - self._converted)[:16]}"
+                )
+
+        weight_utils.dummy_guard(_check_converted, *weight_utils.moe_scale_data(layer))
         del layer.w13_weight_scale_inv
         del layer.w2_weight_scale_inv
         self._finalized = True

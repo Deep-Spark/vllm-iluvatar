@@ -360,6 +360,8 @@ class IluEngram(nn.Module):
     """One engram layer: hash -> table lookup -> wkv -> gated add."""
 
     supports_prefix_lookup = True
+    # Default for instances built without ``__init__`` (unit-test stubs).
+    _dummy_storage = False
 
     def __init__(
         self,
@@ -415,6 +417,7 @@ class IluEngram(nn.Module):
         self.wkv_scale: torch.Tensor | None = None
         self.q_weight: torch.Tensor | None = None
         self.k_weight: torch.Tensor | None = None
+        self._dummy_storage = False
 
         # wkv emits hc_mult key streams plus one value stream, all hidden_size wide.
         # The key streams only ever feed sums over hidden, so each rank can keep just
@@ -537,8 +540,23 @@ class IluEngram(nn.Module):
             else None
         )
 
+    def ensure_dummy_storage(self) -> None:
+        """Bringup under ``--load-format dummy``: no mmap, skip real lookup.
+
+        Decoder only applies Engram when ``_rows is not None``; leaving rows
+        unset makes the layer a no-op (same idea as Hy4 ``ensure_dummy_storage``).
+        Mode flag only — do not treat missing ``wkv_weight`` as dummy.
+        """
+        self._dummy_storage = True
+        self._rows = None
+
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Prefetch this replica's heads; across-DP keeps synchronous collectives."""
+        # Dummy bringup: leave ``_rows`` unset so the decoder skips Engram.
+        if getattr(self, "_dummy_storage", False):
+            self._hash_ids = hash_ids
+            self._rows = None
+            return
         context = get_forward_context() if is_forward_context_available() else None
         plan = (
             context.additional_kwargs.get(_PREFIX_LOOKUP_PLAN)
@@ -594,8 +612,12 @@ class IluEngram(nn.Module):
         # is in play.
         if self.wkv_scale is None:
             x = rows.flatten(-2)
+            # ivcore11 sets ``use_decode_linear``; default tree uses the env flag.
+            use_linear = getattr(self, "use_decode_linear", None)
+            if use_linear is None:
+                use_linear = envs.VLLM_ILU_ENGRAM_LINEAR
             if (
-                envs.VLLM_ILU_ENGRAM_LINEAR
+                use_linear
                 and 0 < x.shape[0] <= 32
                 and x.dtype == torch.bfloat16
                 and self.wkv_weight.dtype == torch.bfloat16

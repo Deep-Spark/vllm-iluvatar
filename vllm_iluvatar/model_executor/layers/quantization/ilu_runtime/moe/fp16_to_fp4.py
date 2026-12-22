@@ -282,10 +282,11 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
                 del layer._parameters[name]
             elif hasattr(layer, name):
                 delattr(layer, name)
-        # Parent allocates ix30 scales with ``torch.empty``. Convert writes
-        # every column, but a missed shard used to leave NaN scales that
-        # ``group_gemm_fp4`` turns into NaN logits. Ones are a finite default
-        # until convert overwrites them.
+        # Dummy create already filled neutral scales via parent
+        # ``alloc_for_load(scale=True)``. Real load still starts from
+        # ``torch.empty``; ones are the finite default until convert
+        # overwrites every column (a missed shard used to leave NaN that
+        # ``group_gemm_fp4`` turns into NaN logits).
         layer.w13_weight_scale.data.fill_(1.0)
         layer.w2_weight_scale.data.fill_(1.0)
         logger.info_once(

@@ -436,6 +436,10 @@ class IluDeepseekSparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             _LAYER_TYPE_SWAONLY: None,
             _LAYER_TYPE_C4A: None,
             _LAYER_TYPE_C128A: None,
+            # The upstream multi-step draft refresh reads all five keys,
+            # including layer types absent from this rank.
+            "c1a": None,
+            "c2a": None,
         }
         if (
             num_decode_tokens == 0

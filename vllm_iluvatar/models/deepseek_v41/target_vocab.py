@@ -188,6 +188,25 @@ class TargetVocab:
             return 0
         return int(batch.num_tokens)
 
+    def sync_vote(self, *, idle: bool) -> int:
+        # An idle participant contributes no rows. Zero still vetoes sharding
+        # for an unsupported batch or a rank without the projection hook.
+        if idle:
+            return -1 if self.fused_limit else 0
+        return self.vote
+
+    def resolve_capacity(self, votes: torch.Tensor | None) -> None:
+        cap = 0
+        if votes is not None and bool(torch.all(votes != 0)):
+            cap = max(0, int(votes.max()))
+            # Mixed local FP32 and BF16 projections must retain their own precision.
+            if 0 < self.fused_limit < cap and bool(
+                torch.any((votes > 0) & (votes <= self.fused_limit))
+            ):
+                cap = 0
+        self.capacity_now = cap
+        self.vote = 0
+
     def can_use_batch(
         self, runner, hidden, batch, cap: int, *, use_dspark: bool
     ) -> bool:

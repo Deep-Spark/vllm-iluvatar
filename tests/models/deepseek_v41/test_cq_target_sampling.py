@@ -229,6 +229,38 @@ def test_target_vocab_syncs_dspark_fallback_across_ranks(
     assert tv.partial is None
 
 
+def test_target_vocab_sync_vote_and_resolve_capacity():
+    from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
+
+    tv = TargetVocab.__new__(TargetVocab)
+    tv.vote = 6
+    tv.fused_limit = 64
+    assert tv.sync_vote(idle=False) == 6
+    assert tv.sync_vote(idle=True) == -1
+    tv.fused_limit = 0
+    assert tv.sync_vote(idle=True) == 0
+
+    cases = [
+        (64, None, 0),
+        (64, [-1, -1], 0),
+        (64, [4, -1, -1, -1, -1, -1, -1, -1], 4),
+        (64, [6, 12], 12),
+        (64, [0, 12], 0),
+        (64, [60, 66], 0),
+        (64, [4, 68, 4, 4, 4, 4, 4, 4], 0),
+        (64, [68, 72], 72),
+        (0, [4, 68, 4, 4, 4, 4, 4, 4], 68),
+    ]
+    for limit, votes, expected in cases:
+        tv.fused_limit = limit
+        tv.vote = 6
+        tv.capacity_now = 24
+        tv.resolve_capacity(
+            None if votes is None else torch.tensor(votes, dtype=torch.int32)
+        )
+        assert tv.capacity_now == expected and tv.vote == 0
+
+
 @requires_corex30
 @pytest.mark.parametrize("cap,dp_size", [(24, 8), (12, 16)])
 def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):

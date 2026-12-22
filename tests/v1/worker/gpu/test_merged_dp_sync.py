@@ -14,6 +14,22 @@ from vllm_iluvatar.v1.worker.gpu import dp_utils
 from vllm_iluvatar.v1.worker.gpu import merged_dp_sync as merged
 
 
+class _StubTarget:
+    def __init__(self, vote: int, idle_vote: int = -1):
+        self.vote = vote
+        self.idle_vote = idle_vote
+        self.idle_seen: list[bool] = []
+        self.resolved: list[list[int] | None] = []
+
+    def sync_vote(self, *, idle: bool) -> int:
+        self.idle_seen.append(idle)
+        return self.idle_vote if idle else self.vote
+
+    def resolve_capacity(self, votes: torch.Tensor | None) -> None:
+        self.resolved.append(None if votes is None else votes.tolist())
+        self.vote = 0
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -26,7 +42,6 @@ from vllm_iluvatar.v1.worker.gpu import merged_dp_sync as merged
         "varlen",
         "sharded",
         "one_shard",
-        "mixed_precision",
     ],
 )
 @pytest.mark.parametrize("rank", [0, 1])
@@ -59,14 +74,9 @@ def test_agreement_matches_upstream(monkeypatch, scenario, rank):
     votes = {
         "sharded": (6, 12),
         "one_shard": (0, 12),
-        "mixed_precision": (60, 66),
         "skip": (6, 12),
     }.get(scenario)
-    state = (
-        SimpleNamespace(vote=votes[rank], fused_limit=64, capacity_now=24)
-        if votes
-        else None
-    )
+    state = _StubTarget(votes[rank]) if votes else None
     monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: state))
     packed = data.clone()
     if votes:
@@ -129,8 +139,9 @@ def test_agreement_matches_upstream(monkeypatch, scenario, rank):
         bool(data[6, rank]) if scenario == "skip" else bool(torch.all(data[6] == 1))
     )
     if state is not None:
+        assert state.idle_seen == [False]
         assert state.vote == 0
-        assert state.capacity_now == (12 if scenario == "sharded" else 0)
+        assert state.resolved == [None if scenario == "skip" else list(votes)]
     assert get_last_all_ranks_decode_only() == expected
     assert calls == ([] if scenario == "skip" else [(6, 2), (8, 2)])
 
@@ -141,7 +152,7 @@ def test_all_idle_dummy_short_circuits_to_zero_tokens(monkeypatch):
         was_idle_dummy_short_circuited,
     )
 
-    state = SimpleNamespace(vote=6, fused_limit=64, capacity_now=24)
+    state = _StubTarget(vote=6, idle_vote=-1)
     monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: state))
 
     def reduce(tensor, group):
@@ -172,14 +183,16 @@ def test_all_idle_dummy_short_circuits_to_zero_tokens(monkeypatch):
         assert was_idle_dummy_short_circuited() is True
     assert desc == Desc(cg_mode=Mode.NONE, num_tokens=0, num_reqs=0)
     assert sync is None
-    assert state.vote == state.capacity_now == 0
+    assert state.idle_seen == [True]
+    assert state.resolved == [[-1, -1]]
+    assert state.vote == 0
     assert get_last_all_ranks_decode_only() is False
 
 
-@pytest.mark.parametrize("active, idle, expected", [(6, -1, 6), (0, -1, 0), (6, 0, 0)])
+@pytest.mark.parametrize("active, idle_vote", [(6, -1), (0, -1), (6, 0)])
 @pytest.mark.parametrize("rank", [0, 1])
 def test_mixed_real_and_idle_dummy_runs_normal_agreement(
-    monkeypatch, active, idle, expected, rank
+    monkeypatch, active, idle_vote, rank
 ):
     from contextlib import nullcontext
 
@@ -188,12 +201,12 @@ def test_mixed_real_and_idle_dummy_runs_normal_agreement(
         was_idle_dummy_short_circuited,
     )
 
-    state = SimpleNamespace(vote=active, fused_limit=64 if idle else 0, capacity_now=24)
+    state = _StubTarget(vote=active, idle_vote=idle_vote)
     monkeypatch.setattr(merged, "target_vocab_step", SimpleNamespace(get=lambda: state))
 
     def reduce(tensor, group):
         peer = 1 - rank
-        vote = idle if peer else active
+        vote = idle_vote if peer else active
         tensor[:, peer] = torch.tensor(
             [6, Mode.FULL.value, 6, -1, 0, 1, 1 | (vote << 1), peer], dtype=torch.int32
         )
@@ -223,7 +236,9 @@ def test_mixed_real_and_idle_dummy_runs_normal_agreement(
             uniform_decode=True,
         )
         assert was_idle_dummy_short_circuited() is False
-    assert state.capacity_now == expected and state.vote == 0
+    assert state.idle_seen == [bool(rank)]
+    assert state.resolved == [[active, idle_vote]]
+    assert state.vote == 0
     assert desc.num_tokens == 6
     assert desc.cg_mode == Mode.FULL
     assert sync is not None

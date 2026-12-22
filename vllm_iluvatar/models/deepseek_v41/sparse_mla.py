@@ -80,6 +80,11 @@ def _spec_compressed_block_size(
 
 
 class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder):
+    _swa_ring_size: int = 4
+    _swa_ring_idx: int = 0
+    _swa_ring_init_cap: int = 512
+    _swa_pin_ring = None
+
     """SWA metadata builder base for v4.1.
 
     The shared builder classifies decode layer types by the v4.0 ratios
@@ -117,6 +122,28 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
         self._layer_types = {
             deepseek_layer_type(int(ratio)) for ratio in compress_ratios
         }
+        self._swa_ring_size = max(
+            4, getattr(self.vllm_config, "max_concurrent_batches", 4) + 1
+        )
+        self._swa_ring_idx = 0
+        self._swa_ring_init_cap = max(
+            512, 3 * self.vllm_config.scheduler_config.max_num_seqs + 2
+        )
+        self._swa_pin_ring = None
+
+    def _get_swa_ring_slot(self, needed: int):
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_swa_metadata import (
+            DP8SWAMetadataMixin,
+        )
+
+        return DP8SWAMetadataMixin._get_swa_ring_slot(self, needed)
+
+    def _build_prefill_metadata(self, *args, **kwargs):
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_swa_metadata import (
+            DP8SWAMetadataMixin,
+        )
+
+        return DP8SWAMetadataMixin._build_prefill_metadata(self, *args, **kwargs)
 
     def build(
         self,
@@ -139,13 +166,21 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
             and not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
         )
         try:
-            metadata = super().build(
-                common_prefix_len,
-                cm,
-                fast_build,
-                replay_start=replay_start,
-                _skip_decode_swa_kernel=skip_first_dec,
-            )
+            if ilu_envs.VLLM_ILU_V41_SWA_FAST_META:
+                metadata = self._build_prefill_metadata(
+                    common_prefix_len,
+                    cm,
+                    fast_build,
+                    replay_start=replay_start,
+                    _skip_decode_swa_kernel=skip_first_dec,
+                )
+            else:
+                metadata = super().build(
+                    common_prefix_len,
+                    cm,
+                    fast_build,
+                    replay_start=replay_start,
+                )
         finally:
             cm.causal = causal
         metadata.causal = causal

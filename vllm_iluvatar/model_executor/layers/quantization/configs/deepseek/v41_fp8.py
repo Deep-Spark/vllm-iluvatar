@@ -94,14 +94,22 @@ class IluDeepseekV41FP8Config(IluDeepseekV4FP8Config):
                 # old switch, so FP8-source INT8 on ivcore30 needs its own opt-in.
                 # Ordinary Linear execution preferences never control this BMM.
                 arch = cuda_arch()
+                perf_int8 = envs.VLLM_ILU_DSV41_PERF
+                if perf_int8 and arch == "ivcore30":
+                    from vllm.config import get_current_vllm_config_or_none
+
+                    from .quant_extensions import grouped_int8_excluded
+
+                    current = get_current_vllm_config_or_none()
+                    if grouped_int8_excluded(current):
+                        # Archived DP8/EP8 Offload prefill keeps its FP8 wo_a
+                        # unless the dedicated INT8 switch is set.
+                        perf_int8 = False
                 use_grouped_int8 = (
                     arch == "ivcore11" and envs.VLLM_ILU_DS41_GROUPED_INT8_O_PROJ
                 ) or (
                     arch == "ivcore30"
-                    and (
-                        envs.VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8
-                        or envs.VLLM_ILU_DSV41_PERF
-                    )
+                    and (envs.VLLM_ILU_DS41_IVCORE30_FP8_WOA_INT8 or perf_int8)
                 )
                 if use_grouped_int8:
                     from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (

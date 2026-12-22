@@ -128,16 +128,14 @@ class IluWorker(Worker):
         )
 
         report_worker_malloc_tail_pad_status()
-        from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
-            bind_staged_write_opt_model,
-        )
+        from vllm_iluvatar.runtime_extensions import run_worker_init_hooks
 
         # RequestState allocates StagedWriteTensor during runner construction,
         # which happens inside super().init_device() and before load_model().
         # Unit tests may construct IluWorker without vllm_config.
         vllm_config = getattr(self, "vllm_config", None)
         if vllm_config is not None:
-            bind_staged_write_opt_model(vllm_config)
+            run_worker_init_hooks(vllm_config)
         super().init_device()
 
         # V1 only arms this event for async scheduling. Sync PP can also
@@ -1339,8 +1337,3 @@ def _model_output_has_kv_events(model_output) -> bool:
         or kv_out.failed_recving
         or kv_out.kv_connector_worker_meta
     )
-
-
-from .cq_gc_sync import attach as _attach_sync_gc  # noqa: E402
-
-_attach_sync_gc(IluWorker)

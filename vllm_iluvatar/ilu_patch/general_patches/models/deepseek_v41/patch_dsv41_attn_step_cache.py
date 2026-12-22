@@ -32,10 +32,6 @@ from typing import Any
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_patch import general_patch as p
-from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
-    attn_metadata_step_scope,
-    replay_start_cpu_scope,
-)
 
 
 def register() -> None:
@@ -57,6 +53,11 @@ def _apply() -> None:
     import numpy as np
     import torch
     from vllm.v1.worker.gpu import attn_utils
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
+        attn_metadata_step_scope,
+        replay_start_cpu_scope,
+    )
 
     orig_build = attn_utils.build_attn_metadata
 

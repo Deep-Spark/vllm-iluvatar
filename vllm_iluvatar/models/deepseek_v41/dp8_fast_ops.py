@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 class _LazyPrefillOps:
@@ -32,14 +33,14 @@ _dp8_ops = _LazyPrefillOps()
 
 
 def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
+    raw = dp8_getenv(name)
     if raw is None or raw == "":
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
+    raw = dp8_getenv(name)
     if raw is None or raw == "":
         return default
     return int(raw.strip())

@@ -58,11 +58,9 @@ viable block-FP8 dense path.
 from __future__ import annotations
 
 import functools
-import os
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import ClassVar, NamedTuple
 
 import torch
@@ -83,9 +81,6 @@ _is_ivcore30_fn = is_ivcore30
 _IXMM_FP8_GEMV_MAX_M = 16
 _IXMM_FP8_GEMV_OP = "fp8_per_channel_gemv"
 _IXMM_BACKEND = "ixmm"
-_Q_PROJECTION_OUTPUT: ContextVar[tuple[int, torch.Tensor] | None] = ContextVar(
-    "q_projection_output", default=None
-)
 
 # One-forward pre-quantized activation handoff. The DeepSeek-V4.1 MHC pre-norm
 # kernel (``mhc_pre_with_sqrsum_fp8``) can fold the per-token fp8 quant of
@@ -948,46 +943,22 @@ class IluFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if prequant is not None:
             a_fp8, a_scale = prequant
         else:
-            used_fast = False
-            if (
-                A.is_cuda
-                and A.dtype == torch.bfloat16
-                and A.is_contiguous()
-                and A.dim() == 2
-                and A.shape[0] >= 128
-                and (A.shape[1] % 8 == 0)
-                and A.shape[1] <= 8192
-                and os.environ.get("DP8_FAST_OPS", "0").strip().lower()
-                not in ("", "0", "false", "no", "off")
-            ):
-                from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+            from .linear_extensions import get_linear_extension
 
-                if dp8_fast_ops.FAST_FP8_QUANT:
-                    a_fp8 = torch.empty(
-                        A.shape, dtype=torch.float8_e4m3fn, device=A.device
-                    )
-                    a_scale = torch.empty(
-                        (A.shape[0],), dtype=torch.float32, device=A.device
-                    )
-                    dp8_fast_ops.fp8_per_token_quant_fast(A, a_fp8, a_scale)
-                    used_fast = True
-            if not used_fast:
+            extension = get_linear_extension()
+            quantized = None if extension is None else extension.quantize(A)
+            if quantized is None:
                 a_fp8, a_scale = ixfops.fp8_per_token_dynamic_scaled(A)
-        target = None
-        if B.shape[0] == 32768 and (
-            A.shape[0] > 8192 or _Q_PROJECTION_OUTPUT.get() is not None
-        ):
-            binding = _Q_PROJECTION_OUTPUT.get()
-            if binding is not None and binding[0] == A.data_ptr():
-                view = binding[1]
-                if (
-                    view.shape == (A.shape[0], B.shape[0])
-                    and view.is_contiguous()
-                    and view.device == A.device
-                    and view.dtype == self.config.out_dtype == torch.bfloat16
-                ):
-                    target = view
-        out = ixfops.fp8_per_channel_mm(a_fp8, B, a_scale, Bs, output=target)
+            else:
+                a_fp8, a_scale = quantized
+        from .linear_extensions import get_linear_extension
+
+        extension = get_linear_extension()
+        if extension is None:
+            out = ixfops.fp8_per_channel_mm(a_fp8, B, a_scale, Bs)
+        else:
+            target = extension.output_target(self, A, B)
+            out = ixfops.fp8_per_channel_mm(a_fp8, B, a_scale, Bs, output=target)
         return out.to(self.config.out_dtype)
 
     def _apply_block_scaled_mm_torch(

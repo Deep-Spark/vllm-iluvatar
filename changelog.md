@@ -19,10 +19,15 @@
   `VLLM_ILU_V41_OFFLOAD_BULK_KEYS`、`VLLM_ILU_V41_PREFIX_HASH_MEMO`、
   `VLLM_ILU_V41_INDEXER_FAST_META`、`VLLM_ILU_V41_SWA_FAST_META` 和
   `VLLM_ILU_V41_STAGED_WRITE_OPT`。设为 `1` 启用，设为 `0` 或不设置时保持原路径。
-  专用融合还使用默认关闭的 `DP8_FAST_OPS`。
-- 新增 `VLLM_ILU_ASYNC_DETOKENIZER` 和 `VLLM_ILU_API_REUSEPORT`，默认开启，
+  专用融合还使用默认关闭的 `DP8_FAST_OPS`。上述开关以及其余 `DP8_*`、`P1_*`
+  选项只在 `VLLM_ILU_DSV41_PERF=1` 时生效；总开关未设置或为 `0` 时，这些选项
+  不改变执行路径。TG300 DP8/EP8 Offload prefill 在 `VLLM_ILU_DSV41_PERF=1`
+  时沿用归档的模型实现、模型状态和 `wo_a` 量化方式。归档性能复现需要设置
+  `VLLM_ILU_DSV41_PERF=1`。
+- 新增 `VLLM_ILU_ASYNC_DETOKENIZER` 和 `VLLM_ILU_API_REUSEPORT`，默认关闭，
   分别启用异步长提示词解码和每个 API worker 的 `SO_REUSEPORT` 监听。
-  设为 `0` 可恢复原来的输出解码或监听方式。
+  设为 `1` 启用；不设置或设为 `0` 时保持原来的输出解码和监听方式。
+  DeepSeek-V4.1 TG300 DP8/EP8 prefill 的归档性能复现需要将这两项设为 `1`。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
   `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。

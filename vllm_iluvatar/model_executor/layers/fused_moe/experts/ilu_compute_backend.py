@@ -354,6 +354,20 @@ class MoEComputeSelection:
 
 _BACKENDS: dict[str, type[MoEComputeBackend]] = {}
 _BUILTINS_LOADED = False
+_COMPUTE_EXTENSIONS: dict[str, object] = {}
+
+
+def register_compute_extension(name: str, extension: object) -> None:
+    """Attach an optional implementation that a backend may delegate to.
+
+    The extension is supplied by its owner. This registry does not choose an
+    implementation from a model name or an environment variable.
+    """
+    _COMPUTE_EXTENSIONS[name] = extension
+
+
+def get_compute_extension(name: str) -> object | None:
+    return _COMPUTE_EXTENSIONS.get(name)
 
 
 def register_moe_backend(cls):

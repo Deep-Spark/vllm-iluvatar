@@ -9,14 +9,22 @@ import pytest
 import torch
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import (
+    DP8IndexerMetadataBuilder,
+    split_indexer_prefill_chunks,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
     attn_metadata_step_scope,
     get_attn_step_cache,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerMetadataBuilder,
-    split_indexer_prefill_chunks,
 )
+
+
+@pytest.fixture(autouse=True)
+def enable_model_perf(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
 
 
 def _make_stub_builder(
@@ -26,7 +34,7 @@ def _make_stub_builder(
 ) -> IluDeepseekV32IndexerMetadataBuilder:
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    builder = object.__new__(DP8IndexerMetadataBuilder)
     builder.device = device
     builder.compress_ratio = compress_ratio
     builder.max_prefill_buffer_size = max_prefill_buffer_size
@@ -192,11 +200,13 @@ def test_indexer_ring_growth_and_empty_chunks():
 def test_indexer_build_reuses_step_cache_across_groups(monkeypatch):
     from types import SimpleNamespace
 
-    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+        dp8_indexer_metadata as mod,
+    )
 
     device = torch.device("cpu")
-    b0 = object.__new__(mod.IluDeepseekV41IndexerMetadataBuilder)
-    b1 = object.__new__(mod.IluDeepseekV41IndexerMetadataBuilder)
+    b0 = object.__new__(mod.DP8IndexerMetadataBuilder)
+    b1 = object.__new__(mod.DP8IndexerMetadataBuilder)
     for b in (b0, b1):
         b.pcp_world_size = 1
         b.compress_ratio = 1
@@ -245,8 +255,9 @@ def test_indexer_build_reuses_step_cache_across_groups(monkeypatch):
     assert torch.all(m0.prefill.chunks[0].block_table == 3)
     assert torch.all(m1.prefill.chunks[0].block_table == 9)
 
-    shared = object.__new__(mod.IluDeepseekV32IndexerMetadataBuilder)
-    assert shared._use_v41_indexer_fast_meta is False
+    shared = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
+    assert getattr(shared, "_use_v41_indexer_fast_meta", False) is False
+    assert not hasattr(shared, "_build_prefill_chunks_fast")
     assert b0._use_v41_indexer_fast_meta is True
 
 
@@ -284,7 +295,7 @@ def test_overlapping_step_contexts_keep_their_own_metadata():
     from contextlib import ExitStack
     from contextvars import Context
 
-    from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
         attn_metadata_step_scope,
         get_attn_step_cache,
         get_replay_start_cpu,

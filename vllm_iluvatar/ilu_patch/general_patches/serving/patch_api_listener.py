@@ -9,7 +9,7 @@ Why: API workers that share one inherited listening socket can receive an
 How: Bind a private SO_REUSEPORT socket for each worker before serving, and
     propagate the replacement with rebind_module_func.
 Scope: Multi-process API servers whose inherited socket has SO_REUSEPORT set,
-    when VLLM_ILU_API_REUSEPORT is enabled (default true).
+    when VLLM_ILU_API_REUSEPORT is enabled (default false).
 Remove: When upstream uvicorn launchers give each API worker its own
     SO_REUSEPORT listener.
 """

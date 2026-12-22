@@ -15,8 +15,9 @@ Remove: When upstream prefix lookup batches full-prefix block checks.
 from __future__ import annotations
 
 import itertools
-import os
 from collections.abc import Sequence
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 def _cq_read_full_prefix(hashes, limit, groups, block_pool, computed) -> bool:
@@ -81,7 +82,7 @@ def _cq_read_full_prefix(hashes, limit, groups, block_pool, computed) -> bool:
 
 
 def register() -> None:
-    if os.getenv("DP8_KV_PREFIX_SCAN") != "1":
+    if dp8_getenv("DP8_KV_PREFIX_SCAN") != "1":
         return
     from vllm_iluvatar.ilu_patch import general_patch as p
 

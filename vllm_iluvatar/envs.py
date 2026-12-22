@@ -564,8 +564,8 @@ if TYPE_CHECKING:
     VLLM_ILU_V41_INDEXER_FAST_META: bool = False
     VLLM_ILU_V41_SWA_FAST_META: bool = False
     VLLM_ILU_V41_STAGED_WRITE_OPT: bool = False
-    VLLM_ILU_ASYNC_DETOKENIZER: bool = True
-    VLLM_ILU_API_REUSEPORT: bool = True
+    VLLM_ILU_ASYNC_DETOKENIZER: bool = False
+    VLLM_ILU_API_REUSEPORT: bool = False
     VLLM_ILU_GLM_DSA_INDEXER_PREPARE_FUSION: bool = True
     # Native 128x128 block-FP8 linear/MoE, UE8M0 scaling & TP16 FP32-reduce knobs.
     VLLM_ILU_FP8_BLOCK_SCALED_NATIVE: bool = False
@@ -952,6 +952,15 @@ def _dsv41_perf_enabled() -> bool:
     from vllm_iluvatar.ilu_util import arch
 
     return bool(_dsv41_perf_requested()) and (arch.is_ivcore30() or arch.is_ivcore11())
+
+
+def _dsv41_perf_subswitch(reader: Callable[[], bool | None]) -> Callable[[], bool]:
+    """Enable a DeepSeek-V4.1 prefill subswitch only with VLLM_ILU_DSV41_PERF."""
+
+    def read() -> bool:
+        return bool(_dsv41_perf_enabled()) and bool(reader())
+
+    return read
 
 
 _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
@@ -1379,23 +1388,29 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2": _bool_reader(
         "VLLM_ILU_V41_REMOTE_REPLAY_ALIGN2", "1"
     ),
-    "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH": _bool_reader(
-        "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH", "0"
+    "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH", "0")
     ),
-    "VLLM_ILU_V41_OFFLOAD_BULK_KEYS": _bool_reader(
-        "VLLM_ILU_V41_OFFLOAD_BULK_KEYS", "0"
+    "VLLM_ILU_V41_OFFLOAD_BULK_KEYS": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_OFFLOAD_BULK_KEYS", "0")
     ),
-    "VLLM_ILU_V41_PREFIX_HASH_MEMO": _bool_reader("VLLM_ILU_V41_PREFIX_HASH_MEMO", "0"),
-    "VLLM_ILU_V41_OFFLOAD_ENGRAM_300": _bool_reader(
-        "VLLM_ILU_V41_OFFLOAD_ENGRAM_300", "0"
+    "VLLM_ILU_V41_PREFIX_HASH_MEMO": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_PREFIX_HASH_MEMO", "0")
     ),
-    "VLLM_ILU_V41_INDEXER_FAST_META": _bool_reader(
-        "VLLM_ILU_V41_INDEXER_FAST_META", "0"
+    "VLLM_ILU_V41_OFFLOAD_ENGRAM_300": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_OFFLOAD_ENGRAM_300", "0")
     ),
-    "VLLM_ILU_V41_SWA_FAST_META": _bool_reader("VLLM_ILU_V41_SWA_FAST_META", "0"),
-    "VLLM_ILU_V41_STAGED_WRITE_OPT": _bool_reader("VLLM_ILU_V41_STAGED_WRITE_OPT", "0"),
-    "VLLM_ILU_ASYNC_DETOKENIZER": _bool_reader("VLLM_ILU_ASYNC_DETOKENIZER", "1"),
-    "VLLM_ILU_API_REUSEPORT": _bool_reader("VLLM_ILU_API_REUSEPORT", "1"),
+    "VLLM_ILU_V41_INDEXER_FAST_META": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_INDEXER_FAST_META", "0")
+    ),
+    "VLLM_ILU_V41_SWA_FAST_META": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_SWA_FAST_META", "0")
+    ),
+    "VLLM_ILU_V41_STAGED_WRITE_OPT": _dsv41_perf_subswitch(
+        _bool_reader("VLLM_ILU_V41_STAGED_WRITE_OPT", "0")
+    ),
+    "VLLM_ILU_ASYNC_DETOKENIZER": _bool_reader("VLLM_ILU_ASYNC_DETOKENIZER", "0"),
+    "VLLM_ILU_API_REUSEPORT": _bool_reader("VLLM_ILU_API_REUSEPORT", "0"),
     # Mooncake / KV-event (was getenv-only; register for validate_environ).
     "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS": _bool_reader(
         "VLLM_ILU_MOONCAKE_AUTO_KV_EVENTS", "1"

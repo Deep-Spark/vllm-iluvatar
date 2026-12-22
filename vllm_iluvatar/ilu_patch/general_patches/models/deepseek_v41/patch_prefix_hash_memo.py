@@ -27,7 +27,9 @@ def configure(engine):
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
         is_tg300_dp8_offload_producer,
     )
-    from vllm_iluvatar.v1.core.prefix_hash_memo import memoize_plain_prefix
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.prefix_hash_memo import (
+        memoize_plain_prefix,
+    )
 
     compute = engine.request_block_hasher
     if (

@@ -27,10 +27,11 @@ import ctypes
 import mmap
 import os
 import time
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
@@ -123,46 +124,9 @@ def reduce_lib():
     global _REDUCE_LIB, _REDUCE_LIB_TRIED
     if not _REDUCE_LIB_TRIED:
         _REDUCE_LIB_TRIED = True
-        env_path = os.environ.get("CE_REDUCE_LIB")
-        if env_path and Path(env_path).is_file():
-            lib = ctypes.CDLL(str(Path(env_path)))
-            lib.ce_bf16_sum4_2tgt.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int64,
-                ctypes.c_void_p,
-            ]
-            lib.ce_bf16_sum4_2tgt.restype = ctypes.c_int
-            lib.ce_bf16_add2.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int64,
-                ctypes.c_void_p,
-            ]
-            lib.ce_bf16_add2.restype = ctypes.c_int
-            lib.ce_bf16_sum8.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_int64,
-                ctypes.c_int64,
-                ctypes.c_void_p,
-            ]
-            lib.ce_bf16_sum8.restype = ctypes.c_int
-            _REDUCE_LIB = lib
-        else:
-            from dsv41_kernels.prefill_comm import load_comm_library
+        from dsv41_kernels.prefill_comm import load_comm_library
 
-            _REDUCE_LIB = load_comm_library()
+        _REDUCE_LIB = load_comm_library()
     return _REDUCE_LIB
 
 
@@ -210,7 +174,7 @@ class _ShmFence:
         self.mm = mmap.mmap(self.fd, self.total_bytes)
         self.arr = (ctypes.c_int64 * (self.total_bytes // 8)).from_buffer(self.mm)
         self.diag_wait_ns = 0
-        self.diag_enabled = os.environ.get("DP8_T3_DIAG", "0") == "1"
+        self.diag_enabled = dp8_getenv("DP8_T3_DIAG", "0") == "1"
         dist.barrier(group=gloo_pg)
         if rank == 0:
             os.unlink(shm_path)
@@ -341,7 +305,7 @@ class HypercubeCECommunicator:
             ((max_rs2_shard_bytes + 4095) // 4096) * 4096 if self.has_rs2 else 0
         )
         # RS2 IPC slot: [0..7]=in (8*cap), [8]=relay_w0, [9]=relay_w1, [10]=s2_opp -> 11*cap
-        self.rs2_hybrid = os.getenv("DP8_RS2_MIXED", "0") in ("all", "last")
+        self.rs2_hybrid = dp8_getenv("DP8_RS2_MIXED", "0") in ("all", "last")
         self.rs2_slot_bytes = (12 if self.rs2_hybrid else 11) * self.rs2_shard_cap
 
         self.has_a2a = max_a2a_rs_shard_bytes > 0
@@ -685,7 +649,7 @@ class HypercubeCECommunicator:
         self._ev_staged.record(s_w0)
         s_w1.wait_event(self._ev_staged)
         s_n.wait_event(self._ev_staged)
-        if os.environ.get("DP8_CE_NATIVE_SUBMIT") == "1":
+        if dp8_getenv("DP8_CE_NATIVE_SUBMIT") == "1":
             from vllm_iluvatar.models.deepseek_v41.ce_submit import submit
 
             submit(self, slot, gen, shard_bytes)

@@ -20,8 +20,6 @@ Remove   : when Iluvatar provides compatible router GEMM kernels for these
 
 from __future__ import annotations
 
-import os
-
 import torch
 from torch.nn.parameter import Parameter
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -106,18 +104,11 @@ class IluGateLinear(GateLinear):
 
             n = self.weight.shape[0]
             output = None
-            if (
-                x.ndim == 2
-                and x.shape[0] > 512
-                and 128 < n <= 384
-                and x.shape[1] >= 128
-                and x.shape[1] % 32 == 0
-                and os.environ.get("DP8_FAST_OPS", "0") == "1"
-            ):
-                from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+            from .router_extensions import get_router_extension
 
-                if dp8_fast_ops.FAST_ROUTER_GATE:
-                    output = dp8_fast_ops.router_gate_gemm_prefill(x, self.weight)
+            extension = get_router_extension()
+            if extension is not None:
+                output = extension.gemm(x, self.weight, n)
             if output is None:
                 if (
                     hasattr(ixfops, "router_gate_gemm")

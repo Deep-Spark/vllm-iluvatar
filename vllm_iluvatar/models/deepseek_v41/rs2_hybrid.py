@@ -1,11 +1,12 @@
 import ctypes as C
-import os
 from functools import lru_cache
 
 
 @lru_cache(maxsize=1)
 def op():
-    f = C.CDLL(os.environ["DP8_RS2_SUM4_LIB"]).prefill_sum4
+    from dsv41_kernels._prefill_libraries import load_library
+
+    f = load_library("prefill_comm").prefill_sum4
     f.argtypes = [C.c_void_p] * 5 + [C.c_int, C.c_void_p]
     f.restype = C.c_int
     return f

@@ -7,6 +7,10 @@ contributions. The destination contains exactly the compact live rows.
 import math
 from itertools import accumulate
 
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+
+tile_mb = int(dp8_getenv("DP8_RAGGED_TILE_MB", "0"))
+
 
 def rows_per_tile(tensor, sizes, mb):
     if mb <= 0 or len(sizes) != 8 or len(set(sizes)) == 1:

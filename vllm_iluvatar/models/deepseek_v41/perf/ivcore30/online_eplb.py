@@ -81,6 +81,10 @@ def CQWorkerState(vllm_config):
 
     if producer_enabled(vllm_config):
         return None
+    from .policy import is_tg300_dp8_offload_producer
+
+    if is_tg300_dp8_offload_producer(vllm_config):
+        return None
     return _CQWorkerState(vllm_config)
 
 

@@ -8,7 +8,9 @@ from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core import kv_cache_utils as cache
 from vllm.v1.request import Request
 
-from vllm_iluvatar.v1.core.prefix_hash_memo import memoize_plain_prefix
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.prefix_hash_memo import (
+    memoize_plain_prefix,
+)
 
 
 def request(tokens, **options):

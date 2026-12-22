@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 
 import torch
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 def capacity(tokens: int, topk: int, pct: int) -> int:
@@ -64,7 +65,7 @@ def reserve(arena, ops, compute, weights, strips, device, chunks, pct):
     rows = capacity(max_chunk, 6, pct)
     hidden = compute.hidden
     largest_width = max(w for _, _, _, w in strips)
-    native = os.getenv("DP8_LARGE_LEGACY") == "1"
+    native = dp8_getenv("DP8_LARGE_LEGACY") == "1"
     b_width = max(
         2 * compute.intermediate,
         largest_width,
@@ -92,11 +93,11 @@ def reserve(arena, ops, compute, weights, strips, device, chunks, pct):
             device, "p1_rs", sum(chunks) * hidden * 2 + 8192, align=4 * 1024**2
         )
         if (
-            os.getenv("DP8_16K_NATIVE_BULK") == "1" or weights.w2_weight is not None
-        ) and os.getenv("DP8_16K_H1_BULK") != "1":
+            dp8_getenv("DP8_16K_NATIVE_BULK") == "1" or weights.w2_weight is not None
+        ) and dp8_getenv("DP8_16K_H1_BULK") != "1":
             arena.get_storage(
                 device, "t3_rs_h0", chunks[0] * hidden * 2 + 4096, align=4 * 1024**2
             )
-    if native or os.getenv("DP8_PREPACK_SHARED") == "1":
+    if native or dp8_getenv("DP8_PREPACK_SHARED") == "1":
         ops.get_scratch(device, "t3_q_sh", (sum(chunks), hidden), torch.float8_e4m3fn)
         ops.get_scratch(device, "t3_s_sh", (sum(chunks),), torch.float32)

@@ -14,7 +14,7 @@ Why      : Under long-context prefix-cached prefill, StagedWriteTensor and
            and call async_tensor_h2d() (transient pin_memory) on every step,
            while Scheduler.schedule() forwards all 131K prompt/prefill token
            ids even when ~127K tokens are already in the prefix cache.
-How      : Keep implementations in ``vllm_iluvatar.v1.worker.gpu.staged_write_opt``
+How      : Keep implementations in ``vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.staged_write_opt``
            and rebind onto the community classes here with strict signature
            and source-fingerprint checks. Defer token tail slicing until after
            ``Scheduler.schedule()`` finishes ``build_connector_meta()``.
@@ -44,7 +44,15 @@ from vllm_iluvatar.ilu_patch.general_patches.scheduler import (
     ScheduleTransform,
     SourceEdit,
 )
-from vllm_iluvatar.v1.worker.gpu.staged_write_opt import slice_scheduler_output_new_reqs
+
+
+def slice_scheduler_output_new_reqs(*args, **kwargs):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.staged_write_opt import (
+        slice_scheduler_output_new_reqs as implementation,
+    )
+
+    return implementation(*args, **kwargs)
+
 
 _UVA_POOL_INIT_SHA = "c6d8be1ab210aa2cacbca5615b297dd9cb6c352f9fbcb2e1ea0588c0ea43a85c"
 _SWT_STAGE_WRITE_SHA = (
@@ -84,7 +92,7 @@ def _apply() -> None:
     from vllm.v1.core.sched import output as sched_output
     from vllm.v1.worker.gpu import buffer_utils
 
-    from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.staged_write_opt import (
         copy_to_uva_chunks,
         make_fused_staged_writer_overrides,
         make_new_request_data_overrides,

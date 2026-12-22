@@ -55,8 +55,8 @@ def _publish_all_ranks_decode_only(
     """Agree the per-rank uniform-decode and idle-dummy votes; return True if all idle."""
     bits = torch.zeros((2, dp_size), dtype=torch.int32)
     bits[0, dp_rank] = int(bool(uniform_decode))
-    from ..cq_gc_sync import consume as _gc_consume
-    from ..cq_gc_sync import vote as _gc_vote
+    from vllm_iluvatar.runtime_extensions import dp_consume as _gc_consume
+    from vllm_iluvatar.runtime_extensions import dp_vote as _gc_vote
 
     bits[1, dp_rank] = int(is_idle_dummy_batch())
     skip_coord = should_skip_dp_coordination()

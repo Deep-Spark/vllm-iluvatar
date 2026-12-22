@@ -4,20 +4,13 @@
 from __future__ import annotations
 
 import ctypes as C
-import os
 from functools import lru_cache
 
 
 @lru_cache(maxsize=1)
 def entry():
-    from dsv41_kernels.prefill_comm import CeSubmitContext, load_comm_library
+    from dsv41_kernels.prefill_comm import load_comm_library
 
-    custom = os.environ.get("DP8_CE_SUBMIT_LIB")
-    if custom and os.path.isfile(custom):
-        fn = C.CDLL(custom).prefill_submit
-        fn.argtypes = [C.POINTER(CeSubmitContext), C.c_int64, C.c_size_t]
-        fn.restype = C.c_int
-        return fn
     return load_comm_library().prefill_submit
 
 

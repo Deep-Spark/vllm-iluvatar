@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 import ixformer.inference.functions as ixfops
 import torch
 import torch.distributed as dist
@@ -38,10 +36,20 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 
 logger = init_logger(__name__)
 
-if os.environ.get("DP8_INDEXER_SHORTLIST", "0") == "1":
-    from vllm_iluvatar.models.deepseek_v41.dp8_indexer_shortlist import (
-        indexer_mqa_topk_fp8,
-    )
+
+_INDEXER_TOPK_EXTENSION = None
+
+
+def register_indexer_topk(implementation) -> None:
+    """Register an optional fused FP8 indexer top-k implementation for this layer."""
+    global _INDEXER_TOPK_EXTENSION
+    _INDEXER_TOPK_EXTENSION = implementation
+
+
+def _fused_indexer_topk():
+    if _INDEXER_TOPK_EXTENSION is None:
+        return indexer_mqa_topk_fp8
+    return _INDEXER_TOPK_EXTENSION
 
 
 @triton.jit
@@ -822,7 +830,7 @@ def _indexer_logits_and_topk(
         and kv_cache.dtype == torch.uint8
         and q.dtype == torch.float8_e4m3fn
     ):
-        indexer_mqa_topk_fp8(
+        _fused_indexer_topk()(
             q,
             cu_seqlens_q,
             cu_seqlens_kv,

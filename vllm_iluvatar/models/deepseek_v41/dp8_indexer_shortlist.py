@@ -4,14 +4,11 @@
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
-from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_topk_fp8 import (
+from ixformer.inference.functions import dsa_indexer_mqa_logits_with_kvcache_fp8
+from ixformer.inference.functions.models.deepseek_v41 import (
     indexer_mqa_topk_fp8 as baseline,
-)
-from ixformer.inference.functions.ops.attn.indexer.fp8.dsa_indexer_mqa_logits_with_kvcache_fp8 import (
-    dsa_indexer_mqa_logits_with_kvcache_fp8,
 )
 
 from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
@@ -81,11 +78,6 @@ def indexer_mqa_topk_fp8(
             )
         if dp8_fast_ops.FAST_TOPK512:
             try:
-                if os.getenv("DP8_TOPK_LIB"):
-                    from .prefill_topk import apply
-
-                    if apply(scores, ks, ke, output):
-                        return output
                 topk512_onepass(scores, ks, ke, output)
             except RuntimeError:
                 stats = torch.cuda.memory_stats(scores.device)

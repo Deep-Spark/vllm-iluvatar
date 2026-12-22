@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import scheduler as stock
 
-from vllm_iluvatar.distributed.kv_transfer.offload_bulk_keys import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.offload_bulk_keys import (
     BulkRequestOffloadState,
     install_bulk_keys,
 )

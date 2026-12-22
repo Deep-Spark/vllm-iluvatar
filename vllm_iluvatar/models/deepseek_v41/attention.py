@@ -81,6 +81,7 @@ from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
     inv_rope_fp8_quant_tiles,
     qkv_insert_qquant_fast,
 )
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
     SPLIT_INDEXER_FORMAT,
     indexer_kv_layout,
@@ -104,9 +105,9 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import IluDeepseekV4SWACache
 
-_DP8_KV_ONLY_QUERY = os.environ.get("DP8_KV_ONLY_QUERY", "0") == "1"
-_DP8_INVERSE_TILE = int(os.environ.get("DP8_INVERSE_TILE", "0"))
-_DP8_WO_A_IXMM = os.environ.get("DP8_WO_A_IXMM", "0") == "1"
+_DP8_KV_ONLY_QUERY = dp8_getenv("DP8_KV_ONLY_QUERY", "0") == "1"
+_DP8_INVERSE_TILE = int(dp8_getenv("DP8_INVERSE_TILE", "0"))
+_DP8_WO_A_IXMM = dp8_getenv("DP8_WO_A_IXMM", "0") == "1"
 
 if TYPE_CHECKING:
     from ixformer.inference.functions.models.deepseek_v41.mla_sparse.float.quantized_sparse_mla import (
@@ -489,6 +490,12 @@ class IluDeepseekV41IndexerCache(torch.nn.Module, AttentionLayerBase):
     def forward(self): ...
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if ilu_envs.VLLM_ILU_V41_INDEXER_FAST_META:
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import (
+                dp8_indexer_backend_cls,
+            )
+
+            return dp8_indexer_backend_cls(self.compress_ratio)
         return indexer_backend_cls(self.compress_ratio)
 
 
@@ -1112,10 +1119,10 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         device = current_platform.device_type
         dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else -1
         window_cols = max(256, ((self.window_size + 255) // 256) * 256)
-        self._indexer_before_query = os.getenv("DP8_INDEXER_BEFORE_Q") == "1"
-        self._share_q_projection_output = os.getenv("DP8_SHARED_Q_OUTPUT") == "1"
+        self._indexer_before_query = dp8_getenv("DP8_INDEXER_BEFORE_Q") == "1"
+        self._share_q_projection_output = dp8_getenv("DP8_SHARED_Q_OUTPUT") == "1"
         self._reuse_fused_output = (
-            max_tokens == 16384 and os.getenv("DP8_GROUPED_ATTN_OUT") == "1"
+            max_tokens == 16384 and dp8_getenv("DP8_GROUPED_ATTN_OUT") == "1"
         )
         scratch_key = (
             dev_idx,
@@ -1336,7 +1343,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 self._q_fp8_pt, self._q_scale_pt, self._q_quant_workspace_pt = (
                     _fp8_query_buffers(self._attn_out, fp8_query_scratch)
                 )
-            elif os.getenv("DP8_SHARE_PREFILL_SCRATCH") == "1":
+            elif dp8_getenv("DP8_SHARE_PREFILL_SCRATCH") == "1":
                 q_key = (id(vllm_config), self.kv_cache_dtype, scratch_key)
                 q_buffers = _FP8_Q_SCRATCH.get(q_key)
                 if q_buffers is None:
@@ -1818,9 +1825,11 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     ) -> None:
         """Run per-token attention/compressor/indexer input projections + KV/Q insert on [start:end]."""
         from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
-            _Q_PROJECTION_OUTPUT,
             clear_activation_prequant,
             register_activation_prequant,
+        )
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_linear_ops import (
+            _Q_PROJECTION_OUTPUT,
         )
 
         (
@@ -2061,14 +2070,10 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and self.cos_sin.dtype == torch.float32
                 and self.cos_sin.shape[1] == 64
             ):
-                from ixformer.inference.functions.ops.gemm.fp8.einsum import (
-                    alloc_readsafe_scale,
-                )
-
                 grouped = torch.empty(
                     (8, n_pref, 4096), device=source.device, dtype=torch.float8_e4m3fn
                 )
-                scales = alloc_readsafe_scale(8, n_pref, device=source.device)
+                scales = ixfshared.alloc_readsafe_scale(8, n_pref, device=source.device)
                 inv_rope_fp8_quant_fast(
                     source, positions[n_dec:], self.cos_sin, grouped, scales
                 )
@@ -2080,14 +2085,10 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and self.cos_sin.dtype == torch.float32
                 and self.cos_sin.shape[1] == 64
             ):
-                from ixformer.inference.functions.ops.gemm.fp8.einsum import (
-                    alloc_readsafe_scale,
-                )
-
                 grouped = torch.empty(
                     (8, n_pref, 4096), device=source.device, dtype=torch.float8_e4m3fn
                 )
-                scales = alloc_readsafe_scale(8, n_pref, device=source.device)
+                scales = ixfshared.alloc_readsafe_scale(8, n_pref, device=source.device)
                 inv_rope_fp8_quant_tiles(
                     source, positions[n_dec:], self.cos_sin, grouped, scales, 256
                 )
@@ -2480,7 +2481,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and self._num_decode_tokens(kv.shape[0]) == 0
                 and self._covered_tokens(kv.shape[0]) == kv.shape[0]
             ):
-                from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_linear_ops import (
                     _Q_PROJECTION_OUTPUT,
                 )
 
@@ -3439,10 +3440,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     and self.cos_sin.dtype == torch.float32
                     and self.cos_sin.shape[1] == 64
                 ):
-                    from ixformer.inference.functions.ops.gemm.fp8.einsum import (
-                        alloc_readsafe_scale,
-                    )
-
                     n_tok = q_fp8.shape[0]
                     if self._reuse_fused_output and output.dtype == torch.bfloat16:
                         # The fused kernel consumes the separate quantized Q and
@@ -3457,7 +3454,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                         grouped = torch.empty(
                             (8, n_tok, 4096), device=q.device, dtype=torch.float8_e4m3fn
                         )
-                    scales = alloc_readsafe_scale(8, n_tok, device=q.device)
+                    scales = ixfshared.alloc_readsafe_scale(8, n_tok, device=q.device)
                     fmhadsa_fast_inv_rope_fp8(
                         q_fp8,
                         q_scale,

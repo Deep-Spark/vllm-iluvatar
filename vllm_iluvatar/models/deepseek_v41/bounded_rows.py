@@ -1,7 +1,6 @@
 """A bounded speculative expert view with an exact overflow replay."""
 
 import ctypes
-import os
 from functools import lru_cache
 
 import torch
@@ -9,7 +8,9 @@ import torch
 
 @lru_cache(maxsize=1)
 def native():
-    f = ctypes.CDLL(os.environ["DP8_BOUNDED_LIB"]).prefill_bound
+    from dsv41_kernels._prefill_libraries import load_library
+
+    f = load_library("prefill_dp8_moe").prefill_bound
     f.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
     f.restype = ctypes.c_int
     return f

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
+    is_tg300_dp8_offload_producer,
+)
 from vllm_iluvatar.models.deepseek_v41.vl_model import (
     DeepseekV4Aligner,
     DeepseekV4ViT,
@@ -18,6 +21,12 @@ from vllm_iluvatar.models.deepseek_v41.vl_model import (
 class CQForCausalLM(IluDeepseekV41VLForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
+        from vllm_iluvatar.model_executor.layers.quantization.configs.deepseek.quant_extensions import (
+            register_grouped_int8_exclusion,
+        )
+
+        # Archived DP8/EP8 Offload prefill keeps its FP8 wo_a.
+        register_grouped_int8_exclusion(is_tg300_dp8_offload_producer)
         model_config = vllm_config.model_config
         config = model_config.hf_config
         self.config = config
@@ -50,6 +59,14 @@ class CQForCausalLM(IluDeepseekV41VLForCausalLM):
 
             if producer_enabled(vllm_config):
                 from .producer.model import ProducerTextModel as text_cls
+
+                self.get_model_state_cls = text_cls.get_model_state_cls
+            elif is_tg300_dp8_offload_producer(vllm_config):
+                # Archived DP8/EP8 Offload prefill keeps the model implementation
+                # that produced its certified throughput and accuracy.
+                from vllm_iluvatar.models.deepseek_v41.model import (
+                    IluDeepseekV41ForCausalLM as text_cls,
+                )
 
                 self.get_model_state_cls = text_cls.get_model_state_cls
             else:

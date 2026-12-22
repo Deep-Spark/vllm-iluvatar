@@ -76,20 +76,23 @@ def is_tg300_dp8_offload_producer(config: Any) -> bool:
     from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
     from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
-    kv = config.kv_transfer_config
-    parallel = config.parallel_config
+    if config is None:
+        return False
+    kv = getattr(config, "kv_transfer_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if kv is None or parallel is None:
+        return False
     return (
-        kv is not None
-        and kv.kv_connector == "OffloadingConnector"
-        and kv.is_kv_producer
-        and not kv.is_kv_consumer
+        getattr(kv, "kv_connector", None) == "OffloadingConnector"
+        and bool(getattr(kv, "is_kv_producer", False))
+        and not bool(getattr(kv, "is_kv_consumer", False))
         and is_ivcore30()
         and is_ilu_dsv41_config(config)
-        and parallel.enable_expert_parallel
+        and bool(getattr(parallel, "enable_expert_parallel", False))
         and (
-            parallel.data_parallel_size,
-            parallel.tensor_parallel_size,
-            parallel.pipeline_parallel_size,
+            getattr(parallel, "data_parallel_size", None),
+            getattr(parallel, "tensor_parallel_size", None),
+            getattr(parallel, "pipeline_parallel_size", None),
         )
         == (8, 1, 1)
     )

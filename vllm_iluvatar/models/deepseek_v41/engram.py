@@ -34,6 +34,7 @@ from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
     engram_gate_collapse_norm_fp8,
 )
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 from vllm_iluvatar.models.deepseek_v41.engram_common import (
     build_compressed_token_map as build_compressed_token_map,
 )
@@ -544,7 +545,7 @@ class IluEngram(nn.Module):
         self._kv = None
         if self.wkv_scale is not None:
             shape = (_max_batched_tokens(), self.wkv_weight.shape[0])
-            share = os.getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
+            share = dp8_getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
             key = (id(get_current_vllm_config()), self.wkv_weight.device, shape)
             self._kv = _ENGRAM_KV_SCRATCH.get(key) if share else None
             if self._kv is None:

@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Prepare split W2 weights for DeepSeek-V4.1 DP8 prefill."""
+
+from __future__ import annotations
+
+import torch
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+
+
+def prepare_w2_strips(method, layer) -> None:
+    from dataclasses import replace
+
+    nsplit = int(dp8_getenv("DP8_P1_NSPLIT_W2") or dp8_getenv("P1_NSPLIT_W2", "0"))
+    split_requested = bool(
+        nsplit
+        or dp8_getenv("DP8_LARGE_TWO_STRIPS") == "1"
+        or dp8_getenv("DP8_SMALL_W2_MODE", "") == "two"
+    )
+    widths_text = dp8_getenv("DP8_P1_NSPLIT_WIDTHS") or dp8_getenv(
+        "P1_NSPLIT_WIDTHS", "2048,1792,1280"
+    )
+    from vllm.config import get_current_vllm_config
+
+    budget = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    large_budget = budget >= 16384
+    small_mode = dp8_getenv("DP8_SMALL_W2_MODE", "") if budget <= 2560 else ""
+    shared_weight = (
+        large_budget and dp8_getenv("DP8_LARGE_W2_VIEW") == "1"
+    ) or small_mode == "full"
+    if (
+        large_budget and dp8_getenv("DP8_LARGE_TWO_STRIPS") == "1"
+    ) or small_mode == "two":
+        nsplit, widths_text = 2, "2048,3072"
+    widths = tuple(int(value) for value in widths_text.split(","))
+    if nsplit and (nsplit, widths) not in (
+        (3, (2048, 1792, 1280)),
+        (2, (2048, 3072)),
+    ):
+        raise ValueError("Unsupported DP8 prefill W2 strip widths")
+    if split_requested and nsplit in (2, 3):
+        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+
+        compact_enabled = dp8_fast_ops.compact_moe_enabled()
+    else:
+        compact_enabled = False
+    if (
+        compact_enabled
+        and nsplit in (2, 3)
+        and method.moe.moe_parallel_config.all2all_backend == "allgather_reducescatter"
+        and method.selection.name == "ixmm_fp4fp8"
+        and method._runtime_weights is not None
+        and method._runtime_weights.w2_weight is not None
+        and method._runtime_weights.w2_weight.shape[-1] == 5120
+    ):
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            register_w2_strips,
+        )
+
+        w2 = method._runtime_weights.w2_weight
+        s2 = method._runtime_weights.w2_weight_scale
+        strips = []
+        off = 0
+        for width in widths:
+            strips.append(
+                (
+                    w2[:, :, off : off + width]
+                    if shared_weight
+                    else w2[:, :, off : off + width].contiguous(),
+                    s2[:, :, off : off + width]
+                    if shared_weight
+                    else s2[:, :, off : off + width].contiguous(),
+                    off,
+                    width,
+                )
+            )
+            off += width
+        free_full = (
+            dp8_getenv("P1_FREE_FULL_W2", "1") == "1"
+            and method.moe.moe_parallel_config.all2all_backend
+            == "allgather_reducescatter"
+        )
+        if free_full and not shared_weight:
+            method._runtime_weights = replace(
+                method._runtime_weights, w2_weight=None, w2_weight_scale=None
+            )
+            if hasattr(layer, "_parameters"):
+                layer._parameters["w2_weight"] = torch.nn.Parameter(
+                    strips[0][0], requires_grad=False
+                )
+                layer._parameters["w2_weight_scale"] = torch.nn.Parameter(
+                    strips[0][1], requires_grad=False
+                )
+            if hasattr(layer, "_buffers"):
+                layer._buffers.pop("w2_weight", None)
+                layer._buffers.pop("w2_weight_scale", None)
+            del w2, s2
+        register_w2_strips(method._runtime_weights, strips)

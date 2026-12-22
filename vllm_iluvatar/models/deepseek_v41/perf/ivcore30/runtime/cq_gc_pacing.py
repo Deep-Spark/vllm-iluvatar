@@ -10,6 +10,8 @@ from pathlib import Path
 from threading import RLock
 from time import monotonic_ns
 
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+
 lock = RLock()
 owners = 0
 old = None
@@ -72,11 +74,11 @@ def sample(path, step, prior, applied):
 
 
 def attach(cls):
-    value = os.getenv("DP8_16K_GC_FACTOR")
+    value = dp8_getenv("DP8_16K_GC_FACTOR")
     if value not in ("1", "2", "4"):
         return
     factor = int(value)
-    telemetry = os.getenv("DP8_GC_SAMPLE") == "1"
+    telemetry = dp8_getenv("DP8_GC_SAMPLE") == "1"
     atexit.register(release_all)
     execute = cls.execute_model
     close = cls.shutdown
@@ -92,7 +94,7 @@ def attach(cls):
                 self._cq_gc_step = 0
                 self._cq_gc_path = None
                 if telemetry:
-                    trace_dir = os.environ.get("DP8_STEP_TRACE_DIR")
+                    trace_dir = dp8_getenv("DP8_STEP_TRACE_DIR")
                     if trace_dir:
                         directory = Path(trace_dir).parent / "gc-samples"
                         directory.mkdir(exist_ok=True)

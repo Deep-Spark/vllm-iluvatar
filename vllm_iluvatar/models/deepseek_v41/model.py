@@ -81,6 +81,11 @@ from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
     mhc_post_collapse_norm,
     mhc_sinkhorn_only,
 )
+from vllm_iluvatar.models.deepseek_v41.dp8_options import (
+    dp8_getenv,
+    dp8_option_set,
+    dp8_option_value,
+)
 from vllm_iluvatar.models.deepseek_v41.engram import (
     EngramLayout,
     IluEngram,
@@ -92,7 +97,7 @@ from vllm_iluvatar.models.deepseek_v41.engram import (
 from vllm_iluvatar.models.deepseek_v41.pp_plan import build_rank_plan, local_kv_source
 from vllm_iluvatar.models.deepseek_v41.prefill_chunks import prefill_chunks
 
-_DP8_MIXED_PREFILL_PACKED = os.environ.get("DP8_MIXED_PREFILL_PACKED", "0") == "1"
+_DP8_MIXED_PREFILL_PACKED = dp8_getenv("DP8_MIXED_PREFILL_PACKED", "0") == "1"
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -163,17 +168,17 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         parallel_config = vllm_config.parallel_config
         tp_size = get_tensor_model_parallel_world_size()
         self._chunked_ce = (
-            os.getenv("DP8_T3_MULTISIZE") == "1" and os.getenv("DP8_T3_CE_AG") == "1"
+            dp8_getenv("DP8_T3_MULTISIZE") == "1" and dp8_getenv("DP8_T3_CE_AG") == "1"
         )
-        self._route_history_dir = os.getenv("DP8_PLACEMENT_HISTORY_DIR")
-        self._check_moe_dir = os.getenv("DP8_COMPARE_MOE_DIR")
-        self._pad_mixed_ce = os.getenv("DP8_T3_PAD_MIXED") == "1"
-        self._mid_schedule = int(os.getenv("DP8_8K_LOGICAL_SPLIT", "0"))
-        self._large_schedule = int(os.getenv("DP8_LARGE_LOGICAL_SPLIT", "0"))
-        self._small_schedule = int(os.getenv("DP8_SMALL_LOGICAL_SPLIT", "0"))
-        self._gpu_rows_small = os.getenv("DP8_T3_DEVICE_ROWS_SMALL") == "1"
+        self._route_history_dir = dp8_getenv("DP8_PLACEMENT_HISTORY_DIR")
+        self._check_moe_dir = dp8_getenv("DP8_COMPARE_MOE_DIR")
+        self._pad_mixed_ce = dp8_getenv("DP8_T3_PAD_MIXED") == "1"
+        self._mid_schedule = int(dp8_getenv("DP8_8K_LOGICAL_SPLIT", "0"))
+        self._large_schedule = int(dp8_getenv("DP8_LARGE_LOGICAL_SPLIT", "0"))
+        self._small_schedule = int(dp8_getenv("DP8_SMALL_LOGICAL_SPLIT", "0"))
+        self._gpu_rows_small = dp8_getenv("DP8_T3_DEVICE_ROWS_SMALL") == "1"
         self._chunks_16k: tuple[int, ...] = ()
-        self._small_mode = os.getenv("DP8_T3_4K_MODE", "one")
+        self._small_mode = dp8_getenv("DP8_T3_4K_MODE", "one")
         self._fixed_pct = 0
         self._max_chunk = 0
         self._single_large = False
@@ -187,7 +192,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self._prefetch_mid_layout = False
         if self._chunked_ce:
             self._chunks_16k = tuple(
-                int(n) for n in os.getenv("DP8_T3_CHUNKS_16K", "7168,9216").split(",")
+                int(n) for n in dp8_getenv("DP8_T3_CHUNKS_16K", "7168,9216").split(",")
             )
             if (
                 sum(self._chunks_16k) != 16384
@@ -198,24 +203,24 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 raise ValueError("Invalid DP8 CE prefill chunk configuration")
             budget = vllm_config.scheduler_config.max_num_batched_tokens
             if budget == 4096:
-                self._plan_4k = os.getenv("DP8_4K_EXPERT_PLAN", "")
+                self._plan_4k = dp8_getenv("DP8_4K_EXPERT_PLAN", "")
                 if self._plan_4k not in ("", "split44", "split50", "exact50", "exact1"):
                     raise ValueError("Unknown 4K expert plan")
                 if self._plan_4k == "exact1":
                     self._small_mode = "one"
             self._prefetch_small_layout = (
-                budget <= 2560 and os.getenv("DP8_2K_PREFETCH_LAYOUT") == "1"
+                budget <= 2560 and dp8_getenv("DP8_2K_PREFETCH_LAYOUT") == "1"
             )
             self._prefetch_mid_layout = (
-                budget == 8192 and os.getenv("DP8_8K_PREFETCH_LAYOUT") == "1"
+                budget == 8192 and dp8_getenv("DP8_8K_PREFETCH_LAYOUT") == "1"
             )
             if budget == 2048:
-                self._small_bound = int(os.getenv("DP8_2K_BOUND_PERCENT", "0"))
+                self._small_bound = int(dp8_getenv("DP8_2K_BOUND_PERCENT", "0"))
             self._small_full = (
-                budget <= 2560 and os.getenv("DP8_SMALL_W2_MODE") == "full"
+                budget <= 2560 and dp8_getenv("DP8_SMALL_W2_MODE") == "full"
             )
             if budget == 16384:
-                self._fixed_pct = int(os.getenv("DP8_16K_FIXED_ROW_CAP_PCT", "0"))
+                self._fixed_pct = int(dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT", "0"))
                 self._row_census_layer = extract_layer_index(prefix)
                 self._preserve_row_arena = bool(self._fixed_pct)
                 if self._row_census_layer >= 20:
@@ -223,10 +228,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
                 if self._fixed_pct and not 100 <= self._fixed_pct <= 800:
                     raise ValueError("16K row cap percentage must be in [100,800]")
-                self._h1_w13_parts = int(os.getenv("DP8_H1_W13_PARTS", "1"))
+                self._h1_w13_parts = int(dp8_getenv("DP8_H1_W13_PARTS", "1"))
                 if self._h1_w13_parts not in (1, 2, 4, 8):
                     raise ValueError("Invalid H1 expert launch count")
-                self._h0_ring = os.getenv("DP8_H0_RING_MODE", "")
+                self._h0_ring = dp8_getenv("DP8_H0_RING_MODE", "")
                 if self._h0_ring not in (
                     "",
                     "group",
@@ -237,9 +242,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 ):
                     raise ValueError(f"Unknown first-half ring mode {self._h0_ring}")
             self._single_large = (
-                budget == 16384 and os.getenv("DP8_LARGE_SINGLE") == "1"
+                budget == 16384 and dp8_getenv("DP8_LARGE_SINGLE") == "1"
             )
-            self._pair_8k = budget == 16384 and os.getenv("DP8_PAIRED_8K") == "1"
+            self._pair_8k = budget == 16384 and dp8_getenv("DP8_PAIRED_8K") == "1"
             if self._pair_8k:
                 self._chunks_16k = (3584, 4608, 3584, 4608)
             self._max_chunk = (
@@ -247,7 +252,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 if self._single_large
                 else (max(self._chunks_16k) if budget > 8192 else min(budget, 4608))
             )
-        self._dp8_prefill_packed = os.environ.get("DP8_PREFILL_PACKED") == "1"
+        self._dp8_prefill_packed = dp8_getenv("DP8_PREFILL_PACKED") == "1"
 
         self.gate = make_moe_gate(config, prefix)
         self.gate.tid2eid = None
@@ -432,7 +437,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
         ctx = get_forward_context()
         if self._fixed_pct and not getattr(self, "_fixed_reserved", False):
-            from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
                 _CompactArena,
                 get_w2_strips,
             )
@@ -471,11 +476,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 hidden_states, input_ids, shared_gate_up_input
             )
         nsplit_raw = (
-            os.environ.get("DP8_P1_NSPLIT_W2") or os.environ.get("P1_NSPLIT_W2") or "0"
+            dp8_getenv("DP8_P1_NSPLIT_W2") or dp8_getenv("P1_NSPLIT_W2") or "0"
         ).strip()
         widths_env = (
-            os.environ.get("DP8_P1_NSPLIT_WIDTHS")
-            or os.environ.get("P1_NSPLIT_WIDTHS")
+            dp8_getenv("DP8_P1_NSPLIT_WIDTHS")
+            or dp8_getenv("P1_NSPLIT_WIDTHS")
             or "2048,1792,1280"
         ).strip()
         if nsplit_raw == "0" or widths_env == "0":
@@ -495,7 +500,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         quant_method = runner._quant_method
         compute = getattr(quant_method, "_compute", None)
         runtime_weights = getattr(quant_method, "_runtime_weights", None)
-        from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
             _CompactArena,
             get_p1_comm_ctx,
             get_t3_ce_comm,
@@ -541,7 +546,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # Pre-initialize T3 CE IPC ring during profile_run (before determine_available_memory
         # sizes KV cache), so vLLM accounts for the 324 MiB CE IPC + peer mappings up front
         # and Chunk 1 has zero lazy-init stall. All 8 DP ranks enter forward_dp_ep_naive in lockstep.
-        if os.environ.get("DP8_T3_CE_AG", "0") == "1":
+        if dp8_getenv("DP8_T3_CE_AG", "0") == "1":
             _dg = get_dp_group()
             _ec = getattr(_dg, "device_communicator", None)
             if (
@@ -657,14 +662,14 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         comm_ctx = (
             get_p1_comm_ctx(device, priority=-1)
             if h0_ring == "priority"
-            or (fixed_pct and os.getenv("DP8_16K_NATIVE_BULK") == "1")
+            or (fixed_pct and dp8_getenv("DP8_16K_NATIVE_BULK") == "1")
             else get_p1_comm_ctx(device)
         )
         compute_stream = torch.cuda.current_stream(device)
         comm_stream = comm_ctx["stream"]
 
         use_t3 = (
-            os.environ.get("DP8_T3_CE_AG", "0") == "1"
+            dp8_getenv("DP8_T3_CE_AG", "0") == "1"
             and (padded or t_local % 32 == 0)
             and (chunks or 4096 <= t_local <= 8192)
         )
@@ -679,7 +684,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and not mixed
             and len(chunks) == 2
             and getattr(self, "_row_census_layer", 0) < 20
-            and os.getenv("DP8_LARGE_LEGACY") == "1"
+            and dp8_getenv("DP8_LARGE_LEGACY") == "1"
         )
         _split_pre_ag0 = (
             _h1_mhc_cb is not None
@@ -691,7 +696,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and hs.data_ptr() == hidden_states.data_ptr()
             and not self._route_history_dir
             and not self._pair_8k
-            and os.environ.get("DP8_T3_DIAG", "0") != "1"
+            and dp8_getenv("DP8_T3_DIAG", "0") != "1"
         )
         if not _split_pre_ag0:
             _flush_h1_mhc()
@@ -703,7 +708,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 input_ids=self._router_input_ids(runner, flat_input_ids),
             )
             if self._route_history_dir:
-                from .placement_history import record
+                from archive_placement_history import record
 
                 record(
                     self._route_history_dir,
@@ -759,11 +764,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 large_pair
                 and not padded
                 and emit_sh_pq
-                and os.getenv("DP8_PREPACK_SHARED") == "1"
+                and dp8_getenv("DP8_PREPACK_SHARED") == "1"
             )
             prefetch_routes = (
                 large_pair
-                and os.getenv("DP8_PREFETCH_LAYOUT") == "1"
+                and dp8_getenv("DP8_PREFETCH_LAYOUT") == "1"
                 or self._prefetch_small_layout
                 and len(chunks) == 1
                 and offsets[-1] >= 1024
@@ -833,11 +838,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     staged, stream=compute_stream, input_is_staged=True
                 )
 
-            tail_pct = int(os.getenv("DP8_T3_SHARED_PCT", "100"))
+            tail_pct = int(dp8_getenv("DP8_T3_SHARED_PCT", "100"))
             share_tail = (
                 (
-                    os.getenv("DP8_RS2_DIRECT") == "1"
-                    or (fixed_pct and os.getenv("DP8_16K_MULTI_TAIL") == "1")
+                    dp8_getenv("DP8_RS2_DIRECT") == "1"
+                    or (fixed_pct and dp8_getenv("DP8_16K_MULTI_TAIL") == "1")
                 )
                 and len(chunks) > 1
                 and offsets[-1] > 8192
@@ -949,11 +954,11 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                             and k == len(chunks) - 1
                             and (
                                 os.getenv("PREFILL_H1_RS2_FP32") == "1"
-                                or os.getenv("DP8_RS2_MIXED") in ("last", "all")
+                                or dp8_getenv("DP8_RS2_MIXED") in ("last", "all")
                             )
                             else None
                         ),
-                        tiered=large_step and "DP8_TIERED_KIND" in os.environ,
+                        tiered=large_step and dp8_option_set("DP8_TIERED_KIND"),
                         combine_slot=k % 2 if disjoint else None,
                         h0_mode=h0_ring if k == 0 else "",
                         w13_parts=(
@@ -972,7 +977,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         prefetched_layout=prepared,
                         fixed_pct=fixed_pct,
                         bounded_pct=(
-                            int(os.getenv("DP8_LARGE_BOUNDED_PCT", "0"))
+                            int(dp8_getenv("DP8_LARGE_BOUNDED_PCT", "0"))
                             if large_step
                             else self._small_bound
                         ),
@@ -982,7 +987,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                                 k + 1 < len(chunks)
                                 and runtime_weights.w2_weight is not None
                                 and large_step
-                                and os.getenv("DP8_LARGE_W2_VIEW") == "1"
+                                and dp8_getenv("DP8_LARGE_W2_VIEW") == "1"
                             )
                         ),
                         bulk=(
@@ -1057,7 +1062,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     super().forward_dp_ep_naive(hidden_states, input_ids).clone()
                 )
                 repeat_out = super().forward_dp_ep_naive(hidden_states, input_ids)
-                from .prefill_quality import compare_moe
+                from archive_prefill_quality import compare_moe
 
                 compare_moe(
                     self._check_moe_dir,
@@ -1081,7 +1086,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             )
 
         if ce_comm is not None:
-            _t3_diag = os.environ.get("DP8_T3_DIAG", "0") == "1"
+            _t3_diag = dp8_getenv("DP8_T3_DIAG", "0") == "1"
             if _t3_diag:
                 import time as _time
 
@@ -1147,7 +1152,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 _ev_s, _ev_a0, _ev_a1, _ev_e = _diag_st["evs"][_li]
                 _ev_s.record(compute_stream)
 
-            split_pct = int(os.environ.get("DP8_T3_SPLIT_PCT", "44"))
+            split_pct = int(dp8_getenv("DP8_T3_SPLIT_PCT", "44"))
             if t_local == 4096 and self._plan_4k in ("split50", "exact50"):
                 split_pct = 50
             align_tok = 256 if t_local >= 4096 and (t_local % 256 == 0) else 16
@@ -1160,12 +1165,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
             if large_legacy:
                 t0, t1 = chunks
-            pct = int(os.environ.get("DP8_T3_SHARED_PCT", "100"))
-            if large_legacy and "DP8_16K_SHARED_PCT" in os.environ:
-                pct = int(os.environ["DP8_16K_SHARED_PCT"])
+            pct = int(dp8_getenv("DP8_T3_SHARED_PCT", "100"))
+            if large_legacy and dp8_option_set("DP8_16K_SHARED_PCT"):
+                pct = int(dp8_option_value("DP8_16K_SHARED_PCT"))
                 if not 0 < pct <= 100:
                     raise ValueError("Invalid 16K shared expert split")
-            mhc_s0 = large_legacy and os.environ.get("DP8_T3_MHC_S0", "0") == "1"
+            mhc_s0 = large_legacy and dp8_getenv("DP8_T3_MHC_S0", "0") == "1"
             t_split = (
                 t_local if pct >= 100 else max(16, ((t_local * pct // 100) // 16) * 16)
             )
@@ -1210,7 +1215,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     p0_view, stream=compute_stream, input_is_staged=True
                 )
                 early_layouts = None
-                if not fixed_pct and os.getenv("DP8_16K_NATIVE_LAYOUT") == "1":
+                if not fixed_pct and dp8_getenv("DP8_16K_NATIVE_LAYOUT") == "1":
                     from .prefetch_layout import prepare_chunk
 
                     def stage_metadata(handle, slot):
@@ -1281,7 +1286,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 if not fixed_pct and (
                     exact_4k
                     or (self._prefetch_mid_layout and t_local > 4608)
-                    or (large_legacy and os.getenv("DP8_16K_NATIVE_LAYOUT") == "1")
+                    or (large_legacy and dp8_getenv("DP8_16K_NATIVE_LAYOUT") == "1")
                 ):
                     logger.info_once(
                         "DP8 exact layout prefetch active in the 8K two-half path"
@@ -1447,9 +1452,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     [s[3] for s in strips],
                     pct,
                     int(mhc_s0),
-                    os.environ.get("DP8_T3_STRIP_ASC", "1"),
-                    os.environ.get("DP8_T3_H0_DEFER_RS", "1"),
-                    os.environ.get("DP8_T3_CE_RS2", "0"),
+                    dp8_getenv("DP8_T3_STRIP_ASC", "1"),
+                    dp8_getenv("DP8_T3_H0_DEFER_RS", "1"),
+                    dp8_getenv("DP8_T3_CE_RS2", "0"),
                     ce_comm.h2r,
                 )
 
@@ -1854,7 +1859,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         self.layer_id = extract_layer_index(prefix)
         self.producer_kv_only = producer_kv_only_layer(vllm_config) == self.layer_id
         self._reuse_attn_for_ffn = (
-            os.getenv("DP8_FFN_ATTN_SCRATCH") == "1"
+            dp8_getenv("DP8_FFN_ATTN_SCRATCH") == "1"
             and vllm_config.scheduler_config.max_num_batched_tokens == 16384
             and not vllm_config.parallel_config.use_ubatching
         )
@@ -2086,7 +2091,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
         _t0_pre_ag0 = 0
         if use_fast_mhc:
             if (
-                os.getenv("DP8_16K_SPLIT_PRE_AG0") == "1"
+                dp8_getenv("DP8_16K_SPLIT_PRE_AG0") == "1"
                 and dp8_fast_ops.FAST_MHC_DEFER
                 and t_cur == 16384
                 and ffn_rows is None
@@ -2095,10 +2100,10 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                 and not getattr(self.ffn, "reuse_norm_quant", False)
                 and getattr(self.ffn, "_chunked_ce", False)
                 and len(getattr(self.ffn, "_chunks_16k", ())) == 2
-                and os.getenv("DP8_LARGE_LEGACY") == "1"
+                and dp8_getenv("DP8_LARGE_LEGACY") == "1"
                 and not getattr(self.ffn, "_pair_8k", False)
                 and not getattr(self.ffn, "_single_large", False)
-                and int(os.environ.get("DP8_MHC_POST_ROWS", "0")) == 0
+                and int(dp8_getenv("DP8_MHC_POST_ROWS", "0")) == 0
                 and not torch.is_grad_enabled()
             ):
                 _fc_pre = get_forward_context()
@@ -2190,7 +2195,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     reuse_post = (
                         t_cur > 8192
                         and not torch.is_grad_enabled()
-                        and os.environ.get("DP8_ENGRAM_TILE_POST") == "1"
+                        and dp8_getenv("DP8_ENGRAM_TILE_POST") == "1"
                     )
                     if reuse_post:
                         input_storage = {
@@ -2480,7 +2485,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                 # owned residual: fresh embedding/post storage, or the Engram
                 # post whose exclusive storage is checked before reuse.
                 post_rows = (
-                    int(os.environ.get("DP8_MHC_POST_ROWS", "0"))
+                    int(dp8_getenv("DP8_MHC_POST_ROWS", "0"))
                     if t_cur > 8192 and not torch.is_grad_enabled()
                     else 0
                 )
@@ -2877,12 +2882,18 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
 
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_extensions import (
+            register_dp8_extensions,
+        )
+
+        register_dp8_extensions()
+
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.parallel_config = vllm_config.parallel_config
-        self._sample_prefill = bool(os.getenv("DP8_QUALITY_DIR"))
-        self._sample_suffix_dir = os.getenv("DP8_QUALITY_SUFFIX_DIR")
+        self._sample_prefill = bool(dp8_getenv("DP8_QUALITY_DIR"))
+        self._sample_suffix_dir = dp8_getenv("DP8_QUALITY_SUFFIX_DIR")
         self._producer_ffn_layer = (
             producer_last_layer(vllm_config)
             if envs.VLLM_ILU_DS41_PRODUCER_TAIL_FFN
@@ -3541,13 +3552,13 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             if replay is None
             else replay.context(get_forward_context(), self.parallel_config, full_size)
         )
-        _xlayer_rs = os.getenv("DP8_16K_CROSS_LAYER_RS") == "1"
+        _xlayer_rs = dp8_getenv("DP8_16K_CROSS_LAYER_RS") == "1"
         with ExitStack() as stack:
             for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer), self.start_layer
             ):
                 if idx == 20 and self._sample_suffix_dir:
-                    from .prefill_quality import sample_suffix
+                    from archive_prefill_quality import sample_suffix
 
                     sample_suffix(
                         self._sample_suffix_dir,
@@ -3557,7 +3568,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                         residual,
                     )
                 if idx == 20 and self._sample_prefill:
-                    from .prefill_quality import sample_prefix
+                    from archive_prefill_quality import sample_prefix
 
                     sample_prefix(self, positions, input_ids, hidden_states, residual)
                     self._sample_prefill = not getattr(
@@ -3775,7 +3786,7 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
             inputs_embeds,
             lookback_token_ids=lookback_token_ids,
         )
-        if os.getenv("DP8_16K_FIXED_ROW_CAP_PCT"):
+        if dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT"):
             from .fixed_rows import finish_forward
 
             finish_forward(positions.device)

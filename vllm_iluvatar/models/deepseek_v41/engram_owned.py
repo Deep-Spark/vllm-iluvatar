@@ -11,10 +11,12 @@ from pathlib import Path
 
 import torch
 
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+
 
 @lru_cache(maxsize=1)
 def report_active(path: str | None) -> None:
-    directory = os.getenv("DP8_IDENTITY_DIR")
+    directory = dp8_getenv("DP8_IDENTITY_DIR")
     if directory:
         from dsv41_kernels import _prefill_libraries as _prefill_libs
 

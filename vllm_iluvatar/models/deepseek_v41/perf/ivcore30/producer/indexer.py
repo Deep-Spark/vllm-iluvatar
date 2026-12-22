@@ -12,9 +12,13 @@ from ixformer.inference.functions.models.deepseek_v41.indexer.fp8.indexer_mqa_to
 from vllm import envs
 from vllm.forward_context import get_forward_context
 
-from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
-    IluDeepseekV41IndexerBackend,
-    IluDeepseekV41IndexerMetadataBuilder,
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import (
+    DP8IndexerBackend as IluDeepseekV41IndexerBackend,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import (
+    DP8IndexerMetadataBuilder as IluDeepseekV41IndexerMetadataBuilder,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_metadata import (
     split_indexer_prefill_chunks,
 )
 

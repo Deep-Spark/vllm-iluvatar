@@ -9,7 +9,10 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from tests.conftest import requires_cuda
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.v1.attention.backends.mla.attn_step_cache import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_swa_metadata import (
+    DP8SWAMetadataMixin,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
     attn_metadata_step_scope,
     replay_start_cpu_scope,
 )
@@ -18,16 +21,30 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_sparse_swa import (
 )
 
 
+@pytest.fixture(autouse=True)
+def enable_model_perf(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+
+
+class DP8SWAMetadataBuilder(DP8SWAMetadataMixin, IluDeepseekSparseSWAMetadataBuilder):
+    """Model-side SWA builder used by the DP8 prefill metadata tests."""
+
+    def build(self, *args, _skip_decode_swa_kernel=False, **kwargs):
+        return self._build_prefill_metadata(
+            *args, _skip_decode_swa_kernel=_skip_decode_swa_kernel, **kwargs
+        )
+
+
 def _make_stub_swa_builder(
     window_size: int = 512,
     block_size: int = 64,
     max_num_batched_tokens: int = 8192,
     max_num_reqs: int = 32,
     device: torch.device | None = None,
-) -> IluDeepseekSparseSWAMetadataBuilder:
+) -> DP8SWAMetadataBuilder:
     if device is None:
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    b = object.__new__(IluDeepseekSparseSWAMetadataBuilder)
+    b = object.__new__(DP8SWAMetadataBuilder)
     b.device = device
     b.window_size = window_size
     b.block_size = block_size

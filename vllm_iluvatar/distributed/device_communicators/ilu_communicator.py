@@ -13,7 +13,6 @@ Registered via IluPlatform.get_device_communicator_cls().
 """
 
 import math
-import os
 import socket
 import weakref
 
@@ -28,8 +27,8 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 
 from vllm_iluvatar import envs
+from vllm_iluvatar.runtime_extensions import get_ragged_extension
 
-from . import tiled_ragged
 from .compact_ragged import compact_all_gather, compact_gather_beneficial
 
 logger = init_logger(__name__)
@@ -118,7 +117,6 @@ class IluCommunicator(CudaCommunicator):
         tcp_store_group: StatelessProcessGroup | None = None,
         use_all2all: bool = False,
     ):
-        self._ragged_tile_mb = int(os.getenv("DP8_RAGGED_TILE_MB", "0"))
         self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
         super().__init__(
             cpu_group,
@@ -390,7 +388,12 @@ class IluCommunicator(CudaCommunicator):
                 if restore_dtype is not None:
                     result = result.view(restore_dtype)
                 return result
-            rows = tiled_ragged.rows_per_tile(inp_c, sizes, comm._ragged_tile_mb)
+            tiled_ragged = get_ragged_extension()
+            rows = (
+                tiled_ragged.rows_per_tile(inp_c, sizes, tiled_ragged.tile_mb)
+                if tiled_ragged is not None
+                else 0
+            )
             if rows and not torch.cuda.is_current_stream_capturing():
                 result = tiled_ragged.all_gather(
                     inp_c, sizes, comm.rank_in_group, rows, comm.all_gather_into_tensor
@@ -492,7 +495,12 @@ class IluCommunicator(CudaCommunicator):
         assert input_tensor.shape[0] == sum(sizes)
         max_size = max(sizes)
         rest = tuple(input_tensor.shape[1:])
-        rows = tiled_ragged.rows_per_tile(input_tensor, sizes, comm._ragged_tile_mb)
+        tiled_ragged = get_ragged_extension()
+        rows = (
+            tiled_ragged.rows_per_tile(input_tensor, sizes, tiled_ragged.tile_mb)
+            if tiled_ragged is not None
+            else 0
+        )
         if rows and not torch.cuda.is_current_stream_capturing():
 
             def reduce(output, input_chunk):

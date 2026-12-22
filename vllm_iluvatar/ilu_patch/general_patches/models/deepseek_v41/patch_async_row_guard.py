@@ -14,15 +14,14 @@ Remove: When the compact expert path checks row capacity before producing output
 
 from __future__ import annotations
 
-import os
-
 import torch
 
 from vllm_iluvatar.ilu_patch import general_patch as p
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 def register() -> None:
-    if not int(os.getenv("DP8_16K_FIXED_ROW_CAP_PCT") or "0"):
+    if not int(dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT") or "0"):
         return
     p.register_once(__name__, _apply, detail="propagate compact row-guard overflow")
 

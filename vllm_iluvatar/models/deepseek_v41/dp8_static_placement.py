@@ -6,7 +6,6 @@ experts. No weights move in forward. Each valid route chooses exactly one copy.
 
 import hashlib
 import json
-import os
 import re
 from pathlib import Path
 from types import MethodType
@@ -14,6 +13,11 @@ from types import MethodType
 import torch
 import triton
 import triton.language as tl
+
+from vllm_iluvatar.models.deepseek_v41.dp8_options import (
+    dp8_getenv,
+    dp8_option_value,
+)
 
 _PLAN = None
 _EXPERT = re.compile(
@@ -221,7 +225,7 @@ class Placement:
             "Incomplete physical weight load",
             expected - set(self.loaded),
         )
-        audit_dir = os.environ.get("DP8_STATIC_AUDIT_DIR")
+        audit_dir = dp8_getenv("DP8_STATIC_AUDIT_DIR")
         if audit_dir:
             root = Path(audit_dir)
             root.mkdir(parents=True, exist_ok=True)
@@ -252,26 +256,26 @@ _DEFAULT_PLACEMENT_SHA256 = (
 
 
 def get_placement():
-    spec = os.environ.get("DP8_STATIC_PLACEMENT")
-    policy = os.environ.get("DP8_STATIC_POLICY")
+    spec = dp8_getenv("DP8_STATIC_PLACEMENT")
+    policy = dp8_getenv("DP8_STATIC_POLICY")
     if not spec and not policy:
         return None
     global _PLAN
     if _PLAN is None:
         key = "DP8_STATIC_PLACEMENT"
-        if os.environ.get("DP8_8K_PLACEMENT"):
+        if dp8_getenv("DP8_8K_PLACEMENT"):
             from vllm.config import get_current_vllm_config
 
             budget = get_current_vllm_config().scheduler_config.max_num_batched_tokens
             if budget == 8192:
                 key = "DP8_8K_PLACEMENT"
-        val = os.environ.get(key)
+        val = dp8_getenv(key)
         if not val or val in ("1", "default", "builtin"):
             path = str(_DEFAULT_PLACEMENT_JSON)
-            sha = os.environ.get(key + "_SHA256", _DEFAULT_PLACEMENT_SHA256)
+            sha = dp8_getenv(key + "_SHA256", _DEFAULT_PLACEMENT_SHA256)
         else:
             path = val
-            sha = os.environ[key + "_SHA256"]
+            sha = dp8_option_value(key + "_SHA256")
         _PLAN = Placement(path, sha, policy or "static_mixed")
     return _PLAN
 

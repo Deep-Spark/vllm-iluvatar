@@ -26,7 +26,7 @@ def configure(engine):
     )
 
     if is_tg300_dp8_offload_producer(engine.vllm_config):
-        from vllm_iluvatar.distributed.kv_transfer.offload_bulk_keys import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.offload_bulk_keys import (
             install_bulk_keys,
         )
 

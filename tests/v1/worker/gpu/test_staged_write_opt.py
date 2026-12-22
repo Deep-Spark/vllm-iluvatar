@@ -21,8 +21,10 @@ from tests.conftest import requires_cuda
 from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
     patch_staged_write_opt,
 )
-from vllm_iluvatar.v1.worker.gpu import staged_write_opt as staged_write_opt_mod
-from vllm_iluvatar.v1.worker.gpu.staged_write_opt import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime import (
+    staged_write_opt as staged_write_opt_mod,
+)
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.staged_write_opt import (
     SlicedPrefillTokens,
     bind_staged_write_opt_model,
     slice_scheduler_output_new_reqs,
@@ -32,6 +34,7 @@ from vllm_iluvatar.v1.worker.prefill_state.runtime import PrefixRuntime
 
 @pytest.fixture(autouse=True)
 def enable_staged_write(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
 
 

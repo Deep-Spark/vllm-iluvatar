@@ -6,6 +6,11 @@ from functools import lru_cache
 
 import torch
 
+from vllm_iluvatar.models.deepseek_v41.dp8_options import (
+    dp8_getenv,
+    dp8_option_value,
+)
+
 
 @lru_cache(maxsize=2)
 def driver(path, managed):
@@ -32,7 +37,9 @@ class Region:
     def __init__(self, size, hot, kind, node):
         self.device = torch.cuda.current_device()
         self.managed = kind == 0
-        self.lib = driver(os.environ["DP8_TIERED_LIB"], self.managed)
+        from dsv41_kernels._prefill_libraries import library_path
+
+        self.lib = driver(str(library_path("prefill_dp8_vmm")), self.managed)
         ptr = C.c_uint64()
         if self.managed:
             if self.lib.cq_managed_create(size, hot, C.byref(ptr)):
@@ -67,8 +74,8 @@ def allocate(device, tag, size, hot, cache):
     key = (device, ("tiered", tag))
     tensor = cache.get(key)
     if tensor is None or tensor.numel() < size:
-        kind = int(os.environ["DP8_TIERED_KIND"])
-        node = int(os.environ.get("DP8_TIERED_NODE", "0"))
+        kind = int(dp8_option_value("DP8_TIERED_KIND"))
+        node = int(dp8_getenv("DP8_TIERED_NODE", "0"))
         if kind == 3:
             physical = int(
                 os.environ["CUDA_VISIBLE_DEVICES"].split(",")[

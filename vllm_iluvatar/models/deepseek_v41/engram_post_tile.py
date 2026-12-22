@@ -3,13 +3,12 @@
 
 from __future__ import annotations
 
-import os
-
 import torch
 
 from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
     engram_gate_collapse_norm_fp8,
 )
+from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 def gate_into_post(
@@ -28,7 +27,7 @@ def gate_into_post(
     norm_eps,
 ):
     assert out is x and x.is_contiguous()
-    library = os.getenv("DP8_ENGRAM_OWNED_LIB", "builtin")
+    library = dp8_getenv("DP8_ENGRAM_OWNED_LIB", "builtin")
     if library and library.lower() not in ("0", "false", "no", "off"):
         from .engram_owned import apply_owned
 
@@ -48,7 +47,7 @@ def gate_into_post(
             norm_eps,
         ):
             return
-    tile_rows = int(os.getenv("DP8_ENGRAM_TILE_ROWS", "256"))
+    tile_rows = int(dp8_getenv("DP8_ENGRAM_TILE_ROWS", "256"))
     assert tile_rows > 0
     scratch = torch.empty_like(x[:tile_rows])
     for begin in range(0, x.shape[0], tile_rows):

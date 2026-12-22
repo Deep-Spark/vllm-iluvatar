@@ -68,8 +68,8 @@ def sync_cudagraph_and_dp_padding(
     vote = target.sync_vote(idle=idle) if target is not None else 0
     # Keep the uniform-decode bit independent of target vocabulary participation.
     tensor[6][dp_rank] = int(uniform_decode) | (vote << 1)
-    from ..cq_gc_sync import consume as _gc_consume
-    from ..cq_gc_sync import vote as _gc_vote
+    from vllm_iluvatar.runtime_extensions import dp_consume as _gc_consume
+    from vllm_iluvatar.runtime_extensions import dp_vote as _gc_vote
 
     tensor[7][dp_rank] = int(idle)
     if skip_coord:

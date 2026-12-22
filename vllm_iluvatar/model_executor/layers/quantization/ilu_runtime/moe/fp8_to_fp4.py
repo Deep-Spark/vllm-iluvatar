@@ -108,6 +108,44 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
         self._pending_peak = 0
         self._conversions = 0
 
+    def _moe_block(self) -> tuple[int, int]:
+        """Scale grid actually stored on this rank (refined when TP cuts a block)."""
+        shape = self.moe_block_shape or self.weight_block_size
+        return int(shape[0]), int(shape[1])
+
+    def _conversion_source(self) -> Fp8SourceLayout:
+        return Fp8SourceLayout(
+            format=self.source.format,
+            block_shape=self._moe_block(),
+            scale_semantics=self.source.scale_semantics,
+            weight_dtype=self.source.weight_dtype,
+            scale_dtype=self.source.scale_dtype,
+        )
+
+    def _pad_fp8_shard(
+        self,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        runtime_n: int,
+        runtime_k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-pad N/K and fill extra block scales with 1 before ix30 convert."""
+        block_n, block_k = self._moe_block()
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        scale_n = (runtime_n + block_n - 1) // block_n
+        scale_k = (runtime_k + block_k - 1) // block_k
+        if (
+            n == runtime_n
+            and k == runtime_k
+            and tuple(scale.shape) == (scale_n, scale_k)
+        ):
+            return weight, scale
+        padded_weight = weight.new_zeros((runtime_n, runtime_k))
+        padded_weight[:n, :k].copy_(weight)
+        padded_scale = scale.new_ones((scale_n, scale_k))
+        padded_scale[: scale.shape[0], : scale.shape[1]].copy_(scale)
+        return padded_weight, padded_scale
+
     # ------------------------------------------------------------------
     # Runtime-config contract
     # ------------------------------------------------------------------
@@ -247,7 +285,10 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
     #
     # The parent body is not reused even for validation, because it allocates
     # the full FP8 weights up front -- the exact allocation this method exists
-    # to avoid. Its two divisibility checks are repeated below instead.
+    # to avoid. Geometry matches the serialized BlockFp8WeightLoader: source
+    # dims % 32, refined scale grid when TP cuts a 128-block, and FP4 allocated
+    # on the same padded runtime rectangle as ``_compute_config``. Dummy and
+    # real loads share this allocation; dummy never streams shards.
     def create_weights(
         self,
         layer: RoutedExperts,
@@ -260,19 +301,22 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
         self._guard_supported(layer, hidden_size, intermediate_size_per_partition)
         self._layer = layer
 
-        block_n, block_k = self.weight_block_size
-        if intermediate_size_per_partition % block_n != 0:
+        if hidden_size % 32 or intermediate_size_per_partition % 32:
             raise ValueError(
-                f"The output_size of gate's and up's weight = "
-                f"{intermediate_size_per_partition} is not divisible by "
-                f"weight quantization block_n = {block_n}."
+                "load-time FP4 needs hidden and intermediate divisible by 32, "
+                f"got hidden={hidden_size}, intermediate="
+                f"{intermediate_size_per_partition}"
             )
+        src_n, src_k = self.weight_block_size
         tp_size = layer.moe_config.moe_parallel_config.tp_size
-        if tp_size > 1 and intermediate_size_per_partition % block_k != 0:
+        aligned = intermediate_size_per_partition % src_n == 0 and (
+            tp_size == 1 or intermediate_size_per_partition % src_k == 0
+        )
+        if not aligned and self.weight_scale_refine is None:
             raise ValueError(
-                f"The input_size of down's weight = "
-                f"{intermediate_size_per_partition} is not divisible by "
-                f"weight quantization block_k = {block_k}."
+                "load-time FP4 cannot shard intermediate "
+                f"{intermediate_size_per_partition} across FP8 blocks "
+                f"{tuple(self.weight_block_size)}: no refined scale grid"
             )
 
         layer.num_experts = num_experts
@@ -283,19 +327,26 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
         self._hidden_size = hidden_size
         self._intermediate_size = intermediate_size_per_partition
 
-        # FP4 targets. w13 is [E, H/2, 2I] and w2 is [E, align(I,256)/2, H]:
-        # the ix30 layout transposes, so the checkpoint's K becomes the packed
-        # dim and its N becomes the last dim.
+        # Runtime rectangle is the same pad compute already uses. Dummy create
+        # must allocate this contract; real load pads the logical shard in
+        # ``_convert`` before writing it.
+        self._select_compute()
+        compute = self._compute_config(layer)
+        self._runtime_intermediate = compute.intermediate
+        self._w13_k = compute.w13_k
+        self._w2_n = compute.w2_n
+        self._w2_k = compute.w2_k
+
+        # FP4 targets. w13 is [E, K/2, 2I] and w2 is [E, K/2, N] after ix30
+        # transpose: checkpoint K is the packed dim, N is the last dim.
         w13_shape, w13_scale_shape = ix30_fp4_shapes(
-            n=2 * intermediate_size_per_partition, k=hidden_size
+            n=2 * self._runtime_intermediate, k=self._w13_k
         )
-        w2_shape, w2_scale_shape = ix30_fp4_shapes(
-            n=hidden_size, k=intermediate_size_per_partition
-        )
-        if w13_shape[0] * 2 != hidden_size:
+        w2_shape, w2_scale_shape = ix30_fp4_shapes(n=self._w2_n, k=self._w2_k)
+        if w13_shape[0] * 2 != self._w13_k or w2_shape[0] * 2 != self._w2_k:
             raise ValueError(
-                f"load-time FP4 needs hidden_size divisible by {IX30_GROUP_SIZE} "
-                f"(it is the K dim of w13 and is not zero padded), got {hidden_size}"
+                "load-time FP4 runtime K must be divisible by "
+                f"{IX30_GROUP_SIZE}, got w13_k={self._w13_k}, w2_k={self._w2_k}"
             )
 
         for name, shape, scale_shape in (
@@ -325,23 +376,32 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
             scale.ilu_derived_at_load = True
             layer.register_parameter(name.replace("_weight", "_weight_scale"), scale)
 
-        # Block scales keep the community shapes, names and loader; we only
-        # wrap the loader to notice when a shard's scale has landed.
+        # Block scales keep community names and loader. The local grid is the
+        # refined ``moe_block_shape`` when I does not divide the checkpoint
+        # 128-block, so a TP rank can start mid-block. ``_convert`` then pads
+        # the logical shard to the runtime rectangle.
+        block_n, block_k = self._moe_block()
         w13_scale_inv = torch.nn.Parameter(
-            torch.ones(
-                num_experts,
-                2 * ((intermediate_size_per_partition + block_n - 1) // block_n),
-                (hidden_size + block_k - 1) // block_k,
-                dtype=torch.float32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    2 * ((intermediate_size_per_partition + block_n - 1) // block_n),
+                    (hidden_size + block_k - 1) // block_k,
+                ),
+                torch.float32,
+                scale=True,
             ),
             requires_grad=False,
         )
         w2_scale_inv = torch.nn.Parameter(
-            torch.ones(
-                num_experts,
-                (hidden_size + block_n - 1) // block_n,
-                (intermediate_size_per_partition + block_k - 1) // block_k,
-                dtype=torch.float32,
+            weight_utils.alloc_for_load(
+                (
+                    num_experts,
+                    (hidden_size + block_n - 1) // block_n,
+                    (intermediate_size_per_partition + block_k - 1) // block_k,
+                ),
+                torch.float32,
+                scale=True,
             ),
             requires_grad=False,
         )
@@ -558,30 +618,43 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
     def _convert(self, layer: RoutedExperts, unit: tuple[str, int, str]) -> None:
         group, local_expert, shard_id = unit
         backend = self.converter_backend
-        block_n = self.weight_block_size[0]
+        block_n, _ = self._moe_block()
 
         if group == _W13:
             size = self._intermediate_size
             offset = 0 if shard_id == "w1" else size
-            scale_rows = size // block_n
+            scale_rows = (size + block_n - 1) // block_n
             src_weight = self._staging[(group, local_expert)].narrow(0, offset, size)
             src_scale = layer.w13_weight_scale_inv.data[local_expert].narrow(
                 0, offset // block_n, scale_rows
             )
-            out_weight = layer.w13_weight.data[local_expert].narrow(1, offset, size)
+            src_weight, src_scale = self._pad_fp8_shard(
+                src_weight,
+                src_scale,
+                self._runtime_intermediate,
+                self._w13_k,
+            )
+            dest_offset = 0 if shard_id == "w1" else self._runtime_intermediate
+            out_weight = layer.w13_weight.data[local_expert].narrow(
+                1, dest_offset, self._runtime_intermediate
+            )
             out_scale = layer.w13_weight_scale.data[local_expert].narrow(
-                1, offset, size
+                1, dest_offset, self._runtime_intermediate
             )
         else:
-            src_weight = self._staging[(group, local_expert)]
-            src_scale = layer.w2_weight_scale_inv.data[local_expert]
+            src_weight, src_scale = self._pad_fp8_shard(
+                self._staging[(group, local_expert)],
+                layer.w2_weight_scale_inv.data[local_expert],
+                self._w2_n,
+                self._w2_k,
+            )
             out_weight = layer.w2_weight.data[local_expert]
             out_scale = layer.w2_weight_scale.data[local_expert]
 
         convert_to_ix30_fp4(
             src_weight.unsqueeze(0),
             src_scale.unsqueeze(0),
-            source=self.source,
+            source=self._conversion_source(),
             out_weight=out_weight.unsqueeze(0),
             out_scale=out_scale.unsqueeze(0),
             backend=backend,
@@ -624,6 +697,10 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
     # convert and then drops the block scales. Skipping the parent is mandatory:
     # it would try to read FP8 ``w13_weight`` / ``w2_weight`` that no longer
     # exist in that dtype.
+    #
+    # ``--load-format dummy`` never streams shards through ``weight_loader``
+    # (same carve-out as paired_moe_loader / native MoE): create_weights already
+    # allocated the FP4 image, so skip coverage checks and sanitize scales.
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if self._layer is not layer:
             raise RuntimeError(
@@ -654,7 +731,9 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
                     f"still held after loading: {sorted(self._staging)}"
                 )
 
-        weight_utils.dummy_guard(_check_converted, *weight_utils.moe_scale_data(layer))
+        dummy = weight_utils.dummy_guard(
+            _check_converted, *weight_utils.moe_scale_data(layer)
+        )
 
         for name in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
             if name in layer._parameters:
@@ -675,10 +754,11 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
 
         logger.debug(
             "load-time FP4: %s converted %d expert shards (%d local experts), "
-            "peak half-loaded shards %d, backend=%s",
+            "peak half-loaded shards %d, backend=%s%s",
             getattr(layer, "layer_name", "<moe>"),
             self._conversions,
             self._num_local_experts,
             self._pending_peak,
             self.converter_backend or "auto",
+            " (dummy bringup)" if dummy else "",
         )

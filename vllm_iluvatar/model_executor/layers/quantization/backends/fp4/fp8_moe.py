@@ -26,7 +26,6 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.nvfp4_moe imp
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
-    pad_online_w4a8_config,
     validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
@@ -208,10 +207,9 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         config = super()._compute_config(layer)
         if config.activation in ("silu", "swiglu"):
             config = replace(config, limit=_fp8_moe_clamp_limit(layer))
-        return pad_online_w4a8_config(
+        return self.padded_compute_config(
             config,
             layer.moe_config.intermediate_size_per_partition_unpadded,
-            self._select_compute(),
         )
 
     def create_weights(

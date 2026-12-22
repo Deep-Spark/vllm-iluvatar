@@ -36,7 +36,6 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     MoEComputeBindingMixin,
-    pad_online_w4a8_config,
     validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
 )
@@ -51,11 +50,10 @@ _IXMM_EXPERT_CHUNK = 4
 _NVFP4_GROUP_SIZE = 16
 _IXMM_GROUP_SIZE = 256
 
-# What each conversion target needs of K. The requirement comes from the
-# converter, not the kernel: the ix30 repack groups 256 values per scale and
-# the whole-tensor path does no padding, while ``fp8_block_to_w4a8`` packs
-# nibbles in units of 32.
-_CONVERSION_ALIGNMENT = {"ixmm_fp4fp8": _IXMM_GROUP_SIZE}
+# Checkpoint K must be a multiple of the NVFP4 group. The ix30 converter still
+# wants 256 on both N and K; that contract is reached by padding after load,
+# the same way W4A8 already pads its runtime layout.
+_SOURCE_ALIGNMENT = _NVFP4_GROUP_SIZE
 _W4A8_ALIGNMENT = 32
 
 # Checkpoint scales no converted image references. The globals are folded into
@@ -100,6 +98,13 @@ def preprocess_nvfp4_weight_for_ixmm(
         global_scale,
         backend="ixformer_native",
     )
+
+
+def _runtime_projection_shapes(compute, group):
+    """N/K the selected backend consumes after ``_compute_config`` padding."""
+    if group == "w13":
+        return 2 * compute.intermediate, compute.w13_k
+    return compute.w2_n, compute.w2_k
 
 
 def _get_ilu_output_scale(layer: RoutedExperts) -> float:
@@ -179,14 +184,28 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
     def _compute_config(self, layer):
         config = super()._compute_config(layer)
-        selection = self._select_compute()
-        if selection.name == "ixinfer_w4a8":
-            return pad_online_w4a8_config(
-                config,
-                layer.moe_config.intermediate_size_per_partition_unpadded,
-                selection,
+        padded = self.padded_compute_config(
+            config,
+            layer.moe_config.intermediate_size_per_partition_unpadded,
+        )
+        if self._target_spec().format_id == "ixmm_fp4fp8":
+            # ``nvfp4_to_fp4fp8`` needs N and K on 256. A K-only pad would
+            # leave the converter short even if GEMM accepts 32.
+            widths = (
+                2 * padded.intermediate,
+                padded.w13_k,
+                padded.w2_n,
+                padded.w2_k,
             )
-        return config
+            # ``padded_compute_config`` already aligns these widths to 256.
+            # Keep the check as a backstop if that pad contract changes.
+            if any(width % 256 for width in widths):
+                raise ValueError(
+                    "NVFP4 ix30 requires 256-aligned runtime projections; "
+                    f"got w13 N={widths[0]} K={widths[1]}, "
+                    f"w2 N={widths[2]} K={widths[3]}"
+                )
+        return padded
 
     def _target_spec(self):
         """The weight contract the selected compute backend consumes."""
@@ -199,7 +218,9 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
 
     @property
     def k_alignment(self):
-        return _CONVERSION_ALIGNMENT.get(self._target_spec().format_id, _W4A8_ALIGNMENT)
+        if self._target_spec().format_id == "ixmm_fp4fp8":
+            return _SOURCE_ALIGNMENT
+        return _W4A8_ALIGNMENT
 
     # [ILU override] ModelOptNvFp4FusedMoE.create_weights — delta: host-stage
     # by default (pure modelopt_fp4 and mixed mxfp8) and per-local-expert load
@@ -237,17 +258,8 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             compute = self._compute_config(layer)
             layer.num_experts = num_experts
             layer.params_dtype = params_dtype
-            for group, n, k in (
-                ("w13", 2 * intermediate_size_per_partition, hidden_size),
-                ("w2", hidden_size, intermediate_size_per_partition),
-            ):
-                runtime_n, runtime_k = n, k
-                if selection.name == "ixinfer_w4a8":
-                    runtime_n, runtime_k = (
-                        (2 * compute.intermediate, compute.w13_k)
-                        if group == "w13"
-                        else (compute.w2_n, compute.w2_k)
-                    )
+            for group in ("w13", "w2"):
+                runtime_n, runtime_k = _runtime_projection_shapes(compute, group)
                 weight_shape, scale_shape = spec.shapes(
                     num_experts, runtime_n, runtime_k
                 )
@@ -371,7 +383,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
                 group,
                 spec=spec,
                 compute=compute,
-                selection=selection,
                 device=device,
             )
 
@@ -386,9 +397,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def _convert_and_publish_group(
-        self, layer, group, *, spec, compute, selection, device
-    ):
+    def _convert_and_publish_group(self, layer, group, *, spec, compute, device):
         # One group per frame: returning drops chunk GPU sources before the
         # next group allocates.
         weight = getattr(layer, group + "_weight")
@@ -411,13 +420,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             raise ValueError(f"Invalid global scales for {group}_weight")
 
         experts, n, packed_k = weight.shape
-        runtime_n, runtime_k = n, packed_k * 2
-        if selection.name == "ixinfer_w4a8":
-            runtime_n, runtime_k = (
-                (2 * compute.intermediate, compute.w13_k)
-                if group == "w13"
-                else (compute.w2_n, compute.w2_k)
-            )
+        runtime_n, runtime_k = _runtime_projection_shapes(compute, group)
         weight_shape, scale_shape = spec.shapes(experts, runtime_n, runtime_k)
 
         out_weight = torch.empty(weight_shape, dtype=spec.weight_dtype, device=device)

@@ -261,7 +261,7 @@ def test_target_vocab_sync_vote_and_resolve_capacity():
         assert tv.capacity_now == expected and tv.vote == 0
 
 
-@requires_corex30
+@pytest.mark.usefixtures("require_dsv41_kernels")
 @pytest.mark.parametrize("cap,dp_size", [(24, 8), (12, 16)])
 def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
     from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
@@ -291,7 +291,7 @@ def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
     assert (~tv.keys[rows - 1].item() & 0xFFFFFFFF) == 255
 
 
-@requires_corex30
+@pytest.mark.usefixtures("require_dsv41_kernels")
 @pytest.mark.parametrize("cap,dp_size", [(4, 8), (16, 8), (68, 8)])
 def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size):
     import ixformer.inference.functions as ixfops

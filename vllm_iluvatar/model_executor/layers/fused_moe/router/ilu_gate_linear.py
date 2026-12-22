@@ -87,7 +87,12 @@ class IluGateLinear(GateLinear):
             and self.out_dtype in (None, torch.bfloat16)
         ):
             bias = None if self.skip_bias_add else self.bias
-            output = torch.nn.functional.linear(x, self.weight, bias)
+            if arch == IVCORE30 and torch.cuda.is_current_stream_capturing():
+                import ixformer.inference.functions as ixfops
+
+                output = ixfops.linear(x, self.weight, bias)
+            else:
+                output = torch.nn.functional.linear(x, self.weight, bias)
             output_bias = self.bias if self.skip_bias_add else None
             return (output, output_bias) if self.return_bias else output
 

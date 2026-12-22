@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for verified GLM-5.3 unified optimizations."""
+
+from __future__ import annotations
+
+import torch
+
+from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.models.glm_moe_dsa.attention import maybe_swap_fp8_indexer_weight
+from vllm_iluvatar.models.glm_moe_dsa.fp8_mtp import IluGlmMoeDsaFp8MultiTokenPredictor
+from vllm_iluvatar.models.glm_moe_dsa.mtp import (
+    IluGlmMoeDsaMultiTokenPredictor,
+    IluGlmMoeDsaMultiTokenPredictorLayer,
+)
+
+
+def test_glm53_opt_in_envs_default_off(monkeypatch):
+    """All new GLM-5.3 perf switches must default off / 0."""
+    for name in (
+        "VLLM_ILU_GLM_MTP_FP8_EH_PROJ",
+        "VLLM_ILU_GLM_IXMM_LL_DECODE",
+        "VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS",
+        "VLLM_ILU_GLM_DSA_FUSED_INDEXER_META",
+        "VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert ilu_envs.VLLM_ILU_GLM_MTP_FP8_EH_PROJ is False
+    assert ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE is False
+    assert ilu_envs.VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS == 0
+    assert ilu_envs.VLLM_ILU_GLM_DSA_FUSED_INDEXER_META is False
+    assert ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL is False
+
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_EH_PROJ", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS", "32")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FUSED_INDEXER_META", "1")
+    monkeypatch.setenv("VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL", "1")
+    assert ilu_envs.VLLM_ILU_GLM_MTP_FP8_EH_PROJ is True
+    assert ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE is True
+    assert ilu_envs.VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS == 32
+    assert ilu_envs.VLLM_ILU_GLM_DSA_FUSED_INDEXER_META is True
+    assert ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL is True
+
+
+def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
+    """MTP layer applies shared_head.norm once; compute_logits skips second norm."""
+    norm_calls: list[bool] = []
+
+    class _FakeNorm(torch.nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(dim))
+            self.variance_epsilon = 1e-6
+
+        def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+            norm_calls.append(residual is not None)
+            if residual is not None:
+                return x + residual, residual
+            return x * 2.0
+
+    layer = IluGlmMoeDsaMultiTokenPredictorLayer.__new__(
+        IluGlmMoeDsaMultiTokenPredictorLayer
+    )
+    torch.nn.Module.__init__(layer)
+    layer.enorm = _FakeNorm(8)
+    layer.hnorm = _FakeNorm(8)
+    layer.eh_proj = lambda t: t[:, :8]
+    layer.mtp_block = lambda positions, hidden_states, residual=None: (
+        hidden_states,
+        torch.ones_like(hidden_states),
+    )
+    sh = torch.nn.Module()
+    sh.norm = _FakeNorm(8)
+    sh.head = "fake_head"
+    sh.forward = lambda x: (_ for _ in ()).throw(
+        AssertionError("shared_head should not be called twice")
+    )
+    layer.shared_head = sh
+
+    pos = torch.tensor([1, 2], dtype=torch.int64)
+    emb = torch.ones((2, 8))
+    prev = torch.ones((2, 8))
+    logits_h, recycle_h = layer.forward(None, pos, prev, inputs_embeds=emb)
+    assert logits_h is recycle_h
+    assert norm_calls[-1] is True
+
+    # Base MTP compute_logits must pass hidden_states straight to logits_processor.
+    pred = IluGlmMoeDsaMultiTokenPredictor.__new__(IluGlmMoeDsaMultiTokenPredictor)
+    torch.nn.Module.__init__(pred)
+    pred.mtp_start_layer_idx = 78
+    pred.num_mtp_layers = 1
+    pred.layers = torch.nn.ModuleDict({"78": layer})
+    seen: dict[str, object] = {}
+    pred.logits_processor = lambda head, h: (seen.update(head=head, h=h) or h)
+    out = pred.compute_logits(logits_h, spec_step_idx=0)
+    assert seen["head"] == "fake_head"
+    assert seen["h"] is logits_h
+    assert out is logits_h
+
+    # FP8 MTP compute_logits with draft proxy must also avoid calling shared_head.
+    fp8_pred = IluGlmMoeDsaFp8MultiTokenPredictor.__new__(
+        IluGlmMoeDsaFp8MultiTokenPredictor
+    )
+    torch.nn.Module.__init__(fp8_pred)
+    fp8_pred.mtp_start_layer_idx = 78
+    fp8_pred.num_mtp_layers = 1
+    layer._fp8_head_proxy = "fake_fp8_proxy"
+    fp8_pred.layers = torch.nn.ModuleDict({"78": layer})
+    fp8_seen: dict[str, object] = {}
+
+    class _FakeLogitsProcessor:
+        head_dtype = None
+
+        def __call__(self, head, h):
+            fp8_seen.update(head=head, h=h)
+            return h
+
+    fp8_pred.logits_processor = _FakeLogitsProcessor()
+    fp8_pred.compute_logits(logits_h, spec_step_idx=0)
+    assert fp8_seen["head"] == "fake_fp8_proxy"
+    assert fp8_seen["h"] is logits_h
+
+
+def test_maybe_swap_fp8_indexer_weight_invariance_and_filtering():
+    """Verify [0:64] <-> [64:128] permutation preserves dot product & filters scales."""
+    head_dim = 128
+    q = torch.randn(4 * head_dim, 16)
+    k = torch.randn(head_dim, 16)
+    q_swapped = maybe_swap_fp8_indexer_weight(
+        "model.layers.0.self_attn.indexer.wq_b.weight", q, head_dim=head_dim
+    )
+    k_swapped = maybe_swap_fp8_indexer_weight(
+        "model.layers.0.self_attn.indexer.wk.weight", k, head_dim=head_dim
+    )
+    torch.testing.assert_close(q_swapped[:64], q[64:128])
+    torch.testing.assert_close(q_swapped[64:128], q[:64])
+
+    x = torch.randn(3, 16)
+    q_orig = (x @ q.T).view(3, 4, head_dim)
+    k_orig = x @ k.T
+    q_perm = (x @ q_swapped.T).view(3, 4, head_dim)
+    k_perm = x @ k_swapped.T
+    torch.testing.assert_close(
+        (q_orig * k_orig.unsqueeze(1)).sum(-1),
+        (q_perm * k_perm.unsqueeze(1)).sum(-1),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    # 1D and [H*D, 1] per-channel scales swap; 2D block scales and non-indexer stay put.
+    s1d = torch.arange(4 * head_dim, dtype=torch.float32)
+    s1d_out = maybe_swap_fp8_indexer_weight(
+        "model.layers.0.self_attn.indexer.wq_b.weight_scale_inv", s1d, head_dim=head_dim
+    )
+    assert torch.equal(s1d_out[:64], s1d[64:128])
+
+    s2d_block = torch.randn(4, 8)
+    s2d_out = maybe_swap_fp8_indexer_weight(
+        "model.layers.0.self_attn.indexer.wq_b.weight_scale_inv",
+        s2d_block,
+        head_dim=head_dim,
+    )
+    assert s2d_out is s2d_block
+
+    other = torch.randn(head_dim, 16)
+    assert maybe_swap_fp8_indexer_weight("model.layers.0.mlp.weight", other) is other

@@ -29,7 +29,12 @@ from vllm.logger import init_logger
 from vllm_iluvatar import envs
 from vllm_iluvatar.runtime_extensions import get_ragged_extension
 
-from .compact_ragged import compact_all_gather, compact_gather_beneficial
+from .compact_ragged import (
+    compact_all_gather,
+    compact_gather_beneficial,
+    compact_reduce_scatter,
+    compact_reduce_scatter_beneficial,
+)
 
 logger = init_logger(__name__)
 
@@ -401,7 +406,8 @@ class IluCommunicator(CudaCommunicator):
                 return (
                     result.view(restore_dtype) if restore_dtype is not None else result
                 )
-            padded = torch.zeros(
+            # Padded rows [s_self:max_size] are sliced off after gather and never read.
+            padded = torch.empty(
                 (max_size,) + rest, dtype=inp_c.dtype, device=inp_c.device
             )
             if s_self > 0:
@@ -517,7 +523,21 @@ class IluCommunicator(CudaCommunicator):
                 input_tensor, sizes, comm.rank_in_group, rows, reduce
             )
             return result.movedim(0, dim).contiguous()
-        padded = torch.zeros(
+        if (
+            getattr(comm, "_compact_ragged_gather", False)
+            and hasattr(comm, "all_reduce")
+            and compact_reduce_scatter_beneficial(
+                sizes, math.prod(rest) * input_tensor.element_size()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            out = compact_reduce_scatter(
+                input_tensor, sizes, comm.rank_in_group, comm.all_reduce
+            )
+            return out.movedim(0, dim).contiguous()
+        # Active slices [r*max_size : r*max_size + sizes[r]] are written by
+        # every rank below; trailing padded rows are sliced off after RS.
+        padded = torch.empty(
             (world_size * max_size,) + rest,
             dtype=input_tensor.dtype,
             device=input_tensor.device,

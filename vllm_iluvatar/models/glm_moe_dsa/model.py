@@ -49,7 +49,11 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, VllmConfig
-from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import (
@@ -82,13 +86,23 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     Fp8LinearInput,
     supports_fp8_linear_input,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
+    decode_graph_token_capacities,
     set_max_num_seqs_from_config,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    enable_ixmm_ll_decode,
+    is_target_backbone_moe_layer,
+    select_ixmm_ll_decode,
+)
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+    forward as ixmm_ll_decode_forward,
 )
 from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
     IluW8A8Int8LinearBackend,
@@ -97,6 +111,7 @@ from vllm_iluvatar.models.glm_moe_dsa.attention import (
     GlmDsaTopkConvertCache,
     IluGlmMoeDsaMLAAttention,
     glm_dsa_layer_skip_topk,
+    maybe_swap_fp8_indexer_weight,
 )
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     make_hisparse_index_group_builder,
@@ -359,6 +374,51 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
             org_shape = hidden_states.shape
             router_in = hidden_states.view(-1, org_shape[-1])
 
+        if self.tp_size == 1 and self.shared_experts is not None:
+            ixmm = select_ixmm_ll_decode(self, router_in, router_in.shape[0])
+            if ixmm is not None:
+                state, capacity = ixmm
+                runner = self.experts
+                runner.routed_experts._ensure_moe_quant_config_init()
+                fused_route = (
+                    runner._try_fused_router_gate_topk(
+                        router_in, topk_indices_dtype=torch.int32
+                    )
+                    if hasattr(runner, "_try_fused_router_gate_topk")
+                    else None
+                )
+                if fused_route is not None:
+                    topk_weights, topk_ids = fused_route
+                else:
+                    router_logits, _ = (
+                        runner.gate(router_in)
+                        if runner.gate is not None
+                        else self.gate(router_in)
+                    )
+                    topk_weights, topk_ids = runner.router.select_experts(
+                        hidden_states=router_in,
+                        router_logits=router_logits,
+                        topk_indices_dtype=torch.int32,
+                    )
+                shared_layer_input = (
+                    shared_gate_up_input
+                    if shared_gate_up_input is not None
+                    else router_in
+                )
+                return ixmm_ll_decode_forward(
+                    state,
+                    capacity,
+                    router_in,
+                    topk_ids,
+                    topk_weights,
+                    runner.shared_experts._layer,
+                    shared_layer_input,
+                    state.compute.output_scale,
+                    None,
+                    get_tp_group(),
+                    use_fused_ag_ar=False,
+                ).view(org_shape)
+
         if self._use_decode_ep_override():
             return self.forward_dp_ep(
                 router_in,
@@ -440,6 +500,26 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
             )
+            moe_cfg = self.mlp.experts.moe_config
+            if (
+                ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE
+                and parallel_config.enable_expert_parallel
+                and parallel_config.data_parallel_size > 1
+                and self.mlp.tp_size == 1
+                and moe_cfg.ep_size in (2, 4, 8, 16)
+                and moe_cfg.pcp_size == 1
+                and parallel_config.expert_placement_strategy == "linear"
+                and not parallel_config.use_ubatching
+                and not parallel_config.enable_eplb
+                and is_target_backbone_moe_layer(prefix, config)
+                and self.mlp.shared_experts is not None
+            ):
+                ll_caps = decode_graph_token_capacities(vllm_config, self.mlp.tp_size)
+                max_ll_tokens = ilu_envs.VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS
+                if max_ll_tokens > 0:
+                    ll_caps = tuple(c for c in ll_caps if c <= max_ll_tokens)
+                if ll_caps:
+                    enable_ixmm_ll_decode(self.mlp.experts.routed_experts, ll_caps)
         else:
             self.mlp = IluGlmMoeDsaMLP(
                 hidden_size=config.hidden_size,
@@ -696,6 +776,11 @@ class IluGlmMoeDsaModel(nn.Module):
         indexer_present_prefixes = {
             n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
         }
+        use_fp8_indexer = any(
+            getattr(getattr(m, "indexer", None), "use_fp8_indexer", False)
+            for m in self.modules()
+        )
+        index_head_dim = getattr(self.config, "index_head_dim", 128)
 
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
@@ -706,6 +791,11 @@ class IluGlmMoeDsaModel(nn.Module):
             ):
                 # This layer has no indexer built; drop its checkpoint weights.
                 continue
+
+            if use_fp8_indexer and ".indexer." in name:
+                loaded_weight = maybe_swap_fp8_indexer_weight(
+                    name, loaded_weight, head_dim=index_head_dim
+                )
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

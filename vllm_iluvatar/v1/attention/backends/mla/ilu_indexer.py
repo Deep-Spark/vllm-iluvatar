@@ -853,6 +853,12 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     and self.compress_ratio == 1
                     and ilu_envs.VLLM_ILU_GLM_LOOP_FUSED_INDEXER_META
                 )
+                or (
+                    _corex_arch == "ivcore30"
+                    and bool(_model_types & {"glm_moe_dsa"})
+                    and self.compress_ratio == 1
+                    and ilu_envs.VLLM_ILU_GLM_DSA_FUSED_INDEXER_META
+                )
             )
         )
         self.supports_draft_decode_metadata_update = (
@@ -1285,6 +1291,15 @@ class IluDeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             max_kv_len=max_kv_len,
             per_req_decode_lens=self.per_req_decode_lens_buffer[:num_decodes],
             decode_is_uniform=(int(decode_lens_cpu.min().item()) == max_q_len),
+            score_q_is_complete=(num_real_decode_tokens == num_decode_tokens),
+            uniform_score_q=(
+                self.uniform_score_offsets[max_q_len][: num_decodes + 1]
+                if max_q_len in self.uniform_score_offsets
+                and num_decode_tokens == num_decodes * max_q_len
+                and not requires_padding
+                and int(decode_qsl_cpu[nonzero_lens.numel()]) == num_real_decode_tokens
+                else None
+            ),
             write_max_decode_len=max_q_len,
         )
         return decode_metadata

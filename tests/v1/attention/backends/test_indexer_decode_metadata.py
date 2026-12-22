@@ -150,9 +150,17 @@ def test_graph_updates_lengths_and_padding(with_ids):
 
 
 @pytest.mark.parametrize(
-    "counts,padded", [([6, 6, 6], 18), ([3, 0, 1], 8), ([1, 1, 0], 8)]
+    "counts,padded,uniform_width",
+    [
+        ([6, 6, 6], 18, 6),
+        ([3, 0, 1], 8, None),
+        ([1, 1, 0], 8, None),
+        ([1, 1, 0], 3, 1),
+        ([1, 0, 1], 3, None),
+        ([3, 3, 3], 9, None),
+    ],
 )
-def test_builder_preserves_request_and_legacy_lengths(counts, padded):
+def test_builder_preserves_request_and_legacy_lengths(counts, padded, uniform_width):
     q, seq = inputs(counts, padded)
     builder = object.__new__(IluDeepseekV32IndexerMetadataBuilder)
     builder.num_speculative_tokens = 5
@@ -160,6 +168,10 @@ def test_builder_preserves_request_and_legacy_lengths(counts, padded):
     builder.compress_ratio = 4
     builder.max_decode_context_len = 262144
     b = len(counts)
+    builder.uniform_score_offsets = {
+        width: torch.arange(b + 1, device=DEVICE, dtype=torch.int32) * width
+        for width in (1, builder.num_speculative_tokens + 1)
+    }
     flat = max(counts) > 1
     expected = reference(q, seq, 4, padded, flat)
     fields = {
@@ -192,6 +204,13 @@ def test_builder_preserves_request_and_legacy_lengths(counts, padded):
     assert meta.decode_is_uniform == (min(counts) == max(counts))
     nonzero = [n for n in counts if n]
     assert meta.requires_padding == (len(set(nonzero)) > 1)
+    assert meta.score_q_is_complete == (sum(counts) == padded)
+    if uniform_width is None:
+        assert meta.uniform_score_q is None
+    else:
+        offsets = builder.uniform_score_offsets[uniform_width]
+        torch.testing.assert_close(meta.uniform_score_q, offsets)
+        assert meta.uniform_score_q.data_ptr() == offsets.data_ptr()
 
 
 @pytest.mark.skipif(INTERPRET, reason="paged logits requires GPU kernels")

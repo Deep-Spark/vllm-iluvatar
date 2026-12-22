@@ -408,8 +408,16 @@ class IluWorker(Worker):
             a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
             for a in (getattr(_hf_cfg, "architectures", None) or ())
         )
+        _is_glm_dsa = getattr(_hf_cfg, "model_type", None) == "glm_moe_dsa" or any(
+            a == "GlmMoeDsaForCausalLM"
+            for a in (getattr(_hf_cfg, "architectures", None) or ())
+        )
         if (
-            (is_ilu_dsv41_model_config(self.vllm_config.model_config) or _is_glm_loop)
+            (
+                is_ilu_dsv41_model_config(self.vllm_config.model_config)
+                or _is_glm_loop
+                or (_is_glm_dsa and envs.VLLM_ILU_GLM_IXMM_LL_DECODE)
+            )
             and parallel.enable_expert_parallel
             and parallel.data_parallel_size > 1
         ):

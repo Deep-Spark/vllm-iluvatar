@@ -1021,6 +1021,13 @@ def _indexer_logits_and_topk(
             # and _pack_dcp_topk_candidates_kernel only reads local_idx >= 0,
             # so skipping exterior -inf fill is exact for both DCP=1 and DCP>1.
             mqa_extra_kwargs["mask_invalid"] = False
+        if (
+            candidate_blocks is None
+            and dcp_world_size == 1
+            and kv_cache.dtype in (torch.bfloat16, torch.float16)
+            and ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL
+        ):
+            mqa_extra_kwargs["mask_invalid"] = False
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,

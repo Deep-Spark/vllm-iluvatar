@@ -41,6 +41,7 @@ from ..ilu_nixl_common.types import (
 from ..ilu_nixl_common.types import (
     RegionPairing,
 )
+from ..ilu_nixl_push.progress import ucx_progress
 from .fp8_layout import use_fp8_ds_mla_wire_staging
 from .io_actor_mixin import IluNixlIoActorMixin, _IluCompletionBatch
 from .metadata import IluNixlTransferRegion
@@ -94,8 +95,14 @@ class IluNixlWorkerMixin(
                 parallel_config.pipeline_parallel_size = 1
             except Exception:
                 object.__setattr__(parallel_config, "pipeline_parallel_size", 1)
+        kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+        use_device_map = bool((ilu_envs.VLLM_ILU_NIXL_DEVICE_MAPPING or "").strip())
         try:
-            super().__init__(*args, **kwargs)
+            if use_device_map:
+                with ucx_progress(kv_cfg):
+                    super().__init__(*args, **kwargs)
+            else:
+                super().__init__(*args, **kwargs)
         finally:
             if mask_pp_during_init:
                 try:

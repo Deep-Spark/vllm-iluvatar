@@ -287,3 +287,75 @@ def test_fp32_router_dispatch_preserves_weight_and_arch_contract(
     assert calls == [expected] and bias is None
     assert output.shape == (m, n) and output.dtype == torch.float32
     assert gate.weight.data_ptr() == ptr and gate.weight.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    "arch,capturing,expect_ixfops",
+    [
+        ("ivcore30", True, True),
+        ("ivcore30", False, False),
+        ("ivcore11", True, False),
+    ],
+)
+def test_bf16_small_batch_uses_ixfops_linear_during_cudagraph_capture(
+    monkeypatch, arch, capturing, expect_ixfops
+):
+    import sys
+    import types
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.router import (
+        ilu_gate_linear as gate_mod,
+    )
+
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    gate.use_bf16_small_batch_gate = True
+    gate.weight = torch.nn.Parameter(
+        torch.ones(256, 6144, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    )
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = torch.bfloat16
+
+    x = torch.ones(4, 6144, dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+    calls = []
+
+    fake_ixfops = types.SimpleNamespace(
+        linear=lambda inp, w, b: (
+            calls.append("ixfops"),
+            torch.full((inp.shape[0], w.shape[0]), 7.0, dtype=torch.bfloat16),
+        )[1]
+    )
+    fake_inf = types.ModuleType("ixformer.inference")
+    fake_inf.functions = fake_ixfops
+    fake_pkg = types.ModuleType("ixformer")
+    fake_pkg.inference = fake_inf
+    monkeypatch.setitem(sys.modules, "ixformer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ixformer.inference", fake_inf)
+    monkeypatch.setitem(sys.modules, "ixformer.inference.functions", fake_ixfops)
+    monkeypatch.setattr(gate_mod, "cuda_arch", lambda: arch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(
+        torch.nn.functional,
+        "linear",
+        lambda inp, w, b=None: (
+            calls.append("torch"),
+            torch.full((inp.shape[0], w.shape[0]), 3.0, dtype=torch.bfloat16),
+        )[1],
+    )
+
+    out, bias = gate.forward(x)
+    assert bias is None
+    if expect_ixfops:
+        assert calls == ["ixfops"]
+        assert torch.all(out == 7.0)
+    else:
+        assert calls == ["torch"]
+        assert torch.all(out == 3.0)

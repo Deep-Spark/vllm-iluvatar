@@ -48,3 +48,35 @@ def compact_all_gather(
         output.narrow(0, sum(sizes[:rank]), sizes[rank]).copy_(input_)
     all_reduce(output.view(torch.int32))
     return output
+
+
+def compact_reduce_scatter_beneficial(sizes: Sequence[int], row_bytes: int) -> bool:
+    """Compare padded reduce-scatter against in-place all-reduce + slice.
+
+    Padded reduce-scatter allocates and moves ``world * max_rows`` rows (plus
+    ``world`` DtoD copies); an in-place all-reduce on the already-packed
+    ``sum(sizes)`` tensor moves ``2 * sum(sizes)`` rows with zero extra copies.
+    """
+    if not sizes or row_bytes <= 0 or any(size < 0 for size in sizes):
+        return False
+    total = sum(sizes)
+    saved_bytes = (len(sizes) * max(sizes) - 2 * total) * row_bytes
+    return total > 0 and saved_bytes >= 256 * 1024
+
+
+def compact_reduce_scatter(
+    input_: torch.Tensor,
+    sizes: Sequence[int],
+    rank: int,
+    all_reduce: Callable[[torch.Tensor], torch.Tensor | None],
+) -> torch.Tensor:
+    """Reduce-scatter variable-length dim-0 segments via in-place all-reduce."""
+    if not 0 <= rank < len(sizes) or any(size < 0 for size in sizes):
+        raise ValueError("Invalid ragged reduce-scatter sizes or rank")
+    if input_.shape[0] != sum(sizes):
+        raise ValueError("Input rows do not match sum of ragged reduce-scatter sizes")
+    reduced = all_reduce(input_)
+    if reduced is None:
+        reduced = input_
+    start = sum(sizes[:rank])
+    return reduced.narrow(0, start, sizes[rank]).contiguous()

@@ -176,7 +176,7 @@ def test_draft_greedy_uses_logits_head_and_final_norm(
         call.assert_called_once()
         actual_head, normalized = call.call_args.args
         assert actual_head is (proxy if expect_proxy else head)
-        torch.testing.assert_close(normalized, x.relu())
+        assert normalized is x
 
 
 @pytest.mark.parametrize("tokens", [8, 32])
@@ -232,5 +232,5 @@ def test_draft_fp8_head_preserves_source_and_replays_graph(tokens, default_vllm_
     for update in (torch.zeros_like(x), torch.randn_like(x)):
         x.copy_(update)
         graph.replay()
-        expected = proxy.quant_method.apply(proxy, x.relu()).argmax(dim=-1)
+        expected = proxy.quant_method.apply(proxy, x).argmax(dim=-1)
         torch.testing.assert_close(ids, expected, rtol=0, atol=0)

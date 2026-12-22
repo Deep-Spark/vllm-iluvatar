@@ -92,6 +92,23 @@ class _Fp8DraftLMHeadProxy:
         self.quant_method = IluFp8PerChannelOnlineLinearMethod(method_config)
 
 
+class _Fp8EhProjProxy(torch.nn.Module):
+    """Draft-only per-channel FP8 proxy for BF16 MTP ``eh_proj``."""
+
+    def __init__(self, linear: torch.nn.Module) -> None:
+        super().__init__()
+        from vllm_iluvatar.model_executor.layers.utils import (
+            _get_or_create_fp8_weight,
+            _run_fp8_gemm_2d,
+        )
+
+        self._run_fp8 = _run_fp8_gemm_2d
+        self._fp8_w, self._fp8_s = _get_or_create_fp8_weight(self, linear.weight.data)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._run_fp8(x, self._fp8_w, self._fp8_s, None)
+
+
 class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLayer):
     decoder_layer_cls = IluGlmMoeDsaFp8DecoderLayer
     _fp8_head_proxy: _Fp8DraftLMHeadProxy | None = None
@@ -114,7 +131,7 @@ class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
             head = proxy
         else:
             head = layer.shared_head.head
-        return head, layer.shared_head(hidden_states)
+        return head, hidden_states
 
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
@@ -161,4 +178,27 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                         "GLM FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
                         tuple(weight.shape),
                     )
+        if envs.VLLM_ILU_GLM_MTP_FP8_EH_PROJ and is_ivcore30():
+            from vllm_iluvatar.model_executor.layers.utils import (
+                _has_native_fp8_gemm_backends,
+            )
+
+            if _has_native_fp8_gemm_backends():
+                for layer in self.model.layers.values():
+                    eh = getattr(layer, "eh_proj", None)
+                    w = getattr(eh, "weight", None)
+                    if (
+                        w is not None
+                        and w.is_cuda
+                        and w.dtype in (torch.bfloat16, torch.float16)
+                        and w.ndim == 2
+                        and w.shape[0] % 32 == 0
+                        and w.shape[1] % 64 == 0
+                        and getattr(eh, "bias", None) is None
+                    ):
+                        layer.eh_proj = _Fp8EhProjProxy(eh)
+                        logger.info_once(
+                            "GLM FP8 MTP: built draft-only FP8 eh_proj %s",
+                            tuple(w.shape),
+                        )
         return loaded

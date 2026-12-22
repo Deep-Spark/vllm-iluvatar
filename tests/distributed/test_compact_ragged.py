@@ -70,6 +70,47 @@ class CompactRaggedTest(unittest.TestCase):
                 torch.empty(1, 3, dtype=torch.uint8), [1, 2], 0, lambda _: None
             )
 
+    def test_compact_reduce_scatter_policy_and_exact_slice(self):
+        self.assertTrue(
+            compact.compact_reduce_scatter_beneficial([256] + [12] * 15, 12288)
+        )
+        self.assertFalse(compact.compact_reduce_scatter_beneficial([16] * 16, 12288))
+        self.assertFalse(
+            compact.compact_reduce_scatter_beneficial([256] + [12] * 15, 16)
+        )
+        self.assertFalse(compact.compact_reduce_scatter_beneficial([-1, 64], 12288))
+
+        sizes = [0, 3, 1, 5]
+        total = sum(sizes)
+        rank_inputs = [
+            torch.arange(total * 4, dtype=torch.float32).reshape(total, 4)
+            + (r + 1) * 100.0
+            for r in range(len(sizes))
+        ]
+        expected_sum = sum(rank_inputs)
+
+        def fake_all_reduce(t):
+            t.copy_(expected_sum)
+            return t
+
+        offset = 0
+        for rank, sz in enumerate(sizes):
+            out = compact.compact_reduce_scatter(
+                rank_inputs[rank].clone(), sizes, rank, fake_all_reduce
+            )
+            self.assertEqual(tuple(out.shape), (sz, 4))
+            self.assertTrue(torch.equal(out, expected_sum[offset : offset + sz]))
+            offset += sz
+
+        with self.assertRaises(ValueError):
+            compact.compact_reduce_scatter(
+                torch.empty(total + 1, 4), sizes, 0, fake_all_reduce
+            )
+        with self.assertRaises(ValueError):
+            compact.compact_reduce_scatter(
+                torch.empty(total, 4), sizes, len(sizes), fake_all_reduce
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

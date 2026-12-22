@@ -60,6 +60,11 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.models.glm_moe_dsa.attention import (
+    maybe_swap_fp8_indexer_weight,
+)
 from vllm_iluvatar.models.glm_moe_dsa.model import (
     IluGlmMoeDsaDecoderLayer,
 )
@@ -125,26 +130,59 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         spec_step_index: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert inputs_embeds is not None
-        # masking inputs at position 0, as not needed by MTP
-        inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
-        inputs_embeds = self.enorm(inputs_embeds)
-        previous_hidden_states = self.hnorm(previous_hidden_states)
+        eh_in = None
+        if (
+            inputs_embeds.is_cuda
+            and previous_hidden_states.is_cuda
+            and inputs_embeds.dtype in (torch.bfloat16, torch.float16)
+            and previous_hidden_states.dtype == inputs_embeds.dtype
+            and inputs_embeds.ndim == 2
+            and previous_hidden_states.shape == inputs_embeds.shape
+            and inputs_embeds.shape[0] > 0
+            and (inputs_embeds.shape[1] % 8) == 0
+            and inputs_embeds.is_contiguous()
+            and previous_hidden_states.is_contiguous()
+            and (inputs_embeds.data_ptr() & 15) == 0
+            and (previous_hidden_states.data_ptr() & 15) == 0
+            and (self.enorm.weight.data_ptr() & 15) == 0
+            and (self.hnorm.weight.data_ptr() & 15) == 0
+            and positions.dtype in (torch.int32, torch.int64)
+            and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
+            and ilu_envs.VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN
+            and is_ivcore30()
+        ):
+            import ixformer.inference.functions as ixf_ops
 
-        hidden_states = self.eh_proj(
-            torch.cat([inputs_embeds, previous_hidden_states], dim=-1)
-        )
+            if hasattr(ixf_ops, "mtp_enorm_hnorm_cat"):
+                logger.info_once(
+                    "IluGlmMoeDsaMTP: using 1-kernel fused mtp_enorm_hnorm_cat"
+                )
+                eh_in = ixf_ops.mtp_enorm_hnorm_cat(
+                    inputs_embeds,
+                    previous_hidden_states,
+                    positions.contiguous(),
+                    self.enorm.weight.data,
+                    self.hnorm.weight.data,
+                    float(self.enorm.variance_epsilon),
+                )
+        if eh_in is None:
+            # masking inputs at position 0, as not needed by MTP
+            inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+            inputs_embeds = self.enorm(inputs_embeds)
+            previous_hidden_states = self.hnorm(previous_hidden_states)
+            eh_in = torch.cat([inputs_embeds, previous_hidden_states], dim=-1)
+
+        hidden_states = self.eh_proj(eh_in)
 
         hidden_states, residual = self.mtp_block(
             positions=positions,
             hidden_states=hidden_states,
             residual=None,
         )
-        hidden_states = residual + hidden_states  # pre-final-norm (logits hidden)
-        # Return (logits_hidden, recycle_hidden): the first (pre-final-norm) is
-        # fed to compute_logits (which applies shared_head == one final norm);
-        # the second (post-final-norm) is recycled as the next spec step's
-        # ``previous_hidden_states``. Matches community deepseek_mtp / SGLang.
-        return hidden_states, self.shared_head(hidden_states)
+        # Apply fused residual-add + shared_head RMSNorm once and reuse the
+        # normalized tensor for both compute_logits and next-step recycling.
+        normed, _ = self.shared_head.norm(hidden_states, residual)
+        return normed, normed
 
 
 class IluGlmMoeDsaMultiTokenPredictor(nn.Module):
@@ -247,11 +285,9 @@ class IluGlmMoeDsaMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
-        # GLM standard MTP: apply shared_head (== final norm) then the head. No
-        # V4 hc_head fold.
-        logits = self.logits_processor(
-            mtp_layer.shared_head.head, mtp_layer.shared_head(hidden_states)
-        )
+        # hidden_states is already post-final-norm from
+        # IluGlmMoeDsaMultiTokenPredictorLayer.forward; project directly.
+        logits = self.logits_processor(mtp_layer.shared_head.head, hidden_states)
         return logits
 
 
@@ -322,6 +358,11 @@ class IluGlmMoeDsaMTP(nn.Module, SupportsPP):
         indexer_present_prefixes = {
             n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
         }
+        use_fp8_indexer = any(
+            getattr(getattr(m, "indexer", None), "use_fp8_indexer", False)
+            for m in self.modules()
+        )
+        index_head_dim = getattr(self.config, "index_head_dim", 128)
 
         # GLM-5.2 ties the MTP ``shared_head.head`` to the main model's
         # ``lm_head`` (the checkpoint ships ``lm_head.weight`` but NO per-layer
@@ -362,6 +403,11 @@ class IluGlmMoeDsaMTP(nn.Module, SupportsPP):
                 name.rsplit(".indexer.", 1)[0] not in indexer_present_prefixes
             ):
                 continue
+
+            if use_fp8_indexer and ".indexer." in name:
+                loaded_weight = maybe_swap_fp8_indexer_weight(
+                    name, loaded_weight, head_dim=index_head_dim
+                )
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:

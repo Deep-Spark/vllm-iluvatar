@@ -437,6 +437,69 @@ class IluGlmMoeDsaPCPBackend(IluFlashMLASparseBackend):
         return True
 
 
+_INDEXER_FP8_SCALE_BYTES = 4
+
+
+def _resolve_glm_dsa_indexer_kv_dtype() -> str:
+    """Resolve GLM-DSA indexer KV cache dtype (default bf16; opt-in fp8)."""
+    dtype = (
+        envs.VLLM_ILU_INDEXER_KV_DTYPE
+        if envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
+        else "bf16"
+    )
+    if dtype not in ("bf16", "fp8"):
+        raise ValueError(
+            f"GLM-DSA supports VLLM_ILU_INDEXER_KV_DTYPE in ('bf16', 'fp8'), got {dtype!r}"
+        )
+    return dtype
+
+
+def _swap_halves_dim0(tensor: torch.Tensor, group_rows: int = 128) -> torch.Tensor:
+    """Return a copy with [0:half] <-> [half:group_rows] swapped per group along dim 0."""
+    half = group_rows // 2
+    assert tensor.shape[0] % group_rows == 0, (
+        f"Expected dim0 divisible by {group_rows}, got {tuple(tensor.shape)}"
+    )
+    view = tensor.reshape(-1, 2, half, *tensor.shape[1:])
+    return torch.cat((view[:, 1], view[:, 0]), dim=1).reshape_as(tensor).contiguous()
+
+
+def maybe_swap_fp8_indexer_weight(
+    name: str,
+    tensor: torch.Tensor,
+    head_dim: int = 128,
+) -> torch.Tensor:
+    """Permute [0:64] <-> [64:128] on loaded leading-RoPE indexer weights for tail-RoPE FP8 kernels.
+
+    The indexer dot product ``q_h * k`` and LayerNorm + ue8m0 FP8 quant are
+    invariant under a shared channel permutation of Q, K, and k_norm. Moving the
+    leading 64 RoPE dims to the tail 64 at load time lets ``wq_b`` (W8A8/FP8/BF16),
+    ``wk``, and ``k_norm`` feed ``fused_indexer_q_rope_quant`` and
+    ``hy4_indexer_k_norm_rope_fp8_insert`` directly with zero runtime transpose.
+    """
+    if ".indexer." not in name:
+        return tensor
+    if name.endswith(
+        (
+            ".indexer.wq_b.weight",
+            ".indexer.wk.weight",
+            ".indexer.k_norm.weight",
+            ".indexer.k_norm.bias",
+        )
+    ):
+        return _swap_halves_dim0(tensor, group_rows=head_dim)
+    # Per-channel scale [H*D] or [H*D, 1] needs the same row swap;
+    # 2D 128x128 block scale [H, K/128] spans the full head_dim and is invariant.
+    if (
+        name.endswith((".indexer.wq_b.weight_scale", ".indexer.wq_b.weight_scale_inv"))
+        and tensor.shape[0] >= head_dim
+        and tensor.shape[0] % head_dim == 0
+        and (tensor.ndim == 1 or (tensor.ndim == 2 and tensor.shape[1] == 1))
+    ):
+        return _swap_halves_dim0(tensor, group_rows=head_dim)
+    return tensor
+
+
 class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
     """BF16 lightning-indexer K cache for GLM-5.2 (ilu W4A8).
 
@@ -468,6 +531,14 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        if self.dtype == torch.uint8:
+            return MLAAttentionSpec(
+                block_size=self.cache_config.block_size,
+                num_kv_heads=1,
+                head_size=self.head_dim,
+                dtype=self.dtype,
+                block_stride_alignment=None,
+            )
         return MLAAttentionSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
@@ -557,13 +628,38 @@ class IluGlmMoeDsaIndexer(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         self.n_head_scale = self.n_head**-0.5
 
-        self.scale_fmt = "ue8m0"
+        self.indexer_kv_dtype = _resolve_glm_dsa_indexer_kv_dtype()
+        self.use_fp8_indexer = (
+            self.indexer_kv_dtype == "fp8"
+            and self.head_dim == 128
+            and self.rope_dim == 64
+        )
+        if self.use_fp8_indexer:
+            for name in (
+                "fused_indexer_q_rope_quant",
+                "hy4_indexer_k_norm_rope_fp8_insert",
+            ):
+                if not callable(getattr(ixf_ops, name, None)):
+                    raise RuntimeError(
+                        f"VLLM_ILU_INDEXER_KV_DTYPE=fp8 requires ixformer with {name}"
+                    )
+            k_cache_dim = self.head_dim + _INDEXER_FP8_SCALE_BYTES
+            k_cache_dtype = torch.uint8
+            self.scale_fmt = "ue8m0"
+            logger.info_once("GLM-DSA FP8 indexer path active (132B uint8 K-cache)")
+        else:
+            k_cache_dim = self.head_dim
+            k_cache_dtype = torch.bfloat16
+            self.scale_fmt = "ue8m0"
+
         self.quant_block_size = 128
         self.topk_indices_buffer = topk_indices_buffer
+        self._k_norm_w_fp32: torch.Tensor | None = None
+        self._k_norm_b_fp32: torch.Tensor | None = None
 
         self.k_cache = IluGlmMoeDsaIndexerCache(
-            head_dim=self.head_dim,
-            dtype=torch.bfloat16,
+            head_dim=k_cache_dim,
+            dtype=k_cache_dtype,
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
@@ -611,6 +707,93 @@ class IluGlmMoeDsaIndexer(nn.Module):
             kw, _ = self.wk_weights_proj(hidden_states)
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
+
+        if self.use_fp8_indexer:
+            if rotary_emb.is_neox_style:
+                raise ValueError(
+                    "GLM FP8 indexer path requires interleaved RoPE (is_neox_style=False)"
+                )
+            cos_sin = rotary_emb._match_cos_sin_cache_dtype(q)
+            q_fp8, weights = ixf_ops.fused_indexer_q_rope_quant(
+                q,
+                positions,
+                cos_sin,
+                weights,
+                self.softmax_scale,
+                self.n_head_scale,
+                self.rope_dim,
+            )
+            attn_metadata = get_forward_context().attn_metadata
+            if isinstance(attn_metadata, dict):
+                metadata = attn_metadata.get(self.k_cache.prefix)
+                if metadata is not None and self.k_cache.kv_cache.numel() > 0:
+                    slots = metadata.slot_mapping
+                    if metadata.pcp_world_size == 1:
+                        num_tokens = slots.shape[0]
+                        if num_tokens > k.shape[0]:
+                            raise ValueError(
+                                "Indexer slot mapping exceeds K token count"
+                            )
+                        w_fp32 = self._k_norm_w_fp32
+                        if w_fp32 is None or w_fp32.device != k.device:
+                            w_fp32 = (
+                                self.k_norm.weight
+                                if self.k_norm.weight.dtype == torch.float32
+                                else self.k_norm.weight.float()
+                            ).contiguous()
+                            b_fp32 = (
+                                self.k_norm.bias
+                                if self.k_norm.bias.dtype == torch.float32
+                                else self.k_norm.bias.float()
+                            ).contiguous()
+                            self._k_norm_w_fp32 = w_fp32
+                            self._k_norm_b_fp32 = b_fp32
+                        else:
+                            b_fp32 = self._k_norm_b_fp32
+                        slots_i64 = (
+                            slots
+                            if slots.dtype == torch.int64
+                            else slots.to(torch.int64)
+                        )
+                        ixf_ops.hy4_indexer_k_norm_rope_fp8_insert(
+                            k[:num_tokens],
+                            w_fp32,
+                            b_fp32,
+                            positions[:num_tokens],
+                            cos_sin,
+                            self.k_cache.kv_cache,
+                            slots_i64,
+                            float(self.k_norm.eps),
+                        )
+                    else:
+                        local_n = slots.shape[0] // metadata.pcp_world_size
+                        k_loc = self.k_norm(k[:local_n])
+                        k_nope, k_pe = torch.split(
+                            k_loc,
+                            [self.head_dim - self.rope_dim, self.rope_dim],
+                            dim=-1,
+                        )
+                        _, k_pe = rotary_emb(
+                            positions[:local_n],
+                            k_pe.unsqueeze(1),
+                            k_pe.unsqueeze(1),
+                        )
+                        k_loc = torch.cat(
+                            [k_nope, k_pe.reshape(-1, self.rope_dim)], dim=-1
+                        )
+                        k_gath, slots_gath = maybe_gather_indexer_k(
+                            k_loc, slots, metadata.num_decode_tokens, True
+                        )
+                        ixf_ops.hy4_indexer_k_fp8_insert(
+                            k_gath.contiguous(),
+                            self.k_cache.kv_cache,
+                            slots_gath
+                            if slots_gath.dtype == torch.int64
+                            else slots_gath.to(torch.int64),
+                        )
+            return self.indexer_op(
+                hidden_states, q_fp8, k, weights, skip_k_cache_insert=True
+            )
 
         if self.use_prepare_fusion:
             attn_metadata = get_forward_context().attn_metadata

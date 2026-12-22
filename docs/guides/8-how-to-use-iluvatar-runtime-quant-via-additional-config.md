@@ -661,6 +661,13 @@ padding 过的 hidden dim 或 intermediate size、融合成 3D 的 expert 张量
 `is_transposed` 参数、BitsAndBytes、static input scale、EPLB、
 以及非顺序的 `load_format`。
 
+流式转换（FP8→W4A8 NN、load-time FP4、MXFP4）还要求 shard 按文件顺序到达。
+`auto` / `safetensors` / `pt` / `hf` / `mistral` 若设置
+`model_loader_extra_config.enable_multithread_load=true`，loader 会改用多线程
+迭代器并按文件完成顺序投递，因此在 `create_weights` 拒绝。`--load-format npcache`
+即使打开该开关仍走顺序 numpy 缓存，不受此限制。迁移：去掉该键或设为 `false`
+后重启。
+
 ---
 
 ### 8.5 静态 W4A8 NN checkpoint：直接加载
@@ -813,6 +820,7 @@ GLM-5.2 纯 TP8 的 down_proj 本地 K=256；TP16 本地 K=128，目标权重和
 补零到 NN graph GEMM 要求的 K=256，有效 INT4 数值及通道 scale 不变。
 目前仅支持顺序 checkpoint loader、无 bias 的 gate/up experts、128 对齐的
 FP8 分片；不支持 EPLB、预先切好 K 的 checkpoint 或源 hidden/intermediate padding。
+`enable_multithread_load` 的限制与迁移见 [§8.4](#84-不支持的组合)。
 
 #### 8.6.4 W8A8 / W8A16 的量化算法与 TP 行为
 
@@ -868,11 +876,21 @@ loader 按 128 的倍数拼接。GLM-5.2 的 `q_lora_rank=2048`、`intermediate_
   到达，staging 正在堆积。报错里列出了卡住的 `(group, local_expert, shard)`；
   先确认 `load_format` 是顺序 loader，再考虑调高上限——调高就等于接受更高的
   加载峰值。
+- `unpaired BF16 expert shards exceed max_pending_shards`：MiniMax-M3 的
+  `IluFp16ToFp4OnlineMoEMethod` 要等同一 expert 的 w1 与 w3 都到齐才转换
+  fused w13。未配对的 w1 计入 `max_pending_shards`（默认 8）。顺序
+  `hf` safetensors 按文件内 tensor 顺序投递。本机 MiniMax-M3.1-Flash /
+  MiniMax-M3-MXFP8 是 expert 内 w1/w2/w3 相邻；跨文件未配对峰值分别为 1
+  和 4，都低于默认上限。官方 native BF16 MiniMax-M3 本机没有盘。
+  `all-w1-then-all-w3` 会在第 9 个未配对 w1 失败。Hy4 的 routed expert 是
+  融合 `routed_expert_up_proj` / `down_proj`，不走这条 w1/w3 等待。
 - `expert shards were never converted to FP4`：某些 shard 只到了一半（通常是
   checkpoint 缺 `*_weight_scale_inv`，或 `make_expert_params_mapping` 没生成
   scale 条目）。此时参数里还是未初始化的字节，所以直接报错而不是放行。
 - `requires a sequential weight loader`：`load_format` 可能并发喂 shard，会和
   staging 竞态。
+- `does not support enable_multithread_load`：当前 `load_format` 会启用多线程
+  文件加载。去掉该键或设为 `false` 后重启。`npcache` 不会因此报错。
 - `does not support ...`（bias / padded hidden dim / EPLB / 3-D expert tensor）：
   见 §8.4，这些组合在 `create_weights` 就被拒绝。
 - **转换很慢**：`converter_backend` 落到了 `torch`。ixformer 的 registry 在形状

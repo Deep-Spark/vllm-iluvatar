@@ -381,7 +381,6 @@ def test_mxfp4_and_fp8_moe_methods_validate_non_divisible_linear_expert_map(
     )
 
     # 1. IluMxfp4MoEMethod
-    monkeypatch.setattr(mxfp4_moe, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(
         ilu_compute_backend, "make_moe_compute", lambda *_: fake_backend
     )
@@ -915,9 +914,6 @@ def test_mxfp4_and_fp8_reject_tn_when_any_rank_has_single_expert_and_allow_nn(
             method.moe = moe_cfg
             method.selection = selection
             method._checkpoint_loader = None
-            monkeypatch.setattr(
-                mxfp4_moe, "get_current_vllm_config_or_none", lambda: None
-            )
         else:
             method = object.__new__(fp8_moe.IluFp8MoEMethod)
             method.moe = moe_cfg

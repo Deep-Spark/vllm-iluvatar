@@ -509,3 +509,48 @@ def test_mixed_format_is_validated(field, value):
     cfg[field] = value
     with pytest.raises(ValueError, match="checkpoint format|moe_quant_algo"):
         mixed.IluMxFp8Config.from_config(cfg)
+
+
+def _dummy_nvfp4_layer():
+    layer = torch.nn.Module()
+    layer.hidden_size = 256
+    layer.intermediate_size_per_partition = 256
+    layer.moe_config = SimpleNamespace(
+        hidden_dim=256, intermediate_size_per_partition=256, ep_rank=0
+    )
+    layer.local_num_experts = layer.global_num_experts = 2
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    return layer
+
+
+def test_nvfp4_dummy_allocates_contract_and_binds(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    m = method(validate_checkpoint=True)
+    m.moe.is_act_and_mul = True
+    layer = _dummy_nvfp4_layer()
+    m.create_weights(layer, 2, 256, 256, torch.bfloat16)
+    assert not hasattr(layer, "w13_weight_scale_2")
+    layer.w13_weight_scale.data.fill_(float("nan"))
+    m.process_weights_after_loading(layer)
+    assert m._compute is not None
+    assert torch.isfinite(layer.w13_weight_scale).all()
+
+
+def test_nvfp4_real_validate_checkpoint_still_rejects_missing_shards(monkeypatch):
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1
+    )
+    m = method(stage_on_cpu=True, validate_checkpoint=True)
+    m.moe.is_act_and_mul = True
+    layer = _dummy_nvfp4_layer()
+    m.create_weights(
+        layer, 2, 256, 256, torch.bfloat16, weight_loader=lambda *a, **k: True
+    )
+    with pytest.raises(ValueError, match="Incomplete"):
+        m.process_weights_after_loading(layer)

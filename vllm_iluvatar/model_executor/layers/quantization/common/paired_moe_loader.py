@@ -10,6 +10,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     MoEWeights,
 )
+from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
 
 
 @lru_cache(maxsize=4)
@@ -132,7 +133,8 @@ class PairedMoEWeightLoader:
                 (True, "weight_scale", shapes[1], self.weight_spec.scale_dtype),
             ):
                 param = torch.nn.Parameter(
-                    torch.empty(shape, dtype=dtype), requires_grad=False
+                    weight_utils.alloc_for_load(shape, dtype, scale=is_scale),
+                    requires_grad=False,
                 )
                 set_weight_attrs(
                     param, {**attrs, "weight_loader": self._callback(group, is_scale)}
@@ -178,10 +180,14 @@ class PairedMoEWeightLoader:
         expected = {
             (e, s) for e in range(self.load_spec.experts) for s in ("w1", "w2", "w3")
         }
-        if self._pending or self._loaded != expected:
-            raise RuntimeError(
-                f"Missing {self.source_name} shards: {sorted(expected - self._loaded)[:16]}"
-            )
+
+        def _check_shards() -> None:
+            if self._pending or self._loaded != expected:
+                raise RuntimeError(
+                    f"Missing {self.source_name} shards: "
+                    f"{sorted(expected - self._loaded)[:16]}"
+                )
+
         if self.scale_parameter_name != "weight_scale":
             for group in ("w13", "w2"):
                 param = self._layer._parameters.pop(
@@ -189,13 +195,21 @@ class PairedMoEWeightLoader:
                 )
                 self._layer.register_parameter(f"{group}_weight_scale", param)
         weights = MoEWeights.from_layer(self._layer, self.weight_spec)
-        for scale in (weights.w13_weight_scale, weights.w2_weight_scale):
-            # UE8M0 block scales reserve byte 255 for NaN.
-            valid = (
-                scale != 255 if scale.dtype == torch.uint8 else torch.isfinite(scale)
-            )
-            if not valid.all():
-                self._failed = True
-                raise ValueError(f"Invalid or non-finite {self.source_name} weights")
+        dummy = weight_utils.dummy_guard(
+            _check_shards, *weight_utils.moe_scale_data(self._layer)
+        )
+        if not dummy:
+            for scale in (weights.w13_weight_scale, weights.w2_weight_scale):
+                # UE8M0 block scales reserve byte 255 for NaN.
+                valid = (
+                    scale != 255
+                    if scale.dtype == torch.uint8
+                    else torch.isfinite(scale)
+                )
+                if not valid.all():
+                    self._failed = True
+                    raise ValueError(
+                        f"Invalid or non-finite {self.source_name} weights"
+                    )
         self._finalized = True
         return weights

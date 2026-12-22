@@ -96,3 +96,51 @@ def test_native_loader_pads_logical_tp_shards(layout, half, down_k):
     assert torch.count_nonzero(layer.w2_weight) == 0
     assert torch.equal(layer.w2_weight_scale, torch.ones_like(layer.w2_weight_scale))
     compute.validate_weights(MoEWeights.from_layer(layer, compute.weight_spec))
+
+
+def _native_finalize_layer():
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        select_moe_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.native.moe import (
+        IluNativeToW4A8MoEMethod,
+    )
+
+    hidden = intermediate = 256
+    config = SimpleNamespace(
+        has_bias=False,
+        is_act_and_mul=True,
+        intermediate_size_per_partition=intermediate,
+        intermediate_size_per_partition_unpadded=intermediate,
+        hidden_dim=hidden,
+        moe_parallel_config=SimpleNamespace(tp_size=1),
+        tp_rank=0,
+        ep_rank=0,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = config
+    layer.layer_name = "experts"
+    layer.local_num_experts = layer.global_num_experts = 2
+    layer.activation = "silu"
+    layer.apply_router_weight_on_input = False
+    selection = select_moe_backend("ivcore11", name="ixinfer_w4a8", layout="NN")
+    method = IluNativeToW4A8MoEMethod(config, selection)
+    method.create_weights(layer, 2, hidden, intermediate, torch.bfloat16)
+    return layer, method
+
+
+def test_native_finalize_rejects_missing_shards_on_real_load():
+    layer, method = _native_finalize_layer()
+    with pytest.raises(ValueError, match="loaded 0 of 6"):
+        method.process_weights_after_loading(layer)
+
+
+def test_native_dummy_finalize_skips_shard_check(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.quantization.common import weight_utils
+
+    monkeypatch.setattr(weight_utils, "is_dummy_load", lambda: True)
+    layer, method = _native_finalize_layer()
+    method.process_weights_after_loading(layer)
+    assert method._compute is not None

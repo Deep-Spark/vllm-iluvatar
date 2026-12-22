@@ -59,6 +59,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.v1.attention.ilu_static_quant import (
     FP8StaticQuantManager,
     StaticQuantManager,
@@ -66,6 +67,148 @@ from vllm_iluvatar.v1.attention.ilu_static_quant import (
 )
 
 logger = init_logger(__name__)
+
+# Bounded per-device scratch for gathering paged BF16 D=256 KV blocks into
+# contiguous varlen buffers so ivcore30 ixattn takes the fast unpaged MemOpti
+# kernel for head-major non-power-of-two GQA ratios.
+_PREFILL_KV_GATHER_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_PREFILL_KV_GATHER_MAX_TOKENS = 131072
+_PREFILL_KV_GATHER_MAX_TOKEN_HEADS = 524288
+
+
+def _maybe_gather_paged_kv_for_prefill(
+    *,
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor | None,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    causal: bool,
+    alibi_slopes: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    window_size: tuple[int, int] | list[int] | None,
+    block_table: torch.Tensor | None,
+    softcap: float | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Gather paged BF16 D=256 KV into contiguous varlen buffers on ivcore30.
+
+    Returns ``(k_varlen, v_varlen)`` when every safety and profitability guard
+    matches, or ``None`` to fall back to the paged ``flash_attn_varlen_func``.
+    """
+    if (
+        block_table is None
+        or cu_seqlens_k is None
+        or not causal
+        or alibi_slopes is not None
+        or sinks is not None
+        or softcap not in (0.0, None)
+        or window_size not in ((-1, -1), [-1, -1], None)
+        or not is_ivcore30()
+        or not callable(getattr(ixf_ops, "gather_paged_kv", None))
+    ):
+        return None
+
+    max_q = int(max_seqlen_q)
+    max_k = int(max_seqlen_k)
+    if max_q < 1024 or max_k < 4096:
+        return None
+
+    if (
+        q.ndim != 3
+        or not q.is_cuda
+        or q.dtype != torch.bfloat16
+        or key_cache.ndim != 4
+        or value_cache.shape != key_cache.shape
+        or key_cache.device != q.device
+        or value_cache.device != q.device
+        or key_cache.dtype != torch.bfloat16
+        or value_cache.dtype != torch.bfloat16
+        or key_cache.shape[3] != 256
+        or q.shape[2] != 256
+    ):
+        return None
+
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    if not (2 <= cu_seqlens_q.numel() <= 9):
+        return None
+    batch_sz = int(cu_seqlens_q.numel()) - 1
+
+    if (
+        cu_seqlens_k.ndim != 1
+        or cu_seqlens_k.numel() != batch_sz + 1
+        or cu_seqlens_k.dtype != torch.int32
+        or not cu_seqlens_k.is_contiguous()
+        or cu_seqlens_k.device != q.device
+        or (cu_seqlens_k.data_ptr() & 3) != 0
+    ):
+        return None
+
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] < batch_sz
+        or block_table.dtype != torch.int32
+        or not block_table.is_contiguous()
+        or block_table.device != q.device
+        or (block_table.data_ptr() & 3) != 0
+    ):
+        return None
+
+    hq = int(q.shape[1])
+    hkv = int(key_cache.shape[1])
+    block_size = int(key_cache.shape[2])
+    if hkv <= 0 or (hq % hkv) != 0 or block_size <= 0 or (block_size % 32) != 0:
+        return None
+    g = hq // hkv
+    is_pow2_ge4 = g >= 4 and (g & (g - 1)) == 0
+    if g < 2 or is_pow2_ge4:
+        return None
+
+    need_kv = batch_sz * max_k
+    if (
+        need_kv <= 0
+        or need_kv > _PREFILL_KV_GATHER_MAX_TOKENS
+        or need_kv * hkv > _PREFILL_KV_GATHER_MAX_TOKEN_HEADS
+    ):
+        return None
+
+    if (
+        (key_cache.data_ptr() & 15) != 0
+        or (value_cache.data_ptr() & 15) != 0
+        or key_cache.stride(3) != 1
+        or value_cache.stride(3) != 1
+        or any(s < 0 or (s & 7) != 0 for s in key_cache.stride()[:3])
+        or any(s < 0 or (s & 7) != 0 for s in value_cache.stride()[:3])
+    ):
+        return None
+
+    dev = q.device
+    buf = _PREFILL_KV_GATHER_SCRATCH.get(dev)
+    if buf is None or buf[0].shape[0] < need_kv or buf[0].shape[1] != hkv:
+        max_cap_for_heads = max(need_kv, _PREFILL_KV_GATHER_MAX_TOKEN_HEADS // hkv)
+        cap = min(max(need_kv, 65536), max_cap_for_heads)
+        buf = (
+            torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),
+            torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),
+        )
+        _PREFILL_KV_GATHER_SCRATCH[dev] = buf
+
+    k_out = buf[0][:need_kv]
+    v_out = buf[1][:need_kv]
+    bt = block_table[:batch_sz]
+    ixf_ops.gather_paged_kv(
+        key_cache,
+        value_cache,
+        bt,
+        cu_seqlens_k,
+        max_k,
+        k_out=k_out,
+        v_out=v_out,
+    )
+    return k_out, v_out
 
 
 def get_flash_attn_version(
@@ -1079,24 +1222,63 @@ class IluFlashAttentionImpl(AttentionImpl):
                     backend=backend,
                 )
             else:
-                flash_attn_varlen_func(
+                prefill_max_k = (
+                    attn_metadata.prefill.max_seq_len or attn_metadata.max_seq_len
+                )
+                kv_gathered = _maybe_gather_paged_kv_for_prefill(
                     q=prefill_q,
-                    k=key_cache,
-                    v=value_cache,
-                    out=prefill_out_slice,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
                     cu_seqlens_q=attn_metadata.prefill.query_start_loc,
                     cu_seqlens_k=attn_metadata.prefill.key_start_loc,
                     max_seqlen_q=attn_metadata.prefill.max_query_len,
-                    max_seqlen_k=attn_metadata.max_seq_len,
-                    softmax_scale=self.scale,
+                    max_seqlen_k=prefill_max_k,
                     causal=attn_metadata.causal,
                     alibi_slopes=self.alibi_slopes,
                     sinks=self.sinks,
                     window_size=sliding_window_size,
                     block_table=attn_metadata.prefill.block_table,
                     softcap=self.logits_soft_cap,
-                    backend=backend,
                 )
+                if kv_gathered is not None:
+                    k_varlen, v_varlen = kv_gathered
+                    flash_attn_varlen_func(
+                        q=prefill_q,
+                        k=k_varlen,
+                        v=v_varlen,
+                        out=prefill_out_slice,
+                        cu_seqlens_q=attn_metadata.prefill.query_start_loc,
+                        cu_seqlens_k=attn_metadata.prefill.key_start_loc,
+                        max_seqlen_q=attn_metadata.prefill.max_query_len,
+                        max_seqlen_k=attn_metadata.max_seq_len,
+                        softmax_scale=self.scale,
+                        causal=attn_metadata.causal,
+                        alibi_slopes=self.alibi_slopes,
+                        sinks=self.sinks,
+                        window_size=sliding_window_size,
+                        block_table=None,
+                        softcap=self.logits_soft_cap,
+                        backend=backend,
+                    )
+                else:
+                    flash_attn_varlen_func(
+                        q=prefill_q,
+                        k=key_cache,
+                        v=value_cache,
+                        out=prefill_out_slice,
+                        cu_seqlens_q=attn_metadata.prefill.query_start_loc,
+                        cu_seqlens_k=attn_metadata.prefill.key_start_loc,
+                        max_seqlen_q=attn_metadata.prefill.max_query_len,
+                        max_seqlen_k=attn_metadata.max_seq_len,
+                        softmax_scale=self.scale,
+                        causal=attn_metadata.causal,
+                        alibi_slopes=self.alibi_slopes,
+                        sinks=self.sinks,
+                        window_size=sliding_window_size,
+                        block_table=attn_metadata.prefill.block_table,
+                        softcap=self.logits_soft_cap,
+                        backend=backend,
+                    )
 
         if attn_metadata.num_decodes > 0 and attn_metadata.decode is not None:
             if self.dcp_world_size > 1:

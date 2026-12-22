@@ -344,3 +344,241 @@ def test_qwen3_5_fused_qk_rmsnorm_rope_gate_opcheck(dtype: torch.dtype) -> None:
             head_dim,
         ),
     )
+
+
+def test_qwen3_5_dense_fp8_fusion_swaps_dense_only_on_ivcore30(monkeypatch):
+    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as _CommunityMLP
+    from vllm.model_executor.models.qwen3_5 import (
+        Qwen3_5DecoderLayer as _CommunityLayer,
+    )
+
+    from vllm_iluvatar.model_executor.models import qwen3_5 as ilu_qwen3_5
+
+    # Non-ivcore30 must leave community classes untouched.
+    dense_layer = object.__new__(_CommunityLayer)
+    torch.nn.Module.__init__(dense_layer)
+    dense_mlp = object.__new__(_CommunityMLP)
+    torch.nn.Module.__init__(dense_mlp)
+    dense_mlp.expert_gate = None
+    dense_layer.mlp = dense_mlp
+    gated_mlp = object.__new__(_CommunityMLP)
+    torch.nn.Module.__init__(gated_mlp)
+    gated_mlp.expert_gate = object()
+    other_layer = type("OtherLayer", (), {"mlp": gated_mlp})()
+    model = type("Model", (), {"layers": [dense_layer, other_layer]})()
+
+    monkeypatch.setattr(ilu_qwen3_5, "is_ivcore30", lambda: False)
+    ilu_qwen3_5.qwen35_dense_fp8_fusion(model)
+    assert dense_layer.__class__ is _CommunityLayer
+    assert dense_mlp.__class__ is _CommunityMLP
+
+    # ivcore30 swaps dense Qwen3_5DecoderLayer and ungated Qwen2MoeMLP only.
+    monkeypatch.setattr(ilu_qwen3_5, "is_ivcore30", lambda: True)
+    ilu_qwen3_5.qwen35_dense_fp8_fusion(model)
+    assert dense_layer.__class__ is ilu_qwen3_5.Qwen3_5DenseFp8DecoderLayer
+    assert dense_mlp.__class__ is ilu_qwen3_5.Qwen3_5DenseFp8MLP
+    assert other_layer.__class__.__name__ == "OtherLayer"
+    assert gated_mlp.__class__ is _CommunityMLP
+
+
+def test_qwen3_5_dense_fp8_decoder_layer_prequant_and_cleanup(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as mm,
+    )
+    from vllm_iluvatar.model_executor.models import qwen3_5 as ilu_qwen3_5
+
+    # Ensure deterministic non-overlapping 16B-aligned pointers via explicit storage.
+    h_buf = torch.randn(20, 64, dtype=torch.bfloat16)
+    r_buf = torch.randn(20, 64, dtype=torch.bfloat16)
+    w_buf = torch.randn(64, dtype=torch.bfloat16)
+
+    def _aligned_fake(t: torch.Tensor, base_ptr: int) -> torch.Tensor:
+        class _PtrTensor(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:
+                return True
+
+            def data_ptr(self) -> int:
+                return base_ptr
+
+        return t.as_subclass(_PtrTensor)
+
+    h = _aligned_fake(h_buf, 0x10000)
+    r = _aligned_fake(r_buf, 0x20000)
+    w = _aligned_fake(w_buf, 0x30000)
+
+    fused_calls: list[bool] = []
+    seen_prequant: list[bool] = []
+
+    def _fake_fused(hidden, weight, eps, *, residual=None, add_unit_offset=False):
+        fused_calls.append(add_unit_offset)
+        norm_out = _aligned_fake(
+            torch.ones_like(hidden), 0x40000 + len(fused_calls) * 0x10000
+        )
+        res_out = residual
+        fp8 = torch.zeros_like(hidden, dtype=torch.float8_e4m3fn)
+        scale = torch.ones(hidden.shape[0], dtype=torch.float32)
+        return norm_out, res_out, fp8, scale
+
+    fake_ixf = SimpleNamespace(fused_add_rms_norm_fp8_quant=_fake_fused)
+    fake_inf = SimpleNamespace(functions=fake_ixf)
+    fake_pkg = SimpleNamespace(inference=fake_inf)
+    monkeypatch.setitem(sys.modules, "ixformer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ixformer.inference", fake_inf)
+    monkeypatch.setitem(sys.modules, "ixformer.inference.functions", fake_ixf)
+    monkeypatch.setattr(ilu_qwen3_5, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(mm.torch.cuda, "is_current_stream_capturing", lambda: True)
+    ilu_qwen3_5._ixf_supports_gemma_rms_norm_fp8.cache_clear()
+    monkeypatch.setattr(ilu_qwen3_5, "uses_fp8_activation_prequant", lambda proj: True)
+
+    layer = object.__new__(ilu_qwen3_5.Qwen3_5DenseFp8DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.use_attn_reduce_scatter_for_moe = False
+    layer.layer_type = "full_attention"
+    layer.layer_scale = False
+    layer.input_layernorm = SimpleNamespace(weight=w, variance_epsilon=1e-6)
+    layer.post_attention_layernorm = SimpleNamespace(weight=w, variance_epsilon=1e-6)
+
+    def _fake_attn(*, hidden_states, positions):
+        seen_prequant.append(mm.lookup_activation_prequant(hidden_states) is not None)
+        return _aligned_fake(torch.ones_like(hidden_states), 0x80000)
+
+    def _fake_mlp(inp):
+        seen_prequant.append(mm.lookup_activation_prequant(inp) is not None)
+        return inp
+
+    layer.self_attn = type(
+        "_Attn",
+        (),
+        {"qkv_proj": object(), "__call__": lambda self, **kw: _fake_attn(**kw)},
+    )()
+    layer.mlp = type(
+        "_Mlp",
+        (),
+        {
+            "gate_up_proj": object(),
+            "expert_gate": None,
+            "__call__": lambda self, inp: _fake_mlp(inp),
+        },
+    )()
+
+    pos = torch.arange(20, dtype=torch.int64)
+    out_h, out_r = layer.forward(h, r, pos)
+    assert fused_calls == [True, True]
+    assert seen_prequant == [True, True]
+    assert out_r is r
+    assert not getattr(mm._PREQUANT_LOCAL, "entries", {})
+
+    # Verify exception inside attention still cleans up _PREQUANT_LOCAL via finally.
+    def _boom(**kw):
+        assert mm.lookup_activation_prequant(kw["hidden_states"]) is not None
+        raise RuntimeError("injected attention failure")
+
+    layer.self_attn = type(
+        "_BoomAttn",
+        (),
+        {"qkv_proj": object(), "__call__": lambda self, **kw: _boom(**kw)},
+    )()
+    with pytest.raises(RuntimeError, match="injected attention failure"):
+        layer.forward(h, r, pos)
+    assert not getattr(mm._PREQUANT_LOCAL, "entries", {})
+    ilu_qwen3_5._ixf_supports_gemma_rms_norm_fp8.cache_clear()
+
+
+def test_qwen3_5_dense_fp8_mlp_guards_and_fallback(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as mm,
+    )
+    from vllm_iluvatar.model_executor.models import qwen3_5 as ilu_qwen3_5
+
+    def _aligned_fake(t: torch.Tensor, base_ptr: int) -> torch.Tensor:
+        class _PtrTensor(torch.Tensor):
+            @property
+            def is_cuda(self) -> bool:
+                return True
+
+            def data_ptr(self) -> int:
+                return base_ptr
+
+        return t.as_subclass(_PtrTensor)
+
+    swiglu_calls: list[str] = []
+    act_fn_calls: list[int] = []
+
+    def _fake_swiglu(inp, act_type="swiglu"):
+        swiglu_calls.append(act_type)
+        m, two_k = inp.shape
+        return (
+            torch.zeros((m, two_k // 2), dtype=torch.float8_e4m3fn),
+            torch.ones((m,), dtype=torch.float32),
+        )
+
+    fake_ixf = SimpleNamespace(activation_dynamic_scaled_fp8=_fake_swiglu)
+    fake_inf = SimpleNamespace(functions=fake_ixf)
+    fake_pkg = SimpleNamespace(inference=fake_inf)
+    monkeypatch.setitem(sys.modules, "ixformer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ixformer.inference", fake_inf)
+    monkeypatch.setitem(sys.modules, "ixformer.inference.functions", fake_ixf)
+    monkeypatch.setattr(ilu_qwen3_5, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(mm.torch.cuda, "is_current_stream_capturing", lambda: True)
+    ilu_qwen3_5._ixf_supports_swiglu_fp8.cache_clear()
+
+    mlp = object.__new__(ilu_qwen3_5.Qwen3_5DenseFp8MLP)
+    torch.nn.Module.__init__(mlp)
+    mlp.expert_gate = None
+    mlp.act_fn = lambda gu: (
+        act_fn_calls.append(gu.shape[0]) or gu[:, : gu.shape[1] // 2]
+    )
+
+    prequant_hits: list[bool] = []
+    mlp.down_proj = lambda inp: (
+        prequant_hits.append(mm.lookup_activation_prequant(inp) is not None)
+        or (inp, None)
+    )
+
+    # 1. M=20, K=32 (2K=64), 16B aligned, uses_fp8_activation_prequant=True -> fused hit.
+    monkeypatch.setattr(ilu_qwen3_5, "uses_fp8_activation_prequant", lambda proj: True)
+    mlp.gate_up_proj = lambda x: (
+        _aligned_fake(torch.randn(20, 64, dtype=torch.bfloat16), 0x10000),
+        None,
+    )
+    mlp.forward(torch.empty(20, 32))
+    assert swiglu_calls == ["swiglu"]
+    assert prequant_hits == [True]
+    assert act_fn_calls == []
+    assert not getattr(mm._PREQUANT_LOCAL, "entries", {})
+
+    # 2. Small-M decode (M=8 <= 16) -> fallback to act_fn (keeps TN_V2 GEMV intact).
+    mlp.gate_up_proj = lambda x: (
+        _aligned_fake(torch.randn(8, 64, dtype=torch.bfloat16), 0x20000),
+        None,
+    )
+    mlp.forward(torch.empty(8, 32))
+    assert len(swiglu_calls) == 1
+    assert act_fn_calls == [8]
+
+    # 3. Unaligned pointer (base_ptr=0x20002) -> fallback to act_fn.
+    mlp.gate_up_proj = lambda x: (
+        _aligned_fake(torch.randn(20, 64, dtype=torch.bfloat16), 0x20002),
+        None,
+    )
+    mlp.forward(torch.empty(20, 32))
+    assert len(swiglu_calls) == 1
+    assert act_fn_calls == [8, 20]
+
+    # 4. uses_fp8_activation_prequant=False (e.g. native 2D block-scaled) -> MUST fallback!
+    monkeypatch.setattr(ilu_qwen3_5, "uses_fp8_activation_prequant", lambda proj: False)
+    mlp.gate_up_proj = lambda x: (
+        _aligned_fake(torch.randn(20, 64, dtype=torch.bfloat16), 0x30000),
+        None,
+    )
+    mlp.forward(torch.empty(20, 32))
+    assert len(swiglu_calls) == 1
+    assert act_fn_calls == [8, 20, 20]
+    ilu_qwen3_5._ixf_supports_swiglu_fp8.cache_clear()

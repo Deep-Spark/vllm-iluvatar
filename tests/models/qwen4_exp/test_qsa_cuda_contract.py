@@ -6,6 +6,8 @@ from __future__ import annotations
 import inspect
 
 import ixformer._C as ixf_c_ops
+import pytest
+import torch
 
 from vllm_iluvatar.models.qwen4_exp import attention, indexer, qsa_cache
 
@@ -62,3 +64,20 @@ def test_qsa_required_ixformer_cuda_ops_are_available() -> None:
     )
     missing = [name for name in required if not hasattr(ixf_c_ops.infer, name)]
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "stride"),
+    [(16, 65536, 65536), (128, 65536, 65536), (1024, 257, 258), (1, 0, 2)],
+)
+def test_qsa_workspace_tracks_current_chunk(rows: int, cols: int, stride: int) -> None:
+    logits, req_ids, vis_cap = indexer.QSAIndexer._allocate_workspace(
+        torch.device("meta"), rows, cols
+    )
+    assert logits.shape == (rows, stride)
+    assert logits.is_contiguous() and logits.dtype == torch.bfloat16
+    # A view into a full-size allocation would have the right shape and nbytes.
+    assert logits.untyped_storage().nbytes() == rows * stride * 2
+    for aux in (req_ids, vis_cap):
+        assert aux.shape == (rows,) and aux.dtype == torch.int32
+        assert aux.untyped_storage().nbytes() == rows * 4

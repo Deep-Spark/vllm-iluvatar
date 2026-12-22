@@ -189,9 +189,6 @@ def clear_moe_post_ln_pack() -> None:
         table.clear()
 
 
-_lookup_moe_post_ln_pack = lookup_moe_post_ln_pack
-
-
 def clear_activation_prequant() -> None:
     """Drop all registered pre-quants and post-LN packs on the current thread."""
     table = getattr(_PREQUANT_LOCAL, "entries", None)

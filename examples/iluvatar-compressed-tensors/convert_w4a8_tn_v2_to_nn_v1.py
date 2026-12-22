@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rewrite a W4A8 MoE checkpoint from TN / pack_version=2 to NN / pack_version=1.
 
-The conversion matches the runtime INT4 TN→NN helpers
-``_relayout_int4_tn_to_nn`` / ``_pack_int4`` / ``_unpack_int4``:
+The conversion follows the runtime INT4 TN→NN layout:
 
 * packed INT4 weights ``(n, k/2)`` → NN-packed ``(k, n/2)`` (32x32 swizzle)
 * ``weight_scale *= 18`` so v1 ``alpha=1`` matches v2's hardcoded alpha

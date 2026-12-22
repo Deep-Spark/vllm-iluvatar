@@ -47,8 +47,6 @@ logger = init_logger(f"vllm.{__name__}")
 
 
 _FP8_BLOCK = 32
-# Out-of-range hash ids (and DP padding) look up as zeros.
-_DEAD_HASH = -1
 
 _PREFIX_LOOKUP_PLAN = "_ilu_prefix_engram_lookup"
 

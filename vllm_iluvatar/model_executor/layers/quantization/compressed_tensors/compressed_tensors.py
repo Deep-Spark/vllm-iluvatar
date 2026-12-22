@@ -20,7 +20,6 @@ Remove   : when community compressed-tensors give an oot-like
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -50,7 +49,6 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes
 logger = init_logger(__name__)
 
 QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, QuantizationArgs] | None]
-_ORIGINAL_GET_SCHEME_FROM_PARTS: Callable | None = None
 
 _LEGACY_QUANT_METHOD = "ilu_deepseek_v4_w4a8"
 _DEFAULT_W8A8_ILU_PARAMS = {

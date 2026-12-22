@@ -10,6 +10,7 @@ import pytest
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
+from tests.w4a8_reference import pack_reference
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
     ilu_compressed_tensors_moe_w4a8_int8 as w4a8_moe,
 )
@@ -691,25 +692,43 @@ def test_unsupported_pack_version_still_rejected():
         _make_w4a8_method("NN", 3)
 
 
+def _unpack_int4(packed: torch.Tensor) -> torch.Tensor:
+    """``(..., L // 2)`` packed INT4 -> ``(..., L)`` sign-extended values.
+
+    Inverse of the nibble packing in ixformer's ``quant_repack_int4``: the last
+    dim is walked in groups of 32 values / 16 bytes, where byte ``j`` holds
+    value ``j`` in the low nibble and value ``j + 16`` in the high nibble.
+    """
+    *lead, half = packed.shape
+    if half % 16:
+        raise ValueError(f"packed last dim {half} must be a multiple of 16")
+    v = packed.reshape(*lead, half // 16, 16).to(torch.int16)
+    low = (v & 0x0F) - ((v & 0x08) << 1)
+    high = v >> 4
+    return torch.cat([low, high], dim=-1).reshape(*lead, half * 2).to(torch.int8)
+
+
 def test_pack_unpack_int4_roundtrip():
     torch.manual_seed(0)
     values = torch.randint(-8, 8, (3, 64), dtype=torch.int8)
     packed = w4a8_moe._pack_int4(values)
+    torch.testing.assert_close(packed, pack_reference(values, "TN"))
     assert packed.shape[-1] == values.shape[-1] // 2
-    torch.testing.assert_close(w4a8_moe._unpack_int4(packed), values)
+    torch.testing.assert_close(_unpack_int4(packed), values)
 
 
 def test_relayout_int4_tn_to_nn_recovers_values():
     torch.manual_seed(0)
-    num_experts, n, k = 2, 64, 64
+    num_experts, n, k = 2, 128, 256
     values = torch.randint(-8, 8, (num_experts, n, k), dtype=torch.int8)
-    w_tn = torch.stack([w4a8_moe._pack_int4(values[e]) for e in range(num_experts)])
-    w_nn = w4a8_moe._relayout_int4_tn_to_nn(w_tn)
+    w_nn = w4a8_moe.repack_w4a8_tn_to_nn(
+        pack_reference(values, "TN"), logical_n=n, logical_k=k, nn_n=n, nn_k=k
+    )
     assert w_nn.shape == (num_experts, k, n // 2)
 
     recovered = []
     for e in range(num_experts):
-        swizzled = w4a8_moe._unpack_int4(w_nn[e])
+        swizzled = _unpack_int4(w_nn[e])
         swizzled = swizzled.reshape(k // 32, 2, 16, n // 32, 2, 16)
         raw = swizzled.permute(0, 4, 2, 3, 1, 5).contiguous().reshape(k, n)
         recovered.append(raw.transpose(0, 1).contiguous())

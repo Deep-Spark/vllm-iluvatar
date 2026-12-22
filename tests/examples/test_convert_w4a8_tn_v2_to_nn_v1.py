@@ -10,9 +10,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-    ilu_compressed_tensors_moe_w4a8_int8 as w4a8_moe,
-)
+from tests.w4a8_reference import pack_reference
 
 _SCRIPT = (
     Path(__file__).resolve().parents[2]
@@ -40,18 +38,13 @@ def test_classify_dsv4_expert_names():
     assert conv.classify_expert_tensor("layers.0.ffn.shared_experts.w1.weight") is None
 
 
-def test_relayout_matches_runtime():
+def test_relayout_matches_reference():
     torch.manual_seed(0)
     values = torch.randint(-8, 8, (2, 64, 64), dtype=torch.int8)
-    packed_tn = torch.stack([w4a8_moe._pack_int4(values[e]) for e in range(2)])
-    torch.testing.assert_close(
-        conv.relayout_int4_tn_to_nn(packed_tn),
-        w4a8_moe._relayout_int4_tn_to_nn(packed_tn),
-    )
-    torch.testing.assert_close(
-        conv.relayout_int4_tn_to_nn(packed_tn[0]),
-        w4a8_moe._relayout_int4_tn_to_nn(packed_tn[0].unsqueeze(0)).squeeze(0),
-    )
+    packed_tn = pack_reference(values, "TN")
+    expected = pack_reference(values, "NN")
+    torch.testing.assert_close(conv.relayout_int4_tn_to_nn(packed_tn), expected)
+    torch.testing.assert_close(conv.relayout_int4_tn_to_nn(packed_tn[0]), expected[0])
     # Same-shape 2D batch used by the shard converter.
     batched = conv.relayout_int4_tn_to_nn(torch.stack([packed_tn[0], packed_tn[1]]))
     one_by_one = torch.stack(
@@ -84,7 +77,7 @@ def test_convert_shard_relayouts_weights_and_drops_i8():
     torch.manual_seed(1)
     raw = torch.randint(-8, 8, (64, 64), dtype=torch.int8)
     tensors = {
-        "layers.0.ffn.experts.0.w1.weight": w4a8_moe._pack_int4(raw),
+        "layers.0.ffn.experts.0.w1.weight": pack_reference(raw, "TN"),
         "layers.0.ffn.experts.0.w1.weight_scale": torch.ones((1, 64)),
         "layers.0.ffn.experts.0.w1.i8_weight_scale": torch.full((1, 64), 18.0),
         "layers.0.attn.q_norm.weight": torch.ones(8),
@@ -144,7 +137,7 @@ def test_convert_writes_nn_v1_checkpoint(tmp_path: Path):
     src.mkdir()
     save_file(
         {
-            "layers.0.ffn.experts.0.w1.weight": w4a8_moe._pack_int4(raw),
+            "layers.0.ffn.experts.0.w1.weight": pack_reference(raw, "TN"),
             "layers.0.ffn.experts.0.w1.weight_scale": torch.ones((1, 64)),
             "embed.weight": torch.ones(4, 4),
         },

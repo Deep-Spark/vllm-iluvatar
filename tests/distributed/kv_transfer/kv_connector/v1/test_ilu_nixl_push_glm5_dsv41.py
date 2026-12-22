@@ -164,51 +164,6 @@ def _v41_vllm_config(
 # =====================================================================
 
 
-def test_glm5_flash_cache_kind_and_group_free_identity():
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.mla_attn"
-        )
-        == "main_mla"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.indexer.k_cache"
-        )
-        == "indexer_k_cache"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.indexer.tail_cache"
-        )
-        == "kpool_tail_cache"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name("model.layers.0.self_attn")
-        == "mamba_cache"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name("model.layers.1.linear_attn")
-        == "mamba_cache"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.2.attn.kv_cache_scales"
-        )
-        == "main_mla_scales"
-    )
-    assert (
-        IluNixlPushWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.2.attn.indexer.k_cache.kv_cache_scales"
-        )
-        == "indexer_k_cache_scales"
-    )
-    assert (
-        IluNixlPushWorkerMixin._transfer_identity("model.layers.5.linear_attn", 6)
-        == "5:mamba_cache"
-    )
-
-
 def test_glm5_flash_kpool_tail_preserved_under_clip_rules():
     mla_spec = MLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16
@@ -2293,7 +2248,7 @@ def test_expired_lease_is_never_retained_and_evicts_stuck_chunks():
     assert not w._chunk_should_retain("req-stuck")
 
 
-def test_opt_nixl_proxy_protocol_alignment(monkeypatch):
+def test_push_proxy_protocol_alignment(monkeypatch):
     """Verify node_info teardown version, string port coercion, and disconnect ACK."""
     import msgspec
     import zmq

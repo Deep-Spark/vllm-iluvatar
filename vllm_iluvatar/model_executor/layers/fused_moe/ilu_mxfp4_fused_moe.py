@@ -305,20 +305,6 @@ _SWIGLUOAI_ALPHA = 1.0
 _SWIGLUOAI_BETA = 0.0
 
 
-def _swigluoai_uninterleave(
-    input: torch.Tensor,
-    limit: float,
-    *,
-    alpha: float = _SWIGLUOAI_ALPHA,
-    beta: float = _SWIGLUOAI_BETA,
-) -> torch.Tensor:
-    """MiniMax-M3 packed-halves SwiGLU-OAI activation."""
-    d = input.shape[-1] // 2
-    gate = input[..., :d].clamp(max=limit)
-    up = input[..., d:].clamp(min=-limit, max=limit)
-    return gate * torch.sigmoid(alpha * gate) * (up + beta)
-
-
 @functools.lru_cache(maxsize=1)
 def _ixmm_backend_available() -> bool:
     """True iff the ixmm ``group_gemm_fp4`` backend is usable on this build.

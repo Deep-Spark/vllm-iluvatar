@@ -22,14 +22,11 @@ from vllm.logger import init_logger
 from ..ilu_nixl_common.dsv41 import validate_dsv41_peer_handshake
 from ..ilu_nixl_common.memory_registration import validate_64bit_span
 from ..ilu_nixl_common.semantic_pairing import (
-    align_hma_transfer_regions,
     build_mamba_hma_transfer_routes,
-    cache_kind_from_layer_name,
     effective_overlap_pp_count,
     filter_group_region_ids,
     iter_region_identity_groups,
     layer_indices_in_regions,
-    overlap_pp_count,
     pair_hma_transfer_regions,
     pp_layer_range,
     region_ids_for_layer_range,
@@ -68,7 +65,6 @@ class IluNixlXferPlanMixin:
     """Pairing, vectorized NIXL dlist handles, and broadcast READ execution."""
 
     _pp_layer_range = staticmethod(pp_layer_range)
-    _cache_kind_from_layer_name = staticmethod(cache_kind_from_layer_name)
     _regions_by_id = staticmethod(regions_by_id)
     _filter_group_region_ids = staticmethod(filter_group_region_ids)
 
@@ -100,12 +96,6 @@ class IluNixlXferPlanMixin:
     ) -> list[int]:
         return target_pp_ranks(local_pp_split, local_pp_rank, remote_pp_split)
 
-    @classmethod
-    def _overlap_pp_count(
-        cls, producer_pp_rank: int, producer_pp_split: str, consumer_pp_split: str
-    ) -> int:
-        return overlap_pp_count(producer_pp_rank, producer_pp_split, consumer_pp_split)
-
     @staticmethod
     def _effective_overlap_pp_count(
         producer_pp_rank: int,
@@ -116,10 +106,6 @@ class IluNixlXferPlanMixin:
         return effective_overlap_pp_count(
             producer_pp_rank, producer_pp_split, consumer_pp_split, kv_layer_end
         )
-
-    @classmethod
-    def _transfer_identity(cls, layer_name: str, group_idx: int | None = None) -> str:
-        return transfer_identity(layer_name, group_idx)
 
     @classmethod
     def _region_ids_for_layer_range(
@@ -152,23 +138,6 @@ class IluNixlXferPlanMixin:
             overlap_start=overlap_start,
             overlap_end=overlap_end,
             overlap_layers=overlap_layers,
-        )
-
-    @classmethod
-    def _align_hma_transfer_regions(
-        cls,
-        selected_local_region_ids: list[int],
-        selected_remote_region_ids: list[int],
-        local_transfer_regions: list[IluNixlTransferRegion],
-        remote_transfer_regions: list[IluNixlTransferRegion],
-        num_groups: int,
-    ) -> tuple[list[np.ndarray], list[np.ndarray], list[int], list[int]]:
-        return align_hma_transfer_regions(
-            selected_local_region_ids,
-            selected_remote_region_ids,
-            local_transfer_regions,
-            remote_transfer_regions,
-            num_groups,
         )
 
     def _build_mamba_hma_transfer_routes(
@@ -1565,45 +1534,6 @@ class IluNixlXferPlanMixin:
             except Exception:
                 return False
         return True
-
-    def _compute_mamba_desc_ids_for_regions(
-        self,
-        block_ids: list[int],
-        region_ids: np.ndarray,
-        num_physical_blocks: int,
-        physical_blocks_per_logical: int,
-        num_fa_regions: int,
-        num_fa_components: int = 1,
-    ) -> np.ndarray:
-        if len(block_ids) == 0 or len(region_ids) == 0:
-            return np.asarray([], dtype=np.int64)
-        assert self._conv_decomp is not None
-        num_logical_blocks = num_physical_blocks // physical_blocks_per_logical
-        regions_per_layer = len(self._conv_decomp.local_conv_offsets) + 1
-        return (
-            num_fa_regions * num_fa_components * num_physical_blocks
-            + (
-                region_ids[:, None, None] * regions_per_layer
-                + np.arange(regions_per_layer, dtype=np.int64)[None, :, None]
-            )
-            * num_logical_blocks
-            + np.asarray(block_ids, dtype=np.int64)[None, None, :]
-        ).flatten()
-
-    @staticmethod
-    def _compute_fa_component_desc_ids(
-        block_ids: list[int], region_ids: np.ndarray, num_blocks: int
-    ) -> np.ndarray:
-        if len(block_ids) == 0 or len(region_ids) == 0:
-            return np.asarray([], dtype=np.int64)
-        return (
-            (
-                region_ids[:, None, None] * 2
-                + np.arange(2, dtype=np.int64)[None, :, None]
-            )
-            * num_blocks
-            + np.asarray(block_ids, dtype=np.int64)[None, None, :]
-        ).flatten()
 
     def _align_group_blocks_with_start(
         self,

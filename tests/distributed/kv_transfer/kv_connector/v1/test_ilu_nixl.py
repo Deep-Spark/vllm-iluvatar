@@ -33,6 +33,10 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pp_utils imp
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.pull_scheduler import (
     IluNixlPullConnectorScheduler,
 )
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.semantic_pairing import (  # noqa: E501
+    cache_kind_from_layer_name,
+    transfer_identity,
+)
 
 
 class _FakeUpstreamNixlWorker:
@@ -150,7 +154,7 @@ def test_dsv2_mla_consumer_pp_bypasses_upstream_init_guard(monkeypatch):
 def test_pp_layer_range_and_targets():
     assert IluNixlWorkerMixin._pp_layer_range("2,3,4", 1) == (2, 5)
     assert IluNixlWorkerMixin._target_pp_ranks("3,3", 0, "2,2,2") == [0, 1]
-    assert IluNixlWorkerMixin._overlap_pp_count(1, "2,2,2", "3,3") == 2
+    assert IluNixlWorkerMixin._effective_overlap_pp_count(1, "2,2,2", "3,3") == 2
 
 
 def test_compatibility_hash_is_independent_of_stage_local_backend(monkeypatch):
@@ -366,28 +370,18 @@ def test_remote_transfer_regions_uses_registered_block_lengths():
 
 
 def test_cache_identity_and_region_range_selection():
+    assert cache_kind_from_layer_name("model.layers.16.attn.swa_cache") == "swa_cache"
     assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name("model.layers.16.attn.swa_cache")
-        == "swa_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.16.attn.indexer.k_cache"
-        )
+        cache_kind_from_layer_name("model.layers.16.attn.indexer.k_cache")
         == "indexer_k_cache"
     )
+    assert transfer_identity("model.layers.16.attn.swa_cache") == "16:swa_cache"
     assert (
-        IluNixlWorkerMixin._transfer_identity("model.layers.16.attn.swa_cache")
-        == "16:swa_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.2.attn.kv_cache_scales"
-        )
+        cache_kind_from_layer_name("model.layers.2.attn.kv_cache_scales")
         == "main_mla_scales"
     )
     assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
+        cache_kind_from_layer_name(
             "model.layers.2.attn.indexer.k_cache.kv_cache_scales"
         )
         == "indexer_k_cache_scales"
@@ -490,48 +484,64 @@ def test_hma_remote_transfer_regions_slices_larger_prefill_tp_page():
     ) == [(7, 256, 256)]
 
 
-def test_mamba_region_desc_ids_follow_fa_descriptors():
+def test_transfer_identity_preserves_deep_layer_indices():
+    for index in (*range(130), 1000):
+        name = f"model.layers.{index}.attn.swa_cache"
+        assert transfer_identity(name) == f"{index}:swa_cache"
+
+
+@pytest.mark.parametrize(
+    "fa_regions, expected",
+    [(2, [29, 31, 33, 35]), (4, [49, 51, 53, 55])],
+)
+def test_compiled_mamba_descriptors_follow_fa_regions(fa_regions, expected):
     worker = object.__new__(IluNixlWorkerMixin)
     worker._conv_decomp = SimpleNamespace(local_conv_offsets=[(0, 1)] * 3)
-
-    desc_ids = worker._compute_mamba_desc_ids_for_regions(
-        block_ids=[1],
-        region_ids=np.asarray([1], dtype=np.int64),
-        num_physical_blocks=10,
-        physical_blocks_per_logical=5,
-        num_fa_regions=2,
+    worker.engine_id = "decode"
+    worker.dst_num_blocks = {"decode": 10, "prefill": 20}
+    worker._physical_blocks_per_logical_kv_block = 5
+    # Two FA layers, with either shared or separate K/V regions.
+    worker.num_regions = fa_regions
+    worker._remote_fa_num_regions = {"prefill": {0: fa_regions}}
+    remote = SimpleNamespace(remote_block_size=16, remote_physical_blocks_per_logical=5)
+    worker.transfer_topo = SimpleNamespace(
+        get_engine_info=lambda _: remote, block_size_ratio=lambda _: 1
     )
-
-    assert desc_ids.tolist() == [29, 31, 33, 35]
-
-
-def test_hybrid_fa_desc_ids_select_k_and_v_components():
-    desc_ids = IluNixlWorkerMixin._compute_fa_component_desc_ids(
-        block_ids=[1],
-        region_ids=np.asarray([1], dtype=np.int64),
-        num_blocks=10,
+    route = base_worker_module._HmaTransferRoute(
+        local_group_idx=1,
+        remote_group_idx=1,
+        is_ssm=True,
+        local_desc_region_ids=np.asarray([1], dtype=np.int64),
+        remote_desc_region_ids=np.asarray([1], dtype=np.int64),
+        raw_local_region_ids=(1,),
+        raw_remote_region_ids=(1,),
     )
-
-    assert desc_ids.tolist() == [21, 31]
-
-
-def test_mamba_desc_ids_follow_hybrid_kv_component_descriptors():
-    worker = object.__new__(IluNixlWorkerMixin)
-    worker._conv_decomp = SimpleNamespace(local_conv_offsets=[(0, 1)] * 3)
-
-    desc_ids = worker._compute_mamba_desc_ids_for_regions(
-        block_ids=[1],
-        region_ids=np.asarray([1], dtype=np.int64),
-        num_physical_blocks=10,
-        physical_blocks_per_logical=5,
-        num_fa_regions=2,
-        num_fa_components=2,
+    routes = [route]
+    if fa_regions == 4:
+        routes.insert(
+            0,
+            base_worker_module._HmaTransferRoute(
+                local_group_idx=0,
+                remote_group_idx=0,
+                is_ssm=False,
+                local_desc_region_ids=np.asarray([2, 3], dtype=np.int64),
+                remote_desc_region_ids=np.asarray([0, 1], dtype=np.int64),
+                raw_local_region_ids=(2, 3),
+                raw_remote_region_ids=(0, 1),
+            ),
+        )
+    *fa_buckets, bucket = worker._compile_desc_buckets_for_remote_key(
+        "prefill", 0, routes=routes
     )
+    if fa_regions == 4:
+        assert (fa_buckets[0].local_bases + 1).tolist() == [21, 31]
+        assert (fa_buckets[0].remote_bases + 1).tolist() == [1, 21]
+    # Block 1 follows each component base. The peer has twice as many blocks.
+    assert (bucket.local_bases + 1).tolist() == expected
+    assert (bucket.remote_bases + 1).tolist() == [2 * x - 1 for x in expected]
 
-    assert desc_ids.tolist() == [49, 51, 53, 55]
 
-
-def test_align_hma_transfer_regions_by_identity():
+def test_pair_hma_transfer_regions_by_identity():
     local_regions = [
         _region(0, 2048, ["15:main_mla:group0"]),
         _region(6, 65536, ["15:swa_cache:group1", "16:main_mla:group0"]),
@@ -541,35 +551,37 @@ def test_align_hma_transfer_regions_by_identity():
         _region(16, 65536, ["15:swa_cache:group1", "16:main_mla:group0"]),
     ]
 
-    local_groups, remote_groups, selected_local, selected_remote = (
-        IluNixlWorkerMixin._align_hma_transfer_regions(
+    pairs, selected_local, selected_remote = (
+        IluNixlWorkerMixin._pair_hma_transfer_regions(
             [0, 6], [26, 16], local_regions, remote_regions, num_groups=2
         )
     )
 
-    assert [group.tolist() for group in local_groups] == [[0, 6], [6]]
-    assert [group.tolist() for group in remote_groups] == [[0, 1], [1]]
+    assert sorted(
+        (p.local_group_id, p.local_region_id, p.remote_region_id) for p in pairs
+    ) == [(0, 0, 26), (0, 6, 16), (1, 6, 16)]
     assert selected_local == [0, 6]
     assert selected_remote == [26, 16]
 
 
-def test_align_hma_transfer_regions_allows_heterogeneous_tp_lengths():
+def test_pair_hma_transfer_regions_allows_heterogeneous_tp_lengths():
     local_regions = [_region(1, 131072, ["0:unknown:group0"])]
     remote_regions = [_region(1, 262144, ["0:unknown:group0"])]
 
-    local_groups, remote_groups, selected_local, selected_remote = (
-        IluNixlWorkerMixin._align_hma_transfer_regions(
+    pairs, selected_local, selected_remote = (
+        IluNixlWorkerMixin._pair_hma_transfer_regions(
             [1], [1], local_regions, remote_regions, num_groups=1
         )
     )
 
-    assert [group.tolist() for group in local_groups] == [[1]]
-    assert [group.tolist() for group in remote_groups] == [[0]]
+    assert sorted(
+        (p.local_group_id, p.local_region_id, p.remote_region_id) for p in pairs
+    ) == [(0, 1, 1)]
     assert selected_local == [1]
     assert selected_remote == [1]
 
 
-def test_align_hma_transfer_regions_rejects_conflicts():
+def test_pair_hma_transfer_regions_rejects_conflicts():
     local_regions = [_region(0, 2048, ["1:main_mla:group0", "1:swa_cache:group0"])]
     remote_regions = [
         _region(10, 2048, ["1:main_mla:group0"]),
@@ -577,7 +589,7 @@ def test_align_hma_transfer_regions_rejects_conflicts():
     ]
 
     with pytest.raises(RuntimeError, match="slice/scatter transfer"):
-        IluNixlWorkerMixin._align_hma_transfer_regions(
+        IluNixlWorkerMixin._pair_hma_transfer_regions(
             [0], [10, 11], local_regions, remote_regions, num_groups=1
         )
 
@@ -661,7 +673,14 @@ def test_read_blocks_skips_decode_only_eagle_group():
     assert captured[0].remote_block_ids == [[10], [20]]
 
 
-def test_scheduler_staging_accumulates_chunks_reuses_swa_and_exports(monkeypatch):
+@pytest.mark.parametrize("reuse_pool", [False, True])
+def test_scheduler_staging_accumulates_chunks_reuses_swa_and_exports(
+    monkeypatch, reuse_pool
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common import (
+        PoolDirectory,
+    )
+
     scheduler = object.__new__(IluNixlBaseConnectorScheduler)
     scheduler.fp8_wire_staging_enabled = True
     scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
@@ -672,6 +691,12 @@ def test_scheduler_staging_accumulates_chunks_reuses_swa_and_exports(monkeypatch
         num_prompt_tokens=8,
     )
     scheduler._reqs_need_save = {"req": request}
+    if reuse_pool:
+        # Block 1 is fresh, block 2 changed, and block 3 has no hash.
+        pool = PoolDirectory()
+        pool.record_exported(([1, 2],), [{1: "h1", 2: "h2"}])
+        scheduler._fp8_pool_directory = pool
+        scheduler._fp8_block_hashes = {"req": [{1: "h1", 2: "h2_new"}, {}]}
     scheduler._fp8_staging_block_ids = {"req": [[1], [10]]}
     scheduler._fp8_exported_block_ids = {}
     scheduler.get_exchange_clipped_blocks = lambda groups, clip_ssm=True: (
@@ -709,7 +734,7 @@ def test_scheduler_staging_accumulates_chunks_reuses_swa_and_exports(monkeypatch
     scheduler._build_save_meta(final_meta, output)
 
     saved = final_meta.reqs_to_save["req"]
-    assert saved.local_block_ids == ([1, 2, 3], [10])
+    assert saved.local_block_ids == ([2, 3] if reuse_pool else [1, 2, 3], [10])
     assert saved.num_tokens == 8
     assert scheduler._fp8_exported_block_ids["req"] == (
         [1, 2, 3],
@@ -1037,39 +1062,23 @@ def test_finish_memory_registration_records_region_memory_type():
     assert worker.dst_region_mem_types["engine"] == ["VRAM", "VRAM", "VRAM"]
 
 
-def test_glm5_flash_cache_kind_recognition():
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.mla_attn"
-        )
-        == "main_mla"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.indexer.k_cache"
-        )
-        == "indexer_k_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.3.self_attn.indexer.tail_cache"
-        )
-        == "kpool_tail_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name("model.layers.0.self_attn")
-        == "mamba_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name("model.layers.1.linear_attn")
-        == "mamba_cache"
-    )
-    assert (
-        IluNixlWorkerMixin._cache_kind_from_layer_name(
-            "model.layers.0.self_attn.ilu_deepseek_v4_multi_head_latent_attention"
-        )
-        == "main_mla"
-    )
+@pytest.mark.parametrize(
+    "suffix,kind",
+    [
+        ("self_attn.mla_attn", "main_mla"),
+        ("self_attn.indexer.k_cache", "indexer_k_cache"),
+        ("self_attn.indexer.tail_cache", "kpool_tail_cache"),
+        ("self_attn", "mamba_cache"),
+        ("linear_attn", "mamba_cache"),
+        ("self_attn.ilu_deepseek_v4_multi_head_latent_attention", "main_mla"),
+        ("attn.kv_cache_scales", "main_mla_scales"),
+        ("attn.indexer.k_cache.kv_cache_scales", "indexer_k_cache_scales"),
+    ],
+)
+def test_glm5_flash_cache_kind_and_group_free_identity(suffix, kind):
+    name = f"model.layers.5.{suffix}"
+    assert cache_kind_from_layer_name(name) == kind
+    assert transfer_identity(name, 6) == f"5:{kind}"
 
 
 def test_glm5_flash_mamba_hma_routes_7_to_6_groups_and_cross_cycle_offset():
@@ -1596,7 +1605,6 @@ def test_rle_block_ids_and_structured_notifications():
         IluNixlPullConnectorWorker,
     )
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common import (
-        PoolDirectory,
         encode_block_ids_rle,
         resolve_remote_block_ids,
     )
@@ -1605,13 +1613,6 @@ def test_rle_block_ids_and_structured_notifications():
     assert rle == [[[10, 3], [20, 1]], []]
     params = {"remote_block_ids_rle": rle}
     assert resolve_remote_block_ids(params) == ([10, 11, 12, 20], [])
-
-    pdir = PoolDirectory()
-    pdir.record_exported(([1, 2],), [{1: "h1", 2: "h2"}])
-    assert pdir.filter_blocks_needing_export(0, [1, 2, 3], {1: "h1", 2: "h2_new"}) == [
-        2,
-        3,
-    ]
 
     pw = object.__new__(IluNixlPullConnectorWorker)
     pw.world_size = 1

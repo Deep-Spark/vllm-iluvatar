@@ -415,9 +415,6 @@ def ensure_driver_free_vram(
             torch.cuda.empty_cache()
 
 
-_ensure_driver_free_vram = ensure_driver_free_vram
-
-
 def _build_compact_int8_block_map(
     block_table: torch.Tensor,
     seq_lens: torch.Tensor,

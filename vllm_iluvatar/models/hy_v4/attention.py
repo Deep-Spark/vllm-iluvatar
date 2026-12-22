@@ -92,7 +92,6 @@ _SPARSE_LAYER_TYPES = (
     "indexed_attention",
 )
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-_HYV4_DSA_FP8_E4M3_MAX = 448.0
 _HYV4_DSA_FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 _MLA_KV_FUSE_LOGGED = False
 # Large-token native M-RoPE is qualified only for the 64-head MLA layout.

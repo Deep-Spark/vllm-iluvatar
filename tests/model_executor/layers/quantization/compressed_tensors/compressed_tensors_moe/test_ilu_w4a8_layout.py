@@ -4,29 +4,10 @@
 import pytest
 import torch
 
+from tests.w4a8_reference import pack_reference
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_layout import (  # noqa: E501
     repack_w4a8_tn_to_nn,
 )
-
-
-def _pack_reference(raw: torch.Tensor, layout: str) -> torch.Tensor:
-    experts, n, k = raw.shape
-    if layout == "NN":
-        raw = (
-            raw.transpose(-2, -1)
-            .contiguous()
-            .view(experts, k // 32, 2, 16, n // 32, 2, 16)
-            .permute(0, 1, 5, 3, 4, 2, 6)
-            .contiguous()
-            .view(experts, k, n)
-        )
-    rows, columns = raw.shape[-2:]
-    pairs = raw.view(experts, rows, columns // 32, 32)
-    return (
-        ((pairs[..., :16] & 0x0F) | (pairs[..., 16:] << 4))
-        .reshape(experts, rows, columns // 2)
-        .contiguous()
-    )
 
 
 @pytest.mark.parametrize(
@@ -56,13 +37,13 @@ def test_tn_to_nn_matches_reference_with_padding(shape):
     nn_plain[:, :n, :k] = raw
 
     actual = repack_w4a8_tn_to_nn(
-        _pack_reference(tn_plain, "TN"),
+        pack_reference(tn_plain, "TN"),
         logical_n=n,
         logical_k=k,
         nn_n=nn_n,
         nn_k=nn_k,
     )
-    expected = _pack_reference(nn_plain, "NN")
+    expected = pack_reference(nn_plain, "NN")
     assert actual.shape == (experts, nn_k, nn_n // 2)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 

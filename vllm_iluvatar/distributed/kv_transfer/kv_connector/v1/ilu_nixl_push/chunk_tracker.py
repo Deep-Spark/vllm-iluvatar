@@ -354,16 +354,6 @@ class ChunkTrackerMixin:
             self._pending_reg_index.discard(matched_id)
             return data
 
-    @staticmethod
-    def _ambiguous_registration(index, container, rid):
-        candidates = index.match_all(rid).intersection(container)
-        if len(candidates) > 1:
-            logger.error(
-                "PUSH_REG ambiguous match req=%s candidates=%s", rid, sorted(candidates)
-            )
-            return True
-        return False
-
     def _pop_matching_finished_blocks(self, request_id: str, registration):
         self._ensure_req_indices()
         fin_map = self._push_finished_blocks

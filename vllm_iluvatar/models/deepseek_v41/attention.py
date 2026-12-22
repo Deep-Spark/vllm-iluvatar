@@ -19,7 +19,6 @@ from torch import nn
 from vllm import envs
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
-    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -1598,11 +1597,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and self.cos_sin is not None
             and not getattr(self, "_grouped_int8_o_proj", False)
         )
-
-    def _load_attn_sink(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
-        rank = get_tensor_model_parallel_rank()
-        shard = loaded.narrow(0, rank * self.n_local_heads, self.n_local_heads)
-        param.data.copy_(shard.to(param.dtype))
 
     def bind_index_buffers(
         self,

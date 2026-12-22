@@ -136,14 +136,6 @@ class IluNixlPushWorkerMixin:
         )
 
     @staticmethod
-    def _cache_kind_from_layer_name(layer_name: str) -> str:
-        return cache_kind_from_layer_name(layer_name)
-
-    @classmethod
-    def _transfer_identity(cls, layer_name: str, group_idx: int | None = None) -> str:
-        return transfer_identity(layer_name, group_idx)
-
-    @staticmethod
     def _layer_specs_for_config(kv_cache_config) -> dict[str, Any]:
         return layer_specs_for_config(kv_cache_config)
 

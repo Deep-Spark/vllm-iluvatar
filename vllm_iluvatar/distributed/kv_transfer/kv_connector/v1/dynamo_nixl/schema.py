@@ -454,14 +454,6 @@ def _entry_requires_payload(entry: KVCacheSchemaEntry) -> bool:
     }
 
 
-def _group_is_junction(group: KVCacheGroupSchema) -> bool:
-    """Return whether the group retains a sliding window instead of a prefix."""
-    return any(
-        _entry_requires_payload(entry) and entry.sliding_window is not None
-        for entry in group.entries
-    )
-
-
 def _build_entry(
     layer_names: tuple[str, ...],
     spec: Any,

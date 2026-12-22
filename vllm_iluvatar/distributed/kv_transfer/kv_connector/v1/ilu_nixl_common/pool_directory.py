@@ -37,21 +37,6 @@ class PoolDirectory:
             result.append(tuple(stale))
         return tuple(result)
 
-    def filter_blocks_needing_export(
-        self,
-        group_idx: int,
-        block_ids: Sequence[int],
-        block_hashes: dict[int, Any] | None = None,
-    ) -> list[int]:
-        """Keep only unhashed blocks or hashed blocks whose pool mirror is stale."""
-        if not block_hashes:
-            return list(block_ids)
-        return [
-            int(bid)
-            for bid in block_ids
-            if not self.is_fresh(group_idx, int(bid), block_hashes.get(int(bid)))
-        ]
-
     def record_exported(
         self,
         exported_block_ids: Sequence[Sequence[int]],

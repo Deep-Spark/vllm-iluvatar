@@ -634,11 +634,7 @@ def test_truncated_producer_overlap_skips_inactive_ranks_and_adjusts_notif_count
     # All 3 stages [2,8), [8,20), [20,21) overlap P's [0,21); stage 0 [0,2) is pure SWA.
     # For D PP=2 ("20,20"): both D stages [0,20) and [20,40) overlap [0,21) -> pp_consumers=2.
     # For D PP=4 ("10,10,10,10") vs P PP=1 kv_layer_end=20: only D stages 0,1 overlap [0,20) -> pp_consumers=2, D stage 2 [20,30) is inactive!
-    assert (
-        IluNixlWorkerMixin()._effective_overlap_pp_count
-        if False
-        else IluNixlWorkerMixin._overlap_pp_count(0, "40", "10,10,10,10")
-    ) == 4
+    assert IluNixlWorkerMixin._effective_overlap_pp_count(0, "40", "10,10,10,10") == 4
     worker = object.__new__(IluNixlWorkerMixin)
     assert (
         worker._effective_overlap_pp_count(0, "40", "10,10,10,10", kv_layer_end=20) == 2

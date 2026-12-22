@@ -22,7 +22,6 @@ from ixformer.inference.functions.models import deepseek_v41 as ixfops
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
-    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -137,9 +136,6 @@ warnings.filterwarnings(
 
 # Fold Q E4M3 quant into qkv_rope_fp8_pt_insert so decode (and prefill)
 _INDEX_TILE = 256
-_PACKED_MLA_HEADS = (1, 8, 16, 32, 64, 128)
-_PT_MLA_HEADS = (1, 4, 8, 16, 32, 64, 128)
-_FMHADSA_HEADS = (16, 32, 64, 128)
 
 
 # Requests per workspace-gathered prefill chunk. Each one costs a row of
@@ -1339,11 +1335,6 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             and self.cos_sin is not None
             and not getattr(self, "_grouped_int8_o_proj", False)
         )
-
-    def _load_attn_sink(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
-        rank = get_tensor_model_parallel_rank()
-        shard = loaded.narrow(0, rank * self.n_local_heads, self.n_local_heads)
-        param.data.copy_(shard.to(param.dtype))
 
     def bind_index_buffers(
         self,

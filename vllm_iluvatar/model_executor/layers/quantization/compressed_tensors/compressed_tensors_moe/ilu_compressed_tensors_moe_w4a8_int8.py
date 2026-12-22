@@ -80,25 +80,8 @@ def _get_ilu_output_scale(layer: RoutedExperts) -> float:
     return getattr(layer, "_ilu_output_scale", 1.0)
 
 
-def _unpack_int4(packed: torch.Tensor) -> torch.Tensor:
-    """``(..., L // 2)`` packed INT4 -> ``(..., L)`` sign-extended values.
-
-    Inverse of the nibble packing in ixformer's ``quant_repack_int4``: the last
-    dim is walked in groups of 32 values / 16 bytes, where byte ``j`` holds
-    value ``j`` in the low nibble and value ``j + 16`` in the high nibble.
-    """
-    *lead, half = packed.shape
-    if half % 16:
-        raise ValueError(f"packed last dim {half} must be a multiple of 16")
-    v = packed.reshape(*lead, half // 16, 16).to(torch.int16)
-    low = (v & 0x0F) - ((v & 0x08) << 1)
-    high = v >> 4
-    return torch.cat([low, high], dim=-1).reshape(*lead, half * 2).to(torch.int8)
-
-
 def _pack_int4(values: torch.Tensor) -> torch.Tensor:
-    """``(..., L)`` INT4 values -> ``(..., L // 2)`` packed. Inverse of
-    :func:`_unpack_int4`."""
+    """Pack each group of 32 INT4 values into 16 low/high nibble pairs."""
     *lead, length = values.shape
     if length % 32:
         raise ValueError(f"value last dim {length} must be a multiple of 32")
@@ -107,27 +90,6 @@ def _pack_int4(values: torch.Tensor) -> torch.Tensor:
     packed = ((high & 0x0F) << 4) | (low & 0x0F)
     packed = torch.where(packed > 127, packed - 256, packed)
     return packed.reshape(*lead, length // 2).to(torch.int8)
-
-
-def _relayout_int4_tn_to_nn(w_tn: torch.Tensor) -> torch.Tensor:
-    """``(E, n, k // 2)`` TN-packed INT4 -> ``(E, k, n // 2)`` NN-packed.
-
-    Mirrors the ``format[0] == "N"`` branch of ixformer's
-    ``quant_repack_int4``: TN stores the raw ``(n, k)`` values, NN transposes to
-    ``(k, n)`` and applies a 32x32 block swizzle before packing along ``n``.
-    Converted one expert at a time to bound the INT16 scratch.
-    """
-    num_experts, n, half_k = w_tn.shape
-    k = half_k * 2
-    if k % 32 or n % 32:
-        raise ValueError(f"TN->NN relayout needs k={k}, n={n} multiples of 32")
-    out = w_tn.new_empty((num_experts, k, n // 2))
-    for e in range(num_experts):
-        vals = _unpack_int4(w_tn[e]).transpose(0, 1).contiguous()
-        vals = vals.reshape(k // 32, 2, 16, n // 32, 2, 16)
-        vals = vals.permute(0, 4, 2, 3, 1, 5).contiguous().reshape(k, n)
-        out[e] = _pack_int4(vals)
-    return out
 
 
 def _fuse_moe_w13_enabled() -> bool:

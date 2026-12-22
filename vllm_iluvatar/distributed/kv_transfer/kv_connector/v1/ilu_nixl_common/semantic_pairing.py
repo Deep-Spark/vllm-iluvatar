@@ -522,47 +522,6 @@ def pair_hma_transfer_regions(
     return dedup_pairings, selected_local_ids, selected_remote_ids
 
 
-def align_hma_transfer_regions(
-    selected_local_region_ids: list[int],
-    selected_remote_region_ids: list[int],
-    local_transfer_regions: list[SemanticTransferRegion],
-    remote_transfer_regions: list[SemanticTransferRegion],
-    num_groups: int,
-    *,
-    overlap_start: int | None = None,
-    overlap_end: int | None = None,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[int], list[int]]:
-    """Align HMA regions while deferring TP-scaled block_len checks to handshake validation."""
-    pairings, selected_local_ids, selected_remote_ids = pair_hma_transfer_regions(
-        selected_local_region_ids,
-        selected_remote_region_ids,
-        local_transfer_regions,
-        remote_transfer_regions,
-        num_groups=num_groups,
-        overlap_start=overlap_start,
-        overlap_end=overlap_end,
-    )
-    compact_remote_map = {
-        region_id: compact_id
-        for compact_id, region_id in enumerate(selected_remote_ids)
-    }
-    local_groups: list[list[int]] = [[] for _ in range(num_groups)]
-    remote_groups: list[list[int]] = [[] for _ in range(num_groups)]
-    for pairing in pairings:
-        gid = pairing.local_group_id
-        if gid >= num_groups:
-            continue
-        if pairing.local_region_id not in local_groups[gid]:
-            local_groups[gid].append(pairing.local_region_id)
-            remote_groups[gid].append(compact_remote_map[pairing.remote_region_id])
-    return (
-        [np.asarray(g, dtype=np.int64) for g in local_groups],
-        [np.asarray(g, dtype=np.int64) for g in remote_groups],
-        selected_local_ids,
-        selected_remote_ids,
-    )
-
-
 def build_mamba_hma_transfer_routes(
     selected_local_region_ids: list[int],
     selected_remote_region_ids: list[int],

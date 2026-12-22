@@ -14,6 +14,8 @@
   },
   "serve_args": [
     "--trust-remote-code",
+    "--hf-overrides",
+    "{\"architectures\":[\"DeepseekV4ForCausalLM\"]}",
     "--dtype",
     "bfloat16",
     "--max-model-len",

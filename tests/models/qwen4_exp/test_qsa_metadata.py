@@ -10,7 +10,7 @@ from torch.overrides import TorchFunctionMode
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_iluvatar.models.qwen4_exp import qsa_cache
+from vllm_iluvatar.models.qwen4_exp import indexer, qsa_cache
 
 
 class _NoScalarStores(TorchFunctionMode):
@@ -25,8 +25,8 @@ class _NoScalarStores(TorchFunctionMode):
 @pytest.fixture
 def builder(monkeypatch):
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=32),
-        model_config=SimpleNamespace(max_model_len=128),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
+        model_config=SimpleNamespace(max_model_len=2048),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=1, parallel_drafting=False
@@ -67,7 +67,9 @@ def _batch(lengths, starts):
         num_actual_tokens=starts[-1],
         max_query_len=int(offsets.diff().max()),
         max_seq_len=max(lengths),
-        block_table_tensor=torch.zeros(len(lengths), 1, dtype=torch.int32),
+        block_table_tensor=torch.zeros(
+            len(lengths), (max(lengths) + 127) // 128, dtype=torch.int32
+        ),
         slot_mapping=torch.arange(starts[-1]),
     )
 
@@ -117,3 +119,33 @@ def test_prefill_prefixes_across_chunks_and_mixed_batches(builder, monkeypatch):
         assert chunk.cu_seq_lens.data_ptr() == ptr
         assert chunk.cu_seqlens_q.tolist() == [0, 4, 9]
         assert chunk.cu_seq_lens.tolist() == [0, 1, 4]
+
+
+def test_prefill_reuses_one_aligned_logits_workspace(builder, monkeypatch):
+    # 511 valid BF16 columns need a 512-column pitch. A 1 MiB budget
+    # fits 1024 rows. A second request uses a different row pitch.
+    monkeypatch.setattr(qsa_cache.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 1)
+    md = builder.build(0, _batch([2044, 12], [0, 1026, 1030]))
+    views = []
+
+    def score(q, *args, logits, req_ids, vis_cap, **kwargs):
+        assert req_ids.shape == vis_cap.shape == (q.shape[0],)
+        assert logits.is_contiguous() and logits.dtype == torch.bfloat16
+        views.append(logits)
+        return logits.fill_(len(views))
+
+    def topk(logits, valid, pos, seq, req, k, ratio, out, **kwargs):
+        out[:, 0].copy_(logits[:, 0])
+
+    monkeypatch.setattr(indexer, "qwen_qsa_indexer_mqa_logits", score)
+    monkeypatch.setattr(indexer, "qwen_qsa_indexer_topk_expand", topk)
+    layer = indexer.QSAIndexer.__new__(indexer.QSAIndexer)
+    torch.nn.Module.__init__(layer)
+    layer.token_topk, layer.compress_ratio = 8, 4
+    q = torch.empty((1030, 4, 128), dtype=torch.bfloat16)
+    out = layer._run_indexer(q, torch.empty(0), md, None)
+
+    assert [tuple(v.shape) for v in views] == [(1024, 512), (2, 512), (4, 4)]
+    assert len({v.data_ptr() for v in views}) == 1
+    assert views[0].untyped_storage().nbytes() == 1024 * 1024
+    assert out[:, 0].tolist() == [1] * 1024 + [2] * 2 + [3] * 4

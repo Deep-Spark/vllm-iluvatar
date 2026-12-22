@@ -18,6 +18,10 @@ from typing import ClassVar
 import torch
 import vllm.envs as envs
 from ixformer.inference.functions.models.qwen3_next import qwen_qsa_build_metadata
+from ixformer.inference.functions.models.qwen3_next.qsa.float.qsa_common import (
+    LOGITS_ROW_ALIGN,
+    align_logits_cols,
+)
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.cache import CacheDType
@@ -93,11 +97,13 @@ class QSAIndexerPrefillChunk:
     max_q_len: int
     max_kv_len: int
     max_context_len: int
+    logits_stride: int
 
 
 @dataclass
 class QSAIndexerPrefillMetadata:
     chunks: list[QSAIndexerPrefillChunk]
+    logits_numel: int
 
 
 @dataclass
@@ -319,7 +325,8 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             // self.compress_ratio
         )
         max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-        # split_indexer_prefill_chunks counts 4B/elem; QSA logits are bf16.
+        # Use the same BF16 row pitch for splitting and the ixFormer view.
+        logits_numel = max_logits_bytes // torch.bfloat16.itemsize
         workspace_n = max(
             1, self.max_num_seqs * (self.max_model_len // max(self.compress_ratio, 1))
         )
@@ -327,8 +334,10 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
             compressed,
             prefill_query_lens_cpu,
             workspace_n,
-            max_logits_bytes * 2,
+            max_logits_bytes,
             request_offset=num_decodes,
+            logits_elem_bytes=torch.bfloat16.itemsize,
+            logits_width_align=LOGITS_ROW_ALIGN,
         )
         chunks: list[QSAIndexerPrefillChunk] = []
         block_table = common_attn_metadata.block_table_tensor
@@ -356,6 +365,9 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                 torch.cumsum(kv_gpu, 0, out=cu_kv[1 : n_req + 1])
             full_q = int(qsl_cpu[-1].item())
             sub_m = int(query_slice.stop - query_slice.start)
+            stride = align_logits_cols(max(max_kv, 1))
+            # The splitter always admits at least one row, even above budget.
+            logits_numel = max(logits_numel, sub_m * stride)
             if query_slice.start == 0 and query_slice.stop == full_q:
                 qsl_gpu = qsl_gpu_all[req_slice.start : req_slice.stop + 1]
                 if qsl_gpu.dtype != torch.int32:
@@ -394,9 +406,10 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
                     max_q_len=max_q_len,
                     max_kv_len=max_kv,
                     max_context_len=max_kv,
+                    logits_stride=stride,
                 )
             )
-        return QSAIndexerPrefillMetadata(chunks=chunks)
+        return QSAIndexerPrefillMetadata(chunks=chunks, logits_numel=logits_numel)
 
     def _build_decode_metadata(
         self,

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.2 official-FP8 weight streaming and draft-head regressions."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -130,10 +133,56 @@ def test_consumes_int8_tuple_accepts_w8a8_linear_scheme():
     assert _consumes_int8_tuple(linear)
 
 
+def _draft_with_head(head, proxy, processor):
+    from vllm_iluvatar.models.glm_moe_dsa.fp8_mtp import IluGlmMoeDsaFp8MTP
+
+    draft = object.__new__(IluGlmMoeDsaFp8MTP)
+    torch.nn.Module.__init__(draft)
+    predictor = object.__new__(draft.predictor_cls)
+    torch.nn.Module.__init__(predictor)
+    draft.model = predictor
+    predictor.mtp_start_layer_idx = 78
+    predictor.num_mtp_layers = 1
+    shared = torch.nn.ReLU()
+    shared.head = head
+    predictor.layers = {
+        "78": SimpleNamespace(shared_head=shared, _fp8_head_proxy=proxy)
+    }
+    predictor.logits_processor = processor
+    return draft
+
+
+@pytest.mark.parametrize(
+    "use_proxy,head_dtype,expect_proxy",
+    [
+        (True, None, True),
+        (True, torch.bfloat16, True),
+        (True, torch.float32, False),
+        (False, None, False),
+    ],
+)
+def test_draft_greedy_uses_logits_head_and_final_norm(
+    use_proxy, head_dtype, expect_proxy
+):
+    head = object()
+    proxy = object() if use_proxy else None
+    processor = Mock(head_dtype=head_dtype)
+    draft = _draft_with_head(head, proxy, processor)
+    x = torch.tensor([[-1, 2]], dtype=torch.bfloat16)
+    assert draft.get_top_tokens(x) is processor.get_top_tokens.return_value
+    processor.assert_not_called()
+    assert draft.compute_logits(x) is processor.return_value
+    for call in (processor.get_top_tokens, processor):
+        call.assert_called_once()
+        actual_head, normalized = call.call_args.args
+        assert actual_head is (proxy if expect_proxy else head)
+        torch.testing.assert_close(normalized, x.relu())
+
+
 @pytest.mark.parametrize("tokens", [8, 32])
 @torch.inference_mode()
 def test_draft_fp8_head_preserves_source_and_replays_graph(tokens, default_vllm_config):
-    from types import SimpleNamespace
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
     from vllm_iluvatar.ilu_util.arch import is_ivcore30
     from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import (
@@ -146,7 +195,8 @@ def test_draft_fp8_head_preserves_source_and_replays_graph(tokens, default_vllm_
     torch.manual_seed(92)
     source = torch.randn(256, 6144, device="cuda", dtype=torch.bfloat16)
     before = source.clone()
-    shard = object()
+    processor = LogitsProcessor(256)
+    shard = SimpleNamespace(num_org_vocab_padding=0, org_vocab_start_index=0)
     head = SimpleNamespace(weight=source, tp_size=1, shard_indices=shard)
     config = IluFp8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
@@ -173,3 +223,14 @@ def test_draft_fp8_head_preserves_source_and_replays_graph(tokens, default_vllm_
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+
+    draft = _draft_with_head(head, proxy, processor)
+    draft.get_top_tokens(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids = draft.get_top_tokens(x)
+    for update in (torch.zeros_like(x), torch.randn_like(x)):
+        x.copy_(update)
+        graph.replay()
+        expected = proxy.quant_method.apply(proxy, x.relu()).argmax(dim=-1)
+        torch.testing.assert_close(ids, expected, rtol=0, atol=0)

@@ -31,6 +31,8 @@
   主模型 Top-6 和草稿模型 Top-3 可复用 DP8 的原生打包路径。
   日志 `V4.1 native packed FP8 dispatch active` 表示已启用。
   设置 `VLLM_ILU_V41_PACKED_FP8_DISPATCH=0` 并重启可关闭打包。
+- GLM-5.2 FP8 的 MTP 草稿支持通过 vLLM 的 `use_local_argmax_reduction`
+  显式开启词表分片贪心选词，默认关闭。用法见[支持模型](docs/models/supported_models.md)。
 - 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
 - 运行镜像按目标架构安装 `dsv41_kernels`，构建阶段检查原生主库加载并记录算子源码版本。
 - 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。

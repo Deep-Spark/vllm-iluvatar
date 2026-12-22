@@ -100,9 +100,10 @@ class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLay
 class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
     predictor_layer_cls = IluGlmMoeDsaFp8MultiTokenPredictorLayer
 
-    def compute_logits(
+    def get_head_inputs(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
-    ) -> torch.Tensor:
+    ) -> tuple[torch.nn.Module | _Fp8DraftLMHeadProxy, torch.Tensor]:
+        """Use the same head and final normalization for logits and greedy drafts."""
         layer_idx = self.mtp_start_layer_idx + spec_step_idx % self.num_mtp_layers
         layer = self.layers[str(layer_idx)]
         proxy = layer._fp8_head_proxy
@@ -110,14 +111,29 @@ class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
             None,
             hidden_states.dtype,
         ):
-            return self.logits_processor(proxy, layer.shared_head(hidden_states))
-        return super().compute_logits(hidden_states, spec_step_idx)
+            head = proxy
+        else:
+            head = layer.shared_head.head
+        return head, layer.shared_head(hidden_states)
+
+    def compute_logits(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        return self.logits_processor(
+            *self.get_head_inputs(hidden_states, spec_step_idx)
+        )
 
 
 class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
     """Top-level GLM-5.2 FP8 MTP draft (``IluGlmMoeDsaFp8MTPModel``)."""
 
     predictor_cls = IluGlmMoeDsaFp8MultiTokenPredictor
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Opt-in greedy MTP selection via vLLM's use_local_argmax_reduction."""
+        return self.model.logits_processor.get_top_tokens(
+            *self.model.get_head_inputs(hidden_states)
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The draft loader is handed the whole checkpoint and filters by spec

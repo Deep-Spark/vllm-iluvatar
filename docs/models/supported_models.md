@@ -92,3 +92,21 @@ BF16 输入的 FP8 einsum。仅当输出投影接受逐行量化输入时，V �
 验证回退时，可设置 `VLLM_ILU_GLM_DSA_FP8_ABSORB_UP=0` 使用 BF16 吸收投影，
 或设置 `VLLM_ILU_FUSE_NORM_QUANT=0` 关闭 Q 的归一化量化融合。
 切换依赖或配置后需重启 worker、重新加载权重并重新捕图。
+
+## GLM-5.2 FP8 的 MTP 贪心选词
+
+在 TG300 上，GLM-5.2 FP8 可通过 vLLM 的 `use_local_argmax_reduction`
+启用 MTP 草稿选词。TP1 在本卡归约词表，TP2 每个 rank 只交换候选分数和
+全局 token ID。两条路径均复用原草稿头的归一化、权重和精度选择。
+此选项只适用于非树形贪心草稿，不改变主模型采样。
+
+用 ModelZoo 的 GLM-5.2 FP8 启动脚本
+生成基线命令。以 `TOPOLOGY=dp4 DRY_RUN=1 bash run_serve.sh` 为例，
+将输出中的 `--speculative-config` 替换为下列参数，其他参数保持不变。
+
+```bash
+--speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_tensor_parallel_size":2,"use_local_argmax_reduction":true}'
+```
+
+默认关闭。将该字段设为 `false` 或移除，重启所有 worker 并重新捕图，
+即可恢复完整词表 logits 上的 `argmax`。两次对照应使用相同的 TP 配置。

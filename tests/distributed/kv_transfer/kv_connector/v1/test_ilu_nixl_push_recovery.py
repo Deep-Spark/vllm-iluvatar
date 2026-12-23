@@ -1995,3 +1995,69 @@ def test_cancel_retry_after_active_alias_clears_acks_fenced_pending(
     assert rec.safety.get_nowait() == (rid_b, epoch, True)
     assert not rec.draining
     assert not b.writes
+
+
+@pytest.mark.parametrize(
+    "extra_cfg,expected_ttl", [({}, 0.0), ({"engine_ttl": 120}, 120.0)]
+)
+def test_engine_ttl_defaults_to_zero_and_honors_explicit_config(
+    monkeypatch, extra_cfg, expected_ttl
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        push_worker as pw,
+    )
+
+    class _FakeBase:
+        def __init__(self, vllm_config, role, kv_cache_config):
+            self.vllm_config = vllm_config
+            self.kv_transfer_config = vllm_config.kv_transfer_config
+            self.kv_cache_config = kv_cache_config
+            self.use_host_buffer = True
+            self._is_hma_required = False
+            self._engine_ttl = 3600.0
+            self.world_size = 1
+            self.tp_rank = 0
+
+        def _pop_done_transfers(self, transfers):
+            return set()
+
+        def _nixl_handshake(self, *a, notif_agents_only=False, **kw):
+            return None
+
+    class _TestWorker(pw.IluNixlPushConnectorWorkerMixin, _FakeBase):
+        pass
+
+    kv_cfg = NS(
+        kv_role="kv_consumer",
+        kv_connector_extra_config=dict(extra_cfg),
+        get_from_extra_config=lambda k, d=None: extra_cfg.get(k, d),
+    )
+    vllm_cfg = NS(
+        parallel_config=NS(pipeline_parallel_size=1, data_parallel_index=0),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
+        model_config=NS(hf_config=NS(num_hidden_layers=1)),
+        kv_transfer_config=kv_cfg,
+    )
+    kv_cache_cfg = NS(kv_cache_groups=())
+
+    @contextmanager
+    def _no_ucx(*_a, **_kw):
+        yield False
+
+    monkeypatch.setattr(pw, "ucx_progress", _no_ucx)
+    monkeypatch.setattr(pw, "resolve_dsv41_layout", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pw, "validate_decode_pp_split", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pw, "get_pp_group", lambda: NS(rank_in_group=0, world_size=1))
+    monkeypatch.setattr(pw, "_infer_pp_split", lambda *_a, **_kw: "1")
+    w = _TestWorker(vllm_cfg, "kv_consumer", kv_cache_cfg)
+    assert w._engine_ttl == expected_ttl
+    evicted = []
+    w._engine_last_active = {"eng-p0": 0.0}
+    w._engines_with_inflight_transfers = lambda: set()
+    w._schedule_or_run_engine_eviction = lambda eid, **kw: evicted.append(eid)
+    w._evict_stale_engines()
+    if expected_ttl == 0.0:
+        assert evicted == []
+    else:
+        assert evicted == ["eng-p0"]
+    w._recovery.shutdown()

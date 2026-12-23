@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select 512 tokens directly from the CQ H32 FP8 candidate blocks."""
 
+import os
+
 import ixformer.inference.functions as ixfops
 import torch
 from dsv41_kernels.ivcore30 import sparse_indexer
@@ -14,6 +16,16 @@ from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
 )
 
 from . import settings
+
+
+def _direct_topk_enabled() -> bool:
+    return (
+        bool(settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK)
+        and not os.environ.get("IXFORMER_DSA_TOPK_SLICES")
+        and hasattr(torch.ops.dsv41_ivcore30, "decode_two_topk_out")
+        and hasattr(torch.ops.dsv41_ivcore30, "steady_row_topk_out")
+        and hasattr(torch.ops.dsv41_ivcore30, "prefill_row_topk_out")
+    )
 
 
 def _dense(tensor, dtype, shape, device):
@@ -214,8 +226,17 @@ def _dense_scores(
         and width == page * 1024
         and 4 <= rows <= 256
         and rows == max_q_len * requests
-        # Intentionally restricted to benchmarked EP8 MTP-3 bucket sizes (C++ supports any 4*R <= 256).
-        and (max_q_len == 6 or rows in (4, 8, 16, 32, 64, 128))
+        # Keep benchmarked EP8 MTP-3 buckets unconditionally enabled;
+        # VLLM_ILU_DSV41_DECODE_DIRECT_TOPK widens coverage to all 4-query batches with 4 <= rows <= 128.
+        and (
+            max_q_len == 6
+            or rows in (4, 8, 16, 32, 64, 128)
+            or (
+                bool(settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK)
+                and not os.environ.get("IXFORMER_DSA_TOPK_SLICES")
+                and 4 <= rows <= 128
+            )
+        )
         and _dense(q, torch.float8_e4m3fn, (rows, 32, 128), device)
         and q.data_ptr() % 64 == 0
         and kv_cache.device == device
@@ -250,7 +271,11 @@ def _dense_scores(
     tokens = sparse_indexer.topk_slices(rows, width)
     blocks = sparse_indexer.topk_slices(rows, width // 8)
     if max_q_len == 4:
-        expected_slices = (8, 8) if rows == 4 else ((4, 4) if rows <= 32 else (0, 0))
+        expected_slices = (
+            (8, 8)
+            if rows <= 4
+            else ((4, 4) if rows <= 32 else ((2, 2) if rows <= 48 else (0, 0)))
+        )
         if (tokens, blocks) != expected_slices:
             return False
     full_six_query = rows in (102, 120) and tokens == 0 and (page == 64 or blocks == 0)
@@ -265,8 +290,30 @@ def _dense_scores(
     if logits is None:
         logits = torch.empty((rows, width), dtype=torch.bfloat16, device=device)
     score_args = q, kv_cache, weights, block_table, cu_seqlens_kv, valid_lens, logits
-    if page == 64 and (tokens == 4 or full_six_query):
+    direct_topk = _direct_topk_enabled()
+    if page == 64 and (direct_topk or tokens == 4 or full_six_query):
         sparse_indexer.dense_mqa_scores_out(*score_args)
+        if direct_topk:
+            if tokens == 2:
+                torch.ops.dsv41_ivcore30.decode_two_topk_out(
+                    logits, cu_seqlen_ks, cu_seqlen_ke, topk_indices_buffer
+                )
+                return True
+            if tokens == 0:
+                if (
+                    (56 <= rows <= 80 and rows % 8 == 0)
+                    if max_q_len == 4
+                    else (48 < rows <= 120 and rows % 12 == 0)
+                ):
+                    torch.ops.dsv41_ivcore30.steady_row_topk_out(
+                        logits, cu_seqlen_ks, cu_seqlen_ke, topk_indices_buffer
+                    )
+                    return True
+                if 64 <= rows <= 2048:
+                    torch.ops.dsv41_ivcore30.prefill_row_topk_out(
+                        logits, cu_seqlen_ks, cu_seqlen_ke, topk_indices_buffer
+                    )
+                    return True
         _select_topk(logits, cu_seqlen_ks, cu_seqlen_ke, 512, topk_indices_buffer)
     else:
         if candidates is None:

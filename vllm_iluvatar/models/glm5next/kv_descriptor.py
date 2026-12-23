@@ -51,9 +51,9 @@ def _compute_glm_kda_state_bytes(vllm_config: Any) -> int:
     if hf_text is None:
         raise ValueError("GLM-5.3 INT8 hybrid alignment requires hf_text_config")
 
-    num_heads = int(getattr(hf_text, "linear_num_heads"))
-    head_dim = int(getattr(hf_text, "linear_head_dim"))
-    conv_kernel = int(getattr(hf_text, "linear_conv_kernel_dim"))
+    num_heads = int(hf_text.linear_num_heads)
+    head_dim = int(hf_text.linear_head_dim)
+    conv_kernel = int(hf_text.linear_conv_kernel_dim)
     tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
     if tp_size <= 0 or num_heads % tp_size != 0:
         raise ValueError(

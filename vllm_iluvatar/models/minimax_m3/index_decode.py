@@ -18,7 +18,9 @@ def _resolve_index_decode_ops():
         return ixfops.minimax_m3_index_decode, None
     decode = indexer.minimax_m3_index_decode
     size = getattr(indexer, "index_decode_workspace_size", None)
-    return decode, size if callable(size) and "workspace" in signature(decode).parameters else None
+    return decode, size if callable(size) and "workspace" in signature(
+        decode
+    ).parameters else None
 
 
 def decode_with_workspace(
@@ -40,11 +42,25 @@ def decode_with_workspace(
     decode, workspace_size = _resolve_index_decode_ops()
     options = {"out": out}
     if workspace_size is not None:
-        size = workspace_size(query.size(0), num_kv_heads, max_seq_len, block_table.size(1))
+        size = workspace_size(
+            query.size(0), num_kv_heads, max_seq_len, block_table.size(1)
+        )
         if size:
-            (workspace,) = borrow_workspace_tensors(((size,), torch.uint8), device=query.device)
+            (workspace,) = borrow_workspace_tensors(
+                ((size,), torch.uint8), device=query.device
+            )
             options["workspace"] = workspace
     return decode(
-        query, cache, block_table, seq_lens, max_seq_len, topk, init_blocks,
-        local_blocks, num_kv_heads, decode_query_len, max_decode_query_len, **options,
+        query,
+        cache,
+        block_table,
+        seq_lens,
+        max_seq_len,
+        topk,
+        init_blocks,
+        local_blocks,
+        num_kv_heads,
+        decode_query_len,
+        max_decode_query_len,
+        **options,
     )

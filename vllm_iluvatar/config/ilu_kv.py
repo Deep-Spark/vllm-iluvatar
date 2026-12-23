@@ -38,6 +38,7 @@ from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import Any
 
+
 class _ConfigSideTable:
     """Associate metadata by identity, including unhashable dataclasses."""
 
@@ -271,12 +272,15 @@ def register_int8_kv_descriptor(descriptor: Int8KvDescriptor) -> None:
         )
     for arch in descriptor.architectures:
         existing = _DESCRIPTORS_BY_ARCH.get(arch)
-        if existing is not None and existing != descriptor:
-            if existing.model_id != descriptor.model_id:
-                raise RuntimeError(
-                    f"Conflicting Int8KvDescriptor for architecture {arch!r}: "
-                    f"{existing.model_id!r} vs {descriptor.model_id!r}"
-                )
+        if (
+            existing is not None
+            and existing != descriptor
+            and existing.model_id != descriptor.model_id
+        ):
+            raise RuntimeError(
+                f"Conflicting Int8KvDescriptor for architecture {arch!r}: "
+                f"{existing.model_id!r} vs {descriptor.model_id!r}"
+            )
         _DESCRIPTORS_BY_ARCH[arch] = descriptor
 
 
@@ -661,14 +665,24 @@ def refresh_target_kv_cache_context(vllm_config: Any) -> None:
     spec = getattr(vllm_config, "speculative_config", None)
     stamped = _TARGET_CONTEXTS.get(spec)
     plan = get_int8_kv_plan(vllm_config)
-    if spec is None or plan is None or _selected_architecture(vllm_config) != plan.architecture:
+    if (
+        spec is None
+        or plan is None
+        or _selected_architecture(vllm_config) != plan.architecture
+    ):
         return
     if stamped is None:
         apply_draft_kv_cache_policy(vllm_config, plan)
         return
     cache = vllm_config.cache_config
     _TARGET_CONTEXTS.set(
-        spec, replace(stamped, cache_dtype=cache.cache_dtype, block_size=cache.block_size, kv_plan=plan)
+        spec,
+        replace(
+            stamped,
+            cache_dtype=cache.cache_dtype,
+            block_size=cache.block_size,
+            kv_plan=plan,
+        ),
     )
 
 
@@ -787,9 +801,7 @@ def resolve_draft_cache_config(
         spec_draft_dtype,
     ) = _extract_target_cache_fields(target_vllm_config)
     requested_draft_dtype = (
-        explicit_draft_dtype
-        if explicit_draft_dtype is not None
-        else spec_draft_dtype
+        explicit_draft_dtype if explicit_draft_dtype is not None else spec_draft_dtype
     )
 
     if role == "independent":
@@ -839,13 +851,16 @@ def resolve_draft_cache_config(
             f"Shared-cache draft dtype mismatch: target={target_dtype!r}, "
             f"draft={draft_dtype!r}"
         )
-    if requested_draft_dtype is not None and target_dtype is not None:
-        if requested_draft_dtype != target_dtype:
-            raise ValueError(
-                f"Shared-cache draft speculative_config.kv_cache_dtype="
-                f"{requested_draft_dtype!r} disagrees with target "
-                f"cache_dtype={target_dtype!r}"
-            )
+    if (
+        requested_draft_dtype is not None
+        and target_dtype is not None
+        and requested_draft_dtype != target_dtype
+    ):
+        raise ValueError(
+            f"Shared-cache draft speculative_config.kv_cache_dtype="
+            f"{requested_draft_dtype!r} disagrees with target "
+            f"cache_dtype={target_dtype!r}"
+        )
 
     draft_bs = getattr(draft_cache_config, "block_size", None)
     if target_bs is not None and draft_bs is not None and draft_bs != target_bs:

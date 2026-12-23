@@ -80,7 +80,9 @@ def load_static_v_scale(
     directory = Path(scale_dir) / f"tp{tp_rank}"
     record = directory / f"{layer_id}.json"
     if layer_id.startswith("mtp.") and not record.is_file():
-        candidates = [path for path in directory.glob("*.json") if path.stem.isdecimal()]
+        candidates = [
+            path for path in directory.glob("*.json") if path.stem.isdecimal()
+        ]
         if candidates:
             record = max(candidates, key=lambda path: int(path.stem))
             logger.warning(
@@ -92,7 +94,9 @@ def load_static_v_scale(
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
         raise ValueError(f"Cannot load Step-5 static V scale from {record}") from error
     if tuple(scale.shape) != shape:
-        raise ValueError(f"{record}: expected V scale shape {shape}, got {tuple(scale.shape)}")
+        raise ValueError(
+            f"{record}: expected V scale shape {shape}, got {tuple(scale.shape)}"
+        )
     if not (torch.isfinite(scale).all() & (scale > 0).all()).item():
         raise ValueError(f"{record}: V scale must be finite and positive")
     return scale

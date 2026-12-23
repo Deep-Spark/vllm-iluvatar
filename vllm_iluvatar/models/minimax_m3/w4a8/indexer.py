@@ -409,9 +409,18 @@ class IluMiniMaxM3Indexer(nn.Module):
             # token-major buffer.
             decode_out = self._dense_topk_out(num_decode, token_offset=0)
             decode_topk = decode_with_workspace(
-                iq[:num_decode], kv, d.block_table, d.seq_lens, d.max_seq_len,
-                self.topk_blocks, self.init_blocks, self.local_blocks, self.num_kv_heads,
-                d.decode_query_len, d.max_decode_query_len, out=decode_out,
+                iq[:num_decode],
+                kv,
+                d.block_table,
+                d.seq_lens,
+                d.max_seq_len,
+                self.topk_blocks,
+                self.init_blocks,
+                self.local_blocks,
+                self.num_kv_heads,
+                d.decode_query_len,
+                d.max_decode_query_len,
+                out=decode_out,
             )
         if index_md.num_prefills > 0:
             p = index_md.prefill

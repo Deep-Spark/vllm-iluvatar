@@ -55,7 +55,9 @@ def _resolve_minimax_m3_plan(
         not isinstance(frequencies, (list, tuple))
         or not num_layers
         or len(frequencies) < num_layers
-        or any(not isinstance(freq, int) or freq == 0 for freq in frequencies[:num_layers])
+        or any(
+            not isinstance(freq, int) or freq == 0 for freq in frequencies[:num_layers]
+        )
     ):
         raise ValueError(
             "MiniMax-M3.1 INT8 KV requires nonzero sparse_attention_freq "

@@ -190,7 +190,10 @@ def _resolve_step5_plan(
             "fmha_dense_mr_int8_tokenwise_v",
         )
         resolved_block_size = 16
-        if cache_config is not None and getattr(cache_config, "block_size", None) is None:
+        if (
+            cache_config is not None
+            and getattr(cache_config, "block_size", None) is None
+        ):
             cache_config.block_size = 16
     else:
         raise ValueError(f"Unsupported Step-5 INT8 KV scale_mode={scale_mode!r}")

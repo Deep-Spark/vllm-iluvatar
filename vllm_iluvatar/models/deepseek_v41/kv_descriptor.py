@@ -30,8 +30,7 @@ def _resolve_deepseek_v41_plan(
     del vllm_config
     if (os.environ.get("VLLM_ILU_DS41_MAIN_KV_FORMAT") or "").strip():
         raise ValueError(
-            "DeepSeek-V4.1 INT8 KV cannot be combined with "
-            "VLLM_ILU_DS41_MAIN_KV_FORMAT"
+            "DeepSeek-V4.1 INT8 KV cannot be combined with VLLM_ILU_DS41_MAIN_KV_FORMAT"
         )
     compute_mode = options.get("compute_mode", "auto")
     required_caps: tuple[str, ...] = (

@@ -366,7 +366,10 @@ def _make_iluvatar_platform():
                         aligned = step * ((prev_block_size + step - 1) // step)
                         if cache_config.mamba_block_size == prev_block_size:
                             cache_config.mamba_block_size = aligned
-                        if getattr(cache_config, "mamba_page_size_padded", None) is not None:
+                        if (
+                            getattr(cache_config, "mamba_page_size_padded", None)
+                            is not None
+                        ):
                             cache_config.mamba_page_size_padded = (
                                 cache_config.mamba_page_size_padded // prev_block_size
                             ) * aligned

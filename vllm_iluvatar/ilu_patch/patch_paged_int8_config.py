@@ -24,12 +24,15 @@ from typing import Literal, get_args
 
 from vllm_iluvatar.ilu_patch.import_hook import register
 
+
 def _validate_cache_module_schema(cache_module: object) -> tuple[tuple[str, ...], type]:
     """Verify upstream ``vllm.config.cache`` structure before mutating it."""
     if not hasattr(cache_module, "CacheDType"):
         raise RuntimeError("vllm.config.cache is missing CacheDType")
     dtype_choices = get_args(cache_module.CacheDType)
-    if not dtype_choices or not all(isinstance(choice, str) for choice in dtype_choices):
+    if not dtype_choices or not all(
+        isinstance(choice, str) for choice in dtype_choices
+    ):
         raise RuntimeError(
             f"vllm.config.cache.CacheDType has unexpected args: {dtype_choices!r}"
         )
@@ -51,9 +54,7 @@ def _validate_cache_module_schema(cache_module: object) -> tuple[tuple[str, ...]
     return dtype_choices, config
 
 
-def _add_paged_int8_cache_dtype(
-    cache_module: object, *, rebuild_fn=None
-) -> bool:
+def _add_paged_int8_cache_dtype(cache_module: object, *, rebuild_fn=None) -> bool:
     """Extend ``CacheDType`` / ``CacheConfig`` with ``'int8'`` with full rollback.
 
     Returns ``True`` if ``'int8'`` was added, ``False`` if it was already
@@ -94,7 +95,9 @@ def _add_paged_int8_cache_dtype(
         cache_module.CacheDType = orig_cache_dtype
         try:
             if rebuild_fn(config, force=True) is False:
-                raise RuntimeError("Pydantic declined to rebuild the original CacheConfig")
+                raise RuntimeError(
+                    "Pydantic declined to rebuild the original CacheConfig"
+                )
         except Exception as rollback_exc:
             raise RuntimeError(
                 "ILU: failed to register 'int8' in vllm.config.cache.CacheConfig. "
@@ -125,7 +128,8 @@ def _guard_config_replace(utils_module: object) -> None:
             if (
                 isinstance(config, VllmConfig)
                 and config.cache_config.cache_dtype == "int8"
-                and getattr(kwargs["cache_config"], "cache_dtype", None) not in (None, "int8")
+                and getattr(kwargs["cache_config"], "cache_dtype", None)
+                not in (None, "int8")
                 and isinstance(config.additional_config, dict)
                 and "ilu_kv" in config.additional_config
             ):
@@ -137,7 +141,8 @@ def _guard_config_replace(utils_module: object) -> None:
             return upstream_replace(config, **kwargs)
         cls = type(config)
         data = {
-            name: value for name, value in fields.items()
+            name: value
+            for name, value in fields.items()
             if not name.startswith("_ilu_") and is_init_field(cls, name)
         }
         data.update(kwargs)

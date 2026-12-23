@@ -241,7 +241,9 @@ def test_real_workspace_manager_device_lookup_paths(monkeypatch):
 
     # 1. Uninitialized WorkspaceManager falls back to fresh CPU allocation cleanly.
     monkeypatch.setattr(ws_mod, "is_workspace_manager_initialized", lambda: False)
-    (t_uninit,) = borrow_workspace_tensors(((64,), torch.uint8), device=torch.device("cpu"))
+    (t_uninit,) = borrow_workspace_tensors(
+        ((64,), torch.uint8), device=torch.device("cpu")
+    )
     assert t_uninit.shape == (64,) and t_uninit.dtype == torch.uint8
     assert calls == []
 
@@ -250,14 +252,18 @@ def test_real_workspace_manager_device_lookup_paths(monkeypatch):
     monkeypatch.setattr(
         ws_mod, "current_workspace_manager", lambda: _FakeWS(torch.device("meta"))
     )
-    (t_wrong,) = borrow_workspace_tensors(((32,), torch.uint8), device=torch.device("cpu"))
+    (t_wrong,) = borrow_workspace_tensors(
+        ((32,), torch.uint8), device=torch.device("cpu")
+    )
     assert t_wrong.shape == (32,) and calls == []
 
     # 3. Initialized with matching _device borrows directly from WorkspaceManager.
     monkeypatch.setattr(
         ws_mod, "current_workspace_manager", lambda: _FakeWS(torch.device("cpu"))
     )
-    (t_ok,) = borrow_workspace_tensors(((128,), torch.uint8), device=torch.device("cpu"))
+    (t_ok,) = borrow_workspace_tensors(
+        ((128,), torch.uint8), device=torch.device("cpu")
+    )
     assert t_ok.shape == (128,) and len(calls) == 1
 
 
@@ -291,7 +297,9 @@ def test_real_deepseek_v4_wo_a_registry_and_load_time_binding(monkeypatch):
             fake_ops.w8a8 = _wrap
             monkeypatch.setitem(sys.modules, "ixformer", types.ModuleType("ixformer"))
             monkeypatch.setitem(
-                sys.modules, "ixformer.inference", types.ModuleType("ixformer.inference")
+                sys.modules,
+                "ixformer.inference",
+                types.ModuleType("ixformer.inference"),
             )
             monkeypatch.setitem(sys.modules, "ixformer.inference.functions", fake_ops)
 
@@ -322,13 +330,17 @@ def test_real_deepseek_v4_wo_a_registry_and_load_time_binding(monkeypatch):
             )
             acts = torch.zeros((2, 3, 64), dtype=torch.int8)
             scales = torch.ones((2, 3), dtype=torch.float32)
-            out = method.apply_quantized(layer, acts, scales, output_dtype=torch.bfloat16)
+            out = method.apply_quantized(
+                layer, acts, scales, output_dtype=torch.bfloat16
+            )
         assert out.shape == (3, 2, 64) and out.dtype == torch.bfloat16
         assert len(recorded) == 1
         assert recorded[0]["format"] == "NN"
         assert ("batched_scales" in recorded[0]) is expect_batched_kw
 
-    def _w8a8_with_batched(a, b, sa, sb, *, output=None, format="NN", batched_scales=False):
+    def _w8a8_with_batched(
+        a, b, sa, sb, *, output=None, format="NN", batched_scales=False
+    ):
         output.fill_(1.0)
         return output
 
@@ -523,18 +535,26 @@ def test_step5_mixed_prefill_decode_with_prefix_verifies_both_q_scales_and_outpu
         prefix="model.layers.0.self_attn",
     )
 
-    kv_cache = torch.zeros((num_blocks, num_kv_heads, block_size, head_dim), dtype=torch.int8)
+    kv_cache = torch.zeros(
+        (num_blocks, num_kv_heads, block_size, head_dim), dtype=torch.int8
+    )
     layer = SimpleNamespace(
         ilu_kv_companion_planes={
             "v_cache": torch.zeros_like(kv_cache),
-            "k_scale": torch.zeros((num_blocks, num_kv_heads, block_size), dtype=torch.float32),
-            "v_scale": torch.zeros((num_blocks, num_kv_heads, block_size), dtype=torch.float32),
+            "k_scale": torch.zeros(
+                (num_blocks, num_kv_heads, block_size), dtype=torch.float32
+            ),
+            "v_scale": torch.zeros(
+                (num_blocks, num_kv_heads, block_size), dtype=torch.float32
+            ),
         }
     )
     prefill_md = SimpleNamespace(
         block_table=torch.tensor([[0, 1]], dtype=torch.int32),
         query_start_loc=torch.tensor([0, num_prefill], dtype=torch.int32),
-        key_start_loc=torch.tensor([0, 5 + num_prefill], dtype=torch.int32),  # 5 prefix + 3 new
+        key_start_loc=torch.tensor(
+            [0, 5 + num_prefill], dtype=torch.int32
+        ),  # 5 prefix + 3 new
         max_query_len=num_prefill,
         max_seq_len=5 + num_prefill,
     )
@@ -630,7 +650,9 @@ def test_real_torch_companion_cow_and_zeroer_data_integrity():
     layout = plan_companion_planes(kv_cfg)
     primary_k = torch.zeros((num_blocks, 2, 16, 192), dtype=torch.int8)
     layer = SimpleNamespace(ilu_kv_companion_planes=None)
-    state = CompanionKVState(layout, device=torch.device("cpu"), forward_context={"l0": layer})
+    state = CompanionKVState(
+        layout, device=torch.device("cpu"), forward_context={"l0": layer}
+    )
 
     registered_for_zero: list[torch.Tensor] = []
 
@@ -787,7 +809,9 @@ def test_real_vllm_non_regression_w4a8_indexer_sparse_pool4_and_compressor_spec(
     assert len(baseline_calls) == 1 and len(ws_calls) == 0
 
     monkeypatch.setattr(
-        shared_index_decode, "_resolve_index_decode_ops", lambda: (_fake_ws_decode, lambda *_a: 64)
+        shared_index_decode,
+        "_resolve_index_decode_ops",
+        lambda: (_fake_ws_decode, lambda *_a: 64),
     )
     _make_idx().forward(iq)
     assert len(baseline_calls) == 1 and len(ws_calls) == 1
@@ -815,8 +839,8 @@ def test_real_vllm_non_regression_w4a8_indexer_sparse_pool4_and_compressor_spec(
         impl._indexer = SimpleNamespace(compact_pool_indices=True)
         impl.softmax_scale = 0.1
         impl.mr_int8_get_workspace = lambda *_a, kpool=1: 0
-        impl.mr_int8_sparse_mla = lambda *_a, workspace=None, kpool=1: recorded_kpools.append(
-            kpool
+        impl.mr_int8_sparse_mla = lambda *_a, workspace=None, kpool=1: (
+            recorded_kpools.append(kpool)
         )
         q = torch.zeros((2, 32, 512), dtype=torch.bfloat16)
         cache = torch.zeros((4, 16, 1, 512), dtype=torch.int8)
@@ -834,7 +858,6 @@ def test_real_vllm_non_regression_w4a8_indexer_sparse_pool4_and_compressor_spec(
         assert recorded_kpools == [expected_kpool]
 
 
-
 def test_glm_mtp_snapshot_follows_platform_kda_alignment(monkeypatch):
     _require_vllm()
     from vllm_iluvatar.config.ilu_kv import (
@@ -848,15 +871,23 @@ def test_glm_mtp_snapshot_follows_platform_kda_alignment(monkeypatch):
     arch = "Glm5NextForCausalLM"
     spec = SimpleNamespace(method="mtp", kv_cache_dtype=None, num_speculative_tokens=5)
     cache = SimpleNamespace(
-        cache_dtype="int8", block_size=64, mamba_block_size=64,
-        mamba_cache_mode="align", mamba_cache_dtype="auto",
-        mamba_ssm_cache_dtype="float32", mamba_page_size_padded=None,
+        cache_dtype="int8",
+        block_size=64,
+        mamba_block_size=64,
+        mamba_cache_mode="align",
+        mamba_cache_dtype="auto",
+        mamba_ssm_cache_dtype="float32",
+        mamba_page_size_padded=None,
     )
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
-            architecture=arch, architectures=[arch], dtype="bfloat16",
+            architecture=arch,
+            architectures=[arch],
+            dtype="bfloat16",
             hf_text_config=SimpleNamespace(
-                linear_num_heads=64, linear_head_dim=128, linear_conv_kernel_dim=4,
+                linear_num_heads=64,
+                linear_head_dim=128,
+                linear_conv_kernel_dim=4,
             ),
         ),
         cache_config=cache,
@@ -875,12 +906,19 @@ def test_glm_mtp_snapshot_follows_platform_kda_alignment(monkeypatch):
         IluPlatform.__mro__[1], "update_block_size_for_backend", classmethod(align_host)
     )
     monkeypatch.setattr(
-        IluPlatform, "_get_indexer_block_alignment", classmethod(lambda cls, config: 128)
+        IluPlatform,
+        "_get_indexer_block_alignment",
+        classmethod(lambda cls, config: 128),
     )
     IluPlatform.update_block_size_for_backend(cfg)
     assert get_target_kv_cache_context(cfg).block_size == cache.block_size == 4480
     assert cache.mamba_block_size == 4480
-    draft = SimpleNamespace(cache_dtype=spec.kv_cache_dtype, block_size=cache.block_size)
-    assert resolve_draft_cache_config(
-        get_target_kv_cache_context(cfg), draft, "shared_cache"
-    ).block_size == 4480
+    draft = SimpleNamespace(
+        cache_dtype=spec.kv_cache_dtype, block_size=cache.block_size
+    )
+    assert (
+        resolve_draft_cache_config(
+            get_target_kv_cache_context(cfg), draft, "shared_cache"
+        ).block_size
+        == 4480
+    )

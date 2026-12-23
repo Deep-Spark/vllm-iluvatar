@@ -348,9 +348,7 @@ def _is_circular_buffer_group(group: KVCacheGroupSpec) -> bool:
     return isinstance(spec, CircularBufferSpec)
 
 
-def _matches_declared_circular_role(
-    group: KVCacheGroupSpec, role: str | None
-) -> bool:
+def _matches_declared_circular_role(group: KVCacheGroupSpec, role: str | None) -> bool:
     if not role or not _is_circular_buffer_group(group):
         return False
     for name in group.layer_names:
@@ -391,7 +389,12 @@ def apply_pp_circular_group_policy(
 
     parallel = getattr(vllm_config, "parallel_config", None)
     pp_size = int(getattr(parallel, "pipeline_parallel_size", 1) or 1)
-    if pp_size <= 1 or not groups or not worker_layer_sets or len(worker_layer_sets) <= 1:
+    if (
+        pp_size <= 1
+        or not groups
+        or not worker_layer_sets
+        or len(worker_layer_sets) <= 1
+    ):
         return groups
 
     cache_cfg = getattr(vllm_config, "cache_config", None)
@@ -429,8 +432,7 @@ def apply_pp_circular_group_policy(
     result: list[KVCacheGroupSpec] = []
     for group in groups:
         if not (
-            len(group.layer_names) > 1
-            and _matches_declared_circular_role(group, role)
+            len(group.layer_names) > 1 and _matches_declared_circular_role(group, role)
         ):
             result.append(group)
             continue
@@ -457,9 +459,7 @@ def apply_pp_circular_group_policy(
                 assert split_spec is not None
             else:
                 split_spec = layer_spec
-            result.append(
-                replace(group, layer_names=[name], kv_cache_spec=split_spec)
-            )
+            result.append(replace(group, layer_names=[name], kv_cache_spec=split_spec))
 
     if changed:
         logger.info(
@@ -879,9 +879,7 @@ def make_get_kv_cache_configs(
         stage_sets = (
             tuple(
                 dict.fromkeys(
-                    frozenset(spec)
-                    for spec in kv_cache_specs
-                    if isinstance(spec, dict)
+                    frozenset(spec) for spec in kv_cache_specs if isinstance(spec, dict)
                 )
             )
             if pp_size > 1
@@ -899,6 +897,7 @@ def make_get_kv_cache_configs(
             else None
         )
         try:
+
             def _run_base(cfg, specs, mem):
                 if plan is None:
                     return original(cfg, specs, mem)

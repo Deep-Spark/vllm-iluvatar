@@ -149,9 +149,7 @@ def compressed_kv_profiling(
             if is_profiling:
                 if state is not None:
                     runner.kv_caches.extend(state.scales.values())
-                extra_tuple = (
-                    tuple(index_state.scales.values()) if index_state else ()
-                )
+                extra_tuple = tuple(index_state.scales.values()) if index_state else ()
                 runner.kv_caches.extend(extra_tuple)
                 runner._init_kv_zero_meta()
                 if state is not None:

@@ -9,17 +9,15 @@ import pathlib
 import subprocess
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Literal, get_args
 
 import pytest
 
 from vllm_iluvatar.config.ilu_kv import (
-    KvPlan,
     get_int8_kv_plan,
     parse_ilu_kv_options,
-    registered_int8_kv_descriptors,
     resolve_int8_kv_plan,
     verify_int8_kv_plan_on_worker,
 )
@@ -139,7 +137,9 @@ def test_cli_hook_adds_int8_idempotently():
 
     assert get_args(mod.CacheDType) == ("auto", "bfloat16", "fp8", "int8")
     assert mod.CacheConfig.__annotations__["cache_dtype"] is mod.CacheDType
-    assert mod.CacheConfig.__pydantic_fields__["cache_dtype"].annotation is mod.CacheDType
+    assert (
+        mod.CacheConfig.__pydantic_fields__["cache_dtype"].annotation is mod.CacheDType
+    )
     assert mod.CacheConfig.__dataclass_fields__["cache_dtype"].type is mod.CacheDType
     assert rebuilt == [(mod.CacheConfig, True)]
 
@@ -173,7 +173,10 @@ def test_cli_hook_validates_schema_and_rolls_back_on_rebuild_failure():
 
     assert mod.CacheDType is orig_dtype
     assert mod.CacheConfig.__annotations__["cache_dtype"] is orig_ann
-    assert mod.CacheConfig.__pydantic_fields__["cache_dtype"].annotation is orig_pydantic_ann
+    assert (
+        mod.CacheConfig.__pydantic_fields__["cache_dtype"].annotation
+        is orig_pydantic_ann
+    )
     assert mod.CacheConfig.__dataclass_fields__["cache_dtype"].type is orig_dc_type
 
 
@@ -184,7 +187,9 @@ def test_cli_hook_rebuild_false_does_not_publish_dtype():
     original_annotation = mod.CacheConfig.__annotations__["cache_dtype"]
     outcomes = iter((False, True))
     with pytest.raises(RuntimeError, match="Original schema restored"):
-        hook_mod._add_paged_int8_cache_dtype(mod, rebuild_fn=lambda *_a, **_kw: next(outcomes))
+        hook_mod._add_paged_int8_cache_dtype(
+            mod, rebuild_fn=lambda *_a, **_kw: next(outcomes)
+        )
     assert mod.CacheDType is original
     assert mod.CacheConfig.__annotations__["cache_dtype"] is original_annotation
 

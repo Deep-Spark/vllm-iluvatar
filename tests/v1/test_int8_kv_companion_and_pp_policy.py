@@ -22,7 +22,6 @@ from vllm_iluvatar.v1.core.companion_kv import (
     initialize_companion_kv_atomic,
     plan_companion_planes,
     reserve_companion_plane_memory,
-    validate_companion_plane_budget,
 )
 
 
@@ -97,9 +96,15 @@ def _kv_config(specs: dict, num_blocks: int, *, aliased_pair: bool = False):
 def test_companion_plane_planning_dedup_and_budget_reservation():
     # Two layers alias physical slot 0; third layer owns slot 1.
     specs = {
-        "layer.0.attn": _step5_spec(MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16),
-        "layer.1.attn": _step5_spec(MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16),
-        "layer.2.attn": _step5_spec(MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16),
+        "layer.0.attn": _step5_spec(
+            MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16
+        ),
+        "layer.1.attn": _step5_spec(
+            MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16
+        ),
+        "layer.2.attn": _step5_spec(
+            MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16
+        ),
     }
     kv_config = _kv_config(specs, num_blocks=64, aliased_pair=True)
     layout = plan_companion_planes(kv_config)
@@ -142,7 +147,9 @@ def test_companion_plane_planning_dedup_and_budget_reservation():
 
     # Tokenwise V adds third plane (v_scale = 256 B/slot/block).
     tok_specs = {
-        "layer.0.attn": _step5_spec(MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16)
+        "layer.0.attn": _step5_spec(
+            MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16
+        )
     }
     tok_layout = plan_companion_planes(_kv_config(tok_specs, num_blocks=10))
     assert tok_layout.nbytes == 10 * 4 * 16 * (192 + 4 + 4)
@@ -154,6 +161,7 @@ def test_companion_kv_state_registration_cow_zeroer_cleanup(monkeypatch):
     if importlib.util.find_spec("torch") is not None:
         device = "cpu"
     else:
+
         class _FakeTensor:
             def __init__(self, shape, dtype, dev):
                 self.shape = tuple(shape)
@@ -176,7 +184,9 @@ def test_companion_kv_state_registration_cow_zeroer_cleanup(monkeypatch):
             "int32",
         ):
             setattr(fake_torch, dt, dt)
-        fake_torch.zeros = lambda shape, dtype, device: _FakeTensor(shape, dtype, device)
+        fake_torch.zeros = lambda shape, dtype, device: _FakeTensor(
+            shape, dtype, device
+        )
         monkeypatch.setitem(sys.modules, "torch", fake_torch)
         device = "cuda:0"
 
@@ -195,9 +205,15 @@ def test_companion_kv_state_registration_cow_zeroer_cleanup(monkeypatch):
 
     l0, l1, l2 = _FakeLayer(), _FakeLayer(), _FakeLayer()
     specs = {
-        "layer.0.attn": _step5_spec(MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16),
-        "layer.1.attn": _step5_spec(MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16),
-        "layer.2.attn": _step5_spec(MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16),
+        "layer.0.attn": _step5_spec(
+            MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16
+        ),
+        "layer.1.attn": _step5_spec(
+            MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16
+        ),
+        "layer.2.attn": _step5_spec(
+            MR_INT8_GQA_TOKENWISE_V, num_kv_heads=4, block_size=16
+        ),
     }
     kv_config = _kv_config(specs, num_blocks=8, aliased_pair=True)
     layout = plan_companion_planes(kv_config)
@@ -223,7 +239,9 @@ def test_companion_kv_state_registration_cow_zeroer_cleanup(monkeypatch):
     # and extends kv_block_zeroer with the exact same contiguous tensors.
     zeroer_calls: list[tuple] = []
     fake_zeroer = SimpleNamespace(name="zeroer", _meta="orig_meta")
-    runner = SimpleNamespace(kv_caches=["existing_k_plane"], kv_block_zeroer=fake_zeroer)
+    runner = SimpleNamespace(
+        kv_caches=["existing_k_plane"], kv_block_zeroer=fake_zeroer
+    )
 
     def _extend_zeroer(z, nb, extra):
         zeroer_calls.append((z, nb, tuple(extra)))
@@ -250,8 +268,12 @@ def test_companion_kv_state_registration_cow_zeroer_cleanup(monkeypatch):
 def test_companion_single_backing_o_slots_and_atomic_rollback_retry(monkeypatch):
     # 1. Single-backing precondition rejects distinct tensor sizes & distinct buffer IDs.
     specs = {
-        "layer.0.attn": _step5_spec(MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16),
-        "layer.1.attn": _step5_spec(MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16),
+        "layer.0.attn": _step5_spec(
+            MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16
+        ),
+        "layer.1.attn": _step5_spec(
+            MR_INT8_GQA_STATIC_V, num_kv_heads=4, block_size=16
+        ),
     }
     page = 4 * 16 * 192
     bad_sizes_cfg = SimpleNamespace(
@@ -264,10 +286,18 @@ def test_companion_single_backing_o_slots_and_atomic_rollback_retry(monkeypatch)
         ],
         kv_cache_tensors=[
             SimpleNamespace(
-                layers=["layer.0.attn"], offset=0, layer_stride=0, block_stride=page, size=8 * page
+                layers=["layer.0.attn"],
+                offset=0,
+                layer_stride=0,
+                block_stride=page,
+                size=8 * page,
             ),
             SimpleNamespace(
-                layers=["layer.1.attn"], offset=0, layer_stride=0, block_stride=page, size=16 * page
+                layers=["layer.1.attn"],
+                offset=0,
+                layer_stride=0,
+                block_stride=page,
+                size=16 * page,
             ),
         ],
     )
@@ -338,6 +368,7 @@ def test_companion_single_backing_o_slots_and_atomic_rollback_retry(monkeypatch)
     if importlib.util.find_spec("torch") is not None:
         device = "cpu"
     else:
+
         class _FakeTensor:
             def __init__(self, shape, dtype, dev):
                 self.shape = tuple(shape)
@@ -351,9 +382,20 @@ def test_companion_single_backing_o_slots_and_atomic_rollback_retry(monkeypatch)
                 return id(self)
 
         fake_torch = types.ModuleType("torch")
-        for dt in ("int8", "uint8", "float8_e4m3fn", "float16", "bfloat16", "int16", "float32", "int32"):
+        for dt in (
+            "int8",
+            "uint8",
+            "float8_e4m3fn",
+            "float16",
+            "bfloat16",
+            "int16",
+            "float32",
+            "int32",
+        ):
             setattr(fake_torch, dt, dt)
-        fake_torch.zeros = lambda shape, dtype, device: _FakeTensor(shape, dtype, device)
+        fake_torch.zeros = lambda shape, dtype, device: _FakeTensor(
+            shape, dtype, device
+        )
         monkeypatch.setitem(sys.modules, "torch", fake_torch)
         device = "cuda:0"
 
@@ -378,7 +420,9 @@ def test_companion_single_backing_o_slots_and_atomic_rollback_retry(monkeypatch)
     )
 
     # 3a. Budget failure happens BEFORE any allocation or layer/runner mutation.
-    runner_no_mut = SimpleNamespace(kv_caches=["base"], kv_block_zeroer=SimpleNamespace(_meta="orig"))
+    runner_no_mut = SimpleNamespace(
+        kv_caches=["base"], kv_block_zeroer=SimpleNamespace(_meta="orig")
+    )
     primary_called = False
 
     def _primary():
@@ -562,7 +606,9 @@ def _load_apply_pp_circular_group_policy(monkeypatch):
 
         def _make_group(layer_names, kv_cache_spec, extra_tag="preserved"):
             del extra_tag
-            return KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=kv_cache_spec)
+            return KVCacheGroupSpec(
+                layer_names=layer_names, kv_cache_spec=kv_cache_spec
+            )
 
         return (
             apply_pp_circular_group_policy,
@@ -621,11 +667,14 @@ def _load_apply_pp_circular_group_policy(monkeypatch):
             VLLM_ILU_FLASH_ATTN_QUANT_TYPE="",
             VLLM_ILU_MLA_ATTN_QUANT_TYPE="",
         )
-        _stub_mod("vllm.logger", init_logger=lambda _n: SimpleNamespace(
-            info=lambda *a, **k: None,
-            debug=lambda *a, **k: None,
-            warning=lambda *a, **k: None,
-        ))
+        _stub_mod(
+            "vllm.logger",
+            init_logger=lambda _n: SimpleNamespace(
+                info=lambda *a, **k: None,
+                debug=lambda *a, **k: None,
+                warning=lambda *a, **k: None,
+            ),
+        )
         _stub_mod("vllm.v1")
         _stub_mod("vllm.v1.core")
         _stub_mod(
@@ -672,7 +721,9 @@ def _load_apply_pp_circular_group_policy(monkeypatch):
             ),
         ]:
             _stub_mod(wire_mod, **attrs)
-        monkeypatch.delitem(sys.modules, "vllm_iluvatar.v1.core.kv_cache_utils", raising=False)
+        monkeypatch.delitem(
+            sys.modules, "vllm_iluvatar.v1.core.kv_cache_utils", raising=False
+        )
 
     mod = importlib.import_module("vllm_iluvatar.v1.core.kv_cache_utils")
     return (
@@ -723,7 +774,10 @@ def test_pp_circular_group_policy_dsv41_int8_pp2_and_negative_controls(monkeypat
         l_pp1 = f"model.layers.{20 + i}.attn"
         pp0_layers.add(l_pp0)
         pp1_layers.add(l_pp1)
-        sp = {l_pp0: MLASpec(page_size_bytes=37120), l_pp1: MLASpec(page_size_bytes=37120)}
+        sp = {
+            l_pp0: MLASpec(page_size_bytes=37120),
+            l_pp1: MLASpec(page_size_bytes=37120),
+        }
         groups.append(
             GroupSpec(
                 layer_names=list(sp),
@@ -770,7 +824,7 @@ def test_pp_circular_group_policy_dsv41_int8_pp2_and_negative_controls(monkeypat
                 block_size=64,
                 get_resolved_kv_cache_layout=lambda: SimpleNamespace(
                     name="BLNHC" if is_block_outermost else "LBNHC",
-                    is_block_outermost=is_block_outermost
+                    is_block_outermost=is_block_outermost,
                 ),
             ),
             parallel_config=SimpleNamespace(
@@ -797,7 +851,9 @@ def test_pp_circular_group_policy_dsv41_int8_pp2_and_negative_controls(monkeypat
     # 1. DSV4.1 INT8 PP2 BLNHC: splits 16 -> 18, PP0 98,304 -> 80,256 B, PP1 74,240 B,
     #    and preserves extra group metadata via dataclasses.replace in original order.
     assert _stage_stride(groups, worker_sets[0]) == 98304
-    split = apply_policy(_cfg("int8", pp_size=2, is_block_outermost=True), groups, worker_sets)
+    split = apply_policy(
+        _cfg("int8", pp_size=2, is_block_outermost=True), groups, worker_sets
+    )
     assert len(split) == 18
     assert [g.layer_names for g in split[-3:]] == [[n] for n in ring_names]
     if has_extra_tag:
@@ -807,7 +863,9 @@ def test_pp_circular_group_policy_dsv41_int8_pp2_and_negative_controls(monkeypat
 
     # 2. Negative control: BF16 / FP8 NEVER splits even on PP2 BLNHC.
     for non_int8 in ("bfloat16", "fp8_e4m3"):
-        out = apply_policy(_cfg(non_int8, pp_size=2, is_block_outermost=True), groups, worker_sets)
+        out = apply_policy(
+            _cfg(non_int8, pp_size=2, is_block_outermost=True), groups, worker_sets
+        )
         assert len(out) == 16 and out == groups
 
     # 3. Negative control: PP=1 INT8 NEVER splits.
@@ -820,7 +878,9 @@ def test_pp_circular_group_policy_dsv41_int8_pp2_and_negative_controls(monkeypat
 
     # 4. A conflicting resolved layout fails before projecting PP groups.
     with pytest.raises(ValueError, match="requires BLNHC"):
-        apply_policy(_cfg("int8", pp_size=2, is_block_outermost=False), groups, worker_sets)
+        apply_policy(
+            _cfg("int8", pp_size=2, is_block_outermost=False), groups, worker_sets
+        )
 
     # 5. Negative control: circular buffer WITHOUT declared kv_cache_grouping_role
     #    NEVER splits, even if the layer name contains '.compressor.'.

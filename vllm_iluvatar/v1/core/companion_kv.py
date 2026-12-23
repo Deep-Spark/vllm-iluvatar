@@ -33,9 +33,7 @@ from vllm_iluvatar.config.ilu_kv import (
     ensure_builtin_int8_kv_descriptors,
 )
 
-_COMPANION_RESOLVERS: dict[
-    str, Callable[[Any], tuple[CompanionPlaneSpec, ...]]
-] = {}
+_COMPANION_RESOLVERS: dict[str, Callable[[Any], tuple[CompanionPlaneSpec, ...]]] = {}
 
 
 def register_companion_plane_resolver(
@@ -146,9 +144,7 @@ def _equal_stride_slots_overlap(
     max_delta = num_blocks - 1
     if -max_delta <= -q <= max_delta and r < page_a:
         return True
-    if -max_delta <= (-q - 1) <= max_delta and (stride - r) < page_b:
-        return True
-    return False
+    return -max_delta <= (-q - 1) <= max_delta and (stride - r) < page_b
 
 
 def _validate_slots_non_overlapping(
@@ -364,7 +360,11 @@ def validate_companion_plane_budget(
     num_gpu_blocks_override: int | None = None,
 ) -> None:
     """Validate primary + companion + extra bytes against worker budget BEFORE mutation."""
-    if not layout.nbytes or num_gpu_blocks_override is not None or available_memory is None:
+    if (
+        not layout.nbytes
+        or num_gpu_blocks_override is not None
+        or available_memory is None
+    ):
         return
     sizes = {int(t.size) for t in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
@@ -666,7 +666,10 @@ class CompanionKVState:
         self.unregister_from_runner()
         for name in list(self.layer_planes):
             layer = self.context.get(name)
-            if layer is not None and getattr(layer, "_ilu_companion_kv_owner", None) is self:
+            if (
+                layer is not None
+                and getattr(layer, "_ilu_companion_kv_owner", None) is self
+            ):
                 clearer = getattr(layer, "clear_companion_kv_caches", None)
                 if callable(clearer):
                     clearer()

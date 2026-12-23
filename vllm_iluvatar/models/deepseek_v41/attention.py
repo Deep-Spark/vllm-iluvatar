@@ -1086,9 +1086,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 or is_kv_forwarder
                 or vllm_config.kv_transfer_config is not None
             ):
-                raise ValueError(
-                    "The PP cut must keep KV owners local for MR INT8 KV"
-                )
+                raise ValueError("The PP cut must keep KV owners local for MR INT8 KV")
             requested_compute_mode = int8_plan.option("compute_mode", "auto")
             has_s8_mma = has_ixattn_capability("decode_sparse_mla_mr_int8_s8_mma")
             if requested_compute_mode == "s8_mma":
@@ -3279,9 +3277,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 output.shape[0]
             )
             inverse_kwargs = (
-                self._mla_inv_rope_kwargs(positions)
-                if not projection_owns_rope
-                else {}
+                self._mla_inv_rope_kwargs(positions) if not projection_owns_rope else {}
             )
             if self._sparse_mla_ixattn(
                 q,
@@ -3469,6 +3465,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if sparse_mla_fn is None or get_workspace_fn is None:
             from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
                 flash_mla_sparse_with_int8_kvcache as sparse_mla_fn,
+            )
+            from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
                 flash_mla_sparse_with_int8_kvcache_workspace_size as get_workspace_fn,
             )
 

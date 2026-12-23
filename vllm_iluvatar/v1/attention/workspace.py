@@ -29,9 +29,7 @@ def borrow_workspace_tensors(
 
     capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
     if manager is not None:
-        manager_device = getattr(
-            manager, "_device", getattr(manager, "device", None)
-        )
+        manager_device = getattr(manager, "_device", getattr(manager, "device", None))
         if manager_device is None or manager_device == device:
             if capturing:
                 # vLLM warms each capture descriptor eagerly before recording

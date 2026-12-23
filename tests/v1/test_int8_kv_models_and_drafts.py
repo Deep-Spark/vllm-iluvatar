@@ -285,10 +285,14 @@ def test_glm5next_dp_online_calibration_rejection_and_pure_python_hybrid_align()
     )
     plan_hybrid = resolve_int8_kv_plan(cfg_hybrid)
     assert plan_hybrid is not None
-    align_glm5next_int8_hybrid_block_size(cfg_hybrid, plan_hybrid, indexer_alignment=128)
+    align_glm5next_int8_hybrid_block_size(
+        cfg_hybrid, plan_hybrid, indexer_alignment=128
+    )
     assert cfg_hybrid.cache_config.block_size == 4480
     assert cfg_hybrid.cache_config.mamba_block_size == 4480
-    assert cfg_hybrid.cache_config.mamba_page_size_padded == 4480 * MR_INT8_GLM_MLA_BYTES
+    assert (
+        cfg_hybrid.cache_config.mamba_page_size_padded == 4480 * MR_INT8_GLM_MLA_BYTES
+    )
 
 
 def test_deepseek_v41_and_minimax_m3_descriptors(monkeypatch):
@@ -353,9 +357,9 @@ def test_hyv4_hisparse_rejected_at_plan_and_construction_sites():
         resolve_int8_kv_plan(cfg_hisparse)
 
     # Verify construct-time and runtime HiSparse rejection guards exist in HYV4 modules.
-    attn_src = (REPO_ROOT / "vllm_iluvatar" / "models" / "hy_v4" / "attention.py").read_text(
-        encoding="utf-8"
-    )
+    attn_src = (
+        REPO_ROOT / "vllm_iluvatar" / "models" / "hy_v4" / "attention.py"
+    ).read_text(encoding="utf-8")
     sparse_src = (
         REPO_ROOT / "vllm_iluvatar" / "models" / "hy_v4" / "flashmla_sparse.py"
     ).read_text(encoding="utf-8")
@@ -390,7 +394,9 @@ def test_glm5next_shared_mtp_uses_final_kda_block_size():
     resolved = resolve_draft_cache_config(target, draft, role="shared_cache")
     assert resolved.block_size == 4480 and get_int8_kv_plan(resolved) is plan
     with pytest.raises(ValueError, match="block_size mismatch"):
-        resolve_draft_cache_config(target, replace(draft, block_size=64), role="shared_cache")
+        resolve_draft_cache_config(
+            target, replace(draft, block_size=64), role="shared_cache"
+        )
 
 
 def test_resolve_draft_cache_config_independent_vs_shared_cache():
@@ -459,7 +465,9 @@ def test_apply_draft_kv_cache_policy_via_native_speculative_config():
     spec_dspark = SimpleNamespace(
         method="dspark",
         kv_cache_dtype=None,
-        draft_model_config=SimpleNamespace(architectures=["IluMiniMaxDSparkForCausalLM"]),
+        draft_model_config=SimpleNamespace(
+            architectures=["IluMiniMaxDSparkForCausalLM"]
+        ),
     )
     cfg_mm = _cfg(
         "IluMiniMaxM3SparseForCausalLM",
@@ -550,8 +558,14 @@ def test_step5_first_calibration_restarts_with_static_v_scale(tmp_path):
     for rank in (0, 1):
         first = Step5FirstVScale(tmp_path, rank, "2")
         scales = torch.ones((1, 2), dtype=torch.float32)
-        first.prepare(values * (rank + 1), slots, scales, slot_limit=8,
-                      num_prefills=1, num_decode_tokens=0)
+        first.prepare(
+            values * (rank + 1),
+            slots,
+            scales,
+            slot_limit=8,
+            num_prefills=1,
+            num_decode_tokens=0,
+        )
         assert first.record.read_text(encoding="utf-8").endswith("\n")
         loaded = load_static_v_scale(tmp_path, tp_rank=rank, layer_id="2", shape=(1, 2))
         torch.testing.assert_close(loaded, scales, rtol=0, atol=0)
@@ -582,16 +596,21 @@ def test_glm_first_scale_keeps_device_value_on_publish_failure(tmp_path, monkeyp
         patch.setattr(int8_scale, "write_scale_record", fail_write)
         with pytest.raises(OSError, match="failed to publish"):
             scale.prepare_prefill(rows, slots)
-    assert not scale.record.exists() and not scale.calibrated and scale.value.item() == 0.0
+    assert (
+        not scale.record.exists() and not scale.calibrated and scale.value.item() == 0.0
+    )
     scale.prepare_prefill(rows, slots)
-    loaded = int8_scale.GlmInt8Scale("static", tmp_path, "layer0", 0, torch.device("cpu"))
+    loaded = int8_scale.GlmInt8Scale(
+        "static", tmp_path, "layer0", 0, torch.device("cpu")
+    )
     assert scale.calibrated and loaded.value.item() == scale.value.item() == 2.0
 
 
 @pytest.mark.parametrize("frequencies", [None, [1], [0, 1], [1, 0]])
 def test_minimax_int8_rejects_missing_or_ordinary_attention_layers(frequencies):
     cfg = _cfg(
-        "IluMiniMaxM3SparseForCausalLM", block_size=128,
+        "IluMiniMaxM3SparseForCausalLM",
+        block_size=128,
         ilu_kv={"scale_mode": "static", "scale_path": "/scales"},
     )
     cfg.model_config.hf_text_config.sparse_attention_config = {
@@ -604,7 +623,9 @@ def test_minimax_int8_rejects_missing_or_ordinary_attention_layers(frequencies):
 @pytest.mark.parametrize("value", [1e50, 1e-50])
 def test_glm_static_scale_must_be_positive_finite_float32(tmp_path, value):
     import json
+
     import torch
+
     from vllm_iluvatar.models.glm5next.int8_scale import GlmInt8Scale
 
     shard = tmp_path / "tp0"
@@ -712,7 +733,6 @@ def test_plan_side_table_releases_weakrefable_configs():
     assert spec_id not in _TARGET_CONTEXTS._entries
 
 
-
 @pytest.fixture
 def _cpu_int8_vllm(monkeypatch):
     pytest.importorskip("vllm")
@@ -735,7 +755,9 @@ def _cpu_int8_vllm(monkeypatch):
     monkeypatch.setattr(vllm.platforms, "_current_platform", ConfigOnlyPlatform())
 
 
-def test_real_vllm_replace_discards_only_inherited_target_int8_options(_cpu_int8_vllm, tmp_path):
+def test_real_vllm_replace_discards_only_inherited_target_int8_options(
+    _cpu_int8_vllm, tmp_path
+):
     from transformers import LlamaConfig
     from vllm.config import CacheConfig, DeviceConfig, ModelConfig, VllmConfig
     from vllm.config import utils as conf
@@ -752,11 +774,17 @@ def test_real_vllm_replace_discards_only_inherited_target_int8_options(_cpu_int8
     # Use a real draft ModelConfig so upstream validates the replacement
     # through VllmConfig post-init without importing or loading weights.
     LlamaConfig(
-        hidden_size=64, intermediate_size=128, num_hidden_layers=1,
-        num_attention_heads=4, num_key_value_heads=4,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
     ).save_pretrained(tmp_path)
     draft_model = ModelConfig(
-        model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True, max_model_len=128,
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_model_len=128,
     )
     draft = conf.replace(cfg, cache_config=draft_cache, model_config=draft_model)
     assert draft.cache_config.cache_dtype == "auto"
@@ -767,10 +795,18 @@ def test_real_vllm_replace_discards_only_inherited_target_int8_options(_cpu_int8
     assert cfg.additional_config["ilu_kv"]["scale_path"] == plan.scale_path
     assert get_int8_kv_plan(cfg.cache_config) is plan
     assert get_int8_kv_plan(draft.cache_config) is None
-    assert resolve_draft_cache_config(cfg, draft.cache_config, role="independent") is draft_cache
+    assert (
+        resolve_draft_cache_config(cfg, draft.cache_config, role="independent")
+        is draft_cache
+    )
 
     with pytest.raises(ValueError, match="additional_config.ilu_kv requires"):
-        conf.replace(cfg, cache_config=draft_cache, model_config=draft_model, additional_config=extra)
+        conf.replace(
+            cfg,
+            cache_config=draft_cache,
+            model_config=draft_model,
+            additional_config=extra,
+        )
     with pytest.raises(ValueError, match="additional_config.ilu_kv requires"):
         VllmConfig(
             model_config=draft_model,
@@ -783,7 +819,12 @@ def test_real_vllm_replace_discards_only_inherited_target_int8_options(_cpu_int8
 @pytest.mark.parametrize("mode", ["dynamic", "static"])
 def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
     from vllm.config import (
-        CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig,
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
     )
     from vllm.model_executor.models import ModelRegistry
     from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
@@ -805,21 +846,30 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
     ModelRegistry.register_model("Step5MTP", "vllm_iluvatar.models.step5.mtp:Step5MTP")
     register_spec_config()
     model = ModelConfig(
-        model=model_dir, skip_tokenizer_init=True, dtype="bfloat16",
-        enforce_eager=True, max_model_len=2048,
+        model=model_dir,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=2048,
     )
     options = {"scale_mode": mode}
     if mode == "static":
         options["scale_path"] = "/calibrated/step5"
     pc = ParallelConfig(
-        tensor_parallel_size=4, pipeline_parallel_size=4,
+        tensor_parallel_size=4,
+        pipeline_parallel_size=4,
         distributed_executor_backend="external_launcher",
     )
     spec = SpeculativeConfig(
-        method="mtp", num_speculative_tokens=3, target_model_config=model, target_parallel_config=pc,
+        method="mtp",
+        num_speculative_tokens=3,
+        target_model_config=model,
+        target_parallel_config=pc,
     )
     cfg = VllmConfig(
-        model_config=model, parallel_config=pc, speculative_config=spec,
+        model_config=model,
+        parallel_config=pc,
+        speculative_config=spec,
         device_config=DeviceConfig(device="cpu"),
         cache_config=CacheConfig(cache_dtype="int8", block_size=16),
         additional_config={"ilu_kv": options},
@@ -840,7 +890,9 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
     assert draft.model_config is spec.draft_model_config
     assert draft.parallel_config.pipeline_parallel_size == 1
     assert draft.parallel_config.tensor_parallel_size == 4
-    assert proposer.vllm_config is cfg and cfg.parallel_config.pipeline_parallel_size == 4
+    assert (
+        proposer.vllm_config is cfg and cfg.parallel_config.pipeline_parallel_size == 4
+    )
     assert draft.cache_config.cache_dtype == "int8"
     assert draft_plan is not None and draft_plan.fingerprint == plan.fingerprint
     assert draft.additional_config["ilu_kv"] == options
@@ -848,24 +900,37 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
     assert get_int8_kv_plan(layer_cfg).fingerprint == plan.fingerprint
     assert get_target_kv_cache_context(draft).kv_plan.fingerprint == plan.fingerprint
 
-
     from vllm.v1.core.kv_cache_utils import (
-        get_kv_cache_configs, get_kv_cache_groups, is_kv_cache_spec_uniform,
+        get_kv_cache_configs,
+        get_kv_cache_groups,
+        is_kv_cache_spec_uniform,
     )
 
     from vllm_iluvatar.models.step5.int8_attention import _step5_int8_cache_spec
     from vllm_iluvatar.v1.core.companion_kv_specs import (
-        CompanionFullAttentionSpec, CompanionSlidingWindowSpec, CompanionSpecMergeError,
+        CompanionFullAttentionSpec,
+        CompanionSlidingWindowSpec,
+        CompanionSpecMergeError,
     )
 
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
     cfg.cache_config.kv_cache_layout = plan.kv_layout
-    full = _step5_int8_cache_spec(SimpleNamespace(
-        _step5_int8_plan=plan, num_kv_heads=2, sliding_window=None,
-    ), cfg)
-    swa = _step5_int8_cache_spec(SimpleNamespace(
-        _step5_int8_plan=plan, num_kv_heads=2, sliding_window=512,
-    ), cfg)
+    full = _step5_int8_cache_spec(
+        SimpleNamespace(
+            _step5_int8_plan=plan,
+            num_kv_heads=2,
+            sliding_window=None,
+        ),
+        cfg,
+    )
+    swa = _step5_int8_cache_spec(
+        SimpleNamespace(
+            _step5_int8_plan=plan,
+            num_kv_heads=2,
+            sliding_window=512,
+        ),
+        cfg,
+    )
     assert isinstance(full, CompanionFullAttentionSpec)
     assert isinstance(swa, CompanionSlidingWindowSpec)
     assert issubclass(CompanionSpecMergeError, ValueError)
@@ -876,14 +941,16 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
 
     # One representative TP rank per PP stage, including the three MTP layers.
     workers = [
-        {f"model.layers.{23 * rank}.self_attn.attn": full,
-         f"model.layers.{23 * rank + 1}.self_attn.attn": swa}
+        {
+            f"model.layers.{23 * rank}.self_attn.attn": full,
+            f"model.layers.{23 * rank + 1}.self_attn.attn": swa,
+        }
         for rank in range(4)
     ]
     mtp_start = model.hf_config.num_hidden_layers
-    workers[-1].update({
-        f"model.layers.{mtp_start + i}.self_attn.attn": swa for i in range(3)
-    })
+    workers[-1].update(
+        {f"model.layers.{mtp_start + i}.self_attn.attn": swa for i in range(3)}
+    )
     mixed = {name: cache for worker in workers for name, cache in worker.items()}
     groups = get_kv_cache_groups(cfg, mixed)
     assert len(groups) > 1
@@ -892,7 +959,9 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
     assert len(configs) == 4 and all(config.num_blocks > 0 for config in configs)
     assert len({config.num_blocks for config in configs}) == 1
     for config, worker in zip(configs, workers):
-        assert {name for group in config.kv_cache_groups for name in group.layer_names} == set(worker)
+        assert {
+            name for group in config.kv_cache_groups for name in group.layer_names
+        } == set(worker)
         for group in config.kv_cache_groups:
             assert group.kv_cache_spec.cache_dtype_str == plan.cache_dtype_tag
 
@@ -933,9 +1002,7 @@ def test_glm5next_compute_mode_options_and_capabilities():
     assert plan_mode_a.required_l2_capabilities == ("decode_sparse_mla_mr_int8",)
 
     # Invalid compute_mode is rejected loudly.
-    cfg_bad = _cfg(
-        "Glm5NextForCausalLM", block_size=64, ilu_kv={"compute_mode": "fp4"}
-    )
+    cfg_bad = _cfg("Glm5NextForCausalLM", block_size=64, ilu_kv={"compute_mode": "fp4"})
     with pytest.raises(ValueError, match="compute_mode"):
         resolve_int8_kv_plan(cfg_bad)
 

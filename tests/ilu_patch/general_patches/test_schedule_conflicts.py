@@ -216,7 +216,10 @@ def test_schedule_skips_nonpositive_token_budgets(upstream_schedule, schedule_ru
     assert draft.SCHEDULE_TRANSFORM.plan(patched) == ()
     assert patch._compose(source.replace(old, fixed), schedule_rules) == patched
     with pytest.raises(RuntimeError, match="nonpositive token budget"):
-        patch._compose(patched.replace(fixed, "if num_new_tokens < 1:"), (draft.SCHEDULE_TRANSFORM,))
+        patch._compose(
+            patched.replace(fixed, "if num_new_tokens < 1:"),
+            (draft.SCHEDULE_TRANSFORM,),
+        )
 
 
 def test_no_transforms_leave_schedule_untouched(isolated_scheduler):

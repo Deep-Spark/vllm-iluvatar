@@ -22,10 +22,6 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_iluvatar.config.ilu_kv import KvPlan
-from vllm_iluvatar.v1.core.companion_kv_specs import (
-    CompanionFullAttentionSpec,
-    CompanionSlidingWindowSpec,
-)
 from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.v1.attention.backends.ilu_flash_attn import (
     IluFlashAttentionBackend,
@@ -37,16 +33,19 @@ from vllm_iluvatar.v1.attention.paged_int8 import (
     borrow_workspace_tensors,
     has_ixattn_capability,
 )
+from vllm_iluvatar.v1.core.companion_kv_specs import (
+    CompanionFullAttentionSpec,
+    CompanionSlidingWindowSpec,
+)
 
 from .kv_descriptor import (
-    MR_INT8_GQA_STATIC_V,
     MR_INT8_GQA_TOKENWISE_V,
     STEP5_INT8_HEAD_DIM,
 )
-
 from .v_scale import Step5FirstVScale, load_static_v_scale
 
 logger = init_logger(__name__)
+
 
 def _layer_scale_id(prefix: str, *, is_draft: bool) -> str:
     layer_idx = extract_layer_index(prefix)
@@ -110,11 +109,16 @@ class Step5Int8GqaImpl(AttentionImpl):
         tp_rank = get_tensor_model_parallel_rank()
         if self.scale_mode == "static":
             self._static_v_scale = load_static_v_scale(
-                self.scale_path, tp_rank=tp_rank, layer_id=_layer_scale_id(self.prefix, is_draft=self.is_draft), shape=shape
+                self.scale_path,
+                tp_rank=tp_rank,
+                layer_id=_layer_scale_id(self.prefix, is_draft=self.is_draft),
+                shape=shape,
             ).to(device=device)
         elif self.scale_mode == "first":
             self._first_v_scale_state = Step5FirstVScale(
-                Path(self.scale_path), tp_rank, _layer_scale_id(self.prefix, is_draft=self.is_draft)
+                Path(self.scale_path),
+                tp_rank,
+                _layer_scale_id(self.prefix, is_draft=self.is_draft),
             )
             self._static_v_scale = torch.ones(shape, dtype=torch.float32, device=device)
         else:
@@ -355,9 +359,10 @@ class Step5Int8GqaImpl(AttentionImpl):
         i8_value_cache = planes["v_cache"]
         key_scale_cache = planes["k_scale"]
         num_blocks, num_kv_heads, block_size, head_size = i8_key_cache.shape
-        if (
-            i8_value_cache.shape != i8_key_cache.shape
-            or key_scale_cache.shape != (num_blocks, num_kv_heads, block_size)
+        if i8_value_cache.shape != i8_key_cache.shape or key_scale_cache.shape != (
+            num_blocks,
+            num_kv_heads,
+            block_size,
         ):
             raise ValueError(
                 f"Step-5 INT8 companion plane shape mismatch: K={tuple(i8_key_cache.shape)}, "
@@ -373,12 +378,13 @@ class Step5Int8GqaImpl(AttentionImpl):
                     "Step-5 tokenwise INT8 V requires bfloat16 query/output "
                     f"dtype (L2 paged_fmha_int8 only accepts BF16), got {query.dtype}"
                 )
-            if not attn_metadata.causal or self.kv_sharing_target_layer_name is not None:
+            if (
+                not attn_metadata.causal
+                or self.kv_sharing_target_layer_name is not None
+            ):
                 raise ValueError("Step-5 tokenwise V requires causal, per-layer KV")
             value_scale_cache = planes["v_scale"]
-            has_prefill = (
-                attn_metadata.prefill is not None and active > num_decode
-            )
+            has_prefill = attn_metadata.prefill is not None and active > num_decode
             int8_query, decode_q_scales, prefill_q_scales = self._write_int8_rows(
                 query,
                 key,
@@ -599,9 +605,7 @@ def _step5_int8_cache_spec(attention: Any, vllm_config: Any) -> KVCacheSpec:
     )
 
 
-def _bind_companion_kv_caches(
-    attention: Any, planes: dict[str, torch.Tensor]
-) -> None:
+def _bind_companion_kv_caches(attention: Any, planes: dict[str, torch.Tensor]) -> None:
     attention.impl._bind_v_scale(planes["v_cache"].device)
     attention.ilu_kv_companion_planes = planes
 

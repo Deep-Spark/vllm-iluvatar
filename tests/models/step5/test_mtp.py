@@ -377,11 +377,13 @@ def test_mtp_dequant_passes_through_unpaired_halves_and_rejects_bad_shapes():
 
 
 @pytest.mark.parametrize("draft_record", [True, False])
-def test_default_prefix_mtp_binds_canonical_static_v_scale(monkeypatch, tmp_path, draft_record):
+def test_default_prefix_mtp_binds_canonical_static_v_scale(
+    monkeypatch, tmp_path, draft_record
+):
     import json
     from contextlib import nullcontext
 
-    from vllm_iluvatar.config.ilu_kv import KvPlan, _CACHE_PLANS
+    from vllm_iluvatar.config.ilu_kv import _CACHE_PLANS, KvPlan
     from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.models.step5 import fp8_attention, int8_attention, model, mtp
     from vllm_iluvatar.models.step5.kv_descriptor import MR_INT8_GQA_STATIC_V
@@ -412,16 +414,23 @@ def test_default_prefix_mtp_binds_canonical_static_v_scale(monkeypatch, tmp_path
 
     shard = tmp_path / "tp0"
     shard.mkdir()
-    (shard / "91.json").write_text(json.dumps({"v_scale": [[1.0] * 192]}), encoding="utf-8")
+    (shard / "91.json").write_text(
+        json.dumps({"v_scale": [[1.0] * 192]}), encoding="utf-8"
+    )
     if draft_record:
         (shard / "mtp.92.json").write_text(
             json.dumps({"v_scale": [[2.0] * 192]}), encoding="utf-8"
         )
     plan = KvPlan(
-        model_id="step5", architecture="Step5ForCausalLM",
-        layout_kind="gqa_companion_planes", cache_dtype_tag=MR_INT8_GQA_STATIC_V,
-        supported_archs=("ivcore11",), required_l2_capabilities=("decode_gqa_mr_int8_d192",),
-        block_size=16, scale_mode="static", scale_path=str(tmp_path),
+        model_id="step5",
+        architecture="Step5ForCausalLM",
+        layout_kind="gqa_companion_planes",
+        cache_dtype_tag=MR_INT8_GQA_STATIC_V,
+        supported_archs=("ivcore11",),
+        required_l2_capabilities=("decode_gqa_mr_int8_d192",),
+        block_size=16,
+        scale_mode="static",
+        scale_path=str(tmp_path),
     )
     target = config()
     target.head_dim = 192

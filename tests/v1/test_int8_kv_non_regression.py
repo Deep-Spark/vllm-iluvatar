@@ -63,7 +63,9 @@ def test_zero_top_level_l2_int8_imports_in_resident_backends():
             if isinstance(node, ast.ImportFrom):
                 imported = {alias.name for alias in node.names}
                 overlap = imported & _NEW_L2_INT8_SYMBOLS
-                assert not overlap, f"{rel} top-level imports new L2 INT8 ops: {overlap}"
+                assert not overlap, (
+                    f"{rel} top-level imports new L2 INT8 ops: {overlap}"
+                )
                 mod = node.module or ""
                 for forbidden_mod in (
                     "paged_gqa_int8",
@@ -125,7 +127,10 @@ def test_l2_int8_imports_use_locked_full_paths_only():
     index_decode_src = (
         PKG_ROOT / "models" / "minimax_m3" / "index_decode.py"
     ).read_text(encoding="utf-8")
-    assert "ixformer.inference.functions.models.minimax_m3.indexer.float" in index_decode_src
+    assert (
+        "ixformer.inference.functions.models.minimax_m3.indexer.float"
+        in index_decode_src
+    )
     assert "index_decode_workspace_size" in index_decode_src
 
 
@@ -222,10 +227,13 @@ def test_flash_attn_does_not_claim_global_int8_and_platform_avoids_model_registr
     for node in fa_tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "IluFlashAttentionBackend":
             for stmt in node.body:
-                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                    if stmt.target.id == "supported_kv_cache_dtypes":
-                        dtypes = ast.literal_eval(stmt.value)
-                        assert "int8" not in dtypes
+                if (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "supported_kv_cache_dtypes"
+                ):
+                    dtypes = ast.literal_eval(stmt.value)
+                    assert "int8" not in dtypes
 
     # IluPlatform must NOT import ModelRegistry.resolve_model_cls for INT8 alignment.
     plat_src = (PKG_ROOT / "platforms" / "ilu_platform.py").read_text(encoding="utf-8")
@@ -233,7 +241,9 @@ def test_flash_attn_does_not_claim_global_int8_and_platform_avoids_model_registr
 
 
 def test_deepseek_v4_wo_a_binds_abi_at_load_time_without_forward_typeerror_retry():
-    tree = _parse("model_executor/layers/quantization/backends/grouped_bmm/deepseek_v4_wo_a.py")
+    tree = _parse(
+        "model_executor/layers/quantization/backends/grouped_bmm/deepseek_v4_wo_a.py"
+    )
     fn_names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
     assert "_w8a8_supports_batched_scales" in fn_names
     assert "_bind_w8a8_grouped_kernel" in fn_names
@@ -277,9 +287,9 @@ def test_non_int8_legacy_zero_change_and_patch_header_hygiene():
     mxfp8_idx_src = (
         PKG_ROOT / "models" / "minimax_m3" / "mxfp8" / "indexer.py"
     ).read_text(encoding="utf-8")
-    common_idx_src = (
-        PKG_ROOT / "models" / "minimax_m3" / "index_decode.py"
-    ).read_text(encoding="utf-8")
+    common_idx_src = (PKG_ROOT / "models" / "minimax_m3" / "index_decode.py").read_text(
+        encoding="utf-8"
+    )
     for source in (w4a8_idx_src, mxfp8_idx_src):
         assert "from ..index_decode import decode_with_workspace" in source
         assert "paged_int8" not in source
@@ -306,7 +316,9 @@ def test_non_int8_legacy_zero_change_and_patch_header_hygiene():
         encoding="utf-8"
     )
     for field in ("Target", "Baseline", "Why", "How", "Scope", "Remove"):
-        assert f"{field}" in patch_hdr, f"patch_paged_int8_config missing header {field}"
+        assert f"{field}" in patch_hdr, (
+            f"patch_paged_int8_config missing header {field}"
+        )
 
 
 def test_retired_experimental_env_vars_absent_from_package():
@@ -324,10 +336,10 @@ def test_legacy_kvint8_mtp_fallback_and_static_v_scale_validation_preserved():
         encoding="utf-8"
     )
     assert "KVINT8" in runner_src
-    assert 'fallback to layer_idx:%s' in runner_src
+    assert "fallback to layer_idx:%s" in runner_src
 
-    static_quant_src = (PKG_ROOT / "v1" / "attention" / "ilu_static_quant.py").read_text(
-        encoding="utf-8"
-    )
+    static_quant_src = (
+        PKG_ROOT / "v1" / "attention" / "ilu_static_quant.py"
+    ).read_text(encoding="utf-8")
     assert "raw_num_kv_heads % num_kv_heads != 0" in static_quant_src
     assert "full.ndim != 2" in static_quant_src

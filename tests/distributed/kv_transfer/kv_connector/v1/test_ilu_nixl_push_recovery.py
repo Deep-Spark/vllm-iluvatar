@@ -2345,6 +2345,188 @@ def test_stop_host_wire_on_shutdown_retains_pipeline_if_stager_stays_alive():
     assert w._pipeline is pipeline
 
 
+def test_host_staging_packed_slab_registration_shutdown_reclaims_resources(
+    monkeypatch,
+):
+    import queue
+    import threading
+    import time
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero import (
+        stager as stager_mod,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    monkeypatch.setattr(
+        stager_mod,
+        "current_platform",
+        NS(set_device=lambda _device_id: None),
+    )
+
+    events = []
+    started = threading.Event()
+    entered_reg = threading.Event()
+    release_reg = threading.Event()
+    deregistered = []
+    released_handles = []
+    handle_seq = iter(["slab-handle", "final-handle"])
+    fake_descs = object()
+
+    class _Base:
+        def shutdown(self):
+            events.append("super_shutdown")
+            assert w._pool is not None
+            while w._registered_descs:
+                d = w._registered_descs.pop()
+                w.nixl_wrapper.deregister_memory(d)
+            for h in list(w.src_xfer_handles_by_block_size.values()):
+                w.nixl_wrapper.release_dlist_handle(h)
+            w.src_xfer_handles_by_block_size.clear()
+
+    class _W(IluNixlPushConnectorWorkerMixin, RegistrationMixin, _Base):
+        pass
+
+    def _nixl_reg_entry():
+        events.append("nixl_reg_entry")
+        return (0x200000, 64, 0, "")
+
+    def _register_memory(descs, backends=None):
+        assert descs is fake_descs
+        events.append("register_memory_enter")
+        entered_reg.set()
+        assert release_reg.wait(timeout=2.0)
+        events.append("register_memory_exit")
+
+    pipeline = NS(shutdown=lambda: events.append("pipeline_shutdown"))
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = False
+    w._pending_handshake_install_lock = threading.Lock()
+    w._pending_handshake_install_futures = set()
+    w._host_staging_producer = True
+    w._wire_plan = NS(wire_config=NS(kv_cache_tensors=[]), wire_specs={})
+    w.dsv41_layout = None
+    w._stager = None
+    w._pipeline = pipeline
+    w._pool = NS(
+        nixl_reg_entry=_nixl_reg_entry,
+        storage=lambda: NS(nbytes=lambda: 64, data_ptr=lambda: 0x200000),
+    )
+    w.num_blocks = 4
+    w.block_size = 16
+    w.engine_id = "eng-p0"
+    w.tp_rank = 0
+    w.nixl_memory_type = "DRAM"
+    w.nixl_backends = ["UCX"]
+    w.kv_cache_config = NS(kv_cache_groups=())
+    w.kv_caches_base_addr = defaultdict(dict)
+    w._registered_descs = []
+    w.dst_num_blocks = {}
+    w.src_xfer_handles_by_block_size = {}
+    w._new_push_transfer_topology = lambda: NS()
+    w._compute_push_compat_hash = lambda: "h"
+    w.register_local_xfer_handler = lambda _bs: (next(handle_seq), [])
+    w.nixl_wrapper = NS(
+        get_reg_descs=lambda entries, mem_type: (
+            fake_descs
+            if entries == [(0x200000, 64, 0, "")] and mem_type == "DRAM"
+            else None
+        ),
+        register_memory=_register_memory,
+        deregister_memory=lambda d: deregistered.append(d),
+        release_dlist_handle=lambda h: released_handles.append(h),
+    )
+    w._push_writer_thread = None
+    w._ctrl_listener_stop = None
+    w._ctrl_listener_thread = None
+    w._recovery = None
+    w._sending_transfers = {}
+    w._sending_transfers_lock = threading.Lock()
+    w._push_writer_wake = None
+    w._writer_is_live = lambda: False
+    w._start_push_writer = lambda: events.append("writer_started")
+
+    real_stager = stager_mod.HostWireStager(
+        pipeline=pipeline,
+        pool=w._pool,
+        stage_inbox=queue.Queue(),
+        writer_inbox=queue.Queue(),
+        writer_wake=threading.Event(),
+        device_id=0,
+    )
+    orig_run = real_stager.run
+
+    def _run_and_signal():
+        started.set()
+        orig_run()
+
+    real_stager.run = _run_and_signal
+
+    def _setup(_caches, kv_cache_scales=None):
+        events.append("setup_host_wire")
+        w._stager = real_stager
+        real_stager.start()
+        assert started.wait(timeout=2.0)
+
+    w._setup_host_wire = _setup
+
+    reg_err = []
+    sd_err = []
+
+    def _run_reg():
+        try:
+            w.register_kv_caches({"l0": object()})
+        except Exception as exc:
+            reg_err.append(exc)
+
+    def _run_sd():
+        try:
+            w.shutdown()
+        except Exception as exc:
+            sd_err.append(exc)
+
+    t_reg = threading.Thread(target=_run_reg)
+    t_reg.start()
+    assert entered_reg.wait(timeout=2.0)
+
+    t_sd = threading.Thread(target=_run_sd)
+    t_sd.start()
+    time.sleep(0.05)
+    assert w._nixl_shutting_down is True
+    assert "super_shutdown" not in events
+    assert "pipeline_shutdown" not in events
+
+    release_reg.set()
+    t_reg.join(timeout=5.0)
+    t_sd.join(timeout=5.0)
+
+    assert reg_err == []
+    assert sd_err == []
+    assert not real_stager.is_alive()
+    assert w._stager is None
+    assert w._pipeline is None
+    assert w._push_writer_thread is None
+    assert w.device_id == 0
+    assert w.nixl_memory_type == "DRAM"
+    assert deregistered == [fake_descs]
+    assert released_handles == ["slab-handle", "final-handle"]
+    assert w._registered_descs == []
+    assert w.src_xfer_handles_by_block_size == {}
+    assert events == [
+        "setup_host_wire",
+        "nixl_reg_entry",
+        "register_memory_enter",
+        "register_memory_exit",
+        "pipeline_shutdown",
+        "super_shutdown",
+    ]
+
+
 def test_off_writer_nixl_handshake_aborts_when_shutting_down(monkeypatch):
     import threading
     import time

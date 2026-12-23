@@ -86,8 +86,8 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
     set_max_num_seqs_from_config,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-    IluCompressedTensorsW8A8Int8,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+    IluW8A8Int8LinearBackend,
 )
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
     GlmDsaTopkConvertCache,
@@ -202,7 +202,7 @@ class IluGlmMoeDsaMLP(nn.Module):
         scheme = getattr(self.down_proj, "scheme", None)
         self.fuse_act_quant = (
             fuse_act_quant
-            and isinstance(scheme, IluCompressedTensorsW8A8Int8)
+            and isinstance(scheme, IluW8A8Int8LinearBackend)
             and not scheme.is_static_input_scheme
             and scheme.input_symmetric
         )

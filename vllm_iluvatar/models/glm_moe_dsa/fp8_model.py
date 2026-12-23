@@ -151,11 +151,11 @@ def _consumes_int8_tuple(module: object) -> bool:
     from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
         IluW4A8NNMoEMethod,
     )
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (  # noqa: E501
-        IluCompressedTensorsW8A8Int8,
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+        IluW8A8Int8LinearBackend,
     )
 
-    if isinstance(getattr(module, "scheme", None), IluCompressedTensorsW8A8Int8):
+    if isinstance(getattr(module, "scheme", None), IluW8A8Int8LinearBackend):
         return True
     # Routed experts carry no ``scheme``; W4A8 NN is the method that unpacks.
     method = _consumer_quant_method(module)

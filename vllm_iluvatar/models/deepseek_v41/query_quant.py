@@ -12,8 +12,8 @@ import ixformer.inference.functions as ixfops
 import torch
 from torch import nn
 
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
-    IluCompressedTensorsW8A8Int8,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+    supports_dynamic_int8_input,
 )
 
 QueryActivation: TypeAlias = (
@@ -32,15 +32,7 @@ def can_fuse_query_quant(
         or query_width % 128
     ):
         return False
-    for linear in linears:
-        scheme = getattr(linear, "scheme", None)
-        if (
-            type(scheme) is not IluCompressedTensorsW8A8Int8
-            or scheme.is_static_input_scheme
-            or not scheme.input_symmetric
-        ):
-            return False
-    return True
+    return all(supports_dynamic_int8_input(linear) for linear in linears)
 
 
 def query_inputs_are_compatible(q: torch.Tensor, k: torch.Tensor) -> bool:

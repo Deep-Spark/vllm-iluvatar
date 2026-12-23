@@ -25,7 +25,7 @@
 
 [可编辑 SVG 源图](images/fp8-linear-oot-and-post-loading.svg)
 
-INT8 后处理分为两步：`finalize_fp8_to_int8()` 在 FP32 中计算反量化值与逐输出通道 scale，生成 INT8 权重；随后已有 `IluCompressedTensorsW8A8Int8` 准备布局、padding、scale 和 bias。转换不引入 BF16 中间舍入。FP8 分支沿用已有后处理，其中 block-FP8 可以由已选择的 kernel 完成 block-to-channel FP8 重量化。
+INT8 后处理分为两步：`finalize_fp8_to_int8()` 在 FP32 中计算反量化值与逐输出通道 scale，生成 INT8 权重；随后共享后端 `IluW8A8Int8LinearBackend` 准备布局、padding、scale 和 bias。转换不引入 BF16 中间舍入。FP8 分支沿用已有后处理，其中 block-FP8 可以由已选择的 kernel 完成 block-to-channel FP8 重量化。
 
 权重转换及布局准备发生在加载阶段，forward 和 CUDA Graph replay 只消费准备好的运行权重。本文只描述普通 FP8 Linear；MoE group-gemm 和 attention 消费的 grouped BMM 使用各自的接入契约。
 
@@ -105,7 +105,7 @@ FP8→INT8 转换先生成 `[N, K]` 权重和 FP32 channel scale，其中 N、K 
 ### 4.2 复用的注册与执行组件
 
 - [`ilu_register/__init__.py`](../../vllm_iluvatar/ilu_register/__init__.py) 与 [`quantization/_registration.py`](../../vllm_iluvatar/model_executor/layers/quantization/_registration.py)：前者触发量化包发现，后者显式导入嵌套模块；先导入 backend/runtime method，再导入 checkpoint Config，避免依赖目录扫描顺序。公开 Config 和 method 注册名保持原约定。
-- [`IluCompressedTensorsW8A8Int8`](../../vllm_iluvatar/model_executor/layers/quantization/compressed_tensors/schemes/ilu_compressed_tensors_w8a8_int8.py)：已有性能表、TN/NN、padding、激活量化及 GEMV/GEMM 调度的归属。
+- [`IluW8A8Int8LinearBackend`](../../vllm_iluvatar/model_executor/layers/quantization/backends/w8a8/linear.py)：独立 W8A8 INT8 线性执行后端，归属性能表、TN/NN、padding、激活量化及 GEMV/GEMM 调度（在线路径直接使用，离线 `IluCompressedTensorsW8A8Int8` 继承复用）。
 - [`IluFp8BlockScaledMMKernel`](../../vllm_iluvatar/model_executor/kernels/linear/scaled_mm/ilu_fp8_block_scaled_mm.py)：300 的 block-FP8 权重后处理与执行。
 - [`backends/fp8/deepseek_v41_linear.py`](../../vllm_iluvatar/model_executor/layers/quantization/backends/fp8/deepseek_v41_linear.py) 与 [`backends/grouped_bmm/deepseek_v4_wo_a.py`](../../vllm_iluvatar/model_executor/layers/quantization/backends/grouped_bmm/deepseek_v4_wo_a.py)：普通 dense 与 grouped BMM 消费者分别接线，不互相覆盖计算偏好。
 

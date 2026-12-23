@@ -496,8 +496,8 @@ def test_modular_factory_selects_dedicated_nn_experts(monkeypatch, algorithm, ba
     from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import (
         nn_experts as ilu_w4a8_nn_experts,
     )
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
-        ilu_moe_batch_experts,
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        moe_experts as common_moe_experts,
     )
 
     method, layer, _, _ = _make_nn_graph_method()
@@ -509,7 +509,7 @@ def test_modular_factory_selects_dedicated_nn_experts(monkeypatch, algorithm, ba
         activation_situ_linear_beta=None,
     )
     method.moe_quant_config = method.get_fused_moe_quant_config(layer)
-    monkeypatch.setattr(ilu_moe_batch_experts, "MOE_ALGO", algorithm)
+    monkeypatch.setattr(common_moe_experts, "MOE_ALGO", algorithm)
     prepare = SimpleNamespace(
         activation_format=(
             FusedMoEActivationFormat.BatchedExperts

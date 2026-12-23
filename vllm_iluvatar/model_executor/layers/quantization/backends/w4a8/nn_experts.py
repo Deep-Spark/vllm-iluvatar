@@ -8,14 +8,14 @@ from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe import MoEActivation
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_batch_experts import (
-    BaseBatchExperts,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
+    IluMoEStandardExpertsW4A8Base,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_standard_experts_w4a8 import (
-    IluMoEStandardExpertsW4A8,
-)
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
+from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
     unpad_tensor,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_experts import (
+    BaseBatchExperts,
 )
 
 from .nn_moe import require_ivcore30_nn
@@ -183,8 +183,8 @@ class IluMoEBatchedExpertsW4A8NN(_NNExpertsInit, BaseBatchExperts):
         return output
 
 
-class IluMoEStandardExpertsW4A8NN(_NNExpertsInit, IluMoEStandardExpertsW4A8):
-    """Share the activation helper; own all NN standard-layout execution."""
+class IluMoEStandardExpertsW4A8NN(_NNExpertsInit, IluMoEStandardExpertsW4A8Base):
+    """NN standard-layout execution using shared W4A8 activation helpers."""
 
     def apply(
         self,

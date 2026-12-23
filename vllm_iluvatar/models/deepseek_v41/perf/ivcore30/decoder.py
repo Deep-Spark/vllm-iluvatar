@@ -78,13 +78,13 @@ class CQMoE(IluDeepseekV41MoE):
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
             IluW4A8NNMoEMethod,
         )
-        from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-            IluCompressedTensorsW8A8Int8,
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+            IluW8A8Int8LinearBackend,
         )
 
         if self.shared_experts is not None and isinstance(
             getattr(self.shared_experts.down_proj, "scheme", None),
-            IluCompressedTensorsW8A8Int8,
+            IluW8A8Int8LinearBackend,
         ):
             self.shared_experts.act_fn.enable_fuse_quant()
 
@@ -141,7 +141,7 @@ class CQMoE(IluDeepseekV41MoE):
                 self.shared_experts is None
                 or isinstance(
                     getattr(self.shared_experts.gate_up_proj, "scheme", None),
-                    IluCompressedTensorsW8A8Int8,
+                    IluW8A8Int8LinearBackend,
                 )
             )
         )

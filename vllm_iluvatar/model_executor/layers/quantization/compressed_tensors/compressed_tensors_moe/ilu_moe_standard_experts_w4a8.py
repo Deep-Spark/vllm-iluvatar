@@ -25,16 +25,16 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_standard_experts import (
-    BaseStandardExperts,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
+    IluMoEStandardExpertsW4A8Base,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
+from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
     hidden_padding,
     unpad_tensor,
 )
 
 
-class IluMoEStandardExpertsW4A8(BaseStandardExperts):
+class IluMoEStandardExpertsW4A8(IluMoEStandardExpertsW4A8Base):
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -75,13 +75,6 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
         self.runner_scaling_factor = runner_scaling_factor
         self.gemm1_info = gemm1_info
         self.gemm2_info = gemm2_info
-
-    def moe_problem_size(self, a1, w1, w2, topk_ids):
-        # BaseStandardExperts reads N from w1.shape[1], which is K for NN.
-        experts, tokens, _, hidden, topk = super().moe_problem_size(
-            a1, w1, w2, topk_ids
-        )
-        return experts, tokens, self.gemm1_info.get_pad_n(), hidden, topk
 
     def apply(
         self,
@@ -235,67 +228,5 @@ class IluMoEStandardExpertsW4A8(BaseStandardExperts):
             output_format=output_format,
             output_padding=hidden_padding(input.shape[-1], self.gemm1_info.pad_k),
         )
-
-        return output, scale
-
-    # act + quant + pad
-    def _activation_and_quant(
-        self,
-        input,
-        sorted_token_ids,
-        output_format=None,
-        activation: MoEActivation = None,
-        check_valid: bool = False,
-        expand_tokens_gpu: torch.Tensor | None = None,
-    ):
-        # unpad
-        input = unpad_tensor(input, self.gemm1_info.get_n(), contiguous=True)
-
-        swiglu_limit = self.swiglu_limit
-        act_value = activation.value
-        use_fused_swiglu_limit = swiglu_limit is not None and act_value in (
-            "silu",
-            "swiglu",
-        )
-
-        kwargs = dict(
-            input=input,
-            smooth_scales=self.w2_input_scale,
-            dst_to_src=sorted_token_ids,
-            topk_ids=None,
-        )
-        if output_format is not None:
-            kwargs["output_format"] = output_format
-        if check_valid:
-            kwargs["check_valid"] = True
-        kwargs["output_padding"] = hidden_padding(
-            self.gemm1_info.get_n() // 2, self.gemm2_info.pad_k
-        )
-
-        if use_fused_swiglu_limit:
-            output, scale = ixff.swiglu_limit_dynamic_scaled_int8(
-                limit=float(swiglu_limit), **kwargs
-            )
-        elif act_value == "swigluoai":
-            kwargs["bias"] = None
-            output, scale = ixff.activation_swigluoai_dynamic_scaled_int8(**kwargs)
-        elif act_value == "swiglustep":
-            kwargs["bias"] = None
-            kwargs["act_type"] = "swiglustep"
-            if expand_tokens_gpu is not None:
-                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
-            output, scale = ixff.activation_dynamic_scaled_int8(**kwargs)
-        elif act_value in ("silu", "swiglu"):
-            kwargs["bias"] = None
-            kwargs["act_type"] = "swiglu"
-            if expand_tokens_gpu is not None:
-                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
-            output, scale = ixff.activation_dynamic_scaled_int8(**kwargs)
-        else:
-            raise ValueError(
-                f"IluCompressedTensorsW4A8Int8MoEMethod: unsupported MoE "
-                f"activation {act_value!r}. Supported activations: "
-                f"'silu', 'swiglu', 'swiglustep', 'swigluoai'."
-            )
 
         return output, scale

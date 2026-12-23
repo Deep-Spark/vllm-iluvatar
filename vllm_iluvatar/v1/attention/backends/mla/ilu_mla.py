@@ -978,11 +978,11 @@ class IluMLAImpl(MLACommonImpl[MLACommonMetadata]):
             else None
         )
 
-        if (
-            hasattr(kv_b_proj_module, "scheme")
-            and kv_b_proj_module.scheme.__class__.__name__
-            == "IluCompressedTensorsW8A8Int8"
-        ):
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+            is_ilu_w8a8_int8_scheme,
+        )
+
+        if is_ilu_w8a8_int8_scheme(getattr(kv_b_proj_module, "scheme", None)):
             kv_b_proj_weight = kv_b_proj_module.weight
             kv_b_proj_weight_scale = kv_b_proj_module.weight_scale
             kv_b_proj_weight = kv_b_proj_weight.view(

@@ -10,7 +10,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_moe_batch_experts import (
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_experts import (
     BaseBatchExperts,
 )
 

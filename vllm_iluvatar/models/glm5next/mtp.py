@@ -215,7 +215,7 @@ def _make_draft_head_w8a8(original: nn.Module) -> nn.Module:
     """Pack a private copy without mutating the target head or its weights."""
     from vllm.logger import init_logger
 
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
+    from vllm_iluvatar.model_executor.layers.quantization.common.w8a8_linear import (
         IluW8A8OnlineLinearMethod,
     )
 

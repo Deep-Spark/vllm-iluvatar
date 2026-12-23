@@ -119,16 +119,17 @@ def pad_online_w4a8_config(config, unpadded, selection):
 
     from dataclasses import replace
 
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
-        W4A8GroupGemmInfo,
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+        compute_w4a8_moe_layout,
     )
 
     logical_width = config.intermediate if unpadded is None else unpadded
     layout = selection.layout
     # Online IxInfer W4A8 uses per-channel scales (group_size=-1), whose
     # kernels accept K >= 64 (NN) and K >= 128 (TN) without padding up to 256.
-    w13 = W4A8GroupGemmInfo(layout, config.hidden, 2 * logical_width, group_size=-1)
-    w2 = W4A8GroupGemmInfo(layout, logical_width, config.hidden, group_size=-1)
+    w13, w2 = compute_w4a8_moe_layout(
+        layout, config.hidden, logical_width, group_size=-1
+    )
     if layout == "TN":
         # Pad the two gate/up halves equally when the fused N needs alignment.
         return replace(

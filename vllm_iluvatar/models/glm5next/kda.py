@@ -42,7 +42,7 @@ from vllm_iluvatar.ilu_util.streams import get_prefill_aux_stream
 from vllm_iluvatar.model_executor.layers.mamba.ops.ilu_causal_conv1d import (
     causal_conv1d_fn,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (  # noqa: E501
+from vllm_iluvatar.model_executor.layers.quantization.common.w8a8_linear import (
     IluW8A8OnlineLinearMethod,
 )
 from vllm_iluvatar.v1.attention.backends.ilu_gdn_attn import IluGDNAttentionMetadata

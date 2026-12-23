@@ -118,7 +118,7 @@ def _convert_draft_eh_proj_w8a8(eh_proj: nn.Module) -> bool:
     """Convert draft-only BF16 ``eh_proj`` to W8A8 INT8 NN in-place.
 
     Uses ``IluW8A8Int8LinearMethod`` so ``apply()`` delegates straight to
-    ``IluCompressedTensorsW8A8Int8.apply_weights``, which natively consumes
+    ``IluW8A8Int8LinearBackend.apply_weights``, which natively consumes
     prequantized ``(q, scale, dtype)`` tuples from ``mtp_enorm_hnorm_cat_int8``.
     Target-model weights are untouched.
     """

@@ -464,17 +464,13 @@ class IluMoERunner(MoERunner):
         return q, scale.reshape(-1, 1), hidden_states.dtype
 
     def _shared_can_reuse_routed_quant(self):
-        from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-            IluCompressedTensorsW8A8Int8,
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+            supports_dynamic_int8_input,
         )
 
         layer = getattr(self._shared_experts, "_layer", None)
-        scheme = getattr(getattr(layer, "gate_up_proj", None), "scheme", None)
-        return (
-            self.routed_input_transform is None
-            and isinstance(scheme, IluCompressedTensorsW8A8Int8)
-            and not scheme.is_static_input_scheme
-            and scheme.input_symmetric
+        return self.routed_input_transform is None and supports_dynamic_int8_input(
+            getattr(layer, "gate_up_proj", None)
         )
 
     def _dispatch_before_gate(self) -> bool:

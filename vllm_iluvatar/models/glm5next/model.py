@@ -145,11 +145,11 @@ class IluGlm5NextMLP(Glm5NextMLP):
         if isinstance(self.act_fn, SiluAndMulWithClamp) and hasattr(
             self.down_proj, "scheme"
         ):
-            from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-                IluCompressedTensorsW8A8Int8,
+            from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+                IluW8A8Int8LinearBackend,
             )
 
-            if isinstance(self.down_proj.scheme, IluCompressedTensorsW8A8Int8):
+            if isinstance(self.down_proj.scheme, IluW8A8Int8LinearBackend):
                 self.act_fn.enable_fuse_quant()
 
     def forward(self, x):

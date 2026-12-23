@@ -7,10 +7,10 @@ Resident weights use the ixmm NN layout from allocation onwards. Activation quan
 dynamic per-token INT8; prefill and decode use the ivcore30 NN method.
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import torch
-from compressed_tensors.quantization import QuantizationArgs
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
@@ -20,12 +20,15 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
     IluFp8MoEMethod,
 )
-from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
-    IluW4A8NNMoEMethod,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+    W4A8GroupGemmInfo,
     validate_nn_pack_version,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
-    W4A8GroupGemmInfo,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+    pack_int4 as _pack_int4,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+    IluW4A8NNMoEMethod,
 )
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.registry import (
     IluvatarQuantRegistry,
@@ -35,18 +38,6 @@ __all__ = [
     "IluFp8ToW4A8NNOnlineMoEMethod",
     "quantize_fp8_to_w4a8_nn",
 ]
-
-
-def _pack_int4(values: torch.Tensor) -> torch.Tensor:
-    """Pack each 32 INT4 values into 16 bytes, low half then high half."""
-    *lead, length = values.shape
-    if length % 32:
-        raise ValueError(f"value last dim {length} must be a multiple of 32")
-    v = values.reshape(*lead, length // 32, 32).to(torch.int16)
-    low, high = v[..., :16], v[..., 16:]
-    packed = ((high & 0x0F) << 4) | (low & 0x0F)
-    packed = torch.where(packed > 127, packed - 256, packed)
-    return packed.reshape(*lead, length // 2).to(torch.int8)
 
 
 def quantize_fp8_to_w4a8_nn(
@@ -97,11 +88,21 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
         self, quant_config, layer, *, runtime_context=None, max_pending_shards=8
     ):
         super().__init__(
-            weight_quant=QuantizationArgs(
-                num_bits=4, type="int", strategy="channel", symmetric=True
+            weight_quant=SimpleNamespace(
+                num_bits=4,
+                type="int",
+                strategy="channel",
+                group_size=None,
+                symmetric=True,
+                dynamic=False,
             ),
-            input_quant=QuantizationArgs(
-                num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
+            input_quant=SimpleNamespace(
+                num_bits=8,
+                type="int",
+                strategy="token",
+                group_size=None,
+                symmetric=True,
+                dynamic=True,
             ),
             moe=layer.moe_config,
             ilu_params={"gemm_format": "NN"},

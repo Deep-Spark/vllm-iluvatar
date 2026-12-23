@@ -235,10 +235,17 @@ class IxInferW4A8Backend(MoEComputeBackend):
                 **quant_args,
             )
         if self.config.activation not in _SWIGLUOAI_ACTIVATIONS:
-            # An infinite bound preserves checkpoints with plain SwiGLU.
+            if self.limit is None:
+                # Match the offline W4A8 plain-SwiGLU path (FP32 intermediate
+                # before INT8 quant, avoiding swiglu_limit's BF16 rounding).
+                return ops.activation_dynamic_scaled_int8(
+                    input=intermediate,
+                    act_type="swiglu",
+                    **quant_args,
+                )
             return ops.swiglu_limit_dynamic_scaled_int8(
                 input=intermediate,
-                limit=float("inf") if self.limit is None else float(self.limit),
+                limit=float(self.limit),
                 **quant_args,
             )
         if self.config.activation == _SWIGLUOAI_UNINTERLEAVE:

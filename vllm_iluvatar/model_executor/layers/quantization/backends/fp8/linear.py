@@ -74,13 +74,13 @@ class IluFp8LinearMethod(Fp8LinearMethod):
         self.compute_backend = fp8_linear_backend()
         self.int8_scheme = None
         if self.compute_backend == "w8a8_int8":
-            from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-                IluCompressedTensorsW8A8Int8,
+            from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+                IluW8A8Int8LinearBackend,
             )
 
             if self.act_q_static:
                 raise ValueError("FP8 -> INT8 currently requires dynamic activations")
-            self.int8_scheme = IluCompressedTensorsW8A8Int8(
+            self.int8_scheme = IluW8A8Int8LinearBackend(
                 strategy="channel",
                 is_static_input_scheme=False,
                 input_symmetric=True,

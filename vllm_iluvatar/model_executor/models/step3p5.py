@@ -52,11 +52,11 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
 
 def _uses_ilu_w8a8_int8(proj: Any) -> bool:
     """Whether ``proj`` accepts Iluvatar's fused quantized-input tuple."""
-    scheme = getattr(proj, "scheme", None)
-    return (
-        scheme is not None
-        and scheme.__class__.__name__ == "IluCompressedTensorsW8A8Int8"
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+        is_ilu_w8a8_int8_scheme,
     )
+
+    return is_ilu_w8a8_int8_scheme(getattr(proj, "scheme", None))
 
 
 class IluStep3p5MLP(_Step3p5MLP):

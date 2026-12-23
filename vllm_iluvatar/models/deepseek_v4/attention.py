@@ -81,8 +81,8 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import _custom_ops as ilu_ops
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-    IluCompressedTensorsW8A8Int8,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+    IluW8A8Int8LinearBackend,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluDeepseekV4FlashMLASparseBackend,
@@ -155,7 +155,7 @@ def _can_fuse_qr_norm_quant(
         and kv.stride(-1) == 1
         and isinstance(
             getattr(wrapper.wq_b, "scheme", None),
-            IluCompressedTensorsW8A8Int8,
+            IluW8A8Int8LinearBackend,
         )
         and isinstance(attn_metadata, dict)
     ):
@@ -163,7 +163,7 @@ def _can_fuse_qr_norm_quant(
 
     if wrapper.indexer is not None and not isinstance(
         getattr(wrapper.indexer.wq_b, "scheme", None),
-        IluCompressedTensorsW8A8Int8,
+        IluW8A8Int8LinearBackend,
     ):
         return False
 
@@ -961,11 +961,11 @@ class IluDeepseekV4MultiHeadLatentAttentionWrapper(PluggableLayer):
                 and self.indexer is not None
                 and isinstance(
                     getattr(self.wq_b, "scheme", None),
-                    IluCompressedTensorsW8A8Int8,
+                    IluW8A8Int8LinearBackend,
                 )
                 and isinstance(
                     getattr(self.indexer.wq_b, "scheme", None),
-                    IluCompressedTensorsW8A8Int8,
+                    IluW8A8Int8LinearBackend,
                 )
             )
             if can_share_qr_quant:

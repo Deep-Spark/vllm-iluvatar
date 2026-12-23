@@ -734,7 +734,7 @@ NN 与 TN 是两个显式部署选择，不由 checkpoint 名称、shape 或环�
 - `IluGlmMoeDsaFp8DecoderLayer.fuse_norm_quant`：只有当 `fused_qkv_a_proj` 与
   `mlp` 侧消费者全部是 W8A8 / W4A8 NN 时才启用，否则两个 RMSNorm 都走分离路径。
 - `_can_fuse_q_a_norm_quant`：要求 `q_b_proj.scheme` 和 `indexer.wq_b.scheme`
-  都是 `IluCompressedTensorsW8A8Int8`。
+  都是 `IluW8A8Int8LinearBackend`（含继承其基类的离线 `IluCompressedTensorsW8A8Int8`）。
 
 这两个开关都不看环境变量，所以"只转 routed experts"不会报错，只会安静变慢。
 

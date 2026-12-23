@@ -518,8 +518,12 @@ def test_activation_and_quant_fuses_k_padding(monkeypatch):
             torch.ones(rows),
         )
 
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import (
+        base as w4a8_base,
+    )
+
     monkeypatch.setattr(
-        w4a8_moe,
+        w4a8_base,
         "ixfops",
         SimpleNamespace(activation_dynamic_scaled_int8=fake_act),
     )
@@ -586,14 +590,16 @@ def test_standard_experts_expand_and_act_fuse_k_padding(monkeypatch):
             torch.ones(rows),
         )
 
-    monkeypatch.setattr(
-        std_w4a8,
-        "ixff",
-        SimpleNamespace(
-            moe_expand_input_dynamic_scaled_int8=fake_expand,
-            activation_dynamic_scaled_int8=fake_act,
-        ),
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8 import (
+        base as w4a8_base,
     )
+
+    fake_ops = SimpleNamespace(
+        moe_expand_input_dynamic_scaled_int8=fake_expand,
+        activation_dynamic_scaled_int8=fake_act,
+    )
+    monkeypatch.setattr(std_w4a8, "ixff", fake_ops)
+    monkeypatch.setattr(w4a8_base, "ixfops", fake_ops)
 
     expand_out, _ = experts._expand_and_quant(
         input=torch.ones((2, 192), dtype=torch.float32),

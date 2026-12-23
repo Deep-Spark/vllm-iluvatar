@@ -20,7 +20,7 @@ How      : keep the checkpoint contract by delegating parameter registration to
            ``quantize_fp8_block_to_w8a8_int8`` -- MXFP8 is a block-FP8 source
            with a ``[1, 32]`` grid and UE8M0 scales, both of which that
            converter already accepts. Execution is the shared
-           ``IluCompressedTensorsW8A8Int8`` scheme, exactly as the block-FP8
+           ``IluW8A8Int8LinearBackend`` scheme, exactly as the block-FP8
            source reaches INT8 through ``IluFp8LinearMethod``.
 Note     : per-channel scales are computed from this rank's shard, so for the
            row-parallel layers they are finer than a full-K offline scale would
@@ -82,13 +82,13 @@ class IluMxFp8ToW8A8Int8LinearMethod(LinearMethodBase):
     """
 
     def __init__(self, quant_config: Any) -> None:
-        from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (  # noqa: E501
-            IluCompressedTensorsW8A8Int8,
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+            IluW8A8Int8LinearBackend,
         )
 
         self.quant_config = quant_config
         self.block_shape = (1, MXFP8_BLOCK_SIZE)
-        self.scheme = IluCompressedTensorsW8A8Int8(
+        self.scheme = IluW8A8Int8LinearBackend(
             strategy="channel",
             is_static_input_scheme=False,
             input_symmetric=True,

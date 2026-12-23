@@ -106,8 +106,8 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     _DECODE_EP_BACKEND,
     IluFusedMoEEP,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe_w4a8_int8 import (
-    IluCompressedTensorsW4A8Int8MoEMethod,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
+    IluW4A8MoEBaseMethod,
 )
 from vllm_iluvatar.models.deepseek_v4 import fp8_load_stats
 from vllm_iluvatar.models.deepseek_v4.attention import IluDeepseekV4Attention
@@ -534,9 +534,9 @@ class IluDeepseekV4Fp8MoE(nn.Module, IluFusedMoEEP):
         # W4A8 and MXFP4 with DeepEP HT own their DP+EP dispatch.
         method = self.experts._quant_method
         method = getattr(method, "old_quant_method", method)
-        self._use_ilu_w4a8_ep = isinstance(
-            method, IluCompressedTensorsW4A8Int8MoEMethod
-        ) or getattr(method, "ilu_prefer_hybrid_ep", False)
+        self._use_ilu_w4a8_ep = isinstance(method, IluW4A8MoEBaseMethod) or getattr(
+            method, "ilu_prefer_hybrid_ep", False
+        )
         # Methods using the default prefill runner can still opt decode into LL.
         self._ilu_decode_ll = (
             not self._use_ilu_w4a8_ep

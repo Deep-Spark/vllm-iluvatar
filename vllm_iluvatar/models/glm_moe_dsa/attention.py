@@ -76,8 +76,8 @@ from vllm.v1.attention.ops.pcp import (
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-    IluCompressedTensorsW8A8Int8,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+    IluW8A8Int8LinearBackend,
 )
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
@@ -175,13 +175,13 @@ def _can_fuse_q_a_norm_quant(
         or q_c.stride(-1) != 1
         or not isinstance(
             getattr(attn.q_b_proj, "scheme", None),
-            IluCompressedTensorsW8A8Int8,
+            IluW8A8Int8LinearBackend,
         )
     ):
         return False
     return attn.indexer is None or isinstance(
         getattr(attn.indexer.wq_b, "scheme", None),
-        IluCompressedTensorsW8A8Int8,
+        IluW8A8Int8LinearBackend,
     )
 
 

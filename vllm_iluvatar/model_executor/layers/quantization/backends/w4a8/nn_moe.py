@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ivcore30 W4A8 NN routed experts through the ixformer ixmm bridge.
 
-The legacy W4A8 method supplies quant-config and activation helpers.
+Shared W4A8 quant-config and activation helpers come from IluW4A8MoEBaseMethod.
 This class owns the fixed NN loading layout and execution and selects its
 own standard/batched experts. FP8 checkpoint conversion subclasses this
 method and overrides loading, following the FP4/FP8 method organization.
@@ -9,32 +9,34 @@ method and overrides loading, following the FP4/FP8 method organization.
 
 import ixformer.inference.functions as ixfops
 import torch
-from compressed_tensors.quantization import QuantizationStrategy
 from ixformer.inference.backend_registry import registry
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEActivationFormat,
+    FusedMoEMethodBase,
     FusedMoeWeightScaleSupported,
     RoutedExperts,
-)
-from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
-    CompressedTensorsMoEMethod,
 )
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
+    IluW4A8MoEBaseMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+    W4A8GroupGemmInfo,
+    validate_nn_pack_version,
+)
 from vllm_iluvatar.model_executor.layers.quantization.capabilities import is_ivcore30
+from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
+    replace_with_padded,
+    unpad_tensor,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+    get_ilu_output_scale as _get_ilu_output_scale,
+)
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     resolve_ep_expert_counts,
     validate_non_empty_ep_shards,
-)
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_compressed_tensors_moe_w4a8_int8 import (
-    IluCompressedTensorsW4A8Int8MoEMethod,
-    _get_ilu_output_scale,
-)
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
-    W4A8GroupGemmInfo,
-    replace_with_padded,
-    unpad_tensor,
 )
 
 
@@ -48,17 +50,11 @@ def require_ivcore30_nn() -> None:
         )
 
 
-def validate_nn_pack_version(pack_version: object) -> None:
-    """Accept the historical checkpoint marker without selecting a kernel."""
-    if type(pack_version) is not int or pack_version != 1:
-        raise ValueError(
-            f"Unsupported NN checkpoint pack_version={pack_version!r}; "
-            "ivcore30 NN accepts legacy pack_version=1 or an omitted version. "
-            "Convert weights and scales before loading other formats."
-        )
+def _strategy_name(strategy: object) -> str:
+    return str(getattr(strategy, "value", strategy)).lower()
 
 
-class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
+class IluW4A8NNMoEMethod(IluW4A8MoEBaseMethod):
     """Fixed ixmm NN layout with device-resident routing in every batch phase."""
 
     def __init__(
@@ -71,11 +67,11 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
         validate_nn_pack_version(params.get("pack_version", 1))
         if (
             weight_quant.num_bits != 4
-            or weight_quant.strategy != QuantizationStrategy.CHANNEL
+            or _strategy_name(weight_quant.strategy) != "channel"
             or weight_quant.group_size not in (None, -1)
             or not weight_quant.symmetric
             or input_quant.num_bits != 8
-            or input_quant.strategy != QuantizationStrategy.TOKEN
+            or _strategy_name(input_quant.strategy) != "token"
             or not input_quant.dynamic
             or not input_quant.symmetric
             or moe.has_bias
@@ -85,7 +81,7 @@ class IluW4A8NNMoEMethod(IluCompressedTensorsW4A8Int8MoEMethod):
                 "dynamic symmetric per-token INT8 activations and no bias"
             )
         # Own the NN contract; share only version-independent parent helpers.
-        CompressedTensorsMoEMethod.__init__(self, moe)
+        FusedMoEMethodBase.__init__(self, moe)
         self.weight_quant = weight_quant
         self.input_quant = input_quant
         self.has_bias = False

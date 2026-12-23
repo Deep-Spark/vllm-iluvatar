@@ -7,8 +7,8 @@ import torch
 from dsv41_kernels.ivcore30 import shared_expert
 from vllm import _custom_ops as ops
 
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-    IluCompressedTensorsW8A8Int8,
+from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+    IluW8A8Int8LinearBackend,
 )
 from vllm_iluvatar.models.deepseek_v4.model import IluDeepseekV4Fp8MLP
 
@@ -72,7 +72,7 @@ def prepare_n32_weights(holder, weight_name, scale_name, *, grouped=False) -> No
 def _nn_params(linear, device, k, n):
     scheme = getattr(linear, "scheme", None)
     if (
-        not isinstance(scheme, IluCompressedTensorsW8A8Int8)
+        not isinstance(scheme, IluW8A8Int8LinearBackend)
         or scheme.gemm_info.format_str != "NN"
         or scheme.is_static_input_scheme
         or not scheme.input_symmetric

@@ -52,7 +52,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (  # noqa: E501
+from vllm_iluvatar.model_executor.layers.quantization.common.w8a8_linear import (
     IluW8A8OnlineLinearMethod,
 )
 from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8Config

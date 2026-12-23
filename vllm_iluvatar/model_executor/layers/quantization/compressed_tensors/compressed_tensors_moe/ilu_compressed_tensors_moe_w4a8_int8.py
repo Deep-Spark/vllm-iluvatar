@@ -31,7 +31,6 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
-    FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa E501
     CompressedTensorsMoEMethod,
@@ -49,22 +48,28 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
     expand_packed_routed_rows,
 )
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.base import (
+    IluW4A8MoEBaseMethod,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+    pack_int4 as _pack_int4,
+)
+from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.layout import (
+    repack_w4a8_tn_to_nn,
+)
+from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
+    W4A8GroupGemmInfo,
+    hidden_padding,
+    pad_tensor,
+    replace_with_padded,
+    unpad_tensor,
+)
 from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
     resolve_ep_expert_counts,
     validate_non_empty_ep_shards,
 )
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_gemv import (
     w4a8_group_gemv,
-)
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.ilu_w4a8_layout import (  # noqa: E501
-    repack_w4a8_tn_to_nn,
-)
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_utils import (
-    W4A8GroupGemmInfo,
-    hidden_padding,
-    pad_tensor,
-    replace_with_padded,
-    unpad_tensor,
 )
 
 logger = init_logger(__name__)
@@ -94,19 +99,6 @@ def _unpack_int4(packed: torch.Tensor) -> torch.Tensor:
     low = (v & 0x0F) - ((v & 0x08) << 1)
     high = v >> 4
     return torch.cat([low, high], dim=-1).reshape(*lead, half * 2).to(torch.int8)
-
-
-def _pack_int4(values: torch.Tensor) -> torch.Tensor:
-    """``(..., L)`` INT4 values -> ``(..., L // 2)`` packed. Inverse of
-    :func:`_unpack_int4`."""
-    *lead, length = values.shape
-    if length % 32:
-        raise ValueError(f"value last dim {length} must be a multiple of 32")
-    v = values.reshape(*lead, length // 32, 32).to(torch.int16)
-    low, high = v[..., :16], v[..., 16:]
-    packed = ((high & 0x0F) << 4) | (low & 0x0F)
-    packed = torch.where(packed > 127, packed - 256, packed)
-    return packed.reshape(*lead, length // 2).to(torch.int8)
 
 
 def _relayout_int4_tn_to_nn(w_tn: torch.Tensor) -> torch.Tensor:
@@ -158,33 +150,9 @@ def _log_fuse_w13_engaged(
     _FUSE_W13_ENGAGED_LOGGED = True
 
 
-def int4_w4a8_moe_quant_config(
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    w1_bias: torch.Tensor | None = None,
-    w2_bias: torch.Tensor | None = None,
-    w1_zp: torch.Tensor | None = None,
-    w2_zp: torch.Tensor | None = None,
-    g1_alphas: torch.Tensor | None = None,
-    g2_alphas: torch.Tensor | None = None,
-) -> FusedMoEQuantConfig:
-    """Construct the modular MoE quant config for INT8 activations + INT4 weights."""
-    return FusedMoEQuantConfig.make(
-        torch.int8,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        w1_bias=w1_bias,
-        w2_bias=w2_bias,
-        w1_zp=w1_zp,
-        w2_zp=w2_zp,
-        g1_alphas=g1_alphas,
-        g2_alphas=g2_alphas,
-        per_act_token_quant=True,
-        weight_dtype="int4",
-    )
-
-
-class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
+class IluCompressedTensorsW4A8Int8MoEMethod(
+    IluW4A8MoEBaseMethod, CompressedTensorsMoEMethod
+):
     """
     Iluvatar W4A8 MoE method using ixformer native kernels.
 
@@ -844,20 +812,6 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         logger.info_once(
             "[W4A8 runtime layout] repacked TN checkpoint to NN for "
             "G1 and G2; scales unchanged; kernel format=0"
-        )
-
-    def get_fused_moe_quant_config(
-        self, layer: torch.nn.Module
-    ) -> FusedMoEQuantConfig | None:
-        return int4_w4a8_moe_quant_config(
-            w1_scale=layer.w13_weight_scale,
-            w2_scale=layer.w2_weight_scale,
-            g1_alphas=layer.w13_i8_weight_scale,
-            g2_alphas=layer.w2_i8_weight_scale,
-            w1_zp=layer.w13_i8_weight_zero,
-            w2_zp=layer.w2_i8_weight_zero,
-            w1_bias=layer.w13_bias,
-            w2_bias=layer.w2_bias,
         )
 
     @property
@@ -1991,163 +1945,3 @@ class IluCompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):
         raise NotImplementedError(
             f"Unsupported activation format: {prepare_finalize.activation_format}"
         )
-
-    @staticmethod
-    def _valid_extra_residual(
-        x: torch.Tensor,
-        shared_experts_input: torch.Tensor | None,
-    ) -> torch.Tensor | None:
-        if shared_experts_input is None:
-            return None
-        if shared_experts_input.shape[0] == x.shape[0]:
-            return shared_experts_input
-        # Naive DP/EP gathers routed inputs across DP ranks before the W4A8
-        # kernel, while shared experts are still combined separately per rank.
-        return None
-
-    def _halves_to_interleaved(self, x: torch.Tensor) -> torch.Tensor:
-        """Convert packed ``[gates; ups]`` to interleaved ``[g0,u0,g1,u1,...]``.
-
-        Uses a grow-only persistent buffer so FULL CUDA graph capture does not
-        allocate via ``torch.stack`` (MiniMax-M3 ``swigluoai_uninterleave``).
-        DeepSeek-V4 silu/swiglu paths never call this.
-        """
-        d = x.shape[-1] // 2
-        n = x.shape[0]
-        need_shape = (n, x.shape[-1])
-        buf = self._interleave_buf
-        if (
-            buf is None
-            or buf.device != x.device
-            or buf.dtype != x.dtype
-            or buf.shape[0] < n
-            or buf.shape[1] != x.shape[-1]
-        ):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "W4A8 MoE interleave buffer undersized during CUDA graph "
-                    "capture; pre-size outside capture "
-                    f"(need={need_shape}, have="
-                    f"{None if buf is None else tuple(buf.shape)})"
-                )
-            cap_n = max(n, 1 if buf is None else buf.shape[0] * 2)
-            self._interleave_buf = torch.empty(
-                cap_n, x.shape[-1], device=x.device, dtype=x.dtype
-            )
-            buf = self._interleave_buf
-        out = buf[:n]
-        gate = x[..., :d]
-        up = x[..., d:]
-        out[..., 0::2].copy_(gate)
-        out[..., 1::2].copy_(up)
-        return out
-
-    # act + quant + pad
-    def _activation_and_quant(
-        self,
-        layer,
-        input,
-        sorted_token_ids,
-        output_format=None,
-        check_valid=False,
-        expand_tokens_gpu=None,
-    ):
-        # unpad
-        input = unpad_tensor(input, self.gemm1_info.get_n(), contiguous=True)
-
-        # ---- DeepSeek-V4 swiglu + clamp(limit) preprocessing -----------------
-        # V4's MoE expert activation is:
-        #   gate = clamp(x[..., :d], max=swiglu_limit)
-        #   up   = clamp(x[..., d:], min=-swiglu_limit, max=+swiglu_limit)
-        #   y    = silu(gate) * up
-        # i.e. SiluAndMulWithClamp followed by dynamic int8 quant.
-        #
-        # The legacy call below does not request a clamp on
-        # ``activation_dynamic_scaled_int8``; the packed decode path uses its
-        # optional limit together with the device valid-row count.
-        # ``activation_swigluoai_dynamic_scaled_int8`` clamps but uses the
-        # OpenAI formula ``(clamp_up + 1) * sigmoid(alpha * clamp_gate) *
-        # clamp_gate`` which is *not* the DeepSeek-V4 formula. When
-        # ``swiglu_limit`` is set and the activation is silu/swiglu, we use
-        # the fused ``swiglu_limit_dynamic_scaled_int8`` op that bakes the
-        # clamp into the same kernel as the dynamic int8 quant.
-        swiglu_limit = getattr(layer, "swiglu_limit", None)
-        act_value = layer.activation.value
-        use_fused_swiglu_limit = swiglu_limit is not None and act_value in (
-            "silu",
-            "swiglu",
-        )
-
-        kwargs = dict(
-            input=input,
-            smooth_scales=layer.w2_input_scale,
-            dst_to_src=sorted_token_ids,
-            topk_ids=None,
-        )
-        if output_format is not None:
-            kwargs["output_format"] = output_format
-        kwargs["check_valid"] = check_valid
-        # SwiGLU halves gemm1.N; fuse K-align pad into the quant kernel
-        # instead of a follow-up pad_tensor launch.
-        kwargs["output_padding"] = hidden_padding(
-            self.gemm1_info.get_n() // 2, self.gemm2_info.pad_k
-        )
-
-        # Explicit dispatch with whitelist — unknown activations must raise
-        # rather than silently falling back to ``swiglu`` and producing wrong
-        # results. ixformer's W4A8 MoE path supports exactly these gated
-        # activations:
-        #   - "silu" / "swiglu" : silu_and_mul; when swiglu_limit is set
-        #                         we use the fused clamp+swiglu+quant op,
-        #                         otherwise the plain swiglu kernel.
-        #   - "swiglustep"      : silu(gate) * (up + 1)
-        #   - "swigluoai"       : OpenAI/GPT-OSS variant (interleaved) + clamp
-        #   - "swigluoai_uninterleave" : same OAI math on packed [gates; ups]
-        #                         (MiniMax-M3); layout is converted first.
-        # Other ``MoEActivation`` values (gelu, relu2, *_no_mul) are NOT
-        # implemented by the W4A8 kernel.
-        if (
-            use_fused_swiglu_limit
-            and expand_tokens_gpu is not None
-            and self.gemm_format == "NN"
-        ):
-            output, scale = ixfops.activation_dynamic_scaled_int8(
-                act_type="swiglu",
-                limit=float(swiglu_limit),
-                expand_tokens_gpu=expand_tokens_gpu,
-                backend="ixformer_perf",
-                **kwargs,
-            )
-        elif use_fused_swiglu_limit:
-            output, scale = ixfops.swiglu_limit_dynamic_scaled_int8(
-                limit=float(swiglu_limit), **kwargs
-            )
-        elif act_value == "swigluoai":
-            kwargs["bias"] = None
-            output, scale = ixfops.activation_swigluoai_dynamic_scaled_int8(**kwargs)
-        elif act_value == "swigluoai_uninterleave":
-            # OAI fused kernel is interleaved-only; MiniMax packs halves.
-            kwargs["bias"] = None
-            kwargs["input"] = self._halves_to_interleaved(input)
-            output, scale = ixfops.activation_swigluoai_dynamic_scaled_int8(**kwargs)
-        elif act_value == "swiglustep":
-            kwargs["bias"] = None
-            kwargs["act_type"] = "swiglustep"
-            if expand_tokens_gpu is not None:
-                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
-            output, scale = ixfops.activation_dynamic_scaled_int8(**kwargs)
-        elif act_value in ("silu", "swiglu"):
-            kwargs["bias"] = None
-            kwargs["act_type"] = "swiglu"
-            if expand_tokens_gpu is not None:
-                kwargs["expand_tokens_gpu"] = expand_tokens_gpu
-            output, scale = ixfops.activation_dynamic_scaled_int8(**kwargs)
-        else:
-            raise ValueError(
-                f"IluCompressedTensorsW4A8Int8MoEMethod: unsupported MoE "
-                f"activation {act_value!r}. Supported activations: "
-                f"'silu', 'swiglu', 'swiglustep', 'swigluoai', "
-                f"'swigluoai_uninterleave'."
-            )
-
-        return output, scale

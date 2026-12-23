@@ -12,8 +12,8 @@ from vllm_iluvatar.models.glm_moe_dsa import model as model_mod
 
 
 def make_mlp(monkeypatch, *, enabled=True, static=False, symmetric=True, w8a8=True):
-    scheme = model_mod.IluCompressedTensorsW8A8Int8.__new__(
-        model_mod.IluCompressedTensorsW8A8Int8
+    scheme = model_mod.IluW8A8Int8LinearBackend.__new__(
+        model_mod.IluW8A8Int8LinearBackend
     )
     scheme.is_static_input_scheme = static
     scheme.input_symmetric = symmetric

@@ -741,14 +741,14 @@ def apply_w8a8_gemm_format(module) -> int:
     from vllm_iluvatar.model_executor.layers.quantization.backends.grouped_bmm.deepseek_v4_wo_a import (
         IluV4W8A8BMMLinearMethod,
     )
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-        IluCompressedTensorsW8A8Int8,
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
+        is_ilu_w8a8_int8_scheme,
     )
 
     updated = 0
     for sub in module.modules():
         scheme = getattr(sub, "scheme", None)
-        if isinstance(scheme, IluCompressedTensorsW8A8Int8):
+        if is_ilu_w8a8_int8_scheme(scheme):
             scheme.format_override = fmt
             updated += 1
         qmethod = getattr(sub, "quant_method", None)

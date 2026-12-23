@@ -42,3 +42,41 @@ def test_wkv_backend(monkeypatch, enabled, m, dtype, use_ixinfer):
     result = engram.IluEngram.apply(layer, torch.empty(m, 3), rows)
     assert calls == (["ixinfer"] if use_ixinfer else [])
     torch.testing.assert_close(result, rows.flatten(-2) @ weight.t())
+
+
+@pytest.mark.parametrize(
+    "fp8,masked_quant", [(False, False), (True, False), (True, True)]
+)
+def test_wkv_mask_reaches_projection(monkeypatch, fp8, masked_quant):
+    rows = torch.arange(48, dtype=torch.bfloat16).reshape(6, 2, 4)
+    keep = torch.tensor([True, False, True, False, True, False])
+    weight = torch.ones(3, 8, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        wkv_scale=torch.ones(3) if fp8 else None,
+        wkv_weight=weight,
+        _kv=torch.empty(6, 3, dtype=torch.bfloat16),
+        _gate=lambda hidden, kv: kv,
+    )
+    monkeypatch.delenv("VLLM_ILU_ENGRAM_LINEAR", raising=False)
+
+    def quant(x, *, row_mask):
+        assert x.data_ptr() == rows.data_ptr()
+        assert torch.equal(row_mask, keep)
+        return x.masked_fill(~row_mask[:, None], 0), torch.ones(6)
+
+    def mm(x, w, sx, sw, out, bias, *, backend):
+        out.copy_(x @ w.t())
+
+    def legacy_quant(x):
+        torch.testing.assert_close(x, rows.flatten(1).masked_fill(~keep[:, None], 0))
+        return x, torch.ones(6)
+
+    monkeypatch.setattr(
+        engram.ixfshared,
+        "fp8_per_token_dynamic_scaled",
+        quant if masked_quant else legacy_quant,
+    )
+    monkeypatch.setattr(engram.ixfshared, "fp8_per_channel_mm", mm)
+    out = engram.IluEngram.apply(layer, None, rows, keep)
+    expected = rows.flatten(1).masked_fill(~keep[:, None], 0) @ weight.t()
+    torch.testing.assert_close(out, expected)

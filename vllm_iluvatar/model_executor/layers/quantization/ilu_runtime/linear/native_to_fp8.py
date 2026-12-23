@@ -25,6 +25,7 @@ from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import
 )
 from vllm_iluvatar.model_executor.layers.quantization.common.fp8_input import (
     IluFP8Input,
+    try_quantize_clamped_swiglu,
 )
 from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.config import (
     dtype_name,
@@ -357,6 +358,16 @@ class IluFp8PerChannelOnlineLinearMethod(OnlineLinearBase):
             layer.__dict__.pop("_ilu_fp8_staging", None)
         layer._can_use_gemm = True
         layer._already_called_process_weights_after_loading = True
+
+    def try_apply_clamped_swiglu(
+        self, layer: torch.nn.Module, gate_up: torch.Tensor, limit: float
+    ) -> torch.Tensor | None:
+        # On TG300 the online input checks outweigh the saved launch for
+        # short prefill tails. The offline kernel has a separate crossover.
+        if gate_up.shape[0] < 768 or not self.supports_prequantized_input(layer):
+            return None
+        act = try_quantize_clamped_swiglu(layer, gate_up, limit)
+        return self.apply(layer, act) if act is not None else None
 
     def supports_prequantized_input(self, layer: torch.nn.Module) -> bool:
         """Whether this initialized layer consumes per-token E4M3 activations."""

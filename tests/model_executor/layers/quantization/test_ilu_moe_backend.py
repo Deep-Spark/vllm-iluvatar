@@ -2,7 +2,8 @@
 """Architecture/layout selection, including historical format aliases."""
 
 import pytest
-from conftest import requires_cuda
+import torch
+from conftest import requires_corex30, requires_cuda
 
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
     select_moe_backend,
@@ -700,3 +701,80 @@ def test_activation_at_binding(monkeypatch, activation, batched, backend_name):
     else:
         adapter = bind_compute_experts(backend, None, None, None, prepare)
         assert adapter.activation_format() == fmt
+
+
+def test_routed_fp8_accepts_legacy_ixformer_signature(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+        expand_routed_fp8,
+    )
+
+    monkeypatch.setenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1")
+
+    def gather(x, order, top_k):
+        return x, order
+
+    x = torch.empty(4096, 5120, dtype=torch.bfloat16, device="meta")
+    order = torch.empty(4096 * 6, dtype=torch.int32, device="meta")
+    inverse = torch.empty_like(order)
+    output, indices = expand_routed_fp8(
+        gather, x, order, 6, inverse, quantize_before_expand=True
+    )
+    assert output is x and indices is order
+
+
+@pytest.mark.parametrize(
+    "rows,width,k,dtype",
+    [
+        (16, 5120, 6, torch.bfloat16),
+        (255, 5120, 6, torch.bfloat16),
+        (256, 5120, 6, torch.bfloat16),
+        (4095, 5120, 6, torch.bfloat16),
+        (4096, 5120, 6, torch.bfloat16),
+        (16384, 5120, 6, torch.bfloat16),
+        (16385, 5120, 6, torch.bfloat16),
+        (4096, 4096, 6, torch.bfloat16),
+        (4096, 5120, 3, torch.bfloat16),
+        (4096, 5120, 6, torch.float16),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_expand_routed_fp8_delegates_kernel_selection(
+    monkeypatch, rows, width, k, dtype, enabled
+):
+    # A process-wide flag must never opt an unrelated model into scatter.
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+        expand_routed_fp8,
+    )
+
+    monkeypatch.setenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1")
+    x = torch.empty((rows, width), dtype=dtype, device="meta")
+    order = torch.empty(rows * k, dtype=torch.int32, device="meta")
+    inverse = torch.empty_like(order)
+
+    def expand(hidden, indices, top_k, *, src_to_dst=None):
+        assert hidden is x and indices is order and top_k == k
+        assert src_to_dst is (inverse if enabled and rows >= 256 else None)
+        return hidden, indices
+
+    expand_routed_fp8(expand, x, order, k, inverse, quantize_before_expand=enabled)
+
+
+@requires_corex30
+@pytest.mark.parametrize("rows", [255, 256, 4095, 4096, 16384, 16385])
+def test_routed_fp8_inverse_matches_gather(rows):
+    import ixformer.inference.functions as ops
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_fp4fp8 import (
+        expand_routed_fp8,
+    )
+
+    x = torch.randn(rows, 5120, dtype=torch.bfloat16, device="cuda")
+    order = torch.randperm(rows * 6, dtype=torch.int32, device="cuda")
+    inverse = order.argsort().int()
+    expand = ops.moe_expand_input_dynamic_scaled_fp8
+    expected, expected_scale = expand(x, order, 6)
+    actual, scale = expand_routed_fp8(
+        expand, x, order, 6, inverse, quantize_before_expand=True
+    )
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(scale, expected_scale)

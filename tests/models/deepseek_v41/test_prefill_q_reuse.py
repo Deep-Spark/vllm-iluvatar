@@ -151,8 +151,8 @@ def test_prefill_fp8_reader_respects_fmhadsa_head_buckets(
     )
     obj._sparse_mla(
         q,
-        None,
-        None,
+        torch.zeros(2, 1, 128, dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
         None,
         None,
         None,
@@ -220,6 +220,30 @@ def test_q_quant_has_one_effective_switch(monkeypatch, canonical, legacy, expect
         monkeypatch.setenv("VLLM_V41_PREFILL_FUSED_Q", legacy)
     # Effective switch is FUSED_Q_QUANT (ORs the legacy PREFILL OS env).
     assert ilu_envs.VLLM_ILU_V41_FUSED_Q_QUANT is expected
+
+
+@pytest.mark.parametrize("native,expected_stride", [(True, 128), (False, 256)])
+def test_swa_row_stride_follows_attention_backend(
+    reuse, monkeypatch, native, expected_stride
+):
+    layer, q, _ = reuse
+    q = q[:4]
+    window = torch.arange(4 * 128, dtype=torch.int32).view(4, 1, 128)
+    layer._window_idx = torch.empty(4, 256, dtype=torch.int32)
+    monkeypatch.delattr(layer, "_tile_window")
+
+    def check_indices(*args, **kwargs):
+        indices = args[3]
+        assert indices.stride(0) == expected_stride
+        torch.testing.assert_close(indices, window[:, 0])
+        storage = window if native else layer._window_idx
+        assert indices.data_ptr() == storage.data_ptr()
+
+    backend = "fmhadsa" if native else "sparse_mla_fp8_pt"
+    monkeypatch.setattr(attention.ixfops, backend, check_indices)
+    layer._sparse_fp8_pt_mla(
+        q, window, None, None, None, None, None, use_fmhadsa=native
+    )
 
 
 @pytest.mark.parametrize(

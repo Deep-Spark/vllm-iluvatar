@@ -685,6 +685,7 @@ def test_ixformer_pipeline_wires_args_correctly(
     expand_call.assert_called_once()
     assert expand_call.call_args.args[1] is dst_to_src
     assert expand_call.call_args.args[2] == _TOPK
+    assert "src_to_dst" not in expand_call.call_args.kwargs
 
     # 3) + 5) group_gemm_fp4: two calls, both fuse_swiglu=False, row_mapping=None.
     assert fake_ixfops.group_gemm_fp4.call_count == 2

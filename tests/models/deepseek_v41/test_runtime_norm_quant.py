@@ -52,10 +52,18 @@ def test_mhc_norm_quant_and_graph(rows):
 
 
 @pytest.mark.parametrize(
-    "converted,override",
-    [(True, None), (False, None), (True, "deepep_low_latency")],
+    "converted,override,kv_role,lora,expect_prefill_fusion",
+    [
+        (True, None, None, None, False),
+        (False, None, "kv_producer", None, True),
+        (False, None, "kv_consumer", None, False),
+        (False, None, "kv_producer", object(), False),
+        (True, "deepep_low_latency", None, None, False),
+    ],
 )
-def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
+def test_moe_selects_runner_from_quant_method(
+    converted, override, kv_role, lora, expect_prefill_fusion, monkeypatch
+):
     from types import SimpleNamespace
 
     from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
@@ -69,6 +77,13 @@ def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
     quant = object.__new__(IluW4A8NNMoEMethod) if converted else object()
     runner = torch.nn.Module()
     runner._quant_method = quant
+    runner.routed_experts = torch.nn.Module()
+    monkeypatch.setenv(
+        "IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1" if not converted else "0"
+    )
+    monkeypatch.setattr(
+        mod.IluDeepseekV41MoE, "_uses_forward_dp_ep", lambda self: False
+    )
     runner.moe_config = SimpleNamespace(
         moe_parallel_config=SimpleNamespace(all2all_backend="allgather_reducescatter")
     )
@@ -102,11 +117,15 @@ def test_moe_selects_runner_from_quant_method(converted, override, monkeypatch):
             )
         ),
         quant_config=None,
+        kv_transfer_config=SimpleNamespace(kv_role=kv_role) if kv_role else None,
+        lora_config=lora,
         parallel_config=SimpleNamespace(
             enable_eplb=False, eplb_config=SimpleNamespace(num_redundant_experts=0)
         ),
     )
     moe = mod.IluDeepseekV41MoE(config)
+    assert shared.fuse_prefill_activation is expect_prefill_fusion
+    assert runner.routed_experts.ilu_quantize_before_expand is (not converted)
     assert moe._use_moe_runner == (converted and override is None)
     assert moe.reuse_norm_quant == (converted and override is None)
     assert enabled == ([True] if converted else [])

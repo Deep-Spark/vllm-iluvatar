@@ -380,6 +380,7 @@ class MoEComputeBindingMixin:
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             alpha=getattr(layer, "swiglu_alpha", None),
             beta=getattr(layer, "swiglu_beta", None),
+            quantize_before_expand=getattr(layer, "ilu_quantize_before_expand", False),
         )
 
     def _bind_compute(self, layer, weights=None):

@@ -34,10 +34,10 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
 )
 
 from .pp_exchange import (
-    defer_pp_send_wait,
     drain_pp_send_wait,
+    exchange_for_step,
     schema_bytes,
-    schema_pp_exchange,
+    tensor_schema,
 )
 
 logger = init_logger(__name__)
@@ -54,6 +54,25 @@ def _execute_with_received_pp_tensors(
         return execute_model(scheduler_output, intermediate_tensors, **kwargs)
     finally:
         runner.intermediate_tensors = saved
+
+
+def _shrink_pp_buffers(runner, dtype, device) -> None:
+    """Retain just enough intermediate storage for dummy runs."""
+    dummy_cap = max(
+        16,
+        getattr(runner, "decode_query_len", 1),
+        getattr(runner, "uniform_decode_query_len", 1),
+    )
+    cur_rows = next(iter(runner.intermediate_tensors.tensors.values())).shape[0]
+    if cur_rows > dummy_cap and hasattr(
+        runner.model, "make_empty_intermediate_tensors"
+    ):
+        runner.intermediate_tensors = runner.model.make_empty_intermediate_tensors(
+            batch_size=dummy_cap,
+            dtype=dtype,
+            device=device,
+        )
+        torch.cuda.empty_cache()
 
 
 def _persistent_runner_storage_ptrs(runner) -> set[int]:
@@ -171,32 +190,58 @@ class IluWorker(Worker):
         self._pp_send_schema = None
         self._pp_recv_schema = None
         self._pp_defer_send_wait = False
-        if not self._eager_pp_direct_input_supported() or not is_ivcore11():
-            return
-        if getattr(self.device, "type", None) != "cuda":
-            return
+        self._pp_packed_exchange = None
         parallel = self.parallel_config
-        runner = self.model_runner
         if (
-            parallel.tensor_parallel_size != 1
-            or getattr(runner, "is_pooling_model", False)
-            or getattr(runner, "is_encoder_decoder", False)
-            or getattr(runner, "use_aux_hidden_state_outputs", False)
-            or getattr(
+            getattr(parallel, "pipeline_parallel_size", 1) <= 1
+            or parallel.tensor_parallel_size != 1
+        ):
+            return
+
+        runner = self.model_runner
+        model = getattr(runner, "model", None)
+        # The top-level model class is shared across PP stages. Its static
+        # provider declares capability independently of rank-local flags.
+        provider = getattr(type(model), "get_packed_pp_exchange", None)
+        packed = is_ivcore30() and callable(provider)
+        if not packed and not is_ivcore11():
+            return
+
+        supported = (
+            self._eager_pp_direct_input_supported()
+            and getattr(self.device, "type", None) == "cuda"
+            and not getattr(runner, "is_pooling_model", False)
+            and not getattr(runner, "is_encoder_decoder", False)
+            and not getattr(runner, "use_aux_hidden_state_outputs", False)
+            and not getattr(
                 getattr(runner, "pp_handler", None), "aux_hidden_state_relay_keys", None
             )
-            or not callable(getattr(runner, "model", None))
-            or not callable(getattr(runner, "_dummy_run", None))
-        ):
+            and callable(model)
+            and callable(getattr(model, "register_forward_hook", None))
+            and callable(getattr(runner, "_dummy_run", None))
+        )
+        if not packed and not supported:
             return
 
         from vllm.distributed import get_pp_group
         from vllm.sequence import IntermediateTensors
 
         pp = get_pp_group()
-        model = runner.model
-        if not hasattr(model, "register_forward_hook"):
-            return
+        if packed:
+            # Even a disabled rank must vote before the first dummy forward.
+            exchange = (
+                provider(self.vllm_config)
+                if supported and not pp.use_cpu_custom_send_recv
+                else None
+            )
+            enabled = [False] * pp.world_size
+            dist.all_gather_object(enabled, exchange is not None, group=pp.cpu_group)
+            if not all(enabled):
+                if pp.is_first_rank and any(enabled):
+                    logger.warning(
+                        "Packed PP disabled: inconsistent rank support %s", enabled
+                    )
+                return
 
         probe_tokens = max(
             2,
@@ -216,8 +261,8 @@ class IluWorker(Worker):
                     for t in out.tensors.values()
                 )
                 if valid and out.tensors:
-                    captured["send_schema"] = tuple(
-                        (k, tuple(t.shape[1:]), t.dtype) for k, t in out.tensors.items()
+                    captured["send_schema"] = tensor_schema(
+                        out.tensors, canonical=packed
                     )
                     captured["fresh_alloc"] = all(
                         t.untyped_storage().data_ptr() not in persistent_ptrs
@@ -233,8 +278,6 @@ class IluWorker(Worker):
             if not pp.is_last_rank and hasattr(runner, "step_timing"):
                 runner.step_timing.forward_end()
 
-        # Reclaim the oversized runner.intermediate_tensors allocation on
-        # non-first ranks now that eager PP steps borrow received buffers.
         recv_schema = None
         if not pp.is_first_rank:
             inter = getattr(runner, "intermediate_tensors", None)
@@ -246,32 +289,22 @@ class IluWorker(Worker):
                     for t in inter.tensors.values()
                 )
             ):
-                recv_schema = tuple(
-                    (k, tuple(t.shape[1:]), t.dtype) for k, t in inter.tensors.items()
-                )
-                dummy_cap = max(
-                    16,
-                    getattr(runner, "decode_query_len", 1),
-                    getattr(runner, "uniform_decode_query_len", 1),
-                )
-                cur_rows = next(iter(inter.tensors.values())).shape[0]
-                if cur_rows > dummy_cap and hasattr(
-                    model, "make_empty_intermediate_tensors"
-                ):
-                    runner.intermediate_tensors = model.make_empty_intermediate_tensors(
-                        batch_size=dummy_cap,
-                        dtype=self.model_config.dtype,
-                        device=self.device,
-                    )
-                    torch.cuda.empty_cache()
+                recv_schema = tensor_schema(inter.tensors, canonical=packed)
+                del inter
+                if not packed:
+                    # ivcore11 borrows the received tensors even on schema fallback.
+                    _shrink_pp_buffers(runner, self.model_config.dtype, self.device)
 
         free_bytes, _ = torch.cuda.mem_get_info(self.device)
+        send_schema = captured.get("send_schema")
         local_info = {
-            "send_schema": captured.get("send_schema"),
+            "send_schema": send_schema,
             "recv_schema": recv_schema,
             "fresh_alloc": bool(captured.get("fresh_alloc", False)),
             "free_bytes": int(free_bytes),
         }
+        if packed:
+            local_info.update(exchange.local_capabilities(send_schema, pp))
         gathered: list[dict] = [None] * pp.world_size  # type: ignore[list-item]
         dist.all_gather_object(gathered, local_info, group=pp.cpu_group)
 
@@ -286,9 +319,20 @@ class IluWorker(Worker):
         max_tokens = getattr(
             runner, "max_num_tokens", self.scheduler_config.max_num_batched_tokens
         )
+        if packed:
+            self._pp_packed_exchange = exchange.negotiate(
+                self.device, pp, gathered, max_tokens
+            )
+            if self._pp_packed_exchange is None:
+                return
+
+            # Packed fallback needs the original buffers until every rank agrees.
+            if recv_schema is not None:
+                _shrink_pp_buffers(runner, self.model_config.dtype, self.device)
+            return
+
         max_hop_bytes = max(
-            schema_bytes(gathered[h]["send_schema"], max_tokens)
-            for h in range(pp.world_size - 1)
+            schema_bytes(info["send_schema"], max_tokens) for info in gathered[:-1]
         )
         min_free = min(info["free_bytes"] for info in gathered)
         min_headroom = max(256 << 20, 2 * max_hop_bytes)
@@ -1017,26 +1061,7 @@ class IluWorker(Worker):
                 _execute_with_received_pp_tensors, self.model_runner, original
             )
         try:
-            send_schema = getattr(self, "_pp_send_schema", None)
-            recv_schema = getattr(self, "_pp_recv_schema", None)
-            if rows > 0 and (send_schema is not None or recv_schema is not None):
-                from vllm.distributed import get_pp_group
-
-                defer = bool(getattr(self, "_pp_defer_send_wait", False))
-                pending = defer_pp_send_wait(self) if defer else ()
-                with schema_pp_exchange(
-                    get_pp_group(),
-                    rows,
-                    self.device,
-                    send_schema=send_schema,
-                    recv_schema=recv_schema,
-                    pending=pending,
-                    retain_send=defer,
-                ):
-                    result = self._run_execute_model(scheduler_output)
-            else:
-                if getattr(self, "_pp_deferred_sends", None):
-                    drain_pp_send_wait(self)
+            with exchange_for_step(self, scheduler_output):
                 result = self._run_execute_model(scheduler_output)
             if replay is not None and result is not None:
                 replay.finish_step()
@@ -1066,6 +1091,9 @@ class IluWorker(Worker):
         if self._cq_worker_state is not None:
             self._cq_worker_state.close()
             self._cq_worker_state = self._cq_replay = None
+        if getattr(self, "_pp_packed_exchange", None) is not None:
+            self._pp_packed_exchange.close()
+            self._pp_packed_exchange = None
         drain_pp_send_wait(self)
         if getattr(self, "prefix_state", None) is not None:
             self.prefix_state.shutdown()

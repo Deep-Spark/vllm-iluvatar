@@ -11,6 +11,7 @@ import queue
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
@@ -165,11 +166,15 @@ class IluNixlPushConnectorWorkerMixin(
         self._inflight_send_engines: dict[str, str] = {}
         self._inflight_send_targets: dict[str, tuple[str, str, list[int]]] = {}
         self._obs_stats = PushObservabilityStats()
+        self._nixl_lifecycle_lock = threading.RLock()
+        self._nixl_shutting_down = False
 
         # Single-Owner NIXL Actor inboxes (main/initiator -> nixl-push-writer)
         self._handshake_install_inbox: queue.Queue[_HandshakeInstallTask] = (
             queue.Queue()
         )
+        self._pending_handshake_install_lock = threading.Lock()
+        self._pending_handshake_install_futures: set[Future[dict[int, str]]] = set()
         self._hb_send_inbox: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._raw_notif_send_inbox: queue.Queue[tuple[str, bytes]] = queue.Queue()
         self._evict_engine_inbox: queue.Queue[tuple[str, bool]] = queue.Queue()
@@ -670,21 +675,29 @@ class IluNixlPushConnectorWorkerMixin(
     # --- Single-Owner Writer Loop & Control-Plane Disconnect Channel ---- #
 
     def _start_push_writer(self) -> None:
-        if self._push_writer_thread is None:
-            self._push_writer_thread = threading.Thread(
-                target=self._push_writer_loop,
-                daemon=True,
-                name="nixl-push-writer",
-            )
-            self._push_writer_thread.start()
-            logger.info(
-                "nixl-push-writer thread started (rank=%d, explicit_ucx_progress=%s)",
-                self.tp_rank,
-                self._explicit_ucx_progress,
-            )
-        self._start_ctrl_listener()
+        with self._get_nixl_lifecycle_lock():
+            if getattr(self, "_nixl_shutting_down", False):
+                logger.warning(
+                    "Skipping nixl-push-writer start: NIXL shutdown in progress."
+                )
+                return
+            if self._push_writer_thread is None:
+                self._push_writer_thread = threading.Thread(
+                    target=self._push_writer_loop,
+                    daemon=True,
+                    name="nixl-push-writer",
+                )
+                self._push_writer_thread.start()
+                logger.info(
+                    "nixl-push-writer thread started (rank=%d, explicit_ucx_progress=%s)",
+                    self.tp_rank,
+                    self._explicit_ucx_progress,
+                )
+            self._start_ctrl_listener()
 
     def _start_ctrl_listener(self) -> None:
+        if getattr(self, "_nixl_shutting_down", False):
+            return
         if not getattr(self, "_scheduler_side_channel_addr", ""):
             return
         thread = getattr(self, "_ctrl_listener_thread", None)
@@ -1560,7 +1573,14 @@ class IluNixlPushConnectorWorkerMixin(
                     hs_task = self._handshake_install_inbox.get_nowait()
                 except queue.Empty:
                     break
-                if hs_task.done_future.cancelled():
+                if hs_task.done_future.cancelled() or hs_task.done_future.done():
+                    self._untrack_pending_handshake_future(hs_task.done_future)
+                    continue
+                if getattr(self, "_nixl_shutting_down", False):
+                    self._resolve_handshake_install_future(
+                        hs_task.done_future,
+                        exc=RuntimeError("NIXL shutdown in progress."),
+                    )
                     continue
                 try:
                     agents = self._install_fetched_handshake(
@@ -1573,9 +1593,21 @@ class IluNixlPushConnectorWorkerMixin(
                         fetched_ranks=hs_task.fetched_ranks,
                         generation=hs_task.generation,
                     )
-                    hs_task.done_future.set_result(agents)
+                    if getattr(self, "_nixl_shutting_down", False):
+                        self._resolve_handshake_install_future(
+                            hs_task.done_future,
+                            exc=RuntimeError("NIXL shutdown in progress."),
+                        )
+                    else:
+                        self._resolve_handshake_install_future(
+                            hs_task.done_future,
+                            result=agents,
+                        )
                 except Exception as exc:
-                    hs_task.done_future.set_exception(exc)
+                    self._resolve_handshake_install_future(
+                        hs_task.done_future,
+                        exc=exc,
+                    )
 
         # Heartbeat sends
         if hasattr(self, "_hb_send_inbox"):
@@ -4047,6 +4079,10 @@ class IluNixlPushConnectorWorkerMixin(
                 )
 
     def shutdown(self):
+        # Serialize teardown against register_kv_caches() and off-writer
+        # handshake installs so UCX cannot abort inside register_memory(),
+        # add_remote_agent(), or ucp_ep_rkey_unpack() during teardown.
+        self._nixl_shutting_down = True
         # Gracefully drain any active remote sessions on the writer thread
         # before tearing down NIXL resources.
         if self._writer_is_live():
@@ -4073,6 +4109,13 @@ class IluNixlPushConnectorWorkerMixin(
                     break
                 time.sleep(0.01)
 
+        # Wait for any in-flight register_kv_caches() or _nixl_handshake()
+        # enqueue/install to finish before stopping background threads. Because
+        # _nixl_shutting_down is already True, no new registration, writer/ctrl
+        # start, handshake install, or inbox enqueue can begin after this barrier.
+        with self._get_nixl_lifecycle_lock():
+            pass
+
         ctrl_stop = getattr(self, "_ctrl_listener_stop", None)
         if ctrl_stop is not None:
             ctrl_stop.set()
@@ -4081,26 +4124,40 @@ class IluNixlPushConnectorWorkerMixin(
             ctrl_thread.join(timeout=3.0)
         self._ctrl_listener_thread = None
 
-        if self._stager is not None:
-            self._stager.stop()
-            self._stager.join(timeout=5.0)
-            self._stager = None
-        if self._pipeline is not None:
-            self._pipeline.shutdown()
-            self._pipeline = None
+        self._stop_host_wire_on_shutdown()
         writer = getattr(self, "_push_writer_thread", None)
+        writer_alive = False
         if writer is not None:
             self._push_writer_stop.set()
             self._push_writer_wake.set()
             writer.join(timeout=2)
-            if writer.is_alive():
-                # The NIXL agent may still be in use. Its handles must remain
-                # valid until the writer exits.
-                raise RuntimeError("NIXL push writer did not stop before shutdown")
-            self._push_writer_thread = None
+            writer_alive = writer.is_alive()
+            if not writer_alive:
+                self._push_writer_thread = None
+        shutdown_exc = RuntimeError("NIXL shutdown in progress.")
+        hs_inbox = getattr(self, "_handshake_install_inbox", None)
+        if hs_inbox is not None:
+            while True:
+                try:
+                    hs_task = hs_inbox.get_nowait()
+                except queue.Empty:
+                    break
+                self._resolve_handshake_install_future(
+                    hs_task.done_future,
+                    exc=shutdown_exc,
+                )
+        self._fail_pending_handshake_futures(shutdown_exc)
         recovery = getattr(self, "_recovery", None)
         if recovery is not None:
             recovery.shutdown()
+        if writer_alive:
+            executor = getattr(self, "_handshake_initiation_executor", None)
+            if executor is not None:
+                with contextlib.suppress(Exception):
+                    executor.shutdown(wait=False)
+            # The NIXL agent may still be in use. Its handles and wake fd must
+            # remain valid until the writer exits.
+            raise RuntimeError("NIXL push writer did not stop before shutdown")
         try:
             send_lock = getattr(self, "_sending_transfers_lock", None)
             with send_lock or contextlib.nullcontext():
@@ -4116,7 +4173,8 @@ class IluNixlPushConnectorWorkerMixin(
                     with contextlib.suppress(Exception):
                         executor.shutdown(wait=False)
                 return
-            super().shutdown()
+            with self._get_nixl_lifecycle_lock():
+                super().shutdown()
         finally:
             wake = getattr(self, "_push_writer_wake", None)
             if isinstance(wake, PushWriterWake):

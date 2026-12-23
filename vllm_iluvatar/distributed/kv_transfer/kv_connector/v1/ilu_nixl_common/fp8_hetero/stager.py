@@ -62,15 +62,15 @@ class HostWireStager(threading.Thread):
         self._writer_inbox = writer_inbox
         self._writer_wake = writer_wake
         self._device_id = device_id
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
         self._stage_inbox.put(None)
 
     def run(self) -> None:
         current_platform.set_device(self._device_id)
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             task = self._stage_inbox.get()
             if task is None:
                 return

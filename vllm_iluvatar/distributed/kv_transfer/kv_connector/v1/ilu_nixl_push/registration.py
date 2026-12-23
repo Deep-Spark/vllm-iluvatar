@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -54,6 +55,7 @@ from .metadata import (
 )
 
 logger = init_logger(__name__)
+_NIXL_LIFECYCLE_LOCK_INIT = threading.Lock()
 
 
 class RegistrationMixin:
@@ -62,6 +64,34 @@ class RegistrationMixin:
     @property
     def _worker_device_id(self) -> int:
         return self.device_id if self._cuda_device_id is None else self._cuda_device_id
+
+    def _get_nixl_lifecycle_lock(self) -> threading.RLock:
+        lock = getattr(self, "_nixl_lifecycle_lock", None)
+        if lock is None:
+            with _NIXL_LIFECYCLE_LOCK_INIT:
+                lock = getattr(self, "_nixl_lifecycle_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._nixl_lifecycle_lock = lock
+        return lock
+
+    def _stop_host_wire_on_shutdown(self) -> None:
+        stager = getattr(self, "_stager", None)
+        if stager is not None:
+            stager.stop()
+            stager.join(timeout=5.0)
+            is_alive = getattr(stager, "is_alive", None)
+            if callable(is_alive) and is_alive():
+                logger.warning(
+                    "Host wire stager did not stop before shutdown; "
+                    "retaining stager and pipeline references."
+                )
+                return
+            self._stager = None
+        pipeline = getattr(self, "_pipeline", None)
+        if pipeline is not None:
+            pipeline.shutdown()
+            self._pipeline = None
 
     def _wire_cache_dtype(self) -> str:
         if self._hetero_cfg.enabled:
@@ -474,58 +504,68 @@ class RegistrationMixin:
         self._stager.start()
         return pool.layer_views
 
-    def _init_packed_slab_registration(self, storage: Any) -> None:
-        self.transfer_topo = self._new_push_transfer_topology()
-        self.compat_hash = self._compute_push_compat_hash()
-        if self._pool is not None:
-            base_addr, total_size, self.device_id, _ = self._pool.nixl_reg_entry()
-            assert total_size == storage.nbytes()
-        else:
-            total_size = storage.nbytes()
-            base_addr = storage.data_ptr()
-            if storage.device.type == "cpu":
-                self.device_id = 0
-                self.nixl_memory_type = "DRAM"
+    def _init_packed_slab_registration(self, storage: Any) -> bool:
+        with self._get_nixl_lifecycle_lock():
+            if getattr(self, "_nixl_shutting_down", False):
+                logger.warning(
+                    "Skipping packed KV cache registration: NIXL shutdown in progress."
+                )
+                return False
+            self.transfer_topo = self._new_push_transfer_topology()
+            self.compat_hash = self._compute_push_compat_hash()
+            if self._pool is not None:
+                base_addr, total_size, self.device_id, _ = self._pool.nixl_reg_entry()
+                assert total_size == storage.nbytes()
             else:
-                assert storage.device.index is not None
-                self.device_id = storage.device.index
+                total_size = storage.nbytes()
+                base_addr = storage.data_ptr()
+                if storage.device.type == "cpu":
+                    self.device_id = 0
+                    self.nixl_memory_type = "DRAM"
+                else:
+                    assert storage.device.index is not None
+                    self.device_id = storage.device.index
 
-        block_stride = total_size // self.num_blocks
-        self.block_len_per_layer = [block_stride]
-        self.block_stride_per_layer = [block_stride]
-        self.num_regions = 1
-        self.num_descs = self.num_blocks
-        self.region_num_blocks = [self.num_blocks]
-        self.region_mem_types = [self.nixl_memory_type]
-        self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [base_addr]
+            block_stride = total_size // self.num_blocks
+            self.block_len_per_layer = [block_stride]
+            self.block_stride_per_layer = [block_stride]
+            self.num_regions = 1
+            self.num_descs = self.num_blocks
+            self.region_num_blocks = [self.num_blocks]
+            self.region_mem_types = [self.nixl_memory_type]
+            self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [base_addr]
 
-        descs = self.nixl_wrapper.get_reg_descs(
-            [(base_addr, total_size, self.device_id, "")], self.nixl_memory_type
-        )
-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        self._registered_descs.append(descs)
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
-        (
-            self.src_xfer_handles_by_block_size[self.block_size],
-            self.src_blocks_data,
-        ) = self.register_local_xfer_handler(self.block_size)
+            descs = self.nixl_wrapper.get_reg_descs(
+                [(base_addr, total_size, self.device_id, "")], self.nixl_memory_type
+            )
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            self._registered_descs.append(descs)
+            self.dst_num_blocks[self.engine_id] = self.num_blocks
+            (
+                self.src_xfer_handles_by_block_size[self.block_size],
+                self.src_blocks_data,
+            ) = self.register_local_xfer_handler(self.block_size)
+            return True
 
     def _register_packed_kv_cache(
         self,
         storage: Any,
         kv_caches: dict[str, torch.Tensor] | None = None,
         active_layers: set[str] | None = None,
-    ) -> None:
+    ) -> bool:
         parent_packed = getattr(super(), "_register_packed_kv_cache", None)
         if self._wire_plan is None:
             if parent_packed is not None:
                 parent_packed(storage)
-            else:
-                self._init_packed_slab_registration(storage)
+                if getattr(self, "_nixl_shutting_down", False):
+                    return False
+            elif not self._init_packed_slab_registration(storage):
+                return False
             packed_tensors = self.kv_cache_config.kv_cache_tensors
             layer_specs = self._layer_specs
         else:
-            self._init_packed_slab_registration(storage)
+            if not self._init_packed_slab_registration(storage):
+                return False
             packed_tensors = self._wire_plan.wire_config.kv_cache_tensors
             layer_specs = self._wire_plan.wire_specs
 
@@ -640,6 +680,7 @@ class RegistrationMixin:
             self.src_xfer_handles_by_block_size[self.block_size],
             self.src_blocks_data,
         ) = self.register_local_xfer_handler(self.block_size)
+        return True
 
     def _build_fa_local(
         self, base_addresses: list[int], block_size_ratio: int
@@ -756,6 +797,19 @@ class RegistrationMixin:
         kv_caches: dict[str, torch.Tensor],
         kv_cache_scales: dict[str, torch.Tensor] | None = None,
     ) -> None:
+        with self._get_nixl_lifecycle_lock():
+            if getattr(self, "_nixl_shutting_down", False):
+                logger.warning(
+                    "Skipping register_kv_caches: NIXL shutdown in progress."
+                )
+                return
+            self._register_kv_caches_locked(kv_caches, kv_cache_scales=kv_cache_scales)
+
+    def _register_kv_caches_locked(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        kv_cache_scales: dict[str, torch.Tensor] | None = None,
+    ) -> None:
         compute_caches = kv_caches
         skip_layers = get_skip_layers()
         skip_mtp_name = getattr(self, "dsv41_layout", None) is not None
@@ -776,11 +830,17 @@ class RegistrationMixin:
 
         if self._host_staging_producer:
             self._setup_host_wire(compute_caches, kv_cache_scales=kv_cache_scales)
+            if getattr(self, "_nixl_shutting_down", False):
+                self._stop_host_wire_on_shutdown()
+                return
             assert self._pool is not None
-            self._register_packed_kv_cache(
+            registered = self._register_packed_kv_cache(
                 self._pool.storage(),
                 active_layers=set(active_compute_caches),
             )
+            if not registered or getattr(self, "_nixl_shutting_down", False):
+                self._stop_host_wire_on_shutdown()
+                return
             self.device_kv_caches = compute_caches
             self._normalize_single_pp_split(self.layer_region_ids)
             self.region_ids_by_group = self._build_region_ids_by_group(
@@ -792,6 +852,9 @@ class RegistrationMixin:
             self._local_desc_cumsum = exclusive_cumsum(list(self.region_num_blocks))
             self.compat_hash = self._compute_push_compat_hash()
             self._set_push_handshake_metadata()
+            if getattr(self, "_nixl_shutting_down", False):
+                self._stop_host_wire_on_shutdown()
+                return
             self._start_push_writer()
             return
 

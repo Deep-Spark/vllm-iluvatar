@@ -135,7 +135,7 @@ class IluWorker(Worker):
         # Unit tests may construct IluWorker without vllm_config.
         vllm_config = getattr(self, "vllm_config", None)
         if vllm_config is not None:
-            run_worker_init_hooks(vllm_config)
+            run_worker_init_hooks(vllm_config, worker=self)
         super().init_device()
 
         # V1 only arms this event for async scheduling. Sync PP can also

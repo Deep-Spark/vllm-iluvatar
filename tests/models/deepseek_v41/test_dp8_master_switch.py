@@ -279,3 +279,164 @@ def test_dp8_extensions_unregister_clears_hooks(monkeypatch):
     assert "ixmm_fp4fp8" not in ilu_compute_backend._COMPUTE_EXTENSIONS
     assert len(mxfp4_moe._WEIGHT_FINALIZE_HOOKS) == 0
     assert sparse_attn_indexer._INDEXER_TOPK_EXTENSION is None
+
+
+def test_dp_consume_restores_idle_bit_without_callback():
+    import torch
+
+    from vllm_iluvatar import runtime_extensions
+
+    runtime_extensions.reset_runtime_extensions()
+    # Mixed config: one rank voted GC (bit 1) while all ranks are idle (bit 0).
+    packed = torch.tensor([3, 1, 1, 1, 1, 1, 1, 1], dtype=torch.int32)
+    runtime_extensions.dp_consume(packed)
+    assert bool(torch.all(packed == 1).item()) is True
+
+
+def test_sync_gc_binds_only_eligible_worker_instance_and_unbinds_on_shutdown(
+    monkeypatch,
+):
+    from vllm_iluvatar import runtime_extensions
+    from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+        patch_dp8_runtime,
+    )
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime import cq_gc_sync
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("DP8_16K_SYNC_GC", "hi")
+
+    class DummyWorker:
+        def __init__(self, vllm_config):
+            self.vllm_config = vllm_config
+            self.exec_calls = 0
+            self.shutdown_calls = 0
+
+        def execute_model(self, *args, **kwargs):
+            self.exec_calls += 1
+            return "ok"
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+
+    orig_cls_exec = DummyWorker.execute_model
+    orig_cls_shutdown = DummyWorker.shutdown
+
+    target_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                architectures=["DeepseekV41ForCausalLM"],
+            )
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+    )
+    other_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3",
+                architectures=["Qwen3ForCausalLM"],
+            )
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+    )
+
+    runtime_extensions.reset_runtime_extensions()
+    runtime_extensions.register_worker_init_hook(patch_dp8_runtime._install_sync_gc)
+    try:
+        target_worker = DummyWorker(target_cfg)
+        other_worker = DummyWorker(other_cfg)
+
+        runtime_extensions.run_worker_init_hooks(target_cfg, worker=target_worker)
+        runtime_extensions.run_worker_init_hooks(other_cfg, worker=other_worker)
+
+        # Shared worker class methods are never monkey-patched.
+        assert DummyWorker.execute_model is orig_cls_exec
+        assert DummyWorker.shutdown is orig_cls_shutdown
+
+        # Only the eligible worker instance receives instance-level wrappers.
+        assert "execute_model" in target_worker.__dict__
+        assert "shutdown" in target_worker.__dict__
+        assert "execute_model" not in other_worker.__dict__
+        assert "shutdown" not in other_worker.__dict__
+
+        assert target_worker.execute_model() == "ok"
+        assert other_worker.execute_model() == "ok"
+        assert target_worker.exec_calls == 1
+        assert other_worker.exec_calls == 1
+        assert runtime_extensions._DP_CONSUME is cq_gc_sync.consume
+
+        target_worker.shutdown()
+        assert target_worker.shutdown_calls == 1
+        assert "execute_model" not in target_worker.__dict__
+        assert "shutdown" not in target_worker.__dict__
+        assert cq_gc_sync.owners == 0
+        assert runtime_extensions._DP_CONSUME is None
+    finally:
+        cq_gc_sync.restore()
+        runtime_extensions.reset_runtime_extensions()
+
+
+def test_sync_gc_telemetry_creates_missing_parents_and_handles_oserror(
+    monkeypatch, tmp_path
+):
+    import torch
+
+    from vllm_iluvatar import runtime_extensions
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime import cq_gc_sync
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("DP8_16K_SYNC_GC", "hi")
+    monkeypatch.setenv("DP8_GC_SAMPLE", "1")
+    trace_dir = tmp_path / "missing-parent" / "nested" / "trace"
+    monkeypatch.setenv("DP8_STEP_TRACE_DIR", str(trace_dir))
+
+    class DummyWorker:
+        def execute_model(self):
+            return "ok"
+
+        def shutdown(self):
+            pass
+
+    target_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                architectures=["DeepseekV41ForCausalLM"],
+            )
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
+    )
+
+    worker = DummyWorker()
+    try:
+        assert cq_gc_sync.attach_worker(worker, target_cfg) is True
+        assert (trace_dir.parent / "gc-samples").is_dir()
+
+        def _boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(cq_gc_sync, "sample", _boom)
+        assert worker.execute_model() == "ok"
+        assert worker._cq_gc_path is None
+
+        # Simulate collect logfile write failure: must not raise and must disable logfile.
+        class _BadPath:
+            def open(self, *args, **kwargs):
+                raise OSError("read-only fs")
+
+        cq_gc_sync.logfile = _BadPath()
+        packed = torch.tensor([3, 1], dtype=torch.int32)
+        cq_gc_sync.consume(packed)
+        assert bool(torch.all(packed == 1).item()) is True
+        assert cq_gc_sync.logfile is None
+    finally:
+        worker.shutdown()
+        cq_gc_sync.restore()
+        runtime_extensions.reset_runtime_extensions()

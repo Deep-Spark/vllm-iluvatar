@@ -21,12 +21,9 @@ import os
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_patch import general_patch as p
 from vllm_iluvatar.runtime_extensions import (
-    register_dp_vote_hooks,
     register_ragged_extension,
     register_worker_init_hook,
 )
-
-_gc_installed = False
 
 
 def _dp8_getenv(name: str, default=None):
@@ -63,23 +60,12 @@ def _bind_staged_write(vllm_config) -> None:
     bind_staged_write_opt_model(vllm_config)
 
 
-def _install_sync_gc(vllm_config) -> None:
-    global _gc_installed
-    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
-    from vllm_iluvatar.ilu_util.arch import is_ivcore30
-
-    if (
-        _gc_installed
-        or _dp8_getenv("DP8_16K_SYNC_GC") != "hi"
-        or not (is_ivcore30() and is_ilu_dsv41_config(vllm_config))
-    ):
+def _install_sync_gc(vllm_config, worker=None) -> None:
+    if worker is None or _dp8_getenv("DP8_16K_SYNC_GC") != "hi":
         return
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime import cq_gc_sync
-    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
 
-    _gc_installed = True
-    register_dp_vote_hooks(cq_gc_sync.vote, cq_gc_sync.consume)
-    cq_gc_sync.attach(IluWorker)
+    cq_gc_sync.attach_worker(worker, vllm_config)
 
 
 def _apply() -> None:

@@ -205,15 +205,17 @@ class IluGlmMoeDsaMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         scheme = getattr(self.down_proj, "scheme", None)
+        fuse_activation = envs.VLLM_ILU_FUSE_ACT_QUANT
         self.fuse_act_quant = (
-            fuse_act_quant
+            fuse_activation
+            and fuse_act_quant
             and isinstance(scheme, IluW8A8Int8LinearBackend)
             and not scheme.is_static_input_scheme
             and scheme.input_symmetric
         )
         self.fuse_act_quant_fp8 = (
-            fuse_act_quant_fp8
-            and _fuse_norm_quant_enabled()
+            fuse_activation
+            and fuse_act_quant_fp8
             and supports_fp8_linear_input(self.down_proj)
             and self.down_proj.input_is_parallel
         )

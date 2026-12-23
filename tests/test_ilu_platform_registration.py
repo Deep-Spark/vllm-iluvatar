@@ -157,6 +157,7 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     monkeypatch.delenv("VLLM_ILU_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_GDN_ATTN_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", raising=False)
+    monkeypatch.delenv("VLLM_ILU_FUSE_ACT_QUANT", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_NORM_QUANT", raising=False)
     monkeypatch.delenv("VLLM_ILU_FUSE_MOE_W13", raising=False)
 
@@ -193,6 +194,7 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", "0")
     assert rms_rope_reader() is False
 
+    fuse_act = registered["VLLM_ILU_FUSE_ACT_QUANT"]
     fuse_norm = registered["VLLM_ILU_FUSE_NORM_QUANT"]
     fuse_w13 = registered["VLLM_ILU_FUSE_MOE_W13"]
     assert fuse_norm() is True
@@ -201,6 +203,12 @@ def test_new_ilu_env_readers_are_registered(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_FUSE_MOE_W13", "0")
     assert fuse_norm() is False
     assert fuse_w13() is False
+    assert fuse_act() is True
+    monkeypatch.setenv("VLLM_ILU_FUSE_ACT_QUANT", "0")
+    assert fuse_act() is False
+    monkeypatch.setenv("VLLM_ILU_FUSE_ACT_QUANT", "1")
+    assert fuse_act() is True
+    assert fuse_norm() is False
 
 
 @pytest.mark.parametrize(

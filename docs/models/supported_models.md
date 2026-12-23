@@ -91,7 +91,9 @@ BF16 输入的 FP8 einsum。仅当输出投影接受逐行量化输入时，V �
 `VLLM_ILU_FUSE_NORM_QUANT=0` 可关闭归一化量化融合，不影响 V 到输出投影的
 量化传递。`VLLM_ILU_GLM_DSA_FP8_ABSORB_UP=0` 可恢复 BF16 吸收投影。
 MoE 的 Post Norm 仅为可复用 FP8 输入的共享专家启用融合，路由专家自行量化。
-ivcore11 的 Dense MLP 保留分步激活和 INT8 量化，共享专家沿用原策略。
+`VLLM_ILU_FUSE_ACT_QUANT` 独立控制 SwiGLU 与量化融合，默认开启。适用于动态
+对称 INT8 共享专家和支持预量化输入的 ivcore30 FP8 Dense MLP 与共享专家。
+设为 `0` 并重启可恢复分步计算。ivcore11 的 Dense MLP 始终沿用分步 INT8 路径。
 
 ### 验证共享专家归并
 

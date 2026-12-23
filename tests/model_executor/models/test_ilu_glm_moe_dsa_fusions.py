@@ -59,13 +59,15 @@ def make_mlp(
 
 
 @pytest.mark.parametrize("norm_enabled", [False, True])
-def test_ivcore11_dense_mlp_keeps_split_int8(monkeypatch, norm_enabled):
+@pytest.mark.parametrize("act_enabled", [False, True])
+def test_ivcore11_dense_mlp_keeps_split_int8(monkeypatch, norm_enabled, act_enabled):
     from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
         ilu_fp8_block_scaled_mm as scaled_mm,
     )
 
     monkeypatch.setattr(scaled_mm, "_is_ivcore30_fn", lambda: False)
     monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", norm_enabled)
+    monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FUSE_ACT_QUANT", act_enabled)
     shared = make_mlp(monkeypatch)
     monkeypatch.setattr(model_mod.IluGlmMoeDsaDecoderLayer, "mla_attention_cls", Mock())
     monkeypatch.setattr(model_mod, "RMSNorm", Mock())
@@ -78,8 +80,12 @@ def test_ivcore11_dense_mlp_keeps_split_int8(monkeypatch, norm_enabled):
     monkeypatch.setattr(ixf_ops, "silu_and_mul_quant", quant)
     assert dense(x) is x
     quant.assert_not_called()
-    assert shared(x)[0] is quant.return_value[0]
-    quant.assert_called_once_with(x)
+    if act_enabled:
+        assert shared(x)[0] is quant.return_value[0]
+        quant.assert_called_once_with(x)
+    else:
+        assert shared(x) is x
+        quant.assert_not_called()
 
 
 @pytest.mark.parametrize("shared_fp8", [False, True])
@@ -237,21 +243,38 @@ def test_fp8_norm_removes_prequant_on_consumer_failure(monkeypatch):
     assert _lookup_activation_prequant(x) is None
 
 
+@requires_corex30
+@pytest.mark.parametrize("norm_enabled", [False, True])
+@pytest.mark.parametrize("act_enabled", [False, True])
 @pytest.mark.parametrize("tokens", [1, 4, 16, 17, 64])
 @torch.inference_mode()
-def test_fp8_swiglu_down_projection_reuses_quant(monkeypatch, cuda_device, tokens):
+def test_fp8_swiglu_down_projection_reuses_quant(
+    monkeypatch, cuda_device, tokens, norm_enabled, act_enabled
+):
     from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
         Fp8LinearInput,
+        IluFp8BlockScaledMMKernel,
     )
 
-    mlp = make_mlp(monkeypatch, w8a8=False)
-    mlp.fuse_act_quant_fp8 = True
+    monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", norm_enabled)
+    monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FUSE_ACT_QUANT", act_enabled)
+    monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", False)
+    method = SimpleNamespace(
+        fp8_linear=object.__new__(IluFp8BlockScaledMMKernel),
+        block_quant=True,
+        int8_scheme=None,
+    )
+    mlp = make_mlp(monkeypatch, w8a8=False, quant_method=method)
+    assert mlp.fuse_act_quant_fp8 is act_enabled
     x = torch.randn(tokens, 1024, device=cuda_device, dtype=torch.bfloat16)
     gate, up = x.float().chunk(2, -1)
     expected = F.silu(gate) * up
     mlp.act_fn.forward = lambda _: expected.bfloat16()
 
     def down(pair):
+        if not act_enabled:
+            assert isinstance(pair, torch.Tensor) and pair.dtype == torch.bfloat16
+            return pair.float(), None
         assert isinstance(pair, Fp8LinearInput)
         q, scale = pair
         return q.float() * scale.reshape(-1, 1), None

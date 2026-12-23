@@ -76,7 +76,8 @@
 - GLM-5.2 在 ivcore30 上按投影能力复用 FP8 输入，打包的 FP8 MoE 可在
   归并时按 DP 行偏移加入共享专家结果。该归并要求启用共享专家与 AllGather 重叠。
   仅 Q 投影的小批量 Decode 按形状保留 GEMV 分派，V 投影的量化复用独立于
-  `VLLM_ILU_FUSE_NORM_QUANT`。ivcore11 Dense MLP 沿用原分步量化。
+  `VLLM_ILU_FUSE_NORM_QUANT`。`VLLM_ILU_FUSE_ACT_QUANT=0` 可独立关闭
+  SwiGLU 与 INT8 或 FP8 量化融合。ivcore11 Dense MLP 沿用原分步量化。
   适用条件和回退方法见[支持模型](docs/models/supported_models.md)。
 
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。

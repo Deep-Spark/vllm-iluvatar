@@ -500,6 +500,7 @@ if TYPE_CHECKING:
     VLLM_ILU_HBM_ECC_KMSG: bool = False
     VLLM_ILU_HBM_ECC_KILL_PROCESS_GROUP: bool = False
     VLLM_ILU_MALLOC_TAIL_PAD: bool = False
+    VLLM_ILU_FUSE_ACT_QUANT: bool = True
     VLLM_ILU_FUSE_NORM_QUANT: bool = True
     VLLM_ILU_FUSE_MOE_W13: bool = True
     VLLM_ILU_GLM_SAMPLING_MODE: str = "off"
@@ -1195,6 +1196,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         128 * 1024 * 1024,
         minimum=1,
     ),
+    "VLLM_ILU_FUSE_ACT_QUANT": _bool_reader("VLLM_ILU_FUSE_ACT_QUANT", "1"),
     "VLLM_ILU_FUSE_NORM_QUANT": _bool_reader("VLLM_ILU_FUSE_NORM_QUANT", "1"),
     "VLLM_ILU_FUSE_MOE_W13": _bool_reader("VLLM_ILU_FUSE_MOE_W13", "1"),
     "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV": _bool_reader(

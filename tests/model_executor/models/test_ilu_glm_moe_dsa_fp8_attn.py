@@ -29,12 +29,8 @@ def test_backend_supports_bf16_and_fp8_packed_head_sizes():
 
 
 def test_resolve_fp8_kv_scale_global_env_float(monkeypatch):
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.03125", raising=False
-    )
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "", raising=False
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.03125")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
 
     scale, source = attn_mod._resolve_glm_dsa_fp8_kv_scale(
         "model.layers.3.self_attn.attn"
@@ -55,15 +51,8 @@ def test_resolve_fp8_kv_scale_json_table_prefers_prefix(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "", raising=False
-    )
-    monkeypatch.setattr(
-        attn_mod.envs,
-        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH",
-        str(path),
-        raising=False,
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(path))
 
     scale1, source1 = attn_mod._resolve_glm_dsa_fp8_kv_scale(
         "model.layers.1.self_attn.attn"
@@ -81,15 +70,8 @@ def test_resolve_fp8_kv_scale_json_table_prefers_prefix(tmp_path, monkeypatch):
 def test_resolve_fp8_kv_scale_missing_json_key_falls_back(tmp_path, monkeypatch):
     path = tmp_path / "scales.json"
     path.write_text(json.dumps({"other.layer": 0.1}), encoding="utf-8")
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "", raising=False
-    )
-    monkeypatch.setattr(
-        attn_mod.envs,
-        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH",
-        str(path),
-        raising=False,
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(path))
 
     scale, source = attn_mod._resolve_glm_dsa_fp8_kv_scale(
         "model.layers.0.self_attn.attn"
@@ -100,12 +82,8 @@ def test_resolve_fp8_kv_scale_missing_json_key_falls_back(tmp_path, monkeypatch)
 
 
 def test_resolve_fp8_kv_scale_online_default(monkeypatch):
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "", raising=False
-    )
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "", raising=False
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
 
     scale, source = attn_mod._resolve_glm_dsa_fp8_kv_scale(
         "model.layers.0.self_attn.attn"
@@ -331,12 +309,8 @@ def _make_sparse_mla(
 ):
     """Exercise the actual constructor, including TP1's 64 local heads."""
     monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", env_enabled)
-    monkeypatch.setattr(
-        attn_mod.envs,
-        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE",
-        "0.02" if scale_frozen else "",
-    )
-    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.02" if scale_frozen else "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
     monkeypatch.setattr(
         attn_mod,
         "get_current_vllm_config",
@@ -644,15 +618,8 @@ def test_resolve_fp8_kv_scale_vlm_prefix_validation_and_strict_mtp(
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "", raising=False
-    )
-    monkeypatch.setattr(
-        attn_mod.envs,
-        "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH",
-        str(path),
-        raising=False,
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", str(path))
 
     # VLM language_model.model. prefix matches model. key and vice versa.
     s0, _ = attn_mod._resolve_glm_dsa_fp8_kv_scale(

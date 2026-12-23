@@ -1046,16 +1046,32 @@ class IluFlashMLASparseImpl(
         if lens.dtype != torch.int32 or not lens.is_contiguous():
             lens = lens.to(dtype=torch.int32, memory_format=torch.contiguous_format)
         kpool = 4 if use_pool4 else 1
+        compute_mode = getattr(self, "mr_int8_compute_mode", "default")
         args = (query, cache, ind, lens, output, self.softmax_scale)
-        workspace_bytes = self.mr_int8_get_workspace(*args, kpool=kpool)
-        workspace = (
-            borrow_workspace_tensors(
-                ((workspace_bytes,), torch.uint8), device=q.device
-            )[0]
-            if workspace_bytes
-            else None
-        )
-        self.mr_int8_sparse_mla(*args, workspace=workspace, kpool=kpool)
+        if compute_mode != "default":
+            workspace_bytes = self.mr_int8_get_workspace(
+                *args, kpool=kpool, compute_mode=compute_mode
+            )
+            workspace = (
+                borrow_workspace_tensors(
+                    ((workspace_bytes,), torch.uint8), device=q.device
+                )[0]
+                if workspace_bytes
+                else None
+            )
+            self.mr_int8_sparse_mla(
+                *args, workspace=workspace, kpool=kpool, compute_mode=compute_mode
+            )
+        else:
+            workspace_bytes = self.mr_int8_get_workspace(*args, kpool=kpool)
+            workspace = (
+                borrow_workspace_tensors(
+                    ((workspace_bytes,), torch.uint8), device=q.device
+                )[0]
+                if workspace_bytes
+                else None
+            )
+            self.mr_int8_sparse_mla(*args, workspace=workspace, kpool=kpool)
         return output.squeeze(1)
 
     def record_logical_topk_ready(self) -> None:

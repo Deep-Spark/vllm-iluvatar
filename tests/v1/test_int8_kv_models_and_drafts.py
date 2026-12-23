@@ -895,3 +895,46 @@ def test_step5_mtp3_tp4_pp4_real_checkpoint_config(_cpu_int8_vllm, mode):
         assert {name for group in config.kv_cache_groups for name in group.layer_names} == set(worker)
         for group in config.kv_cache_groups:
             assert group.kv_cache_spec.cache_dtype_str == plan.cache_dtype_tag
+
+
+def test_glm5next_compute_mode_options_and_capabilities():
+    # Default (auto) preserves legacy required_l2_capabilities for backwards compatibility.
+    cfg_auto = _cfg("Glm5NextForCausalLM", block_size=64)
+    plan_auto = resolve_int8_kv_plan(cfg_auto)
+    assert plan_auto is not None
+    assert plan_auto.option("compute_mode", "auto") == "auto"
+    assert plan_auto.required_l2_capabilities == (
+        "decode_sparse_mla_mr_int8",
+        "decode_sparse_mla_mr_int8_pool4",
+    )
+
+    # Explicit s8_mma requires the s8 MMA L2 capability.
+    cfg_s8 = _cfg(
+        "Glm5NextForCausalLM", block_size=64, ilu_kv={"compute_mode": "s8_mma"}
+    )
+    plan_s8 = resolve_int8_kv_plan(cfg_s8)
+    assert plan_s8 is not None
+    assert plan_s8.option("compute_mode") == "s8_mma"
+    assert plan_s8.required_l2_capabilities == (
+        "decode_sparse_mla_mr_int8",
+        "decode_sparse_mla_mr_int8_pool4",
+        "decode_sparse_mla_mr_int8_s8_mma",
+    )
+
+    # Explicit mode_a stays compatible without s8_mma capability.
+    cfg_mode_a = _cfg(
+        "Glm5NextForCausalLM",
+        block_size=64,
+        ilu_kv={"compute_mode": "mode_a", "pool4": False},
+    )
+    plan_mode_a = resolve_int8_kv_plan(cfg_mode_a)
+    assert plan_mode_a is not None
+    assert plan_mode_a.option("compute_mode") == "mode_a"
+    assert plan_mode_a.required_l2_capabilities == ("decode_sparse_mla_mr_int8",)
+
+    # Invalid compute_mode is rejected loudly.
+    cfg_bad = _cfg(
+        "Glm5NextForCausalLM", block_size=64, ilu_kv={"compute_mode": "fp4"}
+    )
+    with pytest.raises(ValueError, match="compute_mode"):
+        resolve_int8_kv_plan(cfg_bad)

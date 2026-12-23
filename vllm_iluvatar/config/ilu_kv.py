@@ -81,9 +81,10 @@ _TARGET_CONTEXTS = _ConfigSideTable()
 ILU_KV_SCHEMA_VERSION = 1
 
 _ALLOWED_TOP_LEVEL_KEYS = frozenset(
-    {"schema_version", "scale_mode", "scale_path", "pool4", "observe"}
+    {"schema_version", "scale_mode", "scale_path", "pool4", "observe", "compute_mode"}
 )
 _ALLOWED_SCALE_MODES = frozenset({"dynamic", "static", "first"})
+_ALLOWED_COMPUTE_MODES = frozenset({"auto", "mode_a", "s8_mma"})
 
 _LEGACY_QUANT_ENV_KEYS = (
     "VLLM_ILU_FLASH_ATTN_QUANT_TYPE",
@@ -365,6 +366,18 @@ def parse_ilu_kv_options(vllm_config: Any) -> dict[str, Any]:
                 f"additional_config.ilu_kv.observe must be a bool, got {observe!r}"
             )
         normalized["observe"] = observe
+
+    if "compute_mode" in raw:
+        compute_mode = raw["compute_mode"]
+        if (
+            not isinstance(compute_mode, str)
+            or compute_mode not in _ALLOWED_COMPUTE_MODES
+        ):
+            raise ValueError(
+                f"additional_config.ilu_kv.compute_mode must be one of "
+                f"{sorted(_ALLOWED_COMPUTE_MODES)}, got {compute_mode!r}"
+            )
+        normalized["compute_mode"] = compute_mode
 
     return normalized
 

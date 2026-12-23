@@ -139,6 +139,7 @@ def _resolve_glm5next_plan(
     scale_path = options.get("scale_path")
     pool4 = bool(options.get("pool4", True))
     observe = bool(options.get("observe", False))
+    compute_mode = options.get("compute_mode", "auto")
 
     if scale_mode in ("static", "first"):
         if not scale_path:
@@ -167,11 +168,12 @@ def _resolve_glm5next_plan(
             "use read-only scale_mode='static' with observe=False for DP>1 serving"
         )
 
-    required_caps: tuple[str, ...] = (
-        ("decode_sparse_mla_mr_int8", "decode_sparse_mla_mr_int8_pool4")
-        if pool4
-        else ("decode_sparse_mla_mr_int8",)
-    )
+    required_caps_list: list[str] = ["decode_sparse_mla_mr_int8"]
+    if pool4:
+        required_caps_list.append("decode_sparse_mla_mr_int8_pool4")
+    if compute_mode == "s8_mma":
+        required_caps_list.append("decode_sparse_mla_mr_int8_s8_mma")
+    required_caps: tuple[str, ...] = tuple(required_caps_list)
 
     return KvPlan(
         model_id="glm5next",
@@ -200,7 +202,9 @@ GLM5_NEXT_INT8_KV_DESCRIPTOR = Int8KvDescriptor(
     layout_kind="mla_packed_footer",
     supported_archs=("ivcore11",),
     required_l2_capabilities=("decode_sparse_mla_mr_int8",),
-    allowed_options=frozenset({"scale_mode", "scale_path", "pool4", "observe"}),
+    allowed_options=frozenset(
+        {"scale_mode", "scale_path", "pool4", "observe", "compute_mode"}
+    ),
     allow_kv_transfer=False,
     allow_pcp=False,
     allow_dcp=False,

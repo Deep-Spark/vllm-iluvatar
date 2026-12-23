@@ -150,6 +150,11 @@ _CAPABILITY_PROBES: dict[str, tuple[str, ...]] = {
         "has_decode_sparse_mla_mr_int8_pool4",
         "sparse_mla_mr_int8_pool4_ixattn_available",
     ),
+    "decode_sparse_mla_mr_int8_s8_mma": (
+        "ixattn_decode_sparse_mla_mr_int8_s8_mma_available",
+        "has_decode_sparse_mla_mr_int8_s8_mma",
+        "sparse_mla_mr_int8_s8_mma_ixattn_available",
+    ),
 }
 
 

@@ -124,10 +124,24 @@ def install_glm_mr_int8_kv(
             "GLM INT8 MLA with pool4=True requires IxFormer capability "
             "'decode_sparse_mla_mr_int8_pool4'"
         )
+    requested_compute_mode = plan.option("compute_mode", "auto")
+    has_s8_mma = has_ixattn_capability("decode_sparse_mla_mr_int8_s8_mma")
+    if requested_compute_mode == "s8_mma":
+        if not has_s8_mma:
+            raise RuntimeError(
+                "GLM INT8 MLA with compute_mode='s8_mma' requires IxFormer "
+                "capability 'decode_sparse_mla_mr_int8_s8_mma'"
+            )
+        resolved_compute_mode = "s8_mma"
+    elif requested_compute_mode == "mode_a":
+        resolved_compute_mode = "default"
+    else:
+        resolved_compute_mode = "s8_mma" if has_s8_mma else "default"
 
     impl.mr_int8_plan = plan
     impl.mr_int8_sparse_mla = flash_mla_sparse_with_int8_kvcache
     impl.mr_int8_get_workspace = flash_mla_sparse_with_int8_kvcache_workspace_size
+    impl.mr_int8_compute_mode = resolved_compute_mode
     impl.use_mr_int8_pool4_decode = bool(plan.pool4)
     impl._mr_int8_dp_size = int(
         getattr(vllm_config.parallel_config, "data_parallel_size", 1) or 1
@@ -136,9 +150,10 @@ def install_glm_mr_int8_kv(
     layer.bind_kv_cache = MethodType(_bind_glm_mr_int8_kv_cache, layer)
     logger.info_once(
         "GLM MR INT8 KV enabled: 512-byte rows with FP32 row scales "
-        "(scale_mode=%s, pool4=%s)",
+        "(scale_mode=%s, pool4=%s, compute_mode=%s)",
         plan.scale_mode,
         plan.pool4,
+        resolved_compute_mode,
     )
 
 

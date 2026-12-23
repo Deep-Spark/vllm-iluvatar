@@ -50,6 +50,8 @@ class IluMoEStandardExpertsW4A8(IluMoEStandardExpertsW4A8Base):
         group_size: int = None,
         out_dtype: torch.dtype = torch.bfloat16,
         swiglu_limit: float | None = None,
+        swiglu_alpha: float | None = None,
+        swiglu_beta: float | None = None,
         max_num_tokens: int | None = None,
         num_dispatchers: int | None = None,
     ):
@@ -68,6 +70,8 @@ class IluMoEStandardExpertsW4A8(IluMoEStandardExpertsW4A8Base):
         self.swiglu_limit = (
             swiglu_limit if swiglu_limit is None else float(swiglu_limit)
         )
+        self.swiglu_alpha = swiglu_alpha
+        self.swiglu_beta = swiglu_beta
 
         self.local_num_experts: int = None
         self.w13_input_scale: torch.Tensor | None = w13_input_scale

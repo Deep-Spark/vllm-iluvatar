@@ -245,17 +245,17 @@ class IluFusedMoEEP:
         runner = self.experts
         if getattr(runner, "_ilu_nvsm_init_patched", False):
             return
-        # Seed the module-global max-num-seqs consumed by ``_get_max_num_seqs``
-        # (called later from ``_get_forward_dp_ep_ll_all2all``). deepseek_v4 —
-        # unlike step3p5 / minimax_m2 — does not call ``set_max_num_seqs`` in its
-        # own ``__init__``, and the NVSM init wrapper below runs on the first
-        # forward (``profile_run`` under ``determine_available_memory``), where
-        # ``set_current_vllm_config`` is no longer active so
-        # ``get_current_vllm_config_or_none()`` returns None. Model construction
-        # runs inside ``set_current_vllm_config``, so capture the value here and
-        # stash it in the module global for the later forward.
+        # Seed the module-global decode token budget consumed by
+        # ``_get_max_num_seqs`` (called later from
+        # ``_get_forward_dp_ep_ll_all2all``). The NVSM init wrapper below runs
+        # on the first forward (``profile_run`` under
+        # ``determine_available_memory``), where ``set_current_vllm_config`` is
+        # no longer active so ``get_current_vllm_config_or_none()`` returns
+        # None. Model construction runs inside ``set_current_vllm_config``, so
+        # capture the spec-scaled budget here. Always refresh when the config
+        # is present: some models still cache the unscaled ``max_num_seqs``.
         vllm_config = get_current_vllm_config_or_none()
-        if vllm_config is not None and _MAX_NUM_SEQS is None:
+        if vllm_config is not None:
             set_max_num_seqs(_decode_max_tokens_per_rank_from_config(vllm_config))
 
         # moe_quant_config is None during model construction because it needs

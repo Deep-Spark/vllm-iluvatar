@@ -1944,6 +1944,8 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
             version=self.version,
             group_size=self.group_size,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
+            swiglu_alpha=getattr(layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(layer, "swiglu_beta", None),
             max_num_tokens=prepare_finalize.max_num_tokens_per_rank(),
             num_dispatchers=prepare_finalize.num_dispatchers(),
         )

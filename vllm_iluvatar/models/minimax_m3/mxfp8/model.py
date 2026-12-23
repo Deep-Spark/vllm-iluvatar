@@ -67,6 +67,10 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.layers.activation import swigluoai_fp8_linear
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+    IluFusedMoEEP,
+    set_max_num_seqs_from_config,
+)
 from vllm_iluvatar.models.minimax_m3.mxfp8.attention import (
     MiniMAXGemmaRMSNorm,
     MiniMaxM3Attention,
@@ -167,9 +171,15 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
-class MiniMaxM3MoE(nn.Module):
+class MiniMaxM3MoE(nn.Module, IluFusedMoEEP):
     """Sigmoid-routed MoE block with a routing-bias correction and a shared
-    expert."""
+    expert.
+
+    DP/EP execution follows MiniMax-M2: ``forward_dp_ep`` only when
+    ``_should_use_forward_dp_ep()`` is true. Configured all2all stays AG-RS;
+    decode-only steps switch to DeepEP LL only when
+    ``VLLM_ILU_DECODE_EP_BACKEND`` is set. TP8/DP1 stays on ``experts()``.
+    """
 
     def __init__(
         self,
@@ -248,6 +258,10 @@ class MiniMaxM3MoE(nn.Module):
             reduce_results=reduce_results,
             prefix=f"{prefix}.experts",
         )
+        # NVSM / DeepEP LL handle init is a no-op unless the decode override
+        # is configured for this DP+EP layer. Keep IxInfer W4A8; do not enable
+        # the V4.1 IxMM LL decode shortcut.
+        self.init_ep()
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -258,12 +272,15 @@ class MiniMaxM3MoE(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        # router_logits: (num_tokens, n_experts). The bf16 gate weight
-        # produces fp32 logits via gemm_bf16_bf16_fp32.
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if self._should_use_forward_dp_ep():
+            final_hidden_states = self.forward_dp_ep(hidden_states)
+        else:
+            # router_logits: (num_tokens, n_experts). The bf16 gate weight
+            # produces fp32 logits via gemm_bf16_bf16_fp32.
+            router_logits, _ = self.gate(hidden_states)
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -721,6 +738,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        set_max_num_seqs_from_config(vllm_config)
         config = vllm_config.model_config.hf_text_config
         quant_config = vllm_config.quant_config
         self.config = config

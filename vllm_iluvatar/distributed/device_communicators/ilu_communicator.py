@@ -473,11 +473,11 @@ class IluCommunicator(CudaCommunicator):
         if dim < 0:
             dim += input_.dim()
 
-        # Note: input must be contiguous, possible bug in reduce_scatter_tensor.
-        input_tensor = input_.movedim(0, dim).contiguous()
+        input_tensor = input_.movedim(0, dim)
         sizes_equal = sizes is None or sizes.count(sizes[0]) == len(sizes)
 
         if sizes_equal:
+            input_tensor = input_tensor.contiguous()
             assert input_tensor.shape[0] % world_size == 0
             chunk_size = input_tensor.shape[0] // world_size
             output_shape = (chunk_size,) + tuple(input_tensor.shape[1:])

@@ -29,7 +29,13 @@
   设为 `1` 启用；不设置或设为 `0` 时保持原来的输出解码和监听方式。
   DeepSeek-V4.1 TG300 DP8/EP8 prefill 的归档性能复现需要将这两项设为 `1`。
 - Qwen3.5 / Qwen3.8 稠密 FP8 模型在 `ivcore30` 上原生集成融合 GemmaRMSNorm + FP8 激活预量化、融合 SwiGLU + FP8 激活预量化（依赖 `ixformer` `fused_add_rms_norm_fp8_quant(..., add_unit_offset=True)` 与 `activation_dynamic_scaled_fp8`，缺算子或 `ivcore11` 自动回退原路径），以及 `IluFlashAttentionBackend` 在 `ivcore30` 上对 BF16 `head_dim=256` 非 2 的幂 GQA Prefill 的 Paged KV 聚集直通非分页路径（依赖 `ixformer.gather_paged_kv`，缺算子自动回退分页路径）。
-- GLM-5.3 统一适配验证通过的正收益优化：变长 `compact_reduce_scatter`、`ivcore30` CUDA Graph 内 `IluGateLinear` 走 `ixformer.linear`、多网卡 NIXL `ucx_progress`、MTP `shared_head.norm` 单次融合归一化去重，以及 5 个默认关闭的可选环境变量开关（`VLLM_ILU_GLM_MTP_FP8_EH_PROJ=0`、`VLLM_ILU_GLM_IXMM_LL_DECODE=0`、`VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS=0`、`VLLM_ILU_GLM_DSA_FUSED_INDEXER_META=0`、`VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL=0`；设为 `0` 或未设置即可回退默认路径）。
+- GLM-5.3 支持变长 `compact_reduce_scatter` 和多网卡 NIXL `ucx_progress`。
+  在 ivcore30 上，捕图时 Gate 可使用 `ixformer.linear`，GLM MTP 复用末层归一化结果。
+  ivcore11 保留原始 MTP 路径。新增 `VLLM_ILU_GLM_MTP_FP8_EH_PROJ`、
+  `VLLM_ILU_GLM_IXMM_LL_DECODE`、`VLLM_ILU_GLM_DSA_FUSED_INDEXER_META`
+  和 `VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL`，默认均为 0。
+  `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` 默认 0，不额外限制捕图档位。
+  生效条件和回退方式见[GLM 部署说明](docs/models/supported_models.md#glm-在-tg300-上的可选优化)。
 - DeepSeek-V4.1-Flash TG300 Push-PD `kv_consumer` 的 DSpark `flex-K` 支持范围扩展至 `(1, 2, 3, 4, 5)`（设置 `VLLM_ILU_DSV41_PD_DSPARK_FLEX_K=0` 可回退至固定 `k=5`）。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置

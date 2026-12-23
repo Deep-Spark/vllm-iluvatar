@@ -145,9 +145,11 @@ def _draft_with_head(head, proxy, processor):
     predictor.num_mtp_layers = 1
     shared = torch.nn.ReLU()
     shared.head = head
-    predictor.layers = {
-        "78": SimpleNamespace(shared_head=shared, _fp8_head_proxy=proxy)
-    }
+    layer = object.__new__(predictor.predictor_layer_cls)
+    torch.nn.Module.__init__(layer)
+    layer.shared_head = shared
+    layer._fp8_head_proxy = proxy
+    predictor.layers = torch.nn.ModuleDict({"78": layer})
     predictor.logits_processor = processor
     return draft
 
@@ -161,9 +163,13 @@ def _draft_with_head(head, proxy, processor):
         (False, None, False),
     ],
 )
+@pytest.mark.parametrize("tg300", [False, True])
 def test_draft_greedy_uses_logits_head_and_final_norm(
-    use_proxy, head_dtype, expect_proxy
+    monkeypatch, tg300, use_proxy, head_dtype, expect_proxy
 ):
+    from vllm_iluvatar.models.glm_moe_dsa import mtp
+
+    monkeypatch.setattr(mtp, "is_ivcore30", lambda: tg300)
     head = object()
     proxy = object() if use_proxy else None
     processor = Mock(head_dtype=head_dtype)
@@ -176,7 +182,11 @@ def test_draft_greedy_uses_logits_head_and_final_norm(
         call.assert_called_once()
         actual_head, normalized = call.call_args.args
         assert actual_head is (proxy if expect_proxy else head)
-        assert normalized is x
+        if tg300:
+            # The predictor has already applied the final norm in forward.
+            assert normalized is x
+        else:
+            torch.testing.assert_close(normalized, x.relu())
 
 
 @pytest.mark.parametrize("tokens", [8, 32])

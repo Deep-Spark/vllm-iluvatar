@@ -31,6 +31,60 @@ def test_preallocated_all_gather_uses_configured_group(monkeypatch, use_vllm_com
         native.assert_not_called()
 
 
+@pytest.mark.parametrize("return_none", [False, True])
+def test_compact_reduce_scatter_preserves_contiguous_input(monkeypatch, return_none):
+    sizes = [256, 1, 1, 1]
+    x = torch.ones(sum(sizes), 4096, dtype=torch.bfloat16)
+    comm = object.__new__(ilu_communicator.IluCommunicator)
+    comm.world_size = len(sizes)
+    comm.rank_in_group = 1
+    comm._compact_ragged_gather = True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def reduce_in_place(buf):
+        buf.add_(2)
+        return None if return_none else buf
+
+    comm.all_reduce = Mock(side_effect=reduce_in_place)
+    out = comm.reduce_scatterv(x, dim=0, sizes=sizes)
+    comm.all_reduce.assert_called_once()
+    torch.testing.assert_close(out, torch.full_like(x[:1], 3))
+    assert out.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+    torch.testing.assert_close(x, torch.ones_like(x))
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_reduce_scatterv_respects_tile_budget_and_capture(monkeypatch, capturing):
+    # The uneven input also qualifies for compact all-reduce. A requested
+    # tile limit must take precedence, and neither eager path can run in capture.
+    sizes = [65, 2, 0, 0, 0, 0, 0, 0]
+    x = torch.arange(sum(sizes) * 1024, dtype=torch.float32).reshape(-1, 1024)
+    comm = object.__new__(ilu_communicator.IluCommunicator)
+    comm.world_size = len(sizes)
+    comm.rank_in_group = 1
+    comm.device_group = object()
+    comm.use_vllm_comm = False
+    comm._compact_ragged_gather = True
+    comm.all_reduce = Mock(side_effect=AssertionError("unexpected compact reduction"))
+    extension = Mock(tile_mb=1)
+    extension.rows_per_tile.return_value = 32
+    expected = x[sizes[0] :].clone()
+    extension.reduce_scatter.return_value = expected
+    monkeypatch.setattr(ilu_communicator, "get_ragged_extension", lambda: extension)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    def copy_local(out, padded, group):
+        assert group is comm.device_group
+        out.copy_(padded.view(len(sizes), max(sizes), -1)[comm.rank_in_group])
+
+    padded_rs = Mock(side_effect=copy_local)
+    monkeypatch.setattr(torch.distributed, "reduce_scatter_tensor", padded_rs)
+    result = comm.reduce_scatterv(x, dim=0, sizes=sizes)
+    torch.testing.assert_close(result, expected)
+    assert extension.reduce_scatter.call_count == int(not capturing)
+    assert padded_rs.call_count == int(capturing)
+
+
 def test_multinode_graph_isolated_comm_lifecycle(monkeypatch):
     """Verify ixfd_group capture switching and profile_cudagraph_memory teardown."""
     from vllm_iluvatar.v1.worker.gpu import cudagraph_utils

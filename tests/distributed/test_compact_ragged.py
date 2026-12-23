@@ -95,11 +95,15 @@ class CompactRaggedTest(unittest.TestCase):
 
         offset = 0
         for rank, sz in enumerate(sizes):
+            original = rank_inputs[rank].clone()
             out = compact.compact_reduce_scatter(
-                rank_inputs[rank].clone(), sizes, rank, fake_all_reduce
+                rank_inputs[rank], sizes, rank, fake_all_reduce
             )
             self.assertEqual(tuple(out.shape), (sz, 4))
             self.assertTrue(torch.equal(out, expected_sum[offset : offset + sz]))
+            self.assertTrue(torch.equal(rank_inputs[rank], original))
+            out.zero_()
+            self.assertTrue(torch.equal(rank_inputs[rank], original))
             offset += sz
 
         with self.assertRaises(ValueError):

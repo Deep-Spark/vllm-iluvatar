@@ -442,6 +442,8 @@ _INDEXER_FP8_SCALE_BYTES = 4
 
 def _resolve_glm_dsa_indexer_kv_dtype() -> str:
     """Resolve GLM-DSA indexer KV cache dtype (default bf16; opt-in fp8)."""
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
     dtype = (
         envs.VLLM_ILU_INDEXER_KV_DTYPE
         if envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
@@ -451,7 +453,7 @@ def _resolve_glm_dsa_indexer_kv_dtype() -> str:
         raise ValueError(
             f"GLM-DSA supports VLLM_ILU_INDEXER_KV_DTYPE in ('bf16', 'fp8'), got {dtype!r}"
         )
-    return dtype
+    return dtype if is_ivcore30() else "bf16"
 
 
 def _swap_halves_dim0(tensor: torch.Tensor, group_rows: int = 128) -> torch.Tensor:

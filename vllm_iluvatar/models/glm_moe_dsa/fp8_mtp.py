@@ -131,7 +131,7 @@ class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
             head = proxy
         else:
             head = layer.shared_head.head
-        return head, hidden_states
+        return head, layer.logits_hidden(hidden_states)
 
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0

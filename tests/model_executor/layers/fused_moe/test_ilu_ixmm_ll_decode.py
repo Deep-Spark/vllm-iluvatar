@@ -2085,15 +2085,35 @@ def _decode_worker(model, model_type):
 
 
 @pytest.mark.parametrize(
-    "model_type, expected",
-    [("deepseek_v41", True), ("deepseek_v41_text", True), ("llama", False)],
+    "model_type, enabled, tg300, expected",
+    [
+        ("deepseek_v41", False, False, True),
+        ("deepseek_v41_text", False, True, True),
+        ("glm_loop", False, True, True),
+        ("glm_moe_dsa_loop", False, False, True),
+        ("glm_moe_dsa", False, True, False),
+        ("glm_moe_dsa", True, False, False),
+        ("glm_moe_dsa", True, True, True),
+        ("llama", True, True, False),
+    ],
 )
-def test_worker_prepares_decode_for_v41_model_types(monkeypatch, model_type, expected):
+def test_worker_prepares_decode_for_opted_in_models(
+    monkeypatch, model_type, enabled, tg300, expected
+):
     import vllm.distributed
     import vllm.envs
     from vllm.v1.worker.gpu_worker import Worker
 
-    model = torch.nn.Module()
+    from vllm_iluvatar.models.glm_moe_dsa import model as glm
+    from vllm_iluvatar.models.glm_moe_dsa.fp8_model import IluGlmMoeDsaFp8ForCausalLM
+
+    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", enabled)
+    monkeypatch.setattr(glm, "is_ivcore30", lambda: tg300)
+    model = (
+        object.__new__(IluGlmMoeDsaFp8ForCausalLM)
+        if model_type == "glm_moe_dsa"
+        else torch.nn.Module()
+    )
     worker = _decode_worker(model, model_type)
     monkeypatch.setattr(Worker, "load_model", lambda self: None)
     monkeypatch.setattr(vllm.envs, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, raising=False)

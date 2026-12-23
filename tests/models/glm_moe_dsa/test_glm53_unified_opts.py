@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.models.glm_moe_dsa import attention, mtp
 from vllm_iluvatar.models.glm_moe_dsa.attention import maybe_swap_fp8_indexer_weight
 from vllm_iluvatar.models.glm_moe_dsa.fp8_mtp import IluGlmMoeDsaFp8MultiTokenPredictor
 from vllm_iluvatar.models.glm_moe_dsa.mtp import (
@@ -42,8 +44,21 @@ def test_glm53_opt_in_envs_default_off(monkeypatch):
     assert ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL is True
 
 
-def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
-    """MTP layer applies shared_head.norm once; compute_logits skips second norm."""
+@pytest.mark.parametrize("tg300", [False, True])
+def test_glm_indexer_only_changes_layout_on_tg300(monkeypatch, tg300):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: tg300)
+    monkeypatch.delenv("VLLM_ILU_INDEXER_KV_DTYPE", raising=False)
+    assert attention._resolve_glm_dsa_indexer_kv_dtype() == "bf16"
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "fp8")
+    assert attention._resolve_glm_dsa_indexer_kv_dtype() == ("fp8" if tg300 else "bf16")
+
+
+@pytest.mark.parametrize("tg300", [False, True])
+def test_mtp_forward_single_shared_head_norm_and_no_double_norm(monkeypatch, tg300):
+    """The projection receives one final norm on both architectures."""
+    monkeypatch.setattr(mtp, "is_ivcore30", lambda: tg300)
     norm_calls: list[bool] = []
 
     class _FakeNorm(torch.nn.Module):
@@ -55,7 +70,7 @@ def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
         def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
             norm_calls.append(residual is not None)
             if residual is not None:
-                return x + residual, residual
+                return (x + residual) * 2.0, residual
             return x * 2.0
 
     layer = IluGlmMoeDsaMultiTokenPredictorLayer.__new__(
@@ -72,19 +87,18 @@ def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
     sh = torch.nn.Module()
     sh.norm = _FakeNorm(8)
     sh.head = "fake_head"
-    sh.forward = lambda x: (_ for _ in ()).throw(
-        AssertionError("shared_head should not be called twice")
-    )
+    sh.forward = sh.norm.forward
     layer.shared_head = sh
 
     pos = torch.tensor([1, 2], dtype=torch.int64)
     emb = torch.ones((2, 8))
     prev = torch.ones((2, 8))
     logits_h, recycle_h = layer.forward(None, pos, prev, inputs_embeds=emb)
-    assert logits_h is recycle_h
-    assert norm_calls[-1] is True
+    assert (logits_h is recycle_h) == tg300
+    assert norm_calls == [False, False, tg300]
+    torch.testing.assert_close(recycle_h, torch.full_like(emb, 6.0))
 
-    # Base MTP compute_logits must pass hidden_states straight to logits_processor.
+    # The logits and recycle paths must agree, including on ivcore11.
     pred = IluGlmMoeDsaMultiTokenPredictor.__new__(IluGlmMoeDsaMultiTokenPredictor)
     torch.nn.Module.__init__(pred)
     pred.mtp_start_layer_idx = 78
@@ -94,10 +108,10 @@ def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
     pred.logits_processor = lambda head, h: (seen.update(head=head, h=h) or h)
     out = pred.compute_logits(logits_h, spec_step_idx=0)
     assert seen["head"] == "fake_head"
-    assert seen["h"] is logits_h
-    assert out is logits_h
+    assert (seen["h"] is logits_h) == tg300
+    torch.testing.assert_close(out, recycle_h)
 
-    # FP8 MTP compute_logits with draft proxy must also avoid calling shared_head.
+    # The FP8 proxy follows the same contract as the regular head.
     fp8_pred = IluGlmMoeDsaFp8MultiTokenPredictor.__new__(
         IluGlmMoeDsaFp8MultiTokenPredictor
     )
@@ -118,7 +132,9 @@ def test_mtp_forward_single_shared_head_norm_and_no_double_norm():
     fp8_pred.logits_processor = _FakeLogitsProcessor()
     fp8_pred.compute_logits(logits_h, spec_step_idx=0)
     assert fp8_seen["head"] == "fake_fp8_proxy"
-    assert fp8_seen["h"] is logits_h
+    assert (fp8_seen["h"] is logits_h) == tg300
+    torch.testing.assert_close(fp8_seen["h"], recycle_h)
+    assert len(norm_calls) == (3 if tg300 else 5)
 
 
 def test_maybe_swap_fp8_indexer_weight_invariance_and_filtering():

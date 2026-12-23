@@ -132,7 +132,9 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         assert inputs_embeds is not None
         eh_in = None
         if (
-            inputs_embeds.is_cuda
+            ilu_envs.VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN
+            and is_ivcore30()
+            and inputs_embeds.is_cuda
             and previous_hidden_states.is_cuda
             and inputs_embeds.dtype in (torch.bfloat16, torch.float16)
             and previous_hidden_states.dtype == inputs_embeds.dtype
@@ -148,8 +150,6 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             and (self.hnorm.weight.data_ptr() & 15) == 0
             and positions.dtype in (torch.int32, torch.int64)
             and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
-            and ilu_envs.VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN
-            and is_ivcore30()
         ):
             import ixformer.inference.functions as ixf_ops
 
@@ -179,10 +179,16 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             hidden_states=hidden_states,
             residual=None,
         )
-        # Apply fused residual-add + shared_head RMSNorm once and reuse the
-        # normalized tensor for both compute_logits and next-step recycling.
+        if not is_ivcore30():
+            # Preserve the original BF16 addition and pre-norm logits contract.
+            hidden_states = residual + hidden_states
+            return hidden_states, self.shared_head(hidden_states)
+        # TG300 shares one normalized result between the head and next draft.
         normed, _ = self.shared_head.norm(hidden_states, residual)
         return normed, normed
+
+    def logits_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states if is_ivcore30() else self.shared_head(hidden_states)
 
 
 class IluGlmMoeDsaMultiTokenPredictor(nn.Module):
@@ -285,10 +291,9 @@ class IluGlmMoeDsaMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self.layers[str(self.mtp_start_layer_idx + current_step_idx)]
-        # hidden_states is already post-final-norm from
-        # IluGlmMoeDsaMultiTokenPredictorLayer.forward; project directly.
-        logits = self.logits_processor(mtp_layer.shared_head.head, hidden_states)
-        return logits
+        return self.logits_processor(
+            mtp_layer.shared_head.head, mtp_layer.logits_hidden(hidden_states)
+        )
 
 
 class IluGlmMoeDsaMTP(nn.Module, SupportsPP):

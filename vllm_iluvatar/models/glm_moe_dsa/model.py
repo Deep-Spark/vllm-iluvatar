@@ -87,6 +87,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     Fp8LinearInput,
     supports_fp8_linear_input,
@@ -124,6 +125,11 @@ logger = init_logger(__name__)
 _TOPK_INDICES_KEY = "topk_indices"
 
 _FUSE_NORM_QUANT_WARNED = False
+
+
+def _use_ixmm_ll_decode() -> bool:
+    # This entry decision must agree on all ranks, even with no local MoE layers.
+    return ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE and is_ivcore30()
 
 
 def _fuse_norm_quant_enabled() -> bool:
@@ -272,6 +278,9 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
     also scale). GLM has no ``swiglu_limit`` so it is deliberately not set.
     """
 
+    # Only the target decoder enables this after validating its graph sizes.
+    _ixmm_ll_decode_enabled = False
+
     def __init__(
         self,
         config,
@@ -374,7 +383,7 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
             org_shape = hidden_states.shape
             router_in = hidden_states.view(-1, org_shape[-1])
 
-        if self.tp_size == 1 and self.shared_experts is not None:
+        if self._ixmm_ll_decode_enabled:
             ixmm = select_ixmm_ll_decode(self, router_in, router_in.shape[0])
             if ixmm is not None:
                 state, capacity = ixmm
@@ -500,14 +509,13 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
             )
-            moe_cfg = self.mlp.experts.moe_config
             if (
-                ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE
+                _use_ixmm_ll_decode()
                 and parallel_config.enable_expert_parallel
                 and parallel_config.data_parallel_size > 1
                 and self.mlp.tp_size == 1
-                and moe_cfg.ep_size in (2, 4, 8, 16)
-                and moe_cfg.pcp_size == 1
+                and self.mlp.experts.moe_config.ep_size in (2, 4, 8, 16)
+                and self.mlp.experts.moe_config.pcp_size == 1
                 and parallel_config.expert_placement_strategy == "linear"
                 and not parallel_config.use_ubatching
                 and not parallel_config.enable_eplb
@@ -520,6 +528,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                     ll_caps = tuple(c for c in ll_caps if c <= max_ll_tokens)
                 if ll_caps:
                     enable_ixmm_ll_decode(self.mlp.experts.routed_experts, ll_caps)
+                    self.mlp._ixmm_ll_decode_enabled = True
         else:
             self.mlp = IluGlmMoeDsaMLP(
                 hidden_size=config.hidden_size,
@@ -858,6 +867,7 @@ class IluGlmMoeDsaForCausalLM(nn.Module, SupportsPP):
     """Top-level causal-LM for ilu GLM-5.2 W4A8 (GlmMoeDsa arch)."""
 
     model_cls = IluGlmMoeDsaModel
+    use_ixmm_ll_decode = staticmethod(_use_ixmm_ll_decode)
 
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],

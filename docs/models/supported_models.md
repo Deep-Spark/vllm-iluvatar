@@ -28,6 +28,21 @@
 | 阶跃 StepFun | Step-3.5 | W4A8 |
 | 阶跃 StepFun | Step-3.7-Flash | W4A8 |
 
+## GLM 在 TG300 上的可选优化
+
+GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加与
+末层归一化合并，草稿头和下一步使用同一个归一化结果。ivcore11 保留原来的
+分步计算。以下选项均需在启动前配置，变更后重启所有 worker 并重新捕图。
+
+| 配置 | 生效条件及回退 |
+| --- | --- |
+| `VLLM_ILU_GLM_MTP_FP8_EH_PROJ=1` | 原生 FP8 后端可用时量化草稿的无偏置输入投影。默认 0，保留原权重。 |
+| `VLLM_ILU_INDEXER_KV_DTYPE=fp8` | GLM 默认使用 BF16。FP8 需要 128 维索引头和 64 维 RoPE，切换时重新加载权重并重建 KV 缓存。 |
+| `VLLM_ILU_GLM_IXMM_LL_DECODE=1` | 仅适用于 TP1、DP 多卡、线性 EP 布局及支持的 Decode 捕图档位。默认 0，不进入选择逻辑。 |
+| `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` | 限制上项允许的每卡捕图档位上限。默认 0，不增加限制，单独设置不启用低延迟路径。 |
+| `VLLM_ILU_GLM_DSA_FUSED_INDEXER_META=1` | 对兼容的 GLM DSA Decode 合并索引元数据准备。默认 0。 |
+| `VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL=1` | 对支持的单 DCP 半精度索引路径省略有效范围外的填充。此项影响共用该算子的模型，默认 0。 |
+
 ## DeepSeek-V4.1-Flash 在 TG300 上的可选优化
 
 `VLLM_ILU_DSV41_PERF` 默认关闭。只有显式设为 `1` 且命中 ivcore30 时才使用下表中的路径。

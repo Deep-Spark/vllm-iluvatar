@@ -408,28 +408,21 @@ class IluWorker(Worker):
             a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
             for a in (getattr(_hf_cfg, "architectures", None) or ())
         )
-        _is_glm_dsa = getattr(_hf_cfg, "model_type", None) == "glm_moe_dsa" or any(
-            a == "GlmMoeDsaForCausalLM"
-            for a in (getattr(_hf_cfg, "architectures", None) or ())
-        )
-        if (
-            (
+        if parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
+            model = self.model_runner.get_model()
+            use_ll_decode = getattr(type(model), "use_ixmm_ll_decode", None)
+            if (
                 is_ilu_dsv41_model_config(self.vllm_config.model_config)
                 or _is_glm_loop
-                or (_is_glm_dsa and envs.VLLM_ILU_GLM_IXMM_LL_DECODE)
-            )
-            and parallel.enable_expert_parallel
-            and parallel.data_parallel_size > 1
-        ):
-            from vllm.distributed import get_ep_group, get_tp_group
+                or (use_ll_decode is not None and use_ll_decode())
+            ):
+                from vllm.distributed import get_ep_group, get_tp_group
 
-            from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
-                prepare_model_decode,
-            )
+                from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (  # noqa: E501
+                    prepare_model_decode,
+                )
 
-            prepare_model_decode(
-                self.model_runner.get_model(), get_ep_group(), get_tp_group()
-            )
+                prepare_model_decode(model, get_ep_group(), get_tp_group())
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-preserving, compact all-gather for strongly uneven row counts."""
+"""Compact collectives for strongly uneven row counts."""
 
 import math
 from collections.abc import Callable, Sequence
@@ -53,9 +53,8 @@ def compact_all_gather(
 def compact_reduce_scatter_beneficial(sizes: Sequence[int], row_bytes: int) -> bool:
     """Compare padded reduce-scatter against in-place all-reduce + slice.
 
-    Padded reduce-scatter allocates and moves ``world * max_rows`` rows (plus
-    ``world`` DtoD copies); an in-place all-reduce on the already-packed
-    ``sum(sizes)`` tensor moves ``2 * sum(sizes)`` rows with zero extra copies.
+    Padded reduce-scatter moves ``world * max_rows`` rows. Compact reduction
+    copies the input once and moves ``2 * sum(sizes)`` rows on the ring.
     """
     if not sizes or row_bytes <= 0 or any(size < 0 for size in sizes):
         return False
@@ -75,8 +74,11 @@ def compact_reduce_scatter(
         raise ValueError("Invalid ragged reduce-scatter sizes or rank")
     if input_.shape[0] != sum(sizes):
         raise ValueError("Input rows do not match sum of ragged reduce-scatter sizes")
-    reduced = all_reduce(input_)
+    # The communicator reduces in place. A contiguous view may still alias
+    # the caller's activation, even when the first dimension was moved.
+    packed = input_.clone(memory_format=torch.contiguous_format)
+    reduced = all_reduce(packed)
     if reduced is None:
-        reduced = input_
+        reduced = packed
     start = sum(sizes[:rank])
     return reduced.narrow(0, start, sizes[rank]).contiguous()

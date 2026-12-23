@@ -322,6 +322,9 @@ def _run_ixmm_fc1_act_quant(
     fc1_out: torch.Tensor,
     act_out: torch.Tensor,
     act_scale_out: torch.Tensor,
+    routes_in: torch.Tensor | None = None,
+    routes_out: torch.Tensor | None = None,
+    perm_scratch: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if is_v4_weight(weights.w13_weight):
         v4_fc1(
@@ -346,6 +349,21 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
             backend="cpp",
         )
+    if routes_in is not None and routes_out is not None and perm_scratch is not None:
+        import ixformer._C as _ixf_c
+
+        limit = -1.0 if backend.limit is None else float(backend.limit)
+        _ixf_c.infer.moe_group_gemm_swiglu_quant_sort_routes(
+            act_out,
+            act_scale_out,
+            routes_out,
+            perm_scratch,
+            fc1_out,
+            group_layout,
+            routes_in,
+            limit,
+        )
+        return act_out, act_scale_out
     ixmm_swiglu = getattr(backend, "_ixmm_swiglu_quant", False)
     if ixmm_swiglu is False:
         ixmm_swiglu = _load_ixmm_swiglu_quant()
@@ -640,6 +658,9 @@ class IxMMW4A8Backend(MoEComputeBackend):
         fc1_out: torch.Tensor,
         act_out: torch.Tensor,
         act_scale_out: torch.Tensor,
+        routes_in: torch.Tensor | None = None,
+        routes_out: torch.Tensor | None = None,
+        perm_scratch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return _run_ixmm_fc1_act_quant(
             self,
@@ -650,4 +671,7 @@ class IxMMW4A8Backend(MoEComputeBackend):
             fc1_out=fc1_out,
             act_out=act_out,
             act_scale_out=act_scale_out,
+            routes_in=routes_in,
+            routes_out=routes_out,
+            perm_scratch=perm_scratch,
         )

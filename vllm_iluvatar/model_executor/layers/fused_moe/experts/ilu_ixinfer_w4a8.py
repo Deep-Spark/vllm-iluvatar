@@ -793,6 +793,9 @@ class IxInferW4A8Backend(MoEComputeBackend):
         fc1_out: torch.Tensor,
         act_out: torch.Tensor,
         act_scale_out: torch.Tensor,
+        routes_in: torch.Tensor | None = None,
+        routes_out: torch.Tensor | None = None,
+        perm_scratch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return _run_ixmm_fc1_act_quant(
             self,
@@ -803,6 +806,9 @@ class IxInferW4A8Backend(MoEComputeBackend):
             fc1_out=fc1_out,
             act_out=act_out,
             act_scale_out=act_scale_out,
+            routes_in=routes_in,
+            routes_out=routes_out,
+            perm_scratch=perm_scratch,
         )
 
 

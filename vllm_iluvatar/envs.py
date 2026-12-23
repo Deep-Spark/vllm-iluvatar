@@ -560,6 +560,7 @@ if TYPE_CHECKING:
     # steps (MTP step0/tail) so fuse_norm INT8 can feed dispatch_send instead
     # of falling back to NVSM BF16 re-quant. Capture path is unchanged.
     VLLM_ILU_IXMM_LL_EAGER: bool = True
+    VLLM_ILU_IXMM_COMBINE_V2: bool = False
     VLLM_ILU_FUSED_TP_AR_NORM: bool = True
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
@@ -1317,6 +1318,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # explicitly because env defaults are resolved before CLI config parsing.
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
     "VLLM_ILU_IXMM_LL_EAGER": _bool_reader("VLLM_ILU_IXMM_LL_EAGER", "1"),
+    "VLLM_ILU_IXMM_COMBINE_V2": _bool_reader("VLLM_ILU_IXMM_COMBINE_V2", "0"),
     "VLLM_ILU_FUSED_TP_AR_NORM": _bool_reader("VLLM_ILU_FUSED_TP_AR_NORM", "1"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"

@@ -127,6 +127,10 @@ def attention_state_content_size_bytes(self) -> int:
         # community per-cell formula then yields int8.
         object.__setattr__(self, "dtype", torch.int8)
         val = (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
+    elif is_mla and self.cache_dtype_str == "origin":
+        # An indexer owns its packed payload/scales. Do not reinterpret it
+        # as a main MLA latent or allocate an additional MLA scale plane.
+        val = (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
     else:
         raise ValueError(
             f"Invalid attention spec: {type(self)} and quantization type: {envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE if is_flash else envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE}"

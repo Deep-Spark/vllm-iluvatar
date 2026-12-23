@@ -1106,6 +1106,12 @@ class HYV4MLAAttention(nn.Module):
                 self._force_sparse_mqa()
 
         extra_impl_args: dict[str, object] = {} if sinks is None else {"sinks": sinks}
+        if self.use_hyv4_fp8_attn and self.is_sparse:
+            # Keep the module, not a snapshot of its pre-load weight.
+            extra_impl_args["hyv4_kv_norm"] = self.kv_a_layernorm
+            extra_impl_args["hyv4_decode_width"] = (
+                1 + vllm_config.num_speculative_tokens
+            )
         if self.is_sparse and topk_index_cache is not None:
             # A "shared" layer reads what the closest preceding full layer left
             # in ``topk_indices_buffer``, so it can also reuse everything that

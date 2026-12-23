@@ -72,6 +72,7 @@ logger = init_logger(__name__)
 # contiguous varlen buffers so ivcore30 ixattn takes the fast unpaged MemOpti
 # kernel for head-major non-power-of-two GQA ratios.
 _PREFILL_KV_GATHER_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_PREFILL_KV_GATHER_MIN_QUERY_HEADS = 3072 * 12
 _PREFILL_KV_GATHER_MAX_TOKENS = 131072
 _PREFILL_KV_GATHER_MAX_TOKEN_HEADS = 524288
 
@@ -163,8 +164,9 @@ def _maybe_gather_paged_kv_for_prefill(
     if hkv <= 0 or (hq % hkv) != 0 or block_size <= 0 or (block_size % 32) != 0:
         return None
     g = hq // hkv
-    is_pow2_ge4 = g >= 4 and (g & (g - 1)) == 0
-    if g < 2 or is_pow2_ge4:
+    # Aggregating across the batch avoids dispatching on a padded maximum.
+    # At 12 query heads the extra gather pays off from ~3K query rows.
+    if (g & (g - 1)) == 0 or q.shape[0] * hq < _PREFILL_KV_GATHER_MIN_QUERY_HEADS:
         return None
 
     need_kv = batch_sz * max_k
@@ -188,8 +190,12 @@ def _maybe_gather_paged_kv_for_prefill(
     dev = q.device
     buf = _PREFILL_KV_GATHER_SCRATCH.get(dev)
     if buf is None or buf[0].shape[0] < need_kv or buf[0].shape[1] != hkv:
-        max_cap_for_heads = max(need_kv, _PREFILL_KV_GATHER_MAX_TOKEN_HEADS // hkv)
-        cap = min(max(need_kv, 65536), max_cap_for_heads)
+        # Grow in 4K-row chunks, bounded even when hkv does not divide the budget.
+        cap = min(
+            cdiv(need_kv, 4096) * 4096,
+            _PREFILL_KV_GATHER_MAX_TOKENS,
+            _PREFILL_KV_GATHER_MAX_TOKEN_HEADS // hkv,
+        )
         buf = (
             torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),
             torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),

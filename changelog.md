@@ -28,7 +28,12 @@
   分别启用异步长提示词解码和每个 API worker 的 `SO_REUSEPORT` 监听。
   设为 `1` 启用；不设置或设为 `0` 时保持原来的输出解码和监听方式。
   DeepSeek-V4.1 TG300 DP8/EP8 prefill 的归档性能复现需要将这两项设为 `1`。
-- Qwen3.5 / Qwen3.8 稠密 FP8 模型在 `ivcore30` 上原生集成融合 GemmaRMSNorm + FP8 激活预量化、融合 SwiGLU + FP8 激活预量化（依赖 `ixformer` `fused_add_rms_norm_fp8_quant(..., add_unit_offset=True)` 与 `activation_dynamic_scaled_fp8`，缺算子或 `ivcore11` 自动回退原路径），以及 `IluFlashAttentionBackend` 在 `ivcore30` 上对 BF16 `head_dim=256` 非 2 的幂 GQA Prefill 的 Paged KV 聚集直通非分页路径（依赖 `ixformer.gather_paged_kv`，缺算子自动回退分页路径）。
+- Qwen3.5 / Qwen3.8 稠密 FP8 模型在 ivcore30 上支持 GemmaRMSNorm 或
+  SwiGLU 与 FP8 激活预量化融合。编译时沿用原路径。镜像更新至 ixformer
+  `10f9c33da`，提供 `add_unit_offset` 参数和 `gather_paged_kv`。
+  BF16 GQA Prefill 在头维度 256、分组比非 2 的幂且查询行数与查询头数
+  乘积至少为 36864 时可聚集分页 KV，缓冲按 4096 行扩容。缺少对应接口时
+  保留原分步量化或分页 Attention。
 - GLM-5.3 支持变长 `compact_reduce_scatter` 和多网卡 NIXL `ucx_progress`。
   在 ivcore30 上，捕图时 Gate 可使用 `ixformer.linear`，GLM MTP 复用末层归一化结果。
   ivcore11 保留原始 MTP 路径。新增 `VLLM_ILU_GLM_MTP_FP8_EH_PROJ`、

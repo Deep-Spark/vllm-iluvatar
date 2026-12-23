@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for verified GLM-5.3 unified optimizations."""
+"""Unit tests for verified GLM-5.3 unified optimizations."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+from conftest import requires_corex30
 
 from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.models.glm_moe_dsa import attention, mtp
@@ -180,3 +181,55 @@ def test_maybe_swap_fp8_indexer_weight_invariance_and_filtering():
 
     other = torch.randn(head_dim, 16)
     assert maybe_swap_fp8_indexer_weight("model.layers.0.mlp.weight", other) is other
+
+
+@requires_corex30
+@torch.inference_mode()
+def test_fp8_eh_proj_reload_preserves_checkpoint_and_graph(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.glm_moe_dsa import fp8_mtp
+
+    monkeypatch.setattr(fp8_mtp.envs, "VLLM_ILU_GLM_MTP_FP8_EH_PROJ", True)
+    monkeypatch.setattr(fp8_mtp.envs, "VLLM_ILU_GLM_MTP_FP8_LM_HEAD", False)
+    monkeypatch.setattr(mtp, "fused_moe_make_expert_params_mapping", lambda *a, **k: [])
+    layer = object.__new__(fp8_mtp.IluGlmMoeDsaFp8MultiTokenPredictorLayer)
+    torch.nn.Module.__init__(layer)
+    layer.eh_proj = torch.nn.Linear(
+        512, 256, bias=False, device="cuda", dtype=torch.bfloat16
+    )
+    draft = object.__new__(fp8_mtp.IluGlmMoeDsaFp8MTP)
+    torch.nn.Module.__init__(draft)
+    draft.config = SimpleNamespace(
+        num_hidden_layers=78, num_nextn_predict_layers=1, n_routed_experts=0
+    )
+    draft.model = torch.nn.Module()
+    draft.model.mtp_start_layer_idx = 78
+    draft.model.num_mtp_layers = 1
+    draft.model.layers = torch.nn.ModuleDict({"78": layer})
+    key = "model.layers.78.eh_proj.weight"
+    weight = layer.eh_proj.weight
+    assert draft.load_weights([(key, torch.ones_like(weight))]) == {key}
+    assert dict(draft.named_parameters())[key] is weight
+    assert set(draft.state_dict()) == {key}
+    assert layer._fp8_eh_weight is not None
+    x = torch.ones(32, 512, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        expected = layer.eh_proj(x)
+        torch.testing.assert_close(layer._project_eh(x), expected)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = layer._project_eh(x)
+        graph.replay()
+        torch.testing.assert_close(result, expected)
+        assert draft.load_weights([(key, torch.zeros_like(weight))]) == {key}
+        graph.replay()
+        torch.testing.assert_close(result, torch.zeros_like(expected))
+        torch.testing.assert_close(layer._project_eh(x), result)
+        draft.load_state_dict({key: torch.full_like(weight, -2)})
+        graph.replay()
+        torch.testing.assert_close(result, -2 * expected)
+        torch.testing.assert_close(layer._project_eh(x), result)
+    torch.cuda.current_stream().wait_stream(stream)

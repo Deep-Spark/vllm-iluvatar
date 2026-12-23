@@ -18,7 +18,7 @@ import textwrap
 import pytest
 import torch
 import vllm_iluvatar._C  # noqa: F401
-from conftest import requires_cuda
+from conftest import requires_corex30, requires_cuda
 from vllm.model_executor.layers.fused_qk_norm_rope import (
     fused_qk_rmsnorm_rope_gate as triton_fused_qk_rmsnorm_rope_gate,
 )
@@ -381,6 +381,43 @@ def test_qwen3_5_dense_fp8_fusion_swaps_dense_only_on_ivcore30(monkeypatch):
     assert gated_mlp.__class__ is _CommunityMLP
 
 
+@requires_corex30
+@pytest.mark.parametrize("with_residual", [False, True])
+@torch.inference_mode()
+def test_qwen3_5_gemma_norm_fp8_matches_unfused(with_residual):
+    import ixformer.inference.functions as ops
+
+    from vllm_iluvatar.model_executor.models import qwen3_5 as qwen
+
+    gen = torch.Generator(device="cuda").manual_seed(458)
+    opts = dict(device="cuda", dtype=torch.bfloat16, generator=gen)
+    x = torch.randn((32, 4096), **opts)
+    residual = torch.randn(x.shape, **opts) if with_residual else None
+    norm = torch.nn.Module()
+    norm.weight = torch.randn((4096,), **opts) * 0.25
+    norm.variance_epsilon = 1e-6
+    assert qwen._ixf_supports_gemma_rms_norm_fp8()
+    assert qwen._can_use_fused_gemma_norm_fp8(x, residual, norm)
+
+    # Gemma uses a zero-centered weight. Compute the reference before the
+    # fused op can overwrite hidden states and the residual in place.
+    residual_ref = x.clone() if residual is None else x + residual
+    y = residual_ref.float()
+    y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + norm.variance_epsilon)
+    norm_ref = (y * (1 + norm.weight.float())).bfloat16()
+    q_ref, s_ref = ops.fp8_per_token_dynamic_scaled(norm_ref)
+    out, summed, q, scale = qwen._fused_gemma_norm_fp8(x, residual, norm)
+    torch.testing.assert_close(summed, residual_ref, atol=0, rtol=0)
+    torch.testing.assert_close(out, norm_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scale, s_ref, atol=1e-5, rtol=2e-2)
+    torch.testing.assert_close(
+        q.float() * scale.view(-1, 1),
+        q_ref.float() * s_ref.view(-1, 1),
+        rtol=3e-2,
+        atol=8e-2,
+    )
+
+
 def test_qwen3_5_dense_fp8_decoder_layer_prequant_and_cleanup(monkeypatch):
     import sys
     from types import SimpleNamespace
@@ -582,3 +619,46 @@ def test_qwen3_5_dense_fp8_mlp_guards_and_fallback(monkeypatch):
     assert len(swiglu_calls) == 1
     assert act_fn_calls == [8, 20, 20]
     ilu_qwen3_5._ixf_supports_swiglu_fp8.cache_clear()
+
+
+@requires_corex30
+@pytest.mark.parametrize("tokens", [16, 17])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_dense_mlp_fullgraph_uses_unfused_path(monkeypatch, tokens, weight_dtype):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as mm,
+    )
+    from vllm_iluvatar.model_executor.models.qwen3_5 import Qwen3_5DenseFp8MLP
+
+    monkeypatch.setattr(mm.ilu_envs, "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", False)
+
+    class Projection(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.randn(64, 64, device="cuda").to(weight_dtype),
+                requires_grad=False,
+            )
+
+        def forward(self, x):
+            return torch.nn.functional.linear(x, self.weight.to(x.dtype)), None
+
+    mlp = object.__new__(Qwen3_5DenseFp8MLP)
+    torch.nn.Module.__init__(mlp)
+    mlp.expert_gate = None
+    mlp.gate_up_proj = lambda x: (x, None)
+    mlp.act_fn = lambda x: torch.nn.functional.silu(x[:, :64]) * x[:, 64:]
+    mlp.down_proj = Projection()
+    fp8 = weight_dtype == torch.float8_e4m3fn
+    if fp8:
+        mlp.down_proj.weight_scale_inv = torch.ones(64, device="cuda")
+        mlp.down_proj.quant_method = SimpleNamespace(
+            block_quant=True, fp8_linear=object.__new__(mm.IluFp8BlockScaledMMKernel)
+        )
+    assert mm.uses_fp8_activation_prequant(mlp.down_proj) is fp8
+    x = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+    expected, _ = mlp.down_proj(mlp.act_fn(x))
+    compiled = torch.compile(mlp, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(x), expected)

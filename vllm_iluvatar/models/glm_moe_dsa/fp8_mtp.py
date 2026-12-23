@@ -92,26 +92,31 @@ class _Fp8DraftLMHeadProxy:
         self.quant_method = IluFp8PerChannelOnlineLinearMethod(method_config)
 
 
-class _Fp8EhProjProxy(torch.nn.Module):
-    """Draft-only per-channel FP8 proxy for BF16 MTP ``eh_proj``."""
-
-    def __init__(self, linear: torch.nn.Module) -> None:
-        super().__init__()
-        from vllm_iluvatar.model_executor.layers.utils import (
-            _get_or_create_fp8_weight,
-            _run_fp8_gemm_2d,
-        )
-
-        self._run_fp8 = _run_fp8_gemm_2d
-        self._fp8_w, self._fp8_s = _get_or_create_fp8_weight(self, linear.weight.data)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self._run_fp8(x, self._fp8_w, self._fp8_s, None)
-
-
 class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLayer):
     decoder_layer_cls = IluGlmMoeDsaFp8DecoderLayer
     _fp8_head_proxy: _Fp8DraftLMHeadProxy | None = None
+    _fp8_eh_weight: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def _refresh_eh_weight(
+        self, projection: torch.nn.Module, incompatible_keys=None
+    ) -> None:
+        from vllm_iluvatar.model_executor.layers.utils import _quant_weight_per_channel
+
+        # Keep the checkpoint parameter registered. Graph replay reads both
+        # derived tensors by address, including after a state_dict reload.
+        if self._fp8_eh_weight is None:
+            self._fp8_eh_weight = _quant_weight_per_channel(projection.weight)
+            projection.register_load_state_dict_post_hook(self._refresh_eh_weight)
+        else:
+            fp8, scale = self._fp8_eh_weight
+            _quant_weight_per_channel(projection.weight, fp8=fp8, scale=scale)
+
+    def _project_eh(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fp8_eh_weight is None:
+            return super()._project_eh(x)
+        from vllm_iluvatar.model_executor.layers.utils import _run_fp8_gemm_2d
+
+        return _run_fp8_gemm_2d(x, *self._fp8_eh_weight, None)
 
 
 class IluGlmMoeDsaFp8MultiTokenPredictor(IluGlmMoeDsaMultiTokenPredictor):
@@ -196,7 +201,7 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
                         and w.shape[1] % 64 == 0
                         and getattr(eh, "bias", None) is None
                     ):
-                        layer.eh_proj = _Fp8EhProjProxy(eh)
+                        layer._refresh_eh_weight(eh)
                         logger.info_once(
                             "GLM FP8 MTP: built draft-only FP8 eh_proj %s",
                             tuple(w.shape),

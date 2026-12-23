@@ -121,6 +121,9 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             index_group_builder=index_group_builder,
         )
 
+    def _project_eh(self, x: torch.Tensor) -> torch.Tensor:
+        return self.eh_proj(x)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -172,7 +175,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             previous_hidden_states = self.hnorm(previous_hidden_states)
             eh_in = torch.cat([inputs_embeds, previous_hidden_states], dim=-1)
 
-        hidden_states = self.eh_proj(eh_in)
+        hidden_states = self._project_eh(eh_in)
 
         hidden_states, residual = self.mtp_block(
             positions=positions,

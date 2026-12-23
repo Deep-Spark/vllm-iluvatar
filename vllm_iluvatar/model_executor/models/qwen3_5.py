@@ -147,6 +147,23 @@ def _can_use_fused_gemma_norm_fp8(
     )
 
 
+def _fused_gemma_norm_fp8(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    import ixformer.inference.functions as ixf_ops
+
+    out, residual_out, fp8, scale = ixf_ops.fused_add_rms_norm_fp8_quant(
+        hidden_states,
+        norm.weight,
+        float(norm.variance_epsilon),
+        residual=residual,
+        add_unit_offset=True,
+    )
+    return out, hidden_states if residual_out is None else residual_out, fp8, scale
+
+
 class Qwen3NextAttention(_Qwen3NextAttention):
     """Qwen3NextAttention with fused q/k RMSNorm with rope gate."""
 
@@ -216,14 +233,13 @@ class Qwen3_5DenseFp8DecoderLayer(_Qwen3_5DecoderLayer):
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            not is_ivcore30()
+            torch.compiler.is_compiling()
+            or not is_ivcore30()
             or not _ixf_supports_gemma_rms_norm_fp8()
             or self.use_attn_reduce_scatter_for_moe
             or self.layer_type not in ("linear_attention", "full_attention")
         ):
             return super().forward(hidden_states, residual, positions, **kwargs)
-
-        import ixformer.inference.functions as ixf_ops
 
         is_lin = self.layer_type == "linear_attention"
         attn_proj = (
@@ -242,16 +258,9 @@ class Qwen3_5DenseFp8DecoderLayer(_Qwen3_5DecoderLayer):
         # 1. Input LayerNorm + Attention (norm_out is always valid BF16 so mixed
         # BF16/FP8 projections like linear_attn.in_proj_ba read it seamlessly).
         if attn_can_fuse:
-            norm_out, residual_out, a_fp8, a_scale = (
-                ixf_ops.fused_add_rms_norm_fp8_quant(
-                    hidden_states,
-                    self.input_layernorm.weight,
-                    float(self.input_layernorm.variance_epsilon),
-                    residual=residual,
-                    add_unit_offset=True,
-                )
+            norm_out, residual, a_fp8, a_scale = _fused_gemma_norm_fp8(
+                hidden_states, residual, self.input_layernorm
             )
-            residual = hidden_states if residual_out is None else residual_out
             register_activation_prequant(norm_out, a_fp8, a_scale)
             try:
                 if is_lin:
@@ -298,16 +307,9 @@ class Qwen3_5DenseFp8DecoderLayer(_Qwen3_5DecoderLayer):
             )
         )
         if mlp_can_fuse:
-            norm_out2, residual_out2, a_fp8_2, a_scale_2 = (
-                ixf_ops.fused_add_rms_norm_fp8_quant(
-                    hidden_states,
-                    self.post_attention_layernorm.weight,
-                    float(self.post_attention_layernorm.variance_epsilon),
-                    residual=residual,
-                    add_unit_offset=True,
-                )
+            norm_out2, residual, a_fp8_2, a_scale_2 = _fused_gemma_norm_fp8(
+                hidden_states, residual, self.post_attention_layernorm
             )
-            residual = hidden_states if residual_out2 is None else residual_out2
             register_activation_prequant(norm_out2, a_fp8_2, a_scale_2)
             try:
                 hidden_states = self.mlp(norm_out2)
@@ -342,7 +344,8 @@ class Qwen3_5DenseFp8MLP(_Qwen2MoeMLP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         if (
-            self.expert_gate is None
+            not torch.compiler.is_compiling()
+            and self.expert_gate is None
             and is_ivcore30()
             and _ixf_supports_swiglu_fp8()
             and gate_up.ndim == 2
@@ -352,8 +355,8 @@ class Qwen3_5DenseFp8MLP(_Qwen2MoeMLP):
             and gate_up.shape[0] >= _MIN_PREQUANT_TOKENS
             and (gate_up.shape[1] & 15) == 0
             and 0 < (gate_up.shape[1] // 2) <= _MAX_FUSED_SWIGLU_HIDDEN
-            and (gate_up.data_ptr() & 15) == 0
             and uses_fp8_activation_prequant(self.down_proj)
+            and (gate_up.data_ptr() & 15) == 0
         ):
             import ixformer.inference.functions as ixf_ops
 

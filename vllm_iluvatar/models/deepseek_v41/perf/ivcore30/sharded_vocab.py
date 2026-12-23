@@ -7,6 +7,71 @@ import torch
 import torch.nn.functional as F
 from dsv41_kernels.ivcore30 import dspark
 
+from . import settings
+
+_DRAFT_VOCAB_ROWS = frozenset(
+    {48, 80, 96, 144, 160, 192, 288, 320, 400, 432, 480, 560, 640, 800, 1280}
+)
+_DRAFT_PAIR_REQS_5 = frozenset({64, 96, 112, 128, 160, 256})
+_STEADY_STEP_REQS = frozenset({16, 32, 64, 96, 128, 160})
+
+
+def _steady_draft_enabled() -> bool:
+    return bool(settings.VLLM_ILU_DSV41_STEADY_DRAFT)
+
+
+def _eligible(query: torch.Tensor, shard: torch.Tensor) -> bool:
+    rows = query.shape[0]
+    return (
+        _steady_draft_enabled()
+        and rows in _DRAFT_VOCAB_ROWS
+        and query.shape == (rows, 5120)
+        and shard.shape == (16160, 5120)
+        and query.dtype == shard.dtype == torch.bfloat16
+        and query.is_cuda
+        and shard.device == query.device
+        and query.is_contiguous()
+        and shard.is_contiguous()
+        and (query.data_ptr() | shard.data_ptr()) % 64 == 0
+    )
+
+
+def _project(query, shard, total_reqs, steps, world_size, spec, dense):
+    # Only the paired Markov consumer accepts this private column order.
+    if (
+        world_size == 8
+        and (
+            (steps == 3 and total_reqs == 160)
+            or (steps == 5 and total_reqs in _DRAFT_PAIR_REQS_5)
+        )
+        and query.shape == (steps * total_reqs, 5120)
+        and _eligible(query, shard)
+        and spec.draft_tokens.stride(0) == steps
+        and dense.weight.data_ptr() % 64 == 0
+        and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab_pair")
+        and hasattr(torch.ops.dsv41_ivcore30, "draft_pair_step")
+    ):
+        return torch.ops.dsv41_ivcore30.draft_vocab_pair(query, shard), True
+    return draft_shard_linear(query, shard), False
+
+
+def draft_shard_linear(query: torch.Tensor, shard: torch.Tensor) -> torch.Tensor:
+    # CQ 5.1 EP8. Preserve both FP32 split accumulators at 48 rows.
+    rows = query.shape[0]
+    if _eligible(query, shard) and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab"):
+        return torch.ops.dsv41_ivcore30.draft_vocab(query, shard)
+    if (
+        _steady_draft_enabled()
+        and rows in (80, 96, 120)
+        and query.shape == (rows, 5120)
+        and shard.shape == (16160, 5120)
+        and query.dtype == shard.dtype == torch.bfloat16
+        and query.is_contiguous()
+        and shard.is_contiguous()
+    ):
+        return F.linear(F.pad(query, (0, 0, 0, 128 - rows)), shard)[:rows]
+    return F.linear(query, shard)
+
 
 def preflight(
     sampler, table, draft, hidden, input_ids, num_reqs=None, steps: int = 5
@@ -205,14 +270,68 @@ def sample(spec, hidden: torch.Tensor, num_reqs: int, sampler=None) -> bool:
     width = 129280 // world_size
     start = rank * width
     query = _all_gather(model.model.norm(hidden))
-    base = F.linear(query, head.weight.narrow(0, start, width)).view(
-        total_reqs, steps, width
+    base, paired = _project(
+        query,
+        head.weight.narrow(0, start, width),
+        total_reqs,
+        steps,
+        world_size,
+        spec,
+        dense,
     )
+    base = base.view(total_reqs, steps, width)
     anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
     previous = _all_gather(anchors)
     exact = ExactShard(dense, start, total_reqs, width=width)
     previous = previous.long()
     ids = torch.empty_like(previous)
+    step_op_name = "draft_pair_step" if paired else "steady_step"
+    if (
+        _steady_draft_enabled()
+        and world_size == 8
+        and steps in (3, 5)
+        and (paired or total_reqs in _STEADY_STEP_REQS)
+        and spec.draft_tokens.stride(0) == steps
+        and exact.packed.data_ptr() % 64 == 0
+        and base.is_contiguous()
+        and previous.is_contiguous()
+        and hasattr(torch.ops.dsv41_ivcore30, step_op_name)
+    ):
+        # Keep each all-gather in place. Select its winner while building the
+        # next MMA fragments. The last step has no successor to prepare.
+        advance = getattr(torch.ops.dsv41_ivcore30, step_op_name)
+        candidates = None
+        for step in range(steps):
+            advance(
+                candidates,
+                table,
+                exact.packed,
+                base[:, step],
+                previous if step == 0 else ids,
+                spec.draft_tokens[:num_reqs, max(step - 1, 0)],
+                exact.fragments,
+                exact.partial,
+                exact.pairs,
+                rank,
+            )
+            candidates = _all_gather(exact.pairs)
+        select(
+            candidates,
+            table,
+            ids,
+            spec.draft_tokens[:num_reqs, steps - 1],
+            rank,
+            total_rows=total_reqs,
+            local_rows=num_reqs,
+            world_size=world_size,
+        )
+        return True
+    if paired:
+        base = (
+            base.view(total_reqs, steps, -1, 16, 2)
+            .transpose(-2, -1)
+            .reshape(total_reqs, steps, width)
+        )
     for step in range(steps):
         pairs = exact.run(previous, base[:, step])
         candidates = _all_gather(pairs)

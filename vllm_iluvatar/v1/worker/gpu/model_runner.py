@@ -615,6 +615,10 @@ class IluvatarGPUModelRunner(GPUModelRunner):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
+        on_cg_managers_ready = getattr(self, "_ilu_on_cudagraph_managers_ready", None)
+        if callable(on_cg_managers_ready):
+            on_cg_managers_ready(self)
+
         # Capture warmup providers that depend on allocated KV-cache strides.
         self.kv_scale_caches: list[torch.Tensor | list[torch.Tensor]] = []
         with self.jit_warmup_registry.activate():
@@ -808,6 +812,9 @@ def make_idle_dummy_short_circuit_execute_model(original_execute_model):
 
     @wraps(original_execute_model)
     def execute_model(self, scheduler_output, *args, **kwargs):
+        pre_exec = getattr(self, "_ilu_pre_execute_model", None)
+        if callable(pre_exec):
+            pre_exec(self, scheduler_output)
         result = original_execute_model(self, scheduler_output, *args, **kwargs)
         if (
             kwargs.get("dummy_run", False)

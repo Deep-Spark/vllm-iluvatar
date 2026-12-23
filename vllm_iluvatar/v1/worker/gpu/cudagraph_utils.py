@@ -118,6 +118,10 @@ def make_capture(original: Callable[..., None]) -> Callable[..., None]:
         )
         isolated = begin_multinode_graph_capture(throwaway=throwaway)
 
+        capture_hook = getattr(self, "_ilu_cg_capture_hook", None)
+        if callable(capture_hook):
+            create_forward_fn = capture_hook(self, create_forward_fn)
+
         def create_forward_fn_for_desc(
             desc: BatchExecutionDescriptor,
             warmup: bool,

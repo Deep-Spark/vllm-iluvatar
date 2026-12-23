@@ -459,9 +459,9 @@ class IluWorker(Worker):
         if refresh_preserved_fp8_weights(restored):
             self.synchronize_device()
 
-    def reload_weights(self, *args, **kwargs) -> None:
-        if self._cq_worker_state is not None:
-            self._cq_worker_state.check_weight_reload()
+    def _refresh_reloaded_model_weights(self, model: object) -> None:
+        if model is None:
+            return
         from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
             refresh_model_decode_scales,
         )
@@ -469,11 +469,17 @@ class IluWorker(Worker):
             invalidate_fp8_weight_cache,
         )
 
+        invalidate_fp8_weight_cache(model)
+        refresh_model_decode_scales(model)
+        post_reload = getattr(model, "_ilu_post_weight_reload", None)
+        if callable(post_reload):
+            post_reload()
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        if self._cq_worker_state is not None:
+            self._cq_worker_state.check_weight_reload()
         super().reload_weights(*args, **kwargs)
-        model = self.get_model()
-        if model is not None:
-            invalidate_fp8_weight_cache(model)
-            refresh_model_decode_scales(model)
+        self._refresh_reloaded_model_weights(self.get_model())
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         if self._cq_worker_state is not None:
@@ -481,20 +487,11 @@ class IluWorker(Worker):
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
-        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
-            refresh_model_decode_scales,
-        )
-        from vllm_iluvatar.model_executor.layers.utils import (
-            invalidate_fp8_weight_cache,
-        )
-
         super().finish_weight_update()
         model = (
             self.get_draft_model() if self._weight_update_is_draft else self.get_model()
         )
-        if model is not None:
-            invalidate_fp8_weight_cache(model)
-            refresh_model_decode_scales(model)
+        self._refresh_reloaded_model_weights(model)
 
         if self._weight_update_is_draft and self._cq_worker_state is not None:
             from vllm.config import set_current_vllm_config

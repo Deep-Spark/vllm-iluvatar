@@ -2083,10 +2083,18 @@ def prepare_model_decode(model, ep_group, tp_group):
             layers[name] = (routed, compute, weights)
 
     enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
-    vote = (enabled, tuple(sorted(layers)))
+    extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
+    if callable(extra_vote_fn):
+        vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())
+    else:
+        vote = (enabled, tuple(sorted(layers)))
     votes = [None] * int(ep_group.world_size)
     dist.all_gather_object(votes, vote, group=ep_group.cpu_group)
-    if any(v != vote for v in votes) or not enabled or not layers:
+    if callable(extra_vote_fn):
+        model._ilu_decode_prepare_votes = [
+            v[2] if isinstance(v, tuple) and len(v) >= 3 else None for v in votes
+        ]
+    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layers:
         if any(v[0] for v in votes) and int(ep_group.rank_in_group) == 0:
             logger.warning(
                 "IXMM LL decode layer plan unavailable or inconsistent; "

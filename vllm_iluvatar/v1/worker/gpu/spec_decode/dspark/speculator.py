@@ -180,15 +180,27 @@ def propose(
         # Tensor.copy_ is a no-op; Graph capture keeps this address fixed.
         last_hidden_states = self.hidden_states[: input_batch.num_tokens]
         aux_hidden_states = None
-    return self._ilu_community_propose(
-        input_batch,
-        attn_metadata,
-        slot_mappings,
-        last_hidden_states,
-        aux_hidden_states,
-        *args,
-        **kwargs,
-    )
+    pre_propose = getattr(self, "_ilu_pre_propose", None)
+    if callable(pre_propose):
+        pre_propose(self, input_batch)
+    succeeded = False
+    out = None
+    try:
+        out = self._ilu_community_propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            *args,
+            **kwargs,
+        )
+        succeeded = True
+        return out
+    finally:
+        post_propose = getattr(self, "_ilu_post_propose", None)
+        if callable(post_propose):
+            post_propose(self, input_batch, out, succeeded)
 
 
 def vocab_parallel_argmax(
@@ -279,6 +291,9 @@ def gather_vocab_parallel_logits(
 
 def sample_sequential(self: Any, num_reqs: int, head_hidden: torch.Tensor) -> None:
     """Run the DSpark Markov head, using shard-local logits when available."""
+    override = getattr(self, "_ilu_sample_sequential_override", None)
+    if callable(override) and override(self, num_reqs, head_hidden):
+        return
     if (
         self._draft_topk is not None
         or getattr(self, "use_acceptance_estimator", False)

@@ -700,3 +700,74 @@ def test_activation_at_binding(monkeypatch, activation, batched, backend_name):
     else:
         adapter = bind_compute_experts(backend, None, None, None, prepare)
         assert adapter.activation_format() == fmt
+
+
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize(
+    "mode,first,columns,supported,expect",
+    [
+        (1, None, 3, True, True),
+        (1, 1, 3, True, True),
+        (1, None, 3, False, False),
+        (1, 0, 3, True, False),
+        (None, 1, 3, True, False),
+        (1, None, 2, True, False),
+    ],
+)
+def test_split_requires_paired_gemv_and_layout_support(
+    monkeypatch,
+    packed,
+    mode,
+    first,
+    columns,
+    supported,
+    expect,
+):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_fp4fp8 as mod,
+    )
+
+    class Routed(Exception):
+        pass
+
+    def route(*args, split_gemv_tiles=False, **kwargs):
+        assert split_gemv_tiles is expect
+        raise Routed
+
+    def legacy_route(*args, **kwargs):
+        assert "split_gemv_tiles" not in kwargs
+        raise Routed
+
+    name = (
+        "moe_ep_unpack_index_expand_fp8"
+        if packed
+        else "moe_compute_token_index_ep_group_layout"
+    )
+    monkeypatch.setattr(mod.ops, name, route if supported else legacy_route)
+    ids = torch.zeros(16, 8, dtype=torch.int32)
+    x = torch.zeros(16, 128)
+    backend = SimpleNamespace(
+        local_num_experts=4, hidden=128, _decode_mode=lambda *_: mode
+    )
+    with pytest.raises(Routed):
+        mod.IxMMFP4FP8Backend.run_standard(
+            backend,
+            x,
+            None,
+            torch.ones_like(ids),
+            ids,
+            None,
+            workspace={
+                "layout": torch.empty(16, columns, dtype=torch.int32),
+                "input": x,
+                "input_scale": torch.ones(16),
+            },
+            w13_gemm_mode=first,
+            quantized_input=(x, torch.ones(16), mod.ROUTED_PACKED_TAG)
+            if packed
+            else None,
+        )

@@ -23,6 +23,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 
+from vllm_iluvatar import envs
 from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
 from vllm_iluvatar.v1.worker.idle_dummy_state import (
     is_idle_dummy_batch,
@@ -30,6 +31,86 @@ from vllm_iluvatar.v1.worker.idle_dummy_state import (
 )
 
 target_vocab_step = ContextVar("ilu_target_vocab_step", default=None)
+
+
+def validate_dp_sync_config(vllm_config, runner) -> None:
+    """Agree on the collective sequence once, before optional DP subgroups."""
+    parallel = vllm_config.parallel_config
+    dp = get_dp_group()
+    backend = parallel.distributed_executor_backend
+    if isinstance(backend, type):
+        backend = f"{backend.__module__}.{backend.__qualname__}"
+    draft = getattr(runner, "speculator", None)
+    use_v2 = vllm_config.use_v2_model_runner
+    try:
+        merged = use_v2 and envs.VLLM_ILU_MERGE_DP_SYNC
+        group_size = envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE
+        settings = {
+            "dp_size": parallel.data_parallel_size,
+            "runner_v2": use_v2,
+            "merge_dp_sync": merged,
+            "gather_broadcast": merged and envs.VLLM_ILU_DP_GATHER_BROADCAST,
+            "vocab_group_size": group_size,
+        }
+        if group_size and use_v2:
+            from vllm_iluvatar.distributed.dp_vocab_projection import (
+                dp_vocab_projection_signature,
+            )
+
+            draft_config = getattr(draft, "speculative_config", None)
+            settings.update(
+                tp=parallel.tensor_parallel_size,
+                pp=parallel.pipeline_parallel_size,
+                draft_kind=type(draft).__qualname__,
+                eager=getattr(draft_config, "enforce_eager", None),
+                local_argmax=getattr(draft, "use_local_argmax_reduction", None),
+                projection=dp_vocab_projection_signature(runner, group_size),
+                steps=getattr(draft, "num_speculative_steps", None),
+                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+                executor=backend,
+                fp8_mtp=envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD,
+                sampled_per_step=getattr(
+                    runner.model_state, "num_new_sampled_tokens_per_step", None
+                ),
+            )
+    except (AttributeError, TypeError, ValueError, RuntimeError, LookupError) as error:
+        # Even a rank with a malformed head must join the CPU agreement.
+        settings = {"error": f"{type(error).__name__}: {error}"}
+
+    peers = [None] * dp.world_size
+    dist.all_gather_object(
+        peers, (parallel.data_parallel_rank, settings), group=dp.cpu_group
+    )
+    ranks = [rank for rank, _ in peers]
+    if sorted(ranks) != list(range(dp.world_size)):
+        raise ValueError(f"Invalid logical DP ranks {ranks}")
+    reference = peers[0][1]
+    if reference.get("dp_size") != dp.world_size or any(
+        config != reference for _, config in peers
+    ):
+        raise ValueError(f"Incompatible DP collective settings across ranks: {peers}")
+
+
+def _gather_dp_columns(
+    tensor: torch.Tensor, dp_rank: int, group: dist.ProcessGroup
+) -> None:
+    """Exchange disjoint CPU columns without reducing a mostly zero matrix."""
+    # Carry the logical rank explicitly. Group order may differ from DP order.
+    column = tensor.new_empty(tensor.size(0) + 1)
+    column[0] = dp_rank
+    column[1:] = tensor[:, dp_rank]
+    packets = None
+    if dist.get_rank(group) == 0:
+        packets = tensor.new_empty((tensor.size(1), column.numel()))
+    dist.gather(
+        column,
+        list(packets.unbind()) if packets is not None else None,
+        group_dst=0,
+        group=group,
+    )
+    if packets is not None:
+        tensor.index_copy_(1, packets[:, 0].long(), packets[:, 1:].T)
+    dist.broadcast(tensor, group_src=0, group=group)
 
 
 def sync_cudagraph_and_dp_padding(
@@ -71,6 +152,8 @@ def sync_cudagraph_and_dp_padding(
     tensor[7][dp_rank] = int(idle)
     if skip_coord:
         tensor[:] = tensor[:, dp_rank, None].clone()
+    elif envs.VLLM_ILU_DP_GATHER_BROADCAST:
+        _gather_dp_columns(tensor, dp_rank, group)
     else:
         dist.all_reduce(tensor, group=group)
 

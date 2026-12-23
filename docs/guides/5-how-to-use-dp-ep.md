@@ -428,6 +428,43 @@ PID，默认文件也不会共享；此时若需要跨 server 的全局 round-ro
 rank 同步。`patch_core.py` 只在本变量大于 0 且
 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS` 开启时安装 wrapper。
 
+#### DP 调度同步与词表投影
+
+`VLLM_ILU_MERGE_DP_SYNC` 默认开启。使用 V2 runner 且 DP 大于 1 时，
+合并后的调度同步默认通过 CPU 进程组执行 AllReduce。
+设置 `VLLM_ILU_DP_GATHER_BROADCAST=1` 后，各 rank 只提交自己的
+调度列和逻辑 DP rank。组内根进程按逻辑顺序组装，再广播完整结果。
+此开关默认关闭，关闭合并同步时不生效。
+
+`VLLM_ILU_DP_VOCAB_GROUP_SIZE` 默认值为 `0`，表示关闭跨 DP 词表投影。
+启用时组大小至少为 2，须同时整除 DP 大小和每个 TP 分片的词表行数。
+该功能要求 V2 runner、PP=1 和 eager draft。GLM FP8 MTP 需要 BF16
+目标头、单个 FP8 草稿头以及每行一个连续的 FP32 缩放值。隐藏维度须为
+64 的正整数倍。TP=1 时，草稿头也按 DP 分片，每片行数须为 32 的倍数。
+TP 大于 1 时，目标头在同一 TP 分片对应的 DP 组内投影，草稿头保留
+原有的 TP 分片计算。
+
+GLM FP8 MTP 在 ivcore30 上需要启用
+`VLLM_ILU_GLM_MTP_FP8_LM_HEAD=1`（默认），并关闭草稿模型的本地 argmax
+归约（`use_local_argmax_reduction=False`）。
+DSpark 只支持 TP=1，要求目标和草稿共享同一份未量化的词表权重，
+且未启用草稿 top-k 头。
+
+冷启动时，DP 大于 1 的 worker 会在创建词表子组前，通过各自的 DP CPU
+进程组核对配置。关闭调度列收集与广播也会执行此检查。TP 大于 1 时，
+每个 TP 分片对应的 DP 组独立检查。若任一组失败，应终止整个任务并统一
+修正配置后重启。弹性扩容时，只加载占位权重的新 worker 会跳过这次检查。
+
+启动前统一设置同一 DP 组的开关、MTP 步数和容量。遇到
+`Incompatible DP collective settings` 时，优先检查各 rank 输出的本地错误、
+权重布局和缩放张量。采样或草稿投影出错会中止本轮并向上抛出异常。
+所有参与的 rank 必须一致中止，不能在单个 rank 上重试或跳过草稿投影。
+
+如只需回退调度列收集与广播，在所有 rank 设置
+`VLLM_ILU_DP_GATHER_BROADCAST=0`，保留原有词表组大小，重启服务。
+如需恢复本节全部默认值，同时设置 `VLLM_ILU_DP_VOCAB_GROUP_SIZE=0`
+和 `VLLM_ILU_MERGE_DP_SYNC=1`。
+
 ### 3.3 DP + EP MoE 计算
 
 #### `VLLM_ILU_MOE_EP_LL_MOE_ALGO`

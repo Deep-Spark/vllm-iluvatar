@@ -81,7 +81,7 @@ class _Fp8DraftLMHeadProxy:
         self.output_size_per_partition, self.input_size_per_partition = (
             head.weight.shape
         )
-        self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(head.weight.data)
+        self.weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(head.weight.detach())
         self.weight_scale = scale.reshape(-1)
         # The unsharded GLM vocabulary favors GEMM at the draft batch size;
         # retain the ordinary Linear selection for smaller TP shards.
@@ -90,6 +90,20 @@ class _Fp8DraftLMHeadProxy:
         method_config.weight_block_size = None
         method_config.gemm_format = "TN"
         self.quant_method = IluFp8PerChannelOnlineLinearMethod(method_config)
+
+    @torch.inference_mode()
+    def refresh(self, head: torch.nn.Module) -> None:
+        """Keep the controller's head identity and captured tensor addresses."""
+        if (
+            head.weight.shape != self.weight.shape
+            or head.weight.device != self.weight.device
+            or head.tp_size != self.tp_size
+            or head.shard_indices != self.shard_indices
+        ):
+            raise ValueError("FP8 MTP head layout changed during weight reload")
+        weight, scale = ixf_ops.fp8_per_token_dynamic_scaled(head.weight.detach())
+        self.weight.copy_(weight)
+        self.weight_scale.copy_(scale.reshape(-1))
 
 
 class IluGlmMoeDsaFp8MultiTokenPredictorLayer(IluGlmMoeDsaMultiTokenPredictorLayer):
@@ -119,6 +133,16 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
 
     predictor_cls = IluGlmMoeDsaFp8MultiTokenPredictor
 
+    def get_dp_vocab_fp8_head(self) -> _Fp8DraftLMHeadProxy | None:
+        """Return a single FP8 head used on every autoregressive draft step."""
+        if (
+            self.model.num_mtp_layers != 1
+            or self.model.logits_processor.head_dtype not in (None, torch.bfloat16)
+        ):
+            return None
+        layer = self.model.layers[str(self.model.mtp_start_layer_idx)]
+        return layer._fp8_head_proxy
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # The draft loader is handed the whole checkpoint and filters by spec
         # layer, so this also walks the 78 target-layer ``wk`` tensors it will
@@ -126,23 +150,41 @@ class IluGlmMoeDsaFp8MTP(IluGlmMoeDsaMTP):
         # each; keeping one shared implementation is worth more than skipping
         # them.
         loaded = super().load_weights(dequant_indexer_wk(weights))
-        if envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD and is_ivcore30():
-            for layer in self.model.layers.values():
-                head = layer.shared_head.head
-                weight = getattr(head, "weight", None)
-                if (
-                    weight is not None
-                    and weight.is_cuda
-                    and weight.dtype in (torch.bfloat16, torch.float16)
-                    and weight.ndim == 2
-                    and weight.shape[0] % 32 == 0
-                    and weight.shape[1] % 64 == 0
-                ):
-                    layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(
-                        head, self.quant_config
-                    )
-                    logger.info_once(
-                        "GLM FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
-                        tuple(weight.shape),
-                    )
+        if any(name.endswith(".shared_head.head.weight") for name in loaded):
+            self.refresh_fp8_draft_heads(allow_meta=True)
         return loaded
+
+    @torch.inference_mode()
+    def refresh_fp8_draft_heads(self, *, allow_meta: bool = False) -> None:
+        """Requantize after a checkpoint load or a finalized weight transfer."""
+        enabled = envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD and is_ivcore30()
+        for layer in self.model.layers.values():
+            if not enabled and layer._fp8_head_proxy is None:
+                continue
+            head = layer.shared_head.head
+            weight = getattr(head, "weight", None)
+            # Layerwise transfer temporarily holds parameters on meta. The
+            # worker refreshes all heads after the final chunk is materialized.
+            if weight is not None and weight.device.type == "meta":
+                if allow_meta:
+                    continue
+                raise ValueError("FP8 MTP head was not materialized after transfer")
+            supported = (
+                enabled
+                and weight is not None
+                and weight.is_cuda
+                and weight.dtype in (torch.bfloat16, torch.float16)
+                and weight.ndim == 2
+                and weight.shape[0] % 32 == 0
+                and weight.shape[1] % 64 == 0
+            )
+            if layer._fp8_head_proxy is not None:
+                if not supported:
+                    raise ValueError("Cannot disable the active FP8 MTP head on reload")
+                layer._fp8_head_proxy.refresh(head)
+            elif supported:
+                layer._fp8_head_proxy = _Fp8DraftLMHeadProxy(head, self.quant_config)
+                logger.info_once(
+                    "GLM FP8 MTP: built draft-only FP8 lm_head %s using FP8 Linear",
+                    tuple(weight.shape),
+                )

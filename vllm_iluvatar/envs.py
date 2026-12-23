@@ -456,6 +456,7 @@ if TYPE_CHECKING:
     VLLM_ILU_FORCE_NCCL_COMM: bool = False
     VLLM_ILU_CUDAGRAPH_ASYNC_REPLAY: bool = False
     VLLM_ILU_COMPACT_RAGGED_GATHER: bool = False
+    VLLM_ILU_DP_GATHER_BROADCAST: bool = False
     VLLM_ILU_DP_VOCAB_GROUP_SIZE: int = 0
     VLLM_ILU_FUSE_EP_COMBINE: bool = False
     VLLM_ILU_E25_COMPACT_ENGRAM: bool = False
@@ -1205,6 +1206,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_V41_PACKED_PREFILL_DISPATCH": _bool_reader(
         "VLLM_ILU_V41_PACKED_PREFILL_DISPATCH", "0"
     ),
+    # All workers in a DP group must agree on the CPU collective protocol.
+    "VLLM_ILU_DP_GATHER_BROADCAST": _bool_reader("VLLM_ILU_DP_GATHER_BROADCAST", "0"),
     "VLLM_ILU_DP_VOCAB_GROUP_SIZE": _int_reader(
         "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0, minimum=0
     ),

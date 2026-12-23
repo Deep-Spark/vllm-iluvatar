@@ -740,6 +740,24 @@ def _indexer_logits_and_topk(
             logger.info_once(
                 "FP8 decode indexer skipping exterior -inf fill (dcp=1, no candidate_blocks)"
             )
+        # The packed prefill consumer scans only the visible prefix of each
+        # row. Candidate filters and caller-owned logits may expose the tail.
+        score_options = {}
+        if (
+            is_prefill
+            and cuda_arch == "ivcore30"
+            and not envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS
+            and valid_lens is not None
+            and candidate_blocks is None
+            and logits is None
+            and owned_logits is None
+            and previous_extent is None
+            and q.dtype == torch.bfloat16
+            and kv_cache.dtype == torch.bfloat16
+            and dcp_world_size == 1
+            and kv_scales is None
+        ):
+            score_options["mask_invalid"] = False
         logits = _mqa_logits_for_candidates(
             candidate_blocks,
             q,
@@ -757,6 +775,7 @@ def _indexer_logits_and_topk(
             previous_extent=eff_previous_extent,
             kv_scales=kv_scales,
             packed_queries=is_prefill or packed_queries,
+            **score_options,
         )
         _two_level_filter(
             logits,
@@ -867,7 +886,33 @@ def ilu_sparse_attn_indexer(
         k, slot_mapping = maybe_gather_indexer_k(
             k, slot_mapping, num_decode_tokens, use_pcp
         )
-        ops.indexer_k_cache(k, kv_cache, slot_mapping)
+        grouped_fp8 = (
+            q.dtype == torch.float8_e4m3fn
+            and kv_cache.dtype == torch.uint8
+            and kv_scales is None
+            and kv_cache.ndim == 3
+            and k.ndim == 2
+            and kv_cache.shape[-1] == k.shape[-1] + torch.float32.itemsize
+        )
+        if getattr(cache_layer, "grouped_fp8_indexer", False) and not (
+            grouped_fp8
+            and k.dtype == torch.bfloat16
+            and k.shape[1] == 128
+            and slot_mapping.dtype == torch.int64
+            and slot_mapping.shape == (k.shape[0],)
+            and q.device == k.device == kv_cache.device == slot_mapping.device
+        ):
+            raise ValueError("Incompatible grouped FP8 indexer cache insert")
+        if grouped_fp8:
+            # The grouped cache scatter consumes K after the model's own norm/RoPE.
+            ixfops.hy4_indexer_k_fp8_insert(
+                k.contiguous(),
+                kv_cache,
+                slot_mapping.contiguous(),
+                backend="ixformer_native",
+            )
+        else:
+            ops.indexer_k_cache(k, kv_cache, slot_mapping)
 
     if has_prefill:
         if (
@@ -901,15 +946,19 @@ def ilu_sparse_attn_indexer(
             if chunk.token_start == chunk.token_end:
                 continue
             if chunk.max_context_len == 0:
+                rows = topk_indices_buffer[chunk.token_start : chunk.token_end]
                 if dcp_world_size > 1:
                     _merge_dcp_topk_global_ilu(
                         None,
-                        topk_indices_buffer[chunk.token_start : chunk.token_end],
+                        rows,
                         topk_tokens,
                         dcp_rank,
                         dcp_world_size,
                         cp_interleave,
                     )
+                else:
+                    # The buffer survives across steps. No key is visible here.
+                    rows[:, :topk_tokens].fill_(-1)
                 continue
             if (
                 candidate_blocks is not None

@@ -19,7 +19,7 @@ def harness(monkeypatch):
     weight = torch.arange(32, dtype=torch.float32).reshape(8, 4) / 16
     head = SimpleNamespace(weight=weight)
     projector = SimpleNamespace(
-        dummy=torch.zeros(1, 4), calls=[], capacity=24, capacities=[]
+        fp8_mtp=False, dummy=torch.zeros(1, 4), calls=[], capacity=24, capacities=[]
     )
 
     def project(hidden, current_weight, capacity=None):
@@ -96,6 +96,28 @@ def test_parameter_replacement_is_resolved_at_the_call(harness):
     assert all(call[1] is weight for call in harness.projector.calls)
 
 
+@pytest.mark.parametrize("dummy", [False, True])
+def test_fixed_capacity_detects_missing_projection_and_recovers(harness, dummy):
+    controller = harness.controller
+    x = torch.ones(2, 4)
+    if not dummy:
+        harness.sample(x)
+    bypass = controller.wrap_propose(lambda *args, **kwargs: None)
+    with pytest.raises(RuntimeError, match="requires target and draft"):
+        bypass(x, dummy_run=dummy)
+    assert not controller.pending_target
+    assert controller._pair_capacity is None
+    harness.sample(x)
+    harness.propose(x)
+
+
+def test_fixed_capacity_detects_target_bypass(harness):
+    bypass = harness.controller.wrap_sample(lambda: None)
+    with pytest.raises(RuntimeError, match="exactly one target"):
+        bypass()
+    assert not harness.controller.pending_target
+
+
 def test_real_draft_requires_target_phase(harness):
     with pytest.raises(RuntimeError, match="preceding target"):
         harness.propose(torch.ones(1, 4))
@@ -107,6 +129,69 @@ def test_duplicate_target_or_dummy_is_rejected(harness):
         harness.sample(torch.ones(1, 4))
     with pytest.raises(RuntimeError, match="duplicate"):
         harness.propose(torch.ones(1, 4), dummy_run=True)
+
+
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize(
+    "dummy,exc,message",
+    [(None, TypeError, "host bool"), (True, RuntimeError, "duplicate")],
+)
+def test_invalid_propose_aborts_fixed_round(harness, positional, dummy, exc, message):
+    controller = harness.controller
+    x = torch.ones(1, 4)
+    sequential = controller.wrap_sequential(harness.head_call)
+
+    @controller.wrap_propose
+    def propose(hidden, dp_sync=None, dummy_run=False):
+        return sequential(hidden)
+
+    harness.sample(x)
+    with pytest.raises(exc, match=message):
+        if positional:
+            propose(x, None, dummy)
+        else:
+            propose(x, dummy_run=dummy)
+    assert len(harness.projector.calls) == 1
+    assert not controller.pending_target
+    assert controller._pair_projections is None
+    assert impl._active_projection.get() is None
+    with pytest.raises(RuntimeError, match="preceding target"):
+        propose(x)
+    harness.sample(x)
+    propose(x)
+    assert len(harness.projector.calls) == 3
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_direct_runner_abort_between_sample_and_propose(harness, dynamic):
+    controller = harness.controller
+    if dynamic:
+        controller.enable_dynamic_capacity()
+    sync = SimpleNamespace(num_reqs=2)
+    runner = SimpleNamespace(execute_model_state=None)
+    x = torch.ones(1, 4)
+
+    def sample_tokens(abort):
+        if runner.execute_model_state is None:
+            return None
+        runner.execute_model_state = None
+        harness.sample(x)
+        if abort:
+            raise RuntimeError("abort before propose")
+        return harness.propose(x, dp_sync=sync)
+
+    runner.sample_tokens = sample_tokens
+    run = controller.wrap_sample_tokens(runner)
+    assert run(False) is None
+    runner.execute_model_state = SimpleNamespace(dp_sync=sync)
+    with pytest.raises(RuntimeError, match="abort before propose"):
+        run(True)
+    assert not controller.pending_target
+    assert controller._pair_capacity is None and controller._pair_projections is None
+    assert impl._active_projection.get() is None
+    runner.execute_model_state = SimpleNamespace(dp_sync=sync)
+    assert run(False) is not None
+    assert harness.projector.capacities == [12 if dynamic else 24] * 3
 
 
 def test_scope_is_cleared_after_failure(harness):
@@ -134,7 +219,7 @@ def test_projection_scope_rejects_bias_without_changing_default(harness):
 def test_capacity_uses_only_shared_request_bound_after_warmup(maxseq, steps):
     full = maxseq * (steps + 1)
     controller = impl.DPVocabController(
-        SimpleNamespace(capacity=full),
+        SimpleNamespace(fp8_mtp=False, capacity=full),
         None,
         None,
         per_request_bound=steps + 1,
@@ -157,7 +242,7 @@ def test_capacity_uses_only_shared_request_bound_after_warmup(maxseq, steps):
 
 def test_unsupported_executor_policy_stays_full_capacity():
     controller = impl.DPVocabController(
-        SimpleNamespace(capacity=18),
+        SimpleNamespace(fp8_mtp=False, capacity=18),
         None,
         None,
         per_request_bound=6,
@@ -270,12 +355,13 @@ def test_pair_rejects_missing_extra_and_nested_phases(harness):
     "group,full,capacity,rank",
     [
         (g, full, c, rank)
-        for g, full, c in [(2, 4, 2), (4, 18, 6), (4, 18, 12), (4, 18, 18)]
+        for g, full, c in [(4, 4, 1), (2, 4, 2), (4, 18, 6), (4, 18, 12), (4, 18, 18)]
         for rank in range(g)
     ],
 )
+@pytest.mark.parametrize("fp8", [False, True])
 def test_packed_peer_routing_preserves_owner_and_unused_storage(
-    monkeypatch, group, full, capacity, rank
+    monkeypatch, group, full, capacity, rank, fp8
 ):
     """Simulate unequal peers against the full-weight oracle, not each other."""
     hidden_size, shard_rows = 4, 3
@@ -339,7 +425,24 @@ def test_packed_peer_routing_preserves_owner_and_unused_storage(
 
     monkeypatch.setattr(impl.dist, "all_gather_into_tensor", gather)
     monkeypatch.setattr(impl.dist, "all_to_all_single", exchange)
-    result = p.project(peers[rank], weight, capacity=capacity)
+    params = {}
+    full_weight = weight
+    if fp8:
+        full_weight = weight.to(torch.float8_e4m3fn)
+        scales = torch.arange(1, p.vocab_size + 1, dtype=torch.float32)
+        params["weight_scale"] = scales
+        weight = full_weight.float() * scales[:, None]
+
+        def fp8_mm(x, w, sx, sw, y, *, backend):
+            assert backend == "ixmm"
+            y.copy_(F.linear(x, w.float() * sw[:, None]))
+
+        monkeypatch.setattr(
+            impl.ixfops, "fp8_per_token_dynamic_scaled", lambda x: (x, None)
+        )
+        monkeypatch.setattr(impl.ixfops, "fp8_per_channel_mm", fp8_mm)
+
+    result = p.project(peers[rank], full_weight, capacity=capacity, **params)
     expected = F.linear(peers[rank], weight)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     for tensor, extent in [
@@ -352,3 +455,149 @@ def test_packed_peer_routing_preserves_owner_and_unused_storage(
     # Later draft traffic must not overwrite returned target logits.
     p.received.fill_(987)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize("steps", [1, 2, 3, 5])
+@pytest.mark.parametrize("dummy", [False, True])
+@pytest.mark.parametrize("num_reqs", [1, 3, None])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_fp8_mtp_collective_order_and_extent(
+    harness, steps, dummy, num_reqs, tp_size, dynamic
+):
+    draft = SimpleNamespace(
+        weight=harness.head.weight.clone(), weight_scale=torch.ones(8)
+    )
+    calls = []
+
+    def project(hidden, weight, capacity=None, *, weight_scale=None):
+        calls.append(
+            (weight is draft.weight, weight_scale is draft.weight_scale, capacity)
+        )
+        return F.linear(hidden, weight)
+
+    def local(head, hidden, bias):
+        assert head is draft and bias is None
+        calls.append("local")
+        return F.linear(hidden, head.weight)
+
+    draft.quant_method = SimpleNamespace(apply=local)
+    draft.tp_size = tp_size
+    harness.projector.fp8_mtp = True
+    harness.projector.project = project
+    harness.projector.capacity = 4 * (steps + 1)
+    ctrl = impl.DPVocabController(
+        harness.projector,
+        harness.head,
+        draft,
+        per_request_bound=steps + 1,
+        dynamic_capacity_supported=True,
+    )
+    if dynamic:
+        ctrl.enable_dynamic_capacity()
+    sample = ctrl.wrap_sample(harness.head_call)
+    processor = SimpleNamespace(head_dtype=None)
+
+    @ctrl.wrap_sequential
+    def draft_sample(x):
+        return LogitsProcessor._apply_head(processor, draft, x, None)
+
+    @ctrl.wrap_propose
+    def propose(x, dp_sync=None, dummy_run=False):
+        for _ in range(steps):
+            draft_sample(x)
+
+    sync = SimpleNamespace(num_reqs=num_reqs)
+    x = torch.ones(1, 4)
+    if dummy:
+        propose(x, sync, True)
+    elif not dynamic:
+        sample(x)
+        propose(x, sync)
+    else:
+        with ctrl.pair(sync):
+            sample(x)
+            propose(x, sync)
+    bound = (num_reqs or 4) if dynamic else 4
+    expected_draft = "local" if tp_size > 1 else (True, True, bound)
+    assert calls == [(False, False, bound * (steps + 1))] + [expected_draft] * steps
+    with pytest.raises(RuntimeError, match="Expected target"), ctrl.pair(sync):
+        draft_sample(x)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_install_accepts_autoregressive_mtp_subclass(harness, monkeypatch, tp_size):
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    draft = MTPSpeculator.__new__(MTPSpeculator)
+    wt = torch.zeros(64, 128, dtype=torch.bfloat16)
+    proxy = SimpleNamespace(
+        weight=wt.to(torch.float8_e4m3fn),
+        weight_scale=torch.ones(wt.shape[0]),
+        tp_size=tp_size,
+    )
+    draft.speculative_config = SimpleNamespace(enforce_eager=True)
+    draft.model = SimpleNamespace(get_dp_vocab_fp8_head=lambda: proxy)
+    draft.num_speculative_steps = 3
+    draft.use_local_argmax_reduction = False
+    head = SimpleNamespace(
+        weight=wt, quant_method=impl.UnquantizedEmbeddingMethod(), tp_size=tp_size
+    )
+    runner = SimpleNamespace(
+        speculator=draft,
+        model=SimpleNamespace(
+            lm_head=head, logits_processor=SimpleNamespace(head_dtype=None)
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=6),
+        parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
+        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        sample=lambda: None,
+        sample_tokens=lambda: None,
+        execute_model_state=None,
+    )
+    group = SimpleNamespace(world_size=1, ranks=[0, 1])
+    for func in ("get_pp_group", "get_tp_group", "get_dp_group"):
+        monkeypatch.setattr(impl, func, lambda: group)
+    monkeypatch.setattr(
+        impl, "get_tp_group", lambda: SimpleNamespace(world_size=tp_size)
+    )
+    monkeypatch.setattr(impl.torch.cuda, "synchronize", lambda: None)
+
+    def make_projector(weight, capacity, ranks, group_size, *, fp8_mtp):
+        assert fp8_mtp and group_size == 2
+        return SimpleNamespace(
+            capacity=capacity,
+            fp8_mtp=fp8_mtp,
+            dtype=weight.dtype,
+            shard_rows=32,
+            dummy=weight[:1],
+            project=lambda *args: None,
+        )
+
+    monkeypatch.setattr(impl, "DPVocabProjection", make_projector)
+    for width in (32, 96):
+        with monkeypatch.context() as invalid:
+            invalid.setattr(head, "weight", wt[:, :width].contiguous())
+            invalid.setattr(proxy, "weight", head.weight.to(torch.float8_e4m3fn))
+            with pytest.raises(ValueError, match="aligned shards"):
+                impl.install_dp_vocab_projection(runner, 2)
+    with monkeypatch.context() as invalid:
+        invalid.delattr(proxy, "weight_scale")
+        with pytest.raises(ValueError, match="aligned shards"):
+            impl.install_dp_vocab_projection(runner, 2)
+    with monkeypatch.context() as invalid:
+        invalid.setattr(proxy, "weight_scale", proxy.weight_scale[:-1])
+        with pytest.raises(ValueError, match="aligned shards"):
+            impl.install_dp_vocab_projection(runner, 2)
+    if tp_size > 1:
+        proxy.tp_size = 1
+        with pytest.raises(ValueError, match="aligned shards"):
+            impl.install_dp_vocab_projection(runner, 2)
+        proxy.tp_size = tp_size
+    controller = impl.install_dp_vocab_projection(runner, 2)
+    assert runner.sample_tokens() is None
+    runner.execute_model_state = SimpleNamespace(dp_sync=None)
+    with pytest.raises(RuntimeError, match="requires target and draft"):
+        runner.sample_tokens()
+    assert controller.expected_projections == 4
+    assert controller.heads[1] is proxy

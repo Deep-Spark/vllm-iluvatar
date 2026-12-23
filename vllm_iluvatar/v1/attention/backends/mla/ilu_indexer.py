@@ -81,14 +81,13 @@ def _indexer_page_size(spec: AttentionSpec, compress_ratio: int) -> int:
 
 
 def indexer_kv_dtype() -> str:
-    """Indexer KV dtype for V4.1 / DS4 (and non-GLM5Next callers).
+    """Resolve the V4.1 / DS4 indexer KV dtype.
 
     Priority: ``VLLM_ILU_V41_INDEXER_KV_DTYPE`` → ``VLLM_ILU_DS4_INDEXER_KV_DTYPE``
-    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` (global override when set; primarily
-    the GLM5Next knob, but also honoured here) → ``fp8``. Prefer
-    ``indexer_kv_dtype_for_config`` when a ``VllmConfig`` is available so
-    GLM5Next uses its own defaults. Read live so tests can retarget before
-    the model is built.
+    → explicit ``VLLM_ILU_INDEXER_KV_DTYPE`` → ``fp8``. When a ``VllmConfig``
+    is available, use ``indexer_kv_dtype_for_config`` so GLM DSA and
+    GLM5Next use their own defaults. Read live so tests can retarget
+    before the model is built.
     """
     dtype = (
         ilu_envs.VLLM_ILU_V41_INDEXER_KV_DTYPE
@@ -107,12 +106,30 @@ def indexer_kv_dtype() -> str:
     return dtype
 
 
+_GLM_MOE_DSA_ARCHS = ("GlmMoeDsaForCausalLM", "IluGlmMoeDsaForCausalLM")
+
+
+def glm_moe_dsa_indexer_kv_dtype() -> str:
+    """Use the shared dtype override with BF16 as the GLM DSA default."""
+    dtype = ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE
+    if dtype not in ("bf16", "fp8"):
+        raise ValueError(
+            f"GLM DSA VLLM_ILU_INDEXER_KV_DTYPE must be bf16 or fp8, got {dtype!r}"
+        )
+    return dtype
+
+
 def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
     """Single resolver for live indexer layout and Mooncake store identity.
 
     Uses ``architectures`` (same predicate as GLM5Next platform checks), not
     ``model_type`` string prefixes, so composite / renamed configs stay aligned.
     """
+    model_config = getattr(vllm_config, "model_config", None)
+    architectures = getattr(model_config, "architectures", None) or ()
+    if any(arch in architectures for arch in _GLM_MOE_DSA_ARCHS):
+        return glm_moe_dsa_indexer_kv_dtype()
+
     from vllm_iluvatar.models.glm5next.attention import (
         is_glm5next_config,
         resolve_glm5next_indexer_kv_dtype,

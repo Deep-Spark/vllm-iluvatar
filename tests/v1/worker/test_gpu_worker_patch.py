@@ -225,6 +225,70 @@ def test_projection_policy_follows_model_load_and_shutdown(monkeypatch, fail_loa
     assert events == ["acquire", "load", "load", "release"]
 
 
+@pytest.mark.parametrize(
+    "joining, dummy, expected_checks",
+    [(False, False, 1), (False, True, 1), (True, True, 0), (True, False, 1)],
+)
+def test_dp_agreement_during_elastic_join(
+    _stub_gpu_worker, monkeypatch, joining, dummy, expected_checks
+):
+    worker = _make_worker(SimpleNamespace())
+    worker.vllm_config = SimpleNamespace(
+        use_v2_model_runner=False,
+        model_config=None,
+        parallel_config=SimpleNamespace(data_parallel_size=2, enable_elastic_ep=True),
+    )
+    events = []
+    envs = ModuleType("vllm.envs")
+    envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH = joining
+    envs.VLLM_ILU_DP_VOCAB_GROUP_SIZE = 0
+    monkeypatch.setitem(sys.modules, envs.__name__, envs)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    sync = ModuleType("vllm_iluvatar.v1.worker.gpu.merged_dp_sync")
+    sync.validate_dp_sync_config = lambda *_: events.append("check")
+    monkeypatch.setitem(sys.modules, sync.__name__, sync)
+    mtp = ModuleType("vllm_iluvatar.models.glm_moe_dsa.mtp_prefix_cache")
+    mtp.uses_glm_mtp = lambda _: False
+    monkeypatch.setitem(sys.modules, mtp.__name__, mtp)
+    monkeypatch.setattr(
+        _stub_gpu_worker.Worker,
+        "load_model",
+        lambda self, *, load_dummy_weights: events.append(("load", load_dummy_weights)),
+        raising=False,
+    )
+    worker._load_model_with_ilu_config(load_dummy_weights=dummy)
+    assert events == [("load", dummy)] + ["check"] * expected_checks
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_finish_weight_update_refreshes_only_draft_after_finalize(
+    _stub_gpu_worker, monkeypatch, is_draft
+):
+    worker = _make_worker(SimpleNamespace())
+    worker._weight_update_is_draft = is_draft
+    worker._cq_worker_state = None
+    events = []
+    model = SimpleNamespace(refresh_fp8_draft_heads=lambda: events.append("heads"))
+    worker.get_model = lambda: model
+    worker.get_draft_model = lambda: model
+    monkeypatch.setattr(
+        _stub_gpu_worker.Worker,
+        "finish_weight_update",
+        lambda self: events.append("finalize"),
+        raising=False,
+    )
+    for module, attr in [
+        ("utils", "invalidate_fp8_weight_cache"),
+        ("fused_moe.ilu_ixmm_ll_decode", "refresh_model_decode_scales"),
+    ]:
+        path = f"vllm_iluvatar.model_executor.layers.{module}"
+        stub = ModuleType(path)
+        setattr(stub, attr, lambda _: None)
+        monkeypatch.setitem(sys.modules, path, stub)
+    worker.finish_weight_update()
+    assert events == (["finalize", "heads"] if is_draft else ["finalize"])
+
+
 def test_pcp_profile_bound_covers_mixed_dual_chunk_batches():
     import random
 

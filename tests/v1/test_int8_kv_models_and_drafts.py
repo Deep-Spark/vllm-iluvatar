@@ -938,3 +938,61 @@ def test_glm5next_compute_mode_options_and_capabilities():
     )
     with pytest.raises(ValueError, match="compute_mode"):
         resolve_int8_kv_plan(cfg_bad)
+
+
+def test_deepseek_v41_compute_mode_options_and_hyv4_mode_a_isolation():
+    # DeepSeek-V4.1 default (auto) preserves legacy required_l2_capabilities and
+    # defaults to s8_mma at runtime when L2 capability is present.
+    cfg_auto = _cfg("IluDeepseekV41ForCausalLM", block_size=16)
+    plan_auto = resolve_int8_kv_plan(cfg_auto)
+    assert plan_auto is not None
+    assert plan_auto.option("compute_mode", "auto") == "auto"
+    assert plan_auto.required_l2_capabilities == ("decode_sparse_mla_mr_int8",)
+
+    # Explicit s8_mma requires decode_sparse_mla_mr_int8_s8_mma capability.
+    cfg_s8 = _cfg(
+        "IluDeepseekV41ForCausalLM",
+        block_size=16,
+        ilu_kv={"compute_mode": "s8_mma"},
+    )
+    plan_s8 = resolve_int8_kv_plan(cfg_s8)
+    assert plan_s8 is not None
+    assert plan_s8.option("compute_mode") == "s8_mma"
+    assert plan_s8.required_l2_capabilities == (
+        "decode_sparse_mla_mr_int8",
+        "decode_sparse_mla_mr_int8_s8_mma",
+    )
+
+    # Explicit mode_a allows switching back to Mode A without s8_mma capability.
+    cfg_mode_a = _cfg(
+        "IluDeepseekV41ForCausalLM",
+        block_size=16,
+        ilu_kv={"compute_mode": "mode_a"},
+    )
+    plan_mode_a = resolve_int8_kv_plan(cfg_mode_a)
+    assert plan_mode_a is not None
+    assert plan_mode_a.option("compute_mode") == "mode_a"
+    assert plan_mode_a.required_l2_capabilities == ("decode_sparse_mla_mr_int8",)
+
+    # Invalid compute_mode is rejected loudly.
+    cfg_bad = _cfg(
+        "IluDeepseekV41ForCausalLM",
+        block_size=16,
+        ilu_kv={"compute_mode": "fp4"},
+    )
+    with pytest.raises(ValueError, match="compute_mode"):
+        resolve_int8_kv_plan(cfg_bad)
+
+    # HYV4 (640B) stays on Mode A and explicitly rejects compute_mode='s8_mma'.
+    cfg_hyv4_default = _cfg("HYV4ForCausalLM", block_size=16)
+    plan_hyv4 = resolve_int8_kv_plan(cfg_hyv4_default)
+    assert plan_hyv4 is not None
+    assert plan_hyv4.cache_dtype_tag == MR_INT8_HYV4_MLA
+    assert plan_hyv4.required_l2_capabilities == ("decode_sparse_mla_mr_int8",)
+    cfg_hyv4_s8 = _cfg(
+        "HYV4ForCausalLM",
+        block_size=16,
+        ilu_kv={"compute_mode": "s8_mma"},
+    )
+    with pytest.raises(ValueError, match="compute_mode"):
+        resolve_int8_kv_plan(cfg_hyv4_s8)

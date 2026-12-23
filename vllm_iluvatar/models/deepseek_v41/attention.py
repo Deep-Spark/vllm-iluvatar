@@ -1071,6 +1071,9 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         self.mr_int8_kv = (
             int8_plan is not None and int8_plan.cache_dtype_tag == MR_INT8_DS_MLA
         )
+        self.mr_int8_compute_mode = "default"
+        self._mr_int8_sparse_mla = None
+        self._mr_int8_get_workspace = None
         if self.mr_int8_kv:
             if not is_ivcore11() or not has_ixattn_capability(
                 "decode_sparse_mla_mr_int8"
@@ -1086,6 +1089,29 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 raise ValueError(
                     "The PP cut must keep KV owners local for MR INT8 KV"
                 )
+            requested_compute_mode = int8_plan.option("compute_mode", "auto")
+            has_s8_mma = has_ixattn_capability("decode_sparse_mla_mr_int8_s8_mma")
+            if requested_compute_mode == "s8_mma":
+                if not has_s8_mma:
+                    raise RuntimeError(
+                        "DeepSeek V4.1 INT8 MLA with compute_mode='s8_mma' "
+                        "requires IxFormer capability "
+                        "'decode_sparse_mla_mr_int8_s8_mma'"
+                    )
+                self.mr_int8_compute_mode = "s8_mma"
+            elif requested_compute_mode == "mode_a":
+                self.mr_int8_compute_mode = "default"
+            else:
+                self.mr_int8_compute_mode = "s8_mma" if has_s8_mma else "default"
+            from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
+                flash_mla_sparse_with_int8_kvcache,
+                flash_mla_sparse_with_int8_kvcache_workspace_size,
+            )
+
+            self._mr_int8_sparse_mla = flash_mla_sparse_with_int8_kvcache
+            self._mr_int8_get_workspace = (
+                flash_mla_sparse_with_int8_kvcache_workspace_size
+            )
         # Bound by the model once the layer list exists.
         self.main_kv_rows: torch.Tensor | None = None
         if self.compress_ratio > 0:
@@ -1378,7 +1404,9 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             self.swa_bytes_per_token = MR_INT8_DS_MLA_BYTES
             self.main_transfer_width = MR_INT8_DS_MLA_BYTES
             logger.info_once(
-                "DSV41 MR INT8 KV: 448 signed bytes, 64 BF16 RoPE values, FP32 row scale"
+                "DSV41 MR INT8 KV: 448 signed bytes, 64 BF16 RoPE values, "
+                "FP32 row scale (compute_mode=%s)",
+                self.mr_int8_compute_mode,
             )
         else:
             self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_kv_cache_dtype(
@@ -3247,10 +3275,8 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         axis.
         """
         if getattr(self, "mr_int8_kv", False):
-            projection_owns_rope = (
-                prefill
-                and envs.VLLM_ILU_V41_PREFILL_FP8_O_PROJ
-                and hasattr(self.wo_a, "prefill_bmm_b_fp8")
+            projection_owns_rope = prefill and self._uses_prefill_fp8_o_proj(
+                output.shape[0]
             )
             inverse_kwargs = (
                 self._mla_inv_rope_kwargs(positions)
@@ -3438,10 +3464,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         """Decode from the signed SWA and history page views without repacking."""
         if not q.size(0):
             return False
-        from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
-            flash_mla_sparse_with_int8_kvcache,
-            flash_mla_sparse_with_int8_kvcache_workspace_size,
-        )
+        sparse_mla_fn = getattr(self, "_mr_int8_sparse_mla", None)
+        get_workspace_fn = getattr(self, "_mr_int8_get_workspace", None)
+        if sparse_mla_fn is None or get_workspace_fn is None:
+            from ixformer.inference.functions.ops.attn.flash_mla_sparse.int8.flash_mla_sparse_with_int8_kvcache import (
+                flash_mla_sparse_with_int8_kvcache as sparse_mla_fn,
+                flash_mla_sparse_with_int8_kvcache_workspace_size as get_workspace_fn,
+            )
 
         tokens, heads, _ = q.shape
         query = q.unsqueeze(1).contiguous()
@@ -3470,6 +3499,14 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     inv_positions = _ixattn_int32_contiguous(pos_flat)
                     if cache is not None:
                         cache[key] = inv_positions
+        sink = None
+        if self.attn_sink is not None:
+            sink = (
+                self.attn_sink
+                if self.attn_sink.dtype == torch.float32
+                and self.attn_sink.is_contiguous()
+                else self.attn_sink.float().contiguous()
+            )
         args = (
             query,
             self.swa_cache_layer.kv_cache,
@@ -3488,12 +3525,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             else _ixattn_int32_contiguous(extra_lens.reshape(tokens)),
             positions=inv_positions,
             inv_rope_cos_sin=cos_sin_cache if fused_inv else None,
-            sink=None
-            if self.attn_sink is None
-            else self.attn_sink.float().contiguous(),
+            sink=sink,
             kpool=1,
         )
-        size = flash_mla_sparse_with_int8_kvcache_workspace_size(*args, **kwargs)
+        compute_mode = getattr(self, "mr_int8_compute_mode", "default")
+        if compute_mode != "default":
+            kwargs["compute_mode"] = compute_mode
+        size = get_workspace_fn(*args, **kwargs)
         if size:
             from vllm_iluvatar.v1.attention.paged_int8 import borrow_workspace_tensors
 
@@ -3502,7 +3540,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             )
         else:
             workspace = None
-        flash_mla_sparse_with_int8_kvcache(*args, workspace=workspace, **kwargs)
+        sparse_mla_fn(*args, workspace=workspace, **kwargs)
         return fused_inv
 
     def _tile_window(self, indices):

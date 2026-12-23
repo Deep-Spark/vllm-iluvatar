@@ -33,13 +33,19 @@ def _resolve_deepseek_v41_plan(
             "DeepSeek-V4.1 INT8 KV cannot be combined with "
             "VLLM_ILU_DS41_MAIN_KV_FORMAT"
         )
+    compute_mode = options.get("compute_mode", "auto")
+    required_caps: tuple[str, ...] = (
+        ("decode_sparse_mla_mr_int8", "decode_sparse_mla_mr_int8_s8_mma")
+        if compute_mode == "s8_mma"
+        else ("decode_sparse_mla_mr_int8",)
+    )
     return KvPlan(
         model_id="deepseek_v41",
         architecture=architecture,
         layout_kind="mla_packed_footer",
         cache_dtype_tag=MR_INT8_DS_MLA,
         supported_archs=("ivcore11",),
-        required_l2_capabilities=("decode_sparse_mla_mr_int8",),
+        required_l2_capabilities=required_caps,
         kv_layout="BLNHC",
         block_size=None,
         page_alignment=64,
@@ -59,7 +65,7 @@ DEEPSEEK_V41_INT8_KV_DESCRIPTOR = Int8KvDescriptor(
     layout_kind="mla_packed_footer",
     supported_archs=("ivcore11",),
     required_l2_capabilities=("decode_sparse_mla_mr_int8",),
-    allowed_options=frozenset(),
+    allowed_options=frozenset({"compute_mode"}),
     allow_kv_transfer=False,
     allow_pcp=False,
     allow_dcp=False,

@@ -2104,3 +2104,592 @@ def test_fetch_and_validate_handshake_does_not_call_set_device(monkeypatch):
     w._handshake_uses_pp_tuple_protocol = False
     with pytest.raises(RuntimeError, match="Failed to decode"):
         w._fetch_and_validate_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)
+
+
+def test_register_kv_caches_skips_when_shutting_down():
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    called = []
+    w = object.__new__(RegistrationMixin)
+    w._nixl_shutting_down = True
+    w.nixl_wrapper = NS(
+        get_reg_descs=lambda *_a, **_kw: called.append("get_reg_descs"),
+        register_memory=lambda *_a, **_kw: called.append("register_memory"),
+    )
+    w.register_kv_caches({})
+    w._init_packed_slab_registration(NS(nbytes=lambda: 64, data_ptr=lambda: 0))
+    assert called == []
+
+
+def test_shutdown_waits_for_in_progress_registration():
+    import threading
+    import time
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+
+    entered_reg = threading.Event()
+    release_reg = threading.Event()
+    events = []
+
+    class _Base:
+        def shutdown(self):
+            events.append("super_shutdown")
+
+    class _W(IluNixlPushConnectorWorkerMixin, _Base):
+        pass
+
+    w = object.__new__(_W)
+    w._stager = None
+    w._pipeline = None
+    w._push_writer_thread = None
+    w._recovery = None
+    w._ctrl_listener_stop = None
+    w._ctrl_listener_thread = None
+    w._sending_transfers = {}
+    w._sending_transfers_lock = threading.Lock()
+    w._push_writer_wake = None
+    w._writer_is_live = lambda: False
+
+    def _reg():
+        with w._get_nixl_lifecycle_lock():
+            events.append("reg_enter")
+            entered_reg.set()
+            release_reg.wait(timeout=2.0)
+            events.append("reg_exit")
+
+    t_reg = threading.Thread(target=_reg)
+    t_reg.start()
+    assert entered_reg.wait(timeout=1.0)
+
+    t_sd = threading.Thread(target=w.shutdown)
+    t_sd.start()
+    time.sleep(0.05)
+    assert getattr(w, "_nixl_shutting_down", False) is True
+    assert "super_shutdown" not in events
+    release_reg.set()
+    t_reg.join(timeout=2.0)
+    t_sd.join(timeout=2.0)
+    assert events == ["reg_enter", "reg_exit", "super_shutdown"]
+
+
+def test_shutdown_waits_for_real_register_kv_caches_and_prevents_writer_start():
+    import threading
+    import time
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    entered_meta = threading.Event()
+    release_meta = threading.Event()
+    events = []
+
+    class _Base:
+        def shutdown(self):
+            events.append("super_shutdown")
+
+    class _W(IluNixlPushConnectorWorkerMixin, RegistrationMixin, _Base):
+        pass
+
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = False
+    w._stager = None
+    w._pipeline = None
+    w._push_writer_thread = None
+    w._recovery = None
+    w._ctrl_listener_stop = None
+    w._ctrl_listener_thread = None
+    w._sending_transfers = {}
+    w._sending_transfers_lock = threading.Lock()
+    w._push_writer_wake = None
+    w._writer_is_live = lambda: False
+    w._host_staging_producer = False
+    w._physical_blocks_per_logical_kv_block = 1
+    w.num_blocks = 4
+    w.block_size = 128
+    w.engine_id = "eng-d0"
+    w.tp_rank = 0
+    w.kv_transfer_config = NS(kv_role="kv_consumer")
+    w.kv_cache_config = NS(kv_cache_groups=())
+    w.kv_caches_base_addr = defaultdict(dict)
+    w.dst_num_blocks = {}
+    w.dst_region_mem_types = {}
+    w._new_push_transfer_topology = lambda: NS()
+    w._compute_push_compat_hash = lambda: "h"
+    w._normalize_single_pp_split = lambda _l: None
+
+    def _blocking_meta():
+        events.append("reg_enter")
+        entered_meta.set()
+        release_meta.wait(timeout=2.0)
+        events.append("reg_exit")
+
+    w._set_push_handshake_metadata = _blocking_meta
+    w._push_writer_loop = lambda: events.append("writer_started")
+    w._ctrl_listener_loop = lambda: events.append("ctrl_started")
+    w._scheduler_side_channel_addr = "tcp://127.0.0.1:1234"
+    w._explicit_ucx_progress = False
+
+    t_reg = threading.Thread(target=w.register_kv_caches, args=({},))
+    t_reg.start()
+    assert entered_meta.wait(timeout=1.0)
+
+    t_sd = threading.Thread(target=w.shutdown)
+    t_sd.start()
+    time.sleep(0.05)
+    assert w._nixl_shutting_down is True
+    assert "super_shutdown" not in events
+    release_meta.set()
+    t_reg.join(timeout=2.0)
+    t_sd.join(timeout=2.0)
+    assert events == ["reg_enter", "reg_exit", "super_shutdown"]
+    assert w._push_writer_thread is None
+    assert w._ctrl_listener_thread is None
+
+
+def test_host_staging_register_aborts_and_cleans_stager_on_shutdown(monkeypatch):
+    import queue
+    import threading
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero import (
+        stager as stager_mod,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    monkeypatch.setattr(
+        stager_mod,
+        "current_platform",
+        NS(set_device=lambda _device_id: None),
+    )
+
+    events = []
+    started = threading.Event()
+    stage_inbox = queue.Queue()
+    pipeline = NS(shutdown=lambda: events.append("pipeline_shutdown"))
+    w = object.__new__(RegistrationMixin)
+    w._nixl_shutting_down = False
+    w._host_staging_producer = True
+    w._wire_plan = NS(wire_config=NS(kv_cache_tensors=[]), wire_specs={})
+    w.dsv41_layout = None
+    w._stager = None
+    w._pipeline = pipeline
+    w._pool = NS(storage=lambda: NS(nbytes=lambda: 64, data_ptr=lambda: 0))
+    w._start_push_writer = lambda: events.append("writer_started")
+    real_stager = stager_mod.HostWireStager(
+        pipeline=pipeline,
+        pool=w._pool,
+        stage_inbox=stage_inbox,
+        writer_inbox=queue.Queue(),
+        writer_wake=threading.Event(),
+        device_id=0,
+    )
+    orig_run = real_stager.run
+
+    def _run_and_signal():
+        started.set()
+        orig_run()
+
+    real_stager.run = _run_and_signal
+
+    def _setup(_caches, kv_cache_scales=None):
+        events.append("setup_host_wire")
+        w._stager = real_stager
+        real_stager.start()
+        assert started.wait(timeout=2.0)
+        w._nixl_shutting_down = True
+
+    w._setup_host_wire = _setup
+    w._nixl_shutting_down = True
+    assert w._register_packed_kv_cache(w._pool.storage(), active_layers={"l0"}) is False
+    w._nixl_shutting_down = False
+    w._register_kv_caches_locked({"l0": object()})
+    assert not real_stager.is_alive()
+    assert events == [
+        "setup_host_wire",
+        "pipeline_shutdown",
+    ]
+    assert w._stager is None
+    assert w._pipeline is None
+
+
+def test_stop_host_wire_on_shutdown_retains_pipeline_if_stager_stays_alive():
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    events = []
+    w = object.__new__(RegistrationMixin)
+    stager = NS(
+        stop=lambda: events.append("stager_stop"),
+        join=lambda timeout=5.0: events.append(("stager_join", timeout)),
+        is_alive=lambda: True,
+    )
+    pipeline = NS(shutdown=lambda: events.append("pipeline_shutdown"))
+    w._stager = stager
+    w._pipeline = pipeline
+
+    w._stop_host_wire_on_shutdown()
+
+    assert events == ["stager_stop", ("stager_join", 5.0)]
+    assert w._stager is stager
+    assert w._pipeline is pipeline
+
+
+def test_off_writer_nixl_handshake_aborts_when_shutting_down(monkeypatch):
+    import threading
+    import time
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    class _W(hs.HandshakeMixin, RegistrationMixin):
+        pass
+
+    installed = []
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = False
+    w._writer_is_live = lambda: False
+    w._fetch_and_validate_handshake = lambda *a, **kw: []
+    w._install_fetched_handshake = lambda *a, **kw: installed.append(True) or {}
+
+    err = []
+
+    def _run():
+        try:
+            w._nixl_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)
+        except Exception as e:
+            err.append(e)
+
+    with w._nixl_lifecycle_lock:
+        t = threading.Thread(target=_run)
+        t.start()
+        time.sleep(0.05)
+        assert not installed
+        w._nixl_shutting_down = True
+    t.join(timeout=2.0)
+    assert not installed
+    assert len(err) == 1
+    assert isinstance(err[0], RuntimeError)
+    assert "NIXL shutdown in progress" in str(err[0])
+
+
+def test_live_writer_nixl_handshake_aborts_on_shutdown_and_drains_pending_inbox():
+    import queue
+    import threading
+    import time
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    class _Base:
+        def shutdown(self):
+            pass
+
+    class _W(
+        IluNixlPushConnectorWorkerMixin, hs.HandshakeMixin, RegistrationMixin, _Base
+    ):
+        pass
+
+    # 1) Early abort before Phase-1 ZMQ fetch when already shutting down.
+    fetch_calls = []
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = True
+    w._writer_is_live = lambda: True
+    w._handshake_install_inbox = queue.Queue()
+    w._push_writer_wake = threading.Event()
+    w._fetch_and_validate_handshake = lambda *a, **kw: fetch_calls.append(True) or []
+    with pytest.raises(RuntimeError, match="NIXL shutdown in progress"):
+        w._nixl_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)
+    assert fetch_calls == []
+    assert w._handshake_install_inbox.empty()
+
+    # 2) Shutdown flips while _nixl_lifecycle_lock is held after Phase-1 fetch.
+    w._nixl_shutting_down = False
+    err = []
+
+    def _run_handshake():
+        try:
+            w._nixl_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)
+        except Exception as e:
+            err.append(e)
+
+    with w._nixl_lifecycle_lock:
+        t = threading.Thread(target=_run_handshake)
+        t.start()
+        time.sleep(0.05)
+        assert w._handshake_install_inbox.empty()
+        w._nixl_shutting_down = True
+    t.join(timeout=2.0)
+    assert len(err) == 1
+    assert isinstance(err[0], RuntimeError)
+    assert "NIXL shutdown in progress" in str(err[0])
+    assert w._handshake_install_inbox.empty()
+
+    # 3) Already-enqueued task left behind when writer stops is failed by shutdown().
+    w2 = object.__new__(_W)
+    w2._nixl_lifecycle_lock = threading.RLock()
+    w2._nixl_shutting_down = False
+    w2._stager = None
+    w2._pipeline = None
+    w2._push_writer_thread = None
+    w2._recovery = None
+    w2._ctrl_listener_stop = None
+    w2._ctrl_listener_thread = None
+    w2._sending_transfers = {}
+    w2._sending_transfers_lock = threading.Lock()
+    w2._push_writer_wake = threading.Event()
+    w2._writer_is_live = lambda: True
+    w2._remote_sessions = {}
+    w2._handshake_install_inbox = queue.Queue()
+    w2._fetch_and_validate_handshake = lambda *a, **kw: []
+
+    waiter_err = []
+
+    def _wait_in_handshake():
+        try:
+            w2._nixl_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)
+        except Exception as e:
+            waiter_err.append(e)
+
+    t_wait = threading.Thread(target=_wait_in_handshake)
+    t_wait.start()
+    assert w2._push_writer_wake.wait(timeout=1.0)
+    assert not w2._handshake_install_inbox.empty()
+
+    # Simulate writer having exited before draining the task.
+    w2._writer_is_live = lambda: False
+    w2.shutdown()
+    t_wait.join(timeout=2.0)
+    assert not t_wait.is_alive()
+    assert w2._handshake_install_inbox.empty()
+    assert len(waiter_err) == 1
+    assert isinstance(waiter_err[0], RuntimeError)
+    assert "NIXL shutdown in progress" in str(waiter_err[0])
+
+
+def test_shutdown_drains_handshake_inbox_and_stops_executors_when_writer_hangs():
+    import queue
+    import threading
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+
+    events = []
+
+    class _Base:
+        def shutdown(self):
+            events.append("super_shutdown")
+
+    class _W(IluNixlPushConnectorWorkerMixin, _Base):
+        pass
+
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = False
+    w._stager = None
+    w._pipeline = None
+    w._ctrl_listener_stop = None
+    w._ctrl_listener_thread = None
+    w._sending_transfers = {}
+    w._sending_transfers_lock = threading.Lock()
+    w._push_writer_stop = threading.Event()
+    w._push_writer_wake = threading.Event()
+    w._push_writer_thread = NS(
+        join=lambda timeout=2: events.append(("writer_join", timeout)),
+        is_alive=lambda: True,
+    )
+    w._writer_is_live = lambda: False
+    w._recovery = NS(shutdown=lambda: events.append("recovery_shutdown"))
+    w._handshake_initiation_executor = NS(
+        shutdown=lambda wait=True: events.append(("executor_shutdown", wait))
+    )
+    w._handshake_install_inbox = queue.Queue()
+    fut = Future()
+    w._handshake_install_inbox.put(
+        hs._HandshakeInstallTask(
+            engine_id="eng-p0",
+            host="127.0.0.1",
+            port=5555,
+            remote_tp_size=1,
+            remote_pp_size=1,
+            remote_pp_split="",
+            notif_agents_only=True,
+            fetched_ranks=[],
+            done_future=fut,
+            generation=1,
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="writer did not stop"):
+        w.shutdown()
+
+    assert w._handshake_install_inbox.empty()
+    assert isinstance(fut.exception(), RuntimeError)
+    assert "NIXL shutdown in progress" in str(fut.exception())
+    assert events == [
+        ("writer_join", 2),
+        "recovery_shutdown",
+        ("executor_shutdown", False),
+    ]
+    assert w._push_writer_thread is not None
+
+
+def test_drain_single_owner_inboxes_rejects_handshake_task_during_shutdown():
+    import queue
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+
+    installed = []
+    w = object.__new__(IluNixlPushConnectorWorkerMixin)
+    w._nixl_shutting_down = True
+    w._handshake_install_inbox = queue.Queue()
+    w._install_fetched_handshake = lambda **_kw: installed.append(True) or {}
+
+    fut = Future()
+    w._handshake_install_inbox.put(
+        hs._HandshakeInstallTask(
+            engine_id="eng-p0",
+            host="127.0.0.1",
+            port=5555,
+            remote_tp_size=1,
+            remote_pp_size=1,
+            remote_pp_split="",
+            notif_agents_only=True,
+            fetched_ranks=[],
+            done_future=fut,
+            generation=1,
+        )
+    )
+    w._drain_single_owner_inboxes()
+
+    assert installed == []
+    assert w._handshake_install_inbox.empty()
+    assert isinstance(fut.exception(), RuntimeError)
+    assert "NIXL shutdown in progress" in str(fut.exception())
+
+
+def test_shutdown_fails_already_dequeued_handshake_when_writer_hangs():
+    import queue
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
+        IluNixlPushConnectorWorkerMixin,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    events = []
+    install_entered = threading.Event()
+    release_install = threading.Event()
+    writer_errors = []
+
+    class _Base:
+        def shutdown(self):
+            events.append("super_shutdown")
+
+    class _W(
+        IluNixlPushConnectorWorkerMixin, hs.HandshakeMixin, RegistrationMixin, _Base
+    ):
+        pass
+
+    w = object.__new__(_W)
+    w._nixl_lifecycle_lock = threading.RLock()
+    w._nixl_shutting_down = False
+    w._stager = None
+    w._pipeline = None
+    w._ctrl_listener_stop = None
+    w._ctrl_listener_thread = None
+    w._sending_transfers = {}
+    w._sending_transfers_lock = threading.Lock()
+    w._remote_sessions = {}
+    w._push_writer_stop = threading.Event()
+    w._push_writer_wake = threading.Event()
+    w._handshake_install_inbox = queue.Queue()
+    w._pending_handshake_install_lock = threading.Lock()
+    w._pending_handshake_install_futures = set()
+    w._recovery = NS(shutdown=lambda: events.append("recovery_shutdown"))
+    w._fetch_and_validate_handshake = lambda *a, **kw: []
+
+    def _blocking_install(**_kw):
+        install_entered.set()
+        release_install.wait(timeout=5.0)
+        return {0: "late-agent"}
+
+    w._install_fetched_handshake = _blocking_install
+
+    def _writer_loop():
+        try:
+            while not w._push_writer_stop.is_set():
+                w._drain_single_owner_inboxes()
+                w._push_writer_wake.wait(timeout=0.05)
+                w._push_writer_wake.clear()
+        except Exception as exc:
+            writer_errors.append(exc)
+
+    writer = threading.Thread(target=_writer_loop, daemon=True)
+    w._push_writer_thread = writer
+    w._writer_is_live = writer.is_alive
+    writer.start()
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    w._handshake_initiation_executor = executor
+    hs_fut = executor.submit(w._nixl_handshake, "127.0.0.1", 5555, 1, "eng-p0", 1)
+    try:
+        assert install_entered.wait(timeout=2.0)
+        assert w._handshake_install_inbox.empty()
+
+        with pytest.raises(RuntimeError, match="writer did not stop"):
+            w.shutdown()
+
+        # The dequeued in-flight waiter must wake immediately while install is stuck.
+        with pytest.raises(RuntimeError, match="NIXL shutdown in progress"):
+            hs_fut.result(timeout=1.0)
+        assert events == ["recovery_shutdown"]
+        assert w._push_writer_thread is writer
+    finally:
+        release_install.set()
+        writer.join(timeout=2.0)
+        executor.shutdown(wait=True)
+
+    assert not writer.is_alive()
+    assert writer_errors == []
+    assert isinstance(hs_fut.exception(), RuntimeError)
+    assert "NIXL shutdown in progress" in str(hs_fut.exception())
+    assert w._pending_handshake_install_futures == set()

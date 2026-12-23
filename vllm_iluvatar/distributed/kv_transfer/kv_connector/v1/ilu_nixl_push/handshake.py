@@ -7,7 +7,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
@@ -41,6 +41,7 @@ from .metadata import (
 )
 
 logger = init_logger(__name__)
+_PENDING_HANDSHAKE_LOCK_INIT = threading.Lock()
 
 
 def is_nixl_peer_invalid_error(exc: BaseException) -> bool:
@@ -859,6 +860,65 @@ class HandshakeMixin:
                     cur.activate()
         return remote_rank_to_agent_name
 
+    def _get_pending_handshake_install_state(
+        self,
+    ) -> tuple[threading.Lock, set[Future[dict[int, str]]]]:
+        lock = getattr(self, "_pending_handshake_install_lock", None)
+        futures = getattr(self, "_pending_handshake_install_futures", None)
+        if lock is None or futures is None:
+            with _PENDING_HANDSHAKE_LOCK_INIT:
+                lock = getattr(self, "_pending_handshake_install_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._pending_handshake_install_lock = lock
+                futures = getattr(self, "_pending_handshake_install_futures", None)
+                if futures is None:
+                    futures = set()
+                    self._pending_handshake_install_futures = futures
+        return lock, futures
+
+    def _track_pending_handshake_future(self, fut: Future[dict[int, str]]) -> None:
+        lock, futures = self._get_pending_handshake_install_state()
+        with lock:
+            futures.add(fut)
+
+    def _untrack_pending_handshake_future(self, fut: Future[dict[int, str]]) -> None:
+        lock, futures = self._get_pending_handshake_install_state()
+        with lock:
+            futures.discard(fut)
+
+    def _resolve_handshake_install_future(
+        self,
+        fut: Future[dict[int, str]],
+        *,
+        result: dict[int, str] | None = None,
+        exc: BaseException | None = None,
+    ) -> bool:
+        try:
+            if fut.done():
+                return False
+            try:
+                if exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    assert result is not None
+                    fut.set_result(result)
+                return True
+            except InvalidStateError:
+                return False
+        finally:
+            self._untrack_pending_handshake_future(fut)
+
+    def _fail_pending_handshake_futures(self, exc: BaseException) -> None:
+        lock, futures = self._get_pending_handshake_install_state()
+        with lock:
+            pending = list(futures)
+            futures.clear()
+        for fut in pending:
+            if not fut.done():
+                with contextlib.suppress(InvalidStateError):
+                    fut.set_exception(exc)
+
     def _nixl_handshake(
         self,
         host: str,
@@ -871,6 +931,11 @@ class HandshakeMixin:
         remote_pp_split: str = "",
         generation: int = 0,
     ) -> dict[int, str]:
+        if getattr(self, "_nixl_shutting_down", False):
+            raise RuntimeError(
+                f"Aborted handshake for engine {expected_engine_id}: "
+                "NIXL shutdown in progress."
+            )
         fetched = self._fetch_and_validate_handshake(
             host,
             port,
@@ -879,35 +944,53 @@ class HandshakeMixin:
             remote_pp_size=remote_pp_size,
             remote_pp_split=remote_pp_split,
         )
-        if self._writer_is_live() and hasattr(self, "_handshake_install_inbox"):
-            done_fut: Future[dict[int, str]] = Future()
-            self._handshake_install_inbox.put(
-                _HandshakeInstallTask(
+        lock = (
+            self._get_nixl_lifecycle_lock()
+            if hasattr(self, "_get_nixl_lifecycle_lock")
+            else contextlib.nullcontext()
+        )
+        done_fut: Future[dict[int, str]] | None = None
+        with lock:
+            if getattr(self, "_nixl_shutting_down", False):
+                raise RuntimeError(
+                    f"Aborted handshake install for engine {expected_engine_id}: "
+                    "NIXL shutdown in progress."
+                )
+            if self._writer_is_live() and hasattr(self, "_handshake_install_inbox"):
+                done_fut = Future()
+                self._track_pending_handshake_future(done_fut)
+                self._handshake_install_inbox.put(
+                    _HandshakeInstallTask(
+                        engine_id=expected_engine_id,
+                        host=host,
+                        port=port,
+                        remote_tp_size=remote_tp_size,
+                        remote_pp_size=remote_pp_size,
+                        remote_pp_split=remote_pp_split,
+                        notif_agents_only=notif_agents_only,
+                        fetched_ranks=fetched,
+                        done_future=done_fut,
+                        generation=generation,
+                    )
+                )
+                self._push_writer_wake.set()
+            else:
+                return self._install_fetched_handshake(
                     engine_id=expected_engine_id,
                     host=host,
                     port=port,
                     remote_tp_size=remote_tp_size,
                     remote_pp_size=remote_pp_size,
-                    remote_pp_split=remote_pp_split,
                     notif_agents_only=notif_agents_only,
                     fetched_ranks=fetched,
-                    done_future=done_fut,
                     generation=generation,
                 )
-            )
-            self._push_writer_wake.set()
+        # Wait outside _nixl_lifecycle_lock so shutdown() can pass its barrier
+        # and fail any queued or in-flight task without deadlocking.
+        try:
             return done_fut.result()
-
-        return self._install_fetched_handshake(
-            engine_id=expected_engine_id,
-            host=host,
-            port=port,
-            remote_tp_size=remote_tp_size,
-            remote_pp_size=remote_pp_size,
-            notif_agents_only=notif_agents_only,
-            fetched_ranks=fetched,
-            generation=generation,
-        )
+        finally:
+            self._untrack_pending_handshake_future(done_fut)
 
     def _complete_handshake(
         self,

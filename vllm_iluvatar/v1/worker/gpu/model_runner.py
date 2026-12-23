@@ -3,12 +3,9 @@
 
 Iluvatar GPU model runner customizations:
 
-* ``IluvatarGPUModelRunner(GPUModelRunner)`` -- overrides
-  ``initialize_kv_cache`` / ``update_requests`` / ``shutdown`` to allocate,
-  bind, copy-on-write, and clear the ILU int8 KV-cache *scale* buffers that
-  live alongside the community KV caches (flash KINT8/KVINT8 separate per-layer
-  V + K-scale, and MLA-INT8 tail-carved scales). Active when
-  ``VLLM_ILU_FLASH_ATTN_QUANT_TYPE`` / ``VLLM_ILU_MLA_ATTN_QUANT_TYPE`` is set.
+* ``IluvatarGPUModelRunner`` allocates and binds ILU int8 KV buffers during
+  initialization and clears them at shutdown. Before restoring the original
+  V2 runner, the worker registers the per-block views for copy-on-write.
 
 The V2 PP + MTP draft-token relay that previously lived here (runner init /
 ``update_pp_decode_requests`` / ``sample_tokens`` wrappers wired by
@@ -36,7 +33,6 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.binding import init_hisparse_kv_cache
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -68,7 +64,6 @@ from vllm.v1.worker.gpu.ubatch_utils import maybe_build_ubatch_runner
 from vllm.v1.worker.utils import (
     allocate_kv_cache,
     bind_kv_cache_to_layers,
-    copy_kv_cache_blocks_inplace,
 )
 
 logger = init_logger(__name__)
@@ -300,8 +295,7 @@ def allocate_kv_cache_scale(
         )
     buf_f32 = buf_int8.view(torch.float32)
 
-    # Scale lives in a contiguous tail (not co-located inside blocks); carve a
-    # per-layer contiguous float32 [num_blocks, H, block_size] slice out of it.
+    # The contiguous tail contains one FP32 scale slice per MLA layer.
     sizes_set = {t.size for t in tensors}
     assert len(sizes_set) == 1
     total_size = sizes_set.pop()
@@ -310,7 +304,9 @@ def allocate_kv_cache_scale(
     for tensor in tensors:
         s = getattr(tensor, "scale_size", 0) or 0
         num_layers = len(tensor.layers)
-        scale_page = s // (num_blocks * num_layers) if s else 0
+        scale_page, remainder = divmod(s, num_blocks * num_layers) if s else (0, 0)
+        if remainder or scale_page % 4:
+            raise ValueError("MLA scale pages must contain whole FP32 elements")
         for li, layer_name in enumerate(tensor.layers):
             sv: torch.Tensor | None = None
             if s:
@@ -325,20 +321,19 @@ def allocate_kv_cache_scale(
                     (scale_page // 4, 1),
                     storage_offset=layer_off // 4,
                 )
-                # Reshape the contiguous 2D [num_blocks, per_block_floats] tail
-                # slice to the 3D layout the consuming kernel expects.
-                # Flash int8 (KINT8/KVINT8) uses a SEPARATE buffer (above), so
-                # this tail carve is MLA-INT8 only in practice. MLA stores TWO
-                # adjacent float32 scales per token (kc_scale + kpe_scale); the
-                # write kernel (vllm_concat_and_cache_mla_int8) indexes them as
-                # block_offset * scale_dim_stride + {0,1}, so scale_dim_stride
-                # (= stride(1)) must be 2 -> shape [num_blocks, block_size, 2].
-                # Generalize via scales_per_token = (scale_page//4) / block_size
-                # so any per-token scale count is handled.
+                # A manager page can span several kernel blocks. Match the KV
+                # view's token count so the two MLA scales stay adjacent even
+                # when a 128-token page is split into two 64-token blocks.
                 kv_view = kv_caches[layer_name]
-                block_size = kv_view.shape[2]
-                scales_per_token = (scale_page // 4) // block_size
-                sv = sv.view(kv_view.shape[0], block_size, scales_per_token)
+                kernel_blocks, block_size = kv_view.shape[0], kv_view.shape[2]
+                scales_per_token, remainder = divmod(
+                    sv.numel(), kernel_blocks * block_size
+                )
+                if remainder or not scales_per_token:
+                    raise ValueError(
+                        f"MLA scales do not cover all tokens in {layer_name}"
+                    )
+                sv = sv.view(kernel_blocks, block_size, scales_per_token)
             kv_scale_caches[layer_name] = [sv]
         scale_off += s
 
@@ -348,7 +343,7 @@ def allocate_kv_cache_scale(
 def bind_kv_cache_scale(
     kv_scale_caches: dict[str, list[torch.Tensor | None]],
     forward_context: dict[str, Any],
-    runner_kv_scale_caches: list[torch.Tensor | list[torch.Tensor]],
+    runner_kv_scale_caches: list[list[torch.Tensor | None]],
     num_attn_module: int,
 ) -> None:
     """Keep runner entries in KV layer order and bind the original views.
@@ -376,7 +371,7 @@ def bind_kv_cache_scale(
 
 
 def init_kv_cache(
-    runner_kv_scale_caches: list[torch.Tensor | list[torch.Tensor]],
+    runner_kv_scale_caches: list[list[torch.Tensor | None]],
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -620,7 +615,7 @@ class IluvatarGPUModelRunner(GPUModelRunner):
             on_cg_managers_ready(self)
 
         # Capture warmup providers that depend on allocated KV-cache strides.
-        self.kv_scale_caches: list[torch.Tensor | list[torch.Tensor]] = []
+        self.kv_scale_caches: list[list[torch.Tensor | None]] = []
         with self.jit_warmup_registry.activate():
             kv_caches_dict = init_kv_cache(
                 self.kv_scale_caches,
@@ -636,6 +631,9 @@ class IluvatarGPUModelRunner(GPUModelRunner):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         if is_profiling:
+            # Warmup needs only the layer views. Keeping the runner's COW
+            # references would pin profiling storage past V2 layer teardown.
+            self.kv_scale_caches.clear()
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
@@ -656,61 +654,17 @@ class IluvatarGPUModelRunner(GPUModelRunner):
                 "kv_connector because scale buffers are not transferred"
             )
 
-    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        # [ILU override] delegate to community update_requests (which does the
-        # V2 kv_caches copy-on-write via copy_kv_cache_blocks_inplace), then
-        # additionally copy-on-write the ILU KINT8 SEPARATE buffers (V + K-scale,
-        # allocated per layer by allocate_kv_cache_scale and stored in
-        # self.kv_scale_caches). The V2 copy only moves K (KINT8 stores K alone
-        # in the V2 buffer); V and K-scale live outside the V2 buffer and would
-        # otherwise keep stale data on a prefix-cache block copy, corrupting
-        # dequant/attention for the copied prefix tokens.
-        super().update_requests(scheduler_output)
-        if scheduler_output.kv_cache_block_copies:
-            self._ilu_copy_kv_cache_scale_blocks(scheduler_output.kv_cache_block_copies)
-
-    def _ilu_copy_kv_cache_scale_blocks(self, block_copies) -> None:
-        # Copy manager blocks for every flash-int8 (KINT8/KVINT8) SEPARATE
-        # per-block buffer in self.kv_scale_caches. Each entry is
-        # [k_scale, v_buf, v_scale]: k_scale is [num_kernel_blocks, H, bs]
-        # float32 (per-token), v_buf is [num_kernel_blocks, H, bs, v_head]
-        # (bf16 for KINT8 / int8 for KVINT8), both per-block and must be
-        # copy-on-written with the K (V2) blocks. v_scale (KVINT8 only) is a
-        # STATIC per-head [H, v_head] float32 -- NOT per-block, must NOT be
-        # copied (it is identical across blocks). Non-flash-int8 entries
-        # ([scale_view, fixed_view]) are carved out of the V2 backing buffer
-        # and are already moved by the community
-        # copy_kv_cache_blocks_inplace(self.kv_caches, ...) call, so skip them.
-        num_kernel_blocks = self.kv_caches[0].shape[0] if self.kv_caches else 0
-        scale_bufs: list[torch.Tensor] = []
-        for entry in self.kv_scale_caches:
-            if not isinstance(entry, (list, tuple)):
-                continue
-            for t in entry:
-                if not isinstance(t, torch.Tensor) or t.numel() == 0:
-                    continue
-                # Skip V2-backed views (already copied via self.kv_caches).
-                if self._ilu_shares_v2_storage(t):
-                    continue
-                # Skip static per-head V-scale (2D, not per-block) -- it is
-                # identical across blocks and must not be block-copied.
-                if t.ndim < 3 or t.shape[0] != num_kernel_blocks:
-                    continue
-                scale_bufs.append(t)
-        if not scale_bufs:
-            return
-        copy_kv_cache_blocks_inplace(
-            scale_bufs, self.kv_cache_config.num_blocks, block_copies
+    def register_kv_cache_copy_views(self) -> None:
+        """Include per-block quantization buffers in V2's single copy pass."""
+        # MLA stores [scale] and Flash stores [k_scale, v, static_v_scale].
+        # Only the first two slots can be per-block. V2 handles shared views,
+        # whole-page aliases and the kernel block ratio of each tensor.
+        self.kv_caches.extend(
+            view
+            for entry in self.kv_scale_caches
+            for view in entry[:2]
+            if view is not None and view.device == self.device
         )
-
-    def _ilu_shares_v2_storage(self, t: torch.Tensor) -> bool:
-        if not self.kv_caches:
-            return False
-        v2_ptr = self.kv_caches[0].untyped_storage().data_ptr()
-        try:
-            return t.untyped_storage().data_ptr() == v2_ptr
-        except Exception:
-            return False
 
     def shutdown(self) -> None:
         # super().shutdown() is the community V2 shutdown: it clears

@@ -845,9 +845,13 @@ class IluWorker(Worker):
                     )
             if isinstance(self.model_runner, _gpu_model_runner.GPUModelRunner):
                 from vllm_iluvatar.v1.worker.gpu.model_runner import (
+                    IluvatarGPUModelRunner,
                     warmup_topp_split_kernels,
                 )
 
+                # After the class is restored, V2 copies only runner.kv_caches.
+                if isinstance(self.model_runner, IluvatarGPUModelRunner):
+                    self.model_runner.register_kv_cache_copy_views()
                 warmup_topp_split_kernels(self.model_runner)
             self._initialize_prefix_cache()
         except BaseException:

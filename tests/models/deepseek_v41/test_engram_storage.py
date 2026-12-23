@@ -420,6 +420,10 @@ def test_map_shared_checkpoint_rows_cleans_up_on_register_view_and_peer_errors(
     assert len(created_mmaps) == 3 and created_mmaps[-1].closed
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="requires at least 2 Iluvatar/CUDA devices",
+)
 def test_shared_pages_uva_prefetch_graph(tmp_path):
     rows, dim = 8195, 256
     path = str(tmp_path / "table.safetensors")

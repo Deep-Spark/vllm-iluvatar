@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,32 +56,24 @@ def _make_stub_config(
     )
 
 
-def _probe_in_subprocess(env_overrides: dict[str, str | None], mode: str) -> dict:
-    env = os.environ.copy()
-    for k in (
-        "VLLM_ILU_DSV41_PERF",
-        "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
-        "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
-        "VLLM_ILU_DSV41_DECODE_MHC_OPT",
-        "VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR",
-        "VLLM_ILU_V41_IXMM_LL_DECODE",
-    ):
-        env.pop(k, None)
-    for k, v in env_overrides.items():
-        if v is None:
-            env.pop(k, None)
-        else:
-            env[k] = v
+_MHC_ENV_KEYS = (
+    "VLLM_ILU_DSV41_PERF",
+    "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
+    "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
+    "VLLM_ILU_DSV41_DECODE_MHC_OPT",
+    "VLLM_ILU_DSV41_DECODE_MHC_ATTEST_DIR",
+    "VLLM_ILU_V41_IXMM_LL_DECODE",
+)
 
-    code = r"""
-import hashlib, json, sys
+_MHC_BATCH_CODE = r"""
+import hashlib, json, os, sys
 from pathlib import Path
 from unittest.mock import patch
 import vllm_iluvatar
 from vllm_iluvatar.ilu_util import arch as _ilu_arch
 
-mode = sys.argv[1]
-target_arch = "ivcore10" if mode == "non_ivcore11_arch" else "ivcore11"
+target_arch = sys.argv[1]
+cases = json.loads(sys.argv[2])
 
 with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
     vllm_iluvatar.register_platform()
@@ -101,84 +94,197 @@ with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
         should_bind_decode_mhc_501_model,
     )
 
-    if mode == "target_d":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "language_model.model.layers.0"
-    elif mode == "target_d_layer39":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "language_model.model.layers.39"
-    elif mode == "target_d_layer40_oob":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "model.layers.40"
-    elif mode == "prefill_p":
-        cfg = _make_stub_config(kv_role="kv_producer", tp=1, pp=8, dp=1, ep=True)
-        prefix = "language_model.model.layers.0"
-    elif mode == "dspark_draft":
-        cfg = _make_stub_config(
-            kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True,
-            n_routed_experts=128, num_experts_per_tok=3,
-        )
-        prefix = "model.layers.40"
-    elif mode == "decode_tp2":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
-        prefix = "language_model.model.layers.0"
-    elif mode == "decode_tp4":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=4, pp=1, dp=4, ep=True)
-        prefix = "language_model.model.layers.0"
-    elif mode == "non_ivcore11_arch":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "language_model.model.layers.0"
-    elif mode == "hc_mult_2":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True, hc_mult=2)
-        prefix = "language_model.model.layers.0"
-    else:
-        raise ValueError(mode)
+    base_env_vars = dict(envs.environment_variables)
+    base_os_env = os.environ.copy()
+    results = {}
 
-    register_compile_factor(cfg)
-    layer_sel = should_bind_decode_mhc_501(cfg, prefix, cfg.model_config.hf_config)
-    model_sel = should_bind_decode_mhc_501_model(cfg, cfg.model_config.hf_config, prefix="language_model.model")
+    for key, env_overrides, mode in cases:
+        envs.environment_variables.clear()
+        envs.environment_variables.update(base_env_vars)
+        os.environ.clear()
+        os.environ.update(base_os_env)
+        for k, v in env_overrides.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
-    factors = envs.compile_factors()
-    out = {
-        "layer_selected": layer_sel,
-        "model_selected": model_sel,
-        "factors_count": len(factors),
-        "factors_sha256": digest(factors),
-        "decode_mhc_501_imported": (
-            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_mhc_501" in sys.modules
-        ),
-        "dsv41_kernels_imported": any(
-            m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
-        ),
-        "libdsv41_mapped": "libdsv41_ivcore11.so" in Path("/proc/self/maps").read_text(),
-    }
-    print(json.dumps(out))
+        if mode == "target_d":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "language_model.model.layers.0"
+        elif mode == "target_d_layer39":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "language_model.model.layers.39"
+        elif mode == "target_d_layer40_oob":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "model.layers.40"
+        elif mode == "prefill_p":
+            cfg = _make_stub_config(kv_role="kv_producer", tp=1, pp=8, dp=1, ep=True)
+            prefix = "language_model.model.layers.0"
+        elif mode == "dspark_draft":
+            cfg = _make_stub_config(
+                kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True,
+                n_routed_experts=128, num_experts_per_tok=3,
+            )
+            prefix = "model.layers.40"
+        elif mode == "decode_tp2":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
+            prefix = "language_model.model.layers.0"
+        elif mode == "decode_tp4":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=4, pp=1, dp=4, ep=True)
+            prefix = "language_model.model.layers.0"
+        elif mode == "non_ivcore11_arch":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "language_model.model.layers.0"
+        elif mode == "hc_mult_2":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True, hc_mult=2)
+            prefix = "language_model.model.layers.0"
+        else:
+            raise ValueError(mode)
+
+        register_compile_factor(cfg)
+        layer_sel = should_bind_decode_mhc_501(cfg, prefix, cfg.model_config.hf_config)
+        model_sel = should_bind_decode_mhc_501_model(cfg, cfg.model_config.hf_config, prefix="language_model.model")
+
+        factors = envs.compile_factors()
+        results[key] = {
+            "layer_selected": layer_sel,
+            "model_selected": model_sel,
+            "factors_count": len(factors),
+            "factors_sha256": digest(factors),
+            "decode_mhc_501_imported": (
+                "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.decode_mhc_501" in sys.modules
+            ),
+            "dsv41_kernels_imported": any(
+                m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
+            ),
+            "libdsv41_mapped": "libdsv41_ivcore11.so" in Path("/proc/self/maps").read_text(),
+        }
+
+    print(json.dumps(results))
 """
+
+_MHC_BATCH_GROUPS: list[
+    tuple[dict[str, str], str, list[tuple[str, dict[str, str | None], str]]]
+] = [
+    (
+        {"VLLM_ILU_DSV41_PERF": "1"},
+        "ivcore11",
+        [
+            ("unset_target_d", {"VLLM_ILU_DSV41_PERF": "1"}, "target_d"),
+            ("target_d_layer39", {"VLLM_ILU_DSV41_PERF": "1"}, "target_d_layer39"),
+            (
+                "target_d_layer40_oob",
+                {"VLLM_ILU_DSV41_PERF": "1"},
+                "target_d_layer40_oob",
+            ),
+            ("decode_tp2", {"VLLM_ILU_DSV41_PERF": "1"}, "decode_tp2"),
+            ("prefill_p", {"VLLM_ILU_DSV41_PERF": "1"}, "prefill_p"),
+            ("dspark_draft", {"VLLM_ILU_DSV41_PERF": "1"}, "dspark_draft"),
+            ("decode_tp4", {"VLLM_ILU_DSV41_PERF": "1"}, "decode_tp4"),
+            ("hc_mult_2", {"VLLM_ILU_DSV41_PERF": "1"}, "hc_mult_2"),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1"},
+        "ivcore11",
+        [
+            (
+                "explicit_one_target_d",
+                {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1"},
+                "target_d",
+            ),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+        "ivcore11",
+        [
+            (
+                "zero_target_d",
+                {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+                "target_d",
+            ),
+            (
+                "prefill_p_zero",
+                {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+                "prefill_p",
+            ),
+            (
+                "hc_mult_2_zero",
+                {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+                "hc_mult_2",
+            ),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1"},
+        "ivcore10",
+        [
+            ("non_ivcore11_arch", {"VLLM_ILU_DSV41_PERF": "1"}, "non_ivcore11_arch"),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+        "ivcore10",
+        [
+            (
+                "non_ivcore11_arch_zero",
+                {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
+                "non_ivcore11_arch",
+            ),
+        ],
+    ),
+]
+
+_PROBE_CACHE: dict[str, dict] | None = None
+
+
+def _run_batch_in_subprocess(
+    base_env: dict[str, str],
+    target_arch: str,
+    cases: list[tuple[str, dict[str, str | None], str]],
+) -> dict[str, dict]:
+    env = os.environ.copy()
+    for k in _MHC_ENV_KEYS:
+        env.pop(k, None)
+    env.update(base_env)
     proc = subprocess.run(
-        [sys.executable, "-c", code, mode],
+        [sys.executable, "-c", _MHC_BATCH_CODE, target_arch, json.dumps(cases)],
         env=env,
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"mode={mode} rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"target_arch={target_arch} base_env={base_env} rc={proc.returncode}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     last_line = [ln for ln in proc.stdout.splitlines() if ln.strip()][-1]
     return json.loads(last_line)
 
 
+def _get_probes() -> dict[str, dict]:
+    global _PROBE_CACHE
+    if _PROBE_CACHE is None:
+        combined: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=len(_MHC_BATCH_GROUPS)) as pool:
+            futures = [
+                pool.submit(_run_batch_in_subprocess, base_env, target_arch, cases)
+                for base_env, target_arch, cases in _MHC_BATCH_GROUPS
+            ]
+            for fut in futures:
+                combined.update(fut.result())
+        _PROBE_CACHE = combined
+    return _PROBE_CACHE
+
+
 class TestDecodeMhc501Isolation(unittest.TestCase):
     def test_default_on_matches_explicit_one_and_zero_disables_only_mhc(self):
-        unset = _probe_in_subprocess({"VLLM_ILU_DSV41_PERF": "1"}, "target_d")
-        explicit_one = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1"},
-            "target_d",
-        )
-        zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
-            "target_d",
-        )
+        probes = _get_probes()
+        unset = probes["unset_target_d"]
+        explicit_one = probes["explicit_one_target_d"]
+        zero = probes["zero_target_d"]
         self.assertEqual(unset, explicit_one)
         self.assertTrue(unset["layer_selected"])
         self.assertTrue(unset["model_selected"])
@@ -190,26 +296,12 @@ class TestDecodeMhc501Isolation(unittest.TestCase):
         self.assertFalse(zero["libdsv41_mapped"])
 
     def test_target_decode_enables_and_separates_compile_factor(self):
-        base = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
-            "target_d",
-        )
-        cand0 = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "target_d",
-        )
-        cand39 = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "target_d_layer39",
-        )
-        cand40 = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "target_d_layer40_oob",
-        )
-        cand_tp2 = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "decode_tp2",
-        )
+        probes = _get_probes()
+        base = probes["zero_target_d"]
+        cand0 = probes["unset_target_d"]
+        cand39 = probes["target_d_layer39"]
+        cand40 = probes["target_d_layer40_oob"]
+        cand_tp2 = probes["decode_tp2"]
         self.assertTrue(cand0["layer_selected"])
         self.assertTrue(cand0["model_selected"])
         self.assertTrue(cand_tp2["layer_selected"])
@@ -224,14 +316,9 @@ class TestDecodeMhc501Isolation(unittest.TestCase):
         self.assertFalse(cand0["dsv41_kernels_imported"])
 
     def test_non_target_scopes_never_enable_or_import(self):
-        p_zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
-            "prefill_p",
-        )
-        non_iv11_zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
-            "non_ivcore11_arch",
-        )
+        probes = _get_probes()
+        p_zero = probes["prefill_p_zero"]
+        non_iv11_zero = probes["non_ivcore11_arch_zero"]
         for non_target in (
             "prefill_p",
             "dspark_draft",
@@ -239,10 +326,7 @@ class TestDecodeMhc501Isolation(unittest.TestCase):
             "non_ivcore11_arch",
         ):
             with self.subTest(mode=non_target):
-                res = _probe_in_subprocess(
-                    {"VLLM_ILU_DSV41_PERF": "1"},
-                    non_target,
-                )
+                res = probes[non_target]
                 self.assertFalse(res["layer_selected"])
                 self.assertFalse(res["model_selected"])
                 self.assertEqual(res["factors_count"], p_zero["factors_count"])
@@ -256,14 +340,8 @@ class TestDecodeMhc501Isolation(unittest.TestCase):
                 self.assertFalse(res["dsv41_kernels_imported"])
                 self.assertFalse(res["libdsv41_mapped"])
 
-        hc2_zero = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0"},
-            "hc_mult_2",
-        )
-        hc2_unset = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1"},
-            "hc_mult_2",
-        )
+        hc2_zero = probes["hc_mult_2_zero"]
+        hc2_unset = probes["hc_mult_2"]
         self.assertFalse(hc2_unset["layer_selected"])
         self.assertFalse(hc2_unset["model_selected"])
         self.assertEqual(hc2_unset["factors_sha256"], hc2_zero["factors_sha256"])

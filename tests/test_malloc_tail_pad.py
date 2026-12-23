@@ -21,6 +21,189 @@ vllm_envs = importlib.import_module("vllm.envs")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PRELOAD_C = REPO_ROOT / "csrc" / "preload" / "malloc_tail_pad.c"
 PRELOAD_VER = REPO_ROOT / "csrc" / "preload" / "cudart.ver"
+HELPER_PY = REPO_ROOT / "vllm_iluvatar" / "ilu_util" / "malloc_tail_pad.py"
+
+
+def _lightweight_helper_loader() -> str:
+    """Return Python snippet loading real ``vllm_iluvatar.envs`` + helper under ``python -S``."""
+    return (
+        "import logging, sys, types\n"
+        f"if {str(REPO_ROOT)!r} not in sys.path:\n"
+        f"    sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "_vllm = types.ModuleType('vllm')\n"
+        "_vllm_logger = types.ModuleType('vllm.logger')\n"
+        "_vllm_logger.init_logger = logging.getLogger\n"
+        "_vllm_envs = types.ModuleType('vllm.envs')\n"
+        "_vllm_envs.environment_variables = {}\n"
+        "_vllm_envs.__getattr__ = lambda name: _vllm_envs.environment_variables[name]()\n"
+        "_vllm.logger = _vllm_logger\n"
+        "_vllm.envs = _vllm_envs\n"
+        "sys.modules['vllm'] = _vllm\n"
+        "sys.modules['vllm.logger'] = _vllm_logger\n"
+        "sys.modules['vllm.envs'] = _vllm_envs\n"
+        "import vllm_iluvatar.envs as _ilu_envs\n"
+        "_ilu_envs.apply()\n"
+        "import vllm_iluvatar.ilu_util.malloc_tail_pad as helper\n"
+    )
+
+
+@pytest.fixture(scope="module")
+def preload_test_binaries(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, Path]:
+    return _build_preload_test_binaries(tmp_path_factory.mktemp("malloc_tail_pad_bins"))
+
+
+@pytest.fixture(scope="module")
+def ucx_preload_binaries(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path, Path, Path]:
+    tmp_path = tmp_path_factory.mktemp("ucx_preload_bins")
+    # Detect nested loader calls deterministically on the RTLD_LOCAL path.
+    audit = tmp_path / "audit_loader.c"
+    audit.write_text(
+        """
+#define _GNU_SOURCE
+#include <link.h>
+#include <stdlib.h>
+typedef int (*callback_t)(struct dl_phdr_info *, size_t, void *);
+extern int __real_dl_iterate_phdr(callback_t, void *);
+extern void *__real_dlopen(const char *, int);
+static __thread int iterating;
+int __wrap_dl_iterate_phdr(callback_t fn, void *ctx) {
+    ++iterating;
+    int ret = __real_dl_iterate_phdr(fn, ctx);
+    --iterating;
+    return ret;
+}
+void *__wrap_dlopen(const char *name, int flags) {
+    if (iterating) abort();
+    return __real_dlopen(name, flags);
+}
+""",
+        encoding="utf-8",
+    )
+    shim_so, mock_rt_so, _ = _build_preload_test_binaries(
+        tmp_path, shim_args=(str(audit), "-Wl,--wrap=dl_iterate_phdr,--wrap=dlopen")
+    )
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    assert cc is not None
+
+    ucm_c = tmp_path / "mock_ucm_cuda.c"
+    ucm_c.write_text(
+        """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stddef.h>
+
+typedef int (*cudaMalloc_fn)(void **, size_t);
+static cudaMalloc_fn orig_cudaMalloc = NULL;
+static size_t ucm_recorded_size = 0;
+
+static cudaMalloc_fn ucm_reloc_get_orig_cudamalloc(void) {
+    if (orig_cudaMalloc != NULL) {
+        return orig_cudaMalloc;
+    }
+    Dl_info info;
+    if (dladdr((const void *)&ucm_reloc_get_orig_cudamalloc, &info) == 0 ||
+        info.dli_fname == NULL) {
+        return NULL;
+    }
+    void *self_handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (self_handle == NULL) {
+        return NULL;
+    }
+    /* dlsym(self_handle, ...) searches DT_NEEDED (libcudart), skipping LD_PRELOAD! */
+    orig_cudaMalloc = (cudaMalloc_fn)dlsym(self_handle, "cudaMalloc");
+    dlclose(self_handle);
+    return orig_cudaMalloc;
+}
+
+int ucm_cudaMalloc(void **devPtr, size_t size) {
+    cudaMalloc_fn fn = ucm_reloc_get_orig_cudamalloc();
+    if (fn == NULL) {
+        return 1;
+    }
+    int ret = fn(devPtr, size);
+    if (ret == 0) {
+        ucm_recorded_size = size;
+    }
+    return ret;
+}
+
+int ucm_override_cudaMalloc(void **devPtr, size_t size) {
+    return ucm_cudaMalloc(devPtr, size);
+}
+
+size_t get_ucm_recorded_size(void) {
+    return ucm_recorded_size;
+}
+""",
+        encoding="utf-8",
+    )
+    ucm_so = tmp_path / "libucm_cuda.so.0.0.0"
+    subprocess.run(
+        [
+            cc,
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            str(ucm_c),
+            "-Wl,--no-as-needed",
+            str(mock_rt_so),
+            f"-Wl,-rpath,{tmp_path}",
+            "-ldl",
+            "-o",
+            str(ucm_so),
+        ],
+        check=True,
+    )
+
+    patchable_caller_c = tmp_path / "patchable_caller.c"
+    patchable_caller_c.write_text(
+        """
+#include <stddef.h>
+
+typedef int (*cudaMalloc_fn)(void **, size_t);
+extern int cudaMalloc(void **devPtr, size_t size);
+extern size_t get_last_cuda_malloc_size(void);
+
+static cudaMalloc_fn got_slot = NULL;
+
+void install_ucm_got_override(void *override_fn) {
+    got_slot = (cudaMalloc_fn)override_fn;
+}
+
+size_t probe_alloc_via_got(size_t req) {
+    void *ptr = NULL;
+    cudaMalloc_fn target = (got_slot != NULL) ? got_slot : &cudaMalloc;
+    if (target(&ptr, req) != 0) {
+        return 0;
+    }
+    return get_last_cuda_malloc_size();
+}
+""",
+        encoding="utf-8",
+    )
+    patchable_caller_so = tmp_path / "libpatchable_caller.so"
+    subprocess.run(
+        [
+            cc,
+            "-O2",
+            "-shared",
+            "-fPIC",
+            str(patchable_caller_c),
+            str(mock_rt_so),
+            f"-Wl,-rpath,{tmp_path}",
+            "-o",
+            str(patchable_caller_so),
+        ],
+        check=True,
+    )
+    return shim_so, mock_rt_so, ucm_so, patchable_caller_so
 
 
 def _build_preload_test_binaries(
@@ -317,8 +500,8 @@ def test_configure_preload_stages_spawn_without_claiming_parent_active(
     assert os.environ["LD_PRELOAD"] == ""
 
 
-def test_compiled_preload_shim_intercepts_versioned_cudamalloc(tmp_path):
-    shim_so, mock_rt_so, caller_so = _build_preload_test_binaries(tmp_path)
+def test_compiled_preload_shim_intercepts_versioned_cudamalloc(preload_test_binaries):
+    shim_so, mock_rt_so, caller_so = preload_test_binaries
 
     def run_probe(extra_env: dict[str, str], sizes: list[int]) -> tuple[int, list[int]]:
         env = os.environ.copy()
@@ -352,8 +535,10 @@ def test_compiled_preload_shim_intercepts_versioned_cudamalloc(tmp_path):
     assert run_probe({"VLLM_ILU_MALLOC_TAIL_PAD": "0"}, sizes) == (0, sizes)
 
 
-def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path):
-    shim_so, mock_rt_so, caller_so = _build_preload_test_binaries(tmp_path)
+def test_worker_launch_modes_report_actual_preload_status(
+    monkeypatch, preload_test_binaries
+):
+    shim_so, mock_rt_so, caller_so = preload_test_binaries
     envs = importlib.import_module("vllm_iluvatar.envs")
     helper = importlib.import_module("vllm_iluvatar.ilu_util.malloc_tail_pad")
 
@@ -391,15 +576,13 @@ def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path)
     #    cudaMalloc and accurately reports active=False instead of lying.
     unpreloaded_env = os.environ.copy()
     unpreloaded_env.pop("LD_PRELOAD", None)
+    unpreloaded_env.pop("PYTHONPATH", None)
     unpreloaded_env["VLLM_ILU_MALLOC_TAIL_PAD"] = "1"
-    unpreloaded_env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), *sys.path])
     fork_code = (
         "import json, multiprocessing\n"
         "from pathlib import Path\n"
-        "import vllm_iluvatar.envs as ilu_envs\n"
-        "import vllm_iluvatar.ilu_util.malloc_tail_pad as helper\n"
-        "ilu_envs.apply()\n"
-        f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
+        + _lightweight_helper_loader()
+        + f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
         "ctx = multiprocessing.get_context('fork')\n"
         "q = ctx.Queue()\n"
         "def child(q):\n"
@@ -413,17 +596,17 @@ def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path)
         "print(json.dumps(q.get(timeout=10)))\n"
     )
     fork_out = subprocess.check_output(
-        [sys.executable, "-c", fork_code], env=unpreloaded_env, text=True
+        [sys.executable, "-S", "-c", fork_code], env=unpreloaded_env, text=True
     )
     assert json.loads(fork_out.strip().splitlines()[-1]) == [False, False]
 
     # 3) Pre-exec LD_PRELOAD before Python startup covers both in-process and
     #    fork-created workers without forcing spawn.
     env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     env["LD_PRELOAD"] = f"{shim_so}:{mock_rt_so}"
     env["VLLM_ILU_MALLOC_TAIL_PAD"] = "1"
     env["VLLM_WORKER_MULTIPROC_METHOD"] = "fork"
-    env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), *sys.path])
     code = (
         "import ctypes, json, multiprocessing, os\n"
         "from pathlib import Path\n"
@@ -431,10 +614,8 @@ def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path)
         f"lib = ctypes.CDLL({str(caller_so)!r}, mode=ctypes.RTLD_GLOBAL)\n"
         "lib.probe_alloc.argtypes = [ctypes.c_size_t]\n"
         "lib.probe_alloc.restype = ctypes.c_size_t\n"
-        "import vllm_iluvatar.envs as ilu_envs\n"
-        "import vllm_iluvatar.ilu_util.malloc_tail_pad as helper\n"
-        "ilu_envs.apply()\n"
-        f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
+        + _lightweight_helper_loader()
+        + f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
         "helper.configure_malloc_tail_pad_preload()\n"
         "inproc = (\n"
         "    os.environ['VLLM_WORKER_MULTIPROC_METHOD'],\n"
@@ -455,7 +636,9 @@ def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path)
         "p.start(); p.join(60)\n"
         "print(json.dumps({'inproc': inproc, 'fork': q.get(timeout=10)}))\n"
     )
-    out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
+    out = subprocess.check_output(
+        [sys.executable, "-S", "-c", code], env=env, text=True
+    )
     parsed = json.loads(out.strip().splitlines()[-1])
     assert parsed["inproc"] == ["fork", True, True, 2097152 + 1048576]
     assert parsed["fork"] == [True, True, 2097152 + 1048576]
@@ -463,9 +646,9 @@ def test_worker_launch_modes_report_actual_preload_status(monkeypatch, tmp_path)
 
 @pytest.mark.parametrize("versioned_front", [True, False])
 def test_earlier_ld_preload_cudamalloc_library_reports_inactive(
-    tmp_path, versioned_front
+    tmp_path, preload_test_binaries, versioned_front
 ):
-    shim_so, mock_rt_so, caller_so = _build_preload_test_binaries(tmp_path)
+    shim_so, mock_rt_so, caller_so = preload_test_binaries
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     assert cc is not None
 
@@ -528,10 +711,8 @@ size_t get_front_seen_size(void) {
         "backend_size = int(lib.probe_alloc(2097152))\n"
         "front_size = int(dflt.get_front_seen_size())\n"
         "c_active = int(dflt.ilu_malloc_tail_pad_active())\n"
-        "import vllm_iluvatar.envs as ilu_envs\n"
-        "import vllm_iluvatar.ilu_util.malloc_tail_pad as helper\n"
-        "ilu_envs.apply()\n"
-        f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
+        + _lightweight_helper_loader()
+        + f"helper._library_path = lambda: Path({str(shim_so)!r}).resolve()\n"
         "helper._REPORTED_WORKER_PIDS.clear()\n"
         "records = []\n"
         "handler = logging.Handler()\n"
@@ -552,11 +733,11 @@ size_t get_front_seen_size(void) {
 
     def run_order(preload_order: str) -> dict[str, object]:
         env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
         env["LD_PRELOAD"] = preload_order
         env["VLLM_ILU_MALLOC_TAIL_PAD"] = "1"
-        env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), *sys.path])
         out = subprocess.check_output(
-            [sys.executable, "-c", probe_code], env=env, text=True
+            [sys.executable, "-S", "-c", probe_code], env=env, text=True
         )
         return json.loads(out.strip().splitlines()[-1])
 
@@ -581,7 +762,9 @@ size_t get_front_seen_size(void) {
 
 
 @pytest.mark.parametrize("ucm_rtld_global", [False, True])
-def test_ucx_got_relocation_hook_does_not_bypass_tail_pad(tmp_path, ucm_rtld_global):
+def test_ucx_got_relocation_hook_does_not_bypass_tail_pad(
+    ucx_preload_binaries, ucm_rtld_global
+):
     """Simulate UCX libucm_cuda.so GOT patching after worker startup.
 
     UCX overwrites libtorch_cuda.so's cudaMalloc GOT entry with
@@ -591,150 +774,7 @@ def test_ucx_got_relocation_hook_does_not_bypass_tail_pad(tmp_path, ucm_rtld_glo
     ucm_cudaMalloc keeps post-UCX [64 KiB, 4 MiB] allocations guarded whether
     libucm_cuda.so was dlopen'd with RTLD_LOCAL or RTLD_GLOBAL.
     """
-    # Detect nested loader calls deterministically on the RTLD_LOCAL path.
-    audit = tmp_path / "audit_loader.c"
-    audit.write_text(
-        """
-#define _GNU_SOURCE
-#include <link.h>
-#include <stdlib.h>
-typedef int (*callback_t)(struct dl_phdr_info *, size_t, void *);
-extern int __real_dl_iterate_phdr(callback_t, void *);
-extern void *__real_dlopen(const char *, int);
-static __thread int iterating;
-int __wrap_dl_iterate_phdr(callback_t fn, void *ctx) {
-    ++iterating;
-    int ret = __real_dl_iterate_phdr(fn, ctx);
-    --iterating;
-    return ret;
-}
-void *__wrap_dlopen(const char *name, int flags) {
-    if (iterating) abort();
-    return __real_dlopen(name, flags);
-}
-""",
-        encoding="utf-8",
-    )
-    shim_so, mock_rt_so, _ = _build_preload_test_binaries(
-        tmp_path, shim_args=(str(audit), "-Wl,--wrap=dl_iterate_phdr,--wrap=dlopen")
-    )
-    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    assert cc is not None
-
-    ucm_c = tmp_path / "mock_ucm_cuda.c"
-    ucm_c.write_text(
-        """
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stddef.h>
-
-typedef int (*cudaMalloc_fn)(void **, size_t);
-static cudaMalloc_fn orig_cudaMalloc = NULL;
-static size_t ucm_recorded_size = 0;
-
-static cudaMalloc_fn ucm_reloc_get_orig_cudamalloc(void) {
-    if (orig_cudaMalloc != NULL) {
-        return orig_cudaMalloc;
-    }
-    Dl_info info;
-    if (dladdr((const void *)&ucm_reloc_get_orig_cudamalloc, &info) == 0 ||
-        info.dli_fname == NULL) {
-        return NULL;
-    }
-    void *self_handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
-    if (self_handle == NULL) {
-        return NULL;
-    }
-    /* dlsym(self_handle, ...) searches DT_NEEDED (libcudart), skipping LD_PRELOAD! */
-    orig_cudaMalloc = (cudaMalloc_fn)dlsym(self_handle, "cudaMalloc");
-    dlclose(self_handle);
-    return orig_cudaMalloc;
-}
-
-int ucm_cudaMalloc(void **devPtr, size_t size) {
-    cudaMalloc_fn fn = ucm_reloc_get_orig_cudamalloc();
-    if (fn == NULL) {
-        return 1;
-    }
-    int ret = fn(devPtr, size);
-    if (ret == 0) {
-        ucm_recorded_size = size;
-    }
-    return ret;
-}
-
-int ucm_override_cudaMalloc(void **devPtr, size_t size) {
-    return ucm_cudaMalloc(devPtr, size);
-}
-
-size_t get_ucm_recorded_size(void) {
-    return ucm_recorded_size;
-}
-""",
-        encoding="utf-8",
-    )
-    ucm_so = tmp_path / "libucm_cuda.so.0.0.0"
-    subprocess.run(
-        [
-            cc,
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-shared",
-            "-fPIC",
-            str(ucm_c),
-            "-Wl,--no-as-needed",
-            str(mock_rt_so),
-            f"-Wl,-rpath,{tmp_path}",
-            "-ldl",
-            "-o",
-            str(ucm_so),
-        ],
-        check=True,
-    )
-
-    patchable_caller_c = tmp_path / "patchable_caller.c"
-    patchable_caller_c.write_text(
-        """
-#include <stddef.h>
-
-typedef int (*cudaMalloc_fn)(void **, size_t);
-extern int cudaMalloc(void **devPtr, size_t size);
-extern size_t get_last_cuda_malloc_size(void);
-
-static cudaMalloc_fn got_slot = NULL;
-
-void install_ucm_got_override(void *override_fn) {
-    got_slot = (cudaMalloc_fn)override_fn;
-}
-
-size_t probe_alloc_via_got(size_t req) {
-    void *ptr = NULL;
-    cudaMalloc_fn target = (got_slot != NULL) ? got_slot : &cudaMalloc;
-    if (target(&ptr, req) != 0) {
-        return 0;
-    }
-    return get_last_cuda_malloc_size();
-}
-""",
-        encoding="utf-8",
-    )
-    patchable_caller_so = tmp_path / "libpatchable_caller.so"
-    subprocess.run(
-        [
-            cc,
-            "-O2",
-            "-shared",
-            "-fPIC",
-            str(patchable_caller_c),
-            str(mock_rt_so),
-            f"-Wl,-rpath,{tmp_path}",
-            "-o",
-            str(patchable_caller_so),
-        ],
-        check=True,
-    )
+    shim_so, mock_rt_so, ucm_so, patchable_caller_so = ucx_preload_binaries
 
     mode_expr = "ctypes.RTLD_GLOBAL" if ucm_rtld_global else "os.RTLD_LOCAL"
     probe_code = (
@@ -835,27 +875,14 @@ def test_malloc_tail_pad_guard_error_respects_arch_and_explicit_disable(monkeypa
     assert err_disabled is not None and "VLLM_ILU_MALLOC_TAIL_PAD=0" in err_disabled
 
 
-@pytest.mark.parametrize(
-    ("mode", "expect_rank1_guard", "expect_bound"),
-    [
-        ("rank1_missing_preload", False, False),
-        ("rank1_explicitly_disabled", False, False),
-        ("both_ranks_guarded", True, True),
-    ],
-)
-def test_missing_or_disabled_tail_pad_on_one_gloo_rank_falls_back_before_shmem_init(
-    tmp_path: Path,
-    mode: str,
-    expect_rank1_guard: bool,
-    expect_bound: bool,
-):
+@pytest.fixture(scope="module")
+def _gloo_guard_vote_results(
+    tmp_path_factory: pytest.TempPathFactory, preload_test_binaries
+) -> dict[str, tuple[dict[str, object], dict[str, object]]]:
     import socket
 
-    shim_so, _, _ = _build_preload_test_binaries(tmp_path)
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
+    tmp_path = tmp_path_factory.mktemp("gloo_guard_votes")
+    shim_so, _, _ = preload_test_binaries
 
     worker_py = tmp_path / "gloo_guard_vote_worker.py"
     worker_py.write_text(
@@ -871,7 +898,7 @@ import torch
 import torch.distributed as dist
 
 from vllm_iluvatar.ilu_util import arch
-from vllm_iluvatar.ilu_util.malloc_tail_pad import report_worker_malloc_tail_pad_status
+from vllm_iluvatar.ilu_util import malloc_tail_pad as helper
 from vllm_iluvatar.model_executor.layers.fused_moe import ilu_ixmm_ll_decode as decode
 from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
     ilu_ixmm_w4a8 as w4a8_mod,
@@ -904,36 +931,12 @@ dist.init_process_group(
     timeout=datetime.timedelta(seconds=20),
 )
 try:
-    guard = report_worker_malloc_tail_pad_status()
-    mock_ops = SimpleNamespace(
-        uid_size=64,
-        shmem_get_uid=Mock(return_value=b"x" * 64),
-        shmem_init=Mock(),
-        shmem_alloc=Mock(return_value=0x100000),
-        shmem_free=Mock(),
-        dispatch_workspace_size=Mock(return_value=512),
-        dispatch_init=Mock(),
-        dispatch_send=Mock(),
-        dispatch_recv=Mock(),
-        combine_workspace_size=Mock(return_value=512),
-        combine=Mock(),
-        tp_join_workspace_size=Mock(return_value=4096),
-        tp_join=Mock(),
-    )
-    decode._load_ixmm_ops = lambda: mock_ops
     w4a8_mod._load_ixmm_graph_group_gemm = lambda: Mock()
     w4a8_mod.ops.moe_group_gemm_swiglu_quant = (
         lambda input, i8_output=None, output_scales=None, limit=None, *, group_layout=None, backend=None: (
             i8_output,
             output_scales,
         )
-    )
-
-    ep_group = SimpleNamespace(
-        rank_in_group=rank,
-        world_size=2,
-        ranks=[0, 1],
-        cpu_group=dist.group.WORLD,
     )
     tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
     compute = make_moe_compute(
@@ -953,6 +956,31 @@ try:
         torch.ones((2, 1, 512), dtype=torch.float32),
         torch.zeros((2, 256, 256), dtype=torch.int8),
         torch.ones((2, 1, 512), dtype=torch.float32),
+    )
+
+    helper._REPORTED_WORKER_PIDS.clear()
+    guard = helper.report_worker_malloc_tail_pad_status()
+    mock_ops = SimpleNamespace(
+        uid_size=64,
+        shmem_get_uid=Mock(return_value=b"x" * 64),
+        shmem_init=Mock(),
+        shmem_alloc=Mock(return_value=0x100000),
+        shmem_free=Mock(),
+        dispatch_workspace_size=Mock(return_value=512),
+        dispatch_init=Mock(),
+        dispatch_send=Mock(),
+        dispatch_recv=Mock(),
+        combine_workspace_size=Mock(return_value=512),
+        combine=Mock(),
+        tp_join_workspace_size=Mock(return_value=4096),
+        tp_join=Mock(),
+    )
+    decode._load_ixmm_ops = lambda: mock_ops
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
+        world_size=2,
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
     )
     layer = SimpleNamespace(
         moe_config=SimpleNamespace(experts_per_token=2),
@@ -979,47 +1007,108 @@ finally:
         encoding="utf-8",
     )
 
-    procs: list[subprocess.Popen[str]] = []
-    out_paths = [tmp_path / f"rank_{r}.json" for r in (0, 1)]
-    for rank in (0, 1):
-        env = os.environ.copy()
-        py_paths = [str(REPO_ROOT)]
-        if env.get("PYTHONPATH"):
-            py_paths.append(env["PYTHONPATH"])
-        env["PYTHONPATH"] = ":".join(py_paths)
-        env["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
-        env["VLLM_ILU_DISABLE_DEEPEP"] = "1"
-        env.pop("VLLM_ILU_MALLOC_TAIL_PAD", None)
-        if rank == 0 or mode != "rank1_missing_preload":
-            env["LD_PRELOAD"] = str(shim_so)
-        else:
-            env.pop("LD_PRELOAD", None)
-        if rank == 1 and mode == "rank1_explicitly_disabled":
-            env["VLLM_ILU_MALLOC_TAIL_PAD"] = "0"
-        procs.append(
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    str(worker_py),
-                    str(rank),
-                    str(port),
-                    str(out_paths[rank]),
-                ],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+    def free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    # Run all 3 voting modes concurrently as independent 2-rank pairs so C-level
+    # pthread_once initialization executes with the exact exec-time env/LD_PRELOAD.
+    modes = (
+        "both_ranks_guarded",
+        "rank1_explicitly_disabled",
+        "rank1_missing_preload",
+    )
+    launched: list[tuple[str, int, subprocess.Popen[str]]] = []
+    out_map: dict[str, list[Path]] = {}
+    try:
+        for mode in modes:
+            port = free_port()
+            pair_outs: list[Path] = []
+            for rank in (0, 1):
+                env = os.environ.copy()
+                py_paths = [str(REPO_ROOT)]
+                if env.get("PYTHONPATH"):
+                    py_paths.append(env["PYTHONPATH"])
+                env["PYTHONPATH"] = ":".join(py_paths)
+                env["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
+                env["VLLM_ILU_DISABLE_DEEPEP"] = "1"
+                if mode == "rank1_explicitly_disabled" and rank == 1:
+                    env["VLLM_ILU_MALLOC_TAIL_PAD"] = "0"
+                else:
+                    env.pop("VLLM_ILU_MALLOC_TAIL_PAD", None)
+                if mode == "rank1_missing_preload" and rank == 1:
+                    env.pop("LD_PRELOAD", None)
+                else:
+                    env["LD_PRELOAD"] = str(shim_so)
+                out_path = tmp_path / f"{mode}_rank_{rank}.json"
+                pair_outs.append(out_path)
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(worker_py),
+                        str(rank),
+                        str(port),
+                        str(out_path),
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                launched.append((mode, rank, proc))
+            out_map[mode] = pair_outs
+
+        for mode, rank, proc in launched:
+            try:
+                stdout, stderr = proc.communicate(timeout=60)
+            except subprocess.TimeoutExpired as exc:
+                exc.add_note(f"mode={mode} rank={rank}")
+                raise
+            assert proc.returncode == 0, (
+                f"mode={mode} rank={rank} exited with {proc.returncode}\n"
+                f"stdout:\n{stdout}\nstderr:\n{stderr}"
             )
-        )
+    finally:
+        for _, _, proc in launched:
+            if proc.poll() is None:
+                proc.terminate()
+        for _, _, proc in launched:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
-    for rank, proc in enumerate(procs):
-        stdout, stderr = proc.communicate(timeout=60)
-        assert proc.returncode == 0, (
-            f"rank {rank} exited with {proc.returncode}\\nstdout:\\n{stdout}\\nstderr:\\n{stderr}"
+    return {
+        mode: (
+            json.loads(out_map[mode][0].read_text(encoding="utf-8")),
+            json.loads(out_map[mode][1].read_text(encoding="utf-8")),
         )
+        for mode in modes
+    }
 
-    r0 = json.loads(out_paths[0].read_text(encoding="utf-8"))
-    r1 = json.loads(out_paths[1].read_text(encoding="utf-8"))
+
+@pytest.mark.parametrize(
+    ("mode", "expect_rank1_guard", "expect_bound"),
+    [
+        ("rank1_missing_preload", False, False),
+        ("rank1_explicitly_disabled", False, False),
+        ("both_ranks_guarded", True, True),
+    ],
+)
+def test_missing_or_disabled_tail_pad_on_one_gloo_rank_falls_back_before_shmem_init(
+    _gloo_guard_vote_results,
+    mode: str,
+    expect_rank1_guard: bool,
+    expect_bound: bool,
+):
+    r0, r1 = _gloo_guard_vote_results[mode]
     assert r0["guard"] is True
     assert r1["guard"] is expect_rank1_guard
     assert r0["bound"] is expect_bound

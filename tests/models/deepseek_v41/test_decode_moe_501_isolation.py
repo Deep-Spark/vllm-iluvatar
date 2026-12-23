@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -63,33 +64,25 @@ def _make_stub_config(
     )
 
 
-def _probe_in_subprocess(env_overrides: dict[str, str | None], mode: str) -> dict:
-    env = os.environ.copy()
-    for k in (
-        "VLLM_ILU_DSV41_PERF",
-        "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
-        "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
-        "VLLM_ILU_DSV41_DECODE_MHC_OPT",
-        "VLLM_ILU_V41_IXMM_LL_DECODE",
-        "VLLM_ILU_DECODE_EP_BACKEND",
-        "VLLM_ILU_DISABLE_DEEPEP",
-    ):
-        env.pop(k, None)
-    for k, v in env_overrides.items():
-        if v is None:
-            env.pop(k, None)
-        else:
-            env[k] = v
+_MOE_ENV_KEYS = (
+    "VLLM_ILU_DSV41_PERF",
+    "VLLM_ILU_DSV41_DECODE_INDEXER_OPT",
+    "VLLM_ILU_DSV41_DECODE_ATTN_OPT",
+    "VLLM_ILU_DSV41_DECODE_MHC_OPT",
+    "VLLM_ILU_V41_IXMM_LL_DECODE",
+    "VLLM_ILU_DECODE_EP_BACKEND",
+    "VLLM_ILU_DISABLE_DEEPEP",
+)
 
-    code = r"""
-import hashlib, json, os, sys
+_MOE_BATCH_CODE = r"""
+import hashlib, json, sys
 from pathlib import Path
 from unittest.mock import patch
 import vllm_iluvatar
 from vllm_iluvatar.ilu_util import arch as _ilu_arch
 
-mode = sys.argv[1]
-target_arch = "ivcore10" if mode == "non_ivcore11_arch" else "ivcore11"
+target_arch = sys.argv[1]
+cases = json.loads(sys.argv[2])
 
 with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
     vllm_iluvatar.register_platform()
@@ -103,135 +96,249 @@ with patch.object(_ilu_arch, "cuda_arch", return_value=target_arch):
             json.dumps(val, sort_keys=True, default=str, separators=(",", ":")).encode()
         ).hexdigest()
 
-    if mode == "plugin_only":
+    base_env_vars = dict(envs.environment_variables)
+    results = {}
+
+    for key, mode in cases:
+        envs.environment_variables.clear()
+        envs.environment_variables.update(base_env_vars)
+
+        if mode == "plugin_only":
+            factors = envs.compile_factors()
+            results[key] = {
+                "factors_count": len(factors),
+                "factors_sha256": digest(factors),
+                "perf_imported": any(
+                    m == "vllm_iluvatar.models.deepseek_v41.perf"
+                    or m.startswith("vllm_iluvatar.models.deepseek_v41.perf.")
+                    for m in sys.modules
+                ),
+                "dsv41_kernels_imported": any(
+                    m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
+                ),
+                "libdsv41_mapped": "libdsv41_ivcore11.so" in Path("/proc/self/maps").read_text(),
+            }
+            continue
+
+        from tests.models.deepseek_v41.test_decode_moe_501_isolation import _make_stub_config
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
+            register_compile_factor,
+            should_use_decode_ixmm_ll,
+        )
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import DeepseekV41Target
+        from vllm.models.deepseek_v4.common.vision import DeepseekV4Aligner, DeepseekV4ViT
+
+        if mode == "target_d":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "language_model.model.layers.0.ffn"
+        elif mode == "prefill_p":
+            cfg = _make_stub_config(kv_role="kv_producer", tp=1, pp=8, dp=1, ep=True)
+            prefix = "language_model.model.layers.0.ffn"
+        elif mode == "dspark_draft":
+            cfg = _make_stub_config(
+                kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True,
+                n_routed_experts=128, num_experts_per_tok=3,
+            )
+            prefix = "model.layers.40.ffn"
+        elif mode == "decode_tp2":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
+            prefix = "language_model.model.layers.0.ffn"
+        elif mode == "decode_tp4":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=4, pp=1, dp=4, ep=True)
+            prefix = "language_model.model.layers.0.ffn"
+        elif mode == "non_ivcore11_arch":
+            cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
+            prefix = "language_model.model.layers.0.ffn"
+        else:
+            raise ValueError(mode)
+
+        with patch(
+            "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config.decode_ll_uses_nvsm",
+            return_value=True,
+        ):
+            register_compile_factor(cfg)
+            selected = should_use_decode_ixmm_ll(cfg, prefix, cfg.model_config.hf_config)
+
         factors = envs.compile_factors()
-        out = {
+        results[key] = {
+            "selected": selected,
             "factors_count": len(factors),
             "factors_sha256": digest(factors),
-            "perf_imported": any(
-                m == "vllm_iluvatar.models.deepseek_v41.perf"
-                or m.startswith("vllm_iluvatar.models.deepseek_v41.perf.")
-                for m in sys.modules
-            ),
             "dsv41_kernels_imported": any(
                 m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
             ),
             "libdsv41_mapped": "libdsv41_ivcore11.so" in Path("/proc/self/maps").read_text(),
+            "vision_classes_preserved": (
+                DeepseekV4ViT.__module__ == "vllm.models.deepseek_v4.common.vision"
+                and DeepseekV4Aligner.__module__ == "vllm.models.deepseek_v4.common.vision"
+                and issubclass(DeepseekV41Target, object)
+            ),
         }
-        print(json.dumps(out))
-        sys.exit(0)
 
-    from tests.models.deepseek_v41.test_decode_moe_501_isolation import _make_stub_config
-    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
-        register_compile_factor,
-        should_use_decode_ixmm_ll,
-    )
-    from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import DeepseekV41Target
-    from vllm.models.deepseek_v4.common.vision import DeepseekV4Aligner, DeepseekV4ViT
-
-    if mode == "target_d":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "language_model.model.layers.0.ffn"
-    elif mode == "prefill_p":
-        cfg = _make_stub_config(kv_role="kv_producer", tp=1, pp=8, dp=1, ep=True)
-        prefix = "language_model.model.layers.0.ffn"
-    elif mode == "dspark_draft":
-        cfg = _make_stub_config(
-            kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True,
-            n_routed_experts=128, num_experts_per_tok=3,
-        )
-        prefix = "model.layers.40.ffn"
-    elif mode == "decode_tp2":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=2, pp=1, dp=8, ep=True)
-        prefix = "language_model.model.layers.0.ffn"
-    elif mode == "decode_tp4":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=4, pp=1, dp=4, ep=True)
-        prefix = "language_model.model.layers.0.ffn"
-    elif mode == "non_ivcore11_arch":
-        cfg = _make_stub_config(kv_role="kv_consumer", tp=1, pp=1, dp=16, ep=True)
-        prefix = "language_model.model.layers.0.ffn"
-    else:
-        raise ValueError(mode)
-
-    with patch(
-        "vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config.decode_ll_uses_nvsm",
-        return_value=True,
-    ):
-        register_compile_factor(cfg)
-        selected = should_use_decode_ixmm_ll(cfg, prefix, cfg.model_config.hf_config)
-
-    factors = envs.compile_factors()
-    out = {
-        "selected": selected,
-        "factors_count": len(factors),
-        "factors_sha256": digest(factors),
-        "dsv41_kernels_imported": any(
-            m == "dsv41_kernels" or m.startswith("dsv41_kernels.") for m in sys.modules
-        ),
-        "libdsv41_mapped": "libdsv41_ivcore11.so" in Path("/proc/self/maps").read_text(),
-        "vision_classes_preserved": (
-            DeepseekV4ViT.__module__ == "vllm.models.deepseek_v4.common.vision"
-            and DeepseekV4Aligner.__module__ == "vllm.models.deepseek_v4.common.vision"
-            and issubclass(DeepseekV41Target, object)
-        ),
-    }
-    print(json.dumps(out))
+    print(json.dumps(results))
 """
+
+_DECODE_LL_ENV = {
+    "VLLM_ILU_DSV41_PERF": "1",
+    "VLLM_ILU_DISABLE_DEEPEP": "1",
+    "VLLM_ILU_DECODE_EP_BACKEND": "deepep_low_latency",
+}
+
+_MOE_BATCH_GROUPS: list[tuple[dict[str, str], str, list[tuple[str, str]]]] = [
+    (
+        {},
+        "ivcore11",
+        [("unset_plugin", "plugin_only")],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "0"},
+        "ivcore11",
+        [("zero_plugin", "plugin_only")],
+    ),
+    (
+        {
+            "VLLM_ILU_DSV41_PERF": "0",
+            "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
+            "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
+            "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
+        },
+        "ivcore11",
+        [("sub_on_plugin", "plugin_only")],
+    ),
+    (
+        _DECODE_LL_ENV,
+        "ivcore11",
+        [
+            ("d_unset", "target_d"),
+            ("d_tp2_unset", "decode_tp2"),
+        ],
+    ),
+    (
+        {
+            **_DECODE_LL_ENV,
+            "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
+            "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
+            "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
+        },
+        "ivcore11",
+        [("d_explicit_all_on", "target_d")],
+    ),
+    (
+        {**_DECODE_LL_ENV, "VLLM_ILU_V41_IXMM_LL_DECODE": "0"},
+        "ivcore11",
+        [("d_ixmm_off", "target_d")],
+    ),
+    (
+        {
+            "VLLM_ILU_DSV41_PERF": "1",
+            "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
+            "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
+            "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
+        },
+        "ivcore11",
+        [("p_all_zero", "prefill_p")],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1"},
+        "ivcore11",
+        [
+            ("prefill_p", "prefill_p"),
+            ("dspark_draft", "dspark_draft"),
+            ("decode_tp4", "decode_tp4"),
+            ("indexer_target_unset", "target_d"),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0"},
+        "ivcore11",
+        [
+            ("indexer_target_base", "target_d"),
+            ("indexer_p_base", "prefill_p"),
+        ],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1"},
+        "ivcore11",
+        [
+            ("indexer_target_one", "target_d"),
+            ("indexer_p_cand", "prefill_p"),
+        ],
+    ),
+    (
+        {
+            "VLLM_ILU_DSV41_PERF": "1",
+            "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
+            "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
+            "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
+        },
+        "ivcore10",
+        [("non_iv11_all_zero", "non_ivcore11_arch")],
+    ),
+    (
+        {"VLLM_ILU_DSV41_PERF": "1"},
+        "ivcore10",
+        [("non_ivcore11_arch", "non_ivcore11_arch")],
+    ),
+]
+
+_PROBE_CACHE: dict[str, dict] | None = None
+
+
+def _run_batch_in_subprocess(
+    base_env: dict[str, str],
+    target_arch: str,
+    cases: list[tuple[str, str]],
+) -> dict[str, dict]:
+    env = os.environ.copy()
+    for k in _MOE_ENV_KEYS:
+        env.pop(k, None)
+    env.update(base_env)
     proc = subprocess.run(
-        [sys.executable, "-c", code, mode],
+        [sys.executable, "-c", _MOE_BATCH_CODE, target_arch, json.dumps(cases)],
         env=env,
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"mode={mode} rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"target_arch={target_arch} base_env={base_env} rc={proc.returncode}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     last_line = [ln for ln in proc.stdout.splitlines() if ln.strip()][-1]
     return json.loads(last_line)
 
 
+def _get_probes() -> dict[str, dict]:
+    global _PROBE_CACHE
+    if _PROBE_CACHE is None:
+        combined: dict[str, dict] = {}
+        max_workers = min(len(_MOE_BATCH_GROUPS), max(1, os.cpu_count() or 6))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(_run_batch_in_subprocess, base_env, target_arch, cases)
+                for base_env, target_arch, cases in _MOE_BATCH_GROUPS
+            ]
+            for fut in futures:
+                combined.update(fut.result())
+        _PROBE_CACHE = combined
+    return _PROBE_CACHE
+
+
 class TestDecodeMoE501Isolation(unittest.TestCase):
     def test_perf_off_ignores_subswitches_and_default_on_enables_target_d(self):
-        unset_plugin = _probe_in_subprocess({}, "plugin_only")
-        zero_plugin = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "0"},
-            "plugin_only",
-        )
-        sub_on_plugin = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "0",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
-                "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
-                "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
-            },
-            "plugin_only",
-        )
+        probes = _get_probes()
+        unset_plugin = probes["unset_plugin"]
+        zero_plugin = probes["zero_plugin"]
+        sub_on_plugin = probes["sub_on_plugin"]
         self.assertEqual(unset_plugin, zero_plugin)
         self.assertEqual(unset_plugin, sub_on_plugin)
         self.assertFalse(unset_plugin["perf_imported"])
         self.assertFalse(unset_plugin["dsv41_kernels_imported"])
         self.assertFalse(unset_plugin["libdsv41_mapped"])
 
-        decode_ll_env = {
-            "VLLM_ILU_DSV41_PERF": "1",
-            "VLLM_ILU_DISABLE_DEEPEP": "1",
-            "VLLM_ILU_DECODE_EP_BACKEND": "deepep_low_latency",
-        }
-        d_unset = _probe_in_subprocess(decode_ll_env, "target_d")
-        d_explicit_all_on = _probe_in_subprocess(
-            {
-                **decode_ll_env,
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
-                "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "1",
-                "VLLM_ILU_DSV41_DECODE_MHC_OPT": "1",
-            },
-            "target_d",
-        )
-        d_ixmm_off = _probe_in_subprocess(
-            {**decode_ll_env, "VLLM_ILU_V41_IXMM_LL_DECODE": "0"},
-            "target_d",
-        )
+        d_unset = probes["d_unset"]
+        d_explicit_all_on = probes["d_explicit_all_on"]
+        d_ixmm_off = probes["d_ixmm_off"]
         self.assertEqual(d_unset, d_explicit_all_on)
         self.assertTrue(d_unset["selected"])
         self.assertFalse(d_ixmm_off["selected"])
@@ -239,13 +346,9 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         self.assertFalse(d_unset["libdsv41_mapped"])
 
     def test_target_d_enables_and_distinguishes_all_8_graph_cache_hashes(self):
-        decode_ll_env = {
-            "VLLM_ILU_DSV41_PERF": "1",
-            "VLLM_ILU_DISABLE_DEEPEP": "1",
-            "VLLM_ILU_DECODE_EP_BACKEND": "deepep_low_latency",
-        }
-        d_one = _probe_in_subprocess(decode_ll_env, "target_d")
-        d_tp2_unset = _probe_in_subprocess(decode_ll_env, "decode_tp2")
+        probes = _get_probes()
+        d_one = probes["d_unset"]
+        d_tp2_unset = probes["d_tp2_unset"]
         self.assertTrue(d_one["selected"])
         self.assertTrue(d_tp2_unset["selected"])
         self.assertEqual(d_tp2_unset["factors_count"], d_one["factors_count"])
@@ -320,26 +423,11 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
             envs.environment_variables.update(saved_env_vars)
 
     def test_prefill_draft_tp4_and_other_arch_ignore_switch_without_loading(self):
-        plugin_only = _probe_in_subprocess({}, "plugin_only")
-        p_all_zero = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
-                "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
-                "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
-            },
-            "prefill_p",
-        )
+        probes = _get_probes()
+        plugin_only = probes["unset_plugin"]
+        p_all_zero = probes["p_all_zero"]
         self.assertEqual(p_all_zero["factors_count"], plugin_only["factors_count"])
-        non_iv11_all_zero = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
-                "VLLM_ILU_DSV41_DECODE_ATTN_OPT": "0",
-                "VLLM_ILU_DSV41_DECODE_MHC_OPT": "0",
-            },
-            "non_ivcore11_arch",
-        )
+        non_iv11_all_zero = probes["non_iv11_all_zero"]
         self.assertEqual(
             non_iv11_all_zero["factors_count"], plugin_only["factors_count"]
         )
@@ -353,10 +441,7 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
             "non_ivcore11_arch",
         ):
             with self.subTest(mode=non_target_mode):
-                res = _probe_in_subprocess(
-                    {"VLLM_ILU_DSV41_PERF": "1"},
-                    non_target_mode,
-                )
+                res = probes[non_target_mode]
                 self.assertFalse(res["selected"])
                 self.assertEqual(res["factors_count"], p_all_zero["factors_count"])
                 expected_sha = (
@@ -488,39 +573,16 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
             )
 
         # Subprocess compile factor check: INDEXER_OPT=0 vs unset/1 has distinct hash on target_d, zero effect on prefill_p
-        base = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
-            },
-            "target_d",
-        )
-        cand_unset = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": None,
-            },
-            "target_d",
-        )
-        cand_one = _probe_in_subprocess(
-            {
-                "VLLM_ILU_DSV41_PERF": "1",
-                "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1",
-            },
-            "target_d",
-        )
+        probes = _get_probes()
+        base = probes["indexer_target_base"]
+        cand_unset = probes["indexer_target_unset"]
+        cand_one = probes["indexer_target_one"]
         self.assertEqual(cand_unset["factors_count"], base["factors_count"])
         self.assertEqual(cand_unset["factors_sha256"], cand_one["factors_sha256"])
         self.assertNotEqual(cand_one["factors_sha256"], base["factors_sha256"])
 
-        p_base = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0"},
-            "prefill_p",
-        )
-        p_cand = _probe_in_subprocess(
-            {"VLLM_ILU_DSV41_PERF": "1", "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "1"},
-            "prefill_p",
-        )
+        p_base = probes["indexer_p_base"]
+        p_cand = probes["indexer_p_cand"]
         self.assertEqual(p_cand["factors_sha256"], p_base["factors_sha256"])
         self.assertFalse(p_cand["dsv41_kernels_imported"])
         self.assertFalse(p_cand["libdsv41_mapped"])

@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
+import queue
 import socket
+import traceback
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -331,144 +334,124 @@ def test_initialize_prewarms_combine_v1_per_bucket_before_capture(monkeypatch):
     assert barrier_calls == ["barrier"]
 
 
-def _gloo_asymmetric_layer_worker(rank: int, port: int) -> None:
-    os.environ["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
-    os.environ["VLLM_ILU_DISABLE_DEEPEP"] = "0"
-    store = dist.TCPStore(
-        host_name="127.0.0.1",
-        port=port,
+def _gloo_asymmetric_layer_case(rank: int) -> None:
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
         world_size=2,
-        is_master=(rank == 0),
-        timeout=datetime.timedelta(seconds=5),
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
     )
-    dist.init_process_group(
-        backend="gloo",
-        store=store,
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=5),
-    )
-    try:
-        ep_group = SimpleNamespace(
-            rank_in_group=rank,
-            world_size=2,
-            ranks=[0, 1],
-            cpu_group=dist.group.WORLD,
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
+    mock_ops = _mock_ixmm_ops()
+    init_calls = [0]
+
+    def fake_init(self, *_a):
+        init_calls[0] += 1
+        return True
+
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+        mp_ctx.setenv("VLLM_ILU_DISABLE_DEEPEP", "0")
+        mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
+        mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
+        mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", fake_init)
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
+            lambda: Mock(),
         )
-        tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
-        mock_ops = _mock_ixmm_ops()
-        init_calls = [0]
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
+            lambda input,
+            i8_output=None,
+            output_scales=None,
+            limit=None,
+            *,
+            group_layout=None,
+            backend=None: (  # noqa: E501
+                i8_output,
+                output_scales,
+            ),
+        )
 
-        def fake_init(self, *_a):
-            init_calls[0] += 1
-            return True
+        compute = make_moe_compute(
+            MoEComputeConfig(
+                hidden=512,
+                intermediate=256,
+                local_num_experts=2,
+                global_num_experts=4,
+                activation="silu",
+                limit=7.0,
+            ),
+            MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
+        )
+        weights = MoEWeights(
+            compute.weight_spec,
+            torch.zeros((2, 512, 256), dtype=torch.int8),
+            torch.ones((2, 1, 512), dtype=torch.float32),
+            torch.zeros((2, 256, 256), dtype=torch.int8),
+            torch.ones((2, 1, 512), dtype=torch.float32),
+        )
 
-        with (
-            pytest.MonkeyPatch.context() as mp_ctx,
-        ):
-            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
-            mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
-            mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", fake_init)
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
-                lambda: Mock(),
+        # Layer 0: only rank 1 has an unsupported bias; both must fall back.
+        layer0 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=torch.zeros(512) if rank == 1 else None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer0, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
             )
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
-                lambda input,
-                i8_output=None,
-                output_scales=None,
-                limit=None,
-                *,
-                group_layout=None,
-                backend=None: (  # noqa: E501
-                    i8_output,
-                    output_scales,
-                ),
-            )
+            is None
+        )
+        assert init_calls[0] == 0
 
-            compute = make_moe_compute(
-                MoEComputeConfig(
-                    hidden=512,
-                    intermediate=256,
-                    local_num_experts=2,
-                    global_num_experts=4,
-                    activation="silu",
-                    limit=7.0,
-                ),
-                MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
-            )
-            weights = MoEWeights(
-                compute.weight_spec,
-                torch.zeros((2, 512, 256), dtype=torch.int8),
-                torch.ones((2, 1, 512), dtype=torch.float32),
-                torch.zeros((2, 256, 256), dtype=torch.int8),
-                torch.ones((2, 1, 512), dtype=torch.float32),
-            )
+        # Layer 1: identical shape, both ranks valid -> must NOT deadlock!
+        layer1 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer1, (4,))
+        state1 = decode.maybe_prepare_layer(
+            layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
+        )
+        assert state1 is not None
+        assert init_calls[0] == 1
 
-            # Layer 0: only rank 1 has an unsupported bias; both must fall back.
-            layer0 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=torch.zeros(512) if rank == 1 else None,
-                w2_bias=None,
+        # Layer 2: rank 0 valid, rank 1 invalid -> both fall back on Layer 2
+        # without corrupting the cached runtime for Layer 3!
+        layer2 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=torch.zeros(512) if rank == 1 else None,
+        )
+        decode.enable_ixmm_ll_decode(layer2, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
             )
-            decode.enable_ixmm_ll_decode(layer0, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-            assert init_calls[0] == 0
+            is None
+        )
 
-            # Layer 1: identical shape, both ranks valid -> must NOT deadlock!
-            layer1 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer1, (4,))
-            state1 = decode.maybe_prepare_layer(
-                layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
-            )
-            assert state1 is not None
-            assert init_calls[0] == 1
-
-            # Layer 2: rank 0 valid, rank 1 invalid -> both fall back on Layer 2
-            # without corrupting the cached runtime for Layer 3!
-            layer2 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=torch.zeros(512) if rank == 1 else None,
-            )
-            decode.enable_ixmm_ll_decode(layer2, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-
-            # Layer 3: both valid -> reuses Layer 1's runtime without re-init.
-            layer3 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer3, (4,))
-            state3 = decode.maybe_prepare_layer(
-                layer3, compute, weights, ep_group=ep_group, tp_group=tp_group
-            )
-            assert state3 is not None
-            assert state3.runtime is state1.runtime
-            assert init_calls[0] == 1
-    finally:
-        dist.destroy_process_group()
+        # Layer 3: both valid -> reuses Layer 1's runtime without re-init.
+        layer3 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer3, (4,))
+        state3 = decode.maybe_prepare_layer(
+            layer3, compute, weights, ep_group=ep_group, tp_group=tp_group
+        )
+        assert state3 is not None
+        assert state3.runtime is state1.runtime
+        assert init_calls[0] == 1
 
 
-def test_asymmetric_layer_error_across_gloo_ranks_does_not_deadlock():
-    port = _free_tcp_port()
-    mp.spawn(_gloo_asymmetric_layer_worker, args=(port,), nprocs=2, join=True)
+def test_asymmetric_layer_error_across_gloo_ranks_does_not_deadlock(_gloo_worker_pool):
+    _gloo_worker_pool.run("asymmetric_layer")
 
 
 def test_distinct_moe_shapes_share_shmem_without_colliding(monkeypatch):
@@ -940,254 +923,212 @@ def test_w4a8_compute_backend_owns_scales_fc1_and_swiglu_quant(monkeypatch):
     )
 
 
-def _gloo_missing_swiglu_symbol_worker(rank: int, port: int) -> None:
+def _gloo_missing_swiglu_symbol_case(rank: int) -> None:
     import vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 as w4a8_mod
 
-    os.environ["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
-    os.environ["VLLM_ILU_DISABLE_DEEPEP"] = "0"
-    store = dist.TCPStore(
-        host_name="127.0.0.1",
-        port=port,
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
         world_size=2,
-        is_master=(rank == 0),
-        timeout=datetime.timedelta(seconds=5),
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
     )
-    dist.init_process_group(
-        backend="gloo",
-        store=store,
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=5),
-    )
-    try:
-        ep_group = SimpleNamespace(
-            rank_in_group=rank,
-            world_size=2,
-            ranks=[0, 1],
-            cpu_group=dist.group.WORLD,
-        )
-        tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
-        mock_ops = _mock_ixmm_ops()
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
+    mock_ops = _mock_ixmm_ops()
 
-        def valid_swiglu(
-            input,
+    def valid_swiglu(
+        input,
+        i8_output=None,
+        output_scales=None,
+        limit=None,
+        *,
+        group_layout=None,
+        backend=None,
+    ):
+        return i8_output, output_scales
+
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=512,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+            limit=7.0,
+        ),
+        MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
+    )
+    weights = MoEWeights(
+        compute.weight_spec,
+        torch.zeros((2, 512, 256), dtype=torch.int8),
+        torch.ones((2, 1, 512), dtype=torch.float32),
+        torch.zeros((2, 256, 256), dtype=torch.int8),
+        torch.ones((2, 1, 512), dtype=torch.float32),
+    )
+
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+        mp_ctx.setenv("VLLM_ILU_DISABLE_DEEPEP", "0")
+        mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
+        mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
+        mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", lambda self, *_a: True)
+        mp_ctx.setattr(w4a8_mod, "_load_ixmm_graph_group_gemm", lambda: Mock())
+        mp_ctx.setattr(w4a8_mod, "_load_ixmm_swiglu_quant", lambda: None)
+
+        # Case 1: only rank 1 lacks ops.moe_group_gemm_swiglu_quant (AttributeError).
+        if rank == 1:
+            mp_ctx.delattr(w4a8_mod.ops, "moe_group_gemm_swiglu_quant", raising=False)
+        else:
+            mp_ctx.setattr(w4a8_mod.ops, "moe_group_gemm_swiglu_quant", valid_swiglu)
+        layer0 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer0, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
+            )
+            is None
+        )
+
+        # Case 2: rank 1 has a non-callable / uninspectable attribute (TypeError).
+        if rank == 1:
+            mp_ctx.setattr(
+                w4a8_mod.ops, "moe_group_gemm_swiglu_quant", object(), raising=False
+            )
+        layer1 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer1, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
+            )
+            is None
+        )
+
+        # Case 3: both ranks have the symbol -> collective recovers and binds.
+        mp_ctx.setattr(
+            w4a8_mod.ops, "moe_group_gemm_swiglu_quant", valid_swiglu, raising=False
+        )
+        layer2 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer2, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
+            )
+            is not None
+        )
+
+
+def test_missing_swiglu_symbol_on_one_gloo_rank_votes_cleanly(_gloo_worker_pool):
+    _gloo_worker_pool.run("missing_swiglu_symbol")
+
+
+def _gloo_disabled_switch_case(rank: int, rank1_enabled: bool) -> None:
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
+        world_size=2,
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
+    )
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
+    gather_calls = [0]
+    real_all_gather = dist.all_gather_object
+
+    def counted_gather(*args, **kwargs):
+        gather_calls[0] += 1
+        return real_all_gather(*args, **kwargs)
+
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=512,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+            limit=7.0,
+        ),
+        MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
+    )
+    assert compute.weight_spec.code_multiplier == 18
+    weights = MoEWeights(
+        compute.weight_spec,
+        torch.zeros((2, 512, 256), dtype=torch.int8),
+        torch.full((2, 1, 512), 0.5, dtype=torch.float32),
+        torch.zeros((2, 256, 256), dtype=torch.int8),
+        torch.full((2, 1, 512), 0.25, dtype=torch.float32),
+    )
+
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv(
+            "VLLM_ILU_V41_IXMM_LL_DECODE",
+            "1" if (rank == 1 and rank1_enabled) else "0",
+        )
+        mp_ctx.setenv("VLLM_ILU_DISABLE_DEEPEP", "0")
+        mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
+        mp_ctx.setattr(decode.dist, "all_gather_object", counted_gather)
+        mp_ctx.setattr(decode, "_load_ixmm_ops", _mock_ixmm_ops)
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
+            lambda: Mock(),
+        )
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
+            lambda input,
             i8_output=None,
             output_scales=None,
             limit=None,
             *,
             group_layout=None,
-            backend=None,
-        ):
-            return i8_output, output_scales
-
-        compute = make_moe_compute(
-            MoEComputeConfig(
-                hidden=512,
-                intermediate=256,
-                local_num_experts=2,
-                global_num_experts=4,
-                activation="silu",
-                limit=7.0,
+            backend=None: (
+                i8_output,
+                output_scales,
             ),
-            MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
         )
-        weights = MoEWeights(
-            compute.weight_spec,
-            torch.zeros((2, 512, 256), dtype=torch.int8),
-            torch.ones((2, 1, 512), dtype=torch.float32),
-            torch.zeros((2, 256, 256), dtype=torch.int8),
-            torch.ones((2, 1, 512), dtype=torch.float32),
-        )
+        prep_spy = Mock(wraps=compute.prepare_ixmm_nn_weights)
+        support_spy = Mock(wraps=compute.ixmm_nn_support_error)
+        mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", prep_spy)
+        mp_ctx.setattr(compute, "ixmm_nn_support_error", support_spy)
 
-        with pytest.MonkeyPatch.context() as mp_ctx:
-            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
-            mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
-            mp_ctx.setattr(decode.IxmmLLRuntime, "initialize", lambda self, *_a: True)
-            mp_ctx.setattr(w4a8_mod, "_load_ixmm_graph_group_gemm", lambda: Mock())
-            mp_ctx.setattr(w4a8_mod, "_load_ixmm_swiglu_quant", lambda: None)
-
-            # Case 1: only rank 1 lacks ops.moe_group_gemm_swiglu_quant (AttributeError).
-            if rank == 1:
-                mp_ctx.delattr(
-                    w4a8_mod.ops, "moe_group_gemm_swiglu_quant", raising=False
-                )
-            else:
-                mp_ctx.setattr(
-                    w4a8_mod.ops, "moe_group_gemm_swiglu_quant", valid_swiglu
-                )
-            layer0 = SimpleNamespace(
+        for _ in range(3):
+            layer = SimpleNamespace(
                 moe_config=SimpleNamespace(experts_per_token=2),
                 w13_bias=None,
                 w2_bias=None,
             )
-            decode.enable_ixmm_ll_decode(layer0, (4,))
+            decode.enable_ixmm_ll_decode(layer, (4,))
             assert (
                 decode.maybe_prepare_layer(
-                    layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
+                    layer, compute, weights, ep_group=ep_group, tp_group=tp_group
                 )
                 is None
             )
 
-            # Case 2: rank 1 has a non-callable / uninspectable attribute (TypeError).
-            if rank == 1:
-                mp_ctx.setattr(
-                    w4a8_mod.ops, "moe_group_gemm_swiglu_quant", object(), raising=False
-                )
-            layer1 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer1, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-
-            # Case 3: both ranks have the symbol -> collective recovers and binds.
-            mp_ctx.setattr(
-                w4a8_mod.ops, "moe_group_gemm_swiglu_quant", valid_swiglu, raising=False
-            )
-            layer2 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer2, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is not None
-            )
-    finally:
-        dist.destroy_process_group()
-
-
-def test_missing_swiglu_symbol_on_one_gloo_rank_votes_cleanly():
-    port = _free_tcp_port()
-    mp.spawn(_gloo_missing_swiglu_symbol_worker, args=(port,), nprocs=2, join=True)
-
-
-def _gloo_disabled_switch_worker(rank: int, port: int, rank1_enabled: bool) -> None:
-    os.environ["VLLM_ILU_V41_IXMM_LL_DECODE"] = (
-        "1" if (rank == 1 and rank1_enabled) else "0"
-    )
-    os.environ["VLLM_ILU_DISABLE_DEEPEP"] = "0"
-    store = dist.TCPStore(
-        host_name="127.0.0.1",
-        port=port,
-        world_size=2,
-        is_master=(rank == 0),
-        timeout=datetime.timedelta(seconds=5),
-    )
-    dist.init_process_group(
-        backend="gloo",
-        store=store,
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=5),
-    )
-    try:
-        ep_group = SimpleNamespace(
-            rank_in_group=rank,
-            world_size=2,
-            ranks=[0, 1],
-            cpu_group=dist.group.WORLD,
-        )
-        tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
-        gather_calls = [0]
-        real_all_gather = dist.all_gather_object
-
-        def counted_gather(*args, **kwargs):
-            gather_calls[0] += 1
-            return real_all_gather(*args, **kwargs)
-
-        compute = make_moe_compute(
-            MoEComputeConfig(
-                hidden=512,
-                intermediate=256,
-                local_num_experts=2,
-                global_num_experts=4,
-                activation="silu",
-                limit=7.0,
-            ),
-            MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
-        )
-        assert compute.weight_spec.code_multiplier == 18
-        weights = MoEWeights(
-            compute.weight_spec,
-            torch.zeros((2, 512, 256), dtype=torch.int8),
-            torch.full((2, 1, 512), 0.5, dtype=torch.float32),
-            torch.zeros((2, 256, 256), dtype=torch.int8),
-            torch.full((2, 1, 512), 0.25, dtype=torch.float32),
-        )
-
-        with pytest.MonkeyPatch.context() as mp_ctx:
-            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
-            mp_ctx.setattr(decode.dist, "all_gather_object", counted_gather)
-            mp_ctx.setattr(decode, "_load_ixmm_ops", _mock_ixmm_ops)
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
-                lambda: Mock(),
-            )
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
-                lambda input,
-                i8_output=None,
-                output_scales=None,
-                limit=None,
-                *,
-                group_layout=None,
-                backend=None: (
-                    i8_output,
-                    output_scales,
-                ),
-            )
-            prep_spy = Mock(wraps=compute.prepare_ixmm_nn_weights)
-            support_spy = Mock(wraps=compute.ixmm_nn_support_error)
-            mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", prep_spy)
-            mp_ctx.setattr(compute, "ixmm_nn_support_error", support_spy)
-
-            for _ in range(3):
-                layer = SimpleNamespace(
-                    moe_config=SimpleNamespace(experts_per_token=2),
-                    w13_bias=None,
-                    w2_bias=None,
-                )
-                decode.enable_ixmm_ll_decode(layer, (4,))
-                assert (
-                    decode.maybe_prepare_layer(
-                        layer, compute, weights, ep_group=ep_group, tp_group=tp_group
-                    )
-                    is None
-                )
-
-            # Across 3 eligible layers, the EP group confirms the disabled switch
-            # in a single collective; disabled ranks never scale W4A8 weights.
-            assert gather_calls[0] == 1
-            if not rank1_enabled or rank == 0:
-                assert prep_spy.call_count == 0
-                assert support_spy.call_count == 0
-            else:
-                # Layer 0 prepares once locally before voting; Layers 1..2 skip.
-                assert prep_spy.call_count == 1
-                assert support_spy.call_count == 2
-    finally:
-        dist.destroy_process_group()
+        # Across 3 eligible layers, the EP group confirms the disabled switch
+        # in a single collective; disabled ranks never scale W4A8 weights.
+        assert gather_calls[0] == 1
+        if not rank1_enabled or rank == 0:
+            assert prep_spy.call_count == 0
+            assert support_spy.call_count == 0
+        else:
+            # Layer 0 prepares once locally before voting; Layers 1..2 skip.
+            assert prep_spy.call_count == 1
+            assert support_spy.call_count == 2
 
 
 @pytest.mark.parametrize("rank1_enabled", [False, True])
-def test_disabled_switch_confirms_once_per_ep_group_without_weight_prep(rank1_enabled):
-    port = _free_tcp_port()
-    mp.spawn(
-        _gloo_disabled_switch_worker,
-        args=(port, rank1_enabled),
-        nprocs=2,
-        join=True,
-    )
+def test_disabled_switch_confirms_once_per_ep_group_without_weight_prep(
+    _gloo_worker_pool, rank1_enabled
+):
+    _gloo_worker_pool.run("disabled_switch", rank1_enabled=rank1_enabled)
 
 
 def test_ep_group_destroy_releases_views_and_frees_shmem_in_consistent_order(
@@ -1311,316 +1252,383 @@ def test_ep_group_destroy_releases_views_and_frees_shmem_in_consistent_order(
     assert events == [("orig_destroy", None)]
 
 
-def _gloo_weight_prep_failure_worker(rank: int, port: int) -> None:
-    os.environ["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
-    os.environ["VLLM_ILU_DISABLE_DEEPEP"] = "0"
-    store = dist.TCPStore(
-        host_name="127.0.0.1",
-        port=port,
+def _gloo_weight_prep_failure_case(rank: int) -> None:
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
         world_size=2,
-        is_master=(rank == 0),
-        timeout=datetime.timedelta(seconds=5),
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
     )
-    dist.init_process_group(
-        backend="gloo",
-        store=store,
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=5),
-    )
-    try:
-        ep_group = SimpleNamespace(
-            rank_in_group=rank,
-            world_size=2,
-            ranks=[0, 1],
-            cpu_group=dist.group.WORLD,
-        )
-        tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
-        mock_ops = _mock_ixmm_ops()
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
+    mock_ops = _mock_ixmm_ops()
 
-        compute = make_moe_compute(
-            MoEComputeConfig(
-                hidden=512,
-                intermediate=256,
-                local_num_experts=2,
-                global_num_experts=4,
-                activation="silu",
-                limit=7.0,
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=512,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+            limit=7.0,
+        ),
+        MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
+    )
+    weights = MoEWeights(
+        compute.weight_spec,
+        torch.zeros((2, 512, 256), dtype=torch.int8),
+        torch.full((2, 1, 512), 0.5, dtype=torch.float32),
+        torch.zeros((2, 256, 256), dtype=torch.int8),
+        torch.full((2, 1, 512), 0.25, dtype=torch.float32),
+    )
+    real_prep = compute.prepare_ixmm_nn_weights
+
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+        mp_ctx.setenv("VLLM_ILU_DISABLE_DEEPEP", "0")
+        mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
+        mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
+            lambda: Mock(),
+        )
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
+            lambda input,
+            i8_output=None,
+            output_scales=None,
+            limit=None,
+            *,
+            group_layout=None,
+            backend=None: (
+                i8_output,
+                output_scales,
             ),
-            MoEComputeSelection("ixinfer_w4a8", "NN", "ivcore11"),
         )
-        weights = MoEWeights(
-            compute.weight_spec,
-            torch.zeros((2, 512, 256), dtype=torch.int8),
-            torch.full((2, 1, 512), 0.5, dtype=torch.float32),
-            torch.zeros((2, 256, 256), dtype=torch.int8),
-            torch.full((2, 1, 512), 0.25, dtype=torch.float32),
+
+        # Layer 0 (cached is None): rank 1 raises OutOfMemoryError during
+        # local W4A8 scale preparation. Rank 0 must NOT enter initialize() /
+        # ensure_shmem() broadcast_object_list and both ranks must fall back.
+        if rank == 1:
+
+            def fail_oom(_w):
+                raise torch.OutOfMemoryError("simulated W4A8 scale OOM on rank 1")
+
+            mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", fail_oom)
+
+        layer0 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
         )
-        real_prep = compute.prepare_ixmm_nn_weights
-
-        with pytest.MonkeyPatch.context() as mp_ctx:
-            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
-            mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
-                lambda: Mock(),
+        decode.enable_ixmm_ll_decode(layer0, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
             )
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
-                lambda input,
-                i8_output=None,
-                output_scales=None,
-                limit=None,
-                *,
-                group_layout=None,
-                backend=None: (
-                    i8_output,
-                    output_scales,
-                ),
-            )
-
-            # Layer 0 (cached is None): rank 1 raises OutOfMemoryError during
-            # local W4A8 scale preparation. Rank 0 must NOT enter initialize() /
-            # ensure_shmem() broadcast_object_list and both ranks must fall back.
-            if rank == 1:
-
-                def fail_oom(_w):
-                    raise torch.OutOfMemoryError("simulated W4A8 scale OOM on rank 1")
-
-                mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", fail_oom)
-
-            layer0 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer0, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-            mock_ops.shmem_get_uid.assert_not_called()
-            mock_ops.shmem_init.assert_not_called()
-            if rank == 0:
-                cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
-                assert (
-                    "rank 1: OutOfMemoryError: simulated W4A8 scale OOM on rank 1"
-                    in cache.warned_problems
-                )
-
-            # Layer 1: rank 1 recovers -> both ranks initialize SHMEM and bind.
-            mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", real_prep)
-            layer1 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer1, (4,))
-            state1 = decode.maybe_prepare_layer(
-                layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
-            )
-            assert state1 is not None
-            mock_ops.shmem_init.assert_called_once()
-
-            # Layer 2 (cached is not None): rank 1 hits OutOfMemoryError again ->
-            # both ranks still vote before binding and consistently return None.
-            if rank == 1:
-
-                def fail_oom_cached(_w):
-                    raise torch.OutOfMemoryError("simulated cached-layer OOM on rank 1")
-
-                mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", fail_oom_cached)
-
-            layer2 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer2, (4,))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-            assert decode.get_layer_state(layer2) is None
-            if rank == 0:
-                cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
-                assert (
-                    "rank 1: OutOfMemoryError: simulated cached-layer OOM on rank 1"
-                    in cache.warned_problems
-                )
-    finally:
-        dist.destroy_process_group()
-
-
-def test_weight_prep_oom_on_one_gloo_rank_falls_back_without_deadlock():
-    port = _free_tcp_port()
-    mp.spawn(_gloo_weight_prep_failure_worker, args=(port,), nprocs=2, join=True)
-
-
-def _gloo_local_workspace_oom_worker(rank: int, port: int) -> None:
-    os.environ["VLLM_ILU_V41_IXMM_LL_DECODE"] = "1"
-    os.environ["VLLM_ILU_DISABLE_DEEPEP"] = "0"
-    store = dist.TCPStore(
-        host_name="127.0.0.1",
-        port=port,
-        world_size=2,
-        is_master=(rank == 0),
-        timeout=datetime.timedelta(seconds=5),
-    )
-    dist.init_process_group(
-        backend="gloo",
-        store=store,
-        rank=rank,
-        world_size=2,
-        timeout=datetime.timedelta(seconds=5),
-    )
-    try:
-        ep_group = SimpleNamespace(
-            rank_in_group=rank,
-            world_size=2,
-            ranks=[0, 1],
-            cpu_group=dist.group.WORLD,
+            is None
         )
-        tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
-        mock_ops = _mock_ixmm_ops()
-        next_addr = [0x200000]
-
-        def collective_shmem_alloc(size: int) -> int:
-            # Real ixmm.comm.shmem_alloc is collective across all PEs: if only
-            # rank 0 enters, this barrier times out just like NVSHMEM would.
-            dist.barrier(group=dist.group.WORLD)
-            addr = next_addr[0]
-            next_addr[0] += max(int(size), 4096)
-            return addr
-
-        mock_ops.shmem_alloc.side_effect = collective_shmem_alloc
-
-        compute = make_moe_compute(
-            MoEComputeConfig(
-                hidden=512,
-                intermediate=256,
-                local_num_experts=2,
-                global_num_experts=4,
-                activation="silu",
-                limit=7.0,
-            ),
-            MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
-        )
-        weights = MoEWeights(
-            compute.weight_spec,
-            torch.zeros((2, 512, 256), dtype=torch.int8),
-            torch.ones((2, 1, 512), dtype=torch.float32),
-            torch.zeros((2, 256, 256), dtype=torch.int8),
-            torch.ones((2, 1, 512), dtype=torch.float32),
-        )
-        real_empty = torch.empty
-
-        with pytest.MonkeyPatch.context() as mp_ctx:
-            mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
-            mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
-                lambda: Mock(),
-            )
-            mp_ctx.setattr(
-                "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
-                lambda input,
-                i8_output=None,
-                output_scales=None,
-                limit=None,
-                *,
-                group_layout=None,
-                backend=None: (
-                    i8_output,
-                    output_scales,
-                ),
-            )
-
-            # 1) Inject OOM on rank 1 at the FC1 buffer allocation (16, 512).
-            if rank == 1:
-
-                def fail_fc1_empty(size, *args, **kwargs):
-                    if isinstance(size, tuple) and size == (16, 512):
-                        raise torch.OutOfMemoryError("simulated FC1 OOM on rank 1")
-                    return real_empty(size, *args, **kwargs)
-
-                mp_ctx.setattr(decode.torch, "empty", fail_fc1_empty)
-
-            layer0 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
-            )
-            decode.enable_ixmm_ll_decode(layer0, (2, 4))
-            assert (
-                decode.maybe_prepare_layer(
-                    layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
-                )
-                is None
-            )
-            mock_ops.shmem_get_uid.assert_not_called()
-            mock_ops.shmem_init.assert_not_called()
-            mock_ops.shmem_alloc.assert_not_called()
-            if rank == 0:
-                cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
-                assert (
-                    "rank 1: OutOfMemoryError: simulated FC1 OOM on rank 1"
-                    in cache.warned_problems
-                )
-
-            # 2) Inject OOM on rank 1 at per-bucket output allocation (4, 512)
-            #    when calling IxmmLLRuntime.initialize() directly.
-            if rank == 1:
-
-                def fail_bucket_out_empty(size, *args, **kwargs):
-                    if isinstance(size, tuple) and size == (4, 512):
-                        raise torch.OutOfMemoryError(
-                            "simulated bucket out OOM on rank 1"
-                        )
-                    return real_empty(size, *args, **kwargs)
-
-                mp_ctx.setattr(decode.torch, "empty", fail_bucket_out_empty)
-
+        mock_ops.shmem_get_uid.assert_not_called()
+        mock_ops.shmem_init.assert_not_called()
+        if rank == 0:
             cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
-            direct_rt = decode.IxmmLLRuntime(
-                cache,
-                decode.IxmmLLShapeSpec(
-                    local_experts=2,
-                    ep_size=2,
-                    hidden_size=512,
-                    intermediate_size=256,
-                    top_k=2,
-                ),
-                (2, 4),
+            assert (
+                "rank 1: OutOfMemoryError: simulated W4A8 scale OOM on rank 1"
+                in cache.warned_problems
             )
-            assert direct_rt.initialize("cpu", ep_group) is False
-            mock_ops.shmem_alloc.assert_not_called()
 
-            # 3) Once local memory pressure clears, SHMEM was never poisoned so
-            #    subsequent initialization enters collective shmem_alloc cleanly.
-            mp_ctx.setattr(decode.torch, "empty", real_empty)
-            layer1 = SimpleNamespace(
-                moe_config=SimpleNamespace(experts_per_token=2),
-                w13_bias=None,
-                w2_bias=None,
+        # Layer 1: rank 1 recovers -> both ranks initialize SHMEM and bind.
+        mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", real_prep)
+        layer1 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer1, (4,))
+        state1 = decode.maybe_prepare_layer(
+            layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
+        )
+        assert state1 is not None
+        mock_ops.shmem_init.assert_called_once()
+
+        # Layer 2 (cached is not None): rank 1 hits OutOfMemoryError again ->
+        # both ranks still vote before binding and consistently return None.
+        if rank == 1:
+
+            def fail_oom_cached(_w):
+                raise torch.OutOfMemoryError("simulated cached-layer OOM on rank 1")
+
+            mp_ctx.setattr(compute, "prepare_ixmm_nn_weights", fail_oom_cached)
+
+        layer2 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer2, (4,))
+        assert (
+            decode.maybe_prepare_layer(
+                layer2, compute, weights, ep_group=ep_group, tp_group=tp_group
             )
-            decode.enable_ixmm_ll_decode(layer1, (2, 4))
-            state1 = decode.maybe_prepare_layer(
-                layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
+            is None
+        )
+        assert decode.get_layer_state(layer2) is None
+        if rank == 0:
+            cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
+            assert (
+                "rank 1: OutOfMemoryError: simulated cached-layer OOM on rank 1"
+                in cache.warned_problems
             )
-            assert state1 is not None
-            assert mock_ops.shmem_alloc.call_count == 2
+
+
+def test_weight_prep_oom_on_one_gloo_rank_falls_back_without_deadlock(
+    _gloo_worker_pool,
+):
+    _gloo_worker_pool.run("weight_prep_failure")
+
+
+def _gloo_local_workspace_oom_case(rank: int) -> None:
+    ep_group = SimpleNamespace(
+        rank_in_group=rank,
+        world_size=2,
+        ranks=[0, 1],
+        cpu_group=dist.group.WORLD,
+    )
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1, ranks=[rank])
+    mock_ops = _mock_ixmm_ops()
+    next_addr = [0x200000]
+
+    def collective_shmem_alloc(size: int) -> int:
+        # Real ixmm.comm.shmem_alloc is collective across all PEs: if only
+        # rank 0 enters, this barrier times out just like NVSHMEM would.
+        dist.barrier(group=dist.group.WORLD)
+        addr = next_addr[0]
+        next_addr[0] += max(int(size), 4096)
+        return addr
+
+    mock_ops.shmem_alloc.side_effect = collective_shmem_alloc
+
+    compute = make_moe_compute(
+        MoEComputeConfig(
+            hidden=512,
+            intermediate=256,
+            local_num_experts=2,
+            global_num_experts=4,
+            activation="silu",
+            limit=7.0,
+        ),
+        MoEComputeSelection("ixmm_w4a8", "NN", "ivcore11"),
+    )
+    weights = MoEWeights(
+        compute.weight_spec,
+        torch.zeros((2, 512, 256), dtype=torch.int8),
+        torch.ones((2, 1, 512), dtype=torch.float32),
+        torch.zeros((2, 256, 256), dtype=torch.int8),
+        torch.ones((2, 1, 512), dtype=torch.float32),
+    )
+    real_empty = torch.empty
+
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+        mp_ctx.setenv("VLLM_ILU_DISABLE_DEEPEP", "0")
+        mp_ctx.setattr(decode, "_tail_pad_guard_error", lambda: None)
+        mp_ctx.setattr(decode, "_load_ixmm_ops", lambda: mock_ops)
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8._load_ixmm_graph_group_gemm",
+            lambda: Mock(),
+        )
+        mp_ctx.setattr(
+            "vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8.ops.moe_group_gemm_swiglu_quant",
+            lambda input,
+            i8_output=None,
+            output_scales=None,
+            limit=None,
+            *,
+            group_layout=None,
+            backend=None: (
+                i8_output,
+                output_scales,
+            ),
+        )
+
+        # 1) Inject OOM on rank 1 at the FC1 buffer allocation (16, 512).
+        if rank == 1:
+
+            def fail_fc1_empty(size, *args, **kwargs):
+                if isinstance(size, tuple) and size == (16, 512):
+                    raise torch.OutOfMemoryError("simulated FC1 OOM on rank 1")
+                return real_empty(size, *args, **kwargs)
+
+            mp_ctx.setattr(decode.torch, "empty", fail_fc1_empty)
+
+        layer0 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer0, (2, 4))
+        assert (
+            decode.maybe_prepare_layer(
+                layer0, compute, weights, ep_group=ep_group, tp_group=tp_group
+            )
+            is None
+        )
+        mock_ops.shmem_get_uid.assert_not_called()
+        mock_ops.shmem_init.assert_not_called()
+        mock_ops.shmem_alloc.assert_not_called()
+        if rank == 0:
+            cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
+            assert (
+                "rank 1: OutOfMemoryError: simulated FC1 OOM on rank 1"
+                in cache.warned_problems
+            )
+
+        # 2) Inject OOM on rank 1 at per-bucket output allocation (4, 512)
+        #    when calling IxmmLLRuntime.initialize() directly.
+        if rank == 1:
+
+            def fail_bucket_out_empty(size, *args, **kwargs):
+                if isinstance(size, tuple) and size == (4, 512):
+                    raise torch.OutOfMemoryError("simulated bucket out OOM on rank 1")
+                return real_empty(size, *args, **kwargs)
+
+            mp_ctx.setattr(decode.torch, "empty", fail_bucket_out_empty)
+
+        cache = getattr(ep_group, decode._GROUP_CACHE_ATTR)
+        direct_rt = decode.IxmmLLRuntime(
+            cache,
+            decode.IxmmLLShapeSpec(
+                local_experts=2,
+                ep_size=2,
+                hidden_size=512,
+                intermediate_size=256,
+                top_k=2,
+            ),
+            (2, 4),
+        )
+        assert direct_rt.initialize("cpu", ep_group) is False
+        mock_ops.shmem_alloc.assert_not_called()
+
+        # 3) Once local memory pressure clears, SHMEM was never poisoned so
+        #    subsequent initialization enters collective shmem_alloc cleanly.
+        mp_ctx.setattr(decode.torch, "empty", real_empty)
+        layer1 = SimpleNamespace(
+            moe_config=SimpleNamespace(experts_per_token=2),
+            w13_bias=None,
+            w2_bias=None,
+        )
+        decode.enable_ixmm_ll_decode(layer1, (2, 4))
+        state1 = decode.maybe_prepare_layer(
+            layer1, compute, weights, ep_group=ep_group, tp_group=tp_group
+        )
+        assert state1 is not None
+        assert mock_ops.shmem_alloc.call_count == 2
+
+
+def test_local_workspace_oom_on_one_gloo_rank_skips_shmem_alloc(_gloo_worker_pool):
+    _gloo_worker_pool.run("local_workspace_oom")
+
+
+_GLOO_CASES = {
+    "asymmetric_layer": _gloo_asymmetric_layer_case,
+    "missing_swiglu_symbol": _gloo_missing_swiglu_symbol_case,
+    "disabled_switch": _gloo_disabled_switch_case,
+    "weight_prep_failure": _gloo_weight_prep_failure_case,
+    "local_workspace_oom": _gloo_local_workspace_oom_case,
+}
+
+
+def _gloo_pool_worker(rank: int, port: int, cmd_queue, res_queue) -> None:
+    store = dist.TCPStore(
+        host_name="127.0.0.1",
+        port=port,
+        world_size=2,
+        is_master=(rank == 0),
+        timeout=datetime.timedelta(seconds=20),
+    )
+    dist.init_process_group(
+        backend="gloo",
+        store=store,
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=20),
+    )
+    try:
+        while True:
+            item = cmd_queue.get()
+            if item is None:
+                break
+            case_name, kwargs = item
+            err = None
+            try:
+                _GLOO_CASES[case_name](rank, **kwargs)
+            except BaseException:
+                err = traceback.format_exc()
+            dist.barrier()
+            res_queue.put((rank, err))
     finally:
         dist.destroy_process_group()
 
 
-def test_local_workspace_oom_on_one_gloo_rank_skips_shmem_alloc():
-    port = _free_tcp_port()
-    mp.spawn(_gloo_local_workspace_oom_worker, args=(port,), nprocs=2, join=True)
+class _GlooWorkerPool:
+    def __init__(self) -> None:
+        self._start()
+
+    def _start(self) -> None:
+        ctx = mp.get_context("spawn")
+        self._cmd_queues = [ctx.Queue(), ctx.Queue()]
+        self._res_queue = ctx.Queue()
+        port = _free_tcp_port()
+        self._procs = [
+            ctx.Process(
+                target=_gloo_pool_worker,
+                args=(rank, port, self._cmd_queues[rank], self._res_queue),
+            )
+            for rank in (0, 1)
+        ]
+        for proc in self._procs:
+            proc.start()
+
+    def run(self, case_name: str, **kwargs) -> None:
+        if any(not p.is_alive() for p in self._procs):
+            self.close(force=True)
+            self._start()
+        for cmd_q in self._cmd_queues:
+            cmd_q.put((case_name, kwargs))
+        results: dict[int, str | None] = {}
+        try:
+            for _ in range(2):
+                rank, err = self._res_queue.get(timeout=60)
+                results[rank] = err
+        except queue.Empty:
+            self.close(force=True)
+            pytest.fail(f"Gloo worker pool timed out during {case_name}")
+        for rank in (0, 1):
+            err = results.get(rank)
+            assert err is None, f"rank {rank} failed in {case_name}:\n{err}"
+
+    def close(self, *, force: bool = False) -> None:
+        if not force:
+            for cmd_q in self._cmd_queues:
+                with contextlib.suppress(Exception):
+                    cmd_q.put(None)
+        for proc in self._procs:
+            if not force:
+                proc.join(timeout=10)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5)
+
+
+@pytest.fixture(scope="module")
+def _gloo_worker_pool():
+    pool = _GlooWorkerPool()
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 def test_dsv41_target_backbone_layer_filter_excludes_dspark_draft_layers():

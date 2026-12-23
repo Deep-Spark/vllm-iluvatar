@@ -49,6 +49,7 @@ _DECOUPLED_SCAN_ROOTS = (
     "vllm_iluvatar/models/glm_loop",
     "vllm_iluvatar/models/glm5next",
     "vllm_iluvatar/models/glm_moe_dsa",
+    "vllm_iluvatar/models/hy_v4",
     "vllm_iluvatar/models/deepseek_v4",
     "vllm_iluvatar/models/deepseek_v41",
 )
@@ -341,6 +342,7 @@ from vllm_iluvatar.model_executor.layers.quantization.configs.fp8 import IluFp8C
 from vllm_iluvatar.models.glm5next.mtp import _make_draft_head_w8a8
 from vllm_iluvatar.models.glm_loop.attention import unquantized_linear
 from vllm_iluvatar.models.glm_loop.mtp import _convert_draft_eh_proj_w8a8
+from vllm_iluvatar.models.hy_v4.attention import _configure_prefill_projection
 
 dev = torch.device("cuda")
 torch.manual_seed(123)
@@ -425,6 +427,30 @@ if not is_ivcore30():
     assert out_mx.shape == (8, 128) and torch.isfinite(out_mx).all()
     rel_err_mx = ((out_mx.float() - ref_mx.float()).norm() / ref_mx.float().norm()).item()
     assert rel_err_mx < 0.02, f"mxfp8->w8a8 rel_err too high: {rel_err_mx}"
+
+    # HY4 must initialize BF16 and online projections without the offline package.
+    shape = (6144, 16384)
+    proj = SimpleNamespace(
+        tp_size=1, weight=torch.empty(shape, dtype=torch.bfloat16, device="meta"),
+        quant_method=UnquantizedLinearMethod(),
+    )
+    _configure_prefill_projection(None, shape)
+    _configure_prefill_projection(proj, shape)
+    proj.quant_method = IluNativeW8A8Int8LinearMethod()
+    proj.scheme = proj.quant_method.scheme
+    _configure_prefill_projection(proj, shape)
+    assert proj.scheme._choose_format(*shape) == "TN"
+
+    # The outer Linear method must forward the prequantized tuple unchanged.
+    q, scale, _ = ops.scaled_int8_quant(x, None, None, symmetric=True)
+    for method, layer, expected in (
+        (native_method, native_layer, out_native),
+        (fp8_method, fp8_layer, out_fp8),
+        (mxfp8_method, mx_layer, out_mx),
+    ):
+        with set_current_vllm_config(vcfg):
+            actual = method.apply(layer, (q, scale, x.dtype))
+        assert torch.equal(actual, expected)
 
 # 3) GLM-5.4 MTP eh_proj online W8A8 conversion + fused prequant tuple path
 class _FakeEhProj(torch.nn.Module):

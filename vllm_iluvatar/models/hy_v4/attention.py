@@ -913,13 +913,21 @@ def _configure_prefill_projection(
     layer: nn.Module | None, shape: tuple[int, int]
 ) -> None:
     """Keep the HY4 MR layout local to the two TP1 projection instances."""
-    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
-        IluCompressedTensorsW8A8Int8,
+    # Online loaders may own the backend directly. With a BF16 tail the
+    # packed weight has fewer rows than the original projection.
+    method = getattr(layer, "quant_method", None)
+    scheme = getattr(method, "scheme", None)
+    if scheme is None:
+        scheme = getattr(layer, "scheme", None)
+    if scheme is None or getattr(method, "quantized_rows", None) is not None:
+        return
+
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8 import (
+        IluW8A8Int8LinearBackend,
     )
 
-    scheme = getattr(layer, "scheme", None)
     if (
-        isinstance(scheme, IluCompressedTensorsW8A8Int8)
+        isinstance(scheme, IluW8A8Int8LinearBackend)
         and scheme.arch == "ivcore11"
         and scheme.perf_mode == "PERF"
         and scheme.supports_dynamic_int8_input
@@ -1851,21 +1859,20 @@ class HYV4MLAAttention(nn.Module):
         ):
             return False
 
-        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
-            CompressedTensorsLinearMethod,
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8 import (
+            supports_dynamic_int8_input,
+        )
+        from vllm_iluvatar.model_executor.layers.quantization.common.w8a8_linear import (
+            IluW8A8OnlineLinearMethod,
         )
 
-        from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
-            IluCompressedTensorsW8A8Int8,
-        )
-
+        # Direct online and offline consumers publish the backend on the layer.
+        # The mixed online wrapper reshapes a tensor before calling its backend.
         method = getattr(self.o_proj, "quant_method", None)
-        scheme = getattr(self.o_proj, "scheme", None)
         return (
-            isinstance(method, CompressedTensorsLinearMethod)
-            and isinstance(scheme, IluCompressedTensorsW8A8Int8)
-            and not scheme.is_static_input_scheme
-            and scheme.input_symmetric
+            method is not None
+            and not isinstance(method, IluW8A8OnlineLinearMethod)
+            and supports_dynamic_int8_input(self.o_proj)
             and x.is_cuda
             and x.device == gate.device
             and self.o_proj.input_is_parallel

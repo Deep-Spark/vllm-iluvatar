@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 
 import ixformer._C as ixf_c_ops
+import pytest
 
 from vllm_iluvatar.models.qwen4_exp import attention, indexer, qsa_cache
 
@@ -33,9 +35,46 @@ def test_qsa_runtime_has_no_triton_or_torch_backend() -> None:
     assert "build_qsa_metadata_triton" not in source
 
 
-def test_qsa_runtime_forces_ixformer_native_dispatch() -> None:
-    source = inspect.getsource(attention) + inspect.getsource(indexer)
-    assert 'backend="ixformer_native"' in source
+@pytest.mark.parametrize(
+    "module, ops",
+    [
+        (
+            attention,
+            {
+                "qwen_qsa_kv_store",
+                "qwen_qsa_sparse_paged_fmha",
+                "qwen_qsa_qk_norm_rope_gate",
+            },
+        ),
+        # pool selects tail update or compress/store. The speculative pool
+        # has a separate API without a backend argument.
+        (
+            indexer,
+            {
+                "qwen_qsa_indexer_q_norm_rope",
+                "qwen_qsa_indexer_mqa_logits",
+                "qwen_qsa_indexer_topk_expand",
+                "pool",
+            },
+        ),
+    ],
+    ids=["attention", "indexer"],
+)
+def test_qsa_runtime_forces_ixformer_native_dispatch(module, ops):
+    tree = ast.parse(inspect.getsource(module))
+    seen = set()
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
+        name = call.func.id
+        if name not in ops:
+            continue
+        seen.add(name)
+        backend = next((kw.value for kw in call.keywords if kw.arg == "backend"), None)
+        assert (
+            isinstance(backend, ast.Constant) and backend.value == "ixformer_native"
+        ), f"{module.__name__}:{call.lineno} {name} requires backend='ixformer_native'"
+    assert seen == ops
 
 
 def test_qsa_decode_block_table_width_matches_runner() -> None:

@@ -18,7 +18,6 @@ Covers:
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import json
 import sys
 import threading
@@ -53,6 +52,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.distributed.kv_transfer.kv_connector.v1.mooncake_utils import make_hashes
 from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     IluMooncakeStoreConnector,
@@ -274,19 +274,6 @@ def _install_fake_mooncake(
     monkeypatch.setattr("vllm.envs.VLLM_RPC_BASE_PATH", str(tmp_path), raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     return clients
-
-
-def _make_hashes(tokens: list[int], hash_block_size: int) -> list[BlockHash]:
-    hashes: list[BlockHash] = []
-    acc = b""
-    for start in range(
-        0, len(tokens) // hash_block_size * hash_block_size, hash_block_size
-    ):
-        acc = hashlib.sha256(
-            acc + repr(tokens[start : start + hash_block_size]).encode()
-        ).digest()[:16]
-        hashes.append(BlockHash(acc))
-    return hashes
 
 
 def _mock_req(req_id: str, tokens: list[int], hashes: list[BlockHash]) -> Any:
@@ -1205,7 +1192,7 @@ def test_2p_cross_prefill_dram_offload_and_restore(
         p2_worker.register_kv_caches(p2_caches)
 
         tokens_p1 = list(range(100, 164))
-        hashes_p1 = _make_hashes(tokens_p1, 16)
+        hashes_p1 = make_hashes(tokens_p1, 16)
         req_p1 = _mock_req("req-p1-1", tokens_p1, hashes_p1)
         assert p1_sched.get_num_new_matched_tokens(req_p1, 0) == (0, False)
         p1_sched.update_state_after_alloc(req_p1, _mock_blocks(([1, 2, 3, 4],)), 0)
@@ -1245,7 +1232,7 @@ def test_2p_cross_prefill_dram_offload_and_restore(
             _mock_req("req-p2-exact", tokens_p1, hashes_p1), 0
         ) == (48, load_async)
         tokens_p2 = tokens_p1 + list(range(500, 516))
-        req_p2 = _mock_req("req-p2-hit", tokens_p2, _make_hashes(tokens_p2, 16))
+        req_p2 = _mock_req("req-p2-hit", tokens_p2, make_hashes(tokens_p2, 16))
         assert p2_sched.get_num_new_matched_tokens(req_p2, 0) == (64, load_async)
 
         dst_blocks = [9, 7, 11, 5]
@@ -1474,7 +1461,7 @@ def test_dsv41_pp8_nonuniform_2p_paired_kv_sharing(tmp_path, monkeypatch) -> Non
         p1_sched.bind_gpu_block_pool(pool)
 
         tokens_512 = list(range(512))
-        req1 = _mock_req("dsv41-req1", tokens_512, _make_hashes(tokens_512, 64))
+        req1 = _mock_req("dsv41-req1", tokens_512, make_hashes(tokens_512, 64))
         assert p1_sched.get_num_new_matched_tokens(req1, 0) == (0, False)
         p1_all_blocks = ([1] * 8, [2], [2], [1, 3], [1, 3])
         p1_sched.update_state_after_alloc(req1, _mock_blocks(p1_all_blocks), 0)
@@ -1517,7 +1504,7 @@ def test_dsv41_pp8_nonuniform_2p_paired_kv_sharing(tmp_path, monkeypatch) -> Non
         )  # 1 r2_main + 1 r2_idx + 2 r1_main + 2 r1_idx
 
         tokens_640 = tokens_512 + list(range(1000, 1128))
-        req2 = _mock_req("dsv41-req2", tokens_640, _make_hashes(tokens_640, 64))
+        req2 = _mock_req("dsv41-req2", tokens_640, make_hashes(tokens_640, 64))
         assert p2_sched.get_num_new_matched_tokens(req2, 0) == (512, True)
         p2_sched.update_state_after_alloc(
             req2, _mock_blocks(([1] * 8, [4], [4], [5, 2], [5, 2])), 512
@@ -1563,7 +1550,7 @@ def test_pressure_recovery_preemption_and_load_errors(tmp_path, monkeypatch) -> 
         worker.register_kv_caches(caches)
         tokens = list(range(32))
         sched.update_state_after_alloc(
-            _mock_req("req-pressure", tokens, _make_hashes(tokens, 16)),
+            _mock_req("req-pressure", tokens, make_hashes(tokens, 16)),
             _mock_blocks(([1, 2],)),
             0,
         )
@@ -1584,7 +1571,7 @@ def test_pressure_recovery_preemption_and_load_errors(tmp_path, monkeypatch) -> 
 
         cluster.fail_put_code = None
         tokens2 = list(range(48))
-        hashes2 = _make_hashes(tokens2, 16)
+        hashes2 = make_hashes(tokens2, 16)
         sched.update_state_after_alloc(
             _mock_req("req-ok", tokens2, hashes2), _mock_blocks(([3, 4, 5],)), 0
         )
@@ -1796,7 +1783,7 @@ def test_multi_connector_kv_events_zmq_and_pd_discovery(tmp_path, monkeypatch) -
         try:
             mc_worker.register_kv_caches(caches)
             tokens = list(range(32))
-            hashes = _make_hashes(tokens, 16)
+            hashes = make_hashes(tokens, 16)
             mc_sched.update_state_after_alloc(
                 _mock_req("req-mc-ev", tokens, hashes), _mock_blocks(([1, 2],)), 0
             )
@@ -2262,7 +2249,7 @@ def test_b1_multibatch_load_failure_and_early_collect_exception(
         recv_t.usable_disk_offload_buffer_budget_bytes = one_key_staging
 
         tokens = list(range(64))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_meta = ReqMeta(
             req_id="b1-fail-code",
             token_len_chunk=0,
@@ -2345,7 +2332,7 @@ def test_b2_load_async_no_resave_on_first_prefill(monkeypatch, tmp_path) -> None
         sched = sched_conn.connector_scheduler
         assert sched is not None
         tokens = list(range(64))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req = _mock_req("req-b2", tokens, hashes)
         monkeypatch.setattr(
             sched.client,
@@ -2389,7 +2376,7 @@ def test_b3_can_put_false_resumed_req_ids_dispatches_load(
         sched = sched_conn.connector_scheduler
         assert sched is not None and sched.can_put is False
         tokens = list(range(64))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req = _mock_req("req-b3", tokens, hashes)
         monkeypatch.setattr(
             sched.client,
@@ -2472,7 +2459,7 @@ def test_b5_update_state_after_alloc_clears_stale_tail_boundaries(
         sched = sched_conn.connector_scheduler
         assert sched is not None
         tokens = list(range(80))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req = _mock_req("req-b5", tokens, hashes)
         monkeypatch.setattr(
             sched.client,
@@ -2570,7 +2557,7 @@ def test_b6_hma_atomic_finish_and_fail_draining(monkeypatch, tmp_path) -> None:
             lambda keys, addrs, sizes, *a, **kw: [-1] * len(keys),
         )
         tokens = list(range(32))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_meta = ReqMeta(
             req_id="req-b6-hma",
             token_len_chunk=0,
@@ -2668,7 +2655,7 @@ def test_b8_misc_bug_fixes(monkeypatch, tmp_path) -> None:
             lambda keys, addrs, sizes, cfg=None: [],
         )
         tokens = list(range(32))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_meta = ReqMeta(
             req_id="b8-mismatch",
             token_len_chunk=32,
@@ -2706,7 +2693,7 @@ def test_b8_misc_bug_fixes(monkeypatch, tmp_path) -> None:
         use_eagle=True,
     )
     assert len(coord.attention_groups) == 3
-    hashes = _make_hashes(list(range(128)), 16)
+    hashes = make_hashes(list(range(128)), 16)
     # g0 has 4 blocks (64 tok), g1 has 2 blocks (64 tok), g2 has only 3 blocks (48 tok)
     # With EAGLE drop: g0 drops 1 block (to 48), g1 drops 1 block (to 32) -> must clear
     # eagle_verified so g0/g2 re-verify at the shorter hit length without skipping EAGLE.
@@ -3056,7 +3043,7 @@ def test_batch_probe_no_lease_for_lookup_and_save_exists(
             monkeypatch.setattr(cw.store, "batch_is_exist", fake_exist)
 
             tokens = list(range(32))
-            hashes = _make_hashes(tokens, 16)
+            hashes = make_hashes(tokens, 16)
             req_meta = ReqMeta(
                 req_id=f"req-{engine_id}",
                 token_len_chunk=32,
@@ -3163,7 +3150,7 @@ def test_saved_offset_skips_hit_prefix_rescan(monkeypatch, tmp_path) -> None:
 
         monkeypatch.setattr(cw.store, "batch_is_exist", spy_exist)
         tokens = list(range(64))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_meta = ReqMeta(
             req_id="req-hit-save",
             token_len_chunk=64,
@@ -3321,7 +3308,7 @@ def test_load_sub_batch_splitting_and_lease_expired_retry(
 
         monkeypatch.setattr(recv_t, "_batch_get", flaky_batch_get)
         tokens = list(range(64))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_meta = ReqMeta(
             req_id="req-retry-ok",
             token_len_chunk=0,
@@ -3544,7 +3531,7 @@ def test_scheduler_resets_tracker_and_binds_gpu_block_pool(
         #    Upstream Scheduler._handle_invalid_blocks updates req.num_computed_tokens=16
         #    before calling update_connector_output.
         tokens = list(range(32))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
         req_obj = _mock_req("req-inv-blk", tokens, hashes)
         req_obj.num_computed_tokens = 16
         sched._unfinished_requests["req-inv-blk"] = (req_obj, ([9, 10],))
@@ -3609,7 +3596,7 @@ def test_scheduler_resets_tracker_and_binds_gpu_block_pool(
         # Also verify save_decode_cache=True + new_block_ids does not raise Group count mismatch.
         sched.save_decode_cache = True
         tokens_ext = list(range(48))
-        hashes_ext = _make_hashes(tokens_ext, 16)
+        hashes_ext = make_hashes(tokens_ext, 16)
         req_ext = _mock_req("req-inv-decode", tokens_ext, hashes_ext)
         sched._unfinished_requests["req-inv-decode"] = (req_ext, ([20, 21],))
         sched._unfinished_request_ids.add("req-inv-decode")
@@ -3674,7 +3661,7 @@ def test_scheduler_shared_invalid_block_ids_keeps_peer_in_sync(
         assert sched is not None
 
         tokens = list(range(100, 164))
-        hashes = _make_hashes(tokens, 16)
+        hashes = make_hashes(tokens, 16)
 
         # Two concurrent sync-load requests share prefix blocks [30, 31, 32] (48 cached
         # tokens) and scheduled [48, 64) on blocks 33 / 34. Upstream _handle_invalid_blocks

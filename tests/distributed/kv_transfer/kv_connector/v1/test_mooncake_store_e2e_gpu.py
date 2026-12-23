@@ -13,7 +13,6 @@ Covers:
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import multiprocessing as mp
 import os
 import shutil
@@ -43,6 +42,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import KVConnectorOutput
 
+from tests.distributed.kv_transfer.kv_connector.v1.mooncake_utils import make_hashes
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     IluMooncakeStoreConnector,
 )
@@ -162,19 +162,6 @@ def _run_mooncake_master() -> Iterator[tuple[int, int]]:
             proc.kill()
         if proc.stdout is not None:
             proc.stdout.close()
-
-
-def _make_hashes(tokens: list[int], hash_block_size: int) -> list[BlockHash]:
-    hashes: list[BlockHash] = []
-    acc = b""
-    for start in range(
-        0, len(tokens) // hash_block_size * hash_block_size, hash_block_size
-    ):
-        acc = hashlib.sha256(
-            acc + repr(tokens[start : start + hash_block_size]).encode()
-        ).digest()[:16]
-        hashes.append(BlockHash(acc))
-    return hashes
 
 
 def _sched_out(
@@ -479,7 +466,7 @@ def _std_worker_proc(
         worker.register_kv_caches(kv_caches)
         tokens_p1 = list(range(1000, 1064))
         if role == "p1":
-            req = _mock_req("e2e-std-1", tokens_p1, _make_hashes(tokens_p1, block_size))
+            req = _mock_req("e2e-std-1", tokens_p1, make_hashes(tokens_p1, block_size))
             assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
             sched.update_state_after_alloc(
                 req,
@@ -517,7 +504,7 @@ def _std_worker_proc(
         else:
             expected_cpu = pipe_q.get(timeout=20.0)
             tokens_p2 = tokens_p1 + list(range(2000, 2016))
-            req = _mock_req("e2e-std-2", tokens_p2, _make_hashes(tokens_p2, block_size))
+            req = _mock_req("e2e-std-2", tokens_p2, make_hashes(tokens_p2, block_size))
             assert sched.get_num_new_matched_tokens(req, 0) == (64, True)
             dst_blocks = [7, 5, 6, 3]
             sched.update_state_after_alloc(
@@ -558,7 +545,7 @@ def _dsv41_worker_proc(
     )
     try:
         tokens = list(range(1088))
-        hashes = _make_hashes(tokens, 64)
+        hashes = make_hashes(tokens, 64)
         if role == "p1":
             req = _mock_req("ds-p1", tokens, hashes)
             assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
@@ -707,7 +694,7 @@ def test_real_mooncake_master_gpu_2p_dsv41_standalone_store_proto(
     dev_p1 = 0
     dev_p2 = 1 if torch.cuda.device_count() >= 2 else 0
 
-    with _run_mooncake_master() as (rpc_port, http_port):
+    with torch.cuda.device(dev_p1), _run_mooncake_master() as (rpc_port, http_port):
         base_extra = {
             "local_hostname": host,
             "metadata_server": f"http://{host}:{http_port}/metadata",
@@ -735,7 +722,7 @@ def test_real_mooncake_master_gpu_2p_dsv41_standalone_store_proto(
                 monkeypatch=monkeypatch,
             )
             tokens = list(range(1088))
-            hashes = _make_hashes(tokens, 64)
+            hashes = make_hashes(tokens, 64)
             req1 = _mock_req("gpu-req-1", tokens, hashes)
             assert p1_sched.get_num_new_matched_tokens(req1, 0) == (0, False)
             p1_sched.update_state_after_alloc(

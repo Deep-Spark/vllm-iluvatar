@@ -8,16 +8,11 @@ from types import SimpleNamespace
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 
-import vllm_iluvatar.ilu_register as ilu_register
 from vllm_iluvatar.model_executor.layers.mla import IluMultiHeadLatentAttentionWrapper
 
 _MAIN_DB9527A468_FLASH_ATTN_DIFF_HEAD_DIMS_SHA = (
     "c6171ba4b7e2b93fe1d67f0e180e98cccce52b53c80458f959f7638ced39c033"
 )
-
-
-def test_mla_layer_package_is_auto_discovered():
-    assert "vllm_iluvatar.model_executor.layers" in ilu_register._OOT_OP_PACKAGES
 
 
 def test_ilu_mla_wrapper_registers_oot():

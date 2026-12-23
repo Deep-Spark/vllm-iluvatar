@@ -637,15 +637,23 @@ def test_dilated_conv_runs_on_a_zero_carry_when_no_state_is_supplied() -> None:
     torch.testing.assert_close(stateless, with_zero_state)
 
 
-def test_splitmix64_and_ngram_vocab_primes_are_deterministic() -> None:
-    from vllm_iluvatar.models.qwen4_exp.ple import _nth_prime_after, _splitmix64
+@pytest.mark.parametrize(
+    "seed, expected",
+    [
+        (0, 0xE220A8397B1DCDAF),
+        (1, 0x910A2DEC89025CC1),
+        (2, 0x975835DE1C9756CE),
+        (0xFFFFFFFFFFFFFFFF, 0xE4D971771B652C20),
+    ],
+)
+def test_splitmix64_known_outputs(seed, expected):
+    # First output of the reference SplitMix64 generator for each seed.
+    assert ple_layer_module._splitmix64(seed) == expected
 
-    assert _splitmix64(0) == _splitmix64(0)
-    assert _splitmix64(1) != _splitmix64(2)
-    first = _nth_prime_after(20_000 - 1, 1)
-    second = _nth_prime_after(20_000 - 1, 2)
-    assert first > 19_999
-    assert second > first
+
+def test_ngram_vocab_primes():
+    assert ple_layer_module._nth_prime_after(19_999, 1) == 20_011
+    assert ple_layer_module._nth_prime_after(19_999, 2) == 20_021
 
 
 @requires_cuda

@@ -14,8 +14,6 @@ from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.utils import torch_utils
 
-import vllm_iluvatar.ilu_register as ilu_register
-
 
 def _install_fake_ixformer(monkeypatch):
     ixformer = ModuleType("ixformer")
@@ -32,7 +30,8 @@ def _install_fake_ixformer(monkeypatch):
 
 
 def _load_sparse_attn_indexer(monkeypatch):
-    _install_fake_ixformer(monkeypatch)
+    if not torch.cuda.is_available():
+        _install_fake_ixformer(monkeypatch)
     from vllm_iluvatar import envs as ilu_envs
 
     ilu_envs.apply()
@@ -178,10 +177,6 @@ def test_int8_owned_query_uses_backend_neutral_facade(monkeypatch):
     assert torch.equal(
         calls[0][1]["valid_lens"], torch.tensor([4, 8], dtype=torch.int32)
     )
-
-
-def test_sparse_attn_indexer_package_is_auto_discovered():
-    assert "vllm_iluvatar.model_executor.layers" in ilu_register._OOT_OP_PACKAGES
 
 
 def test_ilu_sparse_attn_indexer_registers_oot(monkeypatch):

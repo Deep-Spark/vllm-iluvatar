@@ -13,6 +13,12 @@ import pytest
 vllm_envs = importlib.import_module("vllm.envs")
 
 
+def test_layer_package_is_auto_discovered():
+    from vllm_iluvatar import ilu_register
+
+    assert "vllm_iluvatar.model_executor.layers" in ilu_register._OOT_OP_PACKAGES
+
+
 @pytest.mark.parametrize(
     ("command", "should_load"),
     [

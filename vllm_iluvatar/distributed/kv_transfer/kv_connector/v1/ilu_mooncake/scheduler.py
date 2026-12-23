@@ -116,9 +116,47 @@ class IluMooncakeStoreScheduler:
         self._unfinished_request_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._pending_worker_resets: set[str] = set()
+        self._pending_async_loads: dict[str, dict[str, object]] = {}
+        self._failed_external_hit_reqs: set[str] = set()
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
+
+    def pending_async_load(self, req_id: str) -> dict[str, object] | None:
+        pending = getattr(self, "_pending_async_loads", None)
+        if not isinstance(pending, dict):
+            return None
+        entry = pending.get(req_id)
+        return entry if isinstance(entry, dict) else None
+
+    def is_async_load_pending(self, req_id: str) -> bool:
+        return self.pending_async_load(req_id) is not None
+
+    def is_failed_external_hit(self, req_id: str) -> bool:
+        failed = getattr(self, "_failed_external_hit_reqs", None)
+        return isinstance(failed, set) and req_id in failed
+
+    def suppress_or_short_circuit(self, req_id: str) -> bool:
+        """Skip Store relookup for a request whose external hit just failed."""
+        if not self.is_failed_external_hit(req_id):
+            return False
+        self.load_specs.pop(req_id, None)
+        if self.client is not None:
+            self.client.discard(req_id)
+        return True
+
+    def mark_failed_external_hit(self, req_id: str) -> None:
+        failed = getattr(self, "_failed_external_hit_reqs", None)
+        if not isinstance(failed, set):
+            failed = set()
+            self._failed_external_hit_reqs = failed
+        failed.add(req_id)
+        self.load_specs.pop(req_id, None)
+        pending = getattr(self, "_pending_async_loads", None)
+        if isinstance(pending, dict):
+            pending.pop(req_id, None)
+        if self.client is not None:
+            self.client.discard(req_id)
 
     def close(self) -> None:
         self._closed = True
@@ -137,6 +175,8 @@ class IluMooncakeStoreScheduler:
         max_num_new_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
         """Query Mooncake DRAM pool for reusable prefix tokens."""
+        if self.suppress_or_short_circuit(request.request_id):
+            return 0, False
         self.load_specs.pop(request.request_id, None)
         if not self.enable_lookup or self.client is None:
             return 0, False
@@ -297,12 +337,21 @@ class IluMooncakeStoreScheduler:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
+            pending_loads = getattr(self, "_pending_async_loads", None)
+            if isinstance(pending_loads, dict):
+                pending_loads.pop(finished_req_id, None)
+            failed_hits = getattr(self, "_failed_external_hit_reqs", None)
+            if isinstance(failed_hits, set):
+                failed_hits.discard(finished_req_id)
 
         preempted_ids = set(scheduler_output.preempted_req_ids or ())
         for req_id in preempted_ids:
             if self.client is not None:
                 self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
+            pending_loads = getattr(self, "_pending_async_loads", None)
+            if isinstance(pending_loads, dict):
+                pending_loads.pop(req_id, None)
             if request_tracker := self._request_trackers.get(req_id):
                 request_tracker.reset()
             self._unfinished_requests.pop(req_id, None)
@@ -476,6 +525,15 @@ class IluMooncakeStoreScheduler:
                     load_spec=load_spec,
                     skip_save=True,
                 )
+                pending_loads = getattr(self, "_pending_async_loads", None)
+                if not isinstance(pending_loads, dict):
+                    pending_loads = {}
+                    self._pending_async_loads = pending_loads
+                pending_loads[request_id] = {
+                    "kvpool_cached_tokens": num_tokens_to_compute,
+                    "vllm_cached_tokens": load_spec.vllm_cached_tokens,
+                    "allocated_block_ids": tuple(tuple(group) for group in block_ids),
+                }
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)
         if (
@@ -685,6 +743,12 @@ class IluMooncakeStoreScheduler:
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         self._reset_failed_load_trackers(connector_output)
+        pending_loads = getattr(self, "_pending_async_loads", None)
+        if isinstance(pending_loads, dict):
+            for req_id in connector_output.failed_recving or ():
+                pending_loads.pop(req_id, None)
+            for req_id in connector_output.finished_recving or ():
+                pending_loads.pop(req_id, None)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
             return
@@ -721,6 +785,12 @@ class IluMooncakeStoreScheduler:
         if self.client is not None:
             self.client.discard(req_id)
         self.load_specs.pop(req_id, None)
+        pending_loads = getattr(self, "_pending_async_loads", None)
+        if isinstance(pending_loads, dict):
+            pending_loads.pop(req_id, None)
+        failed_hits = getattr(self, "_failed_external_hit_reqs", None)
+        if isinstance(failed_hits, set):
+            failed_hits.discard(req_id)
         self._request_trackers.pop(req_id, None)
         self._unfinished_requests.pop(req_id, None)
         stale_tail = self._finished_partial_tail_metas.pop(req_id, None)

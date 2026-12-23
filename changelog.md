@@ -136,6 +136,10 @@
 
 ### Fixed
 
+- Prefill 显式启用 `kv_load_failure_policy=recompute` 后，Mooncake Store
+  异步读取失败且资源状态安全时可在原请求内重算，跳过本次失败的外部 KV。
+  支持独立 Store 和直接 GPU buffer 的 NIXL Push。缺少安全证明的受保护请求
+  返回错误，已提交部分 chunk 时先排空在途 WRITE。默认 `fail` 保持原行为。
 - 修复 P/D 分离 Decode 路径将 Prefill 传输的 KV token 计入 `cached_tokens` 及 `vllm:prompt_tokens_cached` 的问题（`patch_pd_transfer_cached_tokens.py`）：仅在请求携带 `kv_transfer_params.do_remote_prefill=True` 时懒安装实例级统计钩子（对纯非 PD Decode 无额外整批遍历开销），使 API usage 与 `vllm:prompt_tokens_cached` 仅上报本地前缀命中，同时保留 `vllm:request_prefill_kv_computed_tokens`、普通与 Prefill 生产端（`do_remote_decode=True`）的 CPU/Mooncake offload 命中、上游 `remote_prefill_cached_tokens` 覆盖以及 `num_external_cached_tokens`/`num_computed_tokens` 统计。
 - 兼容 CoreX Triton 3.2 缺少的 `triton.knobs`、`tl.mul`、Gluon 和
   `core._aggregate` 等接口，并镜像修复 penalties/rejection kernel 不支持的

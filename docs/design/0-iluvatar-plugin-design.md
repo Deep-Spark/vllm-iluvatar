@@ -154,6 +154,24 @@ Decode 使用 `--watermark` 时，已经为其他入站 WRITE 分配 KV 的请�
 
 注册函数放在 `distributed.kv_transfer` 包内，由 `register_general()` 的第三步 `apply_kv_transfer_registrations()` 调用。它集中使用 vLLM 官方 `KVConnectorFactory.register_connector` 注册 pull / push connector 名称，使 `--kv-transfer-config '{"kv_connector":"IluNixlConnector", ...}'`、`IluNixlPullConnector` 或 `IluNixlPushConnector` 都能解析到插件实现。各 connector 包内不再保留单独的 `nixl_patch.py` 注册入口，避免重复注册。
 
+#### Prefill Store KV 读失败恢复
+
+Prefill 显式启用 `kv_load_failure_policy=recompute` 后，Mooncake Store
+异步读取失败且所有读取 rank 已完成时，可对尚未开始 P→D 发送、资源归属和注册
+期限满足条件的请求在原请求内重算，并跳过本次失败的外部 KV。支持独立 Store
+及采用直接 GPU buffer 的 `IluNixlPushConnector`。Host Staging 在 WRITE 前
+可能异步访问源页。该模式及无法证明安全的受保护请求返回错误。同步读取和真实
+NIXL 接收失败沿用上游处理。
+
+部署 P/D 时，在 P 的顶层 `kv-transfer-config` 设置 `recompute`，D 保持
+`fail`。MultiConnector 单独构造各子配置。若沿用 Mooncake 的自动 lookup
+探测策略，P 的 Mooncake 子配置也设为 `recompute`。恢复默认 fail-fast 时，
+将 P 的设置改为 `fail` 并重启。
+
+重算后若部分 chunk 已发送，取消走既有 drain 和 quorum 路径，直到确认在途
+WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 WRITE 时可走快速
+取消。
+
 #### 请求重入与异步写入
 
 改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。

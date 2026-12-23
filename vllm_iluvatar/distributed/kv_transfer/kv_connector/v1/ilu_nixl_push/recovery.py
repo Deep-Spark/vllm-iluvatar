@@ -857,6 +857,7 @@ class RegistrationRecovery:
                 break
             self.receipts.pop(key)
             # A registration that never matched must not survive its lease.
+            expired_ids: list[str] = []
             with self.w._chunk_lock:
                 for rid in self.w._pending_reg_index.match_all(record.lookup):
                     reg = self.w._pending_d_registrations.get(rid)
@@ -866,6 +867,16 @@ class RegistrationRecovery:
                         )
                         self.w._pending_d_registrations.pop(rid, None)
                         self.w._pending_reg_index.discard(rid)
+                        expired_ids.append(rid)
+                if expired_ids:
+                    forget = getattr(self.w, "_forget_pending_reg_received_at", None)
+                    if callable(forget):
+                        forget(*expired_ids, record.lookup)
+            if expired_ids:
+                expired_ids.append(record.lookup)
+                recorder = getattr(self.w, "_record_store_recovery_expired", None)
+                if callable(recorder):
+                    recorder(*expired_ids)
 
     def sequence_expired(self, engine, sequence):
         return sequence <= self._cancel_floor.get(engine, 0)

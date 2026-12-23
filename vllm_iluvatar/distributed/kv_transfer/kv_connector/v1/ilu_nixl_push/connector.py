@@ -168,14 +168,35 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
     def build_connector_worker_meta(self):
         from .metadata import RegistrationSafety
 
-        recovery = getattr(self.connector_worker, "_recovery", None)
-        if recovery is None or recovery.safety.empty():
-            return None
+        worker = self.connector_worker
+        recovery = getattr(worker, "_recovery", None)
         events = set()
-        while not recovery.safety.empty():
-            rid, epoch, safe = recovery.safety.get_nowait()
-            events.add((rid, epoch, self.connector_worker._worker_global_rank, safe))
-        return RegistrationSafety(events)
+        if recovery is not None:
+            while not recovery.safety.empty():
+                rid, epoch, safe = recovery.safety.get_nowait()
+                events.add((rid, epoch, worker._worker_global_rank, safe))
+        drain = getattr(worker, "_drain_store_recovery_signals", None)
+        if callable(drain):
+            drained = drain()
+            cancelled, expired = drained[0], drained[1]
+            unsubmitted = drained[2] if len(drained) > 2 else set()
+        else:
+            cancelled = set(
+                getattr(worker, "_store_recovery_cancelled_producers", ()) or ()
+            )
+            expired = set(
+                getattr(worker, "_store_recovery_expired_registrations", ()) or ()
+            )
+            unsubmitted = set(
+                getattr(worker, "_store_recovery_no_write_signals", ()) or ()
+            )
+        rank = getattr(worker, "_worker_global_rank", 0)
+        if getattr(worker, "pcp_dcp_sharded", False):
+            rank = rank * worker.pcp_size + worker.pcp_rank
+        no_write = {(rid, rank) for rid in unsubmitted if isinstance(rid, str) and rid}
+        if not events and not cancelled and not expired and not no_write:
+            return None
+        return RegistrationSafety(events, cancelled, expired, no_write)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

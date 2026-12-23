@@ -234,6 +234,9 @@ class ChunkTrackerMixin:
         ):
             previous, _ = self._stopped_producers.popitem(last=False)
             self._stopped_producer_index.discard(previous)
+            discard_fence = getattr(self, "_discard_store_recovery_fence_locked", None)
+            if discard_fence is not None:
+                discard_fence(previous)
         while self._retired_regs and next(iter(self._retired_regs.values())) < cutoff:
             self._retired_regs.popitem(last=False)
 
@@ -250,6 +253,19 @@ class ChunkTrackerMixin:
         if current is not None and registration_key(current) == registration_key(reg):
             self._pending_d_registrations.pop(lookup)
             self._pending_reg_index.discard(lookup)
+            self._forget_pending_reg_received_at(lookup)
+
+    def _forget_pending_reg_received_at(self, *keys: str | None) -> None:
+        received = getattr(self, "_pending_d_reg_received_at", None)
+        if isinstance(received, dict):
+            for key in keys:
+                if key is not None:
+                    received.pop(key, None)
+
+    def _forget_chunk_reg_received_at(self, req_id: str) -> None:
+        received = getattr(self, "_chunk_reg_received_at", None)
+        if isinstance(received, dict):
+            received.pop(req_id, None)
 
     def _chunk_inc_pending_locked(self, req_id: str) -> None:
         self._ensure_req_indices()
@@ -357,6 +373,7 @@ class ChunkTrackerMixin:
                 return None
             self._pending_d_registrations.pop(matched_id)
             self._pending_reg_index.discard(matched_id)
+            self._forget_pending_reg_received_at(matched_id)
             return data
 
     @staticmethod
@@ -514,6 +531,11 @@ class ChunkTrackerMixin:
             if match is None:
                 self._pending_d_registrations[lookup] = reg_data
                 self._pending_reg_index.add(lookup)
+                received = getattr(self, "_pending_d_reg_received_at", None)
+                if not isinstance(received, dict):
+                    received = {}
+                    self._pending_d_reg_received_at = received
+                received[lookup] = time.perf_counter()
             elif not self._bind_producer_locked(match[0], reg_data):
                 fin_id, blocks = match
                 self._push_finished_blocks[fin_id] = blocks
@@ -546,6 +568,10 @@ class ChunkTrackerMixin:
     def _arm_one_chunk_request(self, req_id: str, chunk_meta: ChunkPushReqMeta) -> None:
         self._ensure_req_indices()
         if self._known_no_write_rank():
+            if chunk_meta.chunk_index == 0 and req_id in getattr(
+                self, "_store_recovery_reqs", ()
+            ):
+                self._record_store_recovery_no_write(req_id)
             if chunk_meta.is_last_chunk:
                 self._writer_done_sending.put((req_id, False))
             return
@@ -575,6 +601,13 @@ class ChunkTrackerMixin:
             match = self._find_matching_registration(req_id)
             if match is not None and not self._bind_producer_locked(req_id, match[1]):
                 match = None
+            if match is not None and self._recovery_chunk_guard_expired(req_id, match):
+                self._abort_expired_recovery_chunk_locked(req_id, match)
+                self._chunk_current.discard(plan_key)
+                self._chunk_expected_layers.pop(plan_key, None)
+                self._chunk_armed_at.pop(plan_key, None)
+                self._chunk_meta.pop(plan_key, None)
+                return
             release_only = bool(
                 match is not None and match[1].get("notify_release_only")
             )
@@ -599,22 +632,125 @@ class ChunkTrackerMixin:
 
         self._push_writer_wake.set()
 
+    def _recovery_chunk_guard_expired(
+        self,
+        req_id: str,
+        match: tuple[str, dict[str, Any]],
+    ) -> bool:
+        """Fail closed when a recovered request's D registration outlived its deadline.
+
+        Only requests the scheduler marked as Store-recovered (through the
+        ``store_recovered_reqs`` metadata snapshot) are guarded; normal
+        hits and normal NIXL push requests keep the baseline behaviour. The
+        P worker only compares its local receipt time with the local
+        ``push_registration_timeout``; the D-side block isolation and cancel /
+        drain protocol remain the authoritative protection. This guard is a
+        fast local defense so a recovered chunk is never armed or committed
+        while the P receipt is still cached in the ``timeout .. timeout + lease``
+        window.
+        """
+        recovered = getattr(self, "_store_recovery_reqs", None)
+        if not isinstance(recovered, (set, frozenset)) or req_id not in recovered:
+            return False
+        received_at = None
+        pending_received = getattr(self, "_pending_d_reg_received_at", None)
+        if isinstance(pending_received, dict):
+            received_at = pending_received.get(match[0])
+        if received_at is None:
+            chunk_received = getattr(self, "_chunk_reg_received_at", None)
+            if isinstance(chunk_received, dict):
+                received_at = chunk_received.get(req_id)
+        if received_at is None:
+            return False
+        timeout = float(getattr(self, "_push_registration_timeout", 480.0))
+        if timeout <= 0.0:
+            return True
+        lease = float(getattr(self, "_kv_lease_duration_cfg", 30) or 0.0)
+        margin = max(60.0, min(lease, timeout * 0.5))
+        return time.perf_counter() + margin >= float(received_at) + timeout
+
+    def _abort_expired_recovery_chunk_locked(
+        self,
+        req_id: str,
+        match: tuple[str, dict[str, Any]] | None,
+    ) -> None:
+        """Fence a producer whose D registration is no longer writable.
+
+        Caller must hold ``_chunk_lock``. Drops the pending registration, all
+        uncommitted chunk state for the request, stops the producer and reports
+        the expiry through the existing worker metadata channel.
+        """
+        reg_id = match[0] if match is not None else req_id
+        self._forget_pending_reg_received_at(reg_id, req_id)
+        if isinstance(getattr(self, "_pending_d_registrations", None), dict):
+            self._pending_d_registrations.pop(reg_id, None)
+            self._pending_reg_index.discard(reg_id)
+        self._forget_chunk_reg_received_at(req_id)
+        if isinstance(getattr(self, "_chunk_registrations", None), dict):
+            self._chunk_registrations.pop(req_id, None)
+        self._stop_producer_locked(req_id)
+        chunk_meta_map = getattr(self, "_chunk_meta", None)
+        armed_map = getattr(self, "_chunk_armed_at", None)
+        for plan_key in [
+            key
+            for key in (
+                set(self._chunk_pending)
+                | set(self._chunk_plans)
+                | set(self._chunk_expected_layers)
+            )
+            if key[0] == req_id
+        ]:
+            if self._chunk_pending.pop(plan_key, None) is not None:
+                self._chunk_dec_pending_locked(req_id)
+            if self._chunk_plans.pop(plan_key, None) is not None:
+                self._chunk_dec_live_locked(req_id)
+            self._chunk_expected_layers.pop(plan_key, None)
+            if isinstance(chunk_meta_map, dict):
+                chunk_meta_map.pop(plan_key, None)
+            if isinstance(armed_map, dict):
+                armed_map.pop(plan_key, None)
+        if hasattr(self, "_tail_chunk_ready_at"):
+            self._tail_chunk_ready_at.pop(req_id, None)
+        with self._sending_transfers_lock:
+            has_inflight = bool(self._sending_transfers.get(req_id))
+            self._unmark_chunk_open_locked(req_id)
+        submitted = getattr(self, "_write_submitted_reqs", None)
+        ever_submitted = isinstance(submitted, set) and req_id in submitted
+        self._fence_store_recovery_producer_locked(
+            req_id, no_write=not ever_submitted and not has_inflight
+        )
+        recorder = getattr(self, "_record_store_recovery_expired", None)
+        if callable(recorder):
+            recorder(req_id, reg_id)
+
     def _commit_chunk_plan_locked(
         self,
         plan_key: tuple[str, int],
         chunk_meta: ChunkPushReqMeta,
         match: tuple[str, dict[str, Any]],
-    ) -> None:
+    ) -> bool:
         self._ensure_req_indices()
         req_id, chunk_index = plan_key
         reg_id, reg = match
         if not self._bind_producer_locked(req_id, reg):
-            return
+            return False
+        if self._recovery_chunk_guard_expired(req_id, match):
+            self._abort_expired_recovery_chunk_locked(req_id, match)
+            return False
         if not hasattr(self, "_chunk_registrations"):
             self._chunk_registrations = {}
         if reg_id in self._pending_d_registrations:
             self._pending_d_registrations.pop(reg_id, None)
             self._pending_reg_index.discard(reg_id)
+            pending_received = getattr(self, "_pending_d_reg_received_at", None)
+            if isinstance(pending_received, dict):
+                received_at = pending_received.pop(reg_id, None)
+                if received_at is not None:
+                    chunk_received = getattr(self, "_chunk_reg_received_at", None)
+                    if not isinstance(chunk_received, dict):
+                        chunk_received = {}
+                        self._chunk_reg_received_at = chunk_received
+                    chunk_received[req_id] = received_at
             cached_reg = dict(reg)
             cached_reg["local_block_ids"] = self._normalize_immutable_remote_groups(
                 cached_reg.get("local_block_ids", ())
@@ -728,6 +864,7 @@ class ChunkTrackerMixin:
         )
         self._chunk_plans[plan_key] = plan
         self._chunk_inc_plan_locked(req_id)
+        return True
 
     def _fail_pending_chunk_handshake(
         self, plan_key, chunk_meta, key: RegistrationKey, error: BaseException
@@ -783,6 +920,9 @@ class ChunkTrackerMixin:
                     continue
                 reg = match[1]
                 if not self._bind_producer_locked(req_id, reg):
+                    continue
+                if self._recovery_chunk_guard_expired(req_id, match):
+                    self._abort_expired_recovery_chunk_locked(req_id, match)
                     continue
                 key = registration_key(reg)
                 decode_engine_id = reg.get("decode_engine_id")
@@ -926,6 +1066,15 @@ class ChunkTrackerMixin:
                     still_deferred.append(task)
                     blocked_requests.add(task.request_id)
                 continue
+            with self._chunk_lock:
+                expired = self._recovery_chunk_guard_expired(
+                    plan.request_id, (plan.request_id, plan.registration)
+                )
+                if expired:
+                    self._abort_expired_recovery_chunk_locked(plan.request_id, None)
+            if expired:
+                blocked_requests.add(task.request_id)
+                continue
             # Single-step fast path (chunk_index == 0 and is_last_chunk) has no
             # earlier chunks, so only check _sending_transfers when chunk_index > 0.
             if plan.is_last_chunk and plan.prefill_chunk_index > 0:
@@ -995,6 +1144,7 @@ class ChunkTrackerMixin:
                 if hasattr(self, "_chunk_armed_at"):
                     self._chunk_armed_at.pop(plan_key, None)
             self._chunk_registrations.pop(rid, None)
+            self._forget_chunk_reg_received_at(rid)
         if hasattr(self, "_tail_chunk_ready_at"):
             self._tail_chunk_ready_at.pop(rid, None)
         self._chunk_deferred = [
@@ -1018,6 +1168,7 @@ class ChunkTrackerMixin:
             reg = None if has_inflight else self._producer_regs.pop(rid, None)
             self._producer_peers.pop(rid, None)
             self._producer_peer_index.discard(rid)
+            self._forget_pending_reg_received_at(rid)
             if reg is not None:
                 key = registration_key(reg)
                 self._producer_ids.pop(key, None)
@@ -1040,6 +1191,9 @@ class ChunkTrackerMixin:
                 for stale_k in list(peer_targets)[: len(peer_targets) - 2048]:
                     peer_targets.pop(stale_k, None)
 
+        forget_recovery = getattr(self, "_forget_store_recovery_request_state", None)
+        if callable(forget_recovery):
+            forget_recovery(rid)
         self._clear_aborted_chunk_pending_state(rid)
         # Never force-pop active PROC handles from _sending_transfers here:
         # _pop_done_transfers owns handle polling & release, and disconnect

@@ -208,6 +208,10 @@ class IluNixlPushConnectorScheduler(
         self._aborted_recv_reqs: set[str] = set()
         self._aborted_chunk_send_reqs: set[str] = set()
         self._aborted_chunk_send_inflight: set[str] = set()
+        self._producer_admitted_at: dict[str, float] = {}
+        self._store_recovery_blocked_reqs: set[str] = set()
+        self._store_recovered_reqs: set[str] = set()
+        self._store_recovery_no_write_ranks: dict[str, set[int]] = {}
         self._init_proxy_registration()
 
     def on_new_request(self, request) -> None:
@@ -349,6 +353,12 @@ class IluNixlPushConnectorScheduler(
         if prefix_state is not None:
             prefix_state.allocated(request, blocks, num_external_tokens)
         params = request.kv_transfer_params
+        if params and params.get("do_remote_decode"):
+            admitted = getattr(self, "_producer_admitted_at", None)
+            if not isinstance(admitted, dict):
+                admitted = {}
+                self._producer_admitted_at = admitted
+            admitted.setdefault(request.request_id, time.perf_counter())
         if params and params.get("do_remote_decode") and params.get("remote_engine_id"):
             if not hasattr(self, "_producer_peers"):
                 self._producer_peers = {}
@@ -387,6 +397,7 @@ class IluNixlPushConnectorScheduler(
             if num_external_tokens <= 0 and params is not None:
                 self._stage_release_only_registration(request.request_id, params)
                 self._stop_heartbeat(request.request_id)
+                self.note_store_recovery_blocked((request.request_id,))
                 params["do_remote_prefill"] = False
                 logger.info(
                     "[push] D full prefix-cache hit for %s: staged release-only PUSH_REG",
@@ -505,6 +516,137 @@ class IluNixlPushConnectorScheduler(
             )
         self._pool_dir.record(blocks)
 
+    # --- Scoped Store load recovery (AILFP-76) --- #
+
+    def note_store_recovery_blocked(self, req_ids) -> None:
+        values = {rid for rid in req_ids or () if isinstance(rid, str) and rid}
+        if not values:
+            return
+        blocked = getattr(self, "_store_recovery_blocked_reqs", None)
+        if not isinstance(blocked, set):
+            blocked = set()
+            self._store_recovery_blocked_reqs = blocked
+        blocked.update(values)
+
+    def note_store_recovery_no_write(self, ranks_by_req) -> None:
+        """Record worker-rank proofs that a recovered request never wrote."""
+        target = getattr(self, "_store_recovery_no_write_ranks", None)
+        if not isinstance(target, dict):
+            target = {}
+            self._store_recovery_no_write_ranks = target
+        for rid, ranks in (ranks_by_req or {}).items():
+            if not isinstance(rid, str) or not rid:
+                continue
+            if not isinstance(ranks, (set, frozenset, list, tuple)):
+                continue
+            valid = {
+                int(rank)
+                for rank in ranks
+                if isinstance(rank, int) and not isinstance(rank, bool)
+            }
+            if valid:
+                target.setdefault(rid, set()).update(valid)
+
+    def _store_recovery_expected_ranks(self) -> int:
+        vllm_config = getattr(self, "vllm_config", None)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+        pp = int(getattr(parallel, "pipeline_parallel_size", 1) or 1)
+        pcp = int(getattr(parallel, "prefill_context_parallel_size", 1) or 1)
+        dcp = int(getattr(parallel, "decode_context_parallel_size", 1) or 1)
+        # A non-sharded producer ignores all PCP replicas except rank zero.
+        return max(1, tp * pp * (pcp if dcp > 1 else 1))
+
+    def _store_recovery_no_write_confirmed(self, req_id: str) -> bool:
+        ranks_map = getattr(self, "_store_recovery_no_write_ranks", None)
+        if not isinstance(ranks_map, dict):
+            return False
+        ranks = ranks_map.get(req_id)
+        if not isinstance(ranks, set):
+            return False
+        return all(
+            rank in ranks for rank in range(self._store_recovery_expected_ranks())
+        )
+
+    def _store_recovery_budget_ok(self, req_id: str) -> bool:
+        admitted = getattr(self, "_producer_admitted_at", None)
+        if not isinstance(admitted, dict) or req_id not in admitted:
+            return False
+        timeout = float(getattr(self, "_push_registration_timeout", 480.0))
+        lease = float(getattr(self, "_kv_lease_duration", 30))
+        margin = max(lease, 60.0)
+        elapsed = time.perf_counter() - float(admitted[req_id])
+        return elapsed + margin < timeout
+
+    def can_recover_store_load(self, req_id: str) -> bool:
+        # Host-wire staging uses source GPU blocks and host-pool rows
+        # asynchronously, even before an RDMA WRITE starts. The recovery
+        # guard's no-WRITE confirmation cannot prove staging has drained.
+        # Preserve the default failure policy for this producer mode.
+        if self._host_staging_producer:
+            return False
+        blocked = getattr(self, "_store_recovery_blocked_reqs", None)
+        if isinstance(blocked, set) and req_id in blocked:
+            return False
+        candidates = getattr(self, "_chunk_candidates", None)
+        if not isinstance(candidates, dict):
+            return False
+        candidate = candidates.get(req_id)
+        if not isinstance(candidate, dict):
+            return False
+        committed = getattr(self, "_chunk_committed", None)
+        if isinstance(committed, set) and req_id in committed:
+            return False
+        for attr in (
+            "_reqs_need_send",
+            "_finished_request_blocks",
+            "_newly_finished_push_blocks",
+            "_chunk_blocks",
+        ):
+            mapping = getattr(self, attr, None)
+            if isinstance(mapping, dict) and req_id in mapping:
+                return False
+        for attr in ("_aborted_chunk_send_reqs", "_reqs_not_processed"):
+            pending = getattr(self, attr, None)
+            if isinstance(pending, set) and req_id in pending:
+                return False
+        if candidate.get("next_chunk_index", 0) != 0:
+            return False
+        if candidate.get("emitted_tokens", 0) != 0:
+            return False
+        if any(candidate.get("emitted_target_blocks") or ()):
+            return False
+        if any(candidate.get("emitted_quant_blocks") or ()):
+            return False
+        return self._store_recovery_budget_ok(req_id)
+
+    def on_store_load_recovered(self, req_id: str) -> None:
+        recovered = getattr(self, "_store_recovered_reqs", None)
+        if not isinstance(recovered, set):
+            recovered = set()
+            self._store_recovered_reqs = recovered
+        recovered.add(req_id)
+        no_write_ranks = getattr(self, "_store_recovery_no_write_ranks", None)
+        if isinstance(no_write_ranks, dict):
+            no_write_ranks.pop(req_id, None)
+        for attr in ("_hit_prefix", "_requantize_pending", "_chunk_blocks"):
+            mapping = getattr(self, attr, None)
+            if isinstance(mapping, dict):
+                mapping.pop(req_id, None)
+        candidates = getattr(self, "_chunk_candidates", None)
+        if not isinstance(candidates, dict):
+            return
+        candidate = candidates.get(req_id)
+        if not isinstance(candidate, dict):
+            return
+        num_groups = len(getattr(self, "_chunk_block_sizes", ()) or ())
+        if num_groups <= 0:
+            num_groups = len(candidate.get("emitted_target_blocks") or ())
+        candidate["next_chunk_index"] = 0
+        candidate["emitted_tokens"] = 0
+        candidate["emitted_target_blocks"] = [0] * num_groups
+        candidate["emitted_quant_blocks"] = [0] * num_groups
+
     def _accumulate_chunk_blocks(self, request_id: str, new_block_ids) -> None:
         if new_block_ids is None:
             return
@@ -595,6 +737,13 @@ class IluNixlPushConnectorScheduler(
         candidate = self._chunk_candidates.get(request_id)
         if candidate is None or num_scheduled_tokens <= 0:
             return
+        recovered = getattr(self, "_store_recovered_reqs", None)
+        if isinstance(recovered, set) and request_id in recovered:
+            blocked = getattr(self, "_store_recovery_blocked_reqs", None)
+            if (isinstance(blocked, set) and request_id in blocked) or (
+                not self._store_recovery_budget_ok(request_id)
+            ):
+                return
 
         chunk_end = min(
             num_computed_tokens + num_scheduled_tokens,
@@ -848,10 +997,21 @@ class IluNixlPushConnectorScheduler(
         if hasattr(self, "_reg_allocations"):
             self._apply_registration_safety(connector_output)
         super().update_connector_output(connector_output)
+        deadlines = getattr(self, "_push_registration_deadlines", None)
+        pending_regs = getattr(self, "_push_pending_registrations", None)
         staged_map = getattr(self, "_pending_reg_staged_at", None)
         for req_id in getattr(connector_output, "failed_recving", None) or ():
-            self._push_registration_deadlines.pop(req_id, None)
-            self._push_pending_registrations.pop(req_id, None)
+            is_d_side = (
+                (isinstance(deadlines, dict) and req_id in deadlines)
+                or (isinstance(pending_regs, dict) and req_id in pending_regs)
+                or (isinstance(staged_map, dict) and req_id in staged_map)
+            )
+            if not is_d_side:
+                continue
+            if isinstance(deadlines, dict):
+                deadlines.pop(req_id, None)
+            if isinstance(pending_regs, dict):
+                pending_regs.pop(req_id, None)
             if isinstance(staged_map, dict):
                 staged_map.pop(req_id, None)
         inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
@@ -862,6 +1022,9 @@ class IluNixlPushConnectorScheduler(
     def build_connector_meta(self, scheduler_output):
         prev_deadlines = set(self._push_registration_deadlines)
         meta = super().build_connector_meta(scheduler_output)
+        recovered_reqs = getattr(self, "_store_recovered_reqs", None)
+        if isinstance(recovered_reqs, set) and recovered_reqs:
+            meta.store_recovered_reqs = tuple(sorted(recovered_reqs))
         producer_peers = getattr(self, "_producer_peers", None)
         if producer_peers:
             meta.producer_peers.update(producer_peers)
@@ -959,10 +1122,28 @@ class IluNixlPushConnectorScheduler(
             self._stage_release_only_registration(
                 request.request_id, req_params, cancel_active_recv=True
             )
+        recovered = getattr(self, "_store_recovered_reqs", None)
+        blocked = getattr(self, "_store_recovery_blocked_reqs", None)
+        is_recovered = (
+            is_p_node and isinstance(recovered, set) and request.request_id in recovered
+        )
+        no_write_confirmed = (
+            isinstance(blocked, set)
+            and request.request_id in blocked
+            and self._store_recovery_no_write_confirmed(request.request_id)
+        )
+        fast_recovered_abort = is_recovered and (
+            not was_chunk_committed or no_write_confirmed
+        )
+        interrupted_recovery = is_recovered and (
+            request.request_id in self._chunk_candidates
+            or (isinstance(blocked, set) and request.request_id in blocked)
+        )
         if (
             is_p_node
-            and not delay_free_blocks
+            and (not delay_free_blocks or interrupted_recovery)
             and was_chunk_committed
+            and not fast_recovered_abort
             and any(len(group) > 0 for group in block_ids)
         ):
             # At least one prefill chunk was already handed to workers and may
@@ -984,6 +1165,23 @@ class IluNixlPushConnectorScheduler(
                 self._aborted_chunk_send_inflight = inflight_chunks
             inflight_chunks.add(request.request_id)
             delay_free_blocks = True
+        if fast_recovered_abort:
+            # Either no chunk was ever handed to workers for this recovered
+            # request, or every producer rank proved the guard fenced the
+            # request before any WRITE was submitted. Notify D through the
+            # existing no-send abort path (worker :ERR or tombstone) and drop
+            # the finished-block / lease state so P blocks release immediately.
+            self._newly_finished_push_blocks.pop(request.request_id, None)
+            self._finished_request_blocks.pop(request.request_id, None)
+            self._reqs_need_send.pop(request.request_id, None)
+            aborted_chunks = getattr(self, "_aborted_chunk_send_reqs", None)
+            if isinstance(aborted_chunks, set):
+                aborted_chunks.discard(request.request_id)
+            inflight_chunks = getattr(self, "_aborted_chunk_send_inflight", None)
+            if isinstance(inflight_chunks, set):
+                inflight_chunks.discard(request.request_id)
+            self._reqs_not_processed.add(request.request_id)
+            delay_free_blocks = False
         if params is not None:
             params["pp_size"] = self.vllm_config.parallel_config.pipeline_parallel_size
             params["pp_split"] = self._pp_split
@@ -997,6 +1195,18 @@ class IluNixlPushConnectorScheduler(
         self._requantize_pending.pop(request.request_id, None)
         self._hit_prefix.pop(request.request_id, None)
         self._remote_block_starts.pop(request.request_id, None)
+        admitted = getattr(self, "_producer_admitted_at", None)
+        if isinstance(admitted, dict):
+            admitted.pop(request.request_id, None)
+        blocked = getattr(self, "_store_recovery_blocked_reqs", None)
+        if isinstance(blocked, set):
+            blocked.discard(request.request_id)
+        recovered = getattr(self, "_store_recovered_reqs", None)
+        if isinstance(recovered, set):
+            recovered.discard(request.request_id)
+        no_write_ranks = getattr(self, "_store_recovery_no_write_ranks", None)
+        if isinstance(no_write_ranks, dict):
+            no_write_ranks.pop(request.request_id, None)
         immediate_failed = getattr(self, "_immediate_failed_recv_reqs", None)
         if isinstance(immediate_failed, set):
             immediate_failed.discard(request.request_id)

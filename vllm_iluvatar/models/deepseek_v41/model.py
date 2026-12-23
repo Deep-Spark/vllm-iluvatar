@@ -3660,10 +3660,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     layer.ffn._defer_h1_wait = (
                         _next is not None
                         and (idx + 1) not in self.aux_hidden_state_layers
-                        and not (
-                            idx + 1 == 20
-                            and (self._sample_suffix_dir or self._sample_prefill)
-                        )
                         and not (tail_context is not None and (idx + 1) == replay.cut)
                     )
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(

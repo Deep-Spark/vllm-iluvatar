@@ -97,7 +97,12 @@ def paired_prefill(
             compute.local_num_experts,
             ops.moe_ep_unpack_fp8_routed_meta,
         )
-        out, _ = compute.run_t3_ce_2half_rs(
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            DP8MoEExtension,
+        )
+
+        out, _ = DP8MoEExtension.run_t3_ce_2half_rs(
+            compute,
             g0_int8=g0,
             ag1_handle=h1,
             early_layouts=[layout0, layout1],

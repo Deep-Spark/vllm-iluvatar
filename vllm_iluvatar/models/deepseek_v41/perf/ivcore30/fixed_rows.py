@@ -71,11 +71,19 @@ def reserve(arena, ops, compute, weights, strips, device, chunks, pct):
         largest_width,
         hidden if native and weights.w2_weight is not None else 0,
     )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+        DP8MoEExtension,
+    )
+
     arena.get_storage(
         device,
         "a",
         rows
-        * max(compute.config.w13_k, compute._w2_padded_k(weights), compute.intermediate)
+        * max(
+            compute.config.w13_k,
+            DP8MoEExtension._w2_padded_k(weights),
+            compute.intermediate,
+        )
         + 4096,
     )
     arena.get_storage(device, "b", rows * b_width * 2 + 4096)

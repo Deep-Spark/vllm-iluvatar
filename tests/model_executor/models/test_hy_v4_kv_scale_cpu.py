@@ -53,7 +53,10 @@ def load_method(name):
 class HYV4KVScaleCPU(unittest.TestCase):
     def setUp(self):
         self.layer = SimpleNamespace(
-            _fp8_kv_scale_frozen=False, prefix="test.layer", use_fp8_attn=True
+            _fp8_kv_scale_frozen=False,
+            prefix="test.layer",
+            use_fp8_attn=True,
+            use_int8_mla=False,
         )
         self.layer._maybe_init_fp8_kv_scale = MethodType(
             load_method("_maybe_init_fp8_kv_scale"), self.layer

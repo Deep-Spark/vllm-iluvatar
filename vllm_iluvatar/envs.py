@@ -423,6 +423,10 @@ if TYPE_CHECKING:
     VLLM_ILU_FLASH_ATTN_FP8_SCALE_PATH: str = ""
     VLLM_ILU_MLA_ATTN_QUANT_TYPE: str = ""
     VLLM_ILU_MLA_CHUNKED_PREFILL_MAX_WS_SIZE: int = 0
+    VLLM_ILU_HYV4_PREFILL_IHC: bool = False
+    VLLM_ILU_HYV4_FUSED_Q_INT8: bool = False
+    VLLM_ILU_HYV4_FUSED_GATE_INT8: bool = False
+    VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX: bool = False
     VLLM_ILU_HYV4_FUSE_IHC: bool = True
     VLLM_ILU_HYV4_NATIVE_MROPE: bool = True
     VLLM_ILU_HYV4_FUSE_INDEXER_K: bool = True
@@ -1018,6 +1022,16 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_INDEXER_KV_DTYPE": _str_reader(
         "VLLM_ILU_INDEXER_KV_DTYPE", "bf16", lower=True
     ),
+    "VLLM_ILU_HYV4_PREFILL_IHC": _bool_reader("VLLM_ILU_HYV4_PREFILL_IHC", "0"),
+    "VLLM_ILU_HYV4_FUSED_Q_INT8": _bool_reader("VLLM_ILU_HYV4_FUSED_Q_INT8", "0"),
+    "VLLM_ILU_HYV4_FUSED_GATE_INT8": _bool_reader_names(
+        "VLLM_ILU_HYV4_FUSED_GATE_INT8",
+        "VLLM_ILU_HYV4_FUSE_GATE_POST_QUANT",
+        default="0",
+    ),
+    "VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX": _bool_reader(
+        "VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX", "0"
+    ),
     "VLLM_ILU_HYV4_FUSE_IHC": _bool_reader("VLLM_ILU_HYV4_FUSE_IHC", "1"),
     "VLLM_ILU_HYV4_NATIVE_MROPE": _bool_reader("VLLM_ILU_HYV4_NATIVE_MROPE", "1"),
     "VLLM_ILU_HYV4_FUSE_INDEXER_K": _bool_reader("VLLM_ILU_HYV4_FUSE_INDEXER_K", "1"),
@@ -1457,6 +1471,9 @@ _ILU_ENV_ALIASES: dict[str, Callable[[], Any]] = {
 }
 
 # Legacy names that resolve to renamed HYV4 / MXFP4 canonical readers.
+_ILU_ENV_ALIASES["VLLM_ILU_HYV4_FUSE_GATE_POST_QUANT"] = _ILU_CANONICAL_ONLY_ENV_VARS[
+    "VLLM_ILU_HYV4_FUSED_GATE_INT8"
+]
 _ILU_ENV_ALIASES["VLLM_ILU_PP_ACT_FP8_FUSED"] = _ILU_CANONICAL_ONLY_ENV_VARS[
     "VLLM_ILU_HYV4_PP_ACT_FP8"
 ]

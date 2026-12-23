@@ -118,6 +118,10 @@ def test_moe_all_gather_env_readers_are_opt_in(monkeypatch, name):
 @pytest.mark.parametrize(
     ("name", "default", "legacy"),
     [
+        ("VLLM_ILU_HYV4_PREFILL_IHC", False, None),
+        ("VLLM_ILU_HYV4_FUSED_Q_INT8", False, None),
+        ("VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX", False, None),
+        ("VLLM_ILU_HYV4_FUSED_GATE_INT8", False, "VLLM_ILU_HYV4_FUSE_GATE_POST_QUANT"),
         ("VLLM_ILU_HYV4_FUSE_QA_NORM_QUANT", True, None),
         ("VLLM_ILU_HYV4_FUSE_MLA_REMAP", True, None),
         ("VLLM_ILU_HYV4_FUSE_MLA_KV", True, None),
@@ -145,6 +149,21 @@ def test_hyv4_and_mxfp4_env_readers_registered(monkeypatch, name, default, legac
         assert registered[name]() is not default
         monkeypatch.setenv(name, "1" if default else "0")
         assert registered[name]() is default
+
+
+def test_legacy_hyv4_gate_passes_strict_validation(monkeypatch):
+    from vllm_iluvatar import envs
+    from vllm_iluvatar.platforms.ilu_platform import IluPlatform
+
+    for key in list(os.environ):
+        if key.startswith("VLLM_"):
+            monkeypatch.delenv(key)
+    envs.apply()
+    monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_GATE_POST_QUANT", "1")
+    IluPlatform.validate_environ(hard_fail=True)
+    assert envs.VLLM_ILU_HYV4_FUSED_GATE_INT8
+    monkeypatch.setenv("VLLM_ILU_HYV4_FUSED_GATE_INT8", "0")
+    assert not envs.VLLM_ILU_HYV4_FUSED_GATE_INT8
 
 
 def test_new_ilu_env_readers_are_registered(monkeypatch):

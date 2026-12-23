@@ -13,7 +13,9 @@ output gate.
 The indexer follows ``--kv-cache-dtype``, the same switch as the main MLA
 cache. ``fp8`` / ``fp8_e4m3`` selects the grouped fp8 K cache and the ds4
 kernels (see ``fp8_indexer.py``). Any other dtype keeps the BF16 indexer
-cache used by V3.2 and GLM DSA. The community fp8 indexer op is not used:
+cache used by V3.2 and GLM DSA, unless
+``VLLM_ILU_MLA_ATTN_QUANT_TYPE=INT8`` selects signed INT8 for both HY4 caches.
+The community fp8 indexer op is not used:
 ``per_token_group_quant_fp8`` needs ``torch.ops._C.per_token_group_fp8_quant``,
 which Iluvatar does not build, and the ixformer lane quantizes on its own.
 
@@ -62,7 +64,7 @@ from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import cuda_arch, is_ivcore30
+from vllm_iluvatar.ilu_util.arch import cuda_arch, is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
 )
@@ -106,6 +108,8 @@ def apply_qk_rope(
     q_pe: torch.Tensor,
     k_pe: torch.Tensor,
     mrope_emb: nn.Module | None = None,
+    *,
+    allow_large_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate MLA q/k.
 
@@ -123,7 +127,15 @@ def apply_qk_rope(
         section = getattr(mrope_emb, "_ixf_mrope_section", None)
         if (
             q_pe.is_cuda
-            and positions.shape[1] <= _MROPE_MAX_TOKENS
+            and (
+                positions.shape[1] <= _MROPE_MAX_TOKENS
+                or (
+                    allow_large_prefill
+                    and positions.shape[1] in (4480, 6144)
+                    and is_ivcore11()
+                    and q_pe.dtype == k_pe.dtype == torch.bfloat16
+                )
+            )
             and (positions.shape[1] <= 16 or q_pe.shape[1] == 64)
             and section is not None
         ):
@@ -319,7 +331,19 @@ def indexer_fused_quant_config(quant_config, prefix):
 
 
 class HYV4MLAAttentionLayer(MLAAttention):
-    """Community MLA layer with HYV4's physical 640-byte fp8 cache spec."""
+    """Community MLA with HY4's split INT8 scales or packed 640-byte FP8 rows."""
+
+    @property
+    def kv_cache_scale(self) -> list[torch.Tensor | None]:
+        return self._kv_cache_scale
+
+    @kv_cache_scale.setter
+    def kv_cache_scale(self, scales: list[torch.Tensor | None]) -> None:
+        # V2 assigns the original list on bind and an empty list on teardown.
+        # Community MLA cache updates receive no scale argument, so the impl
+        # needs the same view for both cache writes and sparse reads.
+        self._kv_cache_scale = scales
+        self.impl.hyv4_kv_cache_scale = scales[0] if scales else None
 
     def __init__(self, *args, **kwargs) -> None:
         cache_config = kwargs.get("cache_config")
@@ -364,7 +388,8 @@ class HYV4MLAAttentionLayer(MLAAttention):
         # FP8 absorb is the default for HY4's all-sparse-MQA path. Keep the
         # community BF16 implementation for execution modes it cannot serve.
         self.fp8_k_up = (
-            self.impl.is_sparse
+            is_ivcore30()
+            and self.impl.is_sparse
             and self.impl.dcp_world_size == 1
             and not self.use_pcp
             and self._vllm_config.attention_config.sparse_mla_force_mqa
@@ -778,7 +803,18 @@ class Indexer(nn.Module):
         # from the original CacheConfig, so it still sees --kv-cache-dtype.
         kv_cache_dtype = cache_config.cache_dtype or "auto"
         self.use_fp8 = kv_cache_dtype in _HYV4_DSA_FP8_CACHE_DTYPES
-        if self.use_fp8:
+        self.use_int8 = ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        if self.use_int8 and self.use_fp8:
+            raise ValueError("HYV4 INT8 indexer cannot be combined with FP8 KV cache")
+        if self.use_int8:
+            from .int8_indexer import HYV4Int8IndexerCache
+
+            self.k_cache = HYV4Int8IndexerCache(
+                head_dim=self.head_dim,
+                prefix=f"{prefix}.k_cache",
+                cache_config=cache_config,
+            )
+        elif self.use_fp8:
             # Grouped fp8 K cache + the ds4 fp8 kernel lane; see fp8_indexer.py.
             self.k_cache = HYV4Fp8IndexerCache(
                 head_dim=self.head_dim,
@@ -817,6 +853,12 @@ class Indexer(nn.Module):
         positions: torch.Tensor,
         rotary_emb: nn.Module,
     ) -> torch.Tensor:
+        if self.use_int8:
+            from .int8_indexer import hy4_int8_indexer_forward
+
+            return hy4_int8_indexer_forward(
+                self, hidden_states, qr, positions, rotary_emb
+            )
         if self.use_fp8:
             return hy4_fp8_indexer_forward(
                 self, hidden_states, qr, positions, rotary_emb
@@ -865,6 +907,28 @@ class Indexer(nn.Module):
         # fused wk/weights_proj GEMM, so it is row-strided on its own.
         weights = kw[:, self.head_dim :] * self.weights_scale
         return hidden_states, q, k, weights
+
+
+def _configure_prefill_projection(
+    layer: nn.Module | None, shape: tuple[int, int]
+) -> None:
+    """Keep the HY4 MR layout local to the two TP1 projection instances."""
+    from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
+        IluCompressedTensorsW8A8Int8,
+    )
+
+    scheme = getattr(layer, "scheme", None)
+    if (
+        isinstance(scheme, IluCompressedTensorsW8A8Int8)
+        and scheme.arch == "ivcore11"
+        and scheme.perf_mode == "PERF"
+        and scheme.supports_dynamic_int8_input
+        and scheme.format_override is None
+        and layer.tp_size == 1
+        and layer.weight.shape == shape
+    ):
+        # The shared PERF table also serves GLM, which prefers NN for these shapes.
+        scheme.format_override = "TN"
 
 
 class HYV4MLAAttention(nn.Module):
@@ -944,9 +1008,13 @@ class HYV4MLAAttention(nn.Module):
             if self.use_hyv4_fp8_attn
             else self.num_local_heads
         )
+        sink_backend: type[AttentionBackend] | None = None
+        int8_mla = ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+        if int8_mla and not self.is_sparse:
+            raise ValueError("HY4 INT8 MLA requires sparse attention")
         if self.is_sparse:
             try:
-                get_attn_backend(
+                selected_backend = get_attn_backend(
                     head_size=self.kv_lora_rank + self.qk_rope_head_dim,
                     dtype=torch.get_default_dtype(),
                     kv_cache_dtype=kv_cache_dtype,
@@ -961,6 +1029,10 @@ class HYV4MLAAttention(nn.Module):
                     "backend is available for current runtime/config. "
                     "Refusing to fall back to dense attention."
                 ) from exc
+            if int8_mla:
+                # The community MLA update has no scale argument. Even layers
+                # without a learnable sink need the HY4 implementation.
+                sink_backend = self._int8_backend(selected_backend, kv_cache_dtype)
 
         self.scaling = self.qk_head_dim**-0.5
         self.max_position_embeddings = max_position_embeddings
@@ -1023,6 +1095,9 @@ class HYV4MLAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        if tp_size == 1 and is_ivcore11():
+            _configure_prefill_projection(self.q_b_proj, (16384, 2048))
+            _configure_prefill_projection(self.o_proj, (6144, 16384))
         self.rotary_emb, self.mrope_emb = build_hy4_ropes(
             qk_rope_head_dim,
             max_position_embeddings,
@@ -1088,9 +1163,9 @@ class HYV4MLAAttention(nn.Module):
         # holds the local TP shard.
         self.learnable_sink = bool(getattr(config, "learnable_sink", False))
         sinks = None
-        sink_backend: type[AttentionBackend] | None = None
         if self.learnable_sink:
-            sink_backend = self._resolve_sink_backend(kv_cache_dtype)
+            if sink_backend is None:
+                sink_backend = self._resolve_sink_backend(kv_cache_dtype)
             enable_sink = sink_backend is not None
             self.learnable_sink_param = nn.Parameter(
                 torch.full(
@@ -1103,7 +1178,8 @@ class HYV4MLAAttention(nn.Module):
             )
             if enable_sink:
                 sinks = self.learnable_sink_param
-                self._force_sparse_mqa()
+        if sink_backend is not None:
+            self._force_sparse_mqa()
 
         extra_impl_args: dict[str, object] = {} if sinks is None else {"sinks": sinks}
         if self.is_sparse and topk_index_cache is not None:
@@ -1199,6 +1275,23 @@ class HYV4MLAAttention(nn.Module):
                 f"between its reader and writer: {pointers}. The sparse "
                 "attention would read indices the indexer never wrote."
             )
+
+    def _int8_backend(
+        self, selected: type[AttentionBackend], kv_cache_dtype: str
+    ) -> type[AttentionBackend]:
+        from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
+            IluFlashMLASparseBackend,
+        )
+
+        from .flashmla_sparse import HYV4FlashMLASparseBackend
+
+        if not issubclass(selected, IluFlashMLASparseBackend):
+            raise ValueError("HY4 INT8 MLA requires the Iluvatar sparse MLA backend")
+        if kv_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("HY4 INT8 MLA requires auto or bfloat16 KV cache dtype")
+        if (self.kv_lora_rank, self.qk_rope_head_dim) != (512, 64):
+            raise ValueError("HY4 INT8 MLA requires 512 latent and 64 RoPE channels")
+        return HYV4FlashMLASparseBackend
 
     def _resolve_sink_backend(
         self, kv_cache_dtype: str
@@ -1299,7 +1392,7 @@ class HYV4MLAAttention(nn.Module):
         return HYV4FlashMLASparseBackend
 
     def _force_sparse_mqa(self) -> None:
-        """Keep every token on the sink-capable sparse MQA path.
+        """Keep every token on sparse MQA for INT8 scales or learnable sinks.
 
         ``_resolve_sink_backend`` only binds the backend that serves decode.
         ``MLAAttention`` additionally routes short prefills to a separate dense
@@ -1312,14 +1405,7 @@ class HYV4MLAAttention(nn.Module):
         making the sparse path numerically equivalent to the dense one apart from
         also applying the sink.
         """
-        attention_config = get_current_vllm_config().attention_config
-        if attention_config.sparse_mla_force_mqa:
-            return
-        attention_config.sparse_mla_force_mqa = True
-        logger.info_once(
-            "HYV4 learnable sink enabled: forcing sparse MQA for prefill too, "
-            "as the dense MLA prefill backends cannot apply sinks."
-        )
+        get_current_vllm_config().attention_config.sparse_mla_force_mqa = True
 
     def _prepare_mla_qkv(
         self,
@@ -1341,8 +1427,14 @@ class HYV4MLAAttention(nn.Module):
             return kv_c
         kv_c_normed = self.kv_a_layernorm(kv_c)
         q_pe = q[..., self.qk_nope_head_dim :]
+        # Only the HY4 MLA projection is qualified for the larger MR batches.
         q_out, k_out = apply_qk_rope(
-            self.rotary_emb, positions, q_pe, k_pe, self.mrope_emb
+            self.rotary_emb,
+            positions,
+            q_pe,
+            k_pe,
+            self.mrope_emb,
+            allow_large_prefill=True,
         )
         if q_out is not q_pe:
             q_pe.copy_(q_out.reshape(q_pe.shape))
@@ -1715,6 +1807,16 @@ class HYV4MLAAttention(nn.Module):
                     # gate GEMM output and, since O2, the MLAAttention output), so
                     # gating in place drops two [num_tokens, heads * v_head_dim]
                     # allocations per layer without aliasing anything o_proj reads.
+                    if self._can_fuse_output_quant(attn_out, gate_score):
+                        from ixformer.inference.functions.ops.data_quant.int8.sigmoid_mul_int8 import (
+                            sigmoid_mul_int8,
+                        )
+
+                        quantized, scale = sigmoid_mul_int8(
+                            attn_out, gate_score, backend="ixformer_native"
+                        )
+                        out, _ = self.o_proj((quantized, scale, attn_out.dtype))
+                        return out
                     attn_out = attn_out.mul_(gate_score.sigmoid_())
         finally:
             if qc_prequant_registered and q_c is not None:
@@ -1739,6 +1841,43 @@ class HYV4MLAAttention(nn.Module):
         if not self.skip_topk:
             self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
         notify_logical_topk_ready_if_hisparse(self.mla_attn)
+
+    def _can_fuse_output_quant(self, x: torch.Tensor, gate: torch.Tensor) -> bool:
+        # LoRA consumes the original BF16 activation alongside its base GEMM.
+        if (
+            not ilu_envs.VLLM_ILU_HYV4_FUSED_GATE_INT8
+            or not is_ivcore11()
+            or getattr(self.o_proj, "requires_unquantized_input", False)
+        ):
+            return False
+
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsLinearMethod,
+        )
+
+        from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes.ilu_compressed_tensors_w8a8_int8 import (
+            IluCompressedTensorsW8A8Int8,
+        )
+
+        method = getattr(self.o_proj, "quant_method", None)
+        scheme = getattr(self.o_proj, "scheme", None)
+        return (
+            isinstance(method, CompressedTensorsLinearMethod)
+            and isinstance(scheme, IluCompressedTensorsW8A8Int8)
+            and not scheme.is_static_input_scheme
+            and scheme.input_symmetric
+            and x.is_cuda
+            and x.device == gate.device
+            and self.o_proj.input_is_parallel
+            and self.o_proj.tp_size == 1
+            and x.dim() == 2
+            and x.shape[0] > 64
+            and x.shape[1] == 16384
+            and x.dtype == gate.dtype == torch.bfloat16
+            and x.shape == gate.shape
+            and x.is_contiguous()
+            and gate.is_contiguous()
+        )
 
     @eager_break_during_capture
     def _indexer_and_attn(

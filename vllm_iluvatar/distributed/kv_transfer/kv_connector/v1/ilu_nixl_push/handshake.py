@@ -22,7 +22,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 
 from vllm_iluvatar.models.glm5next.state_layout import (
@@ -587,9 +586,6 @@ class HandshakeMixin:
         remote_pp_split: str = "",
     ) -> list[tuple[int, int, int, IluNixlPushAgentMetadata]]:
         """Phase 1 (pure ZMQ + msgpack + validation): zero ``nixl_wrapper`` C++ calls."""
-        if not self.use_host_buffer:
-            current_platform.set_device(self._worker_device_id)
-
         assert self.transfer_topo is not None
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(remote_tp_size)
         remote_pp_ranks = self._registration_stages(remote_pp_size, remote_pp_split)

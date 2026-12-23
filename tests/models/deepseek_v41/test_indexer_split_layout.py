@@ -238,3 +238,43 @@ def test_split_replanning_publishes_pp_owners_once(monkeypatch):
     for config in configs:
         assert config.num_blocks == 11
         assert getattr(config, planning.KV_CACHE_GROUP_PP_OWNERS_ATTR)[0] == (0, 1)
+
+
+def test_equal_stride_interleaved_disjoint_layers_are_accepted():
+    _, spec = planned(count=3)
+    page = spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_groups=[KVCacheGroupSpec(["key0", "key1"], spec)],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=3 * 2 * page,
+                layers=["key0", "key1"],
+                offset=0,
+                layer_stride=page,
+                block_stride=2 * page,
+            )
+        ],
+    )
+    layout = plan_indexer_scales(config)
+    assert layout.nbytes == 2 * 3 * 512 * 4
+
+
+def test_sequences_overlap_matches_brute_force():
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import _sequences_overlap
+
+    def brute_force(o1, s1, p1, o2, s2, p2, n):
+        r1 = [(o1 + a * s1, o1 + a * s1 + p1) for a in range(n)]
+        r2 = [(o2 + b * s2, o2 + b * s2 + p2) for b in range(n)]
+        return any(a0 < b1 and b0 < a1 for a0, a1 in r1 for b0, b1 in r2)
+
+    for n in (1, 2, 4):
+        for o2 in (0, 1, 3, 5, 8, 15):
+            for s1, p1 in ((4, 2), (6, 2), (6, 3)):
+                for s2, p2 in ((4, 2), (6, 2), (9, 3), (5, 2)):
+                    assert _sequences_overlap(0, s1, p1, o2, s2, p2, n) is brute_force(
+                        0, s1, p1, o2, s2, p2, n
+                    ), (0, s1, p1, o2, s2, p2, n)
+                    assert _sequences_overlap(o2, s2, p2, 0, s1, p1, n) is brute_force(
+                        o2, s2, p2, 0, s1, p1, n
+                    ), (o2, s2, p2, 0, s1, p1, n)

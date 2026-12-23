@@ -6,14 +6,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.worker.prefill_state.test_source_state import PacketTest
+from tests.v1.worker.prefill_state.test_source_state import PacketTestBase
 from vllm_iluvatar.v1.worker.prefill_state.cache_rows import main_boundary_sources
 from vllm_iluvatar.v1.worker.prefill_state.configuration import PrefixGeometry
 from vllm_iluvatar.v1.worker.prefill_state.producer import ProducerPrefixState
 from vllm_iluvatar.v1.worker.prefill_state.source_state import fetch_state, packet_bytes
 
 
-class CompressedPacketTest(PacketTest):
+class CompressedPacketTest(PacketTestBase):
     def test_quantized_packets_validate_even_odd_and_1m_geometry(self):
         from vllm_iluvatar.v1.worker.prefill_state import source_state as pub
 

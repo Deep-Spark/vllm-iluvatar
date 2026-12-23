@@ -613,48 +613,53 @@ def test_legacy_runner_registers_resumed_prompt_score_width(monkeypatch):
 
     from vllm_iluvatar.v1.worker.streaming import install_prompt_score_update
 
-    runner = object.__new__(GPUModelRunner)
-    runner.input_batch = Mock(vocab_size=256)
-    runner.input_batch.req_id_to_index = {"session": 0}
-    runner.query_start_loc = SimpleNamespace(np=torch.tensor([0]))
-    runner.device = torch.device("cpu")
-    runner.model = Mock()
-    runner.model.compute_logits.side_effect = lambda states: states
-    runner.model_config = SimpleNamespace(logprobs_mode="raw_logits")
-    runner.sampler = Sampler()
-    runner._sync_device = Mock()
-    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
-    monkeypatch.setattr(outputs, "PIN_MEMORY", False)
-    runner.late_interaction_runner = Mock()
-    runner.uses_mrope = False
-    runner.num_prompt_logprobs = {}
-    runner.requests = {"session": SimpleNamespace(output_token_ids=[], generator=None)}
-    install_prompt_score_update(runner)
-    hook = runner._update_streaming_request
-    install_prompt_score_update(runner)
-    assert runner._update_streaming_request is hook
-    for width in (1, -1, None):
-        data = SimpleNamespace(
-            prompt_token_ids=[1, 2, 3],
-            mm_features=[],
-            prompt_embeds=None,
-            sampling_params=params(prompt_logprobs=width),
-            pooling_params=None,
-            block_ids=[[9]],
-            num_computed_tokens=0,
-        )
-        runner.requests["session"].in_progress_prompt_logprobs_cpu = object()
-        state = runner._update_streaming_request("session", data)
-        assert state.in_progress_prompt_logprobs_cpu is None
-        assert runner.num_prompt_logprobs == (
-            {} if width is None else {"session": 256 if width == -1 else width}
-        )
-        if width == 1:
-            logits = torch.arange(15, dtype=torch.float32).view(3, 5)
-            rows = runner._get_prompt_logprobs_dict(logits, {"session": 3})["session"]
-            assert rows.logprob_token_ids.tolist() == [[2, 4], [3, 4]]
-            assert rows.logprobs.tolist() == [[2, 4], [8, 9]]
-            assert not runner.num_prompt_logprobs
+    with torch._dynamo.config.patch(disable=True):
+        runner = object.__new__(GPUModelRunner)
+        runner.input_batch = Mock(vocab_size=256)
+        runner.input_batch.req_id_to_index = {"session": 0}
+        runner.query_start_loc = SimpleNamespace(np=torch.tensor([0]))
+        runner.device = torch.device("cpu")
+        runner.model = Mock()
+        runner.model.compute_logits.side_effect = lambda states: states
+        runner.model_config = SimpleNamespace(logprobs_mode="raw_logits")
+        runner.sampler = Sampler()
+        runner._sync_device = Mock()
+        monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+        monkeypatch.setattr(outputs, "PIN_MEMORY", False)
+        runner.late_interaction_runner = Mock()
+        runner.uses_mrope = False
+        runner.num_prompt_logprobs = {}
+        runner.requests = {
+            "session": SimpleNamespace(output_token_ids=[], generator=None)
+        }
+        install_prompt_score_update(runner)
+        hook = runner._update_streaming_request
+        install_prompt_score_update(runner)
+        assert runner._update_streaming_request is hook
+        for width in (1, -1, None):
+            data = SimpleNamespace(
+                prompt_token_ids=[1, 2, 3],
+                mm_features=[],
+                prompt_embeds=None,
+                sampling_params=params(prompt_logprobs=width),
+                pooling_params=None,
+                block_ids=[[9]],
+                num_computed_tokens=0,
+            )
+            runner.requests["session"].in_progress_prompt_logprobs_cpu = object()
+            state = runner._update_streaming_request("session", data)
+            assert state.in_progress_prompt_logprobs_cpu is None
+            assert runner.num_prompt_logprobs == (
+                {} if width is None else {"session": 256 if width == -1 else width}
+            )
+            if width == 1:
+                logits = torch.arange(15, dtype=torch.float32).view(3, 5)
+                rows = runner._get_prompt_logprobs_dict(logits, {"session": 3})[
+                    "session"
+                ]
+                assert rows.logprob_token_ids.tolist() == [[2, 4], [3, 4]]
+                assert rows.logprobs.tolist() == [[2, 4], [8, 9]]
+                assert not runner.num_prompt_logprobs
 
 
 @pytest.mark.parametrize("queued", [False, True])

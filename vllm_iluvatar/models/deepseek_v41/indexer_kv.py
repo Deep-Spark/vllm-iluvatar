@@ -7,6 +7,7 @@ PP forwarders receive storage; aliases of identical physical pages share it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -51,51 +52,82 @@ class IndexerScaleLayout:
     placements: dict[str, IndexerScalePlacement]
 
 
+def _sequences_overlap(
+    o1: int, s1: int, p1: int, o2: int, s2: int, p2: int, num_blocks: int
+) -> bool:
+    """Return True iff [o1 + a*s1, o1 + a*s1 + p1) and [o2 + b*s2, o2 + b*s2 + p2)
+    overlap for any integers 0 <= a, b < num_blocks (given s1 >= p1 > 0, s2 >= p2 > 0)."""
+    if num_blocks <= 0:
+        return False
+    lo = o2 - o1 - p1 + 1
+    hi = o2 - o1 + p2 - 1
+    if lo > hi:
+        return False
+    if s1 == s2:
+        k_min = max(-(num_blocks - 1), (lo + s1 - 1) // s1)
+        k_max = min(num_blocks - 1, hi // s1)
+        return k_min <= k_max
+    end1 = o1 + (num_blocks - 1) * s1 + p1
+    end2 = o2 + (num_blocks - 1) * s2 + p2
+    if end1 <= o2 or end2 <= o1:
+        return False
+    g = math.gcd(s1, s2)
+    if (lo + g - 1) // g > hi // g:
+        return False
+    for a in range(num_blocks):
+        x1 = o1 + a * s1
+        b_min = max(0, (x1 - o2 - p2 + s2) // s2)
+        b_max = min(num_blocks - 1, (x1 - o2 + p1 - 1) // s2)
+        if b_min <= b_max:
+            return True
+    return False
+
+
 def plan_indexer_scales(config) -> IndexerScaleLayout:
     """Plan compact sideplanes from the allocator's actual physical aliases."""
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import layer_specs
 
     specs = layer_specs(config.kv_cache_groups)
-    aliases = {}
+    aliases: dict[tuple[int, int, int], IndexerScalePlacement] = {}
     placements = {}
     elements = 0
-    physical_regions = []
     for tensor in config.kv_cache_tensors:
         for index, name in enumerate(tensor.layers):
             spec = specs[name]
             if not is_split_indexer_spec(spec):
                 continue
+            num_states = spec.num_states
+            page_size = spec.page_size_bytes
             if (
                 spec.dtype is not torch.uint8
                 or spec.head_size != 128
                 or spec.state_content_size_bytes != 128
-                or spec.page_size_bytes != spec.num_states * 128
+                or page_size != num_states * 128
             ):
                 raise ValueError(f"{name}: invalid split indexer payload geometry")
             offset = tensor.offset + index * tensor.layer_stride
-            key = (offset, tensor.block_stride, spec.page_size_bytes)
+            key = (offset, tensor.block_stride, page_size)
             if key not in aliases:
-                if config.num_blocks <= 0 or tensor.block_stride < spec.page_size_bytes:
+                if config.num_blocks <= 0 or tensor.block_stride < page_size:
                     raise ValueError(f"{name}: overlapping indexer manager pages")
                 last = offset + (config.num_blocks - 1) * tensor.block_stride
-                if offset < 0 or last + spec.page_size_bytes > tensor.size:
+                if offset < 0 or last + page_size > tensor.size:
                     raise ValueError(f"{name}: indexer payload exceeds its allocation")
-                placement = IndexerScalePlacement(elements, spec.num_states)
+                placement = IndexerScalePlacement(elements, num_states)
                 aliases[key] = placement
-                elements += config.num_blocks * spec.num_states
-                physical_regions.extend(
-                    (
-                        offset + b * tensor.block_stride,
-                        offset + b * tensor.block_stride + spec.page_size_bytes,
-                    )
-                    for b in range(config.num_blocks)
-                )
+                elements += config.num_blocks * num_states
             placements[name] = aliases[key]
     # Distinct sideplanes must not describe partially aliased payloads. The
     # common-page allocator provides either disjoint or identical page views.
-    regions = sorted(physical_regions)
-    if any(left[1] > right[0] for left, right in zip(regions, regions[1:])):
-        raise ValueError("Split indexer payloads have unsupported partial aliases")
+    entries = list(aliases.keys())
+    for i in range(len(entries)):
+        o1, s1, p1 = entries[i]
+        for j in range(i + 1, len(entries)):
+            o2, s2, p2 = entries[j]
+            if _sequences_overlap(o1, s1, p1, o2, s2, p2, config.num_blocks):
+                raise ValueError(
+                    "Split indexer payloads have unsupported partial aliases"
+                )
     return IndexerScaleLayout(config.num_blocks, elements * 4, placements)
 
 

@@ -145,6 +145,19 @@ class ProfilingRunner:
                 assert pool._forward_depth == 1
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_preexisting_gc_heap():
+    # Freeze long-lived imports/pytest objects into the permanent generation so
+    # full gc.collect() calls in upstream teardown stay exact for new cycles
+    # without repeatedly scanning the pre-existing heap.
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 @pytest.fixture
 def meta_accelerator_cleanup(monkeypatch):
     # Only isolate device operations unavailable on Meta. Keep the actual

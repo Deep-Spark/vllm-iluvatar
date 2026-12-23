@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
 import json
 import os
 import subprocess
@@ -58,8 +59,8 @@ def synthetic_checkpoint(tmp_path_factory) -> Path:
     return _write_synthetic_checkpoint_config(tmp_path_factory.mktemp("glm_loop_ckpt"))
 
 
-@pytest.fixture(scope="module")
-def registration():
+@contextlib.contextmanager
+def _glm_loop_registration():
     from typing import Literal, get_args
 
     import vllm.config.speculative as community_speculative
@@ -99,32 +100,58 @@ def registration():
     # Use scoped monkeypatches instead of global register_general(), which
     # irreversibly patches unrelated vLLM modules (e.g. kv_cache_utils) for
     # subsequent tests in the same pytest process.
-    mp = pytest.MonkeyPatch()
-    mp.setattr(
-        SpeculativeConfig,
-        "hf_config_override",
-        staticmethod(make_hf_config_override(SpeculativeConfig.hf_config_override)),
-    )
-    if "glm_loop_mtp" not in get_args(community_speculative.MTPModelTypes):
+    with pytest.MonkeyPatch.context() as mp:
         mp.setattr(
-            community_speculative,
-            "MTPModelTypes",
-            Literal[(*get_args(community_speculative.MTPModelTypes), "glm_loop_mtp")],
+            SpeculativeConfig,
+            "hf_config_override",
+            staticmethod(make_hf_config_override(SpeculativeConfig.hf_config_override)),
         )
-    mp.setattr(
-        PCPManager,
-        "validate_config",
-        staticmethod(make_validate_config(PCPManager.validate_config)),
-    )
-    mp.setattr(
-        CompressedTensorsMoEMethod,
-        "get_moe_method",
-        staticmethod(IluCompressedTensorsMoEMethod.get_moe_method),
-    )
-    try:
+        if "glm_loop_mtp" not in get_args(community_speculative.MTPModelTypes):
+            mp.setattr(
+                community_speculative,
+                "MTPModelTypes",
+                Literal[
+                    (*get_args(community_speculative.MTPModelTypes), "glm_loop_mtp")
+                ],
+            )
+        mp.setattr(
+            PCPManager,
+            "validate_config",
+            staticmethod(make_validate_config(PCPManager.validate_config)),
+        )
+        mp.setattr(
+            CompressedTensorsMoEMethod,
+            "get_moe_method",
+            staticmethod(IluCompressedTensorsMoEMethod.get_moe_method),
+        )
+        # Assert lazy string registration before overriding with concrete classes
+        # so ModelConfig avoids spawning subprocesses during unit tests.
+        assert "GlmLoopForConditionalGeneration" in ModelRegistry.models
+        assert "GlmLoopMTPModel" in ModelRegistry.models
+        saved_models = {
+            name: ModelRegistry.models[name]
+            for name in ("GlmLoopForConditionalGeneration", "GlmLoopMTPModel")
+        }
+        assert (
+            saved_models["GlmLoopForConditionalGeneration"].load_model_cls()
+            is GlmLoopForConditionalGeneration
+        )
+        assert saved_models["GlmLoopMTPModel"].load_model_cls() is GlmLoopMTPModel
+        try:
+            ModelRegistry.register_model(
+                "GlmLoopForConditionalGeneration", GlmLoopForConditionalGeneration
+            )
+            ModelRegistry.register_model("GlmLoopMTPModel", GlmLoopMTPModel)
+            yield
+        finally:
+            for name, entry in saved_models.items():
+                ModelRegistry.models[name] = entry
+
+
+@pytest.fixture(scope="module")
+def registration():
+    with _glm_loop_registration():
         yield
-    finally:
-        mp.undo()
 
 
 @pytest.fixture(scope="module")
@@ -163,6 +190,73 @@ def hf_reference(tmp_path_factory):
 def _metric(name, actual, expected, threshold):
     error = (actual.float() - expected.float()).abs().max().item()
     assert error < threshold, f"{name} max_abs_error={error:.9g} >= {threshold:.9g}"
+
+
+def test_registration_failure_restores_public_patches_and_registry(monkeypatch):
+    import vllm.config.speculative as community_speculative
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        CompressedTensorsMoEMethod,
+    )
+    from vllm.model_executor.models.registry import _LazyRegisteredModel
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+
+    from vllm_iluvatar.models.glm_loop import (
+        config as glm_config_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        model as glm_model_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        mtp as glm_mtp_mod,
+    )
+    from vllm_iluvatar.models.glm_loop import (
+        multimodal as glm_mm_mod,
+    )
+
+    glm_config_mod.register_model()
+    glm_model_mod.register_model()
+    glm_mtp_mod.register_model()
+    glm_mm_mod.register_model()
+
+    orig_hf_override = SpeculativeConfig.hf_config_override
+    orig_mtp_types = community_speculative.MTPModelTypes
+    orig_validate_config = PCPManager.validate_config
+    orig_get_moe_method = CompressedTensorsMoEMethod.get_moe_method
+    orig_entries = {
+        name: ModelRegistry.models[name]
+        for name in ("GlmLoopForConditionalGeneration", "GlmLoopMTPModel")
+    }
+
+    def assert_restored():
+        assert SpeculativeConfig.hf_config_override is orig_hf_override
+        assert community_speculative.MTPModelTypes is orig_mtp_types
+        assert PCPManager.validate_config is orig_validate_config
+        assert CompressedTensorsMoEMethod.get_moe_method is orig_get_moe_method
+        for name, entry in orig_entries.items():
+            assert type(ModelRegistry.models[name]) is type(entry)
+            assert ModelRegistry.models[name] == entry
+
+    with monkeypatch.context() as sub_mp:
+        sub_mp.setattr(_LazyRegisteredModel, "load_model_cls", lambda _self: object)
+        with pytest.raises(AssertionError), _glm_loop_registration():
+            pytest.fail("registration should have failed on wrong load_model_cls")
+    assert_restored()
+
+    real_register_model = ModelRegistry.register_model
+
+    def fail_on_second_model(model_arch, model_cls):
+        if model_arch == "GlmLoopMTPModel":
+            raise RuntimeError("injected second register_model failure")
+        return real_register_model(model_arch, model_cls)
+
+    with monkeypatch.context() as sub_mp:
+        sub_mp.setattr(ModelRegistry, "register_model", fail_on_second_model)
+        with (
+            pytest.raises(RuntimeError, match="second register_model failure"),
+            _glm_loop_registration(),
+        ):
+            pytest.fail("registration should have failed on second register_model")
+    assert_restored()
 
 
 def test_checkpoint_registration(registration, synthetic_checkpoint):
@@ -360,8 +454,30 @@ def _build_tiny_glm_loop_config() -> dict:
     return data
 
 
+@pytest.fixture(scope="module")
+def _tiny_distributed_env(tmp_path_factory, registration):
+    tmp_path = tmp_path_factory.mktemp("glm_loop_dist")
+    runtime = VllmConfig()
+    with set_current_vllm_config(runtime):
+        dist.init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            backend="gloo",
+            distributed_init_method=f"file://{tmp_path / 'distributed'}",
+        )
+        dist.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        try:
+            yield
+        finally:
+            dist.destroy_model_parallel()
+            dist.destroy_distributed_environment()
+
+
 @pytest.fixture
-def tiny_engine_config(tmp_path, registration):
+def tiny_engine_config(tmp_path, registration, _tiny_distributed_env):
     config = _build_tiny_glm_loop_config()
     (tmp_path / "config.json").write_text(json.dumps(config))
     model = ModelConfig(
@@ -378,23 +494,8 @@ def tiny_engine_config(tmp_path, registration):
     runtime.speculative_config = SimpleNamespace(
         draft_model_config=SimpleNamespace(hf_text_config=draft, max_model_len=128)
     )
-    with set_current_vllm_config(runtime):
-        dist.init_distributed_environment(
-            world_size=1,
-            rank=0,
-            local_rank=0,
-            backend="gloo",
-            distributed_init_method=f"file://{tmp_path / 'distributed'}",
-        )
-        dist.initialize_model_parallel(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
-        )
-        try:
-            with set_forward_context(None, runtime):
-                yield runtime
-        finally:
-            dist.destroy_model_parallel()
-            dist.destroy_distributed_environment()
+    with set_current_vllm_config(runtime), set_forward_context(None, runtime):
+        yield runtime
 
 
 @pytest.mark.parametrize(

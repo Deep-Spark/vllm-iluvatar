@@ -28,7 +28,7 @@ from vllm_iluvatar.v1.worker.prefill_state.decode_prefix import PrefixBuffers
 TEST_TOPOLOGY = ProducerTopology(2, ((0, 5), (5, 10), (10, 15), (15, 21)), 21)
 
 
-class PacketTest(unittest.TestCase):
+class PacketTestBase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.wire = Path(self.temp.name) / "producer"
@@ -158,6 +158,8 @@ class PacketTest(unittest.TestCase):
     def request(self, rid="chatcmpl-request", tp=0, n=262144):
         return (pub.GET_STATE, self.engine, rid, tp, n, self.digest)
 
+
+class PacketTest(PacketTestBase):
     def test_odd_prompt_carries129_rows_and_uncached_cr1_boundary(self):
         for n in (32769, 76393, 131071):
             for width in (132, 256):

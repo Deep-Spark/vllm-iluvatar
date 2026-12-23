@@ -181,6 +181,7 @@ class IluGlmMoeDsaMLP(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         fuse_act_quant: bool = False,
+        fuse_act_quant_fp8: bool = False,
     ) -> None:
         super().__init__()
         self.gate_up_proj = MergedColumnParallelLinear(
@@ -211,7 +212,7 @@ class IluGlmMoeDsaMLP(nn.Module):
             and scheme.input_symmetric
         )
         self.fuse_act_quant_fp8 = (
-            fuse_act_quant
+            fuse_act_quant_fp8
             and _fuse_norm_quant_enabled()
             and supports_fp8_linear_input(self.down_proj)
             and self.down_proj.input_is_parallel
@@ -306,6 +307,7 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
                 fuse_act_quant=True,
+                fuse_act_quant_fp8=True,
             )
 
         self.experts = FusedMoEFactory(
@@ -383,11 +385,8 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
     # ``__init__``; W4A8 behaviour is unchanged.
     mla_attention_cls: type[IluGlmMoeDsaMLAAttention] = IluGlmMoeDsaMLAAttention
 
-    # Emit the fused RMSNorm+INT8 triple ``(q, scales, dtype|normed)`` from
-    # ``forward``. Only INT8 consumers can unpack it, so the FP8 variant turns
-    # this off and every downstream layer takes its plain-tensor path -- the
-    # same path W4A8 already falls back to when the ixformer op is unavailable.
-    fuse_norm_quant: bool = True
+    # Only consumers accepting the INT8 triple can use the base norm path.
+    fuse_norm_quant_int8: bool = True
 
     def __init__(
         self,
@@ -446,7 +445,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
-                fuse_act_quant=True,
+                fuse_act_quant_fp8=True,
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -489,7 +488,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 self.input_layernorm.variance_epsilon,
                 return_normed=True,
             )
-            if self.fuse_norm_quant
+            if self.fuse_norm_quant_int8
             else None
         )
 
@@ -516,7 +515,7 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 self.post_attention_layernorm.variance_epsilon,
                 return_normed=self.is_moe_layer,
             )
-            if self.fuse_norm_quant
+            if self.fuse_norm_quant_int8
             else None
         )
 

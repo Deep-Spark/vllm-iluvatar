@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared-expert SwiGLU quantization integration."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import ixformer.inference.functions as ixf_ops
@@ -53,6 +54,66 @@ def make_mlp(
         intermediate_size=2048,
         hidden_act="silu",
         fuse_act_quant=enabled,
+        fuse_act_quant_fp8=enabled,
+    )
+
+
+@pytest.mark.parametrize("norm_enabled", [False, True])
+def test_ivcore11_dense_mlp_keeps_split_int8(monkeypatch, norm_enabled):
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as scaled_mm,
+    )
+
+    monkeypatch.setattr(scaled_mm, "_is_ivcore30_fn", lambda: False)
+    monkeypatch.setattr(model_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", norm_enabled)
+    shared = make_mlp(monkeypatch)
+    monkeypatch.setattr(model_mod.IluGlmMoeDsaDecoderLayer, "mla_attention_cls", Mock())
+    monkeypatch.setattr(model_mod, "RMSNorm", Mock())
+    cfg = Mock(n_routed_experts=None, hidden_act="silu", hidden_size=128)
+    config = Mock()
+    config.model_config.hf_config = cfg
+    dense = model_mod.IluGlmMoeDsaDecoderLayer(config, "model.layers.0").mlp
+    x = torch.zeros(2, 128, dtype=torch.bfloat16)
+    quant = Mock(return_value=(torch.zeros(2, 64, dtype=torch.int8), torch.ones(2)))
+    monkeypatch.setattr(ixf_ops, "silu_and_mul_quant", quant)
+    assert dense(x) is x
+    quant.assert_not_called()
+    assert shared(x)[0] is quant.return_value[0]
+    quant.assert_called_once_with(x)
+
+
+@pytest.mark.parametrize("shared_fp8", [False, True])
+@pytest.mark.parametrize("tg300", [False, True])
+def test_moe_post_norm_requires_fp8_shared_consumer(monkeypatch, shared_fp8, tg300):
+    from vllm_iluvatar.models.glm_moe_dsa import fp8_model
+
+    # Routed FP8 dispatch quantizes its own input, even after weights are bound.
+    routed = SimpleNamespace(
+        quant_method=SimpleNamespace(supports_prequant_fp8_dispatch=True)
+    )
+    shared = SimpleNamespace(gate_up_proj=object()) if shared_fp8 else None
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=routed), shared_experts=shared
+    )
+    cls = fp8_model.IluGlmMoeDsaFp8DecoderLayer
+    attn = SimpleNamespace(fused_qkv_a_proj=object())
+    monkeypatch.setattr(cls, "mla_attention_cls", Mock(return_value=attn))
+    monkeypatch.setattr(model_mod, "IluGlmMoeDsaMoE", Mock(return_value=moe))
+    monkeypatch.setattr(model_mod, "RMSNorm", Mock())
+    monkeypatch.setattr(fp8_model, "is_ivcore30", lambda: tg300)
+    monkeypatch.setattr(
+        fp8_model, "_has_native_fused_add_rms_norm_fp8_quant", lambda: True
+    )
+    monkeypatch.setattr(fp8_model, "_consumes_int8_tuple", lambda module: False)
+    monkeypatch.setattr(fp8_model, "supports_fp8_linear_input", lambda module: True)
+    config = Mock()
+    config.model_config.hf_config.first_k_dense_replace = 0
+    decoder = cls(config, "model.layers.1")
+    assert not decoder.fuse_norm_quant_int8
+    assert decoder._fuse_input_norm_fp8 is tg300
+    assert decoder._fuse_post_norm_fp8 is (tg300 and shared_fp8)
+    assert getattr(moe.experts, "fold_packed_shared_residual", False) is (
+        tg300 and shared_fp8
     )
 
 
@@ -201,9 +262,46 @@ def test_fp8_swiglu_down_projection_reuses_quant(monkeypatch, cuda_device, token
     mlp.down_proj.forward.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "heads,tokens,fuse_single",
+    [
+        (64, 1, False),
+        (64, 2, True),
+        (32, 3, True),
+        (32, 4, False),
+        (32, 8, False),
+        (32, 16, False),
+        (32, 17, True),
+    ],
+)
+@requires_corex30
+def test_fp8_q_projection_tracks_active_indexer(
+    monkeypatch, cuda_device, heads, tokens, fuse_single
+):
+    from vllm_iluvatar.models.glm_moe_dsa import attention as attn_mod
+
+    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", True)
+    monkeypatch.setattr(attn_mod, "selected_native_backend", lambda op: True)
+    monkeypatch.setattr(attn_mod, "supports_fp8_linear_input", lambda layer: True)
+    x = torch.zeros(tokens, 2048, device=cuda_device, dtype=torch.bfloat16)
+    attn = SimpleNamespace(
+        indexer=SimpleNamespace(wq_b=object()),
+        q_b_proj=object(),
+        num_local_heads=heads,
+        qk_head_dim=256,
+        skip_topk=True,
+    )
+    can_fuse = attn_mod._can_fuse_q_a_norm_fp8_quant
+    assert can_fuse(attn, x) is fuse_single
+    attn.skip_topk = False
+    assert can_fuse(attn, x)
+    attn.indexer = None
+    assert can_fuse(attn, x) is fuse_single
+
+
 @pytest.mark.parametrize("tokens", [1, 4, 16, 17, 64])
 @pytest.mark.parametrize(
-    "fallback", [None, "q_b", "indexer", "reference", "misaligned"]
+    "fallback", [None, "q_b", "indexer", "reference", "misaligned", "norm_off"]
 )
 @torch.inference_mode()
 def test_fp8_q_a_norm_reuses_quant_for_q_b_and_indexer(
@@ -215,7 +313,9 @@ def test_fp8_q_a_norm_reuses_quant_for_q_b_and_indexer(
     )
     from vllm_iluvatar.models.glm_moe_dsa import attention as attn_mod
 
-    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", True)
+    monkeypatch.setattr(
+        attn_mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", fallback != "norm_off"
+    )
 
     fp8_method = Mock(
         fp8_linear=object.__new__(IluFp8BlockScaledMMKernel),
@@ -289,7 +389,9 @@ def test_fp8_q_a_norm_reuses_quant_for_q_b_and_indexer(
             tokens, 16, device=cuda_device, dtype=torch.bfloat16
         ),
     )
-    attn.o_proj = Mock(side_effect=lambda x: (x,))
+    attn.o_proj = Mock(
+        side_effect=lambda x: (x,), input_is_parallel=True, quant_method=fp8_method
+    )
 
     hidden = torch.randn(tokens, 16, device=cuda_device, dtype=torch.bfloat16)
     positions = torch.arange(tokens, device=cuda_device, dtype=torch.int32)
@@ -300,6 +402,9 @@ def test_fp8_q_a_norm_reuses_quant_for_q_b_and_indexer(
     attn.topk_convert_cache = Mock()
     attn.forward(positions, hidden)
 
+    assert attn.mla_attn.call_args.kwargs["return_fp8_output"] is (
+        attn_mod.supports_fp8_linear_input(attn.o_proj)
+    )
     attn.q_b_proj.assert_called_once()
     attn.indexer.assert_called_once()
     attn.topk_convert_cache.invalidate.assert_called_once()

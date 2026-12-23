@@ -184,14 +184,8 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # The W4A8 layer fuses each RMSNorm with an INT8 quant and hands the
-        # ``(q, scales, ...)`` triple straight to the next GEMM. Plain FP8
-        # consumers cannot unpack it -- ``BlockScaledMMLinearKernel.apply_weights``
-        # calls ``x.view()`` on it -- so on an unconverted FP8 checkpoint both
-        # norms take the split path. ``additional_config.ilu_quant`` can convert
-        # every consumer to the offline checkpoint's W8A8 / W4A8 NN methods, and
-        # only then is the inherited contract safe. Decide per layer, since the
-        # dense and MoE layers feed different consumers.
+        # Runtime conversion can produce a mix of INT8 and FP8 consumers.
+        # The inherited INT8 path requires every consumer to accept the triple.
         consumers = {"fused_qkv_a_proj": self.self_attn.fused_qkv_a_proj}
         if self.is_moe_layer:
             consumers["experts"] = self.mlp.experts
@@ -202,8 +196,8 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
         else:
             consumers["gate_up_proj"] = self.mlp.gate_up_proj
         split = [name for name, m in consumers.items() if not _consumes_int8_tuple(m)]
-        self.fuse_norm_quant = not split
-        if self.fuse_norm_quant:
+        self.fuse_norm_quant_int8 = not split
+        if self.fuse_norm_quant_int8:
             logger.info_once(
                 "GLM-5.2 FP8: runtime quant converted every RMSNorm consumer; "
                 "enabling the fused RMSNorm+INT8 path"
@@ -217,36 +211,22 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
                 ", ".join(split),
             )
 
-        native_norm_fp8 = is_ivcore30() and _has_native_fused_add_rms_norm_fp8_quant()
-        self._fuse_input_norm_fp8 = (
-            native_norm_fp8
-            and not self.fuse_norm_quant
-            and supports_fp8_linear_input(self.self_attn.fused_qkv_a_proj)
+        tg300 = is_ivcore30()
+        if tg300 and self.is_moe_layer and self.mlp.shared_experts is not None:
+            self.mlp.experts.fold_packed_shared_residual = True
+
+        native_norm_fp8 = tg300 and _has_native_fused_add_rms_norm_fp8_quant()
+        self._fuse_input_norm_fp8 = native_norm_fp8 and supports_fp8_linear_input(
+            self.self_attn.fused_qkv_a_proj
         )
-        if self.is_moe_layer:
-            shared_fp8 = (
-                self.mlp.shared_experts is not None
-                and supports_fp8_linear_input(self.mlp.shared_experts.gate_up_proj)
-            )
-            routed_fp8 = (
-                getattr(
-                    getattr(self.mlp.experts, "quant_method", None),
-                    "supports_prequant_fp8_dispatch",
-                    False,
-                )
-                is True
-            )
-            self._fuse_post_norm_fp8 = (
-                native_norm_fp8
-                and not self.fuse_norm_quant
-                and (shared_fp8 or routed_fp8)
-            )
-        else:
-            self._fuse_post_norm_fp8 = (
-                native_norm_fp8
-                and not self.fuse_norm_quant
-                and supports_fp8_linear_input(self.mlp.gate_up_proj)
-            )
+        # Routed experts quantize their own inputs. Only a dense or shared
+        # gate/up projection can reuse the norm's per-token FP8 result.
+        mlp = self.mlp.shared_experts if self.is_moe_layer else self.mlp
+        self._fuse_post_norm_fp8 = (
+            native_norm_fp8
+            and mlp is not None
+            and supports_fp8_linear_input(mlp.gate_up_proj)
+        )
 
     @staticmethod
     def _norm_forward(norm, consumer, x, residual, fuse, *args):
@@ -299,7 +279,7 @@ class IluGlmMoeDsaFp8DecoderLayer(IluGlmMoeDsaDecoderLayer):
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            self.fuse_norm_quant
+            self.fuse_norm_quant_int8
             or not (self._fuse_input_norm_fp8 or self._fuse_post_norm_fp8)
             or not _fuse_norm_quant_enabled()
             or not isinstance(hidden_states, torch.Tensor)

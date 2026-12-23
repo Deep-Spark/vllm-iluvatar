@@ -106,6 +106,9 @@ class IluMoERunner(MoERunner):
     logic differs on corex / Iluvatar hardware.
     """
 
+    # Folding changes BF16 accumulation order. Each model opts in per runner.
+    fold_packed_shared_residual: bool = False
+
     # [ILU override] __init__ — delta: elastic-EP patch install + private
     # Iluvatar output scale placement for kernels that scale after reduction.
     def __init__(self, *args, routed_scaling_factor: float = 1.0, **kwargs):
@@ -1019,7 +1022,8 @@ class IluMoERunner(MoERunner):
             # Each DP rank owns a disjoint interval. Fold it before the sum
             # only for small packed batches with no later routed-only transform.
             fold_shared = (
-                use_fused_unpack
+                self.fold_packed_shared_residual
+                and use_fused_unpack
                 and defer_shared_join
                 and compute_dtype == torch.bfloat16
                 and not self.moe_config.is_sequence_parallel

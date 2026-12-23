@@ -74,7 +74,9 @@
 - DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
 
 - GLM-5.2 在 ivcore30 上按投影能力复用 FP8 输入，打包的 FP8 MoE 可在
-  归并时按 DP 行偏移加入共享专家结果。缺少对应能力时保留分步路径。
+  归并时按 DP 行偏移加入共享专家结果。该归并要求启用共享专家与 AllGather 重叠。
+  仅 Q 投影的小批量 Decode 按形状保留 GEMV 分派，V 投影的量化复用独立于
+  `VLLM_ILU_FUSE_NORM_QUANT`。ivcore11 Dense MLP 沿用原分步量化。
   适用条件和回退方法见[支持模型](docs/models/supported_models.md)。
 
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。

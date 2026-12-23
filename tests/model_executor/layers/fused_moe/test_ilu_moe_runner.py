@@ -1703,7 +1703,18 @@ def test_hier_ep_combine_avoids_tp_rescaling_already_reduced_shared():
 
 
 @pytest.mark.parametrize(
-    "reason", [None, "legacy", "pcp", "transform", "large", "fp32", "no_defer"]
+    "reason",
+    [
+        None,
+        "legacy",
+        "pcp",
+        "transform",
+        "large",
+        "fp32",
+        "no_defer",
+        "no_overlap",
+        "not_opted_in",
+    ],
 )
 def test_packed_fp8_join_uses_local_dp_interval(monkeypatch, reason):
     """DP sizes are uneven. Fold once before combine, or keep the old join."""
@@ -1718,11 +1729,13 @@ def test_packed_fp8_join_uses_local_dp_interval(monkeypatch, reason):
     )
 
     runner = _make_stub_runner()
+    if reason != "not_opted_in":
+        runner.fold_packed_shared_residual = True
     runner.moe_config.is_sequence_parallel = False
     runner.moe_config.pcp_size = 2 if reason == "pcp" else 1
     runner.routed_output_transform = MagicMock() if reason == "transform" else None
     runner._is_unquantized_fused_moe_method = lambda: False
-    runner._ag_shared_overlap_enabled = True
+    runner._ag_shared_overlap_enabled = reason != "no_overlap"
     runner._sequence_parallel_context = nullcontext
     runner.gate = MagicMock()
     runner.router = MagicMock(top_k=8)
@@ -1782,7 +1795,7 @@ def test_packed_fp8_join_uses_local_dp_interval(monkeypatch, reason):
     runner._maybe_combine = combine
     shared, _ = runner._forward_impl_decode_packed_fp8(x, None, True)
     assert (shared is None) == (reason is None)
-    if reason == "no_defer":
+    if reason in ("no_defer", "no_overlap"):
         assert events == ["join", "routed", "combine"]
     elif reason is None:
         assert events == ["routed", "join", "combine"]

@@ -189,16 +189,19 @@ def _can_fuse_q_a_norm_fp8_quant(
         or q_c.data_ptr() % 16 != 0
     ):
         return False
+    # With a single consumer, keep small-M GEMV where prequantized
+    # GEMM regresses on the GLM-5.2 TP1 and TP2 projection widths.
+    if attn.indexer is None or attn.skip_topk:
+        m = q_c.shape[0]
+        n = attn.num_local_heads * attn.qk_head_dim
+        if (n == 16384 and m == 1) or (n == 8192 and 4 <= m <= 16):
+            return False
     can_fp8 = getattr(attn, "_can_fuse_q_a_fp8", None)
     if can_fp8 is None:
         can_fp8 = (
             selected_native_backend(FP8_QUANT_OP)
             and supports_fp8_linear_input(attn.q_b_proj)
-            and (
-                attn.indexer is None
-                or attn.skip_topk
-                or supports_fp8_linear_input(attn.indexer.wq_b)
-            )
+            and (attn.indexer is None or supports_fp8_linear_input(attn.indexer.wq_b))
         )
         attn._can_fuse_q_a_fp8 = can_fp8
     return can_fp8
@@ -1760,10 +1763,8 @@ class IluGlmMoeDsaMLAAttention(nn.Module):
 
         can_fuse_o_proj_fp8 = getattr(self, "_can_fuse_o_proj_fp8", None)
         if can_fuse_o_proj_fp8 is None:
-            can_fuse_o_proj_fp8 = (
-                envs.VLLM_ILU_FUSE_NORM_QUANT
-                and supports_fp8_linear_input(self.o_proj)
-                and getattr(self.o_proj, "input_is_parallel", False)
+            can_fuse_o_proj_fp8 = supports_fp8_linear_input(self.o_proj) and getattr(
+                self.o_proj, "input_is_parallel", False
             )
             self._can_fuse_o_proj_fp8 = can_fuse_o_proj_fp8
 

@@ -85,13 +85,38 @@ BF16 输入的 FP8 einsum。仅当输出投影接受逐行量化输入时，V �
 连续的 FP8 数据和每行一个 FP32 缩放值。Q 投影和 Indexer 共用量化结果时，
 两端都必须支持该布局。后端、形状或对齐不满足条件时保留分步路径。
 
-使用支持 `extra_residual_row_offset` 的 ixformer 时，打包的 FP8 MoE 可将本地
-共享专家结果加到对应的 token 行。偏移量为前序 DP rank 的 token 数之和。
-旧版接口继续单独合并共享专家。两项能力可用 ixformer `40a2a131` 复现。
+小批量 Decode 只有 Q 消费时，输出宽度 16384 且 M=1，或输出宽度 8192
+且 M 为 4 至 16 时，保留 BF16 输入，让后端按原策略选择 GEMV。
+当 Indexer 同步参与投影时，两路可复用同一次量化。设置
+`VLLM_ILU_FUSE_NORM_QUANT=0` 可关闭归一化量化融合，不影响 V 到输出投影的
+量化传递。`VLLM_ILU_GLM_DSA_FP8_ABSORB_UP=0` 可恢复 BF16 吸收投影。
+MoE 的 Post Norm 仅为可复用 FP8 输入的共享专家启用融合，路由专家自行量化。
+ivcore11 的 Dense MLP 保留分步激活和 INT8 量化，共享专家沿用原策略。
 
-验证回退时，可设置 `VLLM_ILU_GLM_DSA_FP8_ABSORB_UP=0` 使用 BF16 吸收投影，
-或设置 `VLLM_ILU_FUSE_NORM_QUANT=0` 关闭 Q 的归一化量化融合。
-切换依赖或配置后需重启 worker、重新加载权重并重新捕图。
+### 验证共享专家归并
+
+此项由 TG300 上的 GLM DSA FP8 模型单独启用，其他模型保持原累加顺序。
+使用支持 `extra_residual_row_offset` 的 ixformer，打包的 FP8 MoE 可以在
+归并时加上本地共享专家输出。行偏移为前序 DP rank 的 token 数之和。
+使用下文链接的 ModelZoo 版本，在启动脚本副本中把固定的
+`export VLLM_ILU_MOE_AG_SHARED_OVERLAP=0` 改为
+`export VLLM_ILU_MOE_AG_SHARED_OVERLAP="${VLLM_ILU_MOE_AG_SHARED_OVERLAP:-0}"`。
+该版本的 `dp8` 使用 TP2，验证本路径请使用 TP1、DP8 的 `decode_dp8`。
+
+```bash
+TOPOLOGY=decode_dp8 VLLM_ILU_MOE_AG_SHARED_OVERLAP=1 \
+  VLLM_ILU_MOE_DECODE_PREQUANT_FP8=1 VLLM_ILU_MOE_PACKED_DEFER_SHARED_JOIN=1 \
+  VLLM_ILU_MOE_FUSED_UNPACK_INDEX_EXPAND=1 bash run_serve.sh
+```
+
+各 DP rank 都要有 Decode 请求。使用 ixmm FP4FP8 后端，每卡最多 32 个专家，
+所有 rank 合计的行数乘以 top-k 不超过 512。GLM-5.2 的 top-k 为 8，
+所以含草稿和填充的总行数最多为 64。核对运行日志中是否同时出现
+`fused_unpack=True` 和 `fold_shared=True`。只打开
+`VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP` 不会启用此路径。对照时将
+`VLLM_ILU_MOE_AG_SHARED_OVERLAP` 设为 0，保留分步相加。
+该对照同时改变共享专家重叠，单独评估归并开销需另测算子。
+切换依赖或配置后需重启所有 worker、重新加载权重并重新捕图。
 
 ## GLM-5.2 FP8 的 MTP 贪心选词
 

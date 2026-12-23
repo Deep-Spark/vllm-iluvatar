@@ -529,7 +529,9 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
     )
     selection = select_four_bit_expert_compute(arch, mode, source="block-FP8")
     spec = get_moe_backend(selection).weight_specs[selection.layout]
-    local, h, m = 2, 256, 256
+    # Single expert suffices to verify quant_method parity; multi-expert EP/TP
+    # routing is already exercised by test_source_views_tp_refinement_and_ep.
+    local, h, m = 1, 256, 256
     layer = torch.nn.Module()
     layer._map_global_expert_id_to_local_expert_id = lambda e: e
     loader = make_block_fp8_loader(

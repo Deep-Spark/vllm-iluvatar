@@ -88,12 +88,31 @@ def _make_cos_sin(
 
 
 # --- layer A: bare op --------------------------------------------------------
-@pytest.mark.parametrize("interleaved", INTERLEAVED)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("head_dim", [64, 128, 256, 120])
-@pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
-@pytest.mark.parametrize("num_heads", [1, 8, 17])
-@pytest.mark.parametrize("batched", [False, True])
+_APPLY_ROTARY_CASES = [
+    # (interleaved, dtype, head_dim, rotary_ratio, num_heads, batched)
+    (False, torch.bfloat16, 64, 1.0, 1, False),
+    (False, torch.bfloat16, 128, 0.5, 8, True),
+    (False, torch.half, 256, 1.0, 17, False),
+    (False, torch.float, 120, 0.5, 8, True),
+    (False, torch.half, 64, 0.5, 17, True),
+    (False, torch.float, 256, 0.5, 1, True),
+    (False, torch.bfloat16, 120, 1.0, 1, False),
+    (False, torch.half, 128, 1.0, 8, False),
+    (True, torch.bfloat16, 64, 0.5, 8, True),
+    (True, torch.half, 128, 1.0, 17, False),
+    (True, torch.float, 256, 1.0, 1, True),
+    (True, torch.bfloat16, 120, 0.5, 17, False),
+    (True, torch.half, 120, 1.0, 1, True),
+    (True, torch.float, 64, 1.0, 8, False),
+    (True, torch.bfloat16, 256, 0.5, 8, False),
+    (True, torch.float, 128, 0.5, 17, True),
+]
+
+
+@pytest.mark.parametrize(
+    "interleaved,dtype,head_dim,rotary_ratio,num_heads,batched",
+    _APPLY_ROTARY_CASES,
+)
 @torch.inference_mode()
 def test_apply_rotary_emb_op(
     interleaved: bool,

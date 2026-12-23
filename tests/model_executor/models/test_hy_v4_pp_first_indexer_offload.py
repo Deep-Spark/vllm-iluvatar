@@ -213,14 +213,15 @@ def test_split_and_chunk_slicing_cpu(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CoreX GPU")
-@pytest.mark.parametrize("use_mrope", [False, True])
 @pytest.mark.parametrize(
-    "q_lens,prefix_lens,num_decodes",
+    "use_mrope,q_lens,prefix_lens,num_decodes",
     [
-        ([2560], [79040], 0),
-        ([1749, 811], [79040, 79040], 0),
-        ([600, 705, 1255], [32768, 65536, 49152], 0),
-        ([1524, 1020], [65536, 79040], 16),
+        # Cover single-req, 2-req, 3-req heterogeneous, mixed decode+prefill, and both
+        # plain RoPE and mRoPE without duplicating every shape across both RoPE modes.
+        (False, [2560], [79040], 0),
+        (True, [1749, 811], [79040, 79040], 0),
+        (False, [600, 705, 1255], [32768, 65536, 49152], 0),
+        (True, [1524, 1020], [65536, 79040], 16),
     ],
 )
 def test_gpu_first_indexer_offload_bitwise_exact(
@@ -269,15 +270,15 @@ def test_gpu_first_indexer_offload_bitwise_exact(
     pos_list: list[int] = []
     for r_idx, s_len in enumerate(all_seq_lens):
         n_blk = (s_len + block_size - 1) // block_size
-        blks = torch.arange(
-            next_blk, next_blk + n_blk, dtype=torch.int32, device=device
+        base_blk = next_blk
+        block_table[r_idx, :n_blk] = torch.arange(
+            base_blk, base_blk + n_blk, dtype=torch.int32, device=device
         )
-        block_table[r_idx, :n_blk] = blks
         next_blk += n_blk
         q_len = 1 if r_idx < num_decodes else q_lens[r_idx - num_decodes]
         start_pos = s_len - q_len
         for p in range(start_pos, s_len):
-            blk_id = int(blks[p // block_size].item())
+            blk_id = base_blk + (p // block_size)
             slot_list.append(blk_id * block_size + (p % block_size))
             pos_list.append(p)
 

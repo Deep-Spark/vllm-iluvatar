@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -39,8 +40,7 @@ def test_v1_runner_cannot_silently_ignore_fly():
         IluPlatform.check_and_update_config(cfg)
 
 
-def test_standard_sampler_import_does_not_load_fly_verifier():
-    code = """
+_STANDARD_SAMPLER_IMPORT_CODE = """
 import sys
 from types import SimpleNamespace
 from vllm_iluvatar.ilu_patch.patch_fly import register
@@ -53,19 +53,37 @@ sampler = RejectionSampler(None, spec, 'cpu')
 assert sampler.fly_window_size == 0
 assert 'vllm_iluvatar.v1.worker.gpu.spec_decode.fly_rejection' not in sys.modules
 """
+
+
+_SUBPROCESS_TIMEOUT_SECONDS = 120
+
+
+@pytest.fixture(scope="module")
+def _standard_import_check():
+    """Run the CPU-only import isolation subprocess concurrently with GPU tests."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            subprocess.run,
+            [sys.executable, "-c", _STANDARD_SAMPLER_IMPORT_CODE],
+            env={**os.environ, "VLLM_ILU_ENABLE_FLY_REJECTION": "1"},
+            check=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        yield fut
+
+
+def test_greedy_recovery_after_fly_window(_standard_import_check, cuda_device):
+    # vLLM workers install process-wide import hooks on startup. Exercise a fresh
+    # worker interpreter across both probability-floor acceptance and rejection.
     subprocess.run(
-        [sys.executable, "-c", code],
-        env={**os.environ, "VLLM_ILU_ENABLE_FLY_REJECTION": "1"},
+        [sys.executable, __file__, cuda_device],
         check=True,
+        timeout=_SUBPROCESS_TIMEOUT_SECONDS,
     )
 
 
-@pytest.mark.parametrize("floor,expected", [(0.01, 3), (0.9, 0)])
-def test_greedy_recovery_after_fly_window(floor, expected, cuda_device):
-    # vLLM workers install process-wide import hooks on startup. Exercise a fresh worker interpreter.
-    subprocess.run(
-        [sys.executable, __file__, str(floor), str(expected), cuda_device], check=True
-    )
+def test_standard_sampler_import_does_not_load_fly_verifier(_standard_import_check):
+    _standard_import_check.result()
 
 
 def run_worker_case(floor, expected, device):
@@ -103,4 +121,6 @@ def run_worker_case(floor, expected, device):
 
 
 if __name__ == "__main__":
-    run_worker_case(float(sys.argv[1]), int(sys.argv[2]), sys.argv[3])
+    device = sys.argv[1]
+    for floor, expected in ((0.01, 3), (0.9, 0)):
+        run_worker_case(floor, expected, device)

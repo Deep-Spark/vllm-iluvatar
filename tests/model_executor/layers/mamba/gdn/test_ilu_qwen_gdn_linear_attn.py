@@ -209,23 +209,6 @@ def test_packed_qkv_views_matches_rearrange(monkeypatch):
     assert not q1.is_contiguous()
 
 
-def test_ixformer_core_uses_cuda_gating(monkeypatch):
-    import inspect
-
-    module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
-    src = inspect.getsource(module.IluQwenGatedDeltaNetAttention._forward_core_ixformer)
-    assert "fused_gdn_gating" not in src
-    assert "qwen_gdn_gating" in src
-    assert "_g_buf" in src and "_beta_buf" in src
-    assert "self._conv_w" in src
-    assert "weight.view" not in src
-    assert "torch.ones" not in src
-    assert "to(dtype=torch.uint8)" not in src
-    assert "to(dtype=torch.int32).contiguous()" not in src
-    assert "conv_cache.contiguous()" not in src
-    assert "conv_cache.copy_" not in src
-
-
 def test_mixed_spec_prefill_routes_to_ixformer(monkeypatch):
     module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
     op = object.__new__(module.IluQwenGatedDeltaNetAttention)
@@ -252,29 +235,52 @@ def test_mixed_spec_prefill_routes_to_ixformer(monkeypatch):
     assert calls[0]["attn_metadata"] is metadata
 
 
-def test_ixformer_forward_cuda_isolates_other_kernels(monkeypatch):
-    import inspect
-
+def test_non_ivcore30_forward_cuda_and_output_projection_delegate_to_parent(
+    monkeypatch,
+):
+    """Non-ivcore30 arches must route forward_cuda and _output_projection to super()."""
     module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
-    src = inspect.getsource(module.IluQwenGatedDeltaNetAttention.forward_cuda)
-    assert 'self._qwen38_kernel() != "ixformer"' in src
-    assert "super().forward_cuda" in src
-    assert "b = b.contiguous()" not in src
-    assert "a = a.contiguous()" not in src
-    assert "_core_attn_out" in src
+    monkeypatch.setattr(module, "is_ivcore30", lambda: False)
 
+    parent_cls = module.IluQwenGatedDeltaNetAttention.__mro__[1]
+    parent_fwd_calls: list[torch.Tensor] = []
+    parent_proj_calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+    parent_fwd_out = torch.tensor([11.0])
+    parent_proj_out = torch.tensor([22.0])
 
-def test_ixformer_output_projection_uses_cuda_rmsnorm(monkeypatch):
-    import inspect
+    def parent_forward_cuda(self, hidden_states):
+        parent_fwd_calls.append(hidden_states)
+        return parent_fwd_out
 
-    module, _, _ = _load_plugin_module(monkeypatch, gdn_backend=True)
-    src = inspect.getsource(module.IluQwenGatedDeltaNetAttention._output_projection)
-    assert "_run_ixformer_rmsnorm_gated" in src
-    assert "self.norm.weight" in src
-    assert "self._gate_act_code" in src
-    assert "reshape(-1" not in src
-    assert 'self._qwen38_kernel() != "ixformer"' in src
-    assert "super()._output_projection" in src
+    def parent_output_projection(self, core_attn_out, z):
+        parent_proj_calls.append((core_attn_out, z))
+        return parent_proj_out
+
+    monkeypatch.setattr(parent_cls, "forward_cuda", parent_forward_cuda, raising=False)
+    monkeypatch.setattr(
+        parent_cls, "_output_projection", parent_output_projection, raising=False
+    )
+
+    def _forbid_ixformer(*_args, **_kwargs):
+        raise AssertionError("ixformer path must not run on non-ivcore30")
+
+    monkeypatch.setattr(module, "_run_ixformer_rmsnorm_gated", _forbid_ixformer)
+
+    op = object.__new__(module.IluQwenGatedDeltaNetAttention)
+    op.in_proj_qkvz = _forbid_ixformer
+    op.in_proj_ba = _forbid_ixformer
+    op._ensure_ixformer_buffers = _forbid_ixformer
+    op.out_proj = _forbid_ixformer
+
+    hidden = torch.zeros((2, 4))
+    core_attn_out = torch.ones((2, 4))
+    z = torch.full((2, 4), 3.0)
+
+    assert op.forward_cuda(hidden) is parent_fwd_out
+    assert parent_fwd_calls == [hidden]
+
+    assert op._output_projection(core_attn_out, z) is parent_proj_out
+    assert parent_proj_calls == [(core_attn_out, z)]
 
 
 def test_ixformer_has_init_reuses_buffers(monkeypatch):

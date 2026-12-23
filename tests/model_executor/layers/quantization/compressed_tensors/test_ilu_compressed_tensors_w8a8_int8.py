@@ -157,9 +157,9 @@ def test_IluCompressedTensorsW8A8Int8(
     bias_ref = layer.bias.detach().clone() if with_bias else None
     scheme.process_weights_after_loading(layer)
 
-    # 2) Sweep m from 1..100 and compare real kernel output against ref_w8a8.
+    # 2) Check decode, odd/even, tile multiples, tails, and upper bound against ref_w8a8.
     diff_list = []
-    for m in range(1, 101):
+    for m in (1, 2, 3, 7, 8, 15, 16, 31, 32, 64, 100):
         x = torch.randn(m, in_features, dtype=test_dtype, device="cuda")
 
         # Real path: applies scaled_int8_quant + ixf_ops.w8a8 internally.

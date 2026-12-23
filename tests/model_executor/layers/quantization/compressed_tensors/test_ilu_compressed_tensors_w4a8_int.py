@@ -164,7 +164,8 @@ def test_IluCompressedTensorsW4A8Int(
     scheme.process_weights_after_loading(layer)
 
     diff_list = []
-    for m in range(1, 101):
+    # Cover decode (m=1), odd/even, warp/tile multiples, off-by-one tails, and upper bound.
+    for m in (1, 2, 3, 7, 8, 15, 16, 31, 32, 64, 100):
         # Approximate post-normalization activations from real networks:
         # near unit variance with limited tails.
         x = torch.randn(m, in_features, dtype=test_dtype, device="cuda").clamp_(

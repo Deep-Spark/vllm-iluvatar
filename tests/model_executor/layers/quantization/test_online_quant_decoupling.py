@@ -26,6 +26,7 @@ import ast
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -191,10 +192,8 @@ def test_shared_backend_modules_have_no_third_party_compressed_tensors_import():
     )
 
 
-def test_online_w4a8_moe_layout_without_compressed_tensors():
-    """Online W4A8 layout, quantizer, and TN->NN repacker work with offline compressed_tensors blocked."""
-    _run_with_blocked_compressed_tensors(
-        """
+_BLOCKED_SCRIPTS = {
+    "layout": """
 import sys
 import torch
 from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
@@ -305,16 +304,8 @@ for logical_n, logical_k in ((128, 256), (96, 200)):
 assert not any(
     m == BLOCKED or m.startswith(BLOCKED + ".") for m in sys.modules
 ), "offline compressed_tensors was imported!"
-"""
-    )
-
-
-@requires_cuda
-def test_online_linear_and_glm_loop_mtp_without_compressed_tensors():
-    """Real GPU execution of online Native/FP8/MXFP8->W8A8 Linear and GLM-5.4 MTP
-    with offline ``vllm_iluvatar...compressed_tensors`` blocked."""
-    _run_with_blocked_compressed_tensors(
-        """
+""",
+    "linear": """
 import sys
 from types import SimpleNamespace
 import torch
@@ -485,17 +476,8 @@ assert rel_err_head < 0.02, f"draft lm_head W8A8 rel_err too high: {rel_err_head
 assert not any(
     m == BLOCKED or m.startswith(BLOCKED + ".") for m in sys.modules
 ), "offline compressed_tensors was imported!"
-"""
-    )
-
-
-@requires_cuda
-def test_online_w4a8_moe_compute_and_quantizers_without_compressed_tensors():
-    """Real GPU execution of IxInferW4A8Backend (NN & TN) fed by online FP8->W4A8
-    quantization + MXFP4->W4A8 quantizer with independent FP32 verification and
-    offline ``vllm_iluvatar...compressed_tensors`` blocked."""
-    _run_with_blocked_compressed_tensors(
-        """
+""",
+    "compute": """
 import sys
 import torch
 import torch.nn.functional as F
@@ -663,8 +645,40 @@ assert rel_err_mx_w4 < 0.20, f"quantize_mxfp4_to_w4a8_nn rel_err too high: {rel_
 assert not any(
     m == BLOCKED or m.startswith(BLOCKED + ".") for m in sys.modules
 ), "offline compressed_tensors was imported!"
-"""
-    )
+""",
+}
+
+
+@pytest.fixture(scope="module")
+def _blocked_subprocess_results():
+    """Run the 3 independent blocked-import subprocess checks concurrently."""
+    with ThreadPoolExecutor(max_workers=len(_BLOCKED_SCRIPTS)) as pool:
+        futs = {
+            name: pool.submit(_run_with_blocked_compressed_tensors, script)
+            for name, script in _BLOCKED_SCRIPTS.items()
+        }
+        yield futs
+
+
+def test_online_w4a8_moe_layout_without_compressed_tensors(
+    _blocked_subprocess_results,
+):
+    """Online W4A8 layout, quantizer, and TN->NN repacker work with offline compressed_tensors blocked."""
+    _blocked_subprocess_results["layout"].result()
+
+
+def test_online_linear_and_glm_loop_mtp_without_compressed_tensors(
+    _blocked_subprocess_results,
+):
+    """Online W8A8 Linear and GLM-5.4 MTP work with offline compressed_tensors blocked."""
+    _blocked_subprocess_results["linear"].result()
+
+
+def test_online_w4a8_moe_compute_and_quantizers_without_compressed_tensors(
+    _blocked_subprocess_results,
+):
+    """Online W4A8 MoE quantizers and backend compute work with offline compressed_tensors blocked."""
+    _blocked_subprocess_results["compute"].result()
 
 
 @requires_cuda

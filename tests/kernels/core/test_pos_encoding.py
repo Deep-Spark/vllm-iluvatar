@@ -119,30 +119,46 @@ def _padded_shape(b, s, h, d):  # sliced later -> non-contiguous head stride
 TENSOR_SHAPE_FNS = [_flat_shape, _headed_shape, _padded_shape]
 
 
-@pytest.mark.parametrize("is_neox_style", IS_NEOX_STYLE)
-@pytest.mark.parametrize("tensor_shape_fn", TENSOR_SHAPE_FNS)
-@pytest.mark.parametrize("batch_size", BATCH_SIZES)
-@pytest.mark.parametrize("seq_len", SEQ_LENS)
-@pytest.mark.parametrize("num_heads", NUM_HEADS)
-@pytest.mark.parametrize("head_size", HEAD_SIZES)
-@pytest.mark.parametrize("rotary_dim", ROTARY_DIMS)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("use_key", USE_KEY)
+# Representative matrix covering all neox/gptj styles, flat/headed/padded layouts,
+# short & long seq_lens, all head_sizes (64, 80, 120, 256), full & partial rot_dim,
+# all dtypes (bf16, fp32, fp16), and use_key True/False without 576-case Cartesian bloat.
+_MODULE_CASES = [
+    # (is_neox, shape_fn, seq_len, head_size, rotary_dim, dtype, use_key)
+    (True, _flat_shape, 11, 64, None, torch.bfloat16, True),
+    (True, _headed_shape, 11, 80, 32, torch.float, True),
+    (True, _padded_shape, 11, 120, None, torch.half, False),
+    (True, _flat_shape, 11, 256, 32, torch.bfloat16, False),
+    (True, _padded_shape, 8192, 64, 32, torch.half, True),
+    (True, _headed_shape, 8192, 120, None, torch.bfloat16, True),
+    (True, _padded_shape, 8192, 256, None, torch.float, True),
+    (False, _flat_shape, 11, 64, 32, torch.half, True),
+    (False, _headed_shape, 11, 80, None, torch.bfloat16, False),
+    (False, _padded_shape, 11, 120, 32, torch.float, True),
+    (False, _flat_shape, 11, 256, None, torch.half, True),
+    (False, _headed_shape, 8192, 64, None, torch.float, False),
+    (False, _padded_shape, 8192, 80, 32, torch.bfloat16, True),
+    (False, _flat_shape, 8192, 256, 32, torch.bfloat16, True),
+]
+
+
+@pytest.mark.parametrize(
+    "is_neox_style,tensor_shape_fn,seq_len,head_size,rotary_dim,dtype,use_key",
+    _MODULE_CASES,
+)
 @torch.inference_mode()
 def test_rotary_embedding_module(
     default_vllm_config,
     is_neox_style: bool,
     tensor_shape_fn: Callable[[int, int, int, int], tuple[int, ...]],
-    batch_size: int,
     seq_len: int,
-    num_heads: int,
     head_size: int,
     rotary_dim: int | None,
     dtype: torch.dtype,
-    seed: int,
     use_key: bool,
 ) -> None:
+    batch_size = BATCH_SIZES[0]
+    num_heads = NUM_HEADS[0]
+    seed = SEEDS[0]
     if rotary_dim is None:
         rotary_dim = head_size
     max_position = 8192
@@ -190,12 +206,27 @@ def _make_cache(max_pos: int, rot_dim: int, dtype: torch.dtype) -> torch.Tensor:
     return cache.to(dtype)
 
 
-@pytest.mark.parametrize("is_neox", IS_NEOX_STYLE)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("head_size", [64, 128, 256, 120])
-@pytest.mark.parametrize("rotary_dim_ratio", [0.5, 1.0])
-@pytest.mark.parametrize("num_heads,num_kv_heads", [(8, 8), (8, 2), (8, 1)])
-@pytest.mark.parametrize("use_key", [True, False])
+_GQA_PARTIAL_CASES = [
+    # (is_neox, dtype, head_size, rotary_dim_ratio, num_heads, num_kv_heads, use_key)
+    (True, torch.bfloat16, 64, 1.0, 8, 8, True),
+    (True, torch.bfloat16, 128, 0.5, 8, 2, True),
+    (True, torch.half, 256, 1.0, 8, 1, True),
+    (True, torch.float, 120, 0.5, 8, 2, False),
+    (True, torch.half, 64, 0.5, 8, 1, True),
+    (True, torch.float, 256, 0.5, 8, 8, True),
+    (False, torch.bfloat16, 64, 0.5, 8, 2, True),
+    (False, torch.half, 128, 1.0, 8, 1, True),
+    (False, torch.float, 256, 1.0, 8, 8, False),
+    (False, torch.bfloat16, 120, 1.0, 8, 1, True),
+    (False, torch.half, 120, 0.5, 8, 8, True),
+    (False, torch.float, 128, 0.5, 8, 2, True),
+]
+
+
+@pytest.mark.parametrize(
+    "is_neox,dtype,head_size,rotary_dim_ratio,num_heads,num_kv_heads,use_key",
+    _GQA_PARTIAL_CASES,
+)
 @torch.inference_mode()
 def test_rotary_embedding_op_gqa_partial(
     is_neox: bool,

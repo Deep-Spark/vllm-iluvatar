@@ -14,6 +14,7 @@
 #include <limits>
 #include <tuple>
 
+#include "core/device_check.h"
 #include "ops.h"
 #include "utils.cuh"
 
@@ -328,7 +329,8 @@ void launch_fused_qk_rmsnorm_gate(
 
 void check_cuda(const torch::Tensor& tensor, const char* name,
                 const torch::Device& device) {
-  TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
+  TORCH_CHECK(is_cuda_or_privateuseone(tensor), name,
+              " must be a CUDA or Iluvatar PrivateUse1 tensor");
   TORCH_CHECK(tensor.device() == device, name,
               " must be on the same device as q_gate");
 }
@@ -341,7 +343,8 @@ fused_qk_rmsnorm_rope_gate(
     torch::Tensor& k_weight, torch::Tensor& cos_sin_cache,
     torch::Tensor& positions, double epsilon, int64_t num_q_heads,
     int64_t num_kv_heads, int64_t head_dim, int64_t rotary_dim) {
-  TORCH_CHECK(q_gate.is_cuda(), "q_gate must be a CUDA tensor");
+  TORCH_CHECK(is_cuda_or_privateuseone(q_gate),
+              "q_gate must be a CUDA or Iluvatar PrivateUse1 tensor");
   const auto device = q_gate.device();
   check_cuda(k, "k", device);
   check_cuda(q_weight, "q_weight", device);
@@ -513,7 +516,8 @@ fused_qk_rmsnorm_gate(
     torch::Tensor& q_gate, torch::Tensor& k, torch::Tensor& q_weight,
     torch::Tensor& k_weight, double epsilon, int64_t num_q_heads,
     int64_t num_kv_heads, int64_t head_dim) {
-  TORCH_CHECK(q_gate.is_cuda(), "q_gate must be a CUDA tensor");
+  TORCH_CHECK(is_cuda_or_privateuseone(q_gate),
+              "q_gate must be a CUDA or Iluvatar PrivateUse1 tensor");
   const auto device = q_gate.device();
   check_cuda(k, "k", device);
   check_cuda(q_weight, "q_weight", device);

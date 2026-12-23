@@ -12,6 +12,7 @@
 
 #include <vector>
 
+#include "core/device_check.h"
 #include "ops.h"
 
 namespace vllm_iluvatar {
@@ -19,7 +20,8 @@ namespace vllm_iluvatar {
 // Return a tensor that aliases the same storage as ``tensor`` without holding a
 // reference on it (a "weak" view), matching vLLM's torch.ops._C.weak_ref_tensor.
 torch::Tensor weak_ref_tensor(torch::Tensor& tensor) {
-  TORCH_CHECK(tensor.is_cuda(), "Tensor must be on CUDA device");
+  TORCH_CHECK(is_cuda_or_privateuseone(tensor),
+              "Tensor must be on a CUDA or Iluvatar PrivateUse1 device");
 
   void* data_ptr = tensor.data_ptr();
   std::vector<int64_t> sizes = tensor.sizes().vec();

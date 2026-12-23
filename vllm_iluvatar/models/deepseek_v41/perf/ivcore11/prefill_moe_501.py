@@ -17,6 +17,9 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
 )
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    expand_packed_routed_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -102,8 +105,73 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
         output: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
         w13_gemm_mode=None,
+        quantized_input=None,
     ) -> torch.Tensor:
         nonlocal attested_once
+        packed_q = False
+        if quantized_input is not None:
+            if w13_pad:
+                return orig_run_standard(
+                    x,
+                    rt_weights,
+                    topk_weights,
+                    topk_ids,
+                    expert_map,
+                    workspace=workspace,
+                    output=output,
+                    residual=residual,
+                    w13_gemm_mode=w13_gemm_mode,
+                    quantized_input=quantized_input,
+                )
+            if not (isinstance(quantized_input, tuple) and len(quantized_input) == 2):
+                raise ValueError(
+                    "quantized_input must be a (q_or_packet, scale_or_offset) tuple"
+                )
+            source, source_scale = quantized_input
+            packed_q = type(source_scale) is int
+            if (
+                not isinstance(source, torch.Tensor)
+                or source.dtype != torch.int8
+                or source.ndim != 2
+                or not source.is_contiguous()
+            ):
+                raise ValueError("Invalid INT8 quantized_input tensor")
+            if packed_q:
+                if (
+                    source_scale != compute.hidden
+                    or source.shape[1] < compute.hidden + 4
+                    or source.shape[1] % 16 != 0
+                ):
+                    raise ValueError("Invalid packed INT8 quantized_input")
+            elif (
+                source.shape[1] != compute.hidden
+                or not isinstance(source_scale, torch.Tensor)
+                or source_scale.dtype != torch.float32
+                or source_scale.device != source.device
+                or source_scale.numel() != source.shape[0]
+            ):
+                raise ValueError("Invalid unpacked INT8 quantized_input")
+            if x.shape[0] != source.shape[0]:
+                raise ValueError("quantized_input row count must match x")
+            if output is None:
+                raise ValueError(
+                    "Packed INT8 quantized_input requires an explicit output tensor"
+                )
+            if (
+                output.ndim != 2
+                or output.shape != (source.shape[0], compute.hidden)
+                or output.device != source.device
+                or output.dtype not in (torch.bfloat16, torch.float16)
+                or not output.is_contiguous()
+            ):
+                raise ValueError(
+                    "Packed INT8 quantized_input requires a contiguous [N, hidden] "
+                    "BF16/FP16 output"
+                )
+            output_dtype = output.dtype
+        else:
+            output_dtype = x.dtype if output is None else output.dtype
+
         num_tokens = x.shape[0]
         if num_tokens == 0:
             if output is None:
@@ -135,6 +203,7 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
                 output=output,
                 residual=residual,
                 w13_gemm_mode=w13_gemm_mode,
+                quantized_input=quantized_input,
             )
 
         m_tot = topk_ids.numel()
@@ -158,16 +227,35 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
         )
         inverse, order, counts_gpu = res[0], res[1], res[2]
 
-        q1, scale1 = ops.moe_expand_input_dynamic_scaled_int8(
-            hidden_states=x,
-            dst_to_src=order,
-            dst_tokens=m_tot,
-            topk=topk,
-            src_to_dst=inverse,
-            output_format=0,
-            check_valid=True,
-            **w13_pad_args,
-        )
+        if quantized_input is None:
+            q1, scale1 = ops.moe_expand_input_dynamic_scaled_int8(
+                hidden_states=x,
+                dst_to_src=order,
+                dst_tokens=m_tot,
+                topk=topk,
+                src_to_dst=inverse,
+                output_format=0,
+                check_valid=True,
+                **w13_pad_args,
+            )
+        else:
+            source, source_scale = quantized_input
+            if packed_q:
+                q1, scale1 = expand_packed_routed_rows(
+                    source, source_scale, inverse, m_tot, topk
+                )
+            else:
+                q1 = source.new_empty((m_tot, compute.hidden), dtype=torch.int8)
+                scale1 = source.new_empty((m_tot,), dtype=torch.float32)
+                ops.moe_expand_input_ep(
+                    hidden_states=source,
+                    src_to_expert_row=inverse,
+                    expand_tokens=m_tot,
+                    topk=topk,
+                    output=q1,
+                    input_scale=source_scale.reshape(-1),
+                    output_scale=scale1,
+                )
         s13 = rt_weights.w13_weight_scale
         w13_scales_1d = (
             s13.view(-1) if s13.is_contiguous() else s13.reshape(-1).contiguous()
@@ -180,7 +268,7 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
             if scale1.is_contiguous()
             else scale1.reshape(-1).contiguous(),
             w13_scales_1d,
-            x.dtype,
+            output_dtype,
             counts_gpu,
             output=inter,
         )
@@ -210,7 +298,7 @@ def _install_prefill_run_standard(compute, weights, *, layer_id: int) -> bool:
             if scale2.is_contiguous()
             else scale2.reshape(-1).contiguous(),
             w2_scales_1d,
-            x.dtype,
+            output_dtype,
             counts_gpu,
             dst_to_src=order,
             output=out_w2,

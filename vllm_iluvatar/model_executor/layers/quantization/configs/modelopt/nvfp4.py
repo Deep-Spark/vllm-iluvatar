@@ -25,11 +25,14 @@ class IluModelOptNvFp4Config(ModelOptNvFp4Config):
     # [ILU override] ModelOptQuantConfigBase.get_quant_method — delta: routed
     # experts (not excluded) return IluModelOptNvFp4MoEMethod instead of
     # community ModelOptNvFp4FusedMoE; that method picks its own conversion
-    # target per architecture. Everything else (linear, attention, KV,
-    # excluded layers) is left to super().
+    # target per architecture and host-stages the checkpoint so conversion
+    # does not keep a full NVFP4 layer on GPU. Everything else (linear,
+    # attention, KV, excluded layers) is left to super().
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
             return IluModelOptNvFp4MoEMethod(
-                quant_config=self, moe_config=layer.moe_config
+                quant_config=self,
+                moe_config=layer.moe_config,
+                stage_on_cpu=True,
             )
         return super().get_quant_method(layer, prefix)

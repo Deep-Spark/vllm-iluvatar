@@ -12,8 +12,9 @@ ixmm. Everything after the conversion is the lifecycle in
 
 Unlike those two, NVFP4 does not stream: a shard carries four checkpoint
 tensors (values, block scale, per-expert global, input scale) and the paired
-loader pairs exactly two, so this loads everything and converts in expert
-chunks.
+loader pairs exactly two. Checkpoint tensors therefore stay on the host.
+Conversion pads a chunk on the source device when the runtime shape needs it,
+uploads that chunk, converts on device, then drops it before the next chunk.
 """
 
 from __future__ import annotations
@@ -37,9 +38,6 @@ from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding
     pad_online_w4a8_config,
     validate_contiguous_expert_map,
     validate_w4a8_tn_min_experts,
-)
-from vllm_iluvatar.model_executor.layers.quantization.common.weight_utils import (
-    publish_derived_weight,
 )
 from vllm_iluvatar.model_executor.layers.quantization.conversions.nvfp4_to_w4a8 import (
     convert_nvfp4_to_w4a8,
@@ -129,6 +127,10 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
     """
 
     compute_source = "NVFP4"
+    # Host-staged NVFP4 must not be hoisted as a whole layer: that puts the
+    # full source on GPU next to the converted destination. Conversion itself
+    # moves one expert chunk at a time.
+    requires_device_loading = False
 
     # [ILU override] ModelOptNvFp4FusedMoE.__init__ — delta: skip the parent
     # body (it calls select_nvfp4_moe_backend, which off NVIDIA lands on MARLIN)
@@ -143,7 +145,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         quant_config: ModelOptNvFp4Config,
         moe_config: FusedMoEConfig,
         *,
-        stage_on_cpu: bool = False,
+        stage_on_cpu: bool = True,
         validate_checkpoint: bool = False,
         expert_chunk_size: int = _IXMM_EXPERT_CHUNK,
     ) -> None:
@@ -198,8 +200,9 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
     def k_alignment(self):
         return _CONVERSION_ALIGNMENT.get(self._target_spec().format_id, _W4A8_ALIGNMENT)
 
-    # [ILU override] ModelOptNvFp4FusedMoE.create_weights — delta: optional
-    # host staging and per-local-expert load coverage; reuse community layouts.
+    # [ILU override] ModelOptNvFp4FusedMoE.create_weights — delta: host-stage
+    # by default (pure modelopt_fp4 and mixed mxfp8) and per-local-expert load
+    # coverage; reuse community layouts.
     def create_weights(
         self,
         layer,
@@ -308,10 +311,6 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         global13 = layer.w13_weight_scale_2
         if not torch.equal(global13[:, 0], global13[:, 1]):
             raise ValueError("NVFP4 gate/up global scales must match")
-        globals_by_group = {
-            "w13": global13[:, 0].contiguous(),
-            "w2": layer.w2_weight_scale_2.contiguous(),
-        }
         # Host-staged checkpoint parameters stay on CPU; the derived image must
         # be built where the compute runs.
         source_device = layer.w13_weight.device
@@ -321,61 +320,15 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
             else torch.device("cuda", torch.cuda.current_device())
         )
 
-        for group, global_scale in globals_by_group.items():
-            weight = getattr(layer, group + "_weight")
-            scale = getattr(layer, group + "_weight_scale")
-            if weight.dtype is not torch.uint8 or not weight.is_contiguous():
-                raise ValueError(
-                    f"{group}_weight expected contiguous uint8, got "
-                    f"{weight.dtype} contiguous={weight.is_contiguous()}"
-                )
-            if scale.dtype is not torch.float8_e4m3fn:
-                raise ValueError(
-                    f"{group}_weight_scale expected float8_e4m3fn, got {scale.dtype}"
-                )
-            if not torch.isfinite(global_scale).all() or not (global_scale > 0).all():
-                raise ValueError(f"Invalid global scales for {group}_weight")
-
-            experts, n, packed_k = weight.shape
-            runtime_n, runtime_k = n, packed_k * 2
-            if selection.name == "ixinfer_w4a8":
-                runtime_n, runtime_k = (
-                    (2 * compute.intermediate, compute.w13_k)
-                    if group == "w13"
-                    else (compute.w2_n, compute.w2_k)
-                )
-            weight_shape, scale_shape = spec.shapes(experts, runtime_n, runtime_k)
-            out_weight = torch.empty(
-                weight_shape, dtype=spec.weight_dtype, device=device
+        for group in ("w13", "w2"):
+            self._convert_and_publish_group(
+                layer,
+                group,
+                spec=spec,
+                compute=compute,
+                selection=selection,
+                device=device,
             )
-            out_scale = torch.empty(scale_shape, dtype=spec.scale_dtype, device=device)
-            for begin in range(0, experts, self.expert_chunk_size):
-                end = min(begin + self.expert_chunk_size, experts)
-                chunk_weight = weight[begin:end].to(device)
-                chunk_scale = scale[begin:end].to(device)
-                if (runtime_n, runtime_k) != (n, packed_k * 2):
-                    halves = 2 if group == "w13" else 1
-                    chunk_weight = self._pad_chunk(
-                        chunk_weight, halves, runtime_n, runtime_k // 2
-                    )
-                    chunk_scale = self._pad_chunk(
-                        chunk_scale, halves, runtime_n, runtime_k // _NVFP4_GROUP_SIZE
-                    )
-                self._convert_chunk(
-                    spec,
-                    chunk_weight,
-                    chunk_scale,
-                    global_scale[begin:end].to(device),
-                    out_weight[begin:end],
-                    out_scale[begin:end],
-                )
-            if not torch.isfinite(out_scale).all():
-                raise ValueError(f"Invalid or non-finite NVFP4 {group} weights")
-            # Host-staged checkpoint parameters are restored to CPU by vLLM's
-            # loader context; derived buffers must stay on the compute device.
-            publish = publish_derived_weight if self.stage_on_cpu else replace_parameter
-            publish(layer, group + "_weight", out_weight)
-            publish(layer, group + "_weight_scale", out_scale)
 
         for name in _UNUSED_AFTER_CONVERSION:
             if name in layer._parameters:
@@ -387,6 +340,75 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         layer._already_called_process_weights_after_loading = True
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    def _convert_and_publish_group(
+        self, layer, group, *, spec, compute, selection, device
+    ):
+        # One group per frame: returning drops chunk GPU sources before the
+        # next group allocates.
+        weight = getattr(layer, group + "_weight")
+        scale = getattr(layer, group + "_weight_scale")
+        global_scale = (
+            layer.w13_weight_scale_2[:, 0].contiguous()
+            if group == "w13"
+            else layer.w2_weight_scale_2.contiguous()
+        )
+        if weight.dtype is not torch.uint8 or not weight.is_contiguous():
+            raise ValueError(
+                f"{group}_weight expected contiguous uint8, got "
+                f"{weight.dtype} contiguous={weight.is_contiguous()}"
+            )
+        if scale.dtype is not torch.float8_e4m3fn:
+            raise ValueError(
+                f"{group}_weight_scale expected float8_e4m3fn, got {scale.dtype}"
+            )
+        if not torch.isfinite(global_scale).all() or not (global_scale > 0).all():
+            raise ValueError(f"Invalid global scales for {group}_weight")
+
+        experts, n, packed_k = weight.shape
+        runtime_n, runtime_k = n, packed_k * 2
+        if selection.name == "ixinfer_w4a8":
+            runtime_n, runtime_k = (
+                (2 * compute.intermediate, compute.w13_k)
+                if group == "w13"
+                else (compute.w2_n, compute.w2_k)
+            )
+        weight_shape, scale_shape = spec.shapes(experts, runtime_n, runtime_k)
+
+        out_weight = torch.empty(weight_shape, dtype=spec.weight_dtype, device=device)
+        out_scale = torch.empty(scale_shape, dtype=spec.scale_dtype, device=device)
+        needs_pad = (runtime_n, runtime_k) != (n, packed_k * 2)
+        halves = 2 if group == "w13" else 1
+        for begin in range(0, experts, self.expert_chunk_size):
+            end = min(begin + self.expert_chunk_size, experts)
+            # Pad on the source device first so a host-staged chunk never
+            # occupies GPU memory as both the checkpoint slice and the padded
+            # runtime image.
+            chunk_weight = weight[begin:end]
+            chunk_scale = scale[begin:end]
+            if needs_pad:
+                chunk_weight = self._pad_chunk(
+                    chunk_weight, halves, runtime_n, runtime_k // 2
+                )
+                chunk_scale = self._pad_chunk(
+                    chunk_scale, halves, runtime_n, runtime_k // _NVFP4_GROUP_SIZE
+                )
+            chunk_weight = chunk_weight.to(device)
+            chunk_scale = chunk_scale.to(device)
+            chunk_global = global_scale[begin:end].to(device)
+            self._convert_chunk(
+                spec,
+                chunk_weight,
+                chunk_scale,
+                chunk_global,
+                out_weight[begin:end],
+                out_scale[begin:end],
+            )
+            del chunk_weight, chunk_scale, chunk_global
+        if not torch.isfinite(out_scale).all():
+            raise ValueError(f"Invalid or non-finite NVFP4 {group} weights")
+        replace_parameter(layer, group + "_weight", out_weight)
+        replace_parameter(layer, group + "_weight_scale", out_scale)
 
     @staticmethod
     def _pad_chunk(tensor, halves, padded_n, padded_cols):

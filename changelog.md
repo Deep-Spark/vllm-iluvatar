@@ -14,7 +14,7 @@
 
 ### Added
 
-- HY4 在 BI-V150 上支持 INT8 MLA 和索引缓存、V2 位置暂存及 TP1 的 W8A8 布局优化。
+- HY4 在 BI-V150 上支持 INT8 MLA 和索引缓存、V2 位置暂存及 TP1 的在线和离线 W8A8 布局优化。
   iHC、Q 量化、有效前缀和门控量化四项预填充开关默认关闭。
   开关组合、旧名兼容和恢复步骤见[HY4 使用说明](docs/guides/hy4-bi150-snapshot.md)。
 

@@ -11,8 +11,9 @@ gate calibration files.
 
 ## Dependencies
 
-The integration uses IxFormer `10f9c33d` on master, which includes PR #852. Its
-`third_party/ixinfer` gitlink selects ixinfer `c9fce8af`. Use matching Python
+The Dockerfile pins IxFormer `2e88b465`, which includes HY4 support from PR #852.
+The original HY4 integration used `10f9c33d`. Both revisions use the same
+`third_party/ixinfer` gitlink for ixInfer `c9fce8af`. Use matching Python
 and native builds. The INT8 Q path calls the public `concat_mla_q_int8` API.
 The prefill iHC option requires the `ihc_split` module at model initialization.
 Leaving the option off avoids that dependency on the default path.
@@ -27,7 +28,7 @@ first four rows default to off. All four require MR.
 | `VLLM_ILU_HYV4_PREFILL_IHC=1` | FP32 prefill projection, fused post/pre, optional split weights and row statistics | Requires `FUSE_IHC=1`. Above 64 tokens, widths 4096 and 6144 use a separate RMSNorm. Width 3072 keeps the existing FP32 path. |
 | `VLLM_ILU_HYV4_FUSED_Q_INT8=1` | Pack and quantize NoPE512/RoPE64 Q | Requires INT8 KV. With fusion off, concatenate in BF16 and then quantize. |
 | `VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX=1` | Pass valid-prefix lengths to H64/QK576 sparse MLA | Requires INT8 KV. Other head shapes keep masked attention. Both paths preserve sinks. |
-| `VLLM_ILU_HYV4_FUSED_GATE_INT8=1` | Fuse sigmoid, multiply and INT8 quantization before O-projection | Requires dynamic symmetric W8A8, TP1 and contiguous BF16 inputs with more than 64 rows and 16384 columns. LoRA layers requiring unquantized input keep the eager gate. |
+| `VLLM_ILU_HYV4_FUSED_GATE_INT8=1` | Fuse sigmoid, multiply and INT8 quantization before O-projection | Requires dynamic symmetric W8A8, TP1 and contiguous BF16 inputs with more than 64 rows and 16384 columns. The projection must accept prequantized input. LoRA and online wrappers that need the BF16 tensor keep the eager gate. |
 | `VLLM_ILU_HYV4_FUSE_GATE_POST_QUANT` | Legacy alias for `FUSED_GATE_INT8` | The canonical setting wins, including explicit `0`. |
 | `VLLM_ILU_MLA_ATTN_QUANT_TYPE=INT8` | INT8 MLA and grouped INT8 indexer caches with FP32 scales | Requires MR, PCP=1, DCP=1 and resident sparse MLA with 512 latent and 64 RoPE channels. Leave unset for the existing cache selection. |
 | `VLLM_ILU_HYV4_FUSE_IHC=1` | Enable native iHC on supported inputs (default on) | Disable for eager iHC. |
@@ -61,10 +62,11 @@ These changes are independent of the four HY4 options.
   6144 tokens with 64 local query heads. The indexer and HY4 Flash keep
   their existing dispatch rules. Set `VLLM_ILU_HYV4_NATIVE_MROPE=0` to
   disable native M-RoPE independently of position staging.
-- The dynamic symmetric W8A8 PERF setup selects TN only on the HY4 MR TP1
+- Online and offline dynamic symmetric W8A8 PERF paths select TN on the HY4 MR TP1
   Q-B and O projections with (N, K) equal to (16384, 2048) and (6144, 16384).
-  Explicit layout overrides take precedence. The shared table retains the
-  NN layout for other models with the same dimensions.
+  Explicit layout overrides and projections with a BF16 tail keep their
+  original layouts. The shared table retains NN for other models with the
+  same dimensions.
 - Local MoE shared output fusion follows the mainline runner's scheduling
   and reduction rules. This integration does not override the runner.
 

@@ -14,3 +14,8 @@ def register_router_extension(extension: object) -> None:
 
 def get_router_extension() -> object | None:
     return _ROUTER_EXTENSION
+
+
+def unregister_router_extension() -> None:
+    global _ROUTER_EXTENSION
+    _ROUTER_EXTENSION = None

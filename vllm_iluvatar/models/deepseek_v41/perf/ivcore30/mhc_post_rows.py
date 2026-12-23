@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import mhc_post_collapse_norm
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
+    mhc_post_collapse_norm,
+)
 
 
 def into_owned_residual(

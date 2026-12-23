@@ -3,8 +3,10 @@
 import torch
 from ixformer.inference import functions as ops
 
-from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-from vllm_iluvatar.models.deepseek_v41.prefetch_layout import prepare_chunk
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.prefetch_layout import (
+    prepare_chunk,
+)
 
 
 def paired_prefill(

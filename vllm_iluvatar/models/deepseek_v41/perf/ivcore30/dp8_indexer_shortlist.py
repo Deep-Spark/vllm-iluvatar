@@ -11,8 +11,8 @@ from ixformer.inference.functions.models.deepseek_v41 import (
     indexer_mqa_topk_fp8 as baseline,
 )
 
-from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
     topk512_onepass,
     topk512_shortlist,
 )

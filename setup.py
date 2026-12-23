@@ -326,7 +326,7 @@ setup(
     package_data={
         "vllm_iluvatar": [
             "_git_id.py",
-            "models/deepseek_v41/dp8_learned_placement.json",
+            "models/deepseek_v41/perf/ivcore30/dp8_learned_placement.json",
         ]
     },
 )

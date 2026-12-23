@@ -370,6 +370,10 @@ def get_compute_extension(name: str) -> object | None:
     return _COMPUTE_EXTENSIONS.get(name)
 
 
+def unregister_compute_extension(name: str) -> None:
+    _COMPUTE_EXTENSIONS.pop(name, None)
+
+
 def register_moe_backend(cls):
     """Register a concrete compute implementation; duplicate names are errors."""
     if not issubclass(cls, MoEComputeBackend) or inspect.isabstract(cls):

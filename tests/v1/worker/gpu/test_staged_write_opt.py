@@ -34,8 +34,53 @@ from vllm_iluvatar.v1.worker.prefill_state.runtime import PrefixRuntime
 
 @pytest.fixture(autouse=True)
 def enable_staged_write(monkeypatch):
+    from vllm.v1.core.sched import output as sched_output
+    from vllm.v1.worker.gpu import buffer_utils
+
+    from vllm_iluvatar.ilu_patch import general_patch
+
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
+
+    sentinel = object()
+    saved_copy = getattr(buffer_utils.UvaBufferPool, "copy_to_uva_chunks", sentinel)
+    saved_swt = dict(buffer_utils.StagedWriteTensor.__dict__)
+    saved_fsw = dict(buffer_utils.FusedStagedWriter.__dict__)
+    saved_prompt_len = getattr(sched_output.NewRequestData, "prompt_len", sentinel)
+    saved_applied = set(general_patch._APPLIED)
+    saved_ep_cached = staged_write_opt_mod._LOGITS_PROC_EP_CACHED
+
+    try:
+        yield
+    finally:
+        if saved_copy is sentinel:
+            if hasattr(buffer_utils.UvaBufferPool, "copy_to_uva_chunks"):
+                delattr(buffer_utils.UvaBufferPool, "copy_to_uva_chunks")
+        else:
+            buffer_utils.UvaBufferPool.copy_to_uva_chunks = saved_copy
+
+        for cls, saved in (
+            (buffer_utils.StagedWriteTensor, saved_swt),
+            (buffer_utils.FusedStagedWriter, saved_fsw),
+        ):
+            for name in list(cls.__dict__.keys()):
+                if name not in saved:
+                    delattr(cls, name)
+            for name, val in saved.items():
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                if cls.__dict__.get(name) is not val:
+                    setattr(cls, name, val)
+
+        if saved_prompt_len is sentinel:
+            if hasattr(sched_output.NewRequestData, "prompt_len"):
+                delattr(sched_output.NewRequestData, "prompt_len")
+        else:
+            sched_output.NewRequestData.prompt_len = saved_prompt_len
+
+        general_patch._APPLIED.clear()
+        general_patch._APPLIED.update(saved_applied)
+        staged_write_opt_mod._LOGITS_PROC_EP_CACHED = saved_ep_cached
 
 
 def _make_fake_request(

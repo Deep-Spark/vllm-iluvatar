@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
     engram_gate_collapse_norm_fp8,
 )
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 
 def gate_into_post(

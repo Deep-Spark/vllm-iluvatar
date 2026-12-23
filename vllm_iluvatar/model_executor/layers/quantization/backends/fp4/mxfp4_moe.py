@@ -74,6 +74,12 @@ def register_weight_finalize_hook(hook) -> None:
         _WEIGHT_FINALIZE_HOOKS.append(hook)
 
 
+def unregister_weight_finalize_hook(hook) -> None:
+    """Remove a previously registered MXFP4 weight finalize callback."""
+    if hook in _WEIGHT_FINALIZE_HOOKS:
+        _WEIGHT_FINALIZE_HOOKS.remove(hook)
+
+
 class IluMxfp4MoEMethod(MoEComputeBindingMixin, Mxfp4MoEMethod):
     """MXFP4 checkpoint shards converted straight into the selected contract.
 

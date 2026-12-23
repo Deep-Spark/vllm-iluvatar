@@ -69,8 +69,8 @@ _APPLY_WRITE_KERNEL_SHA = (
     "3576b0b2aa832fc2e9c21fa373277c3fd9cee59b80a8c2d461ab9889d53098f4"
 )
 _RESYNC_HINT = (
-    "re-sync vllm_iluvatar/v1/worker/gpu/staged_write_opt.py against "
-    "vllm/v1/worker/gpu/buffer_utils.py and update the baseline SHA in "
+    "re-sync vllm_iluvatar/models/deepseek_v41/perf/ivcore30/runtime/staged_write_opt.py "
+    "against vllm/v1/worker/gpu/buffer_utils.py and update the baseline SHA in "
     "patch_staged_write_opt.py"
 )
 

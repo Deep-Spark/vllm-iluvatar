@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 from time import monotonic_ns
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 lock = RLock()
 owners = 0

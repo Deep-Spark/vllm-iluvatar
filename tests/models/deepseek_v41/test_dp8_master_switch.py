@@ -11,8 +11,7 @@ from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.model_executor.layers.quantization.configs.deepseek import (
     quant_extensions,
 )
-from vllm_iluvatar.models.deepseek_v41 import dp8_options
-from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_extensions
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_extensions, dp8_options
 
 SUBSWITCHES = (
     "VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH",
@@ -35,6 +34,10 @@ def _set_options(monkeypatch):
 
 @pytest.mark.parametrize("master", [None, "0"])
 def test_options_stay_off_without_master_switch(monkeypatch, master):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: False)
     if master is None:
         monkeypatch.delenv("VLLM_ILU_DSV41_PERF", raising=False)
     else:
@@ -52,7 +55,26 @@ def test_options_stay_off_without_master_switch(monkeypatch, master):
         assert getattr(ilu_envs, name) is False, name
 
 
+def test_options_stay_off_on_ivcore11(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: False)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    _set_options(monkeypatch)
+
+    assert dp8_options.dp8_perf_enabled() is False
+    assert dp8_options.dp8_getenv("DP8_FAST_OPS") is None
+    assert dp8_extensions._dp8_requested() is False
+    for name in SUBSWITCHES:
+        assert getattr(ilu_envs, name) is False, name
+
+
 def test_options_apply_with_master_switch(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: False)
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     _set_options(monkeypatch)
 
@@ -64,6 +86,34 @@ def test_options_apply_with_master_switch(monkeypatch):
     assert dp8_extensions._dp8_requested() is True
     for name in SUBSWITCHES:
         assert getattr(ilu_envs, name) is True, name
+
+
+def test_register_entries_do_not_import_dp8_modules_when_disabled(monkeypatch):
+    import sys
+
+    from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+        patch_async_row_guard,
+        patch_dp8_runtime,
+    )
+    from vllm_iluvatar.ilu_util import arch
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.delenv("VLLM_ILU_DSV41_PERF", raising=False)
+    _set_options(monkeypatch)
+    monkeypatch.setenv("DP8_16K_SYNC_GC", "hi")
+    monkeypatch.setenv("DP8_RAGGED_TILE_MB", "64")
+    monkeypatch.setenv("DP8_16K_FIXED_ROW_CAP_PCT", "110")
+
+    guarded = (
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_static_placement",
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.cq_gc_sync",
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.tiled_ragged",
+    )
+    before = {m for m in guarded if m in sys.modules}
+    patch_dp8_runtime.register()
+    patch_async_row_guard.register()
+    after = {m for m in guarded if m in sys.modules}
+    assert after == before
 
 
 def test_grouped_int8_exclusion_uses_registered_predicate(monkeypatch):
@@ -108,17 +158,124 @@ def test_offload_policy_accepts_configs_without_transfer_fields():
 
 
 def test_offload_worker_state_keeps_archived_behavior(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb, prefill
 
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
     monkeypatch.setattr(prefill, "producer_enabled", lambda _: False)
     monkeypatch.setattr(
         online_eplb, "_CQWorkerState", lambda config: ("cq", config), raising=True
     )
-    import vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy as policy
 
-    config = SimpleNamespace()
-    monkeypatch.setattr(policy, "is_tg300_dp8_offload_producer", lambda _: True)
-    assert online_eplb.CQWorkerState(config) is None
+    offload_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v41",
+                architectures=["DeepseekV41ForCausalLM"],
+            )
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OffloadingConnector",
+            is_kv_producer=True,
+            is_kv_consumer=False,
+        ),
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            data_parallel_size=8,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+    )
+    assert online_eplb.CQWorkerState(offload_cfg) is None
 
-    monkeypatch.setattr(policy, "is_tg300_dp8_offload_producer", lambda _: False)
-    assert online_eplb.CQWorkerState(config) == ("cq", config)
+    other_model_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3",
+                architectures=["Qwen3ForCausalLM"],
+            )
+        ),
+        kv_transfer_config=offload_cfg.kv_transfer_config,
+        parallel_config=offload_cfg.parallel_config,
+    )
+    assert online_eplb.CQWorkerState(other_model_cfg) == ("cq", other_model_cfg)
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: False)
+    assert online_eplb.CQWorkerState(offload_cfg) == ("cq", offload_cfg)
+
+
+def test_shm_fence_timeout_raises(monkeypatch, tmp_path):
+    import os
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import hypercube_ce_comm
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("DP8_CE_FENCE_TIMEOUT_S", "0.02")
+    monkeypatch.setattr(hypercube_ce_comm.dist, "barrier", lambda group=None: None)
+
+    fence = hypercube_ce_comm._ShmFence(
+        shm_path=str(tmp_path / "fence.shm"),
+        rank=0,
+        world_size=2,
+        num_slots=2,
+        gloo_pg=None,
+    )
+    try:
+        with pytest.raises(TimeoutError, match="rank=0.*peer=1.*slot=0"):
+            fence.wait_peer(1, 0, 1)
+    finally:
+        del fence.arr
+        fence.mm.close()
+        os.close(fence.fd)
+
+
+def test_small_schedule_rejects_negative_uint32():
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import small_schedule
+
+    with pytest.raises(ValueError, match="uint32"), small_schedule.small_schedule(-1):
+        pass
+    with (
+        pytest.raises(ValueError, match="uint32"),
+        small_schedule.small_schedule(1 << 32),
+    ):
+        pass
+
+
+def test_dp8_extensions_unregister_clears_hooks(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        linear_extensions,
+    )
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_compute_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.router import (
+        router_extensions,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4 import (
+        mxfp4_moe,
+    )
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
+    monkeypatch.setenv("DP8_FAST_OPS", "1")
+    monkeypatch.setenv("DP8_INDEXER_SHORTLIST", "1")
+
+    try:
+        dp8_extensions.register_dp8_extensions()
+        assert linear_extensions._LINEAR_EXTENSION is not None
+        assert router_extensions._ROUTER_EXTENSION is not None
+        assert "ixmm_fp4fp8" in ilu_compute_backend._COMPUTE_EXTENSIONS
+        assert len(mxfp4_moe._WEIGHT_FINALIZE_HOOKS) > 0
+        assert sparse_attn_indexer._INDEXER_TOPK_EXTENSION is not None
+    finally:
+        dp8_extensions.unregister_dp8_extensions()
+
+    assert linear_extensions._LINEAR_EXTENSION is None
+    assert router_extensions._ROUTER_EXTENSION is None
+    assert "ixmm_fp4fp8" not in ilu_compute_backend._COMPUTE_EXTENSIONS
+    assert len(mxfp4_moe._WEIGHT_FINALIZE_HOOKS) == 0
+    assert sparse_attn_indexer._INDEXER_TOPK_EXTENSION is None

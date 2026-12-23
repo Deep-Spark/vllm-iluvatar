@@ -14,6 +14,7 @@ from contextlib import ExitStack, nullcontext
 from copy import copy
 from functools import partial
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
@@ -70,22 +71,12 @@ from vllm_iluvatar.models.deepseek_v4.model import (
     IluDeepseekV4Fp8Model,
     _make_fp8_weights_mapper,
 )
-from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops, mhc
+from vllm_iluvatar.models.deepseek_v41 import mhc
 from vllm_iluvatar.models.deepseek_v41.attention import (
     Fp8QueryScratch,
     IluDeepseekV41Attention,
 )
 from vllm_iluvatar.models.deepseek_v41.common.moe import make_moe_gate
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
-    embed_repeat4_norm_fp8_sqrsum,
-    mhc_post_collapse_norm,
-    mhc_sinkhorn_only,
-)
-from vllm_iluvatar.models.deepseek_v41.dp8_options import (
-    dp8_getenv,
-    dp8_option_set,
-    dp8_option_value,
-)
 from vllm_iluvatar.models.deepseek_v41.engram import (
     EngramLayout,
     IluEngram,
@@ -95,7 +86,80 @@ from vllm_iluvatar.models.deepseek_v41.engram import (
     compute_hash_multipliers,
 )
 from vllm_iluvatar.models.deepseek_v41.pp_plan import build_rank_plan, local_kv_source
-from vllm_iluvatar.models.deepseek_v41.prefill_chunks import prefill_chunks
+
+
+def _dp8_perf_active() -> bool:
+    return is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)
+
+
+def dp8_getenv(name: str, default: Any = None) -> Any:
+    if not _dp8_perf_active():
+        return default
+    return os.environ.get(name, default)
+
+
+def dp8_option_set(name: str) -> bool:
+    return _dp8_perf_active() and name in os.environ
+
+
+def dp8_option_value(name: str) -> str:
+    if not _dp8_perf_active():
+        raise KeyError(name)
+    return os.environ[name]
+
+
+class _LazyDp8FastOps:
+    """Defer importing ``perf.ivcore30.dp8_fast_ops`` until TG300 perf mode is active."""
+
+    def _mod(self):
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+            dp8_fast_ops as _mod,
+        )
+
+        return _mod
+
+    def __getattr__(self, name: str) -> Any:
+        if not _dp8_perf_active():
+            if name.startswith("FAST_"):
+                return False
+            if name == "FfnStripOutput":
+                return _NeverFfnStripOutput
+            raise AttributeError(name)
+        return getattr(self._mod(), name)
+
+
+class _NeverFfnStripOutput:
+    """Sentinel type for ``isinstance(..., dp8_fast_ops.FfnStripOutput)`` when DP8 perf is off."""
+
+
+dp8_fast_ops: Any = _LazyDp8FastOps()
+
+
+def _get_dp8_placement():
+    if not _dp8_perf_active():
+        return None
+    from .perf.ivcore30.dp8_static_placement import get_placement
+
+    return get_placement()
+
+
+def embed_repeat4_norm_fp8_sqrsum(*args, **kwargs):
+    return dp8_fast_ops.embed_repeat4_norm_fp8_sqrsum(*args, **kwargs)
+
+
+def mhc_post_collapse_norm(*args, **kwargs):
+    return dp8_fast_ops.mhc_post_collapse_norm(*args, **kwargs)
+
+
+def mhc_sinkhorn_only(*args, **kwargs):
+    return dp8_fast_ops.mhc_sinkhorn_only(*args, **kwargs)
+
+
+def prefill_chunks(*args, **kwargs):
+    from .perf.ivcore30.prefill_chunks import prefill_chunks as _prefill_chunks
+
+    return _prefill_chunks(*args, **kwargs)
+
 
 _DP8_MIXED_PREFILL_PACKED = dp8_getenv("DP8_MIXED_PREFILL_PACKED", "0") == "1"
 
@@ -170,8 +234,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         self._chunked_ce = (
             dp8_getenv("DP8_T3_MULTISIZE") == "1" and dp8_getenv("DP8_T3_CE_AG") == "1"
         )
-        self._route_history_dir = dp8_getenv("DP8_PLACEMENT_HISTORY_DIR")
-        self._check_moe_dir = dp8_getenv("DP8_COMPARE_MOE_DIR")
         self._pad_mixed_ce = dp8_getenv("DP8_T3_PAD_MIXED") == "1"
         self._mid_schedule = int(dp8_getenv("DP8_8K_LOGICAL_SPLIT", "0"))
         self._large_schedule = int(dp8_getenv("DP8_LARGE_LOGICAL_SPLIT", "0"))
@@ -310,9 +372,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             self.shared_experts.act_fn.enable_fuse_quant()
 
         eplb_config = parallel_config.eplb_config
-        from .dp8_static_placement import get_placement
-
-        placement = get_placement()
+        placement = _get_dp8_placement()
         n_physical_experts = config.n_routed_experts + eplb_config.num_redundant_experts
         if placement is not None and config.n_routed_experts == 384:
             assert (
@@ -357,9 +417,9 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         # FusedMoE runner alone does not dispatch/combine activations across
         # that group on Iluvatar; the platform mixin owns that collective.
         self.init_ep()
-        from .dp8_static_placement import bind_router
-
         if placement is not None:
+            from .perf.ivcore30.dp8_static_placement import bind_router
+
             bind_router(self, prefix)
         quant = self.experts._quant_method
         quant = getattr(quant, "old_quant_method", quant)
@@ -442,7 +502,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 get_w2_strips,
             )
 
-            from .fixed_rows import reserve
+            from .perf.ivcore30.fixed_rows import reserve
 
             method = self.experts._quant_method
             weights = getattr(method, "_runtime_weights", None)
@@ -633,8 +693,22 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         t_glob = t_local * 8
 
         runner.routed_experts._ensure_moe_quant_config_init()
-        self._dp8_route_sizes = tuple(sizes)
-        self._dp8_route_source_rank = dist_group.rank_in_group
+        self._dp8_route_sizes = None
+        self._dp8_route_source_rank = -1
+
+        def _select_local_experts(hs_in, logits_in, ids_in):
+            self._dp8_route_sizes = tuple(sizes)
+            self._dp8_route_source_rank = dist_group.rank_in_group
+            try:
+                return runner.router.select_experts(
+                    hidden_states=hs_in,
+                    router_logits=logits_in,
+                    topk_indices_dtype=torch.int32,
+                    input_ids=self._router_input_ids(runner, ids_in),
+                )
+            finally:
+                self._dp8_route_sizes = None
+                self._dp8_route_source_rank = -1
 
         gate = runner.gate if runner.gate is not None else self.gate
         shared_experts = runner.shared_experts
@@ -694,31 +768,15 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and len(chunks) == 2
             and chunks[0] == _h1_mhc_t0
             and hs.data_ptr() == hidden_states.data_ptr()
-            and not self._route_history_dir
             and not self._pair_8k
             and dp8_getenv("DP8_T3_DIAG", "0") != "1"
         )
         if not _split_pre_ag0:
             _flush_h1_mhc()
             logits, _ = gate(hs)
-            weights, ids = runner.router.select_experts(
-                hidden_states=hs,
-                router_logits=logits,
-                topk_indices_dtype=torch.int32,
-                input_ids=self._router_input_ids(runner, flat_input_ids),
-            )
-            if self._route_history_dir:
-                from archive_placement_history import record
-
-                record(
-                    self._route_history_dir,
-                    dist_group.rank_in_group,
-                    runner.layer_name,
-                    sizes,
-                    ids,
-                )
+            weights, ids = _select_local_experts(hs, logits, flat_input_ids)
         if self._pair_8k and ce_comm is not None and not mixed and t_local == 16384:
-            from .paired_prefill import paired_prefill
+            from .perf.ivcore30.paired_prefill import paired_prefill
 
             deferred = getattr(self, "_pending_deferred_mhc_cb", None)
             self._pending_deferred_mhc_cb = None
@@ -785,7 +843,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
 
             def prefetch(k, handle):
                 if prefetch_routes:
-                    from .prefetch_layout import prepare_chunk
+                    from .perf.ivcore30.prefetch_layout import prepare_chunk
 
                     layouts[k] = prepare_chunk(
                         ce_comm,
@@ -882,7 +940,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     )
                 )
             large_step = offsets[-1] > 8192
-            disjoint = large_step and os.getenv("PREFILL_DUAL_COMBINE") == "1"
+            disjoint = large_step and dp8_getenv("PREFILL_DUAL_COMBINE") == "1"
             for k, width in enumerate(chunks):
                 next_handle_box: list[object] = [None]
 
@@ -923,7 +981,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 if self._plan_4k == "exact1" and t_local == 4096:
                     logical_schedule = 2 * 256 + 2
                 if logical_schedule:
-                    from vllm_iluvatar.models.deepseek_v41.small_schedule import (
+                    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.small_schedule import (
                         small_schedule,
                     )
 
@@ -933,8 +991,13 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     and len(chunks) == 1
                     and runtime_weights.w2_weight is not None
                 )
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+                    DP8MoEExtension,
+                )
+
                 with schedule:
-                    _, shared_end = compute.run_compact_nsplit_rs(
+                    _, shared_end = DP8MoEExtension.run_compact_nsplit_rs(
+                        compute,
                         gathered_fp8=gathered.view(torch.float8_e4m3fn),
                         topk_weights=gw,
                         topk_ids=gi,
@@ -953,7 +1016,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                             if k > 0
                             and k == len(chunks) - 1
                             and (
-                                os.getenv("PREFILL_H1_RS2_FP32") == "1"
+                                dp8_getenv("PREFILL_H1_RS2_FP32") == "1"
                                 or dp8_getenv("DP8_RS2_MIXED") in ("last", "all")
                             )
                             else None
@@ -993,7 +1056,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         bulk=(
                             k + 1 < len(chunks)
                             and large_step
-                            and os.getenv("PREFILL_BULK_RS") == "1"
+                            and dp8_getenv("PREFILL_BULK_RS") == "1"
                         ),
                         shared_fn=(
                             shared_fn if share_tail and k + 1 == len(chunks) else None
@@ -1015,7 +1078,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                         max_chunk=max(chunks),
                         worst_case_rows=(
                             (self._gpu_rows_small and offsets[-1] <= 4608)
-                            or os.getenv("PREFILL_GPU_ROWS_LARGE") == "1"
+                            or dp8_getenv("PREFILL_GPU_ROWS_LARGE") == "1"
                         ),
                     )
             for event in comm_ctx["ev_rs"][: len(strips)]:
@@ -1046,34 +1109,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 dtype=hs.dtype,
                 device=device,
             )
-            if (
-                self._check_moe_dir
-                and not getattr(self, "_checked_moe", False)
-                and runner.layer_name.endswith(
-                    (".0.ffn.experts", ".9.ffn.experts", ".19.ffn.experts")
-                )
-                and os.path.isfile(os.path.join(self._check_moe_dir, "capture-suffix"))
-            ):
-                # Diagnostic only, after both timed windows. Feed exactly the
-                # same hidden states and token IDs to the deployed fallback.
-                self._checked_moe = True
-                candidate_out = result.materialize().clone()
-                baseline_out = (
-                    super().forward_dp_ep_naive(hidden_states, input_ids).clone()
-                )
-                repeat_out = super().forward_dp_ep_naive(hidden_states, input_ids)
-                from archive_prefill_quality import compare_moe
-
-                compare_moe(
-                    self._check_moe_dir,
-                    runner.layer_name,
-                    dist_group.rank_in_group,
-                    t_local,
-                    candidate_out,
-                    baseline_out,
-                    repeat_out,
-                )
-                return candidate_out
             if (
                 len(strips) == 3
                 and dp8_fast_ops.FAST_MHC_STRIPS
@@ -1190,14 +1225,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 hs0 = hs[:t0]
                 logits0, _ = gate(hs0)
                 self._dp8_route_row_offset = 0
-                weights0, ids0 = runner.router.select_experts(
-                    hidden_states=hs0,
-                    router_logits=logits0,
-                    topk_indices_dtype=torch.int32,
-                    input_ids=self._router_input_ids(
-                        runner,
-                        flat_input_ids[:t0] if flat_input_ids is not None else None,
-                    ),
+                weights0, ids0 = _select_local_experts(
+                    hs0,
+                    logits0,
+                    flat_input_ids[:t0] if flat_input_ids is not None else None,
                 )
                 p0_view = ce_comm.prepare_next_ag_input(
                     (t0, 5184), torch.int8, stream=compute_stream
@@ -1216,7 +1247,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 )
                 early_layouts = None
                 if not fixed_pct and dp8_getenv("DP8_16K_NATIVE_LAYOUT") == "1":
-                    from .prefetch_layout import prepare_chunk
+                    from .perf.ivcore30.prefetch_layout import prepare_chunk
 
                     def stage_metadata(handle, slot):
                         return prepare_chunk(
@@ -1236,14 +1267,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 logits1, _ = gate(hs1)
                 self._dp8_route_row_offset = t0
                 try:
-                    weights1, ids1 = runner.router.select_experts(
-                        hidden_states=hs1,
-                        router_logits=logits1,
-                        topk_indices_dtype=torch.int32,
-                        input_ids=self._router_input_ids(
-                            runner,
-                            flat_input_ids[t0:] if flat_input_ids is not None else None,
-                        ),
+                    weights1, ids1 = _select_local_experts(
+                        hs1,
+                        logits1,
+                        flat_input_ids[t0:] if flat_input_ids is not None else None,
                     )
                 finally:
                     self._dp8_route_row_offset = 0
@@ -1291,7 +1318,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     logger.info_once(
                         "DP8 exact layout prefetch active in the 8K two-half path"
                     )
-                    from .prefetch_layout import prepare_chunk
+                    from .perf.ivcore30.prefetch_layout import prepare_chunk
 
                     def stage_metadata(handle, slot):
                         return prepare_chunk(
@@ -1383,7 +1410,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                     "DP8 4K expert plan %s uses halves %d/%d", self._plan_4k, t0, t1
                 )
             if logical_schedule:
-                from vllm_iluvatar.models.deepseek_v41.small_schedule import (
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.small_schedule import (
                     small_schedule,
                 )
 
@@ -1398,9 +1425,14 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 and (t_split >= t_local or t_split == t0)
                 and not _t3_diag
             )
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+                DP8MoEExtension,
+            )
+
             self._defer_h1_wait = False
             with schedule:
-                rs_s, shared_out_1 = compute.run_t3_ce_2half_rs(
+                rs_s, shared_out_1 = DP8MoEExtension.run_t3_ce_2half_rs(
+                    compute,
                     g0_int8=g0,
                     ag1_handle=ag1_h,
                     early_layouts=early_layouts,
@@ -1596,7 +1628,12 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         compute_stream.wait_event(comm_ctx["ev_ag"])
         g_weights, g_ids = ops.moe_ep_unpack_fp8_routed_meta(gathered, 5120, 6)
 
-        rs_s, shared_out_1 = compute.run_compact_nsplit_rs(
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            DP8MoEExtension,
+        )
+
+        rs_s, shared_out_1 = DP8MoEExtension.run_compact_nsplit_rs(
+            compute,
             gathered_fp8=gathered.view(torch.float8_e4m3fn),
             topk_weights=g_weights,
             topk_ids=g_ids,
@@ -1689,8 +1726,6 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
     def _dp8_agrs_routed_experts(
         self, hidden_states, input_ids, ctx, dist_group, sizes
     ):
-        self._dp8_route_sizes = tuple(sizes)
-        self._dp8_route_source_rank = -1  # Fallback router sees gathered rows.
         # Preserve the model's existing shared-expert execution and BF16
         # combine; replace only its gathered routed-expert input path.
         runner = self.experts
@@ -1722,22 +1757,33 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
             and runner.routed_experts.custom_routing_function is None
             and not runner._ilu_elastic_ep
         ):
-            return super()._agrs_routed_experts(
-                hidden_states, input_ids, ctx, dist_group, sizes
-            )
+            self._dp8_route_sizes = tuple(sizes)
+            self._dp8_route_source_rank = -1  # Fallback router sees gathered rows.
+            try:
+                return super()._agrs_routed_experts(
+                    hidden_states, input_ids, ctx, dist_group, sizes
+                )
+            finally:
+                self._dp8_route_sizes = None
+                self._dp8_route_source_rank = -1
         import ixformer.inference.functions as ops
 
         assert hidden_states.shape[0] == sizes[dist_group.rank_in_group]
         hidden_states = hidden_states.contiguous()
         gate = runner.gate if runner.gate is not None else self.gate
         logits, _ = gate(hidden_states)
+        self._dp8_route_sizes = tuple(sizes)
         self._dp8_route_source_rank = dist_group.rank_in_group
-        weights, ids = runner.router.select_experts(
-            hidden_states=hidden_states,
-            router_logits=logits,
-            topk_indices_dtype=torch.int32,
-            input_ids=self._router_input_ids(runner, input_ids),
-        )
+        try:
+            weights, ids = runner.router.select_experts(
+                hidden_states=hidden_states,
+                router_logits=logits,
+                topk_indices_dtype=torch.int32,
+                input_ids=self._router_input_ids(runner, input_ids),
+            )
+        finally:
+            self._dp8_route_sizes = None
+            self._dp8_route_source_rank = -1
         packet, _, _ = ops.moe_ep_pack_fp8_routed(
             hidden_states,
             weights.float().contiguous(),
@@ -1765,9 +1811,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         return not self._use_moe_runner and self._should_use_forward_dp_ep()
 
     def _agrs_routed_experts(self, hidden_states, input_ids, ctx, dist_group, sizes):
-        from .dp8_static_placement import get_placement
-
-        if self._dp8_prefill_packed or get_placement() is not None:
+        if self._dp8_prefill_packed or _get_dp8_placement() is not None:
             return self._dp8_agrs_routed_experts(
                 hidden_states, input_ids, ctx, dist_group, sizes
             )
@@ -1802,15 +1846,10 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
         ).view(shape)
 
 
-def _model_fp8_query_scratch(config: VllmConfig) -> Fp8QueryScratch | None:
-    # Allocate one set per model and query shape for the sequential eager path.
-    # Each layer finishes reading its Q on the compute stream before the next
-    # layer writes. Ubatching and graph execution have different lifetimes.
-    if not ilu_envs.VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH:
-        return None
+def _model_prefill_scratch_eligible(config: VllmConfig) -> bool:
     parallel = config.parallel_config
     kv = config.kv_transfer_config
-    if (
+    return (
         is_ivcore30()
         and parallel.enable_expert_parallel
         and (
@@ -1830,7 +1869,19 @@ def _model_fp8_query_scratch(config: VllmConfig) -> Fp8QueryScratch | None:
                 and not kv.is_kv_consumer
             )
         )
+    )
+
+
+def _model_fp8_query_scratch(config: VllmConfig) -> Fp8QueryScratch | None:
+    # Allocate one set per model and query shape for the sequential eager path.
+    # Each layer finishes reading its Q on the compute stream before the next
+    # layer writes. Ubatching and graph execution have different lifetimes.
+    if not (
+        ilu_envs.VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH
+        or dp8_getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
     ):
+        return None
+    if _model_prefill_scratch_eligible(config):
         return {}
     return None
 
@@ -2570,7 +2621,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     if _wo_b_tail is not None:
                         h = torch.cat((h, self.attn.wo_b(_wo_b_tail)), dim=0)
                         _wo_b_tail = None
-                    from .mhc_post_rows import into_owned_residual
+                    from .perf.ivcore30.mhc_post_rows import into_owned_residual
 
                     logger.info_once("DP8_MHC_POST_ROWS_ACTIVE rows=%d", post_rows)
                     into_owned_residual(
@@ -2616,7 +2667,7 @@ class IluDeepseekV41DecoderLayer(nn.Module):
                     and not torch.is_grad_enabled()
                     and not torch.cuda.is_current_stream_capturing()
                 ):
-                    from .ffn_attention_scratch import lend
+                    from .perf.ivcore30.ffn_attention_scratch import lend
 
                     def run_ffn(value, ids):
                         with lend(self.attn._q_fp8_pt, self.attn._attn_out):
@@ -2882,18 +2933,17 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
 
-        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_extensions import (
-            register_dp8_extensions,
-        )
+        if is_ivcore30() and ilu_envs.VLLM_ILU_DSV41_PERF:
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_extensions import (
+                register_dp8_extensions,
+            )
 
-        register_dp8_extensions()
+            register_dp8_extensions()
 
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.parallel_config = vllm_config.parallel_config
-        self._sample_prefill = bool(dp8_getenv("DP8_QUALITY_DIR"))
-        self._sample_suffix_dir = dp8_getenv("DP8_QUALITY_SUFFIX_DIR")
         self._producer_ffn_layer = (
             producer_last_layer(vllm_config)
             if envs.VLLM_ILU_DS41_PRODUCER_TAIL_FFN
@@ -3240,6 +3290,12 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             device=self.device,
         )
         prefetch_stream = torch.cuda.Stream(device=self.device)
+        engram_kv_scratch = (
+            {}
+            if dp8_getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
+            and _model_prefill_scratch_eligible(self.vllm_config)
+            else None
+        )
         for layer_id in self.engram_layer_ids:
             if layer_id not in local_ids:
                 continue
@@ -3251,6 +3307,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                 token_map[config.engram_pad_token_id],
                 self.device,
                 prefetch_stream=prefetch_stream,
+                kv_scratch=engram_kv_scratch,
             )
 
     # ---- pipeline ---------------------------------------------------------
@@ -3557,23 +3614,6 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             for idx, layer in enumerate(
                 islice(self.layers, self.start_layer, self.end_layer), self.start_layer
             ):
-                if idx == 20 and self._sample_suffix_dir:
-                    from archive_prefill_quality import sample_suffix
-
-                    sample_suffix(
-                        self._sample_suffix_dir,
-                        positions,
-                        input_ids,
-                        hidden_states,
-                        residual,
-                    )
-                if idx == 20 and self._sample_prefill:
-                    from archive_prefill_quality import sample_prefix
-
-                    sample_prefix(self, positions, input_ids, hidden_states, residual)
-                    self._sample_prefill = not getattr(
-                        self, "_prefill_sample_done", False
-                    )
                 if tail_context is not None and idx == replay.cut:
                     if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
                         hidden_states = hidden_states.materialize()
@@ -3710,9 +3750,8 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
     _forward = _forward_full
 
     def get_expert_mapping(self):
-        from .dp8_static_placement import get_placement
-
-        if get_placement() is None:
+        placement = _get_dp8_placement()
+        if placement is None:
             return super().get_expert_mapping()
         # Checkpoint aliases emitted by the outer loader already name physical
         # slots, so use identity mappings up to the largest layer namespace.
@@ -3726,7 +3765,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
-            num_experts=max(get_placement().physical_experts),
+            num_experts=max(placement.physical_experts),
         )
 
     def load_engram_weights(self) -> None:
@@ -3787,7 +3826,7 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
             lookback_token_ids=lookback_token_ids,
         )
         if dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT"):
-            from .fixed_rows import finish_forward
+            from .perf.ivcore30.fixed_rows import finish_forward
 
             finish_forward(positions.device)
         return output
@@ -3796,9 +3835,7 @@ class IluDeepseekV41ForCausalLM(IluDeepseekV4Fp8ForCausalLM, SupportsEagle3):
         """Keep only the text target weights for migration step one."""
         from vllm.distributed import get_ep_group
 
-        from .dp8_static_placement import get_placement
-
-        placement = get_placement()
+        placement = _get_dp8_placement()
         rank = get_ep_group().rank_in_group if placement is not None else None
 
         def text_weights():

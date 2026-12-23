@@ -46,3 +46,12 @@ def register_ragged_extension(extension: Any) -> None:
 
 def get_ragged_extension() -> Any:
     return _RAGGED_EXTENSION
+
+
+def reset_runtime_extensions() -> None:
+    """Clear registered runtime extension callbacks (for test/session teardown)."""
+    global _DP_VOTE, _DP_CONSUME, _RAGGED_EXTENSION
+    _WORKER_INIT_HOOKS.clear()
+    _DP_VOTE = None
+    _DP_CONSUME = None
+    _RAGGED_EXTENSION = None

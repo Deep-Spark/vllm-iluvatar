@@ -288,6 +288,8 @@ class DP8SWAMetadataMixin:
                                     dtype=torch.int64,
                                 )[None, :]
                             )
+                            if block_table.shape[1] > 0:
+                                block_cols.clamp_(max=block_table.shape[1] - 1)
                         else:
                             block_cols = torch.empty(
                                 (num_prefills, 0),

@@ -7,7 +7,7 @@ from contextvars import ContextVar
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 _Q_PROJECTION_OUTPUT: ContextVar[tuple[int, torch.Tensor] | None] = ContextVar(
     "q_projection_output", default=None
@@ -38,7 +38,7 @@ class DP8LinearExtension:
             and _fast_ops_enabled()
         ):
             return None
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
 
         if not dp8_fast_ops.FAST_FP8_QUANT:
             return None
@@ -77,10 +77,10 @@ class DP8RouterExtension:
             and 128 < n <= 384
             and x.shape[1] >= 128
             and x.shape[1] % 32 == 0
-            and dp8_getenv("DP8_FAST_OPS", "0") == "1"
+            and _fast_ops_enabled()
         ):
             return None
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
 
         if dp8_fast_ops.FAST_ROUTER_GATE:
             return dp8_fast_ops.router_gate_gemm_prefill(x, weight)

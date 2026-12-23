@@ -14,19 +14,24 @@ Remove: When the compact expert path checks row capacity before producing output
 
 from __future__ import annotations
 
-import torch
+import os
 
+from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.ilu_patch import general_patch as p
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 
 
 def register() -> None:
-    if not int(dp8_getenv("DP8_16K_FIXED_ROW_CAP_PCT") or "0"):
+    from vllm_iluvatar.ilu_util import arch
+
+    if not (arch.is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)):
+        return
+    if not int(os.environ.get("DP8_16K_FIXED_ROW_CAP_PCT") or "0"):
         return
     p.register_once(__name__, _apply, detail="propagate compact row-guard overflow")
 
 
 def _apply() -> None:
+    import torch
     from vllm.v1.worker.gpu import async_utils
 
     cls = async_utils.AsyncOutput
@@ -36,7 +41,9 @@ def _apply() -> None:
 
     def _patched_init(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
-        from vllm_iluvatar.models.deepseek_v41.fixed_rows import take_snapshot
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.fixed_rows import (
+            take_snapshot,
+        )
 
         snapshot = take_snapshot()
         self._row_snapshot = snapshot

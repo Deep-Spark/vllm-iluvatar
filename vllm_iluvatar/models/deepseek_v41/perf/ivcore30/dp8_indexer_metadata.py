@@ -17,7 +17,7 @@ from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.runtime.attn_step_cache import (
     get_attn_step_cache,
 )
@@ -55,7 +55,7 @@ def split_indexer_prefill_chunks(
     """
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    max_logits_elems = max_logits_bytes // (2 if bf16_rectangular else 4)
+    max_logits_elems = max(1, max_logits_bytes // (2 if bf16_rectangular else 4))
     end = 0
 
     while end < n:
@@ -456,7 +456,7 @@ class DP8IndexerMetadataBuilder(IluDeepseekV41IndexerMetadataBuilder):
                 max_logits_bytes = (
                     int(dp8_getenv("DP8_INDEXER_MULTI_MB", "384")) * 1024 * 1024
                 )
-            elif rect and int(prefill_query_lens_cpu.max()) > 8192:
+            if rect and int(prefill_query_lens_cpu.max()) > 8192:
                 rect = False
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).

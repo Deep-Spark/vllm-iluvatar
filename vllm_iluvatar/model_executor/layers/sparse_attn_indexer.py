@@ -46,6 +46,12 @@ def register_indexer_topk(implementation) -> None:
     _INDEXER_TOPK_EXTENSION = implementation
 
 
+def unregister_indexer_topk() -> None:
+    """Restore the default FP8 indexer top-k implementation."""
+    global _INDEXER_TOPK_EXTENSION
+    _INDEXER_TOPK_EXTENSION = None
+
+
 def _fused_indexer_topk():
     if _INDEXER_TOPK_EXTENSION is None:
         return indexer_mqa_topk_fp8

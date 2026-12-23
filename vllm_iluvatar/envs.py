@@ -955,10 +955,12 @@ def _dsv41_perf_enabled() -> bool:
 
 
 def _dsv41_perf_subswitch(reader: Callable[[], bool | None]) -> Callable[[], bool]:
-    """Enable a DeepSeek-V4.1 prefill subswitch only with VLLM_ILU_DSV41_PERF."""
+    """Enable a DeepSeek-V4.1 TG300 prefill subswitch only with VLLM_ILU_DSV41_PERF."""
 
     def read() -> bool:
-        return bool(_dsv41_perf_enabled()) and bool(reader())
+        from vllm_iluvatar.ilu_util import arch
+
+        return arch.is_ivcore30() and bool(_dsv41_perf_enabled()) and bool(reader())
 
     return read
 

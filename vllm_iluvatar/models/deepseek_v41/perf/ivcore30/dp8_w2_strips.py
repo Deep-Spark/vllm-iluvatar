@@ -5,11 +5,25 @@ from __future__ import annotations
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 
 def prepare_w2_strips(method, layer) -> None:
     from dataclasses import replace
+
+    from vllm.config import get_current_vllm_config
+
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+    from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+    if not is_ivcore30():
+        return
+    try:
+        vllm_config = get_current_vllm_config()
+    except Exception:
+        return
+    if not is_ilu_dsv41_config(vllm_config):
+        return
 
     nsplit = int(dp8_getenv("DP8_P1_NSPLIT_W2") or dp8_getenv("P1_NSPLIT_W2", "0"))
     split_requested = bool(
@@ -20,9 +34,8 @@ def prepare_w2_strips(method, layer) -> None:
     widths_text = dp8_getenv("DP8_P1_NSPLIT_WIDTHS") or dp8_getenv(
         "P1_NSPLIT_WIDTHS", "2048,1792,1280"
     )
-    from vllm.config import get_current_vllm_config
 
-    budget = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    budget = vllm_config.scheduler_config.max_num_batched_tokens
     large_budget = budget >= 16384
     small_mode = dp8_getenv("DP8_SMALL_W2_MODE", "") if budget <= 2560 else ""
     shared_weight = (
@@ -39,7 +52,7 @@ def prepare_w2_strips(method, layer) -> None:
     ):
         raise ValueError("Unsupported DP8 prefill W2 strip widths")
     if split_requested and nsplit in (2, 3):
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
 
         compact_enabled = dp8_fast_ops.compact_moe_enabled()
     else:

@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import RLock
 from time import monotonic_ns
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 from .cq_gc_pacing import sample
 
@@ -93,9 +93,14 @@ def attach(cls):
     @wraps(execute)
     def execute_model(self, *args, **kwargs):
         if not hasattr(self, "_cq_sync_gc"):
+            from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+            from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
             parallel = self.vllm_config.parallel_config
             self._cq_sync_gc = (
-                parallel.data_parallel_size == 8
+                is_ivcore30()
+                and is_ilu_dsv41_config(self.vllm_config)
+                and parallel.data_parallel_size == 8
                 and self.vllm_config.scheduler_config.max_num_batched_tokens == 16384
             )
             if self._cq_sync_gc:

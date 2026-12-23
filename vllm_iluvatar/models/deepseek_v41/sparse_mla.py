@@ -160,13 +160,14 @@ class IluDeepseekV41SparseSWAMetadataBuilder(IluDeepseekSparseSWAMetadataBuilder
         slots.masked_fill_(slots < self.block_size, -1)
         cm.slot_mapping = slots
         causal = cm.causal
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+        use_fast_swa = is_ivcore30() and ilu_envs.VLLM_ILU_V41_SWA_FAST_META
         skip_first_dec = (
-            ilu_envs.VLLM_ILU_V41_SWA_FAST_META
-            and causal
-            and not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
+            use_fast_swa and causal and not envs.VLLM_ILU_DS4_PREFILL_AS_DECODE
         )
         try:
-            if ilu_envs.VLLM_ILU_V41_SWA_FAST_META:
+            if use_fast_swa:
                 metadata = self._build_prefill_metadata(
                     common_prefix_len,
                     cm,

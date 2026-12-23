@@ -5,7 +5,6 @@ The shared backend delegates to this module only after the model side registers 
 """
 
 import inspect
-import os
 
 import ixformer.distributed as ixfd
 import ixformer.inference.functions as ops
@@ -17,7 +16,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend i
     MoEComputeBackend,
     MoEWeightSpec,
 )
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 logger = init_logger(__name__)
 
@@ -166,7 +165,7 @@ def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0
     try:
         import atexit
 
-        from vllm_iluvatar.models.deepseek_v41.hypercube_ce_comm import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.hypercube_ce_comm import (
             HypercubeCECommunicator,
         )
 
@@ -187,7 +186,7 @@ def get_t3_ce_comm(dist_group, ep_comm, device: torch.device, max_chunk: int = 0
         # profile_run so KV sizing accounts for it up front.
         use_rs2 = dp8_getenv("DP8_T3_CE_RS2", "0") == "1"
         max_strip_w = int(dp8_getenv("DP8_T3_RS2_MAX_WIDTH", "2048"))
-        use_h1_fp32 = os.getenv("PREFILL_H1_RS2_FP32") == "1"
+        use_h1_fp32 = dp8_getenv("PREFILL_H1_RS2_FP32") == "1"
         hybrid = dp8_getenv("DP8_RS2_MIXED", "0")
         max_rs2 = (
             max_half * max_strip_w * (4 if use_h1_fp32 else 2)
@@ -226,7 +225,9 @@ class _CompactArena:
         want = ((min_bytes + align - 1) // align) * align
         key = (device, tag)
         if cls._reuse_attention and tag in ("a", "b"):
-            from vllm_iluvatar.models.deepseek_v41.ffn_attention_scratch import take
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.ffn_attention_scratch import (
+                take,
+            )
 
             loan = take(device, tag, want)
             if loan is not None:
@@ -418,8 +419,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         output_dtype: torch.dtype = torch.bfloat16,
     ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
         """P1+P2+FastOps prefill path: fast layout/expand/SwiGLU + N-split W2 || RS + RS-tail deferred_cb."""
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-        from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
             moe_ep_group_layout_fast,
             moe_expand_input_fast,
             swiglu_fp8_devrows,
@@ -481,14 +482,16 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             # Bounds from actual device layout protect highly skewed routes.
             # Round the view for GEMM, without imposing a cap on valid rows.
             if fixed_pct:
-                from vllm_iluvatar.models.deepseek_v41 import fixed_rows
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import fixed_rows
 
                 rows = fixed_rows.capacity(t_local, topk, fixed_pct)
                 total_rows_dev = fixed_rows.protect(
                     inverse, layout, total_rows_dev, rows, ixfd_group
                 )
             elif bounded_pct:
-                from vllm_iluvatar.models.deepseek_v41.bounded_rows import prepare
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.bounded_rows import (
+                    prepare,
+                )
 
                 rows = min(
                     numel,
@@ -520,7 +523,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                                 )
 
                 rows = min(numel, max(256, (actual + 255) // 256 * 256))
-        padded_k = self._w2_padded_k(weights)
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
         w13_k = self.config.w13_k
         w13_n = 2 * self.intermediate
         out_elem_sz = torch.tensor([], dtype=output_dtype).element_size()
@@ -612,7 +615,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             )
             reserve_s = reserve_rows * 4 + 4096
             if tiered:
-                from vllm_iluvatar.models.deepseek_v41.tiered_arena import allocate
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.tiered_arena import (
+                    allocate,
+                )
 
                 # Reserve once at the largest configured subchunk. The device layout
                 # masks unused rows. Every overflow address has independent storage.
@@ -660,7 +665,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 buf_b, 0, (rows, w13_n), output_dtype
             )
             if w13_parts > 1:
-                from vllm_iluvatar.models.deepseek_v41.small_schedule import (
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.small_schedule import (
                     small_schedule,
                 )
 
@@ -721,7 +726,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         if before_w2 is not None:
             before_w2()
         if last_rs2_comm is not None:
-            from vllm_iluvatar.models.deepseek_v41.rs2_post import Fp32StripReduction
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.rs2_post import (
+                Fp32StripReduction,
+            )
 
             reduction = Fp32StripReduction(last_rs2_comm)
             compute_stream.wait_stream(comm_stream)
@@ -795,7 +802,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                         rs_s[i].copy_(reduced[:, off : off + width])
                         ev_rs[i].record(comm_stream)
             elif h0_mode == "group":
-                from vllm_iluvatar.models.deepseek_v41.grouped_ring import group
+                from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.grouped_ring import (
+                    group,
+                )
 
                 ev_c[0].record(compute_stream)
                 comm_stream.wait_event(ev_c[0])
@@ -858,8 +867,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
           Stage 3: Half 1 N-split W2 || ixccl RS + tail (shared_tail + deferred_cb + H0 strip split)
         Returns exact FfnStripOutput-compatible `rs_s` (`[t_local, width_i]`) and `shared_out_tail`.
         """
-        from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-        from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
             moe_ep_group_layout_fast,
             moe_expand_input_fast,
             swiglu_fp8_devrows,
@@ -895,7 +904,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
 
         if fixed_pct:
-            from vllm_iluvatar.models.deepseek_v41 import fixed_rows
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import fixed_rows
 
             rc0 = fixed_rows.capacity(t0, topk, fixed_pct)
             rc1 = fixed_rows.capacity(t1, topk, fixed_pct)
@@ -924,7 +933,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             device, "moe_layout_ws", (128 * self.local_num_experts,), torch.int32
         )
 
-        padded_k = self._w2_padded_k(weights)
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
         w13_k = self.config.w13_k
         w13_n = 2 * self.intermediate
         out_elem_sz = torch.tensor([], dtype=output_dtype).element_size()
@@ -949,7 +958,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             and dp8_getenv("DP8_16K_H1_BULK") == "1"
             and dp8_getenv("DP8_T3_CE_RS2", "0") != "1"
             and not direct_mode
-            and os.getenv("PREFILL_H1_RS2_FP32") != "1"
+            and dp8_getenv("PREFILL_H1_RS2_FP32") != "1"
             and dp8_getenv("DP8_RS2_MIXED", "0") not in ("last", "all")
         )
         strip_order_h1 = (
@@ -1229,6 +1238,16 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             h0_s1 = [None] * len(strips)
             h0_s2 = [None] * len(strips)
             if use_rs2:
+                if len(strips) != 3:
+                    raise ValueError(
+                        f"RS2 freew2 path expects 3 N-split strips, got {len(strips)}"
+                    )
+                if ce_comm.rs2_ring_slots < len(strips):
+                    raise ValueError(
+                        "DP8_T3_CE_RS2=1 requires rs2_ring_slots >= "
+                        f"{len(strips)}, got {ce_comm.rs2_ring_slots} "
+                        "(incompatible with DP8_RS2_MIXED=last)"
+                    )
                 # Pipeline: W2[i] -> S1[i]; later strips' W2 hide S1; mid/S2 hide in Half1.
                 for k, i in enumerate(strip_order_h0):
                     w_s, s_s, _, width = strips[i]
@@ -1351,8 +1370,11 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                     False,
                     rc1,
                 )
+            used1 = total_rows_dev
             if fixed_pct:
-                fixed_rows.protect(inv1, layout, total_rows_dev, rc1, ixfd_group)
+                used1 = fixed_rows.protect(
+                    inv1, layout, total_rows_dev, rc1, ixfd_group
+                )
             q1, _ = _CompactArena.view_at(buf_a, 0, (rc1, w13_k), self.activation_dtype)
             scale1, _ = _CompactArena.view_at(buf_s, 0, (rc1,), torch.float32)
             moe_expand_input_fast(
@@ -1398,7 +1420,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             swiglu_fp8_devrows(
                 intermediate,
                 ord1[:rc1],
-                total_rows_dev,
+                used1,
                 fp8_output,
                 act_scales,
                 float(self.limit),
@@ -1548,11 +1570,13 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             return rs_s, shared_out_tail
 
         reduction = None
-        if os.getenv("PREFILL_H1_RS2_FP32") == "1" or dp8_getenv("DP8_RS2_MIXED") in (
+        if dp8_getenv("PREFILL_H1_RS2_FP32") == "1" or dp8_getenv("DP8_RS2_MIXED") in (
             "last",
             "all",
         ):
-            from vllm_iluvatar.models.deepseek_v41.rs2_post import Fp32StripReduction
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.rs2_post import (
+                Fp32StripReduction,
+            )
 
             reduction = Fp32StripReduction(ce_comm)
             compute_stream.wait_stream(comm_stream)
@@ -1655,7 +1679,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             or expert_map is None
             or x.shape[0] <= block_tokens
         ):
-            return self._run_standard_block(
+            return DP8MoEExtension._run_standard_block(
+                self,
                 x,
                 weights,
                 topk_weights,
@@ -1688,7 +1713,8 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             scratch = self.workspace_spec(
                 (end - begin) * topk_ids.shape[-1], output_dtype
             ).allocate(x.device)
-            self._run_standard_block(
+            DP8MoEExtension._run_standard_block(
+                self,
                 x[begin:end],
                 weights,
                 topk_weights[begin:end],
@@ -1822,7 +1848,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
         del q, scale
         workspace.release("input", "input_scale")
-        padded_k = self._w2_padded_k(weights)
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
         # Only clamped SwiGLU accepts a wider output and zeroes its tail.
         # SwiGLUStep and SwiGLU-OAI require the exact logical output width.
         fp8_output = None
@@ -1843,7 +1869,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         ):
             # The grouped W2 and gather below consume only valid layout rows.
             # The general activation API retains its zero-filled invalid rows.
-            from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
                 swiglu_limit_dynamic_scaled_fp8_valid_persistent,
             )
 
@@ -1898,7 +1924,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
         del intermediate
         workspace.release("gemm1")
-        padded_k = self._w2_padded_k(weights)
+        padded_k = DP8MoEExtension._w2_padded_k(weights)
         if q.shape[-1] != padded_k:
             q = torch.nn.functional.pad(q, (0, padded_k - q.shape[-1]))
         self.gemm(

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import (
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import (
     dp8_getenv,
     dp8_perf_enabled,
 )
@@ -33,15 +33,64 @@ class _LazyMoEExtension:
         return getattr(self._load(), name)
 
 
+_EXPLICIT_DP8_OPTIONS = (
+    "DP8_FAST_OPS",
+    "DP8_PREFILL_PACKED",
+    "DP8_MIXED_PREFILL_PACKED",
+    "DP8_T3_CE_AG",
+    "DP8_T3_CE_RS2",
+    "DP8_T3_MULTISIZE",
+    "DP8_INDEXER_SHORTLIST",
+    "DP8_P1_NSPLIT_W2",
+    "P1_NSPLIT_W2",
+    "DP8_LARGE_TWO_STRIPS",
+    "DP8_SMALL_W2_MODE",
+    "DP8_COMPACT_MOE",
+    "DP8_RS2_MIXED",
+)
+
+
 def _dp8_requested() -> bool:
     if not dp8_perf_enabled():
         return False
-    prefixes = ("DP8_", "P1_")
     return any(
-        name.startswith(prefixes)
-        and value.strip().lower() not in ("", "0", "false", "no", "off")
-        for name, value in os.environ.items()
+        os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+        for name in _EXPLICIT_DP8_OPTIONS
     )
+
+
+def unregister_dp8_extensions() -> None:
+    """Remove DP8 prefill extensions registered by ``register_dp8_extensions``."""
+    global _registered
+    if not _registered:
+        return
+    _registered = False
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.linear_extensions import (
+        unregister_linear_extension,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        unregister_compute_extension,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe.router.router_extensions import (
+        unregister_router_extension,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
+        unregister_weight_finalize_hook,
+    )
+    from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
+        unregister_indexer_topk,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_w2_strips import (
+        prepare_w2_strips,
+    )
+
+    unregister_compute_extension("ixmm_fp4fp8")
+    unregister_compute_extension("ixmm_mxfp4fp8")
+    unregister_linear_extension()
+    unregister_router_extension()
+    unregister_weight_finalize_hook(prepare_w2_strips)
+    unregister_indexer_topk()
 
 
 def register_dp8_extensions() -> None:
@@ -81,7 +130,7 @@ def register_dp8_extensions() -> None:
         from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
             register_indexer_topk,
         )
-        from vllm_iluvatar.models.deepseek_v41.dp8_indexer_shortlist import (
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_indexer_shortlist import (
             indexer_mqa_topk_fp8,
         )
 

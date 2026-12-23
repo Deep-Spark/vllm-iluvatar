@@ -31,7 +31,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
@@ -175,6 +175,7 @@ class _ShmFence:
         self.arr = (ctypes.c_int64 * (self.total_bytes // 8)).from_buffer(self.mm)
         self.diag_wait_ns = 0
         self.diag_enabled = dp8_getenv("DP8_T3_DIAG", "0") == "1"
+        self.timeout_s = float(dp8_getenv("DP8_CE_FENCE_TIMEOUT_S", "60"))
         dist.barrier(group=gloo_pg)
         if rank == 0:
             os.unlink(shm_path)
@@ -188,14 +189,33 @@ class _ShmFence:
     def wait_peer(self, peer: int, slot: int, value: int) -> None:
         idx = self._idx(peer, slot)
         arr = self.arr
+        timeout_s = self.timeout_s
         if self.diag_enabled:
             t0 = time.perf_counter_ns()
+            deadline = (time.monotonic() + timeout_s) if timeout_s > 0 else 0.0
+            spins = 0
             while arr[idx] < value:
-                pass
+                spins += 1
+                if deadline and (spins & 4095) == 0 and time.monotonic() >= deadline:
+                    observed = int(arr[idx])
+                    raise TimeoutError(
+                        f"_ShmFence timeout after {timeout_s:.1f}s: "
+                        f"rank={self.rank} peer={peer} slot={slot} "
+                        f"expected={value} observed={observed}"
+                    )
             self.diag_wait_ns += time.perf_counter_ns() - t0
             return
+        deadline = (time.monotonic() + timeout_s) if timeout_s > 0 else 0.0
+        spins = 0
         while arr[idx] < value:
-            pass
+            spins += 1
+            if deadline and (spins & 4095) == 0 and time.monotonic() >= deadline:
+                observed = int(arr[idx])
+                raise TimeoutError(
+                    f"_ShmFence timeout after {timeout_s:.1f}s: "
+                    f"rank={self.rank} peer={peer} slot={slot} "
+                    f"expected={value} observed={observed}"
+                )
 
     def close(self) -> None:
         if getattr(self, "mm", None) is not None:
@@ -480,6 +500,11 @@ class HypercubeCECommunicator:
             torch.cuda.Event(enable_timing=False)
             for _ in range(max(1, self.rs2_ring_slots))
         ]
+        self._rs2_s2_consumed_evs = [
+            torch.cuda.Event(enable_timing=False)
+            for _ in range(max(1, self.rs2_ring_slots))
+        ]
+        self._rs2_s2_consumed_ready = [False] * max(1, self.rs2_ring_slots)
         self._rs2_last_gen = [0] * max(1, self.rs2_ring_slots)
         self._rs2_s1_inflight = False
 
@@ -650,7 +675,7 @@ class HypercubeCECommunicator:
         s_w1.wait_event(self._ev_staged)
         s_n.wait_event(self._ev_staged)
         if dp8_getenv("DP8_CE_NATIVE_SUBMIT") == "1":
-            from vllm_iluvatar.models.deepseek_v41.ce_submit import submit
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.ce_submit import submit
 
             submit(self, slot, gen, shard_bytes)
         else:
@@ -1001,7 +1026,9 @@ class HypercubeCECommunicator:
 
         mixed = self.rs2_hybrid and dtype == torch.bfloat16
         if mixed:
-            from vllm_iluvatar.models.deepseek_v41.rs2_hybrid import reduce4
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.rs2_hybrid import (
+                reduce4,
+            )
 
             reduce4(in0_ptr, self.rs2_s1_recv_u8, out0_ptr, n_elems, cur, 0)
             reduce4(in1_ptr, self.rs2_s1_recv_u8, out1_ptr, n_elems, cur, 1)
@@ -1051,6 +1078,8 @@ class HypercubeCECommunicator:
 
         self.rs2_fence.wait_peer(self.nb_n, fbase + 3, gen)
         self._wait(self.s_n, ev_n[4])
+        if self._rs2_s2_consumed_ready[slot]:
+            self.s_n.wait_event(self._rs2_s2_consumed_evs[slot])
         p_n = self.rs2_peer_ptrs[self.nb_n] + slot_off
         self._pull(
             self.rs2_s2_recv_u8[slot].data_ptr(),
@@ -1092,6 +1121,8 @@ class HypercubeCECommunicator:
                 a = self.rs2_s2_me_u8[slot, :shard_bytes].view(dtype).view_as(output)
                 b = self.rs2_s2_recv_u8[slot, :shard_bytes].view(dtype).view_as(output)
                 torch.add(a, b, out=output)
+        self._rs2_s2_consumed_evs[slot].record(cur)
+        self._rs2_s2_consumed_ready[slot] = True
         return output
 
     # =========================================================================

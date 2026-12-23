@@ -14,3 +14,8 @@ def register_linear_extension(extension: object) -> None:
 
 def get_linear_extension() -> object | None:
     return _LINEAR_EXTENSION
+
+
+def unregister_linear_extension() -> None:
+    global _LINEAR_EXTENSION
+    _LINEAR_EXTENSION = None

@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 
 class _LazyPrefillOps:
@@ -392,7 +392,7 @@ def moe_expand_input_fast(
         output_scale,
         topk=int(src_to_dst.shape[1]),
         hidden_size=int(hidden_size),
-        capacity=min(int(output.shape[0]), 2**31),
+        capacity=min(int(output.shape[0]), 2**31 - 1),
         row_stride=int(inputs.stride(0) * inputs.element_size()),
         packed_scale_offset=int(packed_scale_offset),
     )

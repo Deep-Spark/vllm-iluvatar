@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
 
 def capacity(tokens: int, topk: int, pct: int) -> int:

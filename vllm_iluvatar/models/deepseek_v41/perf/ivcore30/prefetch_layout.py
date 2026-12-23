@@ -8,8 +8,10 @@ from functools import lru_cache
 
 import torch
 
-from vllm_iluvatar.models.deepseek_v41 import dp8_fast_ops
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import moe_ep_group_layout_fast
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
+    moe_ep_group_layout_fast,
+)
 
 
 @lru_cache(maxsize=8)

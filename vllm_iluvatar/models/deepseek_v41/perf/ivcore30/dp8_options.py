@@ -14,8 +14,9 @@ from typing import Any
 
 def dp8_perf_enabled() -> bool:
     from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.ilu_util import arch
 
-    return bool(ilu_envs.VLLM_ILU_DSV41_PERF)
+    return arch.is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)
 
 
 def dp8_getenv(name: str, default: Any = None) -> Any:

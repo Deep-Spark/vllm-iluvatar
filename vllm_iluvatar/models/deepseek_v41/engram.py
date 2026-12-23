@@ -31,10 +31,6 @@ from vllm.logger import init_logger
 from vllm.utils.func_utils import supports_kw
 
 from vllm_iluvatar import envs
-from vllm_iluvatar.models.deepseek_v41.dp8_fast_ops import (
-    engram_gate_collapse_norm_fp8,
-)
-from vllm_iluvatar.models.deepseek_v41.dp8_options import dp8_getenv
 from vllm_iluvatar.models.deepseek_v41.engram_common import (
     build_compressed_token_map as build_compressed_token_map,
 )
@@ -53,8 +49,6 @@ logger = init_logger(f"vllm.{__name__}")
 _FP8_BLOCK = 32
 # Out-of-range hash ids (and DP padding) look up as zeros.
 _DEAD_HASH = -1
-
-_ENGRAM_KV_SCRATCH: dict[tuple, torch.Tensor] = {}
 
 _PREFIX_LOOKUP_PLAN = "_ilu_prefix_engram_lookup"
 
@@ -386,8 +380,10 @@ class IluEngram(nn.Module):
         pad_id: int,
         device,
         prefetch_stream=None,
+        kv_scratch=None,
     ) -> None:
         super().__init__()
+        self._kv_scratch = kv_scratch
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
@@ -545,13 +541,13 @@ class IluEngram(nn.Module):
         self._kv = None
         if self.wkv_scale is not None:
             shape = (_max_batched_tokens(), self.wkv_weight.shape[0])
-            share = dp8_getenv("DP8_SHARE_PREFILL_SCRATCH") == "1"
-            key = (id(get_current_vllm_config()), self.wkv_weight.device, shape)
-            self._kv = _ENGRAM_KV_SCRATCH.get(key) if share else None
+            key = (self.wkv_weight.device, shape)
+            if self._kv_scratch is not None:
+                self._kv = self._kv_scratch.get(key)
             if self._kv is None:
                 self._kv = torch.zeros(shape, dtype=torch.bfloat16, device=device)
-                if share:
-                    _ENGRAM_KV_SCRATCH[key] = self._kv
+                if self._kv_scratch is not None:
+                    self._kv_scratch[key] = self._kv
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Prefetch this replica's heads; across-DP keeps synchronous collectives."""
@@ -698,9 +694,13 @@ class IluEngram(nn.Module):
 
         x = hidden_states.contiguous()
         t, _, h = x.shape
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
+            engram_gate_collapse_norm_fp8,
+        )
+
         gate_fn = engram_gate_collapse_norm_fp8
         if reuse_owned_post:
-            from .engram_post_tile import gate_into_post
+            from .perf.ivcore30.engram_post_tile import gate_into_post
 
             gate_fn = gate_into_post
             out = x

@@ -215,10 +215,23 @@ def test_four_query_candidate_rows4(monkeypatch):
 
 @requires_corex30
 @pytest.mark.parametrize(
-    "rows,token_slices,block_slices",
-    [(4, 4, 4), (12, 4, 4), (32, 4, 2), (48, 2, 2), (64, 4, 0), (128, 0, 4)],
+    "rows,token_slices,block_slices,direct_topk",
+    [
+        (4, 4, 4, "1"),
+        (12, 2, 2, "1"),
+        (12, 4, 4, "0"),
+        (32, 4, 2, "1"),
+        (48, 4, 4, "1"),
+        (48, 2, 2, "0"),
+        (64, 4, 0, "1"),
+        (128, 0, 4, "1"),
+        (132, 0, 0, "1"),
+    ],
 )
-def test_four_query_dense_fallback(monkeypatch, rows, token_slices, block_slices):
+def test_four_query_dense_fallback(
+    monkeypatch, rows, token_slices, block_slices, direct_topk
+):
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", direct_topk)
     width = 128 * 1024
     args = make_args(rows, width, "cuda", queries=4)
     args["candidate_write"] = True
@@ -603,3 +616,83 @@ def test_candidate_physical_pages_wide_1m(monkeypatch):
     torch.testing.assert_close(
         args["topk_indices_buffer"].sort(dim=1).values, expected, rtol=0, atol=0
     )
+
+
+def test_decode_direct_topk_default_on_and_opt_out(monkeypatch):
+    """Verify VLLM_ILU_DSV41_DECODE_DIRECT_TOPK defaults ON and disables cleanly."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import settings
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", raising=False)
+    monkeypatch.delenv("IXFORMER_DSA_TOPK_SLICES", raising=False)
+    assert settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK is True
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", "0")
+    assert settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK is False
+    assert indexer._direct_topk_enabled() is False
+
+
+@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+@pytest.mark.parametrize(
+    "rows,queries,expected_op",
+    [
+        (48, 6, "decode_two_topk_out"),
+        (96, 6, "steady_row_topk_out"),
+        (120, 6, "steady_row_topk_out"),
+        (192, 6, "prefill_row_topk_out"),
+        (48, 4, "decode_two_topk_out"),
+        (64, 4, "steady_row_topk_out"),
+    ],
+)
+def test_page64_direct_topk_dispatch(monkeypatch, rows, queries, expected_op):
+    """Verify page=64 direct top-k routes rows to the expected CQ single-CTA op."""
+    if not hasattr(torch.ops.dsv41_ivcore30, expected_op):
+        pytest.skip(f"{expected_op} not available in loaded dsv41_ivcore30")
+    monkeypatch.delenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", raising=False)
+    monkeypatch.delenv("IXFORMER_DSA_TOPK_SLICES", raising=False)
+
+    width = 65536
+    requests = rows // queries
+    dev = torch.device("cuda")
+    kv_cache = torch.zeros((4, 64, 132), dtype=torch.uint8, device=dev)
+    args = dict(
+        candidate_blocks=None,
+        candidate_write=False,
+        candidate_block_size=8,
+        topk_tokens=512,
+        owned_logits=None,
+        previous_extent=None,
+        initialized_decode=False,
+        packed_queries=False,
+        kv_scales=None,
+        q=torch.zeros((rows, 32, 128), dtype=torch.float8_e4m3fn, device=dev),
+        cu_seqlens_q=torch.arange(0, requests + 1, dtype=torch.int32, device=dev)
+        * queries,
+        cu_seqlens_kv=torch.arange(0, requests + 1, dtype=torch.int32, device=dev)
+        * 256,
+        kv_cache=kv_cache,
+        block_table=torch.zeros((requests, 1024), dtype=torch.int32, device=dev),
+        weights=torch.ones((rows, 32), dtype=torch.float32, device=dev),
+        cu_seqlen_ks=torch.zeros((rows,), dtype=torch.int32, device=dev),
+        cu_seqlen_ke=torch.full((rows,), 256, dtype=torch.int32, device=dev),
+        topk_indices_buffer=torch.full((rows, 512), -7, dtype=torch.int32, device=dev),
+        max_q_len=queries,
+        max_kv_len=256,
+        max_context_len=width,
+        valid_lens=torch.full((rows,), 256, dtype=torch.int32, device=dev),
+        token_start=0,
+        token_end=rows,
+        logits=None,
+    )
+    called = []
+    real_op = getattr(torch.ops.dsv41_ivcore30, expected_op)
+
+    def spy(*call_args):
+        called.append(expected_op)
+        return real_op(*call_args)
+
+    monkeypatch.setattr(torch.ops.dsv41_ivcore30, expected_op, spy)
+    assert indexer._dense_scores(**args) is True
+    assert called == [expected_op]
+    out = args["topk_indices_buffer"].cpu()
+    assert torch.equal(out[0, :256], torch.arange(256, dtype=torch.int32))
+    assert torch.all(out[0, 256:] == -1)

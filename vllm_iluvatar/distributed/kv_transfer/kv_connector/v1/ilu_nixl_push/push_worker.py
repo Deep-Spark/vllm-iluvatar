@@ -229,6 +229,18 @@ class IluNixlPushConnectorWorkerMixin(
         if should_bypass_upstream_pp_guard:
             self.pp_size = original_pp_size
 
+        # Disable unilateral idle-TTL peer eviction by default on push workers.
+        # Unilateral remove_remote_agent + notif_agents_only re-handshake leaves
+        # UCX 1.21 endpoints without indirect ep_id, causing multi-fragment AM
+        # (>8,246 B) PUSH_REG messages to be silently dropped by ucp_am_long_*_handler.
+        # Dead/restarted peers are handled by peer-replacement tracking and symmetric
+        # disconnect/teardown. If explicitly enabling engine_ttl > 0, pair it with
+        # push_registration_max_retries > 0 so dropped notifications retry via relay.
+        raw_engine_ttl = self.kv_transfer_config.get_from_extra_config(
+            "engine_ttl", 0.0
+        )
+        self._engine_ttl = float(raw_engine_ttl) if raw_engine_ttl is not None else 0.0
+
         self._stock_pop_done_transfers_supports_kind = (
             "kind" in inspect.signature(super()._pop_done_transfers).parameters
         )

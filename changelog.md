@@ -67,6 +67,8 @@
 
 ### Changed
 
+- `IluNixlPushConnector` 的 `engine_ttl` 默认值由 `3600.0` 调整为 `0.0`，默认关闭单边空闲 TTL 淘汰（避免单边 `remove_remote_agent` 后重握手导致 UCX 1.21 多分片 `PUSH_REG` AM 静默丢包）。**前提**：依赖 `vllm-router` 对称 `disconnect` teardown 或同 `(host, port)` 替换回收旧 peer；无 router 且动态扩缩容换 IP 的部署中旧 peer 不会靠 TTL 自动回收。**回退/显式开启**：设置 `kv_connector_extra_config["engine_ttl"] > 0`（需重启）；显式开启 `engine_ttl > 0` 仍存在半对称 `ucp_ep` 丢包风险，建议同时配置 `push_registration_max_retries > 0`。
+- `patch_pynccl_wrapper` 默认设置 `NCCL_RAS_ENABLE=0`（规避 CoreX NCCL warmup 期间 `ras/peers.cc:549` 段错误；作用于 `ivcore11`/`ivcore30` 公共路径，不改变集合通信 kernel）。**回退/覆盖**：启动前显式设置 `NCCL_RAS_ENABLE=1`（需重启 worker）。
 - DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
 
 - 插件环境变量统一到 typed reader（`is_set` 与 reader 对齐）。
@@ -125,6 +127,7 @@
 
 ### Fixed
 
+- 修复 P/D 分离 Decode 路径将 Prefill 传输的 KV token 计入 `cached_tokens` 及 `vllm:prompt_tokens_cached` 的问题（`patch_pd_transfer_cached_tokens.py`）：仅在请求携带 `kv_transfer_params.do_remote_prefill=True` 时懒安装实例级统计钩子（对纯非 PD Decode 无额外整批遍历开销），使 API usage 与 `vllm:prompt_tokens_cached` 仅上报本地前缀命中，同时保留 `vllm:request_prefill_kv_computed_tokens`、普通与 Prefill 生产端（`do_remote_decode=True`）的 CPU/Mooncake offload 命中、上游 `remote_prefill_cached_tokens` 覆盖以及 `num_external_cached_tokens`/`num_computed_tokens` 统计。
 - 兼容 CoreX Triton 3.2 缺少的 `triton.knobs`、`tl.mul`、Gluon 和
   `core._aggregate` 等接口，并镜像修复 penalties/rejection kernel 不支持的
   Triton 语法。

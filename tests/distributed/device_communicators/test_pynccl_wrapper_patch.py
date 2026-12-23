@@ -55,3 +55,15 @@ def test_pynccl_wrapper_patch_forces_symmetric_memory_env_off(monkeypatch):
 
     assert os.environ["VLLM_USE_NCCL_SYMM_MEM"] == "0"
     assert os.environ["VLLM_ALLREDUCE_USE_SYMM_MEM"] == "0"
+
+
+def test_pynccl_wrapper_patch_defaults_nccl_ras_disabled(monkeypatch):
+    _install_fake_pynccl_wrapper(monkeypatch)
+    monkeypatch.delenv("NCCL_RAS_ENABLE", raising=False)
+
+    patch_pynccl_wrapper._apply()
+    assert os.environ["NCCL_RAS_ENABLE"] == "0"
+
+    monkeypatch.setenv("NCCL_RAS_ENABLE", "1")
+    patch_pynccl_wrapper._apply()
+    assert os.environ["NCCL_RAS_ENABLE"] == "1"

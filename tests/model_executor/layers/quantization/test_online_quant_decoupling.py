@@ -649,13 +649,36 @@ assert not any(
 }
 
 
+_CUDA_BLOCKED_SCRIPTS = frozenset({"linear", "compute"})
+_BLOCKED_SCRIPT_BY_TEST = {
+    "test_online_w4a8_moe_layout_without_compressed_tensors": "layout",
+    "test_online_linear_and_glm_loop_mtp_without_compressed_tensors": "linear",
+    "test_online_w4a8_moe_compute_and_quantizers_without_compressed_tensors": "compute",
+}
+
+
 @pytest.fixture(scope="module")
-def _blocked_subprocess_results():
-    """Run the 3 independent blocked-import subprocess checks concurrently."""
-    with ThreadPoolExecutor(max_workers=len(_BLOCKED_SCRIPTS)) as pool:
+def _blocked_subprocess_results(request):
+    """Run selected applicable blocked-import subprocess checks concurrently."""
+    selected = {
+        _BLOCKED_SCRIPT_BY_TEST[name]
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+        and (name := getattr(item, "originalname", None)) in _BLOCKED_SCRIPT_BY_TEST
+    }
+    cuda_available = torch.cuda.is_available()
+    scripts = {
+        name: script
+        for name, script in _BLOCKED_SCRIPTS.items()
+        if name in selected and (cuda_available or name not in _CUDA_BLOCKED_SCRIPTS)
+    }
+    if not scripts:
+        yield {}
+        return
+    with ThreadPoolExecutor(max_workers=len(scripts)) as pool:
         futs = {
             name: pool.submit(_run_with_blocked_compressed_tensors, script)
-            for name, script in _BLOCKED_SCRIPTS.items()
+            for name, script in scripts.items()
         }
         yield futs
 
@@ -667,6 +690,7 @@ def test_online_w4a8_moe_layout_without_compressed_tensors(
     _blocked_subprocess_results["layout"].result()
 
 
+@requires_cuda
 def test_online_linear_and_glm_loop_mtp_without_compressed_tensors(
     _blocked_subprocess_results,
 ):
@@ -674,6 +698,7 @@ def test_online_linear_and_glm_loop_mtp_without_compressed_tensors(
     _blocked_subprocess_results["linear"].result()
 
 
+@requires_cuda
 def test_online_w4a8_moe_compute_and_quantizers_without_compressed_tensors(
     _blocked_subprocess_results,
 ):

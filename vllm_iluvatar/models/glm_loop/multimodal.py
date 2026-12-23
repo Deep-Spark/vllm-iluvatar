@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -23,6 +23,7 @@ from vllm.model_executor.models.glm4_1v import (
 from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     WeightsMapper,
     maybe_prefix,
 )
@@ -323,12 +324,15 @@ class GlmLoopForConditionalGeneration(
             self.is_multimodal_pruning_enabled = (
                 self.multimodal_config.is_multimodal_pruning_enabled()
             )
-            with self._mark_tower_model(vllm_config, {"image", "video"}):
-                self.visual = GlmLoopVisionTransformer(
-                    self.config.vision_config,
-                    maybe_prefix(prefix, "visual"),
-                    use_data_parallel=self.use_data_parallel,
-                )
+            if get_pp_group().is_first_rank:
+                with self._mark_tower_model(vllm_config, {"image", "video"}):
+                    self.visual = GlmLoopVisionTransformer(
+                        self.config.vision_config,
+                        maybe_prefix(prefix, "visual"),
+                        use_data_parallel=self.use_data_parallel,
+                    )
+            else:
+                self.visual = PPMissingLayer()
         with self._mark_language_model(vllm_config):
             self.language_model = GlmLoopForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")

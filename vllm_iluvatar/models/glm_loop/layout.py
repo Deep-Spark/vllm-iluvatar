@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass
+from typing import Any
 
 _LAYER = re.compile(
     r"^((?:model\.)?(?:language_model\.)?(?:model\.)?layers\.)(\d+)(\..+)$"
@@ -137,3 +140,46 @@ def expand_glm_loop_config(config) -> GlmLoopLayout:
     )
     text.num_hidden_layers = layout.effective_layers
     return layout
+
+
+def expected_glm_loop_kv_scale_layers(
+    text_config: Any,
+    *,
+    num_mtp_layers: int = 0,
+    fallback_num_layers: int | None = None,
+) -> tuple[str, ...]:
+    """Return canonical FP8 KV attention layer keys for a GLM-Loop model.
+
+    Virtual target layers are keyed as ``layers.{slot}.self_attn.attn`` and
+    explicit MTP layers as ``layers.{physical_layers + m}.mtp_block.self_attn.attn``.
+    """
+    if text_config is not None and all(
+        hasattr(text_config, attr)
+        for attr in (
+            "loop_prelude_layers",
+            "loop_layers",
+            "loop_cycles",
+            "loop_coda_layers",
+        )
+    ):
+        layout = GlmLoopLayout.from_config(text_config)
+        effective_layers = int(layout.effective_layers)
+        physical_layers = int(layout.physical_layers)
+    else:
+        effective_layers = int(
+            fallback_num_layers
+            if fallback_num_layers is not None
+            else getattr(text_config, "num_hidden_layers", 0)
+        )
+        physical_layers = int(
+            getattr(text_config, "_glm_loop_physical_num_hidden_layers", None)
+            or getattr(text_config, "num_hidden_layers", effective_layers)
+        )
+
+    layers = [f"layers.{idx}.self_attn.attn" for idx in range(effective_layers)]
+    if num_mtp_layers > 0:
+        layers.extend(
+            f"layers.{physical_layers + m}.mtp_block.self_attn.attn"
+            for m in range(int(num_mtp_layers))
+        )
+    return tuple(layers)

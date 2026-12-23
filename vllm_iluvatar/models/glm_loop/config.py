@@ -291,6 +291,35 @@ class GlmLoopArchConfigConvertor(ModelArchConfigConvertorBase):
             return layout.physical_layers
         return layout.effective_layers
 
+    def get_pp_topology_spec(self, vllm_config=None) -> dict | None:
+        """Expose Looped-PP virtual-layer ownership without coupling KV connectors."""
+        if getattr(self.hf_config, "model_type", None) == "glm_loop_mtp":
+            return None
+        import vllm.envs as vllm_envs
+
+        from .pp_plan import compute_glm_loop_pp_partition
+
+        text = self.hf_text_config
+        layout = GlmLoopLayout.from_config(text)
+        parallel_cfg = getattr(vllm_config, "parallel_config", None)
+        pp_size = int(getattr(parallel_cfg, "pipeline_parallel_size", 1) or 1)
+        stage_ranges = compute_glm_loop_pp_partition(
+            layout, pp_size, vllm_envs.VLLM_PP_LAYER_PARTITION
+        )
+        stage_layer_sets: list[frozenset[int]] = []
+        for s_p, e_p in stage_ranges:
+            layer_ids: set[int] = set()
+            for p in range(s_p, e_p):
+                layer_ids.update(layout.physical_to_slots(p))
+            stage_layer_sets.append(frozenset(layer_ids))
+        return {
+            "pp_size": pp_size,
+            "stage_layer_sets": tuple(stage_layer_sets),
+            "effective_num_layers": layout.effective_layers,
+            "physical_num_layers": layout.physical_layers,
+            "extra_kv_layer_indices": frozenset(),
+        }
+
 
 class GlmLoopModelConfig(VerifyAndUpdateConfig):
     @staticmethod

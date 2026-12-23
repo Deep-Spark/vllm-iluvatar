@@ -57,6 +57,13 @@ from ..ilu_nixl_common.fp8_hetero.xfer_trace import trace
 from ..ilu_nixl_common.kernel_sync import (
     has_mixed_transfer_attention_manager_blocks,
 )
+from ..ilu_nixl_common.pp_topology import (
+    is_mtp_layer_name,
+    parse_pp_stage_layer_sets,
+    pp_num_stages,
+    pp_total_layers,
+    resolve_pp_split,
+)
 from ..ilu_nixl_common.types import (
     format_push_notif,
     parse_push_notif,
@@ -122,9 +129,8 @@ class DecodeCancellation:
 
 
 def _infer_pp_split(vllm_config) -> str:
-    from ..ilu_nixl.pp_utils import infer_pp_split
-
-    return infer_pp_split(vllm_config)
+    """Return canonical PP stage split string for metadata & pairing."""
+    return resolve_pp_split(vllm_config)
 
 
 class IluNixlPushConnectorWorkerMixin(
@@ -259,10 +265,8 @@ class IluNixlPushConnectorWorkerMixin(
 
         self.pp_rank = get_pp_group().rank_in_group
         self.pp_world_size = get_pp_group().world_size
-        self.pp_split = envs.VLLM_PP_LAYER_PARTITION or _infer_pp_split(
-            self.vllm_config
-        )
-        assert len(self.pp_split.split(",")) == self.pp_world_size, (
+        self.pp_split = resolve_pp_split(self.vllm_config)
+        assert pp_num_stages(self.pp_split) == self.pp_world_size, (
             "PP split count must equal pp_size"
         )
         self.layer_region_ids: dict[str, list[int]] = {}
@@ -618,16 +622,18 @@ class IluNixlPushConnectorWorkerMixin(
     def _ordered_local_layers(self) -> list[str]:
         from vllm.model_executor.models.utils import extract_layer_index
 
-        start, end = self._pp_local_layer_range()
-        split = [int(x) for x in self.pp_split.split(",")]
-        target_total_layers = sum(split)
-        owns_mtp_layers = self._mtp_enabled() and self.pp_rank == len(split) - 1
+        stage_sets = parse_pp_stage_layer_sets(self.pp_split)
+        local_layers = stage_sets[self.pp_rank] if self.pp_split else frozenset()
+        target_total_layers = pp_total_layers(self.pp_split)
+        owns_mtp_layers = self._mtp_enabled() and self.pp_rank == len(stage_sets) - 1
         hf_text_config = getattr(
             getattr(getattr(self, "vllm_config", None), "model_config", None),
             "hf_text_config",
             None,
         )
-        is_looped_model = getattr(hf_text_config, "loop_cycles", 0) > 1
+        is_legacy_looped_split = getattr(
+            hf_text_config, "loop_cycles", 0
+        ) > 1 and not str(self.pp_split or "").strip().startswith("v1:")
         target_layers: list[tuple[int, str]] = []
         mtp_layers: list[tuple[int, str]] = []
         for layer_name in self.layer_region_ids:
@@ -635,18 +641,21 @@ class IluNixlPushConnectorWorkerMixin(
                 layer_idx = extract_layer_index(layer_name)
             except (AssertionError, ValueError):
                 continue
-            is_explicit_mtp = (
-                "draft_model" in layer_name
-                or ".mtp_block." in layer_name
-                or ".mtp.layers." in layer_name
-            )
-            is_mtp_layer = owns_mtp_layers and (
-                is_explicit_mtp
-                or (not is_looped_model and layer_idx >= target_total_layers)
-            )
-            if is_mtp_layer:
-                mtp_layers.append((layer_idx, layer_name))
-            elif is_looped_model or (start <= layer_idx < end):
+            if is_mtp_layer_name(
+                layer_name,
+                target_total_layers=(
+                    None if is_legacy_looped_split else target_total_layers
+                ),
+            ):
+                if owns_mtp_layers:
+                    mtp_layers.append((layer_idx, layer_name))
+                elif (
+                    not is_legacy_looped_split
+                    and self.pp_rank == len(stage_sets) - 1
+                    and layer_idx >= target_total_layers
+                ):
+                    target_layers.append((layer_idx, layer_name))
+            elif is_legacy_looped_split or layer_idx in local_layers:
                 target_layers.append((layer_idx, layer_name))
         return [name for _, name in sorted(target_layers)] + [
             name for _, name in sorted(mtp_layers)

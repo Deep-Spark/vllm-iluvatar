@@ -154,34 +154,20 @@ class ProxyRegistrationMixin:
 
     def _proxy_pp_split(self) -> str:
         """Layer partition of this engine, in the form the peer handshake wants."""
-        split = getattr(self, "_pp_split", "") or os.environ.get(
-            "VLLM_PP_LAYER_PARTITION", ""
-        )
+        split = getattr(self, "_pp_split", "")
         if split:
             return str(split)
-        pp_size = int(
-            getattr(self.vllm_config.parallel_config, "pipeline_parallel_size", 1)
-        )
-        if pp_size <= 1:
-            return ""
-        try:
-            from vllm.distributed.utils import get_pp_indices
+        vllm_cfg = getattr(self, "vllm_config", None)
+        if vllm_cfg is not None:
+            try:
+                from ..ilu_nixl_common.pp_topology import resolve_pp_split
 
-            model_config = self.vllm_config.model_config
-            hf_text_config = getattr(model_config, "hf_text_config", None)
-            total = int(
-                getattr(hf_text_config, "num_hidden_layers", 0)
-                or model_config.hf_config.num_hidden_layers
-            )
-            return ",".join(
-                str(end - start)
-                for start, end in (
-                    get_pp_indices(total, rank, pp_size) for rank in range(pp_size)
-                )
-            )
-        except Exception:
-            logger.debug("Could not infer the PP layer split", exc_info=True)
-            return ""
+                topo_split = resolve_pp_split(vllm_cfg)
+                if topo_split:
+                    return topo_split
+            except Exception:
+                logger.debug("Could not resolve PP layer split", exc_info=True)
+        return os.environ.get("VLLM_PP_LAYER_PARTITION", "")
 
     def _proxy_node_info(self) -> dict[str, Any]:
         from ..ilu_nixl_common import update_kv_offload_node_info

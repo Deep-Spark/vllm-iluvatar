@@ -972,6 +972,14 @@ class IluWorker(Worker):
     def compile_or_warm_up_model(self):
         from vllm_iluvatar.models.glm_moe_dsa.attention import IluGlmMoeDsaSparseMLA
 
+        glm_attn_types: tuple[type, ...] = (IluGlmMoeDsaSparseMLA,)
+        try:
+            from vllm_iluvatar.models.glm_loop.attention import GlmLoopSparseMLA
+        except ImportError:
+            pass
+        else:
+            glm_attn_types = (IluGlmMoeDsaSparseMLA, GlmLoopSparseMLA)
+
         # v0.31 warmup can simulate requests with valid KV slots even at PCP=1.
         # Only real requests may freeze the online scale; restore on failure too.
         get_draft_model = getattr(self.model_runner, "get_draft_model", None)
@@ -981,7 +989,7 @@ class IluWorker(Worker):
             for model in (self.model_runner.model, draft_model)
             if model is not None
             for layer in model.modules()
-            if isinstance(layer, IluGlmMoeDsaSparseMLA)
+            if isinstance(layer, glm_attn_types)
         }
         local_rank = getattr(self, "local_rank", 0)
         rank = getattr(self, "rank", 0)

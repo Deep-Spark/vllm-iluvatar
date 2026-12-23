@@ -218,18 +218,39 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     group_is_ssm: list[bool] | None = None
 
 
+def requires_glm_or_pp_topology_compat_hash(vllm_config: Any) -> bool:
+    """Return True when PP/speculator-agnostic compat_hash must be computed and enforced."""
+    if vllm_config is None:
+        return False
+    from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+        requires_glm_fp8_kv_compat_hash,
+    )
+
+    from ..ilu_nixl_common.pp_topology import resolve_pp_topology
+
+    return resolve_pp_topology(vllm_config) is not None or (
+        requires_glm_fp8_kv_compat_hash(vllm_config)
+    )
+
+
 def compute_ilu_push_compatibility_hash(
     vllm_config: "VllmConfig",
     transfer_mode: str = "push",
 ) -> str:
-    """Compute PP/speculator-agnostic compatibility hash including V4.1 KV codecs."""
+    """Compute PP/speculator/backend-agnostic compatibility hash for PD handshake."""
     from vllm import __version__ as vllm_version
     from vllm.config.utils import hash_factors
 
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
+    from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+        get_glm_kv_compatibility,
+    )
+
+    from ..ilu_nixl_common.pp_topology import resolve_pp_topology
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
+    hf_text = getattr(model_config, "hf_text_config", None)
     is_hma_enabled = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
 
     factors: dict[str, Any] = {
@@ -253,6 +274,16 @@ def compute_ilu_push_compatibility_hash(
         spec_factors = _get_speculative_compatibility_factors(vllm_config)
         if spec_factors is not None:
             factors["speculative_config"] = spec_factors
+    topo = resolve_pp_topology(vllm_config)
+    if topo is not None:
+        factors["pp_effective_layers"] = topo.effective_num_layers
+        factors["pp_physical_layers"] = topo.physical_num_layers
+        factors["loop_kv_cache_swa"] = bool(
+            getattr(hf_text, "loop_kv_cache_swa", False)
+        )
+    _, glm_factors = get_glm_kv_compatibility(vllm_config)
+    if glm_factors:
+        factors.update(glm_factors)
     factors.update(format_factors())
     return hash_factors(factors)
 

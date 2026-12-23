@@ -663,3 +663,59 @@ def test_bounded_markov_requires_5_steps_and_fast_gather_guards():
         assert not BoundedGreedyMarkov._can_fast_gather(
             cpu_ids, gpu_anchors, rows=2, device=dev
         )
+
+
+def test_steady_draft_default_on_and_opt_out(monkeypatch):
+    """Verify VLLM_ILU_DSV41_STEADY_DRAFT defaults ON and disables cleanly."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
+        settings,
+        sharded_vocab,
+    )
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
+    assert settings.VLLM_ILU_DSV41_STEADY_DRAFT is True
+    assert sharded_vocab._steady_draft_enabled() is True
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_STEADY_DRAFT", "0")
+    assert settings.VLLM_ILU_DSV41_STEADY_DRAFT is False
+    assert sharded_vocab._steady_draft_enabled() is False
+    # steady_step C++ contract supports rows <= 160; C256 must only use paired draft_pair_step.
+    assert 256 not in sharded_vocab._STEADY_STEP_REQS
+    assert 256 in sharded_vocab._DRAFT_PAIR_REQS_5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+@pytest.mark.parametrize("total_reqs", [64, 128, 160, 256])
+def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
+    """Verify sharded_vocab._project dispatches draft_vocab_pair and matches F.linear."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
+
+    if not hasattr(torch.ops.dsv41_ivcore30, "draft_vocab_pair"):
+        pytest.skip("draft_vocab_pair not available in loaded dsv41_ivcore30")
+    monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
+
+    steps = 5
+    rows = total_reqs * steps
+    dev = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(8100 + total_reqs)
+    query = (torch.randn((rows, 5120), generator=g) * 0.25).bfloat16().to(dev)
+    shard = (torch.randn((16160, 5120), generator=g) * 0.25).bfloat16().to(dev)
+    spec = SimpleNamespace(
+        draft_tokens=torch.empty((total_reqs // 8, steps), dtype=torch.int64, device=dev)
+    )
+    dense = SimpleNamespace(
+        weight=torch.empty((16, 16), dtype=torch.bfloat16, device=dev)
+    )
+
+    out_pair, paired = sharded_vocab._project(
+        query, shard, total_reqs, steps, 8, spec, dense
+    )
+    assert paired is True
+    unpaired = out_pair.view(rows, -1, 16, 2).transpose(-2, -1).reshape(rows, 16160)
+
+    monkeypatch.setenv("VLLM_ILU_DSV41_STEADY_DRAFT", "0")
+    out_ref, paired_off = sharded_vocab._project(
+        query, shard, total_reqs, steps, 8, spec, dense
+    )
+    assert paired_off is False
+    assert torch.equal(unpaired, out_ref)

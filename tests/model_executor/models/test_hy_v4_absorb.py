@@ -98,6 +98,8 @@ def test_fp8_indexer_passes_prefill_cpu_context_bound(monkeypatch, context_bound
     assert score.call_args.kwargs["valid_lens"] is chunk.valid_lens
 
 
+@pytest.mark.parametrize("ivcore30", [False, True])
+@pytest.mark.parametrize("fuse_kv_up", ["0", "1"])
 @pytest.mark.parametrize(
     "sparse,dcp,pcp,force_mqa,expected",
     [
@@ -109,9 +111,12 @@ def test_fp8_indexer_passes_prefill_cpu_context_bound(monkeypatch, context_bound
     ],
 )
 def test_k_up_selection_follows_execution_mode(
-    monkeypatch, sparse, dcp, pcp, force_mqa, expected
+    monkeypatch, ivcore30, fuse_kv_up, sparse, dcp, pcp, force_mqa, expected
 ):
-    monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_KV_UP", "0")
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.hy_v4.attention.is_ivcore30", lambda: ivcore30
+    )
+    monkeypatch.setenv("VLLM_ILU_HYV4_FUSE_KV_UP", fuse_kv_up)
 
     def init_base(self, *args, **kwargs):
         torch.nn.Module.__init__(self)
@@ -123,7 +128,10 @@ def test_k_up_selection_follows_execution_mode(
 
     with patch.object(MLAAttention, "__init__", init_base):
         layer = HYV4MLAAttentionLayer()
-    assert layer.fp8_k_up is expected
+    assert layer.fp8_k_up is (expected and ivcore30)
+    if not ivcore30 or fuse_kv_up == "0":
+        assert not layer.fuse_v_up
+        assert not layer.fuse_gate
 
 
 def make_layer():

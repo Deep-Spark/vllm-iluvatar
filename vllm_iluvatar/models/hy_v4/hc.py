@@ -10,10 +10,10 @@ scatters the result back over the channels (`HYV4HCPostLayer`). The final
 `HYV4HCHeadLayer` merges the channels before the model's output norm.
 
 Uses ixformer's ``fuse_ihc_pre`` / ``fuse_ihc_post`` / ``fuse_ihc_head`` on
-ivcore11 and ivcore30. On ivcore11, pre/head keep FP32 projection weights and
-use the native split-K path up to 64 tokens. Larger Flash batches retain the
-FP32 GEMM with fused staging and gate application. Unsupported inputs keep
-the eager implementation.
+ivcore11 and ivcore30. On ivcore11, pre/head keep FP32 projection weights.
+The native split-K kernels handle up to 64 tokens. Larger batches can opt in
+to native FP32 prefill at widths 4096 and 6144 with a separate RMSNorm.
+Other inputs keep the existing FP32 projection.
 """
 
 from __future__ import annotations
@@ -22,11 +22,13 @@ import inspect
 from functools import cache
 
 import torch
-import vllm.envs as envs
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
+
+from vllm_iluvatar import envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
 logger = init_logger(__name__)
 
@@ -35,6 +37,8 @@ logger = init_logger(__name__)
 # comes from the model config and is checked against that contract below.
 _NATIVE_HC_MULT = 4
 _NATIVE_HIDDEN_DIMS = (3072, 4096, 6144)
+_PREFILL_HIDDEN_DIMS = (4096, 6144)
+_SMALL_BATCH = 64  # ixformer kIhcPreSmallBatch
 
 
 def _ihc_ops() -> object | None:
@@ -62,7 +66,7 @@ def _ihc_ops() -> object | None:
         )
         return None
     try:
-        import ixformer.inference.functions as ixf_ops
+        import ixformer.inference.functions.models.hy4.ihc.float.ihc as ixf_ops
     except ImportError:
         logger.warning_once(
             "HYV4 iHC is running the eager fallback: ixformer is not "
@@ -85,7 +89,7 @@ def _ihc_ops() -> object | None:
 @cache
 def _native_supports_3072(device):
     """The older pinned binary exports the same ops but rejects this width."""
-    import ixformer.inference.functions as ops
+    import ixformer.inference.functions.models.hy4.ihc.float.ihc as ops
 
     residual = torch.zeros((1, 4, 3072), dtype=torch.bfloat16, device=device)
     gates = torch.zeros((1, 4), dtype=torch.float32, device=device)
@@ -125,15 +129,60 @@ def _native_shape(x: torch.Tensor, *, hc_mult: int, hidden_dim: int) -> bool:
     )
 
 
-def _native_projection_shape(x: torch.Tensor, *, hc_mult: int, hidden_dim: int) -> bool:
-    from vllm_iluvatar.ilu_util.arch import is_ivcore11
-
-    # Must match ixformer's kIhcPreSmallBatch. Above this bound the native
-    # GEMM rounds its weight and output to BF16, unlike the eager fallback.
+def _native_projection_shape(
+    x: torch.Tensor,
+    *,
+    hc_mult: int,
+    hidden_dim: int,
+    fused: bool = False,
+    allow_prefill: bool = True,
+) -> bool:
+    # Above the split-K limit ixformer uses BF16 GEMM for width 3072 or
+    # fused RMSNorm/quantization. The caller must apply the norm separately.
     return (
         _native_shape(x, hc_mult=hc_mult, hidden_dim=hidden_dim)
         and x.data_ptr() % 16 == 0
-        and (not is_ivcore11() or x.shape[0] <= 64)
+        and (
+            not is_ivcore11()
+            or x.shape[0] <= _SMALL_BATCH
+            or (
+                allow_prefill
+                and envs.VLLM_ILU_HYV4_PREFILL_IHC
+                and hidden_dim in _PREFILL_HIDDEN_DIMS
+                and not fused
+            )
+        )
+    )
+
+
+def _native_post_shape(
+    branch: torch.Tensor,
+    residual: torch.Tensor,
+    gates: torch.Tensor,
+    *,
+    hc_mult: int,
+    hidden_dim: int,
+) -> bool:
+    if not _native_shape(residual, hc_mult=hc_mult, hidden_dim=hidden_dim):
+        return False
+    rows = residual.shape[0]
+    # The MR prefill kernels use pairs of BF16 values. Generic post kernels
+    # use 16-byte vector loads for the branch, residual and gates.
+    prefill = (
+        is_ivcore11() and rows > _SMALL_BATCH and hidden_dim in _PREFILL_HIDDEN_DIMS
+    )
+    alignment = 4 if prefill else 16
+    return (
+        branch.shape == (rows, hidden_dim)
+        and branch.dtype == torch.bfloat16
+        and gates.shape == (rows, hc_mult)
+        and gates.dtype == torch.float32
+        and all(
+            t.device == residual.device
+            and t.is_contiguous()
+            and t.data_ptr() % alignment == 0
+            for t in (branch, residual, gates)
+        )
     )
 
 
@@ -165,7 +214,6 @@ def _native_projection(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
 
     The small-batch native kernel accepts FP32 weights directly.
     """
-    from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
     if is_ivcore11():
         return weight
@@ -213,13 +261,16 @@ class HYV4HCPreLayer(nn.Module):
         hc_in_dim = hc_mult * hidden_dim
         mix_hc = 2 * hc_mult  # pre + post only, no comb
 
-        self.hc_fn = ReplicatedLinear(
-            input_size=hc_in_dim,
-            output_size=mix_hc,
-            params_dtype=torch.float32,
-            bias=False,
-            prefix=f"{prefix}.hc_fn",
-        )
+        # Preserve a version counter for split weights even if vLLM constructs
+        # the model in inference mode. A reload can update the same parameter.
+        with torch.inference_mode(False), torch.no_grad():
+            self.hc_fn = ReplicatedLinear(
+                input_size=hc_in_dim,
+                output_size=mix_hc,
+                params_dtype=torch.float32,
+                bias=False,
+                prefix=f"{prefix}.hc_fn",
+            )
         self.hc_scale = nn.Parameter(torch.empty(2, dtype=torch.float32))
         self.hc_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
 
@@ -241,6 +292,7 @@ class HYV4HCPreLayer(nn.Module):
         self,
         x: torch.Tensor,
         *,
+        row_stats: torch.Tensor | None = None,
         rms_weight: torch.Tensor | None = None,
         rms_eps: float = 0.0,
         q_out: torch.Tensor | None = None,
@@ -256,9 +308,22 @@ class HYV4HCPreLayer(nn.Module):
             gates ``[num_tokens, hc]`` consumed by `HYV4HCPostLayer`.
         """
         ops = _ihc_ops()
+        fused = rms_weight is not None or q_out is not None or scale_out is not None
         if ops is not None and _native_projection_shape(
-            x, hc_mult=self.hc_mult, hidden_dim=self.hidden_dim
+            x,
+            hc_mult=self.hc_mult,
+            hidden_dim=self.hidden_dim,
+            fused=fused,
+            # HY4 Flash owns its FP32 path and its checkpoint reload lifecycle.
+            allow_prefill=not self.fused_fp32_projection,
         ):
+            prefill = is_ivcore11() and x.shape[0] > _SMALL_BATCH
+            if prefill:
+                from .ihc_prefill import try_projection
+
+                accelerated = try_projection(self, x, row_stats=row_stats)
+                if accelerated is not None:
+                    return accelerated
             return ops.fuse_ihc_pre(
                 x,
                 _native_projection(self, self.hc_fn.weight),
@@ -271,8 +336,9 @@ class HYV4HCPreLayer(nn.Module):
                 rms_eps=rms_eps,
                 q_out=q_out,
                 scale_out=scale_out,
+                backend="ixformer_native" if prefill else None,
             )
-        if rms_weight is not None or q_out is not None or scale_out is not None:
+        if fused:
             raise RuntimeError(
                 "HYV4HCPreLayer: fused rms_weight/q_out requires native iHC projection"
             )
@@ -355,15 +421,8 @@ class HYV4HCPostLayer(nn.Module):
             The updated residual channels ``[num_tokens, hc, d]``.
         """
         ops = _ihc_ops()
-        if (
-            ops is not None
-            and _native_shape(
-                residual, hc_mult=self.hc_mult, hidden_dim=self.hidden_dim
-            )
-            and x.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and post.dtype == torch.float32
-            and post.is_contiguous()
+        if ops is not None and _native_post_shape(
+            x, residual, post, hc_mult=self.hc_mult, hidden_dim=self.hidden_dim
         ):
             return ops.fuse_ihc_post(x, residual, post)
 
@@ -439,7 +498,7 @@ class HYV4HCHeadLayer(nn.Module):
             ops is not None
             and _supports_op_kwarg(ops.fuse_ihc_head, "rms_weight")
             and _native_projection_shape(
-                x, hc_mult=self.hc_mult, hidden_dim=self.hidden_size
+                x, hc_mult=self.hc_mult, hidden_dim=self.hidden_size, fused=True
             )
             and _valid_fused_rms_weight(rms_weight, hidden_dim=self.hidden_size)
         )
@@ -461,8 +520,13 @@ class HYV4HCHeadLayer(nn.Module):
         """
         ops = _ihc_ops()
         if ops is not None and _native_projection_shape(
-            x, hc_mult=self.hc_mult, hidden_dim=self.hidden_size
+            x,
+            hc_mult=self.hc_mult,
+            hidden_dim=self.hidden_size,
+            fused=rms_weight is not None,
+            allow_prefill=not self.fused_fp32_projection,
         ):
+            prefill = is_ivcore11() and x.shape[0] > _SMALL_BATCH
             return ops.fuse_ihc_head(
                 x,
                 _native_projection(self, self.hc_head_fn.weight),
@@ -472,6 +536,7 @@ class HYV4HCHeadLayer(nn.Module):
                 hc_eps=self.hc_eps,
                 rms_weight=rms_weight,
                 rms_eps=rms_eps,
+                backend="ixformer_native" if prefill else None,
             )
         if rms_weight is not None:
             raise RuntimeError(
@@ -544,6 +609,11 @@ class HYV4HCLayer(nn.Module):
             )
             self.hc_post = HYV4HCPostLayer(config)
 
+    def invalidate_projection_cache(self) -> None:
+        """Checkpoint loading through param.data bypasses the version counter."""
+        if self.enable_ihc:
+            self.hc_pre._hy4_split_projection = None
+
     def prepare_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Normalize the sub-block input to 3D when iHC is enabled."""
         if not self.enable_ihc:
@@ -594,6 +664,7 @@ class HYV4HCLayer(nn.Module):
                 hidden_states,
                 hc_mult=self.config.hc_mult,
                 hidden_dim=self.config.hidden_size,
+                fused=True,
             )
             and _valid_fused_rms_weight(rms_weight, hidden_dim=self.config.hidden_size)
         )
@@ -610,6 +681,7 @@ class HYV4HCLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
+        row_stats: torch.Tensor | None = None,
         rms_weight: torch.Tensor | None = None,
         rms_eps: float = 0.0,
         q_out: torch.Tensor | None = None,
@@ -626,6 +698,7 @@ class HYV4HCLayer(nn.Module):
             return hidden_states, None, hidden_states
         reduced, post_gates = self.hc_pre(
             hidden_states,
+            row_stats=row_stats,
             rms_weight=rms_weight,
             rms_eps=rms_eps,
             q_out=q_out,
@@ -644,3 +717,72 @@ class HYV4HCLayer(nn.Module):
             return output_with_bias + residual
         assert post_gates is not None
         return self.hc_post(output_with_bias, residual, post_gates)
+
+    def post_with_statistics(
+        self,
+        output: torch.Tensor,
+        residual: torch.Tensor,
+        post_gates: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            post_gates is not None
+            and envs.VLLM_ILU_HYV4_PREFILL_IHC
+            and is_ivcore11()
+            and _ihc_ops() is not None
+        ):
+            from .ihc_prefill import try_post_with_statistics
+
+            prepared = try_post_with_statistics(output, residual, post_gates)
+            if prepared is not None:
+                return prepared
+        return self.post(output, residual, post_gates), None
+
+    def post_then_pre(
+        self,
+        output: torch.Tensor,
+        residual: torch.Tensor,
+        post_gates: torch.Tensor | None,
+        next_layer: HYV4HCLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Fuse a local sub-block boundary; no prepared state crosses PP stages."""
+
+        ops = _ihc_ops()
+        pre = getattr(next_layer, "hc_pre", None)
+        if (
+            pre is not None
+            and post_gates is not None
+            and envs.VLLM_ILU_HYV4_PREFILL_IHC
+            and is_ivcore11()
+            and ops is not None
+            and hasattr(ops, "fuse_ihc_post_pre")
+            and residual.shape[0] > _SMALL_BATCH
+            and pre.hidden_dim in _PREFILL_HIDDEN_DIMS
+            and pre.hc_fn.weight.dtype == torch.float32
+            and _native_post_shape(
+                output,
+                residual,
+                post_gates,
+                hc_mult=pre.hc_mult,
+                hidden_dim=pre.hidden_dim,
+            )
+        ):
+            from .ihc_prefill import try_projection
+
+            accelerated = try_projection(pre, residual, output, post_gates)
+            if accelerated is not None:
+                return accelerated
+            updated, reduced, next_gates = ops.fuse_ihc_post_pre(
+                output,
+                residual,
+                post_gates,
+                pre.hc_fn.weight,
+                pre.hc_scale,
+                pre.hc_base,
+                norm_eps=pre.layernorm_epsilon,
+                hc_eps=pre.hc_eps,
+                magnitude=pre.magnitude,
+                backend="ixformer_native",
+            )
+            return reduced, next_gates, updated
+        updated = self.post(output, residual, post_gates)
+        return next_layer.pre(next_layer.prepare_input(updated))

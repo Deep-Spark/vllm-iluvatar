@@ -14,6 +14,10 @@
 
 ### Added
 
+- HY4 在 BI-V150 上支持 INT8 MLA 和索引缓存、V2 位置暂存及 TP1 的 W8A8 布局优化。
+  iHC、Q 量化、有效前缀和门控量化四项预填充开关默认关闭。
+  开关组合、旧名兼容和恢复步骤见[HY4 使用说明](docs/guides/hy4-bi150-snapshot.md)。
+
 - 新增 DeepSeek-V4.1 TG300 DP8/EP8 prefill 的可选开关，默认关闭：
   `VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH`、`VLLM_ILU_V41_OFFLOAD_ENGRAM_300`、
   `VLLM_ILU_V41_OFFLOAD_BULK_KEYS`、`VLLM_ILU_V41_PREFIX_HASH_MEMO`、

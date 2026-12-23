@@ -25,6 +25,7 @@ import functools
 import time
 import typing
 from collections.abc import Callable, Iterable, MutableSequence, Sequence
+from importlib.util import find_spec
 from itertools import islice
 
 import regex as re
@@ -64,10 +65,12 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util import arch
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     make_hisparse_index_group_builder,
 )
+from vllm_iluvatar.v1.attention.backends.mla.index_group import hisparse_config_or_none
 
 from .attention import (
     _HYV4_DSA_FP8_CACHE_DTYPES,
@@ -91,6 +94,60 @@ logger = init_logger(__name__)
 _TOPK_INDICES_KEY = "topk_indices"
 _OFFLOAD_FIRST_TOPK_KEY = "offload_first_topk"
 _PP_ACT_SCALE_KEY = "hidden_states_scale"
+
+
+def _validate_mr_prefill_options(vllm_config: VllmConfig) -> None:
+    """Reject conflicting project settings instead of selecting a different precision."""
+    int8_kv = ilu_envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE == "INT8"
+    q_int8 = ilu_envs.VLLM_ILU_HYV4_FUSED_Q_INT8
+    prefix = ilu_envs.VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX
+    prefill = ilu_envs.VLLM_ILU_HYV4_PREFILL_IHC
+    gate = ilu_envs.VLLM_ILU_HYV4_FUSED_GATE_INT8
+    if not (int8_kv or q_int8 or prefix or prefill or gate):
+        return
+    if not arch.is_ivcore11():
+        raise ValueError("HY4 BI150 INT8/prefill switches require ivcore11")
+    if int8_kv:
+        if ilu_envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE in ("KINT8", "KVINT8"):
+            raise ValueError("HY4 INT8 MLA conflicts with FLASH_ATTN_QUANT_TYPE")
+        if hisparse_config_or_none(vllm_config) is not None:
+            raise ValueError("HY4 INT8 KV cache does not support HiSparse")
+        if vllm_config.parallel_config.prefill_context_parallel_size != 1:
+            raise ValueError("HY4 INT8 indexer requires PCP=1")
+        # Community DCP combines partial attention results using LSE. HY4
+        # INT8 sparse MLA only produces the attention output.
+        if vllm_config.parallel_config.decode_context_parallel_size != 1:
+            raise ValueError("HY4 INT8 MLA requires DCP=1")
+    if (q_int8 or prefix) and not int8_kv:
+        raise ValueError(
+            "HY4 fused INT8 Q / valid prefix require MLA_ATTN_QUANT_TYPE=INT8"
+        )
+    if prefill and not ilu_envs.VLLM_ILU_HYV4_FUSE_IHC:
+        raise ValueError("HY4 PREFILL_IHC requires FUSE_IHC=1")
+    # Older builds also lack the FP32 large-batch projection for non-split
+    # shapes. Reject the entire opt-in path before loading model weights.
+    if (
+        prefill
+        and find_spec("ixformer.inference.functions.models.hy4.ihc.float.ihc_split")
+        is None
+    ):
+        raise RuntimeError("HY4 PREFILL_IHC requires the IxFormer build with ihc_split")
+    if _pp_act_fp8_fused() or _ihc_fp8_res() or _pp_offload_first_indexer():
+        raise ValueError(
+            "HY4 BI150 prefill cannot be combined with FP8 PP/residual/indexer offload"
+        )
+
+
+def _use_mr_prefill_ihc(
+    hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+) -> bool:
+    return (
+        arch.is_ivcore11()
+        and ilu_envs.VLLM_ILU_HYV4_FUSE_IHC
+        and ilu_envs.VLLM_ILU_HYV4_PREFILL_IHC
+        and isinstance(hidden_states, torch.Tensor)
+        and hidden_states.shape[0] > 64
+    )
 
 
 def _pp_act_fp8_fused() -> bool:
@@ -446,8 +503,14 @@ class HYV4DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        *,
+        prepare_next_ihc: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.enable_ihc:
+            if _use_mr_prefill_ihc(hidden_states):
+                return self._forward_ihc_mr(
+                    positions, hidden_states, residual, prepare_next_ihc
+                )
             return self._forward_ihc(positions, hidden_states)
         return self._forward_normal(positions, hidden_states, residual)
 
@@ -500,6 +563,37 @@ class HYV4DecoderLayer(nn.Module):
         return _run_ihc_pre_fp8_boundary_and_norm_impl(
             hc_pre, layernorm, q_bytes, scale, fuse_fp8=fuse_fp8
         )
+
+    def _forward_ihc_mr(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        row_stats: torch.Tensor | None,
+        prepare_next_ihc: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Apply iHC and optionally prepare statistics for the next local layer."""
+        hidden_states = self.hc_attn_layer.prepare_input(hidden_states)
+        hidden_states, post_gates, residual = self.hc_attn_layer.pre(
+            hidden_states, row_stats=row_stats
+        )
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+        )
+        hidden_states, post_gates, residual = self.hc_attn_layer.post_then_pre(
+            hidden_states, residual, post_gates, self.hc_mlp_layer
+        )
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        if prepare_next_ihc:
+            return self.hc_mlp_layer.post_with_statistics(
+                hidden_states, residual, post_gates
+            )
+        hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
+
+        # Under iHC the residual is carried inside hidden_states.
+        return hidden_states, None
 
     def _forward_ihc(
         self,
@@ -981,6 +1075,7 @@ class HYV4Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
+        _validate_mr_prefill_options(vllm_config)
         config = _normalize_hyv4_config(vllm_config.model_config.hf_config)
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
@@ -1405,7 +1500,15 @@ class HYV4Model(nn.Module):
                 if stage_timer_active:
                     torch.cuda.synchronize()
                     t0 = time.perf_counter()
-                hidden_states, residual = layer(positions, hidden_states, residual)
+                if self.enable_ihc and _use_mr_prefill_ihc(hidden_states):
+                    hidden_states, residual = layer(
+                        positions,
+                        hidden_states,
+                        residual,
+                        prepare_next_ihc=layer_idx + 1 < self.end_layer,
+                    )
+                else:
+                    hidden_states, residual = layer(positions, hidden_states, residual)
                 if stage_timer_active:
                     torch.cuda.synchronize()
                     layer_ms.append((layer_idx, (time.perf_counter() - t0) * 1e3))
@@ -1584,6 +1687,12 @@ class HYV4Model(nn.Module):
         return loaded_local_expert
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Checkpoint loaders may write via param.data without bumping _version.
+        if self.enable_ihc:
+            for module in self.modules():
+                if isinstance(module, HYV4HCLayer):
+                    module.invalidate_projection_cache()
+
         # Quantized indexer wk dequant buffer (weight and scale arrive
         # separately). Uses the plugin helper, not the community one: the
         # baseline derives a single square block shape and would read Hy4's
@@ -1872,7 +1981,12 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         # MTP layers are loaded by the MTP head, not by the target model. They
         # appear as model.mtp_layers.<i>.* and as the layer ids past the backbone.
         mtp_start = self.config.num_hidden_layers
-        drop_prefixes: dict[str, str | None] = {"model.mtp_layers.": None}
+        # Official weights also include a DFly draft model, which is not part
+        # of this target model's parameters.
+        drop_prefixes: dict[str, str | None] = {
+            "model.mtp_layers.": None,
+            "model.dfly_layers.": None,
+        }
         for i in range(getattr(self.config, "num_nextn_predict_layers", 0)):
             drop_prefixes[f"model.layers.{mtp_start + i}."] = None
         if self.config.tie_word_embeddings:

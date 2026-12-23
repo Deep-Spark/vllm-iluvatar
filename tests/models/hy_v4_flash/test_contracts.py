@@ -98,7 +98,7 @@ def test_parallel_config_is_checked_before_allocating_model():
 
 
 def test_ihc_3072_old_width_guard(monkeypatch):
-    import ixformer.inference.functions as ops
+    import ixformer.inference.functions.models.hy4.ihc.float.ihc as ops
 
     from vllm_iluvatar.models.hy_v4.hc import _native_supports_3072
 

@@ -17,9 +17,10 @@ How      : subclass rather than patch, exactly as
            ``IluDeepseekV4FlashMLASparseBackend`` does in the same file: HY V4
            binds this backend explicitly through ``MLAAttention(attn_backend=)``
            and every other model keeps the unmodified base classes.
-Scope    : HY V4 sparse MLA with ``learnable_sink`` and BF16 or GLM-layout FP8
-           KV cache. ``fp8_ds_mla`` is not used: HY V4 packs 512 e4m3 content
-           bytes plus a 64-wide BF16 RoPE tail (640 bytes/token).
+Scope    : HY V4 sparse MLA with ``learnable_sink`` and BF16, split-scale INT8,
+           or GLM-layout FP8 KV cache. INT8 stores 512 latent + 64 RoPE bytes
+           and two FP32 scales per token. HY V4 FP8 packs 512 e4m3 content bytes
+           plus a 64-wide BF16 RoPE tail (640 bytes/token).
 Remove   : when the base Iluvatar backend forwards sinks for every KV dtype.
 """
 
@@ -42,6 +43,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 
 from vllm_iluvatar import envs as ilu_envs
+from vllm_iluvatar.ilu_util.arch import is_ivcore11
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
     IluHiSparseMixin,
     hisparse_attend_segments,
@@ -59,6 +61,7 @@ from vllm_iluvatar.v1.attention.backends.mla.index_group import (
     refuse_hisparse_with_pcp,
 )
 
+from .mla_remap_count import try_fused_prefill_remap
 from .topk_index_cache import HYV4TopkIndexCache
 
 logger = init_logger(__name__)
@@ -119,12 +122,10 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         # before the first forward.
         self.dcp_world_size = get_dcp_group().world_size
         self.pcp_world_size = get_pcp_group().world_size
-        if self.use_int8_mla:
-            raise NotImplementedError(
-                "HY V4 learnable sink requires the BF16 or FP8 KV sparse MLA path; "
-                "sparse_flash_attn_int8 has no attn_sink argument. Unset "
-                "VLLM_ILU_MLA_ATTN_QUANT_TYPE=INT8 to run HY V4."
-            )
+        if self.use_int8_mla and self.use_fp8_attn:
+            raise ValueError("HYV4 INT8 MLA cannot be combined with FP8 KV cache")
+        self.hyv4_kv_cache_scale = None
+        self._fuse_q_int8 = ilu_envs.VLLM_ILU_HYV4_FUSED_Q_INT8 and is_ivcore11()
         self._fp8_q_heads = self.num_heads
         if self.use_fp8_attn:
             if self.num_heads > 64:
@@ -205,6 +206,8 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         num_tokens: int,
         topk_indices: torch.Tensor,
         attn_metadata: IluFlashMLASparseMetadata,
+        *,
+        int8_kv: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cached = (
             self._topk_cache.load(num_tokens)
@@ -212,8 +215,18 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
             else None
         )
         if cached is None:
-            if (
-                _hyv4_fuse_mla_remap()
+            remapped = (
+                try_fused_prefill_remap(topk_indices[:num_tokens], attn_metadata)
+                if int8_kv and _hyv4_fuse_mla_remap()
+                else None
+            )
+            if remapped is not None:
+                global_indices, topk_length = remapped
+                if self._topk_cache is not None and not self._reuses_topk_indices:
+                    self._topk_cache.store(num_tokens, global_indices, topk_length)
+            elif (
+                not int8_kv
+                and _hyv4_fuse_mla_remap()
                 and _supports_ixf_mla_remap_valid_counts()
                 and not torch.cuda.is_current_stream_capturing()
                 and self.dcp_world_size == 1
@@ -246,12 +259,16 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
                 if self._topk_cache is not None:
                     self._topk_cache.store(num_tokens, global_indices, topk_length)
             else:
+                # V2 may pad request IDs beyond the active query rows. The
+                # community remap requires equal row counts and whole tiles.
+                width = topk_indices.shape[1]
                 global_indices = triton_convert_req_index_to_global_index(
-                    attn_metadata.req_id_per_token,
+                    attn_metadata.req_id_per_token[:num_tokens],
                     attn_metadata.block_table,
-                    topk_indices,
+                    topk_indices[:num_tokens],
                     BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
+                    NUM_TOPK_TOKENS=width,
+                    BLOCK_N=math.gcd(width, 128),
                 )
                 topk_length = (
                     (global_indices.view(num_tokens, -1) >= 0)
@@ -303,6 +320,45 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         kv_cache_dtype: str,
         k_scale: torch.Tensor,
     ) -> None:
+        if self.use_int8_mla:
+            from ixformer.inference.functions.ops.data_quant.int8.scaled_int8_quant_for_attn import (
+                scaled_int8_quant_for_attn,
+            )
+            from ixformer.inference.functions.ops.kv_cache.int8.cache_ops import (
+                concat_and_cache_dsa_int8,
+            )
+
+            if kv_cache.numel() == 0:
+                return
+            scales = self.hyv4_kv_cache_scale
+            if scales is None:
+                raise RuntimeError("HYV4 INT8 MLA scale cache was not bound")
+            nope_cache = scales[..., 0:1]
+            rope_cache = scales[..., 1:2]
+            n = slot_mapping.numel()
+            kn, ns = scaled_int8_quant_for_attn(
+                kv_c_normed.reshape(-1, 1, 512)[:n].contiguous(),
+                2,
+                transpose_scale=False,
+                backend="ixformer_native",
+            )
+            kr, rs = scaled_int8_quant_for_attn(
+                k_pe.reshape(-1, 1, 64)[:n].contiguous(),
+                2,
+                transpose_scale=False,
+                backend="ixformer_native",
+            )
+            concat_and_cache_dsa_int8(
+                torch.cat((kn, kr), dim=-1).squeeze(1),
+                ns,
+                rs,
+                kv_cache,
+                nope_cache,
+                rope_cache,
+                slot_mapping.flatten(),
+                backend="ixformer_perf",
+            )
+            return
         if not self.use_fp8_attn:
             return super().do_kv_cache_update(
                 kv_c_normed,
@@ -407,6 +463,65 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
         )
         return output
 
+    def _forward_int8_kv(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        attn_metadata: IluFlashMLASparseMetadata,
+        kv_cache_scale: torch.Tensor | None = None,
+        *,
+        backend: str | None = None,
+    ) -> torch.Tensor:
+        from ixformer.inference.functions.ops.attn.flash.int8.sparse_flash_attn_int8 import (
+            sparse_flash_attn_int8,
+        )
+        from ixformer.inference.functions.ops.data_quant.int8.scaled_int8_quant_for_attn import (
+            scaled_int8_quant_for_attn,
+        )
+
+        scales = self.hyv4_kv_cache_scale
+        if scales is None:
+            raise RuntimeError("HYV4 INT8 MLA scale cache was not bound")
+        query = q[0] if isinstance(q, tuple) else q
+        n = query.shape[0]
+        output_dtype = query.dtype
+        if n == 0:
+            return query.new_empty((0, query.shape[1], 512))
+        global_indices, topk_length = self._global_topk(
+            n, topk_indices, attn_metadata, int8_kv=True
+        )
+        if isinstance(q, tuple):
+            from ixformer.inference.functions.ops.data_quant.int8.concat_mla_q_int8 import (
+                concat_mla_q_int8,
+            )
+
+            qi, qs = concat_mla_q_int8(*q, backend="ixformer_native")
+        else:
+            qi, qs = scaled_int8_quant_for_attn(
+                q, 2, transpose_scale=False, backend="ixformer_native"
+            )
+        kv = kv_cache.view(-1, 1, 576)
+        prefix_args = {}
+        if ilu_envs.VLLM_ILU_HYV4_INT8_MLA_VALID_PREFIX and qi.shape[1:] == (64, 576):
+            # The indexer emits valid entries first and pads the suffix with -1.
+            # The matching ixformer/ixinfer API validates the prefix descriptor.
+            prefix_args["topk_length"] = topk_length
+        return sparse_flash_attn_int8(
+            qi,
+            kv,
+            kv[..., :512],
+            qs,
+            scales[..., 0:1].view(-1, 1),
+            scales[..., 1:2].view(-1, 1),
+            global_indices.view(n, 1, -1),
+            self.softmax_scale,
+            output_dtype=output_dtype,
+            attn_sink=self.attn_sink,
+            backend="ixinfer",
+            **prefix_args,
+        )
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -419,6 +534,37 @@ class HYV4FlashMLASparseImpl(IluFlashMLASparseImpl, IluHiSparseMixin):
             return self._forward_mqa_hisparse(
                 q, kv_c_and_k_pe_cache, attn_metadata, layer, kv_cache_scale
             ), None
+        if (
+            self._fuse_q_int8
+            and self.use_int8_mla
+            and isinstance(q, tuple)
+            and len(q) == 2
+            and q[0].shape[:2] == q[1].shape[:2]
+            and q[0].device == q[1].device
+            and q[0].is_cuda
+            and q[0].shape[-1] == 512
+            and q[1].shape[-1] == 64
+            and all(
+                t.dim() == 3
+                and t.dtype == torch.bfloat16
+                and t.stride(-1) == 1
+                and t.stride(0) % 2 == 0
+                and t.stride(1) % 2 == 0
+                and t.storage_offset() % 2 == 0
+                for t in q
+            )
+        ):
+            # Preserve split/strided views until INT8 quantization. Do not pass
+            # through the base class's BF16 concat buffer.
+            assert self.topk_indices_buffer is not None
+            out = self._forward_int8_kv(
+                q,
+                kv_c_and_k_pe_cache,
+                self.topk_indices_buffer[: q[0].shape[0]],
+                attn_metadata,
+                kv_cache_scale,
+            )
+            return out, None
         if not self.use_fp8_attn:
             return super().forward_mqa(
                 q, kv_c_and_k_pe_cache, attn_metadata, layer, kv_cache_scale

@@ -112,6 +112,23 @@ class HYV4VLForConditionalGeneration(
         },
     )
 
+    def get_model_state_cls(self):
+        from vllm.utils.platform_utils import is_uva_available
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+        if (
+            self.model_config.uses_mrope
+            and getattr(self.model_config.hf_text_config, "model_type", None) == "hy_v4"
+            and is_ivcore11()
+            and is_uva_available()
+        ):
+            from .model_state import HYV4VLModelState
+
+            return HYV4VLModelState
+        return DefaultModelState
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str:
         if modality in ("image", "video"):
@@ -298,10 +315,10 @@ class HYV4VLForConditionalGeneration(
         the temporal index, row 1 walks the row, row 2 walks the column. The
         next text token continues at ``start + max(rows, cols)``.
         """
-        tokens = torch.tensor(input_tokens, dtype=torch.long)
         positions = torch.arange(len(input_tokens)).repeat(3, 1)
         if not input_tokens or not mm_features:
             return positions, 0
+        tokens = torch.tensor(input_tokens, dtype=torch.long)
         data = MultiModalFeatureSpec.gather_kwargs(
             mm_features, {"image_grid_thw", "video_grid_thw"}
         )

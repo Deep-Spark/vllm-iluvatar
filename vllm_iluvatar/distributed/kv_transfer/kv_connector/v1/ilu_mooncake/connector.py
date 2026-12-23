@@ -321,6 +321,8 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
+        if self.connector_scheduler.suppress_or_short_circuit(request.request_id):
+            return 0, False
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
             num_computed_tokens,

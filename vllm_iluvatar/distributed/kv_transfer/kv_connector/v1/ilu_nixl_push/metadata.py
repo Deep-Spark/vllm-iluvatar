@@ -149,10 +149,21 @@ class PushObservabilityStats:
 class RegistrationSafety(KVConnectorWorkerMetadata):
     # request, allocation epoch, decoder worker, confirmed drained
     events: set[tuple[str, str, int, bool]] = field(default_factory=set)
+    # Producer request ids whose active D registration was cancelled/expired.
+    cancelled_producers: set[str] = field(default_factory=set)
+    expired_registrations: set[str] = field(default_factory=set)
+    # (producer request, worker global rank) where the recovered guard fenced
+    # the request before any WRITE was ever submitted.
+    no_write_confirmations: set[tuple[str, int]] = field(default_factory=set)
 
     def aggregate(self, other):
         assert isinstance(other, RegistrationSafety)
-        return RegistrationSafety(self.events | other.events)
+        return RegistrationSafety(
+            self.events | other.events,
+            self.cancelled_producers | other.cancelled_producers,
+            self.expired_registrations | other.expired_registrations,
+            self.no_write_confirmations | other.no_write_confirmations,
+        )
 
 
 @dataclass
@@ -343,6 +354,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.failed_recv_reqs: tuple[str, ...] = ()
         self.aborted_recv_reqs: tuple[str, ...] = ()
         self.aborted_chunk_send_reqs: tuple[str, ...] = ()
+        self.store_recovered_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
 

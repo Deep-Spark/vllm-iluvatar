@@ -420,7 +420,151 @@ class IluNixlPushConnectorWorkerMixin(
         self._chunk_deferred: list[_ChunkBulkTask] = []
         self._chunk_open: set[str] = set()
         self._chunk_registrations: dict[str, dict[str, Any]] = {}
+        self._store_recovery_cancelled_producers: set[str] = set()
+        self._store_recovery_expired_registrations: set[str] = set()
+        self._store_recovery_no_write_signals: set[str] = set()
+        self._store_recovery_fenced_producers: dict[str, bool] = {}
+        self._store_recovery_reqs: set[str] = set()
+        self._write_submitted_reqs: set[str] = set()
+        self._store_recovery_signals_lock = threading.Lock()
         self._ensure_req_indices()
+
+    def _record_store_recovery_cancelled(self, *req_ids: str | None) -> None:
+        self._record_store_recovery_signal(
+            "_store_recovery_cancelled_producers", req_ids
+        )
+
+    def _record_store_recovery_expired(self, *req_ids: str | None) -> None:
+        self._record_store_recovery_signal(
+            "_store_recovery_expired_registrations", req_ids
+        )
+
+    def _record_store_recovery_no_write(self, req_id: str) -> None:
+        self._record_store_recovery_signal(
+            "_store_recovery_no_write_signals", (req_id,)
+        )
+
+    def _fence_store_recovery_producer_locked(
+        self, req_id: str, *, no_write: bool
+    ) -> None:
+        # The fence grants one terminal action to a writer that was already
+        # stopped by the recovery guard. The scheduler notification drains separately.
+        if not hasattr(self, "_store_recovery_fenced_producers"):
+            self._store_recovery_fenced_producers = {}
+        self._store_recovery_fenced_producers[req_id] = no_write
+        if no_write:
+            self._record_store_recovery_no_write(req_id)
+
+    def _record_store_recovery_signal(self, attr: str, req_ids) -> None:
+        values = {rid for rid in req_ids if isinstance(rid, str) and rid}
+        if not values:
+            return
+        lock = getattr(self, "_store_recovery_signals_lock", None)
+        if lock is None:
+            target = getattr(self, attr, None)
+            if not isinstance(target, set):
+                target = set()
+                setattr(self, attr, target)
+            target.update(values)
+            return
+        with lock:
+            target = getattr(self, attr, None)
+            if not isinstance(target, set):
+                target = set()
+                setattr(self, attr, target)
+            target.update(values)
+
+    def _set_store_recovery_reqs(self, req_ids) -> None:
+        raw = req_ids or ()
+        if not raw:
+            return
+        values = {rid for rid in raw if isinstance(rid, str) and rid}
+        if not values:
+            return
+        chunk_lock = getattr(self, "_chunk_lock", None)
+        if chunk_lock is not None:
+            with chunk_lock:
+                self._add_store_recovery_reqs_locked(values)
+        else:
+            self._add_store_recovery_reqs_locked(values)
+
+    def _add_store_recovery_reqs_locked(self, values: set[str]) -> None:
+        current = getattr(self, "_store_recovery_reqs", None)
+        if not isinstance(current, set):
+            current = set()
+            self._store_recovery_reqs = current
+        stopped = getattr(self, "_stopped_producers", ())
+        current.update(req_id for req_id in values if req_id not in stopped)
+
+    def _mark_write_submitted(self, req_id: str) -> None:
+        if not isinstance(req_id, str) or not req_id:
+            return
+        recovered = getattr(self, "_store_recovery_reqs", None)
+        if not isinstance(recovered, (set, frozenset)) or req_id not in recovered:
+            return
+        self._record_store_recovery_signal("_write_submitted_reqs", (req_id,))
+
+    def _forget_store_recovery_request_state(self, req_id: str) -> None:
+        chunk_lock = getattr(self, "_chunk_lock", None)
+        if chunk_lock is not None:
+            with chunk_lock:
+                recovered = getattr(self, "_store_recovery_reqs", None)
+                if isinstance(recovered, set):
+                    recovered.discard(req_id)
+                self._discard_store_recovery_fence_locked(req_id)
+        lock = getattr(self, "_store_recovery_signals_lock", None)
+        if lock is not None:
+            with lock:
+                self._forget_store_recovery_request_state_locked(req_id)
+        else:
+            self._forget_store_recovery_request_state_locked(req_id)
+
+    def _forget_store_recovery_request_state_locked(self, req_id: str) -> None:
+        submitted = getattr(self, "_write_submitted_reqs", None)
+        if submitted is not None:
+            submitted.discard(req_id)
+
+    def _discard_store_recovery_fence_locked(self, req_id: str) -> None:
+        fenced = getattr(self, "_store_recovery_fenced_producers", None)
+        if fenced is not None:
+            fenced.pop(req_id, None)
+
+    def _consume_store_recovery_fence_locked(
+        self, req_id: str, *, is_chunk_aborted: bool
+    ) -> bool:
+        fenced = getattr(self, "_store_recovery_fenced_producers", None)
+        if fenced is None or req_id not in fenced:
+            return False
+        if not is_chunk_aborted and not fenced[req_id]:
+            return False
+        fenced.pop(req_id)
+        return True
+
+    def _drain_store_recovery_signals(self) -> tuple[set[str], set[str], set[str]]:
+        lock = getattr(self, "_store_recovery_signals_lock", None)
+        if lock is not None:
+            with lock:
+                return self._drain_store_recovery_signals_locked()
+        return self._drain_store_recovery_signals_locked()
+
+    def _drain_store_recovery_signals_locked(
+        self,
+    ) -> tuple[set[str], set[str], set[str]]:
+        cancelled = getattr(self, "_store_recovery_cancelled_producers", None)
+        expired = getattr(self, "_store_recovery_expired_registrations", None)
+        unsubmitted = getattr(self, "_store_recovery_no_write_signals", None)
+        if not cancelled and not expired and not unsubmitted:
+            return set(), set(), set()
+        out_cancelled = set(cancelled) if isinstance(cancelled, set) else set()
+        out_expired = set(expired) if isinstance(expired, set) else set()
+        out_unsubmitted = set(unsubmitted) if isinstance(unsubmitted, set) else set()
+        if isinstance(cancelled, set):
+            cancelled.clear()
+        if isinstance(expired, set):
+            expired.clear()
+        if isinstance(unsubmitted, set):
+            unsubmitted.clear()
+        return out_cancelled, out_expired, out_unsubmitted
 
     def _push_obs_stats(self) -> PushObservabilityStats:
         stats = getattr(self, "_obs_stats", None)
@@ -452,6 +596,7 @@ class IluNixlPushConnectorWorkerMixin(
         ):
             return
         self._ensure_req_indices()
+        self._set_store_recovery_reqs(getattr(metadata, "store_recovered_reqs", ()))
         with self._chunk_lock:
             for rid, peer in getattr(metadata, "producer_peers", {}).items():
                 if rid not in self._stopped_producers:
@@ -1052,6 +1197,13 @@ class IluNixlPushConnectorWorkerMixin(
                 if isinstance(reg, dict) and reg.get("decode_engine_id") == engine_id:
                     self._pending_d_registrations.pop(reg_id, None)
                     self._pending_reg_index.discard(reg_id)
+                    self._forget_pending_reg_received_at(reg_id)
+                    reg_for_fence = reg
+                    if not isinstance(reg_for_fence.get("request_id"), str):
+                        # Partial pending dicts may omit request_id; fence by key.
+                        reg_for_fence = dict(reg_for_fence)
+                        reg_for_fence["request_id"] = reg_id
+                    self._fence_aborted_d_registration_locked(reg_for_fence)
 
             for plan_key in list(getattr(self, "_chunk_pending", ())):
                 req_id = plan_key[0]
@@ -1116,6 +1268,24 @@ class IluNixlPushConnectorWorkerMixin(
                 engine_id,
                 len(release_now),
             )
+
+    def _fence_aborted_d_registration_locked(self, reg: dict[str, Any]) -> None:
+        """Fence a dropped pending registration so duplicates cannot refresh it.
+
+        Caller must hold ``_chunk_lock``. A duplicate reliable PUSH_REG for a
+        disconnected engine must not re-stage the registration with a fresh
+        ``received_at`` age.
+        """
+        cancellations = getattr(self, "_cancelled_d_regs", None)
+        if not isinstance(cancellations, dict):
+            cancellations = {}
+            self._cancelled_d_regs = cancellations
+        key = registration_key(reg)
+        if key in cancellations:
+            return
+        record = DecodeCancellation(reg, time.perf_counter())
+        cancellations[key] = record
+        self._retain_d_cancellation(record)
 
     def _remember_acked_teardown(
         self,
@@ -2317,12 +2487,20 @@ class IluNixlPushConnectorWorkerMixin(
                 self.tp_rank,
             )
         self._ensure_req_indices()
+        expired = False
         with self._chunk_lock:
             fenced = self._producer_push_fenced(request_id, registration_data)
             matched = not fenced and self._bind_producer_locked(
                 request_id, registration_data
             )
-        if not matched:
+            if matched and self._recovery_chunk_guard_expired(
+                request_id, (request_id, registration_data)
+            ):
+                self._abort_expired_recovery_chunk_locked(
+                    request_id, (request_id, registration_data)
+                )
+                expired = True
+        if not matched or expired:
             return None
         if registration_data.get("notify_release_only"):
             decode_req_id = str(registration_data.get("request_id", ""))
@@ -2387,6 +2565,17 @@ class IluNixlPushConnectorWorkerMixin(
             fut.add_done_callback(_on_handshake)
             return None
 
+        with self._chunk_lock:
+            if self._producer_push_fenced(request_id, registration_data):
+                return None
+            if self._recovery_chunk_guard_expired(
+                request_id, (request_id, registration_data)
+            ):
+                self._abort_expired_recovery_chunk_locked(
+                    request_id, (request_id, registration_data)
+                )
+                return None
+            self._mark_write_submitted(request_id)
         if not self._uses_region_mapped_xfer(decode_engine_id):
             return super()._do_start_push_kv(
                 request_id, local_block_ids, registration_data
@@ -3437,10 +3626,14 @@ class IluNixlPushConnectorWorkerMixin(
         self._ensure_req_indices()
         with self._chunk_lock:
             if req_id in self._stopped_producers:
-                return
-            match = self._find_matching_registration(req_id)
-            if match is not None:
-                self._bind_producer_locked(req_id, match[1])
+                if not self._consume_store_recovery_fence_locked(
+                    req_id, is_chunk_aborted=is_chunk_aborted
+                ):
+                    return
+            else:
+                match = self._find_matching_registration(req_id)
+                if match is not None:
+                    self._bind_producer_locked(req_id, match[1])
         with self._sending_transfers_lock:
             has_active_write = bool(self._sending_transfers.get(req_id))
         if has_active_write:
@@ -3611,6 +3804,7 @@ class IluNixlPushConnectorWorkerMixin(
                 reg_data, exact_only=expired or retired
             )
             lookup = reg_data.get("producer_request_id") or rid
+            self._record_store_recovery_cancelled(lookup, producer)
             staged = self._pending_d_registrations.get(lookup)
             if (
                 producer is None

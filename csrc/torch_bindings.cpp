@@ -94,7 +94,9 @@ TORCH_LIBRARY_FRAGMENT_EXPAND(_C_cuda_utils, ops) {
       "get_max_shared_memory_per_block_device_attribute(int device_id) -> int");
 }
 
-TORCH_LIBRARY_IMPL_EXPAND(_C, CUDA, ops) {
+namespace {
+
+void register_c_device_ops(torch::Library& ops) {
   ops.impl("rms_norm", &vllm_iluvatar::rms_norm);
   ops.impl("rotary_embedding", &vllm_iluvatar::rotary_embedding);
   ops.impl("static_scaled_fp8_quant", &vllm_iluvatar::static_scaled_fp8_quant);
@@ -110,8 +112,20 @@ TORCH_LIBRARY_IMPL_EXPAND(_C, CUDA, ops) {
   ops.impl("reshape_and_cache_mix", &vllm_iluvatar::reshape_and_cache_mix);
   ops.impl("minimax_qk_var", &vllm_iluvatar::minimax_qk_var);
   ops.impl("minimax_qk_rms_apply", &vllm_iluvatar::minimax_qk_rms_apply);
-  // Aliasing a CUDA tensor's storage; registered on the CUDA key like upstream.
+  // Aliasing a device tensor's storage; registered like upstream.
   ops.impl("weak_ref_tensor", &vllm_iluvatar::weak_ref_tensor);
+}
+
+}  // namespace
+
+TORCH_LIBRARY_IMPL_EXPAND(_C, CUDA, ops) {
+  register_c_device_ops(ops);
+}
+
+// Non-invasive torch_iluvatar (CoreX 5.1.0+) exposes GPU tensors through the
+// Iluvatar PrivateUse1 backend; keep CUDA above for legacy/invasive builds.
+TORCH_LIBRARY_IMPL_EXPAND(_C, PrivateUse1, ops) {
+  register_c_device_ops(ops);
 }
 
 TORCH_LIBRARY_IMPL_EXPAND(_C, CPU, ops) {

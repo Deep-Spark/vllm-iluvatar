@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <string>
 
+#include "core/device_check.h"
 #include "ops.h"
 
 #ifdef ILUVATAR_HAS_FP8_FP4
@@ -227,10 +228,14 @@ void check_reshape_and_cache_fp8_args(
   TORCH_CHECK(kv_cache_dtype == "fp8" || kv_cache_dtype == "fp8_e4m3",
               "reshape_and_cache_fp8 only supports fp8/fp8_e4m3 cache, got ",
               kv_cache_dtype);
-  TORCH_CHECK(key.is_cuda() && value.is_cuda() && key_cache.is_cuda() &&
-                  value_cache.is_cuda() && slot_mapping.is_cuda() &&
-                  k_scale.is_cuda() && v_scale.is_cuda(),
-              "reshape_and_cache_fp8 expects CUDA tensors");
+  TORCH_CHECK(
+      is_cuda_or_privateuseone(key) && is_cuda_or_privateuseone(value) &&
+          is_cuda_or_privateuseone(key_cache) &&
+          is_cuda_or_privateuseone(value_cache) &&
+          is_cuda_or_privateuseone(slot_mapping) &&
+          is_cuda_or_privateuseone(k_scale) &&
+          is_cuda_or_privateuseone(v_scale),
+      "reshape_and_cache_fp8 expects CUDA or Iluvatar PrivateUse1 tensors");
   TORCH_CHECK(key.device() == value.device() &&
                   key.device() == key_cache.device() &&
                   key.device() == value_cache.device() &&
@@ -293,8 +298,10 @@ void check_static_scaled_fp8_quant_args(
   TORCH_CHECK(!group_shape.has_value(),
               "static_scaled_fp8_quant currently supports per-tensor scale "
               "only; group_shape must be None");
-  TORCH_CHECK(result.is_cuda() && input.is_cuda() && scale.is_cuda(),
-              "static_scaled_fp8_quant expects CUDA tensors");
+  TORCH_CHECK(
+      is_cuda_or_privateuseone(result) && is_cuda_or_privateuseone(input) &&
+          is_cuda_or_privateuseone(scale),
+      "static_scaled_fp8_quant expects CUDA or Iluvatar PrivateUse1 tensors");
   TORCH_CHECK(result.device() == input.device() &&
                   result.device() == scale.device(),
               "static_scaled_fp8_quant expects all tensors on the same device");

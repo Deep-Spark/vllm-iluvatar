@@ -20,6 +20,7 @@
 #include <limits>
 #include <tuple>
 
+#include "core/device_check.h"
 #include "ops.h"
 #include "utils.cuh"
 
@@ -138,7 +139,8 @@ bool can_pack2(int64_t q_size, int64_t kv_size, int64_t row_stride,
 
 void check_qkv_common(const torch::Tensor& qkv, int64_t q_size,
                       int64_t kv_size) {
-  TORCH_CHECK(qkv.is_cuda(), "qkv must be a CUDA tensor");
+  TORCH_CHECK(is_cuda_or_privateuseone(qkv),
+              "qkv must be a CUDA or Iluvatar PrivateUse1 tensor");
   TORCH_CHECK(qkv.dim() == 2, "qkv must be a 2D tensor [T, hidden]");
   TORCH_CHECK(qkv.stride(1) == 1, "qkv must be contiguous in the last dim");
   TORCH_CHECK(q_size > 0 && kv_size > 0,
@@ -221,8 +223,8 @@ std::tuple<torch::Tensor, torch::Tensor> minimax_qk_rms_apply(
     int64_t tp_world, double epsilon) {
   check_qkv_common(qkv, q_size, kv_size);
 
-  TORCH_CHECK(qk_var.is_cuda() && qk_var.device() == qkv.device(),
-              "qk_var must be a CUDA tensor on the same device as qkv");
+  TORCH_CHECK(is_cuda_or_privateuseone(qk_var) && qk_var.device() == qkv.device(),
+              "qk_var must be a device tensor on the same device as qkv");
   TORCH_CHECK(qk_var.scalar_type() == at::kFloat,
               "qk_var must be float32");
   TORCH_CHECK(qk_var.dim() == 2 && qk_var.size(0) == qkv.size(0) &&
@@ -230,10 +232,12 @@ std::tuple<torch::Tensor, torch::Tensor> minimax_qk_rms_apply(
               "qk_var must have shape [T, 2]");
   TORCH_CHECK(qk_var.is_contiguous(), "qk_var must be contiguous");
 
-  TORCH_CHECK(q_weight.is_cuda() && q_weight.device() == qkv.device(),
-              "q_weight must be a CUDA tensor on the same device as qkv");
-  TORCH_CHECK(k_weight.is_cuda() && k_weight.device() == qkv.device(),
-              "k_weight must be a CUDA tensor on the same device as qkv");
+  TORCH_CHECK(
+      is_cuda_or_privateuseone(q_weight) && q_weight.device() == qkv.device(),
+      "q_weight must be a device tensor on the same device as qkv");
+  TORCH_CHECK(
+      is_cuda_or_privateuseone(k_weight) && k_weight.device() == qkv.device(),
+      "k_weight must be a device tensor on the same device as qkv");
   TORCH_CHECK(q_weight.dim() == 1 && k_weight.dim() == 1,
               "q_weight and k_weight must be 1D");
   TORCH_CHECK(q_weight.numel() == q_size && k_weight.numel() == kv_size,

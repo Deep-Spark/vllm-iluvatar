@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "core/device_check.h"
 #include "ops.h"
 #include "utils.cuh"
 
@@ -149,9 +150,12 @@ void check_reshape_and_cache_args(const torch::Tensor &key,
                                   const torch::Tensor &slot_mapping,
                                   const torch::Tensor &key_scale,
                                   const torch::Tensor &key_scale_cache) {
-  TORCH_CHECK(key.is_cuda() && value.is_cuda() && key_cache.is_cuda() &&
-              value_cache.is_cuda() && slot_mapping.is_cuda() &&
-              key_scale.is_cuda() && key_scale_cache.is_cuda());
+  TORCH_CHECK(is_cuda_or_privateuseone(key) && is_cuda_or_privateuseone(value) &&
+              is_cuda_or_privateuseone(key_cache) &&
+              is_cuda_or_privateuseone(value_cache) &&
+              is_cuda_or_privateuseone(slot_mapping) &&
+              is_cuda_or_privateuseone(key_scale) &&
+              is_cuda_or_privateuseone(key_scale_cache));
   TORCH_CHECK(key.dim() == 3 && value.dim() == 3);
   TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4);
   TORCH_CHECK(key_scale.dim() == 2 && key_scale_cache.dim() == 3);

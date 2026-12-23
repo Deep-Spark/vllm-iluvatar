@@ -11,6 +11,7 @@
 
 #include <cstdint>
 
+#include "core/device_check.h"
 #include "ops.h"
 
 namespace vllm_iluvatar {
@@ -111,19 +112,22 @@ void concat_and_cache_dsa_int8(torch::Tensor& kv_int8,
                                torch::Tensor& rope_scale_cache,
                                torch::Tensor& slot_mapping) {
   TORCH_CHECK(kv_int8.scalar_type() == at::ScalarType::Char &&
-              kv_int8.is_cuda() && kv_int8.dim() == 2);
+              is_cuda_or_privateuseone(kv_int8) && kv_int8.dim() == 2);
   TORCH_CHECK(nope_scale.scalar_type() == at::ScalarType::Float &&
-              nope_scale.is_cuda() && nope_scale.dim() == 2);
+              is_cuda_or_privateuseone(nope_scale) && nope_scale.dim() == 2);
   TORCH_CHECK(rope_scale.scalar_type() == at::ScalarType::Float &&
-              rope_scale.is_cuda() && rope_scale.dim() == 2);
+              is_cuda_or_privateuseone(rope_scale) && rope_scale.dim() == 2);
   TORCH_CHECK(kv_cache.scalar_type() == at::ScalarType::Char &&
-              kv_cache.is_cuda() && kv_cache.dim() == 3);
+              is_cuda_or_privateuseone(kv_cache) && kv_cache.dim() == 3);
   TORCH_CHECK(nope_scale_cache.scalar_type() == at::ScalarType::Float &&
-              nope_scale_cache.is_cuda() && nope_scale_cache.dim() == 3);
+              is_cuda_or_privateuseone(nope_scale_cache) &&
+              nope_scale_cache.dim() == 3);
   TORCH_CHECK(rope_scale_cache.scalar_type() == at::ScalarType::Float &&
-              rope_scale_cache.is_cuda() && rope_scale_cache.dim() == 3);
+              is_cuda_or_privateuseone(rope_scale_cache) &&
+              rope_scale_cache.dim() == 3);
   TORCH_CHECK(slot_mapping.scalar_type() == at::ScalarType::Long &&
-              slot_mapping.is_cuda() && slot_mapping.is_contiguous());
+              is_cuda_or_privateuseone(slot_mapping) &&
+              slot_mapping.is_contiguous());
 
   TORCH_CHECK(kv_int8.size(0) == nope_scale.size(0) &&
               kv_int8.size(0) == rope_scale.size(0) &&

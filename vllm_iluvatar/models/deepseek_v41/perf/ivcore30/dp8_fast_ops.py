@@ -114,6 +114,7 @@ class FfnStripOutput:
             r = self.rs_strips[0]
             if self.shared0 is not None:
                 r.add_(self.shared0)
+                self.shared0 = None
             return r.view(self.org_shape)
         out = torch.empty(
             (self.t_local, self.hidden), device=self.device, dtype=self.dtype
@@ -460,6 +461,20 @@ def silu_clamp_fp8_fast(
         scales_out,
         limit=float(limit),
     )
+
+
+def try_silu_clamp_fp8_fast(
+    gate_up: torch.Tensor,
+    scales_out: torch.Tensor,
+    limit: float,
+) -> torch.Tensor | None:
+    if gate_up.shape[1] != 4608 or (gate_up.data_ptr() & 15) != 0:
+        return None
+    values = torch.empty(
+        (gate_up.shape[0], 2304), dtype=torch.float8_e4m3fn, device=gate_up.device
+    )
+    _dp8_ops.silu_clamp_fp8_fast(gate_up, values, scales_out, limit=float(limit))
+    return values
 
 
 def fp8_per_token_quant_fast(

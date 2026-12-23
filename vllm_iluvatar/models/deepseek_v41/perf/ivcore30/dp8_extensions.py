@@ -78,6 +78,9 @@ def unregister_dp8_extensions() -> None:
     from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.mxfp4_moe import (
         unregister_weight_finalize_hook,
     )
+    from vllm_iluvatar.model_executor.layers.quantization.common.fp8_input import (
+        unregister_clamped_swiglu_quantizer,
+    )
     from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
         unregister_indexer_topk,
     )
@@ -91,6 +94,7 @@ def unregister_dp8_extensions() -> None:
     unregister_router_extension()
     unregister_weight_finalize_hook(prepare_w2_strips)
     unregister_indexer_topk()
+    unregister_clamped_swiglu_quantizer()
 
 
 def register_dp8_extensions() -> None:
@@ -135,3 +139,16 @@ def register_dp8_extensions() -> None:
         )
 
         register_indexer_topk(indexer_mqa_topk_fp8)
+
+    if dp8_getenv("DP8_FAST_OPS", "0") == "1":
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+        if is_ivcore30():
+            from vllm_iluvatar.model_executor.layers.quantization.common.fp8_input import (
+                register_clamped_swiglu_quantizer,
+            )
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_fast_ops import (
+                try_silu_clamp_fp8_fast,
+            )
+
+            register_clamped_swiglu_quantizer(try_silu_clamp_fp8_fast)

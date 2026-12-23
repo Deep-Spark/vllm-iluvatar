@@ -944,7 +944,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         #   - not has_full_w2 (P1_FREE_FULL_W2=1): c0_s (t_glob_0 * H) + c1_s (t_glob_1 * H)
         # Total == t_glob * H * out_elem_sz in both modes -> ZERO extra HBM vs p1_comb!
         bulk_h0 = (
-            t_local == 16384
+            t_local >= 8192
             and dp8_getenv("DP8_16K_NATIVE_BULK") == "1"
             and not has_full_w2
             and dp8_getenv("DP8_T3_CE_RS2", "0") != "1"
@@ -953,7 +953,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             "DP8_RS2_MIXED"
         ) in ("all", "last")
         bulk_h1 = (
-            (t_local == 16384 or has_full_w2)
+            (t_local >= 8192 or has_full_w2)
             and (bulk_h0 or has_full_w2)
             and dp8_getenv("DP8_16K_H1_BULK") == "1"
             and dp8_getenv("DP8_T3_CE_RS2", "0") != "1"

@@ -120,8 +120,13 @@ def paired_prefill(
         )
         # run_t3_ce_2half_rs joins all ixCCL strips to this stream. Preserve
         # their output before the next pair reuses its small local RS arena.
-        for target, part in zip(stripes, out, strict=True):
-            target[offset : offset + 8192].copy_(part)
+        if len(out) == 1 and out[0].shape[-1] == hidden and len(stripes) > 1:
+            part_full = out[0]
+            for target, (_, _, off, w) in zip(stripes, strips, strict=True):
+                target[offset : offset + 8192].copy_(part_full[:, off : off + w])
+        else:
+            for target, part in zip(stripes, out, strict=True):
+                target[offset : offset + 8192].copy_(part)
     return dp8_fast_ops.FfnStripOutput(
         rs_strips=stripes,
         shared0=shared,

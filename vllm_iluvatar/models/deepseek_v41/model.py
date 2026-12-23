@@ -1417,7 +1417,7 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 schedule = small_schedule(logical_schedule)
             _defer_h1 = (
                 bool(getattr(self, "_defer_h1_wait", False))
-                and t_local == 16384
+                and t_local >= 8192
                 and dp8_fast_ops.FAST_MHC_STRIPS
                 and len(strips) == 3
                 and getattr(runner, "zero_expert_num", 0) == 0
@@ -3677,13 +3677,12 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     # hc stream, so folding it is what the next layer would do first.
                     # Mean-pool the hc_mult copies to the [T, H] the DSpark combiner
                     # wants -- a plain mean, not the learned ``pre_mix`` collapse.
-                    hs_mat = (
-                        hidden_states.materialize()
-                        if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput)
-                        else hidden_states
-                    )
+                    if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
+                        hidden_states = hidden_states.materialize()
                     aux_hidden_states.append(
-                        mhc.hc_post(hs_mat, residual, post_mix, res_mix).mean(dim=1)
+                        mhc.hc_post(
+                            hidden_states, residual, post_mix, res_mix
+                        ).mean(dim=1)
                     )
 
         if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):

@@ -1720,7 +1720,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
     ):
         """Check eligibility for split-half prefill attention preparation."""
         if (
-            num_tokens <= 8192
+            num_tokens < 8192
             or self.kv_cache_dtype != "fp8_e4m3"
             or self.compressed_kv_format is not None
             or self.cos_sin.dtype != torch.float32

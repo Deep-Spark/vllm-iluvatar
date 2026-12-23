@@ -448,16 +448,16 @@ class DP8IndexerMetadataBuilder(IluDeepseekV41IndexerMetadataBuilder):
 
             rect = (
                 dp8_getenv("DP8_INDEXER_BF16_RECT") == "1"
-                and self.vllm_config.scheduler_config.max_num_batched_tokens > 8192
+                and self.vllm_config.scheduler_config.max_num_batched_tokens >= 8192
                 and isinstance(self, IluDeepseekV41IndexerMetadataBuilder)
                 and dp8_getenv("DP8_FAST_OPS") == "1"
             )
+            if rect and int(prefill_query_lens_cpu.max()) > 8192:
+                rect = False
             if rect and num_prefills > 1:
                 max_logits_bytes = (
                     int(dp8_getenv("DP8_INDEXER_MULTI_MB", "384")) * 1024 * 1024
                 )
-            if rect and int(prefill_query_lens_cpu.max()) > 8192:
-                rect = False
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None

@@ -1676,26 +1676,73 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             is_index_group_leader=leader,
         )
 
+    @staticmethod
+    def _can_use_hy4_kv_up(x: torch.Tensor, w: torch.Tensor) -> bool:
+        return (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and 1 <= x.shape[0] <= 48
+            and x.stride(2) == 1
+            and (x.stride(0) & 7) == 0
+            and (x.stride(1) & 7) == 0
+            and (x.shape[2] & 63) == 0
+            and x.shape[2] <= 512
+            and (w.shape[1] & 15) == 0
+        )
+
     def _k_up_proj(self, q_nope: torch.Tensor) -> torch.Tensor:
+        proj = self.kv_b_proj
+        if hasattr(proj, "W_UK_FP8"):
+            if self._can_use_hy4_kv_up(q_nope, proj.W_UK_FP8) and hasattr(
+                ixf_ops, "hy4_kv_up_gate"
+            ):
+                return ixf_ops.hy4_kv_up_gate(
+                    q_nope, proj.W_UK_FP8, proj.W_UK_FP8_S
+                )
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, q_nope.shape[1])
+            return ixf_ops.fp8_per_channel_einsum(
+                a, proj.W_UK_FP8, a_s, proj.W_UK_FP8_S
+            )
         # Absorbed k-up as a grouped W8A16 marlin GEMM (R1 _k_up_proj_w8a8).
         # q_nope: (B, N, P); kv_b_proj.W_UK: per-head (K=P, N=kv_lora) marlin.
         # k-up's scale sits on the contraction axis -> k16n16_grouped_n.
         return ixf_ops.marlin_w8a16(
             q_nope,
-            self.kv_b_proj.W_UK,
-            self.kv_b_proj.W_UK_S,
+            proj.W_UK,
+            proj.W_UK_S,
             group_size=-1,
             format="k16n16_grouped_n",
             batch_first=False,
         )  # (B, N, L)
 
     def _v_up_proj(self, x: torch.Tensor, outputs=None) -> torch.Tensor:
+        proj = self.kv_b_proj
+        if hasattr(proj, "W_UV_FP8"):
+            out = (
+                outputs.view(*x.shape[:2], proj.W_UV_FP8.shape[1])
+                if outputs is not None
+                else None
+            )
+            if (
+                self._can_use_hy4_kv_up(x, proj.W_UV_FP8)
+                and (out is None or out.is_contiguous())
+                and hasattr(ixf_ops, "hy4_kv_up_gate")
+            ):
+                res = ixf_ops.hy4_kv_up_gate(
+                    x, proj.W_UV_FP8, proj.W_UV_FP8_S, out=out
+                )
+                return outputs if outputs is not None else res
+            a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
+            res = ixf_ops.fp8_per_channel_einsum(
+                a, proj.W_UV_FP8, a_s, proj.W_UV_FP8_S, out=out
+            )
+            return outputs if outputs is not None else res
         # Absorbed v-up as a grouped W8A16 marlin GEMM (R1 _v_up_proj_w8a8).
         # x: (B, N, L); kv_b_proj.W_UV: per-head (K=kv_lora, N=v) marlin.
         return ixf_ops.marlin_w8a16(
             x,
-            self.kv_b_proj.W_UV,
-            self.kv_b_proj.W_UV_S,
+            proj.W_UV,
+            proj.W_UV_S,
             group_size=-1,
             format="k16n16",
             batch_first=False,

@@ -315,10 +315,99 @@ class IluGlmMoeDsaFp8Model(IluGlmMoeDsaModel):
         return super().load_weights(dequant_indexer_wk(weights))
 
 
+class _W8A8TargetLMHeadLinearMethod:
+    """Per-token dynamic INT8 x per-channel INT8 (TN) target LM head."""
+
+    def apply(
+        self,
+        layer: "_W8A8TargetLMHeadProxy",
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        import ixformer.inference.functions as ixf_ops
+
+        orig_shape = x.shape[:-1]
+        k = x.shape[-1]
+        n = layer.output_size_per_partition
+        x_2d = x.reshape(-1, k).contiguous()
+        if x_2d.shape[0] == 0:
+            return torch.empty((*orig_shape, n), dtype=x.dtype, device=x.device)
+        x_q, x_s = ixf_ops.scaled_int8_quant(x_2d)
+        out = ixf_ops.w8a8(
+            x_q,
+            layer.weight,
+            x_s,
+            layer.weight_scale,
+            bias=bias,
+            format="TN",
+            out_dtype=x.dtype,
+        )
+        return out.reshape(*orig_shape, n)
+
+
+class _W8A8TargetLMHeadProxy:
+    """Target-only W8A8 INT8 LM head proxy; original lm_head stays untouched."""
+
+    def __init__(self, head: torch.nn.Module) -> None:
+        self.tp_size = head.tp_size
+        self.shard_indices = head.shard_indices
+        w = head.weight.data
+        n, k = w.shape
+        self.output_size_per_partition = n
+        self.input_size_per_partition = k
+        qweight = torch.empty((n, k), dtype=torch.int8, device=w.device)
+        scales = torch.empty((n,), dtype=torch.float32, device=w.device)
+        step = 8192
+        for n0 in range(0, n, step):
+            n1 = min(n0 + step, n)
+            wf = w[n0:n1].float()
+            amax = wf.abs().amax(dim=1)
+            sc = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+            scales[n0:n1] = sc
+            qweight[n0:n1] = (
+                torch.round(wf / sc.unsqueeze(1)).clamp(-127, 127).to(torch.int8)
+            )
+        self.weight = qweight.contiguous()
+        self.weight_scale = scales.contiguous()
+        self.quant_method = _W8A8TargetLMHeadLinearMethod()
+
+
 class IluGlmMoeDsaFp8ForCausalLM(IluGlmMoeDsaForCausalLM):
     """Top-level causal-LM for the official GLM-5.2 FP8 weights."""
 
     model_cls = IluGlmMoeDsaFp8Model
+    _w8a8_lm_head_proxy: _W8A8TargetLMHeadProxy | None = None
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        import vllm_iluvatar.envs as ilu_envs
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
+        loaded = super().load_weights(weights)
+        if ilu_envs.VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD and is_ivcore30():
+            weight = getattr(self.lm_head, "weight", None)
+            if (
+                weight is not None
+                and weight.is_cuda
+                and weight.dtype in (torch.bfloat16, torch.float16)
+                and weight.ndim == 2
+                and weight.shape[0] % 16 == 0
+                and weight.shape[1] % 16 == 0
+            ):
+                self._w8a8_lm_head_proxy = _W8A8TargetLMHeadProxy(self.lm_head)
+                logger.info_once(
+                    "GLM FP8 Target: built W8A8 INT8 lm_head proxy %s (TN)",
+                    tuple(weight.shape),
+                )
+        return loaded
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        proxy = self._w8a8_lm_head_proxy
+        if proxy is not None and self.logits_processor.head_dtype in (
+            None,
+            hidden_states.dtype,
+        ):
+            return self.logits_processor(proxy, hidden_states)
+        return super().compute_logits(hidden_states)
 
 
 def register_model() -> None:

@@ -17,10 +17,16 @@ Baseline : v0.31.0 (db9527a468)
 Why      : ``ncclCommWindowRegister`` / ``ncclCommWindowDeregister`` are only
            needed for NCCL symmetric memory and may be absent in vendor NCCL
            builds. Missing them should not disable the ordinary PyNCCL API.
-How      : filter those optional symbols and force the corresponding symmetric
-           memory env switches off for Iluvatar.
-Scope    : PyNCCL symmetric-memory capability on Iluvatar only.
-Remove   : when Iluvatar NCCL supports the window registration APIs.
+           Additionally, CoreX NCCL RAS peer updates can segfault during
+           warmup at ``ras/peers.cc:549`` (``rasMsgHandlePeersUpdate``).
+How      : filter those optional symbols, force the corresponding symmetric
+           memory env switches off for Iluvatar, and default
+           ``NCCL_RAS_ENABLE=0`` (honoring explicit user overrides).
+Scope    : PyNCCL symmetric-memory capability and NCCL RAS default on Iluvatar
+           only.
+Remove   : window filter when Iluvatar NCCL supports the window registration
+           APIs; ``NCCL_RAS_ENABLE`` default when CoreX NCCL fixes
+           ``ras/peers.cc:549``.
 """
 
 from __future__ import annotations
@@ -61,3 +67,6 @@ def _apply() -> None:
     # Keep later dynamic reads from vllm.envs on the non-symmetric-memory path.
     os.environ["VLLM_USE_NCCL_SYMM_MEM"] = "0"
     os.environ["VLLM_ALLREDUCE_USE_SYMM_MEM"] = "0"
+    # Disable NCCL RAS peer updates by default to avoid ras/peers.cc:549
+    # segfaults (rasMsgHandlePeersUpdate) observed during warmup on CoreX NCCL.
+    os.environ.setdefault("NCCL_RAS_ENABLE", "0")

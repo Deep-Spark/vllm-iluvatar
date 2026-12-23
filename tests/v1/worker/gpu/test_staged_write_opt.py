@@ -38,7 +38,12 @@ def enable_staged_write(monkeypatch):
     from vllm.v1.worker.gpu import buffer_utils
 
     from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_util import arch
 
+    # CI unit tests run on the ivcore11 image. The TG300 subswitches stay off
+    # unless the process reports ivcore30.
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: False)
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
     monkeypatch.setenv("VLLM_ILU_V41_STAGED_WRITE_OPT", "1")
 

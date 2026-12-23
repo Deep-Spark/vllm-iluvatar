@@ -46,8 +46,8 @@
 | `VLLM_ILU_DSV41_EXTENDED_INDEXER` | `0` | 默认保留 64K–128K 候选路径。使用支持扩展宽度的算子库后可设为 `1`，接受 8 到 1048576 且为 8 的倍数的宽度。超过 128K 时按 Top-512 集合验证，索引顺序可能变化。 |
 
 原性能对照使用 ds4.1f-iluvatar 31eef25。
-镜像默认使用 ds4.1f-iluvatar 18107f59。
-该版本包含 Decode 位置区间和压缩槽位映射算子，并支持 EP8 中继 P2P 和 Paged DSA。
+镜像默认使用 ds4.1f-iluvatar e367a9c。
+该版本包含 Decode 位置区间和压缩槽位映射算子，并支持 EP8 中继 P2P、Paged DSA，以及 TG300 DP8/EP8 prefill 的 `prefill_dp8_ops`、`prefill_comm` 和 `prefill_row_guard`。
 Python 包和原生库应使用同一提交构建。回退到 `6da4016d` 时，需要中继的批次会回退到集合通信，Paged DSA 会回退到原 Attention 路径。
 按该版算子库说明，在加载 CoreX 环境后、启动 GPU 进程前设置 `UMD_ENABLEINTERRUPTEVENTRING=0`。旧版部署请保持扩展宽度关闭。
 CQ 的 CUDA Graph 在纯 Decode 时按补齐后的请求数和 token 数复用 SWA 元数据，混入 Prefill 时走原构建流程。

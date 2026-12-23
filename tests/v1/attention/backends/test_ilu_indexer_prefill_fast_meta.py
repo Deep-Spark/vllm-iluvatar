@@ -24,6 +24,12 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 
 @pytest.fixture(autouse=True)
 def enable_model_perf(monkeypatch):
+    from vllm_iluvatar.ilu_util import arch
+
+    # CI unit tests run on the ivcore11 image. The TG300 subswitches stay off
+    # unless the process reports ivcore30.
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(arch, "is_ivcore11", lambda: False)
     monkeypatch.setenv("VLLM_ILU_DSV41_PERF", "1")
 
 

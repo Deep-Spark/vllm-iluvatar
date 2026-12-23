@@ -85,6 +85,7 @@
 
 - `IluNixlPushConnector` 的 `engine_ttl` 默认值由 `3600.0` 调整为 `0.0`，默认关闭单边空闲 TTL 淘汰（避免单边 `remove_remote_agent` 后重握手导致 UCX 1.21 多分片 `PUSH_REG` AM 静默丢包）。**前提**：依赖 `vllm-router` 对称 `disconnect` teardown 或同 `(host, port)` 替换回收旧 peer；无 router 且动态扩缩容换 IP 的部署中旧 peer 不会靠 TTL 自动回收。**回退/显式开启**：设置 `kv_connector_extra_config["engine_ttl"] > 0`（需重启）；显式开启 `engine_ttl > 0` 仍存在半对称 `ucp_ep` 丢包风险，建议同时配置 `push_registration_max_retries > 0`。
 - `patch_pynccl_wrapper` 默认设置 `NCCL_RAS_ENABLE=0`（规避 CoreX NCCL warmup 期间 `ras/peers.cc:549` 段错误；作用于 `ivcore11`/`ivcore30` 公共路径，不改变集合通信 kernel）。**回退/覆盖**：启动前显式设置 `NCCL_RAS_ENABLE=1`（需重启 worker）。
+- 镜像默认的 `ds4.1f-iluvatar` 提交由 `18107f59` 更新为 `e367a9c92ff24684e9614e943e052211116bc605`。该提交已合入 `main`，包含 TG300 DP8/EP8 prefill 算子。回退时给 `scripts/build_image.sh` 传入 `--build-arg DSV41_COMMIT=<已验证的完整提交号>` 并重建镜像。
 - DSV4.1 的非均匀 PP CPU Offloading 优化改为显式开启。使用该优化时需设置 `VLLM_ILU_PP_CPU_OFFLOAD_REQUIRED=1`，并配置 PP > 1 和 `OffloadingConnector`（可作为 `MultiConnector` 子项）。未设置或设为 `0` 时沿用上游容量规划，不影响 Indexer scale 显存预留。
 
 - GLM-5.2 在 ivcore30 上按投影能力复用 FP8 输入，打包的 FP8 MoE 可在

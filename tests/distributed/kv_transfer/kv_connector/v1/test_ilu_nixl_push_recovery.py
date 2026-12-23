@@ -2061,3 +2061,46 @@ def test_engine_ttl_defaults_to_zero_and_honors_explicit_config(
     else:
         assert evicted == ["eng-p0"]
     w._recovery.shutdown()
+
+
+def test_fetch_and_validate_handshake_does_not_call_set_device(monkeypatch):
+    from vllm.platforms import current_platform
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        handshake as hs,
+    )
+
+    monkeypatch.setattr(
+        current_platform,
+        "set_device",
+        lambda *_a, **_kw: pytest.fail("set_device must not run on handshake thread"),
+    )
+
+    class _FakeSock:
+        def setsockopt(self, *_a, **_kw):
+            pass
+
+        def send(self, *_a, **_kw):
+            pass
+
+        def recv(self):
+            return b"invalid"
+
+    @contextmanager
+    def _fake_ctx(*_a, **_kw):
+        yield _FakeSock()
+
+    monkeypatch.setattr(hs, "zmq_ctx", _fake_ctx)
+    w = object.__new__(hs.HandshakeMixin)
+    w.use_host_buffer = False
+    w._worker_device_id = 0
+    w.transfer_topo = NS(handshake_target_ranks=lambda _tp: [0])
+    w._registration_stages = lambda _pp, _split: [0]
+    w.xfer_handshake_metadata = hs.IluNixlPushHandshakePayload(
+        mtp_depth=0,
+        compatibility_hash="h",
+        agent_metadata_bytes=b"",
+    )
+    w._handshake_uses_pp_tuple_protocol = False
+    with pytest.raises(RuntimeError, match="Failed to decode"):
+        w._fetch_and_validate_handshake("127.0.0.1", 5555, 1, "eng-p0", 1)

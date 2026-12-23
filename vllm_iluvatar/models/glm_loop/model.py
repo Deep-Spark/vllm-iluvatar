@@ -2,7 +2,9 @@
 """GLM-5.4 loop execution and physical checkpoint loading."""
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -727,6 +729,32 @@ class GlmLoopModel(nn.Module):
             pp_size=pp_size,
             partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
         )
+        # Create an isolated sibling device group for multi-stage loopback
+        # (last_loop_rank -> first_loop_rank). Every PP rank invokes
+        # make_sibling_device_group collectively whenever a multi-stage loop
+        # exists so FileStore single-op P2P keys (/cuda/<max_rank>) for
+        # (last-1 -> last) and (last -> first) never collide on CoreX/ivcore30.
+        self._loopback_pg: Any | None = None
+        if (
+            self.pp_plan.pp_size > 1
+            and self.pp_plan.first_loop_rank < self.pp_plan.last_loop_rank
+            and torch.distributed.is_initialized()
+        ):
+            try:
+                pp_group = get_pp_group()
+                if pp_group.world_size > 1 and hasattr(
+                    pp_group, "make_sibling_device_group"
+                ):
+                    self._loopback_pg = pp_group.make_sibling_device_group(
+                        group_desc="glm_loop_back"
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to create sibling loopback ProcessGroup "
+                    "'glm_loop_back' (%s); falling back to pp_group.",
+                    exc,
+                )
+                self._loopback_pg = None
 
         if self.pp_plan.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -903,6 +931,48 @@ class GlmLoopModel(nn.Module):
             hidden = hidden + pending_extra
         return hidden, residual
 
+    @contextmanager
+    def _loopback_device_group_scope(self, pp_group: Any, *, use_loopback: bool):
+        loopback_pg = getattr(self, "_loopback_pg", None)
+        if not use_loopback or loopback_pg is None:
+            yield
+            return
+        prev_device_group = pp_group.device_group
+        pp_group.device_group = loopback_pg
+        try:
+            yield
+        finally:
+            pp_group.device_group = prev_device_group
+
+    def _pp_send_tensor_dict(
+        self,
+        pp_group: Any,
+        tensor_dict: dict[str, Any],
+        *,
+        dst: int,
+        all_gather_group: Any,
+    ) -> Any:
+        is_loopback = (
+            self.pp_plan.is_last_loop_rank and dst == self.pp_plan.first_loop_rank
+        )
+        with self._loopback_device_group_scope(pp_group, use_loopback=is_loopback):
+            return pp_group.send_tensor_dict(
+                tensor_dict, dst=dst, all_gather_group=all_gather_group
+            )
+
+    def _pp_recv_tensor_dict(
+        self,
+        pp_group: Any,
+        *,
+        src: int,
+        all_gather_group: Any,
+    ) -> dict[str, Any] | None:
+        is_loopback = (
+            self.pp_plan.is_first_loop_rank and src == self.pp_plan.last_loop_rank
+        )
+        with self._loopback_device_group_scope(pp_group, use_loopback=is_loopback):
+            return pp_group.recv_tensor_dict(src=src, all_gather_group=all_gather_group)
+
     @eager_break_during_capture
     def _loop_send_c0_eager(
         self,
@@ -924,7 +994,7 @@ class GlmLoopModel(nn.Module):
             include_topk=include_topk,
             num_tokens=num_tokens,
         )
-        pp_group.send_tensor_dict(c_dict, dst=dst, all_gather_group=tp_group)
+        self._pp_send_tensor_dict(pp_group, c_dict, dst=dst, all_gather_group=tp_group)
 
     @eager_break_during_capture
     def _loop_recv_cycle_eager(
@@ -941,7 +1011,7 @@ class GlmLoopModel(nn.Module):
             return
         pp_group = get_pp_group()
         tp_group = get_tp_group()
-        c_in = pp_group.recv_tensor_dict(src=src, all_gather_group=tp_group)
+        c_in = self._pp_recv_tensor_dict(pp_group, src=src, all_gather_group=tp_group)
         assert c_in is not None
         h_src = c_in["hidden_states"]
         r_src = c_in["residual"]
@@ -990,8 +1060,8 @@ class GlmLoopModel(nn.Module):
             include_topk=include_topk,
             num_tokens=num_tokens,
         )
-        pp_group.send_tensor_dict(c_dict, dst=dst, all_gather_group=tp_group)
-        c_in = pp_group.recv_tensor_dict(src=src, all_gather_group=tp_group)
+        self._pp_send_tensor_dict(pp_group, c_dict, dst=dst, all_gather_group=tp_group)
+        c_in = self._pp_recv_tensor_dict(pp_group, src=src, all_gather_group=tp_group)
         assert c_in is not None
         h_src = c_in["hidden_states"]
         r_src = c_in["residual"]
@@ -1146,8 +1216,10 @@ class GlmLoopModel(nn.Module):
                 # Cycle 1: receive looped chunks from last_loop_rank and push forward
                 c1_slots = plan.later_cycle_slots(1)
                 for c, (s, e) in enumerate(ranges):
-                    c_in = pp_group.recv_tensor_dict(
-                        src=plan.last_loop_rank, all_gather_group=tp_group
+                    c_in = self._pp_recv_tensor_dict(
+                        pp_group,
+                        src=plan.last_loop_rank,
+                        all_gather_group=tp_group,
                     )
                     assert c_in is not None
                     fwd_ctx.attn_metadata = chunk_mds[c]
@@ -1258,7 +1330,8 @@ class GlmLoopModel(nn.Module):
                 )
                 assert c_in is not None
                 if pending_loopback is not None:
-                    pp_group.send_tensor_dict(
+                    self._pp_send_tensor_dict(
+                        pp_group,
                         pending_loopback,
                         dst=plan.first_loop_rank,
                         all_gather_group=tp_group,
@@ -1294,7 +1367,8 @@ class GlmLoopModel(nn.Module):
                 )
                 assert c_in is not None
                 if pending_loopback is not None:
-                    pp_group.send_tensor_dict(
+                    self._pp_send_tensor_dict(
+                        pp_group,
                         pending_loopback,
                         dst=plan.first_loop_rank,
                         all_gather_group=tp_group,
@@ -1507,15 +1581,17 @@ class GlmLoopModel(nn.Module):
                 include_topk=(plan.sends_topk and not plan.is_last_loop_rank),
                 num_tokens=num_tokens,
             )
-            pp_group.send_tensor_dict(c0_dict, dst=dst0, all_gather_group=tp_group)
+            self._pp_send_tensor_dict(
+                pp_group, c0_dict, dst=dst0, all_gather_group=tp_group
+            )
 
         # Later cycles 1 .. cycles - 1
         for cycle in range(1, self.layout.cycles):
             if not use_breakable_loop:
                 if not is_dummy:
                     assert pp_group is not None
-                    c_in = pp_group.recv_tensor_dict(
-                        src=src_loop, all_gather_group=tp_group
+                    c_in = self._pp_recv_tensor_dict(
+                        pp_group, src=src_loop, all_gather_group=tp_group
                     )
                     assert c_in is not None
                     hidden = c_in["hidden_states"]
@@ -1588,7 +1664,8 @@ class GlmLoopModel(nn.Module):
                         loop_beta = beta_in
                 elif not is_dummy:
                     assert pp_group is not None
-                    pp_group.send_tensor_dict(
+                    self._pp_send_tensor_dict(
+                        pp_group,
                         self._pack_intermediate(
                             hidden,
                             residual,

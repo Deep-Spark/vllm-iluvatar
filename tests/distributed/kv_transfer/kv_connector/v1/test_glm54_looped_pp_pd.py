@@ -1337,3 +1337,67 @@ def test_non_glm_custom_push_compat_hash_matches_main_baseline(
         compute_ilu_push_compatibility_hash(cfg, transfer_mode="push")
         == expected_main_hash
     )
+
+
+def test_glm_loop_loopback_uses_isolated_sibling_device_group():
+    """Loopback (last_loop -> first_loop) routes via _loopback_pg; forward hops stay on pp_group."""
+    from vllm_iluvatar.models.glm_loop.layout import GlmLoopLayout
+    from vllm_iluvatar.models.glm_loop.model import GlmLoopModel
+    from vllm_iluvatar.models.glm_loop.pp_plan import build_glm_loop_pp_plan
+
+    layout = GlmLoopLayout(prelude_layers=26, loop_layers=28, coda_layers=24, cycles=2)
+    indexer_types = ["full"] * layout.physical_layers
+    partition = "8,6,6,6,4,4,4,4,4,4,4,5,5,5,5,4"
+
+    main_pg = object()
+    loopback_pg = object()
+    seen_send_pgs: list[tuple[int, object]] = []
+    seen_recv_pgs: list[tuple[int, object]] = []
+
+    class _FakePPGroup:
+        def __init__(self):
+            self.device_group = main_pg
+
+        def send_tensor_dict(self, tensor_dict, dst=None, all_gather_group=None):
+            seen_send_pgs.append((dst, self.device_group))
+            if tensor_dict.get("raise"):
+                raise RuntimeError("boom")
+            return None
+
+        def recv_tensor_dict(self, src=None, all_gather_group=None):
+            seen_recv_pgs.append((src, self.device_group))
+            return {"ok": True}
+
+    pp_group = _FakePPGroup()
+
+    # Rank 10 is last_loop_rank (loop ranks 4..10): dst=4 uses loopback_pg, dst=11 stays on main_pg.
+    m10 = GlmLoopModel.__new__(GlmLoopModel)
+    m10.pp_plan = build_glm_loop_pp_plan(
+        layout, indexer_types, pp_rank=10, pp_size=16, partition_str=partition
+    )
+    m10._loopback_pg = loopback_pg
+    assert m10.pp_plan.first_loop_rank == 4
+    assert m10.pp_plan.last_loop_rank == 10
+
+    m10._pp_send_tensor_dict(pp_group, {}, dst=4, all_gather_group=None)
+    assert pp_group.device_group is main_pg
+    m10._pp_send_tensor_dict(pp_group, {}, dst=11, all_gather_group=None)
+    assert pp_group.device_group is main_pg
+    with pytest.raises(RuntimeError, match="boom"):
+        m10._pp_send_tensor_dict(
+            pp_group, {"raise": True}, dst=4, all_gather_group=None
+        )
+    assert pp_group.device_group is main_pg
+    assert seen_send_pgs == [(4, loopback_pg), (11, main_pg), (4, loopback_pg)]
+
+    # Rank 4 is first_loop_rank: src=10 uses loopback_pg, src=3 stays on main_pg.
+    m4 = GlmLoopModel.__new__(GlmLoopModel)
+    m4.pp_plan = build_glm_loop_pp_plan(
+        layout, indexer_types, pp_rank=4, pp_size=16, partition_str=partition
+    )
+    m4._loopback_pg = loopback_pg
+    m4._pp_recv_tensor_dict(pp_group, src=10, all_gather_group=None)
+    assert pp_group.device_group is main_pg
+    m4._pp_recv_tensor_dict(pp_group, src=3, all_gather_group=None)
+    assert pp_group.device_group is main_pg
+    assert seen_recv_pgs == [(10, loopback_pg), (3, main_pg)]

@@ -6,6 +6,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import MoEActivation
 
@@ -241,6 +242,155 @@ def test_compressed_tensors_batched_interleaved_oai_sets_uninterleave_false(
     assert captured[0]["max_num_tokens_per_expert"] == 2
     torch.testing.assert_close(captured[0]["expert_num_tokens"], counts)
     assert captured[0]["input"] is intermediate
+
+
+def _make_group_gemm_expert(**overrides):
+    expert = batch.IluMoEBatchedExpertsW4A8.__new__(batch.IluMoEBatchedExpertsW4A8)
+    expert.quant_mode = "w4a8"
+    expert.version, expert.group_size, expert.format, expert.out_dtype = (
+        2,
+        -1,
+        "NN",
+        torch.bfloat16,
+    )
+    expert.quant_config = SimpleNamespace(
+        w1_scale=torch.ones(2, 128),
+        w2_scale=torch.ones(2, 64),
+        g1_alphas=None,
+        g2_alphas=None,
+        w1_zp=None,
+        w2_zp=None,
+        w1_bias=None,
+        w2_bias=None,
+    )
+    expert.swiglu_limit = 7.0
+    expert.swiglu_alpha = None
+    expert.swiglu_beta = None
+    expert.w2_input_scale = None
+    expert._interleave_buf = None
+    expert.gemm2_info = None
+    expert.input_expert_token_offset_l1 = torch.zeros(1)
+    expert.output_expert_token_offset_l1 = torch.zeros(1)
+    expert.input_expert_token_offset_l2 = torch.zeros(1)
+    expert.output_expert_token_offset_l2 = torch.zeros(1)
+    for key, value in overrides.items():
+        setattr(expert, key, value)
+    return expert
+
+
+def test_compressed_tensors_group_gemm_swigluoai_uses_dense_format0_quant(
+    monkeypatch,
+):
+    expert = _make_group_gemm_expert()
+    x = torch.ones(4, 32, dtype=torch.int8)
+    w1 = torch.zeros(2, 128, 32, dtype=torch.int8)
+    w2 = torch.zeros(2, 32, 64, dtype=torch.int8)
+    output = torch.full((4, 32), 7, dtype=torch.bfloat16)
+    counts = torch.tensor([1, 2], dtype=torch.int32)
+    meta = SimpleNamespace(expert_num_tokens=counts)
+    gemm_calls = []
+    dense_calls = []
+    output_1 = torch.arange(4 * 128, dtype=torch.bfloat16).reshape(4, 128)
+
+    def fake_group_gemm(**kw):
+        gemm_calls.append(kw)
+        if kw.get("output") is None:
+            return output_1
+        kw["output"].fill_(5)
+        return kw["output"]
+
+    def fake_dense_oai(**kw):
+        dense_calls.append(kw)
+        kw["i8_output"].fill_(kw["input"].shape[0])
+        kw["output_scales"].fill_(0.5)
+        return kw["i8_output"], kw["output_scales"]
+
+    monkeypatch.setattr(batch.ixff, "moe_w4a8_group_gemm", fake_group_gemm)
+    monkeypatch.setattr(
+        batch.ixff, "activation_swigluoai_dynamic_scaled_int8", fake_dense_oai
+    )
+
+    expert.apply_group_gemm(
+        output,
+        x,
+        w1,
+        w2,
+        torch.ones(1, 1),
+        torch.zeros(1, 1, dtype=torch.int32),
+        MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        2,
+        None,
+        torch.ones(4),
+        None,
+        None,
+        None,
+        meta,
+    )
+
+    assert torch.all(output == 5)
+    assert len(gemm_calls) == 2
+    assert len(dense_calls) == 2
+    for call in dense_calls:
+        assert call["output_format"] == 0
+        assert call["output_padding"] == 0
+        assert call["uninterleave"] is True
+        assert call["alpha"] == 1.702
+        assert call["beta"] == 1.0
+        assert call["limit"] == 7.0
+        assert call["dst_to_src"] is None
+        assert call["bias"] is None
+        assert call["topk_ids"] is None
+    first, second = dense_calls
+    assert first["input"].shape == (1, 128)
+    assert second["input"].shape == (2, 128)
+    torch.testing.assert_close(first["input"], output_1[0:1])
+    torch.testing.assert_close(second["input"], output_1[2:4])
+
+    w2_input = gemm_calls[1]["input"]
+    assert w2_input.dtype == torch.int8
+    assert tuple(w2_input.shape) == (4, 64)
+    assert torch.all(w2_input[:1] == 1)
+    assert torch.all(w2_input[2:4] == 2)
+    w2_scales = gemm_calls[1]["i_scales"]
+    assert w2_scales.dtype == torch.float32
+    assert tuple(w2_scales.shape) == (4,)
+    torch.testing.assert_close(w2_scales[0:1], torch.full((1,), 0.5))
+    torch.testing.assert_close(w2_scales[2:4], torch.full((2,), 0.5))
+    assert [kw["dst_to_src"] for kw in gemm_calls] == [None, None]
+
+
+def test_compressed_tensors_swigluoai_rejects_static_w2_input_scale():
+    expert = _make_group_gemm_expert(w2_input_scale=torch.ones(2, 64))
+    intermediate = torch.zeros(4, 128, dtype=torch.bfloat16)
+    counts = torch.tensor([1, 2], dtype=torch.int32)
+    for fn in (
+        expert._batched_activation_quant,
+        expert._batched_activation_quant_gemm,
+    ):
+        with pytest.raises(NotImplementedError):
+            fn(intermediate, MoEActivation.SWIGLUOAI_UNINTERLEAVE, counts, 2)
+
+
+def test_compressed_tensors_gemm_swigluoai_rejects_nonzero_padding():
+    expert = _make_group_gemm_expert(
+        gemm2_info=SimpleNamespace(get_pad_k=lambda: 40)
+    )
+    intermediate = torch.zeros(4, 64, dtype=torch.bfloat16)
+    counts = torch.tensor([1, 2], dtype=torch.int32)
+    with pytest.raises(NotImplementedError):
+        expert._batched_activation_quant_gemm(
+            intermediate, MoEActivation.SWIGLUOAI_UNINTERLEAVE, counts, 2
+        )
+
+
+def test_compressed_tensors_gemm_swigluoai_rejects_count_above_capacity():
+    expert = _make_group_gemm_expert()
+    intermediate = torch.zeros(4, 64, dtype=torch.bfloat16)
+    counts = torch.tensor([3, 1], dtype=torch.int32)
+    with pytest.raises(ValueError):
+        expert._batched_activation_quant_gemm(
+            intermediate, MoEActivation.SWIGLUOAI, counts, 2
+        )
 
 
 def test_ixinfer_standard_swigluoai_keeps_dense_quant():

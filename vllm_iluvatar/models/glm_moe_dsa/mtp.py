@@ -133,6 +133,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
         spec_step_index: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert inputs_embeds is not None
+        text_positions = positions[0] if positions.ndim == 2 else positions
         eh_in = None
         if (
             ilu_envs.VLLM_ILU_GLM_FUSED_MTP_PRE_ATTN
@@ -151,7 +152,7 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
             and (previous_hidden_states.data_ptr() & 15) == 0
             and (self.enorm.weight.data_ptr() & 15) == 0
             and (self.hnorm.weight.data_ptr() & 15) == 0
-            and positions.dtype in (torch.int32, torch.int64)
+            and text_positions.dtype in (torch.int32, torch.int64)
             and self.enorm.variance_epsilon == self.hnorm.variance_epsilon
         ):
             import ixformer.inference.functions as ixf_ops
@@ -163,14 +164,16 @@ class IluGlmMoeDsaMultiTokenPredictorLayer(nn.Module):
                 eh_in = ixf_ops.mtp_enorm_hnorm_cat(
                     inputs_embeds,
                     previous_hidden_states,
-                    positions.contiguous(),
+                    text_positions.contiguous(),
                     self.enorm.weight.data,
                     self.hnorm.weight.data,
                     float(self.enorm.variance_epsilon),
                 )
         if eh_in is None:
             # masking inputs at position 0, as not needed by MTP
-            inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+            inputs_embeds = torch.where(
+                text_positions.unsqueeze(-1) == 0, 0, inputs_embeds
+            )
             inputs_embeds = self.enorm(inputs_embeds)
             previous_hidden_states = self.hnorm(previous_hidden_states)
             eh_in = torch.cat([inputs_embeds, previous_hidden_states], dim=-1)

@@ -1322,15 +1322,7 @@ def make_multi_step_decode(
         num_tokens_across_dp,
         seq_lens_cpu_upper_bound,
     ):
-        if _use_tp1_full_draft_graph(self):
-            return orig_msd(
-                self,
-                num_reqs,
-                skip_attn,
-                batch_desc,
-                num_tokens_across_dp,
-                seq_lens_cpu_upper_bound,
-            )
+        use_tp1_full = _use_tp1_full_draft_graph(self)
         mgr = self.decode_cudagraph_manager
         if (
             mgr is not None
@@ -1340,8 +1332,9 @@ def make_multi_step_decode(
         ):
             logger.info_once(
                 "Using fast FULL draft decode loop (skipping redundant "
-                "steps 2..%d attention metadata rebuilds)",
+                "steps 2..%d attention metadata rebuilds, tp1_full=%s)",
                 self.num_speculative_steps - 1,
+                use_tp1_full,
             )
             positions = self.input_buffers.positions[:num_reqs]
             query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -1364,8 +1357,18 @@ def make_multi_step_decode(
                         )
                 self.current_draft_step.fill_(step)
                 mgr.run_fullgraph(batch_desc)
-                self._generate_draft_tail(num_reqs)
+                if not use_tp1_full:
+                    self._generate_draft_tail(num_reqs)
             return
+        if use_tp1_full:
+            return orig_msd(
+                self,
+                num_reqs,
+                skip_attn,
+                batch_desc,
+                num_tokens_across_dp,
+                seq_lens_cpu_upper_bound,
+            )
 
         orig_rfg = None if mgr is None else mgr.run_fullgraph
 

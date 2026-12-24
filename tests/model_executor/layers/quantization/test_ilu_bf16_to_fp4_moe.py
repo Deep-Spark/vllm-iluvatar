@@ -379,6 +379,104 @@ def test_load_time_bf16_matches_explicit_native_to_fp4(backend, monkeypatch):
             assert torch.equal(got_s, ref_s), shard
 
 
+def _pad_native(native, runtime_n, runtime_k):
+    n, k = native.shape
+    if n == runtime_n and k == runtime_k:
+        return native
+    padded = native.new_zeros((runtime_n, runtime_k))
+    padded[:n, :k].copy_(native)
+    return padded
+
+
+@pytest.mark.skipif(
+    not _has_ixmm_ivcore30(),
+    reason="requires an ivcore30 GPU with ixmm backend",
+)
+@pytest.mark.parametrize("backend", ["torch", "ixformer_native"])
+@pytest.mark.usefixtures("default_vllm_config")
+def test_load_time_bf16_i384_crops_converted_weight_and_scale(backend, monkeypatch):
+    """MiniMax TP8 I=384: converter pads N to 512, loader crops weight and scale."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.fp8."
+        "get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+    hidden, intermediate, experts = HIDDEN, 384, NUM_EXPERTS
+    local = {e: e for e in range(experts)}
+    layer = _StubRoutedExperts(1, 0, local, hidden=hidden, intermediate=intermediate)
+    method = IluFp16ToFp4OnlineMoEMethod(
+        Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=list(BLOCK),
+        ),
+        layer,
+        source=Fp8SourceLayout(format="fp8-block", block_shape=BLOCK),
+        converter_backend=backend,
+    )
+    layer.quant_method = method
+    with torch.device("cuda"):
+        method.create_weights(
+            layer=layer,
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size_per_partition=intermediate,
+            params_dtype=torch.bfloat16,
+            weight_loader=layer.weight_loader,
+        )
+
+    runtime = _align_up(intermediate, 128)
+    w13_k = _align_up(hidden, 256)
+    w2_n = _align_up(hidden, 256)
+    w2_k = _align_up(runtime, 256)
+    assert runtime == 384
+    assert tuple(layer.w13_weight.shape[-1:]) == (2 * runtime,)
+
+    g = torch.Generator(device="cuda").manual_seed(11)
+    ckpt = {}
+    for e in range(experts):
+        ckpt[(e, "w1")] = torch.randn(
+            intermediate, hidden, generator=g, dtype=torch.bfloat16, device="cuda"
+        )
+        ckpt[(e, "w3")] = torch.randn(
+            intermediate, hidden, generator=g, dtype=torch.bfloat16, device="cuda"
+        )
+        ckpt[(e, "w2")] = torch.randn(
+            hidden, intermediate, generator=g, dtype=torch.bfloat16, device="cuda"
+        )
+        for shard in ("w1", "w3", "w2"):
+            param_name = "w13_weight" if shard in ("w1", "w3") else "w2_weight"
+            param = getattr(layer, param_name)
+            param.weight_loader(
+                param=param,
+                loaded_weight=ckpt[(e, shard)],
+                weight_name=f"experts.{param_name}",
+                shard_id=shard,
+                expert_id=e,
+                return_success=True,
+            )
+    method.process_weights_after_loading(layer)
+
+    for e in range(experts):
+        for shard, native in (("w1", ckpt[(e, "w1")]), ("w3", ckpt[(e, "w3")])):
+            padded = _pad_native(native, runtime, w13_k)
+            ref_w, ref_s = convert_native_to_ix30_fp4(padded, backend=backend)
+            assert ref_w.shape[-1] == 512
+            assert ref_s.shape[-1] == 512
+            offset = 0 if shard == "w1" else runtime
+            got_w = layer.w13_weight.data[e].narrow(1, offset, runtime)
+            got_s = layer.w13_weight_scale.data[e].narrow(1, offset, runtime)
+            assert torch.equal(got_w, ref_w.narrow(-1, 0, runtime)), shard
+            assert torch.equal(got_s, ref_s.narrow(-1, 0, runtime)), shard
+            assert not torch.equal(got_w, ref_w.narrow(-1, 128, runtime)), shard
+        padded_w2 = _pad_native(ckpt[(e, "w2")], w2_n, w2_k)
+        ref_w, ref_s = convert_native_to_ix30_fp4(padded_w2, backend=backend)
+        assert torch.equal(layer.w2_weight.data[e], ref_w)
+        assert torch.equal(layer.w2_weight_scale.data[e], ref_s)
+
+
 def _swigluoai_ref(gate_up, limit, alpha, beta):
     """Reference for the uninterleaved SwiGLU-OAI used by MiniMax-M3."""
     d = gate_up.shape[-1] // 2
@@ -415,11 +513,14 @@ def _bf16_moe_reference(x, ckpt, topk_weights, topk_ids, limit, alpha, beta):
     "hidden,inter,experts",
     [
         (HIDDEN, INTERMEDIATE, NUM_EXPERTS),
+        # MiniMax TP8 local intermediate is 384: converter pads N to 512
+        # and the loader crops weight/scale back before apply().
+        (HIDDEN, 384, NUM_EXPERTS),
         # MiniMax-M3 routed-expert shapes (config hidden_size /
         # intermediate_size); EP keeps intermediate un-sharded.
         (6144, 3072, 2),
     ],
-    ids=["small", "m3_shapes"],
+    ids=["small", "i384", "m3_shapes"],
 )
 @pytest.mark.usefixtures("default_vllm_config")
 def test_load_time_fp4_moe_matches_bf16_reference(hidden, inter, experts, monkeypatch):
@@ -741,6 +842,56 @@ def test_bf16_w13_converts_each_half_and_clears_scale_ready(monkeypatch):
     assert not method._scale_ready
     assert ("w13", 0) not in method._staging
     assert tuple(layer.w13_weight.data[0].shape[-1:]) == (2 * runtime,)
+
+
+def test_bf16_i384_crops_padded_convert_weight_and_scale(monkeypatch):
+    # Converter pads N=384 to 512; dest halves stay 384. Markers make a
+    # crop from the wrong end visible on both weight and scale.
+    intermediate = 384
+    method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=intermediate)
+    runtime = method._runtime_intermediate
+    assert runtime == 384
+
+    def fake_convert(native, backend=None):
+        n, k = native.shape
+        padded_n = (n + 255) // 256 * 256
+        cols = torch.arange(padded_n, dtype=torch.int32)
+        weight = (cols % 251).to(torch.uint8).unsqueeze(0).expand(k // 2, padded_n)
+        scale = cols.to(torch.float32).unsqueeze(0).expand(max(k // 256, 1), padded_n)
+        return weight.contiguous(), scale.contiguous()
+
+    monkeypatch.setattr(
+        "vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp16_to_fp4.convert_native_to_ix30_fp4",
+        fake_convert,
+    )
+    staging = method._get_staging(layer, "w13", 0)
+    staging[:intermediate].fill_(1)
+    staging[intermediate:].fill_(2)
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
+    method._mark_ready(layer, method._weight_ready, "w13", 0, "w3")
+    staging_w2 = method._get_staging(layer, "w2", 0)
+    staging_w2.fill_(3)
+    method._mark_ready(layer, method._weight_ready, "w2", 0, "w2")
+
+    expected_w, expected_s = fake_convert(
+        method._pad_native_shard(staging[:intermediate], runtime, method._w13_k)
+    )
+    assert expected_w.shape[-1] == 512
+    cropped_w = expected_w.narrow(-1, 0, runtime)
+    cropped_s = expected_s.narrow(-1, 0, runtime)
+    assert torch.equal(layer.w13_weight.data[0][:, :runtime], cropped_w)
+    assert torch.equal(layer.w13_weight.data[0][:, runtime:], cropped_w)
+    assert torch.equal(layer.w13_weight_scale.data[0][:, :runtime], cropped_s)
+    assert torch.equal(layer.w13_weight_scale.data[0][:, runtime:], cropped_s)
+    assert int(layer.w13_weight.data[0][0, 0]) == 0
+    assert int(layer.w13_weight.data[0][0, runtime - 1]) == (runtime - 1) % 251
+    assert float(layer.w13_weight_scale.data[0][0, runtime - 1]) == float(runtime - 1)
+    padded_w2 = method._pad_native_shard(staging_w2, method._w2_n, method._w2_k)
+    expected_w2, expected_s2 = fake_convert(padded_w2)
+    assert torch.equal(layer.w2_weight.data[0], expected_w2.narrow(-1, 0, method._w2_n))
+    assert torch.equal(
+        layer.w2_weight_scale.data[0], expected_s2.narrow(-1, 0, method._w2_n)
+    )
 
 
 def test_bf16_expert_adjacent_w1_w3_converts(monkeypatch):

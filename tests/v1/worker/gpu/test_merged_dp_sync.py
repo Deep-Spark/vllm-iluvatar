@@ -709,3 +709,81 @@ def test_validate_dp_sync_config_dspark_ignores_glm_fp8_mtp_flag(monkeypatch):
     monkeypatch.setattr(merged.dist, "all_gather_object", _two_rank_gather(r1_bad))
     with pytest.raises(ValueError, match="Incompatible DP collective"):
         merged.validate_dp_sync_config(cfg0, runner0)
+
+
+def test_idle_dummy_short_circuit_symmetric_on_non_last_pp_rank():
+    """Non-last PP ranks must clear stale dummy execute_model_state and
+    short-circuit identically across previously-active and previously-idle DP
+    ranks so @step_eplb_after never diverges across EP ranks."""
+    from vllm_iluvatar.v1.worker.gpu.model_runner import (
+        make_idle_dummy_short_circuit_dummy_run,
+        make_idle_dummy_short_circuit_execute_model,
+    )
+    from vllm_iluvatar.v1.worker.idle_dummy_state import (
+        idle_dummy_batch_scope,
+        mark_idle_dummy_short_circuited,
+    )
+
+    class _FakeRunner:
+        def __init__(self, is_last_pp_rank: bool):
+            self.is_last_pp_rank = is_last_pp_rank
+            self.execute_model_state = None
+            self.kv_disabled_calls: list[bool] = []
+            self.eplb_steps = 0
+            self.kv_connector = SimpleNamespace(
+                set_disabled=lambda flag: self.kv_disabled_calls.append(flag)
+            )
+
+        def _orig_execute_model(self, scheduler_output, *args, **kwargs):
+            if scheduler_output == "all_idle":
+                mark_idle_dummy_short_circuited()
+                return "empty"
+            # Non-short-circuited dummy forward populates execute_model_state.
+            self.execute_model_state = object()
+            return "inter"
+
+        def _orig_dummy_run(self, sched, *args, **kwargs):
+            self.execute_model(sched, dummy_run=True)
+            self.kv_connector.set_disabled(False)
+            if self.is_last_pp_rank:
+                self.execute_model_state = None
+            self.eplb_steps += 1
+            return None, None
+
+    _FakeRunner.execute_model = make_idle_dummy_short_circuit_execute_model(
+        _FakeRunner._orig_execute_model
+    )
+    _FakeRunner._dummy_run = make_idle_dummy_short_circuit_dummy_run(
+        _FakeRunner._orig_dummy_run
+    )
+
+    # Simulate PP0: rank 0 ran an active-mixed dummy step (previously left
+    # execute_model_state non-None), rank 1 ran a real step + sample_tokens
+    # (execute_model_state == None).
+    r0 = _FakeRunner(is_last_pp_rank=False)
+    r1 = _FakeRunner(is_last_pp_rank=False)
+    with idle_dummy_batch_scope():
+        r0._dummy_run("active_peer")
+    assert r0.execute_model_state is None
+    assert r0.eplb_steps == 1
+    r1.eplb_steps = 1  # active rank stepped via sample_tokens()
+
+    # Next step: all DP ranks idle -> BOTH ranks must short-circuit symmetrically.
+    for r in (r0, r1):
+        with idle_dummy_batch_scope():
+            r._dummy_run("all_idle")
+    assert r0.eplb_steps == r1.eplb_steps == 1
+
+    # Also verify pre-existing stale state still short-circuits cleanly.
+    r0.execute_model_state = object()
+    with idle_dummy_batch_scope():
+        r0._dummy_run("all_idle")
+    assert r0.execute_model_state is None
+    assert r0.eplb_steps == 1
+
+    # Last PP rank retains execute_model_state through execute_model for _dummy_run.
+    r_last = _FakeRunner(is_last_pp_rank=True)
+    with idle_dummy_batch_scope():
+        r_last._dummy_run("active_peer")
+    assert r_last.execute_model_state is None
+    assert r_last.eplb_steps == 1

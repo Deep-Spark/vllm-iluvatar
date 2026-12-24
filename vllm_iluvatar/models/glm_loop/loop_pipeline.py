@@ -30,6 +30,7 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_iluvatar import envs as ilu_envs
@@ -37,6 +38,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluFlashMLASparseMetadata,
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+    IluDeepSeekV32IndexerDecodeMetadata,
     IluDeepseekV32IndexerMetadata,
     IluDeepseekV32IndexerPrefillChunkMetadata,
     IluDeepseekV32IndexerPrefillMetadata,
@@ -94,14 +96,35 @@ def should_use_loop_subring_pipeline(
         return 0
 
     parallel = vllm_config.parallel_config
+    dp_size = int(getattr(parallel, "data_parallel_size", 1) or 1)
     if (
         getattr(parallel, "prefill_context_parallel_size", 1) != 1
         or getattr(parallel, "decode_context_parallel_size", 1) != 1
-        or getattr(parallel, "data_parallel_size", 1) != 1
     ):
         return 0
 
+    cfg_chunks = int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS)
+    if dp_size > 1:
+        # Opt-in DP-aware 2-stage Looped-PP 1F1B mode: hand internal S0<->S1 P2P
+        # to GlmLoopModel on every eager step so active and idle DP ranks decide
+        # the identical microbatch count K after dp_metadata all-reduce.
+        if (
+            not ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_DP
+            or plan.pp_size != 2
+            or num_loop_stages != 2
+        ):
+            return 0
+        comp = vllm_config.compilation_config
+        if comp.cudagraph_mode != CUDAGraphMode.NONE:
+            return 0
+        return max(2, cfg_chunks) if cfg_chunks > 0 else 4
+
     rows = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0))
+    target_chunks = (
+        max(2, cfg_chunks)
+        if (num_loop_stages == 2 and cfg_chunks > 0)
+        else num_loop_stages
+    )
     min_tokens = max(
         int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS),
         num_loop_stages * 256,
@@ -127,7 +150,7 @@ def should_use_loop_subring_pipeline(
         if cap_sizes and rows <= max(cap_sizes):
             return 0
 
-    return num_loop_stages
+    return target_chunks
 
 
 def split_subring_token_ranges(
@@ -154,6 +177,134 @@ def split_subring_token_ranges(
         ranges.append((cur, end))
         cur = end
     return ranges
+
+
+def split_dp_microbatch_ranges(
+    num_tokens: int,
+    num_chunks: int,
+    *,
+    align: int = 64,
+) -> list[tuple[int, int]]:
+    """Split ``[0, num_tokens)`` into ``num_chunks`` contiguous slices, allowing
+    trailing empty slices when ``num_tokens < num_chunks`` (e.g. idle DP ranks)."""
+    if num_chunks <= 1:
+        return [(0, num_tokens)]
+    if num_tokens >= num_chunks:
+        return split_subring_token_ranges(num_tokens, num_chunks, align=align)
+    return [(min(num_tokens, i), min(num_tokens, i + 1)) for i in range(num_chunks)]
+
+
+def resolve_dp_1f1b_chunks(
+    dp_sizes: list[int],
+    cfg_chunks: int,
+    min_tokens: int,
+    *,
+    is_capturing: bool = False,
+) -> int:
+    """Deterministically choose global 1F1B microbatch count ``K`` from shared DP sizes."""
+    max_dp_tokens = max(dp_sizes) if dp_sizes else 0
+    if cfg_chunks <= 1 or max_dp_tokens < min_tokens or is_capturing:
+        return 1
+    return min(cfg_chunks, max(2, max_dp_tokens // max(1, min_tokens)))
+
+
+def make_subring_dp_metadata(orig_dp_md: Any, mb_dp_sizes: list[int]) -> Any:
+    """Build a per-microbatch ``DPMetadata`` with sliced per-DP token counts."""
+    num_toks = torch.tensor(
+        mb_dp_sizes,
+        dtype=orig_dp_md.num_tokens_across_dp_cpu.dtype,
+        device=orig_dp_md.num_tokens_across_dp_cpu.device,
+    )
+    sub_dp = replace(orig_dp_md, num_tokens_across_dp_cpu=num_toks, local_sizes=None)
+    if hasattr(orig_dp_md, "all_ranks_decode_only"):
+        sub_dp.all_ranks_decode_only = False
+    return sub_dp
+
+
+def slice_indexer_decode_metadata(
+    dec: IluDeepSeekV32IndexerDecodeMetadata,
+    start: int,
+    end: int,
+    num_decodes: int,
+    num_decode_tokens: int,
+) -> tuple[IluDeepSeekV32IndexerDecodeMetadata | None, int, int]:
+    """Slice decode indexer metadata to token window ``[start, end)``."""
+    ds = max(0, start)
+    de = min(num_decode_tokens, end)
+    if ds >= de:
+        return None, 0, 0
+    if ds == 0 and de == num_decode_tokens:
+        return dec, num_decodes, num_decode_tokens
+
+    device = dec.cu_seqlens_q.device
+    cu_q_cpu = [int(x) for x in dec.cu_seqlens_q.cpu().tolist()]
+    cu_kv_cpu = [int(x) for x in dec.cu_seqlens_kv.cpu().tolist()]
+    kept_reqs: list[int] = []
+    sub_q_lens: list[int] = []
+    for r in range(len(cu_q_cpu) - 1):
+        rs = max(cu_q_cpu[r], ds)
+        re = min(cu_q_cpu[r + 1], de)
+        if rs < re:
+            kept_reqs.append(r)
+            sub_q_lens.append(re - rs)
+    assert kept_reqs, (
+        f"Empty decode overlap for [{start}, {end}) in [0, {num_decode_tokens})"
+    )
+    r0, r1 = kept_reqs[0], kept_reqs[-1] + 1
+    assert r1 - r0 == len(kept_reqs), "Kept decode requests must form a contiguous span"
+
+    sub_cu_q_cpu = [0]
+    for ql in sub_q_lens:
+        sub_cu_q_cpu.append(sub_cu_q_cpu[-1] + ql)
+    sub_cu_q = torch.tensor(sub_cu_q_cpu, dtype=torch.int32, device=device)
+
+    delta = cu_kv_cpu[r0]
+    sub_cu_kv_cpu = [cu_kv_cpu[r] - delta for r in range(r0, r1 + 1)]
+    sub_cu_kv = torch.tensor(sub_cu_kv_cpu, dtype=torch.int32, device=device)
+    sub_kv_lens = [
+        sub_cu_kv_cpu[i + 1] - sub_cu_kv_cpu[i] for i in range(len(kept_reqs))
+    ]
+    sub_max_kv = max(sub_kv_lens)
+    sub_max_q = max(sub_q_lens)
+
+    sub_bt = dec.block_table[r0:r1].contiguous()
+    sub_ks = (dec.cu_seqlen_ks[ds:de] - delta).contiguous()
+    sub_ke = (dec.cu_seqlen_ke[ds:de] - delta).contiguous()
+    sub_vlen = dec.valid_lens[ds:de].contiguous()
+    sub_seq_lens = (
+        dec.seq_lens[r0:r1].contiguous()
+        if dec.seq_lens.ndim == 2
+        else dec.seq_lens[ds:de].contiguous()
+    )
+    sub_dec_lens = (
+        dec.decode_lens[r0:r1].contiguous()
+        if dec.decode_lens.shape[0] == num_decodes
+        else torch.tensor(sub_q_lens, dtype=dec.decode_lens.dtype, device=device)
+    )
+    sub_per_req = (
+        dec.per_req_decode_lens[r0:r1].contiguous()
+        if dec.per_req_decode_lens is not None
+        else None
+    )
+    sub_dec = replace(
+        dec,
+        block_table=sub_bt,
+        seq_lens=sub_seq_lens,
+        decode_lens=sub_dec_lens,
+        cu_seqlen_ks=sub_ks,
+        cu_seqlen_ke=sub_ke,
+        valid_lens=sub_vlen,
+        cu_seqlens_kv=sub_cu_kv,
+        cu_seqlens_q=sub_cu_q,
+        max_context_len=min(int(dec.max_context_len), sub_max_kv),
+        max_q_len=sub_max_q,
+        max_kv_len=sub_max_kv,
+        per_req_decode_lens=sub_per_req,
+        decode_is_uniform=len(set(sub_q_lens)) == 1,
+        uniform_score_q=None,
+        score_q_is_complete=False,
+    )
+    return sub_dec, len(kept_reqs), de - ds
 
 
 def slice_indexer_prefill_chunk(
@@ -271,6 +422,8 @@ def slice_attn_metadata_for_subring(
 ) -> dict[str, Any]:
     """Build per-layer sliced attention metadata for token window ``[start, end)``."""
     length = end - start
+    if length <= 0:
+        return attn_metadata
     sliced: dict[str, Any] = {}
     # Deduplicate identical metadata objects (many layers share one metadata instance).
     memo: dict[int, Any] = {}
@@ -281,20 +434,32 @@ def slice_attn_metadata_for_subring(
             continue
 
         if isinstance(md, IluDeepseekV32IndexerMetadata):
+            sub_dec = None
+            sub_num_dec = 0
+            sub_dec_toks = 0
+            if md.decode is not None and md.num_decode_tokens > 0:
+                sub_dec, sub_num_dec, sub_dec_toks = slice_indexer_decode_metadata(
+                    md.decode,
+                    start,
+                    end,
+                    int(md.num_decodes),
+                    int(md.num_decode_tokens),
+                )
             sub_chunks: list[IluDeepseekV32IndexerPrefillChunkMetadata] = []
             if md.prefill is not None:
                 for ch in md.prefill.chunks:
                     sc = slice_indexer_prefill_chunk(ch, start, end)
                     if sc is not None:
                         sub_chunks.append(sc)
+            sub_prefill_toks = sum(c.token_end - c.token_start for c in sub_chunks)
             sub_md = replace(
                 md,
                 slot_mapping=md.slot_mapping[start:end],
-                num_decodes=0,
-                num_decode_tokens=0,
+                num_decodes=sub_num_dec,
+                num_decode_tokens=sub_dec_toks,
                 num_prefills=md.num_prefills if sub_chunks else 0,
-                num_prefill_tokens=length if sub_chunks else 0,
-                decode=None,
+                num_prefill_tokens=sub_prefill_toks,
+                decode=sub_dec,
                 prefill=IluDeepseekV32IndexerPrefillMetadata(chunks=sub_chunks)
                 if sub_chunks
                 else None,
@@ -311,10 +476,31 @@ def slice_attn_metadata_for_subring(
             memo[mid] = sub_md
             sliced[prefix] = sub_md
         elif isinstance(md, IluFlashMLASparseMetadata):
+            orig_dec_toks = int(getattr(md, "num_decode_tokens", 0) or 0)
+            ds = max(0, start)
+            de = min(orig_dec_toks, end)
+            sub_dec_toks = max(0, de - ds)
+            if sub_dec_toks == 0:
+                sub_num_dec = 0
+            elif sub_dec_toks == orig_dec_toks:
+                sub_num_dec = int(md.num_decodes)
+            else:
+                qsl = (
+                    md.query_start_loc_cpu.tolist()
+                    if md.query_start_loc_cpu is not None
+                    else md.query_start_loc.cpu().tolist()
+                )
+                sub_num_dec = sum(
+                    1
+                    for r in range(min(int(md.num_decodes), len(qsl) - 1))
+                    if min(qsl[r + 1], de) > max(qsl[r], ds)
+                )
+            sub_num_pref = int(md.num_prefills) if end > orig_dec_toks else 0
             sub_md = replace(
                 md,
-                num_decodes=0,
-                num_decode_tokens=0,
+                num_decodes=sub_num_dec,
+                num_decode_tokens=sub_dec_toks,
+                num_prefills=sub_num_pref,
                 num_actual_tokens=length,
                 max_query_len=min(int(md.max_query_len), length),
                 query_start_loc=md.query_start_loc - start,
@@ -414,3 +600,96 @@ def subring_pp_exchange(
     finally:
         pp.irecv_tensor_dict = outer_recv
         pp.isend_tensor_dict = outer_send
+
+
+def pp2_pack_state(
+    hidden: torch.Tensor,
+    residual: torch.Tensor | None,
+    cycle_input: torch.Tensor | None,
+    beta: torch.Tensor | None,
+) -> torch.Tensor:
+    """Pack ``(hidden, residual, cycle_input, beta)`` into ``[T, 3*H + 1]``."""
+    t, h = hidden.shape
+    out = torch.empty((t, 3 * h + 1), dtype=hidden.dtype, device=hidden.device)
+    if t == 0:
+        return out
+    out[:, :h].copy_(hidden)
+    if residual is not None:
+        out[:, h : 2 * h].copy_(residual)
+    else:
+        out[:, h : 2 * h].zero_()
+    if cycle_input is not None:
+        out[:, 2 * h : 3 * h].copy_(cycle_input)
+    else:
+        out[:, 2 * h : 3 * h].zero_()
+    if beta is not None:
+        out[:, 3 * h : 3 * h + 1].copy_(beta.to(hidden.dtype))
+    else:
+        out[:, 3 * h : 3 * h + 1].zero_()
+    return out
+
+
+def pp2_unpack_state(
+    packed: torch.Tensor,
+    hidden_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    h = hidden_size
+    hidden = packed[:, :h].contiguous()
+    residual = packed[:, h : 2 * h].contiguous()
+    cycle_input = packed[:, 2 * h : 3 * h].contiguous()
+    beta = packed[:, 3 * h : 3 * h + 1].contiguous()
+    return hidden, residual, cycle_input, beta
+
+
+def pp2_send_tensor(tensor: torch.Tensor, peer_global_rank: int, pg: Any) -> None:
+    if tensor.numel() == 0:
+        return
+    dist.send(tensor.contiguous(), dst=peer_global_rank, group=pg)
+
+
+def pp2_recv_tensor(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    peer_global_rank: int,
+    pg: Any,
+) -> torch.Tensor:
+    out = torch.empty(shape, dtype=dtype, device=device)
+    if out.numel() == 0:
+        return out
+    dist.recv(out, src=peer_global_rank, group=pg)
+    return out
+
+
+def pp2_swap_tensors(
+    send_t: torch.Tensor,
+    recv_shape: tuple[int, ...],
+    recv_dtype: torch.dtype,
+    peer_global_rank: int,
+    pg: Any,
+) -> torch.Tensor:
+    """Full-duplex 2-rank P2P exchange via ``torch.distributed.batch_isend_irecv``."""
+    recv_t = torch.empty(recv_shape, dtype=recv_dtype, device=send_t.device)
+    has_send = send_t.numel() > 0
+    has_recv = recv_t.numel() > 0
+    if not has_send and not has_recv:
+        return recv_t
+    if has_send and has_recv:
+        ops = [
+            dist.P2POp(dist.isend, send_t.contiguous(), peer_global_rank, group=pg),
+            dist.P2POp(dist.irecv, recv_t, peer_global_rank, group=pg),
+        ]
+        reqs = dist.batch_isend_irecv(ops)
+        for req in reqs:
+            req.wait()
+        return recv_t
+    if has_send:
+        dist.send(send_t.contiguous(), dst=peer_global_rank, group=pg)
+    else:
+        dist.recv(recv_t, src=peer_global_rank, group=pg)
+    return recv_t

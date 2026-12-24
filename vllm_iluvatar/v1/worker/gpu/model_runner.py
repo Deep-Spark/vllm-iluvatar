@@ -770,12 +770,15 @@ def make_idle_dummy_short_circuit_execute_model(original_execute_model):
         if callable(pre_exec):
             pre_exec(self, scheduler_output)
         result = original_execute_model(self, scheduler_output, *args, **kwargs)
-        if (
-            kwargs.get("dummy_run", False)
-            and self.execute_model_state is None
-            and was_idle_dummy_short_circuited()
-        ):
-            raise AllRanksIdleDummyShortCircuit()
+        if kwargs.get("dummy_run", False):
+            if was_idle_dummy_short_circuited():
+                self.execute_model_state = None
+                raise AllRanksIdleDummyShortCircuit()
+            if not getattr(self, "is_last_pp_rank", True):
+                # Upstream _dummy_run returns early on non-last PP ranks without
+                # clearing execute_model_state; drop stale state so a subsequent
+                # all-idle short-circuit stays symmetric across DP ranks.
+                self.execute_model_state = None
         return result
 
     return execute_model

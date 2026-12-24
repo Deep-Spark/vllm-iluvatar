@@ -50,13 +50,14 @@ def _apply() -> None:
     def max_concurrent_batches(self):
         original_depth = original(self)
         parallel = self.parallel_config
-        if (
-            parallel.pipeline_parallel_size > 1
-            and self.scheduler_config.async_scheduling
-            and self.use_v2_model_runner
-        ):
-            base = 2 if disable_decode_microbatch else original_depth
-            return max(base, depth) if depth > 0 else base
+        if parallel.pipeline_parallel_size > 1 and self.use_v2_model_runner:
+            if self.scheduler_config.async_scheduling:
+                base = 2 if disable_decode_microbatch else original_depth
+                return max(base, depth) if depth > 0 else base
+            if disable_decode_microbatch and (
+                depth == 1 or getattr(parallel, "data_parallel_size", 1) > 1
+            ):
+                return 1
         return original_depth
 
     wrapped_prop = property(max_concurrent_batches)

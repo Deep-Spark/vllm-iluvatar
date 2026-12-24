@@ -129,6 +129,15 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             return q
         return q.new_zeros((q.shape[0], self.hidden))
 
+    def _run_extension(self):
+        """DP8 copies still assume runtime hidden equals the logical width."""
+        extension = get_compute_extension(self.name)
+        if extension is None:
+            return None
+        if self.config.w13_k != self.hidden or self.config.w2_n != self.hidden:
+            return None
+        return extension
+
     @classmethod
     def padded_config(cls, config):
         from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
@@ -255,7 +264,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         w13_gemm_mode=None,
         quantized_input=None,
     ):
-        extension = get_compute_extension(self.name)
+        extension = self._run_extension()
         if extension is not None:
             return extension.run_standard(
                 self,
@@ -417,7 +426,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
 
     def run_batched(self, x, weights, scale, counts, *, output, workspace):
-        extension = get_compute_extension(self.name)
+        extension = self._run_extension()
         if extension is not None:
             return extension.run_batched(
                 self, x, weights, scale, counts, output=output, workspace=workspace
@@ -498,6 +507,23 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
         return pad_ixmm_mxfp4fp8_k_config(
             config, cls.weight_specs["mxfp4fp8"].alignment
         )
+
+    @classmethod
+    def dimension_error(cls, config, layout):
+        """Loader and checkpoint geometry stay on the spec alignment.
+
+        ``dimension_error`` on the parent only checks runtime N/K. After
+        ``padded_config`` pads W2 K, ``intermediate=96`` would otherwise pass
+        even though ``Mxfp4ToIxMMMXFP4FP8Loader`` still requires 64.
+        """
+        spec = cls.weight_specs[layout]
+        if config.hidden % spec.alignment or config.intermediate % spec.alignment:
+            return (
+                f"{cls.name} requires hidden and intermediate aligned to "
+                f"{spec.alignment}; got hidden={config.hidden}, "
+                f"intermediate={config.intermediate}"
+            )
+        return super().dimension_error(config, layout)
 
     @staticmethod
     def _decode_mode(rows, hidden, top_k):

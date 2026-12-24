@@ -754,7 +754,7 @@ class IluFp8ToFp4OnlineMoEMethod(IluFp8MoEMethod):
 
         logger.debug(
             "load-time FP4: %s converted %d expert shards (%d local experts), "
-            "peak half-loaded shards %d, backend=%s%s",
+            "peak pending %d, backend=%s%s",
             getattr(layer, "layer_name", "<moe>"),
             self._conversions,
             self._num_local_experts,

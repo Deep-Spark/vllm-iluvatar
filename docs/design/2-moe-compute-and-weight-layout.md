@@ -188,7 +188,7 @@ backend 的注册名、架构和布局声明决定其可选范围；注册不等
 | MXFP4 | 源 `% 32`，且 `Mxfp4ToIxMMFP4FP8Loader` 还要求 `hidden % 256 == 0` |
 | BF16 online | 转换前 pad N/K 到 256；分配形状仍按该路径 create 约束 |
 
-MXFP4 的 `mxfp4_to_fp4fp8` 只要求 K 为 256 的倍数，因此只 pad K。`ixmm_mxfp4fp8` 的 grouped GEMM 要求 K 为 64 的倍数，`padded_config` 只把 W2 K 对齐到 64。NVFP4 / block-FP8 转 ix30 时，w13 N=`2*intermediate` 需 256 对齐，所以 intermediate 只需升到 128 的倍数；w2 K 单独 pad 到 256。MiniMax TP8 因此保持 logical intermediate 384、w13 N=768，只把 w2 K 和激活从 384 pad 到 512。hidden 的运行 K/N pad 到 256，logical hidden 不变。Method 取运行维时走 mixin 的 `padded_compute_config`：W4A8 用 `pad_online_w4a8_config`，其余走 `backend.padded_config`；MXFP4 因转换器只要求 K 对齐，ix30 直接走 `pad_ixmm_fp4fp8_k_config`，不用 FP4FP8 的 N pad。NVFP4 在 ix30 目标上会再校验运行 N/K 都是 256 对齐。这里 E 是本地 expert 数；w13 的 N 为两倍 intermediate，w2 的 N 为 hidden。scale 的含义必须与转换算子和计算算子一致。
+MXFP4 的 `mxfp4_to_fp4fp8` 只要求 K 为 256 的倍数，因此只 pad K。`ixmm_mxfp4fp8` 要求 logical hidden 与 intermediate 均为 64 的倍数，grouped GEMM 的 W2 K 也按 64 对齐。NVFP4 / block-FP8 转 ix30 时，w13 N=`2*intermediate` 需 256 对齐，所以 intermediate 只需升到 128 的倍数；w2 K 单独 pad 到 256。MiniMax TP8 因此保持 logical intermediate 384、w13 N=768，只把 w2 K 和激活从 384 pad 到 512。hidden 的运行 K/N pad 到 256，logical hidden 不变。Method 取运行维时走 mixin 的 `padded_compute_config`：W4A8 用 `pad_online_w4a8_config`，其余走 `backend.padded_config`；MXFP4 因转换器只要求 K 对齐，ix30 直接走 `pad_ixmm_fp4fp8_k_config`，不用 FP4FP8 的 N pad。NVFP4 在 ix30 目标上会再校验运行 N/K 都是 256 对齐。这里 E 是本地 expert 数；w13 的 N 为两倍 intermediate，w2 的 N 为 hidden。scale 的含义必须与转换算子和计算算子一致。
 
 - **`run_standard()`**：根据 TopK/expert_map 重排 token 并量化，依次执行 W13、带 limit 的激活与再量化、W2，最后完成本地 TopK 加权归约。
 - **`run_batched()`**：接收按 expert 分组的输入和有效 token 数，执行同样的两次投影与激活，写出未加权的 expert 结果。

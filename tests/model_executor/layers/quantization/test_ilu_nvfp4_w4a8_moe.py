@@ -798,3 +798,35 @@ def test_ixmm_fp4fp8_run_paths_pad_and_crop(monkeypatch, activation):
         batched_out.numel() // hidden, -1
     )[:, :hidden]
     assert torch.equal(batched_out.reshape(-1, hidden), batched_crop)
+
+
+def test_ixmm_fp4fp8_skips_extension_when_hidden_padded(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import ilu_ixmm_fp4fp8
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        select_moe_backend,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_ixmm_fp4fp8_config,
+    )
+
+    class _Extension:
+        pass
+
+    monkeypatch.setattr(
+        ilu_ixmm_fp4fp8, "get_compute_extension", lambda _name: _Extension()
+    )
+    config = pad_ixmm_fp4fp8_config(
+        MoEComputeConfig(608, 384, 2, 2, activation="silu", limit=7.0)
+    )
+    backend = ilu_ixmm_fp4fp8.IxMMFP4FP8Backend(
+        config, select_moe_backend("ivcore30", name="ixmm_fp4fp8", layout="fp4fp8")
+    )
+    assert backend._run_extension() is None
+    aligned = pad_ixmm_fp4fp8_config(
+        MoEComputeConfig(512, 384, 2, 2, activation="silu", limit=7.0)
+    )
+    aligned_backend = ilu_ixmm_fp4fp8.IxMMFP4FP8Backend(
+        aligned, select_moe_backend("ivcore30", name="ixmm_fp4fp8", layout="fp4fp8")
+    )
+    assert isinstance(aligned_backend._run_extension(), _Extension)

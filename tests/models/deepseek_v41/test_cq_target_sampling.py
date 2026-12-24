@@ -423,11 +423,32 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
         out_t, s_t, rej_t = tv.verify(
             runner, batch, triton_key_buf, cap, total_rows, use_dspark=False
         )
-        torch.testing.assert_close(
-            out_d.sampled_token_ids, out_t.sampled_token_ids, rtol=0, atol=0
-        )
-        torch.testing.assert_close(s_d, s_t, rtol=0, atol=0)
-        torch.testing.assert_close(rej_d, rej_t, rtol=0, atol=0)
+        if cap <= tv.fused_limit:
+            # Fused dspark computes exact FP32 argmax; verify against exact FP32 reference.
+            expected_tokens = torch.full(
+                (num_reqs, width), -1, dtype=torch.int64, device=device
+            )
+            expected_s = torch.empty((num_reqs,), dtype=torch.int32, device=device)
+            expected_rej = torch.empty((num_reqs,), dtype=torch.int32, device=device)
+            for req in range(num_reqs):
+                accept_n = req % width
+                count = accept_n + 1
+                expected_tokens[req, :count] = exact_argmax[
+                    req * width : req * width + count
+                ].to(torch.int64)
+                expected_s[req] = count
+                expected_rej[req] = width - count
+            torch.testing.assert_close(
+                out_d.sampled_token_ids, expected_tokens, rtol=0, atol=0
+            )
+            torch.testing.assert_close(s_d, expected_s, rtol=0, atol=0)
+            torch.testing.assert_close(rej_d, expected_rej, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(
+                out_d.sampled_token_ids, out_t.sampled_token_ids, rtol=0, atol=0
+            )
+            torch.testing.assert_close(s_d, s_t, rtol=0, atol=0)
+            torch.testing.assert_close(rej_d, rej_t, rtol=0, atol=0)
         if num_reqs >= 4:
             assert s_d.tolist()[:4] == [1, 2, 3, 4]
             assert rej_d.tolist()[:4] == [3, 2, 1, 0]

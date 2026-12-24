@@ -10,9 +10,9 @@ from dsv41_kernels.ivcore30 import dspark
 from . import settings
 
 _DRAFT_VOCAB_ROWS = frozenset(
-    {48, 80, 96, 144, 160, 192, 288, 320, 400, 432, 480, 560, 640, 800, 1280}
+    {48, 80, 96, 144, 160, 192, 288, 320, 400, 432, 480, 560, 640, 800, 960, 1280}
 )
-_DRAFT_PAIR_REQS_5 = frozenset({64, 96, 112, 128, 160, 256})
+_DRAFT_PAIR_REQS_5 = frozenset({64, 80, 96, 112, 128, 160, 192, 256})
 _STEADY_STEP_REQS = frozenset({16, 32, 64, 96, 128, 160})
 
 

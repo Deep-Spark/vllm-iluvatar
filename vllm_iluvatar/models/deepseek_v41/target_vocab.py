@@ -137,9 +137,10 @@ class TargetVocab:
         if self._dspark is not None:
             from .perf.ivcore30.target_greedy import _FUSED_MAX_TOKENS
 
-            # Match the local FP32 argmax range. Rounding logits before
-            # argmax can change the winning token when rows are gathered.
-            self.fused_limit = min(self.capacity, _FUSED_MAX_TOKENS)
+            # Use the tiled FP32 fused argmax across the full dspark token range
+            # when the shard fits the 64-tile partial buffer (<= 32768 cols).
+            limit = _DSPARK_MAX_LOCAL_TOKENS if self.cols <= 32768 else _FUSED_MAX_TOKENS
+            self.fused_limit = min(self.capacity, limit)
             self.partial = self.keys.new_empty((self.fused_limit * self.size, 64))
         self.vote = self.capacity_now = 0
         self.hit = False

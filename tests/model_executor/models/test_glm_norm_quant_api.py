@@ -124,7 +124,8 @@ def test_glm_attention_q_a_norm_quant_hits_and_consumes_exported_op(monkeypatch)
         use_rms_rope_fp8_kv_fusion = False
         _decode_prepare_enabled = False
 
-        def __call__(self, q, kv_c_normed, k_pe, positions):
+        def __call__(self, q, kv_c_normed, k_pe, positions, *, return_fp8_output=False):
+            assert return_fp8_output is False
             return q.reshape(-1, 4)
 
     attn = object.__new__(glm_attn.IluGlmMoeDsaMLAAttention)

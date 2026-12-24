@@ -81,7 +81,13 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
 
     events = []
     x = torch.zeros(1, 3)
-    mla = Mock(side_effect=lambda *args: events.append("attention"))
+
+    def record_attention(*args, return_fp8_output=False):
+        # This projection only accepts an ordinary tensor.
+        assert return_fp8_output is False
+        events.append("attention")
+
+    mla = Mock(side_effect=record_attention)
     mla.use_rms_rope_fp8_kv_fusion = mla._decode_prepare_enabled = False
     layer = SimpleNamespace(
         fused_qkv_a_proj=lambda x: (x,),

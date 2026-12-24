@@ -14,6 +14,7 @@
 
 ### Added
 
+- `IluFlashAttention` 支持 DFlash / DFlash2 / DSpark 非因果草稿注意力与超长多 token 因果验证路径：非因果草稿路由到 paged varlen 并为草稿 FULL CUDA Graph 维护持久化 `dflash_prefill_buffers`（以及 FP8 SWA 复用持久化页表）；非因果滑窗 `(w, 0)` 自动对称化为 `(w, w)`；超出 `cuInferPageAttentionV7` 限制的多 token 因果 decode（`max_query_len > 8`、`gqa * max_query_len <= 4`、异长查询或含 attention sinks）自动回退 paged varlen；`do_kv_cache_update` 支持 `KINT8`/`KVINT8` 上下文 KV 写入并修正 INT8 多 token MTP decode 显式写缓存；DCP 路径按 `dcp_sharded` 保留复制草稿的 `DCP=1`，并在 `dcp_world_size > 1` 且存在历史上下文时合并历史分片与当前非因果块。
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 
@@ -144,6 +145,8 @@
 
 ### Changed
 
+- `IluFlashAttentionMetadataBuilder.get_cudagraph_support` 在 V1 Runner（`VLLM_USE_V2_MODEL_RUNNER=0`）遇到含 `non_causal=True` 层的 PrefixLM 模型（如 HRM-Text，包含 `UniformTypeKVCacheSpecs` 混合组）时，将 CUDA Graph 支持收窄为 `AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE`。**影响范围（图能力）**：仅影响 V1 Runner 下同时启用 PrefixLM（`non_causal=True`）与推测解码的 FULL 图能力（原 `FULL_DECODE_ONLY` 会由 vLLM 自动降级为 `PIECEWISE` 或 `NONE`，避免短 prompt 误回放多 token 因果 decode 图并读到残留 `cu_seqlens_k`）；普通因果模型、V1 非推测单 token 解码及默认 V2 Runner 的 FULL 图能力均不受影响。**回退/恢复 FULL Graph**：使用默认 V2 Runner（`VLLM_USE_V2_MODEL_RUNNER=1`，其通过 `decode_graph_eligible` 原生隔离 prefill 与 FULL 图）可继续启用 `FULL_DECODE_ONLY`，或在 V1 上关闭推测解码 / 启用分段编译（`PIECEWISE`）；切换 Runner 或图模式需重启进程并重新捕图。
+- 新增 `scheduler/patch_prefix_lm_spec_pad.py`，在公共 `Scheduler.schedule` 上对含 `non_causal=True` 层的 PrefixLM 模型跳过新入短 prompt（`num_computed_tokens < num_prompt_tokens`）的 `-1` 投机占位补齐，避免双向 prompt 注意力读到占位 token。**影响范围（调度行为）**：在 V1 与 V2 Runner 上均生效，仅作用于非因果 PrefixLM 模型的 prefill 阶段；普通因果模型及 decode 阶段请求均沿用上游行为。
 - `VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P` 在 `ivcore11`（MR）架构上改为默认开启（`ivcore30` 等其他架构仍默认关闭），并将 `PPHandler` 全局补丁统一收口至单一注册入口 `patch_pp_utils`；仅在 `ivcore11` 的 V2 `PP>1` worker 初始化 `PPHandler` 且 PP `ixfd_group` 可用时，若未显式设置 `IXCCL_PRIM_P2P_LEVEL` 或 `NCCL_PRIM_P2P_LEVEL`，自动设置 `IXCCL_PRIM_P2P_LEVEL=1` 以启用 IXCCL 2.28+ Copy-Engine P2P（`ixcclLaunchCeP2p`），规避 MR 256-slot 事件表下 PP 常驻计算核广播/收发互锁（SWDRV-5168），同时不影响 `PP=1` 模型、V1 runner、`VLLM_FORCE_NCCL_COMM=1` 回退、`ivcore30` 显式开启及主进程环境；并移除 `tests/model_smoke/models/glm-5-3-flash.json` 中的 `VLLM_FORCE_NCCL_COMM=1`。**回退/覆盖**：启动前显式设置 `VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P=0` 可完整回退至社区 PP broadcast（不设置 `IXCCL_PRIM_P2P_LEVEL`，需重启 worker）；仅设置 `IXCCL_PRIM_P2P_LEVEL=0` 会关闭 CE-P2P 但仍保持 `ixfd` kernel send/recv（仅用于排障对照）。
 - Qwen4 关闭 prefix caching 时支持通过 `IluNixlConnector` 或
   `IluNixlPullConnector` 做 PD 恢复；当前验证条件为 Prefill/Decode 同 TP、

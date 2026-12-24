@@ -29,7 +29,10 @@ from ixformer.inference.functions import flash_attn_unpad_with_kvcache_fp8
 from vllm import _custom_ops as ops  # type: ignore[import]
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group
+from vllm.distributed.parallel_state import (
+    get_dcp_group,
+    get_dcp_world_size_and_rank,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms.interface import DeviceCapability
@@ -53,9 +56,11 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs, dcp_a2a_lse_reduce
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    CrossAttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     SlidingWindowSpec,
+    iter_layer_specs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -247,6 +252,128 @@ def _maybe_gather_paged_kv_for_prefill(
     return k_out, v_out
 
 
+def _is_dflash_family(speculative_config) -> bool:
+    """DSpark inherits the DFlash speculator's draft attention behavior."""
+    return getattr(speculative_config, "method", None) in ("dflash", "dspark")
+
+
+def _infer_is_prefilling(
+    common_attn_metadata: CommonAttentionMetadata,
+) -> torch.Tensor:
+    """Infer prefill phase when a caller drops ``is_prefilling``.
+
+    Non-causal PrefixLM disables chunked prefill and prefix caching, so a
+    fresh prompt has no prior KV context (``seq_len <= query_len``) while a
+    decode or verification row has prior context (``seq_len > query_len``).
+    """
+    inferred = torch.zeros(common_attn_metadata.num_reqs, dtype=torch.bool)
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    if seq_lens_cpu is None:
+        return inferred
+    query_lens_cpu = (
+        common_attn_metadata.query_start_loc_cpu[1:]
+        - common_attn_metadata.query_start_loc_cpu[:-1]
+    )
+    n = min(len(inferred), len(query_lens_cpu), len(seq_lens_cpu))
+    inferred[:n] = (query_lens_cpu[:n] > 0) & (seq_lens_cpu[:n] <= query_lens_cpu[:n])
+    return inferred
+
+
+def _split_attention_batch(
+    common_attn_metadata: CommonAttentionMetadata,
+    decode_threshold: int,
+    require_uniform: bool,
+    route_non_causal: bool = False,
+    treat_short_extends_as_decodes: bool = True,
+) -> tuple[int, int, int, int]:
+    """Send non-causal DFlash-family draft queries to the paged-varlen path.
+
+    Other ``causal=False`` producers, such as cached cross attention, keep the
+    regular decode/prefill split and its graph-stable decode metadata.
+    Non-causal PrefixLM specs pass ``treat_short_extends_as_decodes=False`` and
+    ``require_uniform=False`` under multi-token decode so short prompts
+    (``is_prefilling=True``) stay on the non-causal prefill path while
+    multi-token speculative verification (``is_prefilling=False``), including
+    non-uniform draft lengths, stays on the causal decode path.
+    """
+    if route_non_causal and common_attn_metadata.causal is False:
+        return (
+            0,
+            common_attn_metadata.num_reqs,
+            0,
+            common_attn_metadata.num_actual_tokens,
+        )
+    if not treat_short_extends_as_decodes:
+        is_prefilling = common_attn_metadata.is_prefilling
+        if is_prefilling is None:
+            common_attn_metadata = common_attn_metadata.replace(
+                is_prefilling=_infer_is_prefilling(common_attn_metadata)
+            )
+        elif len(is_prefilling) < common_attn_metadata.num_reqs:
+            padded = torch.zeros(
+                common_attn_metadata.num_reqs,
+                dtype=torch.bool,
+                device=is_prefilling.device,
+            )
+            padded[: len(is_prefilling)] = is_prefilling
+            common_attn_metadata = common_attn_metadata.replace(is_prefilling=padded)
+    return split_decodes_and_prefills(
+        common_attn_metadata,
+        decode_threshold=decode_threshold,
+        require_uniform=require_uniform,
+        treat_short_extends_as_decodes=treat_short_extends_as_decodes,
+    )
+
+
+def _maybe_symmetrize_window(
+    window: tuple[int, int] | None,
+    causal: bool,
+) -> tuple[int, int] | None:
+    """Make a causal sliding window ``(w, 0)`` symmetric ``(w, w)`` when attention
+    is non-causal, so bidirectional queries attend in both directions. Leaves
+    full-attention ``(-1, -1)`` and already-symmetric windows untouched.
+    """
+    if window is not None and window[0] >= 0 and window[1] == 0 and causal is False:
+        return (window[0], window[0])
+    return window
+
+
+_PAGED_ATTENTION_MTP_MAX_QUERY_LEN = 8
+
+
+def _needs_varlen_decode(
+    head_size: int,
+    num_queries_per_kv: int,
+    max_query_len: int,
+    alibi_slopes: torch.Tensor | None,
+    logits_soft_cap: float,
+    sinks: torch.Tensor | None = None,
+    uniform_query_len: bool = True,
+) -> bool:
+    """Use paged varlen when cuInfer's kvcache/MTP decode kernels cannot run.
+
+    ``head_size >= 512`` is outside cuInfer's kvcache coverage, and
+    ``paged_attention_mtp`` (``cuInferPageAttentionV7``) only supports
+    uniform multi-token queries with ``max_query_len <= 8``,
+    ``num_queries_per_kv * max_query_len > 4``, and no attention sinks.
+    """
+    if head_size >= 512:
+        return True
+    if max_query_len <= 1:
+        return False
+    # Keep ALiBi and logit softcap on paged_attention_mtp so it rejects them.
+    # Varlen softcap is applied after the output, and V300 IxAttn varlen does
+    # not support ALiBi.
+    if alibi_slopes is not None or logits_soft_cap:
+        return False
+    return (
+        not uniform_query_len
+        or max_query_len > _PAGED_ATTENTION_MTP_MAX_QUERY_LEN
+        or num_queries_per_kv * max_query_len <= 4
+        or sinks is not None
+    )
+
+
 def get_flash_attn_version(
     requires_alibi: bool = False,
     head_size: int | None = None,
@@ -393,6 +520,8 @@ class IluFlashAttentionPrefillMetadata:
     key_start_loc: torch.Tensor
     max_query_len: int
     max_seq_len: int | None = None
+    dcp_cu_seqlens_k: torch.Tensor | None = None
+    max_dcp_context_kv_len: int | None = None
 
 
 @dataclass
@@ -405,6 +534,7 @@ class IluFlashAttentionDecodeMetadata:
     use_graph: bool
     cu_seqlens_q: torch.Tensor | None = None
     cu_seqlens_k: torch.Tensor | None = None
+    uniform_query_len: bool = True
 
 
 @dataclass
@@ -529,6 +659,14 @@ class IluFlashAttentionMetadataBuilder(
         vllm_config: "VllmConfig",
         kv_cache_spec: "AttentionSpec",
     ) -> AttentionCGSupport:
+        # V1 dispatches FULL decode CUDA graphs by shape without checking
+        # is_prefilling, so a short PrefixLM prompt can replay a captured
+        # multi-token causal decode graph with stale cu_seqlens_k.
+        if not getattr(vllm_config, "use_v2_model_runner", True) and any(
+            getattr(spec, "non_causal", False)
+            for spec in iter_layer_specs(kv_cache_spec)
+        ):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
         return cls._cudagraph_support
 
     def __init__(
@@ -555,14 +693,11 @@ class IluFlashAttentionMetadataBuilder(
 
         self.max_num_splits = 0
 
-        try:
-            from vllm.distributed.parallel_state import get_dcp_group
-
-            self.dcp_world_size = get_dcp_group().world_size
-            self.dcp_rank = get_dcp_group().rank_in_group
-        except AssertionError:
-            self.dcp_world_size = 1
-            self.dcp_rank = 0
+        dcp_enabled = (
+            getattr(kv_cache_spec, "dcp_sharded", True)
+            and self.parallel_config.decode_context_parallel_size > 1
+        )
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(dcp_enabled)
 
         self.cp_kv_cache_interleave_size = (
             self.parallel_config.cp_kv_cache_interleave_size
@@ -594,6 +729,38 @@ class IluFlashAttentionMetadataBuilder(
             dtype=torch.int32,
             device=self.device,
         )
+        # DFlash/DFlash2/DSpark non-causal draft attention uses the paged-varlen
+        # path even during decode. Metadata is staged outside the draft FULL
+        # graph, so its q/k offsets must keep stable addresses across
+        # rebuilds/replay. V2 sets use_non_causal on the draft's attention
+        # config only.
+        dflash_family = _is_dflash_family(
+            vllm_config.speculative_config
+        ) and not isinstance(kv_cache_spec, CrossAttentionSpec)
+        non_causal_draft = dflash_family and getattr(
+            self.attention_config, "use_non_causal", False
+        )
+        # V1 builds draft metadata with the target's builder and config.
+        self._route_non_causal = bool(non_causal_draft) or (
+            dflash_family and not getattr(vllm_config, "use_v2_model_runner", True)
+        )
+        # PrefixLM layers (e.g. PrefillPrefixLMAttention) tag their KV cache
+        # spec with non_causal=True and force causal=False on every build.
+        # Under multi-token decode, split by is_prefilling without requiring
+        # uniform query lengths so short prompts stay on non-causal prefill
+        # while all verification requests stay on causal decode.
+        self._is_prefix_lm = any(
+            getattr(spec, "non_causal", False)
+            for spec in iter_layer_specs(kv_cache_spec)
+        )
+        self.dflash_prefill_buffers = (
+            {
+                "q": torch.zeros_like(self.decode_cu_seqlens_q),
+                "k": torch.zeros_like(self.decode_cu_seqlens_k),
+            }
+            if non_causal_draft
+            else None
+        )
         self._fp8_swa_window = None
         if (
             isinstance(kv_cache_spec, SlidingWindowSpec)
@@ -622,6 +789,24 @@ class IluFlashAttentionMetadataBuilder(
                 device=self.device,
             )
 
+    def build_for_drafting(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        draft_index: int,
+    ) -> IluFlashAttentionMetadata:
+        if self._is_prefix_lm and (
+            draft_index > 0 or common_attn_metadata.is_prefilling is None
+        ):
+            is_prefilling = (
+                torch.zeros(common_attn_metadata.num_reqs, dtype=torch.bool)
+                if draft_index > 0
+                else _infer_is_prefilling(common_attn_metadata)
+            )
+            common_attn_metadata = common_attn_metadata.replace(
+                is_prefilling=is_prefilling
+            )
+        return super().build_for_drafting(common_attn_metadata, draft_index)
+
     def build(
         self,
         common_prefix_len: int,
@@ -641,15 +826,21 @@ class IluFlashAttentionMetadataBuilder(
         key_start_loc = torch.zeros(num_reqs + 1, dtype=torch.int32, device=self.device)
         torch.cumsum(seq_lens[:num_reqs], dim=0, out=key_start_loc[1:])
 
+        prefix_lm_multi_token = self._is_prefix_lm and self.reorder_batch_threshold > 1
         (
             num_decodes,
             num_prefills,
             num_decode_tokens,
             num_prefill_tokens,
-        ) = split_decodes_and_prefills(
+        ) = _split_attention_batch(
             common_attn_metadata,
             decode_threshold=self.reorder_batch_threshold,
-            require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
+            require_uniform=(
+                not prefix_lm_multi_token
+                and self.query_len_support != QueryLenSupport.VARLEN
+            ),
+            route_non_causal=self._route_non_causal,
+            treat_short_extends_as_decodes=not prefix_lm_multi_token,
         )
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_actual_tokens
@@ -720,14 +911,36 @@ class IluFlashAttentionMetadataBuilder(
 
         if num_prefills > 0:
             prefill_table = block_table_tensor[num_decodes:]
-            prefill_q = query_start_loc[num_decodes:] - num_decode_tokens
-            prefill_k = key_start_loc[num_decodes:] - key_start_loc[num_decodes]
+            if self.dflash_prefill_buffers is not None:
+                prefill_q = self.dflash_prefill_buffers["q"][: num_prefills + 1]
+                prefill_k = self.dflash_prefill_buffers["k"][: num_prefills + 1]
+                torch.sub(
+                    query_start_loc[num_decodes:], num_decode_tokens, out=prefill_q
+                )
+                torch.sub(
+                    key_start_loc[num_decodes:],
+                    key_start_loc[num_decodes],
+                    out=prefill_k,
+                )
+            else:
+                prefill_q = query_start_loc[num_decodes:] - num_decode_tokens
+                prefill_k = key_start_loc[num_decodes:] - key_start_loc[num_decodes]
             prefill_max_k = None
             if fp8_swa_window is not None:
                 width = _swa_block_table_width(
                     fp8_swa_window, max_query_len, self.block_size
                 )
-                compact_table = prefill_table.new_empty((num_prefills, width))
+                if (
+                    self.dflash_prefill_buffers is not None
+                    and num_decodes == 0
+                    and width <= self._fp8_swa_decode_table.shape[1]
+                ):
+                    # No decode rows in this batch use the decode table, so it
+                    # can back the non-causal draft's graph-replayed table.
+                    compact_table = self._fp8_swa_decode_table[:num_prefills]
+                    width = compact_table.shape[1]
+                else:
+                    compact_table = prefill_table.new_empty((num_prefills, width))
                 prefill_lens = _compact_swa_block_table(
                     prefill_table,
                     seq_lens[num_decodes:],
@@ -739,12 +952,42 @@ class IluFlashAttentionMetadataBuilder(
                 prefill_k[1:] = prefill_lens.cumsum(0, dtype=torch.int32)
                 prefill_table = compact_table
                 prefill_max_k = width * self.block_size
+            prefill_dcp_cu_seqlens_k = None
+            prefill_max_dcp_context_kv_len = None
+            if self.dcp_world_size > 1:
+                prefill_has_dcp_context = True
+                if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
+                    prefill_q_cpu = (
+                        common_attn_metadata.query_start_loc_cpu[
+                            num_decodes + 1 : num_reqs + 1
+                        ]
+                        - common_attn_metadata.query_start_loc_cpu[num_decodes:num_reqs]
+                    )
+                    prefill_ctx_cpu = (
+                        common_attn_metadata.seq_lens_cpu_upper_bound[
+                            num_decodes:num_reqs
+                        ]
+                        - prefill_q_cpu
+                    )
+                    prefill_has_dcp_context = bool((prefill_ctx_cpu > 0).any())
+                if prefill_has_dcp_context:
+                    assert dcp_cu_seqlens_k is not None
+                    prefill_dcp_cu_seqlens_k = (
+                        dcp_cu_seqlens_k[num_decodes:] - dcp_cu_seqlens_k[num_decodes]
+                        if num_decodes > 0
+                        else dcp_cu_seqlens_k
+                    )
+                    prefill_max_dcp_context_kv_len = max_dcp_context_kv_len
+                else:
+                    prefill_max_dcp_context_kv_len = 0
             prefill_metadata = IluFlashAttentionPrefillMetadata(
                 block_table=prefill_table,
                 query_start_loc=prefill_q,
                 key_start_loc=prefill_k,
                 max_query_len=max_query_len,
                 max_seq_len=prefill_max_k,
+                dcp_cu_seqlens_k=prefill_dcp_cu_seqlens_k,
+                max_dcp_context_kv_len=prefill_max_dcp_context_kv_len,
             )
 
         if num_decodes > 0:
@@ -799,8 +1042,15 @@ class IluFlashAttentionMetadataBuilder(
             decode_query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[
                 : num_decodes + 1
             ]
-            max_decode_query_len = int(
-                (decode_query_start_loc_cpu[1:] - decode_query_start_loc_cpu[:-1]).max()
+            decode_query_lens_cpu = (
+                decode_query_start_loc_cpu[1:] - decode_query_start_loc_cpu[:-1]
+            )
+            max_decode_query_len = int(decode_query_lens_cpu.max())
+            uniform_query_len = max_decode_query_len <= 1 or bool(
+                (
+                    (decode_query_lens_cpu == decode_query_lens_cpu[0])
+                    | (decode_query_lens_cpu == 0)
+                ).all()
             )
             decode_metadata = IluFlashAttentionDecodeMetadata(
                 block_table=decode_table,
@@ -811,6 +1061,7 @@ class IluFlashAttentionMetadataBuilder(
                 use_graph=use_graph,
                 cu_seqlens_q=decode_cu_seqlens_q,
                 cu_seqlens_k=decode_cu_seqlens_k,
+                uniform_query_len=uniform_query_len,
             )
 
         attn_metadata = IluFlashAttentionMetadata(
@@ -1240,21 +1491,20 @@ class IluFlashAttentionImpl(AttentionImpl):
 
         if attn_metadata.num_prefills > 0 and attn_metadata.prefill is not None:
             prefill_q = query[num_decode_tokens:num_actual_tokens]
-            prefill_k = key[num_decode_tokens:num_actual_tokens]
-            prefill_v = value[num_decode_tokens:num_actual_tokens]
             prefill_out_slice = prefill_output[: prefill_q.shape[0]]
-            sliding_window_size = (
-                list(self.sliding_window)
-                if self.sliding_window is not None
-                else (-1, -1)
-            )
+            window = _maybe_symmetrize_window(self.sliding_window, attn_metadata.causal)
+            sliding_window_size = list(window) if window is not None else (-1, -1)
             if self.dcp_world_size > 1:
+                # Cached cross attention passes key=value=None; only DCP needs
+                # the incoming K/V here.
                 self._forward_prefill_with_dcp(
                     prefill_q,
-                    prefill_k,
-                    prefill_v,
+                    key[num_decode_tokens:num_actual_tokens],
+                    value[num_decode_tokens:num_actual_tokens],
                     prefill_out_slice,
                     attn_metadata,
+                    key_cache=key_cache,
+                    value_cache=value_cache,
                     backend=backend,
                 )
             else:
@@ -1411,11 +1661,20 @@ class IluFlashAttentionImpl(AttentionImpl):
                         self.scale,
                         decode_output,
                     )
-                # head_size >= 512 stays on varlen: the cuInfer kvcache path
-                # does not cover these shapes. The community interleaved LBHNC
-                # layout (token stride == 2 * head_size) is supported natively
-                # by the installed ixinfer build (verified by kernel probe).
-                elif self.head_size >= 512:
+                # Shapes outside cuInfer's kvcache/MTP decode coverage (such as
+                # head_size >= 512 or DFlash block_size=16 verification with
+                # max_query_len > 8) stay on paged varlen. The community
+                # interleaved LBHNC layout (token stride == 2 * head_size) is
+                # supported natively by the installed ixinfer build.
+                elif _needs_varlen_decode(
+                    head_size=self.head_size,
+                    num_queries_per_kv=self.num_queries_per_kv,
+                    max_query_len=attn_metadata.decode.max_query_len,
+                    alibi_slopes=self.alibi_slopes,
+                    logits_soft_cap=self.logits_soft_cap,
+                    sinks=self.sinks,
+                    uniform_query_len=attn_metadata.decode.uniform_query_len,
+                ):
                     sliding_window_size = (
                         list(self.sliding_window)
                         if self.sliding_window is not None
@@ -1433,6 +1692,7 @@ class IluFlashAttentionImpl(AttentionImpl):
                         softmax_scale=self.scale,
                         causal=True,
                         alibi_slopes=self.alibi_slopes,
+                        sinks=self.sinks,
                         window_size=sliding_window_size,
                         block_table=attn_metadata.decode.block_table,
                         softcap=self.logits_soft_cap,
@@ -1634,6 +1894,12 @@ class IluFlashAttentionImpl(AttentionImpl):
         )
         if attn_metadata.num_prefills > 0 and attn_metadata.prefill is not None:
             prefill_q = fp8_query[num_decode_tokens:num_actual_tokens]
+            prefill_window = _maybe_symmetrize_window(
+                self.sliding_window, attn_metadata.causal
+            )
+            prefill_window_size = (
+                list(prefill_window) if prefill_window is not None else [-1, -1]
+            )
             flash_attn_unpad_with_kvcache_fp8(
                 q=prefill_q,
                 key_cache=key_cache,
@@ -1651,8 +1917,8 @@ class IluFlashAttentionImpl(AttentionImpl):
                 is_causal=attn_metadata.causal,
                 atten_scale=self.scale,
                 out=output[num_decode_tokens : num_decode_tokens + prefill_q.shape[0]],
-                window_left=sliding_window_size[0],
-                window_right=sliding_window_size[1],
+                window_left=prefill_window_size[0],
+                window_right=prefill_window_size[1],
                 output_dtype=query.dtype,
                 backend=backend,
             )
@@ -1768,11 +2034,16 @@ class IluFlashAttentionImpl(AttentionImpl):
             value, 0, transpose_scale=False, scale=value_scale_cache
         )
 
+        fuse_kv_save = (
+            decode_only
+            and attn_metadata.decode is not None
+            and attn_metadata.decode.max_query_len <= 1
+        )
         if (
             self.kv_sharing_target_layer_name is None
             and key is not None
             and value is not None
-            and attn_metadata.num_prefills > 0
+            and (attn_metadata.num_prefills > 0 or (decode_only and not fuse_kv_save))
         ):
             torch.ops._C.reshape_and_cache_with_scale(
                 i8_key,
@@ -1786,11 +2057,8 @@ class IluFlashAttentionImpl(AttentionImpl):
 
         if attn_metadata.num_prefills > 0 and attn_metadata.prefill is not None:
             prefill_q = query[num_decode_tokens : attn_metadata.num_actual_tokens]
-            sliding_window_size = (
-                list(self.sliding_window)
-                if self.sliding_window is not None
-                else (-1, -1)
-            )
+            window = _maybe_symmetrize_window(self.sliding_window, attn_metadata.causal)
+            sliding_window_size = list(window) if window is not None else (-1, -1)
             flash_attn_varlen_int8_func(
                 q=int8_query[num_decode_tokens:],
                 k=i8_key_cache,
@@ -1837,7 +2105,7 @@ class IluFlashAttentionImpl(AttentionImpl):
                 value_scale_cache=value_scale_cache,
                 backend=backend,
             )
-            if decode_only:
+            if fuse_kv_save:
                 para_dict.update(
                     dict(
                         save_key=i8_key[:num_decode_tokens],
@@ -1915,11 +2183,16 @@ class IluFlashAttentionImpl(AttentionImpl):
             key, 2, transpose_scale=False
         )
 
+        fuse_kv_save = (
+            decode_only
+            and attn_metadata.decode is not None
+            and attn_metadata.decode.max_query_len <= 1
+        )
         if (
             self.kv_sharing_target_layer_name is None
             and key is not None
             and value is not None
-            and attn_metadata.num_prefills > 0
+            and (attn_metadata.num_prefills > 0 or (decode_only and not fuse_kv_save))
         ):
             torch.ops._C.reshape_and_cache_mix(
                 i8_key,
@@ -1933,11 +2206,8 @@ class IluFlashAttentionImpl(AttentionImpl):
 
         if attn_metadata.num_prefills > 0 and attn_metadata.prefill is not None:
             prefill_q = query[num_decode_tokens : attn_metadata.num_actual_tokens]
-            sliding_window_size = (
-                list(self.sliding_window)
-                if self.sliding_window is not None
-                else (-1, -1)
-            )
+            window = _maybe_symmetrize_window(self.sliding_window, attn_metadata.causal)
+            sliding_window_size = list(window) if window is not None else (-1, -1)
             flash_attn_varlen_int8_func(
                 q=int8_query[num_decode_tokens:],
                 k=i8_key_cache,
@@ -1983,7 +2253,7 @@ class IluFlashAttentionImpl(AttentionImpl):
                 value_cache=value_cache,
                 backend=backend,
             )
-            if decode_only:
+            if fuse_kv_save:
                 para_dict.update(
                     dict(
                         save_key=i8_key[:num_decode_tokens],
@@ -2016,6 +2286,50 @@ class IluFlashAttentionImpl(AttentionImpl):
             AttentionType.ENCODER_ONLY,
             AttentionType.ENCODER,
         ):
+            return
+        if self.kv_sharing_target_layer_name is not None:
+            return
+
+        quant_type = getattr(self, "quant_type", "")
+        if quant_type == "KVINT8":
+            kv_scale_cache = getattr(layer, "kv_cache_scale", None)
+            assert kv_scale_cache is not None
+            key_scale_cache = kv_scale_cache[0]
+            i8_value_cache = kv_scale_cache[1]
+            value_scale_cache = kv_scale_cache[2]
+            i8_key, key_scale = ixf_ops.scaled_int8_quant_for_attn(
+                key, 2, transpose_scale=False
+            )
+            i8_value, _ = ixf_ops.scaled_int8_quant_for_attn(
+                value, 0, transpose_scale=False, scale=value_scale_cache
+            )
+            torch.ops._C.reshape_and_cache_with_scale(
+                i8_key,
+                i8_value,
+                key_scale,
+                kv_cache,
+                i8_value_cache,
+                key_scale_cache,
+                slot_mapping,
+            )
+            return
+        if quant_type == "KINT8":
+            kv_scale_cache = getattr(layer, "kv_cache_scale", None)
+            assert kv_scale_cache is not None
+            key_scale_cache = kv_scale_cache[0]
+            value_cache = kv_scale_cache[1]
+            i8_key, key_scale = ixf_ops.scaled_int8_quant_for_attn(
+                key, 2, transpose_scale=False
+            )
+            torch.ops._C.reshape_and_cache_mix(
+                i8_key,
+                value,
+                key_scale,
+                kv_cache,
+                value_cache,
+                key_scale_cache,
+                slot_mapping,
+            )
             return
 
         # vLLM 0.31 binds the same packed [P,Hkv,B,K|V] view used by
@@ -2076,6 +2390,10 @@ class IluFlashAttentionImpl(AttentionImpl):
         # dcp_cu_seqlens_k is prepared in metadata build() so this forward path
         # only reads it. Writing cu_seqlens_k inside a captured CUDA graph and
         # then consuming it in flash_attn_varlen_func can hang on replay.
+        # Do not pass sinks to the gathered context phase: query_across_dcp has
+        # num_heads * dcp_world_size heads (whereas self.sinks has num_heads),
+        # and applying sinks only once on the local query phase below keeps the
+        # merged softmax denominator exact after dcp_combine + merge_attn_states.
         fa_kwargs: dict = dict(
             q=query_across_dcp,
             k=key_cache,
@@ -2086,7 +2404,7 @@ class IluFlashAttentionImpl(AttentionImpl):
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_dcp_context_kv_len,
             softmax_scale=self.scale,
-            sinks=self.sinks,
+            sinks=None,
             causal=False,
             alibi_slopes=self.alibi_slopes,
             window_size=sliding_window_size,
@@ -2105,6 +2423,8 @@ class IluFlashAttentionImpl(AttentionImpl):
         )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous().to(torch.float32)
 
+        query_window = _maybe_symmetrize_window(self.sliding_window, query_causal)
+        query_window_size = list(query_window) if query_window is not None else None
         query_fa_kwargs: dict = dict(
             q=query,
             k=key,
@@ -2118,7 +2438,7 @@ class IluFlashAttentionImpl(AttentionImpl):
             sinks=self.sinks,
             causal=query_causal,
             alibi_slopes=self.alibi_slopes,
-            window_size=sliding_window_size,
+            window_size=query_window_size,
             softcap=self.logits_soft_cap,
             return_softmax_lse=True,
             backend=backend,
@@ -2148,9 +2468,8 @@ class IluFlashAttentionImpl(AttentionImpl):
         backend: str | None = None,
     ) -> None:
         query = query.contiguous()
-        sliding_window_size = (
-            list(self.sliding_window) if self.sliding_window is not None else None
-        )
+        window = _maybe_symmetrize_window(self.sliding_window, query_causal)
+        sliding_window_size = list(window) if window is not None else None
         query_fa_kwargs: dict = dict(
             q=query,
             k=key,
@@ -2179,10 +2498,48 @@ class IluFlashAttentionImpl(AttentionImpl):
         output: torch.Tensor,
         attn_metadata: IluFlashAttentionMetadata,
         *,
+        key_cache: torch.Tensor | None = None,
+        value_cache: torch.Tensor | None = None,
         backend: str | None = None,
     ) -> None:
         assert attn_metadata.prefill is not None
         prefill_meta = attn_metadata.prefill
+        prefill_max_dcp_k = (
+            prefill_meta.max_dcp_context_kv_len
+            if prefill_meta.max_dcp_context_kv_len is not None
+            else (attn_metadata.max_dcp_context_kv_len or 0)
+        )
+        if (
+            prefill_max_dcp_k > 0
+            and key_cache is not None
+            and value_cache is not None
+            and (
+                prefill_meta.dcp_cu_seqlens_k is not None
+                or attn_metadata.dcp_cu_seqlens_k is not None
+            )
+        ):
+            prefill_dcp_cu_k = prefill_meta.dcp_cu_seqlens_k
+            if prefill_dcp_cu_k is None:
+                assert attn_metadata.dcp_cu_seqlens_k is not None
+                num_decodes = attn_metadata.num_decodes
+                raw = attn_metadata.dcp_cu_seqlens_k[num_decodes:]
+                prefill_dcp_cu_k = raw - raw[0] if num_decodes > 0 else raw
+            self._forward_dcp_attention(
+                query,
+                key,
+                value,
+                key_cache,
+                value_cache,
+                output,
+                cu_seqlens_q=prefill_meta.query_start_loc,
+                max_seqlen_q=prefill_meta.max_query_len,
+                block_table=prefill_meta.block_table,
+                dcp_cu_seqlens_k=prefill_dcp_cu_k,
+                max_dcp_context_kv_len=prefill_max_dcp_k,
+                query_causal=attn_metadata.causal,
+                backend=backend,
+            )
+            return
         self._forward_prefill_dcp_attention(
             query,
             key,

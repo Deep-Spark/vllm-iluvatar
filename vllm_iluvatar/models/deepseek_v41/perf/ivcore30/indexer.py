@@ -2,6 +2,7 @@
 """Select 512 tokens directly from the CQ H32 FP8 candidate blocks."""
 
 import os
+import re
 
 import ixformer.inference.functions as ixfops
 import torch
@@ -18,10 +19,17 @@ from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
 from . import settings
 
 
+def _has_topk_slices_override() -> bool:
+    match = re.match(
+        r"[ \t\n\r\v\f]*([+-]?[0-9]+)", os.environ.get("IXFORMER_DSA_TOPK_SLICES", "")
+    )
+    return bool(match) and int(match[1]) != 0
+
+
 def _direct_topk_enabled() -> bool:
     return (
         bool(settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK)
-        and not os.environ.get("IXFORMER_DSA_TOPK_SLICES")
+        and not _has_topk_slices_override()
         and hasattr(torch.ops.dsv41_ivcore30, "decode_two_topk_out")
         and hasattr(torch.ops.dsv41_ivcore30, "steady_row_topk_out")
         and hasattr(torch.ops.dsv41_ivcore30, "prefill_row_topk_out")
@@ -233,7 +241,7 @@ def _dense_scores(
             or rows in (4, 8, 16, 32, 64, 128)
             or (
                 bool(settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK)
-                and not os.environ.get("IXFORMER_DSA_TOPK_SLICES")
+                and not _has_topk_slices_override()
                 and 4 <= rows <= 128
             )
         )

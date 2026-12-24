@@ -627,11 +627,18 @@ def test_decode_direct_topk_default_on_and_opt_out(monkeypatch):
     assert settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK is True
 
     monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", "0")
+    monkeypatch.setenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", "0")
     assert settings.VLLM_ILU_DSV41_DECODE_DIRECT_TOPK is False
     assert indexer._direct_topk_enabled() is False
 
+    monkeypatch.delenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", raising=False)
+    monkeypatch.setenv("IXFORMER_DSA_TOPK_SLICES", "0")
+    assert indexer._has_topk_slices_override() is False
+    monkeypatch.setenv("IXFORMER_DSA_TOPK_SLICES", "4")
+    assert indexer._has_topk_slices_override() is True
 
-@pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a visible CQ GPU")
+
+@requires_corex30
 @pytest.mark.parametrize(
     "rows,queries,expected_op",
     [
@@ -644,16 +651,26 @@ def test_decode_direct_topk_default_on_and_opt_out(monkeypatch):
     ],
 )
 def test_page64_direct_topk_dispatch(monkeypatch, rows, queries, expected_op):
-    """Verify page=64 direct top-k routes rows to the expected CQ single-CTA op."""
+    """Verify page=64 direct top-k routes rows to the expected CQ single-CTA op with n > 512."""
     if not hasattr(torch.ops.dsv41_ivcore30, expected_op):
         pytest.skip(f"{expected_op} not available in loaded dsv41_ivcore30")
     monkeypatch.delenv("VLLM_ILU_DSV41_DECODE_DIRECT_TOPK", raising=False)
-    monkeypatch.delenv("IXFORMER_DSA_TOPK_SLICES", raising=False)
+    monkeypatch.setenv("IXFORMER_DSA_TOPK_SLICES", "0")
 
     width = 65536
+    kv_len = 1024
     requests = rows // queries
     dev = torch.device("cuda")
-    kv_cache = torch.zeros((4, 64, 132), dtype=torch.uint8, device=dev)
+    g = torch.Generator(device="cpu").manual_seed(7000 + rows + queries)
+    pages = 16
+    kv_cache = torch.empty((pages, 64, 132), dtype=torch.uint8, device=dev)
+    k_vals = (torch.randn((pages, 64, 128), generator=g) * 0.25).to(torch.float8_e4m3fn)
+    s_vals = torch.rand((pages, 64), generator=g, dtype=torch.float32) * 0.5 + 0.25
+    flat = kv_cache.view(pages, 64 * 132)
+    flat[:, : 64 * 128].copy_(k_vals.view(torch.uint8).view(pages, -1).to(dev))
+    flat[:, 64 * 128 :].copy_(s_vals.view(torch.uint8).view(pages, -1).to(dev))
+    block_table = torch.zeros((requests, 1024), dtype=torch.int32, device=dev)
+    block_table[:, :pages] = torch.arange(pages, dtype=torch.int32, device=dev)
     args = dict(
         candidate_blocks=None,
         candidate_write=False,
@@ -664,21 +681,25 @@ def test_page64_direct_topk_dispatch(monkeypatch, rows, queries, expected_op):
         initialized_decode=False,
         packed_queries=False,
         kv_scales=None,
-        q=torch.zeros((rows, 32, 128), dtype=torch.float8_e4m3fn, device=dev),
+        q=(torch.randn((rows, 32, 128), generator=g) * 0.25)
+        .to(torch.float8_e4m3fn)
+        .to(dev),
         cu_seqlens_q=torch.arange(0, requests + 1, dtype=torch.int32, device=dev)
         * queries,
         cu_seqlens_kv=torch.arange(0, requests + 1, dtype=torch.int32, device=dev)
-        * 256,
+        * kv_len,
         kv_cache=kv_cache,
-        block_table=torch.zeros((requests, 1024), dtype=torch.int32, device=dev),
-        weights=torch.ones((rows, 32), dtype=torch.float32, device=dev),
+        block_table=block_table,
+        weights=(torch.randn((rows, 32), generator=g, dtype=torch.float32) * 0.25).to(
+            dev
+        ),
         cu_seqlen_ks=torch.zeros((rows,), dtype=torch.int32, device=dev),
-        cu_seqlen_ke=torch.full((rows,), 256, dtype=torch.int32, device=dev),
+        cu_seqlen_ke=torch.full((rows,), kv_len, dtype=torch.int32, device=dev),
         topk_indices_buffer=torch.full((rows, 512), -7, dtype=torch.int32, device=dev),
         max_q_len=queries,
-        max_kv_len=256,
+        max_kv_len=kv_len,
         max_context_len=width,
-        valid_lens=torch.full((rows,), 256, dtype=torch.int32, device=dev),
+        valid_lens=torch.full((rows,), kv_len, dtype=torch.int32, device=dev),
         token_start=0,
         token_end=rows,
         logits=None,
@@ -694,5 +715,6 @@ def test_page64_direct_topk_dispatch(monkeypatch, rows, queries, expected_op):
     assert indexer._dense_scores(**args) is True
     assert called == [expected_op]
     out = args["topk_indices_buffer"].cpu()
-    assert torch.equal(out[0, :256], torch.arange(256, dtype=torch.int32))
-    assert torch.all(out[0, 256:] == -1)
+    assert int(out.min().item()) >= 0 and int(out.max().item()) < kv_len
+    for r in (0, rows // 2, rows - 1):
+        assert out[r].unique().numel() == 512

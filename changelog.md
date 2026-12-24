@@ -38,6 +38,13 @@
   不改变执行路径。TG300 DP8/EP8 Offload prefill 在 `VLLM_ILU_DSV41_PERF=1`
   时沿用归档的模型实现、模型状态和 `wo_a` 量化方式。归档性能复现需要设置
   `VLLM_ILU_DSV41_PERF=1`。
+- DeepSeek V4.1 在 TG300（`ivcore30`）CQ 性能模式下新增两项默认开启的解码优化：
+  `VLLM_ILU_DSV41_DECODE_DIRECT_TOPK=1`（page=64 单 CTA 直接 Top-K 分派并拓宽
+  4-query 解码 indexer 覆盖至 `4 <= rows <= 128`）与
+  `VLLM_ILU_DSV41_STEADY_DRAFT=1`（EP8 稳态分块 BF16 `draft_vocab_pair` /
+  `draft_vocab` 词表投影与融合 `draft_pair_step` / `steady_step` Markov 步进）。
+  依赖 `ds4.1f-iluvatar` 对应算子导出，旧 wheel 自动安全回退；任一项均可通过设
+  为 `0` 关闭。
 - 新增 `VLLM_ILU_ASYNC_DETOKENIZER` 和 `VLLM_ILU_API_REUSEPORT`，默认关闭，
   分别启用异步长提示词解码和每个 API worker 的 `SO_REUSEPORT` 监听。
   设为 `1` 启用；不设置或设为 `0` 时保持原来的输出解码和监听方式。

@@ -42,6 +42,9 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    lookup_activation_prequant,
+)
 
 # Module-level zero-arg arch predicate, resolved as a module global at call time
 # so tests can monkeypatch it (mirrors ``ilu_fp8_block_scaled_mm.py``).
@@ -184,9 +187,13 @@ class IluMxfp8LinearKernel(Mxfp8LinearKernel):
         import ixformer.inference.functions as ixfops
 
         x_2d = x.reshape(-1, x.shape[-1])
-        # ``fp8_per_token_dynamic_scaled`` only requires the last dim contiguous,
-        # which ``reshape`` guarantees here.
-        qx, scale_x = ixfops.fp8_per_token_dynamic_scaled(x_2d)
+        prequant = lookup_activation_prequant(x_2d)
+        if prequant is not None and prequant[0].dtype == torch.float8_e4m3fn:
+            qx, scale_x = prequant
+        else:
+            # ``fp8_per_token_dynamic_scaled`` only requires the last dim
+            # contiguous, which ``reshape`` guarantees here.
+            qx, scale_x = ixfops.fp8_per_token_dynamic_scaled(x_2d)
 
         n = int(layer.weight.shape[0])
         output = torch.empty((qx.shape[0], n), dtype=torch.bfloat16, device=qx.device)

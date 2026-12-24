@@ -147,3 +147,69 @@ def test_config_only_swaps_the_moe_method():
         build_linear_method(quant_config, quant_config.quant_method, "lm_head"),
         ModelOptLinearMethod,
     )
+
+
+def test_from_config_reads_modules_to_not_convert_and_normalizes_prefixes():
+    """Open-source MXFP8 checkpoints (e.g. GLM-5.4) use ``modules_to_not_convert``
+    with HF ``model.language_model.*`` prefixes, while CausalLM and MTP draft
+    layers build under ``model.*`` / ``draft.model.*`` / ``mtp.model.*``."""
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    from vllm_iluvatar.models.glm_loop.multimodal import (
+        GlmLoopForConditionalGeneration,
+    )
+
+    hf_qc = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.3.mlp.gate",
+            "model.language_model.layers.78.eh_proj",
+            "visual",
+        ],
+    }
+
+    raw_cfg = IluMxFp8Config.from_config(hf_qc)
+    assert len(raw_cfg.exclude_modules) == len(hf_qc["modules_to_not_convert"])
+
+    vlm_cfg = IluMxFp8Config.from_config(hf_qc)
+    configure_quant_config(vlm_cfg, GlmLoopForConditionalGeneration)
+
+    for cfg in (raw_cfg, vlm_cfg):
+        for excluded_prefix in (
+            "lm_head",
+            "language_model.lm_head",
+            "language_model.model.embed_tokens",
+            "model.embed_tokens",
+            "language_model.model.layers.0.self_attn.indexer.weights_proj",
+            "model.layers.0.self_attn.indexer.weights_proj",
+            "language_model.model.layers.3.mlp.gate",
+            "model.layers.3.mlp.gate",
+            "model.layers.78.eh_proj",
+            "draft.model.layers.78.eh_proj",
+            "mtp.model.layers.78.eh_proj",
+            "visual.blocks.0.attn.qkv",
+        ):
+            assert cfg.is_layer_excluded(excluded_prefix), excluded_prefix
+
+        for quantized_prefix in (
+            "language_model.model.layers.0.self_attn.fused_qkv_a_proj",
+            "language_model.model.layers.0.self_attn.kv_b_proj",
+            "language_model.model.layers.0.self_attn.indexer.wk",
+            "language_model.model.layers.0.mlp.gate_up_proj",
+            "language_model.model.layers.3.mlp.experts",
+            "language_model.model.layers.3.mlp.shared_experts.down_proj",
+            "model.layers.78.self_attn.kv_b_proj",
+            "draft.model.layers.78.mlp.experts",
+        ):
+            assert not cfg.is_layer_excluded(quantized_prefix), quantized_prefix
+
+    # MiniMax-style ``ignored_layers`` retains precedence when both are present.
+    both_cfg = IluMxFp8Config.from_config({**hf_qc, "ignored_layers": ["only_ignored"]})
+    assert both_cfg.exclude_modules == ["only_ignored"]

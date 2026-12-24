@@ -419,3 +419,224 @@ def test_draft_capture_and_schedule(monkeypatch, balancer):
     # After first empty plan, draft schedule backs off to 2 * interval (10 steps).
     assert [call.args[2:] for call in planner.call_args_list] == [(4, 1.08), (2, 1.08)]
     assert all(call.kwargs.get("num_experts") == 128 for call in planner.call_args_list)
+
+
+def _make_fake_moe_runner(name, local_experts, num_experts, words=4):
+    layer = SimpleNamespace(
+        layer_name=name,
+        local_num_experts=local_experts,
+        _eplb_meta=None,
+        w13_weight=torch.zeros((local_experts, 4), dtype=torch.int8),
+        w13_weight_scale=torch.zeros((local_experts, 1), dtype=torch.float32),
+        w2_weight=torch.zeros((local_experts, 4), dtype=torch.int8),
+        w2_weight_scale=torch.zeros((local_experts, 1), dtype=torch.float32),
+    )
+    ids = torch.zeros((num_experts,), dtype=torch.float32)
+    return SimpleNamespace(
+        routed_experts=layer,
+        gate=SimpleNamespace(weight=ids.clone()),
+        router=SimpleNamespace(
+            e_score_correction_bias=ids.clone(),
+            bias_vl=None,
+            _hash_indices_table=None,
+        ),
+    )
+
+
+def test_install_replay_hooks_asymmetric_draft_layouts_no_deadlock(monkeypatch):
+    import threading
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb as eplb
+
+    world = 2
+    barrier = threading.Barrier(world, timeout=5.0)
+    slot = [None] * world
+    thread_rank = threading.local()
+
+    def sync_all_gather_object(out, obj, group=None):
+        r = thread_rank.rank
+        slot[r] = obj
+        barrier.wait()
+        out[:] = list(slot)
+        barrier.wait()
+
+    monkeypatch.setattr(swap.dist, "all_gather_object", sync_all_gather_object)
+    monkeypatch.setattr(swap, "_aligned_comm", lambda w, r: object())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(eplb, "cq_online_eplb_eligible", lambda cfg, swap=False: swap)
+    monkeypatch.setattr(swap, "can_swap", lambda g: True)
+    monkeypatch.setattr(
+        swap.torch, "empty", lambda *a, **kw: torch.zeros(*a, dtype=kw.get("dtype"))
+    )
+    monkeypatch.delenv("VLLM_ILU_DSV41_EP_SWAP", raising=False)
+
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[96, 144, 192],
+            max_cudagraph_capture_size=192,
+        ),
+    )
+    target_n, draft_n = 384 // world, 128 // world
+    results = {}
+    errors = []
+
+    def run_rank(rank):
+        try:
+            thread_rank.rank = rank
+            group = SimpleNamespace(
+                world_size=world, rank_in_group=rank, cpu_group=object()
+            )
+            ws = eplb._CQWorkerState.__new__(eplb._CQWorkerState)
+            ws.group = group
+            ws.device_index = 0
+            ws.active = False
+            ws._target_range = None
+            ws._draft_range = None
+            ws._hooks = []
+            ws._eplb_registered = False
+            ws.swap = swap.SwapBalancer(group, "cpu", 4)
+            for i in range(40):
+                r = _make_fake_moe_runner(f"t.{i}", target_n, 384)
+                ws.swap.capture(192, r, torch.zeros((target_n, 2), dtype=torch.int32))
+            if rank == 0:
+                # Only rank 0 captured Draft layouts; rank 1 has empty draft_layouts.
+                for i in range(3):
+                    r = _make_fake_moe_runner(f"d.{i}", draft_n, 128)
+                    ws.swap.capture_draft(
+                        160, r, torch.zeros((draft_n, 2), dtype=torch.int32)
+                    )
+            target_mgr = SimpleNamespace(run_fullgraph=lambda desc: None)
+            draft_mgr = SimpleNamespace(run_fullgraph=lambda desc: None)
+            runner = SimpleNamespace(
+                cudagraph_manager=target_mgr,
+                speculator=SimpleNamespace(query_cudagraph_manager=draft_mgr),
+            )
+            ws.install_replay_hooks(runner)
+            results[rank] = (len(ws._hooks), dict(ws.swap.draft_layouts))
+        except BaseException as exc:
+            errors.append((rank, exc))
+
+    threads = [threading.Thread(target=run_rank, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "install_replay_hooks deadlocked on asymmetric draft_layouts"
+    assert not errors, f"Unexpected thread errors: {errors}"
+    assert results == {0: (1, {}), 1: (1, {})}
+
+
+def test_install_replay_hooks_clears_draft_layouts_when_draft_eplb_active(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb as eplb
+
+    group = SimpleNamespace(world_size=8, rank_in_group=0, cpu_group=object())
+    monkeypatch.setattr(swap, "_aligned_comm", lambda w, r: object())
+    monkeypatch.setattr(
+        swap.dist,
+        "all_gather_object",
+        lambda out, obj, group=None: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    ws = eplb._CQWorkerState.__new__(eplb._CQWorkerState)
+    ws.group = group
+    ws.device_index = 0
+    ws.active = True
+    ws._target_range = None
+    ws._draft_range = (192, 256)
+    ws._hooks = []
+    ws._eplb_registered = True
+    ws.swap = swap.SwapBalancer(group, "cpu", 4)
+    for i in range(40):
+        r = _make_fake_moe_runner(f"t.{i}", 48, 384)
+        ws.swap.capture(192, r, torch.zeros((48, 2), dtype=torch.int32))
+    for i in range(3):
+        r = _make_fake_moe_runner(f"d.{i}", 16, 128)
+        ws.swap.capture_draft(160, r, torch.zeros((16, 2), dtype=torch.int32))
+    assert ws.swap.draft_layouts
+
+    target_mgr = SimpleNamespace(run_fullgraph=lambda desc: None)
+    draft_mgr = SimpleNamespace(run_fullgraph=lambda desc: None)
+    runner = SimpleNamespace(
+        cudagraph_manager=target_mgr,
+        speculator=SimpleNamespace(query_cudagraph_manager=draft_mgr),
+    )
+    assert ws.install_replay_hooks(runner) is ws
+    assert not ws.swap.draft_layouts
+    with pytest.raises(RuntimeError, match="CQ online EPLB"):
+        ws.check_weight_reload(draft=True)
+    with pytest.raises(RuntimeError, match="Restart the worker to reload swapped experts"):
+        ws.check_weight_reload(draft=False)
+
+
+def test_draft_packet_sets_swap_layout_for_agrs_non_eplb_only(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
+
+    method = re_mod.CQOnlineW4A8.__new__(re_mod.CQOnlineW4A8)
+    group = SimpleNamespace(world_size=8, rank_in_group=0, cpu_group=None)
+    bal = swap.SwapBalancer(group, "cpu", 4)
+    group._cq_swap = bal
+
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(re_mod.settings, "VLLM_ILU_DSV41_EP_SWAP", True)
+    monkeypatch.setattr(re_mod, "_get_ilu_output_scale", lambda layer: 1.0)
+    monkeypatch.setattr(
+        re_mod,
+        "routed_expert",
+        SimpleNamespace(
+            draft_moe_prepare_16_top3=Mock(),
+            draft_grouped_w13_16=Mock(),
+            draft_routed_swiglu_2304=Mock(),
+            draft_grouped_w2_16=Mock(),
+            draft_weighted_reduce_bf16=Mock(),
+        ),
+    )
+    monkeypatch.setattr(re_mod, "_call_grouped_16", Mock())
+
+    tokens, n = 40, 16
+    pkt = torch.zeros((tokens, 5184), dtype=torch.int8)
+    weights = torch.zeros((tokens, 3), dtype=torch.float32)
+    ids = torch.zeros((tokens, 3), dtype=torch.int32)
+    layer = SimpleNamespace(
+        local_num_experts=n,
+        global_num_experts=128,
+        _eplb_meta=None,
+        w13_weight=torch.zeros((n, 4), dtype=torch.int8),
+        w13_weight_scale=torch.zeros((n, 4608), dtype=torch.float32),
+        w2_weight=torch.zeros((n, 4), dtype=torch.int8),
+        w2_weight_scale=torch.zeros((n, 5120), dtype=torch.float32),
+    )
+    method._draft_packet(layer, pkt, weights, ids, 0)
+    layout = vars(layer).pop("_cq_swap_layout", None)
+    assert layout is not None and layout.shape == (n, 2)
+
+    # When EPLB is active on Draft, _draft_packet must NOT record _cq_swap_layout.
+    layer._eplb_meta = torch.zeros((1,), dtype=torch.int32)
+    layer._eplb_hist = torch.zeros((1,), dtype=torch.int32)
+    layer._eplb_w13 = layer.w13_weight
+    layer._eplb_s13 = layer.w13_weight_scale
+    layer._eplb_w2 = layer.w2_weight
+    layer._eplb_s2 = layer.w2_weight_scale
+    monkeypatch.setattr(
+        re_mod, "ep_comm", SimpleNamespace(prepare_moe_eplb=Mock())
+    )
+    monkeypatch.setattr(re_mod, "_prepare_eplb_packet", lambda p, w, i, k: p)
+    monkeypatch.setattr(re_mod, "_eplb_hist_for_call", lambda p, h: h)
+    monkeypatch.setattr(
+        re_mod,
+        "_prepare_draft_eplb",
+        lambda p, m, h, s, r: (
+            torch.zeros((r, 5120), dtype=torch.int8),
+            torch.zeros((r,), dtype=torch.float32),
+            torch.zeros((s, 2), dtype=torch.int32),
+            torch.zeros((tokens + 1,), dtype=torch.int32),
+            torch.zeros((r,), dtype=torch.int32),
+            torch.zeros((r,), dtype=torch.float32),
+            torch.zeros((1,), dtype=torch.int32),
+        ),
+    )
+    method._draft_packet(layer, pkt, weights, ids, 0)
+    assert "_cq_swap_layout" not in vars(layer)

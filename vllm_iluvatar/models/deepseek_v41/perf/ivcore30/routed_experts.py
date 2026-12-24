@@ -410,6 +410,14 @@ class CQOnlineW4A8(IluMxfp4ToW4A8NNMoEMethod):
             w13_w, w13_s = layer.w13_weight, layer.w13_weight_scale
             w2_w, w2_s = layer.w2_weight, layer.w2_weight_scale
             slots = n
+            if (
+                torch.cuda.is_current_stream_capturing()
+                and settings.VLLM_ILU_DSV41_EP_SWAP is not False
+            ):
+                from vllm.distributed import get_dp_group
+
+                if getattr(get_dp_group(), "_cq_swap", None) is not None:
+                    layer._cq_swap_layout = layout
         global_exp = int(getattr(layer, "global_num_experts", 128))
         w13 = packet.new_empty((rows, 4608), dtype=torch.bfloat16)
         _call_grouped_16(

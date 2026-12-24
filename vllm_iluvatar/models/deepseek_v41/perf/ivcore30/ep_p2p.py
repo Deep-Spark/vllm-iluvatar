@@ -700,7 +700,11 @@ def try_run_ep_p2p_moe(
                 t.record_stream(main)
 
         swap = getattr(dp_group, "_cq_swap", None)
-        if swap is not None and torch.cuda.is_current_stream_capturing():
+        if (
+            swap is not None
+            and getattr(layer, "_eplb_meta", None) is None
+            and torch.cuda.is_current_stream_capturing()
+        ):
             swap.capture_draft(rows, runner, group_layout)
 
         cap_rows = int(act.size(0))

@@ -1379,6 +1379,7 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
         invalidate_v4_weight,
         is_v4_weight_stale,
         pack_w13_v4_inplace,
+        unswizzle_w4a8_4d,
         update_v4_weight_scale,
     )
 
@@ -1394,6 +1395,14 @@ def refresh_model_decode_scales(model: torch.nn.Module) -> None:
                     torch.mul(source, multiplier, out=target)
                 elif source.data_ptr() != target.data_ptr():
                     target.copy_(source)
+            layer_w2 = getattr(layer, "w2_weight", None)
+            if (
+                layer_w2 is not None
+                and state.weights.w2_weight.data_ptr() != layer_w2.data_ptr()
+                and layer_w2.ndim == 4
+                and state.weights.w2_weight.ndim == 3
+            ):
+                state.weights.w2_weight.copy_(unswizzle_w4a8_4d(layer_w2))
             if state.v4_packed:
                 w13 = state.weights.w13_weight
                 if is_v4_weight_stale(w13):

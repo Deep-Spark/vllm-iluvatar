@@ -11,6 +11,9 @@ from vllm.model_executor.layers.fused_moe import (
     MoEActivation,
 )
 
+from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_ixmm_w4a8 import (
+    w4a8_nn_weight_kn,
+)
 from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
     W4A8GroupGemmInfo,
     hidden_padding,
@@ -228,7 +231,18 @@ class IluMoEStandardExpertsW4A8Base(BaseStandardExperts):
     """Shared standard-layout W4A8 MoE expert helpers (online NN and offline)."""
 
     def moe_problem_size(self, a1, w1, w2, topk_ids):
-        # BaseStandardExperts reads N from w1.shape[1], which is K for NN.
+        # BaseStandardExperts assumes 3D weights and reads N from w1.shape[1] (K for NN).
+        if w1.ndim == 4 or w2.ndim == 4:
+            a1_2d = a1.reshape(-1, a1.shape[-1])
+            w4a8_nn_weight_kn(w1)
+            w4a8_nn_weight_kn(w2)
+            return (
+                int(w1.size(0)),
+                int(a1_2d.size(0)),
+                self.gemm1_info.get_pad_n(),
+                int(a1_2d.size(-1)),
+                int(topk_ids.size(1)),
+            )
         experts, tokens, _, hidden, topk = super().moe_problem_size(
             a1, w1, w2, topk_ids
         )

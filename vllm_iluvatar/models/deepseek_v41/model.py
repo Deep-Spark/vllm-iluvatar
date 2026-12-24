@@ -3681,9 +3681,9 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
                     if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):
                         hidden_states = hidden_states.materialize()
                     aux_hidden_states.append(
-                        mhc.hc_post(
-                            hidden_states, residual, post_mix, res_mix
-                        ).mean(dim=1)
+                        mhc.hc_post(hidden_states, residual, post_mix, res_mix).mean(
+                            dim=1
+                        )
                     )
 
         if isinstance(hidden_states, dp8_fast_ops.FfnStripOutput):

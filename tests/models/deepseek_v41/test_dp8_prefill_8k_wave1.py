@@ -44,13 +44,10 @@ def test_swiglu_quantizer_hook_respects_perf_and_fast_ops_switches(monkeypatch):
 
         # 3. VLLM_ILU_DSV41_PERF=1, DP8_FAST_OPS=1 on ivcore30 -> hook registered and unregistered
         monkeypatch.setenv("DP8_FAST_OPS", "1")
-        monkeypatch.setattr(
-            "vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True
-        )
+        monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
         dp8_extensions.register_dp8_extensions()
         assert (
-            fp8_input._CLAMPED_SWIGLU_QUANTIZER
-            is dp8_fast_ops.try_silu_clamp_fp8_fast
+            fp8_input._CLAMPED_SWIGLU_QUANTIZER is dp8_fast_ops.try_silu_clamp_fp8_fast
         )
         dp8_extensions.unregister_dp8_extensions()
         assert fp8_input._CLAMPED_SWIGLU_QUANTIZER is None
@@ -98,6 +95,8 @@ def test_paired_prefill_handles_bulk_h1_single_full_strip(monkeypatch):
     """paired_prefill must slice single [8192, 5120] bulk_h1 output into all 3 stripes."""
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
         dp8_moe_backend,
+    )
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import (
         paired_prefill as paired_mod,
     )
 
@@ -112,9 +111,11 @@ def test_paired_prefill_handles_bulk_h1_single_full_strip(monkeypatch):
     hs = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
     weights = torch.ones((tokens, 6), dtype=torch.float32)
     ids = torch.zeros((tokens, 6), dtype=torch.int32)
-    expected_full = torch.arange(
-        tokens * hidden, dtype=torch.float32
-    ).reshape(tokens, hidden).to(torch.bfloat16)
+    expected_full = (
+        torch.arange(tokens * hidden, dtype=torch.float32)
+        .reshape(tokens, hidden)
+        .to(torch.bfloat16)
+    )
 
     call_idx = {"n": 0}
 
@@ -216,7 +217,9 @@ def test_dp8_indexer_bf16_rect_and_max_logits_bytes_gating(
     monkeypatch.setenv("DP8_INDEXER_BF16_RECT", "1")
     monkeypatch.setenv("DP8_FAST_OPS", "1")
     monkeypatch.setenv("DP8_INDEXER_MULTI_MB", "384")
-    monkeypatch.setattr(dp8_indexer_metadata.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 64)
+    monkeypatch.setattr(
+        dp8_indexer_metadata.envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 64
+    )
     monkeypatch.setattr(
         dp8_indexer_metadata.ilu_envs, "VLLM_ILU_V41_INDEXER_FAST_META", False
     )
@@ -259,9 +262,7 @@ def test_dp8_indexer_bf16_rect_and_max_logits_bytes_gating(
     builder.device = torch.device("cpu")
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
     builder.vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(
-            max_num_batched_tokens=max_batched_tokens
-        )
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=max_batched_tokens)
     )
     builder.build_one_prefill_chunk = lambda *a, **k: SimpleNamespace(
         req_slice=a[0], query_slice=a[1]
@@ -336,4 +337,3 @@ def test_clamped_swiglu_hook_errors_propagate(monkeypatch):
             fp8_input.try_quantize_clamped_swiglu(layer, gate_up, 7.0)
     finally:
         fp8_input.unregister_clamped_swiglu_quantizer()
-

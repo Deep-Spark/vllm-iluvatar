@@ -429,6 +429,27 @@ def test_unaligned_tp8_intermediate_matches_serialized(monkeypatch, backend, tp_
     assert tuple(online.w13_weight.shape[-1:]) == (512,)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_minimax_tp8_intermediate_matches_serialized(monkeypatch, backend):
+    """MiniMax TP8 local I=384 stays 384; w13 N=768 is already 256-aligned."""
+    local = {e: e for e in range(NUM_EXPERTS)}
+    baseline, online, method = _run_both_paths(
+        monkeypatch,
+        1,
+        0,
+        local,
+        backend,
+        hidden=HIDDEN,
+        intermediate=384,
+    )
+    _assert_params_equal(baseline, online)
+    assert method._intermediate_size == 384
+    assert method._runtime_intermediate == 384
+    assert method._w2_k == 512
+    assert tuple(online.w13_weight.shape[-1:]) == (768,)
+    assert tuple(online.w2_weight.shape[1:]) == (256, 256)
+
+
 # ---------------------------------------------------------------------------
 # The model's "every parameter came from the checkpoint" audit
 # ---------------------------------------------------------------------------

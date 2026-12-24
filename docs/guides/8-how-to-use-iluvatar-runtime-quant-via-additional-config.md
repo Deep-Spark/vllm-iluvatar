@@ -876,14 +876,12 @@ loader 按 128 的倍数拼接。GLM-5.2 的 `q_lora_rank=2048`、`intermediate_
   到达，staging 正在堆积。报错里列出了卡住的 `(group, local_expert, shard)`；
   先确认 `load_format` 是顺序 loader，再考虑调高上限——调高就等于接受更高的
   加载峰值。
-- `unpaired BF16 expert shards exceed max_pending_shards`：MiniMax-M3 的
-  `IluFp16ToFp4OnlineMoEMethod` 要等同一 expert 的 w1 与 w3 都到齐才转换
-  fused w13。未配对的 w1 计入 `max_pending_shards`（默认 8）。顺序
-  `hf` safetensors 按文件内 tensor 顺序投递。本机 MiniMax-M3.1-Flash /
-  MiniMax-M3-MXFP8 是 expert 内 w1/w2/w3 相邻；跨文件未配对峰值分别为 1
-  和 4，都低于默认上限。官方 native BF16 MiniMax-M3 本机没有盘。
-  `all-w1-then-all-w3` 会在第 9 个未配对 w1 失败。Hy4 的 routed expert 是
-  融合 `routed_expert_up_proj` / `down_proj`，不走这条 w1/w3 等待。
+- MiniMax-M3 的 `IluFp16ToFp4OnlineMoEMethod` 在 BF16 shard 到达后立即转换，
+  不再等待同一 expert 的 w1 与 w3 成对，因此 `all-w1-then-all-w3` 在默认
+  上限下可以完成。同一 expert 的 w13 共享 staging 会留到另一半也转换完。
+  I=384 时转换器把半片 N pad 到 512，loader 再把权重和 scale 裁回 384。
+  Hy4 的 routed expert 是融合 `routed_expert_up_proj` / `down_proj`，不走
+  这条路径。
 - `expert shards were never converted to FP4`：某些 shard 只到了一半（通常是
   checkpoint 缺 `*_weight_scale_inv`，或 `make_expert_params_mapping` 没生成
   scale 条目）。此时参数里还是未初始化的字节，所以直接报错而不是放行。

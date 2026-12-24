@@ -549,6 +549,32 @@ def test_mamba_desc_ids_follow_hybrid_kv_component_descriptors():
     assert desc_ids.tolist() == [49, 51, 53, 55]
 
 
+def test_mamba_desc_ids_include_packed_page_tail():
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._conv_decomp = SimpleNamespace(local_conv_offsets=[(0, 1)] * 3)
+    worker._mamba_ssm_size = (48, 128)
+    worker._virtual_packed_regions = True
+    worker._ssm_region_indices = [0, 1]
+    worker._group_spec_types = (MambaSpec,)
+    worker.transfer_regions = [
+        SimpleNamespace(region_id=0, block_len=256),
+        SimpleNamespace(region_id=1, block_len=256),
+    ]
+
+    desc_ids = worker._compute_mamba_desc_ids_for_regions(
+        block_ids=[1],
+        region_ids=np.asarray([1], dtype=np.int64),
+        num_physical_blocks=10,
+        physical_blocks_per_logical=5,
+        num_fa_regions=2,
+    )
+
+    # 3 conv + SSM + tail, region 1 starts after five subregions.
+    assert desc_ids.tolist() == [31, 33, 35, 37, 39]
+
+
 def test_align_hma_transfer_regions_by_identity():
     local_regions = [
         _region(0, 2048, ["15:main_mla:group0"]),
@@ -1604,6 +1630,503 @@ def test_single_group_failed_transfer_still_invalidates_local_blocks():
 
     assert worker._invalid_block_ids.get_nowait() == {3, 4}
     assert worker._failed_recv_reqs.get_nowait() == "req-fa"
+
+
+def test_packed_mamba_remote_uses_physical_backing_and_byte_offset():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._virtual_packed_regions = True
+
+    regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        ),
+        IluNixlTransferRegion(
+            region_id=1,
+            block_len=256,
+            shared_by=["layers.1.linear_attn"],
+            layer_indices=[1],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=256,
+            block_stride=1024,
+        ),
+    ]
+    worker.transfer_regions = regions
+    worker._ssm_region_indices = [0, 1]
+    peer = SimpleNamespace(
+        ssm_sizes=conv.ssm_sizes,
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024, 1024],
+        block_lens=[256, 256],
+        transfer_regions=regions,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+    )
+
+    descs = worker._build_pp_mamba_remote(peer, [0, 1], remote_tp_size=1)
+    # Two SSM regions × (1 conv + 1 ssm + page tail) × 2 blocks.
+    # Tail starts after conv+ssm: 256 - 48 - 128 = 80 bytes.
+    assert descs.shape == (12, 3)
+    # Region 1 block 0 conv starts at backing + byte_offset.
+    region1_block0 = 10_000 + 256
+    assert int(descs[6, 0]) == region1_block0
+    # Region 1 block 0 tail follows that page's conv+ssm.
+    assert int(descs[10, 0]) == region1_block0 + 48 + 128
+    assert int(descs[10, 1]) == 80
+    # Region 1 block 1 is one packed stride later.
+    assert int(descs[7, 0]) == region1_block0 + 1024
+
+
+def test_packed_mamba_local_covers_every_ssm_region():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._virtual_packed_regions = True
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._logical_num_blocks = 2
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.device_id = 0
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._group_spec_types = (MambaSpec,)
+    worker._ssm_region_indices = [0, 1]
+    worker.transfer_regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        ),
+        IluNixlTransferRegion(
+            region_id=1,
+            block_len=256,
+            shared_by=["layers.1.linear_attn"],
+            layer_indices=[1],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=256,
+            block_stride=1024,
+        ),
+    ]
+
+    descs = worker._build_mamba_local([10_000])
+    # Two SSM regions × (1 conv + 1 ssm + page tail) × 2 blocks.
+    assert descs.shape == (12, 3)
+    assert int(descs[6, 0]) == 10_000 + 256
+    assert int(descs[10, 0]) == 10_000 + 256 + 48 + 128
+    assert int(descs[10, 1]) == 80
+    assert int(descs[7, 0]) == 10_000 + 256 + 1024
+
+
+def _unpacked_mamba_worker(*, ple: bool, block_len: int = 256):
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    shapes = ((8, 3), (4, 8, 8), (16, 2)) if ple else ((8, 3), (4, 8, 8))
+    dtypes = (torch.bfloat16,) * len(shapes)
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._virtual_packed_regions = False
+    worker._has_mamba = True
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._ssm_region_indices = [0]
+    worker.block_len_per_layer = [block_len]
+    worker._layer_specs = {
+        "gdn": MambaSpec(shapes=shapes, dtypes=dtypes, block_size=16),
+    }
+    return worker
+
+
+def test_unpacked_mamba_page_tail_is_rejected():
+    worker = _unpacked_mamba_worker(ple=True)
+    with pytest.raises(RuntimeError, match="page tails"):
+        worker._build_mamba_local([10_000])
+
+
+def test_unpacked_mamba_padding_without_ple_is_allowed():
+    worker = _unpacked_mamba_worker(ple=False)
+    worker._reject_unpacked_mamba_page_tail()
+
+
+def test_unpacked_mamba_empty_ssm_indices_are_rejected():
+    worker = _unpacked_mamba_worker(ple=False)
+    worker._ssm_region_indices = []
+    with pytest.raises(RuntimeError, match="_ssm_region_indices empty"):
+        worker._build_mamba_local([10_000])
+
+
+def test_unpacked_remote_mamba_ple_tail_requires_block_lens():
+    worker = _unpacked_mamba_worker(ple=True)
+    with pytest.raises(RuntimeError, match="block_lens"):
+        worker._reject_unpacked_mamba_page_tail([], [0])
+
+
+def _ple_mamba_spec(state_len: int = 2):
+    shapes = ((8, 3), (4, 8, 8), (16, state_len))
+    return MambaSpec(
+        shapes=shapes,
+        dtypes=(torch.bfloat16,) * len(shapes),
+        block_size=16,
+    )
+
+
+def _ple_window_bytes(spec) -> int:
+    return int(spec.shapes[2][0]) * int(spec.shapes[2][1]) * 2
+
+
+def test_packed_local_rejects_unpacked_remote_ple_tail():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._virtual_packed_regions = True
+    worker._has_mamba = True
+    worker._layer_specs = {"gdn": _ple_mamba_spec()}
+    peer = SimpleNamespace(
+        ssm_sizes=conv.ssm_sizes,
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[256],
+        block_lens=[256],
+        transfer_regions=None,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=False,
+        ple_window_bytes=64,
+    )
+    with pytest.raises(RuntimeError, match="page tails"):
+        worker._build_pp_mamba_remote(peer, [0], remote_tp_size=1)
+
+
+def test_packed_mamba_ple_tail_copies_window_not_padding():
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    # Third state is 16*2 bf16 = 64B; page remainder after conv+SSM is 80B.
+    spec = _ple_mamba_spec()
+    regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        )
+    ]
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._virtual_packed_regions = True
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._logical_num_blocks = 2
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker.device_id = 0
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._ssm_region_indices = [0]
+    worker.transfer_regions = regions
+    worker._layer_specs = {"gdn": spec}
+
+    local = worker._build_mamba_local([10_000])
+    # Component-major: conv[0:2], ssm[2:4], PLE[4:6].
+    assert int(local[4, 0]) == 10_000 + 48 + 128
+    assert int(local[4, 1]) == 64
+
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    peer = SimpleNamespace(
+        ssm_sizes=conv.ssm_sizes,
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024],
+        block_lens=[256],
+        transfer_regions=regions,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+        ple_window_bytes=64,
+    )
+    remote = worker._build_pp_mamba_remote(peer, [0], remote_tp_size=1)
+    assert int(remote[4, 0]) == 10_000 + 48 + 128
+    assert int(remote[4, 1]) == 64
+
+
+def test_packed_mamba_ple_tail_allows_heterogeneous_tp_padding():
+    spec = _ple_mamba_spec()
+    local_regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=160,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        )
+    ]
+    remote_regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        )
+    ]
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 2)
+    worker._conv_decomp = SimpleNamespace(
+        local_conv_offsets=[(0, 24)],
+        remote_conv_offsets=lambda _offset, _ratio: [(0, 48)],
+        ssm_sizes=(24, 64),
+    )
+    worker._mamba_ssm_size = (24, 64)
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._virtual_packed_regions = True
+    worker._ssm_region_indices = [0]
+    worker.transfer_regions = local_regions
+    worker._layer_specs = {"gdn": spec}
+    peer = SimpleNamespace(
+        ssm_sizes=(48, 128),
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024],
+        block_lens=[256],
+        transfer_regions=remote_regions,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+        ple_window_bytes=64,
+    )
+
+    descs = worker._build_pp_mamba_remote(peer, [0], remote_tp_size=1)
+    # One region × (1 conv + 1 ssm + PLE window) × 2 blocks.
+    # Component-major: conv[0:2], ssm[2:4], PLE[4:6].
+    assert descs.shape == (6, 3)
+    assert int(descs[4, 0]) == 10_000 + 48 + 128
+    assert int(descs[4, 1]) == 64
+
+
+def test_packed_mamba_ple_window_size_mismatch_is_rejected():
+    # Prefill without MTP keeps state_len=1 (32B); Decode MTP3 keeps state_len=2 (64B).
+    local_spec = _ple_mamba_spec(state_len=2)
+    remote_spec = _ple_mamba_spec(state_len=1)
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    worker._conv_decomp = SimpleNamespace(
+        local_conv_offsets=[(0, 48)],
+        remote_conv_offsets=lambda _offset, _ratio: [(0, 48)],
+        ssm_sizes=(48, 128),
+    )
+    worker._mamba_ssm_size = (48, 128)
+    worker._stack_descs = IluNixlWorkerMixin._stack_descs_static
+    worker._virtual_packed_regions = True
+    worker._ssm_region_indices = [0]
+    worker.transfer_regions = [
+        IluNixlTransferRegion(
+            region_id=0,
+            block_len=256,
+            shared_by=["layers.0.linear_attn"],
+            layer_indices=[0],
+            group_ids=[0],
+            cache_kinds=["ssm"],
+            identities=["linear_attn"],
+            physical_backing_id=0,
+            byte_offset=0,
+            block_stride=1024,
+        )
+    ]
+    worker._layer_specs = {"gdn": local_spec}
+    peer = SimpleNamespace(
+        ssm_sizes=(48, 128),
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024],
+        block_lens=[256],
+        transfer_regions=worker.transfer_regions,
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+        ple_window_bytes=_ple_window_bytes(remote_spec),
+    )
+    with pytest.raises(RuntimeError, match="PLE window size mismatch"):
+        worker._build_pp_mamba_remote(peer, [0], remote_tp_size=1)
+
+
+def test_mixed_mamba_ple_window_presence_is_rejected():
+    worker = object.__new__(IluNixlWorkerMixin)
+    worker._layer_specs = {
+        "gdn0": _ple_mamba_spec(),
+        "gdn1": MambaSpec(
+            shapes=((8, 3), (4, 8, 8)),
+            dtypes=(torch.bfloat16, torch.bfloat16),
+            block_size=16,
+        ),
+    }
+    with pytest.raises(RuntimeError, match="PLE window presence disagrees"):
+        worker._gdn_pages_carry_ple_window()
+
+
+def _push_packed_mamba_worker(*, ple: bool):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        MambaConvSplitInfo,
+    )
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_worker import (
+        IluNixlPushWorkerMixin,
+    )
+
+    conv = MambaConvSplitInfo(
+        conv_rows=3,
+        local_proj_dims=(8,),
+        conv_dtype_size=2,
+        ssm_sizes=(48, 128),
+    )
+    shapes = ((8, 3), (4, 8, 8), (16, 2)) if ple else ((8, 3), (4, 8, 8))
+    worker = object.__new__(IluNixlPushWorkerMixin)
+    worker.world_size = 1
+    worker.tp_rank = 0
+    worker.transfer_topo = SimpleNamespace(tp_ratio=lambda _size: 1)
+    worker._conv_decomp = conv
+    worker._mamba_ssm_size = conv.ssm_sizes
+    worker._stack_descs = NixlBaseConnectorWorker._stack_descs
+    worker._layer_specs = {
+        "gdn": MambaSpec(
+            shapes=shapes,
+            dtypes=(torch.bfloat16,) * len(shapes),
+            block_size=16,
+        )
+    }
+    return worker
+
+
+def _push_packed_mamba_peer():
+    return SimpleNamespace(
+        ssm_sizes=(48, 128),
+        physical_blocks_per_logical_kv_block=1,
+        num_blocks=2,
+        block_strides=[1024],
+        block_lens=[256],
+        transfer_regions=[
+            IluNixlTransferRegion(
+                region_id=0,
+                block_len=256,
+                shared_by=["layers.0.linear_attn"],
+                layer_indices=[0],
+                group_ids=[0],
+                cache_kinds=["ssm"],
+                identities=["linear_attn"],
+                physical_backing_id=0,
+                byte_offset=0,
+                block_stride=1024,
+            )
+        ],
+        kv_caches_base_addr=[10_000],
+        device_id=0,
+        virtual_packed=True,
+    )
+
+
+def test_push_packed_mamba_padding_without_ple_is_allowed():
+    worker = _push_packed_mamba_worker(ple=False)
+    descs = worker._build_pp_mamba_remote(
+        _push_packed_mamba_peer(), [0], remote_tp_size=1
+    )
+    # One region × (1 conv + 1 ssm) × 2 blocks; ordinary padding is not copied.
+    assert descs.shape == (4, 3)
+
+
+def test_push_packed_mamba_ple_tail_is_rejected():
+    worker = _push_packed_mamba_worker(ple=True)
+    with pytest.raises(RuntimeError, match="page tails"):
+        worker._build_pp_mamba_remote(_push_packed_mamba_peer(), [0], remote_tp_size=1)
 
 
 def test_draining_session_retains_dlists_until_inflight_read_finishes():

@@ -476,6 +476,29 @@ class IluMoERunner(MoERunner):
             getattr(layer, "gate_up_proj", None)
         )
 
+    def _shared_input_for_int8(self, shared, quantized, original, schedule_shared):
+        """Keep the unquantized activation alive for a separate scalar gate."""
+        if shared is None or not self._shared_can_reuse_routed_quant():
+            return shared
+        shared_tensor = shared[0] if isinstance(shared, tuple) else shared
+        if shared_tensor.shape != quantized[0].shape:
+            return shared
+        layer = getattr(self._shared_experts, "_layer", None)
+        if (
+            not isinstance(layer, torch.nn.Module)
+            or getattr(layer, "expert_gate", None) is None
+        ):
+            return quantized
+        # A fused norm may already have supplied (q, scale, dtype).
+        # In that case the separate routed tensor still holds the FP input.
+        source = original if isinstance(shared, tuple) else shared
+        if not schedule_shared:
+            # The upstream shared-expert path accepts a single input.
+            return source
+        from .ilu_shared_experts import GatedSharedInput
+
+        return GatedSharedInput(source, quantized)
+
     def _dispatch_before_gate(self) -> bool:
         # Gather hidden rows before the gate when the model opts in via its gate
         # (``gather_before_gate``): the router is replicated row-wise, so this
@@ -653,21 +676,14 @@ class IluMoERunner(MoERunner):
             )
             and self.routed_experts.custom_routing_function is None
         ):
-            hidden_states = self._prepare_routed_input(
+            quant_hidden = self._prepare_routed_input(
                 hidden_states, shared_experts_input, fp8=prequant_fp8
             )
-            shared_tensor = (
-                shared_experts_input[0]
-                if isinstance(shared_experts_input, tuple)
-                else shared_experts_input
-            )
-            if (
-                not prequant_fp8
-                and self._shared_can_reuse_routed_quant()
-                and shared_tensor is not None
-                and shared_tensor.shape == hidden_states[0].shape
-            ):
-                shared_experts_input = hidden_states
+            if not prequant_fp8:
+                shared_experts_input = self._shared_input_for_int8(
+                    shared_experts_input, quant_hidden, hidden_states, schedule_shared
+                )
+            hidden_states = quant_hidden
             if prequant_fp8:
                 logger.info_once(
                     "MoERunner FP8 prequant dispatch enabled, PCP=%s",
@@ -1115,17 +1131,9 @@ class IluMoERunner(MoERunner):
             hidden_states, shared_experts_input, fp8=False
         )
         q, scale, compute_dtype = quant_hidden
-        shared_tensor = (
-            shared_experts_input[0]
-            if isinstance(shared_experts_input, tuple)
-            else shared_experts_input
+        shared_experts_input = self._shared_input_for_int8(
+            shared_experts_input, quant_hidden, hidden_states, schedule_shared
         )
-        if (
-            self._shared_can_reuse_routed_quant()
-            and shared_tensor is not None
-            and shared_tensor.shape == q.shape
-        ):
-            shared_experts_input = quant_hidden
 
         from .ilu_int8_router_pack import (
             pack_routed_int8_input,
@@ -1606,20 +1614,13 @@ class IluMoERunner(MoERunner):
         if packed_int8_prequant:
             assert self.gate is not None
             router_logits, _ = self.gate(hidden_states)
-            hidden_states = self._prepare_routed_input(
+            quant_hidden = self._prepare_routed_input(
                 hidden_states, shared_experts_input, fp8=False
             )
-            shared_tensor = (
-                shared_experts_input[0]
-                if isinstance(shared_experts_input, tuple)
-                else shared_experts_input
+            shared_experts_input = self._shared_input_for_int8(
+                shared_experts_input, quant_hidden, hidden_states, schedule_shared
             )
-            if (
-                self._shared_can_reuse_routed_quant()
-                and shared_tensor is not None
-                and shared_tensor.shape == hidden_states[0].shape
-            ):
-                shared_experts_input = hidden_states
+            hidden_states = quant_hidden
 
         with self._sequence_parallel_context():
             assert self.gate is not None

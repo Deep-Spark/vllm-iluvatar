@@ -46,7 +46,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_iluvatar.ilu_util import is_pd_endpoint
+from vllm_iluvatar.ilu_util import is_qwen4_ple_pd_endpoint
 
 from .indexer import QSAPoolCarry
 
@@ -70,7 +70,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # PD decode admits a request whose prompt KV was pulled from the
         # prefiller, so num_computed_tokens is already nonzero while the kit
         # keeps prefix caching off. That resume is not a cache hit.
-        self._pd_kv = is_pd_endpoint(vllm_config)
+        self._pd_kv = is_qwen4_ple_pd_endpoint(vllm_config)
         self._compress_ratio = int(
             vllm_config.model_config.hf_text_config.indexer_compress_ratio
         )

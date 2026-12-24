@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_iluvatar.ilu_util import is_pd_endpoint, is_qwen4_ple_pd_endpoint
+from vllm_iluvatar.models.qwen4_exp.model import _verify_prefix_caching_support
 from vllm_iluvatar.models.qwen4_exp.model_state import Qwen4ExpModelState
 
 
@@ -85,6 +87,48 @@ def test_qwen4_short_prompt_keep_zero_leaves_request_intact() -> None:
     assert request.max_tokens == 1
     assert request.kv_transfer_params["_p_side_truncated"] is True
     assert sched._get_remote_prefill_token_count(3) == 0
+
+
+def _kv_config(*, connector, role, caching=False):
+    kv_cfg = None
+    if connector is not None or role is not None:
+        kv_cfg = SimpleNamespace(kv_connector=connector, kv_role=role)
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=caching,
+            prefix_match_unit=None,
+        ),
+        kv_transfer_config=kv_cfg,
+    )
+
+
+def test_is_pd_endpoint_requires_connector_and_role() -> None:
+    assert not is_pd_endpoint(_kv_config(connector=None, role="kv_consumer"))
+    assert not is_pd_endpoint(_kv_config(connector="IluNixlConnector", role=None))
+    assert is_pd_endpoint(_kv_config(connector="IluNixlConnector", role="kv_consumer"))
+
+
+def test_qwen4_pd_resume_requires_ple_pull_connector() -> None:
+    _verify_prefix_caching_support(
+        _kv_config(connector="IluNixlConnector", role="kv_consumer")
+    )
+    _verify_prefix_caching_support(
+        _kv_config(connector="IluNixlPullConnector", role="kv_producer")
+    )
+    assert is_qwen4_ple_pd_endpoint(
+        _kv_config(connector="IluNixlConnector", role="kv_both")
+    )
+
+    with pytest.raises(NotImplementedError, match="IluNixlConnector"):
+        _verify_prefix_caching_support(
+            _kv_config(connector="NixlConnector", role="kv_consumer")
+        )
+    with pytest.raises(NotImplementedError, match="IluNixlConnector"):
+        _verify_prefix_caching_support(
+            _kv_config(connector="IluNixlPushConnector", role="kv_consumer")
+        )
+    with pytest.raises(NotImplementedError, match="IluNixlConnector"):
+        _verify_prefix_caching_support(_kv_config(connector=None, role="kv_consumer"))
 
 
 def test_qwen4_keep_positive_truncates_to_compress_boundary() -> None:

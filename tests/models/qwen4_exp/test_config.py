@@ -292,6 +292,7 @@ def _supported_vllm_config(**overrides) -> SimpleNamespace:
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(mamba_ssm_dtype="float32"),
         ),
+        "kv_transfer_config": None,
     }
     config.update(overrides)
     return SimpleNamespace(**config)

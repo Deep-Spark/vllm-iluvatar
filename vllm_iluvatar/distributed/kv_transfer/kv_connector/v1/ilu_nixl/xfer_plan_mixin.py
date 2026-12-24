@@ -12,6 +12,9 @@ from typing import Any
 
 import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineTransferInfo
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+    NixlBaseConnectorWorker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
     _is_attention_spec,
@@ -668,14 +671,17 @@ class IluNixlXferPlanMixin:
             )
             parts.append(stack_fn(ssm_addrs, ssm_read_size, nixl_agent_meta.device_id))
             if not virtual_packed:
+                local_tail = self._uniform_packed_mamba_tail()
+                if local_tail > 0:
+                    raise RuntimeError(
+                        "Packed local mamba page tail cannot transfer to an "
+                        f"unpacked remote peer (local_tail={local_tail}B). "
+                        "Both endpoints must use packed virtual regions."
+                    )
                 continue
             remote_conv = int(nixl_agent_meta.ssm_sizes[0])
             remote_ssm = int(nixl_agent_meta.ssm_sizes[1])
-            remote_len = int(
-                region.block_len
-                if region is not None
-                else nixl_agent_meta.block_lens[region_id]
-            )
+            remote_len = int(region.block_len)
             tail = self._packed_mamba_xfer_tail_len(remote_len, remote_conv, remote_ssm)
             if tail < 0:
                 raise RuntimeError(
@@ -834,6 +840,54 @@ class IluNixlXferPlanMixin:
             not getattr(self, "use_mla", False)
             or len(getattr(plan, "all_source_ranks", ())) > 1
         )
+
+    def _packed_mamba_tail_desc_indices(
+        self, num_descs: int, num_fa_descs: int
+    ) -> frozenset[int]:
+        """Descriptor indices of TP-replicated packed Mamba page tails."""
+        if not getattr(self, "_virtual_packed_regions", False):
+            return frozenset()
+        if not self._packed_mamba_has_page_tail():
+            return frozenset()
+        n_log = int(getattr(self, "_logical_num_blocks", 0) or 0)
+        regions_per_layer = self._mamba_desc_regions_per_layer()
+        mamba_descs = num_descs - num_fa_descs
+        if n_log <= 0 or regions_per_layer <= 0 or mamba_descs <= 0:
+            return frozenset()
+        stride = regions_per_layer * n_log
+        if mamba_descs % stride != 0:
+            raise RuntimeError(
+                "Packed Mamba descriptor count is not a multiple of "
+                f"regions_per_layer*logical_blocks: mamba={mamba_descs} "
+                f"regions_per_layer={regions_per_layer} logical_blocks={n_log}"
+            )
+        tail_comp = regions_per_layer - 1
+        indices: list[int] = []
+        for region in range(mamba_descs // stride):
+            start = num_fa_descs + (region * regions_per_layer + tail_comp) * n_log
+            indices.extend(range(start, start + n_log))
+        return frozenset(indices)
+
+    def _build_local_splits_from_plan(
+        self,
+        plan,
+        src_blocks_data: np.ndarray,
+        num_fa_descs: int,
+        block_size_ratio: int = 1,
+    ):
+        tail_indices = self._packed_mamba_tail_desc_indices(
+            len(src_blocks_data), num_fa_descs
+        )
+        src_blocks_list = src_blocks_data.tolist()
+        # Call the upstream builder directly: mixin-only test stubs do not
+        # inherit NixlBaseConnectorWorker, so super() would miss it.
+        for handle in NixlBaseConnectorWorker._build_local_splits_from_plan(
+            self, plan, src_blocks_data, num_fa_descs, block_size_ratio
+        ):
+            for idx in tail_indices:
+                addr, local_len, dev = src_blocks_list[idx]
+                handle[idx] = (addr, local_len, dev)
+            yield handle
 
     def _ensure_pp_local_split_handles(
         self, engine_id: str, remote_tp_size: int
@@ -1038,6 +1092,31 @@ class IluNixlXferPlanMixin:
                 not is_ssm and self._is_region_replicated(l_rid)
             )
             expected_remote_len = local_block_len // block_size_ratio
+            packed_ple_ssm = (
+                is_ssm
+                and getattr(self, "_virtual_packed_regions", False)
+                and self._metadata_uses_virtual_packed_regions(nixl_agent_meta)
+                and self._gdn_pages_carry_ple_window()
+            )
+            if packed_ple_ssm:
+                # Page length includes a TP-replicated PLE window plus unified
+                # padding, so it does not scale with tp_ratio. Width and tail
+                # agreement are checked in _build_pp_mamba_remote.
+                ssm_sizes = getattr(nixl_agent_meta, "ssm_sizes", None) or ()
+                if len(ssm_sizes) < 2:
+                    raise RuntimeError(
+                        "Packed Qwen4 PLE handshake is missing remote ssm_sizes"
+                    )
+                min_remote = (
+                    int(ssm_sizes[0]) + int(ssm_sizes[1]) + self._ple_window_bytes()
+                )
+                if remote_block_len < min_remote:
+                    raise RuntimeError(
+                        "Packed Qwen4 PLE page is shorter than conv+SSM+PLE: "
+                        f"remote_region={r_rid} remote={remote_block_len}B "
+                        f"need>={min_remote}B"
+                    )
+                return
             if not replicated:
                 if is_ssm:
                     # SSM follows TP world-size sharding, not KV heads.
@@ -1342,8 +1421,6 @@ class IluNixlXferPlanMixin:
             local_main_kv_format="none" if wire_staging else None,
             local_indexer_kv_layout="legacy" if wire_staging else None,
         )
-        if getattr(self, "_has_mamba", False):
-            self._require_matching_ple_window(nixl_agent_meta)
         is_hetero_pp_topology = remote_pp_size != self.pp_world_size or (
             bool(nixl_agent_meta.pp_split) and nixl_agent_meta.pp_split != self.pp_split
         )

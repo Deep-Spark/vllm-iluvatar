@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.conftest import COREX30_AVAILABLE
+from tests.conftest import COREX30_AVAILABLE, requires_corex30
 
 if not COREX30_AVAILABLE:
     pytest.skip("requires a CoreX30 device", allow_module_level=True)
@@ -684,7 +684,7 @@ def test_steady_draft_default_on_and_opt_out(monkeypatch):
     assert 256 in sharded_vocab._DRAFT_PAIR_REQS_5
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CQ GPU")
+@requires_corex30
 @pytest.mark.parametrize("total_reqs", [64, 128, 160, 256])
 def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     """Verify sharded_vocab._project dispatches draft_vocab_pair and matches F.linear."""
@@ -719,3 +719,114 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     )
     assert paired_off is False
     assert torch.equal(unpaired, out_ref)
+
+
+@pytest.mark.parametrize("steps", [3, 5])
+def test_sharded_vocab_sample_c256_unpaired_falls_back_from_steady_step(
+    default_vllm_config, monkeypatch, steps
+):
+    """Verify sample() never dispatches steady_step for total_reqs=256 when paired=False."""
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
+
+    num_reqs, world_size = 32, 8
+    total_reqs = num_reqs * world_size
+    width = 129280 // world_size
+
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.quant_method = UnquantizedEmbeddingMethod()
+    head.weight = torch.empty((129280, 5120), dtype=torch.bfloat16)
+
+    class FakeCUDA(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    hidden = torch.empty((num_reqs * steps, 5120), dtype=torch.bfloat16).as_subclass(
+        FakeCUDA
+    )
+    head.weight = head.weight.as_subclass(FakeCUDA)
+
+    group = SimpleNamespace(
+        world_size=world_size,
+        rank_in_group=0,
+        all_gather=lambda t, dim=0: torch.cat([t] * world_size, dim=dim),
+    )
+    monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: group)
+    monkeypatch.setattr(sharded_vocab, "preflight", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        sharded_vocab,
+        "_project",
+        lambda q, w, tot, st, ws, sp, d: (
+            torch.zeros((tot * st, width), dtype=torch.bfloat16),
+            False,
+        ),
+    )
+
+    exact_calls = []
+
+    class FakeExactShard:
+        def __init__(self, dense, start, total_rows, width):
+            self.packed = torch.zeros(64, dtype=torch.bfloat16)
+            self.fragments = torch.zeros(1, dtype=torch.int32)
+            self.partial = torch.zeros(1, dtype=torch.int32)
+            self.pairs = torch.zeros((total_rows, 2), dtype=torch.float32)
+
+        def run(self, prev, base_step):
+            exact_calls.append(tuple(base_step.shape))
+            return self.pairs
+
+    select_calls = []
+    steady_calls = []
+    monkeypatch.setattr(sharded_vocab, "ExactShard", FakeExactShard)
+    monkeypatch.setattr(
+        sharded_vocab,
+        "select",
+        lambda *a, **kw: select_calls.append(kw["total_rows"]),
+    )
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30,
+        "steady_step",
+        lambda *a, **kw: steady_calls.append(a),
+        raising=False,
+    )
+
+    spec = SimpleNamespace(
+        num_speculative_steps=steps,
+        _d2t_scatter_index=None,
+        _draft_vocab=None,
+        _anchor_idx=torch.arange(num_reqs, dtype=torch.int64),
+        draft_tokens=torch.empty((num_reqs, steps), dtype=torch.int64),
+        input_buffers=SimpleNamespace(
+            input_ids=torch.zeros(num_reqs, dtype=torch.int32)
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_expert_parallel=True)
+        ),
+        model=SimpleNamespace(
+            lm_head=head,
+            logits_processor=LogitsProcessor(129280),
+            get_draft_vocab_shard=lambda: (0, 0),
+            model=SimpleNamespace(
+                norm=lambda x: torch.zeros_like(torch.Tensor(x)),
+                markov_head=SimpleNamespace(
+                    markov_w1=SimpleNamespace(
+                        weight=torch.empty((129280, 256), dtype=torch.bfloat16)
+                    )
+                ),
+            ),
+        ),
+    )
+
+    assert sharded_vocab.sample(spec, hidden, num_reqs, sampler=SimpleNamespace()) is True
+    assert steady_calls == []
+    assert exact_calls == [(total_reqs, width)] * steps
+    assert select_calls == [total_reqs] * steps

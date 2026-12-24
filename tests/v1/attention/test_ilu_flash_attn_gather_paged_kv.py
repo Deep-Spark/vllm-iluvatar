@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from conftest import requires_corex30
@@ -71,6 +73,10 @@ def test_gather_paged_kv_prefill_hit_and_scratch_reuse(monkeypatch):
     monkeypatch.setattr(fa.torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(fa.ixf_ops, "gather_paged_kv", _fake_gather, raising=False)
 
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    memory = Mock(return_value=(1 << 30, 1 << 30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory)
     orig_empty = torch.empty
 
     def _cpu_empty(shape, *, dtype=None, device=None):
@@ -100,6 +106,56 @@ def test_gather_paged_kv_prefill_hit_and_scratch_reuse(monkeypatch):
     reused_k, reused_v = fa._maybe_gather_paged_kv_for_prefill(**args)
     assert reused_k.data_ptr() == larger_k.data_ptr()
     assert reused_v.data_ptr() == larger_v.data_ptr()
+    assert memory.call_count == 2
+
+    # A different stream must not overwrite the first stream's workspace.
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: object())
+    assert fa._maybe_gather_paged_kv_for_prefill(**args) is None
+    assert len(calls) == 3
+
+
+def test_prefill_kv_growth_falls_back_before_gather(monkeypatch):
+    args = _valid_args()
+    monkeypatch.setattr(fa, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(fa, "_PREFILL_KV_GATHER_SCRATCH", {})
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    stream = object()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    gather = Mock()
+    monkeypatch.setattr(fa.ixf_ops, "gather_paged_kv", gather, raising=False)
+    memory = Mock(return_value=(8 << 20, 1 << 30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", memory)
+    assert fa._maybe_gather_paged_kv_for_prefill(**args) is not None
+    # The delta fits but the new 16 MiB pair does not.
+    args["max_seqlen_k"] = 4097
+    assert fa._maybe_gather_paged_kv_for_prefill(**args) is None
+    assert not fa._PREFILL_KV_GATHER_SCRATCH
+    memory.return_value = (16 << 20, 1 << 30)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            torch, "empty_like", Mock(side_effect=torch.cuda.OutOfMemoryError)
+        )
+        assert fa._maybe_gather_paged_kv_for_prefill(**args) is None
+        assert not fa._PREFILL_KV_GATHER_SCRATCH
+    gather.assert_called_once()
+    assert fa._maybe_gather_paged_kv_for_prefill(**args) is not None
+
+
+@requires_corex30
+@pytest.mark.parametrize("rows", [4096, 126976])
+def test_prefill_kv_growth_releases_old_pair_before_allocation(monkeypatch, rows):
+    monkeypatch.setattr(fa, "_PREFILL_KV_GATHER_SCRATCH", {})
+    device = torch.device("cuda", torch.cuda.current_device())
+    # Count requested bytes so allocator rounding and cached blocks from
+    # earlier tests do not change the measured lifetime of the two pairs.
+    before = torch.cuda.memory_stats(device)["requested_bytes.all.current"]
+    assert fa._prefill_kv_scratch(device, rows, 2) is not None
+    torch.cuda.reset_peak_memory_stats(device)
+    assert fa._prefill_kv_scratch(device, rows + 1, 2) is not None
+    # Two BF16 tensors, two heads, 256 values per row.
+    expected = (rows + 4096) * 2 * 2 * 256 * 2
+    peak = torch.cuda.memory_stats(device)["requested_bytes.all.peak"]
+    assert peak - before == expected
 
 
 @pytest.mark.parametrize(

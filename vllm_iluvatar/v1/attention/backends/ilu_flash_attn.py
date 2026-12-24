@@ -68,13 +68,55 @@ from vllm_iluvatar.v1.attention.ilu_static_quant import (
 
 logger = init_logger(__name__)
 
-# Bounded per-device scratch for gathering paged BF16 D=256 KV blocks into
-# contiguous varlen buffers so ivcore30 ixattn takes the fast unpaged MemOpti
-# kernel for head-major non-power-of-two GQA ratios.
-_PREFILL_KV_GATHER_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+@dataclass
+class _PrefillKVScratch:
+    stream: torch.cuda.Stream
+    key: torch.Tensor
+    value: torch.Tensor
+
+
+_PREFILL_KV_GATHER_SCRATCH: dict[torch.device, _PrefillKVScratch] = {}
 _PREFILL_KV_GATHER_MIN_QUERY_HEADS = 3072 * 12
 _PREFILL_KV_GATHER_MAX_TOKENS = 131072
 _PREFILL_KV_GATHER_MAX_TOKEN_HEADS = 524288
+
+
+def _prefill_kv_scratch(
+    device: torch.device, rows: int, heads: int
+) -> _PrefillKVScratch | None:
+    """Reuse buffers only on the stream that enqueues gather and attention."""
+    stream = torch.cuda.current_stream(device)
+    scratch = _PREFILL_KV_GATHER_SCRATCH.get(device)
+    if scratch is not None:
+        if scratch.stream != stream:
+            return None
+        if scratch.key.shape[0] >= rows and scratch.key.shape[1] == heads:
+            return scratch
+        # Drop both references before growing. Work on this stream is ordered.
+        del _PREFILL_KV_GATHER_SCRATCH[device]
+        del scratch
+
+    capacity = min(
+        cdiv(rows, 4096) * 4096,
+        _PREFILL_KV_GATHER_MAX_TOKENS,
+        _PREFILL_KV_GATHER_MAX_TOKEN_HEADS // heads,
+    )
+    shape = (capacity, heads, 256)
+    # Check the entire new K/V pair only on allocation. The allocator may
+    # still be holding the smaller blocks, or another caller may hold a view.
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if 2 * capacity * heads * 256 * torch.bfloat16.itemsize > free_bytes:
+        return None
+    try:
+        key = torch.empty(shape, dtype=torch.bfloat16, device=device)
+        value = torch.empty_like(key)
+    except torch.cuda.OutOfMemoryError:
+        # Free memory can change after the check. Do not publish a partial pair.
+        return None
+    scratch = _PrefillKVScratch(stream, key, value)
+    _PREFILL_KV_GATHER_SCRATCH[device] = scratch
+    return scratch
 
 
 def _maybe_gather_paged_kv_for_prefill(
@@ -187,23 +229,11 @@ def _maybe_gather_paged_kv_for_prefill(
     ):
         return None
 
-    dev = q.device
-    buf = _PREFILL_KV_GATHER_SCRATCH.get(dev)
-    if buf is None or buf[0].shape[0] < need_kv or buf[0].shape[1] != hkv:
-        # Grow in 4K-row chunks, bounded even when hkv does not divide the budget.
-        cap = min(
-            cdiv(need_kv, 4096) * 4096,
-            _PREFILL_KV_GATHER_MAX_TOKENS,
-            _PREFILL_KV_GATHER_MAX_TOKEN_HEADS // hkv,
-        )
-        buf = (
-            torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),
-            torch.empty((cap, hkv, 256), dtype=torch.bfloat16, device=dev),
-        )
-        _PREFILL_KV_GATHER_SCRATCH[dev] = buf
-
-    k_out = buf[0][:need_kv]
-    v_out = buf[1][:need_kv]
+    scratch = _prefill_kv_scratch(q.device, need_kv, hkv)
+    if scratch is None:
+        return None
+    k_out = scratch.key[:need_kv]
+    v_out = scratch.value[:need_kv]
     bt = block_table[:batch_sz]
     ixf_ops.gather_paged_kv(
         key_cache,

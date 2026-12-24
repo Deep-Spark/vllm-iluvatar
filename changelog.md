@@ -32,8 +32,9 @@
   SwiGLU 与 FP8 激活预量化融合。编译时沿用原路径。镜像更新至 ixformer
   `10f9c33da`，提供 `add_unit_offset` 参数和 `gather_paged_kv`。
   BF16 GQA Prefill 在头维度 256、分组比非 2 的幂且查询行数与查询头数
-  乘积至少为 36864 时可聚集分页 KV，缓冲按 4096 行扩容。缺少对应接口时
-  保留原分步量化或分页 Attention。
+  乘积至少为 36864 时可聚集分页 KV。缓冲按 4096 行扩容，先释放旧引用，
+  再检查新缓冲所需显存。跨流或显存不足时回退至分页 Attention。缺少对应
+  接口时保留原分步量化或分页 Attention。
 - GLM-5.3 支持变长 `compact_reduce_scatter` 和多网卡 NIXL `ucx_progress`。
   在 ivcore30 上，捕图时 Gate 可使用 `ixformer.linear`，GLM MTP 复用末层归一化结果。
   ivcore11 保留原始 MTP 路径。新增 `VLLM_ILU_GLM_MTP_FP8_EH_PROJ`、

@@ -963,7 +963,6 @@ def test_w4a8_shared_base_single_source_of_truth():
     for method_name in (
         "get_fused_moe_quant_config",
         "_valid_extra_residual",
-        "_halves_to_interleaved",
         "_activation_and_quant",
     ):
         assert getattr(IluCompressedTensorsW4A8Int8MoEMethod, method_name) is getattr(
@@ -1135,7 +1134,6 @@ def test_w4a8_moe_online_offline_prefill_decode_bit_exact_parity(
     offline.version = 2
     offline.group_size = -1
     offline.decode_group_gemm = False
-    offline._interleave_buf = None
     offline.gemm1_info, offline.gemm2_info = compute_w4a8_moe_layout(
         layout, hidden, inter, group_size=-1
     )

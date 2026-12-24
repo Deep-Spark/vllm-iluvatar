@@ -89,7 +89,6 @@ class IluW4A8NNMoEMethod(IluW4A8MoEBaseMethod):
         self.weight_symmetric = True
         self.gemm_format = "NN"
         self.static_input_scales = False
-        self._interleave_buf = None
 
     def create_weights(
         self,

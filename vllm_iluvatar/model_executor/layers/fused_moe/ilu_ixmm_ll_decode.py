@@ -41,11 +41,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _ixmm_ll_decode_enabled() -> bool:
-    return bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE) or bool(
-        envs.VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE
-    )
-
+V41_IXMM_LL_DECODE_ENV = "VLLM_ILU_V41_IXMM_LL_DECODE"
+MINIMAX_M3_IXMM_LL_DECODE_ENV = "VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE"
 
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16)
 _SUPPORTED_TP_JOIN_SIZES = (2, 4, 8)
@@ -63,6 +60,7 @@ _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
+_SWITCH_ENV_ATTR = "_ilu_ixmm_ll_switch_env"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
 _GROUP_CACHE_ATTR = "_ilu_ixmm_ll_group_cache"
 _DESTROY_HOOKED_ATTR = "_ilu_ixmm_ll_destroy_hooked"
@@ -1233,13 +1231,15 @@ def prepare_runtime(
     *,
     layer_error: str | None = None,
     sample_w2: SampleW2Arg = None,
+    enabled: bool | None = None,
 ) -> IxmmLLRuntime | None:
     """Collectively validate and initialize an ``IxmmLLRuntime`` on ``group``."""
     cache = _group_cache(group)
     if cache.group_enabled is False:
         return None
 
-    enabled = _ixmm_ll_decode_enabled()
+    if enabled is None:
+        enabled = _ixmm_ll_decode_enabled()
     if not enabled and (group.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1374,9 +1374,26 @@ def is_target_backbone_moe_layer(prefix: str, hf_config: Any) -> bool:
         return True
 
 
-def enable_ixmm_ll_decode(layer: Any, token_capacities: Sequence[int]) -> None:
+def _ixmm_ll_decode_switch(layer: Any) -> str:
+    return str(getattr(layer, _SWITCH_ENV_ATTR, V41_IXMM_LL_DECODE_ENV))
+
+
+def _ixmm_ll_decode_enabled(layer: Any | None = None) -> bool:
+    """Return the model-specific IXMM LL decode switch state for a layer."""
+    if layer is None:
+        return bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    return bool(getattr(envs, _ixmm_ll_decode_switch(layer)))
+
+
+def enable_ixmm_ll_decode(
+    layer: Any,
+    token_capacities: Sequence[int],
+    *,
+    switch_env: str = V41_IXMM_LL_DECODE_ENV,
+) -> None:
     """Mark a routed-experts layer eligible for graph-scoped IXMM LL decode."""
     setattr(layer, _CAPACITIES_ATTR, tuple(int(c) for c in token_capacities))
+    setattr(layer, _SWITCH_ENV_ATTR, switch_env)
 
 
 def get_layer_state(layer: Any) -> IxmmLLLayerState | None:
@@ -1441,6 +1458,9 @@ def _layer_compatibility_error(
         or getattr(layer, "w2_bias", None) is not None
     ):
         return "expert biases are not supported"
+    for name in ("w13_input_scale", "w2_input_scale"):
+        if getattr(layer, name, None) is not None:
+            return f"static {name} smooth scales are not supported"
     return compute.ixmm_nn_support_error(weights)
 
 
@@ -1461,7 +1481,7 @@ def maybe_prepare_layer(
     if cache.group_enabled is False:
         return None
 
-    enabled = _ixmm_ll_decode_enabled()
+    enabled = _ixmm_ll_decode_enabled(layer)
     if not enabled and (active_ep.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1494,6 +1514,7 @@ def maybe_prepare_layer(
         active_tp,
         layer_error=error,
         sample_w2=_sample_w2 if enabled and error is None else None,
+        enabled=enabled,
     )
     if runtime is None or ixmm_weights is None:
         return None
@@ -2076,7 +2097,13 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     return state, capacity
 
 
-def prepare_model_decode(model, ep_group, tp_group):
+def prepare_model_decode(
+    model,
+    ep_group,
+    tp_group,
+    *,
+    switch_env: str = V41_IXMM_LL_DECODE_ENV,
+):
     """Agree the target layer list before any rank enters per-layer collectives."""
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
@@ -2098,7 +2125,11 @@ def prepare_model_decode(model, ep_group, tp_group):
         if compute is not None and weights is not None:
             layers[name] = (routed, compute, weights)
 
-    enabled = _ixmm_ll_decode_enabled()
+    enabled = bool(getattr(envs, switch_env))
+    if enabled and layers:
+        enabled = all(
+            _ixmm_ll_decode_enabled(routed) for routed, _, _ in layers.values()
+        )
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
         vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())

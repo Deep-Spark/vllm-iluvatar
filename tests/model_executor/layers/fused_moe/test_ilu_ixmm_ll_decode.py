@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from conftest import requires_cuda
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
 from vllm_iluvatar.model_executor.layers.fused_moe import (
@@ -231,6 +232,173 @@ def test_shape_spec_scopes_3072_width_to_swigluoai():
             top_k=4,
             activation="swigluoai_uninterleave",
         ).validate()
+
+
+def test_ixmm_ll_decode_switch_is_isolated_per_layer(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    assert decode._ixmm_ll_decode_enabled(v41_layer) is False
+
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer,
+        (4,),
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert decode._ixmm_ll_decode_enabled(m3_layer) is True
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    assert decode._ixmm_ll_decode_enabled(v41_layer) is True
+    assert decode._ixmm_ll_decode_enabled(m3_layer) is False
+
+
+def test_prepare_model_decode_does_not_bind_other_models_switch(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        decode, "maybe_prepare_layer", lambda *args, **kwargs: calls.append(args[0])
+    )
+
+    def gather(output, vote, group=None):
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+
+    def make_model(routed):
+        owner = IluFusedMoEEP()
+        owner.experts = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object(),
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=SimpleNamespace(
+                _compute=object(), _runtime_weights=object()
+            ),
+        )
+        return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "0")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == []
+
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer, (4,), switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    decode.prepare_model_decode(
+        make_model(m3_layer),
+        ep_group,
+        tp_group,
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert calls == [m3_layer]
+    calls.clear()
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    decode.prepare_model_decode(
+        make_model(m3_layer),
+        ep_group,
+        tp_group,
+        switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV,
+    )
+    assert calls == []
+
+    calls.clear()
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == [v41_layer]
+
+
+def test_layer_compatibility_error_rejects_static_input_scales():
+    layer = SimpleNamespace(
+        w13_bias=None,
+        w2_bias=None,
+        w13_input_scale=None,
+        w2_input_scale=torch.ones(1),
+    )
+    compute = SimpleNamespace(
+        config=SimpleNamespace(global_num_experts=16),
+        ixmm_nn_support_error=lambda weights: None,
+    )
+    spec = decode.IxmmLLShapeSpec(
+        local_experts=8,
+        ep_size=2,
+        hidden_size=512,
+        intermediate_size=256,
+        top_k=2,
+    )
+    error = decode._layer_compatibility_error(layer, compute, object(), spec)
+    assert error == "static w2_input_scale smooth scales are not supported"
+
+
+def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    calls = []
+
+    def fake_fc1_gemm(x, w, sx, sw, layout, out, **kwargs):
+        calls.append(("gemm", kwargs))
+        out.zero_()
+
+    def fake_oai(**kwargs):
+        calls.append(("oai", kwargs))
+        kwargs["i8_output"].fill_(1)
+        kwargs["output_scales"].fill_(0.5)
+        return kwargs["i8_output"], kwargs["output_scales"]
+
+    backend = SimpleNamespace(
+        config=SimpleNamespace(
+            activation="swigluoai_uninterleave",
+            limit=None,
+            alpha=None,
+            beta=None,
+        ),
+        _ixmm_fc1_gemm=fake_fc1_gemm,
+    )
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((1,), dtype=torch.int8),
+        w13_weight_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(w4a8, "is_v4_weight", lambda weight: False)
+    monkeypatch.setattr(
+        w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    fc1_out = torch.zeros((2, 512), dtype=torch.bfloat16)
+    act_out = torch.empty((2, 256), dtype=torch.int8)
+    act_scale_out = torch.empty(2, dtype=torch.float32)
+    out, scale = w4a8._run_ixmm_fc1_act_quant(
+        backend,
+        torch.zeros((2, 512), dtype=torch.bfloat16),
+        torch.ones(2, dtype=torch.float32),
+        weights,
+        torch.zeros((2, 3), dtype=torch.int32),
+        fc1_out=fc1_out,
+        act_out=act_out,
+        act_scale_out=act_scale_out,
+    )
+    assert out is act_out
+    assert scale is act_scale_out
+    oai = next(kwargs for name, kwargs in calls if name == "oai")
+    assert oai["input"] is fc1_out
+    assert oai["i8_output"] is act_out
+    assert oai["output_scales"] is act_scale_out
+    assert oai["output_format"] == 0
+    assert oai["uninterleave"] is True
+    assert (oai["limit"], oai["alpha"], oai["beta"]) == (7.0, 1.702, 1.0)
 
 
 def test_w4a8_nn_grouped_support_error_accepts_oai_and_rejects_bad_coeffs(
@@ -2194,7 +2362,9 @@ def test_worker_prepares_decode_for_opted_in_models(
     monkeypatch.setattr(decode, "prepare_model_decode", prepare)
     worker.load_model()
     if expected:
-        prepare.assert_called_once_with(model, ep_group, tp_group)
+        prepare.assert_called_once_with(
+            model, ep_group, tp_group, switch_env=decode.V41_IXMM_LL_DECODE_ENV
+        )
     else:
         prepare.assert_not_called()
 
@@ -3352,3 +3522,35 @@ def test_pack_w13_v4_inplace_rejects_upstream_upper_bounds(monkeypatch):
         (2, w4a8._V4_MAX_K, 65536),  # k * (n // 2) > UINT32_MAX
     ):
         assert w4a8.pack_w13_v4_inplace(_FakeCudaWeight(bad_shape), None) is False
+
+
+@requires_cuda
+def test_activation_swigluoai_format0_uninterleave_matches_torch_reference():
+    import ixformer.inference.functions as ixf_ops
+
+    torch.manual_seed(0)
+    hidden = 256
+    x = torch.randn(4, 2 * hidden, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(4, hidden, device="cuda", dtype=torch.int8)
+    scales = torch.empty(4, device="cuda", dtype=torch.float32)
+    ref_out = torch.empty_like(out)
+    ref_scales = torch.empty_like(scales)
+    kwargs = dict(
+        input=x,
+        output_format=0,
+        uninterleave=True,
+        alpha=1.702,
+        beta=1.0,
+        limit=7.0,
+    )
+    ixf_ops.activation_swigluoai_dynamic_scaled_int8(
+        **kwargs, i8_output=out, output_scales=scales, backend="ixformer_native"
+    )
+    ixf_ops.activation_swigluoai_dynamic_scaled_int8(
+        **kwargs,
+        i8_output=ref_out,
+        output_scales=ref_scales,
+        backend="torch",
+    )
+    torch.testing.assert_close(scales, ref_scales, atol=1e-5, rtol=1e-5)
+    assert (out.int() - ref_out.int()).abs().max().item() <= 1

@@ -251,6 +251,7 @@ def _shared_vocab_layers_on_meta():
     MiniMax DSpark checkpoints omit both vocab weights; load_dspark_model
     aliases them from the target model after construction. Allocating
     throwaway copies costs 2 x 2.29 GiB and OOMs DP16+EP16 before aliasing.
+    Model construction is single-threaded during loading.
     """
     orig_embed = qwen3_dflash.VocabParallelEmbedding
     orig_head = qwen3_dflash.ParallelLMHead

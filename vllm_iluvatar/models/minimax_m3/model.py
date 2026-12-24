@@ -10,6 +10,12 @@ like the other OOT models.
 import torch
 
 _MINIMAX_M3_MODEL_TYPES = ("minimax_m3_vl", "minimax_m3", "minimax_m3_text")
+_MINIMAX_M3_ARCHITECTURES = (
+    "MiniMaxM3SparseForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+    "IluMiniMaxM3SparseForCausalLM",
+    "IluMiniMaxM3SparseForConditionalGeneration",
+)
 
 
 def is_minimax_m3_model_config(model_config) -> bool:
@@ -24,7 +30,17 @@ def is_minimax_m3_model_config(model_config) -> bool:
         *(getattr(hf_cfg, "architectures", None) or ()),
         *(getattr(text_cfg, "architectures", None) or ()),
     )
-    return any("MiniMaxM3" in str(arch) for arch in architectures)
+    return any(str(arch) in _MINIMAX_M3_ARCHITECTURES for arch in architectures)
+
+
+def wrap_offloadable_module(module, prefix: str):
+    """Wrap a vocab module only when the offloader accepts extra wrap calls."""
+    from vllm.model_executor.offloader import get_offloader
+
+    offloader = get_offloader()
+    if not getattr(offloader, "supports_tower_offload", False):
+        return module
+    return offloader.wrap_modules(iter([module]), prefix=prefix)[0]
 
 
 def maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, config) -> None:
@@ -40,6 +56,7 @@ def maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, config) -> None:
         decode_graph_token_capacities,
     )
     from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+        MINIMAX_M3_IXMM_LL_DECODE_ENV,
         enable_ixmm_ll_decode,
         is_target_backbone_moe_layer,
     )
@@ -69,6 +86,7 @@ def maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, config) -> None:
     enable_ixmm_ll_decode(
         routed_experts,
         decode_graph_token_capacities(vllm_config, moe.tp_size),
+        switch_env=MINIMAX_M3_IXMM_LL_DECODE_ENV,
     )
 
 

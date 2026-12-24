@@ -421,24 +421,41 @@ class IluWorker(Worker):
             a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
             for a in (getattr(_hf_cfg, "architectures", None) or ())
         )
+        from vllm_iluvatar import envs as ilu_envs
         from vllm_iluvatar.models.minimax_m3.model import is_minimax_m3_model_config
 
+        is_m3_ixmm = (
+            is_minimax_m3_model_config(self.vllm_config.model_config)
+            and ilu_envs.VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE
+        )
         if parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
             model = self.model_runner.get_model()
             use_ll_decode = getattr(type(model), "use_ixmm_ll_decode", None)
             if (
                 is_ilu_dsv41_model_config(self.vllm_config.model_config)
                 or _is_glm_loop
-                or is_minimax_m3_model_config(self.vllm_config.model_config)
+                or is_m3_ixmm
                 or (use_ll_decode is not None and use_ll_decode())
             ):
                 from vllm.distributed import get_ep_group, get_tp_group
 
-                from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (  # noqa: E501
+                from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (
+                    MINIMAX_M3_IXMM_LL_DECODE_ENV,
+                    V41_IXMM_LL_DECODE_ENV,
                     prepare_model_decode,
                 )
 
-                prepare_model_decode(model, get_ep_group(), get_tp_group())
+                switch_env = (
+                    MINIMAX_M3_IXMM_LL_DECODE_ENV
+                    if is_m3_ixmm
+                    else V41_IXMM_LL_DECODE_ENV
+                )
+                prepare_model_decode(
+                    model,
+                    get_ep_group(),
+                    get_tp_group(),
+                    switch_env=switch_env,
+                )
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner

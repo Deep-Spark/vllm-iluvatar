@@ -51,36 +51,6 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             raise ValueError(
                 f"IluMoEBatchedExpertsW4A8 requires quant_mode='w4a8', got {self.quant_mode!r}"
             )
-        # Grow-only buffer used only when the grouped OAI kernel is unavailable.
-        self._interleave_buf = None
-
-    def _halves_to_interleaved(self, x: torch.Tensor) -> torch.Tensor:
-        """Convert packed ``[gates; ups]`` to interleaved ``[g0,u0,g1,u1,...]``."""
-        d = x.shape[-1] // 2
-        n = x.shape[0]
-        buf = self._interleave_buf
-        if (
-            buf is None
-            or buf.device != x.device
-            or buf.dtype != x.dtype
-            or buf.shape[0] < n
-            or buf.shape[1] != x.shape[-1]
-        ):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "W4A8 batched OAI interleave buffer undersized during CUDA "
-                    f"graph capture (need={(n, x.shape[-1])}, have="
-                    f"{None if buf is None else tuple(buf.shape)})"
-                )
-            cap_n = max(n, 1 if buf is None else buf.shape[0] * 2)
-            self._interleave_buf = torch.empty(
-                cap_n, x.shape[-1], device=x.device, dtype=x.dtype
-            )
-            buf = self._interleave_buf
-        out = buf[:n]
-        out[..., 0::2].copy_(x[..., :d])
-        out[..., 1::2].copy_(x[..., d:])
-        return out
 
     def _batched_activation_quant(
         self,

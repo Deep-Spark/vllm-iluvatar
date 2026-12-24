@@ -36,7 +36,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from vllm.model_executor.offloader import get_offloader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle3,
@@ -75,7 +74,10 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
 from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     IluQuantConfig,
 )
-from vllm_iluvatar.models.minimax_m3.model import maybe_enable_ixmm_ll_decode
+from vllm_iluvatar.models.minimax_m3.model import (
+    maybe_enable_ixmm_ll_decode,
+    wrap_offloadable_module,
+)
 from vllm_iluvatar.models.minimax_m3.w4a8.attention import (
     IluMiniMaxM3Attention,
     IluMiniMaxM3SparseAttention,
@@ -474,10 +476,9 @@ class IluMiniMaxM3Model(nn.Module, EagleModelMixin):
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens",
             )
-            self.embed_tokens = get_offloader().wrap_modules(
-                iter([self.embed_tokens]),
-                prefix=maybe_prefix(prefix, "embed_tokens"),
-            )[0]
+            self.embed_tokens = wrap_offloadable_module(
+                self.embed_tokens, maybe_prefix(prefix, "embed_tokens")
+            )
         else:
             self.embed_tokens = PPMissingLayer()
 
@@ -720,9 +721,9 @@ class IluMiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
-            self.lm_head = get_offloader().wrap_modules(
-                iter([self.lm_head]), prefix=maybe_prefix(prefix, "lm_head")
-            )[0]
+            self.lm_head = wrap_offloadable_module(
+                self.lm_head, maybe_prefix(prefix, "lm_head")
+            )
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)

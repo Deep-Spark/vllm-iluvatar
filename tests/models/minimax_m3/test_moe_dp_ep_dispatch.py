@@ -56,6 +56,83 @@ def test_is_minimax_m3_model_config_matches_model_types_and_architectures():
     assert not is_minimax_m3_model_config(
         SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"))
     )
+    assert not is_minimax_m3_model_config(
+        SimpleNamespace(architectures=["MiniMaxM3Draft"])
+    )
+
+
+def test_shared_vocab_layers_on_meta_builds_on_meta_and_restores(monkeypatch):
+    from vllm_iluvatar.models.minimax_m3 import dspark
+
+    devices = []
+
+    class _Embed:
+        def __init__(self):
+            devices.append(torch.empty(0).device.type)
+
+    class _Head:
+        def __init__(self):
+            devices.append(torch.empty(0).device.type)
+
+    monkeypatch.setattr(dspark.qwen3_dflash, "VocabParallelEmbedding", _Embed)
+    monkeypatch.setattr(dspark.qwen3_dflash, "ParallelLMHead", _Head)
+    with dspark._shared_vocab_layers_on_meta():
+        assert dspark.qwen3_dflash.VocabParallelEmbedding is not _Embed
+        dspark.qwen3_dflash.VocabParallelEmbedding()
+        dspark.qwen3_dflash.ParallelLMHead()
+    assert devices == ["meta", "meta"]
+    assert dspark.qwen3_dflash.VocabParallelEmbedding is _Embed
+    assert dspark.qwen3_dflash.ParallelLMHead is _Head
+    with pytest.raises(RuntimeError):
+        with dspark._shared_vocab_layers_on_meta():
+            raise RuntimeError("boom")
+    assert dspark.qwen3_dflash.VocabParallelEmbedding is _Embed
+    assert dspark.qwen3_dflash.ParallelLMHead is _Head
+
+
+def test_wrap_offloadable_module_honors_single_wrap_offloaders(monkeypatch):
+    import vllm.model_executor.offloader as offloader_mod
+
+    from vllm_iluvatar.models.minimax_m3 import model as m3_model
+
+    calls = []
+
+    class _SingleCallOffloader:
+        supports_tower_offload = False
+
+        def wrap_modules(self, modules_generator, prefix=""):
+            assert not calls, "decoder-stack offloader must wrap only once"
+            calls.append(prefix)
+            return list(modules_generator)
+
+    offloader = _SingleCallOffloader()
+    monkeypatch.setattr(offloader_mod, "get_offloader", lambda: offloader)
+    module = torch.nn.Identity()
+    assert m3_model.wrap_offloadable_module(module, "model.embed_tokens") is module
+    offloader.wrap_modules(iter([module]))
+    assert m3_model.wrap_offloadable_module(module, "lm_head") is module
+    assert len(calls) == 1
+
+
+def test_wrap_offloadable_module_wraps_extra_modules_for_uva(monkeypatch):
+    import vllm.model_executor.offloader as offloader_mod
+
+    from vllm_iluvatar.models.minimax_m3 import model as m3_model
+
+    calls = []
+
+    class _TowerOffloader:
+        supports_tower_offload = True
+
+        def wrap_modules(self, modules_generator, prefix=""):
+            calls.append(prefix)
+            return list(modules_generator)
+
+    monkeypatch.setattr(offloader_mod, "get_offloader", lambda: _TowerOffloader())
+    module = torch.nn.Identity()
+    assert m3_model.wrap_offloadable_module(module, "embed_tokens") is module
+    assert m3_model.wrap_offloadable_module(module, "lm_head") is module
+    assert calls == ["embed_tokens", "lm_head"]
 
 
 def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
@@ -76,7 +153,9 @@ def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
     monkeypatch.setattr(
         decode_mod,
         "enable_ixmm_ll_decode",
-        lambda routed, capacities: calls.append((routed, capacities)),
+        lambda routed, capacities, **kw: calls.append(
+            (routed, capacities, kw.get("switch_env"))
+        ),
     )
     routed = object()
     moe = SimpleNamespace(
@@ -109,7 +188,9 @@ def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
 
     parallel.data_parallel_size = 16
     m3_model.maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, object())
-    assert calls == [(routed, (24,))]
+    assert calls == [
+        (routed, (24,), decode_mod.MINIMAX_M3_IXMM_LL_DECODE_ENV)
+    ]
 
 
 def test_m31_moe_classes_mixin_ep_and_keep_ixinfer_w4a8():

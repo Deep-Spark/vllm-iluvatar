@@ -533,6 +533,7 @@ if TYPE_CHECKING:
     VLLM_ILU_GLM_DSA_INT8_KV: bool = False
     VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB: int = 320
     VLLM_ILU_GLM_MTP_FP8_LM_HEAD: bool = True
+    VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD: bool = False
     VLLM_ILU_GLM_DSA_FP8_ABSORB_UP: bool = True
     VLLM_ILU_MOE_DECODE_PREQUANT_FP8: bool = True
     VLLM_ILU_MOE_DECODE_PREQUANT_INT8: bool = False
@@ -1294,6 +1295,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_W4A8_PANEL4D": _bool_reader("VLLM_ILU_MOE_W4A8_PANEL4D", "0"),
     "VLLM_ILU_GLM_MTP_FP8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1"),
+    "VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD": _bool_reader(
+        "VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "0"
+    ),
     "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP": _bool_reader(
         "VLLM_ILU_GLM_DSA_FP8_ABSORB_UP", "1"
     ),

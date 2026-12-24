@@ -79,3 +79,33 @@ def test_glm_loop_mtp_inner_model_skip_topk_and_compact_indices():
     slot_ids = torch.tensor([5, 11, 17, 23], dtype=torch.int64)
     inner.compact_topk_indices(slot_ids)
     assert torch.equal(buf[:4], expected_before[slot_ids])
+
+
+def test_glm_loop_top_level_index_share_precedence(monkeypatch):
+    from vllm_iluvatar.config.speculative import make_hf_config_override
+
+    override = make_hf_config_override(lambda cfg: cfg)
+
+    # Unset env: top-level False propagates when text_config omits the field.
+    monkeypatch.delenv("VLLM_ILU_GLM_MTP_SHARE_INDEX", raising=False)
+    outer_top_false = GlmLoopConfig(
+        architectures=["GlmLoopForConditionalGeneration"],
+        index_share_for_mtp_iteration=False,
+    )
+    assert override(deepcopy(outer_top_false)).index_share_for_mtp_iteration is False
+
+    # Unset env: explicit text_config False wins over top-level True.
+    outer_text_wins = GlmLoopConfig(
+        architectures=["GlmLoopForConditionalGeneration"],
+        text_config={"index_share_for_mtp_iteration": False},
+        index_share_for_mtp_iteration=True,
+    )
+    assert override(deepcopy(outer_text_wins)).index_share_for_mtp_iteration is False
+
+    # Explicit env=0 overrides top-level True.
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_SHARE_INDEX", "0")
+    outer_env_wins = GlmLoopConfig(
+        architectures=["GlmLoopForConditionalGeneration"],
+        index_share_for_mtp_iteration=True,
+    )
+    assert override(deepcopy(outer_env_wins)).index_share_for_mtp_iteration is False

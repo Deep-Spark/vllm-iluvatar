@@ -1974,7 +1974,12 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
                 if name is not None:
                     yield name, value
 
-        return AutoWeightsLoader(self).load_weights(remapped())
+        loaded = AutoWeightsLoader(self).load_weights(remapped())
+        if "lm_head.weight" in loaded and getattr(self, "lm_head", None) is not None:
+            self.lm_head._ilu_load_generation = (
+                getattr(self.lm_head, "_ilu_load_generation", 0) + 1
+            )
+        return loaded
 
 
 def register_model():

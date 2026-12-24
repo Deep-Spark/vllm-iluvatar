@@ -21,7 +21,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import torch
-from torch.distributed import ProcessGroup, all_gather
+from torch.distributed import ProcessGroup, all_gather_into_tensor
 
 # floor(2^32 / phi): Knuth hash multiplier, same as the Triton kernel so the
 # torch fallback picks the same replica / physical ids.
@@ -31,6 +31,31 @@ ILU_EPLB_KNUTH_MULTIPLIER = 2654435769
 # -----------------------------------------------------------------------
 # EPLB mapping (pure-torch replacement for the Triton kernel)
 # -----------------------------------------------------------------------
+def _resolve_dp_token_slice(num_tokens: int) -> tuple[int, int] | None:
+    """Return ``(tok_start, tok_end)`` owned by this DP rank in gathered ``topk_ids``."""
+    from vllm.distributed import get_dp_group
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    if not is_forward_context_available():
+        return None
+    dp_md = getattr(get_forward_context(), "dp_metadata", None)
+    if dp_md is None:
+        return None
+    sizes = (
+        dp_md.get_chunk_sizes_across_dp_rank()
+        if getattr(dp_md, "local_sizes", None) is not None
+        else getattr(dp_md, "num_tokens_across_dp_cpu", None)
+    )
+    if sizes is None or (isinstance(sizes, torch.Tensor) and sizes.is_cuda):
+        return None
+    sizes_list = sizes.tolist() if isinstance(sizes, torch.Tensor) else list(sizes)
+    if len(sizes_list) <= 1 or sum(sizes_list) != num_tokens:
+        return None
+    dp_rank = get_dp_group().rank_in_group
+    tok_start = sum(sizes_list[:dp_rank])
+    return tok_start, tok_start + sizes_list[dp_rank]
+
+
 def ilu_eplb_map_and_record(
     topk_ids: torch.Tensor,
     expert_load_view: torch.Tensor,
@@ -68,7 +93,11 @@ def ilu_eplb_map_and_record(
     )
 
     rec_mask = (physical_id >= 0) & (physical_id < out_size)
-    if num_unpadded_tokens is not None:
+    dp_slice = _resolve_dp_token_slice(int(topk_ids.shape[0]))
+    if dp_slice is not None:
+        tok_start, tok_end = dp_slice
+        rec_mask &= (token_idx >= tok_start) & (token_idx < tok_end)
+    elif num_unpadded_tokens is not None:
         is_unpadded = idx < (
             num_unpadded_tokens.reshape(-1)[0].to(torch.int64) * num_active_experts
         )
@@ -86,6 +115,12 @@ def ilu_eplb_map_and_record(
 # -----------------------------------------------------------------------
 # Expert-weight reshuffling (all_gather replacement for ncclSend/Recv)
 # -----------------------------------------------------------------------
+# Target upper bound on the transient all_gather buffer during EPLB weight
+# reshuffling (bytes). Chunks along the local-expert dimension keep peak extra
+# VRAM well below 0.5 GiB even on 16-rank W4A8 models.
+_ILU_EPLB_MAX_GATHER_BYTES = 512 * 1024 * 1024
+
+
 def ilu_rearrange_expert_weights_allgather(
     num_moe_layers: int,
     num_local_physical_experts: int,
@@ -95,38 +130,128 @@ def ilu_rearrange_expert_weights_allgather(
     old_global_expert_indices_cpu: np.ndarray,
     new_global_expert_indices_cpu: np.ndarray,
     ep_group: ProcessGroup,
+    *,
+    expert_buffer: Sequence[torch.Tensor] | None = None,
+    is_profile: bool = False,
 ) -> None:
-    """All-gather based expert-weight reshuffle (deadlock-free on corex)."""
+    """Chunked byte-view all_gather expert-weight reshuffle (deadlock-free on corex).
+
+    Gathers at most ``_ILU_EPLB_MAX_GATHER_BYTES`` of raw uint8 bytes per call
+    and reuses upstream's pre-allocated ``expert_buffer`` as staging memory,
+    keeping peak transient VRAM small and dtype-agnostic (FP8/INT8/BF16/FP32).
+    """
+
+    def _chunk_size(w: torch.Tensor) -> tuple[int, int]:
+        expert_nbytes = (w.numel() // num_local_physical_experts) * w.element_size()
+        denom = max(1, ep_size * expert_nbytes)
+        chunk_e = max(
+            1,
+            min(num_local_physical_experts, _ILU_EPLB_MAX_GATHER_BYTES // denom),
+        )
+        return chunk_e, expert_nbytes
+
+    if is_profile:
+        if num_moe_layers > 0 and expert_weights and expert_weights[0]:
+            largest = max(expert_weights[0], key=lambda t: t.numel() * t.element_size())
+            chunk_e, expert_nbytes = _chunk_size(largest)
+            w_chunk_u8 = (
+                largest[:chunk_e]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(chunk_e, expert_nbytes)
+            )
+            gathered_u8 = torch.empty(
+                (ep_size, chunk_e, expert_nbytes),
+                dtype=torch.uint8,
+                device=largest.device,
+            )
+            all_gather_into_tensor(gathered_u8, w_chunk_u8, group=ep_group)
+            is_cuda = largest.is_cuda
+            del gathered_u8, w_chunk_u8
+            if is_cuda:
+                torch.cuda.synchronize()
+        return
+
+    local_lo = ep_rank * num_local_physical_experts
+    local_hi = local_lo + num_local_physical_experts
+    has_cuda = False
     for layer_idx in range(num_moe_layers):
         old_l = old_global_expert_indices_cpu[layer_idx]
         new_l = new_global_expert_indices_cpu[layer_idx]
+        if np.array_equal(old_l, new_l):
+            continue
 
-        gathered: list[list[torch.Tensor]] = []
-        for w in expert_weights[layer_idx]:
-            w_contig = w.contiguous()
-            buf = [torch.empty_like(w_contig) for _ in range(ep_size)]
-            all_gather(buf, w_contig, group=ep_group)
-            gathered.append(buf)
-
+        src_plan: list[tuple[int, int] | None] = []
         for j in range(num_local_physical_experts):
-            global_new = ep_rank * num_local_physical_experts + j
-            logical = int(new_l[global_new])
+            logical = int(new_l[local_lo + j])
             if logical < 0:
+                src_plan.append(None)
                 continue
             matches = np.flatnonzero(old_l == logical)
             if matches.size == 0:
+                src_plan.append(None)
                 continue
-
-            local_lo = ep_rank * num_local_physical_experts
-            local_hi = local_lo + num_local_physical_experts
             local_matches = matches[(matches >= local_lo) & (matches < local_hi)]
             src_g = int(local_matches[0] if local_matches.size else matches[0])
-            src_r, src_i = divmod(src_g, num_local_physical_experts)
-            for wi in range(len(expert_weights[layer_idx])):
-                expert_weights[layer_idx][wi][j].copy_(gathered[wi][src_r][src_i])
+            src_plan.append(divmod(src_g, num_local_physical_experts))
 
-        del gathered
-    torch.cuda.synchronize()
+        for w_idx, w in enumerate(expert_weights[layer_idx]):
+            has_cuda = has_cuda or w.is_cuda
+            chunk_e, expert_nbytes = _chunk_size(w)
+            if chunk_e >= num_local_physical_experts:
+                w_u8 = (
+                    w.contiguous()
+                    .view(torch.uint8)
+                    .reshape(num_local_physical_experts, expert_nbytes)
+                )
+                gathered_u8 = torch.empty(
+                    (ep_size, num_local_physical_experts, expert_nbytes),
+                    dtype=torch.uint8,
+                    device=w.device,
+                )
+                all_gather_into_tensor(gathered_u8, w_u8, group=ep_group)
+                gathered = gathered_u8.view(w.dtype).view(
+                    ep_size, num_local_physical_experts, *w.shape[1:]
+                )
+                for j, src in enumerate(src_plan):
+                    if src is not None:
+                        w[j].copy_(gathered[src[0], src[1]])
+                del gathered, gathered_u8, w_u8
+                continue
+
+            buf_ok = (
+                expert_buffer is not None
+                and w_idx < len(expert_buffer)
+                and expert_buffer[w_idx].shape == w.shape
+                and expert_buffer[w_idx].dtype == w.dtype
+                and expert_buffer[w_idx].device == w.device
+            )
+            dst = expert_buffer[w_idx] if buf_ok else torch.empty_like(w)
+            for j, src in enumerate(src_plan):
+                if src is None:
+                    dst[j].copy_(w[j])
+            for c0 in range(0, num_local_physical_experts, chunk_e):
+                c1 = min(c0 + chunk_e, num_local_physical_experts)
+                cur = c1 - c0
+                w_chunk_u8 = (
+                    w[c0:c1].contiguous().view(torch.uint8).reshape(cur, expert_nbytes)
+                )
+                gathered_u8 = torch.empty(
+                    (ep_size, cur, expert_nbytes),
+                    dtype=torch.uint8,
+                    device=w.device,
+                )
+                all_gather_into_tensor(gathered_u8, w_chunk_u8, group=ep_group)
+                gathered = gathered_u8.view(w.dtype).view(ep_size, cur, *w.shape[1:])
+                for j, src in enumerate(src_plan):
+                    if src is not None and c0 <= src[1] < c1:
+                        dst[j].copy_(gathered[src[0], src[1] - c0])
+                del gathered, gathered_u8, w_chunk_u8
+            w.copy_(dst)
+            if not buf_ok:
+                del dst
+    if has_cuda:
+        torch.cuda.synchronize()
 
 
 # -----------------------------------------------------------------------
@@ -227,16 +352,21 @@ def _install_rebalance_patches() -> None:
         rank_mapping: dict[int, int] | None = None,
     ) -> None:
         if is_profile:
-            return _orig(
-                old_global_expert_indices,
-                new_global_expert_indices,
-                expert_weights,
-                expert_buffer,
-                ep_group,
-                communicator,
-                is_profile=is_profile,
-                rank_mapping=rank_mapping,
+            num_moe_layers = old_global_expert_indices.shape[0]
+            num_local_physical_experts = expert_weights[0][0].shape[0]
+            ilu_rearrange_expert_weights_allgather(
+                num_moe_layers=num_moe_layers,
+                num_local_physical_experts=num_local_physical_experts,
+                ep_rank=ep_group.rank(),
+                ep_size=ep_group.size(),
+                expert_weights=expert_weights,
+                old_global_expert_indices_cpu=old_global_expert_indices.cpu().numpy(),
+                new_global_expert_indices_cpu=new_global_expert_indices.cpu().numpy(),
+                ep_group=ep_group,
+                expert_buffer=expert_buffer,
+                is_profile=True,
             )
+            return
 
         if rank_mapping is not None:
             if len(rank_mapping) == ep_group.size():
@@ -269,6 +399,7 @@ def _install_rebalance_patches() -> None:
             old_global_expert_indices_cpu=(old_global_expert_indices.cpu().numpy()),
             new_global_expert_indices_cpu=(new_global_expert_indices.cpu().numpy()),
             ep_group=ep_group,
+            expert_buffer=expert_buffer,
         )
 
     rebalance_execute.rearrange_expert_weights_inplace = (

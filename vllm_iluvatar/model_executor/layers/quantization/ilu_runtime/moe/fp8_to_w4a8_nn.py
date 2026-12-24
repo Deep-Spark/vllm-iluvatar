@@ -171,6 +171,10 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
             max_pending_shards=pending,
         )
 
+    @property
+    def supports_eplb(self) -> bool:
+        return True
+
     def create_weights(
         self,
         layer,
@@ -185,12 +189,11 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
         if (
             self.has_bias
             or not moe.is_act_and_mul
-            or getattr(layer, "enable_eplb", False)
             or moe.hidden_dim_unpadded != h
             or moe.intermediate_size_per_partition_unpadded not in (None, i)
         ):
             raise ValueError(
-                "W4A8 NN needs bias-free gate/up experts without EPLB/source padding"
+                "W4A8 NN needs bias-free gate/up experts without source padding"
             )
         if tuple(self.weight_block_size or ()) != (128, 128) or h % 128 or i % 128:
             raise ValueError("W4A8 NN requires 128-aligned block-FP8 TP shards")

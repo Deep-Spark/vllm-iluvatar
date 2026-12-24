@@ -248,3 +248,279 @@ class TestEplbMapAndRecord:
         assert result[0, 0].item() in (0, 1)
         # Token 2 selects expert 1 -> physical 2 or 3
         assert result[2, 0].item() in (2, 3)
+
+
+# ---------------------------------------------------------------------------
+# DP-sliced load recording, chunked uint8 all_gather reshuffle, W4A8 supports_eplb
+# ---------------------------------------------------------------------------
+
+
+class TestEplbDpSliceAndChunkedAllgather:
+    def test_dp_sliced_load_recording_counts_only_local_rank_tokens(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import vllm.distributed as vllm_dist
+        import vllm.forward_context as fwd_ctx_mod
+
+        # 5 gathered tokens across 2 DP ranks: rank 0 owns [0..2), rank 1 owns [2..5).
+        dp_md = SimpleNamespace(
+            local_sizes=[2, 3],
+            get_chunk_sizes_across_dp_rank=lambda: [2, 3],
+        )
+        monkeypatch.setattr(fwd_ctx_mod, "is_forward_context_available", lambda: True)
+        monkeypatch.setattr(
+            fwd_ctx_mod,
+            "get_forward_context",
+            lambda: SimpleNamespace(dp_metadata=dp_md),
+        )
+        monkeypatch.setattr(
+            vllm_dist,
+            "get_dp_group",
+            lambda: SimpleNamespace(rank_in_group=1),
+        )
+
+        topk_ids = torch.tensor([[0], [0], [1], [2], [2]], dtype=torch.int32)
+        expert_load = torch.zeros(4, dtype=torch.float32)
+        logical_map = torch.arange(4, dtype=torch.int32).unsqueeze(1)
+        replica_count = torch.ones(4, dtype=torch.int32)
+        record_enabled = torch.tensor([1], dtype=torch.int32)
+
+        out = ilu_eplb_map_and_record(
+            topk_ids, expert_load, logical_map, replica_count, record_enabled
+        )
+        torch.testing.assert_close(out, topk_ids)
+        # Only tokens [2..5) belong to DP rank 1 -> experts {1: 1, 2: 2}, expert 0 = 0.
+        torch.testing.assert_close(
+            expert_load, torch.tensor([0.0, 1.0, 2.0, 0.0], dtype=torch.float32)
+        )
+
+    def test_chunked_uint8_allgather_reshuffle_and_profile(self, monkeypatch):
+        import numpy as np
+
+        from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+            ilu_elastic_ep as ep_mod,
+        )
+
+        # 2 ranks, 3 local physical experts per rank -> 6 global physical slots.
+        # Layer 0 changes mapping (with a redundant copy); Layer 1 is unchanged (skipped).
+        ep_size = 2
+        local_e = 3
+        old_map = np.array(
+            [
+                [0, 1, 2, 3, 4, 0],
+                [0, 1, 2, 3, 4, 5],
+            ],
+            dtype=np.int64,
+        )
+        new_map = np.array(
+            [
+                [4, 0, 3, 2, 1, 4],
+                [0, 1, 2, 3, 4, 5],
+            ],
+            dtype=np.int64,
+        )
+        # Global int8 weights and float32 scales per logical expert id (value encodes id).
+        rank_w = [
+            [
+                torch.stack(
+                    [
+                        torch.full((4, 8), int(e), dtype=torch.int8)
+                        for e in old_map[0, :3]
+                    ]
+                ),
+                torch.stack(
+                    [
+                        torch.full((4,), float(e) + 0.5, dtype=torch.float32)
+                        for e in old_map[0, :3]
+                    ]
+                ),
+            ],
+            [
+                torch.stack(
+                    [
+                        torch.full((4, 8), int(e), dtype=torch.int8)
+                        for e in old_map[0, 3:]
+                    ]
+                ),
+                torch.stack(
+                    [
+                        torch.full((4,), float(e) + 0.5, dtype=torch.float32)
+                        for e in old_map[0, 3:]
+                    ]
+                ),
+            ],
+        ]
+        unchanged_w = [
+            torch.zeros((local_e, 4, 8), dtype=torch.int8),
+            torch.zeros((local_e, 4), dtype=torch.float32),
+        ]
+
+        # Force chunk_e == 1 by capping transient gather bytes to 2 * 32 = 64 bytes.
+        monkeypatch.setattr(ep_mod, "_ILU_EPLB_MAX_GATHER_BYTES", 64)
+
+        calls: list[tuple[int, int, int]] = []
+        active_w_idx = 0
+
+        def fake_all_gather(output_tensor, input_tensor, group=None):
+            calls.append(tuple(output_tensor.shape))
+            cur = input_tensor.shape[0]
+            # Locate which slice [c0:c1] of rank 0 matches input_tensor.
+            src0 = rank_w[0][active_w_idx]
+            src1 = rank_w[1][active_w_idx]
+            nbytes = input_tensor.shape[1]
+            s0_u8 = src0.contiguous().view(torch.uint8).reshape(local_e, nbytes)
+            s1_u8 = src1.contiguous().view(torch.uint8).reshape(local_e, nbytes)
+            for c0 in range(0, local_e - cur + 1):
+                if torch.equal(s0_u8[c0 : c0 + cur], input_tensor):
+                    output_tensor[0].copy_(s0_u8[c0 : c0 + cur])
+                    output_tensor[1].copy_(s1_u8[c0 : c0 + cur])
+                    return
+            raise AssertionError("Unexpected chunk input")
+
+        monkeypatch.setattr(ep_mod, "all_gather_into_tensor", fake_all_gather)
+
+        # Profile mode: single chunked gather on largest tensor only, leaves weights intact.
+        w0_before = [t.clone() for t in rank_w[0]]
+        ep_mod.ilu_rearrange_expert_weights_allgather(
+            num_moe_layers=2,
+            num_local_physical_experts=local_e,
+            ep_rank=0,
+            ep_size=ep_size,
+            expert_weights=[rank_w[0], unchanged_w],
+            old_global_expert_indices_cpu=old_map,
+            new_global_expert_indices_cpu=new_map,
+            ep_group=MagicMock(),
+            is_profile=True,
+        )
+        assert len(calls) == 1
+        assert calls[0] == (ep_size, 1, 32)
+        for a, b in zip(rank_w[0], w0_before):
+            assert torch.equal(a, b)
+
+        # Real reshuffle on rank 0 with pre-allocated expert_buffer; layer 1 must be skipped.
+        calls.clear()
+        orig_copy = [t.clone() for t in rank_w[0]]
+        # Keep immutable snapshots for fake_all_gather lookup as rank_w[0] mutates in-place.
+        snap_rank0 = [t.clone() for t in rank_w[0]]
+        snap_rank1 = [t.clone() for t in rank_w[1]]
+
+        def fake_all_gather_real(output_tensor, input_tensor, group=None):
+            calls.append(tuple(output_tensor.shape))
+            cur, nbytes = input_tensor.shape
+            w_idx = 0 if nbytes == 32 else 1
+            s0_u8 = (
+                snap_rank0[w_idx]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(local_e, nbytes)
+            )
+            s1_u8 = (
+                snap_rank1[w_idx]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(local_e, nbytes)
+            )
+            for c0 in range(0, local_e - cur + 1):
+                if torch.equal(s0_u8[c0 : c0 + cur], input_tensor):
+                    output_tensor[0].copy_(s0_u8[c0 : c0 + cur])
+                    output_tensor[1].copy_(s1_u8[c0 : c0 + cur])
+                    return
+            raise AssertionError("Unexpected chunk input")
+
+        monkeypatch.setattr(ep_mod, "all_gather_into_tensor", fake_all_gather_real)
+        expert_buffer = [torch.empty_like(t) for t in orig_copy]
+
+        ep_mod.ilu_rearrange_expert_weights_allgather(
+            num_moe_layers=2,
+            num_local_physical_experts=local_e,
+            ep_rank=0,
+            ep_size=ep_size,
+            expert_weights=[rank_w[0], unchanged_w],
+            old_global_expert_indices_cpu=old_map,
+            new_global_expert_indices_cpu=new_map,
+            ep_group=MagicMock(),
+            expert_buffer=expert_buffer,
+        )
+        # w_idx=0: 3 chunks of 1 expert (32B); w_idx=1: 2 chunks (16B * 2 = 32B -> chunk_e=2)
+        # Layer 1 unchanged -> skipped (no extra calls).
+        assert calls == [(2, 1, 32), (2, 1, 32), (2, 1, 32), (2, 2, 16), (2, 1, 16)]
+        expected_ids = [4, 0, 3]
+        for j, eid in enumerate(expected_ids):
+            assert torch.equal(
+                rank_w[0][0][j], torch.full((4, 8), eid, dtype=torch.int8)
+            )
+            assert torch.equal(
+                rank_w[0][1][j], torch.full((4,), float(eid) + 0.5, dtype=torch.float32)
+            )
+
+    def test_glm_loop_load_decoder_weights_redundant_experts_and_packed_gate_up(
+        self, monkeypatch
+    ):
+        import torch.nn as nn
+
+        from vllm_iluvatar.models.glm_loop import model as glm_model
+
+        class _DummyModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w13 = nn.Parameter(torch.zeros((3, 4, 2)))
+                self.w2 = nn.Parameter(torch.zeros((3, 2, 2)))
+                self.calls: list[tuple[str, int, str]] = []
+
+                def _loader(
+                    param, tensor, name, *, shard_id, expert_id, return_success
+                ):
+                    self.calls.append((name, expert_id, shard_id))
+                    return True
+
+                self.w13.weight_loader = _loader
+                self.w2.weight_loader = _loader
+                self.w13.shard_dim = 0
+
+            def named_parameters(self, *args, **kwargs):
+                yield "layers.0.mlp.experts.w13_weight", self.w13
+                yield "layers.0.mlp.experts.w2_weight", self.w2
+
+        def fake_mapping(
+            module,
+            gate_proj,
+            down_proj,
+            up_proj,
+            num_experts,
+            *,
+            num_redundant_experts=0,
+        ):
+            assert num_experts == 2 and num_redundant_experts == 1
+            # Logical expert 0 maps to physical slots 0 and 2 (redundant); expert 1 -> slot 1.
+            return [
+                ("experts.w13_", "experts.0.gate_proj.", 0, "w1"),
+                ("experts.w13_", "experts.0.gate_proj.", 2, "w1"),
+                ("experts.w13_", "experts.0.up_proj.", 0, "w3"),
+                ("experts.w13_", "experts.0.up_proj.", 2, "w3"),
+                ("experts.w13_", "experts.1.gate_proj.", 1, "w1"),
+                ("experts.w13_", "experts.1.up_proj.", 1, "w3"),
+                ("experts.w2_", "experts.0.down_proj.", 0, "w2"),
+                ("experts.w2_", "experts.0.down_proj.", 2, "w2"),
+                ("experts.w2_", "experts.1.down_proj.", 1, "w2"),
+            ]
+
+        monkeypatch.setattr(
+            glm_model, "fused_moe_make_expert_params_mapping", fake_mapping
+        )
+        mod = _DummyModule()
+        packed_weights = [
+            ("layers.0.mlp.experts.gate_up_proj", torch.ones((2, 4, 2))),
+            ("layers.0.mlp.experts.down_proj", torch.ones((2, 2, 2))),
+        ]
+        loaded = glm_model.load_decoder_weights(
+            mod, packed_weights, num_experts=2, num_redundant_experts=1
+        )
+        assert loaded == {
+            "layers.0.mlp.experts.w13_weight",
+            "layers.0.mlp.experts.w2_weight",
+        }
+        # Logical expert 0 must populate both slot 0 and redundant slot 2 for w1, w3, w2.
+        assert ("layers.0.mlp.experts.w13_weight", 0, "w1") in mod.calls
+        assert ("layers.0.mlp.experts.w13_weight", 2, "w1") in mod.calls
+        assert ("layers.0.mlp.experts.w13_weight", 2, "w3") in mod.calls
+        assert ("layers.0.mlp.experts.w2_weight", 2, "w2") in mod.calls

@@ -240,6 +240,13 @@ class GlmLoopMoE(nn.Module, IluFusedMoEEP):
             if config.n_shared_experts
             else None
         )
+        enable_eplb = bool(getattr(parallel_config, "enable_eplb", False))
+        eplb_cfg = getattr(parallel_config, "eplb_config", None)
+        num_redundant_experts = (
+            int(getattr(eplb_cfg, "num_redundant_experts", 0))
+            if enable_eplb and eplb_cfg is not None
+            else 0
+        )
         self.experts = FusedMoEFactory(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
@@ -254,6 +261,8 @@ class GlmLoopMoE(nn.Module, IluFusedMoEEP):
             scoring_func=config.scoring_func,
             routed_scaling_factor=config.routed_scaling_factor,
             e_score_correction_bias=self.gate.e_score_correction_bias,
+            enable_eplb=enable_eplb,
+            num_redundant_experts=num_redundant_experts,
             router_logits_dtype=torch.float32,
             gate=self.gate,
             shared_experts=self.shared_experts,
@@ -720,6 +729,13 @@ class GlmLoopModel(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
+        parallel_config = vllm_config.parallel_config
+        eplb_cfg = getattr(parallel_config, "eplb_config", None)
+        self.num_redundant_experts = (
+            int(getattr(eplb_cfg, "num_redundant_experts", 0))
+            if getattr(parallel_config, "enable_eplb", False) and eplb_cfg is not None
+            else 0
+        )
         self.layout = layout = GlmLoopLayout.from_config(config)
         pp_rank, pp_size = _resolve_pp_rank_and_size(vllm_config)
         self.pp_plan: GlmLoopPPPlan = build_glm_loop_pp_plan(
@@ -1725,7 +1741,12 @@ class GlmLoopModel(nn.Module):
         raise RuntimeError("Unreachable loop exit in GlmLoopModel.forward")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return load_decoder_weights(self, weights, self.config.n_routed_experts)
+        return load_decoder_weights(
+            self,
+            weights,
+            self.config.n_routed_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
 
 
 _PACKED = {
@@ -1734,18 +1755,24 @@ _PACKED = {
 }
 
 
-def load_decoder_weights(module, weights, num_experts):
+def load_decoder_weights(module, weights, num_experts, *, num_redundant_experts=0):
     params = dict(module.named_parameters())
-    expert_mapping = {
-        weight_part.removeprefix("experts.").removesuffix("."): (
-            param_part,
-            expert_id,
-            shard_id,
-        )
-        for param_part, weight_part, expert_id, shard_id in fused_moe_make_expert_params_mapping(
-            module, "gate_proj", "down_proj", "up_proj", num_experts
-        )
-    }
+    expert_mapping: dict[str, list[tuple[str, int, str]]] = {}
+    for (
+        param_part,
+        weight_part,
+        expert_id,
+        shard_id,
+    ) in fused_moe_make_expert_params_mapping(
+        module,
+        "gate_proj",
+        "down_proj",
+        "up_proj",
+        num_experts,
+        num_redundant_experts=num_redundant_experts,
+    ):
+        key = weight_part.removeprefix("experts.").removesuffix(".")
+        expert_mapping.setdefault(key, []).append((param_part, expert_id, shard_id))
     loaded = set()
 
     def resolve_param(mapped: str) -> str | None:
@@ -1762,19 +1789,19 @@ def load_decoder_weights(module, weights, num_experts):
         return None
 
     def load_expert(prefix, key, suffix, tensor):
-        param_part, expert_id, shard_id = expert_mapping[key]
-        raw_mapped = f"{prefix}.mlp.{param_part}{suffix}"
-        mapped = resolve_param(raw_mapped) or raw_mapped
-        param = params[mapped]
-        if param.weight_loader(
-            param,
-            tensor,
-            mapped,
-            shard_id=shard_id,
-            expert_id=expert_id,
-            return_success=True,
-        ):
-            loaded.add(mapped)
+        for param_part, expert_id, shard_id in expert_mapping[key]:
+            raw_mapped = f"{prefix}.mlp.{param_part}{suffix}"
+            mapped = resolve_param(raw_mapped) or raw_mapped
+            param = params[mapped]
+            if param.weight_loader(
+                param,
+                tensor,
+                mapped,
+                shard_id=shard_id,
+                expert_id=expert_id,
+                return_success=True,
+            ):
+                loaded.add(mapped)
 
     for name, value in weights:
         if name.endswith("rotary_emb.inv_freq"):
@@ -1793,7 +1820,7 @@ def load_decoder_weights(module, weights, num_experts):
             projection, _, suffix = expert_name.partition(".")
             if projection == "gate_up_proj":
                 suffix = suffix or "weight"
-                param_part = expert_mapping["0.gate_proj"][0]
+                param_part = expert_mapping["0.gate_proj"][0][0]
                 raw_scale = f"{expert_prefix}.mlp.{param_part}{suffix}"
                 scale_key = resolve_param(raw_scale) or raw_scale
                 dim = getattr(params[scale_key], "shard_dim", 0)
@@ -1942,7 +1969,12 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
 
     def get_expert_mapping(self):
         return fused_moe_make_expert_params_mapping(
-            self, "gate_proj", "down_proj", "up_proj", self.config.n_routed_experts
+            self,
+            "gate_proj",
+            "down_proj",
+            "up_proj",
+            self.config.n_routed_experts,
+            num_redundant_experts=self.num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

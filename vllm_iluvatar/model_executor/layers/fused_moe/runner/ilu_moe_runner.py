@@ -122,10 +122,9 @@ class IluMoERunner(MoERunner):
 
         # Read here rather than in forward: the thread-local VllmConfig is not
         # guaranteed to be set during CUDA graph capture.
-        self._ilu_elastic_ep = bool(
-            get_current_vllm_config().parallel_config.enable_elastic_ep
-        )
-        if self._ilu_elastic_ep:
+        _par_cfg = get_current_vllm_config().parallel_config
+        self._ilu_elastic_ep = bool(_par_cfg.enable_elastic_ep)
+        if self._ilu_elastic_ep or bool(_par_cfg.enable_eplb):
             from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_elastic_ep import (  # noqa: E501
                 install_ilu_elastic_ep_patches,
             )

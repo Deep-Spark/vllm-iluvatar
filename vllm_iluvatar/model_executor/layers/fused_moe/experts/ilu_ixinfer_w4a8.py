@@ -12,6 +12,8 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _is_only_decode,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    DECODE_INDEX_MAX_TOKENS,
+    PACKED_INT8_DECODE_MAX_TOKENS,
     expand_packed_routed_rows,
 )
 
@@ -339,18 +341,21 @@ class IxInferW4A8Backend(MoEComputeBackend):
         layout = workspace.get("layout")
         inverse = workspace.get("mapping")
         sorted_ids = torch.empty(full, dtype=torch.int32, device=x.device)
-        src, _, routing_weights, offsets, _, total = (
-            ops.moe_compute_token_index_ep_packed_for_decode(
-                topk_ids=topk_ids.to(torch.int32),
-                num_experts=self.global_num_experts,
-                start_expert_id=start,
-                end_expert_id=end,
-                topk_weights=topk_weights,
-                dst_to_src=sorted_ids,
-                graph_safe=True,
-                group_layout=layout,
-                packed_to_expert_row=inverse,
-            )
+        index_op = (
+            ops.moe_compute_token_index_ep_packed_for_decode
+            if x.shape[0] <= DECODE_INDEX_MAX_TOKENS
+            else ops.moe_compute_token_index_ep_packed
+        )
+        src, _, routing_weights, offsets, _, total = index_op(
+            topk_ids=topk_ids.to(torch.int32),
+            num_experts=self.global_num_experts,
+            start_expert_id=start,
+            end_expert_id=end,
+            topk_weights=topk_weights,
+            dst_to_src=sorted_ids,
+            graph_safe=True,
+            group_layout=layout,
+            packed_to_expert_row=inverse,
         )
         if quantized_input is not None:
             source, source_scale = quantized_input
@@ -524,15 +529,18 @@ class IxInferW4A8Backend(MoEComputeBackend):
         if metadata is not None and not is_capturing:
             decode = bool(metadata.all_ranks_decode_only)
         _ensure_cuda_graph_safe_dispatch(decode, ctx.attn_metadata)
+        is_packed_q = quantized_input is not None and type(quantized_input[1]) is int
+        ixmm_max_tokens = (
+            PACKED_INT8_DECODE_MAX_TOKENS if is_packed_q else DECODE_INDEX_MAX_TOKENS
+        )
         use_ixmm_decode = (
             decode
             and self.supports_ixmm_decode
             and expert_map is not None
-            and 0 < x.shape[0] <= 512
+            and 0 < x.shape[0] <= ixmm_max_tokens
             and output_dtype == torch.bfloat16
         )
         if decode and quantized_input is not None:
-            is_packed_q = type(quantized_input[1]) is int
             if is_packed_q:
                 if not (
                     use_ixmm_decode

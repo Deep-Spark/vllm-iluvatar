@@ -27,7 +27,12 @@ def _override_runner_attribute(runner, name, value):
 
 @contextmanager
 def compressed_kv_profiling(
-    runner, fmt, *, workspace_bytes: int, prefill_producer: bool
+    runner,
+    fmt,
+    *,
+    workspace_bytes: int,
+    prefill_producer: bool,
+    compact: bool | None = None,
 ):
     """Supply sidecars only while this runner profiles a minimal graph cache.
 
@@ -84,7 +89,7 @@ def compressed_kv_profiling(
                     owners.append(index_state)
                 if fmt is not None:
                     state = CompressedKVState(
-                        plan_scale_layout(config, fmt),
+                        plan_scale_layout(config, fmt, compact=compact),
                         fmt,
                         runner.device,
                         context,

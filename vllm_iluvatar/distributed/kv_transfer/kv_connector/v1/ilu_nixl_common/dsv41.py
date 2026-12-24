@@ -77,7 +77,9 @@ def resolve_quantized_kv_format(name: str):
 
 
 def resolve_main_kv_format_name() -> str:
-    value = ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import raw_main_kv_format_name
+
+    value = raw_main_kv_format_name()
     if value == "none":
         return "none"
     return resolve_quantized_kv_format(value).name

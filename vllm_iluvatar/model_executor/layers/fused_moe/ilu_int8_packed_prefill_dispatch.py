@@ -27,6 +27,8 @@ logger = init_logger(__name__)
 _ROW_ALIGN_BYTES = 16
 _WIRE_ALIGN_BYTES = 512
 _ROUTER_GATE_SPLIT_K_MAX_ROWS = 512
+DECODE_INDEX_MAX_TOKENS = 512
+PACKED_INT8_DECODE_MAX_TOKENS = 2048
 _IDENTITY_CACHE: dict[torch.device, torch.Tensor] = {}
 
 

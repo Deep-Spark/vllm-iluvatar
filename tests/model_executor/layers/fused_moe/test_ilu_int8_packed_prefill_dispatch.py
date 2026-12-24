@@ -1803,19 +1803,23 @@ def test_backend_packed_decode_capability_flags(monkeypatch):
     [(IxInferW4A8Backend, 18.0), (IxInferW4A8NNV1Backend, 1.0)],
 )
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("rows", [4, 720])
 def test_ixinfer_w4a8_run_standard_ep_ixmm_decode_forwarding(
-    monkeypatch, backend_cls, expected_alpha, packed
+    monkeypatch, backend_cls, expected_alpha, packed, rows
 ):
-    """EP decode on ivcore11 NN v1/v2 routes both BF16 and packed INT8 through IXMM."""
+    """EP decode on ivcore11 NN v1/v2 routes BF16 (<=512) and packed INT8 (<=2048) via IXMM."""
+    if not packed and rows > 512:
+        pytest.skip("unpacked BF16 >512 intentionally uses prefill/GEMV path")
     backend = _make_backend(backend_cls, "ivcore11", "NN", limit=10.0)
     backend._ixmm_decode_available = True
     backend._nn_perf = False
     monkeypatch.setattr(ixinfer_mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
     weights = _make_stub_weights(backend)
     expert_map = torch.tensor([0, 1], dtype=torch.int32)
-    topk_w = torch.ones((4, 2), dtype=torch.float32)
-    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
-    out_buf = torch.empty((4, 256), dtype=torch.bfloat16)
+    topk_w = torch.ones((rows, 2), dtype=torch.float32)
+    topk_ids = torch.zeros((rows, 2), dtype=torch.int32)
+    full = rows * 2
+    out_buf = torch.empty((rows, 256), dtype=torch.bfloat16)
     ws = backend.workspace_spec(topk_ids.numel(), torch.bfloat16).allocate(
         out_buf.device
     )
@@ -1830,23 +1834,26 @@ def test_ixinfer_w4a8_run_standard_ep_ixmm_decode_forwarding(
     def fake_index(**kw):
         recorded["index"] = kw
         return (
-            torch.arange(8, dtype=torch.int32),
-            torch.arange(8, dtype=torch.int32),
-            torch.ones(8, dtype=torch.float32),
-            torch.arange(5, dtype=torch.int32) * 2,
-            torch.tensor([4, 4], dtype=torch.int32),
-            torch.tensor(8, dtype=torch.int32),
+            torch.arange(full, dtype=torch.int32),
+            torch.arange(full, dtype=torch.int32),
+            torch.ones(full, dtype=torch.float32),
+            torch.arange(rows + 1, dtype=torch.int32) * 2,
+            torch.tensor([rows, rows], dtype=torch.int32),
+            torch.tensor(full, dtype=torch.int32),
         )
 
-    monkeypatch.setattr(
-        ixinfer_mod.ops, "moe_compute_token_index_ep_packed_for_decode", fake_index
+    index_op_name = (
+        "moe_compute_token_index_ep_packed_for_decode"
+        if rows <= 512
+        else "moe_compute_token_index_ep_packed"
     )
+    monkeypatch.setattr(ixinfer_mod.ops, index_op_name, fake_index)
     monkeypatch.setattr(
         ixinfer_mod,
         "expand_packed_routed_rows",
-        lambda src, off, inv, rows, topk: (
-            recorded.setdefault("expand_packed", (src, off, rows, topk)),
-            (torch.zeros((rows, 256), dtype=torch.int8), torch.ones(rows)),
+        lambda src, off, inv, n_rows, topk: (
+            recorded.setdefault("expand_packed", (src, off, n_rows, topk)),
+            (torch.zeros((n_rows, 256), dtype=torch.int8), torch.ones(n_rows)),
         )[1],
     )
     monkeypatch.setattr(
@@ -1871,7 +1878,7 @@ def test_ixinfer_w4a8_run_standard_ep_ixmm_decode_forwarding(
         "activation_dynamic_scaled_int8",
         lambda **kw: (
             recorded.setdefault("act", kw),
-            (torch.zeros((8, 256), dtype=torch.int8), torch.ones(8)),
+            (torch.zeros((full, 256), dtype=torch.int8), torch.ones(full)),
         )[1],
     )
     monkeypatch.setattr(
@@ -1881,10 +1888,10 @@ def test_ixinfer_w4a8_run_standard_ep_ixmm_decode_forwarding(
     )
 
     if packed:
-        x = torch.zeros((4, 288), dtype=torch.int8)
+        x = torch.zeros((rows, 288), dtype=torch.int8)
         q_in = (x, 256)
     else:
-        x = torch.zeros((4, 256), dtype=torch.bfloat16)
+        x = torch.zeros((rows, 256), dtype=torch.bfloat16)
         q_in = None
 
     res = backend.run_standard(

@@ -206,6 +206,8 @@ def _can_enable_dcp_fused_multi_step_decode(speculator: Any) -> bool:
 
 def _use_fused_all_steps_draft_graph(speculator: Any) -> bool:
     """True when Step 0 + Steps 1..K-1 can be captured into ONE single CUDA graph."""
+    if _should_skip_kv_producer_draft_steps(speculator):
+        return False
     if not ilu_envs.VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH or not is_ivcore11():
         return False
     model = getattr(speculator, "model", None)
@@ -747,6 +749,29 @@ def _capture_prefill_with_fused_all_steps(speculator: Any) -> None:
         super(type(mgr), mgr).capture(create_forward_fn, desc_msg)
 
 
+def _is_pure_kv_producer(speculator: Any) -> bool:
+    """True when this worker is strictly a PD prefill producer (not a consumer)."""
+    vllm_config = getattr(speculator, "vllm_config", None)
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    return bool(
+        kv_cfg is not None
+        and getattr(kv_cfg, "is_kv_producer", False)
+        and not getattr(kv_cfg, "is_kv_consumer", False)
+    )
+
+
+def _should_skip_kv_producer_draft_steps(speculator: Any) -> bool:
+    """Skip redundant draft LM-head and multi-step autoregressive decode on pure P nodes.
+
+    Step 0 ``_prefill`` still executes ``_run_model`` in full so the MTP layer's
+    KV cache is populated and transferred to D via NIXL with zero impact on real
+    MTP acceptance rates.
+    """
+    return ilu_envs.VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS and _is_pure_kv_producer(
+        speculator
+    )
+
+
 def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
     """Wrap ``__init__`` to allocate persistent graph buffers."""
 
@@ -771,6 +796,12 @@ def make_init(orig_init: Callable[..., None]) -> Callable[..., None]:
             self.max_num_reqs, dtype=torch.int32, device=device
         )
         self._fused_all_steps_active = False
+        draft_dtype = getattr(getattr(self, "draft_tokens", None), "dtype", torch.int32)
+        self._producer_dummy_draft_token = torch.zeros(
+            self.max_num_reqs,
+            dtype=draft_dtype,
+            device=device,
+        )
 
     return __init__
 
@@ -780,7 +811,8 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
 
     @functools.wraps(orig_capture)
     def capture(self):  # type: ignore[no-redef]
-        _maybe_enable_local_argmax_reduction(self)
+        if not _should_skip_kv_producer_draft_steps(self):
+            _maybe_enable_local_argmax_reduction(self)
 
         # Under TP=1 or graph-safe NCCL all_gather, the full draft loop
         # (including sample_draft + update_draft_inputs) is 100% graph-safe.
@@ -923,80 +955,138 @@ def _extract_propose_runtime_args(args: tuple[Any, ...], kwargs: dict[str, Any])
 
 
 def make_propose(orig_propose):
-    """Route FULL uniform decode to the all-step fused graph, or Option B tail."""
+    """Route FULL uniform decode to the all-step fused graph, or Option B tail.
+
+    On pure PD ``kv_producer`` nodes (with ``VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS=1``),
+    Step 0 ``_prefill`` still runs ``_run_model`` in full to populate and push the
+    MTP layer KV cache to D, while skipping the unused draft LM-head sampling and
+    steps ``1..num_speculative_steps-1`` autoregressive decode loop.
+    """
 
     from vllm_iluvatar.v1.worker.gpu.dp_utils import draft_decode_query_len
 
     @functools.wraps(orig_propose)
     def propose(self, input_batch, *args, **kwargs):
-        # The draft graph manager can be absent during memory profiling.
-        token = draft_decode_query_len.set(1 + self.num_speculative_steps)
-        try:
-            return run_propose(self, input_batch, *args, **kwargs)
-        finally:
-            draft_decode_query_len.reset(token)
+        skip_producer_drafts = _should_skip_kv_producer_draft_steps(self)
 
-    def run_propose(self, input_batch, *args, **kwargs):
-        _maybe_enable_local_argmax_reduction(self)
+        def _invoke_orig():
+            # The draft graph manager can be absent during memory profiling.
+            token = draft_decode_query_len.set(1 + self.num_speculative_steps)
+            try:
+                return run_propose(self, input_batch, *args, **kwargs)
+            finally:
+                draft_decode_query_len.reset(token)
 
-        if _use_tp1_full_draft_graph(self):
-            mgr = getattr(self, "prefill_cudagraph_manager", None)
-            num_rejected, dummy_run, skip_attn = _extract_propose_runtime_args(
-                args, kwargs
-            )
+        def run_propose(self, input_batch, *args, **kwargs):
+            if not skip_producer_drafts:
+                _maybe_enable_local_argmax_reduction(self)
+
+            if _use_tp1_full_draft_graph(self):
+                mgr = getattr(self, "prefill_cudagraph_manager", None)
+                num_rejected, dummy_run, skip_attn = _extract_propose_runtime_args(
+                    args, kwargs
+                )
+                if (
+                    not skip_producer_drafts
+                    and getattr(self, "_fused_all_steps_active", False)
+                    and mgr is not None
+                    and mgr.cudagraph_mode != CUDAGraphMode.NONE
+                    and getattr(self, "pcp_manager", None) is None
+                    and num_rejected is not None
+                    and not (dummy_run and skip_attn)
+                ):
+                    orig_replay = mgr.run_fullgraph
+
+                    def replay_all_steps(desc):
+                        n = input_batch.num_reqs
+                        self._cg_num_rejected[:n].copy_(num_rejected)
+                        orig_replay(desc)
+                        raise _FusedAllStepsCompleted()
+
+                    mgr.run_fullgraph = replay_all_steps
+                    try:
+                        return orig_propose(self, input_batch, *args, **kwargs)
+                    except _FusedAllStepsCompleted:
+                        return self.draft_tokens[: input_batch.num_reqs]
+                    finally:
+                        mgr.run_fullgraph = orig_replay
+                return orig_propose(self, input_batch, *args, **kwargs)
+
+            mgr = self.prefill_cudagraph_manager
             if (
-                getattr(self, "_fused_all_steps_active", False)
-                and mgr is not None
-                and mgr.cudagraph_mode != CUDAGraphMode.NONE
-                and getattr(self, "pcp_manager", None) is None
-                and num_rejected is not None
-                and not (dummy_run and skip_attn)
+                mgr is None
+                or mgr.cudagraph_mode == CUDAGraphMode.NONE
+                or _uses_in_graph_local_argmax(self)
             ):
-                orig_replay = mgr.run_fullgraph
+                return orig_propose(self, input_batch, *args, **kwargs)
 
-                def replay_all_steps(desc):
-                    n = input_batch.num_reqs
-                    self._cg_num_rejected[:n].copy_(num_rejected)
-                    orig_replay(desc)
-                    raise _FusedAllStepsCompleted()
+            replay = mgr.run_fullgraph
 
-                mgr.run_fullgraph = replay_all_steps
-                try:
-                    return orig_propose(self, input_batch, *args, **kwargs)
-                except _FusedAllStepsCompleted:
-                    return self.draft_tokens[: input_batch.num_reqs]
-                finally:
-                    mgr.run_fullgraph = orig_replay
-            return orig_propose(self, input_batch, *args, **kwargs)
+            def replay_and_sample(desc):
+                replay(desc)
+                n = input_batch.num_reqs
+                self.draft_tokens[:n, 0] = self.sample_draft(
+                    self._cg_out_last_hidden[:n],
+                    self.sample_src_positions[:n],
+                    self.idx_mapping[:n],
+                    self.temperature,
+                    self.seeds,
+                    self.current_draft_step,
+                    self.draft_logits,
+                )
 
-        mgr = self.prefill_cudagraph_manager
-        if (
-            mgr is None
-            or mgr.cudagraph_mode == CUDAGraphMode.NONE
-            or _uses_in_graph_local_argmax(self)
-        ):
-            return orig_propose(self, input_batch, *args, **kwargs)
+            mgr.run_fullgraph = replay_and_sample
+            try:
+                return orig_propose(self, input_batch, *args, **kwargs)
+            finally:
+                mgr.run_fullgraph = replay
 
-        replay = mgr.run_fullgraph
+        if not skip_producer_drafts:
+            return _invoke_orig()
 
-        def replay_and_sample(desc):
-            replay(desc)
-            n = input_batch.num_reqs
-            self.draft_tokens[:n, 0] = self.sample_draft(
-                self._cg_out_last_hidden[:n],
-                self.sample_src_positions[:n],
-                self.idx_mapping[:n],
-                self.temperature,
-                self.seeds,
-                self.current_draft_step,
-                self.draft_logits,
+        logger.info_once(
+            "AutoRegressiveSpeculator: pure kv_producer mode active; running "
+            "Step-0 MTP KV prefill and skipping unused draft sampling / "
+            "steps 1..%d autoregressive decode.",
+            max(self.num_speculative_steps - 1, 0),
+        )
+        orig_steps = self.num_speculative_steps
+        dummy_buf = getattr(self, "_producer_dummy_draft_token", None)
+        if dummy_buf is None or dummy_buf.shape[0] < input_batch.num_reqs:
+            dummy_buf = torch.zeros(
+                max(self.max_num_reqs, input_batch.num_reqs),
+                dtype=self.draft_tokens.dtype,
+                device=self.draft_tokens.device,
+            )
+            self._producer_dummy_draft_token = dummy_buf
+
+        def _noop_sample_draft(sample_hidden_states, *s_args, **s_kwargs):
+            cnt = sample_hidden_states.shape[0]
+            if cnt <= dummy_buf.shape[0]:
+                return dummy_buf[:cnt]
+            return torch.zeros(
+                cnt,
+                dtype=self.draft_tokens.dtype,
+                device=self.draft_tokens.device,
             )
 
-        mgr.run_fullgraph = replay_and_sample
+        had_sample_draft = "sample_draft" in self.__dict__
+        prev_sample_draft = self.__dict__.get("sample_draft")
+        self.__dict__["sample_draft"] = _noop_sample_draft
+        self.num_speculative_steps = 1
         try:
-            return orig_propose(self, input_batch, *args, **kwargs)
+            _invoke_orig()
         finally:
-            mgr.run_fullgraph = replay
+            self.num_speculative_steps = orig_steps
+            if had_sample_draft:
+                self.__dict__["sample_draft"] = prev_sample_draft
+            else:
+                self.__dict__.pop("sample_draft", None)
+
+        n = input_batch.num_reqs
+        if orig_steps > 1:
+            self.draft_tokens[:n, 1:].zero_()
+        return self.draft_tokens[:n]
 
     return propose
 

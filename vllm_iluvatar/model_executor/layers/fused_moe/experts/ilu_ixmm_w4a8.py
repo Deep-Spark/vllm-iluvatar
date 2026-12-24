@@ -9,6 +9,9 @@ import ixformer.inference.functions as ops
 import torch
 
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
+from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
+    DECODE_INDEX_MAX_TOKENS,
+)
 
 from .ilu_compute_backend import (
     MoEComputeBackend,
@@ -504,7 +507,7 @@ class IxMMW4A8Backend(MoEComputeBackend):
             if (
                 self.selection.arch == "ivcore11"
                 and expert_map is not None
-                and 0 < x.shape[0] <= 512
+                and 0 < x.shape[0] <= DECODE_INDEX_MAX_TOKENS
             )
             else ops.moe_compute_token_index_ep_packed
         )

@@ -16,10 +16,20 @@ def register() -> None:
 
 
 def _reserve(original, config, specs, available):
-    if not is_ilu_dsv41_config(config):
-        return original(config, specs, available)
-    from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
-        reserve_indexer_scale_memory,
+    if is_ilu_dsv41_config(config):
+        from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+            reserve_indexer_scale_memory,
+        )
+
+        return reserve_indexer_scale_memory(original, config, specs, available)
+
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+        is_quantized_main_spec,
+        reserve_compact_scale_memory,
     )
 
-    return reserve_indexer_scale_memory(original, config, specs, available)
+    if any(
+        is_quantized_main_spec(spec) for worker in specs for spec in worker.values()
+    ):
+        return reserve_compact_scale_memory(original, config, specs, available)
+    return original(config, specs, available)

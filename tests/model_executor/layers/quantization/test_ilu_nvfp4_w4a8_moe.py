@@ -728,7 +728,7 @@ def test_ixmm_fp4fp8_run_paths_pad_and_crop(monkeypatch, activation):
     def gemm_check_tail(weights, x, scale, prefix, layout, output=None, mode=None):
         if prefix == "w13":
             assert x.shape[-1] == config.w13_k
-            assert torch.count_nonzero(x[:, hidden:]) == 0
+            assert torch.count_nonzero(x[:, hidden:].float()) == 0
         return orig_gemm(weights, x, scale, prefix, layout, output, mode)
 
     monkeypatch.setattr(backend, "gemm", gemm_check_tail)

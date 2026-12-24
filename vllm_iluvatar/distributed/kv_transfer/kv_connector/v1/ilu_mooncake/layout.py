@@ -387,9 +387,10 @@ def compute_store_topology_namespace(
     pp_bounds = _resolve_pp_layer_bounds(vllm_config)
 
     from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import raw_main_kv_format_name
 
     ilu_kv_factors = {
-        "ds41_compressed_kv": ilu_envs.VLLM_ILU_DS41_COMPRESSED_KV_FORMAT or "none",
+        "ds41_compressed_kv": raw_main_kv_format_name(),
         "ds41_indexer_layout": ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT or "legacy",
         # Match the live indexer resolver for this model (V41/DS4 vs GLM5Next).
         "ds4_indexer_dtype": _mooncake_indexer_kv_dtype(vllm_config),
@@ -788,6 +789,33 @@ def _layer_spec_for_group(group: KVCacheGroupSpec, layer_name: str) -> KVCacheSp
     return spec
 
 
+def _use_dsv41_strict_paired_planner(
+    kv_cache_config: KVCacheConfig,
+    store_group_ids: Sequence[int],
+    kv_caches: Mapping[str, Any],
+) -> bool:
+    """Use the legacy DSv4.1 strict single-tensor paired planner only for non-hybrid pools."""
+    if not _has_dsv41_paired_pages(kv_cache_config):
+        return False
+    if not getattr(kv_cache_config, "kv_cache_tensors", None):
+        return False
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+        _has_hybrid_state_specs,
+        layer_specs,
+    )
+
+    specs = layer_specs(kv_cache_config.kv_cache_groups)
+    if _has_hybrid_state_specs(specs):
+        return False
+    for gid in store_group_ids:
+        group = kv_cache_config.kv_cache_groups[gid]
+        for layer_name in group.layer_names:
+            val = kv_caches.get(layer_name)
+            if val is not None and not isinstance(val, torch.Tensor):
+                return False
+    return True
+
+
 def plan_group_store_regions(
     kv_cache_config: KVCacheConfig,
     store_group_ids: Sequence[int],
@@ -804,12 +832,13 @@ def plan_group_store_regions(
       - DeepSeek-V4.1-Flash paired quantized main KV + FP16 scales and split
         INT8 indexer KV + FP32 scales (including PP forwarder replicas across
         rank-symmetric Prefill instances when ``honor_skip_layers=False``).
+      - Hybrid Mamba + compressed MLA (e.g. GLM-5.3-Flash ``i4g32``/``i8g64``
+        with 34 KDA tuple states + compact FP16 main_scale planes).
       - Standard MHA / GQA / MQA / MLA (single tensor or K/V tuple).
-      - Hybrid Mamba + Attention (list of conv/ssm state tensors per layer).
       - Non-uniform PP where a worker rank owns empty ``layer_names`` in some
         or all ``store_group_ids``.
     """
-    if _has_dsv41_paired_pages(kv_cache_config):
+    if _use_dsv41_strict_paired_planner(kv_cache_config, store_group_ids, kv_caches):
         return _plan_dsv41_paired_group_regions(
             kv_cache_config,
             store_group_ids,
@@ -820,9 +849,108 @@ def plan_group_store_regions(
             honor_skip_layers=honor_skip_layers,
         )
 
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+        is_quantized_main_spec,
+        layer_specs,
+        plan_compact_scale_layout,
+    )
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+        is_split_indexer_spec,
+        plan_indexer_scales,
+    )
+
+    all_specs = layer_specs(kv_cache_config.kv_cache_groups)
+    main_formats = {
+        spec.cache_dtype_str
+        for spec in all_specs.values()
+        if is_quantized_main_spec(spec)
+    }
+    if len(main_formats) > 1:
+        raise ValueError(f"Worker cannot mix main KV quant formats: {main_formats}")
+    has_tensors = bool(getattr(kv_cache_config, "kv_cache_tensors", None))
+    compact_main_layout = (
+        plan_compact_scale_layout(
+            kv_cache_config, _resolve_dsv41_quant_format(next(iter(main_formats)))
+        )
+        if main_formats and has_tensors
+        else None
+    )
+    split_index_layout = (
+        plan_indexer_scales(kv_cache_config)
+        if has_tensors
+        and any(is_split_indexer_spec(spec) for spec in all_specs.values())
+        else None
+    )
+
+    def _resolve_scale_tensor(layer_name: str) -> torch.Tensor:
+        if kv_cache_scales is not None and layer_name in kv_cache_scales:
+            scale = kv_cache_scales[layer_name]
+            if isinstance(scale, torch.Tensor):
+                return scale
+        if forward_context is not None and layer_name in forward_context:
+            scale = getattr(forward_context[layer_name], "kv_cache_scales", None)
+            if isinstance(scale, torch.Tensor):
+                return scale
+        raise ValueError(f"{layer_name}: missing paired kv_cache_scales tensor")
+
     skip_layers = get_skip_layers() if honor_skip_layers else frozenset()
     storage_registry: dict[int, int] = {}
     per_group_regions: list[tuple[StoreRegion, ...]] = []
+
+    def _append_paired_scale_region(
+        plane: str,
+        layer_name: str,
+        scale_tensor: torch.Tensor,
+        num_blocks: int,
+        seen_group_regions: set[tuple[str, int, int, int]],
+        group_list: list[StoreRegion],
+        expected_geometry: tuple[int, int, int] | None = None,
+    ) -> None:
+        scale_phys = group_kernel_blocks(scale_tensor, num_blocks)
+        s_elem = scale_phys.element_size()
+        if not scale_phys[0].is_contiguous():
+            raise ValueError(f"{layer_name}: {plane} kernel block is not dense")
+        s_storage = scale_tensor.untyped_storage()
+        s_addr = int(s_storage.data_ptr())
+        s_len = int(s_storage.nbytes())
+        prev_len = storage_registry.get(s_addr)
+        if prev_len is None:
+            storage_registry[s_addr] = s_len
+        elif prev_len != s_len:
+            raise ValueError(
+                f"{layer_name}: inconsistent storage lengths at {s_addr:#x}: "
+                f"{prev_len} vs {s_len}"
+            )
+        r_addr = int(scale_phys.data_ptr())
+        r_stride = int(scale_phys.stride(0) * s_elem)
+        r_page = int(scale_phys[0].numel() * s_elem)
+        if expected_geometry is not None:
+            exp_off, exp_stride, exp_page = expected_geometry
+            actual_off = int(scale_phys.storage_offset() * s_elem)
+            if actual_off != exp_off or r_stride != exp_stride or r_page != exp_page:
+                raise ValueError(
+                    f"{layer_name}: {plane} tensor view (offset={actual_off}, "
+                    f"stride={r_stride}, page={r_page}) differs from planned "
+                    f"({exp_off}, {exp_stride}, {exp_page})"
+                )
+        if r_stride < r_page or r_page <= 0:
+            raise ValueError(
+                f"{layer_name}: invalid {plane} stride/page ({r_stride} < {r_page})"
+            )
+        r_key = (plane, r_addr, r_stride, r_page)
+        if r_key not in seen_group_regions:
+            seen_group_regions.add(r_key)
+            group_list.append(
+                StoreRegion(
+                    plane=plane,
+                    layer=layer_name,
+                    storage_addr=s_addr,
+                    storage_nbytes=storage_registry[s_addr],
+                    base_addr=r_addr,
+                    block_stride_bytes=r_stride,
+                    page_bytes=r_page,
+                )
+            )
 
     for gid in store_group_ids:
         group = kv_cache_config.kv_cache_groups[gid]
@@ -833,8 +961,9 @@ def plan_group_store_regions(
             else int(kv_cache_config.num_blocks)
         )
 
-        seen_group_regions: set[tuple[int, int, int]] = set()
+        seen_group_regions: set[tuple[str, int, int, int]] = set()
         group_list: list[StoreRegion] = []
+
         for layer_name in group.layer_names:
             if layer_name in skip_layers or layer_name not in kv_caches:
                 continue
@@ -871,7 +1000,7 @@ def plan_group_store_regions(
                         r_addr = int(head_cache.data_ptr())
                         r_stride = int(head_cache.stride(0) * elem)
                         r_page = int(head_cache[0].numel() * elem)
-                        r_key = (r_addr, r_stride, r_page)
+                        r_key = ("payload", r_addr, r_stride, r_page)
                         if r_key not in seen_group_regions:
                             seen_group_regions.add(r_key)
                             group_list.append(
@@ -900,7 +1029,7 @@ def plan_group_store_regions(
                         f"{layer_name}[{sub_idx}]: invalid stride/page "
                         f"({r_stride} < {r_page})"
                     )
-                r_key = (r_addr, r_stride, r_page)
+                r_key = ("payload", r_addr, r_stride, r_page)
                 if r_key not in seen_group_regions:
                     seen_group_regions.add(r_key)
                     group_list.append(
@@ -916,6 +1045,51 @@ def plan_group_store_regions(
                             page_bytes=r_page,
                         )
                     )
+
+            if is_quantized_main_spec(spec):
+                scale_tensor = _resolve_scale_tensor(layer_name)
+                expected = None
+                if (
+                    compact_main_layout is not None
+                    and layer_name in compact_main_layout.placements
+                ):
+                    mp = compact_main_layout.placements[layer_name]
+                    expected = (
+                        mp.offset_elements * 2,
+                        mp.block_stride_elements * mp.blocks_per_page * 2,
+                        mp.rows * mp.groups * mp.blocks_per_page * 2,
+                    )
+                _append_paired_scale_region(
+                    "main_scale",
+                    layer_name,
+                    scale_tensor,
+                    num_blocks,
+                    seen_group_regions,
+                    group_list,
+                    expected,
+                )
+            elif is_split_indexer_spec(spec):
+                scale_tensor = _resolve_scale_tensor(layer_name)
+                expected = None
+                if (
+                    split_index_layout is not None
+                    and layer_name in split_index_layout.placements
+                ):
+                    ip = split_index_layout.placements[layer_name]
+                    expected = (
+                        ip.offset * 4,
+                        ip.rows_per_manager_block * 4,
+                        ip.rows_per_manager_block * 4,
+                    )
+                _append_paired_scale_region(
+                    "index_scale",
+                    layer_name,
+                    scale_tensor,
+                    num_blocks,
+                    seen_group_regions,
+                    group_list,
+                    expected,
+                )
 
         per_group_regions.append(
             _coalesce_adjacent_regions(group_list) if coalesce else tuple(group_list)

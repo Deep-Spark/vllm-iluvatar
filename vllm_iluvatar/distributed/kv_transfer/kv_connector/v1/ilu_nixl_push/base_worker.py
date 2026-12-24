@@ -247,10 +247,17 @@ class IluNixlPushWorkerMixin:
         region_num_blocks_list = getattr(self, "region_num_blocks", None)
         default_num_blocks = int(getattr(self, "num_blocks", 0))
         kv_caches = getattr(self, "device_kv_caches", {}) or {}
+        scale_caches = getattr(self, "_registered_scale_caches", None) or {}
         logical_num_blocks = int(
             getattr(self, "_logical_num_blocks", default_num_blocks)
             or default_num_blocks
         )
+
+        def _spec_and_cache(name: str):
+            if name.endswith(".kv_cache_scales"):
+                base_name = name.removesuffix(".kv_cache_scales")
+                return layer_specs.get(base_name), scale_caches.get(base_name)
+            return layer_specs.get(name), kv_caches.get(name)
 
         transfer_regions: list[IluNixlPushTransferRegion] = []
         for region_id in sorted(region_to_layers):
@@ -261,6 +268,12 @@ class IluNixlPushWorkerMixin:
             identity_groups: dict[str, list[int]] = defaultdict(list)
             state_layouts = {}
             for layer_name in shared_by:
+                is_scale = layer_name.endswith(".kv_cache_scales")
+                base_name = (
+                    layer_name.removesuffix(".kv_cache_scales")
+                    if is_scale
+                    else layer_name
+                )
                 with suppress(AssertionError, ValueError):
                     layer_indices.append(extract_layer_index(layer_name))
                 cache_kinds.add(cache_kind_from_layer_name(layer_name))
@@ -271,7 +284,9 @@ class IluNixlPushWorkerMixin:
                     ),
                 )
                 identities.add(ident)
-                if is_glm5next_config(getattr(self, "vllm_config", None)):
+                if not is_scale and is_glm5next_config(
+                    getattr(self, "vllm_config", None)
+                ):
                     layout = registered_layout(
                         self.vllm_config,
                         layer_name,
@@ -282,16 +297,19 @@ class IluNixlPushWorkerMixin:
                     )
                     if layout is not None:
                         state_layouts[ident] = layout
-                for group_idx in layer_groups.get(layer_name, []):
+                groups_for_layer = layer_groups.get(layer_name) or layer_groups.get(
+                    base_name, []
+                )
+                for group_idx in groups_for_layer:
                     if group_idx not in identity_groups[ident]:
                         identity_groups[ident].append(group_idx)
 
             attn_pair = next(
                 (
-                    (layer_specs[name], kv_caches.get(name), name)
+                    (spec, cache, name)
                     for name in shared_by
-                    if name in layer_specs
-                    and _is_attention_spec(type(layer_specs[name]))
+                    for spec, cache in (_spec_and_cache(name),)
+                    if spec is not None and _is_attention_spec(type(spec))
                 ),
                 None,
             )
@@ -299,11 +317,14 @@ class IluNixlPushWorkerMixin:
                 sample_spec, sample_cache, sample_name = attn_pair
             else:
                 sample_name = next(
-                    (name for name in shared_by if name in layer_specs),
+                    (
+                        name
+                        for name in shared_by
+                        if _spec_and_cache(name)[0] is not None
+                    ),
                     shared_by[0],
                 )
-                sample_spec = layer_specs.get(sample_name)
-                sample_cache = kv_caches.get(sample_name)
+                sample_spec, sample_cache = _spec_and_cache(sample_name)
             block_tokens = int(getattr(sample_spec, "block_size", 0) or 0)
             reg_num_blocks = (
                 int(region_num_blocks_list[region_id])

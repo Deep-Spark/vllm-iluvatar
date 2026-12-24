@@ -678,12 +678,14 @@ class IluWorker(Worker):
             main_kv_format,
             prefill_producer_for_config,
             retained_mapper_bytes_for_config,
+            uses_compact_compressed_kv,
             workspace_bytes_for_config,
         )
 
         fmt = main_kv_format()
         if fmt is not None:
             self._validate_compressed_kv_runner()
+            compact_mode = uses_compact_compressed_kv(self.vllm_config)
             workspace_bytes = workspace_bytes_for_config(self.vllm_config)
             prefill_producer = prefill_producer_for_config(self.vllm_config)
             retained_mapper_bytes = retained_mapper_bytes_for_config(self.vllm_config)
@@ -710,6 +712,7 @@ class IluWorker(Worker):
                     fmt,
                     workspace_bytes=workspace_bytes - retained_mapper_bytes,
                     prefill_producer=prefill_producer,
+                    compact=compact_mode,
                 ),
                 self._decode_ep_memory_profile(),
             ):
@@ -723,7 +726,10 @@ class IluWorker(Worker):
                 else:
                     available = super().determine_available_memory()
             self._fix_cudagraph_peak_activation_double_count()
-            budget = CacheBudget.create(
+            budget_factory = (
+                CacheBudget.create_compact if compact_mode else CacheBudget.create
+            )
+            budget = budget_factory(
                 available,
                 fmt,
                 workspace_bytes=workspace_bytes,
@@ -731,12 +737,14 @@ class IluWorker(Worker):
                 prefill_producer=prefill_producer,
             )
             self._compressed_kv_budget = budget
-            # The scheduler receives payload bytes only. Sidecars and the
-            # single fixed workspace are reserved before its block allocator.
+            # The scheduler receives payload bytes (or payload+scale budget in
+            # compact hybrid mode, where reserve_compact_scale_memory deducts
+            # exact per-block sideplanes in Pass 2).
             logger.info(
-                "Compressed KV budget: format=%s total=%d payload=%d "
+                "Compressed KV budget: format=%s compact=%s total=%d payload=%d "
                 "scale_page=%d workspace=%d retained_mapper=%d arena=%d",
                 fmt.name,
+                compact_mode,
                 available,
                 budget.payload_bytes,
                 budget.scale_page_bytes,
@@ -877,34 +885,43 @@ class IluWorker(Worker):
     def _validate_compressed_kv_runner(self) -> None:
         import vllm.envs as envs
 
+        from vllm_iluvatar.models.glm5next.compressed_kv import (
+            glm5next_compressed_mla_enabled_for_config,
+            is_glm5next_compressed_model,
+        )
+
         if not self.vllm_config.use_v2_model_runner:
-            raise NotImplementedError(
-                "DS41 compressed main KV requires model runner V2"
-            )
+            raise NotImplementedError("Compressed main KV requires model runner V2")
+        is_glm5next = is_glm5next_compressed_model(self.vllm_config)
         model_config = getattr(self.vllm_config, "model_config", None)
-        if model_config is not None:
+        if not is_glm5next and model_config is not None:
             hf_config = getattr(
                 model_config, "hf_text_config", getattr(model_config, "hf_config", None)
             )
             if getattr(hf_config, "model_type", None) != "deepseek_v41":
-                raise ValueError("DS41 compressed main KV only supports DeepSeek V4.1")
-        if self.cache_config.cache_dtype != "bfloat16":
+                raise ValueError(
+                    "Compressed main KV only supports DeepSeek V4.1 and GLM-5.3-Flash"
+                )
+        if is_glm5next:
+            glm5next_compressed_mla_enabled_for_config(self.vllm_config, strict=True)
+        elif self.cache_config.cache_dtype != "bfloat16":
             raise ValueError(
                 "DS41 compressed main KV requires --kv-cache-dtype bfloat16 for SWA"
             )
         if envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE or envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE:
             raise ValueError(
-                "DS41 compressed main KV cannot use legacy V1 quantization settings"
+                "Compressed main KV cannot use legacy V1 quantization settings"
             )
         if self.vllm_config.attention_config.hisparse_config is not None:
             raise NotImplementedError(
-                "DS41 compressed main KV does not use the HiSparse allocator"
+                "Compressed main KV does not use the HiSparse allocator"
             )
 
     def _initialize_compressed_kv(self, kv_cache_config, fmt) -> None:
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CompressedKVState,
             plan_scale_layout,
+            uses_compact_compressed_kv,
         )
 
         self._validate_compressed_kv_runner()
@@ -919,7 +936,8 @@ class IluWorker(Worker):
             raise RuntimeError(
                 "Compressed KV initialization failed; restart the worker before retrying"
             )
-        layout = plan_scale_layout(kv_cache_config, fmt)
+        compact_mode = uses_compact_compressed_kv(self.vllm_config)
+        layout = plan_scale_layout(kv_cache_config, fmt, compact=compact_mode)
         index_state = getattr(self, "_indexer_kv_state", None)
         index_bytes = index_state.layout.nbytes if index_state is not None else 0
         budget.validate(layout.payload_bytes, layout.scale_bytes + index_bytes)
@@ -1216,7 +1234,13 @@ class IluWorker(Worker):
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
         short_circuited = False
         try:
-            with idle_dummy_batch_scope():
+            from contextlib import nullcontext
+
+            state = getattr(self, "_compressed_kv_state", None)
+            workspace_ctx = (
+                state.workspace.acquire() if state is not None else nullcontext()
+            )
+            with idle_dummy_batch_scope(), workspace_ctx:
                 self.model_runner._dummy_run(
                     num_tokens, uniform_decode=True, profile_seq_lens=1
                 )

@@ -611,3 +611,85 @@ def test_can_use_packed_int8_decode_checks_layer_contract(
     layer._use_ixmm_decode = use_ixmm
     layer.w13_input_scale = torch.ones(1) if has_input_scale else None
     assert method.can_use_packed_int8_decode(layer, hidden) is expected
+
+
+def test_apply_ep_packed_ixmm_accepts_720_and_rejects_over_2048(monkeypatch):
+    monkeypatch.setattr(mod, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV")
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(all_ranks_decode_only=True),
+            attn_metadata=None,
+        ),
+    )
+
+    method, layer = make_method(), make_layer()
+    method.gemm_format = "NN"
+    method.version = 1
+    method.static_input_scales = False
+    method.gemm1_info = W4A8GroupGemmInfo("NN", 4096, 4096)
+    method.gemm2_info = W4A8GroupGemmInfo("NN", 2048, 4096)
+    layer._use_ixmm_decode = True
+    layer.moe_config = SimpleNamespace(ep_rank=0, ep_size=8)
+    layer.w13_weight = torch.empty((18, 1, 1), dtype=torch.int8)
+    layer.w2_weight = torch.empty((18, 1, 1), dtype=torch.int8)
+    layer.w13_weight_scale = torch.ones((18, 1, 4096), dtype=torch.float32)
+    layer.w2_weight_scale = torch.ones((18, 1, 4096), dtype=torch.float32)
+
+    rows = 720
+    full = rows * layer.top_k
+    pkt = torch.zeros((rows, 4176), dtype=torch.int8)
+    topk_weights = torch.ones((rows, layer.top_k), dtype=torch.float32)
+    topk_ids = torch.zeros((rows, layer.top_k), dtype=torch.int32)
+
+    src = torch.arange(full, dtype=torch.int32)
+    weights = torch.ones(full, dtype=torch.float32)
+    offsets = torch.arange(rows + 1, dtype=torch.int32)
+    total = torch.tensor([full], dtype=torch.int32)
+    ops = Mock()
+    ops.moe_compute_token_index_ep_packed.return_value = (
+        src,
+        None,
+        weights,
+        offsets,
+        None,
+        total,
+    )
+    act_q = torch.zeros((full, 4096), dtype=torch.int8)
+    act_s = torch.ones((full,), dtype=torch.float32)
+    w2_q = torch.zeros((full, 2048), dtype=torch.int8)
+    w2_s = torch.ones((full,), dtype=torch.float32)
+    ops.activation_dynamic_scaled_int8.return_value = (w2_q, w2_s)
+    expected_out = torch.full((rows, 4096), 2.0, dtype=torch.bfloat16)
+    ops.moe_output_reduce_sum_ep.return_value = expected_out
+    monkeypatch.setattr(mod, "ixfops", ops)
+    monkeypatch.setattr(
+        mod, "expand_packed_routed_rows", Mock(return_value=(act_q, act_s))
+    )
+
+    result = method._apply_ep(
+        layer,
+        (pkt, 4096, torch.bfloat16),
+        topk_weights,
+        topk_ids,
+        None,
+        run_decode=True,
+    )
+    assert result is expected_out
+    ops.moe_compute_token_index_ep_packed.assert_called_once()
+    ops.moe_compute_token_index_ep_packed_for_decode.assert_not_called()
+
+    over_pkt = torch.zeros((2049, 4176), dtype=torch.int8)
+    over_tw = torch.ones((2049, layer.top_k), dtype=torch.float32)
+    over_ids = torch.zeros((2049, layer.top_k), dtype=torch.int32)
+    with pytest.raises(ValueError, match="IXMM W4A8 decode"):
+        method._apply_ep(
+            layer,
+            (over_pkt, 4096, torch.bfloat16),
+            over_tw,
+            over_ids,
+            None,
+            run_decode=True,
+        )

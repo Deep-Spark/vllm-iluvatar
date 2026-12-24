@@ -339,12 +339,19 @@ def _make_iluvatar_platform():
                 glm5next_fp8_attn_enabled_for_config,
                 is_glm5next_config,
             )
+            from vllm_iluvatar.models.glm5next.compressed_kv import (
+                compute_glm5next_compressed_hybrid_sizing,
+                glm5next_compressed_mla_enabled_for_config,
+            )
 
             cache_config = getattr(vllm_config, "cache_config", None)
             if cache_config is None or not is_glm5next_config(vllm_config):
                 super().update_block_size_for_backend(vllm_config)
                 return
 
+            compressed_mla = glm5next_compressed_mla_enabled_for_config(
+                vllm_config, strict=True
+            )
             if glm5next_fp8_attn_enabled_for_config(vllm_config):
                 requested = cache_config.cache_dtype
                 cache_config.cache_dtype = "fp8_e4m3"
@@ -358,6 +365,67 @@ def _make_iluvatar_platform():
             indexer_align = cls._get_indexer_block_alignment(vllm_config) or 1
             match_unit = getattr(cache_config, "prefix_match_unit", None) or 1
             align_unit = lcm(indexer_align, match_unit)
+
+            compressed_payload_bytes: int | None = None
+            if compressed_mla:
+                from vllm.logger import init_logger
+
+                from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+                    main_kv_format,
+                )
+
+                fmt = main_kv_format()
+                assert fmt is not None
+                hf = getattr(
+                    vllm_config.model_config, "hf_text_config", None
+                ) or getattr(vllm_config.model_config, "hf_config", None)
+                hf = getattr(hf, "text_config", hf)
+                head_dim = int(getattr(hf, "kv_lora_rank", 512) or 512)
+                compressed_payload_bytes = int(fmt.payload_bytes(head_dim))
+                align_unit = lcm(align_unit, fmt.rows_per_page(head_dim))
+                sizing = compute_glm5next_compressed_hybrid_sizing(
+                    vllm_config,
+                    fmt,
+                    indexer_align=align_unit,
+                )
+                if (
+                    sizing is not None
+                    and cache_config.block_size < sizing.min_block_size
+                ):
+                    prev_block_size = cache_config.block_size
+                    target_bs = sizing.min_block_size
+                    if cache_config.mamba_cache_mode == "all":
+                        mamba_chunk = (
+                            cache_config.mamba_block_size
+                            if cache_config.user_specified_mamba_block_size
+                            else vllm_config.model_config.get_mamba_chunk_size()
+                        )
+                        if mamba_chunk:
+                            step = lcm(align_unit, mamba_chunk)
+                            target_bs = step * cdiv(target_bs, step)
+                    if (
+                        cache_config.mamba_cache_mode == "align"
+                        or (
+                            cache_config.mamba_cache_mode == "all"
+                            and not cache_config.user_specified_mamba_block_size
+                        )
+                        or cache_config.mamba_block_size == prev_block_size
+                    ):
+                        cache_config.mamba_block_size = target_bs
+                    cache_config.block_size = target_bs
+                    init_logger(__name__).info(
+                        "GLM5Next compressed MLA (%s, %d B/tok): adjusting "
+                        "block_size %d -> %d so MLA page (%d B) >= KDA state "
+                        "page (%d B, pad=%.2f%%).",
+                        fmt.name,
+                        compressed_payload_bytes,
+                        prev_block_size,
+                        target_bs,
+                        target_bs * compressed_payload_bytes,
+                        sizing.single_kda_bytes,
+                        sizing.mamba_padding_ratio(target_bs) * 100.0,
+                    )
+
             if align_unit > 1 and cache_config.block_size % align_unit != 0:
                 prev_block_size = cache_config.block_size
                 step = align_unit
@@ -370,13 +438,32 @@ def _make_iluvatar_platform():
                     if mamba_chunk:
                         step = lcm(step, mamba_chunk)
                 aligned = step * cdiv(prev_block_size, step)
-                if cache_config.mamba_block_size == prev_block_size:
+                if (
+                    cache_config.mamba_cache_mode == "align"
+                    or (
+                        cache_config.mamba_cache_mode == "all"
+                        and not cache_config.user_specified_mamba_block_size
+                    )
+                    or cache_config.mamba_block_size == prev_block_size
+                ):
                     cache_config.mamba_block_size = aligned
-                if getattr(cache_config, "mamba_page_size_padded", None) is not None:
+                if (
+                    compressed_payload_bytes is None
+                    and getattr(cache_config, "mamba_page_size_padded", None)
+                    is not None
+                ):
                     cache_config.mamba_page_size_padded = (
                         cache_config.mamba_page_size_padded // prev_block_size
                     ) * aligned
                 cache_config.block_size = aligned
+
+            if compressed_payload_bytes is not None:
+                # Recompute mamba_page_size_padded against the compressed MLA
+                # page size rather than the BF16 1024 B/tok figure quoted in
+                # super().update_block_size_for_backend().
+                mla_page_bytes = cache_config.block_size * compressed_payload_bytes
+                if getattr(cache_config, "mamba_page_size_padded", None) is not None:
+                    cache_config.mamba_page_size_padded = mla_page_bytes
 
         @classmethod
         def check_and_update_config(cls, vllm_config) -> None:

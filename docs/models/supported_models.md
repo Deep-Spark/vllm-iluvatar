@@ -78,6 +78,22 @@ done
 分别用 `VLLM_ILU_DSV41_ONLINE_EPLB=0` 和 `1` 重启全部 rank。确认实际启用的副本及重排次数，
 记录每卡显存、可用 KV 缓存显存、KV 块数、低并发 TPOT、高并发吞吐、抢占次数和同配置精度。
 
+### DP8/EP8 Offload Prefill 复现
+
+TG300 DP8/EP8 Offload Prefill 的启动脚本、冻结负载和双窗口客户端在
+llm-modelzoo PR #409
+的 `ivcore30/DeepSeek-V4.1-Flash-1017/dp8-offload-prefill/`。
+该目录与同模型的 C160、Push-PD 脚本分开维护。复现需要同时设置
+`VLLM_ILU_DSV41_PERF=1`、`VLLM_ILU_ASYNC_DETOKENIZER=1`、`VLLM_ILU_API_REUSEPORT=1` 和 `DP8_FAST_OPS=1`，
+其余 `DP8_*`、`P1_*`、`VLLM_ILU_V41_*` 选项以该目录 `run_serve.sh` 为准。
+`DP8_*` 和 `P1_*` 只在总开关为 `1` 时生效。
+
+ModelZoo 该提交记录的配套版本是插件 `510a513bbba08c669be0f8d101bad8a4fa69a9c8` 和
+`ds4.1f-iluvatar` `e367a9c92ff24684e9614e943e052211116bc605`。
+2026-12-24 作业 j-8181 用这组脚本在 CQ23、GPU 0–7、1500 MHz 复验时，
+2K/4K/8K/16K 的请求合同均通过，4K 双窗 E2E 为 21566.9 tok/s/物理卡。
+L19 FFN cosine 仍以 2026-12-22 作业 j-5215 的认证记录为准，本轮未重测。
+
 ## GLM-5.2 的 FP8 投影和共享专家
 
 在 ivcore30 上，吸收式 MLA 的 K、V 投影可在每步 1 至 16 个 token 时使用

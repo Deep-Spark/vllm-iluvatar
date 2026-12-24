@@ -468,6 +468,10 @@ def try_silu_clamp_fp8_fast(
     scales_out: torch.Tensor,
     limit: float,
 ) -> torch.Tensor | None:
+    # Dynamo cannot trace data_ptr(). Compiled forwards keep the stock
+    # clamped SwiGLU quantize path; the fast kernel stays eager-only.
+    if torch.compiler.is_compiling():
+        return None
     if gate_up.shape[1] != 4608 or (gate_up.data_ptr() & 15) != 0:
         return None
     values = torch.empty(

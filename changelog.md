@@ -157,6 +157,7 @@
   返回错误，已提交部分 chunk 时先排空在途 WRITE。默认 `fail` 保持原行为。
 - 修复 DeepSeek-V4.1 在 `DP8_SHARE_PREFILL_SCRATCH=1` 时，模型初始化读取未保存的 `vllm_config` 而失败的问题。
 - 修复 DP8 Offload Engram lookup 包装函数不接受 `uva_prefetch`，导致预取路径启动失败的问题。
+- DP8 快速 SwiGLU 钩子在 `torch.compile` 的 fullgraph 路径上不再读取张量地址，改为回退到原量化路径。Eager 路径的对齐检查保持不变。
 - 修复 P/D 分离 Decode 路径将 Prefill 传输的 KV token 计入 `cached_tokens` 及 `vllm:prompt_tokens_cached` 的问题（`patch_pd_transfer_cached_tokens.py`）：仅在请求携带 `kv_transfer_params.do_remote_prefill=True` 时懒安装实例级统计钩子（对纯非 PD Decode 无额外整批遍历开销），使 API usage 与 `vllm:prompt_tokens_cached` 仅上报本地前缀命中，同时保留 `vllm:request_prefill_kv_computed_tokens`、普通与 Prefill 生产端（`do_remote_decode=True`）的 CPU/Mooncake offload 命中、上游 `remote_prefill_cached_tokens` 覆盖以及 `num_external_cached_tokens`/`num_computed_tokens` 统计。
 - 流式量化转换（FP8→W4A8 NN、load-time FP4、MXFP4）只在实际会走多线程
   迭代器时拒绝 `enable_multithread_load`。`auto` / `safetensors` / `pt` /

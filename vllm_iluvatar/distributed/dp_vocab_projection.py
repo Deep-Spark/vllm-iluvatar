@@ -27,6 +27,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 
+from vllm_iluvatar.ilu_util.arch import is_ivcore30
+
 logger = init_logger(__name__)
 _active_projection: ContextVar[DPVocabController | None] = ContextVar(
     "ilu_dp_vocab_projection", default=None
@@ -80,10 +82,12 @@ class DPVocabProjection:
         group_size: int,
         *,
         fp8_mtp: bool = False,
+        use_ixf_linear_for_small_m: bool = False,
     ) -> None:
         _validate_projection_geometry(weight, capacity, len(ranks), group_size)
         self.fp8_mtp = fp8_mtp
         self.capacity = capacity
+        self.use_ixf_linear_for_small_m = use_ixf_linear_for_small_m
         self.group_size = group_size
         self.vocab_size, self.hidden_size = weight.shape
         self.dtype, self.device = weight.dtype, weight.device
@@ -163,6 +167,11 @@ class DPVocabProjection:
         if hidden.shape[0] < capacity:
             inputs[hidden.shape[0] :].zero_()
         dist.all_gather_into_tensor(gathered, inputs, group=self.group)
+        use_ixf_linear = (
+            gathered.shape[0] <= 256
+            if getattr(self, "use_ixf_linear_for_small_m", False)
+            else gathered.shape[0] > 64
+        )
         if weight_scale is not None:
             # The per-output-channel scales follow the same vocabulary shard.
             scale = weight_scale.narrow(
@@ -174,7 +183,7 @@ class DPVocabProjection:
             )
         # Keep MTP target projection on the same BF16 matmul as the local head.
         elif (
-            gathered.shape[0] > 64
+            use_ixf_linear
             and gathered.is_cuda
             and not self.fp8_mtp
             and gathered.dtype in (torch.float16, torch.bfloat16)
@@ -211,8 +220,10 @@ class DPVocabController:
         ):
             raise ValueError("MTP and dynamic capacity require maxseq*(K+1), K>=1")
         self.projector = projector
-        self.heads = (target_head, draft_head)
-        self.expected_projections = per_request_bound if projector.fp8_mtp else 2
+        self.heads = (target_head,) if draft_head is None else (target_head, draft_head)
+        self.expected_projections = (
+            1 if draft_head is None else (per_request_bound if projector.fp8_mtp else 2)
+        )
         self.pending_target = False
         self.per_request_bound = per_request_bound
         self.dynamic_capacity_supported = dynamic_capacity_supported
@@ -264,7 +275,11 @@ class DPVocabController:
 
     def project(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         capacity = self._pair_capacity or self.projector.capacity
-        is_draft = self.projector.fp8_mtp and weight is self.heads[1].weight
+        is_draft = (
+            self.projector.fp8_mtp
+            and len(self.heads) > 1
+            and weight is self.heads[1].weight
+        )
         if self._pair_projections is not None:
             if self._pair_projections >= self.expected_projections:
                 raise RuntimeError("Unexpected extra vocabulary projection in one pair")
@@ -432,8 +447,8 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
     if get_pp_group().world_size != 1:
         raise ValueError("DP vocabulary projection requires PP1")
     draft = runner.speculator
-    if draft is None or not draft.speculative_config.enforce_eager:
-        raise ValueError("DP vocabulary projection requires an eager draft")
+    if draft is None:
+        raise ValueError("DP vocabulary projection requires a draft speculator")
     language = getattr(runner.model, "language_model", runner.model)
     target_head = language.lm_head
     dense_methods = (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -443,10 +458,22 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
         AutoRegressiveSpeculator,
     )
 
-    fp8_mtp = isinstance(draft, AutoRegressiveSpeculator)
+    is_ar = isinstance(draft, AutoRegressiveSpeculator) or any(
+        c.__name__ == "AutoRegressiveSpeculator" for c in type(draft).__mro__
+    )
+    get_head = (
+        getattr(getattr(draft, "model", None), "get_dp_vocab_fp8_head", None)
+        if is_ar
+        else None
+    )
+    fp8_mtp = (
+        is_ar
+        and bool(draft.speculative_config.enforce_eager)
+        and not getattr(draft, "use_local_argmax_reduction", False)
+        and get_head is not None
+    )
     if fp8_mtp:
-        get_head = getattr(draft.model, "get_dp_vocab_fp8_head", None)
-        draft_head = get_head() if get_head is not None else None
+        draft_head = get_head()
         if (
             draft_head is None
             or draft.use_local_argmax_reduction
@@ -481,9 +508,18 @@ def _projection_inputs(runner, group_size: int) -> tuple[Any, Any, bool, int]:
             raise ValueError(
                 "DP vocabulary projection requires a single FP8 MTP head with aligned shards"
             )
+    elif is_ar:
+        # Target-only projection: draft manages its own head (e.g. DP-sharded
+        # FP8 MTP inside FULL CUDA graphs or local argmax reduction).
+        if tp_size != 1:
+            raise ValueError(
+                "Target-only DP vocabulary projection requires TP1"
+            )
+        draft_head = None
     elif (
         tp_size == 1
         and draft.__class__.__name__ == "DSparkSpeculator"
+        and draft.speculative_config.enforce_eager
         and draft._draft_topk is None
     ):
         draft_head = draft.model.lm_head
@@ -514,15 +550,15 @@ def dp_vocab_projection_signature(runner, group_size: int) -> tuple:
 def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     """Install the opt-in policy after all target and draft weights are loaded.
 
-    Requires PP1 and an eager draft. DSpark requires TP1. With TP-sharded
-    FP8 MTP, only the BF16 target projection is distributed across DP peers
-    on the same TP lane. The draft keeps its native per-shard arithmetic.
+    Requires PP1. Supports eager DSpark (TP1), eager FP8 MTP (TP>=1), and
+    target-only AutoRegressiveSpeculator (TP1, including FULL draft graphs).
     Prompt-logprob projections outside the sampler scope retain the original
     implementation. The whole fixed-size subgroup is initialized collectively
     before memory profiling so its buffers are included in the KV budget.
     """
     target_head, draft_head, fp8_mtp, capacity = _projection_inputs(runner, group_size)
     draft = runner.speculator
+
     owner = DPVocabProjection(
         target_head.weight,
         capacity,
@@ -530,6 +566,8 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
         group_size,
         fp8_mtp=fp8_mtp,
     )
+    if draft_head is None and is_ivcore30():
+        owner.use_ixf_linear_for_small_m = True
     owner.project(owner.dummy, target_head.weight)
     torch.cuda.synchronize()
     # Ray's compiled DAG can bypass Worker.sample_tokens. Keep one common
@@ -553,7 +591,7 @@ def install_dp_vocab_projection(runner, group_size: int) -> DPVocabController:
     runner.sample = controller.wrap_sample(runner.sample)
     if fp8_mtp:
         draft.sample_draft = controller.wrap_sequential(draft.sample_draft)
-    else:
+    elif draft_head is not None:
         draft._sample_sequential = controller.wrap_sequential(draft._sample_sequential)
     draft.propose = controller.wrap_propose(draft.propose)
     runner._ilu_dp_vocab_projection = controller

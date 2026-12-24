@@ -520,7 +520,10 @@ def _dummy_nvfp4_layer():
     layer.hidden_size = 256
     layer.intermediate_size_per_partition = 256
     layer.moe_config = SimpleNamespace(
-        hidden_dim=256, intermediate_size_per_partition=256, ep_rank=0
+        hidden_dim=256,
+        intermediate_size_per_partition=256,
+        intermediate_size_per_partition_unpadded=256,
+        ep_rank=0,
     )
     layer.local_num_experts = layer.global_num_experts = 2
     layer.activation = "silu"
@@ -660,8 +663,9 @@ def test_dummy_ixinfer_w4a8_allocates_padded_contract_and_binds(monkeypatch):
         weight_shape, scale_shape = spec.shapes(experts, n, k)
         assert tuple(getattr(layer, f"{group}_weight").shape) == weight_shape
         assert tuple(getattr(layer, f"{group}_weight_scale").shape) == scale_shape
-    # Unpadded intermediate 160 pads to 256 on NN (K align 64, min 256).
-    assert compute.intermediate == 256
+    # Per-channel IxInfer NN: W13 N 320 aligns to 384, so each half is 192.
+    # Hidden 256 is already K-aligned; per-channel kernels do not lift K to 256.
+    assert compute.intermediate == 192
     assert compute.w13_k == 256
     m.process_weights_after_loading(layer)
     assert m._compute is not None

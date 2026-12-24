@@ -699,6 +699,10 @@ def try_run_ep_p2p_moe(
             for t in (act, a_scale, group_layout, offsets, p2r, pw, valid_rows):
                 t.record_stream(main)
 
+        swap = getattr(dp_group, "_cq_swap", None)
+        if swap is not None and torch.cuda.is_current_stream_capturing():
+            swap.capture_draft(rows, runner, group_layout)
+
         cap_rows = int(act.size(0))
         w13_out = torch.empty((cap_rows, 4608), dtype=torch.bfloat16, device=dev)
         inter_q = torch.empty((cap_rows, 2304), dtype=torch.int8, device=dev)

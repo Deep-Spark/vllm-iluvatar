@@ -263,8 +263,13 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 group_layout=layout,
             )
             if quantized_input is None:
-                q, scale = ops.moe_expand_input_dynamic_scaled_fp8(
-                    x, order, topk_ids.shape[-1]
+                q, scale = expand_routed_fp8(
+                    ops.moe_expand_input_dynamic_scaled_fp8,
+                    x,
+                    order,
+                    topk_ids.shape[-1],
+                    inverse,
+                    quantize_before_expand=self.config.quantize_before_expand,
                 )
             elif type(quantized_input[1]) is int or (
                 quantized_input[0].is_contiguous()

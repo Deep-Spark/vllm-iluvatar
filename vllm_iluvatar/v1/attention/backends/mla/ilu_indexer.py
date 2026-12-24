@@ -196,8 +196,7 @@ def split_indexer_prefill_chunks(
 
     chunks: list[tuple[slice, slice]] = []
     n = len(seq_lens_cpu)
-    elem_bytes = max(1, int(logits_elem_bytes))
-    max_logits_elems = max(1, max_logits_bytes // elem_bytes)
+    max_logits_elems = max_logits_bytes // int(logits_elem_bytes)
     end = 0
 
     while end < n:

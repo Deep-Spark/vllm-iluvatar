@@ -873,3 +873,20 @@ def test_dummy_mxfp4_ixmm_keeps_logical_n_and_pads_k(monkeypatch):
     assert tuple(layer.w2_weight.shape) == spec.shapes(experts, hidden, 512)[0]
     assert tuple(layer.w13_weight.shape) == (experts, 256, 576)
     assert tuple(layer.w2_weight.shape) == (experts, 256, 512)
+
+
+def test_ixmm_mxfp4fp8_pads_w2_k_to_64():
+    from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
+        pad_ixmm_fp4fp8_k_config,
+        pad_ixmm_mxfp4fp8_k_config,
+    )
+
+    aligned = MoEComputeConfig(512, 384, 2, 2)
+    padded = pad_ixmm_mxfp4fp8_k_config(aligned)
+    assert padded.intermediate == 384
+    assert padded.w2_k == 384
+    assert pad_ixmm_fp4fp8_k_config(aligned).w2_k == 512
+    unaligned = pad_ixmm_mxfp4fp8_k_config(MoEComputeConfig(512, 96, 2, 2))
+    assert unaligned.w2_k == 128
+    selection = select_moe_backend("ivcore30", name="ixmm_mxfp4fp8", layout="mxfp4fp8")
+    assert get_moe_backend(selection).padded_config(aligned).w2_k == 384

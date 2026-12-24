@@ -665,6 +665,100 @@ def test_ixmm_fp4fp8_run_paths_pad_and_crop(monkeypatch, activation):
         assert seen["fp8_output"] is not None
         assert tuple(seen["fp8_output"].shape) == (rows, config.w2_k)
 
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        ROUTED_PACKED_TAG,
+    )
+
+    def _expect_logical_q(q_out, hidden_size):
+        assert hidden_size == hidden
+        assert tuple(q_out.shape) == (rows, hidden)
+        q_out.fill_(1)
+
+    def unpack(
+        source,
+        hidden_size,
+        top_k,
+        start_expert_id,
+        expert_count,
+        *,
+        expert_map=None,
+        group_layout=None,
+        topk_weights_out=None,
+        q_out=None,
+        scale_out=None,
+        **_kwargs,
+    ):
+        _expect_logical_q(q_out, hidden_size)
+        scale_out.fill_(1)
+        return (
+            torch.ones(2, 2),
+            torch.arange(rows),
+            torch.arange(rows),
+            torch.zeros(experts, 3, dtype=torch.int32),
+            q_out,
+            scale_out,
+        )
+
+    def persistent(pack, order, layout, q_out, scale_out, hidden_size, top_k):
+        _expect_logical_q(q_out, hidden_size)
+        scale_out.fill_(1)
+
+    def expand_ep(
+        hidden_states,
+        src_to_expert_row,
+        expand_tokens,
+        topk,
+        output=None,
+        output_scale=None,
+        input_scale=None,
+        packed_scale_offset=None,
+    ):
+        width = (
+            packed_scale_offset
+            if packed_scale_offset is not None
+            else hidden_states.shape[1]
+        )
+        assert width == hidden
+        assert tuple(output.shape) == (rows, hidden)
+        output.fill_(1)
+        output_scale.fill_(1)
+
+    orig_gemm = gemm
+
+    def gemm_check_tail(weights, x, scale, prefix, layout, output=None, mode=None):
+        if prefix == "w13":
+            assert x.shape[-1] == config.w13_k
+            assert torch.count_nonzero(x[:, hidden:]) == 0
+        return orig_gemm(weights, x, scale, prefix, layout, output, mode)
+
+    monkeypatch.setattr(backend, "gemm", gemm_check_tail)
+    monkeypatch.setattr(ilu_ixmm_fp4fp8.ops, "moe_ep_unpack_index_expand_fp8", unpack)
+    monkeypatch.setattr(
+        ilu_ixmm_fp4fp8.ops, "moe_ep_expand_packed_fp8_persistent", persistent
+    )
+    monkeypatch.setattr(ilu_ixmm_fp4fp8.ops, "moe_expand_input_ep", expand_ep)
+
+    packet = torch.zeros(2, hidden + 16, dtype=torch.int8)
+    fp8 = torch.zeros(2, hidden, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(2)
+    for quantized in (
+        (packet, hidden, ROUTED_PACKED_TAG),
+        (packet, hidden),
+        (fp8, scales),
+    ):
+        workspace = backend.workspace_spec(rows, torch.bfloat16).allocate("cpu")
+        workspace.get("input").fill_(7)
+        backend.run_standard(
+            x,
+            weights,
+            torch.ones(2, 2),
+            ids,
+            None,
+            workspace=workspace,
+            quantized_input=quantized,
+        )
+        assert seen["w13"][0] == (rows, config.w13_k)
+
     monkeypatch.setattr(
         ilu_ixmm_fp4fp8.ops,
         "dynamic_scaled_fp8_quant",

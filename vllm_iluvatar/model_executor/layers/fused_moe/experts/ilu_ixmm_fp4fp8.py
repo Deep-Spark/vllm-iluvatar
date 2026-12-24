@@ -118,6 +118,17 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
             return extension.standard_layout_width(self, rows, skip_sort)
         return 2 if skip_sort and rows <= _SKIP_SORT_MAX_ROWS else 3
 
+    def _expand_quantized_q(self, workspace):
+        """ixformer expand writes logical hidden; workspace ``input`` is ``w13_k``.
+
+        Unpack / packed expand leave inactive rows untouched, so a padded
+        hidden width needs a zeroed logical buffer before the later K pad.
+        """
+        q = workspace.get("input")
+        if q.shape[-1] == self.hidden:
+            return q
+        return q.new_zeros((q.shape[0], self.hidden))
+
     @classmethod
     def padded_config(cls, config):
         from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
@@ -269,7 +280,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         )
         if tag == ROUTED_PACKED_TAG or isinstance(tag, PackedSharedResidual):
             source, source_scale, _ = quantized_input
-            q = workspace.get("input")
+            q = self._expand_quantized_q(workspace)
             scale = workspace.get("input_scale").reshape(-1)
             logger.info_once(
                 "IxMMFP4FP8Backend: using 2-kernel moe_ep_unpack_index_expand_fp8"
@@ -313,7 +324,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
                 # the routed packet's inline scale or separate gathered FP8 scales.
                 source, source_scale = quantized_input[0], quantized_input[1]
                 packed = type(source_scale) is int
-                q = workspace.get("input")
+                q = self._expand_quantized_q(workspace)
                 scale = workspace.get("input_scale").reshape(-1)
                 if (
                     packed
@@ -481,10 +492,12 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
     @classmethod
     def padded_config(cls, config):
         from vllm_iluvatar.model_executor.layers.quantization.common.moe_compute_binding import (
-            pad_ixmm_fp4fp8_k_config,
+            pad_ixmm_mxfp4fp8_k_config,
         )
 
-        return pad_ixmm_fp4fp8_k_config(config)
+        return pad_ixmm_mxfp4fp8_k_config(
+            config, cls.weight_specs["mxfp4fp8"].alignment
+        )
 
     @staticmethod
     def _decode_mode(rows, hidden, top_k):

@@ -472,11 +472,6 @@ class IluMoERunner(MoERunner):
         )
 
         layer = getattr(self._shared_experts, "_layer", None)
-        # Qwen shared MLP reapplies ``expert_gate`` to the original activations.
-        # W8A8 ``gate_up_proj`` can consume an INT8 tuple, but the unquantized
-        # gate still needs the BF16/FP16 tensor.
-        if getattr(layer, "expert_gate", None) is not None:
-            return False
         return self.routed_input_transform is None and supports_dynamic_int8_input(
             getattr(layer, "gate_up_proj", None)
         )

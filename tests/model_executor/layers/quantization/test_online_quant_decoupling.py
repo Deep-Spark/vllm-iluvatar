@@ -919,10 +919,6 @@ def test_w8a8_linear_error_and_capability_parity(monkeypatch):
                 _layer=SimpleNamespace(gate_up_proj=lin)
             )
             assert runner._shared_can_reuse_routed_quant() is expected
-            runner._shared_experts = SimpleNamespace(
-                _layer=SimpleNamespace(gate_up_proj=lin, expert_gate=object())
-            )
-            assert runner._shared_can_reuse_routed_quant() is False
 
 
 def test_w4a8_layout_single_source_of_truth():

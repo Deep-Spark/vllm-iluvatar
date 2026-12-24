@@ -855,3 +855,119 @@ def test_execute_dummy_batch_delayed_future_and_exception():
         wrapper(exec_engine)
     assert logged_err_scheds == [err_sched]
     assert not exec_fut.done()
+
+
+def test_initial_coalesce_registration_gate_without_replacement_wait(monkeypatch):
+    import vllm.envs as envs
+    from vllm.v1.engine import core as upstream
+
+    from vllm_iluvatar.ilu_patch import general_patch
+    from vllm_iluvatar.ilu_patch.general_patches.engine import patch_core
+
+    class Engine(EngineCore):
+        pass
+
+    class DP(DPEngineCoreProc):
+        pass
+
+    monkeypatch.setattr(upstream, "EngineCore", Engine)
+    monkeypatch.setattr(upstream, "DPEngineCoreProc", DP)
+    monkeypatch.setattr(general_patch, "_APPLIED", set())
+    for flag, value in (
+        ("VLLM_ILU_PP_PREFILL_COALESCE_MS", 0.0),
+        ("VLLM_ILU_DP_ENABLE_SYNC_PREFILLS", True),
+        ("VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS", 0.0),
+        ("VLLM_ILU_DP_PREFILL_COALESCE_MS", 300.0),
+        ("VLLM_ILU_PATCH_CHECK_FINGERPRINT", True),
+    ):
+        monkeypatch.setitem(vars(envs), flag, value)
+
+    orig_step = DP._process_engine_step
+    patch_core.register()
+    assert DP._process_engine_step is not orig_step
+    assert Engine.step_with_batch_queue is EngineCore.step_with_batch_queue
+
+
+def test_initial_coalesce_waits_in_cpu_loop_until_all_dp_ranks_ready(monkeypatch):
+    engine = _engine(waiting=[], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=0.050,
+    )
+    votes = [(1, 0, 0), (2, 0, 0), (4, 0, 0)]
+    vote_idx = 0
+    queued = []
+
+    def handle_req(*item):
+        queued.append(item)
+        engine.scheduler.waiting.append(object())
+
+    engine._handle_client_request = handle_req
+
+    def all_reduce(state, op, group):
+        nonlocal vote_idx
+        r, d, c = votes[min(vote_idx, len(votes) - 1)]
+        vote_idx += 1
+        state[0], state[1], state[2] = r, d, c
+        if vote_idx == 2:
+            engine.input_queue.put(("ADD", "req"))
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda _: None)
+
+    orig_calls = 0
+
+    def orig(_self):
+        nonlocal orig_calls
+        orig_calls += 1
+        return True
+
+    wrapped = core._make_process_engine_step(orig)
+    assert wrapped(engine) is True
+    assert vote_idx == 3
+    assert orig_calls == 1
+    assert len(queued) == 1
+    assert engine._ilu_dp_prefill_sync_state.force_throttle is False
+
+
+def test_initial_coalesce_admits_partial_burst_after_budget_without_dummy_steps(
+    monkeypatch,
+):
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=0.030,
+    )
+    sleeps = []
+    votes = 0
+
+    def all_reduce(state, op, group):
+        nonlocal votes
+        votes += 1
+        state[0], state[1], state[2] = 2, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+
+    orig_calls = 0
+
+    def orig(_self):
+        nonlocal orig_calls
+        orig_calls += 1
+        return True
+
+    wrapped = core._make_process_engine_step(orig)
+    assert wrapped(engine) is True
+    assert len(sleeps) == 3
+    assert votes == 4
+    assert orig_calls == 1
+    assert engine._ilu_dp_prefill_sync_state.force_throttle is False
+    assert engine._ilu_dp_prefill_sync_state.partial_steps == 0

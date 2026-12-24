@@ -655,6 +655,7 @@ if TYPE_CHECKING:
     VLLM_ILU_DP_PREFILL_REARM: bool = True
     VLLM_ILU_DP_PREFILL_MAX_DEFER_STEPS: int = 8
     VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS: float = 0.0
+    VLLM_ILU_DP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_PP_DECODE_MICROBATCH: bool = True
@@ -1253,6 +1254,12 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_MOE_EP_LL_MOE_ALGO": _str_reader(
         "VLLM_ILU_MOE_EP_LL_MOE_ALGO", "GEMV", upper=True
+    ),
+    "VLLM_ILU_DP_PREFILL_COALESCE_MS": _float_reader(
+        "VLLM_ILU_DP_PREFILL_COALESCE_MS",
+        0.0,
+        minimum=0.0,
+        raise_error=True,
     ),
     "VLLM_ILU_PP_PREFILL_COALESCE_MS": _float_reader(
         "VLLM_ILU_PP_PREFILL_COALESCE_MS", 0.0, minimum=0.0, raise_error=True

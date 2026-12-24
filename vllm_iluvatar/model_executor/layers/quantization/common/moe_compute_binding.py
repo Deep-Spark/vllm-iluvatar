@@ -67,6 +67,15 @@ def pad_ixmm_fp4fp8_k_config(config):
     )
 
 
+def pad_ixmm_mxfp4fp8_k_config(config, alignment=64):
+    """``ixmm_mxfp4fp8`` GEMM needs K on ``alignment``; keep logical N / intermediate."""
+    w2_k = _align_up(config.intermediate, alignment)
+    return replace(
+        config,
+        w2_k_padded=None if w2_k == config.intermediate else w2_k,
+    )
+
+
 def shrink_ll_max_tokens_to_decode(prepare_finalize):
     """Size the batched expert layout for decode instead of prefill.
 

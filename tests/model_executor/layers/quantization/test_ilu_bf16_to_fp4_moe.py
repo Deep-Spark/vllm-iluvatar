@@ -744,9 +744,10 @@ def test_bf16_w13_waits_for_gate_and_up_and_clears_scale_ready(monkeypatch):
 
 def test_bf16_waiting_w1_counts_toward_max_pending_shards():
     method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=384)
-    method.max_pending_shards = 1
+    method.max_pending_shards = 2
     method._mark_ready(layer, method._weight_ready, "w13", 0, "w1")
     assert method._pending_units() == [("w13", 0, "w1")]
+    assert method._pending_staging_cost() == 2
     with pytest.raises(RuntimeError, match="max_pending_shards"):
         method._mark_ready(layer, method._weight_ready, "w13", 1, "w1")
 
@@ -778,11 +779,15 @@ def test_bf16_expert_adjacent_w1_w3_stays_under_pending_cap(monkeypatch):
 def test_bf16_all_w1_before_any_w3_hits_pending_cap():
     method, layer = _bf16_convert_layer(hidden=HIDDEN, intermediate=384)
     method.max_pending_shards = 8
-    for expert in range(8):
+    for expert in range(4):
         method._mark_ready(layer, method._weight_ready, "w13", expert, "w1")
-    assert len(method._pending_units()) == 8
+    assert len(method._pending_units()) == 4
+    assert method._pending_staging_cost() == 8
     with pytest.raises(RuntimeError, match="max_pending_shards"):
-        method._mark_ready(layer, method._weight_ready, "w13", 8, "w1")
+        method._get_staging(layer, "w13", 4)
+    assert ("w13", 4) not in method._staging
+    with pytest.raises(RuntimeError, match="max_pending_shards"):
+        method._mark_ready(layer, method._weight_ready, "w13", 4, "w1")
 
 
 def test_bf16_w13_places_halves_on_runtime_boundary(monkeypatch):

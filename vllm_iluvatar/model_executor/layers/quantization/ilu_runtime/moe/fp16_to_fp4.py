@@ -6,11 +6,12 @@ checkpoint is native BF16 with no ``weight_scale_inv``. This subclass keeps the
 GLM FP4 layout and ``weight_load`` staging, and quantizes each BF16 shard
 straight to MXFP4 (no block-FP8 detour). Parent file is not modified.
 
-w13 converts only after the same expert's w1 and w3 are both staged. Unpaired
-w1 shards count toward ``max_pending_shards`` (default 8). Sequential MiniMax
-files keep w1/w2/w3 adjacent, so the unpaired peak stays under that cap; an
-all-w1-then-all-w3 loader order is rejected rather than pinning every local
-expert. ``enable_multithread_load`` is rejected separately.
+w13 converts only after the same expert's w1 and w3 are both staged. A waiting
+w13 staging already holds both halves, so it counts as two toward
+``max_pending_shards`` (default 8). Sequential MiniMax files keep w1/w2/w3
+adjacent, so the unpaired peak stays under that cap; an all-w1-then-all-w3
+loader order is rejected rather than pinning every local expert.
+``enable_multithread_load`` is rejected separately.
 """
 
 from __future__ import annotations
@@ -349,6 +350,7 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
         key = (group, local_expert)
         staging = self._staging.get(key)
         if staging is None:
+            self._check_pending(layer, extra=key)
             if group == _W13:
                 shape = (2 * self._intermediate_size, self._hidden_size)
             else:
@@ -396,16 +398,27 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
         # the cap; enable_multithread_load is rejected separately.
         return sorted(self._weight_ready)
 
-    def _check_pending(self, layer: RoutedExperts) -> None:
+    def _pending_staging_cost(self, extra: tuple[str, int] | None = None) -> int:
+        # w13 staging is the fused (2I, H) buffer even when only one half has
+        # arrived, so each waiting w13 expert costs two shard slots.
+        keys = {(group, local_expert) for group, local_expert, _ in self._weight_ready}
+        if extra is not None:
+            keys.add(extra)
+        return sum(2 if group == _W13 else 1 for group, _ in keys)
+
+    def _check_pending(
+        self, layer: RoutedExperts, extra: tuple[str, int] | None = None
+    ) -> None:
         pending = self._pending_units()
-        self._pending_peak = max(self._pending_peak, len(pending))
-        if len(pending) > self.max_pending_shards:
+        cost = self._pending_staging_cost(extra)
+        self._pending_peak = max(self._pending_peak, cost)
+        if cost > self.max_pending_shards:
             raise RuntimeError(
-                f"{getattr(layer, 'layer_name', '<moe>')}: {len(pending)} unpaired "
-                f"BF16 expert shards exceed max_pending_shards="
+                f"{getattr(layer, 'layer_name', '<moe>')}: pending BF16 staging "
+                f"cost {cost} exceeds max_pending_shards="
                 f"{self.max_pending_shards}. MiniMax w13 waits for both w1 and "
-                f"w3 of the same expert, so an all-w1-then-all-w3 loader order "
-                f"pins one staging buffer per waiting shard. Stuck units "
+                f"w3 of the same expert and pins a full fused staging buffer, "
+                f"so each waiting w13 expert counts as two. Stuck units "
                 f"(group, local_expert, shard): {pending}"
             )
 

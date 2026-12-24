@@ -11,9 +11,8 @@ gate calibration files.
 
 ## Dependencies
 
-The Dockerfile pins IxFormer `2e88b465`, which includes HY4 support from PR #852.
-The original HY4 integration used `10f9c33d`. Both revisions use the same
-`third_party/ixinfer` gitlink for ixInfer `c9fce8af`. Use matching Python
+The integration uses IxFormer `10f9c33d` on master, which includes PR #852. Its
+`third_party/ixinfer` gitlink selects ixinfer `c9fce8af`. Use matching Python
 and native builds. The INT8 Q path calls the public `concat_mla_q_int8` API.
 The prefill iHC option requires the `ihc_split` module at model initialization.
 Leaving the option off avoids that dependency on the default path.

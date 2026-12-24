@@ -3123,7 +3123,9 @@ def _dequantize_kv_b_block_fp8(
             f"weight {tuple(weight.shape)} and block_size={block_size}"
         )
     scale_f32 = (
-        _e8m0_to_fp32(scale) if scale.dtype == torch.float8_e8m0fnu else scale.float()
+        _e8m0_to_fp32(scale)
+        if scale.dtype in (torch.float8_e8m0fnu, torch.uint8)
+        else scale.float()
     )
     row_idx = torch.arange(n, device=weight.device) // block_n
     col_idx = torch.arange(k, device=weight.device) // block_k
@@ -3273,9 +3275,12 @@ class GlmLoopAttention(nn.Module):
                 if scale_t.dim() == 2:
                     if getattr(proj, "_ilu_block_scale_kn_transposed", False):
                         scale_t = scale_t.t()
-                    wd = _dequantize_kv_b_block_fp8(raw_weight, scale_t).to(
-                        torch.bfloat16
+                    block_size = tuple(
+                        getattr(proj, "weight_block_size", None) or (128, 128)
                     )
+                    wd = _dequantize_kv_b_block_fp8(
+                        raw_weight, scale_t, block_size=block_size
+                    ).to(torch.bfloat16)
                 else:
                     wd = (raw_weight.float() * scale_t.float().unsqueeze(-1)).to(
                         torch.bfloat16

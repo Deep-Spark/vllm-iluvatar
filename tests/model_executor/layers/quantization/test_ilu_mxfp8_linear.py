@@ -264,3 +264,91 @@ def test_dummy_process_raises_without_contract(monkeypatch):
     layer = nn.Module()
     with pytest.raises(RuntimeError, match="_ilu_dummy_contract missing"):
         method.process_weights_after_loading(layer)
+
+
+def test_mxfp8_w8a8_int8_consumes_registered_int8_prequant_and_ignores_fp8(
+    monkeypatch,
+):
+    """Dynamic symmetric W8A8 INT8 linear must consume registered INT8 prequant.
+
+    Fused producers such as ``GlmLoopMLP`` (``silu_and_mul_quant``) pass a
+    placeholder ``act_key`` view whose raw contents are un-activated ``gate_up``
+    data, relying on ``IluW8A8Int8LinearBackend.apply_weights`` to look up the
+    registered ``(q_int8, s_int8)`` pair. Ignoring it silently corrupts outputs.
+    """
+    import vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear as w8a8_mod
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+        clear_activation_prequant,
+        register_activation_prequant,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
+        W8A8GemmInfo,
+    )
+
+    method = _select(monkeypatch, "ivcore11", "model.layers.0.mlp.down_proj")
+    method.scheme.gemm_info = W8A8GemmInfo(format_str="TN", k=128, n=64)
+    method.scheme.perf_mode = "NORMAL"
+
+    layer = nn.Module()
+    layer.register_parameter(
+        "weight",
+        nn.Parameter(torch.ones((64, 128), dtype=torch.int8), requires_grad=False),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        nn.Parameter(torch.ones((64, 1), dtype=torch.float32), requires_grad=False),
+    )
+    layer.input_scale = None
+    layer.input_zero_point = None
+    layer.azp_adj = None
+
+    seen_quant_calls = []
+    seen_w8a8 = []
+
+    def _fake_scaled_int8_quant(inp, i_s, i_zp, symmetric=True):
+        seen_quant_calls.append(inp)
+        return (
+            torch.zeros_like(inp, dtype=torch.int8),
+            torch.ones((inp.shape[0], 1), dtype=torch.float32),
+            None,
+        )
+
+    def _fake_w8a8(a_q, b_q, a_s, b_s, bias, format="TN", output=None, out_dtype=None):
+        seen_w8a8.append((a_q, a_s))
+        output.zero_()
+        return output
+
+    monkeypatch.setattr(w8a8_mod.ops, "scaled_int8_quant", _fake_scaled_int8_quant)
+    monkeypatch.setattr(w8a8_mod.ixf_ops, "w8a8", _fake_w8a8)
+
+    act_key = torch.full((4, 128), 999.0, dtype=torch.bfloat16)
+    q_int8 = torch.full((4, 128), 7, dtype=torch.int8)
+    s_int8 = torch.full((4,), 0.25, dtype=torch.float32)
+
+    try:
+        register_activation_prequant(act_key, q_int8, s_int8)
+        out = method.apply(layer, act_key)
+        assert out.shape == (4, 64)
+        assert len(seen_quant_calls) == 0, (
+            "must bypass dynamic quant on INT8 prequant hit"
+        )
+        assert len(seen_w8a8) == 1
+        assert seen_w8a8[0][0] is q_int8 and seen_w8a8[0][1] is s_int8
+
+        # Registered FP8 prequant must NOT be consumed as INT8.
+        clear_activation_prequant()
+        q_fp8 = torch.zeros((4, 128), dtype=torch.float8_e4m3fn)
+        register_activation_prequant(act_key, q_fp8, s_int8)
+        method.apply(layer, act_key)
+        assert len(seen_quant_calls) == 1
+        assert seen_w8a8[-1][0] is not q_fp8
+
+        # Static input_scale must NOT use dynamic prequant.
+        clear_activation_prequant()
+        register_activation_prequant(act_key, q_int8, s_int8)
+        layer.input_scale = torch.tensor(0.5, dtype=torch.float32)
+        method.apply(layer, act_key)
+        assert len(seen_quant_calls) == 2
+        assert seen_w8a8[-1][0] is not q_int8
+    finally:
+        clear_activation_prequant()

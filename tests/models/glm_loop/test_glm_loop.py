@@ -1604,3 +1604,226 @@ def test_int8_prefill_fused_direct_read_matches_fallback_cuda(cuda_device):
         extra_topk_length=phys_lens_b,
     )
     assert (out_dual.float() - out_dual_ref.float()).abs().max().item() < 0.05
+
+
+def test_mxfp8_modules_to_not_convert_weight_scale_inv_and_kv_b_absorb(
+    registration, tiny_engine_config, monkeypatch
+):
+    """Open-source GLM-5.4 MXFP8 uses ``modules_to_not_convert`` and UE8M0
+    ``weight_scale_inv`` tensors across direct, packed, routed-expert, and MTP
+    projections while vLLM's MXFP8 contracts register ``weight_scale``."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.model_executor.layers.quantization.backends.mxfp8.linear import (
+        IluMxFp8ToW8A8Int8LinearMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.mxfp8.moe import (
+        IluMxFp8MoEMethod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.common import (
+        block_fp8_loader,
+        paired_moe_loader,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.configs.mxfp8 import (
+        IluMxFp8Config,
+    )
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: "ivcore11")
+
+    def _fake_mxfp8_converter(
+        weight,
+        scale,
+        target,
+        target_scale,
+        *,
+        block_shape,
+        weight_format,
+        backend,
+        quant_method="legacy",
+    ):
+        assert block_shape == (1, 32)
+        target_scale.fill_(1.0)
+
+    monkeypatch.setattr(
+        block_fp8_loader, "_native_converter", lambda name: _fake_mxfp8_converter
+    )
+    runtime = tiny_engine_config
+    draft_config = runtime.speculative_config.draft_model_config.hf_text_config
+    for config in (runtime.model_config.hf_text_config, draft_config):
+        config.hidden_size = 256
+        config.intermediate_size = 256
+        config.moe_intermediate_size = 256
+        config.q_lora_rank = 128
+        config.kv_lora_rank = 128
+        config.qk_nope_head_dim = 64
+        config.qk_rope_head_dim = 64
+        config.v_head_dim = 64
+        config.num_attention_heads = 4
+        config.index_n_heads = 2
+        config.index_head_dim = 128
+    draft_config.loop_coda_layers += 78 - draft_config.num_hidden_layers
+    draft_config.num_hidden_layers = 78
+
+    mxfp8_qc = {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+        "modules_to_not_convert": [
+            "lm_head",
+            "model.language_model.embed_tokens",
+            "model.language_model.layers.0.self_attn.indexer.weights_proj",
+            "model.language_model.layers.1.self_attn.indexer.weights_proj",
+            "model.language_model.layers.1.mlp.gate",
+            "model.language_model.layers.3.self_attn.indexer.weights_proj",
+            "model.language_model.layers.78.self_attn.indexer.weights_proj",
+            "model.language_model.layers.78.mlp.gate",
+            "model.language_model.layers.78.eh_proj",
+            "visual",
+        ],
+    }
+    runtime.quant_config = IluMxFp8Config.from_config(mxfp8_qc)
+    configure_quant_config(runtime.quant_config, GlmLoopForConditionalGeneration)
+    with set_current_vllm_config(runtime), set_default_torch_dtype(torch.bfloat16):
+        target = GlmLoopForConditionalGeneration(vllm_config=runtime)
+        draft = GlmLoopMTPModel(vllm_config=runtime, prefix="draft")
+
+    text = target.language_model
+    l0 = text.model.layers[0]
+    assert isinstance(
+        l0.self_attn.fused_qkv_a_proj.quant_method, IluMxFp8ToW8A8Int8LinearMethod
+    )
+    assert isinstance(
+        l0.self_attn.kv_b_proj.quant_method, IluMxFp8ToW8A8Int8LinearMethod
+    )
+    assert isinstance(
+        l0.self_attn.indexer.wk.quant_method, IluMxFp8ToW8A8Int8LinearMethod
+    )
+    assert isinstance(
+        l0.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+    )
+    assert isinstance(l0.mlp.gate_up_proj.quant_method, IluMxFp8ToW8A8Int8LinearMethod)
+
+    l1 = text.model.layers[1]
+    assert isinstance(l1.mlp.experts.routed_experts.quant_method, IluMxFp8MoEMethod)
+    assert isinstance(
+        l1.mlp.shared_experts.gate_up_proj.quant_method, IluMxFp8ToW8A8Int8LinearMethod
+    )
+
+    draft_l = draft.model.layers["78"]
+    assert isinstance(draft_l.eh_proj.quant_method, UnquantizedLinearMethod)
+    assert isinstance(
+        draft_l.self_attn.kv_b_proj.quant_method, IluMxFp8ToW8A8Int8LinearMethod
+    )
+    assert isinstance(
+        draft_l.self_attn.indexer.weights_proj.quant_method, UnquantizedLinearMethod
+    )
+    assert isinstance(
+        draft_l.mlp.experts.routed_experts.quant_method, IluMxFp8MoEMethod
+    )
+
+    expert_loader = l1.mlp.experts.routed_experts.quant_method._checkpoint_loader
+    expert_loader.bind_upload_buffer(
+        paired_moe_loader.ExpertUploadBuffer(
+            expert_loader.staging_bytes,
+            l1.mlp.experts.routed_experts.w13_weight.device,
+            conversion_capacity=expert_loader.conversion_bytes,
+        )
+    )
+
+    # Load packed, direct, and routed-expert MXFP8 ``weight_scale_inv`` tensors
+    # into target parameters registered as ``weight_scale``.
+    kv_b_scale = torch.full((512, 4), 0x7F, dtype=torch.uint8)
+    kv_b_scale[256:, :] = 0x80  # UE8M0: 0x7F -> 1.0, 0x80 -> 2.0
+    mxfp8_weights = {
+        "model.language_model.layers.0.self_attn.q_a_proj.weight": torch.zeros(
+            (128, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.q_a_proj.weight_scale_inv": torch.full(
+            (128, 8), 0x7F, dtype=torch.uint8
+        ),
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": torch.zeros(
+            (192, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale_inv": torch.full(
+            (192, 8), 0x80, dtype=torch.uint8
+        ),
+        "model.language_model.layers.0.self_attn.kv_b_proj.weight": torch.ones(
+            (512, 128), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.0.self_attn.kv_b_proj.weight_scale_inv": kv_b_scale,
+        "model.language_model.layers.1.mlp.experts.0.gate_proj.weight": torch.zeros(
+            (256, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv": torch.full(
+            (256, 8), 0x7F, dtype=torch.uint8
+        ),
+        "model.language_model.layers.1.mlp.experts.0.up_proj.weight": torch.zeros(
+            (256, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.1.mlp.experts.0.up_proj.weight_scale_inv": torch.full(
+            (256, 8), 0x7F, dtype=torch.uint8
+        ),
+        "model.language_model.layers.1.mlp.experts.0.down_proj.weight": torch.zeros(
+            (256, 256), dtype=torch.float8_e4m3fn
+        ),
+        "model.language_model.layers.1.mlp.experts.0.down_proj.weight_scale_inv": torch.full(
+            (256, 8), 0x7F, dtype=torch.uint8
+        ),
+    }
+    loaded = target.load_weights(mxfp8_weights.items())
+    assert "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight" in loaded
+    assert (
+        "language_model.model.layers.0.self_attn.fused_qkv_a_proj.weight_scale"
+        in loaded
+    )
+    assert "language_model.model.layers.0.self_attn.kv_b_proj.weight_scale" in loaded
+    assert (
+        "language_model.model.layers.1.mlp.experts.routed_experts.w13_weight_scale"
+        in loaded
+    )
+    assert (
+        "language_model.model.layers.1.mlp.experts.routed_experts.w2_weight_scale"
+        in loaded
+    )
+    assert l0.self_attn.fused_qkv_a_proj.weight_scale.shape == (320, 8)
+    assert l0.self_attn.fused_qkv_a_proj.weight_scale[:128].eq(0x7F).all()
+    assert l0.self_attn.fused_qkv_a_proj.weight_scale[128:].eq(0x80).all()
+
+    # Verify MTP draft layer loads BF16 eh_proj + MXFP8 kv_b_proj.weight_scale_inv.
+    draft_loaded = draft.load_weights(
+        [
+            (
+                "model.language_model.layers.78.eh_proj.weight",
+                torch.ones((256, 512), dtype=torch.bfloat16),
+            ),
+            (
+                "model.language_model.layers.78.self_attn.kv_b_proj.weight",
+                torch.ones((512, 128), dtype=torch.float8_e4m3fn),
+            ),
+            (
+                "model.language_model.layers.78.self_attn.kv_b_proj.weight_scale_inv",
+                kv_b_scale,
+            ),
+        ]
+    )
+    assert "model.layers.78.eh_proj.weight" in draft_loaded
+    assert "model.layers.78.self_attn.kv_b_proj.weight_scale" in draft_loaded
+
+    # Verify 2D uint8 UE8M0 [1, 32] kv_b_proj absorption decodes exponents
+    # (0x7F -> 1.0, 0x80 -> 2.0) rather than casting bytes to 127.0 / 128.0.
+    l0.self_attn.prepare_absorbed_weights()
+    assert hasattr(l0.self_attn.kv_b_proj, "W_UK_T")
+    assert not hasattr(l0.self_attn.kv_b_proj, "weight_scale")
+    assert torch.equal(
+        l0.self_attn.kv_b_proj.W_UK_T[:2],
+        torch.ones((2, 64, 128), dtype=torch.bfloat16),
+    )
+    assert torch.equal(
+        l0.self_attn.kv_b_proj.W_UK_T[2:],
+        torch.full((2, 64, 128), 2.0, dtype=torch.bfloat16),
+    )

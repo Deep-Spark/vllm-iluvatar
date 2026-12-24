@@ -52,6 +52,16 @@ class IluMxFp8Config(ModelOptMxFp8Config):
 
     @classmethod
     def from_config(cls, config: dict[str, Any]):
+        # Open-source MXFP8 checkpoints (e.g. ZhipuAI/GLM-5.4) tag
+        # ``quant_method: "mxfp8"`` with HuggingFace-style
+        # ``modules_to_not_convert`` rather than MiniMax's ``ignored_layers``.
+        if (
+            "quantization" not in config
+            and not config.get("quant_algo")
+            and not config.get("ignored_layers")
+            and config.get("modules_to_not_convert")
+        ):
+            config = {**config, "ignored_layers": config["modules_to_not_convert"]}
         result = super().from_config(config)
         result.moe_quant_algo = config.get("moe_quant_algo", "MXFP8")
         if result.moe_quant_algo not in ("MXFP8", "NVFP4"):
@@ -65,6 +75,41 @@ class IluMxFp8Config(ModelOptMxFp8Config):
         ):
             raise ValueError("Unsupported NVFP4 expert checkpoint format")
         return result
+
+    def is_layer_excluded(self, prefix: str) -> bool:
+        """Match exclusions across VLM, CausalLM, and MTP prefix spellings.
+
+        Checkpoints such as ``GlmLoopForConditionalGeneration`` record
+        ``modules_to_not_convert`` under ``model.language_model.*``; VLM
+        remapping rewrites those to ``language_model.model.*``, while CausalLM
+        and MTP draft modules build under ``model.*`` (or ``draft.model.*`` /
+        ``mtp.model.*``). Normalize those equivalent prefixes before delegating
+        to the community matcher, mirroring ``IluFp8Config._is_layer_skipped``.
+        """
+        if not self.exclude_modules:
+            return False
+        candidates = [prefix]
+        base = prefix
+        for head in ("draft.", "mtp."):
+            if base.startswith(head):
+                base = base[len(head) :]
+                candidates.append(base)
+                break
+        if base.startswith("model.language_model."):
+            suffix = base[len("model.language_model.") :]
+            candidates.extend((f"model.{suffix}", f"language_model.model.{suffix}"))
+        elif base.startswith("language_model.model."):
+            suffix = base[len("language_model.model.") :]
+            candidates.extend((f"model.{suffix}", f"model.language_model.{suffix}"))
+        elif base.startswith("model."):
+            suffix = base[len("model.") :]
+            candidates.extend(
+                (f"language_model.model.{suffix}", f"model.language_model.{suffix}")
+            )
+        elif base == "language_model.lm_head":
+            candidates.append("lm_head")
+        parent_excluded = super().is_layer_excluded
+        return any(parent_excluded(c) for c in candidates)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
         linear_method = mxfp8_int8_linear_method(self, layer, prefix)

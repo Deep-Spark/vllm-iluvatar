@@ -1748,9 +1748,23 @@ def load_decoder_weights(module, weights, num_experts):
     }
     loaded = set()
 
+    def resolve_param(mapped: str) -> str | None:
+        if mapped in params:
+            return mapped
+        # MXFP8 checkpoints such as ZhipuAI/GLM-5.4 store UE8M0 block scales
+        # under ``weight_scale_inv`` while vLLM's MXFP8 linear/MoE contracts
+        # register ``weight_scale``. Only alias when ``weight_scale_inv`` is
+        # absent so block-FP8 checkpoints continue matching directly.
+        if mapped.endswith("weight_scale_inv"):
+            alt = mapped.removesuffix("_inv")
+            if alt in params:
+                return alt
+        return None
+
     def load_expert(prefix, key, suffix, tensor):
         param_part, expert_id, shard_id = expert_mapping[key]
-        mapped = f"{prefix}.mlp.{param_part}{suffix}"
+        raw_mapped = f"{prefix}.mlp.{param_part}{suffix}"
+        mapped = resolve_param(raw_mapped) or raw_mapped
         param = params[mapped]
         if param.weight_loader(
             param,
@@ -1767,10 +1781,11 @@ def load_decoder_weights(module, weights, num_experts):
             continue
         if is_pp_missing_parameter(name, module):
             continue
-        if name in params:
-            parameter = params[name]
+        resolved = resolve_param(name)
+        if resolved is not None:
+            parameter = params[resolved]
             getattr(parameter, "weight_loader", default_weight_loader)(parameter, value)
-            loaded.add(name)
+            loaded.add(resolved)
             continue
 
         expert_prefix, sep, expert_name = name.partition(".mlp.experts.")
@@ -1779,9 +1794,9 @@ def load_decoder_weights(module, weights, num_experts):
             if projection == "gate_up_proj":
                 suffix = suffix or "weight"
                 param_part = expert_mapping["0.gate_proj"][0]
-                dim = getattr(
-                    params[f"{expert_prefix}.mlp.{param_part}{suffix}"], "shard_dim", 0
-                )
+                raw_scale = f"{expert_prefix}.mlp.{param_part}{suffix}"
+                scale_key = resolve_param(raw_scale) or raw_scale
+                dim = getattr(params[scale_key], "shard_dim", 0)
                 for expert_id, expert in enumerate(value):
                     gate, up = expert.chunk(2, dim=dim)
                     load_expert(expert_prefix, f"{expert_id}.gate_proj", suffix, gate)
@@ -1802,7 +1817,8 @@ def load_decoder_weights(module, weights, num_experts):
         prefix, shard, suffix = name.rsplit(".", 2)
         for packed, source_names in _PACKED.items():
             if shard in source_names:
-                mapped = f"{prefix}.{packed}.{suffix}"
+                raw_mapped = f"{prefix}.{packed}.{suffix}"
+                mapped = resolve_param(raw_mapped) or raw_mapped
                 param = params[mapped]
                 param.weight_loader(param, value, source_names.index(shard))
                 loaded.add(mapped)

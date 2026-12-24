@@ -24,6 +24,9 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     convert_to_channelwise,
 )
 
+from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+    lookup_activation_prequant,
+)
 from vllm_iluvatar.model_executor.layers.quantization.common.gemm_info import (
     W8A8GemmInfo,
     pad_tensor,
@@ -726,9 +729,25 @@ class IluW8A8Int8LinearBackend:
             x_zp = None
         else:
             out_dtype = x.dtype
-            x_q, x_s, x_zp = ops.scaled_int8_quant(
-                x.contiguous(), i_s, i_zp, symmetric=symmetric
-            )
+            prequant = None
+            if (
+                i_s is None
+                and i_zp is None
+                and symmetric
+                and x.ndim == 2
+                and x.is_contiguous()
+                and x.dtype == torch.bfloat16
+            ):
+                hit = lookup_activation_prequant(x)
+                if hit is not None and hit[0].dtype == torch.int8:
+                    prequant = hit
+            if prequant is not None:
+                x_q, x_s = prequant
+                x_zp = None
+            else:
+                x_q, x_s, x_zp = ops.scaled_int8_quant(
+                    x.contiguous(), i_s, i_zp, symmetric=symmetric
+                )
 
         if x_zp is not None:
             # Currently, static is always per-tensor and dynamic is per-token

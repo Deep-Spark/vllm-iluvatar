@@ -156,3 +156,69 @@ def test_patch_prepends_kernel_ahead_of_community_candidates(monkeypatch):
         )
     finally:
         k._POSSIBLE_MXFP8_KERNELS[PlatformEnum.CUDA][:] = original
+
+
+def test_apply_consumes_registered_fp8_prequant_and_ignores_int8(monkeypatch):
+    """ivcore30 ``IluMxfp8LinearKernel`` must consume registered FP8 prequant.
+
+    ``GlmLoopAttention`` registers fused RMSNorm+FP8 prequants keyed by a
+    placeholder ``qr_key`` view when ``q_b_proj``/``wq_b`` hold ``float8_e4m3fn``
+    weights; bypassing ``lookup_activation_prequant`` would feed un-normed
+    ``qkv`` data to the GEMM.
+    """
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+        clear_activation_prequant,
+        register_activation_prequant,
+    )
+
+    kernel = _make_kernel(monkeypatch)
+    layer = _make_layer()
+    layer.register_parameter(
+        "weight_scale",
+        nn.Parameter(torch.ones(_N, dtype=torch.float32), requires_grad=False),
+    )
+    setattr(layer, IluMxfp8LinearKernel._GEMV_FLAG, False)
+
+    seen_quant_calls = []
+    seen_mm = []
+
+    def _fake_quant(x_2d):
+        seen_quant_calls.append(x_2d)
+        return (
+            torch.zeros_like(x_2d, dtype=torch.float8_e4m3fn),
+            torch.ones(x_2d.shape[0], dtype=torch.float32),
+        )
+
+    def _fake_mm(qx, w, sx, sw, out, bias, backend="ixmm"):
+        seen_mm.append((qx, sx))
+        out.zero_()
+
+    import ixformer.inference.functions as real_ixfops
+
+    monkeypatch.setattr(real_ixfops, "fp8_per_token_dynamic_scaled", _fake_quant)
+    monkeypatch.setattr(real_ixfops, "fp8_per_channel_mm", _fake_mm)
+    monkeypatch.setattr(real_ixfops, "fp8_per_channel_gemv", _fake_mm)
+
+    qr_key = torch.full((4, _K), 123.0, dtype=torch.bfloat16)
+    q_fp8 = torch.ones((4, _K), dtype=torch.float8_e4m3fn)
+    s_fp8 = torch.full((4,), 0.5, dtype=torch.float32)
+
+    try:
+        register_activation_prequant(qr_key, q_fp8, s_fp8)
+        out = kernel.apply_weights(layer, qr_key)
+        assert out.shape == (4, _N)
+        assert len(seen_quant_calls) == 0, (
+            "must bypass dynamic quant on FP8 prequant hit"
+        )
+        assert len(seen_mm) == 1
+        assert seen_mm[0][0] is q_fp8 and seen_mm[0][1] is s_fp8
+
+        # Registered INT8 prequant must NOT be consumed as FP8.
+        clear_activation_prequant()
+        q_int8 = torch.ones((4, _K), dtype=torch.int8)
+        register_activation_prequant(qr_key, q_int8, s_fp8)
+        kernel.apply_weights(layer, qr_key)
+        assert len(seen_quant_calls) == 1
+        assert seen_mm[-1][0] is not q_int8
+    finally:
+        clear_activation_prequant()

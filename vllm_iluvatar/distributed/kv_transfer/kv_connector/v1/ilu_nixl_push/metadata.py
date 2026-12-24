@@ -295,7 +295,7 @@ def compute_ilu_push_compatibility_hash(
     _, glm_factors = get_glm_kv_compatibility(vllm_config)
     if glm_factors:
         factors.update(glm_factors)
-    factors.update(format_factors())
+    factors.update(format_factors(vllm_config))
     return hash_factors(factors)
 
 

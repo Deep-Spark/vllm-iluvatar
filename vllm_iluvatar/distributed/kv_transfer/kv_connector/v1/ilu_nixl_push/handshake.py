@@ -658,6 +658,7 @@ class HandshakeMixin:
                         remote_engine_id=expected_engine_id,
                         remote_main_kv_format=handshake_payload.main_kv_format,
                         remote_indexer_kv_layout=handshake_payload.indexer_kv_layout,
+                        vllm_config=getattr(self, "vllm_config", None),
                     )
 
                     assert self.compat_hash is not None

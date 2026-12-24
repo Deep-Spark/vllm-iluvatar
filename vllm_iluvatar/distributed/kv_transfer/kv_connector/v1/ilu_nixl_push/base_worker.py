@@ -1106,6 +1106,7 @@ class IluNixlPushWorkerMixin:
             remote_indexer_kv_layout=getattr(
                 nixl_agent_meta, "indexer_kv_layout", "legacy"
             ),
+            vllm_config=getattr(self, "vllm_config", None),
         )
 
         remote_key = remote_pp_rank * remote_tp_size + remote_tp_rank

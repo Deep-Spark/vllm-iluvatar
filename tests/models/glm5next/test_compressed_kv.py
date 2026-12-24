@@ -740,3 +740,212 @@ def test_mooncake_hybrid_compressed_kv_and_prefill_state_generic_env(monkeypatch
     )
     geom = PrefixGeometry.from_config(dsv41_cfg)
     assert geom.main_kv_format == "i8g64"
+
+
+def test_cross_model_compressed_kv_env_isolation(monkeypatch):
+    """Legacy DS41 env must not enable GLM5Next while preserving DS41 compat."""
+    from vllm.platforms.interface import Platform
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
+        compute_store_topology_namespace,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.dsv41 import (
+        resolve_main_kv_format_name,
+        validate_wire_format_tags,
+    )
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+        format_factors,
+        main_kv_format,
+        main_kv_format_for_config,
+        raw_main_kv_format_name,
+    )
+    from vllm_iluvatar.models.glm5next.attention import IluGlm5NextIndexerBackend
+    from vllm_iluvatar.models.glm5next.compressed_kv import (
+        Glm5NextCompressedMLABackend,
+        glm5next_compressed_mla_enabled_for_config,
+        glm5next_main_kv_format,
+    )
+    from vllm_iluvatar.platforms.ilu_platform import _make_iluvatar_platform
+    from vllm_iluvatar.v1.worker.prefill_state.configuration import PrefixGeometry
+
+    glm5_hf = SimpleNamespace(
+        model_type="glm5_next",
+        num_hidden_layers=45,
+        full_attention_interval=4,
+        qk_rope_head_dim=0,
+        kv_lora_rank=512,
+        index_kpool=4,
+        index_topk=2048,
+    )
+    parallel_cfg = SimpleNamespace(
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    glm5_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"],
+            architecture="Glm5NextForCausalLM",
+            dtype=torch.bfloat16,
+            hf_text_config=glm5_hf,
+            hf_config=SimpleNamespace(text_config=glm5_hf),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=parallel_cfg,
+    )
+    glm5_fp8_cfg = SimpleNamespace(
+        model_config=glm5_cfg.model_config,
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=parallel_cfg,
+    )
+    dsv41_hf = SimpleNamespace(
+        model_type="deepseek_v41",
+        kv_source_layer_ids=[0, 2],
+        sliding_window=128,
+        head_dim=512,
+        hidden_size=4096,
+        hc_mult=4,
+        index_topk=2048,
+        candidate_topk_blocks=64,
+        compress_ratios=[1, 1, 2],
+        index_head_dim=128,
+    )
+    dsv41_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"],
+            architecture="DeepseekV41ForCausalLM",
+            dtype=torch.bfloat16,
+            hf_text_config=dsv41_hf,
+            hf_config=dsv41_hf,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=parallel_cfg,
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.3.attn"],
+                MLAAttentionSpec(
+                    block_size=64,
+                    num_kv_heads=1,
+                    head_size=512,
+                    dtype=torch.bfloat16,
+                ),
+            )
+        ],
+    )
+    kv_cfg.kv_cache_layout = "LBHNC"
+
+    # 1. Default (both env vars unset): disabled for both GLM5Next and DS4.1.
+    monkeypatch.delenv("VLLM_ILU_COMPRESSED_KV_FORMAT", raising=False)
+    monkeypatch.delenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", raising=False)
+    assert raw_main_kv_format_name(glm5_cfg) == "none"
+    assert raw_main_kv_format_name(dsv41_cfg) == "none"
+    assert glm5next_main_kv_format() is None
+    assert main_kv_format_for_config(glm5_cfg) is None
+    assert main_kv_format_for_config(dsv41_cfg) is None
+    assert glm5next_compressed_mla_enabled_for_config(glm5_cfg) is False
+    glm5_baseline_ns = compute_store_topology_namespace(
+        glm5_cfg, kv_cfg, hash_block_size=64
+    )
+    dsv41_baseline_ns = compute_store_topology_namespace(
+        dsv41_cfg, kv_cfg, hash_block_size=64
+    )
+
+    # 2. Only legacy VLLM_ILU_DS41_COMPRESSED_KV_FORMAT=i4g32 set:
+    #    DS4.1 keeps full legacy compatibility; GLM5Next stays completely off.
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
+    assert raw_main_kv_format_name(glm5_cfg) == "none"
+    assert glm5next_main_kv_format() is None
+    assert main_kv_format_for_config(glm5_cfg) is None
+    assert glm5next_compressed_mla_enabled_for_config(glm5_cfg) is False
+    assert (
+        glm5next_compressed_mla_enabled_for_config(glm5_fp8_cfg, strict=True) is False
+    )
+    assert IluGlm5NextIndexerBackend.get_supported_kernel_block_sizes() == [64]
+    assert Glm5NextCompressedMLABackend.get_supported_kernel_block_sizes() == [64]
+    assert "compressed_kv_format" not in format_factors(glm5_cfg)
+    assert resolve_main_kv_format_name(glm5_cfg) == "none"
+    assert (
+        validate_wire_format_tags(
+            None,
+            remote_engine_id="decode-0",
+            remote_main_kv_format="none",
+            vllm_config=glm5_cfg,
+        )
+        is False
+    )
+    assert (
+        compute_store_topology_namespace(glm5_cfg, kv_cfg, hash_block_size=64)
+        == glm5_baseline_ns
+    )
+    # Platform sizing must leave GLM5Next block_size untouched and not reject
+    # fp8 cache_dtype when only legacy DS41 env is set.
+    monkeypatch.setattr(
+        Platform, "update_block_size_for_backend", classmethod(lambda cls, cfg: None)
+    )
+    ilu_platform_cls = _make_iluvatar_platform()
+    monkeypatch.setattr(
+        ilu_platform_cls,
+        "_get_indexer_block_alignment",
+        classmethod(lambda cls, cfg: 64),
+    )
+    glm5_fp8_cfg.cache_config.block_size = 256
+    glm5_fp8_cfg.cache_config.mamba_block_size = 256
+    glm5_fp8_cfg.cache_config.mamba_cache_mode = "align"
+    glm5_fp8_cfg.cache_config.prefix_match_unit = 1
+    ilu_platform_cls.update_block_size_for_backend(glm5_fp8_cfg)
+    assert glm5_fp8_cfg.cache_config.block_size == 256
+
+    assert raw_main_kv_format_name(dsv41_cfg) == "i4g32"
+    assert main_kv_format().name == "i4g32"
+    assert main_kv_format_for_config(dsv41_cfg).name == "i4g32"
+    assert format_factors(dsv41_cfg)["compressed_kv_format"] == "i4g32"
+    assert resolve_main_kv_format_name(dsv41_cfg) == "i4g32"
+    assert PrefixGeometry.from_config(dsv41_cfg).main_kv_format == "i4g32"
+    assert (
+        compute_store_topology_namespace(dsv41_cfg, kv_cfg, hash_block_size=64)
+        != dsv41_baseline_ns
+    )
+
+    # 3. Explicit generic VLLM_ILU_COMPRESSED_KV_FORMAT=i4g32 overrides legacy
+    #    and enables GLM5Next cleanly (including strict incompatibility check).
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i8g64")
+    monkeypatch.setenv("VLLM_ILU_COMPRESSED_KV_FORMAT", "i4g32")
+    assert raw_main_kv_format_name(glm5_cfg) == "i4g32"
+    assert raw_main_kv_format_name(dsv41_cfg) == "i4g32"
+    assert glm5next_main_kv_format().name == "i4g32"
+    assert main_kv_format_for_config(glm5_cfg).name == "i4g32"
+    assert main_kv_format_for_config(dsv41_cfg).name == "i4g32"
+    assert glm5next_compressed_mla_enabled_for_config(glm5_cfg) is True
+    assert IluGlm5NextIndexerBackend.get_supported_kernel_block_sizes() == [
+        64,
+        128,
+        256,
+    ]
+    assert Glm5NextCompressedMLABackend.get_supported_kernel_block_sizes() == [256]
+    assert format_factors(glm5_cfg)["compressed_kv_format"] == "i4g32"
+    assert resolve_main_kv_format_name(glm5_cfg) == "i4g32"
+    assert (
+        compute_store_topology_namespace(glm5_cfg, kv_cfg, hash_block_size=64)
+        != glm5_baseline_ns
+    )
+    with pytest.raises(ValueError, match="requires --kv-cache-dtype auto/bfloat16"):
+        glm5next_compressed_mla_enabled_for_config(glm5_fp8_cfg, strict=True)
+
+    # 4. Explicit generic "none" overrides legacy DS41 env for both models.
+    monkeypatch.setenv("VLLM_ILU_COMPRESSED_KV_FORMAT", "none")
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
+    assert raw_main_kv_format_name(glm5_cfg) == "none"
+    assert raw_main_kv_format_name(dsv41_cfg) == "none"
+    assert glm5next_main_kv_format() is None
+    assert main_kv_format_for_config(glm5_cfg) is None
+    assert main_kv_format_for_config(dsv41_cfg) is None
+    assert glm5next_compressed_mla_enabled_for_config(glm5_cfg) is False

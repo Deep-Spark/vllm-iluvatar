@@ -370,11 +370,11 @@ def _make_iluvatar_platform():
             if compressed_mla:
                 from vllm.logger import init_logger
 
-                from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-                    main_kv_format,
+                from vllm_iluvatar.models.glm5next.compressed_kv import (
+                    glm5next_main_kv_format,
                 )
 
-                fmt = main_kv_format()
+                fmt = glm5next_main_kv_format()
                 assert fmt is not None
                 hf = getattr(
                     vllm_config.model_config, "hf_text_config", None

@@ -390,7 +390,7 @@ def compute_store_topology_namespace(
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import raw_main_kv_format_name
 
     ilu_kv_factors = {
-        "ds41_compressed_kv": raw_main_kv_format_name(),
+        "ds41_compressed_kv": raw_main_kv_format_name(vllm_config),
         "ds41_indexer_layout": ilu_envs.VLLM_ILU_DS41_INDEXER_KV_LAYOUT or "legacy",
         # Match the live indexer resolver for this model (V41/DS4 vs GLM5Next).
         "ds4_indexer_dtype": _mooncake_indexer_kv_dtype(vllm_config),

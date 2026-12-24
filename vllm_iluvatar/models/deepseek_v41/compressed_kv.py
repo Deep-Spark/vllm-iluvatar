@@ -99,13 +99,35 @@ def _workspace_bytes(value: int) -> int:
     return value
 
 
-def raw_main_kv_format_name() -> str:
-    """Resolve the raw format string from generic or legacy DS41 env vars."""
-    generic = getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "")
+def raw_generic_compressed_kv_format_name() -> str:
+    """Resolve only the model-agnostic ``VLLM_ILU_COMPRESSED_KV_FORMAT`` switch."""
+    generic = (
+        str(getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "") or "").strip().lower()
+    )
+    return generic or "none"
+
+
+def raw_main_kv_format_name(vllm_config: Any = None) -> str:
+    """Resolve the raw format string with model-scoped legacy DS41 fallback.
+
+    Compact compressed-KV models (such as GLM-5.3-Flash) only honor the
+    explicit generic ``VLLM_ILU_COMPRESSED_KV_FORMAT`` knob so deployments that
+    set the legacy ``VLLM_ILU_DS41_COMPRESSED_KV_FORMAT`` for DeepSeek-V4.1
+    cannot accidentally enable compressed KV on GLM5Next.
+    """
+    generic = (
+        str(getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "") or "").strip().lower()
+    )
     if generic:
-        return str(generic).strip().lower() or "none"
-    legacy = getattr(envs, "VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none")
-    return str(legacy).strip().lower() or "none"
+        return generic
+    if uses_compact_compressed_kv(vllm_config):
+        return "none"
+    legacy = (
+        str(getattr(envs, "VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none") or "")
+        .strip()
+        .lower()
+    )
+    return legacy or "none"
 
 
 def main_kv_format():
@@ -120,7 +142,21 @@ def main_kv_format():
     return resolve_quant_format(value)
 
 
-def format_factors() -> dict[str, Any]:
+def main_kv_format_for_config(vllm_config: Any = None):
+    """Resolve the opt-in compressed KV format scoped to ``vllm_config``."""
+    if uses_compact_compressed_kv(vllm_config):
+        value = raw_generic_compressed_kv_format_name()
+        if value == "none":
+            return None
+        from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
+            resolve_quant_format,
+        )
+
+        return resolve_quant_format(value)
+    return main_kv_format()
+
+
+def format_factors(vllm_config: Any = None) -> dict[str, Any]:
     from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_format_factors
 
     factors = dict(indexer_format_factors())
@@ -131,7 +167,7 @@ def format_factors() -> dict[str, Any]:
         and envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
     ):
         factors["glm_indexer_kv_dtype"] = "int8_page_grouped_132b_v1"
-    fmt = main_kv_format()
+    fmt = main_kv_format_for_config(vllm_config)
     if fmt is None:
         return factors
     return {

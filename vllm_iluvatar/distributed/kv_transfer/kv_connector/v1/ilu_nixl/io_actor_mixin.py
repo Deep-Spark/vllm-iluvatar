@@ -366,6 +366,7 @@ class IluNixlIoActorMixin:
                 remote_indexer_kv_layout=handshake_payload.indexer_kv_layout,
                 local_main_kv_format="none" if wire_staging else None,
                 local_indexer_kv_layout="legacy" if wire_staging else None,
+                vllm_config=getattr(self, "vllm_config", None),
             )
             assert self.compat_hash is not None
             if (

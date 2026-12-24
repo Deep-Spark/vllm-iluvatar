@@ -14,6 +14,11 @@ _DRAFT_VOCAB_ROWS = frozenset(
 )
 _DRAFT_PAIR_REQS_5 = frozenset({64, 80, 96, 112, 128, 160, 192, 256})
 _STEADY_STEP_REQS = frozenset({16, 32, 64, 96, 128, 160})
+# Shapes added in ds4.1f PR #20; gracefully fall back on older dsv41_kernels builds.
+_OPTIONAL_DRAFT_VOCAB_ROWS = frozenset({960})
+_OPTIONAL_DRAFT_PAIR_REQS_5 = frozenset({80, 192})
+_UNSUPPORTED_DRAFT_VOCAB_ROWS: set[int] = set()
+_UNSUPPORTED_PAIR_REQS_5: set[int] = set()
 
 
 def _steady_draft_enabled() -> bool:
@@ -42,7 +47,11 @@ def _project(query, shard, total_reqs, steps, world_size, spec, dense):
         world_size == 8
         and (
             (steps == 3 and total_reqs == 160)
-            or (steps == 5 and total_reqs in _DRAFT_PAIR_REQS_5)
+            or (
+                steps == 5
+                and total_reqs in _DRAFT_PAIR_REQS_5
+                and total_reqs not in _UNSUPPORTED_PAIR_REQS_5
+            )
         )
         and query.shape == (steps * total_reqs, 5120)
         and _eligible(query, shard)
@@ -51,15 +60,38 @@ def _project(query, shard, total_reqs, steps, world_size, spec, dense):
         and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab_pair")
         and hasattr(torch.ops.dsv41_ivcore30, "draft_pair_step")
     ):
-        return torch.ops.dsv41_ivcore30.draft_vocab_pair(query, shard), True
+        try:
+            return torch.ops.dsv41_ivcore30.draft_vocab_pair(query, shard), True
+        except RuntimeError as exc:
+            if (
+                steps == 5
+                and total_reqs in _OPTIONAL_DRAFT_PAIR_REQS_5
+                and "unsupported query rows" in str(exc)
+            ):
+                _UNSUPPORTED_PAIR_REQS_5.add(total_reqs)
+            else:
+                raise
     return draft_shard_linear(query, shard), False
 
 
 def draft_shard_linear(query: torch.Tensor, shard: torch.Tensor) -> torch.Tensor:
     # CQ 5.1 EP8. Preserve both FP32 split accumulators at 48 rows.
     rows = query.shape[0]
-    if _eligible(query, shard) and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab"):
-        return torch.ops.dsv41_ivcore30.draft_vocab(query, shard)
+    if (
+        _eligible(query, shard)
+        and rows not in _UNSUPPORTED_DRAFT_VOCAB_ROWS
+        and hasattr(torch.ops.dsv41_ivcore30, "draft_vocab")
+    ):
+        try:
+            return torch.ops.dsv41_ivcore30.draft_vocab(query, shard)
+        except RuntimeError as exc:
+            if (
+                rows in _OPTIONAL_DRAFT_VOCAB_ROWS
+                and "unsupported query rows" in str(exc)
+            ):
+                _UNSUPPORTED_DRAFT_VOCAB_ROWS.add(rows)
+            else:
+                raise
     if (
         _steady_draft_enabled()
         and rows in (80, 96, 120)

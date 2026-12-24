@@ -685,7 +685,7 @@ def test_steady_draft_default_on_and_opt_out(monkeypatch):
 
 
 @requires_corex30
-@pytest.mark.parametrize("total_reqs", [64, 128, 160, 256])
+@pytest.mark.parametrize("total_reqs", [64, 80, 128, 160, 192, 256])
 def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     """Verify sharded_vocab._project dispatches draft_vocab_pair and matches F.linear."""
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
@@ -693,6 +693,8 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     if not hasattr(torch.ops.dsv41_ivcore30, "draft_vocab_pair"):
         pytest.skip("draft_vocab_pair not available in loaded dsv41_ivcore30")
     monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
 
     steps = 5
     rows = total_reqs * steps
@@ -712,8 +714,12 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     out_pair, paired = sharded_vocab._project(
         query, shard, total_reqs, steps, 8, spec, dense
     )
-    assert paired is True
-    unpaired = out_pair.view(rows, -1, 16, 2).transpose(-2, -1).reshape(rows, 16160)
+    if total_reqs in sharded_vocab._OPTIONAL_DRAFT_PAIR_REQS_5 and not paired:
+        # Older dsv41_kernels build without C80/C192 pair kernels fell back cleanly.
+        unpaired = out_pair
+    else:
+        assert paired is True
+        unpaired = out_pair.view(rows, -1, 16, 2).transpose(-2, -1).reshape(rows, 16160)
 
     monkeypatch.setenv("VLLM_ILU_DSV41_STEADY_DRAFT", "0")
     out_ref, paired_off = sharded_vocab._project(
@@ -721,6 +727,65 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     )
     assert paired_off is False
     assert torch.equal(unpaired, out_ref)
+
+
+@pytest.mark.parametrize("total_reqs", [80, 192])
+def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
+    """Verify C80/C192 fall back cleanly when paired with legacy dsv41_kernels (e.g. 194e89d7)."""
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import sharded_vocab
+
+    monkeypatch.delenv("VLLM_ILU_DSV41_STEADY_DRAFT", raising=False)
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_PAIR_REQS_5", set())
+    monkeypatch.setattr(sharded_vocab, "_UNSUPPORTED_DRAFT_VOCAB_ROWS", set())
+
+    steps = 5
+    rows = total_reqs * steps
+    pair_calls = []
+    vocab_calls = []
+    linear_calls = []
+
+    def fake_pair(q, w):
+        pair_calls.append(q.shape[0])
+        raise RuntimeError("draft_vocab_pair: unsupported query rows")
+
+    def fake_vocab(q, w):
+        vocab_calls.append(q.shape[0])
+        if q.shape[0] == 960:
+            raise RuntimeError("draft_vocab: unsupported query rows")
+        return torch.full((q.shape[0], 16160), 2.0, dtype=torch.bfloat16)
+
+    def fake_linear(q, w):
+        linear_calls.append(q.shape[0])
+        return torch.full((q.shape[0], 16160), 3.0, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(sharded_vocab, "_eligible", lambda q, w: True)
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30, "draft_vocab_pair", fake_pair, raising=False
+    )
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30, "draft_pair_step", Mock(), raising=False
+    )
+    monkeypatch.setattr(
+        torch.ops.dsv41_ivcore30, "draft_vocab", fake_vocab, raising=False
+    )
+    monkeypatch.setattr(sharded_vocab.F, "linear", fake_linear)
+
+    query = SimpleNamespace(shape=(rows, 5120))
+    shard = SimpleNamespace(shape=(16160, 5120))
+    spec = SimpleNamespace(draft_tokens=torch.empty((total_reqs // 8, steps), dtype=torch.int64))
+    dense = SimpleNamespace(weight=SimpleNamespace(data_ptr=lambda: 64))
+
+    out1, paired1 = sharded_vocab._project(query, shard, total_reqs, steps, 8, spec, dense)
+    out2, paired2 = sharded_vocab._project(query, shard, total_reqs, steps, 8, spec, dense)
+    assert paired1 is False and paired2 is False
+    # Unsupported pair shape is cached after first miss; second call skips draft_vocab_pair.
+    assert pair_calls == [rows]
+    if total_reqs == 80:
+        assert vocab_calls == [400, 400] and linear_calls == []
+        assert float(out1[0, 0]) == 2.0 and float(out2[0, 0]) == 2.0
+    else:
+        assert vocab_calls == [960] and linear_calls == [960, 960]
+        assert float(out1[0, 0]) == 3.0 and float(out2[0, 0]) == 3.0
 
 
 @pytest.mark.parametrize("steps", [3, 5])

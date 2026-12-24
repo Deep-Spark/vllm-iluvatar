@@ -2942,6 +2942,7 @@ class IluDeepseekV41Model(IluDeepseekV4Fp8Model, EagleModelMixin):
 
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.vllm_config = vllm_config
         self.quant_config = vllm_config.quant_config
         self.parallel_config = vllm_config.parallel_config
         self._producer_ffn_layer = (

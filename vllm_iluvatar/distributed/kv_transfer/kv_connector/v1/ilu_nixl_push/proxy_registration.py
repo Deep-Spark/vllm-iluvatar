@@ -476,3 +476,8 @@ class ProxyRegistrationMixin:
         # one request id, so it can always be derived.
         if not params.get("remote_request_id"):
             params["remote_request_id"] = request.request_id
+            derived = getattr(self, "_derived_remote_request_ids", None)
+            if not isinstance(derived, set):
+                derived = set()
+                self._derived_remote_request_ids = derived
+            derived.add(request.request_id)

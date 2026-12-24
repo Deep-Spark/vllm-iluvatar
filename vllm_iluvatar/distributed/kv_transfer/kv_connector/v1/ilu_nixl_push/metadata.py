@@ -155,15 +155,95 @@ class RegistrationSafety(KVConnectorWorkerMetadata):
     # (producer request, worker global rank) where the recovered guard fenced
     # the request before any WRITE was ever submitted.
     no_write_confirmations: set[tuple[str, int]] = field(default_factory=set)
+    # D-side requests to mint one bounded successor transfer generation after
+    # the previous generation drained: (request_id, old_epoch, decoder_rank).
+    write_retry_requests: set[tuple[str, str, int]] = field(default_factory=set)
+    # Typed failure reasons observed while handling a retry generation.
+    write_failure_reasons: dict[str, str] = field(default_factory=dict)
+    # Worker-reported Host Staging / WRITE drain gate states per request.
+    staging_states: dict[str, str] = field(default_factory=dict)
+    # (request, epoch, reg_seq, writer_rank, success) final-generation results.
+    write_generation_results: set[tuple[str, str, int, int, bool]] = field(
+        default_factory=set
+    )
+    # Producer ranks that reported each staging state in this output.
+    staging_state_ranks: dict[str, set[int]] = field(default_factory=dict)
+    # Per-rank probe fence/state entries: (request, rank, fence, state). A
+    # report only counts for the scheduler's active probe fence of that rank.
+    staging_state_entries: set[tuple[str, int, int, str]] = field(default_factory=set)
+    # WRITE epoch that produced each typed failure reason.
+    write_failure_epochs: dict[str, str] = field(default_factory=dict)
+    # Per-rank local drain/isolation proof for a failed WRITE epoch:
+    # (request, write_epoch, rank, state) with state terminated/isolated/unproven.
+    write_drain_evidence: set[tuple[str, str, int, str]] = field(default_factory=set)
+    # Multi-rank D gen=0 coordination: (request, epoch, decoder_rank) settled
+    # OK waiting for scheduler commit, or terminal non-retryable failure.
+    write_recv_settled: set[tuple[str, str, int]] = field(default_factory=set)
+    write_recv_failed: set[tuple[str, str, int]] = field(default_factory=set)
 
     def aggregate(self, other):
         assert isinstance(other, RegistrationSafety)
+        staging_ranks = {
+            rid: set(ranks) for rid, ranks in self.staging_state_ranks.items()
+        }
+        for rid, ranks in other.staging_state_ranks.items():
+            staging_ranks.setdefault(rid, set()).update(ranks)
+        failure_epochs = dict(self.write_failure_epochs)
+        for rid, epoch in other.write_failure_epochs.items():
+            current = failure_epochs.get(rid)
+            if current is None or current == epoch:
+                failure_epochs[rid] = epoch
+            elif rid in other.write_failure_reasons and (
+                rid not in self.write_failure_reasons
+            ):
+                # Prefer the epoch reported together with the typed reason.
+                failure_epochs[rid] = epoch
         return RegistrationSafety(
             self.events | other.events,
             self.cancelled_producers | other.cancelled_producers,
             self.expired_registrations | other.expired_registrations,
             self.no_write_confirmations | other.no_write_confirmations,
+            self.write_retry_requests | other.write_retry_requests,
+            {**self.write_failure_reasons, **other.write_failure_reasons},
+            _merge_staging_states(self.staging_states, other.staging_states),
+            self.write_generation_results | other.write_generation_results,
+            staging_ranks,
+            self.staging_state_entries | other.staging_state_entries,
+            failure_epochs,
+            self.write_drain_evidence | other.write_drain_evidence,
+            self.write_recv_settled | other.write_recv_settled,
+            self.write_recv_failed | other.write_recv_failed,
         )
+
+
+_STAGING_STATE_RANK = {
+    "safe": 0,
+    "isolated": 1,
+    "drained": 2,
+    "pending": 3,
+    "blocked": 4,
+}
+
+
+def staging_state_severity(state: Any) -> int:
+    return _STAGING_STATE_RANK.get(str(state).strip().lower(), 3)
+
+
+def merge_staging_state(first: Any, second: Any) -> str:
+    if staging_state_severity(second) > staging_state_severity(first):
+        return str(second)
+    return str(first)
+
+
+def _merge_staging_states(
+    first: dict[str, str], second: dict[str, str]
+) -> dict[str, str]:
+    merged = dict(first)
+    for rid, state in second.items():
+        old = merged.get(rid)
+        if old is None or staging_state_severity(state) > staging_state_severity(old):
+            merged[rid] = state
+    return merged
 
 
 @dataclass
@@ -224,6 +304,7 @@ class IluNixlPushAgentMetadata(NixlAgentMetadata):
     main_kv_format: str = "none"
     indexer_kv_layout: str = "legacy"
     supports_sequenced_registration_ack: bool = False
+    supports_write_recovery: bool = False
     registration_writer: bool = True
     supports_remote_block_starts: bool = True
     group_is_ssm: list[bool] | None = None
@@ -359,6 +440,16 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.aborted_recv_reqs: tuple[str, ...] = ()
         self.aborted_chunk_send_reqs: tuple[str, ...] = ()
         self.store_recovered_reqs: tuple[str, ...] = ()
+        self.write_recovery_scopes: dict[str, Any] = {}
+        self.write_retry_rejections: tuple[tuple[str, str, str], ...] = ()
+        self.write_retry_sync_reqs: tuple[tuple[str, str], ...] = ()
+        self.write_recv_commit_reqs: tuple[tuple[str, str], ...] = ()
+        self.store_recovery_probes: tuple[str, ...] = ()
+        self.store_recovery_probe_fences: dict[str, int] = {}
+        self.write_recovery_evidence_probes: tuple[tuple[str, str], ...] = ()
+        self.store_recovery_blocked_reqs: tuple[str, ...] = ()
+        self.store_recovery_reset_reqs: tuple[str, ...] = ()
+        self.write_recovery_release_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
         self.all_remote_decode: bool = False

@@ -40,6 +40,7 @@ class StageTask:
     requantize_block_ids: tuple[tuple[int, ...], ...] = ()
     is_last_chunk: bool = False
     make_writer_task: Callable[[], Any] = field(default=lambda: None)
+    on_finished: Callable[[], None] = field(default=lambda: None)
     enqueued_at: float = field(default_factory=time.perf_counter if _TIMED else float)
 
 
@@ -84,6 +85,14 @@ class HostWireStager(threading.Thread):
                     task.chunk_index,
                     task.layer_names,
                 )
+            finally:
+                try:
+                    task.on_finished()
+                except Exception:
+                    logger.exception(
+                        "Host wire staging completion hook failed for %s",
+                        task.request_id,
+                    )
 
     def _stage(self, task: StageTask) -> None:
         if _TIMED:

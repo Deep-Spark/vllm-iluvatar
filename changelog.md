@@ -19,6 +19,21 @@
   - DSA Indexer K Cache 支持在 `ivcore11` 上通过 `VLLM_ILU_INDEXER_KV_DTYPE=int8` 启用 132B 页分组 INT8（默认 `bf16`；`ivcore11` 上设 `fp8` 保持 `bf16` 回退，`ivcore30` 支持 `bf16`/`fp8`），模型、Metadata Builder 与 Mooncake 命名空间统一复用模型侧解析逻辑。
   - `IluNixlPushConnector` / `fp8_hetero` 新增 GLM-5.3 / DeepSeek-V3.2 656B `fp8_ds_mla` 模型声明式 wire 方言（支持 576B BF16、640B FP8、624B INT8 主 KV -> 656B 与 128B BF16 / 132B INT8 Indexer -> 132B FP8 转码），并通过 `compressed_kv_policy` 统一同构握手标签与兼容因子、确保异构与非目标模型隔离残留 `VLLM_ILU_DS41_*` 环境变量且 D 端零 `ixformer` 依赖。
   - 详细开关组合、架构限制、回退确认与异构 PD 配置说明见[支持模型说明](docs/models/supported_models.md#glm-53-int8-kv--indexer-与异构-pd-传输bi-v150--bi-v150s)。
+- `IluNixlPushConnector` 支持首个业务输出前的 WRITE 恢复，默认关闭。在
+  P/D 的 `kv_connector_extra_config` 设置 `enable_preoutput_recovery=true`
+  且对端握手支持该协议时，已提交的 WRITE 失败可在同一逻辑请求内通过 Router
+  共享一次额外尝试，以新代次重新注册并重放；旧代仅在全部 writer 原生排空后
+  复用目标，排空未证明或源 KV 不可用时返回类型化失败信号交由 Router 换路。
+  同时提供 Host Staging 的 `store_load_recovery_gate` 安全门槛；探针携带
+  fence 标识并要求同一聚合步内所有期望 P writer rank 的终态一致，旧 fence
+  或缺失 rank 保持 `pending`，活跃 probe/gate 请求不因 4,096 上限被淘汰。
+  失败 epoch 探针先栅栏目标 rank，仅在已栅栏且无在途 staging/D2H/WRITE 与
+  未证明句柄时回报 `terminated`，未证明记录在 eviction/finalize 后仍保留，
+  不能被伪造为安全；本地不可重试原因不调用 `authorize`，多 chunk 仅完整
+  计划含尾块时才视为源可用。失败证据由 Scheduler 按 prefill/decode 分腿
+  上报，全部参与 rank 真实排空或隔离才标记 `terminated`/`isolated`，否则
+  保持 `unproven`；写恢复仅启用在不含 PCP/DCP 分片的拓扑。关闭该配置并
+  重启可恢复原有行为。
 - Prefill Mooncake Store 子连接器新增显式选项
   `enable_preoutput_recovery=true`（默认关闭）：为同步 Store 命中增加
   per-request preload 门槛，所有参与 rank 确认后才进入 forward；门控读取使用

@@ -202,6 +202,80 @@ WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 W
 
 改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。
 
+#### 首个业务输出前 WRITE 恢复（NIXL push）
+
+`IluNixlPushConnector` 的 `kv_connector_extra_config` 设置
+`enable_preoutput_recovery=true`（默认关闭）时，在可靠 `epoch/reg_seq`
+注册协议且对端握手声明 `supports_write_recovery` 的前提下，已提交的
+NIXL WRITE 失败可在同一逻辑请求内申请一次共享额外尝试（Router 持有跨机
+原子预算）。失败路径读取内部 P/D `kv_transfer_params` 的
+`recovery_protocol`、`logical_request_id`、`route_attempt_id` 与
+`recovery_credential`，以 `x-pd-recovery-credential` 头调用部署固定的
+`/internal/pd/recovery/authorize`，按 `granted`/`code` 处理授权或拒绝；
+只有本地可重试的 `write_failed` 才申请许可，`source_kv_unavailable`、
+`drain_unproven` 等本地不可重试原因不调用 `authorize`，避免消耗 Router
+唯一共享换路预算，直接记录类型化失败并经 Scheduler 上报。多 chunk 预填充
+只有已记录包含尾块（`is_last_chunk=True`）的完整计划且无未入 plan 的待发/
+延迟 chunk 时才视为源可用。不读取客户端同名字段，回调地址只来自部署配置且
+禁止重定向。许可只对当前请求、物理执行与 `nixl_write_retry` 动作有效，重复
+确认幂等；健康路径与单纯 PUSH_REG 补发不调用许可。
+
+旧代必须先由全部参与 writer rank 以原生终态完成排空（库释放、单端 ACK、
+超时均不算），并由全部 D rank 确认后才可切换全局代次；新代以递增
+`reg_seq` 重新注册并重放 WRITE。旧代状态在受限期继续保留以吸收迟到
+completion、ACK 与 CANCEL，P 源块完成按 writer rank 与最终 epoch 归并后
+仅释放一次。排空未证明或源 KV 已不可用时不会复用旧目标缓冲，而是返回带
+类型的失败信号交由 Router 决定是否以独立 P/D 执行重跑 Prefill；`connector`
+不在本地重做第二整单。兼容未协商可靠注册的旧拓扑，保留原有失败路径。
+Host Staging 的 `store_load_recovery_gate` 提供
+`safe`/`drained`/`isolated`/`pending`/`blocked` 只读门槛，探针携带当前
+fence 标识并要求同一聚合步内所有期望 P writer rank（TP×PP）匹配该 fence
+后报终态；缺少 rank、旧 fence 或未证明时保持 `pending`，无健康请求时
+connector 继续推动探针与清理元数据。活跃 probe/gate/fenced 请求不参与
+4,096 上限淘汰，仅在 gate 终态清理时回收。stager 完成回调与代次栅栏防止
+旧 D2H 继续提交 WRITE。失败 epoch 探针会先栅栏目标 rank（停止 producer、
+清理未发注册与 chunk 计划），仅在已栅栏、无在途 staging/D2H/WRITE 且无
+未证明句柄时回报 `terminated`；未证明 epoch 在 eviction 或本地 finalize
+后仍按窗口保留，不能被后续 probe 伪造为 `terminated`。失败证据由 Scheduler
+在正常 P/D 生命周期收敛处按 `prefill`/`decode` 分腿上报：只有全部参与
+rank 的真实排空或隔离证明汇集后才携带 `terminated`/`isolated`，仅失败
+原因、单 rank 或未证明释放保持 `unproven`；路由 attempt 与 WRITE epoch
+分开携带。写恢复仅启用在不含 PCP/DCP 分片的拓扑。回退时关闭该配置并
+重启服务。
+
+**配套 Router 依赖、部署顺序与配置示例**：
+
+- **组件依赖**：配套实现 `AS/vllm-router` PR #8（`8481b3019c92`）已合入
+  `AS/vllm-router@iluvatar_main`，包含完整的恢复上下文注入以及
+  `/internal/pd/recovery/authorize`、`/internal/pd/recovery/failure` 两个内部
+  恢复接口；但当前默认仓库 `Dockerfile` 仍锁定 `SWAPP/vllm-router`
+  `iluvatar_main@0d9da9d36797bed5db8c60d427434b76fb7c949c`（不含新协议）。
+  启用 NIXL WRITE 同请求重传与 Router 双端证明换路时，独立部署或构建新镜像需
+  指向 `AS/vllm-router@iluvatar_main >= 8481b3019c92`（或将镜像构建仓更新至
+  已合入 `pd-pre-output-recovery/v1` 协议的版本）。仅启用 Prefill Mooncake
+  Store 同步预载或 Host Staging 恢复时不依赖新 Router。
+- **降级与升级顺序**：仅开启插件开关而未升级 Router 时，Router 不会下发
+  `recovery_protocol`/`logical_request_id`/`route_attempt_id`，`_wr_capable()`
+  自动保持关闭，不触发同请求重传也不影响健康流量。独立部署推荐按「先升级 Router
+  （保持 `--pd-pre-output-recovery` 关闭）→ 升级 P/D 插件（保持
+  `enable_preoutput_recovery` 关闭）→ 同步打开 P/D 与 Router 开关并重启」顺序上线。
+- **可执行配置示例**：
+  - **Prefill / Decode（`--kv-transfer-config`）**：在 `IluNixlPushConnector`
+    的 `kv_connector_extra_config` 中设置 `"enable_preoutput_recovery": true` 与
+    `"recovery_router_url": "http://<router-host>:<router-port>"`（亦可通过环境
+    变量 `VLLM_ILU_RECOVERY_ROUTER_URL` 指定）；开启后未显式指定
+    `push_registration_max_retries` 时自动默认 `2`（启用可靠 `epoch/reg_seq`
+    注册），显式设为 `0` 可禁用。Prefill 若同时使用 `IluMooncakeStoreConnector`，
+    在顶层设 `"kv_load_failure_policy": "recompute"`、在 Store 子配置设
+    `"enable_preoutput_recovery": true`（Decode 保持 `"kv_load_failure_policy": "fail"`）。
+  - **Router**：启动命令追加 `--pd-pre-output-recovery`（可选
+    `--pd-recovery-evidence-wait-ms 2000`、`--pd-recovery-attempt-timeout-secs 0`），
+    配合 `--pd-registry`、`--opt-nixl-proxy` 或直连 `--prefill`/`--decode` 使用
+    （当前不支持与 `--vllm-discovery-address` ZMQ 服务发现同用）。
+- **回退步骤**：先移除 Router 的 `--pd-pre-output-recovery` 并重启 Router，再移除
+  P/D 的 `enable_preoutput_recovery`（或置为 `false`）并重启 P/D 即可完全恢复
+  原有行为。
+
 ---
 
 ## 3. WheelWithStartupPatch 设计逻辑

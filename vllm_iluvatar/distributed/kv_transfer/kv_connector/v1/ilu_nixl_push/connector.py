@@ -167,7 +167,7 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
             self.connector_scheduler._reg_block_pool = gpu_block_pool
 
     def build_connector_worker_meta(self):
-        from .metadata import RegistrationSafety
+        from .metadata import RegistrationSafety, merge_staging_state
 
         worker = self.connector_worker
         recovery = getattr(worker, "_recovery", None)
@@ -195,9 +195,153 @@ class IluNixlPushConnector(IluNixlPushBaseConnector):
         if getattr(worker, "pcp_dcp_sharded", False):
             rank = rank * worker.pcp_size + worker.pcp_rank
         no_write = {(rid, rank) for rid in unsubmitted if isinstance(rid, str) and rid}
-        if not events and not cancelled and not expired and not no_write:
+        retry_requests: set[tuple[str, str, int]] = set()
+        failure_reasons: dict[str, str] = {}
+        failure_epochs: dict[str, str] = {}
+        staging_states: dict[str, str] = {}
+        staging_state_ranks: dict[str, set[int]] = {}
+        staging_state_entries: set[tuple[str, int, int, str]] = set()
+        drain_evidence: set[tuple[str, str, int, str]] = set()
+        generation_results: set[tuple[str, str, int, int, bool]] = set()
+        recv_settled: set[tuple[str, str, int]] = set()
+        recv_failed: set[tuple[str, str, int]] = set()
+        worker_rank = int(getattr(worker, "_worker_global_rank", 0) or 0)
+        retry_queue = getattr(recovery, "retry_requests", None)
+        failure_queue = getattr(recovery, "retry_failures", None)
+        settled_queue = getattr(recovery, "recv_settled", None)
+        recv_failed_queue = getattr(recovery, "recv_failed", None)
+        staging_queue = getattr(recovery, "staging_states", None)
+        result_queue = getattr(worker, "_wr_results", None)
+        if retry_queue is not None:
+            while not retry_queue.empty():
+                item = retry_queue.get_nowait()
+                rid, epoch = item[0], item[1]
+                rank = int(item[2]) if len(item) > 2 else 0
+                if isinstance(rid, str) and rid and isinstance(epoch, str) and epoch:
+                    retry_requests.add((rid, epoch, rank))
+        if settled_queue is not None:
+            while not settled_queue.empty():
+                item = settled_queue.get_nowait()
+                if isinstance(item, tuple) and len(item) >= 3:
+                    rid, epoch, rank = item[0], item[1], int(item[2])
+                    if (
+                        isinstance(rid, str)
+                        and rid
+                        and isinstance(epoch, str)
+                        and epoch
+                    ):
+                        recv_settled.add((rid, epoch, rank))
+        if recv_failed_queue is not None:
+            while not recv_failed_queue.empty():
+                item = recv_failed_queue.get_nowait()
+                if isinstance(item, tuple) and len(item) >= 3:
+                    rid, epoch, rank = item[0], item[1], int(item[2])
+                    if (
+                        isinstance(rid, str)
+                        and rid
+                        and isinstance(epoch, str)
+                        and epoch
+                    ):
+                        recv_failed.add((rid, epoch, rank))
+        note_failed = getattr(worker, "_wr_note_failed_epoch", None)
+        if failure_queue is not None:
+            while not failure_queue.empty():
+                item = failure_queue.get_nowait()
+                if not isinstance(item, tuple) or len(item) < 3:
+                    continue
+                rid, _epoch, reason = item[0], item[1], item[2]
+                if isinstance(rid, str) and rid:
+                    failure_reasons[rid] = str(reason or "")
+                    failure_epochs[rid] = str(_epoch or "")
+                    if callable(note_failed):
+                        note_failed(rid, str(_epoch or ""), str(reason or ""))
+        if staging_queue is not None:
+            while not staging_queue.empty():
+                item = staging_queue.get_nowait()
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                rid, state = item[0], item[1]
+                fence = item[2] if len(item) > 2 else 0
+                if not isinstance(rid, str) or not rid:
+                    continue
+                if isinstance(fence, bool) or not isinstance(fence, int):
+                    fence = 0
+                norm_state = str(state or "blocked")
+                old = staging_states.get(rid)
+                staging_states[rid] = (
+                    norm_state if old is None else merge_staging_state(old, norm_state)
+                )
+                staging_state_ranks.setdefault(rid, set()).add(worker_rank)
+                staging_state_entries.add((rid, worker_rank, fence, norm_state))
+        if result_queue is not None:
+            while not result_queue.empty():
+                item = result_queue.get_nowait()
+                if isinstance(item, tuple) and len(item) == 5:
+                    generation_results.add(item)
+        ensure = getattr(worker, "_wr_ensure", None)
+        if callable(ensure):
+            ensure()
+        snapshot_fn = getattr(worker, "_wr_failed_epochs_snapshot", None)
+        state_fn = getattr(worker, "_wr_failed_epoch_state", None)
+        if callable(snapshot_fn):
+            failed_entries = snapshot_fn()
+        else:
+            failed_entries = []
+            failed_epochs = getattr(worker, "_wr_failed_epochs", None)
+            if isinstance(failed_epochs, dict):
+                for rid, entry in failed_epochs.items():
+                    if not isinstance(rid, str) or not rid:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    failed_entries.append(
+                        (
+                            rid,
+                            str(entry.get("epoch") or ""),
+                            str(entry.get("reason") or ""),
+                        )
+                    )
+        for rid, epoch, reason in failed_entries:
+            if not isinstance(rid, str) or not rid:
+                continue
+            if reason:
+                failure_reasons[rid] = reason
+            if epoch:
+                failure_epochs[rid] = epoch
+            if callable(state_fn) and epoch:
+                drain_evidence.add((rid, epoch, worker_rank, str(state_fn(rid, epoch))))
+        if (
+            not events
+            and not cancelled
+            and not expired
+            and not no_write
+            and not retry_requests
+            and not failure_reasons
+            and not staging_states
+            and not generation_results
+            and not staging_state_entries
+            and not failure_epochs
+            and not drain_evidence
+            and not recv_settled
+            and not recv_failed
+        ):
             return None
-        return RegistrationSafety(events, cancelled, expired, no_write)
+        return RegistrationSafety(
+            events,
+            cancelled,
+            expired,
+            no_write,
+            retry_requests,
+            failure_reasons,
+            staging_states,
+            generation_results,
+            staging_state_ranks,
+            staging_state_entries,
+            failure_epochs,
+            drain_evidence,
+            recv_settled,
+            recv_failed,
+        )
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

@@ -783,7 +783,7 @@ def test_bf16_all_w1_before_any_w3_hits_pending_cap():
         method._mark_ready(layer, method._weight_ready, "w13", expert, "w1")
     assert len(method._pending_units()) == 4
     assert method._pending_staging_cost() == 8
-    with pytest.raises(RuntimeError, match="max_pending_shards"):
+    with pytest.raises(RuntimeError, match=r"Stuck units.*\('w13', 4\)"):
         method._get_staging(layer, "w13", 4)
     assert ("w13", 4) not in method._staging
     with pytest.raises(RuntimeError, match="max_pending_shards"):

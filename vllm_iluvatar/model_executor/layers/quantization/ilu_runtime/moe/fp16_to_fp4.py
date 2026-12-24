@@ -409,7 +409,11 @@ class IluFp16ToFp4OnlineMoEMethod(IluFp8ToFp4OnlineMoEMethod):
     def _check_pending(
         self, layer: RoutedExperts, extra: tuple[str, int] | None = None
     ) -> None:
-        pending = self._pending_units()
+        pending = list(self._pending_units())
+        if extra is not None and not any(
+            (group, local_expert) == extra for group, local_expert, _ in pending
+        ):
+            pending.append(extra)
         cost = self._pending_staging_cost(extra)
         self._pending_peak = max(self._pending_peak, cost)
         if cost > self.max_pending_shards:

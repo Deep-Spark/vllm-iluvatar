@@ -727,7 +727,8 @@ def test_phase_schedule_uses_original_dispatch_and_join_before_gate(
 
 
 @pytest.mark.parametrize("shared_width", [128, 256])
-def test_shared_quant_reuse_requires_matching_input_shape(shared_width):
+@pytest.mark.parametrize("gated", [False, True])
+def test_shared_quant_reuse_requires_matching_input_shape(shared_width, gated):
     from types import SimpleNamespace
 
     import ixformer.inference.functions as ops
@@ -741,10 +742,37 @@ def test_shared_quant_reuse_requires_matching_input_shape(shared_width):
     runner.gate = None
     runner._fse_fuse_gate = False
     runner._sequence_parallel_context = nullcontext
-    runner._shared_can_reuse_routed_quant = lambda: True
-    x = torch.ones(3, 256, dtype=torch.bfloat16)
+    x = torch.arange(3, dtype=torch.bfloat16)[:, None].expand(3, 256).contiguous()
     shared_x = x[:, :shared_width]
-    q, scale = x.to(torch.int8), torch.ones(3, 1)
+    q, scale = torch.full_like(x, 7, dtype=torch.int8), torch.ones(3, 1)
+    if gated:
+        from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
+
+        from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_shared_experts import (  # noqa: E501
+            IluSharedExperts,
+        )
+        from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (  # noqa: E501
+            IluW8A8Int8LinearBackend,
+        )
+
+        layer = Qwen2MoeMLP.__new__(Qwen2MoeMLP)
+        torch.nn.Module.__init__(layer)
+        layer.gate_up_proj = MagicMock(return_value=(shared_x, None))
+        layer.gate_up_proj.scheme = MagicMock(
+            spec=IluW8A8Int8LinearBackend, supports_dynamic_int8_input=True
+        )
+        layer.act_fn = torch.nn.Identity()
+        layer.down_proj = MagicMock(return_value=(shared_x, None))
+        layer.expert_gate = MagicMock(side_effect=lambda h: (h[:, :1], None))
+        shared = IluSharedExperts.__new__(IluSharedExperts)
+        torch.nn.Module.__init__(shared)
+        shared._layer = layer
+        shared.enable_dbo = False
+        shared._output = [None]
+        runner._shared_experts = shared
+    else:
+        runner._shared_can_reuse_routed_quant = lambda: True
+
     runner._maybe_dispatch = lambda x, logits, ids: (x, logits, ids)
     runner._apply_quant_method = MagicMock(return_value=(None, x))
     runner._maybe_combine = lambda shared, routed: routed
@@ -753,12 +781,31 @@ def test_shared_quant_reuse_requires_matching_input_shape(shared_width):
             "vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner.get_forward_context",
             return_value=SimpleNamespace(dp_metadata=None),
         ),
-        patch.object(ops, "scaled_int8_quant", return_value=(q, scale)),
+        patch.object(ops, "scaled_int8_quant", return_value=(q, scale)) as quant,
     ):
         runner._forward_impl(x, torch.zeros(3, 8), shared_x)
-    value = runner._shared_experts.begin_dispatch.call_args.args[0]
+    quant.assert_called_once()
+    routed = runner._apply_quant_method.call_args.kwargs
+    if gated:
+        assert layer.expert_gate.call_args.args[0] is shared_x
+        torch.testing.assert_close(
+            routed["shared_output"], shared_x.sigmoid() * shared_x
+        )
+        value = layer.gate_up_proj.call_args.args[0]
+        if shared_width == 256:
+            # Prequantized norm inputs retain their FP activation separately.
+            prepared = runner._shared_input_for_int8(value, value, x, True)
+            assert prepared.original is x and prepared.quantized is value
+            assert runner._shared_input_for_int8(value, value, x, False) is x
+    else:
+        value = runner._shared_experts.begin_dispatch.call_args.args[0]
     if shared_width == 256:
-        assert value[0] is q and value[2] == x.dtype
+        assert value is routed["hidden_states"]
+        assert (
+            value[0] is q
+            and value[1].data_ptr() == scale.data_ptr()
+            and value[2] == x.dtype
+        )
     else:
         assert value is shared_x
 

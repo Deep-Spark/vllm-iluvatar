@@ -151,6 +151,15 @@ class CQModelState(IluDeepseekV41ModelState):
 
         return all_gather_into
 
+    def _target_vocab_max_fused_tokens(self) -> int | None:
+        from vllm import envs
+
+        if not getattr(envs, "VLLM_ILU_DSV41_PERF", False):
+            return None
+        from ...target_vocab import _DSPARK_MAX_LOCAL_TOKENS
+
+        return _DSPARK_MAX_LOCAL_TOKENS
+
     def configure_prefix_reuse(self, runner):
         from vllm import envs
 

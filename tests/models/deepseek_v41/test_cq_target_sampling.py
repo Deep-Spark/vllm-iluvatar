@@ -385,7 +385,7 @@ def test_target_vocab_cq_dspark_matches_triton(
         rank_in_group=0,
         device_communicator=_SimComm(rank_box, dspark_key_buf, True),
     )
-    tv = TargetVocab(runner, weight, group)
+    tv = TargetVocab(runner, weight, group, max_fused_tokens=256)
     assert tv.can_use_dspark(cap, cap * dp_size)
     expected_fused_limit = min(tv.capacity, 256 if shard_cols <= 32768 else 64)
     assert tv.fused_limit == expected_fused_limit
@@ -797,3 +797,132 @@ def test_target_vocab_relay_scoping_and_active_idle_gathers(
     assert comm_calls[0] == ((32, 8), (4, 8), torch.bfloat16)
     assert comm_calls[1] == ((512,), (64,), torch.int32)
     del orig_wrapped_exec
+
+
+def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
+    default_vllm_config, monkeypatch
+):
+    """Verify PERF=0 + TARGET_VOCAB_GREEDY=1 keeps fused_limit=64 on equal & unbalanced DP."""
+    from vllm import envs
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_iluvatar import envs as ilu_envs
+    from vllm_iluvatar.models.deepseek_v41 import target_vocab
+    from vllm_iluvatar.models.deepseek_v41.model_state import IluDeepseekV41ModelState
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import model_state as cq_ms
+
+    fused_calls = []
+    linear_calls = []
+    row_argmax_calls = []
+
+    fake_dspark = SimpleNamespace(
+        gather_rows_bf16=lambda h, idx, dst, n: None,
+        lm_head_shard_argmax_keys=lambda *a, **kw: fused_calls.append(a[4]),
+        row_argmax_bf16_keys=lambda *a, **kw: row_argmax_calls.append(a[2]),
+        verify_sharded_keys=lambda *a, **kw: None,
+    )
+    monkeypatch.setattr(target_vocab.TargetVocab, "_init_dspark", lambda self: fake_dspark)
+    monkeypatch.setattr(
+        target_vocab.ixfops,
+        "linear",
+        lambda x, w, output=None: linear_calls.append((x.shape[0], w.shape[0])),
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.v1.worker.prefill_state.configuration.enabled",
+        lambda cfg: False,
+    )
+    monkeypatch.setattr(
+        cq_ms, "install_draft_sampling", lambda spec: None, raising=False
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark.install_draft_sampling",
+        lambda spec: None,
+    )
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.layer.prepare_cq_layer_weights",
+        lambda layers: None,
+    )
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", True)
+    monkeypatch.setitem(vars(envs), "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0)
+    monkeypatch.setattr(ilu_envs, "VLLM_ILU_MERGE_DP_SYNC", True)
+
+    group = SimpleNamespace(
+        world_size=8,
+        rank_in_group=0,
+        cpu_group=None,
+        device_communicator=SimpleNamespace(
+            all_gather_into_tensor=lambda dst, src: None
+        ),
+    )
+    monkeypatch.setattr(target_vocab, "get_dp_group", lambda: group)
+
+    def build_state(state_cls, *, perf_flag: bool, shard_cols: int = 16160):
+        monkeypatch.setitem(vars(envs), "VLLM_ILU_DSV41_PERF", perf_flag)
+        runner = make_runner()
+        runner.vllm_config = default_vllm_config
+        runner.vllm_config.parallel_config.data_parallel_size = 8
+        runner.vllm_config.scheduler_config.max_num_seqs = 40
+        runner.rejection_sampler.num_speculative_steps = 5
+        runner.speculator = None
+        runner.gather_batch_req_state = Mock()
+        captured = []
+        runner.execute_model = lambda: captured.append(target_vocab.active_step.get())
+        head = ParallelLMHead.__new__(ParallelLMHead)
+        torch.nn.Module.__init__(head)
+        head.quant_method = UnquantizedEmbeddingMethod()
+        head.weight = torch.empty((shard_cols * 8, 16), dtype=torch.bfloat16, device="meta")
+        runner.model.lm_head = head
+        runner.model.logits_processor = LogitsProcessor(shard_cols * 8)
+        state_cls.__new__(state_cls).configure_prefix_reuse(runner)
+        runner.execute_model()
+        return captured[-1]
+
+    # 1) Ordinary IluDeepseekV41ModelState with PERF=0 + TARGET_VOCAB_GREEDY=1:
+    #    must retain fused_limit == 64 (identical to c06c8767).
+    plain_tv = build_state(IluDeepseekV41ModelState, perf_flag=False)
+    assert plain_tv.capacity == 240 and plain_tv.fused_limit == 64
+
+    # Equal DP (16 reqs/rank -> cap=96): exceeds 64 -> BF16 linear + row_argmax_bf16_keys.
+    plain_tv.resolve_capacity(torch.tensor([96] * 8, dtype=torch.int32))
+    assert plain_tv.capacity_now == 96
+    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    plain_tv.project(96, use_dspark=True)
+    assert fused_calls == [] and linear_calls == [(768, 16160)] and row_argmax_calls == [768]
+
+    # Unbalanced DP (8/16 reqs alternating -> 48/96 crossing 64): exits sharding.
+    plain_tv.resolve_capacity(torch.tensor([48, 96] * 4, dtype=torch.int32))
+    assert plain_tv.capacity_now == 0
+
+    # Small equal DP (8 reqs/rank -> cap=48 <= 64): stays fused FP32.
+    plain_tv.resolve_capacity(torch.tensor([48] * 8, dtype=torch.int32))
+    assert plain_tv.capacity_now == 48
+    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    plain_tv.project(48, use_dspark=True)
+    assert fused_calls == [384] and linear_calls == [] and row_argmax_calls == []
+
+    # 2) Specialized CQModelState with PERF=1: extends fused_limit to min(240, 256) = 240.
+    cq_tv = build_state(cq_ms.CQModelState, perf_flag=True)
+    assert cq_tv.capacity == 240 and cq_tv.fused_limit == 240
+
+    # Equal DP (cap=96 <= 240): uses fused FP32 tiled kernel.
+    cq_tv.resolve_capacity(torch.tensor([96] * 8, dtype=torch.int32))
+    assert cq_tv.capacity_now == 96
+    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    cq_tv.project(96, use_dspark=True)
+    assert fused_calls == [768] and linear_calls == [] and row_argmax_calls == []
+
+    # Unbalanced DP (8/16 alternating -> 48/96, both <= 240): stays in fused sharding.
+    cq_tv.resolve_capacity(torch.tensor([48, 96] * 4, dtype=torch.int32))
+    assert cq_tv.capacity_now == 96
+
+    # Wide shard (> 32768 cols) even under CQModelState stays capped at 64.
+    cq_wide_tv = build_state(cq_ms.CQModelState, perf_flag=True, shard_cols=32784)
+    assert cq_wide_tv.fused_limit == 64
+
+    # Even CQModelState with PERF=0 does not expand fused_limit.
+    cq_off_tv = build_state(cq_ms.CQModelState, perf_flag=False)
+    assert cq_off_tv.fused_limit == 64

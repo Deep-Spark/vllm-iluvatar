@@ -103,7 +103,15 @@ def _load_cq_dspark():
 
 
 class TargetVocab:
-    def __init__(self, runner, weight, group, *, all_gather_into=None):
+    def __init__(
+        self,
+        runner,
+        weight,
+        group,
+        *,
+        all_gather_into=None,
+        max_fused_tokens: int | None = None,
+    ):
         # Reuse the DP transport initialized by MoE. Direct c10d collectives
         # can lazily allocate a second NCCL communicator during the first sample.
         self.group = group
@@ -137,9 +145,13 @@ class TargetVocab:
         if self._dspark is not None:
             from .perf.ivcore30.target_greedy import _FUSED_MAX_TOKENS
 
-            # Use the tiled FP32 fused argmax across the full dspark token range
-            # when the shard fits the 64-tile partial buffer (<= 32768 cols).
-            limit = _DSPARK_MAX_LOCAL_TOKENS if self.cols <= 32768 else _FUSED_MAX_TOKENS
+            # Keep the default _FUSED_MAX_TOKENS cap unless the specialized
+            # CQ path opts into the full tiled FP32 range (<= 32768 cols).
+            limit = (
+                min(max_fused_tokens, _DSPARK_MAX_LOCAL_TOKENS)
+                if max_fused_tokens is not None and self.cols <= 32768
+                else _FUSED_MAX_TOKENS
+            )
             self.fused_limit = min(self.capacity, limit)
             self.partial = self.keys.new_empty((self.fused_limit * self.size, 64))
         self.vote = self.capacity_now = 0
@@ -417,7 +429,12 @@ def _supports_target_logits(processor) -> bool:
     )
 
 
-def install_target_vocab(runner, *, all_gather_factory=None):
+def install_target_vocab(
+    runner,
+    *,
+    all_gather_factory=None,
+    max_fused_tokens: int | None = None,
+):
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
@@ -472,7 +489,13 @@ def install_target_vocab(runner, *, all_gather_factory=None):
     all_gather_into = (
         all_gather_factory(runner, group) if all_gather_factory is not None else None
     )
-    state = TargetVocab(runner, head.weight, group, all_gather_into=all_gather_into)
+    state = TargetVocab(
+        runner,
+        head.weight,
+        group,
+        all_gather_into=all_gather_into,
+        max_fused_tokens=max_fused_tokens,
+    )
     gather, execute, sample = (
         runner.gather_batch_req_state,
         runner.execute_model,

@@ -751,55 +751,85 @@ class IxMMW4A8Backend(MoEComputeBackend):
         k = topk_ids.shape[-1]
         start, end = self.local_range(expert_map)
         layout = workspace.get("layout")
-        mapping = workspace.get("mapping")
-        index_fn = (
-            ops.moe_compute_token_index_ep_packed_for_decode
-            if (
-                self.selection.arch == "ivcore11"
-                and expert_map is not None
-                and 0 < x.shape[0] <= DECODE_INDEX_MAX_TOKENS
+        routed_packed = (
+            quantized_input is not None
+            and len(quantized_input) == 3
+            and quantized_input[2] == ROUTED_PACKED_TAG
+        )
+        if routed_packed:
+            source, source_scale, _ = quantized_input
+            q = workspace.get("input")
+            scale = workspace.get("input_scale").reshape(-1)
+            logger.info_once(
+                "IxMMW4A8Backend: using 2-kernel moe_ep_unpack_index_expand (INT8)"
             )
-            else ops.moe_compute_token_index_ep_packed
-        )
-        inverse, _, routing_weights, offsets, _, valid = index_fn(
-            topk_ids=topk_ids.to(torch.int32),
-            num_experts=self.global_num_experts,
-            start_expert_id=start,
-            end_expert_id=end,
-            topk_weights=topk_weights,
-            graph_safe=True,
-            group_layout=layout,
-            packed_to_expert_row=mapping,
-        )
-        padded_hidden = self.config.w13_k != self.hidden
-        q = (
-            torch.empty(
-                (topk_ids.numel(), self.hidden), device=x.device, dtype=torch.int8
+            topk_weights, inverse, _, layout, _, scale = (
+                ops.moe_ep_unpack_index_expand_fp8(
+                    source.view(torch.int8),
+                    source_scale,
+                    k,
+                    start,
+                    self.local_num_experts,
+                    expert_map=expert_map,
+                    group_layout=layout,
+                    topk_weights_out=topk_weights,
+                    q_out=q.view(torch.float8_e4m3fn),
+                    scale_out=scale,
+                )
             )
-            if padded_hidden
-            else workspace.get("input")
-        )
-        scale = workspace.get("input_scale").reshape(-1)
-        # BI150 uses the separate quantize and EP expand kernels.
-        if self.selection.arch == "ivcore11" and quantized_input is None:
-            quantized_input = ops.scaled_int8_quant(x)
-        if quantized_input is None:
-            ops.moe_expand_input_ep_dynamic_scaled_int8(x, inverse, q, scale, topk=k)
+            valid = layout[-1:, 1].contiguous()
         else:
-            source, source_scale = quantized_input
-            packed = type(source_scale) is int
-            ops.moe_expand_input_ep(
-                hidden_states=source,
-                src_to_expert_row=inverse,
-                expand_tokens=topk_ids.numel(),
-                topk=k,
-                output=q,
-                output_scale=scale,
-                input_scale=None if packed else source_scale,
-                packed_scale_offset=source_scale if packed else None,
+            mapping = workspace.get("mapping")
+            index_fn = (
+                ops.moe_compute_token_index_ep_packed_for_decode
+                if (
+                    self.selection.arch == "ivcore11"
+                    and expert_map is not None
+                    and 0 < x.shape[0] <= DECODE_INDEX_MAX_TOKENS
+                )
+                else ops.moe_compute_token_index_ep_packed
             )
-        if padded_hidden:
-            q = torch.nn.functional.pad(q, (0, self.config.w13_k - self.hidden))
+            inverse, _, routing_weights, offsets, _, valid = index_fn(
+                topk_ids=topk_ids.to(torch.int32),
+                num_experts=self.global_num_experts,
+                start_expert_id=start,
+                end_expert_id=end,
+                topk_weights=topk_weights,
+                graph_safe=True,
+                group_layout=layout,
+                packed_to_expert_row=mapping,
+            )
+            padded_hidden = self.config.w13_k != self.hidden
+            q = (
+                torch.empty(
+                    (topk_ids.numel(), self.hidden), device=x.device, dtype=torch.int8
+                )
+                if padded_hidden
+                else workspace.get("input")
+            )
+            scale = workspace.get("input_scale").reshape(-1)
+            # BI150 uses the separate quantize and EP expand kernels.
+            if self.selection.arch == "ivcore11" and quantized_input is None:
+                quantized_input = ops.scaled_int8_quant(x)
+            if quantized_input is None:
+                ops.moe_expand_input_ep_dynamic_scaled_int8(
+                    x, inverse, q, scale, topk=k
+                )
+            else:
+                source, source_scale = quantized_input
+                packed = type(source_scale) is int
+                ops.moe_expand_input_ep(
+                    hidden_states=source,
+                    src_to_expert_row=inverse,
+                    expand_tokens=topk_ids.numel(),
+                    topk=k,
+                    output=q,
+                    output_scale=scale,
+                    input_scale=None if packed else source_scale,
+                    packed_scale_offset=source_scale if packed else None,
+                )
+            if padded_hidden:
+                q = torch.nn.functional.pad(q, (0, self.config.w13_k - self.hidden))
         intermediate = workspace.get("gemm1")
         self.gemm(weights, q, scale, "w13", layout, intermediate)
         del q, scale
@@ -824,6 +854,15 @@ class IxMMW4A8Backend(MoEComputeBackend):
         workspace.release("input", "input_scale")
         if self.config.w2_n != self.hidden:
             out = out[:, : self.hidden].contiguous()
+        if routed_packed:
+            return ops.moe_gather_output_reduce_sum(
+                out,
+                topk_weights.float().contiguous(),
+                inverse,
+                output=output,
+                extra_residual=residual,
+                scaling_factor=self.output_scale,
+            )
         return ops.moe_output_reduce_sum_ep(
             input=out,
             token_row_offsets=offsets,

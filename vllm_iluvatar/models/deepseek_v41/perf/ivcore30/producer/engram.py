@@ -5,7 +5,7 @@
 def bind_lookup(embedding, ops):
     original = embedding._lookup
 
-    def lookup(hashes, rows):
+    def lookup(hashes, rows, *, uva_prefetch=False):
         if not ops.maybe_prefill_engram_lookup(
             hashes,
             embedding._dev_weight,
@@ -16,7 +16,7 @@ def bind_lookup(embedding, ops):
             embedding.head_start,
             embedding.local_cols,
         ):
-            original(hashes, rows)
+            original(hashes, rows, uva_prefetch=uva_prefetch)
 
     embedding._lookup = lookup
 

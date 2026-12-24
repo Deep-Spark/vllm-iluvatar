@@ -43,10 +43,10 @@ def test_lookup_owned_by_embedding():
     original = first._lookup
     ops = NS(maybe_prefill_engram_lookup=Mock(side_effect=[True, False]))
     engram.bind_lookup(first, ops)
-    first._lookup(1, 2)
+    first._lookup(1, 2, uva_prefetch=True)
     original.assert_not_called()
-    first._lookup(3, 4)
-    original.assert_called_once_with(3, 4)
+    first._lookup(3, 4, uva_prefetch=True)
+    original.assert_called_once_with(3, 4, uva_prefetch=True)
     other._lookup(5, 6)
     other._lookup.assert_called_once_with(5, 6)
     assert ops.maybe_prefill_engram_lookup.call_count == 2

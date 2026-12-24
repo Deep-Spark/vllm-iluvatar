@@ -400,14 +400,11 @@ class _CQWorkerState:
                     return None
             else:
                 self._hooks.append(self.swap.install(target))
-                if (
-                    draft is not None
-                    and self.swap.draft_layouts
-                    and self._draft_range is None
-                ):
-                    draft_hook = self.swap.install_draft(draft)
-                    if draft_hook is not None:
-                        self._hooks.append(draft_hook)
+                draft_hook = self.swap.install_draft(
+                    draft if self._draft_range is None else None
+                )
+                if draft_hook is not None:
+                    self._hooks.append(draft_hook)
                 if not self.active:
                     return None
         if self._target_range is not None and target is not None:

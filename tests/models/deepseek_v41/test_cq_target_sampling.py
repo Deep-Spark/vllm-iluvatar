@@ -292,16 +292,21 @@ def test_idle_vocab_shard_keeps_fp32_winner(default_vllm_config, cap, dp_size):
 
 
 @pytest.mark.usefixtures("require_dsv41_kernels")
-@pytest.mark.parametrize("cap,dp_size", [(4, 8), (16, 8), (68, 8)])
-def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size):
+@pytest.mark.parametrize(
+    "cap,dp_size,shard_cols",
+    [(4, 8, 16160), (16, 8, 16160), (68, 8, 16160), (68, 2, 32784)],
+)
+def test_target_vocab_cq_dspark_matches_triton(
+    default_vllm_config, cap, dp_size, shard_cols
+):
     import ixformer.inference.functions as ixfops
 
     from vllm_iluvatar.models.deepseek_v41.target_vocab import TargetVocab
 
     device = torch.device("cuda", torch.cuda.current_device())
-    gen = torch.Generator(device=device).manual_seed(20261219 + cap)
+    gen = torch.Generator(device=device).manual_seed(20261219 + cap + shard_cols)
     width = 4
-    vocab = 16160 * dp_size
+    vocab = shard_cols * dp_size
     hidden_dim = 5120
 
     # Local 1-GPU simulation of all DP ranks with distinct rows & non-identity indices.
@@ -382,22 +387,28 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
     )
     tv = TargetVocab(runner, weight, group)
     assert tv.can_use_dspark(cap, cap * dp_size)
+    expected_fused_limit = min(tv.capacity, 256 if shard_cols <= 32768 else 64)
+    assert tv.fused_limit == expected_fused_limit
+    use_fused_fp32 = cap <= tv.fused_limit
 
     for r in range(dp_size):
         rank_box[0] = r
         tv.rank = r
         tv.comm = _SimComm(rank_box, dspark_key_buf, True)
         _, total_rows = tv.project(cap, hidden_pools[r], batch, use_dspark=True)
-        tv.comm = _SimComm(rank_box, triton_key_buf, False)
-        tv.project(cap, hidden_pools[r], batch, use_dspark=False)
+        if not use_fused_fp32:
+            tv.comm = _SimComm(rank_box, triton_key_buf, False)
+            tv.project(cap, hidden_pools[r], batch, use_dspark=False)
 
-    assert key_dtypes_seen == {True: {torch.int32}, False: {torch.int32}}
+    assert key_dtypes_seen[True] == {torch.int32}
+    if not use_fused_fp32:
+        assert key_dtypes_seen[False] == {torch.int32}
     for verify_rank in (0, dp_size - 1):
         rank_hidden = gathered[verify_rank * cap : (verify_rank + 1) * cap]
         exact_argmax = (
             (
                 torch.matmul(rank_hidden.float(), weight.float().t())
-                if cap <= tv.fused_limit
+                if use_fused_fp32
                 else ixfops.linear(rank_hidden, weight)
             )
             .argmax(dim=-1)
@@ -420,10 +431,7 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
         out_d, s_d, rej_d = tv.verify(
             runner, batch, dspark_key_buf, cap, total_rows, use_dspark=True
         )
-        out_t, s_t, rej_t = tv.verify(
-            runner, batch, triton_key_buf, cap, total_rows, use_dspark=False
-        )
-        if cap <= tv.fused_limit:
+        if use_fused_fp32:
             # Fused dspark computes exact FP32 argmax; verify against exact FP32 reference.
             expected_tokens = torch.full(
                 (num_reqs, width), -1, dtype=torch.int64, device=device
@@ -444,6 +452,9 @@ def test_target_vocab_cq_dspark_matches_triton(default_vllm_config, cap, dp_size
             torch.testing.assert_close(s_d, expected_s, rtol=0, atol=0)
             torch.testing.assert_close(rej_d, expected_rej, rtol=0, atol=0)
         else:
+            out_t, s_t, rej_t = tv.verify(
+                runner, batch, triton_key_buf, cap, total_rows, use_dspark=False
+            )
             torch.testing.assert_close(
                 out_d.sampled_token_ids, out_t.sampled_token_ids, rtol=0, atol=0
             )

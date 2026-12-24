@@ -868,6 +868,41 @@ class IluNixlXferPlanMixin:
             indices.extend(range(start, start + n_log))
         return frozenset(indices)
 
+    def _ssm_only_local_splits_from_plan(
+        self,
+        plan,
+        src_blocks_data: np.ndarray,
+        num_fa_descs: int,
+    ):
+        """Split a Mamba-only PP stage; upstream requires an attention group."""
+        group_types = tuple(getattr(self, "_group_spec_types", ()) or ())
+        has_ssm_descs = num_fa_descs < len(src_blocks_data)
+        ssm_idx = next(
+            (i for i, t in enumerate(group_types) if _is_ssm_spec(t)),
+            None,
+        )
+        ssm_num_splits = (
+            len(plan.source_ranks_per_group[ssm_idx])
+            if has_ssm_descs and ssm_idx is not None
+            else 0
+        )
+        sharded_desc_end = len(src_blocks_data) - (
+            int(getattr(self, "_logical_num_blocks", 0) or 0)
+            if getattr(self, "_ple_region_index", None) is not None
+            else 0
+        )
+        assert num_fa_descs <= sharded_desc_end
+        src_blocks_list = src_blocks_data.tolist()
+        for p_idx, _p_rank in enumerate(plan.all_source_ranks):
+            handle: list[tuple[int, int, int]] = []
+            for j, (addr, local_len, dev) in enumerate(src_blocks_list):
+                if j < sharded_desc_end:
+                    chunk = local_len // ssm_num_splits
+                    handle.append((addr + p_idx * chunk, chunk, dev))
+                else:
+                    handle.append((addr, local_len, dev))
+            yield handle
+
     def _build_local_splits_from_plan(
         self,
         plan,
@@ -879,11 +914,18 @@ class IluNixlXferPlanMixin:
             len(src_blocks_data), num_fa_descs
         )
         src_blocks_list = src_blocks_data.tolist()
+        group_types = tuple(getattr(self, "_group_spec_types", ()) or ())
         # Call the upstream builder directly: mixin-only test stubs do not
         # inherit NixlBaseConnectorWorker, so super() would miss it.
-        for handle in NixlBaseConnectorWorker._build_local_splits_from_plan(
-            self, plan, src_blocks_data, num_fa_descs, block_size_ratio
-        ):
+        if any(_is_attention_spec(spec_type) for spec_type in group_types):
+            handles = NixlBaseConnectorWorker._build_local_splits_from_plan(
+                self, plan, src_blocks_data, num_fa_descs, block_size_ratio
+            )
+        else:
+            handles = self._ssm_only_local_splits_from_plan(
+                plan, src_blocks_data, num_fa_descs
+            )
+        for handle in handles:
             for idx in tail_indices:
                 addr, local_len, dev = src_blocks_list[idx]
                 handle[idx] = (addr, local_len, dev)

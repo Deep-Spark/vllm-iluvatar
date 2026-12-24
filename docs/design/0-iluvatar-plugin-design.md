@@ -172,6 +172,19 @@ NIXL 接收失败沿用上游处理。
 WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 WRITE 时可走快速
 取消。
 
+在 Prefill 的 Mooncake Store 子连接器 `kv_connector_extra_config` 中显式设置
+`enable_preoutput_recovery=true`（默认关闭）可启用新的预输出恢复协议：
+
+- Host staging 请求在恢复前通过 NIXL 共享门槛
+  `store_load_recovery_gate(req_id)` 查询 `safe` / `drained` / `isolated` /
+  `pending` / `blocked`；`pending` 期间保持等待和块占用，`blocked` 按失败关闭，
+  仅在证明安全排空或隔离后通知 `on_store_load_recovered` 并同请求重算。
+  取消后的清理只在安全/排空证明或连接器延时释放完成时回收页，`blocked` 或
+  未知状态继续持有并等待迟到确认。NIXL 未提供该接口时回退到既有
+  `can_recover_store_load` 布尔判断，host staging 继续失败关闭。该协议要求
+  P/D/Router 配置均识别，开关关闭时保持原有调用和默认 fail/recompute 行为。
+  回退时移除该配置或恢复旧版插件制品并重启服务。
+
 #### 请求重入与异步写入
 
 改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。

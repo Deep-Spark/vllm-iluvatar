@@ -424,7 +424,10 @@ def _make_model_stub() -> Any:
 
 
 def _mooncake_extra_config(
-    *, load_async: bool = True, max_load_retries: int = 1
+    *,
+    load_async: bool = True,
+    max_load_retries: int = 1,
+    enable_preoutput_recovery: bool = False,
 ) -> dict[str, Any]:
     return {
         "cpu_bytes_to_use": "128MiB",
@@ -438,6 +441,7 @@ def _mooncake_extra_config(
         "max_load_retries": max_load_retries,
         # The field reproduction first acquires a lease, then expires it.
         "lookup_probe_without_lease": False,
+        "enable_preoutput_recovery": enable_preoutput_recovery,
     }
 
 
@@ -490,17 +494,24 @@ def _multi_connector_config(
     *,
     load_async: bool = True,
     max_load_retries: int = 1,
+    enable_preoutput_recovery: bool = False,
+    kv_load_failure_policy: Literal["recompute", "fail"] | None = None,
     push_buffer_device: str = "cuda",
     push_lease_duration: int = 30,
     push_registration_timeout: float = 600.0,
     load_failure_policy: Literal["recompute", "fail"] = "recompute",
 ) -> KVTransferConfig:
+    effective_policy = (
+        kv_load_failure_policy
+        if kv_load_failure_policy is not None
+        else load_failure_policy
+    )
     return KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_producer",
         engine_id=engine_id,
         kv_buffer_device="cuda",
-        kv_load_failure_policy=load_failure_policy,
+        kv_load_failure_policy=effective_policy,
         kv_connector_extra_config={
             "connectors": [
                 {
@@ -511,16 +522,18 @@ def _multi_connector_config(
                         "kv_lease_duration": push_lease_duration,
                         "push_registration_timeout": push_registration_timeout,
                         "push_registration_max_retries": 0,
+                        "enable_preoutput_recovery": enable_preoutput_recovery,
                     },
                 },
                 {
                     "kv_connector": "IluMooncakeStoreConnector",
                     "kv_role": "kv_both",
                     "kv_buffer_device": "cuda",
-                    "kv_load_failure_policy": load_failure_policy,
+                    "kv_load_failure_policy": effective_policy,
                     "kv_connector_extra_config": _mooncake_extra_config(
                         load_async=load_async,
                         max_load_retries=max_load_retries,
+                        enable_preoutput_recovery=enable_preoutput_recovery,
                     ),
                 },
             ]
@@ -533,16 +546,25 @@ def _mooncake_only_config(
     *,
     load_async: bool = True,
     max_load_retries: int = 1,
+    enable_preoutput_recovery: bool = False,
+    kv_load_failure_policy: Literal["recompute", "fail"] | None = None,
     load_failure_policy: Literal["recompute", "fail"] = "fail",
 ) -> KVTransferConfig:
+    effective_policy = (
+        kv_load_failure_policy
+        if kv_load_failure_policy is not None
+        else load_failure_policy
+    )
     return KVTransferConfig(
         kv_connector="IluMooncakeStoreConnector",
         kv_role="kv_both",
         engine_id=engine_id,
         kv_buffer_device="cuda",
-        kv_load_failure_policy=load_failure_policy,
+        kv_load_failure_policy=effective_policy,
         kv_connector_extra_config=_mooncake_extra_config(
-            load_async=load_async, max_load_retries=max_load_retries
+            load_async=load_async,
+            max_load_retries=max_load_retries,
+            enable_preoutput_recovery=enable_preoutput_recovery,
         ),
     )
 
@@ -786,6 +808,8 @@ class _PrefillHarness:
         pp_size: int = 2,
         load_async: bool = True,
         max_load_retries: int = 1,
+        enable_preoutput_recovery: bool = False,
+        kv_load_failure_policy: Literal["recompute", "fail"] | None = None,
         failed_nixl_requests: set[str] | None = None,
         create_workers: bool = True,
         max_num_seqs: int = 8,
@@ -809,6 +833,8 @@ class _PrefillHarness:
                 engine_id,
                 load_async=load_async,
                 max_load_retries=max_load_retries,
+                enable_preoutput_recovery=enable_preoutput_recovery,
+                kv_load_failure_policy=kv_load_failure_policy,
                 push_buffer_device=push_buffer_device,
                 push_lease_duration=push_lease_duration,
                 push_registration_timeout=push_registration_timeout,
@@ -840,6 +866,8 @@ class _PrefillHarness:
                         load_async=load_async,
                         max_load_retries=max_load_retries,
                         load_failure_policy=load_failure_policy,
+                        enable_preoutput_recovery=enable_preoutput_recovery,
+                        kv_load_failure_policy=kv_load_failure_policy,
                     ),
                 )
                 wrapper, mooncake, nixl_stub = _make_worker_multiconnector(

@@ -118,6 +118,24 @@ def parse_bool(value: Any, *, default: bool = False) -> bool:
     raise ValueError(f"Invalid boolean value: {value!r}")
 
 
+def resolve_package_identity() -> tuple[str, str]:
+    """Return ``(format_identity(), vllm_iluvatar.__file__)`` for startup logs."""
+    identity = "unknown"
+    package_file = "unknown"
+    try:
+        import vllm_iluvatar
+    except Exception:
+        return identity, package_file
+    package_file = str(getattr(vllm_iluvatar, "__file__", None) or "unknown")
+    try:
+        from vllm_iluvatar.version import format_identity
+
+        identity = str(format_identity() or "unknown")
+    except Exception:
+        pass
+    return identity, package_file
+
+
 def get_requester_local_hostname(
     local_ip: str,
     extra_config: Mapping[str, Any] | None = None,
@@ -147,6 +165,7 @@ class ConnectorRolePolicy:
     can_put: bool
     capacity_only: bool
     logical_store_id: str | None = None
+    preoutput_recovery: bool = False
 
     @property
     def decode_writer(self) -> bool:
@@ -260,6 +279,9 @@ class ConnectorRolePolicy:
             save_decode_cache=save_decode_cache,
             can_put=can_put,
             capacity_only=is_consumer and not enable_lookup and not can_put,
+            preoutput_recovery=parse_bool(
+                extra.get("enable_preoutput_recovery", False), default=False
+            ),
         )
 
 

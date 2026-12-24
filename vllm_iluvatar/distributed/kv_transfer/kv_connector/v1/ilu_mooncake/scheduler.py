@@ -18,7 +18,7 @@ from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
-from .config import ConnectorRolePolicy
+from .config import ConnectorRolePolicy, resolve_package_identity
 from .coordinator import (
     compute_hit_alignment,
     partial_hash_hits_enabled,
@@ -118,6 +118,7 @@ class IluMooncakeStoreScheduler:
         self.save_decode_cache = policy.save_decode_cache
         self.can_put = policy.can_put
         self.decode_writer = policy.decode_writer
+        self.preoutput_recovery = policy.preoutput_recovery
         self._writeback_cursor: dict[str, int] = {}
         self._writeback_final: list[ReqMeta] = []
         if self.decode_writer:
@@ -188,6 +189,25 @@ class IluMooncakeStoreScheduler:
         self._failed_external_hit_reqs: set[str] = set()
         self._failed_external_hit_requests: dict[str, object] = {}
         self._seen_lookup_requests: dict[str, object] = {}
+
+        identity, package_file = resolve_package_identity()
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        failure_policy = (
+            getattr(kv_transfer_config, "kv_load_failure_policy", "fail") or "fail"
+        )
+        logger.info(
+            "IluMooncakeStoreScheduler startup: version=%s path=%s kv_role=%s "
+            "load_async=%s lookup_async=%s enable_preoutput_recovery=%s "
+            "connector_kv_load_failure_policy=%s num_store_groups=%d",
+            identity,
+            package_file,
+            self.kv_role,
+            self.load_async,
+            self.lookup_async,
+            self.preoutput_recovery,
+            failure_policy,
+            len(self._store_group_ids),
+        )
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -306,6 +326,10 @@ class IluMooncakeStoreScheduler:
             pending.pop(req_id, None)
         if self.client is not None:
             self.client.discard(req_id)
+        logger.warning(
+            "Mooncake external hit failed req_id=%s action=suppress_relookup",
+            req_id,
+        )
 
     def close(self) -> None:
         self._closed = True
@@ -1144,8 +1168,14 @@ class IluMooncakeStoreScheduler:
         pending_loads = getattr(self, "_pending_async_loads", None)
         if isinstance(pending_loads, dict):
             for req_id in connector_output.failed_recving or ():
+                entry = pending_loads.get(req_id)
+                if isinstance(entry, dict) and entry.get("recovery_pending"):
+                    continue
                 pending_loads.pop(req_id, None)
             for req_id in connector_output.finished_recving or ():
+                entry = pending_loads.get(req_id)
+                if isinstance(entry, dict) and entry.get("recovery_pending"):
+                    continue
                 pending_loads.pop(req_id, None)
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):

@@ -7,20 +7,27 @@ Target   : vllm.v1.core.sched.scheduler.Scheduler.update_from_output
 Baseline : v0.31.0 (341bf7d4)
 Why      : A failed async Store load can be recomputed without repeating
            the same external lookup once all readers are finished and the
-           NIXL push sibling can still send safely.
+           NIXL push sibling can still send safely. With explicit
+           ``enable_preoutput_recovery``, sync Store hits held behind a
+           per-request preload gate and Host Staging requests gated by the
+           NIXL shared drain/isolation contract reuse the same recovery path.
 Scope    : Under kv_load_failure_policy="recompute", apply Store-specific
            checks to standalone Store and Prefill Store + NIXL push. Unsafe
-           producer state (including Host Staging) finishes with an error.
-           Other connectors and the default fail keep upstream semantics.
+           producer state (including Host Staging without preoutput recovery)
+           finishes with an error. Other connectors and the default fail keep
+           upstream semantics unless explicit preoutput recovery applies.
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
 from functools import wraps
 from types import SimpleNamespace
 
 from vllm_iluvatar.ilu_patch import general_patch as p
+
+logger = logging.getLogger(__name__)
 
 _UNSET = object()
 
@@ -39,10 +46,18 @@ def _apply() -> None:
     from vllm.v1.request import RequestStatus
 
     from vllm_iluvatar.v1.core.sched.kv_load_recovery import (
+        STORE_RECOVERY_PENDING,
+        STORE_RECOVERY_TERMINAL_STATES,
         apply_store_load_recovery,
         async_store_recovery_targets,
         is_prefill_nixl_receive_failure,
+        mark_preoutput_recovery_blocked_now,
+        mark_preoutput_recovery_pending,
         note_nixl_recovery_blocked_from_output,
+        preoutput_recovery_recompute_allowed,
+        process_preoutput_recovery_after_update,
+        query_nixl_recovery_gate,
+        should_attempt_preoutput_store_recovery,
         should_recover_store_load,
     )
 
@@ -54,11 +69,9 @@ def _apply() -> None:
 
     @wraps(original_update)
     def update_from_output(self, scheduler_output, model_runner_output):
-        kv_output = model_runner_output.kv_connector_output
-        if kv_output is None or not self.recompute_kv_load_failures:
-            return original_update(self, scheduler_output, model_runner_output)
-
-        note_nixl_recovery_blocked_from_output(self, kv_output)
+        kv_output = getattr(model_runner_output, "kv_connector_output", None)
+        if kv_output is not None:
+            note_nixl_recovery_blocked_from_output(self, kv_output)
         previous = getattr(self, "_ilu_store_recovery_step", _UNSET)
         step = SimpleNamespace(kv_output=kv_output, rejected=set(), failed_requests=[])
         self._ilu_store_recovery_step = step
@@ -82,28 +95,90 @@ def _apply() -> None:
                     trace_headers=request.trace_headers,
                 )
             )
-        return outputs
+        return process_preoutput_recovery_after_update(self, outputs)
 
     @wraps(original_failed)
     def _handle_failed_recving(self, failed_req_ids):
         step = getattr(self, "_ilu_store_recovery_step", None)
-        if step is None:
+        if step is None or step.kv_output is None:
             return original_failed(self, failed_req_ids)
+
+        ctx = step.kv_output
+        already = failed_req_ids & getattr(self, "failed_recving_kv_req_ids", set())
+        candidates = failed_req_ids - already
+        handled: set[str] = set()
+        recompute_allowed = preoutput_recovery_recompute_allowed(self)
+        for rid in candidates:
+            if not should_attempt_preoutput_store_recovery(self, ctx, rid):
+                continue
+            # Requests governed by the preoutput gate never fall into the
+            # legacy AILFP-76 fallback below, including explicit-fail requests.
+            handled.add(rid)
+            state = query_nixl_recovery_gate(self, rid)
+            if state in STORE_RECOVERY_TERMINAL_STATES:
+                if recompute_allowed and apply_store_load_recovery(
+                    self, rid, gate_state=state
+                ):
+                    logger.info(
+                        "Preoutput store recovery failed_recving req_id=%s "
+                        "gate_state=%s recompute_allowed=%s "
+                        "decision=rewind_recompute",
+                        rid,
+                        state,
+                        recompute_allowed,
+                    )
+                    continue
+                reason = (
+                    "rewind_failed" if recompute_allowed else "recompute_not_allowed"
+                )
+                mark_preoutput_recovery_blocked_now(self, rid, reason=reason)
+                logger.warning(
+                    "Preoutput store recovery failed_recving req_id=%s "
+                    "gate_state=%s recompute_allowed=%s decision=fail_closed",
+                    rid,
+                    state,
+                    recompute_allowed,
+                )
+                continue
+            if state == STORE_RECOVERY_PENDING:
+                mark_preoutput_recovery_pending(self, rid, finished_seen=True)
+                logger.info(
+                    "Preoutput store recovery failed_recving req_id=%s "
+                    "gate_state=%s recompute_allowed=%s decision=hold",
+                    rid,
+                    state,
+                    recompute_allowed,
+                )
+            else:
+                mark_preoutput_recovery_blocked_now(self, rid, reason="gate_blocked")
+                logger.warning(
+                    "Preoutput store recovery failed_recving req_id=%s "
+                    "gate_state=%s recompute_allowed=%s decision=fail_closed",
+                    rid,
+                    state,
+                    recompute_allowed,
+                )
+
+        remaining_failed = failed_req_ids - handled
+        if not remaining_failed:
+            return set()
+        if not getattr(self, "recompute_kv_load_failures", False):
+            return original_failed(self, remaining_failed)
 
         upstream = set()
         rejected = set()
-        for req_id in failed_req_ids - self.failed_recving_kv_req_ids:
+        for req_id in remaining_failed - already:
             if is_prefill_nixl_receive_failure(self, req_id):
                 rejected.add(req_id)
             elif async_store_recovery_targets(self, req_id) is None:
                 upstream.add(req_id)
-            elif should_recover_store_load(self, step.kv_output, req_id):
+            elif should_recover_store_load(self, ctx, req_id):
                 apply_store_load_recovery(self, req_id)
             else:
                 rejected.add(req_id)
 
         step.rejected.update(rejected)
-        return rejected | original_failed(self, upstream)
+        return rejected | (original_failed(self, upstream) if upstream else set())
 
     @wraps(original_finished)
     def _update_from_kv_xfer_finished(self, kv_connector_output):

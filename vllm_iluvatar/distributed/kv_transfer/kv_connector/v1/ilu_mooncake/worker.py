@@ -63,6 +63,7 @@ from .config import (
     get_requester_local_hostname,
     parse_bool,
     parse_byte_size,
+    resolve_package_identity,
     resolve_pool_dram_bytes,
     setup_ilu_mooncake_store,
 )
@@ -179,6 +180,11 @@ def _detect_current_cuda_device(parallel_config: Any) -> int | None:
         return local_rank % count if count > 0 else None
 
 
+def _kv_load_failure_policy(vllm_config: Any) -> str:
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    return getattr(kv_transfer_config, "kv_load_failure_policy", "fail") or "fail"
+
+
 def _load_mooncake_store_classes() -> tuple[Callable[[], Any], Callable[[], Any]]:
     try:
         from mooncake.store import (  # type: ignore[import-not-found]
@@ -244,9 +250,11 @@ class IluMooncakeStoreWorker:
         self.consumer_is_to_put = policy.consumer_is_to_put
         self.can_put = policy.can_put
         self.load_async = policy.load_async
+        self.lookup_async = policy.lookup_async
         self._capacity_only = policy.capacity_only
         self._logical_store_id = policy.logical_store_id
         self._decode_writer = policy.decode_writer
+        self.preoutput_recovery = policy.preoutput_recovery
 
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -349,7 +357,11 @@ class IluMooncakeStoreWorker:
                 load_failure_policy,
             )
         self.recv_request_queue: queue.Queue[Any] = queue.Queue()
+        self.gated_recv_request_queue: queue.Queue[Any] | None = None
+        self._recv_wait_lock = threading.Lock()
+        self._recv_wait_events: dict[str, list[threading.Event]] = {}
         self.finished_store_req: set[str] = set()
+        self._preload_gate_reqs: set[str] = set()
         self._registered_buffer_addrs: list[int] = []
         self._has_device_regions = False
         self._kv_connector_stats_lock = threading.Lock()
@@ -604,6 +616,29 @@ class IluMooncakeStoreWorker:
             weight_str,
             effective_local_buf,
             store_config.prefer_alloc_in_same_node,
+        )
+        identity, package_file = resolve_package_identity()
+        preoutput_recovery = bool(getattr(self, "preoutput_recovery", False))
+        load_async = bool(getattr(self, "load_async", True))
+        logger.info(
+            "IluMooncakeStoreWorker startup: version=%s path=%s kv_role=%s "
+            "load_async=%s lookup_async=%s preoutput_recovery=%s "
+            "connector_kv_load_failure_policy=%s is_hma_required=%s "
+            "gated_recv_thread_enabled=%s rank=%d",
+            identity,
+            package_file,
+            getattr(self, "kv_role", "unknown"),
+            load_async,
+            getattr(self, "lookup_async", None),
+            preoutput_recovery,
+            _kv_load_failure_policy(vllm_config),
+            bool(getattr(self, "_is_hma_required", False)),
+            bool(
+                preoutput_recovery
+                and not load_async
+                and not getattr(self, "_capacity_only", False)
+            ),
+            getattr(self, "rank", 0),
         )
         return effective_global_seg
 
@@ -1054,9 +1089,12 @@ class IluMooncakeStoreWorker:
         if self._decode_writer:
             return
         ready_recvs: list[threading.Event] = []
-        for idx in range(self.num_recv_threads):
+
+        def _make_recv_thread(
+            request_queue: queue.Queue[Any], name: str
+        ) -> tuple[KVCacheStoreRecvingThread, threading.Event]:
             ev = threading.Event()
-            t = KVCacheStoreRecvingThread(
+            thread = KVCacheStoreRecvingThread(
                 self.store,
                 self.coord,
                 self.token_dbs,
@@ -1067,34 +1105,113 @@ class IluMooncakeStoreWorker:
                 prefer_alloc_in_same_node=self.store_config.prefer_alloc_in_same_node,
                 disk_offload_buffer_budget_bytes=self.disk_offload_buffer_budget_bytes,
                 record_operation=self._record_kv_connector_operation,
-                request_queue=self.recv_request_queue,
+                request_queue=request_queue,
+                request_done_callback=self._on_recv_request_done,
                 group_participates=group_participates,
                 is_hma_required=self._is_hma_required,
+                preoutput_recovery=self.preoutput_recovery,
+                rank=self.rank,
                 max_load_batch_keys=self.max_load_batch_keys,
                 max_load_batch_bytes=self.max_load_batch_bytes,
                 max_load_retries=self.max_load_retries,
             )
-            t.name = f"KVCacheStoreRecvingThread-{idx}"
-            t.trace_ranks = (self.dp_rank, self.pp_rank, self.tp_size, self.pp_size)
+            thread.name = name
+            thread.trace_ranks = (
+                self.dp_rank,
+                self.pp_rank,
+                self.tp_size,
+                self.pp_size,
+            )
+            return thread, ev
+
+        for idx in range(self.num_recv_threads):
+            t, ev = _make_recv_thread(
+                self.recv_request_queue, f"KVCacheStoreRecvingThread-{idx}"
+            )
             t.start()
             self.kv_recv_threads.append(t)
             ready_recvs.append(ev)
+        if self.preoutput_recovery and not self.load_async:
+            # Gated sync hits must not queue behind or block legacy sync loads.
+            self.gated_recv_request_queue = queue.Queue()
+            t, ev = _make_recv_thread(
+                self.gated_recv_request_queue,
+                "KVCacheStoreRecvingThread-gated",
+            )
+            t.start()
+            self.kv_recv_threads.append(t)
+            ready_recvs.append(ev)
+            identity, package_file = resolve_package_identity()
+            logger.info(
+                "Created KVCacheStoreRecvingThread-gated: version=%s path=%s "
+                "preoutput_recovery=%s load_async=%s connector_kv_load_failure_policy=%s "
+                "is_hma_required=%s gated_recv_thread_enabled=True rank=%d",
+                identity,
+                package_file,
+                self.preoutput_recovery,
+                self.load_async,
+                _kv_load_failure_policy(self.vllm_config),
+                self._is_hma_required,
+                self.rank,
+            )
         for ev in ready_recvs:
             ev.wait()
+
+    def _on_recv_request_done(self, req_id: str) -> None:
+        lock = getattr(self, "_recv_wait_lock", None)
+        events_map = getattr(self, "_recv_wait_events", None)
+        if lock is None or not isinstance(events_map, dict):
+            return
+        with lock:
+            events = events_map.pop(req_id, None)
+        for event in events or ():
+            event.set()
+
+    def _discard_recv_wait_event(self, req_id: str, event: threading.Event) -> None:
+        lock = getattr(self, "_recv_wait_lock", None)
+        events_map = getattr(self, "_recv_wait_events", None)
+        if lock is None or not isinstance(events_map, dict):
+            return
+        with lock:
+            events = events_map.get(req_id)
+            if events is None:
+                return
+            events[:] = [item for item in events if item is not event]
+            if not events:
+                events_map.pop(req_id, None)
 
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only:
             return
-        enqueued = 0
+        gated_queue = getattr(self, "gated_recv_request_queue", None)
+        wait_lock = getattr(self, "_recv_wait_lock", None)
+        wait_events = getattr(self, "_recv_wait_events", None)
+        blocking_waits: list[tuple[str, threading.Event]] = []
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
             load_spec.token_len = load_spec.kvpool_cached_tokens
-            self.recv_request_queue.put(request)
-            enqueued += 1
-        if enqueued > 0 and not self.load_async:
-            self.recv_request_queue.join()
+            if getattr(load_spec, "preload_gate", False):
+                self._preload_gate_reqs.add(request.req_id)
+                target_queue = (
+                    gated_queue if gated_queue is not None else self.recv_request_queue
+                )
+            else:
+                target_queue = self.recv_request_queue
+                if not self.load_async:
+                    event = threading.Event()
+                    if wait_lock is not None and isinstance(wait_events, dict):
+                        with wait_lock:
+                            wait_events.setdefault(request.req_id, []).append(event)
+                    blocking_waits.append((request.req_id, event))
+            target_queue.put(request)
+        # Gated sync hits complete asynchronously and are reported through the
+        # preserved completion events; legacy sync requests wait only for their
+        # own completion instead of the shared queue barrier.
+        for req_id, event in blocking_waits:
+            event.wait()
+            self._discard_recv_wait_event(req_id, event)
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only or not self.can_put:
@@ -1140,8 +1257,16 @@ class IluMooncakeStoreWorker:
         for recv_thread in self.kv_recv_threads:
             done_recving |= recv_thread.get_and_clear_finished_requests()
         if not self.load_async:
-            done_recving.clear()
+            done_recving = self._take_preload_gate_completions(done_recving)
         return done_sending, done_recving
+
+    def _take_preload_gate_completions(self, done_recving: set[str]) -> set[str]:
+        gated = getattr(self, "_preload_gate_reqs", None)
+        if not isinstance(gated, set) or not gated:
+            return set()
+        completed = done_recving & gated
+        gated.difference_update(completed)
+        return completed
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         block_ids: set[int] = set()
@@ -1170,7 +1295,7 @@ class IluMooncakeStoreWorker:
             done_recving |= finished
             failed_recving |= failed
         if not self.load_async:
-            done_recving.clear()
+            done_recving = self._take_preload_gate_completions(done_recving)
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
@@ -1493,6 +1618,8 @@ class IluMooncakeStoreWorker:
                 self.kv_send_thread.request_queue.join()
             if self.kv_recv_threads:
                 self.recv_request_queue.join()
+                if self.gated_recv_request_queue is not None:
+                    self.gated_recv_request_queue.join()
             ret = self.store.remove_all(force=True)
             ok = ret is None or int(ret) >= 0
             if ok and self.kv_send_thread is not None:
@@ -1535,8 +1662,12 @@ class IluMooncakeStoreWorker:
 
         if self.kv_recv_threads:
             while (
-                self.recv_request_queue.unfinished_tasks and time.monotonic() < deadline
-            ):
+                self.recv_request_queue.unfinished_tasks
+                or (
+                    self.gated_recv_request_queue is not None
+                    and self.gated_recv_request_queue.unfinished_tasks
+                )
+            ) and time.monotonic() < deadline:
                 time.sleep(0.02)
             for recv_t in self.kv_recv_threads:
                 recv_t.enqueue_stop()

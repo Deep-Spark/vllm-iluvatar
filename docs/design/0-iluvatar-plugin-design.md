@@ -175,6 +175,15 @@ WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 W
 在 Prefill 的 Mooncake Store 子连接器 `kv_connector_extra_config` 中显式设置
 `enable_preoutput_recovery=true`（默认关闭）可启用新的预输出恢复协议：
 
+- 同步 Store 命中（`load_async=false`）改为受控的 per-request preload 门槛：
+  调度器将该命中放入 `WAITING_FOR_REMOTE_KVS`，worker 保留该模式的
+  `finished_recving`/`failed_recving` 完成事件；门控请求使用独立接收队列，
+  非门控同步请求只等待自身完成，不再共享 `recv_request_queue.join()` 屏障。
+  真实 `KVOutputAggregator` 确认全部参与 rank 完成后才允许 forward。读取失败
+  仅在有效 P 策略显式为 `recompute` 时在同一逻辑请求内回退并本地重算坏前缀，
+  跳过失败外部 KV 的再次 lookup，每个逻辑请求最多一次本地 Store 回退；显式
+  `fail` 阻止坏 KV 进入 forward 并按失败语义结束，且不进入旧通用 fallback。
+  同批健康请求和 miss 路径不受全批屏障影响。
 - Host staging 请求在恢复前通过 NIXL 共享门槛
   `store_load_recovery_gate(req_id)` 查询 `safe` / `drained` / `isolated` /
   `pending` / `blocked`；`pending` 期间保持等待和块占用，`blocked` 按失败关闭，
@@ -184,6 +193,10 @@ WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 W
   `can_recover_store_load` 布尔判断，host staging 继续失败关闭。该协议要求
   P/D/Router 配置均识别，开关关闭时保持原有调用和默认 fail/recompute 行为。
   回退时移除该配置或恢复旧版插件制品并重启服务。
+- 单 KV group 布局在启用时同样对 Prefill Store 加载按 `LoadSpec` 范围输出
+  request-scoped `finished_recving`/`failed_recving` 并进入同一门槛与重算路径，
+  不再同时写入 `invalid_block_ids`；开关关闭时保留原单组 `invalid_block_ids`
+  行为，不改变其他 connector。
 
 #### 请求重入与异步写入
 

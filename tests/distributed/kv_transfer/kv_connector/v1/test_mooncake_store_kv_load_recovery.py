@@ -21,6 +21,7 @@ the failed external keys.
 from __future__ import annotations
 
 import ctypes
+import logging
 import sys
 import threading
 from types import ModuleType, SimpleNamespace
@@ -451,6 +452,7 @@ def _make_vllm_config(
     rank: int = 0,
     pp_size: int = 2,
     max_num_seqs: int = 8,
+    max_num_batched_tokens: int = 8192,
     kv_transfer_config: KVTransferConfig,
 ) -> VllmConfig:
     cfg = VllmConfig(device_config=DeviceConfig("cpu"))
@@ -465,7 +467,7 @@ def _make_vllm_config(
     cfg.cache_config = cache_config
     cfg.scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
-        max_num_batched_tokens=8192,
+        max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=8192,
         enable_chunked_prefill=True,
         disable_hybrid_kv_cache_manager=False,
@@ -813,6 +815,7 @@ class _PrefillHarness:
         failed_nixl_requests: set[str] | None = None,
         create_workers: bool = True,
         max_num_seqs: int = 8,
+        max_num_batched_tokens: int = 8192,
         push_buffer_device: str = "cuda",
         push_lease_duration: int = 30,
         push_registration_timeout: float = 600.0,
@@ -829,6 +832,7 @@ class _PrefillHarness:
             rank=0,
             pp_size=pp_size,
             max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
             kv_transfer_config=_multi_connector_config(
                 engine_id,
                 load_async=load_async,
@@ -907,6 +911,11 @@ class _PrefillHarness:
         mooncake = self.mooncake_workers[rank]
         assert mooncake.connector_worker is not None
         mooncake.connector_worker.recv_request_queue.join()
+        gated_queue = getattr(
+            mooncake.connector_worker, "gated_recv_request_queue", None
+        )
+        if gated_queue is not None:
+            gated_queue.join()
         self.cluster.get_codes_fn = None
 
     def collect_rank_output(self, rank: int) -> ModelRunnerOutput:
@@ -1843,6 +1852,334 @@ def test_single_group_invalid_blocks_still_fail_closed(
         assert req.status == RequestStatus.FINISHED_ERROR
         assert req.request_id not in harness.scheduler.requests
         assert len(lookup_calls) == 1
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.parametrize("load_async", [False, True])
+@pytest.mark.parametrize("kv_load_failure_policy", ["fail", "recompute"])
+def test_single_group_preoutput_recovery_failure_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    caplog: Any,
+    load_async: bool,
+    kv_load_failure_policy: str,
+) -> None:
+    """Single KV group keeps request-scoped failure and the recovery gate."""
+    cluster = _SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    kv_cfg = _make_kv_cache_config(multi_group=False, mixed_precision=False)
+    tokens = list(range(PROMPT_TOKENS))
+    _seed_store(
+        engine_id="seed-single-recovery",
+        cluster=cluster,
+        kv_cfg=kv_cfg,
+        prompts={"seed-single-recovery": tokens},
+    )
+    batch_get_start = len(cluster.batch_get_calls)
+    harness = _PrefillHarness(
+        engine_id="p-single-recovery",
+        cluster=cluster,
+        kv_cfg=kv_cfg,
+        load_async=load_async,
+        enable_preoutput_recovery=True,
+        kv_load_failure_policy=kv_load_failure_policy,
+        push_buffer_device="cpu" if load_async else "cuda",
+    )
+    gate_state = {"value": "pending"}
+    blocked_hook: list[str] = []
+    monkeypatch.setattr(
+        harness.nixl_scheduler,
+        "store_load_recovery_gate",
+        lambda _req_id: gate_state["value"],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        harness.nixl_scheduler,
+        "on_store_load_recovery_blocked",
+        lambda req_id: blocked_hook.append(req_id),
+        raising=False,
+    )
+    try:
+        assert (
+            getattr(harness.nixl_scheduler, "_host_staging_producer", False)
+            is load_async
+        )
+        lookup_calls = _count_lookup_calls(harness, monkeypatch)
+        req_id = "req-single-recovery"
+        req = _make_request(req_id, tokens, kv_transfer_params=_prefill_decode_params())
+        harness.scheduler.add_request(req)
+        step0 = harness.scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == HIT_TOKENS
+        assert step0.num_scheduled_tokens == {}
+        assert lookup_calls == [PROMPT_TOKENS]
+        meta0 = step0.kv_connector_metadata
+        assert isinstance(meta0, MultiKVConnectorMetadata)
+        mc_meta = meta0.metadata[1]
+        assert isinstance(mc_meta, MooncakeStoreConnectorMetadata)
+        load_metas = [m for m in mc_meta.requests if m.load_spec is not None]
+        assert len(load_metas) == 1
+        load_spec = load_metas[0].load_spec
+        assert load_spec is not None
+        assert load_spec.can_load is True
+        assert load_spec.preload_gate is (not load_async)
+        assert load_spec.preoutput_recovery is True
+        pending = harness.mooncake_scheduler.pending_async_load(req_id)
+        assert pending is not None
+        assert pending.get("preload_gate") is (not load_async)
+
+        # Only rank 0 fails the Store read; rank 1 succeeds. Before the full
+        # aggregation completes there is no forward and no released failure.
+        transfer_logger = (
+            "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1."
+            "ilu_mooncake.transfer_threads"
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=transfer_logger):
+            harness.prepare_rank_load(0, meta0, _FailPlan(112, persistent=True))
+            out0 = harness.collect_rank_output(0)
+        transfer_msgs = [
+            rec.getMessage() for rec in caplog.records if rec.name == transfer_logger
+        ]
+        assert any(
+            f"req={req_id}" in msg
+            and "mode=request_scoped" in msg
+            and f"preload_gate={not load_async}" in msg
+            and "preoutput_recovery=True" in msg
+            and "rank=0" in msg
+            for msg in transfer_msgs
+        ), transfer_msgs
+        kv0 = out0.kv_connector_output
+        assert kv0 is not None
+        assert kv0.finished_recving == {req_id}
+        assert kv0.failed_recving == {req_id}
+        assert not kv0.invalid_block_ids
+        agg = KVOutputAggregator(expected_finished_count=harness.pp_size)
+        partial = agg.aggregate([out0, _empty_mr_output()])
+        assert partial is not None
+        partial_kv = partial.kv_connector_output
+        assert partial_kv is not None
+        assert not partial_kv.finished_recving
+        assert not partial_kv.failed_recving
+        assert not partial_kv.invalid_block_ids
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == HIT_TOKENS
+        assert step0.num_scheduled_tokens == {}
+        held_blocks = harness.scheduler.kv_cache_manager.get_block_ids(req_id)
+        assert all(held_blocks)
+        block_pool = harness.scheduler.kv_cache_manager.block_pool
+        assert all(
+            block_pool.blocks[bid].ref_cnt > 0 for group in held_blocks for bid in group
+        )
+
+        harness.prepare_rank_load(1, meta0, None)
+        out1 = harness.collect_rank_output(1)
+        assert _batch_get_lengths_since(cluster, batch_get_start) == [
+            HIT_TOKENS // BLOCK_SIZE,
+            112,
+            HIT_TOKENS // BLOCK_SIZE,
+        ]
+        merged = agg.aggregate([_empty_mr_output(), out1])
+        assert merged is not None
+        kv_out = merged.kv_connector_output
+        assert kv_out is not None
+        assert kv_out.finished_recving == {req_id}
+        assert kv_out.failed_recving == {req_id}
+        assert not kv_out.invalid_block_ids
+        harness.scheduler.update_from_output(step0, merged)
+
+        # NIXL gate pending: the request and its pages stay held, no forward.
+        assert req_id in harness.scheduler.requests
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == HIT_TOKENS
+        assert req_id not in harness.scheduler.failed_recving_kv_req_ids
+        assert req_id not in harness.scheduler.finished_recving_kv_req_ids
+        assert all(
+            block_pool.blocks[bid].ref_cnt > 0 for group in held_blocks for bid in group
+        )
+        step1 = harness.scheduler.schedule()
+        assert step1.num_scheduled_tokens == {}
+        harness.scheduler.update_from_output(step1, _mr_output_with_kv(None))
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == HIT_TOKENS
+
+        # Drained gate completes the recovery decision.
+        scheduler_logger = (
+            "vllm_iluvatar.distributed.kv_transfer.kv_connector.v1."
+            "ilu_mooncake.scheduler"
+        )
+        gate_state["value"] = "drained"
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=scheduler_logger):
+            result = harness.scheduler.update_from_output(
+                step1, _mr_output_with_kv(None)
+            )
+        scheduler_msgs = [
+            rec.getMessage() for rec in caplog.records if rec.name == scheduler_logger
+        ]
+        if kv_load_failure_policy == "fail":
+            assert not any(
+                "action=suppress_relookup" in msg for msg in scheduler_msgs
+            ), scheduler_msgs
+            assert req.status == RequestStatus.FINISHED_ERROR
+            assert req_id not in harness.scheduler.requests
+            assert req.num_computed_tokens == HIT_TOKENS
+            assert req_id not in harness.scheduler.failed_recving_kv_req_ids
+            assert req_id not in harness.scheduler.finished_recving_kv_req_ids
+            assert req_id not in harness.nixl_scheduler._store_recovered_reqs
+            assert blocked_hook == [req_id]
+            outputs = [
+                output for container in result.values() for output in container.outputs
+            ]
+            error_outputs = [
+                output for output in outputs if output.request_id == req_id
+            ]
+            assert len(error_outputs) == 1
+            assert error_outputs[0].new_token_ids == []
+            assert len(lookup_calls) == 1
+            assert len(cluster.batch_get_calls) == batch_get_start + 3
+            step2 = harness.scheduler.schedule()
+            assert step2.num_scheduled_tokens == {}
+            assert all(block.ref_cnt == 0 for block in block_pool.blocks)
+            return
+
+        # Recompute once on the original request without a second Store lookup.
+        assert any(
+            f"req_id={req_id}" in msg and "action=suppress_relookup" in msg
+            for msg in scheduler_msgs
+        ), scheduler_msgs
+        assert req_id in harness.scheduler.requests
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req.num_computed_tokens == 0
+        assert req_id in harness.scheduler.failed_recving_kv_req_ids
+        assert req_id in harness.scheduler.finished_recving_kv_req_ids
+        assert req_id in harness.nixl_scheduler._store_recovered_reqs
+        assert blocked_hook == []
+        lookup_before = len(lookup_calls)
+        get_before = len(cluster.batch_get_calls)
+        step2 = harness.scheduler.schedule()
+        assert step2.num_scheduled_tokens == {req_id: PROMPT_TOKENS}
+        assert req.status == RequestStatus.RUNNING
+        assert len(lookup_calls) == lookup_before
+        assert len(cluster.batch_get_calls) == get_before
+        assert req_id not in harness.mooncake_scheduler.load_specs
+        meta2 = step2.kv_connector_metadata
+        assert isinstance(meta2, MultiKVConnectorMetadata)
+        assert req_id in meta2.metadata[0].reqs_to_send_chunked
+    finally:
+        harness.shutdown()
+
+
+def test_single_group_sync_preload_gate_healthy_hit_same_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """A healthy single-group sync Store hit completes beside a failed hit."""
+    cluster = _SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    kv_cfg = _make_kv_cache_config(multi_group=False, mixed_precision=False)
+    tokens_ok = list(range(PROMPT_TOKENS))
+    tokens_fail = [50_000 + i for i in range(PROMPT_TOKENS)]
+    _seed_store(
+        engine_id="seed-single-batch",
+        cluster=cluster,
+        kv_cfg=kv_cfg,
+        prompts={"seed-ok": tokens_ok, "seed-fail": tokens_fail},
+    )
+    harness = _PrefillHarness(
+        engine_id="p-single-batch",
+        cluster=cluster,
+        kv_cfg=kv_cfg,
+        load_async=False,
+        enable_preoutput_recovery=True,
+        kv_load_failure_policy="recompute",
+    )
+    try:
+        lookup_calls = _count_lookup_calls(harness, monkeypatch)
+        req_ok = _make_request(
+            "req-ok", tokens_ok, kv_transfer_params=_prefill_decode_params()
+        )
+        req_fail = _make_request(
+            "req-fail", tokens_fail, kv_transfer_params=_prefill_decode_params()
+        )
+        for request in (req_ok, req_fail):
+            harness.scheduler.add_request(request)
+        step0 = harness.scheduler.schedule()
+        assert req_ok.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req_fail.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert step0.num_scheduled_tokens == {}
+        assert lookup_calls == [PROMPT_TOKENS, PROMPT_TOKENS]
+        meta0 = step0.kv_connector_metadata
+        assert isinstance(meta0, MultiKVConnectorMetadata)
+        mc_meta = meta0.metadata[1]
+        assert isinstance(mc_meta, MooncakeStoreConnectorMetadata)
+        load_metas = {m.req_id: m for m in mc_meta.requests if m.load_spec is not None}
+        assert set(load_metas) == {"req-ok", "req-fail"}
+        for load_meta in load_metas.values():
+            assert load_meta.load_spec is not None
+            assert load_meta.load_spec.can_load is True
+            assert load_meta.load_spec.preload_gate is True
+            assert load_meta.load_spec.preoutput_recovery is True
+
+        fail_hashes = {bytes(h).hex() for h in req_fail.block_hashes[:256]}
+        harness.prepare_rank_load(
+            0,
+            meta0,
+            _FailPlan(112, persistent=True, hash_filter=fail_hashes),
+        )
+        out0 = harness.collect_rank_output(0)
+        harness.prepare_rank_load(1, meta0, None)
+        out1 = harness.collect_rank_output(1)
+        kv0 = out0.kv_connector_output
+        kv1 = out1.kv_connector_output
+        assert kv0 is not None and kv1 is not None
+        assert kv0.finished_recving == {"req-ok", "req-fail"}
+        assert kv0.failed_recving == {"req-fail"}
+        assert not kv0.invalid_block_ids
+        assert kv1.finished_recving == {"req-ok", "req-fail"}
+        assert not kv1.failed_recving
+        assert not kv1.invalid_block_ids
+        merged = KVOutputAggregator(expected_finished_count=harness.pp_size).aggregate(
+            [out0, out1]
+        )
+        assert merged is not None
+        kv_out = merged.kv_connector_output
+        assert kv_out is not None
+        assert kv_out.finished_recving == {"req-ok", "req-fail"}
+        assert kv_out.failed_recving == {"req-fail"}
+        assert not kv_out.invalid_block_ids
+        harness.scheduler.update_from_output(step0, merged)
+
+        assert req_fail.request_id in harness.scheduler.requests
+        assert req_fail.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req_fail.num_computed_tokens == 0
+        assert req_fail.request_id in harness.scheduler.failed_recving_kv_req_ids
+        assert req_fail.request_id in harness.scheduler.finished_recving_kv_req_ids
+        assert req_fail.request_id in harness.nixl_scheduler._store_recovered_reqs
+        assert req_ok.request_id in harness.scheduler.requests
+        assert req_ok.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req_ok.num_computed_tokens == HIT_TOKENS
+        assert req_ok.request_id not in harness.scheduler.failed_recving_kv_req_ids
+        assert req_ok.request_id in harness.scheduler.finished_recving_kv_req_ids
+
+        lookup_before = len(lookup_calls)
+        get_before = len(cluster.batch_get_calls)
+        step1 = harness.scheduler.schedule()
+        assert step1.num_scheduled_tokens == {
+            "req-ok": PROMPT_TOKENS - HIT_TOKENS,
+            "req-fail": PROMPT_TOKENS,
+        }
+        assert req_ok.status == RequestStatus.RUNNING
+        assert req_fail.status == RequestStatus.RUNNING
+        assert len(lookup_calls) == lookup_before
+        assert len(cluster.batch_get_calls) == get_before
+        assert req_fail.request_id not in harness.mooncake_scheduler.load_specs
+        meta1 = step1.kv_connector_metadata
+        assert isinstance(meta1, MultiKVConnectorMetadata)
+        nixl_meta = meta1.metadata[0]
+        assert "req-ok" in nixl_meta.reqs_to_send_chunked
+        assert "req-fail" in nixl_meta.reqs_to_send_chunked
     finally:
         harness.shutdown()
 

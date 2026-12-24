@@ -199,6 +199,7 @@ class KVTransferThread(threading.Thread):
         device_index: int | None = None,
         record_operation: Callable[..., None] | None = None,
         request_queue: queue.Queue[Any] | None = None,
+        request_done_callback: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(daemon=True, name=name)
         self.store = store
@@ -209,6 +210,7 @@ class KVTransferThread(threading.Thread):
         self.token_databases = token_databases
         self.device_index = device_index
         self._record_operation_cb = record_operation
+        self._request_done_callback = request_done_callback
         self.done_task_lock = threading.Lock()
         self.request_queue: queue.Queue[Any] = request_queue or queue.Queue()
         self.finished_requests: set[str] = set()
@@ -270,6 +272,21 @@ class KVTransferThread(threading.Thread):
                 logger.exception("Unhandled error in %s (req=%s)", self.name, req_id)
             finally:
                 self.request_queue.task_done()
+                self._notify_request_done(request_data)
+
+    def _notify_request_done(self, request_data: Any) -> None:
+        callback = getattr(self, "_request_done_callback", None)
+        if callback is None:
+            return
+        req_id = getattr(request_data, "req_id", None)
+        if not isinstance(req_id, str) or not req_id:
+            return
+        try:
+            callback(req_id)
+        except Exception:
+            logger.exception(
+                "%s request_done callback failed (req=%s)", self.name, req_id
+            )
 
     def _handle_request(self, req_meta: Any) -> None:
         raise NotImplementedError
@@ -1062,8 +1079,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         disk_offload_buffer_budget_bytes: int | None = None,
         record_operation: Callable[..., None] | None = None,
         request_queue: queue.Queue[Any] | None = None,
+        request_done_callback: Callable[[str], None] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        preoutput_recovery: bool = False,
+        rank: int | None = None,
         max_load_batch_keys: int = DEFAULT_MAX_LOAD_BATCH_KEYS,
         max_load_batch_bytes: int = DEFAULT_MAX_LOAD_BATCH_BYTES,
         max_load_retries: int = DEFAULT_MAX_LOAD_RETRIES,
@@ -1078,6 +1098,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             device_index=device_index,
             record_operation=record_operation,
             request_queue=request_queue,
+            request_done_callback=request_done_callback,
         )
         self.coord = coord
         self.prefer_alloc_in_same_node = prefer_alloc_in_same_node
@@ -1093,6 +1114,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = threading.Lock()
         self._invalid_block_ids: set[int] = set()
         self._is_hma_required = is_hma_required
+        self._preoutput_recovery = preoutput_recovery
+        self.rank = int(rank) if rank is not None else int(tp_rank)
         self._failed_requests: set[str] = set()
         self.max_load_batch_keys = max(0, int(max_load_batch_keys))
         self.max_load_batch_bytes = max(0, int(max_load_batch_bytes))
@@ -1136,14 +1159,24 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self._failed_requests.clear()
         return finished, failed
 
+    def _uses_request_scoped_load_failure(self, load_spec: Any) -> bool:
+        if self._is_hma_required:
+            return True
+        if not getattr(self, "_preoutput_recovery", False):
+            return False
+        return bool(
+            load_spec is not None and getattr(load_spec, "preoutput_recovery", False)
+        )
+
     def _report_load_error(
         self,
         req_id: str,
         block_ids: list[int],
         *,
+        load_spec: Any = None,
         defer_failed: bool = False,
     ) -> bool:
-        if self._is_hma_required:
+        if self._uses_request_scoped_load_failure(load_spec):
             if not defer_failed:
                 self.set_failed_request(req_id)
             return True
@@ -1260,6 +1293,15 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         req_id = req_meta.req_id
         block_id_list: list[int] = []
         request_failed = False
+        load_spec = getattr(req_meta, "load_spec", None)
+        failure_log_fields = (
+            "request_scoped"
+            if self._uses_request_scoped_load_failure(load_spec)
+            else "invalid_block_ids",
+            bool(getattr(load_spec, "preload_gate", False)),
+            bool(getattr(load_spec, "preoutput_recovery", False)),
+            self.rank,
+        )
         try:
             assert req_meta.load_spec is not None
             token_len = req_meta.load_spec.token_len
@@ -1299,15 +1341,20 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     )
                     if oversized_key is not None:
                         if self._report_load_error(
-                            req_id, block_id_list_c, defer_failed=True
+                            req_id,
+                            block_id_list_c,
+                            load_spec=req_meta.load_spec,
+                            defer_failed=True,
                         ):
                             request_failed = True
                         logger.warning(
                             "Skipping Mooncake load for req=%s: key %s exceeds "
-                            "staging budget %d",
+                            "staging budget %d (mode=%s preload_gate=%s "
+                            "preoutput_recovery=%s rank=%d)",
                             req_id,
                             oversized_key,
                             self.disk_offload_buffer_budget_bytes,
+                            *failure_log_fields,
                         )
                         return
                     load_batches = []
@@ -1419,20 +1466,27 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         if self._report_load_error(
                             req_id,
                             [bid for _, _, bid in failed] + unloaded_tail,
+                            load_spec=req_meta.load_spec,
                             defer_failed=True,
                         ):
                             request_failed = True
                         logger.warning(
-                            "Mooncake batch_get failed on %d/%d keys (req=%s, sample=%s)",
+                            "Mooncake batch_get failed on %d/%d keys (req=%s, "
+                            "sample=%s, mode=%s preload_gate=%s "
+                            "preoutput_recovery=%s rank=%d)",
                             len(failed),
                             len(batch_keys),
                             req_id,
                             [(k, v) for k, v, _ in failed[:3]],
+                            *failure_log_fields,
                         )
                         break
             except Exception as exc:
                 if self._report_load_error(
-                    req_id, current_batch_block_ids, defer_failed=True
+                    req_id,
+                    current_batch_block_ids,
+                    load_spec=req_meta.load_spec,
+                    defer_failed=True,
                 ):
                     request_failed = True
                 self._record_operation(
@@ -1444,7 +1498,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     num_failed_keys=len(current_batch_keys),
                 )
                 logger.warning(
-                    "Mooncake batch_get raised error for req=%s: %s", req_id, exc
+                    "Mooncake batch_get raised error for req=%s: %s "
+                    "(mode=%s preload_gate=%s preoutput_recovery=%s rank=%d)",
+                    req_id,
+                    exc,
+                    *failure_log_fields,
                 )
         except Exception as exc:
             fallback_block_ids = block_id_list or [
@@ -1454,12 +1512,21 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 if bid != NULL_BLOCK_ID
             ]
             if (
-                self._report_load_error(req_id, fallback_block_ids, defer_failed=True)
+                self._report_load_error(
+                    req_id,
+                    fallback_block_ids,
+                    load_spec=req_meta.load_spec,
+                    defer_failed=True,
+                )
                 or not fallback_block_ids
             ):
                 request_failed = True
             logger.warning(
-                "Mooncake load preparation raised error for req=%s: %s", req_id, exc
+                "Mooncake load preparation raised error for req=%s: %s "
+                "(mode=%s preload_gate=%s preoutput_recovery=%s rank=%d)",
+                req_id,
+                exc,
+                *failure_log_fields,
             )
         finally:
             self.finish_request(req_id, failed=request_failed)

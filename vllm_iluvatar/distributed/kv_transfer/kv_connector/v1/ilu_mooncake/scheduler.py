@@ -240,6 +240,14 @@ class IluMooncakeStoreScheduler:
             return failed_req is request
         return True
 
+    def _is_prefill_store_request(self, request: Request) -> bool:
+        params = getattr(request, "kv_transfer_params", None)
+        if not isinstance(params, dict):
+            return False
+        return bool(params.get("do_remote_decode")) and not bool(
+            params.get("do_remote_prefill")
+        )
+
     def suppress_or_short_circuit(
         self, req_id: str, *, request: Request | None = None
     ) -> bool:
@@ -443,15 +451,21 @@ class IluMooncakeStoreScheduler:
         if num_external_hit_tokens <= num_computed_tokens:
             return 0, False
 
+        preoutput_recovery = self.preoutput_recovery and self._is_prefill_store_request(
+            request
+        )
+        preload_gate = preoutput_recovery and not self.load_async
         need_to_allocate = num_external_hit_tokens - num_computed_tokens
         logger.debug(
             "Mooncake lookup req=%s total_tokens=%d local_cached=%d "
-            "pool_hit=%d need_to_load=%d",
+            "pool_hit=%d need_to_load=%d preload_gate=%s preoutput_recovery=%s",
             request.request_id,
             request.num_tokens,
             num_computed_tokens,
             num_external_hit_tokens,
             need_to_allocate,
+            preload_gate,
+            preoutput_recovery,
         )
 
         tail_key_boundaries = (
@@ -464,8 +478,10 @@ class IluMooncakeStoreScheduler:
             kvpool_cached_tokens=num_external_hit_tokens,
             can_load=False,
             tail_key_boundaries=tail_key_boundaries,
+            preload_gate=preload_gate,
+            preoutput_recovery=preoutput_recovery,
         )
-        return need_to_allocate, self.load_async
+        return need_to_allocate, (self.load_async or preload_gate)
 
     def update_state_after_alloc(
         self,
@@ -949,6 +965,7 @@ class IluMooncakeStoreScheduler:
                     "kvpool_cached_tokens": num_tokens_to_compute,
                     "vllm_cached_tokens": load_spec.vllm_cached_tokens,
                     "allocated_block_ids": tuple(tuple(group) for group in block_ids),
+                    "preload_gate": bool(getattr(load_spec, "preload_gate", False)),
                 }
 
         block_state = getattr(scheduler_output, "kv_connector_block_state", None)

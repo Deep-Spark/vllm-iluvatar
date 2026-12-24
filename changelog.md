@@ -20,13 +20,18 @@
   - `IluNixlPushConnector` / `fp8_hetero` 新增 GLM-5.3 / DeepSeek-V3.2 656B `fp8_ds_mla` 模型声明式 wire 方言（支持 576B BF16、640B FP8、624B INT8 主 KV -> 656B 与 128B BF16 / 132B INT8 Indexer -> 132B FP8 转码），并通过 `compressed_kv_policy` 统一同构握手标签与兼容因子、确保异构与非目标模型隔离残留 `VLLM_ILU_DS41_*` 环境变量且 D 端零 `ixformer` 依赖。
   - 详细开关组合、架构限制、回退确认与异构 PD 配置说明见[支持模型说明](docs/models/supported_models.md#glm-53-int8-kv--indexer-与异构-pd-传输bi-v150--bi-v150s)。
 - Prefill Mooncake Store 子连接器新增显式选项
-  `enable_preoutput_recovery=true`（默认关闭）：Host staging 请求通过 NIXL 共享
+  `enable_preoutput_recovery=true`（默认关闭）：为同步 Store 命中增加
+  per-request preload 门槛，所有参与 rank 确认后才进入 forward；门控读取使用
+  独立队列并只等待非门控同步请求自身完成，慢预载不阻塞同批健康 forward。
+  读取失败仅在有效 P 策略显式为 `recompute` 时于同一逻辑请求内本地重算坏
+  前缀并跳过失败外部 KV 的再次 lookup；显式 `fail` 阻止坏 KV 进入 forward 并
+  按失败语义结束。Host staging 请求通过 NIXL 共享
   `store_load_recovery_gate` 状态（`safe`/`drained`/`isolated`/`pending`/
-  `blocked`）安全排空或隔离后同请求重算；读取失败仅在有效 P 策略显式为
-  `recompute` 时于同一逻辑请求内本地重算坏前缀并跳过失败外部 KV 的再次
-  lookup；显式 `fail` 阻止坏 KV 进入 forward 并按失败语义结束。取消后仅在
-  安全/排空证明或连接器延时释放完成时回收页，`blocked`/未知状态继续持有。
-  开关关闭时保持原有调用与默认 fail/recompute 策略；移除该配置并重启可回退。
+  `blocked`）安全排空或隔离后同请求重算；取消后仅在安全/排空证明或连接器
+  延时释放完成时回收页，`blocked`/未知状态继续持有。开关关闭时保持原有调用
+  与默认 fail/recompute 策略；单 KV group 启用时同样以 request-scoped
+  `finished_recving`/`failed_recving` 进入该路径，关闭时保留原
+  `invalid_block_ids` 行为；移除该配置并重启可回退。
 - Hy4.1-Flash BF16 在 ivcore11 上接入 HY4 视觉编码器和多模态位置编码。图文请求保留 Engram 使用的原始 token ID，DFly2.1 根据每条请求的视觉位置偏移生成草稿。
 
 - Hy4.1-Flash 原生 BF16 文本权重在 ivcore11 上接入 Native 默认策略。

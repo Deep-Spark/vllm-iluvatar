@@ -32,7 +32,9 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.models.deepseek_v41.compressed_kv import main_kv_format
+from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+    raw_generic_compressed_kv_format_name,
+)
 from vllm_iluvatar.models.glm5next.state_layout import is_glm5next_config
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluFlashMLASparseBackend,
@@ -132,6 +134,18 @@ def _glm5next_compressed_mla_unmet_reason(vllm_config: Any) -> str | None:
     return None
 
 
+def glm5next_main_kv_format():
+    """Resolve GLM-5.3-Flash compressed KV format from the generic env var only."""
+    value = raw_generic_compressed_kv_format_name()
+    if value == "none":
+        return None
+    from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
+        resolve_quant_format,
+    )
+
+    return resolve_quant_format(value)
+
+
 def glm5next_compressed_mla_enabled_for_config(
     vllm_config: Any,
     *,
@@ -140,7 +154,7 @@ def glm5next_compressed_mla_enabled_for_config(
     """Single-source-of-truth config predicate for GLM-5.3-Flash i4g32/i8g64 MLA."""
     if not is_glm5next_compressed_model(vllm_config):
         return False
-    fmt = main_kv_format()
+    fmt = glm5next_main_kv_format()
     if fmt is None:
         return False
     reason = _glm5next_compressed_mla_unmet_reason(vllm_config)
@@ -339,7 +353,7 @@ class Glm5NextCompressedMLABackend(IluFlashMLASparseBackend):
         storage = getattr(kv_cache_spec, "storage_block_size", None)
         if isinstance(storage, int) and storage > 0:
             return [storage]
-        fmt = main_kv_format()
+        fmt = glm5next_main_kv_format()
         if fmt is not None:
             return [fmt.rows_per_page(512)]
         return [64]

@@ -1463,6 +1463,7 @@ class IluNixlXferPlanMixin:
             ),
             local_main_kv_format="none" if wire_staging else None,
             local_indexer_kv_layout="legacy" if wire_staging else None,
+            vllm_config=getattr(self, "vllm_config", None),
         )
         is_hetero_pp_topology = remote_pp_size != self.pp_world_size or (
             bool(nixl_agent_meta.pp_split) and nixl_agent_meta.pp_split != self.pp_split

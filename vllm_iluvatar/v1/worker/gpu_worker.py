@@ -675,14 +675,14 @@ class IluWorker(Worker):
     def determine_available_memory(self) -> int:
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CacheBudget,
-            main_kv_format,
+            main_kv_format_for_config,
             prefill_producer_for_config,
             retained_mapper_bytes_for_config,
             uses_compact_compressed_kv,
             workspace_bytes_for_config,
         )
 
-        fmt = main_kv_format()
+        fmt = main_kv_format_for_config(self.vllm_config)
         if fmt is not None:
             self._validate_compressed_kv_runner()
             compact_mode = uses_compact_compressed_kv(self.vllm_config)
@@ -800,7 +800,9 @@ class IluWorker(Worker):
             self.model_runner.__class__ = orig_cls
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
-        from vllm_iluvatar.models.deepseek_v41.compressed_kv import main_kv_format
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+            main_kv_format_for_config,
+        )
         from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
             IndexerScaleState,
             extend_kv_zeroer,
@@ -828,7 +830,7 @@ class IluWorker(Worker):
                 index_layout.num_blocks,
             )
 
-        fmt = main_kv_format()
+        fmt = main_kv_format_for_config(self.vllm_config)
         orig_cls = self._try_replace_model_runner_class()
         try:
             if fmt is not None:

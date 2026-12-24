@@ -178,7 +178,9 @@ class RegistrationMixin:
             ),
         )
         main_kv_fmt = (
-            dsv41.main_kv_format if dsv41 is not None else resolve_main_kv_format_name()
+            dsv41.main_kv_format
+            if dsv41 is not None
+            else resolve_main_kv_format_name(getattr(self, "vllm_config", None))
         )
         idx_kv_layout = (
             dsv41.indexer_kv_layout

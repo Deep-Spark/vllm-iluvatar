@@ -673,11 +673,11 @@ def _make_glm5next_indexer_classes():
 
         @staticmethod
         def get_supported_kernel_block_sizes(kv_cache_spec=None):
-            from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-                main_kv_format,
+            from vllm_iluvatar.models.glm5next.compressed_kv import (
+                glm5next_main_kv_format,
             )
 
-            if main_kv_format() is not None:
+            if glm5next_main_kv_format() is not None:
                 # Allow Group 0 negotiation with compressed MLA kernel page sizes
                 # (i8g64=128, i4g32=256) in addition to the default 64-token page.
                 return [64, 128, 256]
@@ -1180,18 +1180,16 @@ class IluGlm5NextMLAAttention(nn.Module):
             assert topk_indices_buffer is not None
             install_glm5next_fp8_mla(self.mla_attn.mla_attn, vllm_config)
         else:
-            from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-                main_kv_format,
-            )
             from vllm_iluvatar.models.glm5next.compressed_kv import (
                 glm5next_compressed_mla_enabled_for_config,
+                glm5next_main_kv_format,
                 install_glm5next_compressed_mla,
             )
 
             if self.is_v32 and glm5next_compressed_mla_enabled_for_config(
                 vllm_config, strict=True
             ):
-                fmt = main_kv_format()
+                fmt = glm5next_main_kv_format()
                 assert fmt is not None
                 assert topk_indices_buffer is not None
                 install_glm5next_compressed_mla(

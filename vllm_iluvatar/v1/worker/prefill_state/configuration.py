@@ -413,7 +413,7 @@ class PrefixGeometry:
             hf.candidate_topk_blocks,
             tuple(i for i in hf.kv_source_layer_ids if hf.compress_ratios[i] > 1),
             width,
-            raw_main_kv_format_name(),
+            raw_main_kv_format_name(config),
         )
 
     def fields(self, n: int, ring_rows: dict[int, int] | None = None) -> dict:

@@ -76,10 +76,10 @@ def resolve_quantized_kv_format(name: str):
     return resolve_quant_format(name)
 
 
-def resolve_main_kv_format_name() -> str:
+def resolve_main_kv_format_name(vllm_config: Any = None) -> str:
     from vllm_iluvatar.models.deepseek_v41.compressed_kv import raw_main_kv_format_name
 
-    value = raw_main_kv_format_name()
+    value = raw_main_kv_format_name(vllm_config)
     if value == "none":
         return "none"
     return resolve_quantized_kv_format(value).name
@@ -155,7 +155,7 @@ def resolve_dsv41_layout(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
         compress_ratios=compress_ratios,
         swa_bounded_replay=swa_replay,
         producer_layer_end=last_layer,
-        main_kv_format=resolve_main_kv_format_name(),
+        main_kv_format=resolve_main_kv_format_name(vllm_config),
         indexer_kv_layout=resolve_indexer_kv_layout_name(),
     )
 
@@ -334,6 +334,7 @@ def validate_wire_format_tags(
     remote_indexer_kv_layout: str = "legacy",
     local_main_kv_format: str | None = None,
     local_indexer_kv_layout: str | None = None,
+    vllm_config: Any = None,
 ) -> bool:
     """Validate main KV codec and indexer layout tags; return True if quantized.
 
@@ -347,7 +348,7 @@ def validate_wire_format_tags(
         else (
             local_layout.main_kv_format
             if local_layout is not None
-            else resolve_main_kv_format_name()
+            else resolve_main_kv_format_name(vllm_config)
         )
     )
     local_idx_layout = (
@@ -384,6 +385,7 @@ def validate_dsv41_peer_handshake(
     remote_indexer_kv_layout: str = "legacy",
     local_main_kv_format: str | None = None,
     local_indexer_kv_layout: str | None = None,
+    vllm_config: Any = None,
 ) -> bool:
     """Validate V4.1 P/D configuration symmetry."""
     requires_compat = validate_wire_format_tags(
@@ -393,6 +395,7 @@ def validate_dsv41_peer_handshake(
         remote_indexer_kv_layout=remote_indexer_kv_layout,
         local_main_kv_format=local_main_kv_format,
         local_indexer_kv_layout=local_indexer_kv_layout,
+        vllm_config=vllm_config,
     )
 
     if local_layout is None:

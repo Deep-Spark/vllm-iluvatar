@@ -342,3 +342,80 @@ def test_can_swap_votes_down_when_any_rank_ineligible(monkeypatch):
     assert swap.can_swap(group, True) is True
     assert swap.can_swap(group, False) is False
     assert seen == [1, 0]
+
+
+@pytest.mark.parametrize("world", [8, 16])
+def test_draft_swaps_and_exchange_128_experts(monkeypatch, world):
+    n = 128 // world
+    hist = np.full((3, 3, 128), 6, dtype=np.int32)
+    assert not list(swap.swaps(hist, world, 2, 1.08, num_experts=128))
+    hist[:, 1, :3] = 120
+    hist[:, 1, n : n + 3] = 90
+    plan = list(swap.swaps(hist, world, 2, 1.08, num_experts=128))
+    assert plan and all(layer == 1 for layer, _, _ in plan)
+    groups = swap.batches(plan, n)
+    order = torch.arange(128)
+    for _, a, b in plan:
+        order[a], order[b] = b, a
+    full = torch.arange(128 * 4, dtype=torch.int32).reshape(128, 4)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(swap.dist, "barrier", Mock())
+
+    def gather(recv, stage, stream):
+        group = next(calls)
+        for peer, (_, slot, _) in group.items():
+            recv[peer].copy_(full[peer * n + slot])
+
+    for rank in range(world):
+        group = SimpleNamespace(world_size=world, rank_in_group=rank, cpu_group=None)
+        obj = swap.SwapBalancer(group, "cpu", 4)
+        obj.comm = SimpleNamespace(all_gather=gather)
+        calls = iter(groups)
+        part = slice(rank * n, (rank + 1) * n)
+        w, s, v, t = [row.clone() for row in full[part].unbind(1)]
+        layer = SimpleNamespace(
+            local_num_experts=n,
+            w13_weight=w.view(torch.int8),
+            w13_weight_scale=s.view(torch.float32),
+            w2_weight=v.view(torch.int8),
+            w2_weight_scale=t.view(torch.float32),
+        )
+        ids = torch.arange(128)
+        runner = SimpleNamespace(
+            routed_experts=layer,
+            gate=SimpleNamespace(weight=ids.clone()),
+            router=SimpleNamespace(
+                e_score_correction_bias=ids.clone(),
+                bias_vl=None,
+                _hash_indices_table=None,
+            ),
+        )
+        entries = [(None, None), (runner, None), (None, None)]
+        obj.exchange(entries, groups, plan, num_experts=128)
+        assert torch.equal(torch.cat(swap.panels(runner), dim=1), full[order[part]])
+        assert all(torch.equal(x, order) for x in swap.gate_rows(runner, num_experts=128))
+
+
+def test_draft_capture_and_schedule(monkeypatch, balancer):
+    obj = balancer
+    obj.policy = swap.SwapPolicy(4, 7, 2, 5, 1.08)
+    obj.capture(48, object(), torch.zeros(48, 2, dtype=torch.int32))
+    assert 48 in obj.layouts
+    obj.capture_draft(35, object(), torch.zeros(16, 2, dtype=torch.int32))
+    assert 35 not in obj.draft_layouts
+    span = torch.zeros(16, 2, dtype=torch.int32)
+    obj.capture_draft(40, object(), span)
+    assert 40 in obj.draft_layouts
+    obj._schedule_draft(7)
+    planner = Mock(return_value=[])
+    monkeypatch.setattr(swap, "swaps", planner)
+    for _ in range(7):
+        obj.update_draft(40)
+    planner.assert_not_called()
+    span[:8, 1] = 8
+    span[8:, 1] = 7
+    for _ in range(15):
+        obj.update_draft(40)
+    # After first empty plan, draft schedule backs off to 2 * interval (10 steps).
+    assert [call.args[2:] for call in planner.call_args_list] == [(4, 1.08), (2, 1.08)]
+    assert all(call.kwargs.get("num_experts") == 128 for call in planner.call_args_list)

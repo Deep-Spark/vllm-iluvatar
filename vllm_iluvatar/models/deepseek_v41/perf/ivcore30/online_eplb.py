@@ -219,6 +219,7 @@ class _CQWorkerState:
                     runner.initialize_kv_cache = override
             if swap is not None:
                 swap.layouts.clear()
+                swap.draft_layouts.clear()
                 swap.accept_captures = prev_accept
 
     def _reservation(self, runner, static_available_bytes):
@@ -372,8 +373,8 @@ class _CQWorkerState:
 
     def check_weight_reload(self, *, draft: bool = False) -> None:
         owns_replicas = self._draft_range if draft else self._target_range
-        if self.swap is not None and not draft:
-            raise RuntimeError("Restart the worker to reload swapped Target experts")
+        if self.swap is not None and (not draft or self.swap.draft_layouts):
+            raise RuntimeError("Restart the worker to reload swapped experts")
         if self.active and owns_replicas:
             raise RuntimeError(
                 "In-place weight reload is unsupported while CQ online EPLB is "
@@ -399,6 +400,14 @@ class _CQWorkerState:
                     return None
             else:
                 self._hooks.append(self.swap.install(target))
+                if (
+                    draft is not None
+                    and self.swap.draft_layouts
+                    and self._draft_range is None
+                ):
+                    draft_hook = self.swap.install_draft(draft)
+                    if draft_hook is not None:
+                        self._hooks.append(draft_hook)
                 if not self.active:
                     return None
         if self._target_range is not None and target is not None:

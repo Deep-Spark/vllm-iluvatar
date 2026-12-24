@@ -153,3 +153,18 @@ TOPOLOGY=decode_dp8 VLLM_ILU_MOE_AG_SHARED_OVERLAP=1 \
 
 默认关闭。将该字段设为 `false` 或移除，重启所有 worker 并重新捕图，
 即可恢复完整词表 logits 上的 `argmax`。两次对照应使用相同的 TP 配置。
+
+## BI-V150S (`ivcore11`) DeepSeek-V4.1-Flash BS2 低延迟优化
+
+`VLLM_ILU_DSV41_IVCORE11_BS2` 默认关闭（`0`），仅在 `VLLM_ILU_DSV41_PERF=1` 且命中 `ivcore11`（16× BI-V150S、`TP=2, PP=1, DP=8, EP=16`、V2 Runner、BF16 KV）时生效；所有 rank 须保持一致配置。各主要开关默认值与回退方式如下：
+
+| 开关 | 默认值 | 生效条件、语义与回退 |
+| --- | --- | --- |
+| `VLLM_ILU_DSV41_IVCORE11_BS2` | `0` | 总开关。设为 `0` 并重启即可关闭 BS2 专属路径（注意 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK` 可在 `PERF=1` 下独立开启，完整回退至原 `PERF=1` ivcore11 执行链路须同时设 `VLLM_ILU_DSV41_IVCORE11_BS2=0`、`VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=0` 并清空 `VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN` 后重启；若改为关闭 `VLLM_ILU_DSV41_PERF=0`，须同时清除本节新增的所有 BS2/DSpark/Router 专属环境变量以免触发严格环境校验）。开启且保持其余子开关默认时为无损配置，全关闭态不引入额外集合通信。 |
+| `VLLM_ILU_DSV41_IVCORE11_DIRECT_WOB_POST` | `1` | BS2 开启时默认启用的 TP2 CUDA-IPC Direct WOB Post；设为 `0` 并重启可回退标准 AllReduce+Post。 |
+| `VLLM_ILU_DSV41_IVCORE11_SMEM_TOPP` | `1` | BS2 开启时默认启用的 BF16 SMEM top-p 采样；设为 `0` 并重启可回退原采样实现。 |
+| `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK` | `0` | 可选无损加速：启用 DSpark 草稿 MoE 层 IXMM LL 解码（需与 `VLLM_ILU_DSV41_PERF=1` 和 `VLLM_ILU_V41_IXMM_LL_DECODE=1` 配合，**可在 `VLLM_ILU_DSV41_IVCORE11_BS2=0` 时独立开启**）；设为 `0` 并重启即回退。 |
+| `VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN` | 空 | 可选无损加速：指定 Hot-28 跨卡专家副本 JSON 路径（挂载成功时 rank 0 输出 `Attached BS2 ReplicaController`）；清空该变量并重启即回退静态 24 专家放置。 |
+| `VLLM_ILU_DSV41_ROUTER_{CORE,DEEP,MID}_{MIN_K,THRESH,LO,HI}` | `MIN_K=6, THRESH=0.0`（关闭） | 可选有损近似加速：开启三段 Router 剪枝后会改变参与计算的路由专家集合，需按需显式开启并单独评估精度；恢复默认值并重启即回到无损路径。 |
+
+配套依赖：`ds4.1f-iluvatar` `main`（`>= 479a2ad`，提供 `dsv41_kernels.ivcore11`）及支持 V4 / `swiglu_quant` 的 `ixmm`。注意：PR 评审记录中的 16× BI-V150S 满载组合对照对应 `BS2=1` 叠加 `VLLM_ILU_V41_IXMM_LL_DECODE_DSPARK=1` 与 `VLLM_ILU_DSV41_IVCORE11_REPLICA_PLAN` 副本计划的组合无损配置，不代表仅开启默认子开关的单项收益。

@@ -147,6 +147,11 @@ class DeepseekV41Target(IluDeepseekV41VLForCausalLM):
             self.language_model.make_empty_intermediate_tensors
         )
         self.hf_to_vllm_mapper = _make_vl_weights_mapper()
+        from . import mhc
+        from .model_state import ivcore11_decode_prepare_vote
+
+        mhc.bind_ivcore11_post_weight_reload(self)
+        self._ilu_decode_prepare_vote = ivcore11_decode_prepare_vote
 
     @contextmanager
     def _tower_offload_on_kv_consumer(self, vllm_config: VllmConfig) -> Iterator[None]:
@@ -186,6 +191,14 @@ class DeepseekV41Target(IluDeepseekV41VLForCausalLM):
         if self._decode_offload_vision and torch.cuda.is_available():
             torch.cuda.empty_cache()
         return embeds
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        return self.language_model.compute_logits_local(hidden_states)
+
+    def _ilu_on_weight_reload(self) -> None:
+        cb = getattr(self.language_model, "_ilu_on_weight_reload", None)
+        if callable(cb):
+            cb()
 
     @staticmethod
     def get_model_state_cls():

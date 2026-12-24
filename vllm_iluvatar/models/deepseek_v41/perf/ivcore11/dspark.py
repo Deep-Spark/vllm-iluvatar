@@ -196,6 +196,15 @@ class IluDSparkV41Model(nn.Module):
         context_positions: torch.Tensor,
         context_slot_mappings: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_dspark_context_kv
+
+            if try_dspark_context_kv(
+                self, main_x, context_positions, context_slot_mappings
+            ):
+                return
         # Context projection uses the same combined target states in all layers.
         quant_x: tuple[torch.Tensor, torch.Tensor, torch.dtype] | None = None
         for i, layer in enumerate(self.layers):
@@ -288,6 +297,23 @@ class IluDSparkV41Model(nn.Module):
                 res_mix,
                 residual,
             )
+        from .bs2 import bs2_enabled
+
+        if bs2_enabled():
+            from .bs2.attention_indexer import try_mhc_final_collapse
+
+            fused = try_mhc_final_collapse(
+                hidden_states,
+                residual,
+                post_mix,
+                res_mix,
+                pre_mix,
+                None,
+                self.rms_norm_eps,
+                want_aux=False,
+            )
+            if fused is not None:
+                return fused[0]
         hidden_states = mhc.hc_post(hidden_states, residual, post_mix, res_mix)
         return mhc.hc_pre(hidden_states, pre_mix)
 
@@ -313,6 +339,77 @@ def _insert_context_kv(
     )
 
 
+@torch.inference_mode()
+def _refresh_context_wkv_caches(model: torch.nn.Module) -> int:
+    """Refresh per-layer ``_context_wkv_weight`` / ``_context_wkv_scale`` in place.
+
+    Preserves captured device addresses across weight reloads for both
+    ``BS2=0`` and ``BS2=1`` (``>64`` row fallback) DSpark context-KV paths.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "_refresh_context_wkv_caches must be called outside CUDA Graph capture"
+        )
+    refreshed = 0
+    for mod in model.modules():
+        wkv_w = getattr(mod, "_context_wkv_weight", None)
+        wkv_s = getattr(mod, "_context_wkv_scale", None)
+        if not isinstance(wkv_w, torch.Tensor):
+            continue
+        fused = getattr(mod, "fused_wqa_wkv", None)
+        w_q = getattr(fused, "weight", None)
+        w_s = getattr(fused, "weight_scale", None)
+        q_rank = getattr(mod, "q_lora_rank", None)
+        h_dim = getattr(mod, "head_dim", None)
+        hidden = getattr(mod, "hidden_size", None)
+        if (
+            not isinstance(w_q, torch.Tensor)
+            or not isinstance(w_s, torch.Tensor)
+            or not isinstance(q_rank, int)
+            or not isinstance(h_dim, int)
+            or not isinstance(hidden, int)
+        ):
+            for attr in (
+                "_context_wkv_weight",
+                "_context_wkv_scale",
+                "_context_wkv_fmt",
+            ):
+                if hasattr(mod, attr):
+                    delattr(mod, attr)
+            continue
+        if w_q.shape == (hidden, q_rank + h_dim):
+            src_w = w_q[:, q_rank:]
+            expected_fmt = "NN"
+        else:
+            src_w = w_q[q_rank:, :]
+            expected_fmt = "TN"
+        src_s = w_s[q_rank:]
+        if (
+            wkv_w.shape == src_w.shape
+            and wkv_w.dtype == src_w.dtype
+            and wkv_w.device == src_w.device
+            and isinstance(wkv_s, torch.Tensor)
+            and wkv_s.numel() == src_s.numel()
+            and wkv_s.dtype == src_s.dtype
+            and wkv_s.device == src_s.device
+            and getattr(mod, "_context_wkv_fmt", None) == expected_fmt
+        ):
+            if wkv_w.data_ptr() != src_w.data_ptr():
+                wkv_w.copy_(src_w)
+            if wkv_s.data_ptr() != src_s.data_ptr():
+                wkv_s.copy_(src_s.reshape_as(wkv_s))
+            refreshed += 1
+        else:
+            for attr in (
+                "_context_wkv_weight",
+                "_context_wkv_scale",
+                "_context_wkv_fmt",
+            ):
+                if hasattr(mod, attr):
+                    delattr(mod, attr)
+    return refreshed
+
+
 class IluDSparkV41DraftModel(nn.Module):
     """Iluvatar DeepSeek-V4.1 DSpark draft model with shared target heads."""
 
@@ -330,6 +427,10 @@ class IluDSparkV41DraftModel(nn.Module):
         )
 
         register_compile_factor(vllm_config)
+        from .bs2 import bs2_enabled, validate_bs2_config
+
+        if bs2_enabled():
+            validate_bs2_config(vllm_config, is_draft=True)
         set_max_num_seqs(_decode_max_tokens_per_rank_from_config(vllm_config))
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -361,6 +462,7 @@ class IluDSparkV41DraftModel(nn.Module):
             owns_weight=self.has_own_lm_head,
         )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        mhc.bind_ivcore11_post_weight_reload(self)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -377,6 +479,31 @@ class IluDSparkV41DraftModel(nn.Module):
         self.model.precompute_and_store_context_kv(
             main_x, context_positions, context_slot_mappings
         )
+
+    def _ilu_on_weight_reload(self) -> None:
+        # Shared ivcore11 mHC _hc_fn_io_cache and DSpark fallback
+        # _context_wkv_weight/_context_wkv_scale are used even when BS2=0
+        # (and for >64 rows when BS2=1); refresh both in place before BS2 gate.
+        mhc.refresh_mhc_fn_io_caches(self)
+        _refresh_context_wkv_caches(self)
+        from .bs2 import bs2_enabled
+
+        if not bs2_enabled():
+            return
+        from .bs2.attention_indexer import (
+            prepare_dspark_context_kv_pack,
+            refresh_attention_indexer_caches,
+        )
+        from .bs2.shared_expert import prepare_shared_panels
+
+        # Refresh derived weight buffers in place so captured draft CUDA graphs
+        # continue reading the same device addresses after hot weight updates.
+        refresh_attention_indexer_caches(self)
+        prepare_shared_panels(self)
+        if not prepare_dspark_context_kv_pack(self):
+            inner = getattr(self, "model", self)
+            if hasattr(inner, "_iv11_ctx_kv_pack"):
+                delattr(inner, "_iv11_ctx_kv_pack")
 
     def forward(
         self,
@@ -617,6 +744,8 @@ class IluDSparkV41DraftModel(nn.Module):
                 f"{len(missing)} parameter(s) were not initialized from the "
                 "checkpoint. Showing up to 20:\n  " + "\n  ".join(preview)
             )
+        mhc.refresh_mhc_fn_io_caches(self)
+        _refresh_context_wkv_caches(self)
         logger.info_once(
             "Iluvatar V4.1 DSpark draft model loaded: %d params", len(loaded_params)
         )

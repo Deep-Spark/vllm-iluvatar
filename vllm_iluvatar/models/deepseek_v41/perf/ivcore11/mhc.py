@@ -186,3 +186,70 @@ def hc_post_sqrsum(
         post.contiguous(),
         comb.contiguous(),
     )
+
+
+@torch.inference_mode()
+def refresh_mhc_fn_io_caches(model: torch.nn.Module) -> int:
+    """Refresh mHC ``_hc_fn_io_cache`` BF16 copies in place on weight reload.
+
+    Shared by both standard ``PERF=1, BS2=0`` and ``BS2=1`` ``ivcore11`` paths.
+    Preserves the device address of every cached ``attn`` / ``ffn`` tensor so
+    already-captured FULL CUDA graphs read updated ``hc_attn_fn`` / ``hc_ffn_fn``
+    weights without requiring graph recapture.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "refresh_mhc_fn_io_caches must be called outside CUDA Graph capture"
+        )
+    refreshed = 0
+    for mod in model.modules():
+        cache = getattr(mod, "_hc_fn_io_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            continue
+        for key, param_name in (("attn", "hc_attn_fn"), ("ffn", "hc_ffn_fn")):
+            cached = cache.get(key)
+            param = getattr(mod, param_name, None)
+            if not isinstance(cached, torch.Tensor):
+                continue
+            if (
+                isinstance(param, torch.Tensor)
+                and cached.shape == param.shape
+                and cached.device == param.device
+            ):
+                cached.copy_(param.to(dtype=cached.dtype))
+                refreshed += 1
+            else:
+                cache.pop(key, None)
+    return refreshed
+
+
+def bind_ivcore11_post_weight_reload(model: torch.nn.Module) -> None:
+    """Bind instance-scoped post-reload callback on ivcore11 Target / DSpark models.
+
+    Executed by ``IluWorker._refresh_reloaded_model_weights()`` strictly on the
+    reloaded model instance (leaving ``refresh_model_decode_scales`` unmodified
+    and non-target models in the same process untouched). Always runs inside
+    ``torch.inference_mode()`` so inference-tensor caches (shared mHC
+    ``_hc_fn_io_cache`` when BS2=0 or BS2=1, plus BS2-only caches when BS2=1)
+    refresh in place while preserving CUDA Graph device addresses.
+    """
+
+    def _post_weight_reload() -> None:
+        with torch.inference_mode():
+            from .bs2 import bs2_enabled
+
+            if bs2_enabled():
+                from .bs2.runtime import get_bs2_runtime
+
+                rt = get_bs2_runtime()
+                if (
+                    rt.active
+                    and rt.replica_controller is not None
+                    and rt.replica_controller.owns_model(model)
+                ):
+                    rt.replica_controller.refresh()
+            on_reload = getattr(model, "_ilu_on_weight_reload", None)
+            if callable(on_reload):
+                on_reload()
+
+    model._ilu_post_weight_reload = _post_weight_reload

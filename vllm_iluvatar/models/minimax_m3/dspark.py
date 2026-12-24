@@ -6,10 +6,12 @@ the decoder preserves MiniMax's Gemma norms, partial RoPE and SwiGLU-OAI.
 """
 
 import functools
+from contextlib import contextmanager
 
 import ixformer.inference.functions as ixf_ops
 import torch
 import torch.nn.functional as F
+import vllm.model_executor.models.qwen3_dflash as qwen3_dflash
 from vllm.logger import init_logger
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
@@ -242,13 +244,43 @@ class IluMiniMaxDSparkModel(Qwen3DSparkModel):
         )
 
 
+@contextmanager
+def _shared_vocab_layers_on_meta():
+    """Build shared embed_tokens/lm_head on meta instead of allocating GPU copies.
+
+    MiniMax DSpark checkpoints omit both vocab weights; load_dspark_model
+    aliases them from the target model after construction. Allocating
+    throwaway copies costs 2 x 2.29 GiB and OOMs DP16+EP16 before aliasing.
+    """
+    orig_embed = qwen3_dflash.VocabParallelEmbedding
+    orig_head = qwen3_dflash.ParallelLMHead
+
+    def _on_meta(factory):
+        def build(*args, **kwargs):
+            with torch.device("meta"):
+                return factory(*args, **kwargs)
+
+        return build
+
+    qwen3_dflash.VocabParallelEmbedding = _on_meta(orig_embed)
+    qwen3_dflash.ParallelLMHead = _on_meta(orig_head)
+    try:
+        yield
+    finally:
+        qwen3_dflash.VocabParallelEmbedding = orig_embed
+        qwen3_dflash.ParallelLMHead = orig_head
+
+
 class IluMiniMaxDSparkForCausalLM(Qwen3DSparkForCausalLM):
     model_cls = IluMiniMaxDSparkModel
 
     def __init__(self, *, vllm_config, prefix=""):
         # The DFlash constructor honors model_cls; Qwen DSpark hardcodes its
         # decoder. All DSpark sampling methods operate on the common interface.
-        DFlashQwen3ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        with _shared_vocab_layers_on_meta():
+            DFlashQwen3ForCausalLM.__init__(
+                self, vllm_config=vllm_config, prefix=prefix
+            )
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
 
     def try_bind_target_context(self, target_model, output: torch.Tensor) -> bool:

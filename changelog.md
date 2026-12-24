@@ -81,6 +81,12 @@
   `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` 默认 0，不额外限制捕图档位。
   生效条件和回退方式见[GLM 部署说明](docs/models/supported_models.md#glm-在-tg300-上的可选优化)。
 - DeepSeek-V4.1-Flash TG300 Push-PD `kv_consumer` 的 DSpark `flex-K` 支持范围扩展至 `(1, 2, 3, 4, 5)`（设置 `VLLM_ILU_DSV41_PD_DSPARK_FLEX_K=0` 可回退至固定 `k=5`）。
+- 新增 `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`（默认 `0`）：MiniMax-M3
+  MXFP8/W4A8 在 DP>1 + EP、ivcore11、`VLLM_ILU_DISABLE_DEEPEP=1` 且 decode
+  使用低延迟 backend 时，可在纯 Decode CUDA Graph 中使用 IXMM LL 通信和
+  SwiGLU-OAI group GEMM；DSpark draft、其他层和开关关闭时保留 NVSM + NN GEMV
+  回退路径。开启时在 ivcore11 自动启用 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
+  设置 `0` 并重启可回退。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置
   `VLLM_ILU_PP_SYNC_SENDRECV=0` 和 `VLLM_ILU_PP_PACKED_EXCHANGE=1`。

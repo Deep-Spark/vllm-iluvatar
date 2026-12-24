@@ -40,10 +40,18 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _ixmm_ll_decode_enabled() -> bool:
+    return bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE) or bool(
+        envs.VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE
+    )
+
+
 _SUPPORTED_EP_SIZES = (2, 4, 8, 16)
 _SUPPORTED_TP_JOIN_SIZES = (2, 4, 8)
 # Intersect grouped swiglu_quant widths with Combine V1's K >= 256 rule.
 _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES = (256, 288, 512, 576, 1024, 1152, 2048, 2304)
+_OAI_ACTIVATION = "swigluoai_uninterleave"
 _SUPPORTED_ROUTER_SCORING_FUNCS = ("sqrtsoftplus", "sigmoid", "softmax")
 _MAX_COMBINE_V1_TOKENS_PER_RANK = 128
 _MAX_COMBINE_V1_BLOCKS = 1024
@@ -82,6 +90,7 @@ class IxmmLLShapeSpec:
     hidden_size: int
     intermediate_size: int
     top_k: int
+    activation: str = "swiglu"
 
     def validate(self) -> None:
         if self.ep_size not in _SUPPORTED_EP_SIZES:
@@ -111,7 +120,13 @@ class IxmmLLShapeSpec:
                 "IXMM LL decode requires hidden_size >= 256 and hidden_size % 256 == 0, "
                 f"got {self.hidden_size}"
             )
-        if self.intermediate_size not in _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES:
+        if self.activation == _OAI_ACTIVATION:
+            if self.intermediate_size < 256 or self.intermediate_size % 128 != 0:
+                raise ValueError(
+                    "IXMM LL decode SwiGLU-OAI requires intermediate_size >= 256 "
+                    f"and intermediate_size % 128 == 0, got {self.intermediate_size}"
+                )
+        elif self.intermediate_size not in _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES:
             raise ValueError(
                 "IXMM LL decode requires intermediate_size in "
                 f"{_SUPPORTED_SWIGLU_INTERMEDIATE_SIZES}, got {self.intermediate_size}"
@@ -1224,7 +1239,7 @@ def prepare_runtime(
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    enabled = _ixmm_ll_decode_enabled()
     if not enabled and (group.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1446,7 +1461,7 @@ def maybe_prepare_layer(
     if cache.group_enabled is False:
         return None
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    enabled = _ixmm_ll_decode_enabled()
     if not enabled and (active_ep.cpu_group is None or not dist.is_initialized()):
         return None
 
@@ -1458,6 +1473,7 @@ def maybe_prepare_layer(
         hidden_size=int(cfg.hidden),
         intermediate_size=int(cfg.intermediate),
         top_k=int(layer.moe_config.experts_per_token),
+        activation=str(getattr(cfg, "activation", "swiglu")),
     )
     error = (
         _layer_compatibility_error(layer, compute, weights, spec) if enabled else None
@@ -2082,7 +2098,7 @@ def prepare_model_decode(model, ep_group, tp_group):
         if compute is not None and weights is not None:
             layers[name] = (routed, compute, weights)
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    enabled = _ixmm_ll_decode_enabled()
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
         vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())

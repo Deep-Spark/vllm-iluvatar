@@ -421,12 +421,15 @@ class IluWorker(Worker):
             a in ("GlmLoopForConditionalGeneration", "GlmLoopForCausalLM")
             for a in (getattr(_hf_cfg, "architectures", None) or ())
         )
+        from vllm_iluvatar.models.minimax_m3.model import is_minimax_m3_model_config
+
         if parallel.enable_expert_parallel and parallel.data_parallel_size > 1:
             model = self.model_runner.get_model()
             use_ll_decode = getattr(type(model), "use_ixmm_ll_decode", None)
             if (
                 is_ilu_dsv41_model_config(self.vllm_config.model_config)
                 or _is_glm_loop
+                or is_minimax_m3_model_config(self.vllm_config.model_config)
                 or (use_ll_decode is not None and use_ll_decode())
             ):
                 from vllm.distributed import get_ep_group, get_tp_group

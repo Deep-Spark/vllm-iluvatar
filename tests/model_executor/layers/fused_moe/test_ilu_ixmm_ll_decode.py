@@ -204,6 +204,71 @@ def test_shape_spec_validation_uses_operator_invariants(kwargs, valid):
             spec.validate()
 
 
+def test_shape_spec_scopes_3072_width_to_swigluoai():
+    oai = decode.IxmmLLShapeSpec(
+        local_experts=8,
+        ep_size=16,
+        hidden_size=6144,
+        intermediate_size=3072,
+        top_k=4,
+        activation="swigluoai_uninterleave",
+    )
+    oai.validate()
+    with pytest.raises(ValueError):
+        decode.IxmmLLShapeSpec(
+            local_experts=8,
+            ep_size=16,
+            hidden_size=6144,
+            intermediate_size=3072,
+            top_k=4,
+        ).validate()
+    with pytest.raises(ValueError):
+        decode.IxmmLLShapeSpec(
+            local_experts=8,
+            ep_size=16,
+            hidden_size=6144,
+            intermediate_size=3000,
+            top_k=4,
+            activation="swigluoai_uninterleave",
+        ).validate()
+
+
+def test_w4a8_nn_grouped_support_error_accepts_oai_and_rejects_bad_coeffs(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as ixmm_w4a8,
+    )
+
+    monkeypatch.setattr(ixmm_w4a8, "_load_ixmm_graph_group_gemm", lambda: object())
+    cfg = SimpleNamespace(
+        activation="swigluoai_uninterleave",
+        apply_router_weight_on_input=False,
+        w13_k=256,
+        w2_n=256,
+        w2_k=3072,
+        hidden=256,
+        intermediate=3072,
+        local_num_experts=2,
+        limit=None,
+        alpha=None,
+        beta=None,
+    )
+    backend = SimpleNamespace(config=cfg)
+    weights = SimpleNamespace(
+        spec=SimpleNamespace(layout="NN", format_id="ixmm_w4a8_nn"),
+        w13_weight=torch.zeros(2, 256, 3072, dtype=torch.int8),
+        w2_weight=torch.zeros(2, 3072, 128, dtype=torch.int8),
+    )
+    assert ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights) is None
+    assert not hasattr(backend, "_ixmm_swiglu_quant")
+    cfg.alpha = 1.0
+    err = ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights)
+    assert err is not None and "alpha=1.702" in err
+
+
 def test_intermediate_size_128_falls_back_early_while_256_binds(monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=object())
     tp_group = SimpleNamespace(world_size=1)

@@ -38,6 +38,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.model_executor.offloader import get_offloader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MultiModalEmbeddings,
@@ -71,6 +72,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
     IluFusedMoEEP,
     set_max_num_seqs_from_config,
 )
+from vllm_iluvatar.models.minimax_m3.model import maybe_enable_ixmm_ll_decode
 from vllm_iluvatar.models.minimax_m3.mxfp8.attention import (
     MiniMAXGemmaRMSNorm,
     MiniMaxM3Attention,
@@ -188,6 +190,7 @@ class MiniMaxM3MoE(nn.Module, IluFusedMoEEP):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        vllm_config: VllmConfig | None = None,
     ) -> None:
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -259,9 +262,11 @@ class MiniMaxM3MoE(nn.Module, IluFusedMoEEP):
             prefix=f"{prefix}.experts",
         )
         # NVSM / DeepEP LL handle init is a no-op unless the decode override
-        # is configured for this DP+EP layer. Keep IxInfer W4A8; do not enable
-        # the V4.1 IxMM LL decode shortcut.
+        # is configured for this DP+EP layer. The M3 IXMM LL decode path is
+        # opt-in via VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE and keeps IxInfer W4A8
+        # as the NVSM fallback (also used by DSpark).
         self.init_ep()
+        maybe_enable_ixmm_ll_decode(self, vllm_config, prefix, config)
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -358,6 +363,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 reduce_results=reduce_results,
                 prefix=f"{prefix}.block_sparse_moe",
+                vllm_config=vllm_config,
             )
         else:
             self.mlp = MiniMaxM3MLP(
@@ -435,6 +441,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 quant_config=quant_config,
                 prefix=f"{prefix}.embed_tokens",
             )
+            self.embed_tokens = get_offloader().wrap_modules(
+                iter([self.embed_tokens]),
+                prefix=maybe_prefix(prefix, "embed_tokens"),
+            )[0]
         else:
             self.embed_tokens = PPMissingLayer()
 
@@ -753,6 +763,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            self.lm_head = get_offloader().wrap_modules(
+                iter([self.lm_head]), prefix=maybe_prefix(prefix, "lm_head")
+            )[0]
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)

@@ -38,6 +38,80 @@ def _stub_moe(cls):
     return moe
 
 
+def test_is_minimax_m3_model_config_matches_model_types_and_architectures():
+    from vllm_iluvatar.models.minimax_m3.model import is_minimax_m3_model_config
+
+    assert is_minimax_m3_model_config(
+        SimpleNamespace(hf_config=SimpleNamespace(model_type="minimax_m3_vl"))
+    )
+    assert is_minimax_m3_model_config(
+        SimpleNamespace(
+            hf_config=None,
+            hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
+        )
+    )
+    assert is_minimax_m3_model_config(
+        SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"])
+    )
+    assert not is_minimax_m3_model_config(
+        SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"))
+    )
+
+
+def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fused_moe_ep as ep,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_ixmm_ll_decode as decode_mod,
+    )
+    from vllm_iluvatar.models.minimax_m3 import model as m3_model
+
+    calls = []
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", "1")
+    monkeypatch.setattr(ep, "_DECODE_EP_BACKEND", "deepep_low_latency")
+    monkeypatch.setattr(ep, "decode_graph_token_capacities", lambda cfg, tp: (24,))
+    monkeypatch.setattr(decode_mod, "is_target_backbone_moe_layer", lambda p, c: True)
+    monkeypatch.setattr(
+        decode_mod,
+        "enable_ixmm_ll_decode",
+        lambda routed, capacities: calls.append((routed, capacities)),
+    )
+    routed = object()
+    moe = SimpleNamespace(
+        tp_size=16,
+        shared_experts=object(),
+        experts=SimpleNamespace(
+            routed_experts=routed,
+            moe_config=SimpleNamespace(
+                ep_size=16,
+                pcp_size=1,
+                in_dtype=torch.bfloat16,
+                moe_parallel_config=SimpleNamespace(
+                    all2all_backend="allgather_reducescatter"
+                ),
+            ),
+        ),
+    )
+    moe._should_use_forward_dp_ep = lambda: True
+    parallel = SimpleNamespace(
+        data_parallel_size=1,
+        enable_expert_parallel=True,
+        expert_placement_strategy="linear",
+        use_ubatching=False,
+        enable_eplb=False,
+    )
+    vllm_config = SimpleNamespace(parallel_config=parallel)
+    prefix = "model.layers.3.block_sparse_moe"
+    m3_model.maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, object())
+    assert calls == []
+
+    parallel.data_parallel_size = 16
+    m3_model.maybe_enable_ixmm_ll_decode(moe, vllm_config, prefix, object())
+    assert calls == [(routed, (24,))]
+
+
 def test_m31_moe_classes_mixin_ep_and_keep_ixinfer_w4a8():
     for cls in (MiniMaxM3MoE, IluMiniMaxM3MoE):
         mro_names = [base.__name__ for base in cls.__mro__]
@@ -47,6 +121,7 @@ def test_m31_moe_classes_mixin_ep_and_keep_ixinfer_w4a8():
         assert "forward_dp_ep" in source
         init_names = cls.__init__.__code__.co_names
         assert "init_ep" in init_names
+        assert "maybe_enable_ixmm_ll_decode" in init_names
         assert "enable_ixmm_ll_decode" not in init_names
         assert "enable_ixmm_ll_decode" not in source
 

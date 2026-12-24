@@ -21,8 +21,17 @@ from .ilu_compute_backend import (
 )
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
+_IXMM_OAI_ACTIVATIONS = ("swigluoai_uninterleave",)
 _IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
 _IXFORMER_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
+_SWIGLUOAI_LIMIT = 7.0
+_SWIGLUOAI_ALPHA = 1.702
+_SWIGLUOAI_BETA = 1.0
+_SWIGLUOAI_COEFFS = (
+    ("limit", _SWIGLUOAI_LIMIT),
+    ("alpha", _SWIGLUOAI_ALPHA),
+    ("beta", _SWIGLUOAI_BETA),
+)
 _V4_MAX_EXPERTS = 4096
 _V4_MIN_K = 256
 _V4_MAX_K = 131008
@@ -56,6 +65,14 @@ def _load_ixmm_swiglu_quant():
     except (ImportError, AttributeError, OSError, RuntimeError):
         return None
     return swiglu_quant
+
+
+def _swigluoai_coeffs(cfg) -> tuple[float, float, float]:
+    return (
+        _SWIGLUOAI_LIMIT if cfg.limit is None else float(cfg.limit),
+        _SWIGLUOAI_ALPHA if cfg.alpha is None else float(cfg.alpha),
+        _SWIGLUOAI_BETA if cfg.beta is None else float(cfg.beta),
+    )
 
 
 def _v4_weight_fingerprint(w: torch.Tensor) -> tuple[int, int]:
@@ -237,7 +254,8 @@ def _w4a8_nn_grouped_support_error(
     ):
         return f"unsupported weight format {weights.spec.format_id!r}"
     cfg = backend.config
-    if cfg.activation not in _IXMM_GROUPED_SWIGLU_ACTIVATIONS:
+    is_oai = cfg.activation in _IXMM_OAI_ACTIVATIONS
+    if cfg.activation not in _IXMM_GROUPED_SWIGLU_ACTIVATIONS and not is_oai:
         return f"unsupported MoE activation {cfg.activation!r}"
     if cfg.apply_router_weight_on_input:
         return "apply_router_weight_on_input is not supported"
@@ -247,17 +265,36 @@ def _w4a8_nn_grouped_support_error(
         or cfg.w2_k != cfg.intermediate
     ):
         return "padded MoE dimensions are not supported"
-    ixmm_swiglu = _load_ixmm_swiglu_quant()
-    allowed_widths = (
-        _IXMM_GROUPED_SWIGLU_WIDTHS
-        if ixmm_swiglu is not None
-        else _IXFORMER_GROUPED_SWIGLU_WIDTHS
-    )
-    if cfg.intermediate not in allowed_widths:
-        return (
-            "grouped swiglu_quant requires intermediate in "
-            f"{allowed_widths}, got {cfg.intermediate}"
+    ixmm_swiglu = None
+    if is_oai:
+        limit, alpha, beta = _swigluoai_coeffs(cfg)
+        if (limit, alpha, beta) != (
+            _SWIGLUOAI_LIMIT,
+            _SWIGLUOAI_ALPHA,
+            _SWIGLUOAI_BETA,
+        ):
+            return (
+                "SwiGLU-OAI grouped activation requires limit=7.0, "
+                f"alpha=1.702, beta=1.0; got limit={limit}, alpha={alpha}, "
+                f"beta={beta}"
+            )
+        if cfg.intermediate < 256 or cfg.intermediate % 128 != 0:
+            return (
+                "SwiGLU-OAI grouped activation requires intermediate >= 256 "
+                f"and intermediate % 128 == 0, got {cfg.intermediate}"
+            )
+    else:
+        ixmm_swiglu = _load_ixmm_swiglu_quant()
+        allowed_widths = (
+            _IXMM_GROUPED_SWIGLU_WIDTHS
+            if ixmm_swiglu is not None
+            else _IXFORMER_GROUPED_SWIGLU_WIDTHS
         )
+        if cfg.intermediate not in allowed_widths:
+            return (
+                "grouped swiglu_quant requires intermediate in "
+                f"{allowed_widths}, got {cfg.intermediate}"
+            )
     expected_w13 = (cfg.local_num_experts, cfg.hidden, cfg.intermediate)
     expected_w2 = (cfg.local_num_experts, cfg.intermediate, cfg.hidden // 2)
     if tuple(weights.w13_weight.shape) != expected_w13:
@@ -270,16 +307,23 @@ def _w4a8_nn_grouped_support_error(
             f"unexpected FC2 packed weight shape {tuple(weights.w2_weight.shape)}, "
             f"expected {expected_w2}"
         )
-    if ixmm_swiglu is not None:
-        backend._ixmm_swiglu_quant = ixmm_swiglu
-    else:
-        backend._ixmm_swiglu_quant = None
-        try:
-            params = inspect.signature(ops.moe_group_gemm_swiglu_quant).parameters
-        except (AttributeError, TypeError, ValueError) as exc:
-            return f"ixformer.moe_group_gemm_swiglu_quant unavailable or uninspectable ({exc})"
-        if "group_layout" not in params or "backend" not in params:
-            return "ixformer.moe_group_gemm_swiglu_quant lacks 3-column group_layout support"
+    if not is_oai:
+        if ixmm_swiglu is not None:
+            backend._ixmm_swiglu_quant = ixmm_swiglu
+        else:
+            backend._ixmm_swiglu_quant = None
+            try:
+                params = inspect.signature(ops.moe_group_gemm_swiglu_quant).parameters
+            except (AttributeError, TypeError, ValueError) as exc:
+                return (
+                    "ixformer.moe_group_gemm_swiglu_quant unavailable or "
+                    f"uninspectable ({exc})"
+                )
+            if "group_layout" not in params or "backend" not in params:
+                return (
+                    "ixformer.moe_group_gemm_swiglu_quant lacks 3-column "
+                    "group_layout support"
+                )
     try:
         backend._ixmm_fc1_gemm = _load_ixmm_graph_group_gemm()
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
@@ -346,6 +390,19 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
             backend="cpp",
         )
+    if backend.config.activation in _IXMM_OAI_ACTIVATIONS:
+        limit, alpha, beta = _swigluoai_coeffs(backend.config)
+        ops.activation_swigluoai_dynamic_scaled_int8(
+            input=fc1_out,
+            i8_output=act_out,
+            output_scales=act_scale_out,
+            output_format=0,
+            uninterleave=True,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
+        )
+        return act_out, act_scale_out
     ixmm_swiglu = getattr(backend, "_ixmm_swiglu_quant", False)
     if ixmm_swiglu is False:
         ixmm_swiglu = _load_ixmm_swiglu_quant()
@@ -421,7 +478,7 @@ class IxMMW4A8Backend(MoEComputeBackend):
         error = super().support_error(config, selection)
         if error is not None or config.activation != "swigluoai_uninterleave":
             return error
-        for name, expected in (("limit", 7.0), ("alpha", 1.702), ("beta", 1.0)):
+        for name, expected in _SWIGLUOAI_COEFFS:
             value = getattr(config, name)
             if value is not None and float(value) != expected:
                 return f"IxMM SwiGLU-OAI INT8 requires {name}={expected}, got {value}"

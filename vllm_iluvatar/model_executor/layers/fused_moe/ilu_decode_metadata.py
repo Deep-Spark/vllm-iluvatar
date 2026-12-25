@@ -115,6 +115,67 @@ def _is_only_decode(attn_metadata) -> bool:
     )
 
 
+def _capture_mode_allows_metadata_free_decode(forward_context=None) -> bool:
+    """Whether the running context is an AFD FFN capture that may omit metadata.
+
+    A runtime mode is always one of ``NONE``, ``PIECEWISE`` or ``FULL`` (see
+    ``CUDAGraphMode.valid_runtime_modes``). ``GPUFFNModelRunner`` owns no KV
+    cache, installs ``attn_metadata=None``, populates
+    ``forward_context.additional_kwargs["afd_metadata"]`` and leaves
+    ``cudagraph_runtime_mode`` at ``NONE`` (or ``FULL``).
+
+    Requiring both ``afd_metadata`` and an explicit ``NONE``/``FULL`` mode
+    excludes vLLM ``PIECEWISE`` captures and all non-AFD metadata-free
+    captures, and fails closed when no valid context can be read.
+    """
+    try:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if forward_context is None:
+            from vllm.forward_context import get_forward_context
+
+            forward_context = get_forward_context()
+        mode = forward_context.cudagraph_runtime_mode
+        additional_kwargs = getattr(forward_context, "additional_kwargs", None)
+    except (AssertionError, AttributeError, ImportError, RuntimeError):
+        return False
+    if mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        return False
+    return (
+        isinstance(additional_kwargs, dict)
+        and additional_kwargs.get("afd_metadata") is not None
+    )
+
+
+def _metadata_free_graph_capture(attn_metadata, forward_context=None) -> bool:
+    """AFD FFN capture has no attention metadata, but the batch is decode.
+
+    ``GPUFFNModelRunner`` installs ``attn_metadata=None`` because the FFN role
+    has no KV cache. Its ``FULL_DECODE_ONLY`` capture is still one decode token
+    per replay. Treating that as decode selects the GEMV path, which keeps
+    expert sizes on device. A batch that does carry metadata is left to
+    ``_is_only_decode`` so a prefill is never forced onto GEMV just because a
+    graph is capturing.
+
+    Only AFD FFN capture contexts carrying ``additional_kwargs["afd_metadata"]``
+    under runtime mode ``NONE`` or ``FULL`` are accepted. ``PIECEWISE`` and all
+    non-AFD metadata-free captures fail closed so
+    ``_ensure_cuda_graph_safe_dispatch`` keeps raising loudly instead of baking
+    a wrong kernel into the graph.
+    """
+    if attn_metadata is not None:
+        return False
+    try:
+        is_capturing = bool(
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+    except (RuntimeError, AssertionError):
+        return False
+    if not is_capturing:
+        return False
+    return _capture_mode_allows_metadata_free_decode(forward_context)
+
+
 def _ensure_cuda_graph_safe_dispatch(only_decode: bool, attn_metadata) -> None:
     """Fail loudly instead of running the D2H-dependent path inside a graph.
 

@@ -357,6 +357,7 @@ class IluNixlPushConnectorMetadata(NixlConnectorMetadata):
         self.store_recovered_reqs: tuple[str, ...] = ()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
+        self.all_remote_decode: bool = False
 
     def _add_new_req(
         self,

@@ -14,6 +14,12 @@
 
 ### Added
 
+- GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`）上新增压缩 MLA KV Cache（`i4g32` / `i8g64`）及端到端 PD / Decode 优化，并将 `Dockerfile` 的 `IXFORMER_COMMIT` 更新至 `70d6cfc8`（合入原生 `kpool=4` 压缩 MLA 算子）：
+  - 新增通用压缩 KV 开关 `VLLM_ILU_COMPRESSED_KV_FORMAT`（默认空值，支持 `none` / `i4g32` / `i8g64`）：GLM-5.3-Flash 仅读取该通用变量、与旧版 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT` 严格隔离；DeepSeek-V4.1 在通用变量为空时保留旧变量兼容回退，显式设置通用变量（含 `none`）时优先生效。
+  - 新增 GLM-5.3-Flash 混合页预算与对齐、Active-Block BF16 Prefill 反量化（`VLLM_ILU_GLM5_COMPRESSED_PREFILL_DEQUANT`，默认 `1`）、原生 `kpool=4` 压缩 MLA Decode（`VLLM_ILU_GLM5_COMPRESSED_DECODE_KPOOL4`，默认 `1`，旧版 `ixformer` 自动回退 `expand=True`），以及 Mooncake / `IluNixlPushConnector` 压缩 KV payload + FP16 scale 平面传输（非打包多物理页 `IluNixlConnector` / `IluNixlPullConnector` 初始化时显式拒绝）。
+  - 将 `VLLM_ILU_MOE_PACKED_INT8_DECODE` 的高并发 DP Decode token 上限从 `512` 提升至 `2048`（在 `> 512` 时切换 `moe_compute_token_index_ep_packed` 并对齐在线 `ixmm_w4a8_nn`、`ixinfer_w4a8_nn` 与离线 `compressed-tensors` W4A8 后端）。
+  - 新增纯 PD `kv_producer` 批次级跳过无效草稿步优化（`VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS`，默认 `1`）：调度器通过 `kv_connector_metadata` 下发 `all_remote_decode`（兼容 `MultiConnector` 与跨 DP 一致性协商），仅在整批确认均为 `do_remote_decode=True` 时保留 Step-0 MTP KV Cache 预填充并跳过无用草稿采样与 `1..K-1` 步，纯本地/混合/未确认批次自动回落完整草稿路径。
+  - 全部开关语义、优先级、回退方式与 ModelZoo 部署配置见[支持模型说明](docs/models/supported_models.md#glm-53-flash-压缩-kv-与-pd-优化bi-v150s)。
 - 新增仅针对 Qwen4Exp MoE 的两个显式 opt-in 环境变量（默认均关闭，未设置或空白均回退为 `False`）：
   - `VLLM_ILU_DETERMINISTIC_AR`：仅在 `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` 的前向作用域内临时启用 `IluCommunicator` 的 BF16 确定性 `all_reduce`（分块 `all_gather_into_tensor` + 固定 rank 顺序 FP32 累加，单块上限 `8_388_608` 元素，循环外预分配并复用单份 FP32 累加器），前向结束或抛异常时在 `finally` 中恢复原状态；`TP>1` 时在 `Qwen4ExpModel.__init__` 强制全组完成一致性与接口能力协商，任一不一致或缺失立即 `RuntimeError` fail-fast；非目标模型、`TP=1` 及 FP16/FP32 等其他 dtype 沿用默认路径。
   - `VLLM_ILU_FP32_ROUTER_GATE`：仅在 `Qwen4ExpSparseMoeBlock` 初始化时显式标记 `gate.use_fp32_router_gate`（并纳入 `Qwen4ExpModel.__init__` 的 TP 初始化一致性协商），使 `IluGateLinear` 在 CUDA 未量化路径上以 FP32 `F.linear` 计算路由 logits（优先级位于 MiniMax 与 GLM 小批 BF16 gate 之后），同时在 `IluMoERunner._try_fused_router_gate_topk` 中跳过 `router_gate_topk` 融合。

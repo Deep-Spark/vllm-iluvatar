@@ -349,6 +349,7 @@ class IluNixlPushConnectorScheduler(
         )
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
+        self._record_remote_decode(request)
         prefix_state = getattr(self, "prefix_state", None)
         if prefix_state is not None:
             prefix_state.allocated(request, blocks, num_external_tokens)
@@ -1097,6 +1098,7 @@ class IluNixlPushConnectorScheduler(
     def request_finished(self, request, block_ids):
         from vllm.v1.request import RequestStatus
 
+        self._discard_remote_decode(request)
         req_params = request.kv_transfer_params
         is_p_node = bool(req_params and req_params.get("do_remote_decode"))
         was_unallocated_remote_prefill = bool(

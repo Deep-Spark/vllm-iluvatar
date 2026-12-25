@@ -9,19 +9,32 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.remote_decode import (
+    compute_batch_all_remote_decode,
+    discard_request_remote_decode,
+    extract_all_remote_decode_from_metadata,
+    record_request_remote_decode,
+)
 from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import (
     speculator as sp_mod,
 )
 
 
-def _kv_vllm_config(*, is_producer: bool, is_consumer: bool):
+def _kv_vllm_config(*, is_producer: bool, is_consumer: bool, dp_size: int = 1):
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             is_kv_producer=is_producer,
             is_kv_consumer=is_consumer,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=dp_size,
+        ),
     )
+
+
+def _bind_remote_meta(monkeypatch, meta):
+    monkeypatch.setattr(sp_mod, "_current_kv_connector_metadata", lambda: meta)
 
 
 @pytest.mark.parametrize(
@@ -63,6 +76,7 @@ def test_pure_kv_producer_runs_step0_prefill_and_skips_draft_sampling_and_decode
 ):
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
     monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: True)
+    _bind_remote_meta(monkeypatch, SimpleNamespace(all_remote_decode=True))
 
     events: list[str] = []
 
@@ -113,6 +127,7 @@ def test_pure_kv_producer_runs_step0_prefill_and_skips_draft_sampling_and_decode
 
 def test_pure_kv_producer_restores_state_on_exception(monkeypatch):
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    _bind_remote_meta(monkeypatch, SimpleNamespace(all_remote_decode=True))
 
     orig_sample = lambda hidden, *a, **kw: torch.ones(
         hidden.shape[0], dtype=torch.int32
@@ -142,6 +157,7 @@ def test_pure_kv_producer_fullgraph_option_b_skips_real_sample_draft(monkeypatch
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "0")
     monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: True)
+    _bind_remote_meta(monkeypatch, SimpleNamespace(all_remote_decode=True))
 
     calls: list[str] = []
 
@@ -197,6 +213,7 @@ def test_non_producer_or_env_disabled_runs_full_draft_steps(
     monkeypatch, is_producer, is_consumer, env_val
 ):
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", env_val)
+    _bind_remote_meta(monkeypatch, SimpleNamespace(all_remote_decode=True))
 
     calls: list[str] = []
     sp = SimpleNamespace(
@@ -223,6 +240,365 @@ def test_non_producer_or_env_disabled_runs_full_draft_steps(
     out = sp_mod.make_propose(orig_propose)(sp, SimpleNamespace(num_reqs=2))
     assert calls == ["sample_draft", "multi_step:5"]
     assert out.tolist() == [[11, 22, 22, 22, 22], [11, 22, 22, 22, 22]]
+
+
+def test_remote_decode_batch_gating_pure_remote_chunked_local_and_mixed(monkeypatch):
+    """Verify #106969: pure remote (incl. chunked + draft_logits), pure local, mixed, and unknown metadata."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiKVConnectorMetadata,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    tracker: set[str] = set()
+    req_remote = SimpleNamespace(
+        request_id="req-remote",
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    req_local = SimpleNamespace(
+        request_id="req-local",
+        kv_transfer_params=None,
+    )
+    req_local_false = SimpleNamespace(
+        request_id="req-local-false",
+        kv_transfer_params={"do_remote_decode": False},
+    )
+    record_request_remote_decode(tracker, req_remote)
+    record_request_remote_decode(tracker, req_local)
+    record_request_remote_decode(tracker, req_local_false)
+
+    def _make_probabilistic_spec():
+        events: list[str] = []
+
+        class ProbSpec:
+            def __init__(self):
+                self.vllm_config = _kv_vllm_config(is_producer=True, is_consumer=False)
+                self.max_num_reqs = 4
+                self.num_speculative_steps = 3
+                self.draft_tokens = torch.zeros((4, 3), dtype=torch.int32)
+                self.draft_logits = torch.zeros((4, 3, 2), dtype=torch.float32)
+                self.prefill_cudagraph_manager = SimpleNamespace(
+                    cudagraph_mode=CUDAGraphMode.NONE
+                )
+
+            def sample_draft(self, hidden, step=0):
+                events.append(f"sample_draft:{step}")
+                n = hidden.shape[0]
+                self.draft_logits[:n, step] = torch.tensor([-2.0, 2.0])
+                return torch.full((n,), 1, dtype=torch.int32)
+
+            def propose(self, input_batch):
+                n = input_batch.num_reqs
+                events.append(f"step0_model:{n}")
+                self.draft_tokens[:n, 0] = self.sample_draft(torch.zeros((n, 2)), 0)
+                for step in range(1, self.num_speculative_steps):
+                    self.draft_tokens[:n, step] = self.sample_draft(
+                        torch.zeros((n, 2)), step
+                    )
+                return self.draft_tokens[:n]
+
+        return ProbSpec(), events
+
+    # 1. Pure remote chunked prefill (Chunk 1 new + Chunk 2 cached) wrapped in
+    #    MultiKVConnectorMetadata alongside a cache connector with no flag.
+    #    Even with probabilistic draft_logits allocated, skipping is safe.
+    chunk1_out = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="req-remote")],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={"req-remote": 4096},
+        finished_req_ids=set(),
+    )
+    assert compute_batch_all_remote_decode(tracker, chunk1_out) is True
+    chunk2_out = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["req-remote"]),
+        num_scheduled_tokens={"req-remote": 1024},
+        finished_req_ids=set(),
+    )
+    chunk2_all_remote = compute_batch_all_remote_decode(tracker, chunk2_out)
+    assert chunk2_all_remote is True
+    multi_meta = MultiKVConnectorMetadata(
+        metadata=(
+            SimpleNamespace(),
+            SimpleNamespace(all_remote_decode=chunk2_all_remote),
+        )
+    )
+    assert extract_all_remote_decode_from_metadata(multi_meta) is True
+    _bind_remote_meta(monkeypatch, multi_meta)
+
+    sp_remote, ev_remote = _make_probabilistic_spec()
+    out_remote = sp_mod.make_propose(type(sp_remote).propose)(
+        sp_remote, SimpleNamespace(num_reqs=1)
+    )
+    assert ev_remote == ["step0_model:1"]
+    assert out_remote.tolist() == [[0, 0, 0]]
+    assert sp_remote.draft_logits[0].tolist() == [[0.0, 0.0]] * 3
+
+    # 2. Pure local request: MUST execute full sample_draft and write draft_logits
+    #    so next-step rejection sampling sees consistent (token=1, logits=[-2, 2]).
+    local_out = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="req-local")],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={"req-local": 16},
+        finished_req_ids=set(),
+    )
+    local_flag = compute_batch_all_remote_decode(tracker, local_out)
+    assert local_flag is False
+    _bind_remote_meta(monkeypatch, SimpleNamespace(all_remote_decode=local_flag))
+
+    sp_local, ev_local = _make_probabilistic_spec()
+    out_local = sp_mod.make_propose(type(sp_local).propose)(
+        sp_local, SimpleNamespace(num_reqs=1)
+    )
+    assert ev_local == [
+        "step0_model:1",
+        "sample_draft:0",
+        "sample_draft:1",
+        "sample_draft:2",
+    ]
+    assert out_local.tolist() == [[1, 1, 1]]
+    assert sp_local.draft_logits[0].tolist() == [[-2.0, 2.0]] * 3
+
+    # 3. Mixed batch (remote + local): MUST run full path so local req gets real
+    #    draft_tokens and matching draft_logits.
+    mixed_out = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="req-local-false")],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=["req-remote"]),
+        num_scheduled_tokens={"req-remote": 1024, "req-local-false": 32},
+        finished_req_ids=set(),
+    )
+    mixed_flag = compute_batch_all_remote_decode(tracker, mixed_out)
+    assert mixed_flag is False
+    _bind_remote_meta(
+        monkeypatch,
+        MultiKVConnectorMetadata(
+            metadata=(SimpleNamespace(), SimpleNamespace(all_remote_decode=mixed_flag))
+        ),
+    )
+
+    sp_mixed, ev_mixed = _make_probabilistic_spec()
+    out_mixed = sp_mod.make_propose(type(sp_mixed).propose)(
+        sp_mixed, SimpleNamespace(num_reqs=2)
+    )
+    assert ev_mixed == [
+        "step0_model:2",
+        "sample_draft:0",
+        "sample_draft:1",
+        "sample_draft:2",
+    ]
+    assert out_mixed.tolist() == [[1, 1, 1], [1, 1, 1]]
+    assert sp_mixed.draft_logits[:2].tolist() == [[[-2.0, 2.0]] * 3] * 2
+
+    # 4. Unknown connector metadata (no all_remote_decode field) or None -> fail closed.
+    for unknown_meta in (
+        None,
+        SimpleNamespace(),
+        MultiKVConnectorMetadata(metadata=(SimpleNamespace(),)),
+    ):
+        _bind_remote_meta(monkeypatch, unknown_meta)
+        sp_unk, ev_unk = _make_probabilistic_spec()
+        out_unk = sp_mod.make_propose(type(sp_unk).propose)(
+            sp_unk, SimpleNamespace(num_reqs=1)
+        )
+        assert ev_unk == [
+            "step0_model:1",
+            "sample_draft:0",
+            "sample_draft:1",
+            "sample_draft:2",
+        ]
+        assert out_unk.tolist() == [[1, 1, 1]]
+
+    # 5. Tracker cleanup on finished_req_ids / discard_request_remote_decode.
+    empty_finish = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={},
+        finished_req_ids={"req-remote"},
+    )
+    assert compute_batch_all_remote_decode(tracker, empty_finish) is False
+    assert "req-remote" not in tracker
+    record_request_remote_decode(tracker, req_remote)
+    discard_request_remote_decode(tracker, req_remote)
+    assert "req-remote" not in tracker
+
+
+def test_cross_dp_rank_branch_consistency_for_producer_skip(monkeypatch):
+    """When dp_size > 1, all DP ranks must agree via CPU all_reduce or fail closed."""
+    import torch.distributed as dist
+    from vllm.distributed import parallel_state
+    from vllm.v1.worker import dp_utils
+
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    sp = SimpleNamespace(
+        vllm_config=_kv_vllm_config(is_producer=True, is_consumer=False, dp_size=2)
+    )
+
+    def _run_two_ranks(rank0_meta, rank0_dummy, rank1_meta, rank1_dummy):
+        votes: list[torch.Tensor] = []
+
+        def collect_vote(meta, dummy):
+            _bind_remote_meta(monkeypatch, meta)
+            # Capture local vote before sum reduction.
+            captured: dict[str, torch.Tensor] = {}
+
+            def fake_all_reduce(tensor, op=None, group=None):
+                captured["v"] = tensor.clone()
+
+            monkeypatch.setattr(dist, "is_initialized", lambda: True)
+            monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+            monkeypatch.setattr(dp_utils, "should_skip_dp_coordination", lambda: False)
+            monkeypatch.setattr(
+                parallel_state,
+                "get_dp_group",
+                lambda: SimpleNamespace(cpu_group=object()),
+            )
+            sp_mod._batch_all_remote_decode(sp, dummy_run=dummy, is_profile=False)
+            votes.append(captured["v"])
+
+        collect_vote(rank0_meta, rank0_dummy)
+        collect_vote(rank1_meta, rank1_dummy)
+        reduced = votes[0] + votes[1]
+
+        results = []
+        for meta, dummy in ((rank0_meta, rank0_dummy), (rank1_meta, rank1_dummy)):
+            _bind_remote_meta(monkeypatch, meta)
+
+            def apply_reduced(tensor, op=None, group=None):
+                tensor.copy_(reduced)
+
+            monkeypatch.setattr(dist, "all_reduce", apply_reduced)
+            results.append(
+                sp_mod._should_skip_kv_producer_draft_steps_for_batch(
+                    sp, dummy_run=dummy, is_profile=False
+                )
+            )
+        return results
+
+    remote_meta = SimpleNamespace(all_remote_decode=True)
+    local_meta = SimpleNamespace(all_remote_decode=False)
+
+    # DP0 remote + DP1 local -> BOTH fall back to full path (False, False).
+    assert _run_two_ranks(remote_meta, False, local_meta, False) == [False, False]
+    # DP0 remote + DP1 idle dummy -> BOTH skip cleanly (True, True).
+    assert _run_two_ranks(remote_meta, False, None, True) == [True, True]
+    # Both idle dummy (warmup) -> BOTH run full path (False, False).
+    assert _run_two_ranks(None, True, None, True) == [False, False]
+    # DP coordination unavailable -> fail closed (False).
+    _bind_remote_meta(monkeypatch, remote_meta)
+    monkeypatch.setattr(dp_utils, "should_skip_dp_coordination", lambda: True)
+    assert (
+        sp_mod._should_skip_kv_producer_draft_steps_for_batch(
+            sp, dummy_run=False, is_profile=False
+        )
+        is False
+    )
+
+
+def test_make_capture_keeps_step0_decoupled_for_local_fallback_and_remote_skip(
+    monkeypatch,
+):
+    """Pure producer disables fused all-step graph while preserving normal capture for fallback."""
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
+    monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: True)
+
+    captured_orig: list[bool] = []
+
+    def orig_capture(self):
+        captured_orig.append(True)
+
+    sp = SimpleNamespace(
+        vllm_config=_kv_vllm_config(is_producer=True, is_consumer=False),
+        num_speculative_steps=5,
+        use_fused_multi_step_decode=True,
+        use_local_argmax_reduction=False,
+        draft_logits=None,
+        speculative_config=SimpleNamespace(draft_sample_method="greedy"),
+        model=SimpleNamespace(
+            supports_draft_local_argmax=True,
+            get_top_tokens=lambda hidden: hidden,
+        ),
+        prefill_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+        decode_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+        pcp_manager=None,
+    )
+    assert sp_mod._use_fused_all_steps_draft_graph(sp) is False
+    sp_mod.make_capture(orig_capture)(sp)
+    assert captured_orig == [True]
+    assert sp._fused_all_steps_active is False
+    assert sp.use_local_argmax_reduction is True
+
+
+def test_push_and_pull_schedulers_propagate_all_remote_decode_metadata():
+    """Verify IluNixlPush and IluNixl schedulers set meta.all_remote_decode across steps."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.base_scheduler import (
+        IluNixlBaseConnectorScheduler,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_scheduler import (
+        IluNixlPushBaseConnectorScheduler,
+    )
+
+    for sched_cls in (IluNixlPushBaseConnectorScheduler, IluNixlBaseConnectorScheduler):
+        sched = object.__new__(sched_cls)
+        sched._truncate_request_for_prefill = lambda _req: None
+        sched._reqs_need_recv = {}
+        sched._remote_block_starts = {}
+        sched._reqs_in_batch = set()
+        sched._reqs_not_processed = set()
+        sched._reqs_need_send = {}
+        sched._heartbeat_by_engine = {}
+        sched._last_heartbeat_time = 0.0
+        sched._heartbeat_interval = 60.0
+        sched.use_host_buffer = False
+        sched.fp8_wire_staging_enabled = False
+        sched.prefix_state = None
+
+        req_r = SimpleNamespace(
+            request_id="r1", kv_transfer_params={"do_remote_decode": True}
+        )
+        req_l = SimpleNamespace(request_id="l1", kv_transfer_params=None)
+        sched.on_new_request(req_r)
+        sched.on_new_request(req_l)
+
+        meta_remote = sched.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[SimpleNamespace(req_id="r1")],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+                num_scheduled_tokens={"r1": 512},
+                finished_req_ids=set(),
+            )
+        )
+        assert meta_remote.all_remote_decode is True
+
+        meta_chunked = sched.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=["r1"]),
+                num_scheduled_tokens={"r1": 256},
+                finished_req_ids=set(),
+            )
+        )
+        assert meta_chunked.all_remote_decode is True
+
+        meta_mixed = sched.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[SimpleNamespace(req_id="l1")],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=["r1"]),
+                num_scheduled_tokens={"r1": 128, "l1": 32},
+                finished_req_ids=set(),
+            )
+        )
+        assert meta_mixed.all_remote_decode is False
+
+        meta_local = sched.build_connector_meta(
+            SimpleNamespace(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=SimpleNamespace(req_ids=["l1"]),
+                num_scheduled_tokens={"l1": 1},
+                finished_req_ids={"r1"},
+            )
+        )
+        assert meta_local.all_remote_decode is False
+        assert "r1" not in sched._remote_decode_tracker()
 
 
 def test_patch_autoregressive_speculator_signatures_remain_strictly_valid():

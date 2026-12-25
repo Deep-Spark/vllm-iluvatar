@@ -811,6 +811,50 @@ class IluNixlRegistrationMixin:
             )
         super().register_cross_layers_kv_caches(kv_cache)
 
+    def _reject_unsupported_pull_compressed_kv(
+        self,
+        active_kv_caches: dict[str, torch.Tensor],
+        kv_cache_scales: dict[str, torch.Tensor] | None = None,
+    ) -> None:
+        """Fail fast when non-packed Pull registration would omit scale planes."""
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+            is_quantized_main_spec,
+        )
+        from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
+            is_split_indexer_spec,
+        )
+
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        specs = (
+            layer_specs_for_config(kv_cache_config)
+            if kv_cache_config is not None
+            else {}
+        )
+        has_quant_spec = any(
+            layer_name in specs
+            and (
+                is_quantized_main_spec(specs[layer_name])
+                or is_split_indexer_spec(specs[layer_name])
+            )
+            for layer_name in active_kv_caches
+        )
+        has_active_scales = any(
+            isinstance(scale, torch.Tensor)
+            for layer_name, scale in (kv_cache_scales or {}).items()
+            if layer_name in active_kv_caches
+        )
+        main_kv_fmt = resolve_main_kv_format_name(getattr(self, "vllm_config", None))
+        if has_quant_spec or has_active_scales or main_kv_fmt != "none":
+            phys_ratio = getattr(self, "_physical_blocks_per_logical_kv_block", 1)
+            raise NotImplementedError(
+                "IluNixlConnector / IluNixlPullConnector does not support "
+                "compressed KV or split-indexer scale transfer on the non-packed "
+                f"Pull registration path (physical_blocks_per_logical_kv_block="
+                f"{phys_ratio}, main_kv_format={main_kv_fmt!r}). "
+                "Use IluNixlPushConnector for GLM-5.3-Flash compressed KV "
+                "(i4g32/i8g64) PD transfer."
+            )
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, Any],
@@ -890,6 +934,10 @@ class IluNixlRegistrationMixin:
                 kv_cache_scales=kv_cache_scales,
             )
             return
+
+        self._reject_unsupported_pull_compressed_kv(
+            active_kv_caches, kv_cache_scales=kv_cache_scales
+        )
 
         if self._uses_kv_first_fa_layout(active_kv_caches):
             self._register_kv_first_fa_caches(active_kv_caches)

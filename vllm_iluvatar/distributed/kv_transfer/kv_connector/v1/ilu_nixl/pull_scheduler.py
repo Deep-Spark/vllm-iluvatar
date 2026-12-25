@@ -74,12 +74,14 @@ class IluNixlPullConnectorScheduler(
             )
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens: int):
+        self._record_remote_decode(request)
         params = request.kv_transfer_params
         if params is not None:
             resolve_remote_block_ids(params)
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        self._record_remote_decode(request)
         params = request.kv_transfer_params
         if params is not None:
             resolve_remote_block_ids(params)
@@ -126,6 +128,7 @@ class IluNixlPullConnectorScheduler(
             )
 
     def request_finished(self, request, block_ids):
+        self._discard_remote_decode(request)
         params = request.kv_transfer_params
         if self.fp8_wire_staging_enabled and params and params.get("do_remote_decode"):
             from vllm.v1.request import RequestStatus

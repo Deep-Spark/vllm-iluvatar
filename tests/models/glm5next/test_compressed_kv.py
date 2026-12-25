@@ -949,3 +949,85 @@ def test_cross_model_compressed_kv_env_isolation(monkeypatch):
     assert main_kv_format_for_config(glm5_cfg) is None
     assert main_kv_format_for_config(dsv41_cfg) is None
     assert glm5next_compressed_mla_enabled_for_config(glm5_cfg) is False
+
+
+@pytest.mark.parametrize("fmt_name,phys_ratio", [("i4g32", 19), ("i8g64", 9)])
+@pytest.mark.parametrize("packed", [True, False])
+def test_pull_registration_rejects_multi_page_glm5_compressed_kv(
+    monkeypatch, fmt_name, phys_ratio, packed
+):
+    """Verify #106968: non-packed Pull registration fails fast instead of dropping scales."""
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl import (
+        registration_mixin as pull_reg,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_COMPRESSED_KV_FORMAT", fmt_name)
+    monkeypatch.delenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", raising=False)
+
+    fmt = I4G32 if fmt_name == "i4g32" else I8G64
+    rows_per_page = fmt.rows_per_page(512)
+    mla_spec = MLAAttentionSpec(
+        block_size=rows_per_page * phys_ratio,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        cache_dtype_str=fmt_name,
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["model.layers.3.attn"], mla_spec)],
+    )
+    glm5_hf = SimpleNamespace(model_type="glm5_next")
+    vllm_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"],
+            hf_text_config=glm5_hf,
+            hf_config=SimpleNamespace(text_config=glm5_hf),
+        )
+    )
+
+    super_called: list[bool] = []
+
+    class DummyBase:
+        def register_kv_caches(self, kv_caches):
+            super_called.append(True)
+
+    class DummyPullWorker(pull_reg.IluNixlRegistrationMixin, DummyBase):
+        pass
+
+    worker = object.__new__(DummyPullWorker)
+    worker.vllm_config = vllm_cfg
+    worker.kv_cache_config = kv_cfg
+    worker.fp8_wire_staging_enabled = False
+    worker.dsv41_layout = None
+    worker._physical_blocks_per_logical_kv_block = phys_ratio
+    worker._is_packed_layout = lambda _cfg, _caches: packed
+    worker._uses_kv_first_fa_layout = lambda _caches: False
+    monkeypatch.setattr(pull_reg, "get_skip_layers", set)
+
+    payload = torch.zeros(
+        (2 * phys_ratio, rows_per_page, fmt.payload_bytes(512)), dtype=torch.uint8
+    )
+    scales = torch.zeros((2 * phys_ratio, rows_per_page, 16), dtype=torch.float16)
+
+    with pytest.raises(NotImplementedError, match="IluNixlPushConnector"):
+        worker.register_kv_caches(
+            {"model.layers.3.attn": payload},
+            kv_cache_scales={"model.layers.3.attn": scales},
+        )
+    assert super_called == []
+
+
+def test_push_registration_helpers_tolerate_missing_kv_cache_config():
+    """Verify CI #1234 fix: helpers no-op cleanly on stub workers without kv_cache_config."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.registration import (
+        RegistrationMixin,
+    )
+
+    worker = object.__new__(RegistrationMixin)
+    caches = {"attention": object()}
+    assert worker._filter_covered_kpool_tail_caches(caches) is caches
+    worker._append_hybrid_compressed_scale_regions(caches, kv_cache_scales=None)

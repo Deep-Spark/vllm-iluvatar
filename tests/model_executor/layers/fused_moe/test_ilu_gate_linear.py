@@ -509,3 +509,38 @@ def test_bf16_small_batch_uses_ixfops_linear_during_cudagraph_capture(
     else:
         assert calls == ["torch"]
         assert torch.all(out == 3.0)
+
+
+def test_ixmm_ll_try_fused_router_gate_topk_skips_fp32_router_gate(monkeypatch):
+    import types
+
+    from vllm_iluvatar.model_executor.layers.fused_moe import ilu_ixmm_ll_decode
+
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+    called = []
+
+    def _fail_router(*_args, **_kwargs):
+        called.append(True)
+        raise AssertionError(
+            "fused router_gate_topk must not run when fp32 gate is set"
+        )
+
+    state = types.SimpleNamespace(
+        runtime=types.SimpleNamespace(
+            ops=types.SimpleNamespace(router_gate_topk=_fail_router),
+            router_workspace=torch.empty(1),
+            router_weights=torch.empty(1),
+            router_ids=torch.empty(1, dtype=torch.int32),
+        )
+    )
+    gate_mod = types.SimpleNamespace(use_fp32_router_gate=True)
+    router = types.SimpleNamespace()
+    hidden = torch.zeros((2, 4), dtype=torch.bfloat16)
+
+    assert (
+        ilu_ixmm_ll_decode.try_fused_router_gate_topk(
+            state, hidden, gate_mod, router, None, None
+        )
+        is None
+    )
+    assert called == []

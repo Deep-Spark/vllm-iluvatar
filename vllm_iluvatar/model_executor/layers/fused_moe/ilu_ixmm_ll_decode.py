@@ -1610,7 +1610,9 @@ def try_fused_router_gate_topk(
     runner: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Run ``ixmm.fused.router_gate_topk`` into preallocated runtime scratch."""
-    if not envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK:
+    if not envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK or getattr(
+        gate_mod, "use_fp32_router_gate", False
+    ):
         return None
     runtime = state.runtime
     router_fn = getattr(runtime.ops, "router_gate_topk", None)

@@ -761,14 +761,105 @@ def _is_pure_kv_producer(speculator: Any) -> bool:
 
 
 def _should_skip_kv_producer_draft_steps(speculator: Any) -> bool:
-    """Skip redundant draft LM-head and multi-step autoregressive decode on pure P nodes.
+    """Static capability check: pure PD ``kv_producer`` with skip-draft enabled.
 
-    Step 0 ``_prefill`` still executes ``_run_model`` in full so the MTP layer's
-    KV cache is populated and transferred to D via NIXL with zero impact on real
-    MTP acceptance rates.
+    Used at capture time to keep Step 0 decoupled from fused all-step draft
+    graphs so pure-remote batches can skip steps ``1..K-1`` at runtime while
+    local/mixed batches still fall back cleanly to the full draft path.
     """
     return ilu_envs.VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS and _is_pure_kv_producer(
         speculator
+    )
+
+
+def _current_kv_connector_metadata() -> Any:
+    """Return currently bound KV connector metadata for this forward step, or None."""
+    try:
+        from vllm.distributed.kv_transfer import (
+            get_kv_transfer_group,
+            has_kv_transfer_group,
+        )
+
+        if not has_kv_transfer_group():
+            return None
+        connector = get_kv_transfer_group()
+        if connector is None:
+            return None
+        has_meta = getattr(connector, "has_connector_metadata", None)
+        if callable(has_meta) and not has_meta():
+            return None
+        get_meta = getattr(connector, "_get_connector_metadata", None)
+        if not callable(get_meta):
+            return None
+        return get_meta()
+    except Exception:
+        return None
+
+
+def _batch_all_remote_decode(
+    speculator: Any,
+    *,
+    dummy_run: bool = False,
+    is_profile: bool = False,
+) -> bool:
+    """Return True iff every active request across coordinated DP ranks is remote-decode.
+
+    Fails closed (returns False -> full draft sampling & steps 1..K-1) when:
+      - profiling / warmup (``is_profile=True``),
+      - any request in the batch lacks ``do_remote_decode=True`` (local or mixed),
+      - connector metadata is absent or does not declare ``all_remote_decode``,
+      - ``dp_size > 1`` and cross-DP CPU coordination cannot be guaranteed.
+    """
+    if is_profile:
+        return False
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.remote_decode import (
+        extract_all_remote_decode_from_metadata,
+    )
+
+    meta = _current_kv_connector_metadata()
+    local_all_remote = extract_all_remote_decode_from_metadata(meta) is True
+
+    vllm_config = getattr(speculator, "vllm_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    dp_size = int(getattr(parallel_config, "data_parallel_size", 1) or 1)
+    if dp_size <= 1:
+        return bool((not dummy_run) and local_all_remote)
+
+    try:
+        import torch.distributed as dist
+        from vllm.distributed.parallel_state import get_dp_group
+        from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+
+        if should_skip_dp_coordination() or not dist.is_initialized():
+            return False
+        dp_cpu_group = getattr(get_dp_group(), "cpu_group", None)
+        if dp_cpu_group is None:
+            return False
+        vote_can_skip = 1 if (dummy_run or local_all_remote) else 0
+        has_active_remote = 1 if ((not dummy_run) and local_all_remote) else 0
+        sync_votes = torch.tensor([vote_can_skip, has_active_remote], dtype=torch.int32)
+        dist.all_reduce(sync_votes, op=dist.ReduceOp.SUM, group=dp_cpu_group)
+        return bool(
+            int(sync_votes[0].item()) == dp_size and int(sync_votes[1].item()) > 0
+        )
+    except Exception:
+        return False
+
+
+def _should_skip_kv_producer_draft_steps_for_batch(
+    speculator: Any,
+    *,
+    dummy_run: bool = False,
+    is_profile: bool = False,
+) -> bool:
+    """Batch-level gate: skip draft sampling and steps 1..K-1 only for pure-remote batches."""
+    if not _should_skip_kv_producer_draft_steps(speculator):
+        return False
+    return _batch_all_remote_decode(
+        speculator,
+        dummy_run=dummy_run,
+        is_profile=is_profile,
     )
 
 
@@ -811,8 +902,7 @@ def make_capture(orig_capture: Callable[..., None]) -> Callable[..., None]:
 
     @functools.wraps(orig_capture)
     def capture(self):  # type: ignore[no-redef]
-        if not _should_skip_kv_producer_draft_steps(self):
-            _maybe_enable_local_argmax_reduction(self)
+        _maybe_enable_local_argmax_reduction(self)
 
         # Under TP=1 or graph-safe NCCL all_gather, the full draft loop
         # (including sample_draft + update_draft_inputs) is 100% graph-safe.
@@ -941,33 +1031,42 @@ def _prefill_graph_part(
 
 
 def _extract_propose_runtime_args(args: tuple[Any, ...], kwargs: dict[str, Any]):
-    """Extract (num_rejected, dummy_run, skip_attn_for_dummy_run) from propose call."""
+    """Extract (num_rejected, dummy_run, skip_attn, is_profile) from propose call."""
     # Positional layout after (self, input_batch):
     # 0: attn_metadata, 1: slot_mappings, 2: last_hidden_states,
     # 3: aux_hidden_states, 4: num_sampled, 5: num_rejected, ...
-    # 11: dummy_run, 12: skip_attn_for_dummy_run
+    # 11: dummy_run, 12: skip_attn_for_dummy_run, 13: mm_inputs, 14: is_profile
     num_rejected = kwargs.get("num_rejected", args[5] if len(args) > 5 else None)
     dummy_run = kwargs.get("dummy_run", args[11] if len(args) > 11 else False)
     skip_attn = kwargs.get(
         "skip_attn_for_dummy_run", args[12] if len(args) > 12 else False
     )
-    return num_rejected, bool(dummy_run), bool(skip_attn)
+    is_profile = kwargs.get("is_profile", args[14] if len(args) > 14 else False)
+    return num_rejected, bool(dummy_run), bool(skip_attn), bool(is_profile)
 
 
 def make_propose(orig_propose):
     """Route FULL uniform decode to the all-step fused graph, or Option B tail.
 
     On pure PD ``kv_producer`` nodes (with ``VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS=1``),
-    Step 0 ``_prefill`` still runs ``_run_model`` in full to populate and push the
-    MTP layer KV cache to D, while skipping the unused draft LM-head sampling and
-    steps ``1..num_speculative_steps-1`` autoregressive decode loop.
+    when the scheduler confirms every active request in the step is
+    ``do_remote_decode=True`` (and DP ranks agree when ``dp_size > 1``), Step 0
+    ``_prefill`` still runs ``_run_model`` in full to populate and push the MTP
+    layer KV cache to D while skipping unused draft LM-head sampling and steps
+    ``1..num_speculative_steps-1``. Local, mixed, or unconfirmed batches execute
+    the full draft sampling and multi-step decode path unchanged.
     """
 
     from vllm_iluvatar.v1.worker.gpu.dp_utils import draft_decode_query_len
 
     @functools.wraps(orig_propose)
     def propose(self, input_batch, *args, **kwargs):
-        skip_producer_drafts = _should_skip_kv_producer_draft_steps(self)
+        num_rejected, dummy_run, skip_attn, is_profile = _extract_propose_runtime_args(
+            args, kwargs
+        )
+        skip_producer_drafts = _should_skip_kv_producer_draft_steps_for_batch(
+            self, dummy_run=dummy_run, is_profile=is_profile
+        )
 
         def _invoke_orig():
             # The draft graph manager can be absent during memory profiling.
@@ -983,9 +1082,6 @@ def make_propose(orig_propose):
 
             if _use_tp1_full_draft_graph(self):
                 mgr = getattr(self, "prefill_cudagraph_manager", None)
-                num_rejected, dummy_run, skip_attn = _extract_propose_runtime_args(
-                    args, kwargs
-                )
                 if (
                     not skip_producer_drafts
                     and getattr(self, "_fused_all_steps_active", False)

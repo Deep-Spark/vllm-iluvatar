@@ -837,7 +837,10 @@ class RegistrationMixin:
             is_split_indexer_spec,
         )
 
-        specs = layer_specs_for_config(self.kv_cache_config)
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if kv_cache_config is None:
+            return
+        specs = layer_specs_for_config(kv_cache_config)
         paired_layers = [
             layer_name
             for layer_name in active_kv_caches
@@ -1112,7 +1115,10 @@ class RegistrationMixin:
         """
         from vllm.v1.kv_cache_interface import KpoolTailSpec, MLAAttentionSpec
 
-        specs = layer_specs_for_config(self.kv_cache_config)
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if kv_cache_config is None:
+            return kv_caches
+        specs = layer_specs_for_config(kv_cache_config)
         owners_by_ptr: dict[int, torch.Tensor] = {}
         for layer_name, cache in kv_caches.items():
             spec = specs.get(layer_name)

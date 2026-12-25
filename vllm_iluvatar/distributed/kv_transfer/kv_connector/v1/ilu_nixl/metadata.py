@@ -188,6 +188,7 @@ class IluNixlConnectorMetadata(NixlConnectorMetadata):
         super().__init__()
         self.source_full_ready_receipts: dict[str, Any] = {}
         self.source_state_endpoints: dict[str, Any] = {}
+        self.all_remote_decode: bool = False
 
     def _add_new_req(
         self,

@@ -197,3 +197,29 @@ def test_glm5next_triton_fg_proj_is_canonical_only(ilu_envs, monkeypatch):
     monkeypatch.setenv(canonical, "0")
     assert getattr(community_envs, canonical) is False
     assert getattr(ilu_envs, canonical) is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["VLLM_ILU_DETERMINISTIC_AR", "VLLM_ILU_FP32_ROUTER_GATE"],
+)
+def test_qwen4_deterministic_envs_default_off_and_canonical_only(
+    ilu_envs, monkeypatch, name
+):
+    monkeypatch.delenv(name, raising=False)
+    ilu_envs.apply()
+    assert getattr(community_envs, name) is False
+    assert getattr(ilu_envs, name) is False
+
+    monkeypatch.setenv(name, "")
+    assert getattr(ilu_envs, name) is False
+    monkeypatch.setenv(name, "1")
+    assert getattr(ilu_envs, name) is True
+    monkeypatch.setenv(name, "off")
+    assert getattr(ilu_envs, name) is False
+
+    monkeypatch.setenv(name, "1")
+    community_envs.enable_envs_cache()
+    assert getattr(ilu_envs, name) is True
+    monkeypatch.setenv(name, "0")
+    assert getattr(ilu_envs, name) is True

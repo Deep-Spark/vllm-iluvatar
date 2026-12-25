@@ -284,6 +284,8 @@ def test_profile_inputs_are_stateless_before_kv_cache_is_ready(
     assert model_inputs["state_indices"] is None
     assert model_inputs["ple_state_indices"] is None
     assert model_inputs["ple_conv_state"] is None
+    assert model_inputs["ple_starts"] is None
+    assert model_inputs["ple_has_initial_state"] is None
     assert torch.equal(
         model_inputs["ngram_context"],
         torch.tensor([[42, 42], [42, 42]], dtype=torch.int32),
@@ -306,6 +308,8 @@ def test_dummy_graph_inputs_use_persistent_non_none_buffers(monkeypatch) -> None
     state._query_start_loc_buf = torch.empty(5, dtype=torch.int32)
     state._ngram_ctx_buf = torch.empty(4, 2, dtype=torch.int32)
     state._ple_idx_buf = torch.empty(2, 4, dtype=torch.int32)
+    state._ple_start_buf = torch.full((4,), 7, dtype=torch.long)
+    state._ple_has_initial_state_buf = torch.full((4,), 7, dtype=torch.uint8)
 
     first = state.prepare_dummy_inputs(4, 4)
     pointers = {
@@ -320,8 +324,22 @@ def test_dummy_graph_inputs_use_persistent_non_none_buffers(monkeypatch) -> None
     assert second["query_start_loc"].tolist() == [0, 1, 2, 3]
     assert second["state_indices"].tolist() == [-1, -1, -1]
     assert second["ple_state_indices"].tolist() == [[0, 0, 0], [0, 0, 0]]
-    for name in ("state_indices", "query_start_loc", "ngram_context"):
+    assert second["ple_starts"] is None
+    assert second["ple_has_initial_state"].tolist() == [0, 0, 0]
+    for name in (
+        "state_indices",
+        "query_start_loc",
+        "ngram_context",
+        "ple_has_initial_state",
+    ):
         assert second[name].data_ptr() == pointers[name]
+
+    # Speculative dummy inputs use ple_starts and omit ple_has_initial_state.
+    state.vllm_config.num_speculative_tokens = 2
+    spec_dummy = state.prepare_dummy_inputs(3, 3)
+    assert spec_dummy["ple_starts"].tolist() == [0, 0, 0]
+    assert spec_dummy["ple_starts"].data_ptr() == state._ple_start_buf.data_ptr()
+    assert spec_dummy["ple_has_initial_state"] is None
 
 
 @pytest.mark.parametrize("draft_length", [0, 1])
@@ -398,26 +416,255 @@ def test_live_graph_inputs_refresh_padded_tails_in_place(
     assert model_inputs["ple_state_indices"].tolist() == [[10, 11, 12, 0]]
     assert not state._ple_state_indices_ready
     if not draft_length:
-        assert "ple_starts" not in model_inputs
-        return
+        assert model_inputs["ple_starts"] is None
+        assert model_inputs["ple_has_initial_state"].dtype == torch.uint8
+        assert model_inputs["ple_has_initial_state"].tolist() == [0, 1, 1, 0]
+    else:
+        assert model_inputs["ple_has_initial_state"] is None
+        assert model_inputs["ple_starts"].dtype == torch.long
+        assert model_inputs["ple_starts"].tolist() == [0, 1, 3, 0]
+        pointers = {
+            key: model_inputs[key].data_ptr() for key in ("ple_starts", "ngram_context")
+        }
 
-    assert model_inputs["ple_starts"].dtype == torch.long
-    assert model_inputs["ple_starts"].tolist() == [0, 1, 3, 0]
-    pointers = {
-        key: model_inputs[key].data_ptr() for key in ("ple_starts", "ngram_context")
-    }
+        # Slot 7 moves to row 0. Only one of the two positions advanced, so the
+        # rejected draft (39) must stay outside the new left context.
+        lengths[7] = 4
+        input_batch.num_reqs = 1
+        input_batch.idx_mapping = torch.tensor([7], dtype=torch.int32)
+        input_batch.query_start_loc = torch.tensor([0, 2, 2, 2, 2], dtype=torch.int32)
+        state._ple_state_indices_ready = True
+        state._ple_idx_buf[0, :4] = torch.tensor([12, 0, 0, 0])
+        next_inputs = state.prepare_inputs(input_batch, req_states)
+        assert counts.__getitem__.call_count == 2
+        assert next_inputs["ple_has_initial_state"] is None
+        assert next_inputs["ple_starts"].tolist() == [4, 0, 0, 0]
+        assert next_inputs["ngram_context"].tolist() == [[37, 38]] + [[42, 42]] * 3
+        for key, ptr in pointers.items():
+            assert next_inputs[key].data_ptr() == ptr
 
-    # Slot 7 moves to row 0. Only one of the two positions advanced, so the
-    # rejected draft (39) must stay outside the new left context.
-    lengths[7] = 4
-    input_batch.num_reqs = 1
-    input_batch.idx_mapping = torch.tensor([7], dtype=torch.int32)
-    input_batch.query_start_loc = torch.tensor([0, 2, 2, 2, 2], dtype=torch.int32)
+
+def test_ple_has_initial_state_and_spec_starts_are_mutually_exclusive(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        MambaHybridModelState,
+        "prepare_inputs",
+        lambda self, input_batch, req_states: {},
+    )
+    state = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    state.ple = object()
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state.ngram_ctx_len = 2
+    state.ngram_eos_token_id = 42
+    state._state_indices_buf = torch.full((4,), 99, dtype=torch.int32)
+    state._query_start_loc_buf = torch.full((5,), 99, dtype=torch.int32)
+    state._ngram_ctx_buf = torch.full((4, 2), 99, dtype=torch.int32)
+    state._ple_idx_buf = torch.tensor([[10, 11, 12, 0]], dtype=torch.int32)
+    state._ple_start_buf = torch.full((4,), 99, dtype=torch.int32)
+    state._ple_has_initial_state_buf = torch.full((4,), 5, dtype=torch.uint8)
+    state._build_ngram_context = lambda slots, starts, all_token_ids, out: out.fill_(7)
+    base_init_ptr = state._ple_has_initial_state_buf.data_ptr()
+    base_start_ptr = state._ple_start_buf.data_ptr()
+
+    # Normal mode: [new, cont, new] with 1 padding slot sets only ple_has_initial_state.
     state._ple_state_indices_ready = True
-    state._ple_idx_buf[0, :4] = torch.tensor([12, 0, 0, 0])
-    next_inputs = state.prepare_inputs(input_batch, req_states)
-    assert counts.__getitem__.call_count == 2
-    assert next_inputs["ple_starts"].tolist() == [4, 0, 0, 0]
-    assert next_inputs["ngram_context"].tolist() == [[37, 38]] + [[42, 42]] * 3
-    for key, ptr in pointers.items():
-        assert next_inputs[key].data_ptr() == ptr
+    req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(
+            gpu=torch.tensor([0, 0, 12, 0], dtype=torch.int32)
+        ),
+        all_token_ids=SimpleNamespace(gpu=torch.zeros((4, 32), dtype=torch.int32)),
+    )
+    batch1 = SimpleNamespace(
+        num_reqs=3,
+        num_reqs_after_padding=4,
+        idx_mapping=torch.tensor([1, 2, 3], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8, 12, 12], dtype=torch.int32),
+    )
+    out1 = state.prepare_inputs(batch1, req_states)
+    assert out1["ple_starts"] is None
+    assert out1["ple_has_initial_state"].dtype == torch.uint8
+    assert out1["ple_has_initial_state"].data_ptr() == base_init_ptr
+    assert out1["ple_has_initial_state"].tolist() == [0, 1, 0, 0]
+
+    # Normal mode continuation with smaller batch reuses _ple_has_initial_state_buf.
+    state._ple_state_indices_ready = True
+    req_states.num_computed_tokens.gpu = torch.tensor([0, 4, 24, 0], dtype=torch.int32)
+    batch2 = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        idx_mapping=torch.tensor([1, 2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+    )
+    out2 = state.prepare_inputs(batch2, req_states)
+    assert out2["ple_starts"] is None
+    assert out2["ple_has_initial_state"].data_ptr() == base_init_ptr
+    assert out2["ple_has_initial_state"].tolist() == [1, 1]
+
+    # MTP speculative mode sets only ple_starts and leaves ple_has_initial_state=None.
+    state.vllm_config.num_speculative_tokens = 2
+    state._ple_state_indices_ready = True
+    out_spec = state.prepare_inputs(batch1, req_states)
+    assert out_spec["ple_has_initial_state"] is None
+    assert out_spec["ple_starts"].data_ptr() == base_start_ptr
+    assert out_spec["ple_starts"].tolist() == [4, 24, 0, 0]
+
+    # Fresh unready batch (profiling/stateless) clears both to None.
+    state._ple_state_indices_ready = False
+    out3 = state.prepare_inputs(batch2, req_states)
+    assert out3["ple_starts"] is None
+    assert out3["ple_has_initial_state"] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
+def test_ple_dilated_conv_dirty_slot_vs_continuation_cuda() -> None:
+    import torch.nn.functional as F
+    from ixformer.inference.functions.models.qwen3_next import qwen_ple_dilated_conv
+
+    def _ref_dilated_conv(
+        x_in: torch.Tensor,
+        res_in: torch.Tensor,
+        w_in: torch.Tensor,
+        init_carry: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        history = torch.cat(
+            [init_carry.float(), x_in.transpose(0, 1).float()], dim=-1
+        ).unsqueeze(0)
+        conv = F.conv1d(
+            history,
+            w_in.unsqueeze(1).float(),
+            groups=x_in.shape[-1],
+            dilation=3,
+        )
+        ref_out = (res_in.float() + F.silu(conv).squeeze(0).transpose(0, 1)).to(
+            x_in.dtype
+        )
+        ref_state = history[0, :, -9:].to(init_carry.dtype)
+        return ref_out, ref_state
+
+    torch.manual_seed(0)
+    t_len, channels = 16, 64
+    x = torch.randn(t_len, channels, device="cuda", dtype=torch.bfloat16)
+    res = torch.randn(t_len, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0, t_len], device="cuda", dtype=torch.int32)
+    idx = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    state_clean = torch.zeros(4, channels, 9, device="cuda", dtype=torch.bfloat16)
+    out_clean = torch.zeros_like(x)
+    qwen_ple_dilated_conv(
+        x,
+        res,
+        weight,
+        out_clean,
+        state_clean,
+        cu,
+        idx,
+        has_initial_state=None,
+        backend="ixformer_native",
+    )
+
+    dirty_init = torch.randn(4, channels, 9, device="cuda", dtype=torch.bfloat16)
+    zero_carry = torch.zeros(channels, 9, device="cuda", dtype=torch.bfloat16)
+    ref_out_new, ref_state_new = _ref_dilated_conv(x, res, weight, zero_carry)
+
+    # Reused slot with has_initial_state=0 ignores dirty state and matches zero-carry ref.
+    state_new = dirty_init.clone()
+    out_new = torch.zeros_like(x)
+    qwen_ple_dilated_conv(
+        x,
+        res,
+        weight,
+        out_new,
+        state_new,
+        cu,
+        idx,
+        has_initial_state=torch.tensor([0], device="cuda", dtype=torch.uint8),
+        backend="ixformer_native",
+    )
+    assert torch.equal(out_new, out_clean)
+    torch.testing.assert_close(out_new, ref_out_new, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(state_new[1], ref_state_new, atol=0, rtol=0)
+    assert torch.equal(state_new[[0, 2, 3]], dirty_init[[0, 2, 3]])
+
+    # Continuation with has_initial_state=1 consumes slot 1 history state accurately.
+    ref_out_cont, ref_state_cont = _ref_dilated_conv(x, res, weight, dirty_init[1])
+    state_cont = dirty_init.clone()
+    out_cont = torch.zeros_like(x)
+    qwen_ple_dilated_conv(
+        x,
+        res,
+        weight,
+        out_cont,
+        state_cont,
+        cu,
+        idx,
+        has_initial_state=torch.tensor([1], device="cuda", dtype=torch.uint8),
+        backend="ixformer_native",
+    )
+    assert not torch.equal(out_cont, out_clean)
+    torch.testing.assert_close(out_cont, ref_out_cont, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(state_cont[1], ref_state_cont, atol=0, rtol=0)
+    assert torch.equal(state_cont[[0, 2, 3]], dirty_init[[0, 2, 3]])
+
+
+def test_deterministic_ar_ctx_scopes_and_restores_communicator(monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from vllm_iluvatar.models.qwen4_exp import model as qwen4_model
+
+    class _FakeComm:
+        def __init__(self) -> None:
+            self._deterministic_ar = False
+
+        @contextmanager
+        def deterministic_all_reduce(self, enabled: bool = True):
+            prev = self._deterministic_ar
+            self._deterministic_ar = bool(enabled)
+            try:
+                yield
+            finally:
+                self._deterministic_ar = prev
+
+    comm = _FakeComm()
+    monkeypatch.setattr(
+        qwen4_model,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, device_communicator=comm),
+    )
+
+    with qwen4_model._deterministic_ar_ctx(False):
+        assert comm._deterministic_ar is False
+
+    with qwen4_model._deterministic_ar_ctx(True):
+        assert comm._deterministic_ar is True
+    assert comm._deterministic_ar is False
+
+    with (
+        pytest.raises(RuntimeError, match="init/forward fail"),
+        qwen4_model._deterministic_ar_ctx(True),
+    ):
+        assert comm._deterministic_ar is True
+        raise RuntimeError("init/forward fail")
+    assert comm._deterministic_ar is False
+
+    # TP=1 skips deterministic AR collective and allows missing interface.
+    monkeypatch.setattr(
+        qwen4_model,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, device_communicator=None),
+    )
+    with qwen4_model._deterministic_ar_ctx(True):
+        pass
+
+    # TP>1 fails fast instead of silently degrading when interface is absent.
+    monkeypatch.setattr(
+        qwen4_model,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, device_communicator=None),
+    )
+    with (
+        pytest.raises(RuntimeError, match="deterministic_all_reduce"),
+        qwen4_model._deterministic_ar_ctx(True),
+    ):
+        pass

@@ -108,6 +108,9 @@ class Qwen4ExpModelState(MambaHybridModelState):
             dtype=torch.int32,
             device=device,
         )
+        self._ple_has_initial_state_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.uint8, device=device
+        )
         # Rows are dense PLE-host rows, not all Mamba groups. This makes the
         # buffer size knowable before KV groups are initialized for capture.
         shape = (len(self.ple_layers), self.max_num_reqs)
@@ -489,18 +492,16 @@ class Qwen4ExpModelState(MambaHybridModelState):
             model_inputs["ngram_context"] = ngram_context
             model_inputs["ple_state_indices"] = None
             model_inputs["ple_conv_state"] = None
+            model_inputs["ple_starts"] = None
+            model_inputs["ple_has_initial_state"] = None
             return model_inputs
         self._ple_state_indices_ready = False
-        # Both the n-gram lookup and speculative convolution start at the
-        # accepted prefix. Gather it once per step, including after rollback.
+        # Both the n-gram lookup and the PLE initial-state/start inputs read
+        # the accepted prefix. Gather it once per step, including after rollback.
         slots = state_indices[:num_reqs].long()
         starts = self._ple_start_buf[:padded_num_reqs]
         active_starts = starts[:num_reqs]
         active_starts.copy_(req_states.num_computed_tokens.gpu[slots])
-        if self.vllm_config.num_speculative_tokens:
-            if num_reqs < padded_num_reqs:
-                starts[num_reqs:].zero_()
-            model_inputs["ple_starts"] = starts
 
         # Consumed by the PLE conv directly and forwarded to the QSA carry by
         # Qwen4ExpModel.forward, so both read the same step's slot map.
@@ -514,6 +515,18 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["ngram_context"] = ngram_context
         model_inputs["ple_state_indices"] = self._ple_idx_buf[:, :padded_num_reqs]
         model_inputs["ple_conv_state"] = None
+        if self.vllm_config.num_speculative_tokens:
+            if num_reqs < padded_num_reqs:
+                starts[num_reqs:].zero_()
+            model_inputs["ple_starts"] = starts
+            model_inputs["ple_has_initial_state"] = None
+        else:
+            has_initial_state = self._ple_has_initial_state_buf[:padded_num_reqs]
+            has_initial_state[:num_reqs].copy_((active_starts > 0).to(torch.uint8))
+            if num_reqs < padded_num_reqs:
+                has_initial_state[num_reqs:].zero_()
+            model_inputs["ple_starts"] = None
+            model_inputs["ple_has_initial_state"] = has_initial_state
         return model_inputs
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -523,8 +536,6 @@ class Qwen4ExpModelState(MambaHybridModelState):
         model_inputs["state_indices"] = self._state_indices_buf[:num_reqs].fill_(-1)
         if self.ple is None:
             return model_inputs
-        if self.vllm_config.num_speculative_tokens:
-            model_inputs["ple_starts"] = self._ple_start_buf[:num_reqs].zero_()
         base = num_tokens // num_reqs
         extra = num_tokens % num_reqs
         lens = [base + 1 if i >= num_reqs - extra else base for i in range(num_reqs)]
@@ -543,6 +554,14 @@ class Qwen4ExpModelState(MambaHybridModelState):
             NULL_BLOCK_ID
         )
         model_inputs["ple_conv_state"] = None
+        if self.vllm_config.num_speculative_tokens:
+            model_inputs["ple_starts"] = self._ple_start_buf[:num_reqs].zero_()
+            model_inputs["ple_has_initial_state"] = None
+        else:
+            model_inputs["ple_starts"] = None
+            model_inputs["ple_has_initial_state"] = self._ple_has_initial_state_buf[
+                :num_reqs
+            ].zero_()
         return model_inputs
 
     def _build_ngram_context(

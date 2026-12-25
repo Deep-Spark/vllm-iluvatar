@@ -289,6 +289,156 @@ def test_fp32_router_dispatch_preserves_weight_and_arch_contract(
     assert gate.weight.data_ptr() == ptr and gate.weight.dtype == torch.float32
 
 
+@pytest.mark.parametrize("arch", ["ivcore11", "ivcore30"])
+def test_fp32_router_gate_default_isolated_across_arches(monkeypatch, arch):
+    import vllm_iluvatar.model_executor.layers.fused_moe.router.ilu_gate_linear as mod
+
+    monkeypatch.setenv("VLLM_ILU_FP32_ROUTER_GATE", "1")
+    monkeypatch.setattr(mod, "cuda_arch", lambda: arch)
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.weight = torch.nn.Parameter(torch.ones(256, 2048, dtype=torch.bfloat16))
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = None
+    x = torch.ones(2, 2048, dtype=torch.bfloat16)
+    expected = torch.full((2, 256), 3.0, dtype=torch.bfloat16)
+
+    with (
+        patch(
+            "torch.nn.functional.linear",
+            side_effect=AssertionError("non-opted-in gate must not take FP32 path"),
+        ),
+        patch.object(ReplicatedLinear, "forward", return_value=(expected, None)) as fb,
+    ):
+        output, bias = gate.forward(x)
+
+    fb.assert_called_once()
+    assert output is expected and bias is None
+
+
+@requires_cuda
+@pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("out_dtype", [None, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("skip_bias_add", [False, True])
+@pytest.mark.parametrize("return_bias", [False, True])
+def test_fp32_router_gate_contract_matches_fp32_linear(
+    in_dtype, weight_dtype, out_dtype, has_bias, skip_bias_add, return_bias
+):
+    torch.manual_seed(0)
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.use_fp32_router_gate = True
+    gate.weight = torch.nn.Parameter(
+        torch.randn(16, 32, device="cuda", dtype=weight_dtype)
+    )
+    gate.bias = (
+        torch.nn.Parameter(torch.randn(16, device="cuda", dtype=weight_dtype))
+        if has_bias
+        else None
+    )
+    gate.skip_bias_add = skip_bias_add
+    gate.return_bias = return_bias
+    gate.out_dtype = out_dtype
+    x = torch.randn(4, 32, device="cuda", dtype=in_dtype)
+
+    ref_bias = None if (skip_bias_add or not has_bias) else gate.bias.float()
+    ref_out = torch.nn.functional.linear(x.float(), gate.weight.float(), ref_bias)
+    if out_dtype is not None and out_dtype != torch.float32:
+        ref_out = ref_out.to(out_dtype)
+
+    result = gate.forward(x)
+    if return_bias:
+        output, output_bias = result
+        if skip_bias_add:
+            assert output_bias is gate.bias
+        else:
+            assert output_bias is None
+    else:
+        output = result
+    assert output.dtype == ref_out.dtype
+    assert torch.equal(output, ref_out)
+
+
+@requires_cuda
+def test_fp32_router_gate_preserves_glm_priority():
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.use_bf16_small_batch_gate = True
+    gate.use_fp32_router_gate = True
+    gate.weight = torch.nn.Parameter(
+        torch.ones(256, 6144, device="cuda", dtype=torch.bfloat16)
+    )
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = None
+    x = torch.ones(2, 6144, device="cuda", dtype=torch.bfloat16)
+
+    output, output_bias = gate.forward(x)
+    assert output.dtype == torch.bfloat16 and output_bias is None
+
+
+def test_fp32_router_gate_cpu_falls_back_to_replicated_linear():
+    gate = IluGateLinear.__new__(IluGateLinear)
+    torch.nn.Module.__init__(gate)
+    gate.use_fp32_router_gate = True
+    gate.weight = torch.nn.Parameter(torch.ones(4, 8, dtype=torch.bfloat16))
+    gate.bias = None
+    gate.skip_bias_add = False
+    gate.return_bias = True
+    gate.out_dtype = None
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    sentinel = torch.zeros(2, 4, dtype=torch.bfloat16)
+
+    with patch.object(ReplicatedLinear, "forward", return_value=(sentinel, None)) as fb:
+        output, bias = gate.forward(x)
+
+    fb.assert_called_once()
+    assert output is sentinel and bias is None
+
+
+def test_moe_runner_fused_router_skip_is_scoped_to_opt_in_gate(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe.runner.ilu_moe_runner import (
+        IluMoERunner,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_FUSED_ROUTER_GATE_TOPK", "1")
+    monkeypatch.setenv("VLLM_ILU_FP32_ROUTER_GATE", "1")
+    x = torch.ones(2, 32, dtype=torch.bfloat16)
+
+    class _ProbeGate(torch.nn.Module):
+        def __init__(self, opt_in: bool | None):
+            super().__init__()
+            if opt_in is not None:
+                self.use_fp32_router_gate = opt_in
+            self.bias_checked = False
+
+        @property
+        def bias(self):
+            self.bias_checked = True
+            return object()
+
+    runner = object.__new__(IluMoERunner)
+    torch.nn.Module.__init__(runner)
+    runner._fse_fuse_gate = False
+    runner.routed_experts = type("R", (), {"custom_routing_function": None})()
+
+    q4_gate = _ProbeGate(opt_in=True)
+    runner.gate = q4_gate
+    assert runner._try_fused_router_gate_topk(x) is None
+    assert q4_gate.bias_checked is False
+
+    for opt_in in (None, False):
+        default_gate = _ProbeGate(opt_in=opt_in)
+        runner.gate = default_gate
+        assert runner._try_fused_router_gate_topk(x) is None
+        assert default_gate.bias_checked is True
+
+
 @pytest.mark.parametrize(
     "arch,capturing,expect_ixfops",
     [

@@ -761,6 +761,7 @@ class Qwen4ExpPLELayer(nn.Module):
         state_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         ple_starts: torch.Tensor | None = None,
+        has_initial_state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from ixformer.inference.functions.models.qwen3_next import (
             qwen_ple_dilated_conv,
@@ -809,7 +810,15 @@ class Qwen4ExpPLELayer(nn.Module):
         out = torch.zeros_like(x)
         if ple_starts is None:
             qwen_ple_dilated_conv(
-                x, residual, weight, out, state, cu, idx, backend="ixformer_native"
+                x,
+                residual,
+                weight,
+                out,
+                state,
+                cu,
+                idx,
+                has_initial_state=has_initial_state,
+                backend="ixformer_native",
             )
         else:
             qwen_ple_spec_conv(x, residual, weight, out, state, cu, idx, ple_starts)
@@ -824,6 +833,7 @@ class Qwen4ExpPLELayer(nn.Module):
         conv_state: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
         ple_starts: torch.Tensor | None = None,
+        has_initial_state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         if input_ids.shape[0] != hidden_states.shape[0]:
@@ -848,7 +858,13 @@ class Qwen4ExpPLELayer(nn.Module):
                 dtype=torch.int32,
             )
         return self._cuda_dilated_conv(
-            conv_in, gated, conv_state, state_indices, query_start_loc, ple_starts
+            conv_in,
+            gated,
+            conv_state,
+            state_indices,
+            query_start_loc,
+            ple_starts,
+            has_initial_state,
         )
 
 

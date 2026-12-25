@@ -96,6 +96,23 @@ class IluGateLinear(GateLinear):
             output_bias = self.bias if self.skip_bias_add else None
             return (output, output_bias) if self.return_bias else output
 
+        if (
+            getattr(self, "use_fp32_router_gate", False)
+            and x.is_cuda
+            and getattr(self, "is_unquantized", True)
+            and getattr(self, "weight", None) is not None
+        ):
+            bias = (
+                None
+                if self.skip_bias_add
+                else (self.bias.float() if self.bias is not None else None)
+            )
+            output = torch.nn.functional.linear(x.float(), self.weight.float(), bias)
+            if self.out_dtype is not None and self.out_dtype != torch.float32:
+                output = output.to(self.out_dtype)
+            output_bias = self.bias if self.skip_bias_add else None
+            return (output, output_bias) if self.return_bias else output
+
         if self.out_dtype is not None and x.dtype != self.weight.dtype:
             x = x.to(self.weight.dtype)
 

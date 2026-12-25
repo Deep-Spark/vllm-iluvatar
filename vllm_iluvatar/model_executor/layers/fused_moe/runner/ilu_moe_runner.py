@@ -785,7 +785,9 @@ class IluMoERunner(MoERunner):
         topk_indices_dtype: torch.dtype | None = torch.int32,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Fuse GateLinear (BF16xBF16->FP32) + TopK via ixmm.router_gate_topk."""
-        if not ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK:
+        if not ilu_envs.VLLM_ILU_FUSED_ROUTER_GATE_TOPK or getattr(
+            self.gate, "use_fp32_router_gate", False
+        ):
             return None
         gate = self.gate
         if (

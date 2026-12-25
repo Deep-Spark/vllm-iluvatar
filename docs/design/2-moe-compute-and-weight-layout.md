@@ -302,6 +302,96 @@ GPU 通过映射视图读取命中行，投影和 PLE 卷积继续在 GPU 执行
 `original` 按 vLLM 的 `--dtype` 分配 BF16/FP16 表。已量化 checkpoint 的 PLE
 格式由 checkpoint 的量化配置确定。
 
+#### Qwen4Exp 确定性对齐开关与默认修复
+
+默认行为（两个开关均未设置或设为 `0`）：
+
+- **PLE `has_initial_state` 默认修复**：`Qwen4ExpModelState` 维护持久化
+  `torch.uint8` 缓冲 `_ple_has_initial_state_buf`（`num_computed_tokens > 0` 为 `1`，
+  新请求、padding 与 dummy capture 为 `0`），在非投机路径透传给
+  `qwen_ple_dilated_conv`。投机路径（`ple_starts is not None`）仍走
+  `qwen_ple_spec_conv`。使用 `uint8` 可同时兼容当前及目标 `ixformer` 的
+  `optional_u8_flag` ABI（避免传入 `torch.bool` 触发类型错误）。
+- **可选确定性开关默认关闭**：`VLLM_ILU_DETERMINISTIC_AR` 与
+  `VLLM_ILU_FP32_ROUTER_GATE` 默认均为 `False`，仅支持规范变量名，空白或未设置
+  按关闭处理，并在 `enable_envs_cache()` 后冻结。
+
+适用范围与隔离机制：
+
+- 两个开关**仅针对 Qwen4Exp MoE**（`Qwen4ExpForCausalLM` 与
+  `Qwen4ExpForConditionalGeneration`），即使全局环境变量设为 `1`，非 Qwen4 模型
+  也不会进入对应路径，不依赖 tensor shape 猜测模型身份，也不做全局 monkey-patch。
+- `VLLM_ILU_DETERMINISTIC_AR`：仅由 `Qwen4ExpModel.__init__` 记录模型级标志，不
+  在初始化阶段修改 TP communicator。当 `world_size > 1` 时，所有 TP rank（包括
+  关闭开关的 rank）在 `Qwen4ExpModel.__init__` 强制参与一次 `cpu_group` 一致性
+  协商，统一校验 `VLLM_ILU_DETERMINISTIC_AR`、`VLLM_ILU_FP32_ROUTER_GATE` 与
+  `device_communicator.deterministic_all_reduce` 接口能力；若各 rank 配置不一
+  致或开启时任意 rank 缺失接口，全组统一抛出 `RuntimeError` fail-fast，禁止静默
+  降级或由单 rank 跳过协商（`TP=1` 无需集体通信，直接按原路径运行）。仅在前向调用
+  时通过 `IluCommunicator.deterministic_all_reduce(True)` 上下文管理器临时开启，并在
+  正常返回或异常退出时恢复原状态。启用后对 BF16 且 `world_size > 1` 且
+  `numel > 0` 的输入执行分块
+  `all_gather_into_tensor`（默认 `use_comm_stream=False`，与当前 CUDA stream 保
+  序）并按固定 rank 顺序 `0..world_size-1` 在 FP32 累加后写回原张量（保留原地与
+  非连续输入语义）；单块上限 `_DET_AR_CHUNK_ELEMS = 8_388_608`，额外缓冲仅分配
+  `world_size * min(numel, _DET_AR_CHUNK_ELEMS)` 个 BF16 元素及单块 FP32 累加器。
+  FP16/FP32 等其他 dtype 与 `world_size == 1` 保留默认路径。
+  与 `--disable-custom-all-reduce` 的关系：确定性 AR 在 `IluCommunicator.all_reduce`
+  中实现；如需保证 TP8 BF16 归约走该路径而非自定义 all-reduce，应同时传入
+  `--disable-custom-all-reduce`。
+- `VLLM_ILU_FP32_ROUTER_GATE`：仅在 `Qwen4ExpSparseMoeBlock.__init__` 设置
+  `self.gate.use_fp32_router_gate`。优先级：
+  1. `IluGateLinear.forward` 保留 MiniMax（FP32 weight `[128, 6144]`）与 GLM
+     `use_bf16_small_batch_gate` 分支优先，随后在 CUDA、未量化且权重存在时以 FP32
+     执行 `F.linear(x.float(), weight.float(), bias)` 并遵循 `skip_bias_add`、
+     `return_bias` 与 `out_dtype` 契约；CPU 回退至 `ReplicatedLinear.forward`。
+  2. `IluMoERunner._try_fused_router_gate_topk` 在 `gate.use_fp32_router_gate` 为
+     `True` 时提前返回 `None`，避免 `VLLM_ILU_FUSED_ROUTER_GATE_TOPK=1` 绕过 FP32
+     gate 计算。
+
+架构、执行模式与已知限制：
+
+- 已实机验证：`ivcore11`、TP=8、BF16、`enforce_eager=True`、
+  `enable_prefix_caching=False`、`disable_custom_all_reduce=True`、
+  `logprobs_mode="processed_logprobs"`。
+- 尚未实机验证：`ivcore30`（目前仅完成 CPU/mock 分发与开关隔离测试）、CUDA Graph
+  replay 下的确定性 AR 与多模型同进程热切换。
+- 通信、显存与吞吐影响：初始化阶段在 `TP>1` 时仅执行一次 `cpu_group` 一致性
+  协商（开关关闭时各 rank 同样参与），正常 forward 在默认关闭时零额外
+  collective、零额外显存分配、零额外 FP32 转换。PLE 默认修复对 prefill/decode 耗时与峰值显存几乎无影响（端到端实测
+  prefill `+0.35%`、decode `-0.88%`，allocated 显存变化 `0 MiB`）。显式开启
+  `VLLM_ILU_DETERMINISTIC_AR=1` + `VLLM_ILU_FP32_ROUTER_GATE=1` 会将 BF16
+  `all_reduce` 替换为分块 `all_gather_into_tensor` 与逐 rank FP32 累加（循环外
+  预分配并复用单份 FP32 累加器）。临时缓冲随 `world_size` 增长：在 TP=8、连续
+  输入、完整分块上限 `8_388_608` 元素下，核心算法显式工作缓冲区上限为
+  `160 MiB`/rank（`128 MiB` BF16 gather + `32 MiB` FP32 累加器）；非连续输入
+  还会额外产生一次输入张量大小的 `contiguous` 副本。端到端实测 prefill 约 `3.34×` 耗时、decode e2e 约
+  `1.44×` 耗时（主要来自确定性 AR，FP32 Router Gate 单层增量约
+  `0.02 ms`~`1.54 ms`）。
+- 已知配置限制：当异步调度时序导致总 batch 构成（`M` 形状）或单条请求
+  chunk 切分边界发生变化时，底层算子（如 `L0.linear_attn` 及部分形状的 BF16
+  `F.linear`）随 `M`/chunk 产生的微小数值差（约 `1e-5` 相对 L2）仍可能经 40 层
+  MoE Top-8 路由放大造成跨轮次 logprob 差异；即使将 `max_num_batched_tokens`
+  调至 `32768`，在发生批形状偏移的轮次仍可能出现残余漂移。当前诊断表明，
+  残余漂移与动态 batch 形状、chunk 切分及底层算子的数值差异相关。尚未通过全部
+  配置的配对基线实验排除补丁交互影响。另外，跨引擎（Megatron vs vLLM）logprob
+  门禁仍需独立排查，开启本开关不代表跨引擎对齐已通过。
+
+使用示例与回退：
+
+```bash
+# 按需为 Qwen4Exp 启用确定性 AR 与 FP32 Router Gate（建议配合 --disable-custom-all-reduce）
+export VLLM_ILU_DETERMINISTIC_AR=1
+export VLLM_ILU_FP32_ROUTER_GATE=1
+
+# 关闭开关（默认行为，仅保留 PLE has_initial_state 修复）：修改后需重启服务
+export VLLM_ILU_DETERMINISTIC_AR=0
+export VLLM_ILU_FP32_ROUTER_GATE=0
+```
+
+如遇异常需回退 PLE 默认修复，切回上一版本 `vllm-iluvatar` 并重启服务即可（无需
+修改模型权重或清理历史数据）。
+
 #### 在线 W4A8 量化方法（`moe.quant_method`）
 
 `ilu_compute.moe.quant_method` 按 `(源格式, 目标计算格式)` 能力矩阵开放，省略时均沿用 `legacy`：

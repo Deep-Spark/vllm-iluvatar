@@ -15,6 +15,7 @@ Registered via IluPlatform.get_device_communicator_cls().
 import math
 import socket
 import weakref
+from contextlib import contextmanager
 
 import ixformer.distributed as ixfd
 import torch
@@ -123,6 +124,7 @@ class IluCommunicator(CudaCommunicator):
         use_all2all: bool = False,
     ):
         self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
+        self._deterministic_ar: bool = False
         super().__init__(
             cpu_group,
             device,
@@ -248,9 +250,55 @@ class IluCommunicator(CudaCommunicator):
     # Communication primitives — override with ixfd
     # ------------------------------------------------------------------
 
+    _DET_AR_CHUNK_ELEMS = 8_388_608
+
+    @contextmanager
+    def deterministic_all_reduce(self, enabled: bool = True):
+        """Temporarily toggle deterministic BF16 all-reduce on this communicator."""
+        prev = getattr(self, "_deterministic_ar", False)
+        self._deterministic_ar = bool(enabled)
+        try:
+            yield
+        finally:
+            self._deterministic_ar = prev
+
+    def _deterministic_all_reduce_bf16(self, input_: torch.Tensor) -> torch.Tensor:
+        n = input_.numel()
+        if n == 0:
+            return input_
+        flat = input_.contiguous().view(-1)
+        chunk = self._DET_AR_CHUNK_ELEMS
+        buf_len = min(n, chunk)
+        gathered_flat = torch.empty(
+            (self.world_size * buf_len,), dtype=input_.dtype, device=input_.device
+        )
+        acc_buf = torch.empty((buf_len,), dtype=torch.float32, device=input_.device)
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            cur_len = end - start
+            sub = flat[start:end]
+            out_flat = (
+                gathered_flat
+                if cur_len == buf_len
+                else gathered_flat[: self.world_size * cur_len]
+            )
+            self.all_gather_into_tensor(out_flat, sub)
+            out_buf = out_flat.view(self.world_size, cur_len)
+            acc = acc_buf[:cur_len]
+            acc.copy_(out_buf[0])
+            for r in range(1, self.world_size):
+                acc.add_(out_buf[r])
+            flat[start:end].copy_(acc)
+        if not input_.is_contiguous():
+            input_.copy_(flat.view_as(input_))
+        return input_
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:
             return input_
+
+        if getattr(self, "_deterministic_ar", False) and input_.dtype == torch.bfloat16:
+            return self._deterministic_all_reduce_bf16(input_)
 
         if self.use_vllm_comm:
             ixfd.all_reduce(input_, group=self.ixfd_group, async_op=True)

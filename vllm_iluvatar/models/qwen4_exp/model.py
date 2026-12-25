@@ -3,15 +3,16 @@
 """Inference-only Qwen4Exp model."""
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from itertools import islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tp_group
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -67,6 +68,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+
+from vllm_iluvatar import envs as ilu_envs
 
 from .attention import Qwen4ExpQSAAttention
 from .config import Qwen4ExpConfig, Qwen4ExpTextConfig
@@ -250,6 +253,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 "Qwen4Exp HC does not support sequence-parallel MoE"
             )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.gate.use_fp32_router_gate = bool(ilu_envs.VLLM_ILU_FP32_ROUTER_GATE)
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
 
@@ -368,6 +372,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_state_indices: torch.Tensor | None,
         state_indices: torch.Tensor | None,
         ple_starts: torch.Tensor | None = None,
+        ple_has_initial_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -389,6 +394,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 ple_conv_state,
                 ple_state_indices,
                 ple_starts,
+                has_initial_state=ple_has_initial_state,
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -466,6 +472,84 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def _verify_tp_determinism_consensus(*, det_ar: bool, fp32_gate: bool) -> None:
+    """Ensure all TP ranks agree on Qwen4Exp determinism flags and AR support.
+
+    Every TP rank enters this check during ``Qwen4ExpModel.__init__`` (including
+    ranks with both switches disabled) so no rank can silently skip the
+    initialization collective and stall peers.
+    """
+    tp_group = get_tp_group()
+    world_size = int(getattr(tp_group, "world_size", 1))
+    if world_size <= 1:
+        return
+
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is None or not torch.distributed.is_initialized():
+        raise RuntimeError(
+            "Qwen4Exp TP consistency check requires initialized "
+            "torch.distributed and tp_group.cpu_group when world_size > 1 "
+            f"(got world_size={world_size}, "
+            f"dist_initialized={torch.distributed.is_initialized()}, "
+            f"cpu_group={cpu_group!r})"
+        )
+
+    tp_comm = getattr(tp_group, "device_communicator", None)
+    has_det_ar = callable(getattr(tp_comm, "deterministic_all_reduce", None))
+    local_state = {
+        "rank": int(getattr(tp_group, "rank_in_group", -1)),
+        "det_ar": bool(det_ar),
+        "fp32_gate": bool(fp32_gate),
+        "has_det_ar": bool(has_det_ar),
+    }
+    gathered: list[dict[str, Any] | None] = [None] * world_size
+    torch.distributed.all_gather_object(gathered, local_state, group=cpu_group)
+    states = [s for s in gathered if s is not None]
+    if len(states) != world_size:
+        raise RuntimeError(
+            f"Incomplete TP consensus payload: expected {world_size}, got {len(states)}"
+        )
+
+    det_flags = {s["det_ar"] for s in states}
+    if len(det_flags) > 1:
+        raise RuntimeError(
+            "Inconsistent VLLM_ILU_DETERMINISTIC_AR across TP ranks: "
+            f"{[(s['rank'], s['det_ar']) for s in states]}"
+        )
+
+    gate_flags = {s["fp32_gate"] for s in states}
+    if len(gate_flags) > 1:
+        raise RuntimeError(
+            "Inconsistent VLLM_ILU_FP32_ROUTER_GATE across TP ranks: "
+            f"{[(s['rank'], s['fp32_gate']) for s in states]}"
+        )
+
+    if det_ar and not all(s["has_det_ar"] for s in states):
+        missing = [s["rank"] for s in states if not s["has_det_ar"]]
+        raise RuntimeError(
+            "VLLM_ILU_DETERMINISTIC_AR=1 requires "
+            "device_communicator.deterministic_all_reduce on all TP ranks; "
+            f"missing on rank(s) {missing}"
+        )
+
+
+def _deterministic_ar_ctx(enabled: bool):
+    """Scope deterministic BF16 all-reduce strictly to the active forward."""
+    if not enabled:
+        return nullcontext()
+    tp_group = get_tp_group()
+    tp_comm = getattr(tp_group, "device_communicator", None)
+    toggle = getattr(tp_comm, "deterministic_all_reduce", None)
+    if callable(toggle):
+        return toggle(True)
+    if int(getattr(tp_group, "world_size", 1)) <= 1:
+        return nullcontext()
+    raise RuntimeError(
+        "VLLM_ILU_DETERMINISTIC_AR=1 requires "
+        "tp_group.device_communicator.deterministic_all_reduce when world_size > 1"
+    )
+
+
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -475,6 +559,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         "query_start_loc": 0,
         "ngram_context": 0,
         "ple_state_indices": 1,
+        "ple_has_initial_state": 0,
         "state_indices": 0,
         "deepstack_input_embeds": 0,
     }
@@ -484,6 +569,12 @@ class Qwen4ExpModel(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        self._deterministic_ar = bool(ilu_envs.VLLM_ILU_DETERMINISTIC_AR)
+        self._fp32_router_gate = bool(ilu_envs.VLLM_ILU_FP32_ROUTER_GATE)
+        _verify_tp_determinism_consensus(
+            det_ar=self._deterministic_ar,
+            fp32_gate=self._fp32_router_gate,
+        )
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
         self.config = config
         self.num_redundant_experts = (
@@ -571,6 +662,7 @@ class Qwen4ExpModel(nn.Module):
         ple_state_indices: torch.Tensor | None = None,
         state_indices: torch.Tensor | None = None,
         ple_starts: torch.Tensor | None = None,
+        ple_has_initial_state: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if self.qsa_pool_carry is not None:
@@ -621,6 +713,7 @@ class Qwen4ExpModel(nn.Module):
                 ple_conv_state=ple_conv_state,
                 ple_state_indices=ple_state_indices,
                 ple_starts=ple_starts,
+                ple_has_initial_state=ple_has_initial_state,
                 state_indices=state_indices,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
@@ -881,13 +974,14 @@ class Qwen4ExpForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         # Forward kwargs unchanged so the PLE inputs built by
         # Qwen4ExpModelState.prepare_inputs reach Qwen4ExpModel.
-        return self.model(
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            **kwargs,
-        )
+        with _deterministic_ar_ctx(self.model._deterministic_ar):
+            return self.model(
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                **kwargs,
+            )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1177,19 +1271,21 @@ class Qwen4ExpForConditionalGeneration(
         else:
             deepstack_input_embeds = None
 
-        hidden_states = self.language_model.model(
-            input_ids=input_ids,
-            positions=positions,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
-            query_start_loc=kwargs.get("query_start_loc"),
-            ngram_context=kwargs.get("ngram_context"),
-            ple_conv_state=kwargs.get("ple_conv_state"),
-            ple_state_indices=kwargs.get("ple_state_indices"),
-            ple_starts=kwargs.get("ple_starts"),
-            state_indices=kwargs.get("state_indices"),
-            deepstack_input_embeds=deepstack_input_embeds,
-        )
+        with _deterministic_ar_ctx(self.language_model.model._deterministic_ar):
+            hidden_states = self.language_model.model(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                query_start_loc=kwargs.get("query_start_loc"),
+                ngram_context=kwargs.get("ngram_context"),
+                ple_conv_state=kwargs.get("ple_conv_state"),
+                ple_state_indices=kwargs.get("ple_state_indices"),
+                ple_starts=kwargs.get("ple_starts"),
+                ple_has_initial_state=kwargs.get("ple_has_initial_state"),
+                state_indices=kwargs.get("state_indices"),
+                deepstack_input_embeds=deepstack_input_embeds,
+            )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
         return hidden_states

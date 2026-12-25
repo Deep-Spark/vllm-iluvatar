@@ -14,10 +14,14 @@
 
 ### Added
 
+- 新增仅针对 Qwen4Exp MoE 的两个显式 opt-in 环境变量（默认均关闭，未设置或空白均回退为 `False`）：
+  - `VLLM_ILU_DETERMINISTIC_AR`：仅在 `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` 的前向作用域内临时启用 `IluCommunicator` 的 BF16 确定性 `all_reduce`（分块 `all_gather_into_tensor` + 固定 rank 顺序 FP32 累加，单块上限 `8_388_608` 元素，循环外预分配并复用单份 FP32 累加器），前向结束或抛异常时在 `finally` 中恢复原状态；`TP>1` 时在 `Qwen4ExpModel.__init__` 强制全组完成一致性与接口能力协商，任一不一致或缺失立即 `RuntimeError` fail-fast；非目标模型、`TP=1` 及 FP16/FP32 等其他 dtype 沿用默认路径。
+  - `VLLM_ILU_FP32_ROUTER_GATE`：仅在 `Qwen4ExpSparseMoeBlock` 初始化时显式标记 `gate.use_fp32_router_gate`（并纳入 `Qwen4ExpModel.__init__` 的 TP 初始化一致性协商），使 `IluGateLinear` 在 CUDA 未量化路径上以 FP32 `F.linear` 计算路由 logits（优先级位于 MiniMax 与 GLM 小批 BF16 gate 之后），同时在 `IluMoERunner._try_fused_router_gate_topk` 中跳过 `router_gate_topk` 融合。
+- `Qwen4ExpModelState` 中 `ple_starts`（MTP 投机路径）与 `ple_has_initial_state`（普通 prefill/decode 路径）保持严格互斥，避免 MTP 路径的冗余掩码计算与拷贝。
+- 新增上述环境变量、`IluCommunicator` 确定性归约多 chunk 显存边界、TP 一致性 CPU Gloo 多进程协商、`IluGateLinear` / `IluMoERunner` 模型隔离与契约、`Qwen4ExpModelState` `ple_has_initial_state` / `ple_starts` 互斥及 `qwen_ple_dilated_conv` 脏槽位与纯 PyTorch 续算参考对比测试，并在 `tests/models/qwen4_exp/verification/` 提供受控复现入口。
 - HY4 在 BI-V150 上支持 INT8 MLA 和索引缓存、V2 位置暂存及 TP1 的在线和离线 W8A8 布局优化。
   iHC、Q 量化、有效前缀和门控量化四项预填充开关默认关闭。
   开关组合、旧名兼容和恢复步骤见[HY4 使用说明](docs/guides/hy4-bi150-snapshot.md)。
-
 - 新增 DeepSeek-V4.1 TG300 DP8/EP8 prefill 的可选开关，默认关闭：
   `VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH`、`VLLM_ILU_V41_OFFLOAD_ENGRAM_300`、
   `VLLM_ILU_V41_OFFLOAD_BULK_KEYS`、`VLLM_ILU_V41_PREFIX_HASH_MEMO`、
@@ -171,6 +175,7 @@
 
 ### Fixed
 
+- 修复 Qwen4Exp 非投机推理路径调用 `qwen_ple_dilated_conv` 时未传 `has_initial_state` 导致新请求复用已释放 GDN slot 读入脏 `ple_conv_window` 状态的问题：`Qwen4ExpModelState` 新增持久化 `torch.uint8` 缓冲 `_ple_has_initial_state_buf`（`num_computed_tokens > 0` 置 `1`，新请求、padding 与 dummy 置 `0`），并通过 `Qwen4ExpModel` / `Qwen4ExpDecoderLayer` 透传至 `Qwen4ExpPLELayer._cuda_dilated_conv`。该修复默认生效；若需回退，可切回上一版本插件并重启服务。
 - Prefill 显式启用 `kv_load_failure_policy=recompute` 后，Mooncake Store
   异步读取失败且资源状态安全时可在原请求内重算，跳过本次失败的外部 KV。
   支持独立 Store 和直接 GPU buffer 的 NIXL Push。缺少安全证明的受保护请求

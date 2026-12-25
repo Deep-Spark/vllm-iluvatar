@@ -6,6 +6,9 @@ import triton
 import triton.language as tl
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
+from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 
 from .attention import _paged_indices, _store_rows
 
@@ -22,6 +25,8 @@ def _group_inputs(
     OUT,
     CLOSE,
     POS,
+    AXES,
+    GROUP_POS,
     LIVE,
     PAGE: tl.constexpr,
     STRIDE: tl.constexpr,
@@ -57,7 +62,20 @@ def _group_inputs(
     value = tl.load(NEW + t.to(tl.int64) * 128 + dim, store, other=0.0)
     tl.store(KEYS + physical * 128 + dim, value, store)
     tl.store(CLOSE + t, tl.where(closed, slot // 4, -1))
-    tl.store(POS + t, tl.where(live, p - p % 4, 0))
+    if AXES is None:
+        tl.store(POS + t, tl.where(live, p - p % 4, 0))
+    else:
+        # Only closing rows are pooled. Read the first row directly if it
+        # belongs to this chunk (no ordering between Triton programs).
+        for axis in tl.static_range(3):
+            plane = AXES + axis * tl.num_programs(0)
+            start = tl.load(plane + t, live & (p % 4 == 0), other=0)
+            tl.store(GROUP_POS + physical + axis, start, store & (p % 4 == 0))
+            fresh_pos = tl.load(plane + t - 3, closed & (t - 3 >= first), other=0)
+            old_pos = tl.load(
+                GROUP_POS + slot + axis, closed & (t - 3 < first), other=0
+            )
+            tl.store(POS + axis * tl.num_programs(0) + t, fresh_pos + old_pos)
 
 
 @triton.jit
@@ -174,9 +192,34 @@ def _expand(
     tl.store(LEN + t, count)
 
 
+def _index_rope(rotary, mrope, positions, x, fp32_compute):
+    if positions.ndim == 1:
+        return rotary(positions, x, None)[0]
+    # Q and pooled K have different origins. Use the same per-axis frequency
+    # layout as MLA, but rotate each independently (including K-only prefill).
+    cos, sin = mrope._match_cos_sin_cache_dtype(x)[positions].chunk(2, dim=-1)
+
+    def compose(freq):
+        if mrope.mrope_interleaved:
+            return apply_interleaved_rope(freq, mrope.mrope_section)
+        parts = freq.split(mrope.mrope_section, dim=-1)
+        return torch.cat([part[i] for i, part in enumerate(parts)], dim=-1)
+
+    # Match the 1-D path: the plugin CUDA op accumulates in FP32, while
+    # vLLM's native fallback rounds each product in the input dtype.
+    return ApplyRotaryEmb.forward_static(
+        x.view(x.shape[0], -1, 64),
+        compose(cos),
+        compose(sin),
+        mrope.is_neox_style,
+        enable_fp32_compute=fp32_compute,
+    ).view_as(x)
+
+
 class FlashIndexPool(nn.Module):
     def __init__(self, c, max_len):
         super().__init__()
+        self.fp32_rope = RotaryEmbedding.enabled()
         self.max_groups = triton.cdiv(max_len, 4)
         self.fuse_topk = self.max_groups <= 1024
         self.query_projection = nn.Linear(c.q_lora_rank, 2048, bias=False)
@@ -188,7 +231,9 @@ class FlashIndexPool(nn.Module):
         self.key_norm = nn.RMSNorm(128, eps=c.rms_norm_eps, dtype=torch.float32)
         self.intra_group_ape = nn.Parameter(torch.empty(4, 128, dtype=torch.float32))
 
-    def forward(self, x, latent, positions, rotary, cache, meta, out=None):
+    def forward(
+        self, x, latent, positions, rotary, cache, meta, out=None, *, mrope=None
+    ):
         t = x.shape[0]
         page = meta.block_size
         row = meta.block_table.stride(0)
@@ -200,7 +245,8 @@ class FlashIndexPool(nn.Module):
         idx, lens = out
         keys = self.token_key_norm(self.token_key_projection(x))
         slots = torch.empty(t, device=x.device, dtype=torch.int64)
-        starts = torch.empty_like(slots)
+        axes = positions.contiguous() if positions.ndim == 2 else None
+        starts = torch.empty_like(slots) if axes is None else torch.empty_like(axes)
         raw = x.new_empty((t, 4, 128), dtype=torch.float32)
         _group_inputs[(t,)](
             keys,
@@ -213,6 +259,8 @@ class FlashIndexPool(nn.Module):
             raw,
             slots,
             starts,
+            axes,
+            cache.group_positions.kv_cache if axes is not None else None,
             meta.num_actual_tokens,
             page,
             row,
@@ -230,9 +278,9 @@ class FlashIndexPool(nn.Module):
             self.key_norm.eps,
             enable_fp_fusion=False,
         )
-        # Text positions coincide on all three M-RoPE planes.
-        p = positions[0] if positions.ndim == 2 else positions
-        kpe, _ = rotary(starts, pooled[:, 64:].contiguous(), None)
+        kpe = _index_rope(
+            rotary, mrope, starts, pooled[:, 64:].contiguous(), self.fp32_rope
+        )
         k = torch.cat((pooled[:, :64], kpe.reshape(t, 64)), dim=-1)
         _store_rows[(t,)](k, cache.pooled_index_keys, slots, t, 128, 128)
         # Keep extending the pooled cache even when every causal key fits.
@@ -253,7 +301,9 @@ class FlashIndexPool(nn.Module):
             )
             return idx, lens
         q = self.query_projection(latent).view(t, 16, 128)
-        qpe, _ = rotary(p, q[:, :, 64:].contiguous(), None)
+        qpe = _index_rope(
+            rotary, mrope, positions, q[:, :, 64:].contiguous(), self.fp32_rope
+        )
         q = torch.cat((q[:, :, :64], qpe.reshape(t, 16, 64)), dim=-1)
         head_weights = self.head_weight_projection(x)
         return self._select_groups(

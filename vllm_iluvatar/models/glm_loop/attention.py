@@ -46,6 +46,7 @@ from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_
     register_activation_prequant,
     row_parallel_fp8_block_scaled_fp32,
     unregister_activation_prequant,
+    uses_fp8_activation_prequant,
 )
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import IluSparseAttnIndexer
 from vllm_iluvatar.models.glm_moe_dsa.attention import (
@@ -3378,26 +3379,25 @@ class GlmLoopAttention(nn.Module):
         if ilu_envs.VLLM_ILU_FP8_BLOCK_SCALED_NATIVE:
             self._fp8_qa_prequant_ok = False
             self._fp8_h_prequant_ok = False
+            self._int8_qa_prequant_ok = False
             return
-        qb_fp8 = (
-            getattr(getattr(self.q_b_proj, "weight", None), "dtype", None) == _FP8_DTYPE
+        iv30 = is_ivcore30()
+        # Only enable placeholder-view FP8 prequant when every downstream
+        # consumer actually reads ``_PREQUANT_LOCAL`` (excludes e.g.
+        # ``--linear-backend emulation`` whose weights may still be e4m3).
+        self._fp8_qa_prequant_ok = (
+            iv30
+            and uses_fp8_activation_prequant(self.q_b_proj)
+            and (
+                self.indexer is None or uses_fp8_activation_prequant(self.indexer.wq_b)
+            )
         )
-        wqb_fp8 = (
-            self.indexer is None
-            or getattr(getattr(self.indexer.wq_b, "weight", None), "dtype", None)
-            == _FP8_DTYPE
+        self._fp8_h_prequant_ok = (
+            iv30
+            and uses_fp8_activation_prequant(self.fused_qkv_a_proj)
+            and self.indexer is not None
+            and uses_fp8_activation_prequant(self.indexer.wk)
         )
-        self._fp8_qa_prequant_ok = is_ivcore30() and qb_fp8 and wqb_fp8
-        fq_fp8 = (
-            getattr(getattr(self.fused_qkv_a_proj, "weight", None), "dtype", None)
-            == _FP8_DTYPE
-        )
-        wk_fp8 = (
-            self.indexer is not None
-            and getattr(getattr(self.indexer.wk, "weight", None), "dtype", None)
-            == _FP8_DTYPE
-        )
-        self._fp8_h_prequant_ok = is_ivcore30() and fq_fp8 and wk_fp8
         qb_int8 = (
             getattr(getattr(self.q_b_proj, "weight", None), "dtype", None) == torch.int8
         )
@@ -3406,7 +3406,7 @@ class GlmLoopAttention(nn.Module):
             or getattr(getattr(self.indexer.wq_b, "weight", None), "dtype", None)
             == torch.int8
         )
-        self._int8_qa_prequant_ok = (not is_ivcore30()) and qb_int8 and wqb_int8
+        self._int8_qa_prequant_ok = (not iv30) and qb_int8 and wqb_int8
 
     @staticmethod
     def _can_use_fused_kv_up(x: torch.Tensor, w: torch.Tensor) -> bool:
@@ -3502,12 +3502,29 @@ class GlmLoopAttention(nn.Module):
         if use_cuda:
             self._check_prequant_caps()
 
+        cap = BreakableCUDAGraphCapture.current()
+        use_breakable_break = (
+            cap is not None
+            and cap._capturing
+            and not getattr(cap, "_ilu_loop_break_only", False)
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+        )
+        # Under PIECEWISE breakable capture, ``self.indexer`` executes inside
+        # ``_indexer_and_attn_eager`` after the ``finally`` block unregisters
+        # prequant entries — and on CUDA graph replay Python registration never
+        # re-runs. Materialize real ``q_a_layernorm(qr_raw)`` into ``qr_in``
+        # instead of passing an un-normed ``qr_key`` placeholder view.
+        run_indexer_in_eager_break = (
+            use_breakable_break and self.indexer is not None and not self.skip_topk
+        )
+
         h_registered = False
         qr_key = None
         try:
             if (
                 use_cuda
                 and self._fp8_h_prequant_ok
+                and not run_indexer_in_eager_break
                 and tokens >= _PREQUANT_MIN_M
                 and hidden.is_contiguous()
                 and hidden.dtype == torch.bfloat16
@@ -3525,6 +3542,7 @@ class GlmLoopAttention(nn.Module):
             if (
                 use_cuda
                 and self._fp8_qa_prequant_ok
+                and not run_indexer_in_eager_break
                 and tokens >= 1
                 and qr_raw.dtype == torch.bfloat16
                 and qr_raw.stride(-1) == 1
@@ -3577,13 +3595,6 @@ class GlmLoopAttention(nn.Module):
             )
             q_nope, q_pe = q.split((self.nope, self.rope), -1)
 
-            cap = BreakableCUDAGraphCapture.current()
-            use_breakable_break = (
-                cap is not None
-                and cap._capturing
-                and not getattr(cap, "_ilu_loop_break_only", False)
-                and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
-            )
             if (
                 not use_breakable_break
                 and self.indexer is not None

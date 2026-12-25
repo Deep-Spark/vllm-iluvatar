@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -62,10 +63,13 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     layout as mooncake_layout,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
+    GDS_PAGE_SIZE_BYTES,
     MOONCAKE_SLAB_SIZE_BYTES,
     IluMooncakeStoreConfig,
+    build_gds_env,
     parse_byte_size,
     resolve_pool_dram_bytes,
+    resolve_pool_gds_bytes,
     setup_ilu_mooncake_store,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
@@ -4113,3 +4117,163 @@ def test_pp_global_eagle_group_propagation_across_stages(
     finally:
         worker_pp0.shutdown()
         worker_pp1.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# CoreX GDS (ixfile) Configuration, PP-Weighted Arena, and Env Glue Tests
+# ---------------------------------------------------------------------------
+
+
+def test_gds_config_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "MOONCAKE_GDS_ENABLE",
+        "MOONCAKE_GDS_LIB",
+        "MOONCAKE_GDS_ARENA_BYTES",
+        "MOONCAKE_GDS_STAGING_BYTES",
+        "MOONCAKE_GDS_STRICT_DIRECT",
+        "MOONCAKE_GDS_REQUIRE_AVAILABLE",
+        "MOONCAKE_GDS_WRITE_THROUGH",
+        "MOONCAKE_GDS_READ_WORKERS",
+        "MOONCAKE_GDS_WRITE_WORKERS",
+        "MOONCAKE_GDS_FSYNC_POLICY",
+        "MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS",
+        "MOONCAKE_GDS_POOL_BYTES",
+        "MOONCAKE_ENABLE_OFFLOAD",
+        "MOONCAKE_SSD_OFFLOAD_PATH",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    base = IluMooncakeStoreConfig.load({"master_server_address": "127.0.0.1:50051"})
+    assert base.enable_gds is False
+    assert base.enable_offload is False
+    assert build_gds_env(base) == {}
+
+    # enable_gds=True automatically implies enable_offload=True
+    cfg = IluMooncakeStoreConfig.load(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": True,
+            "ssd_offload_path": "/data/gds_arena",
+            "gds_arena_bytes": "512MiB",
+            "gds_staging_bytes": "64MiB",
+            "gds_write_through": True,
+            "gds_require_available": True,
+            "gds_fsync_policy": "periodic",
+            "gds_read_workers": 2,
+            "gds_write_workers": 1,
+        }
+    )
+    assert cfg.enable_gds is True
+    assert cfg.enable_offload is True
+    assert cfg.gds_arena_bytes == 512 * 1024 * 1024
+    assert cfg.gds_staging_bytes == 64 * 1024 * 1024
+
+    env_map = build_gds_env(cfg)
+    assert env_map["MOONCAKE_GDS_ENABLE"] == "1"
+    assert (
+        env_map["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"]
+        == "gds_arena_storage_backend"
+    )
+    assert env_map["MOONCAKE_GDS_STRICT_DIRECT"] == "1"
+    assert env_map["MOONCAKE_GDS_REQUIRE_AVAILABLE"] == "1"
+    assert env_map["MOONCAKE_GDS_WRITE_THROUGH"] == "1"
+    assert env_map["MOONCAKE_GDS_ARENA_BYTES"] == str(512 * 1024 * 1024)
+    assert env_map["MOONCAKE_GDS_STAGING_BYTES"] == str(64 * 1024 * 1024)
+    assert env_map["MOONCAKE_GDS_FSYNC_POLICY"] == "periodic"
+
+    with pytest.raises(ValueError, match="enable_offload=True"):
+        IluMooncakeStoreConfig(enable_gds=True, enable_offload=False)
+    with pytest.raises(ValueError, match="gds_fsync_policy"):
+        IluMooncakeStoreConfig(
+            enable_gds=True, enable_offload=True, gds_fsync_policy="invalid"
+        )
+    with pytest.raises(ValueError, match="gds_arena_bytes"):
+        IluMooncakeStoreConfig(
+            enable_gds=True, enable_offload=True, gds_arena_bytes=4097
+        )
+
+
+def test_gds_pp_weighted_arena_sizing_and_setup_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = IluMooncakeStoreConfig.from_dict(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": True,
+            "ssd_offload_path": "/data/gds",
+            "gds_write_through": True,
+        }
+    )
+    # DSv4.1 PP8: Stage 1..6 = 210 B/tok, Stage 7 = 630 B/tok (total = 1890 B/tok)
+    pool_gds = resolve_pool_gds_bytes({"pool_gds_bytes": "9GiB"})
+    assert pool_gds == 9 * 1024**3
+    s1 = cfg.resolve_rank_gds_arena_bytes(
+        participating_ranks=7,
+        contribute_memory=True,
+        pool_gds_bytes=pool_gds,
+        rank_weight=210.0,
+        total_weight=1890.0,
+        min_weight=210.0,
+    )
+    s7 = cfg.resolve_rank_gds_arena_bytes(
+        participating_ranks=7,
+        contribute_memory=True,
+        pool_gds_bytes=pool_gds,
+        rank_weight=630.0,
+        total_weight=1890.0,
+        min_weight=210.0,
+    )
+    assert s1 % GDS_PAGE_SIZE_BYTES == 0
+    assert s7 % GDS_PAGE_SIZE_BYTES == 0
+    assert s7 == 3 * s1
+
+    seen_env: dict[str, str | None] = {}
+
+    class _DummyStore:
+        def setup(
+            self,
+            local_hostname: str,
+            metadata_server: str,
+            global_segment_size: int,
+            local_buffer_size: int,
+            protocol: str,
+            device_name: str,
+            master_server_address: str,
+            enable_ssd_offload: bool = False,
+            ssd_offload_path: str = "",
+        ) -> int:
+            seen_env["enable"] = os.environ.get("MOONCAKE_GDS_ENABLE")
+            seen_env["desc"] = os.environ.get(
+                "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"
+            )
+            seen_env["arena"] = os.environ.get("MOONCAKE_GDS_ARENA_BYTES")
+            seen_env["wt"] = os.environ.get("MOONCAKE_GDS_WRITE_THROUGH")
+            assert enable_ssd_offload is True
+            assert ssd_offload_path == "/data/gds/rank7"
+            return 0
+
+    for k in (
+        "MOONCAKE_GDS_ENABLE",
+        "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+        "MOONCAKE_GDS_ARENA_BYTES",
+        "MOONCAKE_GDS_WRITE_THROUGH",
+        "MOONCAKE_GDS_STRICT_DIRECT",
+        "MOONCAKE_GDS_REQUIRE_AVAILABLE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    setup_ilu_mooncake_store(
+        _DummyStore(),
+        cfg,
+        "127.0.0.1",
+        global_segment_size=64 * 1024 * 1024,
+        local_buffer_size=64 * 1024 * 1024,
+        rank_ssd_path="/data/gds/rank7",
+        rank_gds_arena_bytes=s7,
+    )
+    assert seen_env == {
+        "enable": "1",
+        "desc": "gds_arena_storage_backend",
+        "arena": str(s7),
+        "wt": "1",
+    }

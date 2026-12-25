@@ -64,6 +64,7 @@ from .config import (
     parse_bool,
     parse_byte_size,
     resolve_pool_dram_bytes,
+    resolve_pool_gds_bytes,
     setup_ilu_mooncake_store,
 )
 from .coordinator import ExternalCachedBlockPool, MooncakeStoreCoordinator
@@ -472,6 +473,18 @@ class IluMooncakeStoreWorker:
             total_weight=total_weight,
             min_weight=min_weight,
         )
+        pool_gds_bytes = resolve_pool_gds_bytes(extra_config)
+        effective_gds_arena = store_config.resolve_rank_gds_arena_bytes(
+            participating_ranks=participating_ranks,
+            contribute_memory=contribute_memory and rank_owns_store_kv,
+            pool_gds_bytes=pool_gds_bytes,
+            rank_weight=rank_weight,
+            total_weight=total_weight,
+            min_weight=min_weight,
+        )
+        self._gds_enabled = bool(store_config.enable_gds and effective_global_seg > 0)
+        self._gds_arena_bytes = effective_gds_arena
+        self._last_offload_rpc_read_count = 0
         effective_local_buf = (
             store_config.local_buffer_size
             if (contribute_memory and rank_owns_store_kv)
@@ -533,6 +546,7 @@ class IluMooncakeStoreWorker:
             global_segment_size=effective_global_seg,
             local_buffer_size=effective_local_buf,
             rank_ssd_path=rank_ssd_path,
+            rank_gds_arena_bytes=effective_gds_arena,
         )
 
         preferred_segment = (
@@ -586,10 +600,18 @@ class IluMooncakeStoreWorker:
             >= MOONCAKE_SLAB_SIZE_BYTES
         )
         weight_str = f"{rank_weight:g}/{total_weight:g}" if used_weighted else "uniform"
+        gds_summary = (
+            f"enabled(arena={effective_gds_arena}B, "
+            f"write_through={store_config.gds_write_through}, "
+            f"strict_direct={store_config.gds_strict_direct}, "
+            f"path={rank_ssd_path or store_config.ssd_offload_path!r})"
+            if self._gds_enabled
+            else "disabled"
+        )
         logger.info(
             "Initialized IluMooncakeStoreWorker rank=%d/%d (pp=%d/%d, tp=%d/%d): "
             "mode=%s protocol=%s device=%r master=%s segment=%dB (weight=%s) "
-            "local_buf=%dB prefer_same_node=%s",
+            "local_buf=%dB prefer_same_node=%s gds=%s",
             self.rank,
             self.world_size,
             self.pp_rank,
@@ -604,6 +626,7 @@ class IluMooncakeStoreWorker:
             weight_str,
             effective_local_buf,
             store_config.prefer_alloc_in_same_node,
+            gds_summary,
         )
         return effective_global_seg
 
@@ -1198,6 +1221,23 @@ class IluMooncakeStoreWorker:
             )
 
     def get_kv_connector_stats(self) -> MooncakeStoreConnectorStats | None:
+        if getattr(self, "_gds_enabled", False):
+            store = getattr(self, "store", None)
+            rpc_fn = getattr(store, "get_offload_rpc_read_count", None)
+            if callable(rpc_fn):
+                try:
+                    cur = int(rpc_fn())
+                    delta = cur - self._last_offload_rpc_read_count
+                    if delta > 0:
+                        self._last_offload_rpc_read_count = cur
+                        self._record_kv_connector_operation(
+                            "gds_offload_rpc_fallback",
+                            0.0,
+                            delta,
+                            status="ok",
+                        )
+                except Exception:
+                    pass
         with self._kv_connector_stats_lock:
             if self.kv_connector_stats.is_empty():
                 return None

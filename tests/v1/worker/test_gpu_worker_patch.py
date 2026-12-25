@@ -237,7 +237,11 @@ def test_dp_agreement_during_elastic_join(
     worker.vllm_config = SimpleNamespace(
         use_v2_model_runner=False,
         model_config=None,
-        parallel_config=SimpleNamespace(data_parallel_size=2, enable_elastic_ep=True),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=2,
+            enable_elastic_ep=True,
+            enable_expert_parallel=False,
+        ),
     )
     events = []
     envs = ModuleType("vllm.envs")

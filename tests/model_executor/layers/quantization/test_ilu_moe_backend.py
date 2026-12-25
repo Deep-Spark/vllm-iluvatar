@@ -869,7 +869,11 @@ def test_split_requires_paired_gemv_and_layout_support(
     ids = torch.zeros(16, 8, dtype=torch.int32)
     x = torch.zeros(16, 128)
     backend = SimpleNamespace(
-        local_num_experts=4, hidden=128, _decode_mode=lambda *_: mode
+        local_num_experts=4,
+        hidden=128,
+        _decode_mode=lambda *_: mode,
+        _run_extension=lambda: None,
+        _expand_quantized_q=lambda ws: ws.get("input"),
     )
     with pytest.raises(Routed):
         mod.IxMMFP4FP8Backend.run_standard(

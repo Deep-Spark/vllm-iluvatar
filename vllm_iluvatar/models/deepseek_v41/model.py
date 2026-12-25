@@ -355,11 +355,19 @@ class IluDeepseekV41MoE(nn.Module, IluFusedMoEEP):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+            from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.policy import (
+                is_tg300_dp8_offload_producer,
+            )
+
+            # The certified DP8/EP8 offload prefill keeps the shared-expert
+            # SwiGLU that produced its reference logits. Mainline fusion stays
+            # enabled for the other KV-producer prefill shapes.
             self.shared_experts.fuse_prefill_activation = (
                 tp_size == 1
                 and vllm_config.lora_config is None
                 and vllm_config.kv_transfer_config is not None
                 and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+                and not is_tg300_dp8_offload_producer(vllm_config)
             )
 
         from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (

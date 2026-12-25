@@ -568,7 +568,25 @@ def test_install_replay_hooks_clears_draft_layouts_when_draft_eplb_active(monkey
 
 
 def test_draft_packet_sets_swap_layout_for_agrs_non_eplb_only(monkeypatch):
-    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import routed_experts as re_mod
+    import sys
+    from importlib import import_module
+    from importlib.util import find_spec
+
+    pkg_name = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30"
+    re_name = f"{pkg_name}.routed_experts"
+    stubbed = re_name not in sys.modules and find_spec("dsv41_kernels") is None
+    if stubbed:
+        stub = SimpleNamespace(ep_comm=None, routed_expert=None)
+        monkeypatch.setitem(
+            sys.modules, "dsv41_kernels", SimpleNamespace(ivcore30=stub)
+        )
+        monkeypatch.setitem(sys.modules, "dsv41_kernels.ivcore30", stub)
+    re_mod = import_module(re_name)
+    if stubbed:
+        sys.modules.pop(re_name, None)
+        pkg_mod = sys.modules.get(pkg_name)
+        if pkg_mod is not None and hasattr(pkg_mod, "routed_experts"):
+            delattr(pkg_mod, "routed_experts")
 
     method = re_mod.CQOnlineW4A8.__new__(re_mod.CQOnlineW4A8)
     group = SimpleNamespace(world_size=8, rank_in_group=0, cpu_group=None)

@@ -219,8 +219,18 @@ def resolve_compat_format_factors(
     return factors
 
 
-def resolve_dsv41_layout(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
-    """Derive V4.1 topology facts from ``vllm_config``, or None for other models."""
+def valid_dsv41_compression_shape(vllm_config: Any, layout: Dsv41Layout) -> bool:
+    """1017 may include one zero ratio for each auxiliary MTP layer."""
+    depth = layout.num_hidden_layers
+    if depth <= 0 or len(layout.compress_ratios) < depth:
+        return False
+    tail = layout.compress_ratios[depth:]
+    n_mtp = getattr(_hf_text_config(vllm_config), "num_nextn_predict_layers", 0)
+    return not tail or (len(tail) == n_mtp and not any(tail))
+
+
+def resolve_dsv41_geometry(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
+    """Resolve layer ownership without importing device-specific KV codecs."""
     if not is_dsv41_config(vllm_config):
         return None
     hf = _hf_text_config(vllm_config)
@@ -241,8 +251,54 @@ def resolve_dsv41_layout(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
         compress_ratios=compress_ratios,
         swa_bounded_replay=swa_replay,
         producer_layer_end=last_layer,
+    )
+
+
+def resolve_dsv41_layout(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
+    """Resolve the geometry and the on-wire format of a V4.1 model."""
+    geometry = resolve_dsv41_geometry(vllm_config)
+    if geometry is None:
+        return None
+    return replace(
+        geometry,
         main_kv_format=resolve_main_kv_format_name(vllm_config),
         indexer_kv_layout=resolve_indexer_kv_layout_name(),
+    )
+
+
+def effective_pp_producer_stages(
+    consumer_pp_rank: int,
+    consumer_pp_split: str,
+    producer_pp_split: str,
+    *,
+    dsv41_layout: Dsv41Layout | None = None,
+    kv_layer_end: int | None = None,
+) -> tuple[int, ...]:
+    """Return producer PP stages owning transferable layers for one consumer stage.
+
+    Under DeepSeek-V4.1 ``swa_bounded_replay``, every SWA, compressor ring, and
+    PP forwarder replica is in ``skip_layers``, so ONLY ``kv_source_layers``
+    own transferable KV regions. Source-free producer stages are omitted so
+    they skip dummy notifications and D's expected set matches the real edges.
+    """
+    d_layers = pp_stage_layer_set(consumer_pp_split, consumer_pp_rank)
+    eff_layer_end = kv_layer_end
+    if eff_layer_end is None and dsv41_layout is not None:
+        eff_layer_end = dsv41_layout.kv_layer_end
+    if eff_layer_end is not None:
+        d_layers = frozenset(idx for idx in d_layers if idx < eff_layer_end)
+    if (
+        dsv41_layout is not None
+        and dsv41_layout.swa_bounded_replay
+        and dsv41_layout.kv_source_layers
+    ):
+        d_layers = d_layers.intersection(dsv41_layout.kv_source_layers)
+    if not d_layers:
+        return ()
+    return tuple(
+        rank
+        for rank, layers in enumerate(parse_pp_stage_layer_sets(producer_pp_split))
+        if not layers.isdisjoint(d_layers)
     )
 
 
@@ -254,56 +310,215 @@ def effective_pp_producers(
     dsv41_layout: Dsv41Layout | None = None,
     kv_layer_end: int | None = None,
 ) -> int:
-    """Count producer PP stages that own at least one transferable layer for ``consumer_pp_rank``.
+    """Count producer PP stages that own transferable layers for one consumer stage."""
+    return len(
+        effective_pp_producer_stages(
+            consumer_pp_rank,
+            consumer_pp_split,
+            producer_pp_split,
+            dsv41_layout=dsv41_layout,
+            kv_layer_end=kv_layer_end,
+        )
+    )
 
-    Under DeepSeek-V4.1 ``swa_bounded_replay``, every SWA, compressor ring, and
-    PP forwarder replica is in ``skip_layers``, so ONLY ``kv_source_layers``
-    own transferable KV regions. Excluding source-free producer stages (such as
-    ``[3,6)`` in ``3,3,3,3,2,2,2,22``) lets empty producer ranks skip dummy
-    NIXL notifications completely while keeping D's expected count exact.
+
+def source_layer_pp_targets(
+    local_start: int,
+    local_end: int,
+    remote_pp_split: str,
+    *,
+    dsv41_layout: Dsv41Layout | None = None,
+    kv_layer_end: int | None = None,
+) -> tuple[int, ...] | None:
+    """Return remote PP stages sharing a real transferable source layer.
+
+    ``None`` means this layout has no source-layer model (legacy path keeps
+    raw PP-range overlap). An empty tuple means the local stage owns no
+    transferable source layer and therefore needs no remote handshake edge.
     """
-    eff_layer_end = kv_layer_end
-    if eff_layer_end is None and dsv41_layout is not None:
-        eff_layer_end = dsv41_layout.kv_layer_end
-
-    d_layers = pp_stage_layer_set(consumer_pp_split, consumer_pp_rank)
-    if eff_layer_end is not None:
-        d_layers = frozenset(idx for idx in d_layers if idx < eff_layer_end)
-    if not d_layers:
-        return 0
-
-    p_sets = parse_pp_stage_layer_sets(producer_pp_split)
     if (
-        dsv41_layout is not None
-        and dsv41_layout.swa_bounded_replay
-        and dsv41_layout.kv_source_layers
+        dsv41_layout is None
+        or not dsv41_layout.swa_bounded_replay
+        or not dsv41_layout.kv_source_layers
     ):
-        target_sources = frozenset(
-            s for s in dsv41_layout.kv_source_layers if s in d_layers
-        )
-        if not target_sources:
-            return 0
-        count = 0
-        for p_layers in p_sets:
-            eff_p = (
-                frozenset(idx for idx in p_layers if idx < eff_layer_end)
-                if eff_layer_end is not None
-                else p_layers
-            )
-            if eff_p & target_sources:
-                count += 1
-        return count
+        return None
+    eff_layer_end = (
+        kv_layer_end if kv_layer_end is not None else dsv41_layout.kv_layer_end
+    )
+    eff_local_end = (
+        min(local_end, eff_layer_end) if eff_layer_end is not None else local_end
+    )
+    if local_start >= eff_local_end:
+        return ()
+    sources = frozenset(
+        s for s in dsv41_layout.kv_source_layers if local_start <= s < eff_local_end
+    )
+    if not sources:
+        return ()
+    return tuple(
+        rank
+        for rank, layers in enumerate(parse_pp_stage_layer_sets(remote_pp_split))
+        if not layers.isdisjoint(sources)
+    )
 
-    count = 0
-    for p_layers in p_sets:
-        eff_p = (
-            frozenset(idx for idx in p_layers if idx < eff_layer_end)
-            if eff_layer_end is not None
-            else p_layers
+
+def tp_sizes_compatible(tp_size: int, remote_tp_size: int) -> bool:
+    """Whether two TP sizes divide one another (required for hetero handshakes)."""
+    if tp_size <= 0 or remote_tp_size <= 0:
+        return False
+    larger, smaller = max(tp_size, remote_tp_size), min(tp_size, remote_tp_size)
+    return larger % smaller == 0
+
+
+def reconcile_seen_producer_coords(seen, expected):
+    """Intersect pre-metadata ACK coordinates with the exact expected set."""
+    expected_set = frozenset(expected)
+    seen_set = frozenset(seen)
+    return seen_set & expected_set, expected_set - seen_set
+
+
+def evaluate_pre_quorum(seen, anonymous_count, expected):
+    """Decide pre-metadata quorum: coordinate-exact set or legacy count.
+
+    Returns ``(matched, valid_seen, missing, dropped)`` so callers can prune
+    stale/wrong coordinates while preserving partial evidence for later ACKs.
+    """
+    expected_set = frozenset(expected)
+    if not expected_set:
+        return True, frozenset(), frozenset(), 0
+    seen_set = frozenset(seen)
+    if seen_set:
+        valid = seen_set & expected_set
+        missing = expected_set - valid
+        return not missing, valid, missing, len(seen_set) - len(valid)
+    matched = int(anonymous_count) >= len(expected_set)
+    missing = frozenset() if matched else expected_set
+    return matched, frozenset(), missing, 0
+
+
+def pp_leader_for_remote_stage(
+    local_pp_split: str,
+    local_pp_rank: int,
+    remote_pp_split: str,
+    remote_pp_rank: int,
+    *,
+    dsv41_layout: Dsv41Layout | None = None,
+) -> bool:
+    """Whether this local stage is the first sender for a remote PP stage."""
+    # The same exact layer sets drive leader selection and the ACK quorum.
+    # Swapping the roles gives the local ranks that can register this peer.
+    stages = effective_pp_producer_stages(
+        remote_pp_rank, remote_pp_split, local_pp_split, dsv41_layout=dsv41_layout
+    )
+    return not stages or local_pp_rank == stages[0]
+
+
+def tp_leader_for_remote(
+    tp_rank: int,
+    tp_size: int,
+    remote_tp_size: int,
+    remote_dcp_size: int = 1,
+) -> bool:
+    """Whether this local TP rank is the unique control sender for its slice."""
+    if remote_dcp_size > 1:
+        return True
+    if not tp_sizes_compatible(tp_size, remote_tp_size):
+        raise ValueError(
+            "Heterogeneous push requires local/remote TP sizes to divide "
+            f"one another: local={tp_size}, remote={remote_tp_size}"
         )
-        if eff_p & d_layers:
-            count += 1
-    return count
+    if tp_size <= remote_tp_size:
+        return True
+    tp_ratio = tp_size // remote_tp_size
+    return (tp_rank % tp_ratio) == 0
+
+
+def producer_tp_ranks_for_consumer(
+    consumer_tp_rank: int,
+    consumer_tp_size: int,
+    producer_tp_size: int,
+) -> tuple[int, ...]:
+    """Return producer TP ranks that must acknowledge one consumer TP slice.
+
+    Mirrors ``TransferTopology.handshake_target_ranks`` and explicitly rejects
+    non-integral TP ratios instead of silently electing wrong leaders/counts.
+    """
+    if (
+        consumer_tp_size <= 0
+        or producer_tp_size <= 0
+        or consumer_tp_rank < 0
+        or consumer_tp_rank >= consumer_tp_size
+    ):
+        raise ValueError(
+            "Invalid tensor parallel slice: "
+            f"consumer_tp_rank={consumer_tp_rank}, "
+            f"consumer_tp_size={consumer_tp_size}, "
+            f"producer_tp_size={producer_tp_size}"
+        )
+    if producer_tp_size >= consumer_tp_size:
+        if producer_tp_size % consumer_tp_size:
+            raise ValueError(
+                "Heterogeneous push requires producer/consumer TP sizes to "
+                f"divide one another: producer_tp_size={producer_tp_size}, "
+                f"consumer_tp_size={consumer_tp_size}"
+            )
+        ratio = producer_tp_size // consumer_tp_size
+        start = consumer_tp_rank * ratio
+        return tuple(range(start, start + ratio))
+    if consumer_tp_size % producer_tp_size:
+        raise ValueError(
+            "Heterogeneous push requires producer/consumer TP sizes to "
+            f"divide one another: producer_tp_size={producer_tp_size}, "
+            f"consumer_tp_size={consumer_tp_size}"
+        )
+    ratio = consumer_tp_size // producer_tp_size
+    return (consumer_tp_rank // ratio,)
+
+
+def validate_producer_kv_bound(
+    layout: Dsv41Layout | None, kv_layer_end: int | None
+) -> None:
+    """Never treat a missing KV source as an intentionally empty PP slice."""
+    if (
+        layout is not None
+        and layout.swa_bounded_replay
+        and layout.kv_source_layers
+        and kv_layer_end is not None
+        and (
+            type(kv_layer_end) is not int
+            or kv_layer_end <= max(layout.kv_source_layers)
+        )
+    ):
+        raise ValueError(
+            f"DeepSeek-V4.1 kv_layer_end={kv_layer_end!r} does not cover "
+            f"all KV sources {layout.kv_source_layers}"
+        )
+
+
+def expected_producer_coordinates(
+    consumer_pp_rank: int,
+    consumer_pp_split: str,
+    producer_pp_split: str,
+    *,
+    consumer_tp_rank: int = 0,
+    consumer_tp_size: int = 1,
+    producer_tp_size: int = 1,
+    dsv41_layout: Dsv41Layout | None = None,
+    kv_layer_end: int | None = None,
+) -> tuple[tuple[int, int], ...]:
+    """Enumerate exact ``(producer_pp, producer_tp)`` ACK coordinates for a D slice."""
+    validate_producer_kv_bound(dsv41_layout, kv_layer_end)
+    tp_ranks = producer_tp_ranks_for_consumer(
+        consumer_tp_rank, consumer_tp_size, producer_tp_size
+    )
+    stages = effective_pp_producer_stages(
+        consumer_pp_rank,
+        consumer_pp_split,
+        producer_pp_split,
+        dsv41_layout=dsv41_layout,
+        kv_layer_end=kv_layer_end,
+    )
+    return tuple((pp_rank, tp_rank) for pp_rank in stages for tp_rank in tp_ranks)
 
 
 def is_predictably_skipped_dsv41_stage(

@@ -4,6 +4,7 @@
 
 import time
 import uuid
+from functools import cached_property
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
@@ -17,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_sliding_window,
 )
 
+from ..ilu_nixl_common.dsv41 import tp_sizes_compatible
 from ..ilu_nixl_common.fp8_hetero.wire_layout import (
     HeteroDtypeConfig,
     _unwrap_push_connector,
@@ -25,6 +27,7 @@ from ..ilu_nixl_common.fp8_hetero.wire_layout import (
 )
 from ..ilu_nixl_common.pool_directory import PoolDirectory
 from ..ilu_nixl_common.pp_topology import resolve_pp_split
+from ..logical_kv_capability import resolve_logical_kv_capability
 from .base_scheduler import IluNixlPushBaseConnectorScheduler
 from .metadata import ChunkPushReqMeta, resolve_push_registration_timeout
 from .proxy_registration import ProxyRegistrationMixin
@@ -348,6 +351,48 @@ class IluNixlPushConnectorScheduler(
             params.get("remote_engine_id"),
         )
 
+    @cached_property
+    def _sequenced_pp_layout(self):
+        """Only models declaring shared-group PP capability support PP writers."""
+        config = self.vllm_config
+        if getattr(config.kv_transfer_config, "kv_role", None) != "kv_consumer":
+            return None
+        capability = resolve_logical_kv_capability(config)
+        if capability is None:
+            return None
+        layout = capability.layout
+        if not (
+            layout
+            and getattr(layout, "swa_bounded_replay", False)
+            and getattr(layout, "kv_source_layers", ())
+        ):
+            return None
+        capability.validate_decode_pp_split(config, pp_split=self._pp_split)
+        return layout
+
+    def _can_sequence_registration(self, pending):
+        if not getattr(self, "_reg_retries", 0) or not tp_sizes_compatible(
+            int(pending["decode_tp_size"]), int(pending["remote_tp_size"])
+        ):
+            return False
+        pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
+        if pp_size == 1:
+            return True
+        layout = self._sequenced_pp_layout
+        if layout is None or pending["decode_pp_split"] != self._pp_split:
+            return False
+        try:
+            counts = [int(n) for n in pending["remote_pp_split"].split(",")]
+            return (
+                int(pending["decode_pp_size"]) == pp_size
+                and len(counts) == int(pending["remote_pp_size"])
+                and all(n > 0 for n in counts)
+                and sum(counts)
+                in (layout.num_hidden_layers, max(layout.kv_source_layers) + 1)
+            )
+        except (AttributeError, TypeError, ValueError):
+            return False
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens: int):
         self._record_remote_decode(request)
         prefix_state = getattr(self, "prefix_state", None)
@@ -433,20 +478,6 @@ class IluNixlPushConnectorScheduler(
                 if not b.is_null and b.block_hash is None
             ),
         )
-        # A single sender per remote slice can account for its own writers.
-        # Shared-leader D slices retain the original wire until all followers
-        # can receive the same epoch and ACK state.
-        if (
-            getattr(self, "_reg_retries", 0)
-            and pending["decode_tp_size"] <= int(pending["remote_tp_size"])
-            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
-        ):
-            # The random epoch identifies the allocation. The sequence orders
-            # retirements within this decoder engine, independent of peer clocks.
-            self._reg_seq += 1
-            pending["reg_seq"] = self._reg_seq
-            pending["reg_epoch"] = allocation_epoch
-            pending["producer_request_id"] = params.get("remote_request_id")
         staged_map = getattr(self, "_pending_reg_staged_at", None)
         if not isinstance(staged_map, dict):
             staged_map = {}
@@ -475,6 +506,13 @@ class IluNixlPushConnectorScheduler(
             pending["decode_pp_size"] = params_decode_pp_size
         if params_decode_pp_split:
             pending["decode_pp_split"] = params_decode_pp_split
+        # Every PP/TP worker in this decoder receives the same allocation
+        # epoch. Only the elected publisher can retransmit each registration.
+        if self._can_sequence_registration(pending):
+            self._reg_seq += 1
+            pending["reg_seq"] = self._reg_seq
+            pending["reg_epoch"] = allocation_epoch
+            pending["producer_request_id"] = params.get("remote_request_id")
 
     # --- Chunked-bulk (P side, including Hybrid Split-Cadence Mamba) --- #
 

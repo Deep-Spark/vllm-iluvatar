@@ -45,6 +45,8 @@ from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from ..ilu_nixl_common.dsv41 import (
+    evaluate_pre_quorum,
+    expected_producer_coordinates,
     resolve_dsv41_layout,
     validate_decode_pp_split,
 )
@@ -192,6 +194,8 @@ class IluNixlPushConnectorWorkerMixin(
 
         # V2 bitset notification state on D
         self._recv_notif_bitsets: dict[str, set[tuple[int, int]]] = defaultdict(set)
+        self._recv_cancel_bitsets: dict[str, set[tuple[int, int]]] = defaultdict(set)
+        self._recv_cancel_anonymous_counts_by_req: dict[str, int] = defaultdict(int)
         self._failed_pre_recvs: set[str] = set()
 
         parallel_config = getattr(vllm_config, "parallel_config", None)
@@ -678,6 +682,7 @@ class IluNixlPushConnectorWorkerMixin(
                         epoch,
                         deadline,
                         shared=self._registration_has_other_sender(reg),
+                        engine_id=reg.get("remote_engine_id"),
                     )
         super().start_load_kv(metadata)
         if metadata.reqs_to_send:
@@ -797,6 +802,8 @@ class IluNixlPushConnectorWorkerMixin(
                 dead_eid = item
                 teardown_id = 0
             self._enqueue_disconnect(str(dead_eid), teardown_id)
+        if pending_recv_ids:
+            self._complete_empty_d_recvs(pending_recv_ids)
         self._link_pre_recvs()
         self._arm_chunk_requests(metadata)
 
@@ -2716,6 +2723,10 @@ class IluNixlPushConnectorWorkerMixin(
         active_rkeys: list[int] = []
         try:
             for remote_key in sorted(remote_agents):
+                with self._sending_transfers_lock:
+                    send_failed = req_id in self._send_failures
+                if send_failed or not self._session_accepts_work(engine_id):
+                    break
                 if remote_key in inactive_keys:
                     if (
                         not is_progress_only
@@ -3082,11 +3093,33 @@ class IluNixlPushConnectorWorkerMixin(
             if peer_invalid:
                 self._mark_remote_engine_invalidated(dst_engine_id)
             with self._sending_transfers_lock:
+                first_failure = request_id not in self._send_failures
                 self._send_failures.add(request_id)
             if not peer_invalid:
-                self._emit_registration_error(
-                    request_id, remote_request_id, dst_engine_id, remote_key
-                )
+                if first_failure:
+                    inactive = (
+                        getattr(self, "_inactive_remote_keys", {}).get(
+                            dst_engine_id, set()
+                        )
+                        if self._is_predictable_empty_producer()
+                        else set()
+                    )
+                    paired = sorted(
+                        k
+                        for k in self._remote_agents.get(dst_engine_id, ())
+                        if k not in inactive
+                    )
+                    target_keys = (
+                        paired if remote_key in paired else [remote_key, *paired]
+                    )
+                    for err_key in target_keys:
+                        self._emit_registration_error(
+                            request_id, remote_request_id, dst_engine_id, err_key
+                        )
+                else:
+                    self._emit_registration_error(
+                        request_id, remote_request_id, dst_engine_id, remote_key
+                    )
             if not self._handle_failed_transfer(request_id, handle):
                 return handle
             return None
@@ -3123,6 +3156,90 @@ class IluNixlPushConnectorWorkerMixin(
     def _complete_d_recv_notif(self, recv_req_id: str) -> None:
         self._recving_transfers.setdefault(recv_req_id, [])
 
+    def _expected_d_producer_coords(self, recv_req_id: str):
+        meta = getattr(self, "_recving_metadata", {}).get(recv_req_id)
+        if meta is None:
+            return None
+        remote = getattr(meta, "remote", None)
+        engine_id = getattr(remote, "engine_id", None) if remote is not None else None
+        consumer_pp_split = str(getattr(self, "pp_split", "") or "")
+        if not engine_id or not consumer_pp_split:
+            return None
+        producer_pp_split = str(getattr(meta, "remote_pp_split", "") or "")
+        if not producer_pp_split:
+            producer_pp_split = str(
+                getattr(self, "_remote_pp_split_by_engine", {}).get(engine_id, "")
+            )
+        if not producer_pp_split:
+            return None
+        producer_tp_size = None
+        topo = getattr(self, "transfer_topo", None)
+        if topo is not None:
+            try:
+                producer_tp_size = int(topo.get_engine_info(engine_id).remote_tp_size)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                producer_tp_size = None
+        if not producer_tp_size:
+            producer_tp_size = int(getattr(meta, "tp_size", 1) or 1)
+        kv_layer_end = getattr(self, "_remote_kv_layer_end_by_engine", {}).get(
+            engine_id
+        )
+        return expected_producer_coordinates(
+            consumer_pp_rank=int(getattr(self, "pp_rank", 0)),
+            consumer_pp_split=consumer_pp_split,
+            producer_pp_split=producer_pp_split,
+            consumer_tp_rank=int(getattr(self, "tp_rank", 0)),
+            consumer_tp_size=int(getattr(self, "world_size", 1)),
+            producer_tp_size=producer_tp_size,
+            dsv41_layout=getattr(self, "dsv41_layout", None),
+            kv_layer_end=kv_layer_end,
+        )
+
+    def _expected_d_notifications(self, recv_req_id, parsed):
+        expected_coords = None
+        if recv_req_id is not None:
+            expected_coords = self._expected_d_producer_coords(recv_req_id)
+        if expected_coords is not None:
+            return expected_coords, len(expected_coords)
+        n_producers = int(parsed.tp_size)
+        try:
+            tp_ratio = self.transfer_topo.tp_ratio(n_producers)
+        except AssertionError as exc:
+            raise ValueError(str(exc)) from exc
+        producers_per_consumer = -tp_ratio if n_producers > self.world_size else 1
+        return None, producers_per_consumer * int(parsed.pp_producers)
+
+    def _complete_empty_d_recvs(self, req_ids) -> None:
+        # Active registrations (including source-free slices) complete only
+        # through RegistrationRecovery.deliver_terminals, after its epoch,
+        # engine and generation checks.
+        active = getattr(getattr(self, "_recovery", None), "active", {})
+        disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", set())
+        scheduler_expired = getattr(self, "_scheduler_expired_recv_reqs", set())
+        aborted = getattr(self, "_aborted_recv_reqs", set())
+        for req_id in req_ids:
+            if req_id in active or req_id in getattr(self, "_recving_transfers", {}):
+                continue
+            if (
+                req_id in disconnect_failed
+                or req_id in scheduler_expired
+                or req_id in aborted
+            ):
+                continue
+            try:
+                expected_coords = self._expected_d_producer_coords(req_id)
+            except ValueError as exc:
+                logger.error(
+                    "Rejecting unsupported heterogeneous push topology for %s: %s",
+                    req_id,
+                    exc,
+                )
+                self._failed_recv_reqs.put(req_id)
+                continue
+            if expected_coords == ():
+                logger.debug("Completing source-free decode slice %s locally", req_id)
+                self._complete_d_recv_notif(req_id)
+
     def _is_settled_recv_base(self, req_id: str) -> bool:
         settled = getattr(self, "_settled_recv_bases", None)
         if not isinstance(settled, dict):
@@ -3149,6 +3266,70 @@ class IluNixlPushConnectorWorkerMixin(
                 self._failed_pre_recvs = set()
             self._failed_pre_recvs.add(notif_req_id)
 
+    def _clear_recv_quorum_state(self, recv_count_key: str) -> None:
+        bitsets = getattr(self, "_recv_notif_bitsets", None)
+        if isinstance(bitsets, dict):
+            bitsets.pop(recv_count_key, None)
+        cancel = getattr(self, "_recv_cancel_bitsets", None)
+        if isinstance(cancel, dict):
+            cancel.pop(recv_count_key, None)
+        cancel_anon = getattr(self, "_recv_cancel_anonymous_counts_by_req", None)
+        if isinstance(cancel_anon, dict):
+            cancel_anon.pop(recv_count_key, None)
+        counts = getattr(self, "consumer_notification_counts_by_req", None)
+        if isinstance(counts, dict):
+            counts.pop(recv_count_key, None)
+
+    def _pre_quorum_matches(
+        self,
+        recv_count_key: str,
+        expected_coords,
+        *,
+        cancel: bool,
+    ) -> bool:
+        attr = "_recv_cancel_bitsets" if cancel else "_recv_notif_bitsets"
+        bitsets = getattr(self, attr, None)
+        if not isinstance(bitsets, dict):
+            bitsets = {}
+            setattr(self, attr, bitsets)
+        seen = set(bitsets.get(recv_count_key, ()))
+        if cancel:
+            anon_counts = getattr(self, "_recv_cancel_anonymous_counts_by_req", None)
+            has_cancel_evidence = recv_count_key in bitsets or (
+                isinstance(anon_counts, dict) and recv_count_key in anon_counts
+            )
+            # An ERR clears all CANCEL/OK evidence before it reaches
+            # _failed_pre_recvs, whereas a CANCEL always records either a
+            # coordinate bitset (even if all coords later prune to empty) or
+            # a legacy anonymous CANCEL count.
+            if not has_cancel_evidence:
+                return True
+            anonymous_count = (
+                anon_counts.get(recv_count_key, 0)
+                if isinstance(anon_counts, dict)
+                else 0
+            )
+        else:
+            anonymous_count = self.consumer_notification_counts_by_req.get(
+                recv_count_key, 0
+            )
+        matched, valid_seen, _missing, dropped = evaluate_pre_quorum(
+            seen, anonymous_count, expected_coords
+        )
+        if dropped:
+            self._push_obs_stats().duplicate_notifs_ignored += dropped
+            bitsets[recv_count_key] = set(valid_seen)
+        return matched
+
+    def _prune_early_coords(self, seen, expected_coords) -> None:
+        # Partial evidence collected before metadata may never have reached
+        # the pre-receive quorum. Count only members of the proven writer set.
+        if expected_coords is not None and seen:
+            before = len(seen)
+            seen.intersection_update(expected_coords)
+            if len(seen) != before:
+                self._push_obs_stats().duplicate_notifs_ignored += before - len(seen)
+
     def _link_pre_recvs(self) -> None:
         if getattr(self, "_recovery", None) is not None:
             return  # Scoped results are delivered by the allocation ledger.
@@ -3159,8 +3340,26 @@ class IluNixlPushConnectorWorkerMixin(
                 recv_req_id = self._resolve_recving_req_id(pre_id)
                 if recv_req_id is None:
                     still_failed.add(pre_id)
-                else:
+                    continue
+                recv_count_key = f"recv:{canonical_base_req_id(pre_id)}"
+                try:
+                    expected_coords = self._expected_d_producer_coords(recv_req_id)
+                except ValueError as exc:
+                    logger.error(
+                        "Rejecting unsupported heterogeneous push topology for %s: %s",
+                        recv_req_id,
+                        exc,
+                    )
+                    self._clear_recv_quorum_state(recv_count_key)
                     self._failed_recv_reqs.put(recv_req_id)
+                    continue
+                if expected_coords is not None and not self._pre_quorum_matches(
+                    recv_count_key, expected_coords, cancel=True
+                ):
+                    still_failed.add(pre_id)
+                    continue
+                self._clear_recv_quorum_state(recv_count_key)
+                self._failed_recv_reqs.put(recv_req_id)
             self._failed_pre_recvs = still_failed
 
         if self.pre_recvs:
@@ -3170,6 +3369,24 @@ class IluNixlPushConnectorWorkerMixin(
                 if recv_req_id is None:
                     still_pending.add(pre_id)
                     continue
+                recv_count_key = f"recv:{canonical_base_req_id(pre_id)}"
+                try:
+                    expected_coords = self._expected_d_producer_coords(recv_req_id)
+                except ValueError as exc:
+                    logger.error(
+                        "Rejecting unsupported heterogeneous push topology for %s: %s",
+                        recv_req_id,
+                        exc,
+                    )
+                    self._clear_recv_quorum_state(recv_count_key)
+                    self._failed_recv_reqs.put(recv_req_id)
+                    continue
+                if expected_coords is not None and not self._pre_quorum_matches(
+                    recv_count_key, expected_coords, cancel=False
+                ):
+                    still_pending.add(pre_id)
+                    continue
+                self._clear_recv_quorum_state(recv_count_key)
                 self._complete_d_recv_notif(recv_req_id)
             self.pre_recvs = still_pending
 
@@ -3183,6 +3400,8 @@ class IluNixlPushConnectorWorkerMixin(
             self._recv_notif_bitsets = defaultdict(set)
         if not hasattr(self, "_recv_cancel_bitsets"):
             self._recv_cancel_bitsets = defaultdict(set)
+        if not hasattr(self, "_recv_cancel_anonymous_counts_by_req"):
+            self._recv_cancel_anonymous_counts_by_req = defaultdict(int)
         notified_req_ids: set[str] = set()
         errored_in_batch: set[str] = set()
 
@@ -3227,31 +3446,63 @@ class IluNixlPushConnectorWorkerMixin(
                         recv_req_id is None and self._is_settled_recv_base(req_id)
                     ):
                         continue
-                    n_producers = parsed.tp_size
-                    tp_ratio = self.transfer_topo.tp_ratio(n_producers)
-                    producers_per_consumer = (
-                        -tp_ratio if n_producers > self.world_size else 1
-                    )
-                    expected_notifications = (
-                        producers_per_consumer * parsed.pp_producers
-                    )
+                    try:
+                        expected_coords, expected_notifications = (
+                            self._expected_d_notifications(recv_req_id, parsed)
+                        )
+                    except ValueError as exc:
+                        logger.error(
+                            "Rejecting unsupported heterogeneous push CANCEL "
+                            "topology for %s: %s",
+                            req_id,
+                            exc,
+                        )
+                        self._fail_d_recv_notif(req_id)
+                        continue
                     if expected_notifications <= 0:
                         cancel_count = 1
                         expected_notifications = 1
                     elif parsed.src_pp is not None and parsed.src_tp is not None:
+                        writer_coord = (parsed.src_pp, parsed.src_tp)
+                        if (
+                            expected_coords is not None
+                            and writer_coord not in expected_coords
+                        ):
+                            self._push_obs_stats().duplicate_notifs_ignored += 1
+                            logger.debug(
+                                "Ignoring unexpected push CANCEL ack request=%s "
+                                "coord=%s expected=%s",
+                                req_id,
+                                writer_coord,
+                                expected_coords,
+                            )
+                            continue
                         cancel_seen = self._recv_cancel_bitsets[recv_count_key]
-                        cancel_seen.add((parsed.src_pp, parsed.src_tp))
+                        self._prune_early_coords(cancel_seen, expected_coords)
+                        cancel_seen.add(writer_coord)
                         cancel_count = len(cancel_seen)
                     else:
-                        cancel_seen = self._recv_cancel_bitsets[recv_count_key]
-                        cancel_seen.add((len(cancel_seen), 0))
-                        cancel_count = len(cancel_seen)
+                        self._recv_cancel_anonymous_counts_by_req[recv_count_key] += 1
+                        cancel_count = self._recv_cancel_anonymous_counts_by_req[
+                            recv_count_key
+                        ]
                     if cancel_count < expected_notifications:
                         continue
+                    if recv_req_id is None:
+                        # Keep CANCEL quorum evidence until metadata resolves
+                        # exact producer coordinates in _link_pre_recvs.
+                        self._fail_d_recv_notif(req_id)
+                        continue
                     errored_in_batch.add(cancel_key)
-                    self._recv_cancel_bitsets.pop(recv_count_key, None)
-                    self._recv_notif_bitsets.pop(recv_count_key, None)
-                    self.consumer_notification_counts_by_req.pop(recv_count_key, None)
+                    self._clear_recv_quorum_state(recv_count_key)
+                    failed_pre = getattr(self, "_failed_pre_recvs", None)
+                    if isinstance(failed_pre, set):
+                        self._failed_pre_recvs = {
+                            pre_id
+                            for pre_id in failed_pre
+                            if canonical_base_req_id(pre_id)
+                            != canonical_base_req_id(req_id)
+                        }
                     logger.info(
                         "Received quorum push CANCEL ack (%d/%d) for aborted "
                         "request %s; releasing KV immediately.",
@@ -3295,23 +3546,30 @@ class IluNixlPushConnectorWorkerMixin(
                             parsed.src_pp,
                             parsed.src_tp,
                         )
-                    self._recv_cancel_bitsets.pop(recv_count_key, None)
-                    self._recv_notif_bitsets.pop(recv_count_key, None)
-                    self.consumer_notification_counts_by_req.pop(recv_count_key, None)
+                    self._clear_recv_quorum_state(recv_count_key)
                     self._fail_d_recv_notif(req_id)
                     continue
 
-                n_producers = parsed.tp_size
-                tp_ratio = self.transfer_topo.tp_ratio(n_producers)
-                producers_per_consumer = (
-                    -tp_ratio if n_producers > self.world_size else 1
-                )
-                expected_notifications = producers_per_consumer * parsed.pp_producers
+                recv_req_id = self._resolve_recving_req_id(req_id)
+                if cancel_key in errored_in_batch or (
+                    recv_req_id is None and self._is_settled_recv_base(req_id)
+                ):
+                    continue
+                try:
+                    expected_coords, expected_notifications = (
+                        self._expected_d_notifications(recv_req_id, parsed)
+                    )
+                except ValueError as exc:
+                    logger.error(
+                        "Rejecting unsupported heterogeneous push topology for %s: %s",
+                        req_id,
+                        exc,
+                    )
+                    self._clear_recv_quorum_state(recv_count_key)
+                    self._fail_d_recv_notif(req_id)
+                    continue
                 if expected_notifications <= 0:
-                    self._recv_cancel_bitsets.pop(recv_count_key, None)
-                    self._recv_notif_bitsets.pop(recv_count_key, None)
-                    self.consumer_notification_counts_by_req.pop(recv_count_key, None)
-                    recv_req_id = self._resolve_recving_req_id(req_id)
+                    self._clear_recv_quorum_state(recv_count_key)
                     if recv_req_id is not None:
                         self._complete_d_recv_notif(recv_req_id)
                     else:
@@ -3319,8 +3577,22 @@ class IluNixlPushConnectorWorkerMixin(
                     continue
 
                 if parsed.src_pp is not None and parsed.src_tp is not None:
-                    seen = self._recv_notif_bitsets[recv_count_key]
                     writer_coord = (parsed.src_pp, parsed.src_tp)
+                    if (
+                        expected_coords is not None
+                        and writer_coord not in expected_coords
+                    ):
+                        self._push_obs_stats().duplicate_notifs_ignored += 1
+                        logger.debug(
+                            "Ignoring unexpected push recv notification request=%s "
+                            "coord=%s expected=%s",
+                            req_id,
+                            writer_coord,
+                            expected_coords,
+                        )
+                        continue
+                    seen = self._recv_notif_bitsets[recv_count_key]
+                    self._prune_early_coords(seen, expected_coords)
                     if writer_coord in seen:
                         self._push_obs_stats().duplicate_notifs_ignored += 1
                         continue
@@ -3343,13 +3615,18 @@ class IluNixlPushConnectorWorkerMixin(
                         expected_notifications,
                     )
                     continue
-                self._recv_cancel_bitsets.pop(recv_count_key, None)
-                self._recv_notif_bitsets.pop(recv_count_key, None)
-                self.consumer_notification_counts_by_req.pop(recv_count_key, None)
-                recv_req_id = self._resolve_recving_req_id(req_id)
                 if recv_req_id is not None:
+                    self._clear_recv_quorum_state(recv_count_key)
+                    self.pre_recvs.discard(req_id)
+                    self.pre_recvs = {
+                        pre_id
+                        for pre_id in self.pre_recvs
+                        if canonical_base_req_id(pre_id)
+                        != canonical_base_req_id(req_id)
+                    }
                     self._complete_d_recv_notif(recv_req_id)
                 else:
+                    # Keep quorum evidence until metadata resolves exact coords.
                     self.pre_recvs.add(req_id)
                 continue
 

@@ -33,6 +33,7 @@ from ..ilu_nixl_common.dsv41 import (
     effective_pp_producers,
     is_predictably_skipped_dsv41_stage,
     resolve_wire_format_tags,
+    source_layer_pp_targets,
     validate_dsv41_peer_handshake,
     wire_dsv41_layout,
 )
@@ -120,7 +121,27 @@ class IluNixlPushWorkerMixin:
         local_pp_rank: int,
         remote_pp_split: str,
         local_layer_region_ids: dict[str, list[int]] | None = None,
+        *,
+        dsv41_layout=None,
+        kv_layer_end: int | None = None,
     ) -> list[int]:
+        if (
+            dsv41_layout is not None
+            and getattr(dsv41_layout, "swa_bounded_replay", False)
+            and getattr(dsv41_layout, "kv_source_layers", ())
+        ):
+            local_start, local_end = pp_layer_range(
+                local_pp_split, local_pp_rank, local_layer_region_ids
+            )
+            targets = source_layer_pp_targets(
+                local_start,
+                local_end,
+                remote_pp_split,
+                dsv41_layout=dsv41_layout,
+                kv_layer_end=kv_layer_end,
+            )
+            if targets is not None:
+                return list(targets)
         return target_pp_ranks(
             local_pp_split,
             local_pp_rank,
@@ -1397,6 +1418,7 @@ class IluNixlPushWorkerMixin:
 
         recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
         cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
+        cancel_anon = getattr(self, "_recv_cancel_anonymous_counts_by_req", None)
         notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
         pre_recvs = getattr(self, "pre_recvs", None)
         failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
@@ -1426,6 +1448,8 @@ class IluNixlPushWorkerMixin:
                     recv_bitsets.pop(count_key, None)
                 if isinstance(cancel_bitsets, dict):
                     cancel_bitsets.pop(count_key, None)
+                if isinstance(cancel_anon, dict):
+                    cancel_anon.pop(count_key, None)
                 if isinstance(notif_counts, dict):
                     notif_counts.pop(count_key, None)
                 if isinstance(pre_recvs, set):
@@ -1485,6 +1509,7 @@ class IluNixlPushWorkerMixin:
         disconnect_failed = getattr(self, "_disconnect_failed_recv_reqs", None)
         recv_bitsets = getattr(self, "_recv_notif_bitsets", None)
         cancel_bitsets = getattr(self, "_recv_cancel_bitsets", None)
+        cancel_anon = getattr(self, "_recv_cancel_anonymous_counts_by_req", None)
         notif_counts = getattr(self, "consumer_notification_counts_by_req", None)
         pre_recvs = getattr(self, "pre_recvs", None)
         failed_pre_recvs = getattr(self, "_failed_pre_recvs", None)
@@ -1546,6 +1571,8 @@ class IluNixlPushWorkerMixin:
                             recv_bitsets.pop(count_key, None)
                         if isinstance(cancel_bitsets, dict):
                             cancel_bitsets.pop(count_key, None)
+                        if isinstance(cancel_anon, dict):
+                            cancel_anon.pop(count_key, None)
                         if isinstance(notif_counts, dict):
                             notif_counts.pop(count_key, None)
                         if isinstance(pre_recvs, set):

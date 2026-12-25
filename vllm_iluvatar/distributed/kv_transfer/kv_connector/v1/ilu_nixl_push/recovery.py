@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import queue
@@ -22,15 +23,21 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_path
 
+from ..ilu_nixl_common.dsv41 import expected_producer_coordinates
 from ..ilu_nixl_common.types import encode_push_reg_wire, parse_push_notif
 from .chunk_tracker import RegistrationKey, registration_key
 from .handshake import is_nixl_peer_invalid_error
+from .lifecycle import RemoteSessionState
 
 logger = init_logger(__name__)
 REG_ACK = b"PUSH_REG_ACK:"
 REG_RESULT = b"PUSH_REG_RESULT:"
 REG_RELAY = "push_reg_relay_v1"
 MAX_RECORDS = 65536
+# Only for sequenced results that can overtake a sibling's model step.
+MAX_PREACTIVATION_RESULTS = 1024
+PREACTIVATION_TTL_S = 5.0
+_RESULT_PRIORITY = {"CANCEL": 0, "ERR": 1, "OK": 2}
 MAX_RELAY_BYTES = 8 << 20
 MAX_RELAY_JOBS = 64
 
@@ -67,6 +74,8 @@ class Registration:
     epoch: str
     reliable: bool
     send_ranks: set[int]
+    expected_writers: frozenset[int] | None = None
+    tagged_results: bool = False
     acked: set[int] = field(default_factory=set)
     completed: set[int] = field(default_factory=set)
     cancelled: set[int] = field(default_factory=set)
@@ -173,10 +182,10 @@ class RegistrationRecovery:
         # One reservation per allocation, independent of writer fan-out.
         # Keep the exact sender index through drain and the full late-packet
         # window. Only the expiry queue needs ordering.
-        self._legacy_retired: set[tuple[str, bytes]] = set()
-        self._legacy_expiry: deque[tuple[float, tuple[tuple[str, bytes], ...]]] = (
-            deque()
-        )
+        self._legacy_retired: set[tuple[str, bytes | None]] = set()
+        self._legacy_expiry: deque[
+            tuple[float, tuple[tuple[str, bytes | None], ...]]
+        ] = deque()
         self._legacy_inflight = 0
         self._legacy_waiting: OrderedDict[str, Registration] = OrderedDict()
         self.receipts: OrderedDict[RegistrationKey, Receipt] = OrderedDict()
@@ -187,6 +196,12 @@ class RegistrationRecovery:
         self.safety = queue.SimpleQueue()
         self._lock = threading.RLock()
         self.active: dict[str, str] = {}
+        # The elected PP/TP sender may publish before a follower's local
+        # handshake finishes. Only live shared allocations can buffer results.
+        self._early_results: dict[str, dict[tuple, tuple]] = {}
+        self._early_engines: dict[str, str] = {}
+        self._early_count = 0
+        self._preactivation: OrderedDict[tuple, tuple] = OrderedDict()
         self._unpublished: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
         self._relay_executor = ThreadPoolExecutor(
@@ -195,8 +210,20 @@ class RegistrationRecovery:
         self._relay_slots = threading.BoundedSemaphore(MAX_RELAY_JOBS)
         self.next_tick = math.inf
 
-    def activate(self, rid, epoch, deadline, *, shared=False):
+    def activate(self, rid, epoch, deadline, *, shared=False, engine_id=None):
         with self._lock:
+            if self.active.get(rid) != epoch:
+                self._abandon_early(rid)
+                if shared:
+                    self._expire_legacy_receipts(time.perf_counter())
+                    self._early_results[rid] = {}
+                    if engine_id is None:
+                        meta = getattr(self.w, "_recving_metadata", {}).get(rid)
+                        engine_id = getattr(
+                            getattr(meta, "remote", None), "engine_id", None
+                        )
+                    if engine_id:
+                        self._early_engines[rid] = engine_id
             # Only the exclusive publisher can prove that no writer has seen
             # these pages. Repeated activation must not erase a previous send.
             if shared:
@@ -205,6 +232,238 @@ class RegistrationRecovery:
                 self._unpublished[rid] = epoch
             self.active[rid] = epoch
             self._deadlines[rid] = deadline
+            if self._preactivation:
+                self._promote_preactivation(rid, epoch, self._early_engines.get(rid))
+
+    def _expire_preactivation(self, now):
+        while (
+            self._preactivation and next(iter(self._preactivation.values()))[0] <= now
+        ):
+            self._preactivation.popitem(last=False)
+
+    def _quarantine_tagged(self, parsed, notif, source, epoch, engine):
+        # Until a local allocation exists a notification can neither confirm
+        # completion nor create a registration. Never infer a legacy epoch.
+        if (
+            not self.limit
+            or not isinstance(source, bytes)
+            or not source
+            or not engine
+            or not parsed.req_id
+            or len(epoch) != 32
+            or any(c not in "0123456789abcdef" for c in epoch)
+            or parsed.src_pp is None
+            or parsed.src_tp is None
+            or parsed.status not in _RESULT_PRIORITY
+            or len(notif) + len(source) > 8192
+        ):
+            return
+        now = time.perf_counter()
+        self._expire_preactivation(now)
+        generation, max_gen, _accepts, is_closed, is_draining_or_stuck = (
+            self._session_snapshot(engine)
+        )
+        if is_draining_or_stuck or (not generation and max_gen):
+            return
+        key = (
+            parsed.req_id,
+            epoch,
+            engine,
+            source,
+            generation,
+            is_closed,
+            parsed.src_pp,
+            parsed.src_tp,
+        )
+        previous = self._preactivation.get(key)
+        priority = _RESULT_PRIORITY[parsed.status]
+        if previous is not None:
+            if priority >= previous[1]:
+                return
+            deadline = previous[0]  # Duplicates cannot prolong retention.
+        else:
+            if len(self._preactivation) >= MAX_PREACTIVATION_RESULTS:
+                return
+            deadline = now + PREACTIVATION_TTL_S
+        self._preactivation[key] = (deadline, priority, notif, parsed, max_gen)
+
+    def _session_snapshot(self, engine):
+        lock = getattr(self.w, "_session_lock", None)
+        with lock or contextlib.nullcontext():
+            session = getattr(self.w, "_remote_sessions", {}).get(engine)
+            gen = getattr(session, "generation", 0)
+            max_gen = getattr(self.w, "_engine_generations", {}).get(engine, 0)
+            state = getattr(session, "state", None)
+            is_closed = state == RemoteSessionState.CLOSED
+            is_draining_or_stuck = bool(
+                getattr(session, "is_draining_or_stuck", False)
+            ) or state in (RemoteSessionState.DRAINING, RemoteSessionState.STUCK)
+            accepts = (
+                True
+                if session is None
+                else getattr(
+                    session,
+                    "accepts_work",
+                    not is_draining_or_stuck and not is_closed,
+                )
+            )
+        return gen, max_gen, accepts, is_closed, is_draining_or_stuck
+
+    def _is_handshake_upgrade(
+        self,
+        engine,
+        captured_gen,
+        current_gen,
+        *,
+        tagged: bool,
+        captured_closed: bool = False,
+        captured_max_gen: int = 0,
+    ):
+        gen, max_gen, accepts, is_closed, is_draining_or_stuck = self._session_snapshot(
+            engine
+        )
+        if not accepts or is_closed or is_draining_or_stuck or gen != current_gen:
+            return False
+        if (
+            captured_gen == 0
+            and current_gen == 1
+            and not captured_closed
+            and captured_max_gen == 0
+            and max_gen <= 1
+        ):
+            return True
+        return bool(
+            tagged
+            and captured_closed
+            and captured_gen >= 1
+            and captured_max_gen == captured_gen
+            and current_gen == captured_gen + 1
+            and max_gen <= current_gen
+        )
+
+    def _promote_preactivation(self, rid, epoch, engine):
+        self._expire_preactivation(time.perf_counter())
+        for key in tuple(self._preactivation):
+            if key[0] != rid:
+                continue
+            _, _, notif, parsed, captured_max_gen = self._preactivation.pop(key)
+            if key[1] != epoch or key[2] != engine:
+                continue
+            self._remember_early(
+                parsed,
+                notif,
+                key[3],
+                epoch=epoch,
+                engine=engine,
+                captured_generation=key[4],
+                captured_closed=key[5],
+                captured_max_gen=captured_max_gen,
+            )
+
+    def _take_early(self, rid):
+        self._early_engines.pop(rid, None)
+        results = self._early_results.pop(rid, {})
+        self._early_count -= len(results)
+        return results.values()
+
+    def _abandon_early(self, rid):
+        if rid not in self._early_results:
+            return
+        self._take_early(rid)
+        # A sibling may have published before this worker learned any peer
+        # names. An untagged result for this ID cannot yet be attributed to a
+        # subsequent allocation. Reserve the ID for the usual late-packet lease.
+        key = (rid, None)
+        if key not in self._legacy_retired:
+            self._legacy_retired.add(key)
+            deadline = time.perf_counter() + self.w._max_lease_duration
+            self._legacy_expiry.append((deadline, (key,)))
+
+    def _remember_early(
+        self,
+        parsed,
+        notif,
+        source,
+        *,
+        epoch=None,
+        engine=None,
+        captured_generation=None,
+        captured_closed=False,
+        captured_max_gen=0,
+    ):
+        rid = parsed.req_id
+        bucket = self._early_results.get(rid)
+        if (
+            bucket is None
+            or source is None
+            or parsed.status not in _RESULT_PRIORITY
+            or time.perf_counter() >= self._deadlines[rid]
+        ):
+            return
+        expected_engine = self._early_engines.get(rid)
+        tagged = epoch is not None
+        if tagged:
+            if self.active.get(rid) != epoch or (
+                expected_engine and engine != expected_engine
+            ):
+                return
+        else:
+            engine = expected_engine
+            if (rid, source) in self._legacy_retired or (
+                rid,
+                None,
+            ) in self._legacy_retired:
+                return
+        if not isinstance(engine, str) or not engine:
+            return
+        generation, max_gen, _accepts, is_closed, is_draining_or_stuck = (
+            self._session_snapshot(engine)
+        )
+        if is_draining_or_stuck:
+            return
+        if captured_generation is not None:
+            if generation != captured_generation:
+                if not self._is_handshake_upgrade(
+                    engine,
+                    captured_generation,
+                    generation,
+                    tagged=tagged,
+                    captured_closed=captured_closed,
+                    captured_max_gen=captured_max_gen,
+                ):
+                    return
+            elif not captured_closed and is_closed:
+                return
+        if generation == 0 and max_gen:
+            return  # A closed session is not a first handshake.
+        key = (
+            tagged,
+            engine,
+            generation,
+            is_closed,
+            source,
+            parsed.src_pp,
+            parsed.src_tp,
+        )
+        priority = _RESULT_PRIORITY[parsed.status]
+        previous = bucket.get(key)
+        if previous is None:
+            if self._early_count >= MAX_RECORDS:
+                return
+            self._early_count += 1
+        elif priority >= previous[0]:
+            return
+        # Failures supersede a buffered OK even if the global budget is full.
+        bucket[key] = (
+            priority,
+            notif,
+            source,
+            engine,
+            generation,
+            tagged,
+            is_closed,
+            max_gen,
+        )
 
     @staticmethod
     def _allocation_epoch(data):
@@ -244,6 +503,55 @@ class RegistrationRecovery:
     def start(self, data, targets, send_ranks=None):
         with self._lock:
             return self._start(data, targets, send_ranks)
+
+    def _exact_writer_keys(self, data):
+        w = self.w
+        layout = getattr(w, "dsv41_layout", None)
+        if (
+            layout is None
+            or not getattr(layout, "swa_bounded_replay", False)
+            or not getattr(layout, "kv_source_layers", ())
+        ):
+            return None
+        eid = data.get("remote_engine_id")
+        peer_split = getattr(w, "_remote_pp_split_by_engine", {}).get(eid, "")
+        local_split = getattr(w, "pp_split", "")
+        producer_pp_split = str(data.get("remote_pp_split") or peer_split or "")
+        consumer_pp_split = str(data.get("decode_pp_split") or local_split or "")
+        if not producer_pp_split or not consumer_pp_split:
+            return None
+        tp = int(data.get("remote_tp_size") or 0)
+        if tp <= 0:
+            return None
+        consumer_tp_size = int(
+            getattr(w, "world_size", 0) or data.get("decode_tp_size") or 1
+        )
+        # A stale registration must not turn a nonempty local slice into a
+        # source-free success, or publish addresses to a previous layout.
+        p_counts = tuple(map(int, producer_pp_split.split(",")))
+        d_counts = tuple(map(int, consumer_pp_split.split(",")))
+        if (
+            len(p_counts) != int(data.get("remote_pp_size", len(p_counts)))
+            or len(d_counts) != int(data.get("decode_pp_size", len(d_counts)))
+            or len(d_counts) != int(getattr(w, "pp_world_size", len(d_counts)))
+            or consumer_tp_size != int(data.get("decode_tp_size", consumer_tp_size))
+            or (peer_split and p_counts != tuple(map(int, peer_split.split(","))))
+            or (local_split and d_counts != tuple(map(int, local_split.split(","))))
+            or sum(p_counts) <= max(layout.kv_source_layers)
+            or sum(d_counts) != layout.num_hidden_layers
+        ):
+            raise ValueError("DSv4.1 registration disagrees with the PP/TP topology")
+        coords = expected_producer_coordinates(
+            consumer_pp_rank=int(getattr(w, "pp_rank", 0)),
+            consumer_pp_split=consumer_pp_split,
+            producer_pp_split=producer_pp_split,
+            consumer_tp_rank=int(getattr(w, "tp_rank", 0)),
+            consumer_tp_size=consumer_tp_size,
+            producer_tp_size=tp,
+            dsv41_layout=layout,
+            kv_layer_end=getattr(w, "_remote_kv_layer_end_by_engine", {}).get(eid),
+        )
+        return {pp_rank * tp + tp_rank for pp_rank, tp_rank in coords}
 
     def _start(self, data, targets, send_ranks, *, queued=False):
         rid = data["request_id"]
@@ -287,32 +595,64 @@ class RegistrationRecovery:
         if send_ranks != targets.keys():
             self._unpublished.pop(rid, None)
         caps = self.peers.get(engine, {})
-        reliable = bool(
+        # Followers never retransmit, but they must enforce the same
+        # sequenced result protocol as the elected publisher.
+        tagged_results = bool(
             self.limit
-            and data.get("reg_epoch")
-            and send_ranks
+            and data.get("reg_epoch") == epoch
             and targets
             and targets.keys() <= caps.keys()
         )
+        reliable = tagged_results and bool(send_ranks)
+        try:
+            expected_writers = self._exact_writer_keys(data)
+        except (TypeError, ValueError) as exc:
+            logger.error(
+                "Reject unsupported heterogeneous PUSH_REG topology req=%s: %s",
+                rid,
+                exc,
+            )
+            self.w._failed_recv_reqs.put(rid)
+            return True
+        source_free = expected_writers is not None and not expected_writers
         writers = (
             {rank for rank in targets if caps[rank]}
-            if reliable
+            if tagged_results
             else targets.keys() & self.peer_writers.get(engine, set(targets))
         )
-        if not writers:
+        if expected_writers is not None:
+            if source_free:
+                writers = set()
+            else:
+                missing_expected = expected_writers - writers
+                if missing_expected:
+                    logger.error(
+                        "PUSH_REG heterogeneous topology missing expected writers "
+                        "req=%s missing=%s",
+                        rid,
+                        sorted(missing_expected),
+                    )
+                    self.w._failed_recv_reqs.put(rid)
+                    return True
+                writers = set(expected_writers)
+        if not writers and not source_free:
             # A receive with no provable writer quorum cannot consume KV.
             self.w._failed_recv_reqs.put(rid)
             return True
-        if not reliable:
+        if not tagged_results and not source_free:
             candidates = {(rid, _agent_key(targets[rank])) for rank in writers}
             self._expire_legacy_receipts(now)
-            if any(
-                key in self._legacy_retired
-                or (
-                    key in self._legacy_receives
-                    and self._legacy_receives[key] is not previous
+            if (
+                len(candidates) != len(writers)
+                or (rid, None) in self._legacy_retired
+                or any(
+                    key in self._legacy_retired
+                    or (
+                        key in self._legacy_receives
+                        and self._legacy_receives[key] is not previous
+                    )
+                    for key in candidates
                 )
-                for key in candidates
             ):
                 logger.warning(
                     "PUSH_REG cannot disambiguate legacy receive req=%s", rid
@@ -320,6 +660,33 @@ class RegistrationRecovery:
                 self.w._failed_recv_reqs.put(rid)
                 return True
         wire = self._registration_wire(data, reliable)
+        if self.active.get(rid) != epoch or now >= deadline:
+            return True
+        if source_free:
+            self._unpublished.pop(rid, None)
+            self._take_early(rid)
+            state = Registration(
+                data,
+                wire,
+                targets,
+                set(),
+                self._generation(engine),
+                deadline,
+                now,
+                epoch,
+                reliable,
+                send_ranks,
+                expected_writers=frozenset(),
+            )
+            state.settled = True
+            if previous is not None:
+                self._unbind_legacy(previous)
+            self.pending[rid] = state
+            self._queue_terminal(state, False)
+            return True
+        expected_frozen = (
+            frozenset(expected_writers) if expected_writers is not None else None
+        )
         state = Registration(
             data,
             wire,
@@ -331,12 +698,12 @@ class RegistrationRecovery:
             epoch,
             reliable,
             send_ranks,
+            expected_writers=expected_frozen,
+            tagged_results=tagged_results,
         )
-        if self.active.get(rid) != epoch or now >= deadline:
-            return True
         if previous is not None:
             self._unbind_legacy(previous)
-        if not reliable:
+        if not tagged_results:
             # Independent workers cannot queue a shared publication: the
             # leader could time out without sending while followers are
             # already waiting for its cancellation. Retain these by lease.
@@ -351,6 +718,40 @@ class RegistrationRecovery:
             self._legacy_inflight += 1
             self._legacy_receives.update((key, state) for key in candidates)
         self.pending[rid] = state
+        # Errors and cancellation take precedence over buffered OKs. Before
+        # publication only writers served by a sibling could have completed.
+        early = self._take_early(rid)
+        if early:
+            sibling_sources = {
+                _agent_key(targets[rank]) for rank in state.writers - state.send_ranks
+            }
+            for (
+                _,
+                notif,
+                source,
+                eid,
+                generation,
+                tagged,
+                captured_closed,
+                captured_max_gen,
+            ) in sorted(early, key=lambda item: item[0]):
+                if eid != engine or source not in sibling_sources:
+                    continue
+                if (
+                    generation == state.generation and not captured_closed
+                ) or self._is_handshake_upgrade(
+                    engine,
+                    generation,
+                    state.generation,
+                    tagged=tagged,
+                    captured_closed=captured_closed,
+                    captured_max_gen=captured_max_gen,
+                ):
+                    # Recheck the negotiated protocol, source and coordinates
+                    # against the installed state under this reentrant lock.
+                    self.consume(notif, source)
+        if state.cancelling or state.settled:
+            return True
         if send_ranks:
             self._send(state, send_ranks, now)
         else:
@@ -437,6 +838,7 @@ class RegistrationRecovery:
         eid = data["remote_engine_id"]
         wire = state.wire
         cancelling = state.cancelling
+        wire_sequenced = state.tagged_results if cancelling else state.reliable
         if cancelling:
             wire = self._registration_wire(
                 dict(
@@ -445,10 +847,10 @@ class RegistrationRecovery:
                     notify_release_only=True,
                     cancel_active_recv=True,
                 ),
-                state.reliable,
+                wire_sequenced,
             )
         generation = state.generation
-        relay = state.reliable and state.attempts == self.limit
+        relay = wire_sequenced and state.attempts == self.limit
         stats = w._push_obs_stats()
         if state.attempts:
             logger.warning(
@@ -528,7 +930,7 @@ class RegistrationRecovery:
                 sent_any = True
         w._push_reg_retried_reqs.discard(data["request_id"])
 
-    def cancel(self, state, reason):
+    def cancel(self, state, reason, *, skip=()):
         if state.cancelling or state.settled:
             return
         logger.error("PUSH_REG cancel reason=%s %s", reason, state.snapshot())
@@ -540,8 +942,13 @@ class RegistrationRecovery:
         )
         state.attempts = 0
         self.w._push_obs_stats().registration_cancels += 1
-        if state.send_ranks:
-            self._send(state, state.send_ranks, time.perf_counter())
+        cancel_ranks = (
+            (state.writers | state.send_ranks) - state.cancelled - set(skip)
+            if state.tagged_results
+            else state.send_ranks
+        )
+        if cancel_ranks:
+            self._send(state, cancel_ranks, time.perf_counter())
         else:
             state.next_send = math.inf
             self.next_tick = min(self.next_tick, state.drain_deadline)
@@ -572,20 +979,29 @@ class RegistrationRecovery:
                     state.next_send = math.inf
                 continue
             if now >= state.next_send:
-                missing = (
-                    state.writers - state.cancelled
-                    if state.cancelling
-                    else state.missing
-                )
-                missing = missing & state.send_ranks
-                if state.reliable and missing and state.attempts <= self.limit:
-                    self._send(state, missing, now)
-                elif (
-                    state.reliable and not state.cancelling and missing & state.writers
-                ):
-                    self.cancel(state, "missing ACK")
+                if state.cancelling:
+                    cancel_ranks = (
+                        state.writers | state.send_ranks
+                        if state.tagged_results
+                        else state.send_ranks
+                    )
+                    missing = (state.writers - state.cancelled) & cancel_ranks
+                    if (
+                        state.tagged_results
+                        and missing
+                        and state.attempts <= self.limit
+                    ):
+                        self._send(state, missing, now)
+                    else:
+                        state.next_send = math.inf
                 else:
-                    state.next_send = math.inf
+                    missing = state.missing & state.send_ranks
+                    if state.reliable and missing and state.attempts <= self.limit:
+                        self._send(state, missing, now)
+                    elif state.reliable and missing & state.writers:
+                        self.cancel(state, "missing ACK")
+                    else:
+                        state.next_send = math.inf
             expiry = state.drain_deadline if state.cancelling else state.deadline
             self.next_tick = min(self.next_tick, expiry, state.next_send)
         self._expire_receipts(now)
@@ -600,6 +1016,7 @@ class RegistrationRecovery:
         with self._lock:
             now = time.perf_counter()
             self._expire_legacy_receipts(now)
+            self._expire_preactivation(now)
             while self._legacy_waiting and not self._legacy_full():
                 rid, state = self._legacy_waiting.popitem(last=False)
                 if not self.registration_current(state.data):
@@ -611,6 +1028,8 @@ class RegistrationRecovery:
             if self.next_tick <= now:
                 self._tick(now)
             wake = self.next_tick
+            if self._preactivation:
+                wake = min(wake, next(iter(self._preactivation.values()))[0])
             if self._legacy_waiting and self._legacy_expiry:
                 wake = min(wake, self._legacy_expiry[0][0])
             return None if math.isinf(wake) else max(0.0, wake - now)
@@ -618,6 +1037,7 @@ class RegistrationRecovery:
     def finished(self, rid, failed):
         with self._lock:
             epoch = self.active.pop(rid, None)
+            self._abandon_early(rid)
             self._deadlines.pop(rid, None)
             if epoch is None:
                 return
@@ -650,7 +1070,7 @@ class RegistrationRecovery:
             self._legacy_retired.difference_update(keys)
 
     def _unbind_legacy(self, state):
-        if state.reliable:
+        if state.tagged_results or not state.writers:
             return ()
         self._legacy_inflight -= 1
         rid = state.data["request_id"]
@@ -712,13 +1132,22 @@ class RegistrationRecovery:
 
         with self._lock:
             if not (tagged_ack or tagged_result):
+                if (parsed.req_id, source) not in self._legacy_receives:
+                    self._remember_early(parsed, notif, source)
                 return self._consume_legacy(parsed, source)
+            if not isinstance(epoch, str) or not isinstance(eid, str):
+                return True
             state = self.pending.get(rid)
             if state is None or state.epoch != epoch:
                 state = self.draining.get((rid, epoch))
+            if tagged_result and state is None:
+                if rid in self.active:
+                    self._remember_early(parsed, notif, source, epoch=epoch, engine=eid)
+                else:
+                    self._quarantine_tagged(parsed, notif, source, epoch, eid)
+                return True
             if (
                 state is None
-                or not state.reliable
                 or state.settled
                 or state.data["remote_engine_id"] != eid
                 or not self._original_session(state)
@@ -726,13 +1155,16 @@ class RegistrationRecovery:
                 return True
             if tagged_ack:
                 if (
-                    not state.cancelling
+                    state.reliable
+                    and not state.cancelling
                     and rank in state.targets
                     and _agent_key(state.targets[rank]) == source
                     and rank not in state.acked
                 ):
                     state.acked.add(rank)
                     self.w._push_obs_stats().registration_acks += 1
+                return True
+            if not state.tagged_results:
                 return True
             tp = int(state.data["remote_tp_size"])
             if (
@@ -782,22 +1214,36 @@ class RegistrationRecovery:
             self.terminals.put((state, failed))
 
     def _consume_result(self, state, rank, parsed):
+        if rank not in state.writers:
+            self.w._push_obs_stats().duplicate_notifs_ignored += 1
+            return
         rid, epoch = state.data["request_id"], state.epoch
         if not state.cancelling and time.perf_counter() >= state.deadline:
             self.cancel(state, "receive deadline")
         if parsed.status == "ERR":
             self.cancel(state, "WRITE error")
-            if not state.reliable:
+            if not state.tagged_results:
                 self._queue_terminal(state, True)
             return
+        tp = int(state.data["remote_tp_size"])
+        if state.expected_writers is not None:
+            expected_pp_count = len({r // tp for r in state.expected_writers})
+            topology_ok = (
+                parsed.tp_size == tp and parsed.pp_producers == expected_pp_count
+            )
+        else:
+            topology_ok = parsed.tp_size == tp and parsed.pp_producers * max(
+                tp // self.w.world_size, 1
+            ) == len(state.writers)
         if parsed.status == "CANCEL" and not state.cancelling:
-            self.cancel(state, "producer aborted")
+            if topology_ok:
+                self.cancel(state, "producer aborted", skip=(rank,))
+            else:
+                self.cancel(state, "producer topology mismatch")
+                return
         if state.settled or parsed.status != ("CANCEL" if state.cancelling else "OK"):
             return
-        tp = int(state.data["remote_tp_size"])
-        if parsed.tp_size != tp or parsed.pp_producers * max(
-            tp // self.w.world_size, 1
-        ) != len(state.writers):
+        if not topology_ok:
             self.cancel(state, "producer topology mismatch")
             return
         seen = state.cancelled if state.cancelling else state.completed

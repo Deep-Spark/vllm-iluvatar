@@ -30,12 +30,14 @@ from vllm_iluvatar.models.glm5next.state_layout import (
 )
 
 from ..ilu_nixl_common.dsv41 import (
+    pp_leader_for_remote_stage,
     resolve_wire_format_tags,
+    tp_leader_for_remote,
+    validate_producer_kv_bound,
     validate_wire_format_tags,
     wire_dsv41_layout,
 )
 from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
-from ..ilu_nixl_common.pp_topology import parse_pp_stage_layer_sets
 from ..ilu_nixl_common.types import encode_push_reg_wire
 from .lifecycle import PEER_ROUTE_TABLES, RemoteEngineSession, RemoteSessionState
 from .metadata import (
@@ -181,10 +183,12 @@ class HandshakeMixin:
         self, remote_tp_size: int, remote_dcp_size: int = 1
     ) -> bool:
         """Return True iff this D TP rank is the unique sender for its target P TP slice."""
-        if remote_dcp_size > 1 or self.world_size <= remote_tp_size:
-            return True
-        tp_ratio = self.world_size // remote_tp_size
-        return (self.tp_rank % tp_ratio) == 0
+        return tp_leader_for_remote(
+            int(getattr(self, "tp_rank", 0)),
+            int(getattr(self, "world_size", 1)),
+            int(remote_tp_size),
+            int(remote_dcp_size),
+        )
 
     def _is_pp_leader_for_remote_stage(
         self, remote_pp_rank: int, remote_pp_split: str
@@ -194,22 +198,42 @@ class HandshakeMixin:
             return True
         if not remote_pp_split:
             return self.pp_rank == 0
-        p_layers = parse_pp_stage_layer_sets(remote_pp_split)[remote_pp_rank]
-        d_sets = parse_pp_stage_layer_sets(self.pp_split)
-        for d_pp_idx, d_layers in enumerate(d_sets):
-            if p_layers & d_layers:
-                return self.pp_rank == d_pp_idx
-        return True
+        return pp_leader_for_remote_stage(
+            self.pp_split,
+            int(getattr(self, "pp_rank", 0)),
+            remote_pp_split,
+            int(remote_pp_rank),
+            dsv41_layout=getattr(self, "dsv41_layout", None),
+        )
 
     def _registration_stages(self, remote_pp_size, remote_pp_split):
+        dsv41 = getattr(self, "dsv41_layout", None)
+        kv_layer_end = getattr(dsv41, "kv_layer_end", None)
         if remote_pp_size == 1:
-            remote_pp_ranks = [0]
+            # A control-only producer may still be explicitly asked to
+            # handshake. Check MTP and codec compatibility on every TP peer
+            # even though this rank owns no data-transfer edges.
+            if getattr(self, "_empty_producer_rank", False):
+                return [0]
+            if remote_pp_split and dsv41 is not None:
+                remote_pp_ranks = self._target_pp_ranks(
+                    self.pp_split,
+                    self.pp_rank,
+                    remote_pp_split,
+                    getattr(self, "layer_region_ids", None),
+                    dsv41_layout=dsv41,
+                    kv_layer_end=kv_layer_end,
+                )
+            else:
+                remote_pp_ranks = [0]
         elif remote_pp_split:
             remote_pp_ranks = self._target_pp_ranks(
                 self.pp_split,
                 self.pp_rank,
                 remote_pp_split,
                 getattr(self, "layer_region_ids", None),
+                dsv41_layout=dsv41,
+                kv_layer_end=kv_layer_end,
             )
         elif remote_pp_size == self.pp_world_size:
             remote_pp_ranks = [self.pp_rank]
@@ -221,9 +245,13 @@ class HandshakeMixin:
         return remote_pp_ranks
 
     def _registration_has_other_sender(self, data):
-        if not self._is_tp_leader_for_remote(
-            int(data["remote_tp_size"]), int(data.get("remote_dcp_size", 1))
-        ):
+        try:
+            leader = self._is_tp_leader_for_remote(
+                int(data["remote_tp_size"]), int(data.get("remote_dcp_size", 1))
+            )
+        except ValueError:
+            return False
+        if not leader:
             return True
         if getattr(self, "pp_world_size", 1) <= 1 or not self.pp_split:
             return False
@@ -232,6 +260,11 @@ class HandshakeMixin:
         split = data.get("remote_pp_split", "")
         if not isinstance(split, str):
             return True
+        if not split:
+            cached = getattr(self, "_remote_pp_split_by_engine", {}).get(
+                data.get("remote_engine_id", ""), ""
+            )
+            split = cached if isinstance(cached, str) else ""
         try:
             stages = self._registration_stages(
                 int(data.get("remote_pp_size", 1)), split
@@ -255,7 +288,23 @@ class HandshakeMixin:
             return
         remote_tp_size = int(reg_data["remote_tp_size"])
         remote_dcp_size = int(reg_data.get("remote_dcp_size", 1))
-        if not self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size) and (
+        try:
+            is_tp_leader = self._is_tp_leader_for_remote(
+                remote_tp_size, remote_dcp_size
+            )
+        except ValueError as exc:
+            logger.error(
+                "Rejecting unsupported heterogeneous PUSH_REG TP for %s: %s",
+                req_id,
+                exc,
+            )
+            if not (
+                reg_data.get("cancel_active_recv")
+                or reg_data.get("notify_release_only")
+            ):
+                self._failed_recv_reqs.put(req_id)
+            return
+        if not is_tp_leader and (
             recovery is None or recovery._allocation_epoch(reg_data) is None
         ):
             self._push_obs_stats().skipped_redundant_push_regs += 1
@@ -390,7 +439,11 @@ class HandshakeMixin:
     def _do_send_reg_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
         engine_id = reg_data["remote_engine_id"]
         remote_tp_size = int(reg_data["remote_tp_size"])
-        remote_pp_split = reg_data.get("remote_pp_split", "") or ""
+        remote_pp_split = (
+            reg_data.get("remote_pp_split", "")
+            or getattr(self, "_remote_pp_split_by_engine", {}).get(engine_id, "")
+            or ""
+        )
         is_cancel_or_release = bool(
             reg_data.get("cancel_active_recv") or reg_data.get("notify_release_only")
         )
@@ -402,6 +455,32 @@ class HandshakeMixin:
             agents = dict(self._remote_agents.get(engine_id) or {})
             if not agents:
                 retried_reqs.discard(req_id)
+        recovery = getattr(self, "_recovery", None)
+        if recovery is not None:
+            remote_dcp_size = int(reg_data.get("remote_dcp_size", 1))
+            try:
+                leader = self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size)
+                send_ranks = {
+                    key
+                    for key in agents
+                    if leader
+                    and self._is_pp_leader_for_remote_stage(
+                        key // max(remote_tp_size, 1), remote_pp_split
+                    )
+                }
+            except (TypeError, ValueError, IndexError) as exc:
+                logger.error(
+                    "Rejecting unsupported heterogeneous PUSH_REG topology for %s: %s",
+                    req_id,
+                    exc,
+                )
+                with self._handshake_lock:
+                    retried_reqs.discard(req_id)
+                if not is_cancel_or_release:
+                    self._failed_recv_reqs.put(req_id)
+                return
+            if recovery.start(reg_data, agents, send_ranks):
+                return
         if not agents:
             logger.error(
                 "No remote agents for engine %s; cannot send registration for %s",
@@ -412,27 +491,31 @@ class HandshakeMixin:
             if not is_cancel_or_release:
                 self._failed_recv_reqs.put(req_id)
             return
-        recovery = getattr(self, "_recovery", None)
-        if recovery is not None:
-            remote_dcp_size = int(reg_data.get("remote_dcp_size", 1))
-            leader = self._is_tp_leader_for_remote(remote_tp_size, remote_dcp_size)
-            send_ranks = {
-                key
-                for key in agents
-                if leader
-                and self._is_pp_leader_for_remote_stage(
-                    key // max(remote_tp_size, 1), remote_pp_split
-                )
-            }
-            if recovery.start(reg_data, agents, send_ranks):
-                return
+        targets_to_send: list[tuple[int, str]] = []
+        skipped_redundant = 0
+        try:
+            for remote_key, agent_name in agents.items():
+                remote_pp_rank = remote_key // max(remote_tp_size, 1)
+                if self._is_pp_leader_for_remote_stage(remote_pp_rank, remote_pp_split):
+                    targets_to_send.append((remote_key, agent_name))
+                else:
+                    skipped_redundant += 1
+        except (TypeError, ValueError, IndexError) as exc:
+            logger.error(
+                "Rejecting unsupported heterogeneous PUSH_REG topology for %s: %s",
+                req_id,
+                exc,
+            )
+            with self._handshake_lock:
+                retried_reqs.discard(req_id)
+            if not is_cancel_or_release:
+                self._failed_recv_reqs.put(req_id)
+            return
+        if skipped_redundant:
+            self._push_obs_stats().skipped_redundant_push_regs += skipped_redundant
         notif_msg = PUSH_REG_NOTIF_PREFIX + encode_push_reg_wire(reg_data)
         sent_any = False
-        for remote_key, agent_name in agents.items():
-            remote_pp_rank = remote_key // max(remote_tp_size, 1)
-            if not self._is_pp_leader_for_remote_stage(remote_pp_rank, remote_pp_split):
-                self._push_obs_stats().skipped_redundant_push_regs += 1
-                continue
+        for remote_key, agent_name in targets_to_send:
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
                 sent_any = True
@@ -490,9 +573,18 @@ class HandshakeMixin:
                 self._writer_send_heartbeat(engine_id, hb_info)
             return
         for engine_id, hb_info in hb_map.items():
-            if not self._is_tp_leader_for_remote(
-                int(hb_info.tp_size), int(getattr(hb_info, "dcp_size", 1))
-            ):
+            try:
+                is_leader = self._is_tp_leader_for_remote(
+                    int(hb_info.tp_size), int(getattr(hb_info, "dcp_size", 1))
+                )
+            except ValueError as exc:
+                logger.error(
+                    "Rejecting unsupported heterogeneous heartbeat TP for %s: %s",
+                    engine_id,
+                    exc,
+                )
+                continue
+            if not is_leader:
                 continue
             self._hb_send_inbox.put((engine_id, hb_info))
         self._push_writer_wake.set()
@@ -503,9 +595,18 @@ class HandshakeMixin:
         session_check = getattr(self, "_session_accepts_work", None)
         if callable(session_check) and not session_check(engine_id):
             return
-        if not self._is_tp_leader_for_remote(
-            int(hb_info.tp_size), int(getattr(hb_info, "dcp_size", 1))
-        ):
+        try:
+            is_leader = self._is_tp_leader_for_remote(
+                int(hb_info.tp_size), int(getattr(hb_info, "dcp_size", 1))
+            )
+        except ValueError as exc:
+            logger.error(
+                "Rejecting unsupported heterogeneous heartbeat TP for %s: %s",
+                engine_id,
+                exc,
+            )
+            return
+        if not is_leader:
             return
         fut = self._ensure_handshake(
             engine_id,
@@ -531,13 +632,27 @@ class HandshakeMixin:
 
         hb_msg = ("HB:" + ",".join(hb_info.req_ids)).encode()
         remote_tp_size = int(hb_info.tp_size)
-        remote_pp_split = getattr(hb_info, "pp_split", "") or ""
+        remote_pp_split = (
+            getattr(hb_info, "pp_split", "")
+            or getattr(self, "_remote_pp_split_by_engine", {}).get(engine_id, "")
+            or ""
+        )
         with self._handshake_lock:
             agents = dict(self._remote_agents.get(engine_id) or {})
-        for remote_key, agent_name in agents.items():
-            remote_pp_rank = remote_key // max(remote_tp_size, 1)
-            if not self._is_pp_leader_for_remote_stage(remote_pp_rank, remote_pp_split):
-                continue
+        targets_to_send: list[str] = []
+        try:
+            for remote_key, agent_name in agents.items():
+                remote_pp_rank = remote_key // max(remote_tp_size, 1)
+                if self._is_pp_leader_for_remote_stage(remote_pp_rank, remote_pp_split):
+                    targets_to_send.append(agent_name)
+        except (TypeError, ValueError, IndexError) as exc:
+            logger.error(
+                "Rejecting unsupported heterogeneous heartbeat topology for %s: %s",
+                engine_id,
+                exc,
+            )
+            return
+        for agent_name in targets_to_send:
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
             except Exception as e:
@@ -1164,11 +1279,30 @@ class HandshakeMixin:
                 remote_dcp_size=remote_dcp_size,
             ),
         )
+        if hasattr(self, "_remote_pp_split_by_engine"):
+            self._remote_pp_split_by_engine.setdefault(
+                metadata.engine_id, metadata.pp_split
+            )
+        if not hasattr(self, "_remote_kv_layer_end_by_engine"):
+            self._remote_kv_layer_end_by_engine = {}
+        self._remote_kv_layer_end_by_engine.setdefault(
+            metadata.engine_id, getattr(metadata, "kv_layer_end", None)
+        )
+        if not hasattr(self, "_remote_supports_block_starts"):
+            self._remote_supports_block_starts = {}
+        self._remote_supports_block_starts.setdefault(
+            metadata.engine_id,
+            bool(getattr(metadata, "supports_remote_block_starts", False)),
+        )
         return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
 
     def _validate_wire_compatibility(
         self, nixl_agent_meta: IluNixlPushAgentMetadata
     ) -> None:
+        validate_producer_kv_bound(
+            getattr(self, "dsv41_layout", None),
+            getattr(nixl_agent_meta, "kv_layer_end", None),
+        )
         if not self._hetero_cfg.enabled:
             return
         expected_dtype = self._hetero_cfg.decode_cache_dtype

@@ -199,7 +199,7 @@ class FlashPageStorage(IluDeepseekV32IndexerCache):
 
 
 class FlashCache(FlashPageStorage):
-    def __init__(self, prefix, config, with_history, with_index, fp8):
+    def __init__(self, prefix, config, with_history, with_index, fp8, *, with_mrope):
         width = FP8_KV_WIDTH if fp8 else BF16_KV_WIDTH
         dtype = torch.uint8 if fp8 else torch.bfloat16
         super().__init__(width, dtype, prefix, config)
@@ -211,6 +211,12 @@ class FlashCache(FlashPageStorage):
             self.pooled_keys = FlashPageStorage(
                 32, torch.bfloat16, f"{prefix}.pooled_keys", config
             )
+            if with_mrope:
+                # Three int32 axes in the four slots of each group. Keep them
+                # separate from pooled keys so speculative rollback can reclose it.
+                self.group_positions = FlashPageStorage(
+                    1, torch.int32, f"{prefix}.group_positions", config
+                )
         if with_history:
             self.token_ids = FlashPageStorage(
                 1, torch.int32, f"{prefix}.token_ids", config
@@ -364,6 +370,7 @@ class FlashAttention(nn.Module):
                 with_history,
                 self.compressed_indexer is not None,
                 self.fp8,
+                with_mrope=self.mrope is not None,
             )
         )
 
@@ -466,6 +473,7 @@ class FlashAttention(nn.Module):
                 self.cache,
                 meta,
                 out=(idx, lens),
+                mrope=self.mrope,
             )
         else:
             _paged_indices[(t,)](

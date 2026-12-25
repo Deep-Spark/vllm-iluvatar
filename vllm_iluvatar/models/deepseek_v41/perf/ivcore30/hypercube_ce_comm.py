@@ -33,6 +33,28 @@ import torch.distributed as dist
 
 from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
 
+_DTYPE_ITEMSIZE: dict[torch.dtype, int] = {
+    torch.int8: 1,
+    torch.uint8: 1,
+    torch.float8_e4m3fn: 1,
+    torch.bfloat16: 2,
+    torch.float16: 2,
+    torch.int32: 4,
+    torch.float32: 4,
+    torch.int64: 8,
+    torch.float64: 8,
+}
+
+
+def _dtype_itemsize(dtype: torch.dtype) -> int:
+    sz = _DTYPE_ITEMSIZE.get(dtype)
+    if sz is not None:
+        return sz
+    sz = dtype.itemsize
+    _DTYPE_ITEMSIZE[dtype] = sz
+    return sz
+
+
 CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 CUDA_EVENT_DISABLE_TIMING = 0x02
@@ -579,7 +601,7 @@ class HypercubeCECommunicator:
         shard_bytes = 1
         for d in shape:
             shard_bytes *= d
-        shard_bytes *= torch.tensor([], dtype=dtype).element_size()
+        shard_bytes *= _dtype_itemsize(dtype)
         assert shard_bytes <= self.ag_shard_cap
         off = slot * self.ag_slot_bytes + self.rank * shard_bytes
         return self.ag_local_u8[off : off + shard_bytes].view(dtype).view(shape)
@@ -826,7 +848,7 @@ class HypercubeCECommunicator:
         shard_bytes = 1
         for d in shard_shape:
             shard_bytes *= d
-        shard_bytes *= torch.tensor([], dtype=dtype).element_size()
+        shard_bytes *= _dtype_itemsize(dtype)
         assert shard_bytes <= self.rs2_shard_cap
         slot_off = slot * self.rs2_slot_bytes
         full_shape = (8 * shard_shape[0],) + tuple(shard_shape[1:])
@@ -1022,7 +1044,7 @@ class HypercubeCECommunicator:
         in1_ptr = loc_base + self.r_opp * shard_bytes
         out0_ptr = self.rs2_s2_me_u8[slot].data_ptr()
         out1_ptr = loc_base + off_s2_opp
-        n_elems = shard_bytes // torch.tensor([], dtype=dtype).element_size()
+        n_elems = shard_bytes // _dtype_itemsize(dtype)
 
         mixed = self.rs2_hybrid and dtype == torch.bfloat16
         if mixed:
@@ -1106,7 +1128,7 @@ class HypercubeCECommunicator:
         cur = stream if stream is not None else torch.cuda.current_stream(self.device)
         cur.wait_event(self._rs2_s2_evs[slot])
 
-        n_elems = shard_bytes // torch.tensor([], dtype=dtype).element_size()
+        n_elems = shard_bytes // _dtype_itemsize(dtype)
         if self._rlib is not None and dtype == torch.bfloat16 and (n_elems & 7) == 0:
             rc = self._rlib.ce_bf16_add2(
                 ctypes.c_void_p(self.rs2_s2_me_u8[slot].data_ptr()),
@@ -1137,7 +1159,7 @@ class HypercubeCECommunicator:
         shard_bytes = 1
         for d in shard_shape:
             shard_bytes *= d
-        shard_bytes *= torch.tensor([], dtype=dtype).element_size()
+        shard_bytes *= _dtype_itemsize(dtype)
         assert shard_bytes <= self.a2a_shard_cap
         slot_off = slot * self.a2a_slot_bytes
         full_shape = (8 * shard_shape[0],) + tuple(shard_shape[1:])
@@ -1302,7 +1324,7 @@ class HypercubeCECommunicator:
 
         slot_off = slot * self.a2a_slot_bytes
         self_off = slot_off + self.rank * shard_bytes
-        elem_sz = torch.tensor([], dtype=dtype).element_size()
+        elem_sz = _dtype_itemsize(dtype)
         n_elems = shard_bytes // elem_sz
         if self._rlib is not None and dtype == torch.bfloat16 and (n_elems & 7) == 0:
             rc = self._rlib.ce_bf16_sum8(

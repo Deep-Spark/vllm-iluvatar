@@ -133,7 +133,7 @@ class Placement:
         self.forward = document["physical_to_logical"]
         self.copies = document["logical_copy_counts"]
         self.extra = document["extra_by_layer"]
-        assert len(self.extra) == len(self.forward) == len(self.copies) == 20
+        assert len(self.extra) == len(self.forward) == len(self.copies) in (20, 40)
         assert all(e in (0, 8, 16, 24, 32) for e in self.extra)
         self.slots = [48 + e // 8 for e in self.extra]
         self.physical_experts = [384 + e for e in self.extra]

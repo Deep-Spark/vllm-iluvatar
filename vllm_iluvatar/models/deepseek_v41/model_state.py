@@ -181,23 +181,65 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         ubatch_idx=0,
         model_specific_attn_metadata=None,
     ):
+        from .perf.ivcore30.dp8_options import dp8_getenv
+
+        replay = self.prefill_replay
+        plan = None
+        use_groups = attn_groups
+        if not for_capture and not ubatch_idx and model_specific_attn_metadata is None:
+            plan = replay.plan(batch)
+            if (
+                plan is not None
+                and mode == CUDAGraphMode.NONE
+                and dp8_getenv("DP8_REPLAY_PRUNE_FULL_META", "1") == "1"
+            ):
+                cached = getattr(self, "_replay_prefix_attn_groups", None)
+                if cached is None or cached[0] is not attn_groups:
+                    cut_tag = f".layers.{replay.cut}."
+                    tail_only = {
+                        p
+                        for p in replay.prefixes
+                        if p != replay.first and cut_tag not in p
+                    }
+                    pruned = [
+                        [
+                            g
+                            for g in members
+                            if not set(g.layer_names).issubset(tail_only)
+                        ]
+                        for members in attn_groups
+                    ]
+                    self._replay_prefix_attn_groups = (attn_groups, pruned)
+                    kept = sum(len(m) for m in pruned)
+                    total = sum(len(m) for m in attn_groups)
+                    logger.info(
+                        "DP8_REPLAY_PRUNE_FULL_META_ACTIVE kept=%d/%d attn_groups",
+                        kept,
+                        total,
+                    )
+                use_groups = self._replay_prefix_attn_groups[1]
         metadata = super().prepare_attn(
             batch,
             mode,
             tables,
             slots,
-            attn_groups,
+            use_groups,
             kv_cache_config,
             for_capture,
             ubatch_idx,
             model_specific_attn_metadata,
         )
-        replay = self.prefill_replay
         anchor = metadata[replay.first]
         anchor.prefill_replay = None
-        if not for_capture and not ubatch_idx and model_specific_attn_metadata is None:
+        if plan is not None:
             anchor.prefill_replay = replay.prepare(
-                self, batch, tables, slots, attn_groups, kv_cache_config
+                self,
+                batch,
+                tables,
+                slots,
+                attn_groups,
+                kv_cache_config,
+                _plan=plan,
             )
             if anchor.prefill_replay is not None:
                 logger.info_once(

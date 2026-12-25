@@ -37,6 +37,21 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
 logger = init_logger(__name__)
 
 
+def _dp8_flag(name: str, default: str = "0") -> bool:
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_options import dp8_getenv
+
+    return dp8_getenv(name, default) == "1"
+
+
+_DP8_REPLAY_CAND_TOPK = _dp8_flag("DP8_REPLAY_CAND_TOPK", "0")
+_DP8_REPLAY_CAND_PUBLISH = _dp8_flag("DP8_REPLAY_CAND_PUBLISH", "0")
+_DP8_REPLAY_CAND_WRITE_FAST = _dp8_flag("DP8_REPLAY_CAND_WRITE_FAST", "0")
+_DP8_REPLAY_CAND_WRITE_REUSE_LOGITS = _dp8_flag(
+    "DP8_REPLAY_CAND_WRITE_REUSE_LOGITS", "1"
+)
+_DP8_REPLAY_CAND_WRITE_TOPK512 = _dp8_flag("DP8_REPLAY_CAND_WRITE_TOPK512", "0")
+
+
 _INDEXER_TOPK_EXTENSION = None
 
 
@@ -748,7 +763,332 @@ def _two_level_filter(
         )
 
 
+def _should_use_fused_fp8_mqa_topk(topk_tokens: int) -> bool:
+    mode = ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512),
+    # while routing large-topk models (e.g. GLM-5.4 topk=2048) to the faster,
+    # deterministic 2-step ixformer_native path.
+    return topk_tokens <= 512
+
+
+def _fp8_mqa_supports_skip_exterior() -> bool:
+    """True when installed ixformer accepts empty int32[0] previous_extent sentinel.
+
+    Fails closed (returns ``False``) when the op is absent or capability
+    metadata/docstrings are unavailable (e.g. ``python -OO`` with older ixformer),
+    so callers safely fall back to ``previous_extent=None`` instead of triggering
+    a runtime ``TORCH_CHECK`` failure.
+    """
+    explicit = getattr(ixfops, "FP8_INDEXER_SUPPORTS_SKIP_EXTERIOR", None)
+    if explicit is not None:
+        return bool(explicit)
+    fn = getattr(ixfops, "dsa_indexer_mqa_logits_with_kvcache_fp8", None)
+    if fn is None:
+        return False
+    fn_flag = getattr(fn, "_supports_skip_exterior", None)
+    if fn_flag is not None:
+        return bool(fn_flag)
+    doc = getattr(fn, "__doc__", None)
+    if not doc:
+        return False
+    return "skip-exterior" in doc
+
+
 _EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+_ARANGE_I32_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_arange_i32(device: torch.device, n: int) -> torch.Tensor:
+    buf = _ARANGE_I32_BY_DEVICE.get(device)
+    if buf is None or buf.numel() < n:
+        cap = max(1024, 1 << (n - 1).bit_length())
+        buf = torch.arange(cap, dtype=torch.int32, device=device)
+        _ARANGE_I32_BY_DEVICE[device] = buf
+    return buf[:n]
+
+
+_COMPACT_TOPK_TABLE_CACHE: dict[
+    torch.device,
+    tuple[
+        tuple[int, ...], torch.Tensor, list[tuple[int, int, torch.Tensor, torch.Tensor]]
+    ],
+] = {}
+
+
+def _try_prefill_candidate_compact_topk(
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_kv: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    valid_lens: torch.Tensor,
+    cands: torch.Tensor,
+    topk_indices_buffer: torch.Tensor,
+    max_context_len: int,
+    step_key: int = 0,
+) -> bool:
+    """Chunked compact FP8 candidate Top-512 for prefill/replay without logits buffer."""
+    compact_topk = getattr(ixfops, "try_indexer_mqa_candidate_topk_fp8", None)
+    if compact_topk is None:
+        return False
+    width = ((max_context_len + 7) // 8) * 8
+    if not (65536 <= width <= 131072):
+        return False
+    n_q = q.shape[0]
+    if n_q < 48 or cands.shape != (n_q, 2048) or not cands.is_contiguous():
+        return False
+    if not (
+        q.dtype == torch.float8_e4m3fn
+        and kv_cache.dtype == torch.uint8
+        and q.ndim == 3
+        and q.shape[1:] == (32, 128)
+        and q.is_contiguous()
+        and block_table.is_contiguous()
+        and block_table.shape[1] > 0
+        and topk_indices_buffer.shape == (n_q, 512)
+        and topk_indices_buffer.is_contiguous()
+    ):
+        return False
+    device = q.device
+    cache_key = (
+        step_key,
+        int(cu_seqlens_q.data_ptr()),
+        int(cu_seqlens_kv.data_ptr()),
+        int(block_table.data_ptr()),
+        int(block_table.shape[0]),
+        int(block_table.shape[1]),
+        n_q,
+        width,
+    )
+    cached = _COMPACT_TOPK_TABLE_CACHE.get(device)
+    if step_key != 0 and cached is not None and cached[0] == cache_key:
+        per_q_table = cached[1]
+        chunk_specs = cached[2]
+    else:
+        if block_table.shape[0] == 1:
+            per_q_table = block_table.expand(n_q, -1).contiguous()
+            req_kv_len = cu_seqlens_kv[1] - cu_seqlens_kv[0]
+            per_q_kv_len = req_kv_len.expand(n_q)
+        else:
+            q_idx = _get_arange_i32(device, n_q)
+            req_of_q = torch.searchsorted(cu_seqlens_q[1:], q_idx, right=True)
+            per_q_table = block_table.index_select(0, req_of_q).contiguous()
+            req_kv_lens = cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]
+            per_q_kv_len = req_kv_lens.index_select(0, req_of_q)
+        n_chunks = (n_q + 255) // 256
+        base = n_q // n_chunks
+        rem = n_q % n_chunks
+        start = 0
+        chunk_specs = []
+        for ci in range(n_chunks):
+            m = base + (1 if ci < rem else 0)
+            end = start + m
+            c_cu_q = _get_arange_i32(device, m + 1)
+            c_cu_kv = torch.zeros(m + 1, dtype=torch.int32, device=device)
+            c_cu_kv[1:] = torch.cumsum(per_q_kv_len[start:end], 0, dtype=torch.int32)
+            chunk_specs.append((start, end, c_cu_q, c_cu_kv))
+            start = end
+        if step_key != 0:
+            _COMPACT_TOPK_TABLE_CACHE[device] = (cache_key, per_q_table, chunk_specs)
+    for start, end, c_cu_q, c_cu_kv in chunk_specs:
+        ok = compact_topk(
+            q[start:end],
+            kv_cache,
+            c_cu_q,
+            c_cu_kv,
+            per_q_table[start:end],
+            weights[start:end],
+            cu_seqlen_ks[start:end],
+            cu_seqlen_ke[start:end],
+            valid_lens[start:end],
+            cands[start:end],
+            topk_indices_buffer[start:end],
+            1,
+            width,
+        )
+        if not ok:
+            return False
+    return True
+
+
+def _try_prefill_candidate_publish_blocks(
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q_cpu: torch.Tensor | None,
+    cu_seqlens_kv: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    valid_lens: torch.Tensor,
+    cands: torch.Tensor,
+    topk_indices_buffer: torch.Tensor,
+    max_kv_len: int,
+    max_context_len: int,
+) -> bool:
+    """Chunked fused FP8 scoring + block maxima + Top-512 for L20 prefill replay."""
+    publish = getattr(ixfops, "try_publish_fp8_candidate_blocks", None)
+    if publish is None or cu_seqlens_q_cpu is None:
+        return False
+    if max_context_len != max_kv_len or max_context_len not in (65536, 131072):
+        return False
+    n_q = q.shape[0]
+    if n_q < 4 or (n_q % 4) != 0:
+        return False
+    if not (
+        q.dtype == torch.float8_e4m3fn
+        and kv_cache.dtype == torch.uint8
+        and q.ndim == 3
+        and q.shape[1:] == (32, 128)
+        and q.is_contiguous()
+        and block_table.is_contiguous()
+        and block_table.shape[1] > 0
+        and cands.shape == (n_q, 2048)
+        and cands.is_contiguous()
+        and topk_indices_buffer.shape == (n_q, 512)
+        and topk_indices_buffer.is_contiguous()
+    ):
+        return False
+    cu_list = (
+        cu_seqlens_q_cpu.tolist()
+        if hasattr(cu_seqlens_q_cpu, "tolist")
+        else list(cu_seqlens_q_cpu)
+    )
+    q_lens_cpu = [
+        int(cu_list[i + 1]) - int(cu_list[i]) for i in range(len(cu_list) - 1)
+    ]
+    if not q_lens_cpu or any((ql <= 0 or (ql % 4) != 0) for ql in q_lens_cpu):
+        return False
+    if sum(q_lens_cpu) != n_q:
+        return False
+    device = q.device
+    num_groups = n_q // 4
+    if len(q_lens_cpu) == 1:
+        group_table = block_table.expand(num_groups, -1).contiguous()
+        req_kv_len = cu_seqlens_kv[1] - cu_seqlens_kv[0]
+        group_kv_len = req_kv_len.expand(num_groups)
+    else:
+        req_list: list[int] = []
+        for r_idx, ql in enumerate(q_lens_cpu):
+            req_list.extend([r_idx] * (ql // 4))
+        req_of_g = torch.tensor(req_list, dtype=torch.int64, device=device)
+        group_table = block_table.index_select(0, req_of_g).contiguous()
+        req_kv_lens = cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]
+        group_kv_len = req_kv_lens.index_select(0, req_of_g)
+    g_start = 0
+    while g_start < num_groups:
+        cg = min(32, num_groups - g_start)
+        g_end = g_start + cg
+        t0 = g_start * 4
+        t1 = g_end * 4
+        c_cu_q = _get_arange_i32(device, cg + 1) * 4
+        c_cu_kv = torch.zeros(cg + 1, dtype=torch.int32, device=device)
+        c_cu_kv[1:] = torch.cumsum(group_kv_len[g_start:g_end], 0, dtype=torch.int32)
+        ok = publish(
+            q[t0:t1],
+            kv_cache,
+            c_cu_q,
+            c_cu_kv,
+            group_table[g_start:g_end],
+            weights[t0:t1],
+            cu_seqlen_ks[t0:t1],
+            cu_seqlen_ke[t0:t1],
+            valid_lens[t0:t1],
+            cands[t0:t1],
+            topk_indices_buffer[t0:t1],
+            4,
+            max_context_len,
+        )
+        if not ok:
+            return False
+        g_start = g_end
+    return True
+
+
+def _try_prefill_candidate_write_fast(
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_kv: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    valid_lens: torch.Tensor,
+    candidate_blocks: torch.Tensor,
+    candidate_block_size: int,
+    token_start: int,
+    token_end: int,
+    topk_indices_buffer: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    max_context_len: int,
+    logits: torch.Tensor | None,
+) -> bool:
+    """Fast H32 FP8 MQA + select_candidate_blocks + topk512_onepass for L20 write."""
+    if not (
+        q.shape[0] >= 128
+        and 4096 <= max_context_len <= 131072
+        and max_context_len % 8 == 0
+        and q.dtype == torch.float8_e4m3fn
+        and kv_cache.dtype == torch.uint8
+    ):
+        return False
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import dp8_fast_ops
+
+    if not (dp8_fast_ops.FAST_INDEXER_MQA and dp8_fast_ops.FAST_TOPK512):
+        return False
+    if logits is None:
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dp8_moe_backend import (
+            _CompactArena,
+        )
+
+        need_bytes = q.shape[0] * max_context_len * 2 + 512
+        buf = _CompactArena._cache.get((q.device, "p1_comb"))
+        if buf is not None and buf.numel() >= need_bytes:
+            logits, _ = _CompactArena.view_at(
+                buf, 0, (q.shape[0], max_context_len), torch.bfloat16
+            )
+    scores = dp8_fast_ops.dsa_indexer_mqa_logits_fp8_h32(
+        q,
+        cu_seqlens_q,
+        cu_seqlens_kv,
+        kv_cache,
+        block_table,
+        weights,
+        logits=logits,
+        max_q_len=max_q_len,
+        max_kv_len=max_kv_len,
+        max_context_len=max_context_len,
+        valid_lens=valid_lens,
+    )
+    if scores is None:
+        return False
+    _two_level_filter(
+        scores,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        candidate_blocks,
+        candidate_block_size,
+        True,
+        token_start,
+        token_end,
+        initialized_decode=False,
+    )
+    dp8_fast_ops.topk512_onepass(
+        scores, cu_seqlen_ks, cu_seqlen_ke, topk_indices_buffer
+    )
+    return True
 
 
 def _should_use_fused_fp8_mqa_topk(topk_tokens: int) -> bool:
@@ -818,6 +1158,7 @@ def _indexer_logits_and_topk(
     dcp_rank: int = 0,
     cp_interleave: int = 1,
     skip_prefill_invalid_mask: bool = False,
+    cu_seqlens_q_cpu: torch.Tensor | None = None,
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
@@ -891,6 +1232,81 @@ def _indexer_logits_and_topk(
                 "Using grouped FP8 scoring with block maxima.", scope="process"
             )
             return
+
+    if (
+        is_prefill
+        and _DP8_REPLAY_CAND_TOPK
+        and cuda_arch == "ivcore30"
+        and candidate_blocks is not None
+        and candidate_block_size == 8
+        and topk_tokens == 512
+        and dcp_world_size == 1
+        and kv_scales is None
+        and owned_logits is None
+        and previous_extent is None
+        and envs.VLLM_ILU_V41_FP8_INDEXER_BACKEND == "ixformer_native"
+    ):
+        if candidate_write:
+            _COMPACT_TOPK_TABLE_CACHE.pop(q.device, None)
+            if _DP8_REPLAY_CAND_PUBLISH and _try_prefill_candidate_publish_blocks(
+                q=q,
+                cu_seqlens_q_cpu=cu_seqlens_q_cpu,
+                cu_seqlens_kv=cu_seqlens_kv,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                valid_lens=valid_lens,
+                cands=candidate_blocks[token_start:token_end],
+                topk_indices_buffer=topk_indices_buffer,
+                max_kv_len=max_kv_len,
+                max_context_len=max_context_len,
+            ):
+                logger.info_once("DP8_REPLAY_CAND_PUBLISH_ACTIVE", scope="process")
+                return
+            if _DP8_REPLAY_CAND_WRITE_FAST and _try_prefill_candidate_write_fast(
+                q=q,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                valid_lens=valid_lens,
+                candidate_blocks=candidate_blocks,
+                candidate_block_size=candidate_block_size,
+                token_start=token_start,
+                token_end=token_end,
+                topk_indices_buffer=topk_indices_buffer,
+                max_q_len=max_q_len,
+                max_kv_len=max_kv_len,
+                max_context_len=max_context_len,
+                logits=logits,
+            ):
+                logger.info_once("DP8_REPLAY_CAND_WRITE_FAST_ACTIVE", scope="process")
+                return
+        else:
+            _fc = get_forward_context()
+            _step_key = id(_fc.attn_metadata) if _fc.attn_metadata is not None else 0
+            if _try_prefill_candidate_compact_topk(
+                q=q,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                kv_cache=kv_cache,
+                block_table=block_table,
+                weights=weights,
+                cu_seqlen_ks=cu_seqlen_ks,
+                cu_seqlen_ke=cu_seqlen_ke,
+                valid_lens=valid_lens,
+                cands=candidate_blocks[token_start:token_end],
+                topk_indices_buffer=topk_indices_buffer,
+                max_context_len=max_context_len,
+                step_key=_step_key,
+            ):
+                logger.info_once("DP8_REPLAY_CAND_COMPACT_TOPK_ACTIVE", scope="process")
+                return
 
     masked_prefill = (
         is_prefill
@@ -1285,6 +1701,7 @@ def ilu_sparse_attn_indexer(
                 candidate_write=candidate_write,
                 q=q[chunk.token_start : chunk.token_end],
                 cu_seqlens_q=chunk.cu_seqlens_q,
+                cu_seqlens_q_cpu=getattr(chunk, "cu_seqlens_q_cpu", None),
                 cu_seqlens_kv=chunk.cu_seq_lens,
                 kv_cache=kv_cache,
                 block_table=chunk.block_table,

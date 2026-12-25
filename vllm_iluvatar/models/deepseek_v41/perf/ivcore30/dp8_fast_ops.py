@@ -103,6 +103,107 @@ class FfnStripOutput:
                 cur.wait_event(ev)
             self.pending_h1_events = ()
 
+    def select_rows(
+        self, rows: torch.Tensor, row_slice: slice | None = None
+    ) -> torch.Tensor:
+        self.wait_pending()
+        if len(self.org_shape) == 2 and row_slice is not None:
+            start, stop, step = row_slice.indices(self.t_local)
+            if step == 1:
+                if (
+                    self.h0_strips is not None
+                    and self.h1_strips is not None
+                    and self.pending_t0 > 0
+                ):
+                    t0 = self.pending_t0
+                    if start >= t0:
+                        s0, s1 = start - t0, stop - t0
+                        sh_b = (
+                            self.shared1
+                            if self.shared1 is not None
+                            else (None if self.shared0 is None else self.shared0[t0:])
+                        )
+                        out = torch.empty(
+                            (stop - start, self.hidden),
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                        off = 0
+                        for s in self.h1_strips:
+                            w = s.shape[-1]
+                            if sh_b is not None:
+                                torch.add(
+                                    s[s0:s1],
+                                    sh_b[s0:s1, off : off + w],
+                                    out=out[:, off : off + w],
+                                )
+                            else:
+                                out[:, off : off + w].copy_(s[s0:s1])
+                            off += w
+                        return out
+                    if stop <= t0:
+                        sh_a = None if self.shared0 is None else self.shared0[:t0]
+                        out = torch.empty(
+                            (stop - start, self.hidden),
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                        off = 0
+                        for s in self.h0_strips:
+                            w = s.shape[-1]
+                            if sh_a is not None:
+                                torch.add(
+                                    s[start:stop],
+                                    sh_a[start:stop, off : off + w],
+                                    out=out[:, off : off + w],
+                                )
+                            else:
+                                out[:, off : off + w].copy_(s[start:stop])
+                            off += w
+                        return out
+                elif self.shared1 is None:
+                    if len(self.rs_strips) == 1 and self.rs_strips[0].shape == (
+                        self.t_local,
+                        self.hidden,
+                    ):
+                        r_sel = self.rs_strips[0][start:stop]
+                        if self.shared0 is not None:
+                            return torch.add(r_sel, self.shared0[start:stop])
+                        return r_sel
+                    if len(self.rs_strips) > 1 and all(
+                        s.shape[0] == self.t_local for s in self.rs_strips
+                    ):
+                        out = torch.empty(
+                            (stop - start, self.hidden),
+                            device=self.device,
+                            dtype=self.dtype,
+                        )
+                        off = 0
+                        for s in self.rs_strips:
+                            w = s.shape[-1]
+                            if self.shared0 is not None:
+                                torch.add(
+                                    s[start:stop],
+                                    self.shared0[start:stop, off : off + w],
+                                    out=out[:, off : off + w],
+                                )
+                            else:
+                                out[:, off : off + w].copy_(s[start:stop])
+                            off += w
+                        return out
+        if (
+            len(self.rs_strips) == 1
+            and self.rs_strips[0].shape == (self.t_local, self.hidden)
+            and self.shared1 is None
+            and len(self.org_shape) == 2
+        ):
+            r_sel = self.rs_strips[0].index_select(0, rows)
+            if self.shared0 is not None:
+                return torch.add(r_sel, self.shared0.index_select(0, rows))
+            return r_sel
+        mat = self.materialize()
+        return mat[row_slice] if row_slice is not None else mat.index_select(0, rows)
+
     def materialize(self) -> torch.Tensor:
         self.wait_pending()
         if (
@@ -178,6 +279,81 @@ class FfnStripOutput:
                 out[:, off : off + w].copy_(strip_rs)
             off += w
         return out.view(self.org_shape)
+
+    def materialize_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        """Materialize only the indexed rows without allocating a full (t_local, hidden) buffer."""
+        self.wait_pending()
+        n = int(rows.shape[0])
+        if n == 0:
+            return torch.empty((0, self.hidden), device=self.device, dtype=self.dtype)
+        out = torch.empty((n, self.hidden), device=self.device, dtype=self.dtype)
+        if (
+            self.h0_strips is not None
+            and self.h1_strips is not None
+            and self.pending_t0 > 0
+            and len(self.h0_strips) == len(self.h1_strips)
+            and all(
+                s0.shape[-1] == s1.shape[-1]
+                for s0, s1 in zip(self.h0_strips, self.h1_strips)
+            )
+        ):
+            t0 = self.pending_t0
+            sh0_a = None if self.shared0 is None else self.shared0[:t0]
+            sh0_b = (
+                self.shared1
+                if self.shared1 is not None
+                else (None if self.shared0 is None else self.shared0[t0:])
+            )
+            r0 = rows.clamp(max=t0 - 1)
+            r1 = (rows - t0).clamp(min=0)
+            m1 = (rows >= t0).unsqueeze(-1)
+            off = 0
+            for s0, s1 in zip(self.h0_strips, self.h1_strips):
+                w = s0.shape[-1]
+                v0 = s0.index_select(0, r0)
+                if sh0_a is not None:
+                    v0 = v0 + sh0_a[:, off : off + w].index_select(0, r0)
+                v1 = s1.index_select(0, r1)
+                if sh0_b is not None:
+                    v1 = v1 + sh0_b[:, off : off + w].index_select(0, r1)
+                out[:, off : off + w].copy_(torch.where(m1, v1, v0))
+                off += w
+            return out
+        if (
+            self.h0_strips is not None
+            and self.h1_strips is not None
+            and self.pending_t0 > 0
+        ):
+            return self.materialize().index_select(0, rows)
+        off = 0
+        if self.shared0 is not None and self.shared1 is not None:
+            r0 = rows.clamp(max=self.t_split - 1)
+            r1 = (rows - self.t_split).clamp(min=0)
+            m1 = (rows >= self.t_split).unsqueeze(-1)
+            for strip_rs in self.rs_strips:
+                w = strip_rs.shape[-1]
+                sh = torch.where(
+                    m1,
+                    self.shared1[:, off : off + w].index_select(0, r1),
+                    self.shared0[:, off : off + w].index_select(0, r0),
+                )
+                torch.add(strip_rs.index_select(0, rows), sh, out=out[:, off : off + w])
+                off += w
+            return out
+        sh_all = self.shared0 if self.shared0 is not None else self.shared1
+        for strip_rs in self.rs_strips:
+            w = strip_rs.shape[-1]
+            v = strip_rs.index_select(0, rows)
+            if sh_all is not None:
+                torch.add(
+                    v,
+                    sh_all[:, off : off + w].index_select(0, rows),
+                    out=out[:, off : off + w],
+                )
+            else:
+                out[:, off : off + w].copy_(v)
+            off += w
+        return out
 
 
 _SCRATCH: dict[tuple[Any, ...], torch.Tensor] = {}

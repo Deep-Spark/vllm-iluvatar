@@ -148,6 +148,9 @@ def dp8_getenv(name: str, default: Any = None) -> Any:
 _DP8_KV_ONLY_QUERY = dp8_getenv("DP8_KV_ONLY_QUERY", "0") == "1"
 _DP8_INVERSE_TILE = int(dp8_getenv("DP8_INVERSE_TILE", "0"))
 _DP8_WO_A_IXMM = dp8_getenv("DP8_WO_A_IXMM", "0") == "1"
+_DP8_REPLAY_MERGE_O_PROJ = dp8_getenv("DP8_REPLAY_MERGE_O_PROJ", "1") == "1"
+_DP8_REPLAY_L20_KV_ONLY_PROJ = dp8_getenv("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") == "1"
+_DP8_UNIFY_MIXED_MLA = dp8_getenv("DP8_UNIFY_MIXED_MLA", "1") == "1"
 
 
 def _dp8_fast_ops_if_enabled():
@@ -750,6 +753,7 @@ class IluDeepseekV41Indexer(nn.Module):
         qr_scale: torch.Tensor | None = None,
         *,
         cache_only: bool = False,
+        skip_k: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Publish this layer's index keys, then prepare the index query.
 
@@ -764,7 +768,7 @@ class IluDeepseekV41Indexer(nn.Module):
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
             ):
-                if self.owns_k:
+                if self.owns_k and not skip_k:
                     self._produce_k(latent, positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 topk_lens = getattr(self, "topk_lens_buffer", None)
@@ -782,7 +786,7 @@ class IluDeepseekV41Indexer(nn.Module):
                     )
                 return None, None, None
 
-        if self.owns_k:
+        if self.owns_k and not skip_k:
             # K write must land before indexer_op reads the cache
             # (skip_k_cache_insert=True).
             self._produce_k(latent, positions, rotary_emb)
@@ -1719,8 +1723,15 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ):
         """Check eligibility for split-half prefill attention preparation."""
+        allow_replay_split = (
+            not cache_only
+            and self.compressor is None
+            and num_tokens >= 128
+            and dp8_getenv("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1") == "1"
+        )
         if (
             num_tokens < 8192
+            and not allow_replay_split
             or self.kv_cache_dtype != "fp8_e4m3"
             or self.compressed_kv_format is not None
             or self.cos_sin.dtype != torch.float32
@@ -1793,7 +1804,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
         q_dummy = (
             torch.zeros((num_tokens, 1, self.head_dim), dtype=act_dtype, device=dev)
-            if cache_only
+            if (cache_only and not hasattr(ixfops, "kv_rope_fp8_pt_insert"))
             else None
         )
         self._decode_inv_rope_applied = False
@@ -1852,26 +1863,45 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         if indexer_weights is not None:
             w_sl, _ = self.indexer.weights_proj(h_slice)
             indexer_weights[start:end].copy_(w_sl)
+        if cache_only:
+            kv = self._project_kv_only_and_norm(h_slice, h_fp8_slice, h_scale_slice)
+            if kv is None:
+                register_activation_prequant(h_slice, h_fp8_slice, h_scale_slice)
+                try:
+                    qr_kv, _ = self.fused_wqa_wkv(h_slice)
+                finally:
+                    clear_activation_prequant()
+                _, kv = self._split_qkv_and_norm(qr_kv)
+            if q_dummy is None and hasattr(ixfops, "kv_rope_fp8_pt_insert"):
+                ixfops.kv_rope_fp8_pt_insert(
+                    self.swa_cache_layer.kv_cache,
+                    kv,
+                    slots[start:end],
+                    pos_slice,
+                    self.cos_sin,
+                    kv_scale=self.kv_scale,
+                    backend="ixformer_native",
+                )
+            else:
+                ixfops.qkv_rope_fp8_pt_insert(
+                    q_dummy[start:end],
+                    self.swa_cache_layer.kv_cache,
+                    kv,
+                    slots[start:end],
+                    pos_slice,
+                    self.cos_sin,
+                    kv_scale=self.kv_scale,
+                    q_fp8=None,
+                    q_scale=None,
+                    backend="ixformer_native",
+                )
+            return
         register_activation_prequant(h_slice, h_fp8_slice, h_scale_slice)
         try:
             qr_kv, _ = self.fused_wqa_wkv(h_slice)
         finally:
             clear_activation_prequant()
         qr, kv = self._split_qkv_and_norm(qr_kv)
-        if cache_only:
-            ixfops.qkv_rope_fp8_pt_insert(
-                q_dummy[start:end],
-                self.swa_cache_layer.kv_cache,
-                kv,
-                slots[start:end],
-                pos_slice,
-                self.cos_sin,
-                kv_scale=self.kv_scale,
-                q_fp8=None,
-                q_scale=None,
-                backend="ixformer_native",
-            )
-            return
         if qr_full is not None:
             qr_full[start:end].copy_(qr)
         out_slice = attn_out[start:end]
@@ -1989,11 +2019,36 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         cache_only: bool = False,
     ) -> torch.Tensor:
         del llama_4_scaling
+        skip_dup_cache = bool(getattr(self, "_skip_dup_cache_writes_once", False))
+        self._skip_dup_cache_writes_once = False
+        if cache_only:
+            skip_dup_cache = False
         swa = self._terminal_prefill_metadata() if cache_only else None
-        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
-            hidden_states, need_index_weights=swa is None
+        kv_only = (
+            self._project_kv_only_and_norm(hidden_states)
+            if (cache_only and swa is not None)
+            else None
         )
-        qr, kv = self._split_qkv_and_norm(qr_kv)
+        if kv_only is not None:
+            qr = None
+            kv = kv_only
+            kv_score = (
+                ixfshared.gemm_bf16_bf16_fp32(
+                    hidden_states,
+                    self.compressor.fused_wkv_wgate.weight,
+                    format="TN",
+                )
+                if self.compressor is not None
+                else None
+            )
+            indexer_weights = None
+        else:
+            qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+                hidden_states,
+                need_index_weights=swa is None,
+                need_kv_score=not skip_dup_cache,
+            )
+            qr, kv = self._split_qkv_and_norm(qr_kv)
         attn_out = None
         if not cache_only:
             attn_out = self._attn_out[: hidden_states.shape[0]]
@@ -2018,6 +2073,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             attn_out,
             cache_only=cache_only,
             terminal_swa=swa,
+            skip_dup_cache=skip_dup_cache,
         )
         if cache_only:
             # No consumer uses this hidden state: the producer ends here and
@@ -2054,6 +2110,13 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             return self._o_proj(attn_out)
 
         n_dec = self._num_decode_tokens(attn_out.shape[0])
+        cached_full = getattr(self, "_prefill_fp8_o_proj_cache", None)
+        if (
+            n_dec > 0
+            and cached_full is not None
+            and cached_full[0].shape[1] == attn_out.shape[0]
+        ):
+            n_dec = 0
         n_pref = attn_out.shape[0] - n_dec
         if self._uses_prefill_fp8_o_proj(n_pref):
             source = attn_out[n_dec:]
@@ -2103,6 +2166,70 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                     self.n_local_groups,
                 )
             if _DP8_WO_A_IXMM:
+                _o_lidx = getattr(self, "_dp8_unify_layer_idx", None)
+                if _o_lidx is None:
+                    _parts = self.prefix.split(".")
+                    _o_lidx = -1
+                    for _pi, _tok in enumerate(_parts):
+                        if (
+                            _tok == "layers"
+                            and _pi + 1 < len(_parts)
+                            and _parts[_pi + 1].isdigit()
+                        ):
+                            _o_lidx = int(_parts[_pi + 1])
+                            break
+                    self._dp8_unify_layer_idx = _o_lidx
+                if (
+                    n_dec > 0
+                    and _o_lidx >= 20
+                    and (
+                        hasattr(self.wo_a, "W_repacked")
+                        or (self.n_local_groups > 1 and hasattr(self.wo_a, "weight"))
+                    )
+                    and _DP8_REPLAY_MERGE_O_PROJ
+                ):
+                    projected = torch.empty(
+                        (n_dec + n_pref, self.n_local_groups, self.o_lora_rank),
+                        dtype=torch.bfloat16,
+                        device=grouped.device,
+                    )
+                    ixfshared.fp8_per_channel_mm(
+                        grouped,
+                        self.wo_a.prefill_bmm_b_fp8,
+                        scales,
+                        self.wo_a.prefill_bmm_bs,
+                        output=projected[n_dec:].transpose(0, 1),
+                        backend="ixmm",
+                    )
+                    if not self._decode_inv_rope_applied:
+                        apply_rope(
+                            attn_out[:n_dec].unsqueeze(0),
+                            positions[:n_dec],
+                            self.cos_sin,
+                            inverse=True,
+                        )
+                    if hasattr(self.wo_a, "W_repacked"):
+                        z_dec = ixfshared.marlin_w8a16(
+                            attn_out[:n_dec].view(n_dec, self.n_local_groups, -1),
+                            self.wo_a.W_repacked,
+                            self.wo_a.W_scale_repacked,
+                            group_size=-1,
+                            format=self.wo_a.W_format,
+                            batch_first=False,
+                        )
+                        projected[:n_dec].copy_(z_dec)
+                    else:
+                        w_view = self.wo_a.weight.view(
+                            self.n_local_groups, self.o_lora_rank, -1
+                        )
+                        z_dec = torch.bmm(
+                            attn_out[:n_dec]
+                            .view(n_dec, self.n_local_groups, -1)
+                            .transpose(0, 1),
+                            w_view.transpose(1, 2),
+                        )
+                        projected[:n_dec].copy_(z_dec.transpose(0, 1))
+                    return self.wo_b(projected.flatten(1))
                 projected = torch.empty(
                     (n_pref, self.n_local_groups, self.o_lora_rank),
                     dtype=torch.bfloat16,
@@ -2184,8 +2311,48 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             return swa
         return None
 
+    def _project_kv_only_and_norm(
+        self,
+        hidden_states: torch.Tensor,
+        h_fp8: torch.Tensor | None = None,
+        h_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Project only the KV columns of fused_wqa_wkv and RMSNorm (for cache_only)."""
+        if not _DP8_REPLAY_L20_KV_ONLY_PROJ:
+            return None
+        from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+            lookup_activation_prequant,
+            uses_fp8_activation_prequant,
+        )
+
+        proj = self.fused_wqa_wkv
+        if not uses_fp8_activation_prequant(proj):
+            return None
+        w = proj.weight
+        if w.shape[0] != self.q_lora_rank + self.head_dim:
+            return None
+        s = getattr(proj, "weight_scale_inv", None)
+        if s is None:
+            s = getattr(proj, "weight_scale", None)
+        if s is None:
+            return None
+        if h_fp8 is None or h_scale is None:
+            hit = lookup_activation_prequant(hidden_states)
+            if hit is not None:
+                h_fp8, h_scale = hit
+            else:
+                h_fp8, h_scale = ixfshared.fp8_per_token_dynamic_scaled(hidden_states)
+        w_kv = w[self.q_lora_rank :]
+        s_kv = s[self.q_lora_rank :]
+        kv_raw = ixfshared.fp8_per_channel_mm(h_fp8, w_kv, h_scale, s_kv)
+        return self.kv_norm(kv_raw)
+
     def _run_parallel_input_projections(
-        self, hidden_states: torch.Tensor, *, need_index_weights: bool = True
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        need_index_weights: bool = True,
+        need_kv_score: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """The layer's input GEMMs over the same hidden state.
 
@@ -2200,7 +2367,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         kv_score = None
         indexer_weights = None
 
-        if self.compressor is not None:
+        if need_kv_score and self.compressor is not None:
             # Local ref so the closure keeps a non-None type.
             compressor = self.compressor
             kv_score = ixfshared.gemm_bf16_bf16_fp32(
@@ -2385,6 +2552,20 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             return 0
         return min(num_tokens, int(swa_metadata.num_decode_tokens))
 
+    def refresh_empty_replay_keys(self, hidden_states, positions):
+        """Publish the compact boundary keys before the full-source notification."""
+        raw, scores, _ = self._run_parallel_input_projections(
+            hidden_states, need_index_weights=False
+        )
+        qr, kv = self._split_qkv_and_norm(raw)
+        latent = self.compressor(scores, positions, rotary_emb=self.rotary_emb)
+        self.compressor.insert_cache(latent, positions, self.rotary_emb)
+        self.indexer._produce_k(latent, positions, self.indexer_rotary_emb)
+        q = self._wq_b_proj(qr)
+        self._fused_qnorm_rope_kv_insert(
+            q, kv, positions, get_forward_context().attn_metadata
+        )
+
     def _prepare_and_attn(
         self,
         hidden_states: torch.Tensor,
@@ -2397,6 +2578,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         *,
         cache_only: bool = False,
         terminal_swa: DeepseekSparseSWAMetadata | None = None,
+        skip_dup_cache: bool = False,
     ) -> GroupedInt8AttentionOutput | None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -2412,7 +2594,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         index_weights_out: torch.Tensor | None = None
         latent: torch.Tensor | None = None
 
-        if compressor is not None:
+        if compressor is not None and not skip_dup_cache:
             latent = compressor(
                 kv_score,
                 positions,
@@ -2440,7 +2622,12 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         )
         if early_selection:
             index_q, _, index_weights_out = indexer(
-                qr, latent, indexer_weights, positions, self.indexer_rotary_emb
+                qr,
+                latent,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                skip_k=skip_dup_cache,
             )
             if index_q is not None:
                 self._select_sparse_index(hidden_states, index_q, index_weights_out)
@@ -2474,7 +2661,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and not cache_only
                 and out is not None
                 and isinstance(qr, torch.Tensor)
-                and kv.shape[0] > 8192
+                and kv.shape[0] >= 128
                 and out.shape[1:] == (64, 512)
                 and out.is_contiguous()
                 and self.kv_cache_dtype == "fp8_e4m3"
@@ -2518,7 +2705,15 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 positions,
                 self.indexer_rotary_emb,
                 cache_only=terminal_swa is not None,
+                skip_k=skip_dup_cache,
             )
+
+        if cache_only:
+            refresh = get_forward_context().additional_kwargs.get(
+                "refresh_empty_replay_source"
+            )
+            if refresh is not None:
+                refresh()
 
         # Caches for this layer are written. The producer counts one call per
         # layer; the rank send starts only after that count hits zero.
@@ -2637,6 +2832,112 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                         quantize_output=quantize_output,
                     )
             return projection_input
+
+        _unify_lidx = getattr(self, "_dp8_unify_layer_idx", None)
+        if _unify_lidx is None:
+            _parts = self.prefix.split(".")
+            _unify_lidx = -1
+            for _pi, _tok in enumerate(_parts):
+                if (
+                    _tok == "layers"
+                    and _pi + 1 < len(_parts)
+                    and _parts[_pi + 1].isdigit()
+                ):
+                    _unify_lidx = int(_parts[_pi + 1])
+                    break
+            self._dp8_unify_layer_idx = _unify_lidx
+
+        if (
+            num_prefills > 0
+            and num_decodes > 0
+            and _unify_lidx >= 20
+            and _DP8_UNIFY_MIXED_MLA
+            and selection is None
+            and self.kv_cache_dtype == "fp8_e4m3"
+            and self.compressed_kv_format is None
+            and getattr(swa_metadata, "causal", True)
+            and not quantize_output
+            and not getattr(self, "_grouped_int8_o_proj", False)
+            and not self._uses_fused_inverse_rope()
+            and swa_metadata.decode_swa_indices is not None
+            and swa_metadata.prefill_swa_indices is not None
+            and swa_metadata.decode_swa_lens is not None
+            and swa_metadata.prefill_swa_lens is not None
+            and q.shape[0] == num_decode_tokens + swa_metadata.num_prefill_tokens
+            and self._uses_prefill_fp8_o_proj(q.shape[0])
+            and getattr(self._sparse_mla, "__func__", None)
+            is IluDeepseekV41Attention._sparse_mla
+        ):
+            n1 = q.shape[0]
+            d_idx = swa_metadata.decode_swa_indices
+            p_idx = swa_metadata.prefill_swa_indices
+            if (
+                d_idx.is_contiguous()
+                and p_idx.is_contiguous()
+                and d_idx.shape[1:] == p_idx.shape[1:]
+                and d_idx.data_ptr() + d_idx.numel() * d_idx.element_size()
+                == p_idx.data_ptr()
+            ):
+                all_swa_indices = d_idx.as_strided(
+                    (n1,) + d_idx.shape[1:], d_idx.stride()
+                )
+            else:
+                all_swa_indices = torch.cat((d_idx, p_idx), dim=0)
+            d_len = swa_metadata.decode_swa_lens
+            p_len = swa_metadata.prefill_swa_lens
+            if (
+                d_len.is_contiguous()
+                and p_len.is_contiguous()
+                and d_len.shape[1:] == p_len.shape[1:]
+                and d_len.data_ptr() + d_len.numel() * d_len.element_size()
+                == p_len.data_ptr()
+            ):
+                all_swa_lens = d_len.as_strided((n1,) + d_len.shape[1:], d_len.stride())
+            else:
+                all_swa_lens = torch.cat((d_len, p_len), dim=0)
+            extra_cache = None
+            extra_indices = None
+            extra_lens = None
+            if not swa_only:
+                assert flashmla_metadata is not None
+                assert self_kv_cache is not None
+                assert swa_metadata.is_valid_token is not None
+                assert swa_metadata.token_to_req_indices is not None
+                assert self.topk_indices_buffer is not None
+                extra_indices, extra_lens = self._global_indices(
+                    self.topk_indices_buffer[:n1],
+                    swa_metadata.token_to_req_indices[:n1],
+                    flashmla_metadata.block_table,
+                    flashmla_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[:n1],
+                    positions[:n1],
+                )
+                extra_cache = self_kv_cache
+            self._prefill_expected_tokens = n1
+            kwargs = dict(
+                use_fmhadsa=True,
+                positions=positions[:n1],
+                prefill=True,
+            )
+            kwargs.update(self._mla_inv_rope_kwargs(positions[:n1]))
+            logger.info_once(
+                "DP8_UNIFY_MIXED_MLA_ACTIVE layer=%s n_dec=%d n_pref=%d zero_copy=%s",
+                self.prefix,
+                num_decode_tokens,
+                swa_metadata.num_prefill_tokens,
+                all_swa_indices.data_ptr() == d_idx.data_ptr(),
+            )
+            self._sparse_mla(
+                q,
+                all_swa_indices,
+                all_swa_lens,
+                extra_cache,
+                extra_indices,
+                extra_lens,
+                output,
+                **kwargs,
+            )
+            return None
 
         if num_prefills > 0:
             prefill_q = q[num_decode_tokens:]
@@ -3462,7 +3763,11 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                 and self.cos_sin.shape[1] == 64
             ):
                 n_tok = q_fp8.shape[0]
-                if self._reuse_fused_output and output.dtype == torch.bfloat16:
+                if (
+                    self._reuse_fused_output
+                    and output.dtype == torch.bfloat16
+                    and output.is_contiguous()
+                ):
                     # The fused kernel consumes the separate quantized Q and
                     # produces grouped FP8 directly. This prefill output slice
                     # has no BF16 reader when the grouped result is cached.

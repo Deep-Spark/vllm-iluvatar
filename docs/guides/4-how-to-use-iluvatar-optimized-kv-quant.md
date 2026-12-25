@@ -23,6 +23,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 Iluvatar CoreX. All Rights Reserved.
 4. [如何量化 Full Attention](#4-如何量化-full-attention)
 5. [示例与参考](#5-示例与参考)
 6. [附录](#6-附录)
+7. [BI150 原生 INT8 KV Cache（--kv-cache-dtype int8）](#7-bi150-原生-int8-kv-cache--kv-cache-dtype-int8)
 
 ---
 
@@ -347,3 +348,94 @@ evalscope eval \
 1. **确定量化类型**：包含 `Full Attention` 或 `MLA` 的模型可以使用量化。使用 `KVINT8` 需要进行数据集校准，`KINT8` 或 `INT8` 可直接使用。
 2. **KVINT8 校准**：设置 `VLLM_ILU_FLASH_ATTN_V_SCALE_PATH`，启动服务并发送足量请求，完成量化。
 3. **KVINT8 使用**：设置 `VLLM_ILU_FLASH_ATTN_QUANT_TYPE` 和 `VLLM_ILU_FLASH_ATTN_V_SCALE_PATH`，切换为量化模式。
+
+---
+
+## 7. BI150 原生 INT8 KV Cache（--kv-cache-dtype int8）
+
+从 BI150 (`ivcore11`) 开始，`vllm-iluvatar` 提供统一的参数入口 `--kv-cache-dtype int8` 和 `--additional-config '{"ilu_kv": {...}}'`，用于在原生 INT8 Attention / Sparse MLA 算子上启用压缩 KV Cache。该入口与前文基于环境变量的量化方案独立维护，不改变默认 BF16 推理行为。
+
+### 7.1 适用范围与旧环境变量互斥
+
+- **硬件限制**：仅支持 BI150 (`ivcore11`) 架构。Worker 启动阶段会自动校验本地架构与 `ixformer` / `ixattn` 算子能力，缺失依赖或架构不匹配时直接报错退出（fail-fast）。
+- **与旧环境变量互斥**：启用 `--kv-cache-dtype int8` 时，不能同时设置以下旧版量化环境变量，否则配置解析阶段会抛出 `ValueError`：
+  - `VLLM_ILU_FLASH_ATTN_QUANT_TYPE`
+  - `VLLM_FLASH_ATTN_QUANT_TYPE`
+  - `VLLM_ILU_MLA_ATTN_QUANT_TYPE`
+  - `VLLM_MLA_ATTN_QUANT_TYPE`
+- **模型级互斥环境变量**：Step-5 不可同时启用 `VLLM_ILU_STEP5_SPARSE_FP8`，DeepSeek-V4.1 不可同时设置 `VLLM_ILU_DS41_MAIN_KV_FORMAT`。
+- **当前不支持的并行与传输特性**：所有已注册模型均要求 `prefill_context_parallel_size == 1` 和 `decode_context_parallel_size == 1`，暂不支持 `kv_transfer_config`（KV connector）。
+
+### 7.2 `additional_config.ilu_kv` 字段说明
+
+通过 `--additional-config '{"ilu_kv": {...}}'` 传入配置对象。如果未开启 `--kv-cache-dtype int8` 却传入了 `ilu_kv`，或传入了未定义字段及当前模型不支持的字段，启动时会立即报错。
+
+| 字段名 | 类型 | 可选值 | 默认值 | 说明与约束 |
+| --- | --- | --- | --- | --- |
+| `schema_version` | `int` | `1` | `1` | 配置版本号，填写时必须为整数 `1` |
+| `scale_mode` | `str` | `"dynamic"` / `"static"` / `"first"` | 按模型决定（Step-5 与 MiniMax-M3.1 为 `"static"`，GLM-5.3 为 `"dynamic"`） | 指定 KV scale 获取方式。`"static"` 与 `"first"` 必须提供 `scale_path`，`"dynamic"` 禁止提供 `scale_path` |
+| `scale_path` | `str` | 非空目录路径 | `None` | 存放静态或在线标定 scale JSON 文件的根目录 |
+| `pool4` | `bool` | `true` / `false` | `true`（仅 GLM-5.3 支持） | 启用 Sparse MLA 的 4-token pooled Prefill 读取路径 |
+| `observe` | `bool` | `true` / `false` | `false`（仅 GLM-5.3 支持） | 开启饱和度统计输出。仅允许配合 `scale_mode` 为 `"static"` 或 `"first"`，且要求 `data_parallel_size == 1` |
+| `compute_mode` | `str` | `"auto"` / `"mode_a"` / `"s8_mma"` | `"auto"`（仅 GLM-5.3 与 DeepSeek-V4.1 支持） | 控制 Sparse MLA 计算模式。`"auto"` 在检测到 L2 `s8_mma` 能力时自动启用 `s8_mma`，`"s8_mma"` 在启动时强制校验能力，`"mode_a"` 强制走反量化路径 |
+
+### 7.3 模型支持矩阵
+
+| 模型系列 | 已注册架构名 | 允许的 `ilu_kv` 字段 | 默认值 | 关键约束与草稿模型策略 |
+| --- | --- | --- | --- | --- |
+| **Step-5** | `Step5ForCausalLM`、`Step5ForConditionalGeneration` | `scale_mode`、`scale_path` | `scale_mode="static"` | `static`/`first` 要求 `block_size` 为 `16` 或 `32` 且提供 `scale_path`（`first` 另要求 `DP=1` 且 eager 模式）。`dynamic`（tokenwise V）要求 `block_size=16`、`bfloat16`、`DP=1` 且 Prefill 为 eager（`NONE` 或 `FULL_DECODE_ONLY`）。`sliding_window` 仅支持 full attention（`None` / `(-1, -1)`）或 `512`（`(511, 0)`）。不可关闭 hybrid KV cache manager。共享 MTP 草稿（`Step5MTP`）自动继承 `int8` |
+| **GLM-5.3** | `Glm5NextForCausalLM`、`Glm5NextForConditionalGeneration` | `scale_mode`、`scale_path`、`pool4`、`observe`、`compute_mode` | `scale_mode="dynamic"`、`pool4=true`、`observe=false`、`compute_mode="auto"` | `first` 或 `observe=true` 要求 `DP=1`，`DP>1` 仅支持只读 `static`（`observe=false`）或 `dynamic`。不支持 HiSparse。混合 KDA 块大小自动对齐。共享 MTP 草稿自动继承 `int8` |
+| **DeepSeek-V4.1** | `DeepseekV41ForCausalLM`、`IluDeepseekV41ForCausalLM`、`IluDeepseekV41VLForCausalLM` | `compute_mode` | `compute_mode="auto"`（固定 `scale_mode="dynamic"`） | 使用 `BLNHC` 布局并支持 PP circular split（`compressor_ring`）。不可与 `VLLM_ILU_DS41_MAIN_KV_FORMAT` 混用。独立草稿模型（如 DSpark）默认隔离为 `auto` |
+| **HY-V4** | `HYV4ForCausalLM`、`HYV4VLForConditionalGeneration` | 无（空集） | 固定 `scale_mode="dynamic"`（Mode A） | 要求所有目标层均为 sparse attention，不支持 HiSparse。共享 MTP 草稿自动继承 `int8` |
+| **MiniMax-M3.1** | `IluMiniMaxM3SparseForCausalLM`、`IluMiniMaxM3SparseForConditionalGeneration` | `scale_mode`、`scale_path` | `scale_mode="static"` | 仅支持 `scale_mode="static"`，必须提供 `scale_path` 且 `block_size=128`，且模型每层的 `sparse_attention_freq` 均须非零。独立草稿模型（DSpark）自动隔离为 `auto`，显式指定 `int8` 会报错 |
+
+### 7.4 Scale 文件格式与标定/静态服务切换步骤
+
+#### Scale 文件路径与 JSON 格式
+
+- **Step-5（`first` / `static`）**
+  - 文件路径：`<scale_path>/tp<rank>/<layer_id>.json`。MTP 层优先读取 `mtp.<layer_idx>.json`，缺失时回退到同目录下编号最大的普通层 JSON。
+  - 标定触发文件：`<scale_path>/calibrate`。
+  - JSON 结构（`v_scale` 形状为 `[num_kv_heads, 192]`，元素须为有限正 FP32）：
+    ```json
+    {"mode": "first", "phase": "prefill", "valid_rows": 1024, "v_scale": [[0.12, ...]]}
+    ```
+- **GLM-5.3（`first` / `static`，可选 `observe=true`）**
+  - 文件路径：`<scale_path>/tp<rank>/<layer_name>.json`。
+  - 触发文件：标定使用 `<scale_path>/calibrate`，饱和度观测使用 `<scale_path>/observe`。
+  - Scale JSON 结构（`scale` 须为有限正 FP32）：
+    ```json
+    {"scale": 0.085, "peak": 10.795, "rows": 2048}
+    ```
+  - 观测输出文件：`<scale_path>/tp<rank>/<layer_name>.saturation.json`，结构为 `{"peak": <float>, "elements": <int>, "clipped": <int>}`。
+- **MiniMax-M3.1（`static`）**
+  - 文件路径：`<scale_path>/layer-<layer_id:03d>.tp-<tp_rank:02d>.json`。
+  - JSON 结构（`k` 和 `v` 均为长度 `128` 的有限正 FP32 数组）：
+    ```json
+    {"format": "minimax_m31_kv_int8_channel_v1", "valid_tokens": 2048, "k": [0.1, ...], "v": [0.2, ...]}
+    ```
+
+#### 标定与静态服务切换步骤（以 Step-5 / GLM-5.3 为例）
+
+1. **首次标定（`scale_mode="first"`）**：以 `DP=1` 启动服务（Step-5 必须添加 `--enforce-eager`），指定 `--additional-config '{"ilu_kv":{"scale_mode":"first","scale_path":"/path/to/scales"}}'`。在 `/path/to/scales` 下创建空文件 `calibrate` 后，发送一次代表性的 Prefill 请求，各 TP rank 会原子写出对应层的 scale JSON。
+2. **切换静态服务（`scale_mode="static"`）**：停止标定服务并删除 `/path/to/scales/calibrate`（以及不再需要的 `observe` 文件），改用 `scale_mode="static"` 与 `observe=false` 重启服务，此时可正常开启 `FULL_DECODE_ONLY` CUDA Graph（GLM-5.3 在只读静态模式下也可扩展到 `DP>1`）。
+
+#### 启动命令示例
+
+```bash
+# 示例 1：动态模式（Step-5 tokenwise-V，block_size=16，开启 FULL_DECODE_ONLY CUDA Graph）
+vllm serve /models/Step-5-Preview \
+  --dtype bfloat16 \
+  --kv-cache-dtype int8 \
+  --block-size 16 \
+  --additional-config '{"ilu_kv":{"scale_mode":"dynamic"}}' \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+
+# 示例 2：静态模式（MiniMax-M3.1 离线静态 scale 目录，block_size=128）
+vllm serve /models/MiniMax-M3.1 \
+  --dtype bfloat16 \
+  --kv-cache-dtype int8 \
+  --block-size 128 \
+  --additional-config '{"ilu_kv":{"scale_mode":"static","scale_path":"/path/to/scales/minimax"}}' \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```

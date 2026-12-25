@@ -837,17 +837,41 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
         "vllm_iluvatar.v1.worker.prefill_state.configuration.enabled",
         lambda cfg: False,
     )
-    monkeypatch.setattr(
-        cq_ms, "install_draft_sampling", lambda spec: None, raising=False
+    import sys
+    from importlib.util import find_spec
+
+    pkg_name = "vllm_iluvatar.models.deepseek_v41.perf.ivcore30"
+    monkeypatch.setitem(
+        sys.modules,
+        f"{pkg_name}.dspark",
+        SimpleNamespace(
+            CQDraftModel=type("CQDraftModel", (), {}),
+            install_draft_sampling=lambda spec: None,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        f"{pkg_name}.layer",
+        SimpleNamespace(prepare_cq_layer_weights=lambda layers: None),
     )
     monkeypatch.setattr(
-        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.dspark.install_draft_sampling",
-        lambda spec: None,
+        cq_ms.CQModelState,
+        "_target_vocab_all_gather",
+        lambda self, runner, group: None,
     )
-    monkeypatch.setattr(
-        "vllm_iluvatar.models.deepseek_v41.perf.ivcore30.layer.prepare_cq_layer_weights",
-        lambda layers: None,
-    )
+    if (
+        f"{pkg_name}.target_greedy" not in sys.modules
+        and find_spec("dsv41_kernels") is None
+    ):
+        monkeypatch.setitem(
+            sys.modules,
+            f"{pkg_name}.target_greedy",
+            SimpleNamespace(
+                _FUSED_MAX_TOKENS=64,
+                _TargetGreedyState=lambda: SimpleNamespace(),
+                try_sample_target_greedy=lambda *a, **kw: None,
+            ),
+        )
     monkeypatch.setitem(vars(envs), "VLLM_ILU_V41_TARGET_VOCAB_GREEDY", True)
     monkeypatch.setitem(vars(envs), "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0)
     monkeypatch.setattr(ilu_envs, "VLLM_ILU_MERGE_DP_SYNC", True)

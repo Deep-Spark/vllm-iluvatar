@@ -666,11 +666,17 @@ def uses_fp8_activation_prequant(proj: torch.nn.Module) -> bool:
         if not isinstance(kernel, IluFp8BlockScaledMMKernel):
             return False
     else:
+        from vllm_iluvatar.model_executor.kernels.linear.mxfp8.ilu_mxfp8_linear import (
+            IluMxfp8LinearKernel,
+        )
         from vllm_iluvatar.model_executor.layers.quantization.backends.fp8.linear import (
             IluFp8LinearMethod,
         )
 
-        if not isinstance(qm, IluFp8LinearMethod):
+        kernel = getattr(qm, "kernel", None)
+        if not isinstance(qm, IluFp8LinearMethod) and not isinstance(
+            kernel, (IluFp8BlockScaledMMKernel, IluMxfp8LinearKernel)
+        ):
             return False
     w = getattr(proj, "weight", None)
     if w is None or w.dtype != torch.float8_e4m3fn:

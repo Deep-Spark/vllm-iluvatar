@@ -1827,3 +1827,478 @@ def test_mxfp8_modules_to_not_convert_weight_scale_inv_and_kv_b_absorb(
         l0.self_attn.kv_b_proj.W_UK_T[2:],
         torch.full((2, 64, 128), 2.0, dtype=torch.bfloat16),
     )
+
+
+def test_glm_loop_attention_prequant_caps_requires_consuming_kernel(monkeypatch):
+    """``GlmLoopAttention._check_prequant_caps`` must verify kernel consumption,
+    not raw ``float8_e4m3fn`` weight dtype (e.g. ``--linear-backend emulation``)."""
+    from vllm_iluvatar.model_executor.kernels.linear.mxfp8.ilu_mxfp8_linear import (
+        IluMxfp8LinearKernel,
+    )
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as mm,
+    )
+    from vllm_iluvatar.models.glm_loop import attention as glm_attn
+
+    monkeypatch.setattr(glm_attn, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(mm.ilu_envs, "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", False)
+
+    def _make_fp8_proj(kernel_obj):
+        proj = torch.nn.Module()
+        proj.weight = torch.nn.Parameter(
+            torch.ones((64, 64), dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        proj.weight_scale = torch.nn.Parameter(
+            torch.ones(64, dtype=torch.float32), requires_grad=False
+        )
+        proj.quant_method = SimpleNamespace(kernel=kernel_obj)
+        return proj
+
+    mxfp8_kernel = object.__new__(IluMxfp8LinearKernel)
+    attn = object.__new__(glm_attn.GlmLoopAttention)
+    torch.nn.Module.__init__(attn)
+    attn._fp8_qa_prequant_ok = None
+    attn._fp8_h_prequant_ok = None
+    attn._int8_qa_prequant_ok = None
+    attn.fused_qkv_a_proj = _make_fp8_proj(mxfp8_kernel)
+    attn.q_b_proj = _make_fp8_proj(mxfp8_kernel)
+    attn.indexer = SimpleNamespace(
+        wq_b=_make_fp8_proj(mxfp8_kernel),
+        wk=_make_fp8_proj(mxfp8_kernel),
+    )
+
+    attn._check_prequant_caps()
+    assert attn._fp8_qa_prequant_ok is True
+    assert attn._fp8_h_prequant_ok is True
+    assert attn._int8_qa_prequant_ok is False
+
+    # If indexer.wq_b uses a non-consuming kernel (e.g. emulation), placeholder
+    # qr_key prequant must stay disabled so wq_b never receives un-normed qkv.
+    attn._fp8_qa_prequant_ok = None
+    attn.indexer.wq_b = _make_fp8_proj(object())
+    attn._check_prequant_caps()
+    assert attn._fp8_qa_prequant_ok is False
+    assert attn._fp8_h_prequant_ok is True
+
+
+@requires_cuda
+def test_glm_loop_attention_piecewise_break_materializes_normed_qr(
+    cuda_device, monkeypatch
+):
+    """Under PIECEWISE breakable capture with an active indexer, ``GlmLoopAttention``
+    must pass real ``q_a_layernorm(qr_raw)`` into ``_indexer_and_attn_eager`` rather
+    than an un-normed ``qr_key`` placeholder whose prequant entry is unregistered."""
+    from vllm.config import CUDAGraphMode
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
+        clear_activation_prequant,
+        lookup_activation_prequant,
+    )
+    from vllm_iluvatar.models.glm_loop import attention as glm_attn
+
+    tokens, hidden_dim, q_rank, kv_rank, rope_dim = 4, 64, 64, 32, 16
+    heads, nope, value = 2, 16, 16
+
+    attn = object.__new__(glm_attn.GlmLoopAttention)
+    torch.nn.Module.__init__(attn)
+    attn.q_rank = q_rank
+    attn.kv_rank = kv_rank
+    attn.rope = rope_dim
+    attn.heads = heads
+    attn.nope = nope
+    attn.value = value
+    attn.skip_topk = False
+    attn._fp8_qa_prequant_ok = True
+    attn._fp8_h_prequant_ok = False
+    attn._int8_qa_prequant_ok = False
+    with set_current_vllm_config(VllmConfig()):
+        attn.q_a_layernorm = glm_attn.GlmLoopRMSNorm(q_rank, eps=1e-6).to(
+            device=cuda_device, dtype=torch.bfloat16
+        )
+        attn.kv_a_layernorm = glm_attn.GlmLoopRMSNorm(kv_rank, eps=1e-6).to(
+            device=cuda_device, dtype=torch.bfloat16
+        )
+
+    qkv_const = torch.full(
+        (tokens, q_rank + kv_rank + rope_dim),
+        3.0,
+        device=cuda_device,
+        dtype=torch.bfloat16,
+    )
+    # RMSNorm(all 3.0, weight=1.0) == all 1.0, clearly distinct from raw 3.0.
+    expected_normed = attn.q_a_layernorm(qkv_const[:, :q_rank])
+    assert torch.allclose(
+        expected_normed, torch.ones_like(expected_normed), atol=1e-2, rtol=1e-2
+    )
+
+    class _FnLinear(torch.nn.Module):
+        return_bias = True
+
+        def __init__(self, fn):
+            super().__init__()
+            self._fn = fn
+
+        def forward(self, x):
+            return self._fn(x)
+
+    attn.fused_qkv_a_proj = _FnLinear(lambda x: (qkv_const.clone(), None))
+    seen_qb = []
+
+    def _fake_qb(x):
+        hit = lookup_activation_prequant(x)
+        seen_qb.append((x.detach().clone(), hit is not None))
+        return (
+            torch.zeros(
+                (tokens, heads * (nope + rope_dim)),
+                device=cuda_device,
+                dtype=torch.bfloat16,
+            ),
+            None,
+        )
+
+    attn.q_b_proj = _FnLinear(_fake_qb)
+    attn._k_up_proj = lambda q_nope: torch.zeros(
+        (tokens, heads, kv_rank), device=cuda_device, dtype=torch.bfloat16
+    )
+    attn._v_up_proj = lambda latent: torch.zeros(
+        (tokens, heads, value), device=cuda_device, dtype=torch.bfloat16
+    )
+    attn.o_proj = _FnLinear(
+        lambda x: (
+            torch.zeros((tokens, hidden_dim), device=cuda_device, dtype=torch.bfloat16),
+            None,
+        )
+    )
+    attn.attn = lambda *args, **kwargs: torch.zeros(
+        (tokens, heads, kv_rank), device=cuda_device, dtype=torch.bfloat16
+    )
+
+    seen_eager_qr = []
+    seen_inline_indexer = []
+
+    class _FakeIndexer:
+        topk_indices = torch.zeros((tokens, 4), dtype=torch.int32, device=cuda_device)
+
+        def __call__(self, h, qr, st):
+            seen_inline_indexer.append(
+                (qr.detach().clone(), lookup_activation_prequant(qr) is not None)
+            )
+
+    attn.indexer = _FakeIndexer()
+
+    def _fake_eager_break(
+        hidden, qr_in, q_nope, c_raw, pe, q_pe, cos_sin, cos_sin_fp32, token_pos, latent
+    ):
+        seen_eager_qr.append(
+            (qr_in.detach().clone(), lookup_activation_prequant(qr_in) is not None)
+        )
+        latent.zero_()
+
+    attn._indexer_and_attn_eager = _fake_eager_break
+
+    import ixformer.inference.functions as ixf_ops
+
+    fused_quant_calls = []
+
+    def _fake_fp8_quant(x, rms_weight=None, rms_eps=1e-6):
+        fused_quant_calls.append(rms_weight is not None)
+        return (
+            torch.ones((tokens, q_rank), device=cuda_device, dtype=torch.float8_e4m3fn),
+            torch.ones((tokens,), device=cuda_device, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(ixf_ops, "fp8_per_token_dynamic_scaled", _fake_fp8_quant)
+    monkeypatch.setattr(
+        glm_attn, "row_parallel_fp8_block_scaled_fp32", lambda *a, **kw: None
+    )
+
+    hidden = torch.ones((tokens, hidden_dim), device=cuda_device, dtype=torch.bfloat16)
+    step = glm_attn.GlmLoopAttentionStep(
+        None, cos_sin=None, cos_sin_fp32=None, token_pos=None
+    )
+    fake_cap = SimpleNamespace(_capturing=True, _ilu_loop_break_only=False)
+
+    try:
+        # 1) PIECEWISE capture with active indexer: must bypass qr_key placeholder
+        # and deliver real q_a_layernorm(qr_raw) (~1.0, not raw 3.0) to eager break.
+        monkeypatch.setattr(
+            glm_attn.BreakableCUDAGraphCapture,
+            "current",
+            classmethod(lambda cls: fake_cap),
+        )
+        monkeypatch.setattr(
+            glm_attn,
+            "get_forward_context",
+            lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE),
+        )
+        attn.forward(hidden, step)
+        assert len(fused_quant_calls) == 0, (
+            "must not use qr_key placeholder in PIECEWISE"
+        )
+        assert len(seen_eager_qr) == 1
+        qr_passed, prequant_alive = seen_eager_qr[0]
+        assert prequant_alive is False
+        torch.testing.assert_close(qr_passed, expected_normed, atol=1e-2, rtol=1e-2)
+        assert seen_qb[-1][1] is False
+        torch.testing.assert_close(
+            seen_qb[-1][0], expected_normed, atol=1e-2, rtol=1e-2
+        )
+
+        # 2) FULL capture: indexer runs inline before unregister, so fused qr_key
+        # prequant remains active for both q_b_proj and indexer.
+        monkeypatch.setattr(
+            glm_attn,
+            "get_forward_context",
+            lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
+        )
+        attn.forward(hidden, step)
+        assert len(fused_quant_calls) == 1 and fused_quant_calls[0] is True
+        assert seen_qb[-1][1] is True
+        assert len(seen_inline_indexer) == 1 and seen_inline_indexer[0][1] is True
+    finally:
+        clear_activation_prequant()
+
+
+@requires_corex30
+def test_glm_loop_attention_mxfp8_piecewise_cudagraph_capture_replay_matches_eager():
+    """Real TG-V300 PIECEWISE BreakableCUDAGraphCapture + replay with MXFP8
+    ``IluMxfp8LinearKernel`` must match eager on both ``wq_b`` outputs and Top-K."""
+    repo_root = Path(__file__).resolve().parents[3]
+    script = """
+import torch
+from types import SimpleNamespace
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_SCALE_DTYPE,
+    MXFP8_VALUE_DTYPE,
+)
+from vllm_iluvatar.model_executor.kernels.linear.mxfp8.ilu_mxfp8_linear import (
+    IluMxfp8LinearKernel,
+)
+from vllm_iluvatar.models.glm_loop import attention as glm_attn
+
+torch.manual_seed(0)
+device = torch.device("cuda:0")
+tokens = 8
+hidden_dim = 256
+q_rank = 1536
+kv_rank = 128
+rope_dim = 64
+heads = 2
+nope = 64
+value = 64
+idx_n = 256
+topk_k = 4
+
+
+def _make_mxfp8_linear(n: int, k: int, fill_val: float = 1.0):
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.full((n, k), fill_val, dtype=torch.float32, device=device).to(
+                MXFP8_VALUE_DTYPE
+            ),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(
+            torch.full(
+                (n, k // MXFP8_BLOCK_SIZE), 0x7F, dtype=MXFP8_SCALE_DTYPE, device=device
+            ),
+            requires_grad=False,
+        ),
+    )
+    kernel = object.__new__(IluMxfp8LinearKernel)
+    kernel.process_weights_after_loading(layer)
+    layer.return_bias = True
+    layer.quant_method = SimpleNamespace(
+        kernel=kernel,
+        apply=lambda lyr, x, bias=None: kernel.apply_weights(lyr, x, bias),
+    )
+    layer.forward = lambda x: (kernel.apply_weights(layer, x, None), None)
+    return layer
+
+
+attn = object.__new__(glm_attn.GlmLoopAttention)
+torch.nn.Module.__init__(attn)
+attn.q_rank = q_rank
+attn.kv_rank = kv_rank
+attn.rope = rope_dim
+attn.heads = heads
+attn.nope = nope
+attn.value = value
+attn.skip_topk = False
+attn._fp8_qa_prequant_ok = None
+attn._fp8_h_prequant_ok = None
+attn._int8_qa_prequant_ok = None
+with set_current_vllm_config(VllmConfig()):
+    attn.q_a_layernorm = glm_attn.GlmLoopRMSNorm(q_rank, eps=1e-6).to(
+        device=device, dtype=torch.bfloat16
+    )
+    attn.kv_a_layernorm = glm_attn.GlmLoopRMSNorm(kv_rank, eps=1e-6).to(
+        device=device, dtype=torch.bfloat16
+    )
+
+# Linear fused_qkv_a_proj scales hidden into [q_rank + kv_rank + rope_dim] so
+# changing static_hidden between capture and replay changes qr_raw deterministically.
+w_qkv = torch.zeros(
+    (q_rank + kv_rank + rope_dim, hidden_dim), device=device, dtype=torch.bfloat16
+)
+for i in range(q_rank):
+    w_qkv[i, i % hidden_dim] = 3.0
+class _FnLinear(torch.nn.Module):
+    return_bias = True
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def forward(self, x):
+        return self._fn(x)
+
+
+attn.fused_qkv_a_proj = _FnLinear(lambda x: (torch.matmul(x, w_qkv.t()), None))
+
+attn.q_b_proj = _make_mxfp8_linear(heads * (nope + rope_dim), q_rank, fill_val=1.0)
+wq_b = _make_mxfp8_linear(idx_n, q_rank, fill_val=1.0)
+# Distinct per-channel scales give deterministic, sensitive Top-K ordering.
+with torch.no_grad():
+    channel_ramp = torch.linspace(0.5, 2.0, idx_n, device=device, dtype=torch.float32)
+    wq_b.weight_scale.mul_(channel_ramp)
+
+wk = _make_mxfp8_linear(128, hidden_dim, fill_val=1.0)
+topk_buf = torch.full((tokens, topk_k), -1, dtype=torch.int32, device=device)
+last_wq_b_out = torch.empty((tokens, idx_n), device=device, dtype=torch.bfloat16)
+
+
+class _Indexer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.wq_b = wq_b
+        self.wk = wk
+        self.topk_indices = topk_buf
+
+    def forward(self, hidden, qr_in, step):
+        out, _ = self.wq_b(qr_in)
+        last_wq_b_out.copy_(out)
+        # Compute deterministic Top-K scores from wq_b output against fixed keys.
+        scores = out.float() @ key_bank.t()
+        topk_buf.copy_(scores.topk(topk_k, dim=-1).indices.to(torch.int32))
+
+
+key_bank = torch.randn((16, idx_n), device=device, dtype=torch.float32)
+attn.indexer = _Indexer()
+attn._k_up_proj = lambda q_nope: torch.zeros(
+    (tokens, heads, kv_rank), device=device, dtype=torch.bfloat16
+)
+attn._v_up_proj = lambda latent: torch.zeros(
+    (tokens, heads, value), device=device, dtype=torch.bfloat16
+)
+attn.o_proj = _FnLinear(
+    lambda x: (
+        torch.zeros((tokens, hidden_dim), device=device, dtype=torch.bfloat16),
+        None,
+    )
+)
+attn.attn = lambda *args, **kwargs: torch.zeros(
+    (tokens, heads, kv_rank), device=device, dtype=torch.bfloat16
+)
+
+# Ensure _check_prequant_caps enables FP8 prequant on TG-V300 MXFP8 linears.
+attn._check_prequant_caps()
+assert attn._fp8_qa_prequant_ok is True
+
+# Patch get_forward_context to PIECEWISE for breakable capture.
+glm_attn.get_forward_context = lambda: SimpleNamespace(
+    cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+)
+import vllm.compilation.breakable_cudagraph as bcg
+
+bcg.is_forward_context_available = lambda: True
+bcg.get_forward_context = lambda: SimpleNamespace(
+    cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE
+)
+
+step = glm_attn.GlmLoopAttentionStep(None, cos_sin=None, cos_sin_fp32=None, token_pos=None)
+
+x_capture = torch.ones((tokens, hidden_dim), device=device, dtype=torch.bfloat16)
+# Replay input with varied positive magnitudes (3x-9x before RMSNorm -> ~1.0 after).
+x_replay = (
+    torch.arange(1, hidden_dim + 1, device=device, dtype=torch.float32)
+    .remainder(7)
+    .add(1.0)
+    .unsqueeze(0)
+    .expand(tokens, hidden_dim)
+    .to(torch.bfloat16)
+    .contiguous()
+)
+
+# 1. Eager references (capture & replay inputs).
+attn.forward(x_capture, step)
+eager_cap_wqb = last_wq_b_out.clone()
+eager_cap_topk = topk_buf.clone()
+
+attn.forward(x_replay, step)
+eager_rep_wqb = last_wq_b_out.clone()
+eager_rep_topk = topk_buf.clone()
+
+# 2. PIECEWISE BreakableCUDAGraphCapture + replay on real TG-V300 non-default stream.
+static_hidden = x_capture.clone()
+capture_stream = torch.cuda.Stream(device=device)
+capture_stream.wait_stream(torch.cuda.current_stream(device=device))
+with torch.cuda.stream(capture_stream):
+    attn.forward(static_hidden, step)
+torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+torch.cuda.synchronize()
+
+cap = BreakableCUDAGraphCapture()
+with torch.cuda.stream(capture_stream), cap:
+    attn.forward(static_hidden, step)
+torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+torch.cuda.synchronize()
+assert cap._num_eager_breaks == 1, f"expected 1 eager break, got {cap._num_eager_breaks}"
+
+# Replay #1 with capture input (capture only records segment 0 without executing it).
+static_hidden.copy_(x_capture)
+cap.replay()
+torch.cuda.synchronize()
+cap_wqb = last_wq_b_out.clone()
+cap_topk = topk_buf.clone()
+# Without the fix, cap_wqb is ~3x larger because wq_b quantizes raw un-normed qkv.
+torch.testing.assert_close(cap_wqb, eager_cap_wqb, rtol=2e-2, atol=2.0)
+assert torch.equal(cap_topk, eager_cap_topk)
+
+# Replay with a brand-new input written into static_hidden.
+static_hidden.copy_(x_replay)
+cap.replay()
+torch.cuda.synchronize()
+rep_wqb = last_wq_b_out.clone()
+rep_topk = topk_buf.clone()
+torch.testing.assert_close(rep_wqb, eager_rep_wqb, rtol=2e-2, atol=2.0)
+assert torch.equal(rep_topk, eager_rep_topk)
+print("PIECEWISE_CAPTURE_REPLAY_OK", cap_wqb[0, 0].item(), eager_cap_wqb[0, 0].item(), rep_wqb[0, 0].item(), eager_rep_wqb[0, 0].item())
+"""
+    env = os.environ.copy()
+    env["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else str(repo_root)
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert proc.returncode == 0, (
+        "TG-V300 PIECEWISE capture/replay check failed.\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )

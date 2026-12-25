@@ -222,3 +222,48 @@ def test_apply_consumes_registered_fp8_prequant_and_ignores_int8(monkeypatch):
         assert seen_mm[-1][0] is not q_int8
     finally:
         clear_activation_prequant()
+
+
+def test_uses_fp8_activation_prequant_accepts_ilu_mxfp8_and_rejects_emulation(
+    monkeypatch,
+):
+    """``uses_fp8_activation_prequant`` recognizes post-load ``IluMxfp8LinearKernel``
+    while rejecting pre-requant 2D scales and non-consuming emulation kernels."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.kernels.linear.scaled_mm import (
+        ilu_fp8_block_scaled_mm as mm,
+    )
+
+    monkeypatch.setattr(mm.ilu_envs, "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", False)
+    kernel = _make_kernel(monkeypatch)
+    layer = _make_layer()
+    layer.register_parameter(
+        "weight_scale",
+        nn.Parameter(torch.ones(_N, dtype=torch.float32), requires_grad=False),
+    )
+    layer.quant_method = SimpleNamespace(kernel=kernel)
+    assert mm.uses_fp8_activation_prequant(layer) is True
+
+    # Pre-requant 2D UE8M0 scale is not consumable by the per-channel FP8 path.
+    layer.register_parameter(
+        "weight_scale",
+        nn.Parameter(
+            torch.ones((_N, _K // 32), dtype=torch.uint8), requires_grad=False
+        ),
+    )
+    assert mm.uses_fp8_activation_prequant(layer) is False
+
+    # Non-consuming kernel (e.g. --linear-backend emulation) must return False
+    # even if weight is float8_e4m3fn with a 1D scale.
+    layer.register_parameter(
+        "weight_scale",
+        nn.Parameter(torch.ones(_N, dtype=torch.float32), requires_grad=False),
+    )
+    layer.quant_method = SimpleNamespace(kernel=object())
+    assert mm.uses_fp8_activation_prequant(layer) is False
+
+    # Native 2D block-scaled verifier mode disables FP8 prequant globally.
+    layer.quant_method = SimpleNamespace(kernel=kernel)
+    monkeypatch.setattr(mm.ilu_envs, "VLLM_ILU_FP8_BLOCK_SCALED_NATIVE", True)
+    assert mm.uses_fp8_activation_prequant(layer) is False

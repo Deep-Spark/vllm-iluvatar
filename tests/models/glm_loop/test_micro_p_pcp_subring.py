@@ -1498,8 +1498,18 @@ def test_pp2_dp_1f1b_review_regressions(monkeypatch):
     )
     assert sliced_dec is not None
     assert kept_reqs == 2 and kept_toks == 4
+    assert sliced_dec.seq_lens.tolist() == [128, 256]
     assert sliced_dec.decode_lens.tolist() == [2, 2]
     assert sliced_dec.per_req_decode_lens.tolist() == [2, 2]
+
+    sliced_dec_req2, kept_reqs_2, kept_toks_2 = slice_indexer_decode_metadata(
+        dec_mtp, 3, 6, 2, 6
+    )
+    assert sliced_dec_req2 is not None
+    assert kept_reqs_2 == 1 and kept_toks_2 == 3
+    assert sliced_dec_req2.seq_lens.tolist() == [256]
+    assert sliced_dec_req2.decode_lens.tolist() == [3]
+    assert sliced_dec_req2.per_req_decode_lens.tolist() == [3]
 
     # 5. GlmLoopMLP.forward preserves compute dtype on 0-row prequantized tuple.
     mlp = object.__new__(glm_model.GlmLoopMLP)

@@ -398,8 +398,9 @@ PID，默认文件也不会共享；此时若需要跨 server 的全局 round-ro
 - 参考脚本：显式设为 `1`。
 - 作用：在调度前同步各 DP EngineCore 的 Prefill-ready 和 Decode-busy
   状态；当只有部分 rank ready 时，有界推迟该 Prefill wave。
-- 安装条件：还须 `VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS > 0`，否则
-  EngineCore wrapper 不会安装，本开关单独开启无效。
+- 安装条件：还须 `VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS > 0` 或
+  `VLLM_ILU_DP_PREFILL_COALESCE_MS > 0`，否则 EngineCore wrapper 不会安装，
+  本开关单独开启无效。
 - collective 顺序修复：
   `924613a5`。
 
@@ -426,8 +427,16 @@ PID，默认文件也不会共享；此时若需要跨 server 的全局 round-ro
 
 该等待解决短请求完成后的输入投递竞态；长输出下的 DP phase drift 仍需由
 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS` 解决。不要用较大的固定 sleep 代替跨
-rank 同步。`patch_core.py` 只在本变量大于 0 且
-`VLLM_ILU_DP_ENABLE_SYNC_PREFILLS` 开启时安装 wrapper。
+rank 同步。`patch_core.py` 仅在 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS` 开启，且本变量或
+`VLLM_ILU_DP_PREFILL_COALESCE_MS` 至少一项大于 0 时安装 wrapper。
+
+#### `VLLM_ILU_DP_PREFILL_COALESCE_MS`
+
+- 默认值：`0`（关闭）。
+- 作用：在 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS=1` 开启时，从空闲唤醒且仅有部分
+  DP rank 就绪的场景下，按固定的 10ms 切片（含末轮余量）在 CPU 侧有界同步聚合
+  初始突发请求，直到所有 rank 就绪或到达预算上限，避免空闲 rank 执行多余 GPU
+  dummy step；设为 `0` 时关闭。
 
 #### DP 调度同步与词表投影
 
@@ -637,7 +646,7 @@ vllm serve "${MODEL}" \
 使用默认 runner 或 `naive` override 时，不应要求出现 LL 初始化日志。
 
 若配置了上述功能却缺少第一条，检查 `VLLM_ILU_DP_ENABLE_SYNC_PREFILLS=1` 且
-`VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS > 0`；若缺少第二条，检查
+`VLLM_ILU_DP_MAX_REPLACEMENT_WAIT_MS > 0` 或 `VLLM_ILU_DP_PREFILL_COALESCE_MS > 0`；若缺少第二条，检查
 `VLLM_ILU_DECODE_EP_BACKEND=deepep_low_latency` 和 DP + EP 是否启用。
 
 ### 4.4 GLM-5.2 的入口配置

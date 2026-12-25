@@ -304,11 +304,7 @@ def slice_indexer_decode_metadata(
     sub_ks = (dec.cu_seqlen_ks[ds:de] - delta).contiguous()
     sub_ke = (dec.cu_seqlen_ke[ds:de] - delta).contiguous()
     sub_vlen = dec.valid_lens[ds:de].contiguous()
-    sub_seq_lens = (
-        dec.seq_lens[r0:r1].contiguous()
-        if dec.seq_lens.ndim == 2
-        else dec.seq_lens[ds:de].contiguous()
-    )
+    sub_seq_lens = dec.seq_lens[r0:r1].contiguous()
     truncated = any(
         sub_q_lens[i] != (cu_q_cpu[r0 + i + 1] - cu_q_cpu[r0 + i])
         for i in range(len(kept_reqs))

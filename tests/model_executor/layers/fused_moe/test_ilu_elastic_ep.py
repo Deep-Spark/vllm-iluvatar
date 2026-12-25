@@ -601,3 +601,21 @@ class TestEplbDpSliceAndChunkedAllgather:
                 intermediate_size_per_partition=64,
                 params_dtype=torch.bfloat16,
             )
+
+    def test_fp8_moe_method_supports_eplb_only_ivcore30_ixmm_w4a8(self):
+        from types import SimpleNamespace
+
+        from vllm_iluvatar.model_executor.layers.quantization.backends.fp4.fp8_moe import (
+            IluFp8MoEMethod,
+        )
+
+        for name, arch, expected in (
+            ("ixmm_w4a8", "ivcore30", True),
+            ("ixmm_w4a8", "ivcore11", False),
+            ("fp8_block", "ivcore30", False),
+        ):
+            method = object.__new__(IluFp8MoEMethod)
+            method._select_compute = lambda n=name, a=arch: SimpleNamespace(
+                name=n, arch=a
+            )
+            assert method.supports_eplb is expected

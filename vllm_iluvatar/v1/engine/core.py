@@ -421,11 +421,14 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                 and hasattr(self, "input_queue")
             ):
                 coalesced_initial_burst = True
-                slice_s = min(0.010, prefill_sync_state.initial_coalesce_s)
-                max_iters = max(
-                    1, int(round(prefill_sync_state.initial_coalesce_s / slice_s))
+                budget_us = max(
+                    1, int(round(prefill_sync_state.initial_coalesce_s * 1_000_000))
                 )
-                for _ in range(max_iters):
+                full_rounds, rem_us = divmod(budget_us, 10_000)
+                round_slices = [0.010] * full_rounds
+                if rem_us > 0 or not round_slices:
+                    round_slices.append(rem_us / 1_000_000.0)
+                for slice_s in round_slices:
                     if not waiting:
                         try:
                             req = self.input_queue.get(timeout=slice_s)

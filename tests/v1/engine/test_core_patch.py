@@ -1034,3 +1034,35 @@ def test_initial_coalesce_sub_10ms_budget_clamps_slice(monkeypatch):
     wrapped = core._make_process_engine_step(lambda _self: True)
     assert wrapped(engine) is True
     assert sleeps == pytest.approx([0.002])
+
+
+@pytest.mark.parametrize(
+    ("budget_s", "expected_slices"),
+    [
+        (0.014, [0.010, 0.004]),
+        (0.016, [0.010, 0.006]),
+    ],
+)
+def test_initial_coalesce_non_multiple_10ms_budget_exact_remainder(
+    monkeypatch, budget_s, expected_slices
+):
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=budget_s,
+    )
+    sleeps = []
+
+    def all_reduce(state, op, group):
+        state[0], state[1], state[2] = 2, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+    wrapped = core._make_process_engine_step(lambda _self: True)
+    assert wrapped(engine) is True
+    assert sleeps == pytest.approx(expected_slices)
+    assert sum(sleeps) == pytest.approx(budget_s)

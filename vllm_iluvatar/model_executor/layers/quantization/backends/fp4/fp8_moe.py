@@ -304,7 +304,8 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
 
     @property
     def supports_eplb(self) -> bool:
-        return self._select_compute().name == "ixmm_w4a8"
+        sel = self._select_compute()
+        return sel.name == "ixmm_w4a8" and sel.arch == "ivcore30"
 
     @property
     def supports_prequantized_input(self):

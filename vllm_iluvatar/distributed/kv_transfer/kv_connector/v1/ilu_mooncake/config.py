@@ -27,6 +27,15 @@ DEFAULT_OFFLOAD_LOCAL_BUFFER_SIZE = (
 DEFAULT_TENANT_ID = "default"
 MOONCAKE_SLAB_SIZE_BYTES = 16 * 1024 * 1024  # 16 MiB (facebook::cachelib::Slab::kSize)
 GDS_PAGE_SIZE_BYTES = 4096
+GDS_ARENA_STORAGE_BACKEND = "gds_arena_storage_backend"
+GDS_MIN_EXPLICIT_ARENA_BYTES = 4 * 1024 * 1024  # 4 MiB
+GDS_LARGE_ARENA_THRESHOLD_BYTES = 64 * 1024 * 1024  # 64 MiB
+GDS_DEFAULT_STAGING_BYTES = 64 * 1024 * 1024  # 64 MiB
+GDS_MAX_STAGING_BYTES = 1024 * 1024 * 1024  # 1 GiB
+GDS_DEFAULT_READ_WORKERS = 2
+GDS_DEFAULT_WRITE_WORKERS = 1
+GDS_MAX_READ_WORKERS = 32
+GDS_MAX_WRITE_WORKERS = 16
 
 SUPPORTED_PROTOCOLS = frozenset({"rdma", "corex", "tcp", "cxl", "nvlink"})
 SUPPORTED_GDS_FSYNC_POLICIES = frozenset({"", "batch", "periodic", "none"})
@@ -279,6 +288,20 @@ class IluMooncakeStoreConfig:
          ``MOONCAKE_DEVICE_NAME``, ``MOONCAKE_GLOBAL_SEGMENT_SIZE``,
          ``MOONCAKE_LOCAL_BUFFER_SIZE``, ``MOONCAKE_PREFER_ALLOC_IN_SAME_NODE``).
 
+    Offload/GDS options are also overridable via ``MOONCAKE_ENABLE_OFFLOAD``,
+    ``MOONCAKE_SSD_OFFLOAD_PATH``, ``MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR``,
+    ``MOONCAKE_GDS_ENABLE``, ``MOONCAKE_GDS_LIB``, ``MOONCAKE_GDS_ARENA_BYTES``,
+    ``MOONCAKE_GDS_STAGING_BYTES``, ``MOONCAKE_GDS_STRICT_DIRECT``,
+    ``MOONCAKE_GDS_REQUIRE_AVAILABLE``, ``MOONCAKE_GDS_WRITE_THROUGH``,
+    ``MOONCAKE_GDS_READ_WORKERS``, ``MOONCAKE_GDS_WRITE_WORKERS``,
+    ``MOONCAKE_GDS_FSYNC_POLICY``, and ``MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS``.
+    ``enable_gds=True`` requires ``enable_offload=True`` and an embedded rank
+    segment; for host-only offload on the GDS arena backend set
+    ``enable_offload=True``, ``enable_gds=False``, and
+    ``offload_storage_backend_descriptor="gds_arena_storage_backend"`` (the
+    connector then forces ``MOONCAKE_GDS_ENABLE=0`` and
+    ``MOONCAKE_GDS_WRITE_THROUGH=0`` before ``store.setup()``).
+
     Additionally, when ``protocol == "rdma"``, each worker rank may override
     ``device_name`` via ``VLLM_ILU_MOONCAKE_DEVICE_MAPPING`` (keyed by
     process-local 0-based logical CUDA device index after
@@ -301,6 +324,7 @@ class IluMooncakeStoreConfig:
     preferred_segment: str | bool | None = None
     enable_offload: bool = False
     ssd_offload_path: str = ""
+    offload_storage_backend_descriptor: str = ""
     tenant_id: str = DEFAULT_TENANT_ID
     enable_gds: bool = False
     gds_lib_path: str = ""
@@ -361,6 +385,9 @@ class IluMooncakeStoreConfig:
                 f"ssd_offload_path must be an absolute path, got {self.ssd_offload_path!r}"
             )
         self.gds_lib_path = self.gds_lib_path.strip()
+        self.offload_storage_backend_descriptor = (
+            self.offload_storage_backend_descriptor.strip()
+        )
         self.gds_fsync_policy = self.gds_fsync_policy.strip().lower()
         if self.gds_fsync_policy not in SUPPORTED_GDS_FSYNC_POLICIES:
             raise ValueError(
@@ -376,19 +403,62 @@ class IluMooncakeStoreConfig:
         ):
             if val < 0:
                 raise ValueError(f"{field_name} must be >= 0, got {val}")
-        if self.gds_arena_bytes > 0 and self.gds_arena_bytes % GDS_PAGE_SIZE_BYTES != 0:
-            raise ValueError(
-                f"gds_arena_bytes must be a multiple of {GDS_PAGE_SIZE_BYTES}, "
-                f"got {self.gds_arena_bytes}"
-            )
-        if (
-            self.gds_staging_bytes > 0
-            and self.gds_staging_bytes % GDS_PAGE_SIZE_BYTES != 0
+        if self.gds_read_workers != 0 and not (
+            1 <= self.gds_read_workers <= GDS_MAX_READ_WORKERS
         ):
             raise ValueError(
-                f"gds_staging_bytes must be a multiple of {GDS_PAGE_SIZE_BYTES}, "
-                f"got {self.gds_staging_bytes}"
+                f"gds_read_workers must be in [1, {GDS_MAX_READ_WORKERS}] "
+                f"(or 0 for the Mooncake default), got {self.gds_read_workers}"
             )
+        if self.gds_write_workers != 0 and not (
+            1 <= self.gds_write_workers <= GDS_MAX_WRITE_WORKERS
+        ):
+            raise ValueError(
+                f"gds_write_workers must be in [1, {GDS_MAX_WRITE_WORKERS}] "
+                f"(or 0 for the Mooncake default), got {self.gds_write_workers}"
+            )
+        effective_read_workers = self.gds_read_workers or GDS_DEFAULT_READ_WORKERS
+        effective_write_workers = self.gds_write_workers or GDS_DEFAULT_WRITE_WORKERS
+        effective_staging_bytes = self.gds_staging_bytes or GDS_DEFAULT_STAGING_BYTES
+        if self.gds_staging_bytes > 0:
+            if self.gds_staging_bytes % GDS_PAGE_SIZE_BYTES != 0:
+                raise ValueError(
+                    f"gds_staging_bytes must be a multiple of {GDS_PAGE_SIZE_BYTES}, "
+                    f"got {self.gds_staging_bytes}"
+                )
+            if self.gds_staging_bytes > GDS_MAX_STAGING_BYTES:
+                raise ValueError(
+                    f"gds_staging_bytes must be <= {GDS_MAX_STAGING_BYTES} bytes "
+                    f"(1 GiB), got {self.gds_staging_bytes}"
+                )
+            worker_slots = effective_read_workers + effective_write_workers
+            min_staging_bytes = worker_slots * GDS_PAGE_SIZE_BYTES
+            if self.gds_staging_bytes < min_staging_bytes:
+                raise ValueError(
+                    f"gds_staging_bytes must be >= {min_staging_bytes} bytes "
+                    f"for {worker_slots} GDS worker slots, "
+                    f"got {self.gds_staging_bytes}"
+                )
+        if self.gds_arena_bytes > 0:
+            if self.gds_arena_bytes % GDS_PAGE_SIZE_BYTES != 0:
+                raise ValueError(
+                    f"gds_arena_bytes must be a multiple of {GDS_PAGE_SIZE_BYTES}, "
+                    f"got {self.gds_arena_bytes}"
+                )
+            if self.gds_arena_bytes < GDS_MIN_EXPLICIT_ARENA_BYTES:
+                raise ValueError(
+                    f"gds_arena_bytes must be >= {GDS_MIN_EXPLICIT_ARENA_BYTES} bytes "
+                    f"(4 MiB), got {self.gds_arena_bytes}"
+                )
+            if (
+                self.gds_arena_bytes >= GDS_LARGE_ARENA_THRESHOLD_BYTES
+                and self.gds_arena_bytes < effective_staging_bytes
+            ):
+                raise ValueError(
+                    f"gds_arena_bytes ({self.gds_arena_bytes}) must be >= effective "
+                    f"gds_staging_bytes ({effective_staging_bytes}) when the arena "
+                    "is >= 64 MiB"
+                )
         if self.enable_gds and not self.enable_offload:
             raise ValueError("enable_gds=True requires enable_offload=True.")
 
@@ -444,6 +514,12 @@ class IluMooncakeStoreConfig:
             return uniform_per_rank
         return self.global_segment_size
 
+    def _uses_gds_arena_backend(self) -> bool:
+        return self.enable_offload and (
+            self.enable_gds
+            or self.offload_storage_backend_descriptor == GDS_ARENA_STORAGE_BACKEND
+        )
+
     def resolve_rank_gds_arena_bytes(
         self,
         *,
@@ -455,12 +531,13 @@ class IluMooncakeStoreConfig:
         min_weight: float | None = None,
     ) -> int:
         """Compute the 4 KiB-aligned GDS Arena bytes for this worker rank."""
-        if not self.enable_gds or not contribute_memory:
+        if not contribute_memory or not self._uses_gds_arena_backend():
             return 0
         if pool_gds_bytes is not None:
             if pool_gds_bytes <= 0:
                 raise ValueError(f"pool_gds_bytes must be > 0, got {pool_gds_bytes}")
             divisor = max(1, participating_ranks)
+            resolved: int | None = None
             if (
                 rank_weight is not None
                 and total_weight is not None
@@ -477,14 +554,36 @@ class IluMooncakeStoreConfig:
                         * GDS_PAGE_SIZE_BYTES
                     )
                     if min_weighted >= GDS_PAGE_SIZE_BYTES:
-                        return (
+                        resolved = (
                             int(pool_gds_bytes * (rank_weight / total_weight))
                             // GDS_PAGE_SIZE_BYTES
                             * GDS_PAGE_SIZE_BYTES
                         )
-            return (
-                (pool_gds_bytes // divisor) // GDS_PAGE_SIZE_BYTES * GDS_PAGE_SIZE_BYTES
-            )
+            if resolved is None:
+                resolved = (
+                    (pool_gds_bytes // divisor)
+                    // GDS_PAGE_SIZE_BYTES
+                    * GDS_PAGE_SIZE_BYTES
+                )
+            if resolved < GDS_MIN_EXPLICIT_ARENA_BYTES:
+                raise ValueError(
+                    f"pool_gds_bytes ({pool_gds_bytes}) resolves to {resolved} bytes "
+                    f"for this rank across {divisor} participating rank(s), below the "
+                    f"Mooncake GDS Arena minimum {GDS_MIN_EXPLICIT_ARENA_BYTES} bytes "
+                    "(4 MiB)."
+                )
+            effective_staging = self.gds_staging_bytes or GDS_DEFAULT_STAGING_BYTES
+            if (
+                resolved >= GDS_LARGE_ARENA_THRESHOLD_BYTES
+                and resolved < effective_staging
+            ):
+                raise ValueError(
+                    f"pool_gds_bytes ({pool_gds_bytes}) resolves to {resolved} bytes "
+                    f"for this rank across {divisor} participating rank(s), which is "
+                    f">= {GDS_LARGE_ARENA_THRESHOLD_BYTES} bytes (64 MiB) but below "
+                    f"effective gds_staging_bytes ({effective_staging} bytes)."
+                )
+            return resolved
         return self.gds_arena_bytes
 
     @classmethod
@@ -543,6 +642,9 @@ class IluMooncakeStoreConfig:
             preferred_segment=pref_seg,
             enable_offload=enable_offload,
             ssd_offload_path=str(raw.get("ssd_offload_path", "") or "").strip(),
+            offload_storage_backend_descriptor=str(
+                raw.get("offload_storage_backend_descriptor", "") or ""
+            ).strip(),
             tenant_id=normalize_tenant_id(raw.get("tenant_id", DEFAULT_TENANT_ID)),
             enable_gds=enable_gds,
             gds_lib_path=str(raw.get("gds_lib_path", "") or "").strip(),
@@ -625,6 +727,7 @@ class IluMooncakeStoreConfig:
             "enable_offload",
             "enable_ssd_offload",
             "ssd_offload_path",
+            "offload_storage_backend_descriptor",
             "tenant_id",
             "enable_gds",
             "gds_lib_path",
@@ -653,6 +756,9 @@ class IluMooncakeStoreConfig:
             "MOONCAKE_TENANT_ID": "tenant_id",
             "MOONCAKE_PREFERRED_SEGMENT": "preferred_segment",
             "MOONCAKE_SSD_OFFLOAD_PATH": "ssd_offload_path",
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": (
+                "offload_storage_backend_descriptor"
+            ),
             "MOONCAKE_GDS_LIB": "gds_lib_path",
             "MOONCAKE_GDS_ARENA_BYTES": "gds_arena_bytes",
             "MOONCAKE_GDS_STAGING_BYTES": "gds_staging_bytes",
@@ -733,10 +839,20 @@ def build_gds_env(
         return {}
     env_map: dict[str, str] = {
         "MOONCAKE_GDS_ENABLE": "1",
-        "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "gds_arena_storage_backend",
+        "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": GDS_ARENA_STORAGE_BACKEND,
         "MOONCAKE_GDS_STRICT_DIRECT": "1" if config.gds_strict_direct else "0",
         "MOONCAKE_GDS_REQUIRE_AVAILABLE": "1" if config.gds_require_available else "0",
         "MOONCAKE_GDS_WRITE_THROUGH": "1" if config.gds_write_through else "0",
+        "MOONCAKE_GDS_STAGING_BYTES": str(
+            config.gds_staging_bytes or GDS_DEFAULT_STAGING_BYTES
+        ),
+        "MOONCAKE_GDS_READ_WORKERS": str(
+            config.gds_read_workers or GDS_DEFAULT_READ_WORKERS
+        ),
+        "MOONCAKE_GDS_WRITE_WORKERS": str(
+            config.gds_write_workers or GDS_DEFAULT_WRITE_WORKERS
+        ),
+        "MOONCAKE_GDS_FSYNC_POLICY": config.gds_fsync_policy or "batch",
     }
     if config.gds_lib_path:
         env_map["MOONCAKE_GDS_LIB"] = config.gds_lib_path
@@ -745,18 +861,43 @@ def build_gds_env(
     )
     if effective_arena > 0:
         env_map["MOONCAKE_GDS_ARENA_BYTES"] = str(effective_arena)
-    if config.gds_staging_bytes > 0:
-        env_map["MOONCAKE_GDS_STAGING_BYTES"] = str(config.gds_staging_bytes)
-    if config.gds_read_workers > 0:
-        env_map["MOONCAKE_GDS_READ_WORKERS"] = str(config.gds_read_workers)
-    if config.gds_write_workers > 0:
-        env_map["MOONCAKE_GDS_WRITE_WORKERS"] = str(config.gds_write_workers)
-    if config.gds_fsync_policy:
-        env_map["MOONCAKE_GDS_FSYNC_POLICY"] = config.gds_fsync_policy
     if config.gds_bandwidth_limit_mibps > 0:
         env_map["MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS"] = str(
             config.gds_bandwidth_limit_mibps
         )
+    return env_map
+
+
+def build_offload_env(
+    config: IluMooncakeStoreConfig,
+    *,
+    rank_arena_bytes: int | None = None,
+) -> dict[str, str]:
+    """Build env vars that keep host-only offload free of stale GDS flags."""
+    env_map: dict[str, str] = {
+        "MOONCAKE_GDS_ENABLE": "0",
+        "MOONCAKE_GDS_WRITE_THROUGH": "0",
+    }
+    descriptor = config.offload_storage_backend_descriptor
+    if descriptor:
+        env_map["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"] = descriptor
+    if descriptor == GDS_ARENA_STORAGE_BACKEND:
+        env_map["MOONCAKE_GDS_STRICT_DIRECT"] = "1" if config.gds_strict_direct else "0"
+        env_map["MOONCAKE_GDS_STAGING_BYTES"] = str(
+            config.gds_staging_bytes or GDS_DEFAULT_STAGING_BYTES
+        )
+        env_map["MOONCAKE_GDS_READ_WORKERS"] = str(
+            config.gds_read_workers or GDS_DEFAULT_READ_WORKERS
+        )
+        env_map["MOONCAKE_GDS_WRITE_WORKERS"] = str(
+            config.gds_write_workers or GDS_DEFAULT_WRITE_WORKERS
+        )
+        env_map["MOONCAKE_GDS_FSYNC_POLICY"] = config.gds_fsync_policy or "batch"
+        effective_arena = (
+            config.gds_arena_bytes if rank_arena_bytes is None else rank_arena_bytes
+        )
+        if effective_arena > 0:
+            env_map["MOONCAKE_GDS_ARENA_BYTES"] = str(effective_arena)
     return env_map
 
 
@@ -810,12 +951,15 @@ def setup_ilu_mooncake_store(
         setup_kwargs["enable_ssd_offload"] = True
         if rank_ssd_path or config.ssd_offload_path:
             setup_kwargs["ssd_offload_path"] = rank_ssd_path or config.ssd_offload_path
-        if config.enable_gds:
-            # Apply GDS env vars inside the worker process right before
-            # store.setup() so cuFileDriverOpen never runs before process fork.
-            gds_env = build_gds_env(config, rank_arena_bytes=rank_gds_arena_bytes)
-            for key, value in gds_env.items():
-                os.environ[key] = value
+        # Apply GDS/offload env vars inside the worker process right before
+        # store.setup() so cuFileDriverOpen never runs before process fork.
+        offload_env = (
+            build_gds_env(config, rank_arena_bytes=rank_gds_arena_bytes)
+            if config.enable_gds
+            else build_offload_env(config, rank_arena_bytes=rank_gds_arena_bytes)
+        )
+        for key, value in offload_env.items():
+            os.environ[key] = value
 
     ret = store.setup(
         local_hostname,

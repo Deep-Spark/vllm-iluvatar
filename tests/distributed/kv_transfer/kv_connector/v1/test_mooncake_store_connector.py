@@ -4277,3 +4277,571 @@ def test_gds_pp_weighted_arena_sizing_and_setup_env(
         "arena": str(s7),
         "wt": "1",
     }
+
+
+# ---------------------------------------------------------------------------
+# CoreX GDS / Host-Only Offload Mode Matrix & GDS Config Boundary Tests
+# ---------------------------------------------------------------------------
+
+_MOONCAKE_OFFLOAD_ENV_KEYS = (
+    "MOONCAKE_CONFIG_PATH",
+    "MOONCAKE_MASTER",
+    "MOONCAKE_METADATA_SERVER",
+    "MOONCAKE_PROTOCOL",
+    "MOONCAKE_DEVICE_NAME",
+    "MOONCAKE_LOCAL_HOSTNAME",
+    "MOONCAKE_REQUESTER_LOCAL_HOSTNAME",
+    "MOONCAKE_MODE",
+    "MOONCAKE_TENANT_ID",
+    "MOONCAKE_GLOBAL_SEGMENT_SIZE",
+    "MOONCAKE_LOCAL_BUFFER_SIZE",
+    "MOONCAKE_PREFER_ALLOC_IN_SAME_NODE",
+    "MOONCAKE_PREFERRED_SEGMENT",
+    "MOONCAKE_POOL_DRAM_BYTES",
+    "MOONCAKE_POOL_GDS_BYTES",
+    "MOONCAKE_ENABLE_OFFLOAD",
+    "MOONCAKE_SSD_OFFLOAD_PATH",
+    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+    "MOONCAKE_GDS_ENABLE",
+    "MOONCAKE_GDS_LIB",
+    "MOONCAKE_GDS_ARENA_BYTES",
+    "MOONCAKE_GDS_STAGING_BYTES",
+    "MOONCAKE_GDS_STRICT_DIRECT",
+    "MOONCAKE_GDS_REQUIRE_AVAILABLE",
+    "MOONCAKE_GDS_WRITE_THROUGH",
+    "MOONCAKE_GDS_READ_WORKERS",
+    "MOONCAKE_GDS_WRITE_WORKERS",
+    "MOONCAKE_GDS_FSYNC_POLICY",
+    "MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS",
+    "MOONCAKE_GDS_POOL_BYTES",
+)
+_OFFLOAD_ENV_SNAPSHOT_KEYS = (
+    "MOONCAKE_GDS_ENABLE",
+    "MOONCAKE_GDS_WRITE_THROUGH",
+    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+    "MOONCAKE_GDS_ARENA_BYTES",
+    "MOONCAKE_GDS_STRICT_DIRECT",
+    "MOONCAKE_GDS_FSYNC_POLICY",
+    "MOONCAKE_GDS_REQUIRE_AVAILABLE",
+)
+
+
+def _clear_offload_env() -> None:
+    for key in _MOONCAKE_OFFLOAD_ENV_KEYS:
+        os.environ.pop(key, None)
+
+
+class _EnvSnapshotStore:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def setup(
+        self,
+        local_hostname: str,
+        metadata_server: str,
+        global_segment_size: int,
+        local_buffer_size: int,
+        protocol: str,
+        device_name: str,
+        master_server_address: str,
+        enable_ssd_offload: bool = False,
+        ssd_offload_path: str = "",
+    ) -> int:
+        self.calls.append(
+            {
+                "local_hostname": local_hostname,
+                "global_segment_size": global_segment_size,
+                "local_buffer_size": local_buffer_size,
+                "enable_ssd_offload": enable_ssd_offload,
+                "ssd_offload_path": ssd_offload_path,
+                "env": {key: os.environ.get(key) for key in _OFFLOAD_ENV_SNAPSHOT_KEYS},
+            }
+        )
+        return 0
+
+
+def test_offload_mode_matrix_env_passthrough_and_host_residual_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key in _MOONCAKE_OFFLOAD_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    try:
+        # M4: no offload -> zero env writes and no offload setup kwargs.
+        monkeypatch.setenv("MOONCAKE_GDS_ENABLE", "1")
+        monkeypatch.setenv("MOONCAKE_GDS_WRITE_THROUGH", "1")
+        monkeypatch.setenv(
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+            "gds_arena_storage_backend",
+        )
+        residual = {key: os.environ.get(key) for key in _OFFLOAD_ENV_SNAPSHOT_KEYS}
+        m4_store = _EnvSnapshotStore()
+        cfg_m4 = IluMooncakeStoreConfig.from_dict(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "ssd_offload_path": "/data/gds",
+            }
+        )
+        assert cfg_m4.enable_offload is False
+        setup_ilu_mooncake_store(m4_store, cfg_m4, "127.0.0.1")
+        call = m4_store.calls[-1]
+        assert call["enable_ssd_offload"] is False
+        assert call["ssd_offload_path"] == ""
+        assert call["env"] == residual
+        assert (
+            IluMooncakeStoreConfig.from_dict(
+                {"master_server_address": "127.0.0.1:50051", "protocol": "tcp"}
+            ).local_buffer_size
+            == 64 * 1024 * 1024
+        )
+        assert (
+            IluMooncakeStoreConfig.from_dict(
+                {"master_server_address": "127.0.0.1:50051", "protocol": "rdma"}
+            ).local_buffer_size
+            == 0
+        )
+        assert (
+            IluMooncakeStoreConfig.from_dict(
+                {
+                    "master_server_address": "127.0.0.1:50051",
+                    "protocol": "tcp",
+                    "enable_offload": True,
+                }
+            ).local_buffer_size
+            == 512 * 1024 * 1024
+        )
+
+        # M1: write-through GDS overrides a stale disabled host flag.
+        _clear_offload_env()
+        monkeypatch.setenv("MOONCAKE_GDS_WRITE_THROUGH", "0")
+        m1_store = _EnvSnapshotStore()
+        cfg_m1 = IluMooncakeStoreConfig.from_dict(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "enable_gds": True,
+                "gds_write_through": True,
+                "ssd_offload_path": "/data/gds",
+            }
+        )
+        assert cfg_m1.enable_offload is True
+        setup_ilu_mooncake_store(
+            m1_store,
+            cfg_m1,
+            "127.0.0.1",
+            global_segment_size=64 * 1024 * 1024,
+        )
+        call = m1_store.calls[-1]
+        assert call["enable_ssd_offload"] is True
+        assert call["ssd_offload_path"] == "/data/gds"
+        assert call["env"]["MOONCAKE_GDS_ENABLE"] == "1"
+        assert call["env"]["MOONCAKE_GDS_WRITE_THROUGH"] == "1"
+        assert (
+            call["env"]["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"]
+            == "gds_arena_storage_backend"
+        )
+
+        # M2: async offload overrides stale host MOONCAKE_GDS_WRITE_THROUGH=1.
+        _clear_offload_env()
+        monkeypatch.setenv("MOONCAKE_GDS_WRITE_THROUGH", "1")
+        m2_store = _EnvSnapshotStore()
+        cfg_m2 = IluMooncakeStoreConfig.from_dict(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "enable_gds": True,
+                "gds_write_through": False,
+                "ssd_offload_path": "/data/gds",
+            }
+        )
+        assert cfg_m2.enable_offload is True
+        assert cfg_m2.gds_write_through is False
+        setup_ilu_mooncake_store(
+            m2_store,
+            cfg_m2,
+            "127.0.0.1",
+            global_segment_size=64 * 1024 * 1024,
+        )
+        call = m2_store.calls[-1]
+        assert call["enable_ssd_offload"] is True
+        assert call["env"]["MOONCAKE_GDS_ENABLE"] == "1"
+        assert call["env"]["MOONCAKE_GDS_WRITE_THROUGH"] == "0"
+        assert (
+            call["env"]["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"]
+            == "gds_arena_storage_backend"
+        )
+        # load() gives host env the highest precedence; setup() must therefore
+        # overwrite residual env values explicitly for M2.
+        os.environ["MOONCAKE_GDS_WRITE_THROUGH"] = "1"
+        loaded = IluMooncakeStoreConfig.load(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "enable_gds": True,
+                "gds_write_through": False,
+            }
+        )
+        assert loaded.gds_write_through is True
+
+        # M3: host-only offload forces GDS off and forwards the arena backend.
+        _clear_offload_env()
+        monkeypatch.setenv("MOONCAKE_GDS_ENABLE", "1")
+        monkeypatch.setenv("MOONCAKE_GDS_WRITE_THROUGH", "1")
+        m3_store = _EnvSnapshotStore()
+        cfg_m3 = IluMooncakeStoreConfig.from_dict(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "enable_gds": False,
+                "enable_offload": True,
+                "ssd_offload_path": "/data/gds",
+                "offload_storage_backend_descriptor": "gds_arena_storage_backend",
+                "gds_arena_bytes": "512MiB",
+                "gds_strict_direct": False,
+                "gds_fsync_policy": "periodic",
+            }
+        )
+        assert cfg_m3.enable_gds is False
+        assert cfg_m3.enable_offload is True
+        assert build_gds_env(cfg_m3) == {}
+        setup_ilu_mooncake_store(
+            m3_store,
+            cfg_m3,
+            "127.0.0.1",
+            global_segment_size=64 * 1024 * 1024,
+        )
+        call = m3_store.calls[-1]
+        assert call["enable_ssd_offload"] is True
+        assert call["ssd_offload_path"] == "/data/gds"
+        assert call["env"] == {
+            "MOONCAKE_GDS_ENABLE": "0",
+            "MOONCAKE_GDS_WRITE_THROUGH": "0",
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "gds_arena_storage_backend",
+            "MOONCAKE_GDS_ARENA_BYTES": str(512 * 1024 * 1024),
+            "MOONCAKE_GDS_STRICT_DIRECT": "0",
+            "MOONCAKE_GDS_FSYNC_POLICY": "periodic",
+            "MOONCAKE_GDS_REQUIRE_AVAILABLE": None,
+        }
+
+        # M3 without an explicit descriptor keeps the host descriptor untouched.
+        _clear_offload_env()
+        monkeypatch.setenv(
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR", "custom_backend"
+        )
+        m3_host_store = _EnvSnapshotStore()
+        cfg_m3_host_desc = IluMooncakeStoreConfig.from_dict(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "enable_gds": False,
+                "enable_offload": True,
+                "ssd_offload_path": "/data/gds",
+                "gds_arena_bytes": "512MiB",
+            }
+        )
+        assert build_gds_env(cfg_m3_host_desc) == {}
+        setup_ilu_mooncake_store(
+            m3_host_store,
+            cfg_m3_host_desc,
+            "127.0.0.1",
+            global_segment_size=64 * 1024 * 1024,
+        )
+        call = m3_host_store.calls[-1]
+        assert call["env"]["MOONCAKE_GDS_ENABLE"] == "0"
+        assert call["env"]["MOONCAKE_GDS_WRITE_THROUGH"] == "0"
+        assert (
+            call["env"]["MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"]
+            == "custom_backend"
+        )
+        assert call["env"]["MOONCAKE_GDS_ARENA_BYTES"] is None
+
+        _clear_offload_env()
+        monkeypatch.setenv(
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+            "gds_arena_storage_backend",
+        )
+        loaded_m3 = IluMooncakeStoreConfig.load(
+            {"master_server_address": "127.0.0.1:50051", "enable_offload": True}
+        )
+        assert (
+            loaded_m3.offload_storage_backend_descriptor == "gds_arena_storage_backend"
+        )
+    finally:
+        _clear_offload_env()
+
+
+class _HostnameStore:
+    def __init__(self, hostname: str) -> None:
+        self._hostname = hostname
+        self.closed = False
+
+    def setup(self, *args: Any, **kwargs: Any) -> int:
+        return 0
+
+    def get_hostname(self) -> str:
+        return self._hostname
+
+    def close(self) -> int:
+        self.closed = True
+        return 0
+
+
+class _NoHostnameStore:
+    def setup(self, *args: Any, **kwargs: Any) -> int:
+        return 0
+
+    def close(self) -> int:
+        return 0
+
+
+def test_tcp_preferred_segment_auto_pin_and_rdma_same_node(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.worker import (
+        IluMooncakeStoreWorker,
+    )
+
+    for key in _MOONCAKE_OFFLOAD_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("vllm.envs.VLLM_RPC_BASE_PATH", str(tmp_path), raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    _, kv_cfg, _ = _build_standard_setup("tcp-pin")
+    tcp_base = {
+        "master_server_address": "127.0.0.1:50051",
+        "metadata_server": "P2PHANDSHAKE",
+        "protocol": "tcp",
+        "local_hostname": "127.0.0.1",
+        "cpu_bytes_to_use": "64MiB",
+    }
+    workers: list[Any] = []
+    try:
+
+        def build_worker(extra_config: dict[str, Any], store: Any) -> Any:
+            worker = IluMooncakeStoreWorker(
+                _make_vllm_cfg("tcp-pin", extra_config=extra_config),
+                kv_cfg,
+                store_factory=lambda: store,
+                replicate_config_factory=FakeReplicateConfig,
+            )
+            workers.append(worker)
+            return worker
+
+        w = build_worker(dict(tcp_base), _HostnameStore("  127.0.0.1:43210  "))
+        assert w.preferred_segment == "127.0.0.1:43210"
+        assert w.store_replicate_config.preferred_segment == "127.0.0.1:43210"
+        assert w.store_replicate_config.prefer_alloc_in_same_node is False
+
+        w = build_worker(
+            {**tcp_base, "preferred_segment": "127.0.0.1:9999"},
+            _HostnameStore("127.0.0.1:43210"),
+        )
+        assert w.preferred_segment == "127.0.0.1:9999"
+        assert w.store_replicate_config.preferred_segment == "127.0.0.1:9999"
+
+        w = build_worker(dict(tcp_base), _NoHostnameStore())
+        assert w.preferred_segment is None
+        assert w.store_replicate_config.preferred_segment == ""
+        assert w.store_replicate_config.prefer_alloc_in_same_node is False
+
+        w = build_worker(
+            {**tcp_base, "mode": "standalone-store", "global_segment_size": 0},
+            _HostnameStore("127.0.0.1:43210"),
+        )
+        assert w.preferred_segment is None
+        assert w.store_replicate_config.preferred_segment == ""
+
+        w = build_worker(
+            {**tcp_base, "contribute_memory": False},
+            _HostnameStore("127.0.0.1:43210"),
+        )
+        assert w.preferred_segment is None
+
+        w = build_worker(
+            {
+                "master_server_address": "127.0.0.1:50051",
+                "metadata_server": "P2PHANDSHAKE",
+                "protocol": "rdma",
+                "local_hostname": "198.51.100.10",
+                "cpu_bytes_to_use": "64MiB",
+                "device_name": "mlx5_2",
+            },
+            _NoHostnameStore(),
+        )
+        assert w.preferred_segment is None
+        assert w.store_replicate_config.preferred_segment == ""
+        assert w.store_replicate_config.prefer_alloc_in_same_node is True
+    finally:
+        for worker in workers:
+            worker.close()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "kwargs"),
+    [
+        ("gds_read_workers", {"gds_read_workers": 33}),
+        ("gds_read_workers", {"gds_read_workers": -1}),
+        ("gds_write_workers", {"gds_write_workers": 17}),
+        ("gds_write_workers", {"gds_write_workers": -1}),
+        ("gds_staging_bytes", {"gds_staging_bytes": 4097}),
+        ("gds_staging_bytes", {"gds_staging_bytes": 8192}),
+        ("gds_staging_bytes", {"gds_staging_bytes": 1024**3 + 4096}),
+        ("gds_arena_bytes", {"gds_arena_bytes": 4 * 1024**2 - 4096}),
+        ("gds_arena_bytes", {"gds_arena_bytes": 4 * 1024**2 - 1}),
+        (
+            "gds_arena_bytes",
+            {"gds_arena_bytes": 64 * 1024**2, "gds_staging_bytes": 128 * 1024**2},
+        ),
+    ],
+)
+def test_gds_config_boundary_validation_failures(
+    field_name: str, kwargs: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match=field_name):
+        IluMooncakeStoreConfig(enable_gds=True, enable_offload=True, **kwargs)
+
+
+def test_gds_config_accepts_boundary_values_and_rejects_small_pool() -> None:
+    cfg = IluMooncakeStoreConfig(
+        enable_gds=True,
+        enable_offload=True,
+        gds_read_workers=32,
+        gds_write_workers=16,
+        gds_staging_bytes=(32 + 16) * GDS_PAGE_SIZE_BYTES,
+        gds_arena_bytes=4 * 1024**2,
+        gds_fsync_policy="batch",
+    )
+    assert cfg.gds_staging_bytes == 48 * GDS_PAGE_SIZE_BYTES
+    assert (
+        IluMooncakeStoreConfig(
+            enable_gds=True,
+            enable_offload=True,
+            gds_arena_bytes=64 * 1024**2,
+        ).gds_arena_bytes
+        == 64 * 1024**2
+    )
+
+    m2 = IluMooncakeStoreConfig.from_dict(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": True,
+            "gds_staging_bytes": "64MiB",
+        }
+    )
+    with pytest.raises(ValueError, match="pool_gds_bytes"):
+        m2.resolve_rank_gds_arena_bytes(
+            participating_ranks=7,
+            contribute_memory=True,
+            pool_gds_bytes=16 * 1024**2,
+        )
+    with pytest.raises(ValueError, match="pool_gds_bytes"):
+        m2.resolve_rank_gds_arena_bytes(
+            participating_ranks=7,
+            contribute_memory=True,
+            pool_gds_bytes=8 * 1024**2,
+            rank_weight=210.0,
+            total_weight=1890.0,
+            min_weight=210.0,
+        )
+    assert (
+        m2.resolve_rank_gds_arena_bytes(
+            participating_ranks=7,
+            contribute_memory=True,
+            pool_gds_bytes=28 * 1024**2,
+        )
+        == 4 * 1024**2
+    )
+
+    m3 = IluMooncakeStoreConfig.from_dict(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": False,
+            "enable_offload": True,
+            "offload_storage_backend_descriptor": "gds_arena_storage_backend",
+            "gds_arena_bytes": "128MiB",
+        }
+    )
+    assert (
+        m3.resolve_rank_gds_arena_bytes(participating_ranks=2, contribute_memory=True)
+        == 128 * 1024**2
+    )
+    assert (
+        m3.resolve_rank_gds_arena_bytes(
+            participating_ranks=2,
+            contribute_memory=True,
+            pool_gds_bytes=256 * 1024**2,
+        )
+        == 128 * 1024**2
+    )
+    assert (
+        m3.resolve_rank_gds_arena_bytes(participating_ranks=2, contribute_memory=False)
+        == 0
+    )
+
+    m4 = IluMooncakeStoreConfig.from_dict(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": False,
+            "enable_offload": False,
+            "gds_arena_bytes": "128MiB",
+        }
+    )
+    assert (
+        m4.resolve_rank_gds_arena_bytes(participating_ranks=2, contribute_memory=True)
+        == 0
+    )
+
+
+def test_gds_pool_staging_validation_and_env_sanitization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
+        build_offload_env,
+    )
+
+    # P1-2: pool_gds_bytes >= 64 MiB per rank must also satisfy >= effective staging.
+    big_staging = IluMooncakeStoreConfig.from_dict(
+        {
+            "master_server_address": "127.0.0.1:50051",
+            "enable_gds": True,
+            "gds_staging_bytes": "256MiB",
+        }
+    )
+    with pytest.raises(ValueError, match="gds_staging_bytes"):
+        big_staging.resolve_rank_gds_arena_bytes(
+            participating_ranks=2,
+            contribute_memory=True,
+            pool_gds_bytes=256 * 1024**2,
+        )
+
+    # P1-3: stale "0"/empty host env keys are overwritten with valid Mooncake defaults.
+    _clear_offload_env()
+    try:
+        monkeypatch.setenv("MOONCAKE_GDS_READ_WORKERS", "0")
+        monkeypatch.setenv("MOONCAKE_GDS_WRITE_WORKERS", "0")
+        monkeypatch.setenv("MOONCAKE_GDS_STAGING_BYTES", "0")
+        monkeypatch.setenv("MOONCAKE_GDS_FSYNC_POLICY", "")
+        env_m2 = build_gds_env(
+            IluMooncakeStoreConfig.from_dict(
+                {
+                    "master_server_address": "127.0.0.1:50051",
+                    "enable_gds": True,
+                    "gds_write_through": False,
+                }
+            )
+        )
+        assert env_m2["MOONCAKE_GDS_READ_WORKERS"] == "2"
+        assert env_m2["MOONCAKE_GDS_WRITE_WORKERS"] == "1"
+        assert env_m2["MOONCAKE_GDS_STAGING_BYTES"] == str(64 * 1024**2)
+        assert env_m2["MOONCAKE_GDS_FSYNC_POLICY"] == "batch"
+
+        env_m3 = build_offload_env(
+            IluMooncakeStoreConfig.from_dict(
+                {
+                    "master_server_address": "127.0.0.1:50051",
+                    "enable_gds": False,
+                    "enable_offload": True,
+                    "offload_storage_backend_descriptor": "gds_arena_storage_backend",
+                }
+            )
+        )
+        assert env_m3["MOONCAKE_GDS_READ_WORKERS"] == "2"
+        assert env_m3["MOONCAKE_GDS_WRITE_WORKERS"] == "1"
+        assert env_m3["MOONCAKE_GDS_STAGING_BYTES"] == str(64 * 1024**2)
+        assert env_m3["MOONCAKE_GDS_FSYNC_POLICY"] == "batch"
+    finally:
+        _clear_offload_env()

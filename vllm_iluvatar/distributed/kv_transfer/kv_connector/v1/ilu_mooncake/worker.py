@@ -61,6 +61,7 @@ from .config import (
     ConnectorRolePolicy,
     IluMooncakeStoreConfig,
     get_requester_local_hostname,
+    normalize_optional_str,
     parse_bool,
     parse_byte_size,
     resolve_pool_dram_bytes,
@@ -554,6 +555,14 @@ class IluMooncakeStoreWorker:
             if isinstance(store_config.preferred_segment, str)
             else None
         )
+        if (
+            preferred_segment is None
+            and store_config.protocol == "tcp"
+            and effective_global_seg > 0
+        ):
+            get_hostname = getattr(self.store, "get_hostname", None)
+            if callable(get_hostname):
+                preferred_segment = normalize_optional_str(get_hostname())
         self.preferred_segment = preferred_segment
         self.store_replicate_config = replicate_config_factory()
         self.enable_group_semantics = parse_bool(

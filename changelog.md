@@ -107,6 +107,12 @@
 
 ### Changed
 
+- Qwen4 关闭 prefix caching 时支持通过 `IluNixlConnector` 或
+  `IluNixlPullConnector` 做 PD 恢复；当前验证条件为 Prefill/Decode 同 TP、
+  同 block size，`IluNixlPushConnector` 及其他连接器会在启动时拒绝。
+  回退为非 PD 时移除 `--kv-transfer-config` 后按单实例启动。启动命令见
+  ModelZoo #399
+  的配套说明。
 - `IluNixlPushConnector` 的 `engine_ttl` 默认值由 `3600.0` 调整为 `0.0`，默认关闭单边空闲 TTL 淘汰（避免单边 `remove_remote_agent` 后重握手导致 UCX 1.21 多分片 `PUSH_REG` AM 静默丢包）。**前提**：依赖 `vllm-router` 对称 `disconnect` teardown 或同 `(host, port)` 替换回收旧 peer；无 router 且动态扩缩容换 IP 的部署中旧 peer 不会靠 TTL 自动回收。**回退/显式开启**：设置 `kv_connector_extra_config["engine_ttl"] > 0`（需重启）；显式开启 `engine_ttl > 0` 仍存在半对称 `ucp_ep` 丢包风险，建议同时配置 `push_registration_max_retries > 0`。
 - `patch_pynccl_wrapper` 默认设置 `NCCL_RAS_ENABLE=0`（规避 CoreX NCCL warmup 期间 `ras/peers.cc:549` 段错误；作用于 `ivcore11`/`ivcore30` 公共路径，不改变集合通信 kernel）。**回退/覆盖**：启动前显式设置 `NCCL_RAS_ENABLE=1`（需重启 worker）。
 - 镜像默认的 `ds4.1f-iluvatar` 提交由 `18107f59` 更新为 `e367a9c92ff24684e9614e943e052211116bc605`。该提交已合入 `main`，包含 TG300 DP8/EP8 prefill 算子。回退时给 `scripts/build_image.sh` 传入 `--build-arg DSV41_COMMIT=<已验证的完整提交号>` 并重建镜像。

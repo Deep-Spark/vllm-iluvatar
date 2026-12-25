@@ -627,6 +627,9 @@ class IluNixlXferPlanMixin:
                 remote_lens, list(selected_remote_region_ids)
             )
         remote_regions = self._regions_by_id(nixl_agent_meta.transfer_regions)
+        local_tail = (
+            self._uniform_packed_mamba_tail() if selected_remote_region_ids else 0
+        )
         parts: list[np.ndarray] = []
         for region_id in selected_remote_region_ids:
             region = remote_regions.get(region_id)
@@ -671,7 +674,6 @@ class IluNixlXferPlanMixin:
             )
             parts.append(stack_fn(ssm_addrs, ssm_read_size, nixl_agent_meta.device_id))
             if not virtual_packed:
-                local_tail = self._uniform_packed_mamba_tail()
                 if local_tail > 0:
                     raise RuntimeError(
                         "Packed local mamba page tail cannot transfer to an "
@@ -689,7 +691,6 @@ class IluNixlXferPlanMixin:
                     f"remote_tail={tail} region={region_id} "
                     f"block_len={remote_len} conv={remote_conv} ssm={remote_ssm}"
                 )
-            local_tail = self._uniform_packed_mamba_tail()
             if tail != local_tail:
                 raise RuntimeError(
                     "Packed mamba page-tail length mismatch: "

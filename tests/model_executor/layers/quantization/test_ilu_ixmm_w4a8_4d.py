@@ -480,3 +480,86 @@ def test_preswizzle_inplace_preserves_parameter_identity_and_reloads_via_weight_
     assert tuple(layer.w2_weight.shape) == (experts, 4, k, 256)
     assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w13_weight), new_w13_3d)
     assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w2_weight), new_w2_3d)
+
+
+def test_preswizzle_partial_single_expert_reload_preserves_untouched_experts(
+    monkeypatch,
+):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8_mod,
+    )
+
+    monkeypatch.setenv("VLLM_ILU_MOE_W4A8_PANEL4D", "1")
+    experts, k, half_n = 2, 256, 1024  # N = 2048, K = 256 -> 4 panels of 512
+
+    class _FakeCudaInt8(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    rng = torch.Generator(device="cpu").manual_seed(777)
+    init_w13_3d = torch.randint(
+        -128, 128, (experts, k, half_n), generator=rng, dtype=torch.int8
+    )
+    init_w2_3d = torch.randint(
+        -128, 128, (experts, k, half_n), generator=rng, dtype=torch.int8
+    )
+
+    def _partial_expert_loader(
+        param, loaded_weight, *, expert_id: int, shard_slice=None
+    ):
+        assert param.ndim == 3
+        if shard_slice is None:
+            param.data[expert_id].copy_(loaded_weight)
+        else:
+            param.data[expert_id, :, shard_slice].copy_(loaded_weight)
+
+    layer = torch.nn.Module()
+    p13 = torch.nn.Parameter(
+        init_w13_3d.clone().as_subclass(_FakeCudaInt8), requires_grad=False
+    )
+    p2 = torch.nn.Parameter(
+        init_w2_3d.clone().as_subclass(_FakeCudaInt8), requires_grad=False
+    )
+    p13.weight_loader = _partial_expert_loader
+    p2.weight_loader = _partial_expert_loader
+    layer.register_parameter("w13_weight", p13)
+    layer.register_parameter("w2_weight", p2)
+
+    ptr13, ptr2 = p13.data_ptr(), p2.data_ptr()
+
+    # Initial preswizzle to 4D.
+    w4a8_mod.preswizzle_w4a8_nn_layer_weights(layer, arch="ivcore30")
+    assert tuple(layer.w13_weight.shape) == (experts, 4, k, 256)
+
+    # Partial reload: update ONLY expert 1 (two shard halves for w13, full for w2).
+    new_e1_gate = torch.randint(
+        -128, 128, (k, half_n // 2), generator=rng, dtype=torch.int8
+    )
+    new_e1_up = torch.randint(
+        -128, 128, (k, half_n // 2), generator=rng, dtype=torch.int8
+    )
+    new_e1_down = torch.randint(-128, 128, (k, half_n), generator=rng, dtype=torch.int8)
+    layer.w13_weight.weight_loader(
+        layer.w13_weight, new_e1_gate, expert_id=1, shard_slice=slice(0, half_n // 2)
+    )
+    layer.w13_weight.weight_loader(
+        layer.w13_weight,
+        new_e1_up,
+        expert_id=1,
+        shard_slice=slice(half_n // 2, half_n),
+    )
+    layer.w2_weight.weight_loader(layer.w2_weight, new_e1_down, expert_id=1)
+
+    # Re-swizzle back to 4D in place; untouched expert 0 must remain bit-exact!
+    w4a8_mod.preswizzle_w4a8_nn_layer_weights(layer, arch="ivcore30")
+    assert layer.w13_weight.data_ptr() == ptr13
+    assert layer.w2_weight.data_ptr() == ptr2
+
+    final_w13 = w4a8_mod.unswizzle_w4a8_4d(layer.w13_weight)
+    final_w2 = w4a8_mod.unswizzle_w4a8_4d(layer.w2_weight)
+    assert torch.equal(final_w13[0], init_w13_3d[0])
+    assert torch.equal(final_w13[1, :, : half_n // 2], new_e1_gate)
+    assert torch.equal(final_w13[1, :, half_n // 2 :], new_e1_up)
+    assert torch.equal(final_w2[0], init_w2_3d[0])
+    assert torch.equal(final_w2[1], new_e1_down)

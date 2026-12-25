@@ -2,6 +2,7 @@
 """Next-token predictor for GLM-5.4 speculative decoding."""
 
 import copy
+import weakref
 
 import torch
 from torch import nn
@@ -62,6 +63,52 @@ def _compute_aligned_vocab_shard(
     start_blk = dp_rank * base + min(dp_rank, rem)
     count_blk = base + (1 if dp_rank < rem else 0)
     return start_blk * align, (start_blk + count_blk) * align
+
+
+def _register_fp8_head_proxy(head: object, proxy: object) -> None:
+    """Track bound MTP FP8 proxies weakly on ``head`` for target-side reloads."""
+    existing_refs = getattr(head, "_ilu_fp8_proxies", None)
+    alive: list[weakref.ref] = []
+    already = False
+    if existing_refs:
+        for ref in existing_refs:
+            obj = ref()
+            if obj is None:
+                continue
+            if obj is proxy:
+                already = True
+            alive.append(ref)
+    if not already:
+        alive.append(weakref.ref(proxy))
+    head._ilu_fp8_proxies = alive
+
+
+def refresh_bound_fp8_head_proxies(head: object) -> int:
+    """Refresh all live MTP FP8 proxies bound to ``head`` in place after reload."""
+    refs = getattr(head, "_ilu_fp8_proxies", None)
+    if not refs:
+        return 0
+    weight = getattr(head, "weight", None)
+    weight_version = (
+        _weight_version(weight)
+        if isinstance(weight, torch.Tensor)
+        else getattr(weight, "_version", None)
+    )
+    load_gen = getattr(head, "_ilu_load_generation", 0)
+    alive: list[weakref.ref] = []
+    refreshed = 0
+    for ref in refs:
+        proxy = ref()
+        if proxy is None:
+            continue
+        alive.append(ref)
+        if getattr(proxy, "_source_weight_id", None) == id(weight):
+            proxy.refresh_from_head(head)
+            proxy._source_weight_version = weight_version
+            proxy._source_load_generation = load_gen
+            refreshed += 1
+    head._ilu_fp8_proxies = alive
+    return refreshed
 
 
 class _Fp8DraftLMHeadProxy:
@@ -803,6 +850,7 @@ class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
                     == weight_version
                     and getattr(existing, "_source_load_generation", 0) == load_gen
                 )
+                _register_fp8_head_proxy(head, existing)
                 if not unchanged:
                     existing.refresh_from_head(head)
                     existing._source_weight_version = weight_version
@@ -822,6 +870,7 @@ class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
                 proxy._source_weight_id = id(weight)
                 proxy._source_weight_version = weight_version
                 proxy._source_load_generation = load_gen
+                _register_fp8_head_proxy(head, proxy)
                 layer._fp8_head_proxy = proxy
                 if proxy.is_dp_sharded:
                     logger.info_once(

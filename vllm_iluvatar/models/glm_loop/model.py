@@ -1979,6 +1979,9 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
             self.lm_head._ilu_load_generation = (
                 getattr(self.lm_head, "_ilu_load_generation", 0) + 1
             )
+            from .mtp import refresh_bound_fp8_head_proxies
+
+            refresh_bound_fp8_head_proxies(self.lm_head)
         return loaded
 
 

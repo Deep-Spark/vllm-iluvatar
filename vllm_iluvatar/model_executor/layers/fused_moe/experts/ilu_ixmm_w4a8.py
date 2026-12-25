@@ -149,7 +149,12 @@ def _replace_layer_weight(layer, attr_name: str, tensor: torch.Tensor) -> torch.
                             else torch.no_grad()
                         )
                         with ctx:
+                            # Restore all experts to 3D byte order before partial
+                            # per-expert reload so untouched experts are not
+                            # double-swizzled on subsequent prepare_runtime_weights.
+                            restored_3d = unswizzle_w4a8_4d(param.data)
                             param.data = param.data.view(_shape3d)
+                            param.data.copy_(restored_3d)
                     return _orig(param, *args, **kwargs)
 
                 current.weight_loader = _panel4d_weight_loader

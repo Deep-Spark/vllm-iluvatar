@@ -755,3 +755,93 @@ def test_prepare_fp8_draft_lm_head_refreshes_inplace_on_weight_reload(monkeypatc
     assert len(refreshed) == 2
     assert proxy.weight.data_ptr() == orig_ptr
     assert torch.all(proxy.weight == 5.0)
+
+
+def test_target_model_load_weights_auto_refreshes_bound_mtp_fp8_proxy(monkeypatch):
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    from vllm_iluvatar.models.glm_loop import model as glm_model_mod
+    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
+
+    monkeypatch.setattr(mtp_mod, "is_ivcore30", lambda: True)
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
+    monkeypatch.delenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", raising=False)
+
+    refreshed = []
+
+    class _FakeCudaParam(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    class _FakeProxy:
+        def __init__(self, head, quant_config, *, dp_group=None):
+            self.is_dp_sharded = dp_group is not None
+            self.vocab_start = 0
+            self.vocab_end = head.weight.shape[0]
+            self.output_size_per_partition = head.weight.shape[0]
+            self.dp_size = 1
+            self.weight = head.weight.detach().clone()
+            self.weight_scale = torch.ones(head.weight.shape[0], dtype=torch.float32)
+
+        def refresh_from_head(self, head):
+            refreshed.append(float(head.weight.data[0, 0].item()))
+            self.weight.copy_(head.weight.data)
+
+    monkeypatch.setattr(mtp_mod, "_Fp8DraftLMHeadProxy", _FakeProxy)
+
+    param = torch.nn.Parameter(
+        torch.ones((256, 64), dtype=torch.bfloat16).as_subclass(_FakeCudaParam),
+        requires_grad=False,
+    )
+    head = torch.nn.Module()
+    head.weight = param
+    head.bias = None
+    head.tp_size = 1
+
+    mtp_model, layer = _make_fake_mtp_model(head)
+    mtp_model.prepare_fp8_draft_lm_head(allow_dp_shard=False)
+    proxy = layer._fp8_head_proxy
+    orig_ptr = proxy.weight.data_ptr()
+    assert torch.all(proxy.weight == 1.0)
+
+    # Simulate target-side GlmLoopForCausalLM.load_weights reloading lm_head.weight
+    # WITHOUT calling mtp_model.prepare_fp8_draft_lm_head() again.
+    target = object.__new__(glm_model_mod.GlmLoopForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.lm_head = head
+    target.model = SimpleNamespace(layout=SimpleNamespace())
+
+    class _FakeLoader:
+        def __init__(self, mod):
+            self.mod = mod
+
+        def load_weights(self, weights):
+            loaded = set()
+            for name, tensor in weights:
+                if name == "lm_head.weight":
+                    default_weight_loader(self.mod.lm_head.weight, tensor)
+                    loaded.add(name)
+            return loaded
+
+    monkeypatch.setattr(glm_model_mod, "AutoWeightsLoader", _FakeLoader)
+    monkeypatch.setattr(
+        glm_model_mod, "remap_glm_loop_weight_name", lambda name, _layout: name
+    )
+
+    loaded_1 = target.load_weights(
+        [("lm_head.weight", torch.full((256, 64), 4.0, dtype=torch.bfloat16))]
+    )
+    assert "lm_head.weight" in loaded_1
+    assert refreshed == [4.0]
+    assert proxy.weight.data_ptr() == orig_ptr
+    assert torch.all(proxy.weight == 4.0)
+
+    # Second reload via target entry updates in place again and keeps address stable.
+    loaded_2 = target.load_weights(
+        [("lm_head.weight", torch.full((256, 64), 7.0, dtype=torch.bfloat16))]
+    )
+    assert "lm_head.weight" in loaded_2
+    assert refreshed == [4.0, 7.0]
+    assert proxy.weight.data_ptr() == orig_ptr
+    assert torch.all(proxy.weight == 7.0)

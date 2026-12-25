@@ -69,6 +69,7 @@ from vllm.model_executor.models.qwen3_vl import (
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
     _merge_multimodal_embeddings,
@@ -95,6 +96,9 @@ from .indexer import QSAPoolCarry
 from .loading import verify_quantized_weights_loaded
 from .ple import Qwen4ExpPLELayer
 from .ple_utils import (
+    assign_gdn_host_layer_ids,
+    is_kv_producer_only,
+    ixformer_supports_req_indexed_block_table,
     ple_conv_window_state_shape,
     qsa_carry_window_state_shape,
     resolve_num_speculative_tokens,
@@ -217,9 +221,39 @@ def _install_ple_window_states(model: nn.Module, vllm_config: VllmConfig) -> Non
         layer.qsa_carry_shape = qsa_shape
         layer.qsa_carry_dtype = torch.bfloat16 if qsa_shape is not None else None
 
-    for ple_layer, host in zip(ple_layers, gdn_layers):
-        ple_layer.state_host = host
-        host.hosts_ple_window = True
+    gdn_by_idx = {int(layer.layer_idx): layer for layer in gdn_layers}
+    if ple_layers:
+        text_config = vllm_config.model_config.hf_text_config
+        layer_types = getattr(text_config, "layer_types", None)
+        if layer_types:
+            gdn_global = [
+                i for i, t in enumerate(layer_types) if t == "linear_attention"
+            ]
+            ple_global = sorted(
+                int(i) - 1 for i in (getattr(text_config, "ple_layer_ids", None) or ())
+            )
+            host_map = assign_gdn_host_layer_ids(
+                ple_global, gdn_global, prefer_same=True
+            )
+        else:
+            host_map = assign_gdn_host_layer_ids(
+                [int(p.layer_idx) for p in ple_layers],
+                gdn_by_idx.keys(),
+                prefer_same=True,
+            )
+        for ple_layer in ple_layers:
+            ple_idx = int(ple_layer.layer_idx)
+            host_idx = host_map[ple_idx]
+            host = gdn_by_idx.get(host_idx)
+            if host is None:
+                raise ValueError(
+                    f"Qwen4Exp PLE layer {ple_idx} requires canonical GDN host "
+                    f"layer {host_idx} on the same PP rank "
+                    f"(local GDN layers: {sorted(gdn_by_idx)}). "
+                    "Adjust VLLM_PP_LAYER_PARTITION."
+                )
+            ple_layer.state_host = host
+            host.hosts_ple_window = True
 
 
 def _remap_qsa_cache_scale_name(
@@ -730,6 +764,7 @@ def _deterministic_ar_ctx(enabled: bool):
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
+        "raw_input_ids": 0,
         "positions": -1,
         "intermediate_tensors": 0,
         "inputs_embeds": 0,
@@ -767,7 +802,12 @@ class Qwen4ExpModel(nn.Module):
         # Bound by Qwen4ExpModelState once the model is built; stays None when
         # the checkpoint has no QSA layers.
         self.qsa_pool_carry: QSAPoolCarry | None = None
-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
+        if get_pp_group().is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size, config.hidden_size
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
             layer_idx = extract_layer_index(prefix)
@@ -786,7 +826,7 @@ class Qwen4ExpModel(nn.Module):
             ["hidden_states"], intermediate_size
         )
 
-        self.hyper_connection_mixer: GatedResidual | None
+        self.hyper_connection_mixer: GatedResidual | PPMissingLayer
         if get_pp_group().is_last_rank:
             hc_config = HyperConnectionConfig(
                 hc_count=config.hc_count,
@@ -802,7 +842,7 @@ class Qwen4ExpModel(nn.Module):
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
             )
         else:
-            self.hyper_connection_mixer = None
+            self.hyper_connection_mixer = PPMissingLayer()
 
         spec_config = vllm_config.speculative_config
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
@@ -841,6 +881,7 @@ class Qwen4ExpModel(nn.Module):
         ple_starts: torch.Tensor | None = None,
         ple_has_initial_state: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        raw_input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if self.qsa_pool_carry is not None:
             # The QSA indexers sit behind an opaque attention op, so they read
@@ -875,6 +916,7 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        ple_input_ids = input_ids if input_ids is not None else raw_input_ids
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -884,7 +926,7 @@ class Qwen4ExpModel(nn.Module):
                 prev_block_output=block_output,
                 prev_injection=injection,
                 positions=positions,
-                input_ids=input_ids,
+                input_ids=ple_input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
                 ple_conv_state=ple_conv_state,
@@ -929,7 +971,7 @@ class Qwen4ExpModel(nn.Module):
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
         final_mixer = self.hyper_connection_mixer
-        assert final_mixer is not None
+        assert isinstance(final_mixer, GatedResidual)
         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
@@ -1017,13 +1059,23 @@ def _verify_supported_config(vllm_config: VllmConfig) -> None:
         )
 
     parallel_config = vllm_config.parallel_config
-    if parallel_config.pipeline_parallel_size > 1:
-        raise NotImplementedError("Qwen4Exp does not support pipeline parallelism")
     if getattr(parallel_config, "enable_eplb", False):
         raise NotImplementedError("Qwen4Exp does not support EPLB")
     if not _mtp_spec_allowed(vllm_config):
         raise NotImplementedError(
             "Qwen4Exp does not support MTP or speculative decoding"
+        )
+    if (
+        parallel_config.pipeline_parallel_size > 1
+        and getattr(vllm_config.cache_config, "mamba_cache_mode", None) == "align"
+        and resolve_num_speculative_tokens(vllm_config) > 0
+        and not is_kv_producer_only(vllm_config)
+        and not ixformer_supports_req_indexed_block_table()
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp PP > 1 with mamba_cache_mode='align' and speculative "
+            "decoding requires ixformer build_mamba_align_layout("
+            "req_indexed_block_table=True)"
         )
     if getattr(parallel_config, "enable_dbo", False) or (
         getattr(parallel_config, "ubatch_size", 1) > 1
@@ -1165,11 +1217,14 @@ class Qwen4ExpForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         _install_ple_window_states(self.model, vllm_config)
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -1289,6 +1344,8 @@ class Qwen4ExpForCausalLM(
         return {mamba_type: copy_funcs for mamba_type in mamba_types}
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if not get_pp_group().is_last_rank:
+            return None
         return self.logits_processor(self.lm_head, hidden_states)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
@@ -1508,6 +1565,7 @@ class Qwen4ExpForConditionalGeneration(
                 ple_has_initial_state=kwargs.get("ple_has_initial_state"),
                 state_indices=kwargs.get("state_indices"),
                 deepstack_input_embeds=deepstack_input_embeds,
+                raw_input_ids=kwargs.get("raw_input_ids"),
             )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))

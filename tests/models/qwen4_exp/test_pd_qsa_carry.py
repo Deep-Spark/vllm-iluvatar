@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import (
     get_conv_copy_spec,
     get_temporal_copy_spec,
@@ -203,8 +204,12 @@ def test_gdn_page_installs_ple_and_qsa_carry_and_filters_align_copies() -> None:
         layer.bind_kv_cache(torch.zeros((4, 1, 1, page_bytes), dtype=torch.uint8))
     assert gdn0.ple_conv_window.shape == (4, 256, 12)
     assert gdn0.qsa_carry_window.shape == (4, 9, 128)
-    assert gdn0.hosts_ple_window is True
-    assert gdn1.hosts_ple_window is False
+    assert gdn0.hosts_ple_window is False
+    assert gdn1.hosts_ple_window is True
+    # state_host is a non-owning reference, never registered in nn.Module._modules.
+    assert "state_host" not in ple._modules
+    assert ple.state_host is gdn1
+    assert "ple.state_host" not in dict(container.named_modules())
 
     mamba_spec = MambaSpec(
         block_size=64,
@@ -223,11 +228,11 @@ def test_gdn_page_installs_ple_and_qsa_carry_and_filters_align_copies() -> None:
         copy_funcs,
         {"gdn.0": gdn0, "gdn.1": gdn1},
     )
-    # gdn0 contributes conv + ssm + ple_window (3); gdn1 contributes conv + ssm (2).
-    # Neither contributes qsa_carry_window to align boundary precopy/postcopy.
+    # gdn0 contributes conv + ssm (2); gdn1 (canonical host for ple at layer 1)
+    # contributes conv + ssm + ple_window (3). Neither contributes qsa_carry_window.
     assert len(states) == 5
     assert groups == [0, 0, 0, 0, 0]
-    assert is_conv == [True, False, False, True, False]
+    assert is_conv == [True, False, True, False, False]
 
 
 @pytest.mark.parametrize("mamba_cache_mode", ["align", "none"])
@@ -1699,20 +1704,25 @@ def test_qsa_carry_persist_is_cudagraph_safe_and_suppresses_mtp_multistep(
             indexer._persist_carry_to_host(carry, num_reqs=2)
             return hidden_states, prev_block_output, prev_injection
 
+    mtp_model.embed_tokens = lambda ids: torch.zeros(
+        (ids.shape[0], 8), dtype=torch.bfloat16
+    )
+    mtp_model.pre_fc_norm_embedding = lambda x: x
+    mtp_model.fc_embedding = lambda x: x
+    mtp_model.pre_fc_norm_hidden = lambda x: x
+    mtp_model.fc_hidden = lambda x: x
+    mtp_model.register_buffer(
+        "_embed_injection", torch.zeros((4, 4), dtype=torch.bfloat16), persistent=False
+    )
     mtp_model.layers = nn.ModuleDict({"40": _FakeLayer()})
     mtp_model.hyper_connection_mixer = SimpleNamespace(
         combine_and_mix=lambda h, b, inj: (h, h, None)
     )
-    monkeypatch.setattr(
-        "vllm_iluvatar.models.qwen4_exp.mtp.get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
-    )
 
-    dummy_inter = {"hidden_states": torch.zeros((2, 32), dtype=torch.bfloat16)}
     mtp_model.forward(
-        input_ids=None,
+        input_ids=torch.zeros(2, dtype=torch.int64),
         positions=torch.zeros(2, dtype=torch.int64),
-        intermediate_tensors=dummy_inter,
+        hidden_states=torch.zeros((2, 32), dtype=torch.bfloat16),
         spec_step_idx=1,
     )
     assert seen_persist_flags == [False]
@@ -2553,3 +2563,304 @@ def test_speculator_multi_step_hooks_suppress_qsa_carry_persist() -> None:
     non_qwen_spec.on_prefill_begin(2)
     non_qwen_spec.on_multi_step_decode_begin(2)
     non_qwen_spec.on_multi_step_decode_end(2)
+
+
+def test_pp_invariant_gdn_host_assignment_and_partition_guard() -> None:
+    """Global PLE/QSA carry host IDs must match identically across PP=1, PP=2, PP=4."""
+    from vllm_iluvatar.models.qwen4_exp.ple_utils import assign_gdn_host_layer_ids
+
+    layer_types = [
+        "linear_attention",
+        "linear_attention",
+        "linear_attention",
+        "full_attention",
+    ] * 10
+    gdn_global = [i for i, t in enumerate(layer_types) if t == "linear_attention"]
+    qsa_target = [i for i, t in enumerate(layer_types) if t == "full_attention"]
+    assert len(gdn_global) == 30 and qsa_target == [
+        3,
+        7,
+        11,
+        15,
+        19,
+        23,
+        27,
+        31,
+        35,
+        39,
+    ]
+
+    # Target-only (Prefill without MTP) vs Target+MTP (Decode with MTP layer 40)
+    # must agree 100% on every target QSA host layer.
+    map_no_mtp = assign_gdn_host_layer_ids(qsa_target, gdn_global, prefer_same=False)
+    map_with_mtp = assign_gdn_host_layer_ids(
+        [*qsa_target, 40], gdn_global, prefer_same=False
+    )
+    for lid in qsa_target:
+        assert map_no_mtp[lid] == map_with_mtp[lid] == lid - 1
+    assert map_with_mtp[40] == 37
+
+    # PLE layer 1 (ple_layer_ids=[2]) binds to GDN layer 1.
+    ple_map = assign_gdn_host_layer_ids([1], gdn_global, prefer_same=True)
+    assert ple_map == {1: 1}
+
+    # Verify _install_ple_window_states and Qwen4ExpModelState._init_qsa_carry
+    # yield identical global host indices on PP=1, PP=2 (20+20), and PP=4 (10*4).
+    def _build_stage(start: int, end: int, with_mtp: bool) -> dict[int, int]:
+        cfg = _qwen4_vllm_config(with_kv_connector=True, num_spec=3 if with_mtp else 0)
+        cfg.model_config.hf_text_config.layer_types = layer_types
+        cfg.model_config.hf_text_config.num_hidden_layers = 40
+        cfg.model_config.hf_text_config.mtp_num_hidden_layers = 1
+        cfg.compilation_config = SimpleNamespace(static_forward_context={})
+
+        stage = nn.Module()
+        for lid in range(start, end):
+            if layer_types[lid] == "linear_attention":
+                gdn = _FakeGDN.__new__(_FakeGDN)
+                nn.Module.__init__(gdn)
+                gdn.layer_idx = lid
+                gdn.prefix = f"model.layers.{lid}.linear_attn"
+                stage.add_module(f"gdn_{lid}", gdn)
+            else:
+                idx = QSAIndexer.__new__(QSAIndexer)
+                nn.Module.__init__(idx)
+                idx.layer_id = lid
+                idx.index_head_dim = 128
+                idx.prefix = f"model.layers.{lid}.self_attn.indexer"
+                stage.add_module(f"qsa_{lid}", idx)
+            if lid == 1:
+                ple = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+                nn.Module.__init__(ple)
+                ple.layer_idx = lid
+                stage.add_module(f"ple_{lid}", ple)
+        if with_mtp:
+            mtp_idx = QSAIndexer.__new__(QSAIndexer)
+            nn.Module.__init__(mtp_idx)
+            mtp_idx.layer_id = 40
+            mtp_idx.index_head_dim = 128
+            mtp_idx.prefix = "mtp.layers.40.self_attn.indexer"
+            cfg.compilation_config.static_forward_context["mtp.layers.40"] = (
+                SimpleNamespace(indexer=mtp_idx)
+            )
+        _install_ple_window_states(stage, cfg)
+        if hasattr(stage, "ple_1"):
+            assert stage.ple_1.state_host.layer_idx == 1
+
+        ms = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+        ms.vllm_config = cfg
+        ms.max_num_reqs = 4
+        ms.device = torch.device("cpu")
+        ms._compress_ratio = 4
+        ms._qsa_indexers = ()
+        ms._init_qsa_carry(stage)
+        for idx in ms._qsa_indexers:
+            assert "state_host" not in idx._modules
+        return {
+            int(idx.layer_id): int(idx.state_host.layer_idx) for idx in ms._qsa_indexers
+        }
+
+    pp1 = _build_stage(0, 40, with_mtp=True)
+    pp2 = {
+        **_build_stage(0, 20, with_mtp=False),
+        **_build_stage(20, 40, with_mtp=True),
+    }
+    pp4 = {
+        **_build_stage(0, 10, with_mtp=False),
+        **_build_stage(10, 20, with_mtp=False),
+        **_build_stage(20, 30, with_mtp=False),
+        **_build_stage(30, 40, with_mtp=True),
+    }
+    assert pp1 == pp2 == pp4 == map_with_mtp
+
+    # Custom partition separating QSA layer 11 from canonical host GDN 10 fails fast.
+    with pytest.raises(ValueError, match="canonical GDN host layer 10"):
+        _build_stage(11, 20, with_mtp=False)
+
+
+def test_mtp_predictor_forward_runs_on_pp_last_rank(monkeypatch) -> None:
+    """Qwen4ExpMultiTokenPredictor must not require is_first_rank on PP > 1."""
+    from vllm_iluvatar.models.qwen4_exp import mtp as qwen4_mtp
+
+    monkeypatch.setattr(
+        qwen4_mtp,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+        raising=False,
+    )
+    pred = Qwen4ExpMultiTokenPredictor.__new__(Qwen4ExpMultiTokenPredictor)
+    nn.Module.__init__(pred)
+    pred.hidden_size = 4
+    pred.hc_count = 2
+    pred.mtp_start_layer_idx = 40
+    pred.num_mtp_layers = 1
+    pred.embed_tokens = lambda ids: torch.ones((ids.shape[0], 4))
+    pred.pre_fc_norm_embedding = lambda x: x
+    pred.fc_embedding = lambda x: x
+    pred.pre_fc_norm_hidden = lambda x: x
+    pred.fc_hidden = lambda x: x
+    pred.register_buffer("_embed_injection", torch.zeros((8, 2)), persistent=False)
+
+    def _fake_layer(**kwargs):
+        return (
+            kwargs["hidden_states"],
+            kwargs["prev_block_output"],
+            kwargs["prev_injection"],
+        )
+
+    fake_layer = SimpleNamespace(
+        self_attn=SimpleNamespace(indexer=None),
+        __call__=lambda **kw: _fake_layer(**kw),
+    )
+    pred.layers = {"40": lambda **kw: _fake_layer(**kw)}
+    pred.layers["40"].self_attn = fake_layer.self_attn
+    pred.hyper_connection_mixer = SimpleNamespace(
+        combine_and_mix=lambda h, bo, inj: (h, h[:, :4], None)
+    )
+
+    sample_h, multi_h = pred.forward(
+        input_ids=torch.tensor([1, 2], dtype=torch.long),
+        positions=torch.tensor([0, 1], dtype=torch.long),
+        hidden_states=torch.ones((2, 8)),
+        intermediate_tensors=None,
+    )
+    assert sample_h.shape == (2, 4) and multi_h.shape == (2, 8)
+
+
+def test_pp_align_layout_uses_persistent_req_indexed_tables(monkeypatch) -> None:
+    """PP > 1 align binds persistent block tables with req_indexed_block_table=True."""
+    from vllm_iluvatar.models.qwen4_exp import model_state as qms
+
+    captured: dict[str, Any] = {}
+
+    def _fake_build(
+        states, groups, is_conv, block_tables, dim_first, req_indexed_block_table=False
+    ):
+        captured["block_tables"] = block_tables
+        captured["req_indexed_block_table"] = req_indexed_block_table
+        return SimpleNamespace(req_indexed_block_table=req_indexed_block_table)
+
+    monkeypatch.setattr(qms, "build_mamba_align_layout", _fake_build)
+    monkeypatch.setattr(qms, "ixformer_supports_req_indexed_block_table", lambda: True)
+    monkeypatch.setattr(qms, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(
+        qms,
+        "collect_mamba_states",
+        lambda *_a, **_kw: ([torch.zeros(2, 4)], [0], [True]),
+    )
+
+    ms = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    ms.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3),
+        kv_transfer_config=None,
+    )
+    ms.model = SimpleNamespace(get_mamba_state_copy_func=lambda: ())
+    ms._align_layout = None
+    ms._align_layout_checked = False
+    ms._align_block_size = 0
+    ms._persistent_block_tables = None
+    ms._get_mamba_group_info = lambda _cfg: ([0], SimpleNamespace(block_size=1280))
+
+    persistent_bt = torch.arange(8, dtype=torch.int32).reshape(2, 4)
+    gathered_bt = torch.zeros((1, 4), dtype=torch.int32)
+    kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.0.linear_attn"],
+                MambaSpec(
+                    block_size=1280,
+                    shapes=((4, 3), (2, 8, 8)),
+                    dtypes=(torch.bfloat16, torch.float32),
+                    mamba_cache_mode="align",
+                ),
+            )
+        ],
+    )
+
+    # Missing persistent tables on non-producer PP+MTP must fail fast.
+    with pytest.raises(RuntimeError, match="persistent block tables"):
+        ms._ensure_align_layout(kv_cfg, (gathered_bt,))
+
+    ms.bind_persistent_block_tables(
+        SimpleNamespace(block_tables=[SimpleNamespace(gpu=persistent_bt)])
+    )
+    layout = ms._ensure_align_layout(kv_cfg, (gathered_bt,))
+    assert layout.req_indexed_block_table is True
+    assert captured["req_indexed_block_table"] is True
+    assert captured["block_tables"][0] is persistent_bt
+
+    # kv_role='kv_both' (Mooncake Store Agg) is NOT producer-only, so it must
+    # also fail fast on legacy ixformer instead of skipping align postcopy.
+    ms_both = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    ms_both.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="IluMooncakeStoreConnector",
+            is_kv_producer=True,
+            is_kv_consumer=True,
+        ),
+    )
+    ms_both._align_layout = SimpleNamespace(req_indexed_block_table=False)
+    monkeypatch.setattr(
+        MambaHybridModelState,
+        "postprocess_state",
+        lambda self, idx_mapping, num_sampled, num_computed_tokens=None: None,
+    )
+    with pytest.raises(RuntimeError, match="req_indexed_block_table"):
+        ms_both.postprocess_state(
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([2], dtype=torch.int32),
+            torch.tensor([64], dtype=torch.int32),
+        )
+
+    # Empty Mamba stage on a real full-attention-only KVCacheConfig (no
+    # get_mamba_groups monkeypatch) disables align cleanly without asserting.
+    full_only_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.3.self_attn"],
+                FullAttentionSpec(
+                    block_size=64,
+                    num_kv_heads=2,
+                    head_size=128,
+                    dtype=torch.bfloat16,
+                ),
+            )
+        ],
+    )
+    ms_empty = Qwen4ExpModelState.__new__(Qwen4ExpModelState)
+    ms_empty.vllm_config = ms.vllm_config
+    ms_empty.ple = None
+    ms_empty._align_mode = True
+    ms_empty._align_layout = None
+    ms_empty._align_layout_checked = False
+    assert ms_empty._ensure_align_layout(full_only_cfg, (gathered_bt,)) is None
+    assert ms_empty._align_layout_checked is True
+    assert ms_empty._align_mode is False
+
+    # prepare_attn on a 0-Mamba stage must also flip _align_mode=False before
+    # delegating to MambaHybridModelState.prepare_attn (avoiding get_mamba_groups).
+    seen_align_mode: list[bool] = []
+    monkeypatch.setattr(
+        MambaHybridModelState,
+        "prepare_attn",
+        lambda self, *_a, **_kw: (seen_align_mode.append(self._align_mode) or {}),
+    )
+    ms_empty._align_mode = True
+    ms_empty.prepare_attn(
+        SimpleNamespace(),
+        CUDAGraphMode.NONE,
+        (gathered_bt,),
+        torch.zeros(1, dtype=torch.int64),
+        [],
+        full_only_cfg,
+    )
+    assert seen_align_mode == [False]
+    assert ms_empty._align_mode is False

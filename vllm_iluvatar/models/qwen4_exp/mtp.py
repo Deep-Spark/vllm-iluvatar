@@ -329,32 +329,29 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        if get_pp_group().is_first_rank:
-            if hidden_states is None:
-                raise ValueError("Qwen4Exp MTP requires target hidden states")
-            if inputs_embeds is None:
-                if input_ids is None:
-                    raise ValueError("Qwen4Exp MTP requires input_ids or inputs_embeds")
-                inputs_embeds = self.embed_input_ids(input_ids)
-            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-            inputs_embeds = self.fc_embedding(inputs_embeds)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del intermediate_tensors
+        # vLLM V2 instantiates and runs the entire MTP drafter on the last PP
+        # rank (never split across stages), so target hidden states and tokens
+        # are always consumed directly here regardless of PP world size.
+        if hidden_states is None:
+            raise ValueError("Qwen4Exp MTP requires target hidden states")
+        if inputs_embeds is None:
+            if input_ids is None:
+                raise ValueError("Qwen4Exp MTP requires input_ids or inputs_embeds")
+            inputs_embeds = self.embed_input_ids(input_ids)
+        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+        inputs_embeds = self.fc_embedding(inputs_embeds)
 
-            num_tokens = hidden_states.shape[0]
-            hidden_states = self.pre_fc_norm_hidden(hidden_states)
-            flat = hidden_states.reshape(num_tokens * self.hc_count, self.hidden_size)
-            projected = self.fc_hidden(flat)
-            hidden_states = projected.view(
-                num_tokens, self.hc_count, self.hidden_size
-            ).flatten(-2)
-            prev_block_output = inputs_embeds
-            prev_injection = self._embed_injection[:num_tokens]
-        else:
-            if intermediate_tensors is None:
-                raise ValueError("pipeline stage requires intermediate tensors")
-            hidden_states = intermediate_tensors["hidden_states"]
-            prev_block_output = None
-            prev_injection = None
+        num_tokens = hidden_states.shape[0]
+        hidden_states = self.pre_fc_norm_hidden(hidden_states)
+        flat = hidden_states.reshape(num_tokens * self.hc_count, self.hidden_size)
+        projected = self.fc_hidden(flat)
+        hidden_states = projected.view(
+            num_tokens, self.hc_count, self.hidden_size
+        ).flatten(-2)
+        prev_block_output = inputs_embeds
+        prev_injection = self._embed_injection[:num_tokens]
 
         layer = self.layers[
             mtp_draft_layer_key(
@@ -387,11 +384,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         finally:
             if suppress_persist:
                 carry.persist_enabled = prev_persist
-        if not get_pp_group().is_last_rank:
-            hidden_states = layer.mlp_hyper_connection.combine(
-                hidden_states, block_output, injection
-            )
-            return IntermediateTensors({"hidden_states": hidden_states})
 
         multi_hidden, sample_hidden_states, _ = (
             self.hyper_connection_mixer.combine_and_mix(

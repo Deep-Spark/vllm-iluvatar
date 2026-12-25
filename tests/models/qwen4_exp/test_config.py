@@ -384,7 +384,6 @@ def test_qwen4_exp_refuses_the_v1_model_runner() -> None:
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
-        ({"parallel_config": {"pipeline_parallel_size": 2}}, "pipeline parallelism"),
         ({"parallel_config": {"enable_eplb": True}}, "EPLB"),
         ({"parallel_config": {"enable_dbo": True}}, "dual-batch overlap"),
         ({"parallel_config": {"ubatch_size": 2}}, "microbatching"),
@@ -414,6 +413,82 @@ def test_qwen4_exp_rejects_features_it_does_not_implement(
 
     with pytest.raises(NotImplementedError, match=match):
         _verify_supported_config(_supported_vllm_config(**overrides))
+
+
+def test_qwen4_exp_pipeline_parallel_config_gate(monkeypatch) -> None:
+    """PP > 1 is accepted generally; non-producer PP+align+MTP checks ixformer."""
+    from vllm_iluvatar.models.qwen4_exp import model as qwen4_model
+
+    # PP > 1 without speculative decoding is always accepted.
+    qwen4_model._verify_supported_config(
+        _supported_vllm_config(parallel_config={"pipeline_parallel_size": 2})
+    )
+
+    # PP > 1 + align + MTP on non-producer requires req_indexed_block_table.
+    mtp_spec = SimpleNamespace(method="mtp", num_speculative_tokens=3)
+    align_cache = SimpleNamespace(
+        mamba_ssm_cache_dtype="auto",
+        mamba_cache_dtype="auto",
+        mamba_cache_mode="align",
+        cpu_offload_gb=0,
+    )
+    hf_text_with_mtp = SimpleNamespace(mtp_num_hidden_layers=1)
+    pp_mtp_cfg = _supported_vllm_config(
+        parallel_config={"pipeline_parallel_size": 2},
+        speculative_config=mtp_spec,
+        cache_config=align_cache,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, hf_text_config=hf_text_with_mtp
+        ),
+    )
+
+    monkeypatch.setattr(
+        qwen4_model, "ixformer_supports_req_indexed_block_table", lambda: False
+    )
+    with pytest.raises(NotImplementedError, match="req_indexed_block_table"):
+        qwen4_model._verify_supported_config(pp_mtp_cfg)
+
+    # KV producer-only (Prefill) keeps num_accepted <= 1 so legacy ixformer works.
+    pp_prefill_cfg = _supported_vllm_config(
+        parallel_config={"pipeline_parallel_size": 2},
+        speculative_config=mtp_spec,
+        cache_config=align_cache,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, hf_text_config=hf_text_with_mtp
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="IluNixlPushConnector",
+            is_kv_producer=True,
+            is_kv_consumer=False,
+        ),
+    )
+    qwen4_model._verify_supported_config(pp_prefill_cfg)
+
+    # kv_role='kv_both' (Mooncake Store Agg) runs speculative decode too, so
+    # legacy ixformer must reject it just like non-producer PP+align+MTP.
+    pp_both_cfg = _supported_vllm_config(
+        parallel_config={"pipeline_parallel_size": 2},
+        speculative_config=mtp_spec,
+        cache_config=align_cache,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, hf_text_config=hf_text_with_mtp
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="IluMooncakeStoreConnector",
+            is_kv_producer=True,
+            is_kv_consumer=True,
+        ),
+    )
+    with pytest.raises(NotImplementedError, match="req_indexed_block_table"):
+        qwen4_model._verify_supported_config(pp_both_cfg)
+
+    # With req_indexed_block_table support in ixformer, non-producer and kv_both
+    # PP+align+MTP are both accepted.
+    monkeypatch.setattr(
+        qwen4_model, "ixformer_supports_req_indexed_block_table", lambda: True
+    )
+    qwen4_model._verify_supported_config(pp_mtp_cfg)
+    qwen4_model._verify_supported_config(pp_both_cfg)
 
 
 def test_qwen4_exp_gdn_ssm_state_falls_back_to_the_checkpoint_dtype() -> None:

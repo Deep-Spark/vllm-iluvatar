@@ -133,7 +133,9 @@ class QSAIndexer(nn.Module):
         # carry and this layer's row block within it.
         self.pool_carry: QSAPoolCarry | None = None
         self.pool_row = -1
-        self.state_host: nn.Module | None = None
+        # Non-owning reference to the GDN layer hosting this indexer's carry
+        # page; kept out of nn.Module._modules to avoid aliasing parameters.
+        self._state_host_ref: tuple[nn.Module, ...] = ()
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
             dtype=torch.bfloat16,
@@ -182,6 +184,23 @@ class QSAIndexer(nn.Module):
             torch.empty(rows, dtype=torch.int32, device=device),
             torch.empty(rows, dtype=torch.int32, device=device),
         )
+
+    @property
+    def state_host(self) -> nn.Module | None:
+        ref = getattr(self, "_state_host_ref", ())
+        return ref[0] if ref else None
+
+    @state_host.setter
+    def state_host(self, host: nn.Module | None) -> None:
+        self._state_host_ref = () if host is None else (host,)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "state_host":
+            # Bypass nn.Module.__setattr__, which intercepts nn.Module values
+            # into self._modules before descriptor dispatch.
+            object.__setattr__(self, name, value)
+            return
+        super().__setattr__(name, value)
 
     def _persist_carry_to_host(
         self, carry: QSAPoolCarry, num_reqs: int | None = None
@@ -319,9 +338,6 @@ class QSAIndexer(nn.Module):
     ) -> torch.Tensor:
         """Return fixed-width request-relative token indices padded with ``-1``."""
 
-        # Pre-warm the shared QSA logits scratch during memory profiling
-        # (where attn_metadata is None) so KV cache sizing accounts for it.
-        self._ensure_workspace(hidden_states.device, 0, 1)
         metadata = self._metadata()
         if metadata is None:
             # Preserve step-0 indices when later MTP steps reuse the buffer.

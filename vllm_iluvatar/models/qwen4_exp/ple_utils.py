@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Common Qwen4Exp PLE helpers."""
 
+import inspect
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 from vllm.config import VllmConfig
@@ -59,6 +62,64 @@ def qsa_carry_window_state_shape(
     num_spec = resolve_num_speculative_tokens(vllm_config)
     rows = 2 + (compress_ratio + num_spec if num_spec > 0 else 0)
     return rows, head_dim
+
+
+def assign_gdn_host_layer_ids(
+    consumer_layer_ids: Iterable[int],
+    gdn_layer_ids: Iterable[int],
+    *,
+    prefer_same: bool = False,
+) -> dict[int, int]:
+    """Deterministically map state consumers onto distinct global GDN host layers.
+
+    Because the assignment depends strictly on global layer indices, every PP
+    stage and both sides of a heterogeneous-PP PD pair agree on the exact GDN
+    layer carrying each PLE window or QSA tail-carry state:
+    - When ``prefer_same`` is True (PLE), bind ``idx -> idx`` if available.
+    - Otherwise pick the nearest preceding unused GDN layer (``g < idx``),
+      falling back to the nearest following unused GDN layer only when none
+      precedes ``idx``.
+    """
+    available = sorted(int(g) for g in gdn_layer_ids)
+    consumers = sorted(int(c) for c in consumer_layer_ids)
+    if len(consumers) > len(available):
+        raise ValueError(
+            f"Cannot host {len(consumers)} state consumer(s) on "
+            f"{len(available)} GDN layer(s)"
+        )
+    mapping: dict[int, int] = {}
+    for cid in consumers:
+        if prefer_same and cid in available:
+            chosen = cid
+        else:
+            preceding = [g for g in available if g < cid]
+            chosen = preceding[-1] if preceding else available[0]
+        available.remove(chosen)
+        mapping[cid] = chosen
+    return mapping
+
+
+def is_kv_producer_only(vllm_config: VllmConfig) -> bool:
+    """Return True only for ``kv_role='kv_producer'`` (excludes ``'kv_both'``)."""
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return False
+    return bool(getattr(kv_cfg, "is_kv_producer", False)) and not bool(
+        getattr(kv_cfg, "is_kv_consumer", False)
+    )
+
+
+@lru_cache(maxsize=1)
+def ixformer_supports_req_indexed_block_table() -> bool:
+    """Return True when installed ixformer supports req-indexed mamba_align."""
+    from ixformer.inference.functions.models.qwen3_next import (
+        build_mamba_align_layout,
+    )
+
+    return (
+        "req_indexed_block_table"
+        in inspect.signature(build_mamba_align_layout).parameters
+    )
 
 
 @dataclass(frozen=True)

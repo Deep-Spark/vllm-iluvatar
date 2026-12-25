@@ -21,6 +21,8 @@
   支持 DFly2.1 从锚点预测、前三槽融合和逐槽 logits 校正，保留旧版 DFly2 五槽路径。
   ivcore11 上 DFly2.1 草稿 Attention 和 MLP 的适用 Linear 跟随主模型 Native 策略，logits 校正的 `gate_up_proj` 也跟随 Native 策略，`down_proj` 和 `out_proj` 保留 BF16。启用 DFly 后默认按校正槽数预测 7 个 token，提前拒绝越界步数和独立草稿 LM Head。
   保留 block-FP8 入口，[原精度回退示例](docs/design/2-moe-compute-and-weight-layout.md#ivcore11-原生-bf16fp16-expert-权重)。
+  旧版 Hy4-Flash FP8 使用 `HYV4FlashForConditionalGeneration` 时默认加载视觉塔，TG-V300 DP8 实测每卡模型加载显存从 19.37 GiB 增至 20.29 GiB，可能减少可用 KV Cache 容量。
+  纯文本部署可在启动时添加 `--limit-mm-per-prompt '{"image":0,"video":0}'` 关闭图像和视频输入并跳过视觉塔加载。
 
 - GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`）上新增压缩 MLA KV Cache（`i4g32` / `i8g64`）及端到端 PD / Decode 优化，并将 `Dockerfile` 的 `IXFORMER_COMMIT` 更新至 `70d6cfc8`（合入原生 `kpool=4` 压缩 MLA 算子）：
   - 新增通用压缩 KV 开关 `VLLM_ILU_COMPRESSED_KV_FORMAT`（默认空值，支持 `none` / `i4g32` / `i8g64`）：GLM-5.3-Flash 仅读取该通用变量、与旧版 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT` 严格隔离；DeepSeek-V4.1 在通用变量为空时保留旧变量兼容回退，显式设置通用变量（含 `none`）时优先生效。

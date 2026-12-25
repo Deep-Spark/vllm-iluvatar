@@ -68,7 +68,6 @@ def validate_dp_sync_config(vllm_config, runner) -> None:
                 steps=getattr(draft, "num_speculative_steps", None),
                 max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
                 executor=backend,
-                fp8_mtp=envs.VLLM_ILU_GLM_MTP_FP8_LM_HEAD,
                 sampled_per_step=getattr(
                     runner.model_state, "num_new_sampled_tokens_per_step", None
                 ),

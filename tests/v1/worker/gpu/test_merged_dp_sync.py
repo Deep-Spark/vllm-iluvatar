@@ -521,7 +521,6 @@ def _check_dp_agreement(rank, dist, tp_size):
             (flags, "VLLM_ILU_MERGE_DP_SYNC", False),
             (flags, "VLLM_ILU_DP_GATHER_BROADCAST", False),
             (flags, "VLLM_ILU_DP_VOCAB_GROUP_SIZE", 0),
-            (flags, "VLLM_ILU_GLM_MTP_FP8_LM_HEAD", False),
             (parallel, "tensor_parallel_size", 3 - tp_size),
             (parallel, "distributed_executor_backend", "ray"),
             (draft_config, "enforce_eager", False),
@@ -593,3 +592,120 @@ def test_gather_dp_columns_matches_gloo_sum(tmp_path):
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
     )
+
+
+def test_validate_dp_sync_config_dspark_ignores_glm_fp8_mtp_flag(monkeypatch):
+    """Non-GLM dense-head models ignore VLLM_ILU_GLM_MTP_FP8_LM_HEAD but still reject head mismatch."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.distributed import dp_vocab_projection as projection
+    from vllm_iluvatar.v1.worker.gpu import merged_dp_sync as merged
+
+    class TestWeight(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    class DSparkSpeculator:
+        num_speculative_steps = 1
+        use_local_argmax_reduction = False
+        speculative_config = SimpleNamespace(enforce_eager=True)
+        _draft_topk = None
+
+        def __init__(self, target_head):
+            self.model = SimpleNamespace(lm_head=target_head)
+
+    def _make_config_and_runner(dp_rank: int, weight_dtype: torch.dtype):
+        parallel = SimpleNamespace(
+            data_parallel_size=2,
+            data_parallel_rank=dp_rank,
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            distributed_executor_backend="mp",
+        )
+        scheduler = SimpleNamespace(max_num_seqs=8)
+        config = SimpleNamespace(
+            parallel_config=parallel,
+            scheduler_config=scheduler,
+            use_v2_model_runner=True,
+        )
+        target = SimpleNamespace(
+            weight=torch.empty(64, 128, dtype=weight_dtype).as_subclass(TestWeight),
+            quant_method=projection.UnquantizedEmbeddingMethod(),
+            tp_size=1,
+        )
+        runner = SimpleNamespace(
+            speculator=DSparkSpeculator(target),
+            model=SimpleNamespace(
+                lm_head=target,
+                logits_processor=SimpleNamespace(head_dtype=None),
+            ),
+            scheduler_config=scheduler,
+            model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
+        )
+        return config, runner
+
+    group = SimpleNamespace(world_size=2, cpu_group=object(), ranks=[0, 1])
+    monkeypatch.setattr(merged, "get_dp_group", lambda: group)
+    monkeypatch.setattr(projection, "get_dp_group", lambda: group)
+    monkeypatch.setattr(
+        projection, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    monkeypatch.setattr(
+        projection, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+
+    # Collect per-rank settings without needing a live multi-process Gloo group.
+    def _capture_single_rank(rank: int, fp8_flag: bool, weight_dtype: torch.dtype):
+        cfg, runner = _make_config_and_runner(rank, weight_dtype)
+        flags = SimpleNamespace(
+            VLLM_ILU_MERGE_DP_SYNC=True,
+            VLLM_ILU_DP_GATHER_BROADCAST=False,
+            VLLM_ILU_DP_VOCAB_GROUP_SIZE=2,
+            VLLM_ILU_GLM_MTP_FP8_LM_HEAD=fp8_flag,
+        )
+        monkeypatch.setattr(merged, "envs", flags)
+        captured: dict = {}
+
+        def _fake_gather(out, obj, group=None):
+            captured["obj"] = obj
+            out[0] = obj
+            out[1] = (1 - obj[0], obj[1])
+
+        monkeypatch.setattr(merged.dist, "all_gather_object", _fake_gather)
+        merged.validate_dp_sync_config(cfg, runner)
+        return captured["obj"]
+
+    r0 = _capture_single_rank(0, True, torch.bfloat16)
+    r1 = _capture_single_rank(1, False, torch.bfloat16)
+    assert "fp8_mtp" not in r0[1]
+    assert r0[1] == r1[1]
+
+    # Run validation with both ranks present and opposite GLM flags -> must pass.
+    cfg0, runner0 = _make_config_and_runner(0, torch.bfloat16)
+    monkeypatch.setattr(
+        merged,
+        "envs",
+        SimpleNamespace(
+            VLLM_ILU_MERGE_DP_SYNC=True,
+            VLLM_ILU_DP_GATHER_BROADCAST=False,
+            VLLM_ILU_DP_VOCAB_GROUP_SIZE=2,
+            VLLM_ILU_GLM_MTP_FP8_LM_HEAD=True,
+        ),
+    )
+
+    def _two_rank_gather(peer_obj):
+        def _gather(out, obj, group=None):
+            out[0] = obj
+            out[1] = peer_obj
+
+        return _gather
+
+    monkeypatch.setattr(merged.dist, "all_gather_object", _two_rank_gather(r1))
+    merged.validate_dp_sync_config(cfg0, runner0)
+
+    # Actual projection capability mismatch (target weight dtype differs) -> must reject.
+    r1_bad = _capture_single_rank(1, True, torch.float16)
+    monkeypatch.setattr(merged.dist, "all_gather_object", _two_rank_gather(r1_bad))
+    with pytest.raises(ValueError, match="Incompatible DP collective"):
+        merged.validate_dp_sync_config(cfg0, runner0)

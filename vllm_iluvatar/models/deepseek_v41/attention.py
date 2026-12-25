@@ -145,12 +145,16 @@ def dp8_getenv(name: str, default: Any = None) -> Any:
     return os.environ.get(name, default)
 
 
+def _dp8_option_enabled(name: str, default: str = "0") -> bool:
+    """Return whether a DP8 option is on. The master switch gates every default."""
+    if not (is_ivcore30() and bool(ilu_envs.VLLM_ILU_DSV41_PERF)):
+        return False
+    return os.environ.get(name, default) == "1"
+
+
 _DP8_KV_ONLY_QUERY = dp8_getenv("DP8_KV_ONLY_QUERY", "0") == "1"
 _DP8_INVERSE_TILE = int(dp8_getenv("DP8_INVERSE_TILE", "0"))
 _DP8_WO_A_IXMM = dp8_getenv("DP8_WO_A_IXMM", "0") == "1"
-_DP8_REPLAY_MERGE_O_PROJ = dp8_getenv("DP8_REPLAY_MERGE_O_PROJ", "1") == "1"
-_DP8_REPLAY_L20_KV_ONLY_PROJ = dp8_getenv("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") == "1"
-_DP8_UNIFY_MIXED_MLA = dp8_getenv("DP8_UNIFY_MIXED_MLA", "1") == "1"
 
 
 def _dp8_fast_ops_if_enabled():
@@ -1727,7 +1731,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             not cache_only
             and self.compressor is None
             and num_tokens >= 128
-            and dp8_getenv("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1") == "1"
+            and _dp8_option_enabled("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1")
         )
         if (
             num_tokens < 8192
@@ -2186,7 +2190,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
                         hasattr(self.wo_a, "W_repacked")
                         or (self.n_local_groups > 1 and hasattr(self.wo_a, "weight"))
                     )
-                    and _DP8_REPLAY_MERGE_O_PROJ
+                    and _dp8_option_enabled("DP8_REPLAY_MERGE_O_PROJ", "1")
                 ):
                     projected = torch.empty(
                         (n_dec + n_pref, self.n_local_groups, self.o_lora_rank),
@@ -2318,7 +2322,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
         h_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Project only the KV columns of fused_wqa_wkv and RMSNorm (for cache_only)."""
-        if not _DP8_REPLAY_L20_KV_ONLY_PROJ:
+        if not _dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1"):
             return None
         from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (
             lookup_activation_prequant,
@@ -2851,7 +2855,7 @@ class IluDeepseekV41Attention(nn.Module, AttentionLayerBase):
             num_prefills > 0
             and num_decodes > 0
             and _unify_lidx >= 20
-            and _DP8_UNIFY_MIXED_MLA
+            and _dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1")
             and selection is None
             and self.kv_cache_dtype == "fp8_e4m3"
             and self.compressed_kv_format is None

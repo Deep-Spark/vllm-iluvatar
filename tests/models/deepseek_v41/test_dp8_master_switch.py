@@ -440,3 +440,64 @@ def test_sync_gc_telemetry_creates_missing_parents_and_handles_oserror(
         worker.shutdown()
         cq_gc_sync.restore()
         runtime_extensions.reset_runtime_extensions()
+
+
+@pytest.mark.parametrize("master", [None, "0"])
+def test_default_on_attention_options_stay_off_without_master(monkeypatch, master):
+    from vllm_iluvatar.ilu_util import arch
+    from vllm_iluvatar.models.deepseek_v41 import attention
+
+    monkeypatch.setattr(arch, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attention, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attention.ilu_envs, "VLLM_ILU_DSV41_PERF", False)
+    if master is None:
+        monkeypatch.delenv("VLLM_ILU_DSV41_PERF", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ILU_DSV41_PERF", master)
+    monkeypatch.delenv("DP8_REPLAY_L20_KV_ONLY_PROJ", raising=False)
+    monkeypatch.delenv("DP8_UNIFY_MIXED_MLA", raising=False)
+    monkeypatch.delenv("DP8_REPLAY_MERGE_O_PROJ", raising=False)
+    monkeypatch.delenv("DP8_REPLAY_XLAYER_SPLIT_ATTN", raising=False)
+
+    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is False
+    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is False
+    assert attention._dp8_option_enabled("DP8_REPLAY_MERGE_O_PROJ", "1") is False
+    assert attention._dp8_option_enabled("DP8_REPLAY_XLAYER_SPLIT_ATTN", "1") is False
+
+    attn = attention.IluDeepseekV41Attention.__new__(attention.IluDeepseekV41Attention)
+    assert attn._project_kv_only_and_norm(None) is None
+
+
+def test_default_on_attention_options_follow_master_switch(monkeypatch):
+    from vllm_iluvatar.models.deepseek_v41 import attention
+
+    monkeypatch.setattr(attention, "is_ivcore30", lambda: True)
+    monkeypatch.setattr(attention.ilu_envs, "VLLM_ILU_DSV41_PERF", True)
+    monkeypatch.delenv("DP8_REPLAY_L20_KV_ONLY_PROJ", raising=False)
+    monkeypatch.delenv("DP8_UNIFY_MIXED_MLA", raising=False)
+    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is True
+    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is True
+
+    monkeypatch.setenv("DP8_REPLAY_L20_KV_ONLY_PROJ", "0")
+    monkeypatch.setenv("DP8_UNIFY_MIXED_MLA", "0")
+    assert attention._dp8_option_enabled("DP8_REPLAY_L20_KV_ONLY_PROJ", "1") is False
+    assert attention._dp8_option_enabled("DP8_UNIFY_MIXED_MLA", "1") is False
+
+
+def test_indexer_keeps_one_fused_topk_helper():
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer
+
+    names = [
+        name
+        for name, value in vars(sparse_attn_indexer).items()
+        if callable(value)
+        and name
+        in {"_should_use_fused_fp8_mqa_topk", "_fp8_mqa_supports_skip_exterior"}
+    ]
+    assert sorted(names) == [
+        "_fp8_mqa_supports_skip_exterior",
+        "_should_use_fused_fp8_mqa_topk",
+    ]
+    source = sparse_attn_indexer.__loader__.get_source(sparse_attn_indexer.__name__)
+    assert source.count("def _should_use_fused_fp8_mqa_topk") == 1
+    assert source.count("def _fp8_mqa_supports_skip_exterior") == 1

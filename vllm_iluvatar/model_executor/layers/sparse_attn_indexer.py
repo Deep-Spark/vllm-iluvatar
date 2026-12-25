@@ -763,41 +763,6 @@ def _two_level_filter(
         )
 
 
-def _should_use_fused_fp8_mqa_topk(topk_tokens: int) -> bool:
-    mode = ilu_envs.VLLM_ILU_FUSED_FP8_INDEXER_MQA_TOPK
-    if mode in ("1", "true", "yes", "on"):
-        return True
-    if mode in ("0", "false", "no", "off"):
-        return False
-    # Auto: preserve DeepSeek-V4.1 fused MQA+TopK (topk<=512),
-    # while routing large-topk models (e.g. GLM-5.4 topk=2048) to the faster,
-    # deterministic 2-step ixformer_native path.
-    return topk_tokens <= 512
-
-
-def _fp8_mqa_supports_skip_exterior() -> bool:
-    """True when installed ixformer accepts empty int32[0] previous_extent sentinel.
-
-    Fails closed (returns ``False``) when the op is absent or capability
-    metadata/docstrings are unavailable (e.g. ``python -OO`` with older ixformer),
-    so callers safely fall back to ``previous_extent=None`` instead of triggering
-    a runtime ``TORCH_CHECK`` failure.
-    """
-    explicit = getattr(ixfops, "FP8_INDEXER_SUPPORTS_SKIP_EXTERIOR", None)
-    if explicit is not None:
-        return bool(explicit)
-    fn = getattr(ixfops, "dsa_indexer_mqa_logits_with_kvcache_fp8", None)
-    if fn is None:
-        return False
-    fn_flag = getattr(fn, "_supports_skip_exterior", None)
-    if fn_flag is not None:
-        return bool(fn_flag)
-    doc = getattr(fn, "__doc__", None)
-    if not doc:
-        return False
-    return "skip-exterior" in doc
-
-
 _EMPTY_PREVIOUS_EXTENT_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
 _ARANGE_I32_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
 

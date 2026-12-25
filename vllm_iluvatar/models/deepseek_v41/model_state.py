@@ -181,7 +181,7 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
         ubatch_idx=0,
         model_specific_attn_metadata=None,
     ):
-        from .perf.ivcore30.dp8_options import dp8_getenv
+        from .perf.ivcore30.dp8_options import dp8_getenv, dp8_perf_enabled
 
         replay = self.prefill_replay
         plan = None
@@ -191,6 +191,7 @@ class IluDeepseekV41ModelState(DeepseekV41ModelState):
             if (
                 plan is not None
                 and mode == CUDAGraphMode.NONE
+                and dp8_perf_enabled()
                 and dp8_getenv("DP8_REPLAY_PRUNE_FULL_META", "1") == "1"
             ):
                 cached = getattr(self, "_replay_prefix_attn_groups", None)

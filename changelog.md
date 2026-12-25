@@ -52,6 +52,8 @@
   的 lockstep GC 现在覆盖 `max_num_batched_tokens >= 2048`。
   这条已认证的 DP8/EP8 Offload prefill 继续使用原来的 shared-expert SwiGLU，
   不启用 mainline 的 prefill 激活融合。
+  L20 KV-only 投影、mixed MLA 合并和 replay 元数据裁剪在
+  `VLLM_ILU_DSV41_PERF` 未设置或为 `0` 时保持关闭。
 - 新增 DeepSeek-V4.1 TG300 DP8/EP8 prefill 的可选开关，默认关闭：
   `VLLM_ILU_V41_SHARE_FP8_QUERY_SCRATCH`、`VLLM_ILU_V41_OFFLOAD_ENGRAM_300`、
   `VLLM_ILU_V41_OFFLOAD_BULK_KEYS`、`VLLM_ILU_V41_PREFIX_HASH_MEMO`、

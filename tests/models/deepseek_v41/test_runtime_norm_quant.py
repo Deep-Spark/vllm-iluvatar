@@ -129,3 +129,58 @@ def test_moe_selects_runner_from_quant_method(
     assert moe._use_moe_runner == (converted and override is None)
     assert moe.reuse_norm_quant == (converted and override is None)
     assert enabled == ([True] if converted else [])
+
+
+def test_dp8_offload_producer_keeps_unfused_shared_swiglu(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.models.deepseek_v41 import model as mod
+    from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import policy
+
+    runner = torch.nn.Module()
+    runner._quant_method = object()
+    runner.routed_experts = torch.nn.Module()
+    runner.moe_config = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(all2all_backend="allgather_reducescatter")
+    )
+    monkeypatch.setenv("IXFORMER_V41_PREFILL_MOE_QUANT_ONCE", "1")
+    monkeypatch.setattr(
+        mod.IluDeepseekV41MoE, "_uses_forward_dp_ep", lambda self: False
+    )
+    shared = torch.nn.Module()
+    shared.gate_up_proj = SimpleNamespace(scheme=None)
+    shared.down_proj = SimpleNamespace(scheme=None)
+    shared.act_fn = SimpleNamespace(enable_fuse_quant=lambda: None)
+    monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        "vllm_iluvatar.models.deepseek_v41.common.moe.GateLinear",
+        lambda **kwargs: torch.nn.Linear(256, 8, bias=False),
+    )
+    monkeypatch.setattr(mod, "FusedMoEFactory", lambda **kwargs: runner)
+    monkeypatch.setattr(mod, "IluDeepseekV4Fp8MLP", lambda **kwargs: shared)
+    monkeypatch.setattr(mod.IluDeepseekV41MoE, "init_ep", lambda self: None)
+    monkeypatch.setattr(mod, "_DECODE_EP_BACKEND", None)
+    monkeypatch.setattr(mod.envs, "VLLM_ILU_FUSE_NORM_QUANT", True)
+    monkeypatch.setattr(policy, "is_tg300_dp8_offload_producer", lambda _config: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                hidden_size=256,
+                n_routed_experts=8,
+                n_shared_experts=1,
+                moe_intermediate_size=256,
+                hidden_act="silu",
+                swiglu_limit=7.0,
+                num_experts_per_tok=2,
+                norm_topk_prob=True,
+            )
+        ),
+        quant_config=None,
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        lora_config=None,
+        parallel_config=SimpleNamespace(
+            enable_eplb=False, eplb_config=SimpleNamespace(num_redundant_experts=0)
+        ),
+    )
+    mod.IluDeepseekV41MoE(config)
+    assert shared.fuse_prefill_activation is False

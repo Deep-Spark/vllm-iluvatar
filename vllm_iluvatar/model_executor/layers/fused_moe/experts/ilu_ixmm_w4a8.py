@@ -27,11 +27,6 @@ _IXFORMER_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
 _SWIGLUOAI_LIMIT = 7.0
 _SWIGLUOAI_ALPHA = 1.702
 _SWIGLUOAI_BETA = 1.0
-_SWIGLUOAI_COEFFS = (
-    ("limit", _SWIGLUOAI_LIMIT),
-    ("alpha", _SWIGLUOAI_ALPHA),
-    ("beta", _SWIGLUOAI_BETA),
-)
 _V4_MAX_EXPERTS = 4096
 _V4_MIN_K = 256
 _V4_MAX_K = 131008
@@ -267,17 +262,6 @@ def _w4a8_nn_grouped_support_error(
         return "padded MoE dimensions are not supported"
     ixmm_swiglu = None
     if is_oai:
-        limit, alpha, beta = _swigluoai_coeffs(cfg)
-        if (limit, alpha, beta) != (
-            _SWIGLUOAI_LIMIT,
-            _SWIGLUOAI_ALPHA,
-            _SWIGLUOAI_BETA,
-        ):
-            return (
-                "SwiGLU-OAI grouped activation requires limit=7.0, "
-                f"alpha=1.702, beta=1.0; got limit={limit}, alpha={alpha}, "
-                f"beta={beta}"
-            )
         if cfg.intermediate < 256 or cfg.intermediate % 128 != 0:
             return (
                 "SwiGLU-OAI grouped activation requires intermediate >= 256 "
@@ -473,17 +457,6 @@ class IxMMW4A8Backend(MoEComputeBackend):
                 )
         return None
 
-    @classmethod
-    def support_error(cls, config, selection):
-        error = super().support_error(config, selection)
-        if error is not None or config.activation != "swigluoai_uninterleave":
-            return error
-        for name, expected in _SWIGLUOAI_COEFFS:
-            value = getattr(config, name)
-            if value is not None and float(value) != expected:
-                return f"IxMM SwiGLU-OAI INT8 requires {name}={expected}, got {value}"
-        return None
-
     def __init__(self, config, selection):
         super().__init__(config, selection)
         if config.activation == "swiglustep":
@@ -494,12 +467,14 @@ class IxMMW4A8Backend(MoEComputeBackend):
         return ops.scaled_int8_quant(activated)
 
     def _swigluoai_quant(self, intermediate):
-        # IxMM W13 produces two contiguous halves, while the INT8 op
-        # consumes interleaved gate/up pairs.
-        gate, up = intermediate.chunk(2, dim=-1)
-        interleaved = torch.stack((gate, up), dim=-1).flatten(1)
+        limit, alpha, beta = _swigluoai_coeffs(self.config)
         return ops.activation_swigluoai_dynamic_scaled_int8(
-            input=interleaved, output_format=0
+            input=intermediate,
+            output_format=0,
+            uninterleave=True,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
         )
 
     @property

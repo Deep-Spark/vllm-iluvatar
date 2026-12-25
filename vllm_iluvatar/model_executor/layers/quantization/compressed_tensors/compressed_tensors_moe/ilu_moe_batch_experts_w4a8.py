@@ -138,48 +138,26 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
         alpha = 1.702 if alpha is None else float(alpha)
         beta = 1.0 if beta is None else float(beta)
 
-        rows = intermediate.shape[0]
-        output_2 = torch.empty(
-            (rows, logical + pad), dtype=torch.int8, device=intermediate.device
-        )
-        a2_scale = torch.empty(
-            (rows,), dtype=torch.float32, device=intermediate.device
-        )
         if isinstance(num_tokens_per_expert, torch.Tensor):
-            counts = num_tokens_per_expert.tolist()
+            expert_num_tokens = num_tokens_per_expert.to(
+                device=intermediate.device, dtype=torch.int32
+            ).contiguous()
         else:
-            counts = list(num_tokens_per_expert)
-        for e, n in enumerate(counts):
-            n = int(n)
-            if n <= 0:
-                continue
-            if n > max_num_tokens_per_expert:
-                raise ValueError(
-                    "IluMoEBatchedExpertsW4A8: expert token count exceeds "
-                    f"capacity (expert={e}, n={n}, capacity="
-                    f"{max_num_tokens_per_expert})"
-                )
-            start = e * max_num_tokens_per_expert
-            if start + n > rows:
-                raise ValueError(
-                    "IluMoEBatchedExpertsW4A8: expert token slice out of "
-                    f"bounds (expert={e}, start={start}, n={n}, rows={rows})"
-                )
-            ixff.activation_swigluoai_dynamic_scaled_int8(
-                input=intermediate[start : start + n],
-                output_format=0,
-                output_padding=pad,
-                i8_output=output_2[start : start + n],
-                output_scales=a2_scale[start : start + n],
-                uninterleave=uninterleave,
-                alpha=alpha,
-                beta=beta,
-                limit=limit,
-                bias=None,
-                dst_to_src=None,
-                topk_ids=None,
+            expert_num_tokens = torch.tensor(
+                num_tokens_per_expert,
+                dtype=torch.int32,
+                device=intermediate.device,
             )
-        return output_2, a2_scale
+        return ixff.moe_group_gemv_swigluoai_quant(
+            input=intermediate,
+            expert_num_tokens=expert_num_tokens,
+            max_num_tokens_per_expert=max_num_tokens_per_expert,
+            uninterleave=uninterleave,
+            alpha=alpha,
+            beta=beta,
+            limit=limit,
+            output_format=0,
+        )
 
     def moe_problem_size(self, a1, w1, w2, topk_ids):
         # BaseBatchExperts reads N from w1.shape[1], which is K for packed NN.
@@ -511,7 +489,7 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
             output_2, a2_scale = self._batched_activation_quant_gemm(
                 output_1,
                 activation,
-                num_tokens_per_local_experts,
+                expert_tokens_meta.expert_num_tokens,
                 max_num_tokens_per_expert,
             )
         else:

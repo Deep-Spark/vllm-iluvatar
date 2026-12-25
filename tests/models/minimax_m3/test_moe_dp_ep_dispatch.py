@@ -432,7 +432,7 @@ def _make_group_gemm_expert(**overrides):
     return expert
 
 
-def test_compressed_tensors_group_gemm_swigluoai_uses_dense_format0_quant(
+def test_compressed_tensors_group_gemm_swigluoai_uses_grouped_format0_quant(
     monkeypatch,
 ):
     expert = _make_group_gemm_expert()
@@ -443,7 +443,7 @@ def test_compressed_tensors_group_gemm_swigluoai_uses_dense_format0_quant(
     counts = torch.tensor([1, 2], dtype=torch.int32)
     meta = SimpleNamespace(expert_num_tokens=counts)
     gemm_calls = []
-    dense_calls = []
+    grouped_oai_calls = []
     output_1 = torch.arange(4 * 128, dtype=torch.bfloat16).reshape(4, 128)
 
     def fake_group_gemm(**kw):
@@ -453,15 +453,16 @@ def test_compressed_tensors_group_gemm_swigluoai_uses_dense_format0_quant(
         kw["output"].fill_(5)
         return kw["output"]
 
-    def fake_dense_oai(**kw):
-        dense_calls.append(kw)
-        kw["i8_output"].fill_(kw["input"].shape[0])
-        kw["output_scales"].fill_(0.5)
-        return kw["i8_output"], kw["output_scales"]
+    def fake_grouped_oai(**kw):
+        grouped_oai_calls.append(kw)
+        return (
+            torch.full((4, 64), 2, dtype=torch.int8),
+            torch.full((4,), 0.5, dtype=torch.float32),
+        )
 
     monkeypatch.setattr(batch.ixff, "moe_w4a8_group_gemm", fake_group_gemm)
     monkeypatch.setattr(
-        batch.ixff, "activation_swigluoai_dynamic_scaled_int8", fake_dense_oai
+        batch.ixff, "moe_group_gemv_swigluoai_quant", fake_grouped_oai
     )
 
     expert.apply_group_gemm(
@@ -483,33 +484,25 @@ def test_compressed_tensors_group_gemm_swigluoai_uses_dense_format0_quant(
 
     assert torch.all(output == 5)
     assert len(gemm_calls) == 2
-    assert len(dense_calls) == 2
-    for call in dense_calls:
-        assert call["output_format"] == 0
-        assert call["output_padding"] == 0
-        assert call["uninterleave"] is True
-        assert call["alpha"] == 1.702
-        assert call["beta"] == 1.0
-        assert call["limit"] == 7.0
-        assert call["dst_to_src"] is None
-        assert call["bias"] is None
-        assert call["topk_ids"] is None
-    first, second = dense_calls
-    assert first["input"].shape == (1, 128)
-    assert second["input"].shape == (2, 128)
-    torch.testing.assert_close(first["input"], output_1[0:1])
-    torch.testing.assert_close(second["input"], output_1[2:4])
+    assert len(grouped_oai_calls) == 1
+    oai = grouped_oai_calls[0]
+    assert oai["input"] is output_1
+    assert oai["output_format"] == 0
+    assert oai["uninterleave"] is True
+    assert oai["alpha"] == 1.702
+    assert oai["beta"] == 1.0
+    assert oai["limit"] == 7.0
+    assert oai["max_num_tokens_per_expert"] == 2
+    torch.testing.assert_close(oai["expert_num_tokens"], counts)
 
     w2_input = gemm_calls[1]["input"]
     assert w2_input.dtype == torch.int8
     assert tuple(w2_input.shape) == (4, 64)
-    assert torch.all(w2_input[:1] == 1)
-    assert torch.all(w2_input[2:4] == 2)
+    assert torch.all(w2_input == 2)
     w2_scales = gemm_calls[1]["i_scales"]
     assert w2_scales.dtype == torch.float32
     assert tuple(w2_scales.shape) == (4,)
-    torch.testing.assert_close(w2_scales[0:1], torch.full((1,), 0.5))
-    torch.testing.assert_close(w2_scales[2:4], torch.full((2,), 0.5))
+    torch.testing.assert_close(w2_scales, torch.full((4,), 0.5))
     assert [kw["dst_to_src"] for kw in gemm_calls] == [None, None]
 
 
@@ -534,16 +527,6 @@ def test_compressed_tensors_gemm_swigluoai_rejects_nonzero_padding():
     with pytest.raises(NotImplementedError):
         expert._batched_activation_quant_gemm(
             intermediate, MoEActivation.SWIGLUOAI_UNINTERLEAVE, counts, 2
-        )
-
-
-def test_compressed_tensors_gemm_swigluoai_rejects_count_above_capacity():
-    expert = _make_group_gemm_expert()
-    intermediate = torch.zeros(4, 64, dtype=torch.bfloat16)
-    counts = torch.tensor([3, 1], dtype=torch.int32)
-    with pytest.raises(ValueError):
-        expert._batched_activation_quant_gemm(
-            intermediate, MoEActivation.SWIGLUOAI, counts, 2
         )
 
 

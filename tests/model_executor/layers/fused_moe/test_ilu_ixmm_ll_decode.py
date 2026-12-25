@@ -401,9 +401,7 @@ def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
     assert (oai["limit"], oai["alpha"], oai["beta"]) == (7.0, 1.702, 1.0)
 
 
-def test_w4a8_nn_grouped_support_error_accepts_oai_and_rejects_bad_coeffs(
-    monkeypatch,
-):
+def test_w4a8_nn_grouped_support_error_accepts_oai_coefficients(monkeypatch):
     from types import SimpleNamespace
 
     from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
@@ -432,9 +430,39 @@ def test_w4a8_nn_grouped_support_error_accepts_oai_and_rejects_bad_coeffs(
     )
     assert ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights) is None
     assert not hasattr(backend, "_ixmm_swiglu_quant")
-    cfg.alpha = 1.0
-    err = ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights)
-    assert err is not None and "alpha=1.702" in err
+    cfg.limit, cfg.alpha, cfg.beta = 5.0, 1.25, 0.5
+    assert ixmm_w4a8._w4a8_nn_grouped_support_error(backend, weights) is None
+
+
+def test_ixmm_swigluoai_quant_uses_packed_uninterleave(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as ixmm_w4a8,
+    )
+
+    calls = []
+
+    def fake_oai(**kwargs):
+        calls.append(kwargs)
+        return (
+            torch.zeros((2, 16), dtype=torch.int8),
+            torch.ones((2,), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(
+        ixmm_w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    backend = SimpleNamespace(config=SimpleNamespace(limit=5.0, alpha=1.25, beta=0.5))
+    intermediate = torch.zeros((2, 32), dtype=torch.bfloat16)
+    out, scale = ixmm_w4a8.IxMMW4A8Backend._swigluoai_quant(backend, intermediate)
+    assert out.shape == (2, 16) and scale.shape == (2,)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["input"] is intermediate
+    assert call["output_format"] == 0
+    assert call["uninterleave"] is True
+    assert (call["limit"], call["alpha"], call["beta"]) == (5.0, 1.25, 0.5)
 
 
 def test_intermediate_size_128_falls_back_early_while_256_binds(monkeypatch):

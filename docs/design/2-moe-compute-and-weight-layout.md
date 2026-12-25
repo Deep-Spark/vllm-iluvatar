@@ -292,6 +292,11 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 Hy4.1-Flash 原生 BF16 文本 checkpoint 使用平台的 Native 策略，无需指定 `--quantization`。
 主模型符合条件的 Linear 默认使用 W8A8 INT8，`kv_b_proj` 保留 BF16 供 attention 直接读取，路由门控保留 FP32 权重。
 路由专家默认使用 `ixinfer_w4a8_nn_v2`，加载时按 TP 分片生成权重与 scale。已有 block-FP8 checkpoint 仍使用 Flash 的 FP8 映射。
+包含 `vision_config` 和 `vit.*` 权重的 Hy4.1-Flash BF16 模型通过 `HYV4FlashForConditionalGeneration` 接收多模态请求。
+视觉塔和投影层保持 BF16，语言模型沿用上述 Native 策略。V2 runner 传递合并后的 embedding 和原始 token ID，供 Engram 读取历史。
+图像后续的文本和草稿位置使用相同的 M-RoPE 偏移，KV 寻址仍使用序列中的实际位置。
+使用 `--limit-mm-per-prompt '{"image":2,"video":0}'` 可限制每个请求最多两张图片，仅需文本时可将两项都设为 0。
+
 Hy4.1-Flash 的内置 DFly2.1 使用 V2 runner、TP1、PP1。多卡可用 DP16 + EP 和
 `--all2all-backend allgather_reducescatter`。在同一个 rank 上读取目标层的 KV 和稀疏索引，
 以锚点为第一个查询。追加 `--speculative-config '{"method":"dfly"}'` 启用固定长度贪心提议。

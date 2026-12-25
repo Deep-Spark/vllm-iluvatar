@@ -51,6 +51,10 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             from vllm.utils.torch_utils import set_default_torch_dtype
 
             with set_default_torch_dtype(self.dtype):
+                from .vl_model import HYV4FlashForConditionalGeneration
+
+                if isinstance(target_model, HYV4FlashForConditionalGeneration):
+                    target_model = target_model.language_model
                 return DFly(self.vllm_config, target_model).eval()
 
     def set_attn(
@@ -62,6 +66,14 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         target_attn_groups,
     ):
         self.model_state = model_state
+        # Draft tokens are text. All three rotary axes advance together after
+        # the visual grid, while KV addressing still uses physical positions.
+        self.rope_state = getattr(model_state, "rope_state", None)
+        self.draft_rope = (
+            torch.zeros_like(self.query_pos).unsqueeze(0)
+            if self.rope_state is not None
+            else None
+        )
 
     def init_cudagraph_manager(self, cudagraph_mode):
         self.use_graph = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
@@ -69,7 +81,9 @@ class FlashDFlySpeculator(DraftModelSpeculator):
     def _step(self, r):
         self.model(
             self.query_ids[: self.query_width * r],
-            self.query_pos[: self.query_width * r],
+            (self.draft_rope[0] if self.draft_rope is not None else self.query_pos)[
+                : self.query_width * r
+            ],
             self.source[:r],
             self.active[:r],
             self.hidden[:r],
@@ -140,7 +154,7 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             source_rows=self.source,
             anchors=self.anchors,
             target_hidden_out=self.hidden,
-            mrope_positions=None,
+            mrope_positions=self.draft_rope,
             draft_idx_mapping=self.idx_mapping,
             out_temperature=self.temperature,
             out_seeds=self.seeds,
@@ -151,7 +165,9 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             num_rejected=num_rejected,
             last_sampled=last_sampled,
             target_hidden=last_hidden_states,
-            mrope_delta=None,
+            mrope_delta=self.rope_state.prefill_delta.gpu
+            if self.rope_state is not None
+            else None,
             temperature=temperature,
             seeds=seeds,
             max_model_len=self.maxlen,

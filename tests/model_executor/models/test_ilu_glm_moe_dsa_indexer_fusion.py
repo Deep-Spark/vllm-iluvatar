@@ -491,21 +491,27 @@ def test_fp8_grouped_cache_and_mixed_graph(
     ref_hy4_indexer_k_fp8_insert(previous, cache, previous_slots)
     initial = cache.clone()
 
-    prepared_k = layer.k_norm(layer.wk_weights_proj.value[:, :128])
-    rotate(prepared_k, positions, rotary.trig)
-    expected_cache = ref_hy4_indexer_k_fp8_insert(prepared_k, initial.clone(), slots)
-    prepared_q = layer.wq_b.value.view(8, 32, 128).clone()
-    rotate(prepared_q, positions, rotary.trig)
-    scales = prepared_q.float().abs().amax(dim=-1).div(448)
-    quantized_q = (
-        (prepared_q.float() / scales.unsqueeze(-1))
-        .clamp(-448, 448)
-        .to(torch.float8_e4m3fn)
+    expected_cache = attn.ixf_ops.hy4_indexer_k_norm_rope_fp8_insert(
+        layer.wk_weights_proj.value[:, :128].contiguous(),
+        layer.k_norm.weight.float().contiguous(),
+        layer.k_norm.bias.float().contiguous(),
+        positions,
+        rotary.trig,
+        initial.clone(),
+        slots,
+        float(layer.k_norm.eps),
+        backend="torch",
     )
-    weighted_scales = (
-        (layer.wk_weights_proj.value[:, 128:] * layer.softmax_scale)
-        * layer.n_head_scale
-    ).float() * scales
+    quantized_q, weighted_scales = attn.ixf_ops.fused_indexer_q_rope_quant(
+        layer.wq_b.value.view(8, 32, 128).contiguous(),
+        positions,
+        rotary.trig,
+        layer.wk_weights_proj.value[:, 128:].contiguous(),
+        layer.softmax_scale,
+        layer.n_head_scale,
+        layer.rope_dim,
+        backend="torch",
+    )
     expected = torch.full_like(layer.topk_indices_buffer, -7)
     for rows, table, lengths in (
         (slice(4), dec_table, decode_lens),

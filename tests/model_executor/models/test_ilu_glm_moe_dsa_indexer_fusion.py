@@ -560,6 +560,7 @@ def test_fp8_grouped_cache_and_mixed_graph(
         "dcp",
         "no_lengths",
         "other_arch",
+        "opt_out",
     ],
 )
 def test_exterior_elision_requires_private_visible_prefill(monkeypatch, override):
@@ -603,6 +604,26 @@ def test_exterior_elision_requires_private_visible_prefill(monkeypatch, override
         token_end=1,
         is_prefill=override != "decode",
         dcp_world_size=2 if override == "dcp" else 1,
+        skip_prefill_invalid_mask=override != "opt_out",
         **extra,
     )
     assert seen.call_args.kwargs.get("mask_invalid", True) is (override is not None)
+
+
+def test_prefill_invalid_mask_elision_opt_in_scoped_to_glm_dsa(
+    monkeypatch, default_vllm_config
+):
+    """Only IluGlmMoeDsaIndexer opts into skip_prefill_invalid_mask; other caches stay False."""
+    layer = make_indexer(monkeypatch, enabled=False, device="cpu")
+    assert layer.k_cache.skip_prefill_invalid_mask is True
+
+    # Default IluGlmMoeDsaIndexerCache (and subclasses like GlmLoopIndexerCache)
+    # must stay opted out so non-GLM models preserve mask_invalid=True.
+    vc = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(attn, "get_current_vllm_config", lambda: vc)
+    default_cache = attn.IluGlmMoeDsaIndexerCache(
+        128, torch.bfloat16, "default_k", SimpleNamespace(block_size=64)
+    )
+    assert default_cache.skip_prefill_invalid_mask is False

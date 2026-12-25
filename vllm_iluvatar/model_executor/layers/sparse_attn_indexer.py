@@ -817,6 +817,7 @@ def _indexer_logits_and_topk(
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
     cp_interleave: int = 1,
+    skip_prefill_invalid_mask: bool = False,
 ) -> None:
     """Score the indexer, mask to candidate blocks, then select the top-k.
 
@@ -1032,7 +1033,8 @@ def _indexer_logits_and_topk(
         # The packed prefill consumer scans only the visible prefix of each
         # row. Candidate filters and caller-owned logits may expose the tail.
         if (
-            is_prefill
+            skip_prefill_invalid_mask
+            and is_prefill
             and cuda_arch == "ivcore30"
             and not envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS
             and valid_lens is not None
@@ -1303,6 +1305,9 @@ def ilu_sparse_attn_indexer(
                 dcp_world_size=dcp_world_size,
                 dcp_rank=dcp_rank,
                 cp_interleave=cp_interleave,
+                skip_prefill_invalid_mask=bool(
+                    getattr(cache_layer, "skip_prefill_invalid_mask", False)
+                ),
             )
 
     if has_decode:

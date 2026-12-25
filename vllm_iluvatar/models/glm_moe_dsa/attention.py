@@ -727,6 +727,8 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         prefix: str,
         cache_config: CacheConfig,
         cache_dtype_str: str | None = None,
+        *,
+        skip_prefill_invalid_mask: bool = False,
     ) -> None:
         super().__init__()
         self.kv_cache = torch.tensor([])
@@ -738,6 +740,7 @@ class IluGlmMoeDsaIndexerCache(torch.nn.Module, AttentionLayerBase):
         self.grouped_fp8_indexer = (
             dtype == torch.uint8 and cache_dtype_str != "int8_indexer"
         )
+        self.skip_prefill_invalid_mask = skip_prefill_invalid_mask
         # Subclasses pass the logical dimension for grouped FP8. Only the page
         # stores a scale (INT8 indexer passes head_dim + scale bytes explicitly).
         self.cache_width = head_dim + (
@@ -965,6 +968,7 @@ class IluGlmMoeDsaIndexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
             cache_dtype_str=cache_dtype_str,
+            skip_prefill_invalid_mask=True,
         )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix

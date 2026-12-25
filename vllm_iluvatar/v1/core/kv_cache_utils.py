@@ -6,9 +6,14 @@ scale) and FP8 wire staging.
 
 Target   : vllm.v1.core.kv_cache_utils.get_kv_cache_config_from_groups
            vllm.v1.core.kv_cache_utils._pool_bytes_per_block
-Baseline : v0.31.0 (db9527a468)
+           vllm.v1.core.kv_cache_utils._annotate_eagle_groups
+           vllm.v1.core.kv_cache_utils.get_kv_cache_configs
+           vllm.v1.core.kv_cache_utils.generate_scheduler_kv_cache_config
+Baseline : v0.31.0 (341bf7d4d1)
 Why      : Iluvatar attention quantization Int8 support -- for allocating
-           KV cache scales and adjusting the num gpu blocks.
+           KV cache scales and adjusting the num gpu blocks -- plus FP8 wire
+           staging, multi-group trailing-MTP EAGLE annotation, and PP-projected
+           is_eagle_group preservation on the scheduler config.
 How      : Account for per-layer KV, V and scale storage in both the initial
            plan and the shrink loop. MLA INT8 places scales in a contiguous
            tail after all KV pages. Flash KINT8 and KVINT8 use separate
@@ -20,14 +25,16 @@ How      : Account for per-layer KV, V and scale storage in both the initial
            Scratch reservation is tracked per worker layer-set count so the
            shrink re-plan stays ``num_blocks = available // pool`` even when
            outer wrappers copy or narrow ``kv_cache_groups``.
-Scope    : only active when attention quantization is enabled
-           (VLLM_ILU_FLASH_ATTN_QUANT_TYPE / VLLM_ILU_MLA_ATTN_QUANT_TYPE);
-           see ilu_patch/general_patches/kv_cache/patch_kv_cache_utils.py.
-Remove   : When upstream supports int8 kv cache quantization.
+Scope    : quantized cache planning is active when attention quantization is
+           enabled (VLLM_ILU_FLASH_ATTN_QUANT_TYPE /
+           VLLM_ILU_MLA_ATTN_QUANT_TYPE); see
+           ilu_patch/general_patches/kv_cache/patch_kv_cache_utils.py.
+Remove   : When upstream supports each layout / multi-group trailing MTP.
 
 FP8 wire planning is enabled only for configured IluNixl producers. The
-scheduler planner stays the community function. Its wrapper only drops a
-worker-only wire plan copied onto the scheduler config.
+scheduler planner keeps the community function; its wrapper drops any
+worker-only wire plan copied onto the scheduler config and OR-merges
+PP-projected ``is_eagle_group`` flags across workers.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ from typing import Any
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import (
     compute_layout_strides,
@@ -78,6 +86,9 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_h
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero.wire_layout import (
     wire_scratch_bytes as push_wire_scratch_bytes,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pp_topology import (
+    is_mtp_layer_name,
 )
 
 logger = init_logger(__name__)
@@ -713,16 +724,111 @@ def make_get_kv_cache_configs(
     return get_kv_cache_configs
 
 
+def _extract_optional_layer_index(layer_name: str) -> int | None:
+    try:
+        return extract_layer_index(layer_name)
+    except (AssertionError, ValueError):
+        return None
+
+
+def _trailing_draft_layer_names(
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> set[str]:
+    """Return the contiguous trailing drafter layers in registration order.
+
+    Upstream ``_annotate_eagle_groups()`` flags only the group holding the
+    very last key of ``kv_cache_spec``. When a trailing MTP/drafter layer
+    registers multiple KV caches across different groups (for example Qwen4Exp
+    MTP's compressed-key ``MLAAttentionSpec`` and main ``FullAttentionSpec``),
+    every cache in that trailing drafter suffix must be flagged so prefix-cache
+    coordinators apply the EAGLE last-block drop consistently across all
+    drafter groups.
+    """
+    if not kv_cache_spec:
+        return set()
+    names = tuple(kv_cache_spec)
+    last_layer = names[-1]
+    if is_mtp_layer_name(last_layer):
+        trailing: set[str] = set()
+        for name in reversed(names):
+            if not is_mtp_layer_name(name):
+                break
+            trailing.add(name)
+        return trailing
+
+    last_idx = _extract_optional_layer_index(last_layer)
+    if last_idx is None:
+        return {last_layer}
+    trailing = set()
+    for name in reversed(names):
+        if is_mtp_layer_name(name) or _extract_optional_layer_index(name) != last_idx:
+            break
+        trailing.add(name)
+    return trailing
+
+
+def make_annotate_eagle_groups(
+    original: Callable[..., None],
+) -> Callable[..., None]:
+    """Flag every KV group holding a layer from the trailing drafter suffix."""
+
+    @wraps(original)
+    def _annotate_eagle_groups(
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+        kv_cache_groups: list[KVCacheGroupSpec],
+        use_trailing_layer_fallback: bool = False,
+    ) -> None:
+        original(
+            vllm_config,
+            kv_cache_spec,
+            kv_cache_groups,
+            use_trailing_layer_fallback=use_trailing_layer_fallback,
+        )
+        spec_config = vllm_config.speculative_config
+        if (
+            not use_trailing_layer_fallback
+            or spec_config is None
+            or not spec_config.use_eagle_block_drop()
+            or not kv_cache_spec
+        ):
+            return
+        group_names = [name for group in kv_cache_groups for name in group.layer_names]
+        if len(group_names) != len(kv_cache_spec) or set(group_names) != set(
+            kv_cache_spec
+        ):
+            return
+        draft_layers = _trailing_draft_layer_names(kv_cache_spec)
+        if not draft_layers:
+            return
+        for group in kv_cache_groups:
+            if not group.is_eagle_group and any(
+                name in draft_layers for name in group.layer_names
+            ):
+                group.is_eagle_group = True
+
+    return _annotate_eagle_groups
+
+
 def make_generate_scheduler_kv_cache_config(
     original: Callable[..., KVCacheConfig],
 ) -> Callable[..., KVCacheConfig]:
-    """Remove worker-only wire allocation state from scheduler config."""
+    """Remove worker-only wire state and merge PP-projected EAGLE flags."""
 
     @wraps(original)
     def generate_scheduler_kv_cache_config(
         kv_cache_configs: list[KVCacheConfig],
     ) -> KVCacheConfig:
         cfg = original(kv_cache_configs)
+        # Upstream deep-copies kv_cache_configs[0], whose PP projection clears
+        # is_eagle_group whenever rank 0 owns no layers in that group.
+        for group_idx, group in enumerate(getattr(cfg, "kv_cache_groups", ())):
+            if not group.is_eagle_group and any(
+                group_idx < len(worker_groups := getattr(w, "kv_cache_groups", ()))
+                and worker_groups[group_idx].is_eagle_group
+                for w in kv_cache_configs
+            ):
+                group.is_eagle_group = True
         if any(
             hasattr(worker_config, "wire_kv_cache_config")
             and not getattr(

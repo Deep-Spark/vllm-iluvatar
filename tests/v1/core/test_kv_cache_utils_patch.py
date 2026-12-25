@@ -66,6 +66,31 @@ def test_patch_replaces_functions_when_quantization_is_enabled(
     )
 
 
+def test_patch_wraps_annotate_eagle_groups_and_checks_signature(monkeypatch):
+    modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
+    )
+    patch_kv_cache_utils._apply()
+    assert modules.community._annotate_eagle_groups.base is modules.original_annotate
+
+    def bad_signature(vllm_config, kv_cache_spec):
+        return None
+
+    bad_modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
+    )
+    bad_modules.community._annotate_eagle_groups = bad_signature
+    with pytest.raises(RuntimeError, match="_annotate_eagle_groups signature"):
+        patch_kv_cache_utils._apply()
+
+    missing_modules = setup_kv_cache_modules(
+        monkeypatch, flash_quant_type="", mla_quant_type=""
+    )
+    del missing_modules.community._annotate_eagle_groups
+    with pytest.raises(AttributeError, match="_annotate_eagle_groups"):
+        patch_kv_cache_utils._apply()
+
+
 @pytest.mark.parametrize(
     "key", ["VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "VLLM_ILU_MLA_ATTN_QUANT_TYPE"]
 )

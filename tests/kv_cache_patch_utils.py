@@ -31,6 +31,11 @@ def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type
     def original_scheduler(kv_cache_configs):
         return kv_cache_configs
 
+    def original_annotate(
+        vllm_config, kv_cache_spec, kv_cache_groups, use_trailing_layer_fallback=False
+    ):
+        return None
+
     def original_pool_bytes_per_block(kv_cache_groups):
         return kv_cache_groups
 
@@ -39,6 +44,7 @@ def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type
     community._pool_bytes_per_block = original_pool_bytes_per_block
     community.get_kv_cache_configs = original_configs
     community.generate_scheduler_kv_cache_config = original_scheduler
+    community._annotate_eagle_groups = original_annotate
 
     def replacement_from_groups(vllm_config, kv_cache_groups, available_memory):
         return vllm_config, kv_cache_groups, available_memory
@@ -65,6 +71,7 @@ def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type
     implementation.make_get_kv_cache_config_from_groups = wrap
     implementation.make_get_kv_cache_configs = wrap
     implementation.make_generate_scheduler_kv_cache_config = wrap
+    implementation.make_annotate_eagle_groups = wrap
 
     monkeypatch.setattr(core, "kv_cache_utils", community, raising=False)
     monkeypatch.setattr(ilu_core, "kv_cache_utils", implementation, raising=False)
@@ -77,6 +84,7 @@ def setup_kv_cache_modules(monkeypatch, *, flash_quant_type: str, mla_quant_type
         original_pool_bytes_per_block=original_pool_bytes_per_block,
         original_configs=original_configs,
         original_scheduler=original_scheduler,
+        original_annotate=original_annotate,
         replacement_from_groups=replacement_from_groups,
         replacement_pool_bytes_per_block=replacement_pool_bytes_per_block,
     )

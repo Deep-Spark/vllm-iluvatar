@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Corresponds to: vllm/v1/worker/gpu/pp_utils.py
 
-ILU implementation for the V2 PP sampled-token transport. Runtime wiring and
-drift guards live in ``ilu_patch.general_patches.distributed.patch_v2_pp_token_p2p`` and are
+ILU implementation for V2 ``PPHandler`` policies (sampled-token P2P relay and
+opt-in single-microbatch coalesced decode). Runtime wiring and drift guards
+live in ``ilu_patch.general_patches.distributed.patch_pp_utils`` and are
 auto-discovered during ``register_general``.
 
 Target   : vllm.v1.worker.gpu.pp_utils.PPHandler
-Baseline : v0.31.0 (db9527a468)
+Baseline : v0.31.0 (341bf7d4 / db9527a468)
 Why      : IXCCL has no copy-engine implementation for broadcast, so the
            community collective launches a resident
            ``ixcclDevKernel_Broadcast_RING_LL``. On non-last PP ranks that
@@ -20,19 +21,23 @@ Why      : IXCCL has no copy-engine implementation for broadcast, so the
            serialises the pipeline: every engine step pays a full traversal
            regardless of batch size.
 How      : express the replication as send/recv over the PP group's ixfd
-           communicator instead of a broadcast. IXCCL only implements its
-           copy-engine path for send/recv, so no resident kernel is left on a
-           compute engine. ixfd send/recv are enqueued on the current stream,
-           so the copy stays ordered on the broadcast stream exactly like the
-           collective it replaces.
+           communicator instead of a broadcast, and default
+           ``IXCCL_PRIM_P2P_LEVEL=1`` (when unset) inside ``_init_token_p2p``
+           (i.e. only in V2 ``PP>1`` worker processes where the PP ixfd
+           communicator is active) so IXCCL 2.28+ takes its copy-engine
+           ``ixcclLaunchCeP2p`` path instead of launching a resident
+           ``ixcclDevKernel_SendRecv`` compute kernel, without affecting
+           ``PP=1`` models, V1 runner, or ``VLLM_FORCE_NCCL_COMM=1`` fallback.
 Scope    : V2 pipeline parallelism on Iluvatar.
-Enable   : opt-in via ``VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P=1``.
+Enable   : default on ivcore11 (MR) via ``VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P``
+           (set ``=0`` to disable); opt-in via ``=1`` on other architectures.
 Remove   : on CQ silicon, where the event table allocates dynamically and the
            resident broadcast kernel no longer blocks compute.
 """
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from collections.abc import Callable
 from functools import wraps
@@ -66,12 +71,22 @@ def _init_token_p2p(handler: Any) -> None:
     ranks = getattr(device_communicator, "ranks", None)
     if group is None or not ranks:
         logger.warning(
-            "ILU: V2 PP token send/recv requested but the PP device "
-            "communicator exposes no ixfd group; keeping the community "
-            "broadcast transport."
+            "ILU: V2 PP token send/recv enabled but the PP device "
+            "communicator exposes no ixfd group (check "
+            "VLLM_ILU_FORCE_NCCL_COMM / VLLM_FORCE_NCCL_COMM); keeping the "
+            "community broadcast transport."
         )
         handler._ilu_token_p2p = None
         return
+    # Scope IXCCL_PRIM_P2P_LEVEL=1 strictly to ivcore11 (MR) V2 PP>1 workers
+    # whose PP ixfd communicator is active (PPHandler.__init__ runs inside
+    # GPUModelRunner before load_model / warmup / any P2P call, and is never
+    # reached on PP=1, V1 runner, or when falling back to community broadcast;
+    # ivcore30 explicit opt-in stays free of global CE-P2P env mutation).
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    if is_ivcore11():
+        ensure_ce_p2p_env()
     handler._ilu_token_p2p = (group, list(ranks))
 
 
@@ -101,6 +116,22 @@ def ilu_token_broadcast(handler: Any, tensor: torch.Tensor) -> None:
             ixfd.send(tensor, dst, group)
 
 
+def ensure_ce_p2p_env() -> None:
+    """Enable IXCCL copy-engine P2P unless the caller explicitly configured it.
+
+    In CoreX 5.0.1 ``libnccl.so`` (ixccl 2.28.9), ``ixcclCeP2pEnabled()``
+    checks ``CONFIG_ENUM::PRIM_P2P_LEVEL == 1`` (default 0, lazily latched on
+    the first P2P op). Without it, ``ixcclSend``/``ixcclRecv`` still launches a
+    resident 1024-thread ``ixcclDevKernel_SendRecv`` compute kernel and remains
+    exposed to SWDRV-5168 on MR silicon.
+    """
+    if (
+        not os.environ.get("IXCCL_PRIM_P2P_LEVEL", "").strip()
+        and not os.environ.get("NCCL_PRIM_P2P_LEVEL", "").strip()
+    ):
+        os.environ["IXCCL_PRIM_P2P_LEVEL"] = "1"
+
+
 def make_pphandler_init(original_init: Callable[..., None]) -> Callable[..., None]:
     @wraps(original_init)
     def _ilu_init(
@@ -120,7 +151,7 @@ def make_receive(pp_utils_mod: Any) -> Callable[..., bool]:
     """Community ``PPHandler.receive`` routed through ``ilu_token_broadcast``.
 
     Copied rather than wrapped because the collectives are issued inside the
-    method body; ``RECEIVE_BASELINE`` in ``patch_v2_pp_token_p2p`` guards the
+    method body; ``RECEIVE_BASELINE`` in ``patch_pp_utils`` guards the
     copy against upstream drift.
     """
 

@@ -47,7 +47,6 @@
   ],
   "environment": {
     "VLLM_PLUGINS": "iluvatar",
-    "VLLM_FORCE_NCCL_COMM": "1",
     "TORCH_NCCL_BLOCKING_WAIT": "1",
     "VLLM_USE_V2_MODEL_RUNNER": "1",
     "VLLM_ILU_GDN_ATTN_BACKEND": "1",

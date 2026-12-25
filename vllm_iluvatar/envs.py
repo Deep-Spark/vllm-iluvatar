@@ -408,6 +408,21 @@ _malloc_tail_pad_enabled = _bool_reader(
 )
 
 
+def _v2_pp_token_p2p_default() -> str:
+    """Auto-enable V2 PP sampled-token ixfd send/recv on ivcore11 (MR).
+
+    MR silicon has a fixed 256-slot hardware event table (SWDRV-5168); leaving
+    IXCCL's resident ``ixcclDevKernel_Broadcast_RING_LL`` or non-CE
+    ``ixcclDevKernel_SendRecv`` pending on ``broadcast_stream`` serializes the
+    pipeline and can wedge the GPU CP under multi-microbatch PP decode.  CQ
+    (ivcore30) allocates event slots dynamically, so it stays off by default
+    there.
+    """
+    from vllm_iluvatar.ilu_util.arch import is_ivcore11
+
+    return "1" if is_ivcore11() else "0"
+
+
 if TYPE_CHECKING:
     # Canonical names (new code should use these).
     VLLM_ILU_STEP5_SPARSE_ATTENTION: bool = True
@@ -634,6 +649,7 @@ if TYPE_CHECKING:
     VLLM_ILU_PP_PREFILL_COALESCE_MS: float = 0.0
     VLLM_ILU_PP_MAX_CONCURRENT_BATCHES: int = 0
     VLLM_ILU_PP_DECODE_MICROBATCH: bool = True
+    # Default True on ivcore11 (MR) via _v2_pp_token_p2p_default, False elsewhere.
     VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P: bool = False
     VLLM_ILU_PP_SYNC_SENDRECV: bool = True
     VLLM_ILU_PP_PACKED_EXCHANGE: bool = False
@@ -1225,7 +1241,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_ILU_PP_DECODE_MICROBATCH": _bool_reader("VLLM_ILU_PP_DECODE_MICROBATCH", "1"),
     "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P": _bool_reader(
-        "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0"
+        "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", _v2_pp_token_p2p_default
     ),
     "VLLM_ILU_PP_SYNC_SENDRECV": _bool_reader("VLLM_ILU_PP_SYNC_SENDRECV", "1"),
     "VLLM_ILU_PP_PACKED_EXCHANGE": _bool_reader("VLLM_ILU_PP_PACKED_EXCHANGE", "0"),

@@ -749,6 +749,15 @@ def _capture_prefill_with_fused_all_steps(speculator: Any) -> None:
         super(type(mgr), mgr).capture(create_forward_fn, desc_msg)
 
 
+_BATCH_REMOTE_DECODE_CONNECTOR_NAMES = frozenset(
+    {
+        "IluNixlPushConnector",
+        "IluNixlConnector",
+        "IluNixlPullConnector",
+    }
+)
+
+
 def _is_pure_kv_producer(speculator: Any) -> bool:
     """True when this worker is strictly a PD prefill producer (not a consumer)."""
     vllm_config = getattr(speculator, "vllm_config", None)
@@ -760,20 +769,8 @@ def _is_pure_kv_producer(speculator: Any) -> bool:
     )
 
 
-def _should_skip_kv_producer_draft_steps(speculator: Any) -> bool:
-    """Static capability check: pure PD ``kv_producer`` with skip-draft enabled.
-
-    Used at capture time to keep Step 0 decoupled from fused all-step draft
-    graphs so pure-remote batches can skip steps ``1..K-1`` at runtime while
-    local/mixed batches still fall back cleanly to the full draft path.
-    """
-    return ilu_envs.VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS and _is_pure_kv_producer(
-        speculator
-    )
-
-
-def _current_kv_connector_metadata() -> Any:
-    """Return currently bound KV connector metadata for this forward step, or None."""
+def _get_active_kv_connector() -> Any:
+    """Return the active worker KV connector instance, or None if uninitialized."""
     try:
         from vllm.distributed.kv_transfer import (
             get_kv_transfer_group,
@@ -782,7 +779,85 @@ def _current_kv_connector_metadata() -> Any:
 
         if not has_kv_transfer_group():
             return None
-        connector = get_kv_transfer_group()
+        return get_kv_transfer_group()
+    except Exception:
+        return None
+
+
+def _connector_obj_supports_batch_remote_decode(connector: Any) -> bool:
+    """Recursively check whether an initialized KV connector emits ``all_remote_decode``."""
+    if connector is None:
+        return False
+    flag = getattr(connector, "supports_batch_remote_decode_metadata", None)
+    if isinstance(flag, bool):
+        return flag
+    children = getattr(connector, "_connectors", None)
+    if isinstance(children, (list, tuple)):
+        return any(
+            _connector_obj_supports_batch_remote_decode(child) for child in children
+        )
+    return False
+
+
+def _kv_transfer_config_supports_batch_remote_decode(kv_cfg: Any) -> bool:
+    """Static config fallback when checking batch ``all_remote_decode`` support."""
+    if kv_cfg is None:
+        return False
+    if isinstance(kv_cfg, dict):
+        explicit = kv_cfg.get("supports_batch_remote_decode_metadata")
+        if isinstance(explicit, bool):
+            return explicit
+        name = kv_cfg.get("kv_connector")
+        extra = kv_cfg.get("kv_connector_extra_config")
+    else:
+        explicit = getattr(kv_cfg, "supports_batch_remote_decode_metadata", None)
+        if isinstance(explicit, bool):
+            return explicit
+        name = getattr(kv_cfg, "kv_connector", None)
+        extra = getattr(kv_cfg, "kv_connector_extra_config", None)
+
+    if isinstance(name, str) and name in _BATCH_REMOTE_DECODE_CONNECTOR_NAMES:
+        return True
+    if name == "MultiConnector" and isinstance(extra, dict):
+        connectors = extra.get("connectors")
+        if isinstance(connectors, (list, tuple)):
+            return any(
+                _kv_transfer_config_supports_batch_remote_decode(entry)
+                for entry in connectors
+            )
+    return False
+
+
+def _connector_supports_batch_remote_decode(speculator: Any) -> bool:
+    """DP-group-uniform static capability check for batch ``all_remote_decode``."""
+    connector = _get_active_kv_connector()
+    if connector is not None:
+        return _connector_obj_supports_batch_remote_decode(connector)
+    vllm_config = getattr(speculator, "vllm_config", None)
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    return _kv_transfer_config_supports_batch_remote_decode(kv_cfg)
+
+
+def _should_skip_kv_producer_draft_steps(speculator: Any) -> bool:
+    """Static capability check: pure PD ``kv_producer`` with a compatible connector.
+
+    All checks here are static and identical across every rank in a DP group:
+      - un-integrated connectors keep their fused all-step draft CUDA graph,
+      - un-integrated DP>1 producers skip CPU ``all_reduce`` completely,
+      - integrated DP>1 producers always enter the CPU collective together
+        (including idle ``dummy_run`` ranks) without collective mismatch.
+    """
+    return (
+        ilu_envs.VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS
+        and _is_pure_kv_producer(speculator)
+        and _connector_supports_batch_remote_decode(speculator)
+    )
+
+
+def _current_kv_connector_metadata() -> Any:
+    """Return currently bound KV connector metadata for this forward step, or None."""
+    try:
+        connector = _get_active_kv_connector()
         if connector is None:
             return None
         has_meta = getattr(connector, "has_connector_metadata", None)

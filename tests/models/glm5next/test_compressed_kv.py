@@ -1031,3 +1031,121 @@ def test_push_registration_helpers_tolerate_missing_kv_cache_config():
     caches = {"attention": object()}
     assert worker._filter_covered_kpool_tail_caches(caches) is caches
     worker._append_hybrid_compressed_scale_regions(caches, kv_cache_scales=None)
+
+
+def test_compressed_kv_policy_registry_decouples_models_and_worker(monkeypatch):
+    """Verify #107570 (P2 / R1): models declare policies; worker & planner consume them."""
+    import vllm.envs as vllm_envs
+
+    from vllm_iluvatar.ilu_patch.general_patches.models.deepseek_v41 import (
+        patch_kv_cache_utils,
+    )
+    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+        main_kv_format_for_config,
+        raw_main_kv_format_name,
+        retained_mapper_bytes_for_config,
+        uses_compact_compressed_kv,
+    )
+    from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+        CompressedKVPolicy,
+        raw_generic_compressed_kv_format_name,
+        register_compressed_kv_policy,
+        resolve_compressed_kv_policy,
+        unregister_compressed_kv_policy,
+    )
+    from vllm_iluvatar.v1.worker.gpu_worker import IluWorker
+
+    monkeypatch.setitem(vars(vllm_envs), "VLLM_ILU_FLASH_ATTN_QUANT_TYPE", "")
+    monkeypatch.setitem(vars(vllm_envs), "VLLM_ILU_MLA_ATTN_QUANT_TYPE", "")
+
+    llama_cfg = SimpleNamespace(
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(
+            architectures=["LlamaForCausalLM"],
+            hf_text_config=SimpleNamespace(model_type="llama"),
+            hf_config=SimpleNamespace(model_type="llama"),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="bfloat16"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+
+    # Unsupported model ignores DS41 legacy env and fails fast on generic env in worker.
+    monkeypatch.delenv("VLLM_ILU_COMPRESSED_KV_FORMAT", raising=False)
+    monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
+    assert resolve_compressed_kv_policy(llama_cfg) is None
+    assert raw_main_kv_format_name(llama_cfg) == "none"
+    assert main_kv_format_for_config(llama_cfg) is None
+    assert uses_compact_compressed_kv(llama_cfg) is False
+
+    monkeypatch.setenv("VLLM_ILU_COMPRESSED_KV_FORMAT", "i4g32")
+    assert main_kv_format_for_config(llama_cfg).name == "i4g32"
+    worker = IluWorker.__new__(IluWorker)
+    worker.vllm_config = llama_cfg
+    worker.cache_config = llama_cfg.cache_config
+    with pytest.raises(ValueError, match="no compressed-KV model policy"):
+        worker._validate_compressed_kv_runner()
+
+    # A third model registering its own compact policy works through worker & planner
+    # without modifying deepseek_v41 or gpu_worker.
+    validated_cfgs: list[object] = []
+    custom_cfg = SimpleNamespace(
+        use_v2_model_runner=True,
+        model_config=SimpleNamespace(
+            architectures=["CustomCompactForCausalLM"],
+            hf_text_config=SimpleNamespace(model_type="custom_compact"),
+            hf_config=SimpleNamespace(model_type="custom_compact"),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    policy = CompressedKVPolicy(
+        name="custom_compact_test",
+        matches=lambda cfg: getattr(
+            getattr(getattr(cfg, "model_config", None), "hf_text_config", None),
+            "model_type",
+            None,
+        )
+        == "custom_compact",
+        raw_format_name=lambda _cfg: raw_generic_compressed_kv_format_name(),
+        compact_scales=True,
+        validate_worker=lambda cfg: validated_cfgs.append(cfg),
+        retained_mapper_bytes=lambda _cfg: 0,
+    )
+    register_compressed_kv_policy(policy)
+    try:
+        monkeypatch.delenv("VLLM_ILU_COMPRESSED_KV_FORMAT", raising=False)
+        monkeypatch.setenv("VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "i4g32")
+        assert resolve_compressed_kv_policy(custom_cfg) is policy
+        assert raw_main_kv_format_name(custom_cfg) == "none"
+        assert main_kv_format_for_config(custom_cfg) is None
+
+        monkeypatch.setenv("VLLM_ILU_COMPRESSED_KV_FORMAT", "i4g32")
+        assert main_kv_format_for_config(custom_cfg).name == "i4g32"
+        assert uses_compact_compressed_kv(custom_cfg) is True
+        assert retained_mapper_bytes_for_config(custom_cfg) == 0
+
+        worker.vllm_config = custom_cfg
+        worker.cache_config = custom_cfg.cache_config
+        resolved = worker._validate_compressed_kv_runner()
+        assert resolved is policy
+        assert validated_cfgs == [custom_cfg]
+
+        # Planner budget hook routes through compact policy without hardcoding model type.
+        called_compact: list[bool] = []
+        monkeypatch.setattr(
+            "vllm_iluvatar.models.deepseek_v41.compressed_kv.reserve_compact_scale_memory",
+            lambda orig, cfg, specs, avail: (
+                called_compact.append(True) or orig(cfg, specs, avail)
+            ),
+        )
+        q_spec = SimpleNamespace(cache_dtype_str="i4g32")
+        res = patch_kv_cache_utils._reserve(
+            lambda _cfg, _specs, avail: avail,
+            custom_cfg,
+            [{"layer.0.mla": q_spec}],
+            [1024],
+        )
+        assert called_compact == [True]
+        assert res == [1024]
+    finally:
+        unregister_compressed_kv_policy("custom_compact_test")

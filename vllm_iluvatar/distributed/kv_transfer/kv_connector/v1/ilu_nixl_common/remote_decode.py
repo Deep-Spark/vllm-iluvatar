@@ -15,13 +15,39 @@ from __future__ import annotations
 from typing import Any
 
 
+def _effective_max_tokens(request: Any) -> int | None:
+    """Return the request's effective generation limit, or None if unknown."""
+    max_tokens = getattr(request, "max_tokens", None)
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool):
+        return max_tokens
+    return None
+
+
+def request_skips_local_decode(request: Any) -> bool:
+    """True iff ``request`` is remote-decode AND stops after at most 1 token.
+
+    vLLM's ``check_stop`` terminates a request immediately after the first
+    sampled token whenever ``request.max_tokens <= 1`` (evaluated before
+    ``min_tokens`` and repetition checks). Requests with ``do_remote_decode=True``
+    whose effective ``max_tokens`` exceeds 1 (for example when
+    ``_truncate_request_for_prefill`` leaves ``max_tokens`` unchanged for
+    ``backoff == 0`` or ``num_prompt_tokens <= backoff``) or is unknown may
+    continue decoding locally on P and consume draft tokens / probabilistic
+    ``draft_logits`` on the next step, so they must retain full draft sampling.
+    """
+    params = getattr(request, "kv_transfer_params", None)
+    if not (isinstance(params, dict) and bool(params.get("do_remote_decode"))):
+        return False
+    max_tokens = _effective_max_tokens(request)
+    return max_tokens is not None and 0 <= max_tokens <= 1
+
+
 def record_request_remote_decode(tracker: set[str], request: Any) -> None:
-    """Record whether ``request`` is marked ``do_remote_decode=True``."""
+    """Record whether ``request`` is safe to skip local draft verification on P."""
     req_id = getattr(request, "request_id", None)
     if not req_id:
         return
-    params = getattr(request, "kv_transfer_params", None)
-    if isinstance(params, dict) and bool(params.get("do_remote_decode")):
+    if request_skips_local_decode(request):
         tracker.add(req_id)
     else:
         tracker.discard(req_id)

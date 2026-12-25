@@ -23,13 +23,19 @@ def _reserve(original, config, specs, available):
 
         return reserve_indexer_scale_memory(original, config, specs, available)
 
-    from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-        is_quantized_main_spec,
-        reserve_compact_scale_memory,
+    from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+        resolve_compressed_kv_policy,
     )
 
-    if any(
-        is_quantized_main_spec(spec) for worker in specs for spec in worker.values()
-    ):
-        return reserve_compact_scale_memory(original, config, specs, available)
+    policy = resolve_compressed_kv_policy(config)
+    if policy is not None and policy.compact_scales:
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+            is_quantized_main_spec,
+            reserve_compact_scale_memory,
+        )
+
+        if any(
+            is_quantized_main_spec(spec) for worker in specs for spec in worker.values()
+        ):
+            return reserve_compact_scale_memory(original, config, specs, available)
     return original(config, specs, available)

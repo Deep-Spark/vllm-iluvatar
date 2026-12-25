@@ -122,6 +122,7 @@ def test_glm_dsa_dtype_and_mooncake_identity(
 
     glm = _cfg(architectures=[arch])
     ds = _cfg(architectures=["DeepseekV41ForCausalLM"])
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
     for name in ("V41", "DS4"):
         monkeypatch.delenv(f"VLLM_ILU_{name}_INDEXER_KV_DTYPE", raising=False)
     monkeypatch.delenv("VLLM_ILU_INDEXER_KV_DTYPE", raising=False)
@@ -135,9 +136,9 @@ def test_glm_dsa_dtype_and_mooncake_identity(
     assert layout._mooncake_indexer_kv_dtype(glm) == "fp8"
     assert indexer_kv_dtype_for_config(ds) == "int8"
     monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "int8")
-    with pytest.raises(ValueError, match="GLM DSA.*bf16 or fp8"):
+    with pytest.raises(ValueError, match="ivcore30.*bf16.*fp8"):
         indexer_kv_dtype_for_config(glm)
-    with pytest.raises(ValueError, match="GLM DSA.*bf16 or fp8"):
+    with pytest.raises(ValueError, match="ivcore30.*bf16.*fp8"):
         layout._mooncake_indexer_kv_dtype(glm)
 
 
@@ -149,6 +150,7 @@ def test_glm_store_namespace_matches_live_page_bytes(ilu_envs_applied, monkeypat
     )
     from vllm_iluvatar.models.glm_moe_dsa import attention
 
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
     monkeypatch.setenv("VLLM_ILU_V41_INDEXER_KV_DTYPE", "int8")
     namespaces = {}
     for arch in ("GlmMoeDsaForCausalLM", "IluGlmMoeDsaForCausalLM"):
@@ -210,3 +212,47 @@ def test_glm_loop_cache_spec_matches_bound_pages(monkeypatch, fp8, dcp, swa):
     if fp8:
         with pytest.raises(ValueError, match="page layout"):
             cache.bind_kv_cache(torch.empty((2, 64, 136), dtype=dtype))
+
+
+def test_glm_dsa_policy_owned_by_model_module_and_non_target_inherits_default(
+    ilu_envs_applied, monkeypatch
+):
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        layout,
+    )
+    from vllm_iluvatar.models.glm_moe_dsa import attention as glm_dsa_attn
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer
+
+    # GLM DSA arch allowlist and default resolver live in the model module.
+    assert not hasattr(ilu_indexer, "_GLM_MOE_DSA_ARCHS")
+    assert not hasattr(ilu_indexer, "glm_moe_dsa_indexer_kv_dtype")
+    assert hasattr(glm_dsa_attn, "GLM_MOE_DSA_ARCHS")
+    assert hasattr(glm_dsa_attn, "is_glm_moe_dsa_config")
+    assert hasattr(glm_dsa_attn, "resolve_glm_moe_dsa_indexer_kv_dtype")
+
+    monkeypatch.setattr("vllm_iluvatar.ilu_util.arch.is_ivcore30", lambda: True)
+    for name in (
+        "VLLM_ILU_INDEXER_KV_DTYPE",
+        "VLLM_ILU_V41_INDEXER_KV_DTYPE",
+        "VLLM_ILU_DS4_INDEXER_KV_DTYPE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    glm = _cfg(architectures=[glm_dsa_attn.GLM_MOE_DSA_ARCHS[0]])
+    other = _cfg(architectures=["DeepseekV32ForCausalLM"])
+    assert glm_dsa_attn.is_glm_moe_dsa_config(glm) is True
+    assert glm_dsa_attn.is_glm_moe_dsa_config(other) is False
+
+    # Unset: GLM DSA defaults to bf16, non-target inherits original fp8 default.
+    assert indexer_kv_dtype_for_config(glm) == "bf16"
+    assert layout._mooncake_indexer_kv_dtype(glm) == "bf16"
+    assert indexer_kv_dtype_for_config(other) == "fp8"
+    assert layout._mooncake_indexer_kv_dtype(other) == "fp8"
+
+    # Explicit overrides: bf16 / fp8 apply consistently across runtime and Mooncake.
+    for explicit in ("bf16", "fp8"):
+        monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", explicit)
+        assert glm_dsa_attn.resolve_glm_moe_dsa_indexer_kv_dtype() == explicit
+        assert indexer_kv_dtype_for_config(glm) == explicit
+        assert layout._mooncake_indexer_kv_dtype(glm) == explicit
+        assert indexer_kv_dtype_for_config(other) == explicit

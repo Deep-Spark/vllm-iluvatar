@@ -43,6 +43,7 @@ import math
 from contextlib import nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
+from typing import Any
 
 import ixformer.inference.functions as ixf_ops
 import torch
@@ -101,6 +102,10 @@ from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
 )
 from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+    GLM_MOE_DSA_ARCHS as GLM_MOE_DSA_ARCHS,
+)
+from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+    is_glm_moe_dsa_config,
     resolve_glm_moe_dsa_indexer_kv_dtype,
 )
 from vllm_iluvatar.v1.attention.backends.mla.hisparse_helper import (
@@ -114,7 +119,7 @@ from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
 )
 from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
     IluDeepseekV32IndexerBackend,
-    glm_moe_dsa_indexer_kv_dtype,
+    indexer_kv_dtype_for_config,
 )
 from vllm_iluvatar.v1.attention.backends.mla.index_group import (
     GLM_DSA_FP8_ROW_BYTES as _GLM_DSA_FP8_ROW_BYTES,
@@ -654,6 +659,8 @@ class IluGlmMoeDsaPCPBackend(IluFlashMLASparseBackend):
 
 _INDEXER_FP8_SCALE_BYTES = 4
 
+glm_moe_dsa_indexer_kv_dtype = resolve_glm_moe_dsa_indexer_kv_dtype
+
 
 def _resolve_glm_dsa_indexer_kv_dtype() -> str:
     """Resolve GLM-DSA indexer KV cache dtype via the unified model resolver."""
@@ -834,11 +841,14 @@ class IluGlmMoeDsaIndexer(nn.Module):
         dcp_size = getattr(
             vllm_config.parallel_config, "decode_context_parallel_size", 1
         )
-        self.indexer_kv_dtype = resolve_glm_moe_dsa_indexer_kv_dtype()
+        indexer_dtype = (
+            indexer_kv_dtype_for_config(vllm_config)
+            if is_glm_moe_dsa_config(vllm_config)
+            else glm_moe_dsa_indexer_kv_dtype()
+        )
+        self.indexer_kv_dtype = indexer_dtype
         self.use_fp8_indexer = (
-            self.indexer_kv_dtype == "fp8"
-            and self.head_dim == 128
-            and self.rope_dim == 64
+            indexer_dtype == "fp8" and self.head_dim == 128 and self.rope_dim == 64
         )
         self.use_fp8 = self.use_fp8_indexer
         self.use_int8_indexer = self.indexer_kv_dtype == "int8"

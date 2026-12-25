@@ -12,13 +12,12 @@ from typing import Any
 GLM_FP8_KV_MODEL_TYPES = ("glm_loop", "glm_loop_text", "glm_moe_dsa")
 _GLM_LOOP_MODEL_TYPES = ("glm_loop", "glm_loop_text")
 _GLM_MOE_DSA_MODEL_TYPES = frozenset({"glm_moe_dsa", "glm_moe_dsa_text"})
-_GLM_MOE_DSA_ARCHS = frozenset(
-    {
-        "GlmMoeDsaForCausalLM",
-        "IluGlmMoeDsaForCausalLM",
-        "IluGlmMoeDsaFp8ForCausalLM",
-    }
+GLM_MOE_DSA_ARCHS: tuple[str, ...] = (
+    "GlmMoeDsaForCausalLM",
+    "IluGlmMoeDsaForCausalLM",
+    "IluGlmMoeDsaFp8ForCausalLM",
 )
+_GLM_MOE_DSA_ARCHS = frozenset(GLM_MOE_DSA_ARCHS)
 
 
 def is_glm_moe_dsa_config(vllm_config: Any) -> bool:
@@ -26,6 +25,9 @@ def is_glm_moe_dsa_config(vllm_config: Any) -> bool:
     model_cfg = getattr(vllm_config, "model_config", None)
     if model_cfg is None:
         return False
+    top_archs = getattr(model_cfg, "architectures", None) or ()
+    if any(arch in _GLM_MOE_DSA_ARCHS for arch in top_archs):
+        return True
     for attr in ("hf_text_config", "hf_config"):
         hf = getattr(model_cfg, attr, None)
         if hf is None:

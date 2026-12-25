@@ -845,3 +845,58 @@ def test_target_model_load_weights_auto_refreshes_bound_mtp_fp8_proxy(monkeypatc
     assert refreshed == [4.0, 7.0]
     assert proxy.weight.data_ptr() == orig_ptr
     assert torch.all(proxy.weight == 7.0)
+
+
+def test_target_model_post_weight_reload_refreshes_bound_mtp_fp8_proxy():
+    """Kernel-format reload (in-place copy_ + _ilu_post_weight_reload) refreshes bound FP8 proxies."""
+    from vllm_iluvatar.models.glm_loop import model as glm_model
+    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
+
+    class _FakeHead(torch.nn.Module):
+        def __init__(self, vocab: int, hidden: int, init_val: float):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.full((vocab, hidden), init_val, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+
+    class _FakeRefreshableProxy:
+        def __init__(self, head: _FakeHead):
+            self._source_weight_id = id(head.weight)
+            self.weight = head.weight.detach().clone()
+
+        def refresh_from_head(self, head: _FakeHead) -> None:
+            with torch.no_grad():
+                self.weight.copy_(head.weight.detach())
+
+    target = object.__new__(glm_model.GlmLoopForCausalLM)
+    torch.nn.Module.__init__(target)
+    head = _FakeHead(256, 64, init_val=1.0)
+    target.lm_head = head
+
+    proxy = _FakeRefreshableProxy(head)
+    orig_ptr = proxy.weight.data_ptr()
+    mtp_mod._register_fp8_head_proxy(head, proxy)
+
+    # Simulate checkpoint-format reload -> 4.0, kernel-format copy_ -> 7.0 -> 9.0,
+    # then checkpoint-format reload -> 11.0 (preserving proxy data_ptr throughout).
+    with torch.no_grad():
+        head.weight.fill_(4.0)
+    target._ilu_post_weight_reload()
+    assert float(proxy.weight[0, 0]) == 4.0
+
+    with torch.inference_mode():
+        head.weight.copy_(torch.full((256, 64), 7.0, dtype=torch.bfloat16))
+    target._ilu_post_weight_reload()
+    assert float(proxy.weight[0, 0]) == 7.0
+
+    with torch.inference_mode():
+        head.weight.copy_(torch.full((256, 64), 9.0, dtype=torch.bfloat16))
+    target._ilu_post_weight_reload()
+    assert float(proxy.weight[0, 0]) == 9.0
+
+    with torch.no_grad():
+        head.weight.fill_(11.0)
+    target._ilu_post_weight_reload()
+    assert float(proxy.weight[0, 0]) == 11.0
+    assert proxy.weight.data_ptr() == orig_ptr

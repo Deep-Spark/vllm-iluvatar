@@ -563,3 +563,114 @@ def test_preswizzle_partial_single_expert_reload_preserves_untouched_experts(
     assert torch.equal(final_w13[1, :, half_n // 2 :], new_e1_up)
     assert torch.equal(final_w2[0], init_w2_3d[0])
     assert torch.equal(final_w2[1], new_e1_down)
+
+
+def test_w4a8_nn_process_weights_after_loading_single_projection_reload(monkeypatch):
+    """Single-projection partial reload (w2-only, w13-only, or no-op) keeps untouched 4D weights valid."""
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8_mod,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.nn_moe import (
+        IluW4A8NNMoEMethod,
+    )
+
+    class _FakeCudaInt8(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    monkeypatch.setattr(w4a8_mod.ilu_envs, "VLLM_ILU_MOE_W4A8_PANEL4D", True)
+
+    experts, h, inter = 2, 6144, 2048
+    rng = torch.Generator().manual_seed(2026)
+
+    def _make_info(k: int, n: int):
+        return SimpleNamespace(
+            get_pad_weight_shape=lambda: (k, n // 2),
+            get_pad_n=lambda: n,
+        )
+
+    method = object.__new__(IluW4A8NNMoEMethod)
+    method.gemm1_info = _make_info(h, 2 * inter)
+    method.gemm2_info = _make_info(inter, h)
+
+    def _expert_loader(param, loaded_weight, *, expert_id: int):
+        assert param.ndim == 3
+        param.data[expert_id].copy_(loaded_weight)
+
+    init_w13 = torch.randint(
+        -128, 128, (experts, h, 2 * inter // 2), generator=rng, dtype=torch.int8
+    )
+    init_w2 = torch.randint(
+        -128, 128, (experts, inter, h // 2), generator=rng, dtype=torch.int8
+    )
+
+    layer = torch.nn.Module()
+    p13 = torch.nn.Parameter(
+        init_w13.clone().as_subclass(_FakeCudaInt8), requires_grad=False
+    )
+    p2 = torch.nn.Parameter(
+        init_w2.clone().as_subclass(_FakeCudaInt8), requires_grad=False
+    )
+    p13.weight_loader = _expert_loader
+    p2.weight_loader = _expert_loader
+    layer.register_parameter("w13_weight", p13)
+    layer.register_parameter("w2_weight", p2)
+    layer.register_parameter(
+        "w13_weight_scale",
+        torch.nn.Parameter(
+            torch.ones((experts, 1, 2 * inter), dtype=torch.float32),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "w2_weight_scale",
+        torch.nn.Parameter(
+            torch.ones((experts, 1, h), dtype=torch.float32),
+            requires_grad=False,
+        ),
+    )
+
+    ptr13, ptr2 = p13.data_ptr(), p2.data_ptr()
+    method.process_weights_after_loading(layer)
+    assert tuple(layer.w13_weight.shape) == (experts, (2 * inter) // 512, h, 256)
+    assert tuple(layer.w2_weight.shape) == (experts, h // 512, inter, 256)
+
+    # 1) No-op re-run when both weights remain 4D.
+    method.process_weights_after_loading(layer)
+    assert layer.w13_weight.data_ptr() == ptr13
+    assert layer.w2_weight.data_ptr() == ptr2
+
+    # 2) Reload ONLY w2 (expert 1); w13 stays 4D untouched.
+    new_w2_e1 = torch.randint(
+        -128, 128, (inter, h // 2), generator=rng, dtype=torch.int8
+    )
+    layer.w2_weight.weight_loader(layer.w2_weight, new_w2_e1, expert_id=1)
+    assert layer.w13_weight.ndim == 4 and layer.w2_weight.ndim == 3
+    method.process_weights_after_loading(layer)
+    assert tuple(layer.w13_weight.shape) == (experts, (2 * inter) // 512, h, 256)
+    assert tuple(layer.w2_weight.shape) == (experts, h // 512, inter, 256)
+    assert layer.w13_weight.data_ptr() == ptr13
+    assert layer.w2_weight.data_ptr() == ptr2
+    assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w13_weight.data), init_w13)
+    exp_w2 = init_w2.clone()
+    exp_w2[1].copy_(new_w2_e1)
+    assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w2_weight.data), exp_w2)
+
+    # 3) Reload ONLY w13 (expert 0); w2 stays 4D untouched.
+    new_w13_e0 = torch.randint(
+        -128, 128, (h, 2 * inter // 2), generator=rng, dtype=torch.int8
+    )
+    layer.w13_weight.weight_loader(layer.w13_weight, new_w13_e0, expert_id=0)
+    assert layer.w13_weight.ndim == 3 and layer.w2_weight.ndim == 4
+    method.process_weights_after_loading(layer)
+    assert tuple(layer.w13_weight.shape) == (experts, (2 * inter) // 512, h, 256)
+    assert tuple(layer.w2_weight.shape) == (experts, h // 512, inter, 256)
+    assert layer.w13_weight.data_ptr() == ptr13
+    assert layer.w2_weight.data_ptr() == ptr2
+    exp_w13 = init_w13.clone()
+    exp_w13[0].copy_(new_w13_e0)
+    assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w13_weight.data), exp_w13)
+    assert torch.equal(w4a8_mod.unswizzle_w4a8_4d(layer.w2_weight.data), exp_w2)

@@ -1984,6 +1984,13 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
             refresh_bound_fp8_head_proxies(self.lm_head)
         return loaded
 
+    def _ilu_post_weight_reload(self) -> None:
+        lm_head = getattr(self, "lm_head", None)
+        if lm_head is not None:
+            from .mtp import refresh_bound_fp8_head_proxies
+
+            refresh_bound_fp8_head_proxies(lm_head)
+
 
 def register_model():
     from vllm import ModelRegistry

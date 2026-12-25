@@ -95,6 +95,27 @@ def maybe_preswizzle_w4a8_4d(
     )
 
 
+def is_valid_w4a8_panel4d_weight(
+    weight: torch.Tensor, expected_3d_shape: tuple[int, int, int]
+) -> bool:
+    """True when ``weight`` is already a valid 4D panel-512 view of ``expected_3d_shape``."""
+    if (
+        weight.ndim != 4
+        or weight.dtype != torch.int8
+        or weight.shape[3] != _W4A8_PANEL4D_BYTES
+        or weight.shape[1] <= 0
+    ):
+        return False
+    exp_e, exp_k, exp_half_n = expected_3d_shape
+    exp_n = exp_half_n * 2
+    return (
+        weight.shape[0] == exp_e
+        and weight.shape[2] == exp_k
+        and weight.shape[1] * _W4A8_PANEL4D_N == exp_n
+        and _is_panel4d_shape(exp_n, exp_k)
+    )
+
+
 def unswizzle_w4a8_4d(weight: torch.Tensor) -> torch.Tensor:
     """Convert 4D [E, N/512, K, 256] weights back to 3D [E, K, N/2]."""
     if weight.ndim != 4:

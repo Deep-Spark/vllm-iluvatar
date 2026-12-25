@@ -295,7 +295,6 @@ def test_compressed_tensors_batched_oai_skips_swiglu_quant(monkeypatch):
     expert.w2_input_scale = None
     expert._interleave_buf = None
     expert.gemm2_info = None
-    monkeypatch.setattr(batch, "_native_grouped_swigluoai_quant_ready", lambda: True)
     x = torch.ones(4, 64, dtype=torch.int8)
     w1 = torch.zeros(2, 64, 64, dtype=torch.int8)
     w2 = torch.zeros(2, 64, 32, dtype=torch.int8)
@@ -381,7 +380,6 @@ def test_compressed_tensors_batched_interleaved_oai_sets_uninterleave_false(
     expert._interleave_buf = None
     expert.swiglu_limit = 7.0
     captured = []
-    monkeypatch.setattr(batch, "_native_grouped_swigluoai_quant_ready", lambda: True)
 
     def fake_grouped_oai(**kw):
         captured.append(kw)

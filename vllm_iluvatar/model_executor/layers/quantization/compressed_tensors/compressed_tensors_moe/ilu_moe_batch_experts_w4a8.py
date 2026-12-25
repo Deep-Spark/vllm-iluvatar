@@ -33,17 +33,6 @@ from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.ilu_uti
 _SWIGLUOAI_ACTIVATIONS = ("swigluoai", "swigluoai_uninterleave")
 
 
-def _native_grouped_swigluoai_quant_ready() -> bool:
-    if not hasattr(ixff, "moe_group_gemv_swigluoai_quant"):
-        return False
-    try:
-        import ixformer._C as native_c
-
-        return hasattr(native_c.infer, "moe_group_gemv_swigluoai_quant")
-    except Exception:
-        return False
-
-
 class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -86,24 +75,6 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
         beta = getattr(self, "swiglu_beta", None)
         alpha = 1.702 if alpha is None else float(alpha)
         beta = 1.0 if beta is None else float(beta)
-        if not _native_grouped_swigluoai_quant_ready():
-            kwargs = dict(
-                input=intermediate,
-                smooth_scales=self.w2_input_scale,
-                dst_to_src=None,
-                topk_ids=None,
-                bias=None,
-                uninterleave=uninterleave,
-                alpha=alpha,
-                beta=beta,
-                limit=limit,
-            )
-            gemm2_info = getattr(self, "gemm2_info", None)
-            if gemm2_info is not None:
-                kwargs["output_padding"] = hidden_padding(
-                    intermediate.shape[-1] // 2, gemm2_info.get_pad_k()
-                )
-            return ixff.activation_swigluoai_dynamic_scaled_int8(**kwargs)
         gemm1 = intermediate
         gemm2_info = getattr(self, "gemm2_info", None)
         if gemm2_info is not None:

@@ -43,17 +43,6 @@ _SWIGLUOAI = "swigluoai"
 _SWIGLUOAI_UNINTERLEAVE = "swigluoai_uninterleave"
 _SWIGLUOAI_ACTIVATIONS = (_SWIGLUOAI, _SWIGLUOAI_UNINTERLEAVE)
 
-
-def _native_grouped_swigluoai_quant_ready() -> bool:
-    if not hasattr(ops, "moe_group_gemv_swigluoai_quant"):
-        return False
-    try:
-        import ixformer._C as native_c
-
-        return hasattr(native_c.infer, "moe_group_gemv_swigluoai_quant")
-    except Exception:
-        return False
-
 # Defaults used when the layer leaves a SwiGLU-OAI coefficient unset.
 _SWIGLUOAI_LIMIT, _SWIGLUOAI_ALPHA, _SWIGLUOAI_BETA = 7.0, 1.702, 1.0
 
@@ -719,34 +708,28 @@ class IxInferW4A8Backend(MoEComputeBackend):
             del q, scale
         workspace.release("input", "input_scale")
         if self.config.activation in _SWIGLUOAI_ACTIVATIONS:
-            if not _native_grouped_swigluoai_quant_ready():
-                # Loaded ixformer .so predates the grouped kernel.
-                q, scale = self._activation_quant(
-                    intermediate, None, True, workspace
-                )
-            else:
-                uninterleave = self.config.activation == _SWIGLUOAI_UNINTERLEAVE
-                if self.config.w2_k != self.intermediate:
-                    pad = self.config.w2_k - self.intermediate
-                    if uninterleave:
-                        intermediate = torch.nn.functional.pad(
-                            intermediate.view(-1, 2, self.intermediate),
-                            (0, pad),
-                        ).flatten(1)
-                    else:
-                        intermediate = torch.nn.functional.pad(
-                            intermediate, (0, 2 * pad)
-                        )
-                limit, alpha, beta = self._swigluoai_coeffs()
-                q, scale = ops.moe_group_gemv_swigluoai_quant(
-                    input=intermediate,
-                    expert_num_tokens=counts,
-                    max_num_tokens_per_expert=capacity,
-                    uninterleave=uninterleave,
-                    alpha=alpha,
-                    beta=beta,
-                    limit=limit,
-                )
+            uninterleave = self.config.activation == _SWIGLUOAI_UNINTERLEAVE
+            if self.config.w2_k != self.intermediate:
+                pad = self.config.w2_k - self.intermediate
+                if uninterleave:
+                    intermediate = torch.nn.functional.pad(
+                        intermediate.view(-1, 2, self.intermediate),
+                        (0, pad),
+                    ).flatten(1)
+                else:
+                    intermediate = torch.nn.functional.pad(
+                        intermediate, (0, 2 * pad)
+                    )
+            limit, alpha, beta = self._swigluoai_coeffs()
+            q, scale = ops.moe_group_gemv_swigluoai_quant(
+                input=intermediate,
+                expert_num_tokens=counts,
+                max_num_tokens_per_expert=capacity,
+                uninterleave=uninterleave,
+                alpha=alpha,
+                beta=beta,
+                limit=limit,
+            )
         else:
             if self.config.w2_k != self.intermediate:
                 # Grouped GEMV reorders INT8 columns during quantization. Pad the

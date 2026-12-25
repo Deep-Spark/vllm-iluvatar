@@ -223,3 +223,47 @@ def test_qwen4_deterministic_envs_default_off_and_canonical_only(
     assert getattr(ilu_envs, name) is True
     monkeypatch.setenv(name, "0")
     assert getattr(ilu_envs, name) is True
+
+
+@pytest.mark.parametrize("architecture", ["ivcore11", "ivcore30", "ivcore10", None])
+def test_v2_pp_token_p2p_defaults_on_ivcore11_only(ilu_envs, monkeypatch, architecture):
+    from vllm_iluvatar.ilu_util import arch
+
+    name = "VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P"
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+    ilu_envs.apply()
+    expected = architecture == "ivcore11"
+    assert getattr(community_envs, name) is expected
+    assert getattr(ilu_envs, name) is expected
+
+    # Blank value falls back to the architecture default.
+    monkeypatch.setenv(name, "   ")
+    assert getattr(community_envs, name) is expected
+    assert getattr(ilu_envs, name) is expected
+
+    # Explicit overrides win without consulting arch detection.
+    def _boom():
+        raise AssertionError("cuda_arch should not be queried on explicit override")
+
+    monkeypatch.setattr(arch, "cuda_arch", _boom)
+    monkeypatch.setenv(name, "0")
+    assert getattr(community_envs, name) is False
+    assert getattr(ilu_envs, name) is False
+
+    monkeypatch.setenv(name, "1")
+    assert getattr(community_envs, name) is True
+    assert getattr(ilu_envs, name) is True
+
+    # enable_envs_cache() freezes the resolved value across both namespaces and patch check.
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import patch_pp_utils
+
+    monkeypatch.setattr(arch, "cuda_arch", lambda: architecture)
+    community_envs.enable_envs_cache()
+    assert getattr(community_envs, name) is True
+    assert getattr(ilu_envs, name) is True
+    assert patch_pp_utils._token_p2p_enabled() is True
+    monkeypatch.setenv(name, "0")
+    assert getattr(community_envs, name) is True
+    assert getattr(ilu_envs, name) is True
+    assert patch_pp_utils._token_p2p_enabled() is True

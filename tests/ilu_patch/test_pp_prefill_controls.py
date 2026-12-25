@@ -147,24 +147,40 @@ def test_pp_decode_microbatch_helpers():
 
 
 def test_pp_decode_microbatch_patch_fingerprints_and_queue(monkeypatch):
+    import inspect
+
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import patch_pp_utils
     from vllm_iluvatar.ilu_patch.general_patches.scheduler import (
         patch_pp_decode_microbatch,
         patch_pp_queue,
     )
 
+    pp_methods = (
+        "__init__",
+        "receive",
+        "get_prev_sampled_outputs",
+        "broadcast",
+        "broadcast_drafts",
+    )
     orig_mcb = VllmConfig.max_concurrent_batches
     orig_sched_init = AsyncScheduler.__init__
-    orig_pp_init = PPHandler.__init__
+    orig_pp = {name: getattr(PPHandler, name) for name in pp_methods}
     try:
+        AsyncScheduler.__init__ = inspect.unwrap(orig_sched_init)  # type: ignore[method-assign]
+        for name, fn in orig_pp.items():
+            setattr(PPHandler, name, inspect.unwrap(fn))
+
         monkeypatch.setenv("VLLM_ILU_PP_DECODE_MICROBATCH", "0")
         monkeypatch.setenv("VLLM_ILU_PP_MAX_CONCURRENT_BATCHES", "0")
+        monkeypatch.setenv("VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P", "0")
 
         patch_pp_queue._apply()
         patch_pp_decode_microbatch._apply()
+        patch_pp_utils._apply()
 
         fake_cfg = SimpleNamespace(
             parallel_config=SimpleNamespace(pipeline_parallel_size=2),
@@ -186,12 +202,13 @@ def test_pp_decode_microbatch_patch_fingerprints_and_queue(monkeypatch):
             use_v2_model_runner=True,
         )
         assert VllmConfig.max_concurrent_batches.fget(fake_cfg_sync) == 2
-        assert AsyncScheduler.__init__ is not orig_sched_init
-        assert PPHandler.__init__ is not orig_pp_init
+        assert AsyncScheduler.__init__ is not inspect.unwrap(orig_sched_init)
+        assert PPHandler.__init__ is not inspect.unwrap(orig_pp["__init__"])
     finally:
         VllmConfig.max_concurrent_batches = orig_mcb  # type: ignore[method-assign]
         AsyncScheduler.__init__ = orig_sched_init  # type: ignore[method-assign]
-        PPHandler.__init__ = orig_pp_init  # type: ignore[method-assign]
+        for name, fn in orig_pp.items():
+            setattr(PPHandler, name, fn)
 
 
 def test_pphandler_single_microbatch_stream_ordering():
@@ -288,8 +305,8 @@ def test_pphandler_single_microbatch_fingerprints_match_upstream():
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
     from vllm_iluvatar.ilu_patch import general_patch as gp
-    from vllm_iluvatar.ilu_patch.general_patches.scheduler import (
-        patch_pp_decode_microbatch as mod,
+    from vllm_iluvatar.ilu_patch.general_patches.distributed import (
+        patch_pp_utils as mod,
     )
 
     for name, expected in (

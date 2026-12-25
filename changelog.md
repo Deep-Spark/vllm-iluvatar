@@ -130,6 +130,7 @@
 
 ### Changed
 
+- `VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P` 在 `ivcore11`（MR）架构上改为默认开启（`ivcore30` 等其他架构仍默认关闭），并将 `PPHandler` 全局补丁统一收口至单一注册入口 `patch_pp_utils`；仅在 `ivcore11` 的 V2 `PP>1` worker 初始化 `PPHandler` 且 PP `ixfd_group` 可用时，若未显式设置 `IXCCL_PRIM_P2P_LEVEL` 或 `NCCL_PRIM_P2P_LEVEL`，自动设置 `IXCCL_PRIM_P2P_LEVEL=1` 以启用 IXCCL 2.28+ Copy-Engine P2P（`ixcclLaunchCeP2p`），规避 MR 256-slot 事件表下 PP 常驻计算核广播/收发互锁（SWDRV-5168），同时不影响 `PP=1` 模型、V1 runner、`VLLM_FORCE_NCCL_COMM=1` 回退、`ivcore30` 显式开启及主进程环境；并移除 `tests/model_smoke/models/glm-5-3-flash.json` 中的 `VLLM_FORCE_NCCL_COMM=1`。**回退/覆盖**：启动前显式设置 `VLLM_ILU_ENABLE_V2_PP_TOKEN_P2P=0` 可完整回退至社区 PP broadcast（不设置 `IXCCL_PRIM_P2P_LEVEL`，需重启 worker）；仅设置 `IXCCL_PRIM_P2P_LEVEL=0` 会关闭 CE-P2P 但仍保持 `ixfd` kernel send/recv（仅用于排障对照）。
 - Qwen4 关闭 prefix caching 时支持通过 `IluNixlConnector` 或
   `IluNixlPullConnector` 做 PD 恢复；当前验证条件为 Prefill/Decode 同 TP、
   同 block size，`IluNixlPushConnector` 及其他连接器会在启动时拒绝。

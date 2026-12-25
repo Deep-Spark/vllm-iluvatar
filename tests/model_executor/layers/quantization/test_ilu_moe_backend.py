@@ -171,6 +171,57 @@ def _ixinfer_backend(activation, rows=32, intermediate=384, *, w2_k_padded=None)
     )
 
 
+def test_ixinfer_batched_interleaved_swigluoai_uses_uninterleave_false(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixinfer_w4a8 as mod,
+    )
+
+    backend = _ixinfer_backend("swigluoai")
+    captured = []
+    dense = torch.zeros(5, dtype=torch.uint32)
+
+    monkeypatch.setattr(
+        mod.ops,
+        "moe_group_gemv_reformat_input_fused_dense",
+        lambda **kw: (kw["input"], kw["input_scales"], dense),
+    )
+
+    def fake_grouped_oai(**kw):
+        captured.append(kw)
+        rows = kw["input"].shape[0]
+        return (
+            torch.zeros((rows, backend.intermediate), dtype=torch.int8),
+            torch.ones(rows, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(mod.ops, "moe_group_gemv_swigluoai_quant", fake_grouped_oai)
+
+    def fake_gemm(weights, x, scale, prefix, counts, dtype, **kwargs):
+        if prefix == "w13":
+            return torch.zeros(
+                (x.shape[0], 2 * backend.intermediate), dtype=dtype
+            )
+        return kwargs["output"]
+
+    backend.gemm = fake_gemm
+    x = torch.zeros((4, backend.hidden), dtype=torch.int8)
+    scale = torch.ones(4, dtype=torch.float32)
+    counts = torch.zeros(backend.local_num_experts, dtype=torch.int32)
+    output = torch.zeros((4, backend.hidden), dtype=torch.bfloat16)
+    workspace = SimpleNamespace(release=lambda *args: None)
+    weights = SimpleNamespace(w13_weight=torch.zeros(1, dtype=torch.int8))
+    backend.run_batched(
+        x, weights, scale, counts, output=output, workspace=workspace
+    )
+    assert len(captured) == 1
+    assert captured[0]["uninterleave"] is False
+    assert captured[0]["alpha"] == 1.702
+    assert captured[0]["beta"] == 1.0
+    assert captured[0]["limit"] == 7.0
+
+
 @requires_cuda
 def test_swigluoai_activation_matches_the_oai_formula():
     import torch

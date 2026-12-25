@@ -148,6 +148,8 @@ class IluMoEBatchedExpertsW4A8(BaseBatchExperts):
                 dtype=torch.int32,
                 device=intermediate.device,
             )
+        # Counts above capacity are clamped by the grouped kernel; keeping this
+        # check on device avoids a host sync that would negate the single-launch path.
         return ixff.moe_group_gemv_swigluoai_quant(
             input=intermediate,
             expert_num_tokens=expert_num_tokens,

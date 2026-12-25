@@ -27,6 +27,20 @@ _IXFORMER_GROUPED_SWIGLU_WIDTHS = (128, 256, 512, 1024, 2048, 2304)
 _SWIGLUOAI_LIMIT = 7.0
 _SWIGLUOAI_ALPHA = 1.702
 _SWIGLUOAI_BETA = 1.0
+_OAI_INTERMEDIATE_MIN = 256
+_OAI_INTERMEDIATE_ALIGNMENT = 128
+
+
+def oai_intermediate_width_error(intermediate: int) -> str | None:
+    if (
+        intermediate < _OAI_INTERMEDIATE_MIN
+        or intermediate % _OAI_INTERMEDIATE_ALIGNMENT != 0
+    ):
+        return (
+            f"SwiGLU-OAI requires intermediate >= {_OAI_INTERMEDIATE_MIN} and "
+            f"intermediate % {_OAI_INTERMEDIATE_ALIGNMENT} == 0, got {intermediate}"
+        )
+    return None
 _V4_MAX_EXPERTS = 4096
 _V4_MIN_K = 256
 _V4_MAX_K = 131008
@@ -262,11 +276,9 @@ def _w4a8_nn_grouped_support_error(
         return "padded MoE dimensions are not supported"
     ixmm_swiglu = None
     if is_oai:
-        if cfg.intermediate < 256 or cfg.intermediate % 128 != 0:
-            return (
-                "SwiGLU-OAI grouped activation requires intermediate >= 256 "
-                f"and intermediate % 128 == 0, got {cfg.intermediate}"
-            )
+        width_error = oai_intermediate_width_error(cfg.intermediate)
+        if width_error is not None:
+            return width_error
     else:
         ixmm_swiglu = _load_ixmm_swiglu_quant()
         allowed_widths = (
@@ -467,6 +479,9 @@ class IxMMW4A8Backend(MoEComputeBackend):
         return ops.scaled_int8_quant(activated)
 
     def _swigluoai_quant(self, intermediate):
+        """Quantize packed halves produced by IxMM W13 in NN layout."""
+        # IxMM W13 writes packed [gates; ups] halves for every supported
+        # checkpoint; the dense OAI op consumes them directly with uninterleave.
         limit, alpha, beta = _swigluoai_coeffs(self.config)
         return ops.activation_swigluoai_dynamic_scaled_int8(
             input=intermediate,

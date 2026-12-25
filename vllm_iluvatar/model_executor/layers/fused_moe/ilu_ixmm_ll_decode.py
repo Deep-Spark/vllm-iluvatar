@@ -119,11 +119,11 @@ class IxmmLLShapeSpec:
                 f"got {self.hidden_size}"
             )
         if self.activation == _OAI_ACTIVATION:
-            if self.intermediate_size < 256 or self.intermediate_size % 128 != 0:
-                raise ValueError(
-                    "IXMM LL decode SwiGLU-OAI requires intermediate_size >= 256 "
-                    f"and intermediate_size % 128 == 0, got {self.intermediate_size}"
-                )
+            from .experts.ilu_ixmm_w4a8 import oai_intermediate_width_error
+
+            width_error = oai_intermediate_width_error(self.intermediate_size)
+            if width_error is not None:
+                raise ValueError(f"IXMM LL decode {width_error}")
         elif self.intermediate_size not in _SUPPORTED_SWIGLU_INTERMEDIATE_SIZES:
             raise ValueError(
                 "IXMM LL decode requires intermediate_size in "

@@ -14,17 +14,27 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.remot
     discard_request_remote_decode,
     extract_all_remote_decode_from_metadata,
     record_request_remote_decode,
+    request_skips_local_decode,
 )
 from vllm_iluvatar.v1.worker.gpu.spec_decode.autoregressive import (
     speculator as sp_mod,
 )
 
 
-def _kv_vllm_config(*, is_producer: bool, is_consumer: bool, dp_size: int = 1):
+def _kv_vllm_config(
+    *,
+    is_producer: bool,
+    is_consumer: bool,
+    dp_size: int = 1,
+    kv_connector: str | None = "IluNixlPushConnector",
+    kv_connector_extra_config: dict | None = None,
+):
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             is_kv_producer=is_producer,
             is_kv_consumer=is_consumer,
+            kv_connector=kv_connector,
+            kv_connector_extra_config=kv_connector_extra_config or {},
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
@@ -40,11 +50,102 @@ def _bind_remote_meta(monkeypatch, meta):
 @pytest.mark.parametrize(
     "kv_cfg,env_val,expected",
     [
-        (SimpleNamespace(is_kv_producer=True, is_kv_consumer=False), "1", True),
-        (SimpleNamespace(is_kv_producer=True, is_kv_consumer=False), "0", False),
-        (SimpleNamespace(is_kv_producer=False, is_kv_consumer=True), "1", False),
-        (SimpleNamespace(is_kv_producer=True, is_kv_consumer=True), "1", False),
-        (SimpleNamespace(is_kv_producer=False, is_kv_consumer=False), "1", False),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="IluNixlPushConnector",
+            ),
+            "1",
+            True,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="IluNixlConnector",
+            ),
+            "1",
+            True,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="MultiConnector",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "IluMooncakeStoreConnector"},
+                        {"kv_connector": "IluNixlPushConnector"},
+                    ]
+                },
+            ),
+            "1",
+            True,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="NixlConnector",
+            ),
+            "1",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="IluMooncakeStoreConnector",
+            ),
+            "1",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector=None,
+            ),
+            "1",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=False,
+                kv_connector="IluNixlPushConnector",
+            ),
+            "0",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=False,
+                is_kv_consumer=True,
+                kv_connector="IluNixlPushConnector",
+            ),
+            "1",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=True,
+                is_kv_consumer=True,
+                kv_connector="IluNixlPushConnector",
+            ),
+            "1",
+            False,
+        ),
+        (
+            SimpleNamespace(
+                is_kv_producer=False,
+                is_kv_consumer=False,
+                kv_connector="IluNixlPushConnector",
+            ),
+            "1",
+            False,
+        ),
         (None, "1", False),
     ],
 )
@@ -52,8 +153,49 @@ def test_should_skip_kv_producer_draft_steps_predicate(
     monkeypatch, kv_cfg, env_val, expected
 ):
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", env_val)
+    monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: None)
     sp = SimpleNamespace(vllm_config=SimpleNamespace(kv_transfer_config=kv_cfg))
     assert sp_mod._should_skip_kv_producer_draft_steps(sp) is expected
+
+
+def test_connector_capability_live_object_and_class_declarations(monkeypatch):
+    """Verify IluNixlPush / IluNixl declare static capability and MultiConnector unwraps it."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.connector import (
+        IluNixlConnector,
+        IluNixlPullConnector,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.connector import (
+        IluNixlPushConnector,
+    )
+
+    assert IluNixlPushConnector.supports_batch_remote_decode_metadata is True
+    assert IluNixlConnector.supports_batch_remote_decode_metadata is True
+    assert IluNixlPullConnector.supports_batch_remote_decode_metadata is True
+
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    sp = SimpleNamespace(
+        vllm_config=_kv_vllm_config(
+            is_producer=True, is_consumer=False, kv_connector="NixlConnector"
+        )
+    )
+    # Live MultiConnector wrapping an integrated child -> True.
+    live_multi = SimpleNamespace(
+        _connectors=[
+            SimpleNamespace(),
+            object.__new__(IluNixlPushConnector),
+        ]
+    )
+    monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: live_multi)
+    assert sp_mod._should_skip_kv_producer_draft_steps(sp) is True
+
+    # Live un-integrated connector overrides config -> False.
+    sp_push_cfg = SimpleNamespace(
+        vllm_config=_kv_vllm_config(
+            is_producer=True, is_consumer=False, kv_connector="IluNixlPushConnector"
+        )
+    )
+    monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: SimpleNamespace())
+    assert sp_mod._should_skip_kv_producer_draft_steps(sp_push_cfg) is False
 
 
 def test_make_init_allocates_producer_dummy_draft_token():
@@ -252,14 +394,17 @@ def test_remote_decode_batch_gating_pure_remote_chunked_local_and_mixed(monkeypa
     tracker: set[str] = set()
     req_remote = SimpleNamespace(
         request_id="req-remote",
+        max_tokens=1,
         kv_transfer_params={"do_remote_decode": True},
     )
     req_local = SimpleNamespace(
         request_id="req-local",
+        max_tokens=16,
         kv_transfer_params=None,
     )
     req_local_false = SimpleNamespace(
         request_id="req-local-false",
+        max_tokens=16,
         kv_transfer_params={"do_remote_decode": False},
     )
     record_request_remote_decode(tracker, req_remote)
@@ -421,15 +566,200 @@ def test_remote_decode_batch_gating_pure_remote_chunked_local_and_mixed(monkeypa
     assert "req-remote" not in tracker
 
 
+def test_real_request_max_tokens_and_truncation_guard_with_check_stop(monkeypatch):
+    """Verify #107567 (P1): do_remote_decode=True only skips drafts when effective max_tokens <= 1.
+
+    Uses real vLLM Request, SamplingParams, NixlBaseConnectorScheduler._truncate_request_for_prefill,
+    IluNixlPushBaseConnectorScheduler, and check_stop with a probabilistic draft sampler.
+    """
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.utils import check_stop
+    from vllm.v1.request import Request
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.base_scheduler import (
+        IluNixlPushBaseConnectorScheduler,
+    )
+
+    def _make_push_base_sched(*, has_mamba: bool, lookahead: int):
+        sched = object.__new__(IluNixlPushBaseConnectorScheduler)
+        sched._has_mamba = has_mamba
+        sched._spec_lookahead = lookahead
+        sched._reqs_need_recv = {}
+        sched._remote_block_starts = {}
+        sched._reqs_in_batch = set()
+        sched._reqs_not_processed = set()
+        sched._reqs_need_send = {}
+        sched._heartbeat_by_engine = {}
+        sched._last_heartbeat_time = 0.0
+        sched._heartbeat_interval = 60.0
+        sched.use_host_buffer = False
+        sched.prefix_state = None
+        sched._prefill_backoff = lambda: 1 if has_mamba else 0
+        return sched
+
+    def _make_real_req(req_id: str, prompt_len: int, max_tokens: int) -> Request:
+        req = Request(
+            request_id=req_id,
+            prompt_token_ids=list(range(10, 10 + prompt_len)),
+            sampling_params=SamplingParams(
+                temperature=1.0,
+                max_tokens=max_tokens,
+                extra_args={"kv_transfer_params": {"do_remote_decode": True}},
+            ),
+            pooling_params=None,
+        )
+        req.kv_transfer_params = {"do_remote_decode": True}
+        return req
+
+    def _run_prob_propose(meta, env_val: str):
+        monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", env_val)
+        monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: None)
+        _bind_remote_meta(monkeypatch, meta)
+
+        class ProbSpec:
+            def __init__(self):
+                self.vllm_config = _kv_vllm_config(is_producer=True, is_consumer=False)
+                self.max_num_reqs = 4
+                self.num_speculative_steps = 3
+                self.draft_tokens = torch.zeros((4, 3), dtype=torch.int32)
+                self.draft_logits = torch.zeros((4, 3, 2), dtype=torch.float32)
+                self.prefill_cudagraph_manager = SimpleNamespace(
+                    cudagraph_mode=CUDAGraphMode.NONE
+                )
+
+            def sample_draft(self, hidden, step=0):
+                n = hidden.shape[0]
+                self.draft_logits[:n, step] = torch.tensor([-2.0, 2.0])
+                return torch.full((n,), 1, dtype=torch.int32)
+
+            def propose(self, input_batch):
+                n = input_batch.num_reqs
+                self.draft_tokens[:n, 0] = self.sample_draft(torch.zeros((n, 2)), 0)
+                for step in range(1, self.num_speculative_steps):
+                    self.draft_tokens[:n, step] = self.sample_draft(
+                        torch.zeros((n, 2)), step
+                    )
+                return self.draft_tokens[:n]
+
+        sp = ProbSpec()
+        out = sp_mod.make_propose(ProbSpec.propose)(sp, SimpleNamespace(num_reqs=1))
+        return out[0].tolist(), sp.draft_logits[0, 0].tolist()
+
+    # Counterexample 1: non-Mamba single-module MTP (backoff=0), 6 prompt tokens,
+    # do_remote_decode=True + max_tokens=3 -> truncation is a no-op, check_stop=False
+    # after token 1, so P continues locally and MUST retain real drafts & draft_logits.
+    sched_non_mamba = _make_push_base_sched(has_mamba=False, lookahead=1)
+    req_ce1 = _make_real_req("ce-non-mamba", prompt_len=6, max_tokens=3)
+    sched_non_mamba.on_new_request(req_ce1)
+    assert req_ce1.max_tokens == 3
+    step_out_ce1 = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="ce-non-mamba")],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={"ce-non-mamba": 6},
+        finished_req_ids=set(),
+    )
+    meta_ce1 = sched_non_mamba.build_connector_meta(step_out_ce1)
+    assert meta_ce1.all_remote_decode is False
+    # Allocation & cached continuation must also keep all_remote_decode=False.
+    sched_non_mamba._record_remote_decode(req_ce1)
+    meta_ce1_cont = sched_non_mamba.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=["ce-non-mamba"]),
+            num_scheduled_tokens={"ce-non-mamba": 1},
+            finished_req_ids=set(),
+        )
+    )
+    assert meta_ce1_cont.all_remote_decode is False
+    assert _run_prob_propose(meta_ce1, "1") == _run_prob_propose(meta_ce1, "0")
+    assert _run_prob_propose(meta_ce1, "1") == ([1, 1, 1], [-2.0, 2.0])
+    req_ce1.append_output_token_ids(42)
+    assert check_stop(req_ce1, max_model_len=1024) is False
+
+    # Counterexample 2: Mamba (backoff=1) with prompt_len == backoff == 1,
+    # do_remote_decode=True + max_tokens=3 -> truncation does not clamp max_tokens.
+    sched_mamba = _make_push_base_sched(has_mamba=True, lookahead=1)
+    req_ce2 = _make_real_req("ce-mamba-len1", prompt_len=1, max_tokens=3)
+    sched_mamba.on_new_request(req_ce2)
+    assert req_ce2.max_tokens == 3
+    meta_ce2 = sched_mamba.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="ce-mamba-len1")],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={"ce-mamba-len1": 1},
+            finished_req_ids=set(),
+        )
+    )
+    assert meta_ce2.all_remote_decode is False
+    assert _run_prob_propose(meta_ce2, "1") == ([1, 1, 1], [-2.0, 2.0])
+    req_ce2.append_output_token_ids(42)
+    assert check_stop(req_ce2, max_model_len=1024) is False
+
+    # Counterexample 3: missing/unclear max_tokens fails closed.
+    assert (
+        request_skips_local_decode(
+            SimpleNamespace(
+                request_id="unclear",
+                max_tokens=None,
+                kv_transfer_params={"do_remote_decode": True},
+            )
+        )
+        is False
+    )
+
+    # Positive case 1: proxy-clamped max_tokens=1 on non-Mamba -> safe to skip
+    # and check_stop is strictly True after the first token.
+    req_pos1 = _make_real_req("pos-max1", prompt_len=6, max_tokens=1)
+    sched_non_mamba.on_new_request(req_pos1)
+    meta_pos1 = sched_non_mamba.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="pos-max1")],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={"pos-max1": 6},
+            finished_req_ids=set(),
+        )
+    )
+    assert meta_pos1.all_remote_decode is True
+    assert _run_prob_propose(meta_pos1, "1") == ([0, 0, 0], [0.0, 0.0])
+    req_pos1.append_output_token_ids(42)
+    assert check_stop(req_pos1, max_model_len=1024) is True
+
+    # Positive case 2: Mamba (backoff=1) with prompt_len=6 > backoff, initial
+    # max_tokens=3 -> _truncate_request_for_prefill clamps req.max_tokens = 1
+    # BEFORE _record_remote_decode runs, so skipping is enabled and check_stop=True.
+    req_pos2 = _make_real_req("pos-mamba-trunc", prompt_len=6, max_tokens=3)
+    sched_mamba.on_new_request(req_pos2)
+    assert req_pos2.num_prompt_tokens == 5
+    assert req_pos2.max_tokens == 1
+    meta_pos2 = sched_mamba.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="pos-mamba-trunc")],
+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+            num_scheduled_tokens={"pos-mamba-trunc": 5},
+            finished_req_ids=set(),
+        )
+    )
+    assert meta_pos2.all_remote_decode is True
+    assert _run_prob_propose(meta_pos2, "1") == ([0, 0, 0], [0.0, 0.0])
+    req_pos2.append_output_token_ids(42)
+    assert check_stop(req_pos2, max_model_len=1024) is True
+
+
 def test_cross_dp_rank_branch_consistency_for_producer_skip(monkeypatch):
-    """When dp_size > 1, all DP ranks must agree via CPU all_reduce or fail closed."""
+    """When dp_size > 1, integrated producers sync via CPU all_reduce; un-integrated do 0 comms."""
     import torch.distributed as dist
     from vllm.distributed import parallel_state
     from vllm.v1.worker import dp_utils
 
     monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: None)
     sp = SimpleNamespace(
-        vllm_config=_kv_vllm_config(is_producer=True, is_consumer=False, dp_size=2)
+        vllm_config=_kv_vllm_config(
+            is_producer=True,
+            is_consumer=False,
+            dp_size=2,
+            kv_connector="IluNixlPushConnector",
+        )
     )
 
     def _run_two_ranks(rank0_meta, rank0_dummy, rank1_meta, rank1_dummy):
@@ -492,40 +822,109 @@ def test_cross_dp_rank_branch_consistency_for_producer_skip(monkeypatch):
         is False
     )
 
+    # #107569 (P2): Un-integrated connector (e.g. NixlConnector / Mooncake / None)
+    # on DP>1 pure producer MUST incur ZERO dist.all_reduce calls.
+    all_reduce_calls = 0
+
+    def counting_all_reduce(tensor, op=None, group=None):
+        nonlocal all_reduce_calls
+        all_reduce_calls += 1
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", counting_all_reduce)
+    monkeypatch.setattr(dp_utils, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_dp_group",
+        lambda: SimpleNamespace(cpu_group=object()),
+    )
+    _bind_remote_meta(monkeypatch, None)
+    for unintegrated in ("NixlConnector", "IluMooncakeStoreConnector", None):
+        sp_unint = SimpleNamespace(
+            vllm_config=_kv_vllm_config(
+                is_producer=True,
+                is_consumer=False,
+                dp_size=2,
+                kv_connector=unintegrated,
+            )
+        )
+        assert (
+            sp_mod._should_skip_kv_producer_draft_steps_for_batch(
+                sp_unint, dummy_run=False, is_profile=False
+            )
+            is False
+        )
+        assert (
+            sp_mod._should_skip_kv_producer_draft_steps_for_batch(
+                sp_unint, dummy_run=True, is_profile=False
+            )
+            is False
+        )
+    assert all_reduce_calls == 0
+
 
 def test_make_capture_keeps_step0_decoupled_for_local_fallback_and_remote_skip(
     monkeypatch,
 ):
-    """Pure producer disables fused all-step graph while preserving normal capture for fallback."""
-    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    """Verify #107568 (P2): fused all-step graph positive control + connector gating."""
     monkeypatch.setenv("VLLM_ILU_TP1_FULL_DRAFT_GRAPH", "1")
+    monkeypatch.setenv("VLLM_ILU_FUSED_ALL_STEP_DRAFT_GRAPH", "1")
     monkeypatch.setattr(sp_mod, "is_ivcore11", lambda: True)
+    monkeypatch.setattr(sp_mod, "_get_active_kv_connector", lambda: None)
+
+    def _make_full_fused_eligible_spec(kv_connector: str | None):
+        return SimpleNamespace(
+            vllm_config=_kv_vllm_config(
+                is_producer=True,
+                is_consumer=False,
+                dp_size=1,
+                kv_connector=kv_connector,
+            ),
+            dp_size=1,
+            num_speculative_steps=5,
+            use_fused_multi_step_decode=True,
+            use_local_argmax_reduction=False,
+            draft_logits=None,
+            speculative_config=SimpleNamespace(draft_sample_method="greedy"),
+            model=SimpleNamespace(
+                supports_draft_local_argmax=True,
+                supports_fused_all_step_draft_graph=True,
+                get_top_tokens=lambda hidden: hidden,
+            ),
+            prefill_cudagraph_manager=SimpleNamespace(
+                cudagraph_mode=CUDAGraphMode.FULL
+            ),
+            decode_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+            attn_groups=[[SimpleNamespace()]],
+            target_attn_groups=[[SimpleNamespace()]],
+            block_tables=SimpleNamespace(),
+            input_buffers=SimpleNamespace(),
+            pcp_manager=None,
+        )
+
+    # 1. Positive control: with skip switch OFF, integrated producer enters fused all-step graph.
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "0")
+    sp_integrated = _make_full_fused_eligible_spec("IluNixlPushConnector")
+    assert sp_mod._use_fused_all_steps_draft_graph(sp_integrated) is True
+
+    # 2. With skip switch ON, integrated producer decouples Step 0 (2-graph fallback stays intact).
+    monkeypatch.setenv("VLLM_ILU_KV_PRODUCER_SKIP_DRAFT_STEPS", "1")
+    assert sp_mod._use_fused_all_steps_draft_graph(sp_integrated) is False
 
     captured_orig: list[bool] = []
 
     def orig_capture(self):
         captured_orig.append(True)
 
-    sp = SimpleNamespace(
-        vllm_config=_kv_vllm_config(is_producer=True, is_consumer=False),
-        num_speculative_steps=5,
-        use_fused_multi_step_decode=True,
-        use_local_argmax_reduction=False,
-        draft_logits=None,
-        speculative_config=SimpleNamespace(draft_sample_method="greedy"),
-        model=SimpleNamespace(
-            supports_draft_local_argmax=True,
-            get_top_tokens=lambda hidden: hidden,
-        ),
-        prefill_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
-        decode_cudagraph_manager=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
-        pcp_manager=None,
-    )
-    assert sp_mod._use_fused_all_steps_draft_graph(sp) is False
-    sp_mod.make_capture(orig_capture)(sp)
+    sp_mod.make_capture(orig_capture)(sp_integrated)
     assert captured_orig == [True]
-    assert sp._fused_all_steps_active is False
-    assert sp.use_local_argmax_reduction is True
+    assert sp_integrated._fused_all_steps_active is False
+    assert sp_integrated.use_local_argmax_reduction is True
+
+    # 3. Un-integrated connectors keep fused all-step draft graph even with skip switch ON.
+    for unintegrated in ("NixlConnector", "IluMooncakeStoreConnector", None):
+        sp_unint = _make_full_fused_eligible_spec(unintegrated)
+        assert sp_mod._use_fused_all_steps_draft_graph(sp_unint) is True
 
 
 def test_push_and_pull_schedulers_propagate_all_remote_decode_metadata():
@@ -553,9 +952,15 @@ def test_push_and_pull_schedulers_propagate_all_remote_decode_metadata():
         sched.prefix_state = None
 
         req_r = SimpleNamespace(
-            request_id="r1", kv_transfer_params={"do_remote_decode": True}
+            request_id="r1",
+            max_tokens=1,
+            kv_transfer_params={"do_remote_decode": True},
         )
-        req_l = SimpleNamespace(request_id="l1", kv_transfer_params=None)
+        req_l = SimpleNamespace(
+            request_id="l1",
+            max_tokens=16,
+            kv_transfer_params=None,
+        )
         sched.on_new_request(req_r)
         sched.on_new_request(req_l)
 

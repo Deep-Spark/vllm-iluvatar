@@ -675,20 +675,24 @@ class IluWorker(Worker):
     def determine_available_memory(self) -> int:
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CacheBudget,
-            main_kv_format_for_config,
             prefill_producer_for_config,
-            retained_mapper_bytes_for_config,
-            uses_compact_compressed_kv,
             workspace_bytes_for_config,
         )
+        from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+            resolve_compressed_kv_format,
+        )
 
-        fmt = main_kv_format_for_config(self.vllm_config)
+        fmt = resolve_compressed_kv_format(self.vllm_config)
         if fmt is not None:
-            self._validate_compressed_kv_runner()
-            compact_mode = uses_compact_compressed_kv(self.vllm_config)
+            policy = self._validate_compressed_kv_runner()
+            compact_mode = policy.compact_scales
             workspace_bytes = workspace_bytes_for_config(self.vllm_config)
             prefill_producer = prefill_producer_for_config(self.vllm_config)
-            retained_mapper_bytes = retained_mapper_bytes_for_config(self.vllm_config)
+            retained_mapper_bytes = (
+                policy.retained_mapper_bytes(self.vllm_config)
+                if policy.retained_mapper_bytes is not None
+                else 0
+            )
             if retained_mapper_bytes >= workspace_bytes:
                 raise ValueError(
                     "Compressed mapper credit leaves no usable workspace arena"
@@ -800,13 +804,13 @@ class IluWorker(Worker):
             self.model_runner.__class__ = orig_cls
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
-        from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-            main_kv_format_for_config,
-        )
         from vllm_iluvatar.models.deepseek_v41.indexer_kv import (
             IndexerScaleState,
             extend_kv_zeroer,
             plan_indexer_scales,
+        )
+        from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+            resolve_compressed_kv_format,
         )
 
         index_layout = plan_indexer_scales(kv_cache_config)
@@ -830,7 +834,7 @@ class IluWorker(Worker):
                 index_layout.num_blocks,
             )
 
-        fmt = main_kv_format_for_config(self.vllm_config)
+        fmt = resolve_compressed_kv_format(self.vllm_config)
         orig_cls = self._try_replace_model_runner_class()
         try:
             if fmt is not None:
@@ -884,32 +888,23 @@ class IluWorker(Worker):
             self.prefix_state.initialize_cache()
             attach_prefix_state(get_kv_transfer_group(), self.prefix_state)
 
-    def _validate_compressed_kv_runner(self) -> None:
+    def _validate_compressed_kv_runner(self):
         import vllm.envs as envs
 
-        from vllm_iluvatar.models.glm5next.compressed_kv import (
-            glm5next_compressed_mla_enabled_for_config,
-            is_glm5next_compressed_model,
+        from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+            resolve_compressed_kv_policy,
         )
 
         if not self.vllm_config.use_v2_model_runner:
             raise NotImplementedError("Compressed main KV requires model runner V2")
-        is_glm5next = is_glm5next_compressed_model(self.vllm_config)
-        model_config = getattr(self.vllm_config, "model_config", None)
-        if not is_glm5next and model_config is not None:
-            hf_config = getattr(
-                model_config, "hf_text_config", getattr(model_config, "hf_config", None)
-            )
-            if getattr(hf_config, "model_type", None) != "deepseek_v41":
-                raise ValueError(
-                    "Compressed main KV only supports DeepSeek V4.1 and GLM-5.3-Flash"
-                )
-        if is_glm5next:
-            glm5next_compressed_mla_enabled_for_config(self.vllm_config, strict=True)
-        elif self.cache_config.cache_dtype != "bfloat16":
+        policy = resolve_compressed_kv_policy(self.vllm_config)
+        if policy is None:
             raise ValueError(
-                "DS41 compressed main KV requires --kv-cache-dtype bfloat16 for SWA"
+                "Compressed main KV is not supported for this model; "
+                "no compressed-KV model policy is registered for this config"
             )
+        if policy.validate_worker is not None:
+            policy.validate_worker(self.vllm_config)
         if envs.VLLM_ILU_FLASH_ATTN_QUANT_TYPE or envs.VLLM_ILU_MLA_ATTN_QUANT_TYPE:
             raise ValueError(
                 "Compressed main KV cannot use legacy V1 quantization settings"
@@ -918,15 +913,15 @@ class IluWorker(Worker):
             raise NotImplementedError(
                 "Compressed main KV does not use the HiSparse allocator"
             )
+        return policy
 
     def _initialize_compressed_kv(self, kv_cache_config, fmt) -> None:
         from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
             CompressedKVState,
             plan_scale_layout,
-            uses_compact_compressed_kv,
         )
 
-        self._validate_compressed_kv_runner()
+        policy = self._validate_compressed_kv_runner()
         budget = getattr(self, "_compressed_kv_budget", None)
         if budget is None:
             raise RuntimeError(
@@ -938,7 +933,7 @@ class IluWorker(Worker):
             raise RuntimeError(
                 "Compressed KV initialization failed; restart the worker before retrying"
             )
-        compact_mode = uses_compact_compressed_kv(self.vllm_config)
+        compact_mode = policy.compact_scales
         layout = plan_scale_layout(kv_cache_config, fmt, compact=compact_mode)
         index_state = getattr(self, "_indexer_kv_state", None)
         index_bytes = index_state.layout.nbytes if index_state is not None else 0

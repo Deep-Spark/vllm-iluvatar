@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 class IluNixlPushBaseConnector(NixlBaseConnector):
     prefix_state: Any = None
+    supports_batch_remote_decode_metadata: bool = True
 
     def __init__(
         self,

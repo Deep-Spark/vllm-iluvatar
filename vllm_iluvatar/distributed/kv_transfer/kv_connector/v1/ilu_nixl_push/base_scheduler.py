@@ -301,10 +301,12 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
         # Keep in sync with vLLM v0.31.0 NixlBaseConnectorScheduler.on_new_request:
         # truncate prefill requests on P, and carry remote P dcp/pp/pp_split in
         # heartbeat metadata on D.
-        self._record_remote_decode(request)
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_request_for_prefill(request)
+        # Record skip-local-decode eligibility *after* prefill truncation so
+        # effective ``request.max_tokens`` reflects any backoff truncation.
+        self._record_remote_decode(request)
 
         if params is None or not params.get("do_remote_prefill"):
             return

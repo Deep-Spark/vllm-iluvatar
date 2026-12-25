@@ -16,6 +16,18 @@ import torch
 
 from vllm_iluvatar import envs
 from vllm_iluvatar.models.deepseek_v41.compressed_kv_restore import RestorePlanTracker
+from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+    CompressedKVPolicy,
+    has_model_identity,
+    register_compressed_kv_policy,
+    resolve_compressed_kv_format,
+    resolve_compressed_kv_policy,
+    resolve_raw_compressed_kv_format_name,
+    uses_compact_compressed_kv_for_config,
+)
+from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+    raw_generic_compressed_kv_format_name as raw_generic_compressed_kv_format_name,
+)
 
 PAYLOAD_PAGE_BYTES = 65536
 WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -24,14 +36,8 @@ ENCODING_VERSION = 1
 
 
 def uses_compact_compressed_kv(vllm_config) -> bool:
-    """Use compact per-layer scale planes for hybrid non-DSv4.1 models (e.g. GLM-5.3)."""
-    if vllm_config is None:
-        return False
-    from vllm_iluvatar.models.glm5next.compressed_kv import (
-        is_glm5next_compressed_model,
-    )
-
-    return is_glm5next_compressed_model(vllm_config)
+    """True when the matched model policy selects compact per-layer scale planes."""
+    return uses_compact_compressed_kv_for_config(vllm_config)
 
 
 def prefill_producer_for_config(vllm_config) -> bool:
@@ -54,16 +60,8 @@ def workspace_bytes_for_config(vllm_config) -> int:
     )
 
 
-def retained_mapper_bytes_for_config(vllm_config) -> int:
-    """Credit one retained int32 CI/length pair inside the worker total.
-
-    A family replaces the previous pair before mapping. Use configured token
-    and top-k bounds rather than current request lengths, and round each
-    tensor's logical allocation to 512 bytes. Graph reserved segments remain
-    part of the runner's separate capture-memory accounting.
-    """
-    if uses_compact_compressed_kv(vllm_config):
-        return 0
+def _dsv41_retained_mapper_bytes(vllm_config) -> int:
+    """Credit one retained int32 CI/length pair for DeepSeek-V4.1 restore mappers."""
     model_config = vllm_config.model_config
     text_config = getattr(model_config, "hf_text_config", None)
     if text_config is None:
@@ -87,6 +85,19 @@ def retained_mapper_bytes_for_config(vllm_config) -> int:
     return sum(((size * 4 + 511) // 512) * 512 for size in (tokens * topk, tokens))
 
 
+def retained_mapper_bytes_for_config(vllm_config) -> int:
+    """Credit one retained int32 CI/length pair inside the worker total.
+
+    Delegates to the matched model's compressed-KV policy when available;
+    falls back to DeepSeek-V4.1 mapper accounting for bare configs lacking
+    model metadata.
+    """
+    policy = resolve_compressed_kv_policy(vllm_config)
+    if policy is not None and policy.retained_mapper_bytes is not None:
+        return policy.retained_mapper_bytes(vllm_config)
+    return _dsv41_retained_mapper_bytes(vllm_config)
+
+
 def _workspace_bytes(value: int) -> int:
     try:
         value = operator.index(value)
@@ -99,29 +110,13 @@ def _workspace_bytes(value: int) -> int:
     return value
 
 
-def raw_generic_compressed_kv_format_name() -> str:
-    """Resolve only the model-agnostic ``VLLM_ILU_COMPRESSED_KV_FORMAT`` switch."""
-    generic = (
-        str(getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "") or "").strip().lower()
-    )
-    return generic or "none"
-
-
-def raw_main_kv_format_name(vllm_config: Any = None) -> str:
-    """Resolve the raw format string with model-scoped legacy DS41 fallback.
-
-    Compact compressed-KV models (such as GLM-5.3-Flash) only honor the
-    explicit generic ``VLLM_ILU_COMPRESSED_KV_FORMAT`` knob so deployments that
-    set the legacy ``VLLM_ILU_DS41_COMPRESSED_KV_FORMAT`` for DeepSeek-V4.1
-    cannot accidentally enable compressed KV on GLM5Next.
-    """
+def _dsv41_raw_format_name(_vllm_config: Any = None) -> str:
+    """DeepSeek-V4.1 format priority: explicit generic env > legacy DS41 env."""
     generic = (
         str(getattr(envs, "VLLM_ILU_COMPRESSED_KV_FORMAT", "") or "").strip().lower()
     )
     if generic:
         return generic
-    if uses_compact_compressed_kv(vllm_config):
-        return "none"
     legacy = (
         str(getattr(envs, "VLLM_ILU_DS41_COMPRESSED_KV_FORMAT", "none") or "")
         .strip()
@@ -130,9 +125,26 @@ def raw_main_kv_format_name(vllm_config: Any = None) -> str:
     return legacy or "none"
 
 
+def _validate_dsv41_compressed_kv_worker(vllm_config: Any) -> None:
+    if vllm_config.cache_config.cache_dtype != "bfloat16":
+        raise ValueError(
+            "DS41 compressed main KV requires --kv-cache-dtype bfloat16 for SWA"
+        )
+
+
+def raw_main_kv_format_name(vllm_config: Any = None) -> str:
+    """Resolve raw format string via the matched model policy (or DS41 fallback)."""
+    if vllm_config is not None and (
+        resolve_compressed_kv_policy(vllm_config) is not None
+        or has_model_identity(vllm_config)
+    ):
+        return resolve_raw_compressed_kv_format_name(vllm_config)
+    return _dsv41_raw_format_name(None)
+
+
 def main_kv_format():
-    """Resolve the opt-in format without changing the global SWA/KDA cache dtype."""
-    value = raw_main_kv_format_name()
+    """Resolve the opt-in DS41 format without changing the global SWA/KDA cache dtype."""
+    value = _dsv41_raw_format_name(None)
     if value == "none":
         return None
     from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
@@ -144,16 +156,12 @@ def main_kv_format():
 
 def main_kv_format_for_config(vllm_config: Any = None):
     """Resolve the opt-in compressed KV format scoped to ``vllm_config``."""
-    if uses_compact_compressed_kv(vllm_config):
-        value = raw_generic_compressed_kv_format_name()
-        if value == "none":
-            return None
-        from ixformer.inference.functions.models.deepseek_v41.kv.common.quantized_kv_format import (
-            resolve_quant_format,
-        )
-
-        return resolve_quant_format(value)
-    return main_kv_format()
+    if vllm_config is None or (
+        resolve_compressed_kv_policy(vllm_config) is None
+        and not has_model_identity(vllm_config)
+    ):
+        return main_kv_format()
+    return resolve_compressed_kv_format(vllm_config)
 
 
 def format_factors(vllm_config: Any = None) -> dict[str, Any]:
@@ -898,3 +906,22 @@ class CompressedKVState:
         self.scale_storage = None
         self.workspace = None
         self._forward_context.clear()
+
+
+def _register_dsv41_compressed_kv_policy() -> None:
+    from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
+
+    register_compressed_kv_policy(
+        CompressedKVPolicy(
+            name="deepseek_v41",
+            matches=is_ilu_dsv41_config,
+            raw_format_name=_dsv41_raw_format_name,
+            resolve_format=lambda _cfg: main_kv_format(),
+            compact_scales=False,
+            validate_worker=_validate_dsv41_compressed_kv_worker,
+            retained_mapper_bytes=_dsv41_retained_mapper_bytes,
+        )
+    )
+
+
+_register_dsv41_compressed_kv_policy()

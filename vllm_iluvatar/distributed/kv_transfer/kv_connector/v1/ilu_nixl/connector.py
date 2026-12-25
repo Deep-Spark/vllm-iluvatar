@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 class IluNixlBaseConnector(NixlBaseConnector):
     """PP/HMA/DSv4.1-aware NIXL pull connector reusing upstream base facade."""
 
+    supports_batch_remote_decode_metadata: bool = True
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

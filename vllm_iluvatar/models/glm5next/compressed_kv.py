@@ -32,12 +32,14 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
-    raw_generic_compressed_kv_format_name,
-)
 from vllm_iluvatar.models.glm5next.state_layout import is_glm5next_config
 from vllm_iluvatar.v1.attention.backends.mla.ilu_flashmla_sparse import (
     IluFlashMLASparseBackend,
+)
+from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+    CompressedKVPolicy,
+    raw_generic_compressed_kv_format_name,
+    register_compressed_kv_policy,
 )
 
 if TYPE_CHECKING:
@@ -948,3 +950,20 @@ def install_glm5next_compressed_mla(layer, vllm_config: VllmConfig, fmt: Any) ->
     layer.get_kv_cache_spec = MethodType(_compressed_mla_get_kv_cache_spec, layer)
     impl.forward_full = MethodType(_compressed_mla_forward_full, impl)
     impl.forward_mqa = MethodType(_compressed_mla_forward_mqa, impl)
+
+
+def _validate_glm5next_compressed_kv_worker(vllm_config: Any) -> None:
+    glm5next_compressed_mla_enabled_for_config(vllm_config, strict=True)
+
+
+register_compressed_kv_policy(
+    CompressedKVPolicy(
+        name="glm5next",
+        matches=is_glm5next_compressed_model,
+        raw_format_name=lambda _cfg: raw_generic_compressed_kv_format_name(),
+        resolve_format=lambda _cfg: glm5next_main_kv_format(),
+        compact_scales=True,
+        validate_worker=_validate_glm5next_compressed_kv_worker,
+        retained_mapper_bytes=lambda _cfg: 0,
+    )
+)

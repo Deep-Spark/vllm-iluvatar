@@ -445,7 +445,6 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
         discard_request_remote_decode(self._remote_decode_tracker(), request)
 
     def on_new_request(self, request) -> None:
-        self._record_remote_decode(request)
         params = request.kv_transfer_params
         if params is not None:
             resolve_remote_block_ids(params)
@@ -456,6 +455,9 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
                 self, "_truncate_mamba_request_for_prefill"
             ):
                 self._truncate_mamba_request_for_prefill(request)
+        # Record skip-local-decode eligibility *after* prefill truncation so
+        # effective ``request.max_tokens`` reflects any backoff truncation.
+        self._record_remote_decode(request)
         if params is None or not params.get("do_remote_prefill"):
             return
 

@@ -25,8 +25,8 @@ from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import CircularBufferSpec
 
 from ..ilu_nixl_common.dsv41 import resolve_dsv41_layout, validate_decode_pp_split
+from ..ilu_nixl_common.pd_handoff import pd_handoff_alignment, pd_keep_tokens
 from ..ilu_nixl_common.pool_directory import PoolDirectory
-from ..ilu_nixl_common.qwen4_pd import qwen4_compress_ratio, qwen4_pd_keep_tokens
 from ..ilu_nixl_common.types import resolve_remote_block_ids
 from .fp8_layout import use_fp8_ds_mla_wire_staging
 from .metadata import (
@@ -45,7 +45,7 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
-        self._qwen4_compress_ratio = qwen4_compress_ratio(vllm_config)
+        self._pd_handoff_alignment = pd_handoff_alignment(vllm_config)
         self.dsv41_layout = resolve_dsv41_layout(vllm_config)
         validate_decode_pp_split(vllm_config, self.dsv41_layout)
         self._remote_block_starts: dict[str, list[int]] = {}
@@ -383,31 +383,31 @@ class IluNixlBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     # Legacy 2-tuple queries may use single-frame sock.recv() on zmq.REQ.
                     sock.send_multipart((identity, b"", encoded_data[target_rank]))
 
-    def _pd_prefill_keep_tokens(self, num_prompt_tokens: int) -> int:
-        return qwen4_pd_keep_tokens(
+    def _pd_keep_tokens(self, num_prompt_tokens: int) -> int:
+        return pd_keep_tokens(
             num_prompt_tokens,
             self._prefill_backoff(),
-            getattr(self, "_qwen4_compress_ratio", 0),
+            getattr(self, "_pd_handoff_alignment", 1),
         )
 
     def _get_remote_prefill_token_count(self, num_prompt_tokens: int) -> int:
-        if getattr(self, "_qwen4_compress_ratio", 0) <= 1:
+        if getattr(self, "_pd_handoff_alignment", 1) <= 1:
             return super()._get_remote_prefill_token_count(num_prompt_tokens)
-        return self._pd_prefill_keep_tokens(num_prompt_tokens)
+        return self._pd_keep_tokens(num_prompt_tokens)
 
     def _truncate_request_for_prefill(self, request) -> None:
-        if getattr(self, "_qwen4_compress_ratio", 0) <= 1:
+        if getattr(self, "_pd_handoff_alignment", 1) <= 1:
             super()._truncate_request_for_prefill(request)
             return
-        keep = self._pd_prefill_keep_tokens(request.num_prompt_tokens)
+        keep = self._pd_keep_tokens(request.num_prompt_tokens)
         drop = request.num_prompt_tokens - keep
         params = request.kv_transfer_params
         if params is None or params.get("_p_side_truncated"):
             return
         if keep <= 0:
-            # Prompt shorter than one QSA group after backoff. Leave the
-            # prompt intact so P still finishes a real prefill, but stop P
-            # from decoding: D sees remote token count 0 and recomputes
+            # Prompt shorter than one handoff alignment group after backoff.
+            # Leave the prompt intact so P still finishes a real prefill, but
+            # stop P from decoding: D sees remote token count 0 and recomputes
             # locally. After P finishes, D's empty remote pull notifies P
             # to free the delayed blocks.
             request.max_tokens = 1

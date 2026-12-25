@@ -892,9 +892,11 @@ def _verify_prefix_caching_support(vllm_config: VllmConfig) -> None:
         # PD decode resumes with prefix caching off. Only pull connectors that
         # copy the packed GDN PLE window may open that path.
         if kv_cfg is not None:
-            from vllm_iluvatar.ilu_util import is_qwen4_ple_pd_endpoint
+            from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
+                pd_endpoint_satisfies_requirements,
+            )
 
-            if not is_qwen4_ple_pd_endpoint(vllm_config):
+            if not pd_endpoint_satisfies_requirements(vllm_config):
                 raise NotImplementedError(
                     "Qwen4Exp PD requires IluNixlConnector or "
                     "IluNixlPullConnector so the packed PLE window is transferred"

@@ -6,7 +6,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_iluvatar.ilu_util import is_pd_endpoint, is_qwen4_ple_pd_endpoint
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.pd_handoff import (
+    check_pd_connector_support,
+    pd_endpoint_satisfies_requirements,
+    pd_handoff_alignment,
+    pd_keep_tokens,
+    pd_required_connectors,
+)
+from vllm_iluvatar.ilu_util import is_pd_endpoint
 from vllm_iluvatar.models.qwen4_exp.model import _verify_prefix_caching_support
 from vllm_iluvatar.models.qwen4_exp.model_state import Qwen4ExpModelState
 
@@ -49,29 +56,61 @@ def test_pd_resume_off_compression_boundary_is_rejected() -> None:
         state.add_request(0, SimpleNamespace(num_computed_tokens=23))
 
 
-def test_qwen4_pd_keep_tokens_rounds_down_to_compress_ratio() -> None:
-    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.base_scheduler import (
-        qwen4_pd_keep_tokens,
+def test_pd_keep_tokens_rounds_down_to_declared_alignment() -> None:
+    assert pd_keep_tokens(25, backoff=1, alignment=4) == 24
+    assert pd_keep_tokens(26, backoff=1, alignment=4) == 24
+    assert pd_keep_tokens(28, backoff=1, alignment=4) == 24
+    assert pd_keep_tokens(29, backoff=1, alignment=4) == 28
+    assert pd_keep_tokens(25, backoff=1, alignment=0) == 24
+
+
+def test_pd_handoff_defaults_leave_ordinary_models_alone() -> None:
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace())
+    )
+    assert pd_handoff_alignment(cfg) == 1
+    assert pd_required_connectors(cfg) == frozenset()
+    check_pd_connector_support(
+        cfg, connector_name="IluNixlPushConnector", supports_keep_alignment=False
     )
 
-    assert qwen4_pd_keep_tokens(25, backoff=1, compress_ratio=4) == 24
-    assert qwen4_pd_keep_tokens(26, backoff=1, compress_ratio=4) == 24
-    assert qwen4_pd_keep_tokens(28, backoff=1, compress_ratio=4) == 24
-    assert qwen4_pd_keep_tokens(29, backoff=1, compress_ratio=4) == 28
-    assert qwen4_pd_keep_tokens(25, backoff=1, compress_ratio=0) == 24
+
+def test_pd_connector_check_rejects_push_for_declared_requirements() -> None:
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                pd_handoff_alignment=4,
+                pd_required_connectors=(
+                    "IluNixlConnector",
+                    "IluNixlPullConnector",
+                ),
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="PD handoff alignment"):
+        check_pd_connector_support(
+            cfg,
+            connector_name="IluNixlPushConnector",
+            supports_keep_alignment=False,
+        )
+
+    cfg.model_config.hf_text_config.pd_handoff_alignment = 1
+    with pytest.raises(ValueError, match="PD transport requirements"):
+        check_pd_connector_support(
+            cfg,
+            connector_name="IluNixlPushConnector",
+            supports_keep_alignment=False,
+        )
 
 
-def test_qwen4_short_prompt_keep_zero_leaves_request_intact() -> None:
-    from types import SimpleNamespace
-
+def test_short_prompt_keep_zero_leaves_request_intact() -> None:
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.base_scheduler import (
         IluNixlBaseConnectorScheduler,
-        qwen4_pd_keep_tokens,
     )
 
-    assert qwen4_pd_keep_tokens(3, backoff=1, compress_ratio=4) == 0
+    assert pd_keep_tokens(3, backoff=1, alignment=4) == 0
     sched = object.__new__(IluNixlBaseConnectorScheduler)
-    sched._qwen4_compress_ratio = 4
+    sched._pd_handoff_alignment = 4
     sched._prefill_backoff = lambda: 1
     request = SimpleNamespace(
         prompt_token_ids=[11, 12, 13],
@@ -99,6 +138,15 @@ def _kv_config(*, connector, role, caching=False):
             prefix_match_unit=None,
         ),
         kv_transfer_config=kv_cfg,
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                pd_handoff_alignment=4,
+                pd_required_connectors=(
+                    "IluNixlConnector",
+                    "IluNixlPullConnector",
+                ),
+            )
+        ),
     )
 
 
@@ -115,7 +163,7 @@ def test_qwen4_pd_resume_requires_ple_pull_connector() -> None:
     _verify_prefix_caching_support(
         _kv_config(connector="IluNixlPullConnector", role="kv_producer")
     )
-    assert is_qwen4_ple_pd_endpoint(
+    assert pd_endpoint_satisfies_requirements(
         _kv_config(connector="IluNixlConnector", role="kv_both")
     )
 
@@ -131,15 +179,13 @@ def test_qwen4_pd_resume_requires_ple_pull_connector() -> None:
         _verify_prefix_caching_support(_kv_config(connector=None, role="kv_consumer"))
 
 
-def test_qwen4_keep_positive_truncates_to_compress_boundary() -> None:
-    from types import SimpleNamespace
-
+def test_pd_keep_positive_truncates_to_declared_alignment() -> None:
     from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl.base_scheduler import (
         IluNixlBaseConnectorScheduler,
     )
 
     sched = object.__new__(IluNixlBaseConnectorScheduler)
-    sched._qwen4_compress_ratio = 4
+    sched._pd_handoff_alignment = 4
     sched._prefill_backoff = lambda: 1
     request = SimpleNamespace(
         prompt_token_ids=list(range(25)),

@@ -97,7 +97,8 @@ def test_resolve_fp8_kv_scale_online_default(monkeypatch):
     "raw", ["0", "-1", "NaN", "inf", "-inf", "1e-50", "1e-39", "1e-14", "1e39", "bad"]
 )
 def test_fp8_kv_scale_rejects_invalid_override(monkeypatch, raw):
-    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raw)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", raw)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
     with pytest.raises(ValueError, match="VLLM_ILU_GLM_DSA_FP8_KV_SCALE"):
         attn_mod._resolve_glm_dsa_fp8_kv_scale("model.layers.0.self_attn.attn")
 
@@ -483,7 +484,9 @@ def _make_sparse_mla(
     max_batched_tokens=8192,
 ):
     """Exercise the actual constructor, including TP1's 64 local heads."""
-    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", env_enabled)
+    monkeypatch.setenv(
+        "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", "1" if env_enabled else "0"
+    )
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.02" if scale_frozen else "")
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
     monkeypatch.setattr(
@@ -522,9 +525,7 @@ def _make_sparse_mla(
 @pytest.mark.parametrize("limit", [1, 65535, 65536])
 @pytest.mark.parametrize("available", [True, False])
 def test_prefill_q_pack_slot_capacity(monkeypatch, limit, available):
-    from vllm import envs
-
-    monkeypatch.setattr(envs, "VLLM_ILU_GLM_DSA_PREPARE_FUSION", False)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PREPARE_FUSION", "0")
     monkeypatch.setattr(attn_mod, "is_ivcore30", lambda: True)
     native = (
         SimpleNamespace(glm_dsa_prepare=object()) if available else SimpleNamespace()
@@ -716,7 +717,7 @@ def test_prefill_q_pack_matches_split_ops(monkeypatch, cuda_device, heads, token
     """Pack Q with negative slots, then insert the normalized KV exactly once."""
     if not attn_mod.is_ivcore30():
         pytest.skip("GLM DSA prefill Q packing requires ivcore30")
-    monkeypatch.setattr(attn_mod.envs, "VLLM_ILU_GLM_DSA_PREPARE_FUSION", False)
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_PREPARE_FUSION", "0")
     mla = _make_sparse_mla(
         monkeypatch, num_heads=heads, max_batched_tokens=tokens, env_enabled=False
     ).to(cuda_device)
@@ -919,8 +920,34 @@ def test_resolve_fp8_kv_scale_vlm_prefix_validation_and_strict_mtp(
     bad_val_path.write_text(
         json.dumps({"model.layers.0.self_attn.attn": 0.0}), encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="finite positive float"):
+    with pytest.raises(ValueError, match="expected a finite float32 KV scale >= 1e-12"):
         attn_mod._load_glm_dsa_fp8_kv_scale_table(str(bad_val_path))
+
+    below_min_path = tmp_path / "below_min.json"
+    below_min_path.write_text(
+        json.dumps({"model.layers.0.self_attn.attn": 9.9e-13}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="expected a finite float32 KV scale >= 1e-12"):
+        attn_mod._load_glm_dsa_fp8_kv_scale_table(str(below_min_path))
+
+    exact_min_path = tmp_path / "exact_min.json"
+    exact_min_path.write_text(
+        json.dumps({"model.layers.0.self_attn.attn": 1e-12}), encoding="utf-8"
+    )
+    exact_table = attn_mod._load_glm_dsa_fp8_kv_scale_table(str(exact_min_path))
+    assert exact_table["model.layers.0.self_attn.attn"] == pytest.approx(1e-12)
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "9.9e-13")
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
+    with pytest.raises(ValueError, match="expected a finite float32 KV scale >= 1e-12"):
+        attn_mod._resolve_glm_dsa_fp8_kv_scale("model.layers.0.self_attn.attn")
+
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "1e-12")
+    s_min, src_min = attn_mod._resolve_glm_dsa_fp8_kv_scale(
+        "model.layers.0.self_attn.attn"
+    )
+    assert s_min == pytest.approx(1e-12)
+    assert src_min == "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
 
 
 @pytest.mark.parametrize("fail_warmup", [False, True])

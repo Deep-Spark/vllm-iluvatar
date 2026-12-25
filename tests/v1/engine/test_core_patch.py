@@ -971,3 +971,66 @@ def test_initial_coalesce_admits_partial_burst_after_budget_without_dummy_steps(
     assert orig_calls == 1
     assert engine._ilu_dp_prefill_sync_state.force_throttle is False
     assert engine._ilu_dp_prefill_sync_state.partial_steps == 0
+
+
+def test_initial_coalesce_skips_when_community_throttles_and_no_repeat_sleep(
+    monkeypatch,
+):
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=0.030,
+    )
+    sleeps = []
+    votes = 0
+
+    def all_reduce(state, op, group):
+        nonlocal votes
+        votes += 1
+        state[0], state[1], state[2] = 2, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+
+    wrapped_throttled = core._make_process_engine_step(
+        lambda _self: True, community_should_throttle=lambda _self: True
+    )
+    assert wrapped_throttled(engine) is False
+    assert sleeps == []
+    assert votes == 1
+    assert engine._ilu_dp_prefill_sync_state.force_throttle is True
+
+    engine._ilu_dp_prefill_sync_state.force_throttle = False
+    wrapped_blocked = core._make_process_engine_step(
+        lambda _self: False, community_should_throttle=lambda _self: False
+    )
+    assert wrapped_blocked(engine) is False
+    assert len(sleeps) == 3
+    assert wrapped_blocked(engine) is False
+    assert len(sleeps) == 3
+
+
+def test_initial_coalesce_sub_10ms_budget_clamps_slice(monkeypatch):
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=0.002,
+    )
+    sleeps = []
+
+    def all_reduce(state, op, group):
+        state[0], state[1], state[2] = 2, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+    wrapped = core._make_process_engine_step(lambda _self: True)
+    assert wrapped(engine) is True
+    assert sleeps == pytest.approx([0.002])

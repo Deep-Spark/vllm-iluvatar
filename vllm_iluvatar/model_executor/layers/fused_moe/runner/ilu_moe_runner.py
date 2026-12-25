@@ -598,10 +598,7 @@ class IluMoERunner(MoERunner):
             isinstance(hidden_states, torch.Tensor) and hidden_states.shape[0] == 0
         )
         schedule_shared = (
-            ag_rs
-            and self._shared_experts is not None
-            and not self._fse_fuse_gate
-            and not zero_local_tokens
+            ag_rs and self._shared_experts is not None and not self._fse_fuse_gate
         )
         if (
             ag_rs
@@ -641,14 +638,23 @@ class IluMoERunner(MoERunner):
         precomputed_topk = None
         if gate_after_dispatch:
             router_logits = None
-        elif zero_local_tokens and self.gate is not None:
-            router_logits = hidden_states.new_empty(
-                (0, int(self.gate.weight.shape[0])), dtype=torch.float32
-            )
         elif self.gate is not None:
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
-                router_logits = F.linear(hidden_states, self._combined_gate_weight)
+                if zero_local_tokens:
+                    router_logits = hidden_states.new_empty(
+                        (0, int(self._combined_gate_weight.shape[0])),
+                        dtype=hidden_states.dtype,
+                    )
+                else:
+                    router_logits = F.linear(hidden_states, self._combined_gate_weight)
+            elif zero_local_tokens:
+                gate_out_dtype = (
+                    getattr(self.gate, "out_dtype", None) or hidden_states.dtype
+                )
+                router_logits = hidden_states.new_empty(
+                    (0, int(self.gate.weight.shape[0])), dtype=gate_out_dtype
+                )
             else:
                 if (
                     not has_collective_dispatch

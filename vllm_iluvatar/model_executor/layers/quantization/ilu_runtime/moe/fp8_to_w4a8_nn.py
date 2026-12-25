@@ -184,6 +184,14 @@ class IluFp8ToW4A8NNOnlineMoEMethod(IluW4A8NNMoEMethod):
         params_dtype,
         **attrs,
     ):
+        if (
+            getattr(layer, "expert_map", None) is not None
+            and getattr(layer, "expert_placement_strategy", "linear") != "linear"
+        ):
+            raise ValueError(
+                f"{type(self).__name__} EP only supports linear expert placement, "
+                f"got {layer.expert_placement_strategy!r}"
+            )
         h, i = hidden_size, intermediate_size_per_partition
         moe = layer.moe_config
         if (

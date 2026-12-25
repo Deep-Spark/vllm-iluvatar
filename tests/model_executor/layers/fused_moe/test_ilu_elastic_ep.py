@@ -319,35 +319,24 @@ class TestEplbDpSliceAndChunkedAllgather:
             ],
             dtype=np.int64,
         )
-        # Global int8 weights and float32 scales per logical expert id (value encodes id).
+
+        # Non-constant per-element payloads so any within-tensor offset bug fails.
+        def _w_pat(eid: int) -> torch.Tensor:
+            return (int(eid) * 20 + torch.arange(32, dtype=torch.int8)).reshape(4, 8)
+
+        def _s_pat(eid: int) -> torch.Tensor:
+            return float(eid) * 10.0 + torch.tensor(
+                [0.25, 0.5, 0.75, 1.0], dtype=torch.float32
+            )
+
         rank_w = [
             [
-                torch.stack(
-                    [
-                        torch.full((4, 8), int(e), dtype=torch.int8)
-                        for e in old_map[0, :3]
-                    ]
-                ),
-                torch.stack(
-                    [
-                        torch.full((4,), float(e) + 0.5, dtype=torch.float32)
-                        for e in old_map[0, :3]
-                    ]
-                ),
+                torch.stack([_w_pat(int(e)) for e in old_map[0, :3]]),
+                torch.stack([_s_pat(int(e)) for e in old_map[0, :3]]),
             ],
             [
-                torch.stack(
-                    [
-                        torch.full((4, 8), int(e), dtype=torch.int8)
-                        for e in old_map[0, 3:]
-                    ]
-                ),
-                torch.stack(
-                    [
-                        torch.full((4,), float(e) + 0.5, dtype=torch.float32)
-                        for e in old_map[0, 3:]
-                    ]
-                ),
+                torch.stack([_w_pat(int(e)) for e in old_map[0, 3:]]),
+                torch.stack([_s_pat(int(e)) for e in old_map[0, 3:]]),
             ],
         ]
         unchanged_w = [
@@ -446,12 +435,8 @@ class TestEplbDpSliceAndChunkedAllgather:
         assert calls == [(2, 1, 32), (2, 1, 32), (2, 1, 32), (2, 2, 16), (2, 1, 16)]
         expected_ids = [4, 0, 3]
         for j, eid in enumerate(expected_ids):
-            assert torch.equal(
-                rank_w[0][0][j], torch.full((4, 8), eid, dtype=torch.int8)
-            )
-            assert torch.equal(
-                rank_w[0][1][j], torch.full((4,), float(eid) + 0.5, dtype=torch.float32)
-            )
+            assert torch.equal(rank_w[0][0][j], _w_pat(eid))
+            assert torch.equal(rank_w[0][1][j], _s_pat(eid))
 
     def test_glm_loop_load_decoder_weights_redundant_experts_and_packed_gate_up(
         self, monkeypatch
@@ -466,11 +451,13 @@ class TestEplbDpSliceAndChunkedAllgather:
                 self.w13 = nn.Parameter(torch.zeros((3, 4, 2)))
                 self.w2 = nn.Parameter(torch.zeros((3, 2, 2)))
                 self.calls: list[tuple[str, int, str]] = []
+                self.payloads: dict[tuple[str, int, str], torch.Tensor] = {}
 
                 def _loader(
                     param, tensor, name, *, shard_id, expert_id, return_success
                 ):
                     self.calls.append((name, expert_id, shard_id))
+                    self.payloads[(name, expert_id, shard_id)] = tensor.clone()
                     return True
 
                 self.w13.weight_loader = _loader
@@ -508,9 +495,16 @@ class TestEplbDpSliceAndChunkedAllgather:
             glm_model, "fused_moe_make_expert_params_mapping", fake_mapping
         )
         mod = _DummyModule()
+        gate_up = torch.stack(
+            [
+                torch.cat([torch.full((2, 2), 11.0), torch.full((2, 2), 13.0)], dim=0),
+                torch.cat([torch.full((2, 2), 21.0), torch.full((2, 2), 23.0)], dim=0),
+            ]
+        )
+        down = torch.stack([torch.full((2, 2), 12.0), torch.full((2, 2), 22.0)])
         packed_weights = [
-            ("layers.0.mlp.experts.gate_up_proj", torch.ones((2, 4, 2))),
-            ("layers.0.mlp.experts.down_proj", torch.ones((2, 2, 2))),
+            ("layers.0.mlp.experts.gate_up_proj", gate_up),
+            ("layers.0.mlp.experts.down_proj", down),
         ]
         loaded = glm_model.load_decoder_weights(
             mod, packed_weights, num_experts=2, num_redundant_experts=1
@@ -519,8 +513,91 @@ class TestEplbDpSliceAndChunkedAllgather:
             "layers.0.mlp.experts.w13_weight",
             "layers.0.mlp.experts.w2_weight",
         }
-        # Logical expert 0 must populate both slot 0 and redundant slot 2 for w1, w3, w2.
-        assert ("layers.0.mlp.experts.w13_weight", 0, "w1") in mod.calls
-        assert ("layers.0.mlp.experts.w13_weight", 2, "w1") in mod.calls
-        assert ("layers.0.mlp.experts.w13_weight", 2, "w3") in mod.calls
-        assert ("layers.0.mlp.experts.w2_weight", 2, "w2") in mod.calls
+        assert torch.equal(
+            mod.payloads[("layers.0.mlp.experts.w13_weight", 0, "w1")],
+            torch.full((2, 2), 11.0),
+        )
+        assert torch.equal(
+            mod.payloads[("layers.0.mlp.experts.w13_weight", 2, "w1")],
+            torch.full((2, 2), 11.0),
+        )
+        assert torch.equal(
+            mod.payloads[("layers.0.mlp.experts.w13_weight", 2, "w3")],
+            torch.full((2, 2), 13.0),
+        )
+        assert torch.equal(
+            mod.payloads[("layers.0.mlp.experts.w2_weight", 2, "w2")],
+            torch.full((2, 2), 12.0),
+        )
+        assert torch.equal(
+            mod.payloads[("layers.0.mlp.experts.w2_weight", 1, "w2")],
+            torch.full((2, 2), 22.0),
+        )
+
+    def test_dp_slice_respects_unpadded_tokens_and_sp_ep_group(self, monkeypatch):
+        from types import SimpleNamespace
+
+        import vllm.distributed as vllm_dist
+        import vllm.forward_context as fwd_ctx_mod
+
+        dp_md = SimpleNamespace(
+            local_sizes=[1, 2, 3, 1],
+            get_chunk_sizes_across_dp_rank=lambda: [1, 2, 3, 1],
+        )
+        monkeypatch.setattr(fwd_ctx_mod, "is_forward_context_available", lambda: True)
+        monkeypatch.setattr(
+            fwd_ctx_mod,
+            "get_forward_context",
+            lambda: SimpleNamespace(dp_metadata=dp_md),
+        )
+        monkeypatch.setattr(
+            vllm_dist,
+            "get_ep_group",
+            lambda: SimpleNamespace(world_size=4, rank_in_group=2),
+        )
+        monkeypatch.setattr(
+            vllm_dist,
+            "get_dp_group",
+            lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+        )
+
+        topk_ids = torch.tensor([[0], [0], [0], [1], [2], [3], [0]], dtype=torch.int32)
+        expert_load = torch.zeros(4, dtype=torch.int32)
+        logical_map = torch.arange(4, dtype=torch.int32).unsqueeze(1)
+        replica_count = torch.ones(4, dtype=torch.int32)
+        record_enabled = torch.tensor([1], dtype=torch.int32)
+        unpadded = torch.tensor([2], dtype=torch.int32)
+
+        ilu_eplb_map_and_record(
+            topk_ids,
+            expert_load,
+            logical_map,
+            replica_count,
+            record_enabled,
+            num_unpadded_tokens=unpadded,
+        )
+        assert expert_load.tolist() == [0, 1, 1, 0]
+
+    def test_fp8_to_w4a8_nn_supports_eplb_and_rejects_non_linear_placement(self):
+        from types import SimpleNamespace
+
+        import pytest
+
+        from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.moe.fp8_to_w4a8_nn import (
+            IluFp8ToW4A8NNOnlineMoEMethod,
+        )
+
+        method = object.__new__(IluFp8ToW4A8NNOnlineMoEMethod)
+        assert method.supports_eplb is True
+        bad_layer = SimpleNamespace(
+            expert_map=torch.tensor([0, 1]),
+            expert_placement_strategy="round_robin",
+        )
+        with pytest.raises(ValueError, match="linear expert placement"):
+            method.create_weights(
+                bad_layer,
+                num_experts=2,
+                hidden_size=128,
+                intermediate_size_per_partition=64,
+                params_dtype=torch.bfloat16,
+            )

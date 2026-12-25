@@ -75,6 +75,44 @@ def get_glm_loop_pp_plan(model: Any) -> GlmLoopPPPlan | None:
     return None
 
 
+def is_pp2_dp_1f1b_statically_eligible(
+    vllm_config: Any,
+    plan: GlmLoopPPPlan | None,
+) -> bool:
+    """Single source of truth for static PP=2 DP>1 1F1B eligibility.
+
+    Shared by worker ``should_use_loop_subring_pipeline`` and
+    ``GlmLoopModel.forward`` so outer/inner PP P2P ownership never diverges.
+    """
+    if (
+        not ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE
+        or not ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_DP
+        or plan is None
+        or plan.pp_size != 2
+        or plan.layout.cycles != 2
+    ):
+        return False
+    num_loop_stages = plan.last_loop_rank - plan.first_loop_rank + 1
+    if num_loop_stages != 2:
+        return False
+    parallel = vllm_config.parallel_config
+    dp_size = int(getattr(parallel, "data_parallel_size", 1) or 1)
+    if (
+        dp_size <= 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel, "decode_context_parallel_size", 1) != 1
+    ):
+        return False
+    comp = getattr(vllm_config, "compilation_config", None)
+    return comp is None or comp.cudagraph_mode == CUDAGraphMode.NONE
+
+
+def normalize_pp2_1f1b_cfg_chunks() -> int:
+    """Normalize ``SUBRING_CHUNKS`` identically on active and idle DP ranks."""
+    env_chunks = int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS)
+    return max(2, env_chunks) if env_chunks > 0 else 4
+
+
 def should_use_loop_subring_pipeline(
     vllm_config: Any,
     model: Any,
@@ -108,21 +146,16 @@ def should_use_loop_subring_pipeline(
         # Opt-in DP-aware 2-stage Looped-PP 1F1B mode: hand internal S0<->S1 P2P
         # to GlmLoopModel on every eager step so active and idle DP ranks decide
         # the identical microbatch count K after dp_metadata all-reduce.
-        if (
-            not ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_DP
-            or plan.pp_size != 2
-            or num_loop_stages != 2
-        ):
+        if not is_pp2_dp_1f1b_statically_eligible(vllm_config, plan):
             return 0
-        comp = vllm_config.compilation_config
-        if comp.cudagraph_mode != CUDAGraphMode.NONE:
-            return 0
-        return max(2, cfg_chunks) if cfg_chunks > 0 else 4
+        return normalize_pp2_1f1b_cfg_chunks()
 
     rows = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0))
+    # Custom chunk override is valid ONLY for PP=2 1F1B; PP>2 synchronous
+    # sub-ring must stay locked to num_loop_stages to avoid P2P deadlock.
     target_chunks = (
         max(2, cfg_chunks)
-        if (num_loop_stages == 2 and cfg_chunks > 0)
+        if (plan.pp_size == 2 and num_loop_stages == 2 and cfg_chunks >= 2)
         else num_loop_stages
     )
     min_tokens = max(
@@ -276,16 +309,30 @@ def slice_indexer_decode_metadata(
         if dec.seq_lens.ndim == 2
         else dec.seq_lens[ds:de].contiguous()
     )
-    sub_dec_lens = (
-        dec.decode_lens[r0:r1].contiguous()
-        if dec.decode_lens.shape[0] == num_decodes
-        else torch.tensor(sub_q_lens, dtype=dec.decode_lens.dtype, device=device)
+    truncated = any(
+        sub_q_lens[i] != (cu_q_cpu[r0 + i + 1] - cu_q_cpu[r0 + i])
+        for i in range(len(kept_reqs))
     )
-    sub_per_req = (
-        dec.per_req_decode_lens[r0:r1].contiguous()
-        if dec.per_req_decode_lens is not None
-        else None
-    )
+    if truncated:
+        sub_dec_lens = torch.tensor(
+            sub_q_lens, dtype=dec.decode_lens.dtype, device=device
+        )
+        sub_per_req = (
+            torch.tensor(sub_q_lens, dtype=dec.per_req_decode_lens.dtype, device=device)
+            if dec.per_req_decode_lens is not None
+            else None
+        )
+    else:
+        sub_dec_lens = (
+            dec.decode_lens[r0:r1].contiguous()
+            if dec.decode_lens.shape[0] == num_decodes
+            else torch.tensor(sub_q_lens, dtype=dec.decode_lens.dtype, device=device)
+        )
+        sub_per_req = (
+            dec.per_req_decode_lens[r0:r1].contiguous()
+            if dec.per_req_decode_lens is not None
+            else None
+        )
     sub_dec = replace(
         dec,
         block_table=sub_bt,

@@ -51,9 +51,31 @@ def _resolve_dp_token_slice(num_tokens: int) -> tuple[int, int] | None:
     sizes_list = sizes.tolist() if isinstance(sizes, torch.Tensor) else list(sizes)
     if len(sizes_list) <= 1 or sum(sizes_list) != num_tokens:
         return None
-    dp_rank = get_dp_group().rank_in_group
-    tok_start = sum(sizes_list[:dp_rank])
-    return tok_start, tok_start + sizes_list[dp_rank]
+    from vllm.distributed import get_ep_group
+
+    try:
+        ep_group = get_ep_group()
+    except AssertionError:
+        ep_group = None
+    dp_group = get_dp_group()
+    ep_ws = getattr(ep_group, "world_size", None)
+    dp_ws = getattr(dp_group, "world_size", None)
+    if ep_ws is not None and len(sizes_list) == ep_ws:
+        rank = ep_group.rank_in_group
+    elif (
+        dp_ws is not None
+        and len(sizes_list) == dp_ws
+        or (
+            ep_ws is None
+            and dp_ws is None
+            and 0 <= dp_group.rank_in_group < len(sizes_list)
+        )
+    ):
+        rank = dp_group.rank_in_group
+    else:
+        return None
+    tok_start = sum(sizes_list[:rank])
+    return tok_start, tok_start + sizes_list[rank]
 
 
 def ilu_eplb_map_and_record(
@@ -97,6 +119,9 @@ def ilu_eplb_map_and_record(
     if dp_slice is not None:
         tok_start, tok_end = dp_slice
         rec_mask &= (token_idx >= tok_start) & (token_idx < tok_end)
+        if num_unpadded_tokens is not None:
+            u_tok = num_unpadded_tokens.reshape(-1)[0].to(torch.int64)
+            rec_mask &= token_idx < (tok_start + u_tok)
     elif num_unpadded_tokens is not None:
         is_unpadded = idx < (
             num_unpadded_tokens.reshape(-1)[0].to(torch.int64) * num_active_experts
@@ -339,8 +364,6 @@ def _install_rebalance_patches() -> None:
     if getattr(rebalance_execute, "_ilu_elastic_ep_patched", False):
         return
 
-    _orig = rebalance_execute.rearrange_expert_weights_inplace
-
     def rearrange_expert_weights_inplace(
         old_global_expert_indices,
         new_global_expert_indices,
@@ -360,8 +383,8 @@ def _install_rebalance_patches() -> None:
                 ep_rank=ep_group.rank(),
                 ep_size=ep_group.size(),
                 expert_weights=expert_weights,
-                old_global_expert_indices_cpu=old_global_expert_indices.cpu().numpy(),
-                new_global_expert_indices_cpu=new_global_expert_indices.cpu().numpy(),
+                old_global_expert_indices_cpu=None,
+                new_global_expert_indices_cpu=None,
                 ep_group=ep_group,
                 expert_buffer=expert_buffer,
                 is_profile=True,

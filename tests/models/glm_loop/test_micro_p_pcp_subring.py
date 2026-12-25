@@ -1007,7 +1007,9 @@ def test_forward_pp2_1f1b_matches_serial_and_handles_zero_microbatches(
     monkeypatch.setattr(glm_model, "pp2_send_tensor", fake_send)
     monkeypatch.setattr(glm_model, "pp2_recv_tensor", fake_recv)
     monkeypatch.setattr(glm_model, "pp2_swap_tensors", fake_swap)
-    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "4")
+    monkeypatch.setenv(
+        "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "32" if k_chunks == 1 else "4"
+    )
     monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS", str(k_chunks))
 
     tls = threading.local()
@@ -1088,7 +1090,8 @@ def test_forward_pp2_1f1b_matches_serial_and_handles_zero_microbatches(
     assert sum(sz[0] for sz in s0.layers[2].seen_dp_sizes) == num_tokens
 
 
-def test_pp2_1f1b_idle_dp_rank_dummy_run_none_attn_metadata(monkeypatch):
+@pytest.mark.parametrize("dummy_attn_md", [None, {"dummy": SimpleNamespace()}])
+def test_pp2_1f1b_idle_dp_rank_dummy_run_none_attn_metadata(monkeypatch, dummy_attn_md):
     """Idle DP ranks (_dummy_run with attn_metadata=None, num_tokens=1) must
     enter _forward_pp2_1f1b with the same K as active DP ranks so EP collectives
     and S0<->S1 P2P stay lockstep without deadlock."""
@@ -1175,6 +1178,7 @@ def test_pp2_1f1b_idle_dp_rank_dummy_run_none_attn_metadata(monkeypatch):
             self.norm = _DummyNorm()
             self._entry_topk_buffer = None
             self._exit_topk_buffer = None
+            self._pp2_dp_1f1b_static_ok = True
 
         def _make_step(self, positions, hidden):
             return SimpleNamespace(
@@ -1202,7 +1206,7 @@ def test_pp2_1f1b_idle_dp_rank_dummy_run_none_attn_metadata(monkeypatch):
 
     def _run_stage(r: int):
         try:
-            tls.ctx = SimpleNamespace(attn_metadata=None, dp_metadata=dp_md)
+            tls.ctx = SimpleNamespace(attn_metadata=dummy_attn_md, dp_metadata=dp_md)
             tls.pp = SimpleNamespace(ranks=[0, 1], device_group=None)
             m = _DummyModel(r)
             inter = (
@@ -1233,3 +1237,277 @@ def test_pp2_1f1b_idle_dp_rank_dummy_run_none_attn_metadata(monkeypatch):
     # stage 1 has 3 owned slots (1 c0 + 1 c1 + 1 coda) * 4 = 12.
     assert layer_calls[0] == 12
     assert layer_calls[1] == 12
+
+
+@pytest.mark.parametrize("k_chunks", [1, 2, 3, 4])
+def test_forward_pp2_1f1b_cross_stage_topk_both_cycles(monkeypatch, k_chunks):
+    import queue
+    import threading
+
+    import torch.nn as nn
+    from vllm.forward_context import DPMetadata
+
+    from vllm_iluvatar.models.glm_loop import model as glm_model
+
+    layout = GlmLoopLayout(prelude_layers=2, loop_layers=4, cycles=2, coda_layers=2)
+    idx_types = [
+        "full" if i % 2 == 0 else "shared" for i in range(layout.physical_layers)
+    ]
+    h_dim, top_k, num_tokens = 8, 4, 13
+    torch.manual_seed(123)
+    x_in = torch.randn((num_tokens, h_dim), dtype=torch.bfloat16)
+    gates = nn.ModuleList(
+        [nn.Linear(h_dim, 1, dtype=torch.bfloat16) for _ in range(layout.cycles)]
+    )
+    phys_scales = [0.5 + 0.04 * i for i in range(layout.physical_layers)]
+
+    ch: dict[tuple[int, int], queue.Queue] = {
+        (0, 1): queue.Queue(),
+        (1, 0): queue.Queue(),
+    }
+
+    def fake_send(tensor, peer, pg):
+        if tensor.numel() > 0:
+            ch[(1 - peer, peer)].put(tensor.contiguous().clone())
+
+    def fake_recv(shape, dtype, device, peer, pg):
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if out.numel() > 0:
+            out.copy_(ch[(peer, 1 - peer)].get(timeout=5.0))
+        return out
+
+    def fake_swap(send_t, recv_shape, recv_dtype, peer, pg):
+        if send_t.numel() > 0:
+            ch[(1 - peer, peer)].put(send_t.contiguous().clone())
+        out = torch.empty(recv_shape, dtype=recv_dtype, device=send_t.device)
+        if out.numel() > 0:
+            out.copy_(ch[(peer, 1 - peer)].get(timeout=5.0))
+        return out
+
+    monkeypatch.setattr(glm_model, "pp2_send_tensor", fake_send)
+    monkeypatch.setattr(glm_model, "pp2_recv_tensor", fake_recv)
+    monkeypatch.setattr(glm_model, "pp2_swap_tensors", fake_swap)
+    monkeypatch.setenv(
+        "VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "32" if k_chunks == 1 else "4"
+    )
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS", str(k_chunks))
+
+    expected_c0 = torch.arange(num_tokens * top_k, dtype=torch.int32).reshape(
+        num_tokens, top_k
+    )
+    expected_c1 = expected_c0 + 1000
+    recv_c0: list[torch.Tensor] = []
+    recv_c1: list[torch.Tensor] = []
+
+    class _ToyLayer(nn.Module):
+        def __init__(self, phys: int, slot: int, model_ref):
+            super().__init__()
+            self.scale = phys_scales[phys]
+            self.slot = slot
+            self.is_moe = False
+            self.mlp = None
+            self.model_ref = model_ref
+
+        def forward(self, hidden, residual, step, extra_add=None):
+            n = hidden.shape[0]
+            if n == 0:
+                return hidden, residual
+            off = step.topk_offset
+            if self.model_ref.pp_plan.sends_topk:
+                if self.slot == 2:
+                    self.model_ref._exit_topk_buffer[off : off + n].copy_(
+                        expected_c0[off : off + n]
+                    )
+                elif self.slot == 6:
+                    self.model_ref._exit_topk_buffer[off : off + n].copy_(
+                        expected_c1[off : off + n]
+                    )
+            if self.model_ref.pp_plan.recvs_topk:
+                if self.slot == 3:
+                    recv_c0.append(
+                        self.model_ref._entry_topk_buffer[off : off + n].clone()
+                    )
+                elif self.slot == 7:
+                    recv_c1.append(
+                        self.model_ref._entry_topk_buffer[off : off + n].clone()
+                    )
+            if residual is None:
+                residual = hidden.clone()
+                h = hidden
+            else:
+                residual = residual + hidden
+                h = residual
+            return h * self.scale, residual
+
+    def _build_stage(r: int):
+        plan = build_glm_loop_pp_plan(
+            layout, idx_types, pp_rank=r, pp_size=2, partition_str="3,5"
+        )
+        m = object.__new__(glm_model.GlmLoopModel)
+        nn.Module.__init__(m)
+        m.config = SimpleNamespace(hidden_size=h_dim, index_topk=top_k)
+        m.layout = layout
+        m.pp_plan = plan
+        m.loop_damp_gates = gates
+        m.norm = lambda h, r=None: (h + r, h + r) if r is not None else h
+        m._exit_topk_buffer = (
+            torch.zeros((num_tokens, top_k), dtype=torch.int32)
+            if plan.sends_topk
+            else None
+        )
+        m._entry_topk_buffer = (
+            torch.full((num_tokens, top_k), -1, dtype=torch.int32)
+            if plan.recvs_topk
+            else None
+        )
+        m.layers = nn.ModuleList(
+            [
+                _ToyLayer(layout.slot_to_physical(s), s, m)
+                for s in range(layout.effective_layers)
+            ]
+        )
+        return m
+
+    s0, s1 = _build_stage(0), _build_stage(1)
+    assert s0.pp_plan.sends_topk and s1.pp_plan.recvs_topk
+    tls = threading.local()
+    monkeypatch.setattr(glm_model, "get_forward_context", lambda: tls.ctx)
+    monkeypatch.setattr(glm_model, "get_pp_group", lambda: tls.pp)
+    errors: list[BaseException] = []
+
+    def _run(r: int, mod):
+        try:
+            orig_dp = DPMetadata(
+                num_tokens_across_dp_cpu=torch.tensor(
+                    [num_tokens, 16], dtype=torch.int32
+                )
+            )
+            orig_dp.all_ranks_decode_only = False
+            tls.ctx = SimpleNamespace(
+                attn_metadata={"dummy": SimpleNamespace()}, dp_metadata=orig_dp
+            )
+            tls.pp = SimpleNamespace(ranks=[0, 1], device_group=None)
+            step = SimpleNamespace(
+                rope=torch.zeros((num_tokens, 2)),
+                cos_sin=torch.zeros((num_tokens, 2)),
+                cos_sin_fp32=None,
+                token_pos=torch.arange(num_tokens, dtype=torch.int64),
+                topk_offset=0,
+            )
+            h_arg = x_in.clone() if r == 0 else torch.empty_like(x_in)
+            mod._forward_pp2_1f1b(k_chunks, num_tokens, h_arg, step)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t0 = threading.Thread(target=_run, args=(0, s0))
+    t1 = threading.Thread(target=_run, args=(1, s1))
+    t0.start()
+    t1.start()
+    t0.join(timeout=10.0)
+    t1.join(timeout=10.0)
+    assert not errors, f"Stage raised: {errors}"
+    assert torch.equal(torch.cat(recv_c0, dim=0), expected_c0)
+    assert torch.equal(torch.cat(recv_c1, dim=0), expected_c1)
+
+
+def test_pp2_dp_1f1b_review_regressions(monkeypatch):
+    from vllm_iluvatar.models.glm_loop import model as glm_model
+    from vllm_iluvatar.models.glm_loop.loop_pipeline import (
+        is_pp2_dp_1f1b_statically_eligible,
+        normalize_pp2_1f1b_cfg_chunks,
+        slice_indexer_decode_metadata,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+        IluDeepSeekV32IndexerDecodeMetadata,
+    )
+
+    layout = _glm54_layout()
+
+    # 1. PP>2 with 2 loop stages ignores custom SUBRING_CHUNKS (no P2P deadlock).
+    plan_pp4 = build_glm_loop_pp_plan(
+        layout, ["full"] * 78, pp_rank=1, pp_size=4, partition_str="26,14,14,24"
+    )
+    assert plan_pp4.last_loop_rank - plan_pp4.first_loop_rank + 1 == 2
+    model_pp4 = SimpleNamespace(
+        language_model=SimpleNamespace(model=SimpleNamespace(pp_plan=plan_pp4))
+    )
+    cfg_dp1 = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=(),
+        ),
+    )
+    sched_big = SimpleNamespace(
+        total_num_scheduled_tokens=4096,
+        num_scheduled_tokens={"r0": 4096},
+    )
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE", "1")
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS", "4")
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_MIN_TOKENS", "1024")
+    assert should_use_loop_subring_pipeline(cfg_dp1, model_pp4, sched_big) == 2
+
+    # 2. Non-NONE cudagraph_mode rejects DP 1F1B symmetrically on worker and model.
+    plan_pp2 = build_glm_loop_pp_plan(
+        layout, ["full"] * 78, pp_rank=0, pp_size=2, partition_str="38,40"
+    )
+    model_pp2 = SimpleNamespace(
+        language_model=SimpleNamespace(model=SimpleNamespace(pp_plan=plan_pp2))
+    )
+    cfg_dp8_cg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=8,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2, 4],
+        ),
+    )
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_DP", "1")
+    assert is_pp2_dp_1f1b_statically_eligible(cfg_dp8_cg, plan_pp2) is False
+    assert should_use_loop_subring_pipeline(cfg_dp8_cg, model_pp2, sched_big) == 0
+
+    # 3. SUBRING_CHUNKS=1 normalizes identically to cfg_k=2 on active & idle ranks.
+    monkeypatch.setenv("VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS", "1")
+    assert normalize_pp2_1f1b_cfg_chunks() == 2
+
+    # 4. slice_indexer_decode_metadata updates decode_lens/per_req_decode_lens on q_len>1 truncation.
+    dec_mtp = IluDeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.arange(16, dtype=torch.int32).reshape(2, 8),
+        seq_lens=torch.tensor([128, 256], dtype=torch.int32),
+        decode_lens=torch.tensor([3, 3], dtype=torch.int32),
+        per_req_decode_lens=torch.tensor([3, 3], dtype=torch.int32),
+        requires_padding=False,
+        cu_seqlen_ks=torch.tensor([0, 0, 0, 128, 128, 128], dtype=torch.int32),
+        cu_seqlen_ke=torch.tensor([126, 127, 128, 382, 383, 384], dtype=torch.int32),
+        valid_lens=torch.tensor([126, 127, 128, 254, 255, 256], dtype=torch.int32),
+        cu_seqlens_kv=torch.tensor([0, 128, 384], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 3, 6], dtype=torch.int32),
+        max_context_len=256,
+        max_q_len=3,
+        max_kv_len=256,
+    )
+    sliced_dec, kept_reqs, kept_toks = slice_indexer_decode_metadata(
+        dec_mtp, 1, 5, 2, 6
+    )
+    assert sliced_dec is not None
+    assert kept_reqs == 2 and kept_toks == 4
+    assert sliced_dec.decode_lens.tolist() == [2, 2]
+    assert sliced_dec.per_req_decode_lens.tolist() == [2, 2]
+
+    # 5. GlmLoopMLP.forward preserves compute dtype on 0-row prequantized tuple.
+    mlp = object.__new__(glm_model.GlmLoopMLP)
+    empty_tuple = (
+        torch.empty((0, 16), dtype=torch.int8),
+        torch.empty((0, 1), dtype=torch.float32),
+        torch.bfloat16,
+    )
+    out_empty = mlp.forward(empty_tuple)
+    assert out_empty.shape == (0, 16)
+    assert out_empty.dtype == torch.bfloat16

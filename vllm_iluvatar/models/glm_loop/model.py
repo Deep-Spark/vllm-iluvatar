@@ -84,7 +84,9 @@ from .kernels import enter_region_fused
 from .layout import GlmLoopLayout, remap_glm_loop_weight_name
 from .loop_pipeline import (
     current_loop_subring_chunks,
+    is_pp2_dp_1f1b_statically_eligible,
     make_subring_dp_metadata,
+    normalize_pp2_1f1b_cfg_chunks,
     pp2_pack_state,
     pp2_recv_tensor,
     pp2_send_tensor,
@@ -133,7 +135,10 @@ class GlmLoopMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, hidden):
-        if hidden.shape[0] == 0:
+        if isinstance(hidden, tuple):
+            if hidden[0].shape[0] == 0:
+                return hidden[0].new_empty((0, hidden[0].shape[1]), dtype=hidden[2])
+        elif hidden.shape[0] == 0:
             return hidden.new_empty((0, hidden.shape[1]))
         gate_up = unquantized_linear(self.gate_up_proj, hidden)
         if isinstance(hidden, tuple):
@@ -758,6 +763,9 @@ class GlmLoopModel(nn.Module):
             pp_rank=pp_rank,
             pp_size=pp_size,
             partition_str=vllm_envs.VLLM_PP_LAYER_PARTITION,
+        )
+        self._pp2_dp_1f1b_static_ok = is_pp2_dp_1f1b_statically_eligible(
+            vllm_config, self.pp_plan
         )
         # Create an isolated sibling device group for multi-stage loopback
         # (last_loop_rank -> first_loop_rank). Every PP rank invokes
@@ -1485,12 +1493,7 @@ class GlmLoopModel(nn.Module):
             dp_sizes = (
                 raw_dp.tolist() if isinstance(raw_dp, torch.Tensor) else list(raw_dp)
             )
-            env_chunks = int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS)
-            cfg_k = (
-                subring_chunks
-                if subring_chunks >= 2
-                else (env_chunks if env_chunks > 0 else 4)
-            )
+            cfg_k = normalize_pp2_1f1b_cfg_chunks()
             k = resolve_dp_1f1b_chunks(
                 dp_sizes,
                 cfg_k,
@@ -1646,12 +1649,14 @@ class GlmLoopModel(nn.Module):
                     rx0 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
                     tx1 = _run_s0_c2a(0, rx0)
                     pp2_send_tensor(tx1, peer, pg)
+                    _send_cross_topk(0)
                 else:
                     rx0 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
                     _recv_cross_topk(0)
                     tx0 = _run_s1_c1b(0, rx0)
                     pp2_send_tensor(tx0, peer, pg)
                     rx1 = pp2_recv_tensor((n0, state_cols), dtype, device, peer, pg)
+                    _recv_cross_topk(0)
                     _run_s1_c2b(0, rx1)
             elif plan.pp_rank == 0:
                 tx = _run_s0_c1a(0)
@@ -1667,6 +1672,7 @@ class GlmLoopModel(nn.Module):
                     rx_c1b = pp2_swap_tensors(
                         tx_c2, (_len(m), state_cols), dtype, peer, pg
                     )
+                    _send_cross_topk(m - 1)
                     tx_next = _run_s0_c1a(m + 1)
                     pp2_send_tensor(tx_next, peer, pg)
                     _send_cross_topk(m + 1)
@@ -1675,8 +1681,10 @@ class GlmLoopModel(nn.Module):
                 rx_last = pp2_swap_tensors(
                     tx_c2_prev, (_len(k - 1), state_cols), dtype, peer, pg
                 )
+                _send_cross_topk(k - 2)
                 tx_c2_last = _run_s0_c2a(k - 1, rx_last)
                 pp2_send_tensor(tx_c2_last, peer, pg)
+                _send_cross_topk(k - 1)
             else:
                 rx_c1a = pp2_recv_tensor((_len(0), state_cols), dtype, device, peer, pg)
                 _recv_cross_topk(0)
@@ -1692,6 +1700,7 @@ class GlmLoopModel(nn.Module):
                     rx_c2a = pp2_swap_tensors(
                         tx_c1b, (_len(m - 1), state_cols), dtype, peer, pg
                     )
+                    _recv_cross_topk(m - 1)
                     _run_s1_c2b(m - 1, rx_c2a)
                     rx_c1a = pp2_recv_tensor(
                         (_len(m + 1), state_cols), dtype, device, peer, pg
@@ -1702,10 +1711,12 @@ class GlmLoopModel(nn.Module):
                 rx_c2_prev = pp2_swap_tensors(
                     tx_last, (_len(k - 2), state_cols), dtype, peer, pg
                 )
+                _recv_cross_topk(k - 2)
                 _run_s1_c2b(k - 2, rx_c2_prev)
                 rx_c2_last = pp2_recv_tensor(
                     (_len(k - 1), state_cols), dtype, device, peer, pg
                 )
+                _recv_cross_topk(k - 1)
                 _run_s1_c2b(k - 1, rx_c2_last)
         finally:
             fwd_ctx.attn_metadata = orig_attn_metadata
@@ -1806,12 +1817,9 @@ class GlmLoopModel(nn.Module):
         )
         subring_chunks = current_loop_subring_chunks()
         dp_1f1b_active = (
-            plan.pp_size == 2
-            and self.layout.cycles == 2
+            self._pp2_dp_1f1b_static_ok
             and not use_breakable_loop
             and not is_capturing_no_break
-            and ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_PIPELINE
-            and ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_DP
             and fwd_ctx is not None
             and fwd_ctx.dp_metadata is not None
         )
@@ -1821,6 +1829,7 @@ class GlmLoopModel(nn.Module):
             and not is_dummy
             and not use_breakable_loop
             and subring_chunks >= 2
+            and int(ilu_envs.VLLM_ILU_GLM_LOOP_SUBRING_CHUNKS) >= 2
         )
         if use_pp2_1f1b:
             return self._forward_pp2_1f1b(subring_chunks, num_tokens, hidden, step)

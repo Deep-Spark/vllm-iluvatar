@@ -744,6 +744,7 @@ def test_idle_dummy_short_circuit_symmetric_on_non_last_pp_rank():
 
         def _orig_dummy_run(self, sched, *args, **kwargs):
             self.execute_model(sched, dummy_run=True)
+            self.state_after_execute_model = self.execute_model_state
             self.kv_connector.set_disabled(False)
             if self.is_last_pp_rank:
                 self.execute_model_state = None
@@ -764,7 +765,9 @@ def test_idle_dummy_short_circuit_symmetric_on_non_last_pp_rank():
     r1 = _FakeRunner(is_last_pp_rank=False)
     with idle_dummy_batch_scope():
         r0._dummy_run("active_peer")
+    assert r0.state_after_execute_model is None
     assert r0.execute_model_state is None
+    assert r0.kv_disabled_calls == [False]
     assert r0.eplb_steps == 1
     r1.eplb_steps = 1  # active rank stepped via sample_tokens()
 
@@ -773,6 +776,8 @@ def test_idle_dummy_short_circuit_symmetric_on_non_last_pp_rank():
         with idle_dummy_batch_scope():
             r._dummy_run("all_idle")
     assert r0.eplb_steps == r1.eplb_steps == 1
+    assert r0.kv_disabled_calls == [False, False]
+    assert r1.kv_disabled_calls == [False]
 
     # Also verify pre-existing stale state still short-circuits cleanly.
     r0.execute_model_state = object()
@@ -785,5 +790,7 @@ def test_idle_dummy_short_circuit_symmetric_on_non_last_pp_rank():
     r_last = _FakeRunner(is_last_pp_rank=True)
     with idle_dummy_batch_scope():
         r_last._dummy_run("active_peer")
+    assert r_last.state_after_execute_model is not None
     assert r_last.execute_model_state is None
+    assert r_last.kv_disabled_calls == [False]
     assert r_last.eplb_steps == 1

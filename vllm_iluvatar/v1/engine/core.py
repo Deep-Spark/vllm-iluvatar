@@ -165,6 +165,7 @@ class DPPrefillSyncState:
     initial_coalesce_s: float = 0.0
     partial_steps: int = 0
     force_throttle: bool = False
+    coalesce_exhausted_while_waiting: bool = False
     sync_tensor: torch.Tensor | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -394,20 +395,33 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                 continuing_ranks,
             ) = _sync_votes()
 
+            if ready_ranks == 0 or decode_ranks > 0 or continuing_ranks > 0:
+                prefill_sync_state.coalesce_exhausted_while_waiting = False
+
+            admission_allowed = True
+            if (
+                prefill_sync_state.rearm_after_admission
+                and community_should_throttle is not None
+            ):
+                admission_allowed = not community_should_throttle(self)
+
             # Opt-in bounded idle-to-prefill burst coalescing: when waking from
-            # idle with only a subset of DP ranks populated, poll in fixed-count
-            # synchronized CPU slices (avoiding GPU dummy passes) until all DP
-            # ranks receive a request or the budget elapses.
+            # idle and admission is allowed with only a subset of DP ranks
+            # populated, poll in fixed-count synchronized CPU slices (avoiding
+            # GPU dummy passes) until all DP ranks receive a request or the
+            # budget elapses.
             coalesced_initial_burst = False
             if (
                 prefill_sync_state.initial_coalesce_s > 0
+                and admission_allowed
+                and not prefill_sync_state.coalesce_exhausted_while_waiting
                 and decode_ranks == 0
                 and continuing_ranks == 0
                 and 0 < ready_ranks < self.dp_size
                 and hasattr(self, "input_queue")
             ):
                 coalesced_initial_burst = True
-                slice_s = 0.010
+                slice_s = min(0.010, prefill_sync_state.initial_coalesce_s)
                 max_iters = max(
                     1, int(round(prefill_sync_state.initial_coalesce_s / slice_s))
                 )
@@ -441,13 +455,8 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                         or continuing_ranks > 0
                     ):
                         break
-
-            admission_allowed = True
-            if (
-                prefill_sync_state.rearm_after_admission
-                and community_should_throttle is not None
-            ):
-                admission_allowed = not community_should_throttle(self)
+                if decode_ranks == 0 and continuing_ranks == 0 and ready_ranks > 0:
+                    prefill_sync_state.coalesce_exhausted_while_waiting = True
 
             if (
                 coalesced_initial_burst

@@ -48,6 +48,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     graph_capture,
 )
 
+from vllm_iluvatar.ilu_util.cudagraph_registry import register_cuda_graph_manager
 from vllm_iluvatar.v1.worker.dp_utils import set_last_all_ranks_decode_only
 
 logger = init_logger(__name__)
@@ -106,6 +107,9 @@ def make_capture(original: Callable[..., None]) -> Callable[..., None]:
         create_forward_fn: Callable[..., Any],
         progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> None:
+        if isinstance(self, CudaGraphManager):
+            register_cuda_graph_manager(self)
+
         from vllm_iluvatar.distributed.device_communicators.ilu_communicator import (
             begin_multinode_graph_capture,
             end_multinode_graph_capture,

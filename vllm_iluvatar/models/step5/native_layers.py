@@ -15,27 +15,54 @@ class Step5GateLinear(GateLinear):
         self.register_buffer("_prepared_router_weight_nt", None, persistent=False)
         self._native_weights_ready = False
 
-    def prepare_native_weights(self):
+    def prepare_native_weights(self) -> bool:
+        """Refresh the BF16 kernel copies from the current router weight.
+
+        Buffers whose layout still matches are updated in place so CUDA graphs
+        keep pointing at the same storage. Returns True when a layout changed,
+        in which case previously captured graphs must be discarded.
+        """
         if not self.is_unquantized or self.bias is not None:
             raise ValueError(
                 "Step5 native router requires unquantized bias-free weights"
             )
         prepared_nt = self.weight.bfloat16().contiguous()
         if torch.equal(prepared_nt.float(), self.weight):
-            self._prepared_router_weight = (
+            prepared_nn = (
                 prepared_nt.t().contiguous()
                 if all(dim % 32 == 0 for dim in prepared_nt.shape)
                 else None
             )
-            self._prepared_router_weight_nt = (
+            native_nt = (
                 prepared_nt
                 if prepared_nt.shape[1] == 4096 and prepared_nt.shape[0] % 16 == 0
                 else None
             )
         else:
-            self._prepared_router_weight = None
-            self._prepared_router_weight_nt = None
+            prepared_nn = native_nt = None
+        layout_changed = False
+        for name, prepared in (
+            ("_prepared_router_weight", prepared_nn),
+            ("_prepared_router_weight_nt", native_nt),
+        ):
+            previous = getattr(self, name, None)
+            if previous is None and prepared is None:
+                setattr(self, name, None)
+                continue
+            if (
+                previous is not None
+                and prepared is not None
+                and previous.shape == prepared.shape
+                and previous.stride() == prepared.stride()
+                and previous.dtype == prepared.dtype
+                and previous.device == prepared.device
+            ):
+                previous.copy_(prepared)
+                continue
+            layout_changed = True
+            setattr(self, name, prepared)
         self._native_weights_ready = True
+        return layout_changed
 
     def forward(self, x):
         if not x.is_cuda:

@@ -25,6 +25,16 @@ class _Tokenizer:
 
 
 @pytest.mark.parametrize("variant", [engram, engram_iv11])
+def test_engram_dummy_forward_is_identity(variant):
+    layer = object.__new__(variant.IluEngram)
+    layer._dummy_storage = True
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    out, extra = layer.forward(hidden, torch.zeros(2, 3, dtype=torch.long))
+    assert out is hidden
+    assert extra is None
+
+
+@pytest.mark.parametrize("variant", [engram, engram_iv11])
 def test_engram_initialization(variant):
     mapping, size = variant.build_compressed_token_map(_Tokenizer())
     assert mapping == [0, 0, 1, 1, 2, 3]

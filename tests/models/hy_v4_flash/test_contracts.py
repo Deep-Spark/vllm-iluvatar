@@ -176,3 +176,42 @@ def test_sparse_request_mapping_replay_uses_changed_offsets():
         offsets.copy_(torch.tensor(starts, dtype=torch.int32, device="cuda"))
         graph.replay()
         assert result.cpu().tolist() == expected
+
+
+def test_dfly_dummy_fill_makes_block_fp8_convertible():
+    from vllm_iluvatar.model_executor.layers.quantization.conversions.fp8_to_int8 import (
+        quantize_fp8_block_to_w8a8_int8,
+    )
+    from vllm_iluvatar.models.hy_v4_flash.dfly import _fill_dummy_weights
+
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.full((32, 32), float("nan")).to(torch.float8_e4m3fn),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "weight_scale_inv",
+        torch.nn.Parameter(
+            torch.full((1, 1), float("nan")),
+            requires_grad=False,
+        ),
+    )
+    _fill_dummy_weights(layer)
+    assert torch.isfinite(layer.weight.float()).all()
+    assert torch.equal(layer.weight_scale_inv, torch.ones(1, 1))
+    assert layer.weight_scale_inv.dummy_weight_value == 1.0
+    quantize_fp8_block_to_w8a8_int8(
+        layer.weight.data, layer.weight_scale_inv.data, (32, 32)
+    )
+
+
+def test_hy4_engram_dummy_forward_is_identity():
+    from vllm_iluvatar.models.hy_v4_flash.engram import FlashEngram
+
+    layer = object.__new__(FlashEngram)
+    layer._dummy_storage = True
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    assert layer.forward(hidden, None) is hidden

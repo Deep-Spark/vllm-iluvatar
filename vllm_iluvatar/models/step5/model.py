@@ -23,6 +23,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -56,6 +57,8 @@ from .config import Step5Config
 from .logits import Step5LogitsProcessor
 from .native_layers import Step5GateLinear, Step5VocabParallelEmbedding
 from .runtime_contract import validate_step5_runtime
+
+logger = init_logger(__name__)
 
 # Compressed-tensors attention always allocates these. Zero points are unused.
 # Scales are checkpoint weights only for a quantized KV cache.
@@ -951,6 +954,44 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def _prepare_moe_native_routers(self, *, refresh: bool = False) -> None:
+        """Build the router's kernel-layout copies after weights are final.
+
+        The router needs transposed BF16 buffers before its first forward, not
+        only after a real checkpoint load: ``--load-format dummy`` fills random
+        weights without calling ``load_weights``.
+        """
+        invalidated = False
+        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
+            if not layer.use_moe:
+                continue
+            gate = layer.moe.gate
+            was_ready = getattr(gate, "_native_weights_ready", False)
+            if refresh or not was_ready:
+                layout_changed = gate.prepare_native_weights()
+                invalidated |= was_ready and layout_changed
+        if invalidated:
+            from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+            from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+            from vllm_iluvatar.ilu_util.cudagraph_registry import (
+                invalidate_cuda_graph_managers,
+            )
+
+            CUDAGraphWrapper.clear_all_graphs()
+            BreakableCUDAGraphWrapper.clear_all_graphs()
+            if invalidate_cuda_graph_managers():
+                logger.warning(
+                    "Step5 router layout changed; invalidated V2 CUDA graphs. "
+                    "Continuing in eager mode until the graphs are recaptured."
+                )
+
+    def process_weights_after_loading(self) -> None:
+        original = getattr(super(), "process_weights_after_loading", None)
+        if original is not None:
+            original()
+        self._prepare_moe_native_routers()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def cpu_sources():
             iterator = iter(weights)
@@ -973,9 +1014,6 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             raise ValueError(
                 f"Step5 checkpoint parameters not loaded: {sorted(missing)}"
             )
-        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
-            if layer.use_moe:
-                layer.moe.gate.prepare_native_weights()
         exempt = set(exemptions)
         cpu_parameters = [
             name
@@ -986,6 +1024,7 @@ class Step5ForCausalLM(nn.Module, SupportsPP, MixtureOfExperts):
             raise RuntimeError(
                 f"Step5 requires GPU-resident parameters: {cpu_parameters}"
             )
+        self._prepare_moe_native_routers(refresh=True)
         return loaded
 
 

@@ -246,3 +246,24 @@ def test_patch_cudagraph_utils_register_is_idempotent(monkeypatch):
         CudaGraphManager.capture = original_capture
         general_patch._APPLIED.clear()
         general_patch._APPLIED.update(applied_before)
+
+
+def test_make_capture_registers_manager_for_invalidation():
+    from vllm_iluvatar.ilu_util.cudagraph_registry import (
+        invalidate_cuda_graph_managers,
+    )
+
+    manager = CudaGraphManager.__new__(CudaGraphManager)
+    manager.decode_query_len = 1
+    manager.graphs = {"desc": object()}
+    manager._graphs_captured = True
+
+    def original(self, create_forward_fn, progress_bar_desc):
+        return None
+
+    ilu_cg.make_capture(original)(
+        manager, lambda desc, warmup=False: (lambda mode: None)
+    )
+    assert invalidate_cuda_graph_managers()
+    assert manager.graphs == {}
+    assert manager._graphs_captured is False

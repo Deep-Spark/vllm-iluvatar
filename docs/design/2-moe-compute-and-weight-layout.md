@@ -289,6 +289,26 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 
 #### ivcore11 原生 BF16/FP16 expert 权重
 
+Hy4.1-Flash 原生 BF16 文本 checkpoint 使用平台的 Native 策略，无需指定 `--quantization`。
+主模型符合条件的 Linear 默认使用 W8A8 INT8，`kv_b_proj` 保留 BF16 供 attention 直接读取，路由门控保留 FP32 权重。
+路由专家默认使用 `ixinfer_w4a8_nn_v2`，加载时按 TP 分片生成权重与 scale。已有 block-FP8 checkpoint 仍使用 Flash 的 FP8 映射。
+Hy4.1-Flash 的内置 DFly2.1 使用 V2 runner、TP1、PP1。多卡可用 DP16 + EP 和
+`--all2all-backend allgather_reducescatter`。在同一个 rank 上读取目标层的 KV 和稀疏索引，
+以锚点为第一个查询。追加 `--speculative-config '{"method":"dfly"}'` 启用固定长度贪心提议。
+当前 BF16 checkpoint 的 `dfly_block_size=8`，校正权重只有 7 个槽，因此默认预测 7 个 token。
+可显式设置 `num_speculative_tokens` 为 1 至 7，超出范围会在配置阶段报错。
+ivcore11 上 DFly2.1 草稿 Attention 和 MLP 的适用 Linear 跟随主模型 Native 策略，默认使用 W8A8 INT8。
+logits 校正的 `gate_up_proj` 同样跟随 Native 策略，默认使用 W8A8 INT8。
+`kv_b_proj`、MTP Fusion 和校正层的 `down_proj`、`out_proj` 保留 BF16。草稿复用主模型的 LM Head，暂不支持独立草稿 LM Head。
+已有预量化 FP8 草稿沿用原配置。
+移除该选项可关闭投机解码。旧版 Hy4-Flash DFly2 继续使用 5 个草稿 token 和 6 个查询位置。
+
+如需恢复原精度，启动时追加以下参数并重新加载 BF16 权重。
+
+```bash
+--additional-config '{"ilu_compute":{"linear":{"native_backend":"original"},"moe":{"mode":"original"}}}'
+```
+
 原生 BF16/FP16 checkpoint 上，`moe.mode` 默认使用 `ixinfer_w4a8_nn_v2`，也可显式选 `ixinfer_w4a8_tn_v2` 或 `original`。W4A8 路径按 expert shard 生成打包权重及通道 scale。Down projection 的 scale 在 TP 切片前按完整 K 计算。选择 `original` 时使用 W16A16，具体精度由 vLLM 的 `--dtype` 决定。
 
 MoE 和 Linear 可独立选择，例如将 MoE 切到 TN，同时保留 Linear 的原生精度：

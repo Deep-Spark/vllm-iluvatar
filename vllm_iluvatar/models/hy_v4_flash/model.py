@@ -31,7 +31,7 @@ from .attention import FlashAttention
 from .engram import FlashEngram
 from .engram_lookup import map_flash_table
 from .norm import sum_rms_norm
-from .quantization import PACKED_LINEAR_PROJECTIONS, FlashFp8Config
+from .quantization import PACKED_LINEAR_PROJECTIONS, flash_quant_config
 
 
 class FlashMLP(nn.Module):
@@ -194,7 +194,7 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
         c = vllm_config.model_config.hf_text_config
         self.config = c
         c.verify_parallel_config(vllm_config.parallel_config)
-        self.quant_config = FlashFp8Config.from_text_config(c)
+        self.quant_config = flash_quant_config(c, vllm_config.quant_config)
         pp = get_pp_group()
         self.tp = get_tp_group()
         if self.tp.world_size not in (1, 2):
@@ -342,6 +342,10 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
                                 param, value[expert], dest_key, "w2", expert
                             )
                     loaded.add(dest_key)
+                    # Native W4A8 builds its scales from the corresponding weight.
+                    scale_key = f"{dest_key}_scale"
+                    if getattr(params.get(scale_key), "ilu_derived_at_load", False):
+                        loaded.add(scale_key)
                     continue
                 if key.endswith("engram_layer.lookup_table"):
                     self.layers[layer].engram_layer.load_map(value)

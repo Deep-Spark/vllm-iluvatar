@@ -176,3 +176,174 @@ def test_sparse_request_mapping_replay_uses_changed_offsets():
         offsets.copy_(torch.tensor(starts, dtype=torch.int32, device="cuda"))
         graph.replay()
         assert result.cpu().tolist() == expected
+
+
+def test_flash_native_dispatch():
+    from vllm_iluvatar.model_executor.layers.quantization.configs.native import (
+        IluNativeQuantConfig,
+    )
+    from vllm_iluvatar.models.hy_v4_flash.quantization import (
+        draft_quant_configs,
+        flash_quant_config,
+    )
+
+    text = HYV4FlashConfig()
+    native = IluNativeQuantConfig()
+    assert flash_quant_config(text, native) is native
+    assert flash_quant_config(text, None) is None
+    layer, correction = draft_quant_configs(native, from_anchor=True)
+    assert layer is native
+    assert correction is native
+    assert draft_quant_configs(native, from_anchor=False) == (None, None)
+    assert draft_quant_configs(None, from_anchor=True) == (None, None)
+
+
+def test_flash_expert_scales_require_their_source_weight():
+    from vllm_iluvatar.models.hy_v4_flash.model import HYV4FlashForCausalLM
+
+    key = "layers.0.mlp.experts.routed_experts.w13_weight"
+    weight = torch.nn.Parameter(torch.empty(1, 4, 2))
+    scale = torch.nn.Parameter(torch.empty(1, 4))
+    scale.ilu_derived_at_load = True
+    shards = []
+
+    def load(param, view, name, shard, expert):
+        shards.append((shard, expert))
+
+    weight.weight_loader = load
+    params = {key: weight, key + "_scale": scale}
+    model = SimpleNamespace(
+        named_parameters=params.items,
+        start=0,
+        end=1,
+        layers=[SimpleNamespace(engram_layer=None)],
+        config=SimpleNamespace(n_routed_experts=1),
+    )
+    source = [("layers.0.mlp.experts.gate_up_proj", torch.ones(1, 4, 2))]
+    assert HYV4FlashForCausalLM.load_weights(model, source) == set(params)
+    assert shards == [("w1", 0), ("w3", 0)]
+    with pytest.raises(ValueError, match="Missing Flash parameters"):
+        HYV4FlashForCausalLM.load_weights(model, [])
+    scale.ilu_derived_at_load = False
+    with pytest.raises(ValueError, match="w13_weight_scale"):
+        HYV4FlashForCausalLM.load_weights(model, source)
+
+
+def test_flash_block_fp8_checkpoint_validation():
+    from vllm_iluvatar.model_executor.layers.quantization.configs.native import (
+        IluNativeQuantConfig,
+    )
+    from vllm_iluvatar.models.hy_v4_flash.quantization import (
+        draft_quant_configs,
+        flash_quant_config,
+    )
+
+    native = IluNativeQuantConfig()
+    config = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+        "ignored_layers": ["language_model.model.lm_head"],
+    }
+    text = SimpleNamespace(quantization_config=config)
+    fp8 = flash_quant_config(text, native)
+    assert fp8.ignored_layers == ["lm_head"]
+    for from_anchor in (True, False):
+        layer, correction = draft_quant_configs(fp8, from_anchor=from_anchor)
+        assert layer is fp8 and correction is fp8
+    config["fmt"] = "e5m2"
+    with pytest.raises(ValueError, match="Flash requires serialized"):
+        flash_quant_config(text, native)
+
+
+def test_dfly_query_width():
+    from vllm_iluvatar.models.hy_v4_flash.dfly import (
+        draft_query_width,
+        resolve_draft_steps,
+    )
+
+    old = SimpleNamespace(dfly_mtp_fusion="slot0", dfly_enable_hidden_correction=True)
+    new = SimpleNamespace(
+        dfly_mtp_fusion="fuse012",
+        dfly_enable_hidden_correction=False,
+        dfly_enable_logit_correction=True,
+        dfly_sample_from_anchor=True,
+        dfly_logit_correction_num_slots=7,
+        dfly_block_size=8,
+    )
+    assert resolve_draft_steps(old, None) == 5
+    assert resolve_draft_steps(new, None) == 7
+    assert resolve_draft_steps(new, 3) == 3
+    with pytest.raises(ValueError, match="exceeds"):
+        resolve_draft_steps(new, 8)
+    for invalid in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="num_speculative_tokens"):
+            resolve_draft_steps(new, invalid)
+    assert draft_query_width(old, 5) == 6
+    assert draft_query_width(new, 7) == 7
+    assert draft_query_width(new, 2) == 2
+    with pytest.raises(ValueError):
+        draft_query_width(new, 8)
+    with pytest.raises(ValueError):
+        draft_query_width(old, 7)
+    new.dfly_has_own_lm_head = True
+    with pytest.raises(ValueError, match="shared LM head"):
+        resolve_draft_steps(new, None)
+
+
+@pytest.mark.parametrize("width", [2, 6, 7])
+@pytest.mark.parametrize("direct", [True, False])
+def test_dfly_causal_slots(width, direct):
+    from vllm_iluvatar.models.hy_v4_flash.dfly import _draft_indices
+
+    # Reverse request order, with an inactive padded request between live rows.
+    history = torch.tensor([2048, 3], device="cuda", dtype=torch.int32)
+    source = torch.tensor([1, 0, 0], device="cuda")
+    active = torch.tensor([True, False, True], device="cuda")
+    snap = torch.arange(4096, device="cuda", dtype=torch.int32) + 64
+    ids = torch.empty((3 * width, 2112), device="cuda", dtype=torch.int32)
+    lens = torch.empty(3 * width, device="cuda", dtype=torch.int32)
+    _draft_indices[(3 * width,)](
+        history,
+        source,
+        active,
+        ids,
+        lens,
+        None,
+        2048 + width,
+        2112,
+        False,
+        width,
+        snap if direct else None,
+    )
+    ids, lens = ids.cpu(), lens.cpu()
+    for batch, count in enumerate([3, 0, 2048]):
+        for slot in range(width):
+            row = batch * width + slot
+            length = count + slot + 1 if count else 0
+            expected = torch.full((2112,), -1, dtype=torch.int32)
+            if length and direct:
+                start = 64 + (2048 if batch == 0 else 0)
+                expected[:count] = torch.arange(start, start + count)
+                expected[count:length] = batch * width + torch.arange(slot + 1)
+            elif length:
+                expected[:length] = batch * (2048 + width) + torch.arange(length)
+            assert lens[row] == length
+            torch.testing.assert_close(ids[row], expected)
+
+
+@pytest.mark.parametrize("width", [6, 7])
+def test_dfly_pack_respects_inactive_rows(width):
+    from vllm_iluvatar.models.hy_v4_flash.attention import FlashAttention
+
+    # The scratch page is shared across requests. A padded request must not
+    # write into it, including the row at the old six-query boundary.
+    active = torch.tensor([True, False, True], device="cuda")
+    n = active.numel() * width
+    q = torch.ones(n, 1, 512, device="cuda", dtype=torch.bfloat16)
+    rope = torch.ones_like(q[:, :, :64])
+    cache = q.new_full((n, 576), -1)
+    FlashAttention.pack_bf16(q, rope, q[:, 0], rope[:, 0], cache, active=active)
+    expected = torch.ones_like(cache)
+    expected[width : 2 * width] = -1
+    torch.testing.assert_close(cache, expected)

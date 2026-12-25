@@ -7,6 +7,7 @@ configuration and construction support DFly upstream.
 """
 
 import inspect
+from copy import copy
 from functools import wraps
 
 from vllm_iluvatar.ilu_patch import general_patch as p
@@ -29,15 +30,35 @@ def _apply():
 
     @wraps(original_config)
     def config(self, target_model_config, target_parallel_config):
-        raw = self.speculative_config
-        if raw and raw.get("method") == "dfly":
-            if target_model_config.hf_text_config.model_type != "hy_v4_flash":
-                raise ValueError("DFly requires a HY4 Flash checkpoint")
-            self.speculative_config = {**raw, "method": "custom_class", "model": _CLASS}
-        try:
-            result = original_config(self, target_model_config, target_parallel_config)
-        finally:
-            self.speculative_config = raw
+        raw = self.speculative_config or {}
+        if raw.get("method", self.spec_method) != "dfly":
+            return original_config(self, target_model_config, target_parallel_config)
+        if target_model_config.hf_text_config.model_type != "hy_v4_flash":
+            raise ValueError("DFly requires a HY4 Flash checkpoint")
+        if "method" in raw and self.spec_method is not None:
+            raise ValueError(
+                "Specify DFly via --spec-method or --speculative-config only once"
+            )
+        from vllm_iluvatar.models.hy_v4_flash.dfly import resolve_draft_steps
+
+        # EngineArgs merges CLI aliases in place. Keep the caller's options intact.
+        args = copy(self)
+        args.spec_method = None
+        options = {k.replace("-", "_"): v for k, v in raw.items()}
+        if "num_speculative_tokens" in options and self.spec_tokens is not None:
+            raise ValueError("Do not combine --spec-tokens and num_speculative_tokens")
+        steps = resolve_draft_steps(
+            target_model_config.hf_config,
+            options.get("num_speculative_tokens", self.spec_tokens),
+        )
+        args.spec_tokens = None
+        args.speculative_config = {
+            **options,
+            "method": "custom_class",
+            "model": _CLASS,
+            "num_speculative_tokens": steps,
+        }
+        result = original_config(args, target_model_config, target_parallel_config)
         if result and result.model == _CLASS and result.method == "custom_class":
             result.method = "dfly"
         return result

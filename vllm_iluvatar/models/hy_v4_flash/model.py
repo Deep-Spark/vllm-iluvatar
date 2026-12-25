@@ -407,5 +407,10 @@ def register_model():
     from vllm import ModelRegistry
 
     path = "vllm_iluvatar.models.hy_v4_flash.model:HYV4FlashForCausalLM"
-    for name in ("HYV4FlashForCausalLM", "HYV4FlashForConditionalGeneration"):
-        ModelRegistry.register_model(name, path)
+    from . import vl_model  # noqa: F401
+
+    ModelRegistry.register_model("HYV4FlashForCausalLM", path)
+    ModelRegistry.register_model(
+        "HYV4FlashForConditionalGeneration",
+        "vllm_iluvatar.models.hy_v4_flash.vl_model:HYV4FlashForConditionalGeneration",
+    )

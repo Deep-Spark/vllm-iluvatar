@@ -14,6 +14,8 @@
 
 ### Added
 
+- Hy4.1-Flash BF16 在 ivcore11 上接入 HY4 视觉编码器和多模态位置编码。图文请求保留 Engram 使用的原始 token ID，DFly2.1 根据每条请求的视觉位置偏移生成草稿。
+
 - Hy4.1-Flash 原生 BF16 文本权重在 ivcore11 上接入 Native 默认策略。
   符合条件的 Linear 使用 W8A8 INT8，路由专家使用 IxInfer W4A8 NN v2。
   支持 DFly2.1 从锚点预测、前三槽融合和逐槽 logits 校正，保留旧版 DFly2 五槽路径。

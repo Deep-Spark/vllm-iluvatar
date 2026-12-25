@@ -160,14 +160,17 @@ class HYV4VLForConditionalGeneration(
                     input_norm=build_mm_input_norm(vllm_config.model_config),
                 )
         with self._mark_language_model(vllm_config):
-            self.language_model = init_vllm_registered_model(
-                vllm_config=vllm_config,
-                hf_config=self.config.text_config,
-                architectures=["HYV4ForCausalLM"],
-                prefix=maybe_prefix(prefix, "language_model"),
-            )
+            self.language_model = self._build_language_model(vllm_config, prefix)
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
+        )
+
+    def _build_language_model(self, vllm_config, prefix):
+        return init_vllm_registered_model(
+            vllm_config=vllm_config,
+            hf_config=self.config.text_config,
+            architectures=["HYV4ForCausalLM"],
+            prefix=maybe_prefix(prefix, "language_model"),
         )
 
     @staticmethod

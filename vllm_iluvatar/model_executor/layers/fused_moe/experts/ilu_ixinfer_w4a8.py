@@ -10,6 +10,7 @@ from vllm_iluvatar import envs
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
+    _metadata_free_graph_capture,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
     DECODE_INDEX_MAX_TOKENS,
@@ -522,7 +523,9 @@ class IxInferW4A8Backend(MoEComputeBackend):
             return self.empty_standard_output(x, output, residual)
         ctx = get_forward_context()
         metadata = getattr(ctx, "dp_metadata", None)
-        decode = _is_only_decode(ctx.attn_metadata)
+        decode = _is_only_decode(ctx.attn_metadata) or _metadata_free_graph_capture(
+            ctx.attn_metadata, ctx
+        )
         is_capturing = (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )

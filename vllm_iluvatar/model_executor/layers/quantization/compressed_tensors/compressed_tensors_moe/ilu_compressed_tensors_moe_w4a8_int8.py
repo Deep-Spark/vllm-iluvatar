@@ -44,6 +44,7 @@ from vllm_iluvatar.model_executor.layers.fused_moe import local_expert_range
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_decode_metadata import (
     _ensure_cuda_graph_safe_dispatch,
     _is_only_decode,
+    _metadata_free_graph_capture,
 )
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
     DECODE_INDEX_MAX_TOKENS,
@@ -905,7 +906,9 @@ class IluCompressedTensorsW4A8Int8MoEMethod(
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         use_ep = layer.expert_map is not None
-        only_decode = _is_only_decode(attn_metadata)
+        only_decode = _is_only_decode(attn_metadata) or _metadata_free_graph_capture(
+            attn_metadata, forward_context
+        )
         is_capturing = (
             torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )

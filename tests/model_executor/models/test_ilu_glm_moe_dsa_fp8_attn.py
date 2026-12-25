@@ -935,7 +935,9 @@ def test_resolve_fp8_kv_scale_vlm_prefix_validation_and_strict_mtp(
         json.dumps({"model.layers.0.self_attn.attn": 1e-12}), encoding="utf-8"
     )
     exact_table = attn_mod._load_glm_dsa_fp8_kv_scale_table(str(exact_min_path))
-    assert exact_table["model.layers.0.self_attn.attn"] == pytest.approx(1e-12)
+    assert exact_table["model.layers.0.self_attn.attn"] == pytest.approx(
+        1e-12, rel=1e-6, abs=0
+    )
 
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "9.9e-13")
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
@@ -946,7 +948,7 @@ def test_resolve_fp8_kv_scale_vlm_prefix_validation_and_strict_mtp(
     s_min, src_min = attn_mod._resolve_glm_dsa_fp8_kv_scale(
         "model.layers.0.self_attn.attn"
     )
-    assert s_min == pytest.approx(1e-12)
+    assert s_min == pytest.approx(1e-12, rel=1e-6, abs=0)
     assert src_min == "VLLM_ILU_GLM_DSA_FP8_KV_SCALE"
 
 

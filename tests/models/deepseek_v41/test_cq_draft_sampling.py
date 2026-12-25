@@ -701,7 +701,9 @@ def test_steady_draft_project_and_fallback_parity(monkeypatch, total_reqs):
     query = (torch.randn((rows, 5120), generator=g) * 0.25).bfloat16().to(dev)
     shard = (torch.randn((16160, 5120), generator=g) * 0.25).bfloat16().to(dev)
     spec = SimpleNamespace(
-        draft_tokens=torch.empty((total_reqs // 8, steps), dtype=torch.int64, device=dev)
+        draft_tokens=torch.empty(
+            (total_reqs // 8, steps), dtype=torch.int64, device=dev
+        )
     )
     dense = SimpleNamespace(
         weight=torch.empty((16, 16), dtype=torch.bfloat16, device=dev)
@@ -826,7 +828,9 @@ def test_sharded_vocab_sample_c256_unpaired_falls_back_from_steady_step(
         ),
     )
 
-    assert sharded_vocab.sample(spec, hidden, num_reqs, sampler=SimpleNamespace()) is True
+    assert (
+        sharded_vocab.sample(spec, hidden, num_reqs, sampler=SimpleNamespace()) is True
+    )
     assert steady_calls == []
     assert exact_calls == [(total_reqs, width)] * steps
     assert select_calls == [total_reqs] * steps

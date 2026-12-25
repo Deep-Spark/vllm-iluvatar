@@ -34,7 +34,13 @@ class SwapPolicy:
 
 
 def swaps(
-    samples, world, max_pairs, threshold, *, num_experts: int = 384, min_improve: float = 0.98
+    samples,
+    world,
+    max_pairs,
+    threshold,
+    *,
+    num_experts: int = 384,
+    min_improve: float = 0.98,
 ):
     """Choose disjoint swaps using the predicted loads after each move."""
     if not 1 <= max_pairs <= 4:

@@ -825,7 +825,9 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
         row_argmax_bf16_keys=lambda *a, **kw: row_argmax_calls.append(a[2]),
         verify_sharded_keys=lambda *a, **kw: None,
     )
-    monkeypatch.setattr(target_vocab.TargetVocab, "_init_dspark", lambda self: fake_dspark)
+    monkeypatch.setattr(
+        target_vocab.TargetVocab, "_init_dspark", lambda self: fake_dspark
+    )
     monkeypatch.setattr(
         target_vocab.ixfops,
         "linear",
@@ -874,7 +876,9 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
         head = ParallelLMHead.__new__(ParallelLMHead)
         torch.nn.Module.__init__(head)
         head.quant_method = UnquantizedEmbeddingMethod()
-        head.weight = torch.empty((shard_cols * 8, 16), dtype=torch.bfloat16, device="meta")
+        head.weight = torch.empty(
+            (shard_cols * 8, 16), dtype=torch.bfloat16, device="meta"
+        )
         runner.model.lm_head = head
         runner.model.logits_processor = LogitsProcessor(shard_cols * 8)
         state_cls.__new__(state_cls).configure_prefix_reuse(runner)
@@ -889,9 +893,15 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
     # Equal DP (16 reqs/rank -> cap=96): exceeds 64 -> BF16 linear + row_argmax_bf16_keys.
     plain_tv.resolve_capacity(torch.tensor([96] * 8, dtype=torch.int32))
     assert plain_tv.capacity_now == 96
-    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    fused_calls.clear()
+    linear_calls.clear()
+    row_argmax_calls.clear()
     plain_tv.project(96, use_dspark=True)
-    assert fused_calls == [] and linear_calls == [(768, 16160)] and row_argmax_calls == [768]
+    assert (
+        fused_calls == []
+        and linear_calls == [(768, 16160)]
+        and row_argmax_calls == [768]
+    )
 
     # Unbalanced DP (8/16 reqs alternating -> 48/96 crossing 64): exits sharding.
     plain_tv.resolve_capacity(torch.tensor([48, 96] * 4, dtype=torch.int32))
@@ -900,7 +910,9 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
     # Small equal DP (8 reqs/rank -> cap=48 <= 64): stays fused FP32.
     plain_tv.resolve_capacity(torch.tensor([48] * 8, dtype=torch.int32))
     assert plain_tv.capacity_now == 48
-    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    fused_calls.clear()
+    linear_calls.clear()
+    row_argmax_calls.clear()
     plain_tv.project(48, use_dspark=True)
     assert fused_calls == [384] and linear_calls == [] and row_argmax_calls == []
 
@@ -911,7 +923,9 @@ def test_target_vocab_perf_isolation_equal_and_unbalanced_dp(
     # Equal DP (cap=96 <= 240): uses fused FP32 tiled kernel.
     cq_tv.resolve_capacity(torch.tensor([96] * 8, dtype=torch.int32))
     assert cq_tv.capacity_now == 96
-    fused_calls.clear(); linear_calls.clear(); row_argmax_calls.clear()
+    fused_calls.clear()
+    linear_calls.clear()
+    row_argmax_calls.clear()
     cq_tv.project(96, use_dspark=True)
     assert fused_calls == [768] and linear_calls == [] and row_argmax_calls == []
 

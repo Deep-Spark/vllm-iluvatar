@@ -58,6 +58,7 @@ def _pack_absorbed_qk(
     KEY_ROW: tl.constexpr,
     KPE_ROW: tl.constexpr,
     ACTIVE=None,
+    QUERIES: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
@@ -75,7 +76,7 @@ def _pack_absorbed_qk(
             slot = tl.load(SLOTS + row, row < LIVE, other=-1).to(tl.int64)
         valid = (slot >= 0) & (slot < CACHE_SLOTS)
         if ACTIVE is not None:
-            valid = valid & tl.load(ACTIVE + row // 6)
+            valid = valid & tl.load(ACTIVE + row // QUERIES)
         key = tl.load(KEY + row * KEY_ROW + cols, valid, other=0)
         pos = tl.load(KPE + row * KPE_ROW + rope, valid, other=0)
         dest = KOUT + slot * 576
@@ -419,6 +420,7 @@ class FlashAttention(nn.Module):
             k.stride(0),
             kpe.stride(0),
             active,
+            t // active.numel() if active is not None else 1,
         )
         return packed_q, keys
 

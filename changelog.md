@@ -14,6 +14,12 @@
 
 ### Added
 
+- Hy4.1-Flash 原生 BF16 文本权重在 ivcore11 上接入 Native 默认策略。
+  符合条件的 Linear 使用 W8A8 INT8，路由专家使用 IxInfer W4A8 NN v2。
+  支持 DFly2.1 从锚点预测、前三槽融合和逐槽 logits 校正，保留旧版 DFly2 五槽路径。
+  ivcore11 上 DFly2.1 草稿 Attention 和 MLP 的适用 Linear 跟随主模型 Native 策略，logits 校正的 `gate_up_proj` 也跟随 Native 策略，`down_proj` 和 `out_proj` 保留 BF16。启用 DFly 后默认按校正槽数预测 7 个 token，提前拒绝越界步数和独立草稿 LM Head。
+  保留 block-FP8 入口，[原精度回退示例](docs/design/2-moe-compute-and-weight-layout.md#ivcore11-原生-bf16fp16-expert-权重)。
+
 - GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`）上新增压缩 MLA KV Cache（`i4g32` / `i8g64`）及端到端 PD / Decode 优化，并将 `Dockerfile` 的 `IXFORMER_COMMIT` 更新至 `70d6cfc8`（合入原生 `kpool=4` 压缩 MLA 算子）：
   - 新增通用压缩 KV 开关 `VLLM_ILU_COMPRESSED_KV_FORMAT`（默认空值，支持 `none` / `i4g32` / `i8g64`）：GLM-5.3-Flash 仅读取该通用变量、与旧版 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT` 严格隔离；DeepSeek-V4.1 在通用变量为空时保留旧变量兼容回退，显式设置通用变量（含 `none`）时优先生效。
   - 新增 GLM-5.3-Flash 混合页预算与对齐、Active-Block BF16 Prefill 反量化（`VLLM_ILU_GLM5_COMPRESSED_PREFILL_DEQUANT`，默认 `1`）、原生 `kpool=4` 压缩 MLA Decode（`VLLM_ILU_GLM5_COMPRESSED_DECODE_KPOOL4`，默认 `1`，旧版 `ixformer` 自动回退 `expand=True`），以及 Mooncake / `IluNixlPushConnector` 压缩 KV payload + FP16 scale 平面传输（非打包多物理页 `IluNixlConnector` / `IluNixlPullConnector` 初始化时显式拒绝）。

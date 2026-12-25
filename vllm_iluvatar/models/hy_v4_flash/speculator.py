@@ -6,7 +6,7 @@ from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from .dfly import DFly
+from .dfly import DFly, draft_query_width
 from .dfly_inputs import prepare_dfly_inputs
 
 logger = init_logger(__name__)
@@ -17,11 +17,11 @@ class FlashDFlySpeculator(DraftModelSpeculator):
 
     def __init__(self, vllm_config, device):
         super().__init__(vllm_config, device)
-        if (
-            self.num_speculative_steps != 5
-            or self.speculative_config.draft_sample_method == "probabilistic"
-        ):
-            raise ValueError("HY4 Flash DFly2 expects five slots and greedy proposal")
+        self.query_width = draft_query_width(
+            vllm_config.model_config.hf_config, self.num_speculative_steps
+        )
+        if self.speculative_config.draft_sample_method == "probabilistic":
+            raise ValueError("HY4 Flash DFly expects greedy proposals")
         if self.speculative_config.enable_adaptive_verification:
             raise ValueError(
                 "HY4 Flash fixed-depth verification requires adaptive verification off"
@@ -31,9 +31,13 @@ class FlashDFlySpeculator(DraftModelSpeculator):
         self.source = torch.zeros(r, dtype=torch.int64, device=device)
         self.anchors = torch.zeros_like(self.source)
         self.active = torch.zeros(r, dtype=torch.bool, device=device)
-        self.query_ids = torch.zeros(r * 6, dtype=torch.int32, device=device)
-        self.query_pos = torch.zeros(r * 6, dtype=torch.int64, device=device)
-        self.padding = torch.ones(r * 6, dtype=torch.bool, device=device)
+        self.query_ids = torch.zeros(
+            r * self.query_width, dtype=torch.int32, device=device
+        )
+        self.query_pos = torch.zeros(
+            r * self.query_width, dtype=torch.int64, device=device
+        )
+        self.padding = torch.ones(r * self.query_width, dtype=torch.bool, device=device)
         self.starts = torch.zeros(r + 1, dtype=torch.int32, device=device)
         self.lengths = torch.zeros(r, dtype=torch.int32, device=device)
         self.maxlen = torch.tensor(self.max_model_len, dtype=torch.int32, device=device)
@@ -64,8 +68,8 @@ class FlashDFlySpeculator(DraftModelSpeculator):
 
     def _step(self, r):
         self.model(
-            self.query_ids[: 6 * r],
-            self.query_pos[: 6 * r],
+            self.query_ids[: self.query_width * r],
+            self.query_pos[: self.query_width * r],
             self.source[:r],
             self.active[:r],
             self.hidden[:r],
@@ -152,7 +156,7 @@ class FlashDFlySpeculator(DraftModelSpeculator):
             seeds=seeds,
             max_model_len=self.maxlen,
             mask_token_id=self.mask_token_id,
-            query_width=6,
+            query_width=self.query_width,
             num_reqs=batch,
             padded_batch=r,
         )

@@ -60,10 +60,11 @@ def test_draft_anchor_and_strided_output():
 
 @requires_cuda
 @pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("queries", [1, 6, 7])
 @torch.inference_mode()
-def test_draft_history_tiles(fp8):
+def test_draft_history_tiles(fp8, queries):
     torch.manual_seed(42)
-    row_width, width, tile_rows = (640, 2112, 4) if fp8 else (576, 2054, 1)
+    row_width, width, tile_rows = (640, 2112, 4) if fp8 else (576, 2048 + queries, 1)
     cache = torch.randint(256, (4096, row_width), device="cuda", dtype=torch.uint8)
     if not fp8:
         cache = cache.to(torch.bfloat16)
@@ -74,7 +75,7 @@ def test_draft_history_tiles(fp8):
     lengths = torch.tensor([7, 3, 2048], device="cuda", dtype=torch.int32)
     sources = torch.tensor([1, 0, 2], device="cuda", dtype=torch.int64)
     active = torch.tensor([True, False, True], device="cuda")
-    new = cache[:18].clone()
+    new = cache[: 3 * queries].clone()
     actual = torch.full((3, width, row_width), 17, device="cuda", dtype=cache.dtype)
     expected = actual.clone()
 
@@ -83,9 +84,11 @@ def test_draft_history_tiles(fp8):
         expected[dst, :length] = cache[slots.clamp_min(0)]
         expected[dst, :length][slots < 0] = 0
         if not fp8:
-            expected[dst, length : length + 6] = new[dst * 6 : (dst + 1) * 6]
+            expected[dst, length : length + queries] = new[
+                dst * queries : (dst + 1) * queries
+            ]
 
-    staged_rows = 2048 if fp8 else 2054
+    staged_rows = 2048 if fp8 else width
     _pack_kv[(triton.cdiv(staged_rows, tile_rows), 3)](
         cache,
         snapshot,
@@ -98,5 +101,6 @@ def test_draft_history_tiles(fp8):
         row_width,
         fp8,
         tile_rows,
+        queries,
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

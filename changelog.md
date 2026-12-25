@@ -97,6 +97,9 @@
   设置 `VLLM_ILU_V41_PACKED_FP8_DISPATCH=0` 并重启可关闭打包。
 - GLM-5.2 FP8 的 MTP 草稿支持通过 vLLM 的 `use_local_argmax_reduction`
   显式开启词表分片贪心选词，默认关闭。用法见[支持模型](docs/models/supported_models.md)。
+- Mooncake 的逻辑布局 Decode 写回支持按请求跳过。已知下一轮将改写生成前缀时，调用方可通过
+  `vllm_xargs` 传入 `ilu_mooncake_decode_writeback="skip"`。省略即恢复原有策略。
+  详见[请求级控制](docs/design/mooncake-decode-writeback.md)。
 - 新增多阶段 `Dockerfile` 与 `scripts/build_image.sh`:从源码构建整链路(ixinfer/ixformer/vllm 按 pin 克隆编译 + 本仓库插件),产出 CoreX 运行时镜像,并按仓库地址 + 打包日期打 tag。
 - 运行镜像按目标架构安装 `dsv41_kernels`，构建阶段检查原生主库加载并记录算子源码版本。
 - 新增《如何搭建 vllm-iluvatar 开发环境》开发文档。

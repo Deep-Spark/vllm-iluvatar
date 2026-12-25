@@ -161,7 +161,7 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         extra_config: dict[str, Any] | None = None,
         kv_role: str | None = None,
     ) -> None:
-        """Auto-enable ephemeral ZMQ KV events for Prefill Mooncake producers."""
+        """Auto-enable ephemeral ZMQ KV events for non-logical Prefill producers."""
         from vllm_iluvatar.distributed.kv_transfer.multi_connector_kv_events import (
             enable_ephemeral_kv_events_for_producer,
         )
@@ -189,6 +189,11 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if model_cfg is None or getattr(model_cfg, "use_mla", False):
             return None
         return "LBHNC"
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        # A write-only child never chooses or limits the sibling's load hit.
+        return self._decode_writer
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -253,6 +258,7 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
         policy = ConnectorRolePolicy.from_vllm_config(vllm_config)
         self.kv_role = policy.kv_role
+        self._decode_writer = policy.decode_writer
         self._capacity_only = policy.capacity_only
         if not self._capacity_only:
             self._validate_kv_cache_config(vllm_config, kv_cache_config)
@@ -321,7 +327,9 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
-        if self.connector_scheduler.suppress_or_short_circuit(request.request_id):
+        if self.connector_scheduler.suppress_or_short_circuit(
+            request.request_id, request=request
+        ):
             return 0, False
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
@@ -371,7 +379,11 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        del request, block_ids
+        if self._decode_writer:
+            assert self.connector_scheduler is not None
+            self.connector_scheduler.finish_writeback(request, block_ids)
+        elif self.connector_scheduler is not None:
+            self.connector_scheduler.discard_pending_lookup(request.request_id)
         return False, None
 
     def register_finished_partial_tail(

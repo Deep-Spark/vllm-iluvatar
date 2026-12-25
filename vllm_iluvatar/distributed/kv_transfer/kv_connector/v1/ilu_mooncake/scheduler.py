@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -37,6 +38,56 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_MAX_TRACKED_REQUEST_REFS = 4096
+
+
+def _store_request_ref(
+    mapping: dict[str, object],
+    req_id: str,
+    request: Request,
+    *,
+    max_entries: int | None = None,
+) -> list[str]:
+    """Store a weakref (or bounded FIFO strong ref fallback) and return pruned ids."""
+    limit = _MAX_TRACKED_REQUEST_REFS if max_entries is None else max_entries
+    mapping.pop(req_id, None)
+    try:
+        ref: object = weakref.ref(request)
+    except TypeError:
+        ref = request
+    pruned: list[str] = []
+    if len(mapping) >= limit:
+        dead = [
+            k
+            for k, v in mapping.items()
+            if isinstance(v, weakref.ReferenceType) and v() is None
+        ]
+        for k in dead:
+            mapping.pop(k, None)
+            pruned.append(k)
+        while len(mapping) >= limit:
+            oldest = next(iter(mapping))
+            mapping.pop(oldest, None)
+            pruned.append(oldest)
+    mapping[req_id] = ref
+    return pruned
+
+
+def _load_request_ref(
+    mapping: dict[str, object] | None, req_id: str
+) -> tuple[bool, Request | None]:
+    """Return ``(had_entry, live_request)``; auto-prunes dead weakrefs."""
+    if not isinstance(mapping, dict) or req_id not in mapping:
+        return False, None
+    entry = mapping[req_id]
+    if isinstance(entry, weakref.ReferenceType):
+        obj = entry()
+        if obj is None:
+            mapping.pop(req_id, None)
+            return True, None
+        return True, obj
+    return True, entry
+
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     if request.prefill_token_ids is not None:
@@ -59,9 +110,22 @@ class IluMooncakeStoreScheduler:
         self.load_async = policy.load_async
         self.lookup_async = policy.lookup_async
         self.enable_lookup = policy.enable_lookup
+        self._logical_reader = (
+            policy.logical_store_id is not None and self.enable_lookup
+        )
+        self._reader_allocations: set[str] = set()
         self.consumer_is_to_put = policy.consumer_is_to_put
         self.save_decode_cache = policy.save_decode_cache
         self.can_put = policy.can_put
+        self.decode_writer = policy.decode_writer
+        self._writeback_cursor: dict[str, int] = {}
+        self._writeback_final: list[ReqMeta] = []
+        if self.decode_writer:
+            extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+            self._writeback_jobs = int(extra.get("max_writeback_jobs", 16))
+            self._writeback_pages = int(extra.get("max_writeback_pages", 256))
+            if min(self._writeback_jobs, self._writeback_pages) < 1:
+                raise ValueError("writeback limits must be positive")
 
         kv_event_config = getattr(vllm_config, "kv_events_config", None)
         self.enable_kv_events = bool(
@@ -69,7 +133,9 @@ class IluMooncakeStoreScheduler:
         )
 
         self.client: LookupKeyClient | None = (
-            LookupKeyClient(vllm_config) if self.enable_lookup or self.can_put else None
+            LookupKeyClient(vllm_config)
+            if not self.decode_writer and (self.enable_lookup or self.can_put)
+            else None
         )
         self.kv_cache_config = kv_cache_config
         self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
@@ -109,6 +175,7 @@ class IluMooncakeStoreScheduler:
         self._num_workers = int(vllm_config.parallel_config.world_size)
         self._next_store_job_id = 0
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        self._pinned_reporters: dict[int, set[str]] = {}
 
         self.load_specs: dict[str, LoadSpec] = {}
         self._shared_prefix_boundaries: dict[str, int] = {}
@@ -119,6 +186,8 @@ class IluMooncakeStoreScheduler:
         self._pending_worker_resets: set[str] = set()
         self._pending_async_loads: dict[str, dict[str, object]] = {}
         self._failed_external_hit_reqs: set[str] = set()
+        self._failed_external_hit_requests: dict[str, object] = {}
+        self._seen_lookup_requests: dict[str, object] = {}
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -133,24 +202,102 @@ class IluMooncakeStoreScheduler:
     def is_async_load_pending(self, req_id: str) -> bool:
         return self.pending_async_load(req_id) is not None
 
-    def is_failed_external_hit(self, req_id: str) -> bool:
+    def is_failed_external_hit(
+        self, req_id: str, *, request: Request | None = None
+    ) -> bool:
         failed = getattr(self, "_failed_external_hit_reqs", None)
-        return isinstance(failed, set) and req_id in failed
+        if not isinstance(failed, set) or req_id not in failed:
+            return False
+        failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+        had_entry, failed_req = _load_request_ref(failed_reqs, req_id)
+        if had_entry and failed_req is None:
+            # The retired Request was already GC'd; prune stale failure marker.
+            failed.discard(req_id)
+            return False
+        if request is None:
+            return True
+        if had_entry:
+            return failed_req is request
+        return True
 
-    def suppress_or_short_circuit(self, req_id: str) -> bool:
+    def suppress_or_short_circuit(
+        self, req_id: str, *, request: Request | None = None
+    ) -> bool:
         """Skip Store relookup for a request whose external hit just failed."""
-        if not self.is_failed_external_hit(req_id):
+        failed = getattr(self, "_failed_external_hit_reqs", None)
+        failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+        if request is not None and isinstance(failed, set) and req_id in failed:
+            had_entry, failed_req = _load_request_ref(failed_reqs, req_id)
+            if had_entry and failed_req is not request:
+                # A new Request object is reusing req_id before finished_req_ids
+                # ran (or the retired Request was GC'd). Drop stale failure and
+                # pending state so this first lookup can query the Store.
+                failed.discard(req_id)
+                if isinstance(failed_reqs, dict):
+                    failed_reqs.pop(req_id, None)
+                pending = getattr(self, "_pending_async_loads", None)
+                if isinstance(pending, dict):
+                    pending.pop(req_id, None)
+                self.load_specs.pop(req_id, None)
+                shared = getattr(self, "_shared_prefix_boundaries", None)
+                if isinstance(shared, dict):
+                    shared.pop(req_id, None)
+                return False
+        if not self.is_failed_external_hit(req_id, request=request):
             return False
         self.load_specs.pop(req_id, None)
+        shared = getattr(self, "_shared_prefix_boundaries", None)
+        if isinstance(shared, dict):
+            shared.pop(req_id, None)
         if self.client is not None:
             self.client.discard(req_id)
         return True
 
-    def mark_failed_external_hit(self, req_id: str) -> None:
+    def mark_failed_external_hit(
+        self, req_id: str, *, request: Request | None = None
+    ) -> None:
         failed = getattr(self, "_failed_external_hit_reqs", None)
         if not isinstance(failed, set):
             failed = set()
             self._failed_external_hit_reqs = failed
+        if request is None:
+            current = getattr(self, "_unfinished_requests", {}).get(req_id)
+            if current is not None:
+                request = current[0]
+            else:
+                tracker = getattr(self, "_request_trackers", {}).get(req_id)
+                if tracker is not None:
+                    request = getattr(tracker, "failed_logical_request", None)
+            if request is None:
+                _, request = _load_request_ref(
+                    getattr(self, "_seen_lookup_requests", None), req_id
+                )
+        failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+        if not isinstance(failed_reqs, dict):
+            failed_reqs = {}
+            self._failed_external_hit_requests = failed_reqs
+        if request is not None:
+            for evicted in _store_request_ref(failed_reqs, req_id, request):
+                failed.discard(evicted)
+        else:
+            failed_reqs.pop(req_id, None)
+        if len(failed) >= _MAX_TRACKED_REQUEST_REFS:
+            dead = [
+                k
+                for k, v in list(failed_reqs.items())
+                if isinstance(v, weakref.ReferenceType) and v() is None
+            ]
+            for k in dead:
+                failed_reqs.pop(k, None)
+                failed.discard(k)
+            unfinished = getattr(self, "_unfinished_requests", {})
+            if len(failed) >= _MAX_TRACKED_REQUEST_REFS:
+                for k in list(failed):
+                    if k not in unfinished and k != req_id:
+                        failed.discard(k)
+                        failed_reqs.pop(k, None)
+                        if len(failed) < _MAX_TRACKED_REQUEST_REFS:
+                            break
         failed.add(req_id)
         self.load_specs.pop(req_id, None)
         self._shared_prefix_boundaries.pop(req_id, None)
@@ -162,6 +309,15 @@ class IluMooncakeStoreScheduler:
 
     def close(self) -> None:
         self._closed = True
+        for attr in (
+            "_seen_lookup_requests",
+            "_failed_external_hit_requests",
+            "_failed_external_hit_reqs",
+            "_shared_prefix_boundaries",
+        ):
+            table = getattr(self, attr, None)
+            if isinstance(table, (dict, set)):
+                table.clear()
         if self.client is not None:
             self.client.close()
             self.client = None
@@ -177,12 +333,35 @@ class IluMooncakeStoreScheduler:
         max_num_new_tokens: int | None = None,
     ) -> tuple[int | None, bool]:
         """Query Mooncake DRAM pool for reusable prefix tokens."""
-        if self.suppress_or_short_circuit(request.request_id):
+        if self.suppress_or_short_circuit(request.request_id, request=request):
             return 0, False
         self.load_specs.pop(request.request_id, None)
         self._shared_prefix_boundaries.pop(request.request_id, None)
         if not self.enable_lookup or self.client is None:
             return 0, False
+        seen = getattr(self, "_seen_lookup_requests", None)
+        if not isinstance(seen, dict):
+            seen = {}
+            self._seen_lookup_requests = seen
+        _store_request_ref(seen, request.request_id, request)
+        if self._logical_reader:
+            # HMA recompute re-enters lookup with zero computed tokens (even
+            # after preemption removes `_unfinished_requests`). A partial object
+            # may still exist after a failed GET; skip Store for that exact
+            # Request object while allowing any new admission with the same id.
+            tracker = self._request_trackers.get(request.request_id)
+            current = self._unfinished_requests.get(request.request_id)
+            same_request = tracker is not None and (
+                tracker.failed_logical_request is request
+                or (
+                    tracker.failed_logical_request is None
+                    and current is not None
+                    and current[0] is request
+                )
+            )
+            if tracker and tracker.failed_logical_load and same_request:
+                self.client.discard(request.request_id)
+                return 0, False
         if max_num_new_tokens is not None and max_num_new_tokens <= 0:
             self.client.discard(request.request_id)
             return 0, False
@@ -274,6 +453,37 @@ class IluMooncakeStoreScheduler:
         if num_external_tokens > 0:
             local_block_ids = blocks.get_block_ids(group_ids=self._store_group_ids)
 
+        if self._logical_reader:
+            self._reader_allocations.add(request.request_id)
+        if self.decode_writer:
+            previous = self._unfinished_requests.get(request.request_id)
+            if previous is None or previous[0] is not request:
+                self._writeback_cursor.pop(request.request_id, None)
+            # A history builder can know that its next prompt will discard or
+            # rewrite the generated prefix. Never infer this from model mode.
+            sampling = request.sampling_params
+            params = sampling.extra_args if sampling is not None else None
+            skip = (
+                params is not None
+                and params.get("ilu_mooncake_decode_writeback") == "skip"
+            )
+            # Resumable requests can receive a larger budget on continuation.
+            # Keep exact fits: the materialization check remains authoritative.
+            if not request.resumable and (
+                skip
+                or request.num_prompt_tokens % self._block_size + request.max_tokens
+                < self._block_size
+            ):
+                self._unfinished_requests.pop(request.request_id, None)
+                self._unfinished_request_ids.discard(request.request_id)
+                self._writeback_cursor.pop(request.request_id, None)
+                # Leave already queued jobs pinned until their normal ACK.
+                logger.debug(
+                    "Mooncake decode skip req=%s reason=%s",
+                    request.request_id,
+                    "request" if skip else "short_budget",
+                )
+                return
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
         self._unfinished_request_ids.add(request.request_id)
 
@@ -348,6 +558,100 @@ class IluMooncakeStoreScheduler:
         if req_meta is not None:
             meta.add_request(req_meta)
 
+    def _writeback_block(
+        self,
+        request: Request,
+        get_blocks: Callable[[str], tuple[list[int], ...] | None],
+    ) -> ReqMeta | None:
+        """Pin at most one newly confirmed interval. Never include the scheduled step."""
+        req_id = request.request_id
+        if (
+            self._gpu_block_pool is None
+            or request.drop_stale_output
+            or request.num_stale_output_tokens
+        ):
+            return None
+        width = self._block_size
+        hbs = self._hash_block_size
+        start = self._writeback_cursor.get(
+            req_id, request.num_prompt_tokens // width * width
+        )
+        end = start + width
+        # request.num_tokens excludes drafts. The scheduler optimistically counts
+        # in-flight work, including output placeholders, before target verification.
+        confirmed = min(
+            request.num_computed_tokens
+            - max(request.num_in_flight_tokens, request.num_output_placeholders),
+            request.num_tokens,
+            len(request.block_hashes) * hbs,
+        )
+        if end > confirmed or len(self._pinned_saves) >= self._writeback_jobs:
+            return None
+        table = get_blocks(req_id)
+        if table is None:
+            return None
+        slices = []
+        for gid in self._store_group_ids:
+            bs = self.kv_cache_config.kv_cache_groups[gid].kv_cache_spec.block_size
+            pages = table[gid][start // bs : end // bs]
+            if len(pages) != width // bs or NULL_BLOCK_ID in pages:
+                return None
+            slices.append(pages)
+        pending = sum(len(bids) for bids, _ in self._pinned_saves.values())
+        if pending + sum(map(len, slices)) > self._writeback_pages:
+            return None
+        job = ReqMeta(
+            req_id=req_id,
+            token_len_chunk=width,
+            block_ids=tuple(slices),
+            block_hashes=list(request.block_hashes[start // hbs : end // hbs]),
+            can_save=True,
+            writeback_start=start,
+        )
+        # Pin before returning, including for request_finished_all_groups where
+        # the request's own reference may disappear before the next schedule.
+        batch = MooncakeStoreConnectorMetadata(set(), set())
+        batch.add_request(job)
+        self._reference_save_blocks(batch)
+        self._writeback_cursor[req_id] = end
+        logger.debug(
+            "Mooncake decode enqueue job=%s start=%d end=%d jobs=%d pages=%d",
+            job.store_job_id,
+            start,
+            end,
+            len(self._pinned_saves),
+            pending + sum(map(len, slices)),
+        )
+        return job
+
+    def finish_writeback(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> None:
+        from vllm.v1.request import RequestStatus
+
+        current = self._unfinished_requests.get(request.request_id)
+        if current is None or current[0] is not request:
+            return
+        if request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            job = self._writeback_block(request, lambda _: block_ids)
+            if job is not None:
+                self._writeback_final.append(job)
+        self._writeback_cursor.pop(request.request_id, None)
+        self._unfinished_requests.pop(request.request_id, None)
+        self._unfinished_request_ids.discard(request.request_id)
+
+    def discard_pending_lookup(self, req_id: str) -> None:
+        seen = getattr(self, "_seen_lookup_requests", None)
+        if isinstance(seen, dict):
+            seen.pop(req_id, None)
+        if self._logical_reader and self.lookup_async and self.client is not None:
+            # A request may be cancelled before receiving any blocks. Do not
+            # hand its in-flight RPC result to a new request with the same id.
+            self.client.discard(req_id)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -358,6 +662,27 @@ class IluMooncakeStoreScheduler:
         can_process_cached = self.can_put
 
         for finished_req_id in scheduler_output.finished_req_ids:
+            # finish_writeback already detached the old Request. If this id
+            # was allocated again in the same schedule, keep the new object.
+            if self.decode_writer and finished_req_id in self._unfinished_requests:
+                continue
+            if finished_req_id in self._reader_allocations:
+                # This step has already allocated the new admission. Keep its
+                # load spec and blocks, but drop the retired save cursor on
+                # both scheduler and worker. Pinned jobs still need their ACK.
+                self._request_trackers.pop(finished_req_id, None)
+                pending_loads = getattr(self, "_pending_async_loads", None)
+                if isinstance(pending_loads, dict):
+                    pending_loads.pop(finished_req_id, None)
+                failed_hits = getattr(self, "_failed_external_hit_reqs", None)
+                if isinstance(failed_hits, set):
+                    failed_hits.discard(finished_req_id)
+                failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+                if isinstance(failed_reqs, dict):
+                    failed_reqs.pop(finished_req_id, None)
+                self._pending_worker_resets.add(finished_req_id)
+                continue
+            self._writeback_cursor.pop(finished_req_id, None)
             if self.client is not None:
                 self.client.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
@@ -371,9 +696,17 @@ class IluMooncakeStoreScheduler:
             failed_hits = getattr(self, "_failed_external_hit_reqs", None)
             if isinstance(failed_hits, set):
                 failed_hits.discard(finished_req_id)
+            failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+            if isinstance(failed_reqs, dict):
+                failed_reqs.pop(finished_req_id, None)
+            seen = getattr(self, "_seen_lookup_requests", None)
+            if isinstance(seen, dict):
+                seen.pop(finished_req_id, None)
 
+        self._reader_allocations.clear()
         preempted_ids = set(scheduler_output.preempted_req_ids or ())
         for req_id in preempted_ids:
+            self._writeback_cursor.pop(req_id, None)
             if self.client is not None:
                 self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
@@ -382,8 +715,17 @@ class IluMooncakeStoreScheduler:
             if isinstance(pending_loads, dict):
                 pending_loads.pop(req_id, None)
             if request_tracker := self._request_trackers.get(req_id):
+                failed_logical = request_tracker.failed_logical_load
+                failed_req = request_tracker.failed_logical_request
+                if failed_logical and failed_req is None:
+                    cur = self._unfinished_requests.get(req_id)
+                    if cur is not None:
+                        failed_req = cur[0]
                 request_tracker.reset()
+                request_tracker.failed_logical_load = failed_logical
+                request_tracker.failed_logical_request = failed_req
             self._unfinished_requests.pop(req_id, None)
+            self._unfinished_request_ids.discard(req_id)
 
         worker_resets = self._pending_worker_resets
         if worker_resets:
@@ -396,6 +738,18 @@ class IluMooncakeStoreScheduler:
             self._unfinished_request_ids,
             meta_preempted_ids,
         )
+        if self.decode_writer:
+            meta.requests.extend(self._writeback_final)
+            self._writeback_final.clear()
+            state = scheduler_output.kv_connector_block_state
+            if state is not None:
+                for req_id in scheduler_output.num_scheduled_tokens:
+                    current = self._unfinished_requests.get(req_id)
+                    if current is not None:
+                        job = self._writeback_block(current[0], state.get_block_ids)
+                        if job is not None:
+                            meta.add_request(job)
+            return meta
 
         # 1. Newly scheduled (or MRV2 resumed) requests
         for request in scheduler_output.scheduled_new_reqs:
@@ -744,6 +1098,12 @@ class IluMooncakeStoreScheduler:
             self.load_specs.pop(req_id, None)
             if tracker := self._request_trackers.get(req_id):
                 tracker.reset()
+                # MultiConnector broadcasts failures to every child. Only its
+                # selected reader received a nonempty destination block table.
+                current = self._unfinished_requests.get(req_id)
+                if self._logical_reader and current and current[1]:
+                    tracker.failed_logical_load = True
+                    tracker.failed_logical_request = current[0]
 
         invalid_blocks = set(connector_output.invalid_block_ids or ())
         if not invalid_blocks:
@@ -793,10 +1153,38 @@ class IluMooncakeStoreScheduler:
         pool = self._gpu_block_pool
         if pool is None:
             return
-        for store_job_id, count in meta.completed_saves.items():
+        for store_job_id, worker_ids in meta.completed_by.items():
             pinned = self._pinned_saves.get(store_job_id)
             if pinned is None:
                 continue
+            block_ids, remaining = pinned
+            seen = self._pinned_reporters.setdefault(store_job_id, set())
+            if remaining != self._num_workers - len(seen):
+                raise RuntimeError("mixed legacy and named Store acknowledgements")
+            new_ids = set(worker_ids).difference(seen)
+            if any(not isinstance(uid, str) or not uid for uid in new_ids):
+                raise ValueError("invalid Store completion identity")
+            if not new_ids:
+                continue
+            seen.update(new_ids)
+            remaining -= len(new_ids)
+            if remaining > 0:
+                self._pinned_saves[store_job_id] = (block_ids, remaining)
+                continue
+            assert remaining == 0, (
+                f"store job {store_job_id} reported by too many ranks"
+            )
+            del self._pinned_saves[store_job_id]
+            self._pinned_reporters.pop(store_job_id, None)
+            pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
+        for store_job_id, count in meta.completed_saves.items():
+            if store_job_id in meta.completed_by:
+                continue
+            pinned = self._pinned_saves.get(store_job_id)
+            if pinned is None:
+                continue
+            if self._pinned_reporters.get(store_job_id):
+                raise RuntimeError("mixed named and legacy Store acknowledgements")
             block_ids, remaining = pinned
             remaining -= count
             if remaining > 0:
@@ -806,6 +1194,7 @@ class IluMooncakeStoreScheduler:
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
+            self._pinned_reporters.pop(store_job_id, None)
             pool.free_blocks(pool.blocks[bid] for bid in reversed(block_ids))
 
     def release_streaming_turn(self, req_id: str, valid: int = 0) -> None:
@@ -820,6 +1209,7 @@ class IluMooncakeStoreScheduler:
         ``_saved_offset``) before the next turn saves.
         """
         del valid
+        self._writeback_cursor.pop(req_id, None)
         if self.client is not None:
             self.client.discard(req_id)
         self.load_specs.pop(req_id, None)
@@ -830,11 +1220,19 @@ class IluMooncakeStoreScheduler:
         failed_hits = getattr(self, "_failed_external_hit_reqs", None)
         if isinstance(failed_hits, set):
             failed_hits.discard(req_id)
+        failed_reqs = getattr(self, "_failed_external_hit_requests", None)
+        if isinstance(failed_reqs, dict):
+            failed_reqs.pop(req_id, None)
+        seen = getattr(self, "_seen_lookup_requests", None)
+        if isinstance(seen, dict):
+            seen.pop(req_id, None)
         self._request_trackers.pop(req_id, None)
         self._unfinished_requests.pop(req_id, None)
+        self._unfinished_request_ids.discard(req_id)
         stale_tail = self._finished_partial_tail_metas.pop(req_id, None)
         if stale_tail is not None and stale_tail.store_job_id is not None:
             pinned = self._pinned_saves.pop(stale_tail.store_job_id, None)
+            self._pinned_reporters.pop(stale_tail.store_job_id, None)
             if pinned is not None and self._gpu_block_pool is not None:
                 block_ids, _ = pinned
                 self._gpu_block_pool.free_blocks(
@@ -845,14 +1243,28 @@ class IluMooncakeStoreScheduler:
     def has_pending_push_work(self) -> bool:
         return bool(self._pinned_saves)
 
-    def reset_store(self) -> bool:
-        if self._pinned_saves:
+    def reset_store(self) -> bool | None:
+        if self._pinned_saves or self._writeback_final:
             logger.error(
-                "Mooncake store reset refused while %d save job(s) hold pinned blocks",
+                "Mooncake store reset refused while %d save job(s) hold pinned "
+                "blocks and %d final writeback(s) are queued",
                 len(self._pinned_saves),
+                len(self._writeback_final),
             )
             return False
-        if self._closed or self.client is None:
+        if self._closed:
+            logger.warning("Mooncake store reset skipped: scheduler already closed")
+            return False
+        if self.decode_writer and self.client is None:
+            for req_id in list(self._writeback_cursor):
+                if req_id not in self._unfinished_requests:
+                    self._writeback_cursor.pop(req_id, None)
+            logger.info(
+                "Mooncake decode writer reset no-op: no pending writebacks; "
+                "shared Store cleanup is owned by Prefill instances"
+            )
+            return None
+        if self.client is None:
             logger.warning(
                 "Mooncake store reset skipped: scheduler lookup client unavailable"
             )

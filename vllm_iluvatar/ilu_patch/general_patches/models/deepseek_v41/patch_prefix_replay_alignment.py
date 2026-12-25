@@ -33,9 +33,27 @@ def _align_remote_hit(
     """Keep complete CR2 remote hits on even boundaries, else round to blocks."""
     alignment = scheduler.block_size
     params = request.kv_transfer_params or {}
+    connector = scheduler.connector
+    # MultiConnector records the winning loader before replay alignment. A
+    # write-only Store child must not change the current Push transfer.
+    chosen = getattr(connector, "_requests_to_connector", {}).get(
+        getattr(request, "request_id", None)
+    )
+    children = getattr(connector, "sub_connectors", ())
+    if (
+        isinstance(chosen, int)
+        and 0 <= chosen < len(children)
+        and len(children) > 1
+        and all(
+            getattr(child, "_decode_writer", False) is True
+            for i, child in enumerate(children)
+            if i != chosen
+        )
+    ):
+        connector = children[chosen]
     if (
         load_kv_async
-        and getattr(scheduler.connector, "prefix_replay_alignment", None) == 2
+        and getattr(connector, "prefix_replay_alignment", None) == 2
         and block_aligned_local % 2 == 0
         and params.get("do_remote_prefill")
         and (params.get("transfer_id") or params.get("remote_request_id"))

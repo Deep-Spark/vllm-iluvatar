@@ -35,6 +35,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_cache_spec,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -72,10 +73,12 @@ from .layout import (
     KeyMetadata,
     LBHNCStoreLayout,
     LBNHCStoreLayout,
+    LogicalStoreLayout,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     RankNamespace,
     TPShardedStoreLayout,
+    bind_logical_layouts,
     build_pool_key_string,
     compute_store_topology_namespace,
     plan_group_store_regions,
@@ -229,6 +232,8 @@ class IluMooncakeStoreWorker:
         ) = _resolve_parallel_ranks(parallel_config)
         self.rank = int(getattr(parallel_config, "rank", 0))
         self.world_size = max(1, int(getattr(parallel_config, "world_size", 1)))
+        engine_id = vllm_config.kv_transfer_config.engine_id or "default"
+        self._worker_id = f"{engine_id}:dp{self.dp_rank}:r{self.rank}"
         self.device_index = _detect_current_cuda_device(parallel_config)
         if self.device_index is not None:
             torch.cuda.set_device(self.device_index)
@@ -240,6 +245,8 @@ class IluMooncakeStoreWorker:
         self.can_put = policy.can_put
         self.load_async = policy.load_async
         self._capacity_only = policy.capacity_only
+        self._logical_store_id = policy.logical_store_id
+        self._decode_writer = policy.decode_writer
 
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
@@ -536,9 +543,16 @@ class IluMooncakeStoreWorker:
         self.preferred_segment = preferred_segment
         self.store_replicate_config = replicate_config_factory()
         self.enable_group_semantics = parse_bool(
-            extra_config.get("enable_group_semantics", False), default=False
+            extra_config.get("enable_group_semantics"),
+            default=bool(self._logical_store_id),
         )
         self._supports_group_ids = hasattr(self.store_replicate_config, "group_ids")
+        if self._logical_store_id and (
+            not self.enable_group_semantics or not self._supports_group_ids
+        ):
+            raise ValueError(
+                "logical Store requires Mooncake ReplicateConfig.group_ids"
+            )
         host_only = (
             local_hostname[1 : local_hostname.index("]")]
             if local_hostname.startswith("[") and "]" in local_hostname
@@ -637,11 +651,15 @@ class IluMooncakeStoreWorker:
         self.store_tp_size, extra_ns, store_layout_cls = self._select_store_layout(
             extra_config
         )
-        store_namespace = compute_store_topology_namespace(
-            vllm_config,
-            kv_cache_config,
-            hash_block_size=self.hash_block_size,
-            extra_namespace=extra_ns,
+        store_namespace = (
+            ""
+            if self._logical_store_id
+            else compute_store_topology_namespace(
+                vllm_config,
+                kv_cache_config,
+                hash_block_size=self.hash_block_size,
+                extra_namespace=extra_ns,
+            )
         )
         model_name = (
             str(getattr(model_config, "model", "model")).rstrip("/").split("/")[-1]
@@ -659,10 +677,10 @@ class IluMooncakeStoreWorker:
             self._compute_group_tp_replication_factors()
         )
         self.token_dbs = self._build_token_databases(metadata, store_layout_cls)
-        self._init_lookup_key_prefixes()
-
-        if self.rank == 0:
-            self.lookup_server = LookupKeyServer(self, vllm_config)
+        if not self._logical_store_id:
+            self._init_lookup_key_prefixes()
+            if self.rank == 0:
+                self.lookup_server = LookupKeyServer(self, vllm_config)
 
     def _supports_tp_sharded_store_layout(
         self,
@@ -893,7 +911,7 @@ class IluMooncakeStoreWorker:
                 assert isinstance(db.store_layout, TPShardedStoreLayout)
                 if cache_tensors:
                     db.store_layout.register_kv_caches(cache_tensors, num_blocks)
-        elif kv_caches:
+        elif kv_caches or self._logical_store_id:
             comp_cfg = getattr(self.vllm_config, "compilation_config", None)
             forward_context = (
                 getattr(comp_cfg, "static_forward_context", None)
@@ -912,35 +930,59 @@ class IluMooncakeStoreWorker:
                 kv_caches,
                 forward_context=forward_context,
                 kv_cache_scales=kv_cache_scales,
-                coalesce=coalesce,
+                coalesce=coalesce and not self._logical_store_id,
                 honor_skip_layers=honor_skip,
             )
-            for s_addr, s_len in registrations:
-                if s_len <= 0:
-                    continue
-                ret = self.store.register_buffer(s_addr, s_len)
-                if ret != 0:
-                    raise RuntimeError(
-                        f"Mooncake register_buffer failed at {s_addr:#x} "
-                        f"len={s_len}: ret={ret}"
-                    )
-                self._registered_buffer_addrs.append(s_addr)
-
-            for db, regions in zip(self.token_dbs, per_group_regions, strict=True):
-                assert isinstance(db.store_layout, GroupStoreLayout)
-                db.store_layout.bind_regions(regions)
-
-            for value in kv_caches.values():
-                t = (
-                    value
-                    if isinstance(value, torch.Tensor)
-                    else (
-                        value[0] if isinstance(value, (list, tuple)) and value else None
-                    )
+            if self._logical_store_id:
+                bind_logical_layouts(
+                    self.vllm_config,
+                    self._kv_cache_groups,
+                    self.token_dbs,
+                    per_group_regions,
+                    self._logical_store_id,
                 )
-                if isinstance(t, torch.Tensor) and t.is_cuda:
-                    self._has_device_regions = True
-                    break
+                self._init_lookup_key_prefixes()
+                if self.rank == 0 and not self._decode_writer:
+                    self.lookup_server = LookupKeyServer(self, self.vllm_config)
+            skip_buffer_registration = (
+                self._decode_writer
+                and bool(self._logical_store_id)
+                and not any(
+                    getattr(db.store_layout, "put_shard_ids", ())
+                    for db in self.token_dbs
+                )
+            )
+            if not skip_buffer_registration:
+                for s_addr, s_len in registrations:
+                    if s_len <= 0:
+                        continue
+                    ret = self.store.register_buffer(s_addr, s_len)
+                    if ret != 0:
+                        raise RuntimeError(
+                            f"Mooncake register_buffer failed at {s_addr:#x} "
+                            f"len={s_len}: ret={ret}"
+                        )
+                    self._registered_buffer_addrs.append(s_addr)
+
+            if not self._logical_store_id:
+                for db, regions in zip(self.token_dbs, per_group_regions, strict=True):
+                    assert isinstance(db.store_layout, GroupStoreLayout)
+                    db.store_layout.bind_regions(regions)
+
+            if not skip_buffer_registration:
+                for value in kv_caches.values():
+                    t = (
+                        value
+                        if isinstance(value, torch.Tensor)
+                        else (
+                            value[0]
+                            if isinstance(value, (list, tuple)) and value
+                            else None
+                        )
+                    )
+                    if isinstance(t, torch.Tensor) and t.is_cuda:
+                        self._has_device_regions = True
+                        break
 
         group_participates = [
             group.kv_cache_spec.prefix_cacheable and db.store_layout.has_regions
@@ -969,7 +1011,11 @@ class IluMooncakeStoreWorker:
         if self.can_put:
             ready_send = threading.Event()
             group_put_steps = [
-                1 if isinstance(db.store_layout, TPShardedStoreLayout) else factor
+                1
+                if isinstance(
+                    db.store_layout, (TPShardedStoreLayout, LogicalStoreLayout)
+                )
+                else factor
                 for db, factor in zip(
                     self.token_dbs,
                     self._group_tp_replication_factors,
@@ -993,11 +1039,20 @@ class IluMooncakeStoreWorker:
                 record_operation=self._record_kv_connector_operation,
                 group_participates=group_participates,
                 probe_without_lease=self.probe_without_lease,
+                worker_id=self._worker_id,
+            )
+            self.kv_send_thread.trace_ranks = (
+                self.dp_rank,
+                self.pp_rank,
+                self.tp_size,
+                self.pp_size,
             )
             self.kv_send_thread.start()
             ready_send.wait()
 
         self.kv_recv_threads = []
+        if self._decode_writer:
+            return
         ready_recvs: list[threading.Event] = []
         for idx in range(self.num_recv_threads):
             ev = threading.Event()
@@ -1020,6 +1075,7 @@ class IluMooncakeStoreWorker:
                 max_load_retries=self.max_load_retries,
             )
             t.name = f"KVCacheStoreRecvingThread-{idx}"
+            t.trace_ranks = (self.dp_rank, self.pp_rank, self.tp_size, self.pp_size)
             t.start()
             self.kv_recv_threads.append(t)
             ready_recvs.append(ev)
@@ -1051,7 +1107,9 @@ class IluMooncakeStoreWorker:
         if self._has_device_regions and torch.cuda.is_available():
             for request in metadata.requests:
                 if request.can_save:
-                    current_event = torch.cuda.Event()
+                    # Blocking (sleep) event avoids busy-polling the CUDA/CoreX
+                    # driver lock from the background sender thread.
+                    current_event = torch.cuda.Event(blocking=True)
                     current_event.record()
                     break
         for request in metadata.requests:
@@ -1175,15 +1233,17 @@ class IluMooncakeStoreWorker:
     def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
         if self.kv_send_thread is None:
             return None
-        completed = self.kv_send_thread.take_completed_saves()
+        completed, completed_by = self.kv_send_thread.take_completed_reports()
         if not completed:
             return None
-        return MooncakeStoreWorkerMetadata(completed_saves=completed)
+        return MooncakeStoreWorkerMetadata(
+            completed_saves=completed, completed_by=completed_by
+        )
 
     def lookup(
         self, num_tokens: int, block_hashes: Sequence[BlockHash]
     ) -> MooncakeLookupResult:
-        if self._capacity_only or self.store is None:
+        if self._capacity_only or self._decode_writer or self.store is None:
             return MooncakeLookupResult(0)
 
         keyed_tokens = len(block_hashes) * self.hash_block_size
@@ -1195,6 +1255,22 @@ class IluMooncakeStoreWorker:
         candidate_meta: list[tuple[int, bytes, int]] = []
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
+
+        if (
+            self._logical_store_id
+            and lookup_masks
+            and all(mask is None for mask in lookup_masks)
+            and not self.coord.eagle_group_ids
+            and self.coord.attention_groups
+            and all(
+                type(g.spec) is MLAAttentionSpec
+                and g.manager_cls is FullAttentionManager
+                for g in self.coord.attention_groups
+            )
+        ):
+            result = self._lookup_logical_pages(num_tokens, token_len, block_hashes)
+            if result is not None:
+                return result
 
         for g_idx, db in enumerate(self.token_dbs):
             if not self._kv_cache_groups[g_idx].kv_cache_spec.prefix_cacheable:
@@ -1234,33 +1310,25 @@ class IluMooncakeStoreWorker:
         if not candidate_keys:
             return MooncakeLookupResult(0)
 
-        lookup_start = time.perf_counter()
-        try:
-            res = batch_probe_no_lease(
-                self.store,
-                candidate_keys,
-                use_probe_without_lease=self.lookup_probe_without_lease,
-            )
-            self._record_kv_connector_operation(
-                "lookup_exists",
-                time.perf_counter() - lookup_start,
-                len(candidate_keys),
-            )
-        except Exception as exc:
-            self._record_kv_connector_operation(
-                "lookup_exists",
-                time.perf_counter() - lookup_start,
-                len(candidate_keys),
-                status="error",
-                num_failed_keys=len(candidate_keys),
-            )
-            logger.error("Mooncake lookup probe failed: %s", exc)
+        # Several projected PP groups can read the same source layer. Probe a
+        # key once and fan the result back out to all of its physical groups.
+        probes = (
+            list(dict.fromkeys(candidate_keys))
+            if self._logical_store_id
+            else candidate_keys
+        )
+        res = self._probe_lookup_keys(probes)
+        if res is None:
             return MooncakeLookupResult(0)
+        if self._logical_store_id:
+            by_key = dict(zip(probes, res, strict=True))
+            res = [by_key[key] for key in candidate_keys]
+        present = [status == 1 for status in res]
 
         exists_set: set[tuple[int, bytes]] = set()
         pos = 0
         for g_idx, hash_bytes, count in candidate_meta:
-            if all(res[pos + j] == 1 for j in range(count)):
+            if all(present[pos : pos + count]):
                 exists_set.add((g_idx, hash_bytes))
             pos += count
 
@@ -1292,6 +1360,93 @@ class IluMooncakeStoreWorker:
             self._tail_key_boundaries(block_hashes, hit_length, cached_block_pool),
             shared_prefix_boundary=shared_prefix_boundary,
         )
+
+    def _lookup_logical_pages(
+        self, num_tokens: int, token_len: int, block_hashes: Sequence[BlockHash]
+    ) -> MooncakeLookupResult | None:
+        """Probe full MLA pages once per source, keeping every PP destination."""
+        width = self.coord.lcm_block_size
+        units = width // self.hash_block_size
+        # Forwarders share a prefix with the source. Merge only identical
+        # prefixes at the same page end within one aligned scheduler block.
+        pages: list[dict[str, None]] = [{} for _ in range(units)]
+        for db, prefixes, group in zip(
+            self.token_dbs,
+            self._lookup_key_prefixes,
+            self._kv_cache_groups,
+            strict=True,
+        ):
+            if (
+                not prefixes
+                or not isinstance(db.store_layout, LogicalStoreLayout)
+                or not group.kv_cache_spec.prefix_cacheable
+                or db.block_size != group.kv_cache_spec.block_size
+            ):
+                return None
+            stride = db.block_size // self.hash_block_size
+            for i in range(stride - 1, units, stride):
+                for prefix in prefixes:
+                    pages[i].setdefault(prefix, None)
+
+        hashes = [
+            block_hashes[i].hex() for i in range(token_len // self.hash_block_size)
+        ]
+        if len(set(hashes)) != len(hashes):
+            return None
+        limit = self.coord.align_lookup_length(num_tokens - 1)
+        if limit <= 0:
+            return MooncakeLookupResult(0)
+        entries = [
+            (hashes[i], prefix)
+            for i in range(len(hashes))
+            for prefix in pages[i % units]
+        ]
+        if not entries:
+            return MooncakeLookupResult(0)
+        keys_per_block = sum(map(len, pages))
+
+        res = self._probe_lookup_keys(
+            [build_pool_key_string(prefix, h) for h, prefix in entries]
+        )
+        if res is None:
+            return MooncakeLookupResult(0)
+        # No partial hits, masked groups or Eagle drop. Every page in each
+        # consecutive block must exist, including all indexers and scales.
+        missing = next((i for i, status in enumerate(res) if status != 1), len(res))
+        hit = min(missing // keys_per_block * width, limit)
+        logger.debug(
+            "Mooncake logical prefix blocks=%d hit=%d",
+            token_len // width,
+            hit,
+        )
+        return MooncakeLookupResult(hit)
+
+    def _probe_lookup_keys(self, probes: list[str]) -> list[int] | None:
+        lookup_start = time.perf_counter()
+        try:
+            res = batch_probe_no_lease(
+                self.store,
+                probes,
+                use_probe_without_lease=self.lookup_probe_without_lease,
+            )
+            if self._logical_store_id and len(res) != len(probes):
+                raise ValueError("logical Store probe result count mismatch")
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - lookup_start,
+                len(probes),
+            )
+            return res
+        except Exception as exc:
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - lookup_start,
+                len(probes),
+                status="error",
+                num_failed_keys=len(probes),
+            )
+            logger.error("Mooncake lookup probe failed: %s", exc)
+            return None
 
     def _tail_key_boundaries(
         self,

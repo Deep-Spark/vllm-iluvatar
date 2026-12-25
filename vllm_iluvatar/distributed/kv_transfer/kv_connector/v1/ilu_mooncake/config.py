@@ -146,9 +146,19 @@ class ConnectorRolePolicy:
     save_decode_cache: bool
     can_put: bool
     capacity_only: bool
+    logical_store_id: str | None = None
+
+    @property
+    def decode_writer(self) -> bool:
+        return self.logical_store_id is not None and self.kv_role == "kv_consumer"
 
     @classmethod
-    def from_vllm_config(cls, vllm_config: Any) -> ConnectorRolePolicy:
+    def from_vllm_config(
+        cls,
+        vllm_config: Any,
+        *,
+        decode_pp_split: str | None = None,
+    ) -> ConnectorRolePolicy:
         assert vllm_config.kv_transfer_config is not None
         kv_role = vllm_config.kv_transfer_config.kv_role
         assert kv_role is not None
@@ -177,9 +187,73 @@ class ConnectorRolePolicy:
             if not is_consumer
             else (consumer_is_to_put or save_decode_cache)
         )
+        load_async = parse_bool(extra.get("load_async", True), default=True)
+        revision = extra.get("logical_store_id")
+        if revision is not None:
+            from ..logical_kv_capability import resolve_logical_kv_capability
+
+            pc = vllm_config.parallel_config
+            heterogeneous = extra.get("ilu_enable_heterogeneous_store", False)
+            if not isinstance(heterogeneous, bool):
+                raise ValueError("ilu_enable_heterogeneous_store must be a boolean")
+            if not isinstance(revision, str) or not revision.strip():
+                raise ValueError(
+                    "logical_store_id must identify the shared model revision"
+                )
+            capability = resolve_logical_kv_capability(vllm_config)
+            if (
+                capability is None
+                or not capability.supports_logical_store
+                or pc.tensor_parallel_size < 1
+                or pc.pipeline_parallel_size < 1
+                or (pc.tensor_parallel_size != 1 and not heterogeneous)
+                or pc.prefill_context_parallel_size != 1
+                or pc.decode_context_parallel_size != 1
+                or extra.get("store_tp_size") is not None
+                or extra.get("enable_store_tp_lcm")
+                or parse_bool(extra.get("honor_skip_layers"), default=False)
+                or getattr(
+                    vllm_config.kv_events_config, "enable_kv_cache_events", False
+                )
+            ):
+                raise ValueError(
+                    "logical Store requires a model-declared logical KV capability "
+                    "with PCP1/DCP1, replicas, and no KV events; "
+                    "TP>1 requires ilu_enable_heterogeneous_store"
+                )
+            if is_consumer and (
+                (pc.pipeline_parallel_size != 1 and not heterogeneous)
+                or enable_lookup
+                or consumer_is_to_put
+                or not save_decode_cache
+                or parse_bool(extra.get("contribute_memory"), default=True)
+            ):
+                raise ValueError(
+                    "logical D must be PP1 unless heterogeneous Store is enabled, "
+                    "save decode only, with lookup and memory contribution disabled"
+                )
+            if is_consumer and pc.pipeline_parallel_size > 1:
+                if (
+                    capability.layout is None
+                    or not getattr(capability.layout, "kv_source_layers", ())
+                    or not capability.has_valid_compression_shape
+                ):
+                    raise ValueError("logical D PP needs a complete KV source layout")
+                capability.validate_decode_pp_split(
+                    vllm_config, pp_split=decode_pp_split
+                )
+            if enable_lookup and not load_async:
+                # Only async allocation delays prefix caching and waits for the
+                # HMA receive result before the first forward pass.
+                logger.warning(
+                    "Using load_async=True for logical Store reads to validate "
+                    "all PP results before caching or using the prefix"
+                )
+                load_async = True
         return cls(
             kv_role=kv_role,
-            load_async=parse_bool(extra.get("load_async", True), default=True),
+            logical_store_id=revision,
+            load_async=load_async,
             lookup_async=parse_bool(extra.get("lookup_async", False), default=False),
             enable_lookup=enable_lookup,
             consumer_is_to_put=consumer_is_to_put,

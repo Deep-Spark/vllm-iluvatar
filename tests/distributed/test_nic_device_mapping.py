@@ -445,6 +445,8 @@ def test_mooncake_worker_init_overrides_rdma_device_name(monkeypatch, caplog):
     def make_worker(device_index: int | None = 5):
         w = object.__new__(mc_worker_mod.IluMooncakeStoreWorker)
         w._capacity_only = False
+        w._logical_store_id = None
+        w._decode_writer = False
         w.rank = 5
         w.world_size = 8
         w.pp_rank = 5

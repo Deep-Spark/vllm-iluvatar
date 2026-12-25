@@ -34,6 +34,7 @@ from vllm_iluvatar import envs as ilu_envs
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
     IluMooncakeStoreConfig,
     get_requester_local_hostname,
+    normalize_optional_str,
     parse_bool,
 )
 
@@ -338,10 +339,25 @@ def enable_ephemeral_kv_events_for_producer(
     if not is_producer:
         return
 
+    resolved_extra = extra_config
+    if resolved_extra is None and kv_cfg is not None:
+        _, resolved_extra, _ = _find_mooncake_in_kv_transfer_config(kv_cfg)
+
     if (
-        extra_config is not None
-        and "enable_kv_events" in extra_config
-        and not parse_bool(extra_config.get("enable_kv_events"), default=True)
+        resolved_extra is not None
+        and normalize_optional_str(resolved_extra.get("logical_store_id")) is not None
+    ):
+        logger.info(
+            "Skipping auto-enabled ZMQ KV cache events for logical Mooncake "
+            "Store (logical_store_id=%r does not support KV events)",
+            resolved_extra.get("logical_store_id"),
+        )
+        return
+
+    if (
+        resolved_extra is not None
+        and "enable_kv_events" in resolved_extra
+        and not parse_bool(resolved_extra.get("enable_kv_events"), default=True)
     ):
         return
 

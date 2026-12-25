@@ -14,13 +14,14 @@ from typing import Any, cast
 
 import numpy as np
 import torch
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -45,6 +46,7 @@ from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_GROUP_PP_OWNERS_ATTR as STORE_GROUP_PP_OWNERS_ATTR,
 )
 
+from . import logical
 from .protocol import TailKeyBoundary
 
 logger = init_logger(__name__)
@@ -1116,6 +1118,10 @@ class StoreLayout:
         raise NotImplementedError
 
     @property
+    def put_shard_ids(self) -> tuple[StoreShardId, ...]:
+        return self.local_shard_ids
+
+    @property
     def has_regions(self) -> bool:
         raise NotImplementedError
 
@@ -1247,6 +1253,242 @@ class GroupStoreLayout(StoreLayout):
             ],
             [int(page) for page in self._page_bytes.tolist()],
         )
+
+
+class LogicalStoreLayout(StoreLayout):
+    """Read every local replica, but publish each main/indexer pair at its source."""
+
+    def __init__(
+        self,
+        db: ChunkedTokenDatabase,
+        members: Sequence[logical.Member],
+        planes: Mapping[str, Sequence[StoreRegion]],
+        manifest: logical.Manifest,
+        required: tuple[str, ...],
+    ) -> None:
+        super().__init__(db.metadata, db.block_size, db.hash_block_size)
+        self.members = tuple(members)
+        self._required = required
+        self._prefixes = tuple(
+            manifest.prefixes[logical.member_key(m)] for m in members
+        )
+        self._put_ids = tuple(i for i, m in enumerate(members) if not m.replica)
+        self._parts = tuple(planes.values())
+        self._ids = tuple(range(len(self._parts)))
+
+    @property
+    def prefixes(self) -> tuple[str, ...]:
+        return self._prefixes
+
+    @property
+    def local_shard_ids(self) -> tuple[StoreShardId, ...]:
+        return self._ids
+
+    @property
+    def put_shard_ids(self) -> tuple[StoreShardId, ...]:
+        return self._put_ids
+
+    @property
+    def has_regions(self) -> bool:
+        return bool(self._parts)
+
+    def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
+        return build_pool_key_string(self._prefixes[shard_id], chunk_hash.hex())
+
+    def shard_bytes(self, shard_id: StoreShardId) -> int:
+        return sum(r.page_bytes for r in self._parts[shard_id])
+
+    def lookup_key_prefixes(
+        self, rank_namespaces: Sequence[RankNamespace]
+    ) -> tuple[str, ...]:
+        return self._required
+
+    def prepare_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: Sequence[int],
+        shard_ids: Sequence[StoreShardId],
+    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
+        addrs, sizes, bids = [], [], []
+        for (start, end), shard in zip(chunks, shard_ids, strict=True):
+            if start < 0 or start % self.block_size or end - start != self.block_size:
+                raise ValueError("logical Store requires complete aligned pages")
+            bid = block_ids[start // self.block_size]
+            if bid == NULL_BLOCK_ID:
+                raise ValueError("logical Store cannot transfer a null block")
+            regions = self._parts[shard]
+            row = [r.base_addr + bid * r.block_stride_bytes for r in regions]
+            if bid < 0 or any(
+                a + r.page_bytes > r.storage_addr + r.storage_nbytes
+                for a, r in zip(row, regions, strict=True)
+            ):
+                raise ValueError("logical Store page outside registered storage")
+            addrs.append(row)
+            sizes.append([r.page_bytes for r in regions])
+            bids.append(bid)
+        return addrs, sizes, bids
+
+
+def _tp_kv_placement(
+    vllm_config: Any, spec: KVCacheSpec, tp_size: int, tp_rank: int
+) -> tuple[int, int]:
+    """Return (shards, shard) for one local TP copy of a logical page.
+
+    MLA main/indexer caches and their scales are replicated across TP and use
+    one logical shard. Dense KV heads split across TP become distinct logical
+    shards; differing shard counts isolate namespaces instead of mixing pages.
+    """
+    if tp_size <= 1:
+        return 1, 0
+    model_cfg = getattr(vllm_config, "model_config", None)
+    use_mla = bool(getattr(model_cfg, "use_mla", False))
+    is_mla_spec = type(spec).__name__ in (
+        "MLAAttentionSpec",
+        "SlidingWindowMLASpec",
+    )
+    if use_mla or is_mla_spec:
+        total_kv_heads = 1
+    else:
+        getter = getattr(model_cfg, "get_total_num_kv_heads", None)
+        if callable(getter):
+            total_kv_heads = int(getter())
+        else:
+            total_kv_heads = int(getattr(spec, "num_kv_heads", 1) or 1)
+    total_kv_heads = max(1, total_kv_heads)
+    replicas = max(1, tp_size // total_kv_heads)
+    if tp_size % replicas:
+        raise ValueError("unsupported TP KV sharding geometry")
+    shards = tp_size // replicas
+    if total_kv_heads % shards:
+        raise ValueError("unsupported TP KV head sharding geometry")
+    return shards, tp_rank // replicas
+
+
+def bind_logical_layouts(
+    vllm_config: Any,
+    groups: Sequence[KVCacheGroupSpec],
+    databases: Sequence[ChunkedTokenDatabase],
+    per_group: Sequence[Sequence[StoreRegion]],
+    revision: str,
+) -> None:
+    """Only names and page formats are exchanged. No addresses leave the rank."""
+    from ..logical_kv_capability import resolve_logical_kv_capability
+
+    capability = resolve_logical_kv_capability(vllm_config)
+    if (
+        capability is None
+        or not capability.supports_logical_store
+        or capability.layout is None
+        or not getattr(capability.layout, "kv_source_layers", ())
+    ):
+        raise ValueError(
+            "logical Store requires a model-declared logical KV capability"
+        )
+
+    parallel = vllm_config.parallel_config
+    pp_size = int(getattr(parallel, "pipeline_parallel_size", 1) or 1)
+    tp_size = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+    tp_rank = 0
+    tp_cpu_group = None
+    if tp_size > 1:
+        tp_group = get_tp_group()
+        if int(getattr(tp_group, "world_size", 0)) != tp_size:
+            raise ValueError("TP logical Store group size mismatch")
+        tp_rank = int(tp_group.rank_in_group)
+        tp_cpu_group = tp_group.cpu_group
+
+    sources = tuple(int(layer) for layer in capability.layout.kv_source_layers)
+    skipped = get_skip_layers()
+    planes = []
+    local = []
+    for group, regions in zip(groups, per_group, strict=True):
+        by_name: dict[str, list[StoreRegion]] = {}
+        for r in regions:
+            by_name.setdefault(r.layer, []).append(r)
+        if set(by_name) != set(group.layer_names):
+            raise ValueError("missing logical Store KV layer")
+        members = []
+        for name, parts in by_name.items():
+            spec = _layer_spec_for_group(group, name)
+            if len(parts) != 2 or parts[0].plane != "payload":
+                raise ValueError(f"{name}: expected a payload and its scale")
+            shards, shard = _tp_kv_placement(vllm_config, spec, tp_size, tp_rank)
+            forwarder = name in skipped
+            replicas = tp_size // shards
+            replica = forwarder or tp_rank != shard * replicas
+            members.append(
+                logical.member(
+                    name,
+                    sources,
+                    replica,
+                    spec.block_size,
+                    spec.tokens_per_state,
+                    str(spec.dtype),
+                    spec.cache_dtype_str,
+                    {p.plane: p.page_bytes for p in parts},
+                    shards=shards,
+                    shard=shard,
+                    forwarder=forwarder,
+                )
+            )
+        local.append(tuple(members))
+        planes.append(by_name)
+
+    local_projection = tuple(local)
+    if tp_size > 1:
+        tp_views: list[Any] = [None] * tp_size
+        torch.distributed.all_gather_object(
+            tp_views, local_projection, group=tp_cpu_group
+        )
+        if len(tp_views) != tp_size or any(
+            not isinstance(view, tuple) or len(view) != len(local) for view in tp_views
+        ):
+            raise ValueError("incomplete TP logical Store layout exchange")
+        names = [[m.page.name for m in members] for members in local]
+        for view in tp_views:
+            if [[m.page.name for m in members] for members in view] != names:
+                raise ValueError("TP ranks reported different logical Store groups")
+        stage_members = tuple(
+            tuple(m for view in tp_views for m in view[g]) for g in range(len(local))
+        )
+    else:
+        stage_members = local_projection
+        tp_views = [local_projection]
+
+    stages = [stage_members] * pp_size
+    if pp_size > 1:
+        torch.distributed.all_gather_object(
+            stages, stage_members, group=get_pp_group().cpu_group
+        )
+        if len(stages) != pp_size:
+            raise ValueError("incomplete PP logical Store layout exchange")
+    meta = databases[0].metadata
+    manifest = logical.build_manifest(
+        stages,
+        sources,
+        model=meta.model_name,
+        revision=revision,
+        cache_prefix=meta.cache_prefix,
+        hash_size=databases[0].hash_block_size,
+        hash_algo=str(vllm_config.cache_config.prefix_caching_hash_algo),
+    )
+    for db, members, group_planes, required in zip(
+        databases, local, planes, manifest.required, strict=True
+    ):
+        db.metadata.store_namespace = manifest.namespace
+        db.store_layout = LogicalStoreLayout(
+            db,
+            members,
+            group_planes,
+            manifest,
+            required,
+        )
+    logger.info(
+        "Mooncake logical layout %s: %d source pages, %d groups",
+        manifest.namespace,
+        len(manifest.prefixes),
+        len(groups),
+    )
 
 
 class TPShardedStoreLayout(StoreLayout):
@@ -1534,6 +1776,8 @@ class RequestTracker:
     has_pending_offload: bool = False
     prefill_end_tokens: int = 0
     shared_prefix_boundary: int = 0
+    failed_logical_load: bool = False
+    failed_logical_request: Any = None
 
     def reset(self) -> None:
         self.token_len = 0
@@ -1543,6 +1787,8 @@ class RequestTracker:
         self.has_pending_offload = False
         self.prefill_end_tokens = 0
         self.shared_prefix_boundary = 0
+        self.failed_logical_load = False
+        self.failed_logical_request = None
 
     def update(self, new_block_ids: tuple[list[int], ...] | list[int]) -> None:
         if isinstance(new_block_ids, list):
@@ -1576,6 +1822,9 @@ class ReqMeta:
     shared_prefix_boundary: int = 0
     store_job_id: int | None = None
     boundary_state_offloads: list[tuple[int, int, int]] | None = None
+    # Decode-only metadata contains just one complete, rebased scheduler block.
+    # Hashes remain the original chained prefix hashes at absolute positions.
+    writeback_start: int | None = None
 
     @staticmethod
     def from_request_tracker(
@@ -1633,18 +1882,48 @@ class ReqMeta:
 
 @dataclass
 class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
-    """Maps ``store_job_id`` to number of worker ranks that finished reading its blocks."""
+    """Maps ``store_job_id`` to worker ranks that finished reading its blocks.
+
+    ``completed_by`` preserves reporter identity so duplicate or replayed
+    reports from one worker cannot satisfy another worker's quorum. Legacy
+    producers that only populate ``completed_saves`` keep count semantics.
+    """
 
     completed_saves: dict[int, int] = field(default_factory=dict)
+    completed_by: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> MooncakeStoreWorkerMetadata:
         other_meta = cast(MooncakeStoreWorkerMetadata, other)
-        for store_job_id, count in other_meta.completed_saves.items():
-            self.completed_saves[store_job_id] = (
-                self.completed_saves.get(store_job_id, 0) + count
+        jobs = (
+            set(self.completed_saves)
+            | set(other_meta.completed_saves)
+            | set(self.completed_by)
+            | set(other_meta.completed_by)
+        )
+        for store_job_id in jobs:
+            reports = (self, other_meta)
+            if any(store_job_id in r.completed_by for r in reports) and any(
+                store_job_id in r.completed_saves and store_job_id not in r.completed_by
+                for r in reports
+            ):
+                raise RuntimeError("mixed named and legacy Store acknowledgements")
+            ids = tuple(
+                dict.fromkeys(
+                    (
+                        *self.completed_by.get(store_job_id, ()),
+                        *other_meta.completed_by.get(store_job_id, ()),
+                    )
+                )
             )
+            if ids:
+                self.completed_by[store_job_id] = ids
+                self.completed_saves[store_job_id] = len(ids)
+            else:
+                self.completed_saves[store_job_id] = self.completed_saves.get(
+                    store_job_id, 0
+                ) + other_meta.completed_saves.get(store_job_id, 0)
         return self
 
 

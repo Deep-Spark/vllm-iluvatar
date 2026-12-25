@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import inspect
+import itertools
+import logging
 import queue
 import threading
 import time
@@ -22,11 +24,13 @@ from .coordinator import MooncakeStoreCoordinator
 from .layout import (
     ChunkedTokenDatabase,
     KeyMetadata,
+    LogicalStoreLayout,
     ReqMeta,
     StoreShardId,
 )
 
 logger = init_logger(__name__)
+_TRACE_BATCH_IDS = itertools.count(time.time_ns())
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
 DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
@@ -201,6 +205,7 @@ class KVTransferThread(threading.Thread):
         self.ready_event = ready_event
         self.block_size = block_size
         self.tp_rank = tp_rank
+        self.trace_ranks: tuple[int, int, int, int] | None = None
         self.token_databases = token_databases
         self.device_index = device_index
         self._record_operation_cb = record_operation
@@ -210,6 +215,16 @@ class KVTransferThread(threading.Thread):
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
         self._stopping = threading.Event()
+
+    def _trace_fields(self, request, sizes, batch_id, row, batch_rows):
+        if self.trace_ranks is None or len(sizes) != 2:
+            return ""
+        dp, pp, tp_size, pp_size = self.trace_ranks
+        return (
+            f" dp={dp} pp={pp} tp={self.tp_rank} tp_size={tp_size} pp_size={pp_size}"
+            f" payload_bytes={sizes[0]} scale_bytes={sizes[1]}"
+            f" batch_id={batch_id} row={row} batch_rows={batch_rows}"
+        )
 
     def add_request(self, request: ReqMeta) -> None:
         if self._stopping.is_set():
@@ -313,6 +328,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         record_operation: Callable[..., None] | None = None,
         group_participates: Sequence[bool] | None = None,
         probe_without_lease: bool = True,
+        worker_id: str | None = None,
     ) -> None:
         super().__init__(
             store,
@@ -333,7 +349,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
             else [True] * len(token_databases)
         )
         self.stored_requests: dict[str, set[int]] = {}
+        # A decode scheduler issues increasing ids. It delivers pending finals
+        # before newly scheduled jobs, in order, to each sender. Preemption
+        # can detach a request while PUT still reads its pages. Remember the
+        # last id even after that request and the completion have been drained.
+        self._last_writeback_job = -1
         self._completed_saves: dict[int, int] = {}
+        self._completed_by: dict[int, tuple[str, ...]] = {}
+        self.worker_id = worker_id
         self.enable_kv_event = enable_kv_event
         self.replicate_config = replicate_config
         self.enable_group_semantics = enable_group_semantics
@@ -347,14 +370,28 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._retry_token_ids: dict[str, tuple[int, list[int]]] = {}
 
     def add_request(self, request: ReqMeta) -> None:
-        assert request.store_job_id is not None
-        if self._stopping.is_set():
-            return
+        job = request.store_job_id
+        assert job is not None
+        # The sender owns an unbounded FIFO. Publish the job and its live id
+        # together, before the stop sentinel, or reject it without a reader.
         with self.done_task_lock:
-            self.stored_requests.setdefault(request.req_id, set()).add(
-                request.store_job_id
-            )
-        super().add_request(request)
+            if request.writeback_start is not None:
+                if job <= self._last_writeback_job:
+                    return
+                self._last_writeback_job = job
+                if self._stopping.is_set():
+                    self._record_completed(job)
+                    return
+            elif self._stopping.is_set():
+                return
+            self.stored_requests.setdefault(request.req_id, set()).add(job)
+            self.request_queue.put_nowait(request)
+
+    def enqueue_stop(self) -> None:
+        with self.done_task_lock:
+            if not self._stopping.is_set():
+                self._stopping.set()
+                self.request_queue.put_nowait(_STOP_SENTINEL)
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
@@ -370,6 +407,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self._attempted_save_reqs.discard(req_id)
             self._retry_token_ids.pop(req_id, None)
 
+    def _record_completed(self, store_job_id: int) -> None:
+        # A job is reported once per sender; duplicate finishes before draining
+        # must not count as another worker's confirmation.
+        if store_job_id in self._completed_saves:
+            return
+        self._completed_saves[store_job_id] = 1
+        if self.worker_id is not None:
+            self._completed_by[store_job_id] = (self.worker_id,)
+
     def finish_store_job(self, req_meta: ReqMeta) -> None:
         store_job_id = req_meta.store_job_id
         assert store_job_id is not None
@@ -377,15 +423,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
             live = self.stored_requests.get(req_meta.req_id)
             if live is not None:
                 live.discard(store_job_id)
-            self._completed_saves[store_job_id] = (
-                self._completed_saves.get(store_job_id, 0) + 1
-            )
+            self._record_completed(store_job_id)
 
-    def take_completed_saves(self) -> dict[int, int]:
+    def take_completed_reports(
+        self,
+    ) -> tuple[dict[int, int], dict[int, tuple[str, ...]]]:
         with self.done_task_lock:
             completed = self._completed_saves
+            completed_by = self._completed_by
             self._completed_saves = {}
-        return completed
+            self._completed_by = {}
+        return completed, completed_by
+
+    def take_completed_saves(self) -> dict[int, int]:
+        return self.take_completed_reports()[0]
 
     def _record_saved(self, req_meta: ReqMeta, token_len: int) -> None:
         with self.done_task_lock:
@@ -567,6 +618,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return False, set(), True, []
         self._record_operation("save_exists", exists_start, len(keys))
 
+        if req_meta.writeback_start is not None and len(exists_states) != len(keys):
+            logger.error(
+                "Mooncake save probe returned %d results for %d keys",
+                len(exists_states),
+                len(keys),
+            )
+            return False, set(), True, []
         missing_indices = [i for i, e in enumerate(exists_states) if e != 1]
         if not missing_indices:
             return True, set(), False, []
@@ -619,6 +677,25 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return False, set(), True, missing_indices
 
         failed_indices = {i for i, val in enumerate(res) if val < 0}
+        if req_meta.writeback_start is not None and logger.isEnabledFor(logging.DEBUG):
+            elapsed = time.perf_counter() - put_start
+            batch_id = next(_TRACE_BATCH_IDS)
+            for row, (key, size, code) in enumerate(
+                zip(missing_keys, sizes, res, strict=True)
+            ):
+                logger.debug(
+                    "Mooncake decode PUT req=%s job=%s start=%d key=%s bytes=%d rc=%d batch_s=%.6f%s",
+                    req_id,
+                    req_meta.store_job_id,
+                    req_meta.writeback_start,
+                    key,
+                    sum(size),
+                    code,
+                    elapsed,
+                    self._trace_fields(
+                        req_meta, size, batch_id, row, len(missing_keys)
+                    ),
+                )
         self._record_operation(
             "save_put",
             put_start,
@@ -743,7 +820,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     or group_blocks[block_idx] == NULL_BLOCK_ID
                 ):
                     continue
-                for store_shard_id in db.store_layout.local_shard_ids:
+                for store_shard_id in db.store_layout.put_shard_ids:
                     starts.append(start)
                     ends.append(end)
                     keys.append(db.store_layout.key_for(store_shard_id, block_hash))
@@ -784,7 +861,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 return
 
             save_start = 0
-            if token_len > 0:
+            if token_len > 0 and req_meta.writeback_start is None:
                 with self.done_task_lock:
                     if req_meta.store_job_id not in self.stored_requests.get(
                         req_id, ()
@@ -817,7 +894,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             ) = self._collect_store_keys(req_meta, token_len, save_start)
 
             if not keys:
-                self._record_saved(req_meta, token_len)
+                if req_meta.writeback_start is None:
+                    self._record_saved(req_meta, token_len)
                 save_completed = True
                 return
 
@@ -870,7 +948,28 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     raise_on_exists_error=True,
                 )
             )
-            if all_ok:
+            if req_meta.writeback_start is not None:
+                if logger.isEnabledFor(logging.DEBUG):
+                    missing_set = set(missing_indices)
+                    duplicate_bytes = 0
+                    for i, group in enumerate(group_indices):
+                        store_layout = self.token_databases[group].store_layout
+                        if i not in missing_set and isinstance(
+                            store_layout, LogicalStoreLayout
+                        ):
+                            duplicate_bytes += store_layout.shard_bytes(
+                                store_shard_ids[i]
+                            )
+                    logger.debug(
+                        "Mooncake decode req=%s job=%s keys=%d missing=%d existing_bytes=%d put_ok=%s",
+                        req_id,
+                        req_meta.store_job_id,
+                        len(keys),
+                        len(missing_indices),
+                        duplicate_bytes if not put_had_exception else -1,
+                        all_ok,
+                    )
+            elif all_ok:
                 self._record_saved(req_meta, token_len)
                 save_completed = True
 
@@ -982,6 +1081,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         self.coord = coord
         self.prefer_alloc_in_same_node = prefer_alloc_in_same_node
+        self._logical_store = any(
+            isinstance(db.store_layout, LogicalStoreLayout) for db in token_databases
+        )
         self._accepts_prefer_same_node = _store_get_accepts_prefer_same_node(store)
         self.group_participates = (
             list(group_participates)
@@ -1065,6 +1167,40 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 keys, addrs, sizes, self.prefer_alloc_in_same_node
             )
         return self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+
+    def _get_and_trace(self, keys, addrs, sizes, request):
+        if not self._logical_store or not logger.isEnabledFor(logging.DEBUG):
+            return list(self._batch_get(keys, addrs, sizes))
+        started = time.perf_counter()
+        res = list(self._batch_get(keys, addrs, sizes))
+        elapsed = time.perf_counter() - started
+        batch_id = next(_TRACE_BATCH_IDS)
+        for row, (key, size, code) in enumerate(zip(keys, sizes, res, strict=True)):
+            logger.debug(
+                "Mooncake logical GET req=%s key=%s bytes=%d rc=%d batch_s=%.6f%s",
+                request.req_id,
+                key,
+                sum(size),
+                code,
+                elapsed,
+                self._trace_fields(request, size, batch_id, row, len(keys)),
+            )
+        return res
+
+    def _get_checked(
+        self,
+        attempt_keys: list[str],
+        attempt_addrs: list[list[int]],
+        attempt_sizes: list[list[int]],
+        request: ReqMeta,
+    ) -> list[int]:
+        res = self._get_and_trace(attempt_keys, attempt_addrs, attempt_sizes, request)
+        if len(res) != len(attempt_keys):
+            raise ValueError(
+                f"Mooncake batch_get length mismatch: expected {len(attempt_keys)}, "
+                f"got {len(res)}"
+            )
+        return res
 
     def _collect_load_keys(
         self,
@@ -1231,15 +1367,21 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         current_batch_block_ids = attempt_bids + unloaded_tail
                         batch_bytes = _sum_batch_bytes(attempt_sizes)
                         load_get_start = time.perf_counter()
-                        res = self._batch_get(
-                            attempt_keys, attempt_addrs, attempt_sizes
+                        res = self._get_checked(
+                            attempt_keys, attempt_addrs, attempt_sizes, req_meta
                         )
+                        # Mooncake returns the object size. A shorter object can
+                        # fit the buffers while leaving a stale payload or scale.
                         failed = [
                             (key, val, bid)
-                            for key, val, bid in zip(
-                                attempt_keys, res, attempt_bids, strict=True
+                            for key, val, bid, size in zip(
+                                attempt_keys,
+                                res,
+                                attempt_bids,
+                                attempt_sizes,
+                                strict=True,
                             )
-                            if val < 0
+                            if val < 0 or (self._logical_store and val != sum(size))
                         ]
                         self._record_operation(
                             "load_get",

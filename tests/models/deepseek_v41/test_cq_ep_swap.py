@@ -393,7 +393,9 @@ def test_draft_swaps_and_exchange_128_experts(monkeypatch, world):
         entries = [(None, None), (runner, None), (None, None)]
         obj.exchange(entries, groups, plan, num_experts=128)
         assert torch.equal(torch.cat(swap.panels(runner), dim=1), full[order[part]])
-        assert all(torch.equal(x, order) for x in swap.gate_rows(runner, num_experts=128))
+        assert all(
+            torch.equal(x, order) for x in swap.gate_rows(runner, num_experts=128)
+        )
 
 
 def test_draft_capture_and_schedule(monkeypatch, balancer):
@@ -445,7 +447,6 @@ def _make_fake_moe_runner(name, local_experts, num_experts, words=4):
 
 def test_install_replay_hooks_asymmetric_draft_layouts_no_deadlock(monkeypatch):
     import threading
-    from vllm.config.compilation import CUDAGraphMode
 
     from vllm_iluvatar.models.deepseek_v41.perf.ivcore30 import online_eplb as eplb
 
@@ -471,15 +472,6 @@ def test_install_replay_hooks_asymmetric_draft_layouts_no_deadlock(monkeypatch):
     )
     monkeypatch.delenv("VLLM_ILU_DSV41_EP_SWAP", raising=False)
 
-    cfg = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=32),
-        speculative_config=SimpleNamespace(num_speculative_tokens=5),
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-            cudagraph_capture_sizes=[96, 144, 192],
-            max_cudagraph_capture_size=192,
-        ),
-    )
     target_n, draft_n = 384 // world, 128 // world
     results = {}
     errors = []
@@ -525,7 +517,9 @@ def test_install_replay_hooks_asymmetric_draft_layouts_no_deadlock(monkeypatch):
         t.start()
     for t in threads:
         t.join(timeout=5.0)
-        assert not t.is_alive(), "install_replay_hooks deadlocked on asymmetric draft_layouts"
+        assert not t.is_alive(), (
+            "install_replay_hooks deadlocked on asymmetric draft_layouts"
+        )
     assert not errors, f"Unexpected thread errors: {errors}"
     assert results == {0: (1, {}), 1: (1, {})}
 
@@ -567,7 +561,9 @@ def test_install_replay_hooks_clears_draft_layouts_when_draft_eplb_active(monkey
     assert not ws.swap.draft_layouts
     with pytest.raises(RuntimeError, match="CQ online EPLB"):
         ws.check_weight_reload(draft=True)
-    with pytest.raises(RuntimeError, match="Restart the worker to reload swapped experts"):
+    with pytest.raises(
+        RuntimeError, match="Restart the worker to reload swapped experts"
+    ):
         ws.check_weight_reload(draft=False)
 
 
@@ -620,9 +616,7 @@ def test_draft_packet_sets_swap_layout_for_agrs_non_eplb_only(monkeypatch):
     layer._eplb_s13 = layer.w13_weight_scale
     layer._eplb_w2 = layer.w2_weight
     layer._eplb_s2 = layer.w2_weight_scale
-    monkeypatch.setattr(
-        re_mod, "ep_comm", SimpleNamespace(prepare_moe_eplb=Mock())
-    )
+    monkeypatch.setattr(re_mod, "ep_comm", SimpleNamespace(prepare_moe_eplb=Mock()))
     monkeypatch.setattr(re_mod, "_prepare_eplb_packet", lambda p, w, i, k: p)
     monkeypatch.setattr(re_mod, "_eplb_hist_for_call", lambda p, h: h)
     monkeypatch.setattr(

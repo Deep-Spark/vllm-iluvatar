@@ -85,9 +85,8 @@ def draft_shard_linear(query: torch.Tensor, shard: torch.Tensor) -> torch.Tensor
         try:
             return torch.ops.dsv41_ivcore30.draft_vocab(query, shard)
         except RuntimeError as exc:
-            if (
-                rows in _OPTIONAL_DRAFT_VOCAB_ROWS
-                and "unsupported query rows" in str(exc)
+            if rows in _OPTIONAL_DRAFT_VOCAB_ROWS and "unsupported query rows" in str(
+                exc
             ):
                 _UNSUPPORTED_DRAFT_VOCAB_ROWS.add(rows)
             else:

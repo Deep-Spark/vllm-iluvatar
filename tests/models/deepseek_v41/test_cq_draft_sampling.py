@@ -772,11 +772,17 @@ def test_steady_draft_c80_c192_legacy_kernel_fallback(monkeypatch, total_reqs):
 
     query = SimpleNamespace(shape=(rows, 5120))
     shard = SimpleNamespace(shape=(16160, 5120))
-    spec = SimpleNamespace(draft_tokens=torch.empty((total_reqs // 8, steps), dtype=torch.int64))
+    spec = SimpleNamespace(
+        draft_tokens=torch.empty((total_reqs // 8, steps), dtype=torch.int64)
+    )
     dense = SimpleNamespace(weight=SimpleNamespace(data_ptr=lambda: 64))
 
-    out1, paired1 = sharded_vocab._project(query, shard, total_reqs, steps, 8, spec, dense)
-    out2, paired2 = sharded_vocab._project(query, shard, total_reqs, steps, 8, spec, dense)
+    out1, paired1 = sharded_vocab._project(
+        query, shard, total_reqs, steps, 8, spec, dense
+    )
+    out2, paired2 = sharded_vocab._project(
+        query, shard, total_reqs, steps, 8, spec, dense
+    )
     assert paired1 is False and paired2 is False
     # Unsupported pair shape is cached after first miss; second call skips draft_vocab_pair.
     assert pair_calls == [rows]

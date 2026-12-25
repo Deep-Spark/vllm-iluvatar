@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.conftest import requires_cuda
 from vllm_iluvatar.models.hy_v4_flash.attention import FlashPageStorage
 from vllm_iluvatar.models.hy_v4_flash.config import HYV4FlashConfig
 
@@ -291,6 +292,7 @@ def test_dfly_query_width():
         resolve_draft_steps(new, None)
 
 
+@requires_cuda
 @pytest.mark.parametrize("width", [2, 6, 7])
 @pytest.mark.parametrize("direct", [True, False])
 def test_dfly_causal_slots(width, direct):
@@ -332,6 +334,7 @@ def test_dfly_causal_slots(width, direct):
             torch.testing.assert_close(ids[row], expected)
 
 
+@requires_cuda
 @pytest.mark.parametrize("width", [6, 7])
 def test_dfly_pack_respects_inactive_rows(width):
     from vllm_iluvatar.models.hy_v4_flash.attention import FlashAttention

@@ -38,6 +38,7 @@ from vllm_iluvatar.models.minimax_m3.kv_descriptor import MR_INT8_MINIMAX_GQA
 from vllm_iluvatar.models.step5.kv_descriptor import (
     MR_INT8_GQA_STATIC_V,
     MR_INT8_GQA_TOKENWISE_V,
+    validate_step5_int8_sliding_window,
 )
 from vllm_iluvatar.v1.core.companion_kv import companion_planes_for_spec
 
@@ -1063,3 +1064,91 @@ def test_deepseek_v41_compute_mode_options_and_hyv4_mode_a_isolation():
     )
     with pytest.raises(ValueError, match="compute_mode"):
         resolve_int8_kv_plan(cfg_hyv4_s8)
+
+
+def test_step5_sliding_window_validation_fail_fast():
+    assert validate_step5_int8_sliding_window(None) is None
+    assert validate_step5_int8_sliding_window(-1) == (-1, -1)
+    assert validate_step5_int8_sliding_window((-1, -1)) == (-1, -1)
+    assert validate_step5_int8_sliding_window(512) == (511, 0)
+    assert validate_step5_int8_sliding_window((511, 0)) == (511, 0)
+    assert validate_step5_int8_sliding_window([511, 0]) == (511, 0)
+
+    for bad_sw in (256, 1024, (255, 0), (1023, 0), (511, 1), 0, True):
+        with pytest.raises(ValueError, match="sliding_window=512"):
+            validate_step5_int8_sliding_window(bad_sw)
+
+    # Plan resolution rejects unsupported sliding_window when sliding layers exist
+    # or when layer_types is omitted.
+    for layer_types in (["sliding_attention", "full_attention"], None):
+        cfg_bad = _cfg(
+            "Step5ForCausalLM",
+            block_size=16,
+            ilu_kv={"scale_mode": "dynamic"},
+        )
+        cfg_bad.model_config.hf_text_config.sliding_window = 1024
+        cfg_bad.model_config.hf_text_config.layer_types = layer_types
+        with pytest.raises(ValueError, match="sliding_window=512"):
+            resolve_int8_kv_plan(cfg_bad)
+
+    # sliding_window=512 is accepted.
+    cfg_ok = _cfg(
+        "Step5ForCausalLM",
+        block_size=16,
+        ilu_kv={"scale_mode": "dynamic"},
+    )
+    cfg_ok.model_config.hf_text_config.sliding_window = 512
+    cfg_ok.model_config.hf_text_config.layer_types = [
+        "sliding_attention",
+        "full_attention",
+    ]
+    assert resolve_int8_kv_plan(cfg_ok) is not None
+
+    # Full-attention-only models are allowed even if an unused sliding_window
+    # attribute is present on hf_text_config.
+    cfg_full = _cfg(
+        "Step5ForCausalLM",
+        block_size=16,
+        ilu_kv={"scale_mode": "dynamic"},
+    )
+    cfg_full.model_config.hf_text_config.sliding_window = 1024
+    cfg_full.model_config.hf_text_config.layer_types = ["full_attention"]
+    assert resolve_int8_kv_plan(cfg_full) is not None
+
+
+def test_step5_int8_attention_rejects_unsupported_sliding_window():
+    pytest.importorskip("torch")
+    pytest.importorskip("vllm")
+    from vllm_iluvatar.models.step5.int8_attention import (
+        _step5_int8_cache_spec,
+        configure_step5_int8_attention,
+    )
+
+    cfg = _cfg(
+        "Step5ForCausalLM",
+        block_size=16,
+        ilu_kv={"scale_mode": "dynamic"},
+    )
+    plan = resolve_int8_kv_plan(cfg)
+    assert plan is not None
+
+    for bad_sw in (1024, (1023, 0)):
+        attn = SimpleNamespace(
+            _step5_int8_plan=plan,
+            num_kv_heads=4,
+            sliding_window=bad_sw,
+        )
+        with pytest.raises(ValueError, match="sliding_window=512"):
+            _step5_int8_cache_spec(attn, cfg)
+
+        attn_cfg = SimpleNamespace(
+            impl=SimpleNamespace(
+                num_heads=32,
+                head_size=192,
+                scale=192**-0.5,
+                num_kv_heads=4,
+                sliding_window=bad_sw,
+            )
+        )
+        with pytest.raises(ValueError, match="sliding_window=512"):
+            configure_step5_int8_attention(attn_cfg, plan, prefix="model.layers.0.attn")

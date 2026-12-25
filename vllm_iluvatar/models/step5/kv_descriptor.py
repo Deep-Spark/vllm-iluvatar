@@ -22,6 +22,43 @@ STEP5_ARCHS: tuple[str, ...] = (
 MR_INT8_GQA_STATIC_V = "mr_int8_gqa_static_v"
 MR_INT8_GQA_TOKENWISE_V = "mr_int8_gqa_tokenwise_v"
 STEP5_INT8_HEAD_DIM = 192
+STEP5_INT8_SUPPORTED_SLIDING_WINDOW = 512
+
+
+def validate_step5_int8_sliding_window(
+    sliding_window: Any,
+) -> tuple[int, int] | None:
+    """Validate and normalize Step-5 INT8 GQA sliding_window.
+
+    Step-5 INT8 GQA kernels only support full attention (``None`` / ``(-1, -1)``)
+    or ``sliding_window=512`` (``(511, 0)``).
+    """
+    if sliding_window is None:
+        return None
+    if isinstance(sliding_window, int) and not isinstance(sliding_window, bool):
+        if sliding_window == -1:
+            return (-1, -1)
+        if sliding_window == STEP5_INT8_SUPPORTED_SLIDING_WINDOW:
+            return (STEP5_INT8_SUPPORTED_SLIDING_WINDOW - 1, 0)
+    elif (
+        isinstance(sliding_window, (tuple, list))
+        and len(sliding_window) == 2
+        and isinstance(sliding_window[0], int)
+        and not isinstance(sliding_window[0], bool)
+        and isinstance(sliding_window[1], int)
+        and not isinstance(sliding_window[1], bool)
+    ):
+        normalized = (int(sliding_window[0]), int(sliding_window[1]))
+        if normalized in (
+            (-1, -1),
+            (STEP5_INT8_SUPPORTED_SLIDING_WINDOW - 1, 0),
+        ):
+            return normalized
+    raise ValueError(
+        "Step-5 INT8 GQA only supports full attention (None / (-1, -1)) or "
+        f"sliding_window={STEP5_INT8_SUPPORTED_SLIDING_WINDOW} "
+        f"(({STEP5_INT8_SUPPORTED_SLIDING_WINDOW - 1}, 0)), got {sliding_window!r}"
+    )
 
 
 def _cudagraph_mode_name(compilation_config: Any) -> str:
@@ -138,6 +175,19 @@ def _resolve_step5_plan(
         raise ValueError(
             "Step-5 INT8 KV cannot be combined with VLLM_ILU_STEP5_SPARSE_FP8"
         )
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is not None:
+        hf_cfg = getattr(model_config, "hf_text_config", None) or getattr(
+            model_config, "hf_config", None
+        )
+        raw_sw = getattr(hf_cfg, "sliding_window", None)
+        layer_types = getattr(hf_cfg, "layer_types", None)
+        if raw_sw is not None and (
+            layer_types is None
+            or any(str(lt) != "full_attention" for lt in layer_types)
+        ):
+            validate_step5_int8_sliding_window(raw_sw)
 
     scale_mode = options.get("scale_mode", "static")
     scale_path = options.get("scale_path")

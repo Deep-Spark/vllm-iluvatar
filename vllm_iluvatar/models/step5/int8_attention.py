@@ -41,6 +41,7 @@ from vllm_iluvatar.v1.core.companion_kv_specs import (
 from .kv_descriptor import (
     MR_INT8_GQA_TOKENWISE_V,
     STEP5_INT8_HEAD_DIM,
+    validate_step5_int8_sliding_window,
 )
 from .v_scale import Step5FirstVScale, load_static_v_scale
 
@@ -83,10 +84,9 @@ class Step5Int8GqaImpl(AttentionImpl):
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.alibi_slopes = alibi_slopes
-        if isinstance(sliding_window, int):
-            self.sliding_window: tuple[int, int] | None = (sliding_window - 1, 0)
-        else:
-            self.sliding_window = sliding_window
+        self.sliding_window: tuple[int, int] | None = (
+            validate_step5_int8_sliding_window(sliding_window)
+        )
         self.kv_cache_dtype = kv_cache_dtype
         self.logits_soft_cap = logits_soft_cap or 0.0
         self.attn_type = attn_type
@@ -577,13 +577,11 @@ def _step5_int8_cache_spec(attention: Any, vllm_config: Any) -> KVCacheSpec:
         raise ValueError(
             f"Step-5 INT8 GQA requires block_size in (16, 32), got {block_size}"
         )
-    sliding_window = getattr(attention, "sliding_window", None)
+    sliding_window = validate_step5_int8_sliding_window(
+        getattr(attention, "sliding_window", None)
+    )
     if sliding_window is not None and sliding_window != (-1, -1):
-        window_val = (
-            sliding_window[0] + 1
-            if isinstance(sliding_window, tuple)
-            else int(sliding_window)
-        )
+        window_val = sliding_window[0] + 1
         return CompanionSlidingWindowSpec(
             block_size=block_size,
             num_kv_heads=attention.num_kv_heads,

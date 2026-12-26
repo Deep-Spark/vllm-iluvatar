@@ -89,6 +89,7 @@ from .handshake import (
     is_nixl_peer_invalid_error,
 )
 from .lifecycle import (
+    MAX_OBSERVED_TEARDOWN_IDS,
     PEER_ROUTE_TABLES,
     RemoteEngineSession,
     RemoteSessionState,
@@ -135,6 +136,26 @@ class DecodeCancellation:
 def _infer_pp_split(vllm_config) -> str:
     """Return canonical PP stage split string for metadata & pairing."""
     return resolve_pp_split(vllm_config)
+
+
+def _parse_superseded_tids(raw: object, *, exclude_tid: int = 0) -> tuple[int, ...]:
+    """Extract bounded positive superseded teardown IDs from control payload."""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return ()
+    seen: dict[int, None] = {}
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        try:
+            tid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if tid > 0 and tid != exclude_tid:
+            seen.pop(tid, None)
+            seen[tid] = None
+            if len(seen) > MAX_OBSERVED_TEARDOWN_IDS:
+                seen.pop(next(iter(seen)))
+    return tuple(seen)
 
 
 class IluNixlPushConnectorWorkerMixin(
@@ -423,7 +444,9 @@ class IluNixlPushConnectorWorkerMixin(
         self._remote_sessions: dict[str, RemoteEngineSession] = {}
         self._engine_generations: dict[str, int] = {}
         self._handshake_future_gens: dict[str, int] = {}
-        self._disconnect_inbox: queue.Queue[tuple[str, int]] = queue.Queue()
+        self._disconnect_inbox: queue.Queue[
+            tuple[str, int] | tuple[str, int, tuple[int, ...]]
+        ] = queue.Queue()
         self._acked_teardown_ids: dict[int, str] = {}
         self._acked_teardown_reports: dict[int, tuple[str, int, int, int, str]] = {}
         self._pending_bulk_teardowns: dict[int, set[str]] = {}
@@ -1080,8 +1103,21 @@ class IluNixlPushConnectorWorkerMixin(
                 ):
                     arg = msg[1] if len(msg) > 1 else ""
                     dead_eid, teardown_id = _parse_disconnect_payload(arg)
+                    superseded_tids = (
+                        _parse_superseded_tids(msg[2], exclude_tid=teardown_id)
+                        if (
+                            len(msg) > 2
+                            and dead_eid != DISCONNECT_ALL_ENGINE_ID
+                            and teardown_id > 0
+                        )
+                        else ()
+                    )
                     if dead_eid:
-                        self._enqueue_disconnect(dead_eid, teardown_id)
+                        self._enqueue_disconnect(
+                            dead_eid,
+                            teardown_id,
+                            superseded_tids=superseded_tids,
+                        )
 
             # Flush any remaining teardown reports queued just before stop.
             deadline = time.monotonic() + 2.0
@@ -1099,14 +1135,32 @@ class IluNixlPushConnectorWorkerMixin(
             dealer.close(linger=0)
             ctx.destroy(linger=0)
 
-    def _enqueue_disconnect(self, engine_id: str, teardown_id: int = 0) -> None:
+    def _enqueue_disconnect(
+        self,
+        engine_id: str,
+        teardown_id: int = 0,
+        superseded_tids: tuple[int, ...] | list[int] = (),
+    ) -> None:
         if not engine_id:
             return
+        tid_int = int(teardown_id)
+        superseded = (
+            _parse_superseded_tids(superseded_tids, exclude_tid=tid_int)
+            if (
+                superseded_tids
+                and engine_id != DISCONNECT_ALL_ENGINE_ID
+                and tid_int > 0
+            )
+            else ()
+        )
         if self._writer_is_live() and hasattr(self, "_disconnect_inbox"):
-            self._disconnect_inbox.put((engine_id, int(teardown_id)))
+            if superseded:
+                self._disconnect_inbox.put((engine_id, tid_int, superseded))
+            else:
+                self._disconnect_inbox.put((engine_id, tid_int))
             self._push_writer_wake.set()
             return
-        self._mark_engine_disconnected(engine_id, int(teardown_id))
+        self._mark_engine_disconnected(engine_id, tid_int, superseded_tids=superseded)
 
     def _is_consumer_disconnect_dispatched(self, engine_id: str) -> bool:
         if not getattr(self, "_is_consumer_role", False):
@@ -1349,19 +1403,53 @@ class IluNixlPushConnectorWorkerMixin(
     def _report_teardown(self, session: RemoteEngineSession, status: str) -> None:
         if session.teardown_id is None:
             return
-        if session.reported_teardown_id == session.teardown_id:
-            return
-        session.reported_teardown_id = session.teardown_id
+        if status == "closed":
+            if session.reported_teardown_id == session.teardown_id:
+                return
+            session.reported_teardown_id = session.teardown_id
+        else:
+            # Non-terminal ("stuck") reports must never permanently mark the
+            # teardown_id as acked/closed: a later STUCK -> CLOSED transition
+            # or a retry (with the same or a fresh teardown_id) must be able to
+            # report "closed" once in-flight transfers drain.
+            if (
+                session.reported_teardown_id == session.teardown_id
+                or getattr(session, "stuck_reported_teardown_id", None)
+                == session.teardown_id
+            ):
+                return
+            session.stuck_reported_teardown_id = session.teardown_id
+        rank = int(getattr(self, "_worker_global_rank", 0))
         report = (
             session.engine_id,
             session.generation,
             session.teardown_id,
-            int(getattr(self, "_worker_global_rank", 0)),
+            rank,
             status,
         )
-        self._remember_acked_teardown(
-            session.engine_id, session.teardown_id, report=report
-        )
+        if status == "closed":
+            obs = getattr(session, "observed_teardown_ids", None)
+            if isinstance(obs, dict) and obs:
+                for prev_tid in list(obs):
+                    if prev_tid and prev_tid != session.teardown_id:
+                        self._remember_acked_teardown(
+                            session.engine_id,
+                            prev_tid,
+                            report=(
+                                session.engine_id,
+                                session.generation,
+                                prev_tid,
+                                rank,
+                                "closed",
+                            ),
+                        )
+                obs.clear()
+            sup = getattr(session, "superseded_teardown_ids", None)
+            if isinstance(sup, dict):
+                sup.clear()
+            self._remember_acked_teardown(
+                session.engine_id, session.teardown_id, report=report
+            )
         outbox = getattr(self, "_teardown_report_outbox", None)
         if outbox is not None:
             outbox.put(report)
@@ -1449,9 +1537,10 @@ class IluNixlPushConnectorWorkerMixin(
             int(getattr(self, "_worker_global_rank", 0)),
             status,
         )
-        self._remember_acked_teardown(
-            DISCONNECT_ALL_ENGINE_ID, int(teardown_id), report=report
-        )
+        if status == "closed":
+            self._remember_acked_teardown(
+                DISCONNECT_ALL_ENGINE_ID, int(teardown_id), report=report
+            )
         outbox = getattr(self, "_teardown_report_outbox", None)
         if outbox is not None:
             outbox.put(report)
@@ -1575,10 +1664,21 @@ class IluNixlPushConnectorWorkerMixin(
         else:
             self._sweep_unmapped_inbound_agents(unmapped_snapshot)
 
-    def _mark_engine_disconnected(self, engine_id: str, teardown_id: int = 0) -> None:
+    def _mark_engine_disconnected(
+        self,
+        engine_id: str,
+        teardown_id: int = 0,
+        superseded_tids: tuple[int, ...] | list[int] = (),
+    ) -> None:
         if engine_id == DISCONNECT_ALL_ENGINE_ID:
             self._mark_all_engines_disconnected(teardown_id)
             return
+        tid_int = int(teardown_id) if teardown_id else 0
+        superseded = (
+            _parse_superseded_tids(superseded_tids, exclude_tid=tid_int)
+            if superseded_tids and tid_int > 0
+            else ()
+        )
         pending_inv = getattr(self, "_pending_invalidated_eids", None)
         if isinstance(pending_inv, set):
             pending_inv.discard(engine_id)
@@ -1604,14 +1704,37 @@ class IluNixlPushConnectorWorkerMixin(
         # Ignore stale metadata / proxy retries for an already-ACKed teardown so
         # a reconnected ACTIVE generation is not drained again, but replay the
         # cached completion report in case the initial ACK was lost in transit.
-        if teardown_id:
-            tid_int = int(teardown_id)
+        if tid_int:
             acked = getattr(self, "_acked_teardown_ids", None)
             if isinstance(acked, dict) and acked.get(tid_int) == engine_id:
                 reports = getattr(self, "_acked_teardown_reports", None)
                 cached_report = (
                     reports.get(tid_int) if isinstance(reports, dict) else None
                 )
+                if superseded:
+                    rep_gen = (
+                        cached_report[1]
+                        if cached_report is not None and cached_report[0] == engine_id
+                        else 0
+                    )
+                    rep_rank = (
+                        cached_report[3]
+                        if cached_report is not None and cached_report[0] == engine_id
+                        else int(getattr(self, "_worker_global_rank", 0))
+                    )
+                    for prev_tid in superseded:
+                        if acked.get(prev_tid) != engine_id:
+                            self._remember_acked_teardown(
+                                engine_id,
+                                prev_tid,
+                                report=(
+                                    engine_id,
+                                    rep_gen,
+                                    prev_tid,
+                                    rep_rank,
+                                    "closed",
+                                ),
+                            )
                 if cached_report is not None and cached_report[0] == engine_id:
                     outbox = getattr(self, "_teardown_report_outbox", None)
                     if outbox is not None:
@@ -1621,9 +1744,13 @@ class IluNixlPushConnectorWorkerMixin(
         def _transition() -> tuple[RemoteEngineSession, bool]:
             session = sessions.get(engine_id)
             if session is not None and session.state == RemoteSessionState.CLOSED:
-                if teardown_id:
-                    session.teardown_id = teardown_id
+                if tid_int:
+                    session.teardown_id = tid_int
                     session.reported_teardown_id = None
+                    session.stuck_reported_teardown_id = None
+                    if superseded and hasattr(session, "record_teardown_id"):
+                        for prev_tid in superseded:
+                            session.record_teardown_id(prev_tid)
                 return session, True
             if session is None:
                 gen = gens.get(engine_id, 0) + 1
@@ -1634,8 +1761,32 @@ class IluNixlPushConnectorWorkerMixin(
                     role=role,
                 )
                 sessions[engine_id] = session
-            if teardown_id:
-                session.teardown_id = teardown_id
+            if tid_int:
+                sup_map = getattr(session, "superseded_teardown_ids", None)
+                is_superseded_late = (
+                    session.teardown_id is not None
+                    and session.teardown_id != tid_int
+                    and isinstance(sup_map, dict)
+                    and tid_int in sup_map
+                    and not superseded
+                )
+                if hasattr(session, "record_superseded_teardown_id"):
+                    for prev_tid in superseded:
+                        session.record_superseded_teardown_id(prev_tid)
+                elif hasattr(session, "record_teardown_id"):
+                    for prev_tid in superseded:
+                        session.record_teardown_id(prev_tid)
+                if hasattr(session, "record_teardown_id"):
+                    session.record_teardown_id(tid_int)
+                if not is_superseded_late:
+                    if isinstance(sup_map, dict):
+                        sup_map.pop(tid_int, None)
+                    session.teardown_id = tid_int
+                    if session.state == RemoteSessionState.STUCK:
+                        # Allow explicit retries (with either the same or a fresh
+                        # teardown_id) to re-check in-flight sends and report fresh
+                        # status while avoiding writer-loop spam.
+                        session.stuck_reported_teardown_id = None
             session.start_draining(now, timeout)
             return session, False
 
@@ -1672,7 +1823,7 @@ class IluNixlPushConnectorWorkerMixin(
                 )
             if has_residual and not self._has_inflight_sends_for_engine(engine_id):
                 self._cleanup_remote_engine(engine_id, log_eviction=False)
-            if teardown_id:
+            if tid_int:
                 self._report_teardown(session, "closed")
             return
 
@@ -1737,6 +1888,8 @@ class IluNixlPushConnectorWorkerMixin(
             elif (
                 session.teardown_id is not None
                 and session.reported_teardown_id != session.teardown_id
+                and getattr(session, "stuck_reported_teardown_id", None)
+                != session.teardown_id
             ):
                 self._report_teardown(session, "stuck")
 
@@ -1783,10 +1936,17 @@ class IluNixlPushConnectorWorkerMixin(
         if hasattr(self, "_disconnect_inbox"):
             while True:
                 try:
-                    dead_eid, teardown_id = self._disconnect_inbox.get_nowait()
+                    item = self._disconnect_inbox.get_nowait()
                 except queue.Empty:
                     break
-                self._mark_engine_disconnected(dead_eid, teardown_id)
+                if len(item) >= 3:
+                    dead_eid, teardown_id, superseded_tids = item[0], item[1], item[2]
+                else:
+                    dead_eid, teardown_id = item[0], item[1]
+                    superseded_tids = ()
+                self._mark_engine_disconnected(
+                    dead_eid, teardown_id, superseded_tids=superseded_tids
+                )
 
         # Phase-2 handshake NIXL installations
         if hasattr(self, "_handshake_install_inbox"):

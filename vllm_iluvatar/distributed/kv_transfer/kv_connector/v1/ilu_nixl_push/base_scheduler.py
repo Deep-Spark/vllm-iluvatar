@@ -37,6 +37,7 @@ from ..ilu_nixl_common.remote_decode import (
     discard_request_remote_decode,
     record_request_remote_decode,
 )
+from .lifecycle import MAX_OBSERVED_TEARDOWN_IDS
 from .metadata import (
     DISCONNECT_ALL_ENGINE_ID,
     TEARDOWN_COMPLETE_MSG,
@@ -66,6 +67,19 @@ def _parse_disconnect_payload(payload: object) -> tuple[str, int]:
         teardown_id = int(payload[1]) if len(payload) > 1 else 0
         return engine_id, teardown_id
     return str(payload) if payload else "", 0
+
+
+def _encode_disconnect_push(
+    dead_eid: str,
+    tid: int,
+    superseded_tids: list[int] | tuple[int, ...] | None = None,
+) -> bytes:
+    """Encode scheduler->worker disconnect control message (backwards-compatible)."""
+    if superseded_tids:
+        return msgspec.msgpack.encode(
+            ("disconnect", [dead_eid, tid], list(superseded_tids))
+        )
+    return msgspec.msgpack.encode(("disconnect", [dead_eid, tid]))
 
 
 class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
@@ -390,32 +404,109 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
         if not isinstance(completed_ids, dict):
             completed_ids = {}
             self._completed_teardown_ids = completed_ids
+        completed_engine_ts = getattr(self, "_completed_teardown_engine_ts", None)
+        if not isinstance(completed_engine_ts, dict):
+            completed_engine_ts = {}
+            self._completed_teardown_engine_ts = completed_engine_ts
+        completed_engine_seq = getattr(self, "_completed_teardown_engine_seq", None)
+        if not isinstance(completed_engine_seq, dict):
+            completed_engine_seq = {}
+            self._completed_teardown_engine_seq = completed_engine_seq
         completed_lock = getattr(self, "_completed_teardown_lock", None)
         if completed_lock is None:
             completed_lock = threading.Lock()
             self._completed_teardown_lock = completed_lock
+        disconnect_seq = 0
 
-        def _remember_completed(tid: int, eid: str, result: bytes) -> None:
-            completed_teardowns[tid] = (eid, result)
-            if len(completed_teardowns) > 4096:
-                completed_teardowns.pop(next(iter(completed_teardowns)))
+        def _remember_completed(
+            tid: int, eid: str, result: bytes, seq: int = 0
+        ) -> None:
+            # Never cache teardown_failed: retries (with the same or a fresh
+            # teardown_id) must re-query workers once STUCK sessions close.
+            if result == _TEARDOWN_RESULT_OK:
+                completed_teardowns[tid] = (eid, result)
+                if len(completed_teardowns) > 4096:
+                    completed_teardowns.pop(next(iter(completed_teardowns)))
             if result == _TEARDOWN_RESULT_OK or (
                 eid == DISCONNECT_ALL_ENGINE_ID and tid < 0
             ):
+                done_ts = time.monotonic()
                 with completed_lock:
                     completed_ids[tid] = eid
                     if len(completed_ids) > 4096:
                         completed_ids.pop(next(iter(completed_ids)))
+                    if result == _TEARDOWN_RESULT_OK and eid:
+                        completed_engine_ts[eid] = done_ts
+                        if len(completed_engine_ts) > 4096:
+                            completed_engine_ts.pop(next(iter(completed_engine_ts)))
+                        if seq > 0:
+                            prev_seq = completed_engine_seq.get(eid, 0)
+                            if seq > prev_seq:
+                                completed_engine_seq[eid] = seq
+                            if len(completed_engine_seq) > 4096:
+                                completed_engine_seq.pop(
+                                    next(iter(completed_engine_seq))
+                                )
+
+        def _retire_other_pending_for_engine(
+            sock_obj: zmq.Socket, target_eid: str, keep_tid: int
+        ) -> list[int]:
+            if not target_eid or not pending_teardowns:
+                return []
+            retired: dict[int, None] = {}
+            collect_superseded = target_eid != DISCONNECT_ALL_ENGINE_ID and keep_tid > 0
+            for old_tid, old_state in list(pending_teardowns.items()):
+                if old_tid == keep_tid or old_state["engine_id"] != target_eid:
+                    continue
+                logger.warning(
+                    "Retiring superseded pending teardown id=%s for %s "
+                    "(replaced by id=%s)",
+                    old_tid,
+                    target_eid,
+                    keep_tid,
+                )
+                if collect_superseded:
+                    for prev_tid in old_state.get("superseded_tids") or ():
+                        if (
+                            not isinstance(prev_tid, bool)
+                            and isinstance(prev_tid, int)
+                            and prev_tid > 0
+                            and prev_tid != keep_tid
+                        ):
+                            retired.pop(prev_tid, None)
+                            retired[prev_tid] = None
+                    if (
+                        not isinstance(old_tid, bool)
+                        and isinstance(old_tid, int)
+                        and old_tid > 0
+                    ):
+                        retired.pop(old_tid, None)
+                        retired[old_tid] = None
+                    while len(retired) > MAX_OBSERVED_TEARDOWN_IDS:
+                        retired.pop(next(iter(retired)))
+                del pending_teardowns[old_tid]
+                for waiter in old_state["waiters"]:
+                    try:
+                        sock_obj.send_multipart((waiter, b"", _TEARDOWN_RESULT_FAILED))
+                    except Exception:
+                        logger.debug(
+                            "Failed to notify retired teardown waiter id=%s engine=%s",
+                            old_tid,
+                            target_eid,
+                            exc_info=True,
+                        )
+            return list(retired)
 
         def _push_disconnect_to_workers(
             sock_obj: zmq.Socket,
             dead_eid: str,
             tid: int,
             acked_ranks: dict[int, str] | None = None,
+            superseded_tids: list[int] | tuple[int, ...] | None = None,
         ) -> None:
             if not worker_identities or not dead_eid:
                 return
-            fwd_payload = msgspec.msgpack.encode(("disconnect", [dead_eid, tid]))
+            fwd_payload = _encode_disconnect_push(dead_eid, tid, superseded_tids)
             for w_rank, w_ident in list(worker_identities.items()):
                 if acked_ranks is not None and w_rank in acked_ranks:
                     continue
@@ -440,7 +531,11 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                         and (now_mono - state["last_push"]) >= teardown_retry_interval
                     ):
                         _push_disconnect_to_workers(
-                            sock_obj, state["engine_id"], tid, state["acks"]
+                            sock_obj,
+                            state["engine_id"],
+                            tid,
+                            state["acks"],
+                            superseded_tids=state.get("superseded_tids"),
                         )
                         state["last_push"] = now_mono
                     continue
@@ -451,10 +546,19 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     len(state["acks"]),
                     expected_workers,
                 )
-                for waiter in state["waiters"]:
-                    sock_obj.send_multipart((waiter, b"", _TEARDOWN_RESULT_FAILED))
                 _remember_completed(tid, state["engine_id"], _TEARDOWN_RESULT_FAILED)
                 del pending_teardowns[tid]
+                for waiter in state["waiters"]:
+                    try:
+                        sock_obj.send_multipart((waiter, b"", _TEARDOWN_RESULT_FAILED))
+                    except Exception:
+                        logger.debug(
+                            "Failed to notify timed-out teardown waiter id=%s "
+                            "engine=%s",
+                            tid,
+                            state["engine_id"],
+                            exc_info=True,
+                        )
 
         with zmq_ctx(zmq.ROUTER, path) as sock:
             sock.setsockopt(zmq.RCVTIMEO, 100)
@@ -541,8 +645,10 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                                     (
                                         identity,
                                         b"",
-                                        msgspec.msgpack.encode(
-                                            ("disconnect", [state["engine_id"], tid])
+                                        _encode_disconnect_push(
+                                            state["engine_id"],
+                                            tid,
+                                            state.get("superseded_tids"),
                                         ),
                                     )
                                 )
@@ -598,10 +704,27 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                             if all(item == "closed" for item in state["acks"].values())
                             else _TEARDOWN_RESULT_FAILED
                         )
-                        for waiter in state["waiters"]:
-                            sock.send_multipart((waiter, b"", result))
-                        _remember_completed(tid_int, remote_engine_id, result)
+                        _remember_completed(
+                            tid_int,
+                            remote_engine_id,
+                            result,
+                            seq=int(state.get("seq", 0)),
+                        )
                         del pending_teardowns[tid_int]
+                        if result == _TEARDOWN_RESULT_OK:
+                            _retire_other_pending_for_engine(
+                                sock, remote_engine_id, tid_int
+                            )
+                        for waiter in state["waiters"]:
+                            try:
+                                sock.send_multipart((waiter, b"", result))
+                            except Exception:
+                                logger.debug(
+                                    "Failed to send teardown result id=%s engine=%s",
+                                    tid_int,
+                                    remote_engine_id,
+                                    exc_info=True,
+                                )
                     continue
 
                 # ``vllm-router --opt-nixl-proxy`` sends 2-element
@@ -629,10 +752,33 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                         )
                         continue
                     existing = pending_teardowns.get(teardown_id)
-                    if existing is not None and existing["engine_id"] != dead_eid:
-                        sock.send_multipart((identity, b"", _TEARDOWN_RESULT_FAILED))
+                    if existing is not None:
+                        if existing["engine_id"] != dead_eid:
+                            sock.send_multipart(
+                                (identity, b"", _TEARDOWN_RESULT_FAILED)
+                            )
+                            continue
+                        if identity not in existing["waiters"]:
+                            existing["waiters"].append(identity)
+                        if dead_eid and worker_identities:
+                            _push_disconnect_to_workers(
+                                sock,
+                                dead_eid,
+                                teardown_id,
+                                existing["acks"],
+                                superseded_tids=existing.get("superseded_tids"),
+                            )
+                            existing["last_push"] = time.monotonic()
                         continue
+                    superseded_tids: list[int] = []
+                    if dead_eid and teardown_id != 0:
+                        superseded_tids = _retire_other_pending_for_engine(
+                            sock, dead_eid, teardown_id
+                        )
+                    disc_seq = 0
                     if dead_eid:
+                        disconnect_seq += 1
+                        disc_seq = disconnect_seq
                         cache = getattr(self, "_proxy_meta_cache", None)
                         if isinstance(cache, dict):
                             with (
@@ -645,28 +791,30 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                                     cache.pop(dead_eid, None)
                         sink = getattr(self, "_disconnected_peer_engines", None)
                         if sink is not None:
-                            sink.put((dead_eid, teardown_id, time.monotonic()))
+                            sink.put(
+                                (dead_eid, teardown_id, time.monotonic(), disc_seq)
+                            )
                         if worker_identities:
-                            _push_disconnect_to_workers(sock, dead_eid, teardown_id)
+                            _push_disconnect_to_workers(
+                                sock,
+                                dead_eid,
+                                teardown_id,
+                                superseded_tids=superseded_tids,
+                            )
                     if teardown_id == 0:
                         # Legacy bare-engine disconnect: fire-and-forget ACK.
                         sock.send_multipart((identity, b"", b""))
                         continue
                     now_mono = time.monotonic()
-                    state = pending_teardowns.setdefault(
-                        teardown_id,
-                        {
-                            "engine_id": dead_eid,
-                            "acks": {},
-                            "waiters": [],
-                            "deadline": now_mono + teardown_timeout,
-                            "last_push": now_mono,
-                        },
-                    )
-                    if state["engine_id"] != dead_eid:
-                        sock.send_multipart((identity, b"", _TEARDOWN_RESULT_FAILED))
-                        continue
-                    state["waiters"].append(identity)
+                    pending_teardowns[teardown_id] = {
+                        "engine_id": dead_eid,
+                        "acks": {},
+                        "waiters": [identity],
+                        "deadline": now_mono + teardown_timeout,
+                        "last_push": now_mono,
+                        "seq": disc_seq,
+                        "superseded_tids": superseded_tids,
+                    }
                     continue
 
                 if not isinstance(decoded, (list, tuple)) or len(decoded) != 3:
@@ -751,6 +899,8 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
             pending_regs = getattr(self, "_push_pending_registrations", None)
             staged_at_map = getattr(self, "_pending_reg_staged_at", None)
             completed_ids = getattr(self, "_completed_teardown_ids", None)
+            completed_engine_ts = getattr(self, "_completed_teardown_engine_ts", None)
+            completed_engine_seq = getattr(self, "_completed_teardown_engine_seq", None)
             completed_lock = getattr(self, "_completed_teardown_lock", None)
             active_recv_eids = {
                 req.kv_transfer_params.get("remote_engine_id")
@@ -766,16 +916,35 @@ class IluNixlPushBaseConnectorScheduler(NixlBaseConnectorScheduler):
                     dead_eid = item[0]
                     teardown_id = int(item[1]) if len(item) >= 2 and item[1] else 0
                     disc_ts = float(item[2]) if len(item) >= 3 else None
+                    disc_seq = int(item[3]) if len(item) >= 4 and item[3] else None
                 else:
                     dead_eid = item
                     teardown_id = 0
                     disc_ts = None
+                    disc_seq = None
                 if not dead_eid:
                     continue
                 already_acked = False
                 if teardown_id != 0 and isinstance(completed_ids, dict):
                     with completed_lock or contextlib.nullcontext():
                         already_acked = teardown_id in completed_ids
+                        if (
+                            not already_acked
+                            and disc_seq is not None
+                            and isinstance(completed_engine_seq, dict)
+                        ):
+                            done_seq = completed_engine_seq.get(dead_eid)
+                            if done_seq is not None and disc_seq <= done_seq:
+                                already_acked = True
+                        elif (
+                            not already_acked
+                            and disc_seq is None
+                            and disc_ts is not None
+                            and isinstance(completed_engine_ts, dict)
+                        ):
+                            done_ts = completed_engine_ts.get(dead_eid)
+                            if done_ts is not None and disc_ts < done_ts:
+                                already_acked = True
                 # Do not replay an already-ACKed teardown into
                 # meta.disconnected_engines: on an idle DP rank, the worker
                 # already closed the old generation via the ZMQ control plane,

@@ -9,11 +9,13 @@ remaining free of NIXL/CUDA calls so all transport mutations stay owned by
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Literal
 
 WorkerRole = Literal["producer", "consumer"]
+
+MAX_OBSERVED_TEARDOWN_IDS = 128
 
 
 PEER_ROUTE_TABLES = (
@@ -56,7 +58,37 @@ class RemoteEngineSession:
     disconnect_fail_dispatched: bool = False
     # Router teardown token carried through the drain/close path.
     teardown_id: int | None = None
+    # Terminal ("closed") teardown token already acknowledged to the scheduler.
     reported_teardown_id: int | None = None
+    # Non-terminal ("stuck") teardown token last reported to avoid loop spam.
+    stuck_reported_teardown_id: int | None = None
+    # Bounded set (insertion-ordered dict) of non-zero teardown tokens observed
+    # during this session generation so all earlier retries are marked acked
+    # once the generation closes.
+    observed_teardown_ids: dict[int, None] = field(default_factory=dict)
+    # Bounded set of teardown tokens explicitly superseded by a newer retry in
+    # this session generation so late metadata for a retired token cannot
+    # overwrite the active ``teardown_id`` while DRAINING/STUCK.
+    superseded_teardown_ids: dict[int, None] = field(default_factory=dict)
+
+    def record_teardown_id(self, teardown_id: int) -> None:
+        tid = int(teardown_id)
+        if not tid:
+            return
+        self.observed_teardown_ids.pop(tid, None)
+        self.observed_teardown_ids[tid] = None
+        if len(self.observed_teardown_ids) > MAX_OBSERVED_TEARDOWN_IDS:
+            self.observed_teardown_ids.pop(next(iter(self.observed_teardown_ids)))
+
+    def record_superseded_teardown_id(self, teardown_id: int) -> None:
+        tid = int(teardown_id)
+        if not tid:
+            return
+        self.record_teardown_id(tid)
+        self.superseded_teardown_ids.pop(tid, None)
+        self.superseded_teardown_ids[tid] = None
+        if len(self.superseded_teardown_ids) > MAX_OBSERVED_TEARDOWN_IDS:
+            self.superseded_teardown_ids.pop(next(iter(self.superseded_teardown_ids)))
 
     def activate(self) -> None:
         if self.state not in (

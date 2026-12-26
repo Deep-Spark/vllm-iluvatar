@@ -4635,133 +4635,171 @@ def test_expired_and_finalized_recovery_reasons_pruned_without_reparsing(monkeyp
     assert sched._recovery_report_reasons[term_rid][1] == term_ep1
 
 
-def test_worker_init_initializes_all_wr_ensure_attributes(monkeypatch):
-    """Real __init__ sets _wr_initialized=True, so every attribute declared in
-    _wr_ensure() (including _wr_alias_to_rid) must be initialized in __init__
-    and _wr_clear_request must run without AttributeError."""
-    import ast
-    import inspect
-    import textwrap
+@pytest.mark.parametrize("enable_recovery", [False, True])
+def test_real_init_initializes_all_wr_ensure_attrs_and_evict_paths(
+    monkeypatch, enable_recovery
+):
+    """Real __init__ must populate every _wr_ensure() attr (incl. _wr_alias_to_rid)."""
+    from contextlib import contextmanager
 
-    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
-        IluNixlPushConnectorWorkerMixin,
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
+        push_worker as pw,
     )
 
-    init_tree = ast.parse(
-        textwrap.dedent(inspect.getsource(IluNixlPushConnectorWorkerMixin.__init__))
-    )
-    ensure_tree = ast.parse(
-        textwrap.dedent(inspect.getsource(IluNixlPushConnectorWorkerMixin._wr_ensure))
-    )
-
-    init_attrs: set[str] = set()
-    for node in ast.walk(init_tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "self"
-                ):
-                    init_attrs.add(target.attr)
-        elif isinstance(node, ast.AnnAssign):
-            target = node.target
-            if (
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == "self"
-            ):
-                init_attrs.add(target.attr)
-
-    ensure_attrs: set[str] = set()
-    for node in ast.walk(ensure_tree):
-        if (
-            isinstance(node, ast.Tuple)
-            and len(node.elts) == 2
-            and isinstance(node.elts[0], ast.Constant)
-            and isinstance(node.elts[0].value, str)
-        ):
-            ensure_attrs.add(node.elts[0].value)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "self"
-                ):
-                    ensure_attrs.add(target.attr)
-
-    assert "_wr_alias_to_rid" in ensure_attrs
-    missing = ensure_attrs - init_attrs
-    assert not missing, f"__init__ missing _wr_ensure attrs: {sorted(missing)}"
-
-    # Execute the real IluNixlPushConnectorWorkerMixin.__init__ path (not object.__new__)
-    # so _wr_initialized=True short-circuits _wr_ensure(), then exercise cleanup.
-    class _FakeKvCfg:
-        kv_role = "kv_producer"
-        kv_connector_extra_config: dict[str, Any] = {}
-
-        def get_from_extra_config(self, key: str, default: Any = None) -> Any:
-            return self.kv_connector_extra_config.get(key, default)
-
-    fake_vllm_cfg = NS(
-        kv_transfer_config=_FakeKvCfg(),
-        parallel_config=NS(
-            pipeline_parallel_size=1,
-            tensor_parallel_size=1,
-            data_parallel_index=0,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-        ),
-        scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
-    )
-
-    class _StubBase:
-        def __init__(self, vllm_config, *args, **kwargs):
+    class _FakeBase:
+        def __init__(self, vllm_config, role, kv_cache_config):
+            self.engine_id = "eng-p0"
             self.vllm_config = vllm_config
             self.kv_transfer_config = vllm_config.kv_transfer_config
-            self.engine_id = "eng-real-init"
-            self.tp_rank = 0
-            self.world_size = 1
+            self.kv_cache_config = kv_cache_config
             self.use_host_buffer = False
             self._is_hma_required = False
-            self._sending_transfers: dict[str, Any] = {}
+            self._engine_ttl = 3600.0
+            self.world_size = 1
+            self.tp_rank = 0
+            self._sending_transfers = {}
             self._sending_transfers_lock = threading.Lock()
+            self._send_failures = set()
+            self._push_finished_blocks = {}
+            self._pending_d_registrations = {}
+            self._reqs_to_send = {}
+            self._reqs_to_process = set()
+            self._remote_agents = {"eng-d0": {0: "agent-d0-r0"}}
+            self.consumer_notification_counts_by_req = {}
+            self.expected_consumer_notifications_by_req = {}
+            self.xfer_stats = NS(record_kv_expired_req=lambda: None)
 
-        def _pop_done_transfers(self, kind=None):
-            return []
+        def _pop_done_transfers(self, transfers):
+            return set()
 
-    class _RealInitWorker(IluNixlPushConnectorWorkerMixin, _StubBase):
+        def _nixl_handshake(self, *a, notif_agents_only=False, **kw):
+            return None
+
+    class _RealInitWorker(pw.IluNixlPushConnectorWorkerMixin, _FakeBase):
         pass
 
-    monkeypatch.setattr(
-        push_worker, "get_pp_group", lambda: NS(rank_in_group=0, world_size=1)
+    extra_cfg = {"enable_preoutput_recovery": enable_recovery}
+    kv_cfg = NS(
+        kv_role="kv_producer",
+        kv_connector_extra_config=dict(extra_cfg),
+        get_from_extra_config=lambda k, d=None: extra_cfg.get(k, d),
     )
-    monkeypatch.setattr(push_worker, "resolve_pp_split", lambda cfg: "")
-    monkeypatch.setattr(push_worker, "pp_num_stages", lambda split: 1)
-    monkeypatch.setattr(
-        push_worker.HeteroDtypeConfig,
-        "from_vllm_config",
-        classmethod(lambda cls, cfg: NS(enabled=False)),
+    vllm_cfg = NS(
+        parallel_config=NS(
+            pipeline_parallel_size=1,
+            data_parallel_index=0,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        scheduler_config=NS(disable_hybrid_kv_cache_manager=True),
+        model_config=NS(hf_config=NS(num_hidden_layers=1)),
+        kv_transfer_config=kv_cfg,
     )
-    monkeypatch.setattr(push_worker, "use_host_staging_wire", lambda cfg: False)
+    kv_cache_cfg = NS(kv_cache_groups=())
 
-    worker = _RealInitWorker(fake_vllm_cfg)
-    assert worker._wr_initialized is True
-    for attr in ensure_attrs:
-        assert hasattr(worker, attr), f"real __init__ instance missing {attr}"
-    assert worker._wr_alias_to_rid == {}
+    @contextmanager
+    def _no_ucx(*_a, **_kw):
+        yield False
 
-    ep = "f" * 32
-    worker._known_no_write_rank = lambda: True
-    worker._wr_done_pending_epoch["cmpl-real-init-deadbeef"] = True
-    worker._wr_record_registration(
-        "cmpl-real-init",
-        {"reg_epoch": ep, "reg_seq": 1},
-    )
-    assert worker._wr_alias_to_rid.get("cmpl-real-init") == "cmpl-real-init-deadbeef"
-    worker._wr_clear_request("cmpl-real-init-deadbeef")
-    assert worker._wr_alias_to_rid == {}
+    monkeypatch.setattr(pw, "ucx_progress", _no_ucx)
+    monkeypatch.setattr(pw, "resolve_dsv41_layout", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pw, "validate_decode_pp_split", lambda *_a, **_kw: None)
+    monkeypatch.setattr(pw, "get_pp_group", lambda: NS(rank_in_group=0, world_size=1))
+    monkeypatch.setattr(pw, "resolve_pp_split", lambda *_a, **_kw: "1")
+
+    # Compare every attribute populated by _wr_ensure() against real __init__.
+    blank = object.__new__(_RealInitWorker)
+    blank._wr_ensure()
+    expected_wr_attrs = set(blank.__dict__.keys())
+
+    w = _RealInitWorker(vllm_cfg, "kv_producer", kv_cache_cfg)
+    try:
+        missing = expected_wr_attrs - set(w.__dict__.keys())
+        assert missing == set(), f"__init__ missed _wr_ensure attrs: {sorted(missing)}"
+        assert w._wr_alias_to_rid == {}
+        assert w._chunk_draining_reqs == set()
+        assert w._write_recovery_enabled is enable_recovery
+
+        sent_cancels: list[tuple[str, str, int]] = []
+        w._emit_cancel_ack_notif = (
+            lambda rem_req_id, dst_eid, rkey, *_a: sent_cancels.append(
+                (rem_req_id, dst_eid, rkey)
+            )
+        )
+        w._emit_fast_err_notif = lambda *_a, **_kw: None
+
+        # 1. Direct _evict_finished_request must not raise AttributeError.
+        rid1 = "chatcmpl-realinit-1111"
+        w._chunk_registrations[rid1] = {
+            "request_id": rid1,
+            "decode_engine_id": "eng-d0",
+        }
+        w._evict_finished_request(rid1)
+        assert rid1 not in w._chunk_registrations
+
+        # 2. Chunk-aborted send must evict cleanly AND notify _writer_done_sending.
+        rid2 = "chatcmpl-realinit-2222"
+        reg2 = {
+            "request_id": rid2,
+            "decode_engine_id": "eng-d0",
+            "decode_host": "127.0.0.1",
+            "decode_port": 6610,
+            "decode_tp_size": 1,
+            "decode_pp_size": 1,
+            "decode_pp_split": "",
+            "local_block_ids": ((1,),),
+        }
+        w._producer_regs[rid2] = reg2
+        w._handle_aborted_send_on_writer(rid2, is_chunk_aborted=True)
+        assert w._writer_done_sending.get_nowait() == (rid2, False)
+        assert (rid2, "eng-d0", 0) in sent_cancels
+
+        # 3. D-side cancel_active_recv with bound producer must evict, notify
+        #    _writer_done_sending, AND emit CANCEL ACK (preventing KV isolation).
+        sent_cancels.clear()
+        rid3 = "chatcmpl-realinit-3333"
+        reg3 = dict(reg2, request_id=rid3)
+        w._producer_regs[rid3] = reg3
+        w._producer_ids[("eng-d0", rid3, None)] = rid3
+        cancel_reg3 = dict(reg3, notify_release_only=True, cancel_active_recv=True)
+        w._handle_d_cancel_active_recv_on_writer(rid3, cancel_reg3)
+        assert w._writer_done_sending.get_nowait() == (rid3, False)
+        assert sent_cancels == [(rid3, "eng-d0", 0)]
+
+        # 4. Expired source lease retirement must evict, clear
+        #    _source_retirement_requested, and report done_sending.
+        rid4 = "chatcmpl-realinit-4444"
+        w._source_retirement_requested.add(rid4)
+        w._finish_source_retirement(rid4, expired=True)
+        assert rid4 not in w._source_retirement_requested
+        assert w._writer_done_sending.get_nowait() == (rid4, False)
+
+        # 5. Completed + evicted producer rank cleanly ACKs a subsequent D
+        #    cancel_active_recv (legacy mode, retired key) without crashing.
+        sent_cancels.clear()
+        rid5 = "chatcmpl-realinit-5555"
+        reg5 = dict(reg2, request_id=rid5)
+        w._producer_regs[rid5] = reg5
+        w._producer_ids[("eng-d0", rid5, None)] = rid5
+        w._chunk_registrations[rid5] = dict(reg5)
+        w._evict_finished_request(rid5)
+        assert ("eng-d0", rid5, None) in w._retired_regs
+        assert rid5 not in w._chunk_registrations
+        cancel_reg5 = dict(reg5, notify_release_only=True, cancel_active_recv=True)
+        w._handle_d_cancel_active_recv_on_writer(rid5, cancel_reg5)
+        assert sent_cancels == [(rid5, "eng-d0", 0)]
+
+        alias = "cmpl-real-init"
+        canonical_rid = "cmpl-real-init-deadbeef"
+        w._known_no_write_rank = lambda: True
+        w._wr_done_pending_epoch[canonical_rid] = True
+        w._wr_record_registration(alias, {"reg_epoch": "f" * 32, "reg_seq": 1})
+        assert w._wr_alias_to_rid.get(alias) == canonical_rid
+        w._wr_clear_request(canonical_rid)
+        assert w._wr_alias_to_rid == {}
+
+    finally:
+        w._recovery.shutdown()
 
 
 def teardown_module(module):

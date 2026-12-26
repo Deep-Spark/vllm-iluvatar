@@ -506,46 +506,7 @@ class IluNixlPushConnectorWorkerMixin(
         ) and write_recovery_topology_supported(
             getattr(self, "vllm_config", vllm_config)
         )
-        self._write_recovery_authorizer = None
-        self._write_recovery_executor = None
-        self._wr_inbox: queue.SimpleQueue = queue.SimpleQueue()
-        self._wr_results: queue.SimpleQueue = queue.SimpleQueue()
-        self._wr_scopes: dict[str, dict[str, Any]] = {}
-        self._wr_pending: dict[str, dict[str, Any]] = {}
-        self._wr_active: set[str] = set()
-        self._wr_retry_used: set[str] = set()
-        self._wr_unproven: set[tuple[str, str]] = set()
-        self._wr_unproven_expiry: dict[tuple[str, str], float] = {}
-        self._wr_unproven_overflow_until: float = 0.0
-        self._wr_proven_handles: set[int] = set()
-        self._wr_handle_owner: dict[int, tuple[str, str]] = {}
-        self._wr_generation_plans: dict[str, list[ChunkPushPlan]] = {}
-        self._wr_generation_info: dict[str, dict[str, Any]] = {}
-        self._wr_replay: dict[str, list[ChunkPushPlan]] = {}
-        self._wr_replay_active: set[str] = set()
-        self._wr_retry_drain: dict[str, DecodeCancellation] = {}
-        self._wr_retry_drained: set[tuple[str, str]] = set()
-        self._wr_failed_epochs: dict[str, dict[str, Any]] = {}
-        self._wr_failed_epochs_lock = threading.Lock()
-        self._wr_fenced_epochs: dict[tuple[str, str], float] = {}
-        self._wr_probe_fence: dict[str, int] = {}
-        self._wr_suppressed_report: set[str] = set()
-        self._wr_started_reqs: set[str] = set()
-        self._wr_fenced_stage_reqs: set[str] = set()
-        self._wr_any_write_submitted: set[str] = set()
-        self._wr_blocked_reqs: set[str] = set()
-        self._wr_stage_generation: dict[str, int] = {}
-        self._wr_latest_reg: dict[str, tuple[str, int]] = {}
-        self._wr_alias_to_rid: dict[str, str] = {}
-        self._wr_done_pending_epoch: dict[str, bool] = {}
-        self._wr_legacy_regs: set[str] = set()
-        self._stage_active: dict[str, int] = {}
-        self._chunk_queued: dict[str, int] = {}
-        self._staging_counts_lock = threading.Lock()
-        # Lock order: _chunk_lock -> _wr_state_lock -> _sending_transfers_lock.
-        # _wr_state_lock guards only flat container access and never nests.
-        self._wr_state_lock = threading.Lock()
-        self._wr_initialized = True
+        self._wr_ensure()
         self._ensure_req_indices()
 
         topology_supported = write_recovery_topology_supported(
@@ -760,6 +721,8 @@ class IluNixlPushConnectorWorkerMixin(
             ("_wr_fenced_epochs", dict),
             ("_wr_probe_fence", dict),
             ("_staging_counts_lock", threading.Lock),
+            # Lock order: _chunk_lock -> _wr_state_lock -> _sending_transfers_lock.
+            # _wr_state_lock guards only flat container access and never nests.
             ("_wr_state_lock", threading.Lock),
             ("_chunk_draining_reqs", set),
         ):

@@ -21,6 +21,9 @@ import ixformer.distributed as ixfd
 import torch
 from torch.distributed import ProcessGroup
 from torch.distributed.distributed_c10d import _world
+from vllm.distributed.device_communicators.base_device_communicator import (
+    DeviceCommunicatorBase,
+)
 from vllm.distributed.device_communicators.cuda_communicator import (
     CudaCommunicator,
 )
@@ -125,20 +128,43 @@ class IluCommunicator(CudaCommunicator):
     ):
         self._compact_ragged_gather = envs.VLLM_ILU_COMPACT_RAGGED_GATHER
         self._deterministic_ar: bool = False
-        super().__init__(
+        DeviceCommunicatorBase.__init__(
+            self,
             cpu_group,
             device,
             device_group,
             unique_name,
             global_ranks,
             global_world_size,
-            tcp_store_group,
             use_all2all=use_all2all,
         )
+        # Keep CudaCommunicator's attribute contract without eagerly creating a
+        # duplicate PyNcclCommunicator on every group. Normal collectives use
+        # ixfd or torch.distributed; callers that explicitly require PyNCCL
+        # (such as the dedicated ``eplb`` group or CQ online swap/EPLB) obtain
+        # it collectively via ``ensure_pynccl_comm()``.
+        self.use_custom_allreduce = False
+        self.use_torch_symm_mem = False
+        self.use_flashinfer_allreduce = False
+        self.use_flashinfer_pcie_ipc_allreduce = False
+        self.use_aiter_allreduce = False
+        self.pynccl_comm = None
+        self.ca_comm = None
+        self.qr_comm = None
+        self.symm_mem_comm = None
+        self.fi_ar_comm = None
+        self.fi_pcie_ipc_ar_comm = None
+        self.aiter_ar_comm = None
+        self.use_aiter_ag_rs = False
+
         self.use_vllm_comm = not envs.VLLM_ILU_FORCE_NCCL_COMM
         self.tcp_store_group = tcp_store_group
         self.is_stateless_group = _world.pg_map.get(cpu_group, None) is None
         self.use_vllm_comm = self.use_vllm_comm and not self.is_stateless_group
+
+        prefix = (unique_name or "").split(":")[0]
+        if prefix == "eplb":
+            self.ensure_pynccl_comm()
 
         self._capture_ixfd_group = None
         self._graph_ixfd_groups: list[int] = []
@@ -164,7 +190,6 @@ class IluCommunicator(CudaCommunicator):
                 boot_ids, _host_boot_id(), group=self.cpu_group
             )
             self._is_multinode = len(set(boot_ids)) > 1
-            prefix = (unique_name or "").split(":")[0]
             register_group = prefix in ("dp", "tp", "pp", "pcp", "dcp") or (
                 prefix == "ep"
                 and (envs.VLLM_ILU_FUSE_EP_COMBINE or envs.VLLM_ILU_MOE_EP_RS_TP_AG)
@@ -197,6 +222,33 @@ class IluCommunicator(CudaCommunicator):
                 self.all2all_manager = DeepEPLLAll2AllManager(
                     self.cpu_group, tcp_store_group
                 )
+            else:
+                raise ValueError(f"Unknown all2all backend: {self.all2all_backend}")
+
+            logger.info_once(
+                "Using %s all2all manager.",
+                self.all2all_manager.__class__.__name__,
+                scope="global",
+            )
+
+    def ensure_pynccl_comm(self):
+        """Collectively initialize ``self.pynccl_comm`` on demand.
+
+        Must be called collectively by every rank in the group outside CUDA
+        graph capture. Normal IluCommunicator collectives use ixfd or
+        torch.distributed and do not require a duplicate PyNCCL communicator.
+        """
+        if self.pynccl_comm is not None or self.world_size <= 1:
+            return self.pynccl_comm
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+        self.pynccl_comm = PyNcclCommunicator(
+            group=(
+                self.cpu_group if self.tcp_store_group is None else self.tcp_store_group
+            ),
+            device=self.device,
+        )
+        return self.pynccl_comm
 
     @property
     def ixfd_group(self):
@@ -722,10 +774,6 @@ class IluCommunicator(CudaCommunicator):
 # ------------------------------------------------------------------
 # Startup-time signature validation (编程规则 §3)
 # ------------------------------------------------------------------
-
-from vllm.distributed.device_communicators.base_device_communicator import (  # noqa: E402
-    DeviceCommunicatorBase,
-)
 
 from vllm_iluvatar.ilu_util.signature import validate_patch_signatures  # noqa: E402
 

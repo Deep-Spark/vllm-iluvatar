@@ -88,6 +88,19 @@ def CQWorkerState(vllm_config):
     return _CQWorkerState(vllm_config)
 
 
+def _ensure_ep_pynccl_comm() -> None:
+    from vllm.distributed import get_ep_group
+
+    try:
+        ep_group = get_ep_group()
+    except AssertionError:
+        return
+    ep_comm = getattr(ep_group, "device_communicator", None)
+    ensure_pynccl = getattr(ep_comm, "ensure_pynccl_comm", None)
+    if callable(ensure_pynccl):
+        ensure_pynccl()
+
+
 class _CQWorkerState:
     """Own the CQ resources acquired across one worker's load and serve cycle."""
 
@@ -118,6 +131,16 @@ class _CQWorkerState:
             and settings.VLLM_ILU_DSV41_EP_P2P is not False
             and cq_online_eplb_eligible(vllm_config, swap=True)
         )
+        if cq_online_eplb_supported(vllm_config):
+            need_pynccl = bool(requested or automatic or self._eplb_registered)
+            if self.group.cpu_group is not None and dist.is_initialized():
+                voted = torch.tensor(
+                    [int(need_pynccl)], dtype=torch.int64, device="cpu"
+                )
+                dist.all_reduce(voted, op=dist.ReduceOp.MAX, group=self.group.cpu_group)
+                need_pynccl = bool(voted.item())
+            if need_pynccl:
+                _ensure_ep_pynccl_comm()
         if automatic:
             from .ep_swap import can_swap
 

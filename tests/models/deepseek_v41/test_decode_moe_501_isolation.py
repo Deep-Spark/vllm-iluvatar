@@ -265,6 +265,11 @@ _MOE_BATCH_GROUPS: list[tuple[dict[str, str], str, list[tuple[str, str]]]] = [
         ],
     ),
     (
+        {},
+        "ivcore10",
+        [("non_iv11_unset_plugin", "plugin_only")],
+    ),
+    (
         {
             "VLLM_ILU_DSV41_PERF": "1",
             "VLLM_ILU_DSV41_DECODE_INDEXER_OPT": "0",
@@ -427,12 +432,17 @@ class TestDecodeMoE501Isolation(unittest.TestCase):
         plugin_only = probes["unset_plugin"]
         p_all_zero = probes["p_all_zero"]
         self.assertEqual(p_all_zero["factors_count"], plugin_only["factors_count"])
+        non_iv11_plugin_only = probes["non_iv11_unset_plugin"]
         non_iv11_all_zero = probes["non_iv11_all_zero"]
+        self.assertFalse(non_iv11_plugin_only["perf_imported"])
         self.assertEqual(
             non_iv11_all_zero["factors_count"], plugin_only["factors_count"]
         )
         self.assertEqual(
-            non_iv11_all_zero["factors_sha256"], plugin_only["factors_sha256"]
+            non_iv11_all_zero["factors_count"], non_iv11_plugin_only["factors_count"]
+        )
+        self.assertEqual(
+            non_iv11_all_zero["factors_sha256"], non_iv11_plugin_only["factors_sha256"]
         )
         for non_target_mode in (
             "prefill_p",

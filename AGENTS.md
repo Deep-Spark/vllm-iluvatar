@@ -20,7 +20,7 @@
 
 | 本次改变 | 只在命中时打开 |
 | --- | --- |
-| 公共路径、算子或依赖变化 | [运行时契约](docs/design/4-runtime-contracts-and-validation.md) R8 双架构与非目标路径 |
+| 公共路径、算子或依赖变化（含恢复原先未启用的能力） | [运行时契约](docs/design/4-runtime-contracts-and-validation.md) R8 双架构、非目标路径与启动资源 |
 | 模型接入、注册、Patch、开关、默认行为、重构 | [运行时契约](docs/design/4-runtime-contracts-and-validation.md) R1 归属、R2 注册与升级、R3 配置、R8 默认路径、R12 重构与兼容。具体插件机制见[设计索引](docs/design/index.md) |
 | 接口、算子、量化、回退、通信、图或测试语义 | [运行时契约](docs/design/4-runtime-contracts-and-validation.md) R4 接口与布局、R5 独立参考、R6 回退、R7 通信、R9 量化、R10 验证环境、R11 图与状态。按需查索引中的原设计 |
 | 模型专属 perf、性能主张或关键路径成本变化 | [性能设计](docs/design/5-model-perf-isolation-and-measurement.md) §1–2 专属路径隔离、§3 性能对照 |

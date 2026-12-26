@@ -204,6 +204,7 @@
 
 ### Fixed
 
+- 修复 `IluCommunicator.__init__` 无条件调用父类 `CudaCommunicator.__init__` 导致所有 `world_size > 1` 通信组（`tp` / `pp` / `dp` / `edp` / `ep` 等）冗余创建未使用 `PyNcclCommunicator` 并额外占用启动显存的问题（如 DeepSeek-V4.1 `TP1×DP16` 每卡多占约 240–504 MiB HBM 击穿高 `gpu_memory_utilization` 启动阈值）：改为直接调用 `DeviceCommunicatorBase.__init__` 并保留 `CudaCommunicator` 契约属性与 `all2all_manager` 单次初始化，新增集体按需接口 `ensure_pynccl_comm()`，仅对上游 `eplb` 专用组在构造期自动初始化，以及在 `ivcore30` DeepSeek-V4.1 `_CQWorkerState.__init__` 经全组一致投票后按需为 `ep` 组初始化；不影响直接构造 `PyNcclCommunicator` 的 AFD 与 `weight_transfer` 路径。作用于 `ivcore11` / `ivcore30` 公共通信器路径；回退时切回上一版本插件并重启 worker。
 - 修复 Qwen4Exp 非投机推理路径调用 `qwen_ple_dilated_conv` 时未传 `has_initial_state` 导致新请求复用已释放 GDN slot 读入脏 `ple_conv_window` 状态的问题：`Qwen4ExpModelState` 新增持久化 `torch.uint8` 缓冲 `_ple_has_initial_state_buf`（`num_computed_tokens > 0` 置 `1`，新请求、padding 与 dummy 置 `0`），并通过 `Qwen4ExpModel` / `Qwen4ExpDecoderLayer` 透传至 `Qwen4ExpPLELayer._cuda_dilated_conv`。该修复默认生效；若需回退，可切回上一版本插件并重启服务。
 - Prefill 显式启用 `kv_load_failure_policy=recompute` 后，Mooncake Store
   异步读取失败且资源状态安全时可在原请求内重算，跳过本次失败的外部 KV。

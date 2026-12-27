@@ -99,6 +99,8 @@ D 侧（`MultiConnector`：`IluNixlPushConnector` + 逻辑 Store 写回端）：
 }
 ```
 
+DeepSeek-V4.1 的 `ivcore11` 专属路径启用时，D 端可在 `IluNixlPushConnector` 的子配置中保留 `mm_encoder_on_prefill_only` 为 `true`，让视觉塔在 CPU 上构造。若顶层 `kv_connector_extra_config` 显式设置了该键，则以顶层为准。需临时关闭时，可在顶层设为 `false` 后重启 D。
+
 ### 缓存重置（reset / pause / sleep）与 P/D 清理顺序
 
 - D 侧 Decode Writer 不创建 `LookupKeyClient`，不负责直接清理共享 Mooncake Store：

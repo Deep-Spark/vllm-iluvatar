@@ -220,6 +220,28 @@ def dsv41_p21_unavailable_max() -> int:
     return _int_env(DSV41_P21_UNAVAILABLE_MAX_ENV, 4096, minimum=64)
 
 
+def _kv_extra_flag_is_true(
+    extra: object, key: str, *, connector_name: str | None = None
+) -> bool:
+    """Return True if ``key`` is explicitly True on top-level or a MultiConnector child."""
+    if not isinstance(extra, dict):
+        return False
+    if key in extra:
+        return extra[key] is True
+    if connector_name != "MultiConnector":
+        return False
+    connectors = extra.get("connectors")
+    if isinstance(connectors, (list, tuple)):
+        for sub in connectors:
+            if not isinstance(sub, dict):
+                continue
+            sub_extra = sub.get("kv_connector_extra_config")
+            sub_name = sub.get("kv_connector")
+            if _kv_extra_flag_is_true(sub_extra, key, connector_name=sub_name):
+                return True
+    return False
+
+
 def should_offload_decode_vision(vllm_config) -> bool:
     """Return True iff kv_consumer should offload the vision tower to CPU RAM.
 
@@ -234,7 +256,10 @@ def should_offload_decode_vision(vllm_config) -> bool:
     if transfer is None or getattr(transfer, "kv_role", None) != "kv_consumer":
         return False
     extra = getattr(transfer, "kv_connector_extra_config", None) or {}
-    if extra.get("mm_encoder_on_prefill_only", False) is not True:
+    connector_name = getattr(transfer, "kv_connector", None)
+    if not _kv_extra_flag_is_true(
+        extra, "mm_encoder_on_prefill_only", connector_name=connector_name
+    ):
         return False
     model_cfg = getattr(vllm_config, "model_config", None)
     mm_cfg = getattr(model_cfg, "multimodal_config", None)

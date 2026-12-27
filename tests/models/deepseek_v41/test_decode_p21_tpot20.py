@@ -62,6 +62,95 @@ class TestStage1VisionOffloadAndP21Headroom(unittest.TestCase):
                     should_offload_decode_vision(_cfg("kv_consumer", True, 100))
                 )
 
+    def test_should_offload_decode_vision_multi_connector(self):
+        from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.config import (
+            should_offload_decode_vision,
+        )
+
+        def _multi_cfg(
+            extra: dict,
+            *,
+            connector: str = "MultiConnector",
+            role: str = "kv_consumer",
+            image_limit: int = 100,
+        ):
+            return SimpleNamespace(
+                kv_transfer_config=SimpleNamespace(
+                    kv_role=role,
+                    kv_connector=connector,
+                    kv_connector_extra_config=extra,
+                ),
+                model_config=SimpleNamespace(
+                    multimodal_config=SimpleNamespace(
+                        get_limit_per_prompt=lambda m: (
+                            image_limit if m == "image" else 0
+                        )
+                    )
+                ),
+            )
+
+        child_enabled = {
+            "connectors": [
+                {
+                    "kv_connector": "IluNixlPushConnector",
+                    "kv_connector_extra_config": {
+                        "mm_encoder_on_prefill_only": True,
+                    },
+                },
+                {
+                    "kv_connector": "IluMooncakeStoreConnector",
+                    "kv_connector_extra_config": {"save_decode_cache": True},
+                },
+            ]
+        }
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VLLM_ILU_DSV41_DECODE_STUB_VISION", None)
+            # MultiConnector child extra enables decode vision offload.
+            self.assertTrue(should_offload_decode_vision(_multi_cfg(child_enabled)))
+            # Explicit top-level False overrides child True.
+            self.assertFalse(
+                should_offload_decode_vision(
+                    _multi_cfg(
+                        {
+                            "mm_encoder_on_prefill_only": False,
+                            **child_enabled,
+                        }
+                    )
+                )
+            )
+            # Nested MultiConnector child extra is also discovered.
+            nested = {
+                "connectors": [
+                    {
+                        "kv_connector": "MultiConnector",
+                        "kv_connector_extra_config": child_enabled,
+                    }
+                ]
+            }
+            self.assertTrue(should_offload_decode_vision(_multi_cfg(nested)))
+            # Non-MultiConnector does not walk an arbitrary "connectors" key.
+            self.assertFalse(
+                should_offload_decode_vision(
+                    _multi_cfg(child_enabled, connector="IluNixlPushConnector")
+                )
+            )
+            # MultiConnector without the flag anywhere stays False.
+            self.assertFalse(
+                should_offload_decode_vision(
+                    _multi_cfg(
+                        {
+                            "connectors": [
+                                {
+                                    "kv_connector": "IluNixlPushConnector",
+                                    "kv_connector_extra_config": {},
+                                }
+                            ]
+                        }
+                    )
+                )
+            )
+
     def test_wrap_cpu_offload_module_runs_cpu_weights_bit_exact(self):
         from vllm_iluvatar.models.deepseek_v41.perf.ivcore11.target import (
             _wrap_cpu_offload_module,

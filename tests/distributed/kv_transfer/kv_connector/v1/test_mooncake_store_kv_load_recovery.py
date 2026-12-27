@@ -24,6 +24,8 @@ import ctypes
 import logging
 import sys
 import threading
+from collections.abc import Iterator
+from inspect import getattr_static
 from types import ModuleType, SimpleNamespace
 from typing import Any, Literal
 
@@ -37,6 +39,8 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_events import EventPublisherFactory, ZmqEventPublisher
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
@@ -84,6 +88,7 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.protocol
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push import (
     IluNixlPushConnector,
 )
+from vllm_iluvatar.ilu_patch import general_patch
 from vllm_iluvatar.ilu_patch.general_patches.kv_transfer import (
     patch_kv_load_failure_recovery,
     patch_multi_connector_kv_events,
@@ -101,11 +106,45 @@ _FIELD_RETRY_SUCCESS_COUNTS = (150, 145)
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _plugin_entry_points() -> None:
-    """Apply only the KV-transfer patches and connector registrations needed here."""
-    patch_kv_load_failure_recovery.register()
-    patch_multi_connector_kv_events.register()
-    apply_kv_transfer_registrations()
+def _plugin_entry_points() -> Iterator[None]:
+    """Install the Store recovery entry points for this test module."""
+    with pytest.MonkeyPatch.context() as patch:
+        # Track the original descriptors, including methods inherited from a
+        # base class. Both registrations assign directly to the upstream classes.
+        for cls, methods in (
+            (
+                Scheduler,
+                (
+                    "update_from_output",
+                    "_handle_failed_recving",
+                    "_update_from_kv_xfer_finished",
+                ),
+            ),
+            (
+                MultiConnector,
+                (
+                    "_get_connector_classes_and_configs",
+                    "get_kv_connector_kv_cache_events",
+                    "update_connector_output",
+                ),
+            ),
+            (
+                ZmqEventPublisher,
+                ("offset_endpoint_port", "_is_bind_endpoint", "_bind"),
+            ),
+            (EventPublisherFactory, ("create",)),
+        ):
+            for name in methods:
+                patch.setattr(cls, name, getattr_static(cls, name))
+        patch.setattr(general_patch, "_APPLIED", general_patch._APPLIED.copy())
+        patch.setattr(
+            KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy()
+        )
+
+        patch_kv_load_failure_recovery.register()
+        patch_multi_connector_kv_events.register()
+        apply_kv_transfer_registrations()
+        yield
 
 
 @pytest.fixture(autouse=True)

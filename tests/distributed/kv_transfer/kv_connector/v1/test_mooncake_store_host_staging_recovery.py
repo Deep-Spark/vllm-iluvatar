@@ -48,12 +48,14 @@ from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_r
     _seed_store,
     _SharedDRAMCluster,
 )
+from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_recovery import (
+    _plugin_entry_points as _plugin_entry_points,
+)
 from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_recovery_boundaries import (
     _LOCAL_PREFIX_TOKENS,
     _REMAINING_TOKENS,
     _make_receipt_age_worker,
 )
-from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero import (
     stager as stager_mod,
 )
@@ -69,15 +71,8 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.connect
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_push.push_worker import (
     PUSH_REG_NOTIF_PREFIX,
 )
-from vllm_iluvatar.ilu_patch import apply_general_patches
 
 _LOCAL_PREFIX_BLOCKS = _LOCAL_PREFIX_TOKENS // BLOCK_SIZE
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _plugin_entry_points() -> None:
-    apply_general_patches()
-    apply_kv_transfer_registrations()
 
 
 @pytest.fixture(autouse=True)

@@ -39,20 +39,15 @@ from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_r
     _seed_store,
     _SharedDRAMCluster,
 )
-from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
+from tests.distributed.kv_transfer.kv_connector.v1.test_mooncake_store_kv_load_recovery import (
+    _plugin_entry_points as _plugin_entry_points,
+)
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
     MooncakeStoreConnectorMetadata,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.protocol import (
     MooncakeLookupResult,
 )
-from vllm_iluvatar.ilu_patch import apply_general_patches
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _plugin_entry_points() -> None:
-    apply_general_patches()
-    apply_kv_transfer_registrations()
 
 
 @pytest.fixture(autouse=True)

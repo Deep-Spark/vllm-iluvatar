@@ -99,6 +99,7 @@ class IluFlashMLASparseBackend(AttentionBackend):
         "bfloat16",
         "fp8_ds_mla",
         "fp8",  # alias for fp8_ds_mla
+        "int8_per_token_head",
     ]
 
     @staticmethod
@@ -121,9 +122,10 @@ class IluFlashMLASparseBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        # 576: bf16 latent (kv_lora + rope). 640: GLM DSA fp8 packed row
-        # (512 e4m3 bytes + 64 bf16 RoPE values as uint8).
-        return [576, 640]
+        # 576: bf16 latent (kv_lora + rope). 624: GLM DSA group-64 int8 packed
+        # row (512 int8 NoPE + 64 int8 RoPE + 9 fp32 scales + 12B pad).
+        # 640: GLM DSA fp8 packed row (512 e4m3 NoPE + 64 bf16 RoPE as uint8).
+        return [576, 624, 640]
 
     @classmethod
     def is_mla(cls) -> bool:

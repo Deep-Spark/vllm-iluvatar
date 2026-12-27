@@ -28,7 +28,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_iluvatar import envs as ilu_envs
 
-from ..ilu_nixl_common.dsv41 import resolve_dsv41_layout, validate_decode_pp_split
+from ..ilu_nixl_common.dsv41 import (
+    resolve_compat_format_factors,
+    resolve_dsv41_layout,
+    validate_decode_pp_split,
+)
 from ..ilu_nixl_common.fp8_zero import (
     zero_cache_block_tail,
 )
@@ -82,7 +86,11 @@ class IluNixlWorkerMixin(
             and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(
                 not isinstance(group.kv_cache_spec, FullAttentionSpec)
-                for group in kv_cache_config.kv_cache_groups
+                for group in getattr(
+                    kv_cache_config,
+                    "transfer_groups",
+                    kv_cache_config.kv_cache_groups,
+                )
             )
         )
         # Upstream rejects consumer PP>1 and PP+HMA during construction/registration;
@@ -113,6 +121,12 @@ class IluNixlWorkerMixin(
                     )
         if mask_pp_during_init:
             self.pp_size = original_pp_size
+
+        # Upstream NixlBaseConnectorWorker unwraps UniformTypeKVCacheSpecs into
+        # per-layer specs; restore HMA when all unwrapped specs subclass
+        # FullAttentionSpec (e.g. GLM-5.3 / DeepSeek-V3.2 main MLA + indexer).
+        if requires_hma and not getattr(self, "_is_hma_required", False):
+            self._is_hma_required = True
 
         if hasattr(self, "xfer_stats") and not isinstance(
             self.xfer_stats, IluNixlKVConnectorStats
@@ -298,13 +312,11 @@ class IluNixlWorkerMixin(
     def _compute_compatibility_hash(
         self, _cross_layers_blocks: bool | None = None
     ) -> str:
-        from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
-
         wire_staging = getattr(self, "fp8_wire_staging_enabled", False)
         # Wire staging exposes FP8 DS MLA pages to D; omit P-only compressed
         # / split-indexer factors so the hash matches D's native fp8 layout.
-        extra = (
-            {} if wire_staging else format_factors(getattr(self, "vllm_config", None))
+        extra = resolve_compat_format_factors(
+            getattr(self, "vllm_config", None), hetero_enabled=wire_staging
         )
         backend = (
             _SEMANTIC_COMPAT_BACKEND

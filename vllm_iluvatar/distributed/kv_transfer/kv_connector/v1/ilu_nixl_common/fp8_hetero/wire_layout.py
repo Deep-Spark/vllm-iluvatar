@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -19,7 +19,23 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SparseCacheRole,
     UniformTypeKVCacheSpecs,
+)
+
+from .wire_dialect_policy import (
+    WIRE_DIALECT_DS_MLA_656 as WIRE_DIALECT_DS_MLA_656,
+)
+from .wire_dialect_policy import (
+    WIRE_DIALECT_DSV4_584 as WIRE_DIALECT_DSV4_584,
+)
+from .wire_dialect_policy import (
+    WIRE_DIALECT_DSV41_584 as WIRE_DIALECT_DSV41_584,
+)
+from .wire_dialect_policy import (
+    declared_fp8_wire_dialect,
+    extract_wire_model_type,
+    resolve_fp8_wire_dialect_policy,
 )
 
 HETERO_WIRE_CONNECTORS = ("IluNixlPushConnector",)
@@ -29,11 +45,50 @@ SCRATCH_BUFFER_COUNT = 2
 COPY_ONLY = "COPY_ONLY"
 QUANT_PACK = "QUANT_PACK"
 QUANT_PACK_COMPRESSED = "QUANT_PACK_COMPRESSED"
+QUANT_PACK_DS_MLA_656 = "QUANT_PACK_DS_MLA_656"
+QUANT_PACK_GLM_FP8_640 = "QUANT_PACK_GLM_FP8_640"
+QUANT_PACK_GLM_INT8_624 = "QUANT_PACK_GLM_INT8_624"
 QUANT_INDEXER = "QUANT_INDEXER"
 REPACK_ONLY = "REPACK_ONLY"
 
 _COMPRESSED_MAIN_DTYPES = ("i8g64", "i4g32")
+_GLM_FP8_640_DTYPES = ("fp8", "fp8_e4m3", "fp8_glm_dsa")
+_GLM_INT8_624_DTYPES = ("auto", "int8_per_token_head", "int8_glm_dsa", None)
 _SPLIT_INDEXER_DTYPE = "int8_indexer_split"
+
+
+def _resolve_fp8_wire_dialect(
+    vllm_config: VllmConfig,
+    specs: Mapping[str, KVCacheSpec] | None = None,
+) -> str:
+    """Resolve the canonical FP8 DS-MLA wire dialect and fail closed on unknown models."""
+    declared = declared_fp8_wire_dialect(vllm_config)
+    if declared is not None:
+        return declared
+
+    policy = resolve_fp8_wire_dialect_policy(vllm_config)
+    if policy is not None:
+        return policy.dialect
+
+    raw_model_type = extract_wire_model_type(vllm_config)
+    if raw_model_type is not None:
+        raise ValueError(
+            "hetero_kv_dtype fp8_ds_mla wire staging is not supported for "
+            f"model_type={raw_model_type!r}"
+        )
+
+    if specs and any(
+        isinstance(s, MLAAttentionSpec)
+        and (
+            _is_main_ds_mla_656_bf16_cache(s)
+            or _is_main_glm_fp8_640_cache(s)
+            or _is_main_glm_int8_624_cache(s)
+        )
+        for s in specs.values()
+    ):
+        return WIRE_DIALECT_DS_MLA_656
+    return WIRE_DIALECT_DSV4_584
+
 
 ByteSpan = tuple[int, int]
 
@@ -250,13 +305,24 @@ def _to_wire_spec(
     layer_name: str | None = None,
     *,
     prefer_v41: bool = False,
+    prefer_unaligned_indexer: bool = False,
+    dialect: str | None = None,
 ) -> KVCacheSpec:
     """Return the D-side wire-layout counterpart of a producer cache spec."""
+    if dialect is not None:
+        prefer_v41 = dialect == WIRE_DIALECT_DSV41_584
+        prefer_unaligned_indexer = dialect == WIRE_DIALECT_DS_MLA_656
     if isinstance(spec, UniformTypeKVCacheSpecs):
         return replace(
             spec,
             kv_cache_specs={
-                name: _to_wire_spec(layer_spec, name, prefer_v41=prefer_v41)
+                name: _to_wire_spec(
+                    layer_spec,
+                    name,
+                    prefer_v41=prefer_v41,
+                    prefer_unaligned_indexer=prefer_unaligned_indexer,
+                    dialect=dialect,
+                )
                 for name, layer_spec in spec.kv_cache_specs.items()
             },
         )
@@ -266,7 +332,29 @@ def _to_wire_spec(
         return spec
     if isinstance(spec, MLAAttentionSpec):
         if _is_indexer_cache(layer_name):
-            return _indexer_wire_spec(spec, prefer_v41=prefer_v41)
+            return _indexer_wire_spec(
+                spec,
+                prefer_v41=prefer_v41,
+                prefer_unaligned_indexer=prefer_unaligned_indexer,
+                dialect=dialect,
+            )
+        if dialect == WIRE_DIALECT_DS_MLA_656:
+            if (
+                _is_main_ds_mla_656_bf16_cache(spec)
+                or _is_main_glm_fp8_640_cache(spec)
+                or _is_main_glm_int8_624_cache(spec)
+            ):
+                return _main_fp8_656_wire_spec(spec)
+            raise ValueError(
+                "Unsupported MLA cache for 656B FP8 DS MLA wire staging: "
+                f"layer={layer_name}, spec={spec}"
+            )
+        if dialect is None and (
+            _is_main_ds_mla_656_bf16_cache(spec)
+            or _is_main_glm_fp8_640_cache(spec)
+            or _is_main_glm_int8_624_cache(spec)
+        ):
+            return _main_fp8_656_wire_spec(spec)
         if _is_compressed_main_cache(spec) or _is_main_ds_v41_cache(spec):
             return _main_fp8_wire_spec(spec, model_version="deepseek_v4", alignment=64)
         if prefer_v41 and _is_plain_main_mla_cache(spec):
@@ -339,14 +427,56 @@ def _main_fp8_wire_spec(
     )
 
 
+def _main_fp8_656_wire_spec(spec: KVCacheSpec) -> KVCacheSpec:
+    """Map GLM-5.3 / DeepSeek-V3.2 main MLA cache to D's 656B fp8_ds_mla layout."""
+    return replace(
+        spec,
+        head_size=576,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8_ds_mla",
+        model_version=None,
+        state_content_bytes=656,
+        alignment=None,
+        block_stride_alignment=None,
+        storage_block_size=None,
+        page_size_padded=None,
+    )
+
+
 def _indexer_wire_spec(
-    spec: MLAAttentionSpec, *, prefer_v41: bool = False
+    spec: MLAAttentionSpec,
+    *,
+    prefer_v41: bool = False,
+    prefer_unaligned_indexer: bool = False,
+    dialect: str | None = None,
 ) -> KVCacheSpec:
     """Map BF16 / INT8 / split-INT8 indexer pages to D's 132-byte FP8 records."""
+    if (
+        spec.dtype == torch.uint8
+        and spec.head_size == 132
+        and getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
+        and spec_tokens_per_state(spec) == 1
+        and (page_states(spec) != 64 or int(spec.block_size) != 64)
+    ):
+        raise ValueError(
+            "Packed 132B INT8 indexer hetero wire staging only supports a "
+            "single 64-token kernel page per scheduled block (block_size=64, "
+            f"page_states=64), got block_size={spec.block_size}, "
+            f"page_states={page_states(spec)}"
+        )
+    if dialect is not None:
+        prefer_v41 = dialect == WIRE_DIALECT_DSV41_584
+        prefer_unaligned_indexer = dialect == WIRE_DIALECT_DS_MLA_656
     is_v41 = prefer_v41 or (
-        getattr(spec, "model_version", None) == "deepseek_v41"
-        or getattr(spec, "cache_dtype_str", None) == _SPLIT_INDEXER_DTYPE
-        or (getattr(spec, "alignment", 576) != 576 and spec.head_size not in (128, 132))
+        dialect is None
+        and (
+            getattr(spec, "model_version", None) == "deepseek_v41"
+            or getattr(spec, "cache_dtype_str", None) == _SPLIT_INDEXER_DTYPE
+            or (
+                getattr(spec, "alignment", 576) != 576
+                and spec.head_size not in (128, 132)
+            )
+        )
     )
     if spec.head_size in (128, 132):
         wire_head_size = 132
@@ -354,7 +484,17 @@ def _indexer_wire_spec(
         wire_head_size = int(spec.head_size) + 4
     else:
         wire_head_size = int(spec.head_size)
-    wire_align = 64 if is_v41 else 576
+    is_unaligned = (not is_v41) and (
+        prefer_unaligned_indexer
+        or (
+            dialect is None
+            and getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
+            and spec_tokens_per_state(spec) == 1
+            and getattr(spec, "alignment", None) is None
+            and getattr(spec, "model_version", None) is None
+        )
+    )
+    wire_align = None if is_unaligned else (64 if is_v41 else 576)
     return replace(
         spec,
         head_size=wire_head_size,
@@ -363,6 +503,7 @@ def _indexer_wire_spec(
         model_version=None,
         state_content_bytes=wire_head_size,
         alignment=wire_align,
+        block_stride_alignment=None,
         page_size_padded=None,
     )
 
@@ -375,6 +516,42 @@ def _is_indexer_cache(layer_name: str | None) -> bool:
 
 def _is_compressed_main_cache(spec: KVCacheSpec) -> bool:
     return getattr(spec, "cache_dtype_str", None) in _COMPRESSED_MAIN_DTYPES
+
+
+def _is_main_ds_mla_656_bf16_cache(spec: KVCacheSpec) -> bool:
+    return (
+        int(getattr(spec, "head_size", 0) or 0) == 576
+        and getattr(spec, "dtype", None) == torch.bfloat16
+        and getattr(spec, "cache_dtype_str", None) in ("auto", "bfloat16", None)
+        and getattr(spec, "model_version", None) not in ("deepseek_v4", "deepseek_v41")
+        and getattr(spec, "state_content_bytes", None) in (None, 656)
+        and spec_tokens_per_state(spec) == 1
+        and getattr(spec, "storage_block_size", None) is None
+    )
+
+
+def _is_main_glm_fp8_640_cache(spec: KVCacheSpec) -> bool:
+    return (
+        int(getattr(spec, "head_size", 0) or 0) == 640
+        and getattr(spec, "dtype", None) == torch.uint8
+        and getattr(spec, "cache_dtype_str", None) in _GLM_FP8_640_DTYPES
+        and getattr(spec, "model_version", None) not in ("deepseek_v4", "deepseek_v41")
+        and getattr(spec, "state_content_bytes", None) in (None, 640)
+        and spec_tokens_per_state(spec) == 1
+        and getattr(spec, "storage_block_size", None) is None
+    )
+
+
+def _is_main_glm_int8_624_cache(spec: KVCacheSpec) -> bool:
+    return (
+        int(getattr(spec, "head_size", 0) or 0) == 624
+        and getattr(spec, "dtype", None) == torch.uint8
+        and getattr(spec, "cache_dtype_str", None) in _GLM_INT8_624_DTYPES
+        and getattr(spec, "model_version", None) not in ("deepseek_v4", "deepseek_v41")
+        and getattr(spec, "state_content_bytes", None) in (None, 624)
+        and spec_tokens_per_state(spec) == 1
+        and getattr(spec, "storage_block_size", None) is None
+    )
 
 
 def _is_main_ds_v41_cache(spec: KVCacheSpec) -> bool:
@@ -411,6 +588,17 @@ def quant_kind_for(
         return QUANT_INDEXER
     if compute_spec is not None and _is_compressed_main_cache(compute_spec):
         return QUANT_PACK_COMPRESSED
+    if (
+        isinstance(wire_spec, MLAAttentionSpec)
+        and wire_spec.cache_dtype_str == "fp8_ds_mla"
+        and getattr(wire_spec, "state_content_bytes", None) == 656
+        and wire_spec.model_version not in ("deepseek_v4", "deepseek_v41")
+    ):
+        if compute_spec is not None and _is_main_glm_fp8_640_cache(compute_spec):
+            return QUANT_PACK_GLM_FP8_640
+        if compute_spec is not None and _is_main_glm_int8_624_cache(compute_spec):
+            return QUANT_PACK_GLM_INT8_624
+        return QUANT_PACK_DS_MLA_656
     if (
         isinstance(wire_spec, (MLAAttentionSpec, SlidingWindowMLASpec))
         and wire_spec.model_version in ("deepseek_v4", "deepseek_v41")
@@ -513,23 +701,17 @@ def get_wire_groups(
             "Global and projected KV cache groups must correspond one to one: "
             f"{len(global_kv_cache_groups)} != {len(kv_cache_groups)}"
         )
-    from ..dsv41 import is_dsv41_config
-
-    prefer_v41 = is_dsv41_config(vllm_config)
+    dialect = _resolve_fp8_wire_dialect(vllm_config, kv_cache_spec) if hetero else None
     globals_by_index = global_kv_cache_groups or [None] * len(kv_cache_groups)
     order_index = {name: idx for idx, name in enumerate(kv_cache_spec)}
+
+    def _map_spec(name: str, spec: KVCacheSpec) -> KVCacheSpec:
+        return _to_wire_spec(spec, name, dialect=dialect)
+
     return [
         _wire_group(
             group,
-            (
-                (
-                    lambda name, spec, _prefer_v41=prefer_v41: _to_wire_spec(
-                        spec, name, prefer_v41=_prefer_v41
-                    )
-                )
-                if hetero
-                else (lambda name, spec: spec)
-            ),
+            _map_spec if hetero else (lambda name, spec: spec),
             global_group,
             order_index=order_index,
         )
@@ -767,6 +949,9 @@ class WirePlan:
     def build(cls, vllm_config: VllmConfig, compute_config: KVCacheConfig) -> WirePlan:
         hetero_cfg = HeteroDtypeConfig.from_vllm_config(vllm_config, compute_config)
         hetero = hetero_cfg.enabled
+        compute_specs = flatten_layer_specs(compute_config.kv_cache_groups)
+        if hetero:
+            _resolve_fp8_wire_dialect(vllm_config, compute_specs)
         if hetero and vllm_config.model_config.dtype is not torch.bfloat16:
             raise ValueError(
                 "hetero_kv_dtype requires a BF16 producer, got "
@@ -795,7 +980,6 @@ class WirePlan:
             raise ValueError("FP8 DS MLA wire staging must use one packed layout")
 
         target_specs = flatten_layer_specs(target_config.kv_cache_groups)
-        compute_specs = flatten_layer_specs(compute_config.kv_cache_groups)
         page_ratios = {
             name: page_ratio_for(name, compute_specs[name], target_specs[name])
             for name in compute_specs

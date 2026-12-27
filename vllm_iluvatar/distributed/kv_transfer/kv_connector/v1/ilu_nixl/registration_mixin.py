@@ -22,8 +22,8 @@ from vllm.v1.kv_cache_interface import KpoolTailSpec, UniformTypeKVCacheSpecs
 
 from ..ilu_nixl_common.dsv41 import (
     resolve_dsv41_layout,
-    resolve_indexer_kv_layout_name,
     resolve_main_kv_format_name,
+    resolve_wire_format_tags,
 )
 from ..ilu_nixl_common.kernel_sync import (
     has_mixed_transfer_attention_manager_blocks,
@@ -430,22 +430,15 @@ class IluNixlRegistrationMixin:
         memory_type: str | None = None,
     ) -> None:
         dsv41 = getattr(self, "dsv41_layout", None)
+        wire_staging = getattr(self, "fp8_wire_staging_enabled", False)
         # Wire staging publishes D-facing FP8 pages; advertise wire tags, not
         # the producer's compressed compute codecs (i8g64 / split indexer).
-        if getattr(self, "fp8_wire_staging_enabled", False):
-            main_kv_fmt = "none"
-            idx_kv_layout = "legacy"
-        else:
-            main_kv_fmt = (
-                dsv41.main_kv_format
-                if dsv41 is not None
-                else resolve_main_kv_format_name(getattr(self, "vllm_config", None))
-            )
-            idx_kv_layout = (
-                dsv41.indexer_kv_layout
-                if dsv41 is not None
-                else resolve_indexer_kv_layout_name()
-            )
+        main_kv_fmt, idx_kv_layout = resolve_wire_format_tags(
+            dsv41,
+            host_staging_producer=wire_staging,
+            hetero_enabled=wire_staging,
+            vllm_config=getattr(self, "vllm_config", None),
+        )
         agent_metadata = IluNixlAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),

@@ -164,22 +164,11 @@ def main_kv_format_for_config(vllm_config: Any = None):
     return resolve_compressed_kv_format(vllm_config)
 
 
-def format_factors(vllm_config: Any = None) -> dict[str, Any]:
-    from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_format_factors
-
-    factors = dict(indexer_format_factors())
-    if envs.VLLM_ILU_GLM_DSA_INT8_KV:
-        factors["glm_dsa_int8_kv"] = "i8g64_624b_v1"
-    if (
-        envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
-        and envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
-    ):
-        factors["glm_indexer_kv_dtype"] = "int8_page_grouped_132b_v1"
-    fmt = main_kv_format_for_config(vllm_config)
+def main_kv_format_factors(fmt: Any) -> dict[str, Any]:
+    """Return compatibility-hash factors for a resolved compressed main-KV format."""
     if fmt is None:
-        return factors
+        return {}
     return {
-        **factors,
         "compressed_kv_encoding": ENCODING_VERSION,
         "compressed_kv_format": fmt.name,
         "compressed_kv_group_size": fmt.group_size,
@@ -187,6 +176,19 @@ def format_factors(vllm_config: Any = None) -> dict[str, Any]:
         "compressed_kv_layout": "page_row_payload+page_row_group",
         "compressed_kv_page_bytes": PAYLOAD_PAGE_BYTES,
     }
+
+
+def format_factors(vllm_config: Any = None) -> dict[str, Any]:
+    from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_format_factors
+    from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+        glm_dsa_int8_compat_factors,
+    )
+
+    factors = dict(indexer_format_factors())
+    factors.update(glm_dsa_int8_compat_factors())
+    fmt = main_kv_format_for_config(vllm_config)
+    factors.update(main_kv_format_factors(fmt))
+    return factors
 
 
 def is_quantized_main_spec(spec: Any) -> bool:
@@ -908,7 +910,24 @@ class CompressedKVState:
         self._forward_context.clear()
 
 
+def _matches_dsv41_wire_dialect(vllm_config: Any) -> bool:
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero.wire_dialect_policy import (
+        extract_wire_model_type,
+    )
+
+    raw_model_type = extract_wire_model_type(vllm_config)
+    return raw_model_type is not None and raw_model_type.lower() in (
+        "deepseek_v41",
+        "deepseek_v41_text",
+    )
+
+
 def _register_dsv41_compressed_kv_policy() -> None:
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_nixl_common.fp8_hetero.wire_dialect_policy import (
+        WIRE_DIALECT_DSV41_584,
+        FP8WireDialectPolicy,
+        register_fp8_wire_dialect_policy,
+    )
     from vllm_iluvatar.ilu_patch.dsv41_utils import is_ilu_dsv41_config
 
     register_compressed_kv_policy(
@@ -920,6 +939,13 @@ def _register_dsv41_compressed_kv_policy() -> None:
             compact_scales=False,
             validate_worker=_validate_dsv41_compressed_kv_worker,
             retained_mapper_bytes=_dsv41_retained_mapper_bytes,
+        )
+    )
+    register_fp8_wire_dialect_policy(
+        FP8WireDialectPolicy(
+            name="deepseek_v41",
+            matches=_matches_dsv41_wire_dialect,
+            dialect=WIRE_DIALECT_DSV41_584,
         )
     )
 

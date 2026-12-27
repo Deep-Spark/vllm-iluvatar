@@ -71,11 +71,11 @@ def _ensure_default_policies_loaded() -> None:
     for mod_name in _DEFAULT_POLICY_MODULES:
         if mod_name in _LOADED_DEFAULT_MODULES:
             continue
-        _LOADED_DEFAULT_MODULES.add(mod_name)
         try:
             importlib.import_module(mod_name)
         except ImportError:
             continue
+        _LOADED_DEFAULT_MODULES.add(mod_name)
 
 
 def registered_compressed_kv_policies() -> tuple[CompressedKVPolicy, ...]:

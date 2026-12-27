@@ -49,7 +49,7 @@ GLM-5.3 与 GLM-5.2 共用 GLM DSA 实现。ivcore30 上的 MTP 将残差相加�
 | 配置 | 生效条件及回退 |
 | --- | --- |
 | `VLLM_ILU_GLM_MTP_FP8_EH_PROJ=1` | 原生 FP8 后端可用时量化草稿的无偏置输入投影。默认 0，保留原权重。 |
-| `VLLM_ILU_INDEXER_KV_DTYPE=fp8` | GLM 默认使用 BF16。FP8 需要 128 维索引头和 64 维 RoPE，切换时重新加载权重并重建 KV 缓存。 |
+| `VLLM_ILU_INDEXER_KV_DTYPE=fp8` | GLM 默认使用 BF16。FP8 仅在 `ivcore30` 生效（需要 128 维索引头和 64 维 RoPE），切换时重新加载权重并重建 KV 缓存；在 `ivcore11` 上设置 `fp8` 会回退为 BF16（`ivcore11` 支持 `bf16`/`int8`，见下文）。 |
 | `VLLM_ILU_GLM_IXMM_LL_DECODE=1` | 仅适用于 TP1、DP 多卡、线性 EP 布局及支持的 Decode 捕图档位。默认 0，不进入选择逻辑。 |
 | `VLLM_ILU_GLM_IXMM_LL_MAX_TOKENS` | 限制上项允许的每卡捕图档位上限。默认 0，不增加限制，单独设置不启用低延迟路径。 |
 | `VLLM_ILU_GLM_DSA_FUSED_INDEXER_META=1` | 对兼容的 GLM DSA Decode 合并索引元数据准备。默认 0。 |
@@ -214,3 +214,27 @@ GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`、V2 Runner、BF16 权重
 - **PD 传输约束**：多物理页压缩 KV（如 GLM-5.3-Flash `i4g32`/`i8g64` 混合页）的 PD 传输请使用 `IluNixlPushConnector`（同步注册并传输 payload 与 FP16 scale 平面）；不支持多物理页 scale 的非打包 `IluNixlConnector` / `IluNixlPullConnector` 普通 Pull 注册路径会在初始化阶段显式报 `NotImplementedError`。
 - **配套依赖**：`Dockerfile` 已将 `IXFORMER_COMMIT` 更新至 `70d6cfc839e07de6973f7e4650138e7dab6aa82e`（合入原生 `kpool=4` 压缩 MLA 与 64-CTA wave-cost split-K，保持 `ixinfer` / `ixmm` gitlink 不变）。
 - **可执行部署配置**：2P1D Mooncake + `IluNixlPushConnector` 部署脚本与说明见 llm-modelzoo PR #410（分支 `perf/glm53-flash-mooncake-i4g32` -> `vllm_v0.31.0`，目录 `ivcore11/GLM-5.3-Flash/w4a8/Mooncake/deploy`），适用配置为 2×`PP8TP1` Prefill + `TP2DP8EP16` Decode、BI-V150S 32 GiB、`VLLM_ILU_COMPRESSED_KV_FORMAT=i4g32`、`--mamba-ssm-cache-dtype bfloat16`、`MTP=5`。
+
+## GLM-5.3 INT8 KV / Indexer 与异构 PD 传输（BI-V150 / BI-V150S）
+
+GLM-5.3（`GlmMoeDsaForCausalLM`，`model_type="glm_moe_dsa"`）在 BI-V150 / BI-V150S（`ivcore11`）上支持 opt-in 624B 分组 INT8 主 MLA KV Cache、132B 页分组 INT8 Indexer K Cache，以及基于 `IluNixlPushConnector` 的 BI-V150 -> H100/H200 `fp8_ds_mla` 异构 PD 转码（624B INT8 / 640B FP8 / 576B BF16 主 KV -> 656B `fp8_ds_mla`，132B INT8 / 128B BF16 Indexer -> 132B FP8 Indexer）。所有选项均需在启动前配置，变更后需重启所有 worker 并重新捕图。
+
+### 主 KV 与 Indexer 开关及限制
+
+| 开关 / 参数 | 作用范围 | 默认值 | 生效条件、限制与回退 |
+| --- | --- | --- | --- |
+| `VLLM_ILU_GLM_DSA_INT8_KV` / `--kv-cache-dtype int8_per_token_head` | 主 MLA KV（624B group-64 INT8） | `0` / `auto`（BF16） | 任一方式开启即启用 `ivcore11` 624B INT8 主 KV（要求 `kv_lora_rank=512`、`qk_rope_head_dim=64`、`PCP=1`、`DCP=1`、`ixformer` 具备 `glm_dsa_quant_insert_int8`）。与 `--kv-cache-dtype fp8` / `fp8_e4m3` / `fp8_glm_dsa` 严格互斥；在 `ivcore30` 上显式 fail-closed 报错。回退时将 `VLLM_ILU_GLM_DSA_INT8_KV` 置 `0`（或移除）并去掉 `--kv-cache-dtype int8_per_token_head`，重启全部 worker。 |
+| `VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB` | 主 MLA INT8 Prefill 临时反量化缓冲 | `320`（MiB） | 仅在开启 624B INT8 主 KV 且未启用 HiSparse、非 CUDA Graph 捕图且 `num_tokens >= 64` 时生效：按步临时申请 BF16 反量化缓冲调用 `sparse_flash_attn`，用完即释放并与峰值探测保持一致。设为 `0` 可显式关闭临时反量化路径，直接走零缓冲 `sparse_flash_attn_int8_kv`；单步需求超过上限或显存余量不足时亦自动回退至零缓冲路径。Decode 与 CUDA Graph 始终直走 `dsa_flash_mla_sparse_fwd_diff_kv`。 |
+| `VLLM_ILU_INDEXER_KV_DTYPE` | DSA Indexer K Cache（独立于主 KV） | 未设置（`bf16`） | 主 KV 与 Indexer 独立选择。`ivcore11` 支持 `bf16` / `int8`（`int8` 启用 132B 页分组 INT8 Indexer，要求 `head_dim=128`、`rope_dim=64`、`PCP=1`、`DCP=1` 及对应 `ixformer` 算子）；在 `ivcore11` 上显式传入 `fp8` 时保持回退 `bf16`（模型、Metadata Builder 与 Mooncake 命名空间三端一致）。`ivcore30` 支持 `bf16` / `fp8`，传入 `int8` 时 fail-closed 报错。 |
+
+### 回退与恢复确认
+
+1. **回退主 KV**：清除或设置 `VLLM_ILU_GLM_DSA_INT8_KV=0`，将 `--kv-cache-dtype` 恢复为 `auto`/`bfloat16`（或原 `fp8`），清除 `VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB`（可选，关闭 INT8 主 KV 后该变量不生效）。
+2. **回退 Indexer**：清除或设置 `VLLM_ILU_INDEXER_KV_DTYPE=bf16`（两者独立，可仅回退其中一项）。
+3. **重启与确认**：重启所有 P/D worker 并重新捕图；确认启动日志不再出现 `GLM-5.3 ivcore11 624B group-64 INT8 KV cache enabled` 与 `GLM-5.3 INT8 Indexer K-Cache active`，且 Mooncake / NIXL 握手恢复对应默认布局。
+
+### 异构 PD（BI-V150 -> H100/H200）说明
+
+- P 端（BI-V150）在 `IluNixlPushConnector`（支持 `MultiConnector` 包裹）下配置 `kv_buffer_device=cpu`、`hetero_kv_dtype=true`、`decode_cache_dtype=fp8_ds_mla` 与同 `decode_block_size`；D 端（H100/H200）以原生 `fp8_ds_mla` 运行并通过 `PYTHONPATH` 加载连接器（不依赖 `ixformer`）。
+- 异构模式下双端握手统一通告 wire 标签 `("none", "legacy")` 且忽略宿主机残留的 `VLLM_ILU_DS41_*` 环境变量；同构模式下 Mooncake 命名空间对主 KV / Indexer 四种 BF16/INT8 组合严格隔离，且不影响非目标模型的命名空间。
+- **部署样例与回退**：BI-V150 Prefill + NVIDIA H100/H200 Decode 异构 PD 启动与验证脚本位于配套 `llm-modelzoo` 仓库（`vllm_v0.31.0` 分支，相对路径 `ivcore11/GLM-5.3/w4a8/hetero-pd/`），提供 `--kv-mode int8`（默认开启 624B INT8 主 KV + 132B INT8 Indexer）与 `--kv-mode bf16`（完整回退全 BF16 须同时清除 `VLLM_ILU_INDEXER_KV_DTYPE` 或显式设为 `bf16`）。

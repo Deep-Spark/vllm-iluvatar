@@ -25,7 +25,10 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 
-from ..ilu_nixl_common.dsv41 import validate_dsv41_peer_handshake
+from ..ilu_nixl_common.dsv41 import (
+    resolve_wire_format_tags,
+    validate_dsv41_peer_handshake,
+)
 from ..ilu_nixl_common.memory_registration import validate_64bit_span
 from ..ilu_nixl_common.semantic_pairing import (
     align_hma_transfer_regions,
@@ -1446,8 +1449,15 @@ class IluNixlXferPlanMixin:
 
         engine_id = nixl_agent_meta.engine_id
         wire_staging = getattr(self, "fp8_wire_staging_enabled", False)
+        local_layout = getattr(self, "dsv41_layout", None)
+        local_main_fmt, local_idx_layout = resolve_wire_format_tags(
+            local_layout,
+            host_staging_producer=wire_staging,
+            hetero_enabled=wire_staging,
+            vllm_config=getattr(self, "vllm_config", None),
+        )
         validate_dsv41_peer_handshake(
-            getattr(self, "dsv41_layout", None),
+            local_layout,
             remote_engine_id=engine_id,
             remote_swa_bounded_replay=getattr(
                 nixl_agent_meta, "swa_bounded_replay", None
@@ -1461,8 +1471,8 @@ class IluNixlXferPlanMixin:
             remote_indexer_kv_layout=getattr(
                 nixl_agent_meta, "indexer_kv_layout", "legacy"
             ),
-            local_main_kv_format="none" if wire_staging else None,
-            local_indexer_kv_layout="legacy" if wire_staging else None,
+            local_main_kv_format=local_main_fmt,
+            local_indexer_kv_layout=local_idx_layout,
             vllm_config=getattr(self, "vllm_config", None),
         )
         is_hetero_pp_topology = remote_pp_size != self.pp_world_size or (

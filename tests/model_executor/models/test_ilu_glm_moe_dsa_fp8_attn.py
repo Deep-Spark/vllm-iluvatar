@@ -25,7 +25,7 @@ def _clear_fp8_scale_cache():
 
 
 def test_backend_supports_bf16_and_fp8_packed_head_sizes():
-    assert IluFlashMLASparseBackend.get_supported_head_sizes() == [576, 640]
+    assert IluFlashMLASparseBackend.get_supported_head_sizes() == [576, 624, 640]
 
 
 def test_resolve_fp8_kv_scale_global_env_float(monkeypatch):

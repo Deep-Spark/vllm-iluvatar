@@ -32,9 +32,8 @@ from vllm.v1.kv_cache_interface import (
 from vllm_iluvatar.models.glm5next.state_layout import encode_state_metadata
 
 from ..ilu_nixl_common.dsv41 import (
-    resolve_indexer_kv_layout_name,
-    resolve_main_kv_format_name,
     resolve_quantized_kv_format,
+    resolve_wire_format_tags,
     wire_dsv41_layout,
 )
 from ..ilu_nixl_common.fp8_hetero.wire_layout import subpage_ratio_for
@@ -134,6 +133,9 @@ class RegistrationMixin:
             return compute_ilu_push_compatibility_hash(
                 self.vllm_config,
                 transfer_mode=transfer_mode,
+                include_dsv41_format_factors=not getattr(
+                    getattr(self, "_hetero_cfg", None), "enabled", False
+                ),
             )
         cfg = self.vllm_config
         spec_cfg = getattr(cfg, "speculative_config", None)
@@ -170,22 +172,21 @@ class RegistrationMixin:
         )
 
     def _set_push_handshake_metadata(self) -> None:
+        host_staging = getattr(self, "_host_staging_producer", False)
+        hetero_enabled = bool(
+            getattr(getattr(self, "_hetero_cfg", None), "enabled", False)
+        )
+        local_layout = getattr(self, "dsv41_layout", None)
         dsv41 = wire_dsv41_layout(
-            getattr(self, "dsv41_layout", None),
-            host_staging_producer=getattr(self, "_host_staging_producer", False),
-            hetero_enabled=bool(
-                getattr(getattr(self, "_hetero_cfg", None), "enabled", False)
-            ),
+            local_layout,
+            host_staging_producer=host_staging,
+            hetero_enabled=hetero_enabled,
         )
-        main_kv_fmt = (
-            dsv41.main_kv_format
-            if dsv41 is not None
-            else resolve_main_kv_format_name(getattr(self, "vllm_config", None))
-        )
-        idx_kv_layout = (
-            dsv41.indexer_kv_layout
-            if dsv41 is not None
-            else resolve_indexer_kv_layout_name()
+        main_kv_fmt, idx_kv_layout = resolve_wire_format_tags(
+            local_layout,
+            host_staging_producer=host_staging,
+            hetero_enabled=hetero_enabled,
+            vllm_config=getattr(self, "vllm_config", None),
         )
         block_strides = getattr(self, "block_stride_per_layer", None)
         if block_strides is None:
@@ -463,6 +464,7 @@ class RegistrationMixin:
         kv_cache_scales: dict[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         from ..ilu_nixl_common.fp8_hetero.host_pool import HostKVPool
+        from ..ilu_nixl_common.fp8_hetero.quant import resolve_compute_scales
         from ..ilu_nixl_common.fp8_hetero.stager import HostWireStager
         from ..ilu_nixl_common.fp8_hetero.staging import StagingPipeline
         from ..ilu_nixl_common.fp8_hetero.wire_layout import (
@@ -481,19 +483,9 @@ class RegistrationMixin:
         self.host_xfer_buffers = pool.layer_views
         device = next(iter(kv_caches.values())).device
         self._cuda_device_id = max(device.index or 0, 0)
-        resolved_scales = dict(kv_cache_scales or {})
-        compilation_cfg = getattr(self.vllm_config, "compilation_config", None)
-        forward_context = (
-            getattr(compilation_cfg, "static_forward_context", None)
-            if compilation_cfg is not None
-            else None
-        ) or {}
-        for layer_name in kv_caches:
-            if layer_name not in resolved_scales:
-                layer_obj = forward_context.get(layer_name)
-                scale = getattr(layer_obj, "kv_cache_scales", None)
-                if isinstance(scale, torch.Tensor):
-                    resolved_scales[layer_name] = scale
+        resolved_scales = resolve_compute_scales(
+            self.vllm_config, plan, kv_caches, kv_cache_scales
+        )
         pipeline = StagingPipeline(
             plan,
             pool,

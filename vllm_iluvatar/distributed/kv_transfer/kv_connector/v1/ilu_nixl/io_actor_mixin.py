@@ -21,7 +21,10 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 
-from ..ilu_nixl_common.dsv41 import validate_wire_format_tags
+from ..ilu_nixl_common.dsv41 import (
+    resolve_wire_format_tags,
+    validate_wire_format_tags,
+)
 from .metadata import (
     GET_META_BATCH_MSG,
     IluNixlAgentMetadata,
@@ -359,13 +362,20 @@ class IluNixlIoActorMixin:
                 ) from e
 
             wire_staging = getattr(self, "fp8_wire_staging_enabled", False)
+            local_layout = getattr(self, "dsv41_layout", None)
+            local_main_fmt, local_idx_layout = resolve_wire_format_tags(
+                local_layout,
+                host_staging_producer=wire_staging,
+                hetero_enabled=wire_staging,
+                vllm_config=getattr(self, "vllm_config", None),
+            )
             requires_compat = validate_wire_format_tags(
-                getattr(self, "dsv41_layout", None),
+                local_layout,
                 remote_engine_id=engine_id,
                 remote_main_kv_format=handshake_payload.main_kv_format,
                 remote_indexer_kv_layout=handshake_payload.indexer_kv_layout,
-                local_main_kv_format="none" if wire_staging else None,
-                local_indexer_kv_layout="legacy" if wire_staging else None,
+                local_main_kv_format=local_main_fmt,
+                local_indexer_kv_layout=local_idx_layout,
                 vllm_config=getattr(self, "vllm_config", None),
             )
             assert self.compat_hash is not None

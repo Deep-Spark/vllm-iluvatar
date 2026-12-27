@@ -51,6 +51,7 @@ from ..ilu_nixl_common.dsv41 import (
 from ..ilu_nixl_common.fp8_hetero.wire_layout import (
     HeteroDtypeConfig,
     WirePlan,
+    _unwrap_push_connector,
     use_host_staging_wire,
 )
 from ..ilu_nixl_common.fp8_hetero.xfer_trace import ENABLED as TRACE
@@ -195,10 +196,17 @@ class IluNixlPushConnectorWorkerMixin(
 
         parallel_config = getattr(vllm_config, "parallel_config", None)
         original_pp_size = getattr(parallel_config, "pipeline_parallel_size", 1)
+        unwrapped_transfer_cfg = _unwrap_push_connector(
+            getattr(vllm_config, "kv_transfer_config", None)
+        )
         is_consumer = (
-            vllm_config is not None
-            and getattr(vllm_config, "kv_transfer_config", None) is not None
-            and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+            unwrapped_transfer_cfg is not None
+            and getattr(unwrapped_transfer_cfg, "kv_role", None) == "kv_consumer"
+        )
+        hetero_cfg = (
+            HeteroDtypeConfig.from_vllm_config(vllm_config, kv_cache_config)
+            if vllm_config is not None
+            else HeteroDtypeConfig()
         )
         requires_hma = (
             vllm_config is not None
@@ -206,7 +214,11 @@ class IluNixlPushConnectorWorkerMixin(
             and not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(
                 not isinstance(group.kv_cache_spec, FullAttentionSpec)
-                for group in kv_cache_config.kv_cache_groups
+                for group in getattr(
+                    kv_cache_config,
+                    "transfer_groups",
+                    kv_cache_config.kv_cache_groups,
+                )
             )
         )
         should_bypass_upstream_pp_guard = original_pp_size > 1 and (
@@ -255,6 +267,15 @@ class IluNixlPushConnectorWorkerMixin(
         )
         self._engine_ttl = float(raw_engine_ttl) if raw_engine_ttl is not None else 0.0
 
+        # Upstream NixlBaseConnectorWorker unwraps UniformTypeKVCacheSpecs into
+        # per-layer specs; when every unwrapped layer subclasses
+        # FullAttentionSpec (e.g. GLM-5.3 / DeepSeek-V3.2 main MLA + indexer
+        # MLAAttentionSpec with different page sizes), upstream clears
+        # _is_hma_required even though the scheduler keeps it True and P/D
+        # region orders diverge. Restore HMA semantic pairing on both P and D.
+        if requires_hma and not self._is_hma_required:
+            self._is_hma_required = True
+
         self._stock_pop_done_transfers_supports_kind = (
             "kind" in inspect.signature(super()._pop_done_transfers).parameters
         )
@@ -263,7 +284,13 @@ class IluNixlPushConnectorWorkerMixin(
             parent_handshake is not None
             and "notif_agents_only" in inspect.signature(parent_handshake).parameters
         )
-        self._hetero_cfg = HeteroDtypeConfig.from_vllm_config(self.vllm_config)
+        self._hetero_cfg = (
+            hetero_cfg
+            if vllm_config is not None
+            else HeteroDtypeConfig.from_vllm_config(
+                self.vllm_config, getattr(self, "kv_cache_config", None)
+            )
+        )
         self._host_staging_producer = use_host_staging_wire(self.vllm_config)
         if self._hetero_cfg.enabled and not is_consumer:
             if not self.use_host_buffer:
@@ -271,10 +298,10 @@ class IluNixlPushConnectorWorkerMixin(
                     "hetero_kv_dtype requires kv_buffer_device=cpu: "
                     "PD hardware heterogeneity must transfer through a host buffer"
                 )
-            if not self._is_hma_required:
+            if self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
                 raise ValueError(
-                    "hetero_kv_dtype requires the HMA identity-aligned region "
-                    "path; do not disable the hybrid KV cache manager"
+                    "hetero_kv_dtype requires the hybrid KV cache manager; "
+                    "do not pass --disable-hybrid-kv-cache-manager"
                 )
 
         self._stage_inbox: queue.Queue[Any] = queue.Queue()

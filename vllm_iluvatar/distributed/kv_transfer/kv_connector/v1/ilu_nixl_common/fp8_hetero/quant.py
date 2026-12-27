@@ -4,11 +4,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 import torch
+from vllm.logger import init_logger
 from vllm.models.deepseek_v4.common.ops.cache_utils import quantize_and_insert_k_cache
 from vllm.triton_utils import tl, triton
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import (
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+    SparseCacheRole,
+)
 
 from ..dsv41 import resolve_quantized_kv_format
 from .wire_layout import (
@@ -16,11 +23,235 @@ from .wire_layout import (
     QUANT_INDEXER,
     QUANT_PACK,
     QUANT_PACK_COMPRESSED,
+    QUANT_PACK_DS_MLA_656,
+    QUANT_PACK_GLM_FP8_640,
+    QUANT_PACK_GLM_INT8_624,
     WirePlan,
     page_states,
     spec_tokens_per_state,
     subpage_ratio_for,
 )
+
+logger = init_logger(__name__)
+
+
+def resolve_compute_scales(
+    vllm_config: object,
+    plan: WirePlan,
+    kv_caches: Mapping[str, torch.Tensor],
+    kv_cache_scales: Mapping[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Collect per-layer compute KV scales needed by ``plan.quant_kind``."""
+    resolved = dict(kv_cache_scales or {})
+    compilation_cfg = getattr(vllm_config, "compilation_config", None)
+    forward_context = (
+        getattr(compilation_cfg, "static_forward_context", None)
+        if compilation_cfg is not None
+        else None
+    ) or {}
+    unfrozen_fp8_640_layers: list[str] = []
+    for layer_name in kv_caches:
+        if layer_name in resolved:
+            continue
+        layer_obj = forward_context.get(layer_name)
+        scale = getattr(layer_obj, "kv_cache_scales", None)
+        if not isinstance(scale, torch.Tensor):
+            scale = getattr(layer_obj, "_k_scale", None)
+            if (
+                isinstance(scale, torch.Tensor)
+                and plan.quant_kind.get(layer_name) == QUANT_PACK_GLM_FP8_640
+                and getattr(layer_obj, "_fp8_kv_scale_frozen", True) is False
+            ):
+                unfrozen_fp8_640_layers.append(layer_name)
+        if isinstance(scale, torch.Tensor):
+            resolved[layer_name] = scale
+    if unfrozen_fp8_640_layers:
+        logger.warning(
+            "QUANT_PACK_GLM_FP8_640 detected %d layer(s) with unfrozen "
+            "online _k_scale (e.g. %s); configure "
+            "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH for deterministic "
+            "cross-node/Mooncake transcoding.",
+            len(unfrozen_fp8_640_layers),
+            unfrozen_fp8_640_layers[0],
+        )
+    return resolved
+
+
+@triton.jit
+def _quantize_ds_mla_656_wire_kernel(
+    source_ptr,
+    destination_ptr,
+    slot_mapping_ptr,
+    source_stride,
+    destination_block_stride,
+    cache_block_size,
+    NOPE_DIM: tl.constexpr = 512,
+    ROPE_DIM: tl.constexpr = 64,
+    NUM_TILES: tl.constexpr = 4,
+    TILE_DIM: tl.constexpr = 128,
+    ROW_BYTES: tl.constexpr = 656,
+):
+    """BF16 [512 NoPE + 64 RoPE] -> D's 656B fp8_ds_mla token-contiguous row.
+
+    Uses ``tl.maximum(amax, 1e-4) * (1.0 / 448.0)`` (power-of-two scale floor
+    ``2^-22``) rather than upstream ``deepseek_v32``'s ``2^-13`` floor to
+    preserve dynamic range for small-magnitude NoPE tiles.
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slot_mapping_ptr + row_idx).to(tl.int64)
+    block_id = slot // cache_block_size
+    block_offset = slot % cache_block_size
+    row_byte_base = block_id * destination_block_stride + block_offset * ROW_BYTES
+    src_row_base = row_idx * source_stride
+
+    tile_offsets = tl.arange(0, TILE_DIM)
+    for tile_idx in tl.static_range(NUM_TILES):
+        nope_off = tile_idx * TILE_DIM + tile_offsets
+        vals = tl.load(source_ptr + src_row_base + nope_off).to(tl.float32)
+        amax = tl.max(tl.abs(vals), axis=0)
+        raw_scale = tl.maximum(amax, 1e-4) * (1.0 / 448.0)
+        exponent = tl.ceil(tl.log2(raw_scale))
+        biased = tl.maximum(tl.minimum(exponent.to(tl.int32) + 127, 254), 1)
+        scale = (biased << 23).to(tl.float32, bitcast=True)
+        quantized = tl.clamp(vals / scale, -448.0, 448.0)
+        fp8_bytes = quantized.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        tl.store(destination_ptr + row_byte_base + nope_off, fp8_bytes)
+        scale_ptr = (destination_ptr + row_byte_base + NOPE_DIM + tile_idx * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        tl.store(scale_ptr, scale)
+
+    rope_offsets = tl.arange(0, ROPE_DIM)
+    rope_vals = tl.load(source_ptr + src_row_base + NOPE_DIM + rope_offsets)
+    rope_dst_ptr = (destination_ptr + row_byte_base + NOPE_DIM + NUM_TILES * 4).to(
+        tl.pointer_type(tl.bfloat16)
+    )
+    tl.store(rope_dst_ptr + rope_offsets, rope_vals)
+
+
+@triton.jit
+def _transcode_glm_fp8_640_to_ds_mla_656_wire_kernel(
+    source_ptr,
+    k_scale_ptr,
+    destination_ptr,
+    slot_mapping_ptr,
+    source_stride,
+    destination_block_stride,
+    cache_block_size,
+    NOPE_DIM: tl.constexpr = 512,
+    ROPE_BYTES: tl.constexpr = 128,
+    NUM_TILES: tl.constexpr = 4,
+    TILE_DIM: tl.constexpr = 128,
+    ROW_BYTES: tl.constexpr = 656,
+):
+    """BI150 640B packed FP8 + _k_scale -> D's 656B fp8_ds_mla row."""
+    row_idx = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slot_mapping_ptr + row_idx).to(tl.int64)
+    block_id = slot // cache_block_size
+    block_offset = slot % cache_block_size
+    row_byte_base = block_id * destination_block_stride + block_offset * ROW_BYTES
+    src_row_base = row_idx * source_stride
+    k_scale = tl.maximum(tl.load(k_scale_ptr).to(tl.float32), 1e-12)
+
+    tile_offsets = tl.arange(0, TILE_DIM)
+    for tile_idx in tl.static_range(NUM_TILES):
+        nope_off = tile_idx * TILE_DIM + tile_offsets
+        src_u8 = tl.load(source_ptr + src_row_base + nope_off)
+        vals = src_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * k_scale
+        amax = tl.max(tl.abs(vals), axis=0)
+        raw_scale = tl.maximum(amax, 1e-4) * (1.0 / 448.0)
+        exponent = tl.ceil(tl.log2(raw_scale))
+        biased = tl.maximum(tl.minimum(exponent.to(tl.int32) + 127, 254), 1)
+        scale = (biased << 23).to(tl.float32, bitcast=True)
+        quantized = tl.clamp(vals / scale, -448.0, 448.0)
+        fp8_bytes = quantized.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        tl.store(destination_ptr + row_byte_base + nope_off, fp8_bytes)
+        scale_ptr = (destination_ptr + row_byte_base + NOPE_DIM + tile_idx * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        tl.store(scale_ptr, scale)
+
+    rope_offsets = tl.arange(0, ROPE_BYTES)
+    rope_bytes = tl.load(source_ptr + src_row_base + NOPE_DIM + rope_offsets)
+    tl.store(
+        destination_ptr + row_byte_base + NOPE_DIM + NUM_TILES * 4 + rope_offsets,
+        rope_bytes,
+    )
+
+
+@triton.jit
+def _transcode_glm_int8_624_to_ds_mla_656_wire_kernel(
+    source_ptr,
+    destination_ptr,
+    slot_mapping_ptr,
+    source_stride,
+    destination_block_stride,
+    cache_block_size,
+    NOPE_DIM: tl.constexpr = 512,
+    ROPE_DIM: tl.constexpr = 64,
+    NUM_TILES: tl.constexpr = 4,
+    TILE_DIM: tl.constexpr = 128,
+    ROW_BYTES: tl.constexpr = 656,
+):
+    """BI150 624B group-64 INT8 KV -> D's 656B fp8_ds_mla token-contiguous row.
+
+    624B input layout:
+      [0..512)   : 512 int8 NoPE (8 groups x 64)
+      [512..576) :  64 int8 RoPE (1 group x 64)
+      [576..608) :   8 float32 NoPE scales
+      [608..612) :   1 float32 RoPE scale
+      [612..624) :  12B zero padding
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slot_mapping_ptr + row_idx).to(tl.int64)
+    block_id = slot // cache_block_size
+    block_offset = slot % cache_block_size
+    row_byte_base = block_id * destination_block_stride + block_offset * ROW_BYTES
+    src_row_base = row_idx * source_stride
+
+    tile_offsets = tl.arange(0, TILE_DIM)
+    for tile_idx in tl.static_range(NUM_TILES):
+        nope_off = tile_idx * TILE_DIM + tile_offsets
+        src_i8 = (
+            tl.load(source_ptr + src_row_base + nope_off)
+            .to(tl.int8, bitcast=True)
+            .to(tl.float32)
+        )
+        s_lo_ptr = (source_ptr + src_row_base + 576 + (tile_idx * 2) * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        s_hi_ptr = (source_ptr + src_row_base + 576 + (tile_idx * 2 + 1) * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        s_lo = tl.load(s_lo_ptr)
+        s_hi = tl.load(s_hi_ptr)
+        vals = src_i8 * tl.where(tile_offsets < 64, s_lo, s_hi)
+        amax = tl.max(tl.abs(vals), axis=0)
+        raw_scale = tl.maximum(amax, 1e-4) * (1.0 / 448.0)
+        exponent = tl.ceil(tl.log2(raw_scale))
+        biased = tl.maximum(tl.minimum(exponent.to(tl.int32) + 127, 254), 1)
+        scale = (biased << 23).to(tl.float32, bitcast=True)
+        quantized = tl.clamp(vals / scale, -448.0, 448.0)
+        fp8_bytes = quantized.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        tl.store(destination_ptr + row_byte_base + nope_off, fp8_bytes)
+        scale_ptr = (destination_ptr + row_byte_base + NOPE_DIM + tile_idx * 4).to(
+            tl.pointer_type(tl.float32)
+        )
+        tl.store(scale_ptr, scale)
+
+    rope_offsets = tl.arange(0, ROPE_DIM)
+    rope_i8 = (
+        tl.load(source_ptr + src_row_base + NOPE_DIM + rope_offsets)
+        .to(tl.int8, bitcast=True)
+        .to(tl.float32)
+    )
+    rope_scale_ptr = (source_ptr + src_row_base + 608).to(tl.pointer_type(tl.float32))
+    rope_scale = tl.load(rope_scale_ptr)
+    rope_bf16 = (rope_i8 * rope_scale).to(tl.bfloat16)
+    rope_dst_ptr = (destination_ptr + row_byte_base + NOPE_DIM + NUM_TILES * 4).to(
+        tl.pointer_type(tl.bfloat16)
+    )
+    tl.store(rope_dst_ptr + rope_offsets, rope_bf16)
 
 
 @triton.jit
@@ -73,8 +304,8 @@ def _transcode_int8_indexer_wire_kernel(
     cache_block_size,
     HEAD_SIZE: tl.constexpr,
 ):
-    """Legacy packed INT8 indexer page -> D FP8 wire page (dense scratch rows)."""
-    row_idx = tl.program_id(0)
+    """Packed INT8 indexer page (132 B/tok) -> D FP8 wire page (dense scratch rows)."""
+    row_idx = tl.program_id(0).to(tl.int64)
     page_idx = row_idx // cache_block_size
     block_offset = row_idx % cache_block_size
     valid = block_offset < tl.load(valid_entries_ptr + page_idx)
@@ -100,7 +331,8 @@ def _transcode_int8_indexer_wire_kernel(
 
     amax = tl.max(tl.abs(values), axis=0)
     exponent = tl.ceil(tl.log2(tl.maximum(amax, 1e-4) / 448.0))
-    wire_scale = tl.exp2(exponent)
+    biased = tl.maximum(tl.minimum(exponent.to(tl.int32) + 127, 254), 1)
+    wire_scale = (biased << 23).to(tl.float32, bitcast=True)
     quantized = tl.clamp(values / wire_scale, -448.0, 448.0)
     fp8_bytes = quantized.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
 
@@ -398,6 +630,128 @@ def _insert_main_fp8_wire(
         )
 
 
+def _quantize_ds_mla_656_rows_cpu(
+    nope_fp32: torch.Tensor,
+    rope_bytes: torch.Tensor,
+    destination: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    cache_block_size: int,
+) -> None:
+    """CPU reference packer matching ``_quantize_ds_mla_656_wire_kernel``."""
+    tiles = nope_fp32.reshape(-1, 4, 128)
+    amax = tiles.abs().amax(dim=-1)
+    raw_scale = torch.clamp(amax, min=1e-4) * (1.0 / 448.0)
+    exponent = torch.ceil(torch.log2(raw_scale)).to(torch.int32)
+    biased = torch.clamp(exponent + 127, min=1, max=254)
+    scales = (biased << 23).view(torch.float32)
+    fp8_bytes = (
+        torch.clamp(tiles / scales.unsqueeze(-1), -448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .reshape(-1, 512)
+    )
+    scale_bytes = scales.contiguous().view(torch.uint8).reshape(-1, 16)
+    packed = torch.cat((fp8_bytes, scale_bytes, rope_bytes), dim=1)
+    dest_rows = torch.as_strided(
+        destination,
+        size=(destination.shape[0], cache_block_size, 656),
+        stride=(destination.stride(0), 656, 1),
+    )
+    block_ids = slot_mapping // cache_block_size
+    block_offs = slot_mapping % cache_block_size
+    dest_rows[block_ids, block_offs] = packed
+
+
+def _quantize_indexer_wire_cpu(
+    rows: torch.Tensor,
+    destination: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    cache_block_size: int,
+    *,
+    subpage_ratio: int = 1,
+    subpage_stride: int = 0,
+) -> None:
+    """CPU reference packer matching ``_quantize_indexer_wire_kernel``."""
+    vals = rows.to(torch.float32)
+    amax = vals.abs().amax(dim=-1)
+    exponent = torch.ceil(torch.log2(torch.clamp(amax, min=1e-4) / 448.0)).to(
+        torch.int32
+    )
+    biased = torch.clamp(exponent + 127, min=1, max=254)
+    scales = (biased << 23).view(torch.float32)
+    fp8_bytes = (
+        torch.clamp(vals / scales.unsqueeze(-1), -448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scale_bytes = scales.contiguous().view(torch.uint8).reshape(-1, 4)
+    raw_block_ids = slot_mapping // cache_block_size
+    block_offsets = slot_mapping % cache_block_size
+    if subpage_ratio > 1:
+        p_block_ids = raw_block_ids // subpage_ratio
+        subpage_ids = raw_block_ids % subpage_ratio
+        bases = subpage_ids * subpage_stride
+    else:
+        p_block_ids = raw_block_ids
+        bases = torch.zeros_like(raw_block_ids)
+    data_cols = (bases + block_offsets * 128).unsqueeze(1) + torch.arange(
+        128, dtype=torch.int64, device=slot_mapping.device
+    )
+    scale_cols = (bases + cache_block_size * 128 + block_offsets * 4).unsqueeze(
+        1
+    ) + torch.arange(4, dtype=torch.int64, device=slot_mapping.device)
+    destination[p_block_ids.unsqueeze(1), data_cols] = fp8_bytes
+    destination[p_block_ids.unsqueeze(1), scale_cols] = scale_bytes
+
+
+def _transcode_int8_indexer_wire_cpu(
+    grouped_source: torch.Tensor,
+    destination: torch.Tensor,
+    source_block_ids: torch.Tensor,
+    counts: list[int],
+    cache_block_size: int,
+) -> None:
+    """CPU reference matching ``_transcode_int8_indexer_wire_kernel``."""
+    num_sel = source_block_ids.numel()
+    if num_sel == 0:
+        return
+    selected = (
+        grouped_source.index_select(0, source_block_ids)
+        .contiguous()
+        .reshape(num_sel, cache_block_size * 132)
+    )
+    data_bytes = selected[:, : cache_block_size * 128].reshape(
+        num_sel, cache_block_size, 128
+    )
+    scale_vals = (
+        selected[:, cache_block_size * 128 : cache_block_size * 132]
+        .contiguous()
+        .view(torch.float32)
+        .reshape(num_sel, cache_block_size)
+    )
+    vals = data_bytes.view(torch.int8).to(torch.float32) * scale_vals.unsqueeze(-1)
+    for page_idx, count in enumerate(counts):
+        if count <= 0:
+            continue
+        page_vals = vals[page_idx, :count]
+        amax = page_vals.abs().amax(dim=-1)
+        exponent = torch.ceil(torch.log2(torch.clamp(amax, min=1e-4) / 448.0)).to(
+            torch.int32
+        )
+        biased = torch.clamp(exponent + 127, min=1, max=254)
+        wire_scale = (biased << 23).view(torch.float32)
+        fp8_bytes = (
+            torch.clamp(page_vals / wire_scale.unsqueeze(-1), -448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        scale_bytes = wire_scale.contiguous().view(torch.uint8).reshape(count, 4)
+        destination[page_idx, : count * 128] = fp8_bytes.reshape(-1)
+        destination[
+            page_idx, cache_block_size * 128 : cache_block_size * 128 + count * 4
+        ] = scale_bytes.reshape(-1)
+
+
 def quantize_layer(
     plan: WirePlan,
     layer_name: str,
@@ -454,6 +808,173 @@ def quantize_layer(
                     token_dim, 0, count
                 )
                 destination_view[start:end].narrow(token_dim, 0, count).copy_(selected)
+        return
+
+    if kind == QUANT_PACK_DS_MLA_656:
+        if source.dtype != torch.bfloat16:
+            raise ValueError(
+                "QUANT_PACK_DS_MLA_656 requires a BF16 producer cache, "
+                f"got {source.dtype}"
+            )
+        wire_spec = plan.wire_specs[layer_name]
+        subpage_ratio = subpage_ratio_for(wire_spec, plan.decode_block_size)
+        if subpage_ratio != 1:
+            raise ValueError(
+                "QUANT_PACK_DS_MLA_656 requires identical P/D block_size "
+                f"(subpage_ratio=1), got {subpage_ratio} for {layer_name}"
+            )
+        rows, slot_mapping = _dense_rows_and_slots(
+            source,
+            source_spec,
+            source_block_ids,
+            first_page,
+            num_valid_tokens,
+            num_manager_blocks=num_manager_blocks,
+        )
+        if rows.shape[1] != 576:
+            raise ValueError(
+                "656B fp8_ds_mla wire quantization requires head_size=576, "
+                f"got {rows.shape[1]}"
+            )
+        if rows.numel() == 0:
+            return
+        states_per_page = page_states(source_spec)
+        if rows.is_cuda:
+            _quantize_ds_mla_656_wire_kernel[(rows.shape[0],)](
+                rows,
+                destination,
+                slot_mapping,
+                rows.stride(0),
+                destination.stride(0),
+                states_per_page,
+            )
+        else:
+            rope_bytes = (
+                rows[:, 512:576].contiguous().view(torch.uint8).reshape(-1, 128)
+            )
+            _quantize_ds_mla_656_rows_cpu(
+                rows[:, :512].to(torch.float32),
+                rope_bytes,
+                destination,
+                slot_mapping,
+                states_per_page,
+            )
+        return
+
+    if kind == QUANT_PACK_GLM_FP8_640:
+        if source.dtype != torch.uint8:
+            raise ValueError(
+                "QUANT_PACK_GLM_FP8_640 requires a uint8 640B producer cache, "
+                f"got {source.dtype}"
+            )
+        if source_scales is None or source_scales.numel() == 0:
+            raise ValueError(
+                f"QUANT_PACK_GLM_FP8_640 requires per-layer _k_scale for {layer_name}"
+            )
+        wire_spec = plan.wire_specs[layer_name]
+        subpage_ratio = subpage_ratio_for(wire_spec, plan.decode_block_size)
+        if subpage_ratio != 1:
+            raise ValueError(
+                "QUANT_PACK_GLM_FP8_640 requires identical P/D block_size "
+                f"(subpage_ratio=1), got {subpage_ratio} for {layer_name}"
+            )
+        rows, slot_mapping = _dense_rows_and_slots(
+            source,
+            source_spec,
+            source_block_ids,
+            first_page,
+            num_valid_tokens,
+            num_manager_blocks=num_manager_blocks,
+        )
+        if rows.shape[1] != 640:
+            raise ValueError(
+                f"GLM FP8 640B transcoding requires head_size=640, got {rows.shape[1]}"
+            )
+        if rows.numel() == 0:
+            return
+        if source_scales.device != rows.device:
+            raise ValueError(
+                f"QUANT_PACK_GLM_FP8_640 scale device mismatch for {layer_name}: "
+                f"source={rows.device}, scale={source_scales.device}"
+            )
+        states_per_page = page_states(source_spec)
+        if rows.is_cuda:
+            scale_buf = source_scales.reshape(-1).contiguous()
+            _transcode_glm_fp8_640_to_ds_mla_656_wire_kernel[(rows.shape[0],)](
+                rows,
+                scale_buf,
+                destination,
+                slot_mapping,
+                rows.stride(0),
+                destination.stride(0),
+                states_per_page,
+            )
+        else:
+            k_scale = source_scales.reshape(-1)[0].to(torch.float32).clamp_min(1e-12)
+            nope_fp32 = (
+                rows[:, :512].view(torch.float8_e4m3fn).to(torch.float32) * k_scale
+            )
+            rope_bytes = rows[:, 512:640].contiguous()
+            _quantize_ds_mla_656_rows_cpu(
+                nope_fp32,
+                rope_bytes,
+                destination,
+                slot_mapping,
+                states_per_page,
+            )
+        return
+
+    if kind == QUANT_PACK_GLM_INT8_624:
+        if source.dtype != torch.uint8:
+            raise ValueError(
+                "QUANT_PACK_GLM_INT8_624 requires a uint8 624B producer cache, "
+                f"got {source.dtype}"
+            )
+        wire_spec = plan.wire_specs[layer_name]
+        subpage_ratio = subpage_ratio_for(wire_spec, plan.decode_block_size)
+        if subpage_ratio != 1:
+            raise ValueError(
+                "QUANT_PACK_GLM_INT8_624 requires identical P/D block_size "
+                f"(subpage_ratio=1), got {subpage_ratio} for {layer_name}"
+            )
+        rows, slot_mapping = _dense_rows_and_slots(
+            source,
+            source_spec,
+            source_block_ids,
+            first_page,
+            num_valid_tokens,
+            num_manager_blocks=num_manager_blocks,
+        )
+        if rows.shape[1] != 624:
+            raise ValueError(
+                f"GLM INT8 624B transcoding requires head_size=624, got {rows.shape[1]}"
+            )
+        if rows.numel() == 0:
+            return
+        states_per_page = page_states(source_spec)
+        if rows.is_cuda:
+            _transcode_glm_int8_624_to_ds_mla_656_wire_kernel[(rows.shape[0],)](
+                rows,
+                destination,
+                slot_mapping,
+                rows.stride(0),
+                destination.stride(0),
+                states_per_page,
+            )
+        else:
+            q_nope = rows[:, :512].view(torch.int8).to(torch.float32).reshape(-1, 8, 64)
+            q_rope = rows[:, 512:576].view(torch.int8).to(torch.float32)
+            scales = rows[:, 576:612].contiguous().view(torch.float32).reshape(-1, 9)
+            nope_fp32 = (q_nope * scales[:, :8].unsqueeze(-1)).reshape(-1, 512)
+            rope_bf16 = (q_rope * scales[:, 8:9]).to(torch.bfloat16)
+            rope_bytes = rope_bf16.contiguous().view(torch.uint8).reshape(-1, 128)
+            _quantize_ds_mla_656_rows_cpu(
+                nope_fp32,
+                rope_bytes,
+                destination,
+                slot_mapping,
+                states_per_page,
+            )
         return
 
     if kind == QUANT_PACK:
@@ -540,12 +1061,74 @@ def quantize_layer(
                 f"page_states={wire_entries} (source {source_entries})"
             )
 
-        # Legacy packed INT8 indexer: uint8 pages with head_size=132.
+        # Legacy packed INT8 indexer (DSV4/DSV4.1): uint8 pages with head_size=132.
+        # Guard against FP8 132B SparseCacheRole.INDEXER caches (e.g. HY-V4 / GLM-Loop)
+        # so FP8 bytes are never silently bitcast as INT8.
         if source_spec.dtype == torch.uint8 and source_spec.head_size == 132:
+            if (
+                getattr(source_spec, "cache_role", None) == SparseCacheRole.INDEXER
+                and spec_tokens_per_state(source_spec) == 1
+                and getattr(source_spec, "cache_dtype_str", None)
+                not in ("int8", "int8_indexer")
+            ):
+                raise ValueError(
+                    "Refusing to transcode uint8 head_size=132 INDEXER cache "
+                    f"for {layer_name} as legacy INT8 (cache_role=INDEXER with "
+                    "tokens_per_state=1 may already store FP8 or a model-specific "
+                    "layout)."
+                )
             if source.dtype != torch.uint8:
                 raise ValueError(
                     "INT8 indexer cache tensor must use uint8 storage, "
                     f"got {source.dtype}"
+                )
+            subpage_ratio = subpage_ratio_for(wire_spec, plan.decode_block_size)
+            if subpage_ratio != 1:
+                raise ValueError(
+                    "Packed 132B INT8 indexer transcoding requires identical "
+                    f"P/D block_size (subpage_ratio=1), got {subpage_ratio} "
+                    f"for {layer_name}"
+                )
+            if source_block_ids.numel() == 0:
+                return
+            if (
+                getattr(source_spec, "cache_role", None) == SparseCacheRole.INDEXER
+                and spec_tokens_per_state(source_spec) == 1
+            ):
+                if source_entries != 64 or int(source_spec.block_size) != 64:
+                    raise ValueError(
+                        "Packed 132B INT8 indexer transcoding only supports a "
+                        "single 64-token kernel page per scheduled block "
+                        f"(block_size=64, page_states=64), got "
+                        f"block_size={source_spec.block_size}, "
+                        f"page_states={source_entries} for {layer_name}"
+                    )
+                if source.ndim < 2 or (
+                    num_manager_blocks is not None
+                    and num_manager_blocks > 0
+                    and int(source.shape[0]) != num_manager_blocks
+                ):
+                    raise ValueError(
+                        "Packed 132B INT8 indexer transcoding requires a 1:1 "
+                        "manager-block to 64-token kernel-page cache view "
+                        f"(shape[0]=={num_manager_blocks}), got "
+                        f"shape={tuple(source.shape)} for {layer_name}"
+                    )
+            grouped_source = _group_manager_blocks(source, num_manager_blocks)
+            expected_page_bytes = source_entries * 132
+            if (
+                grouped_source.ndim < 2
+                or grouped_source.shape[0] == 0
+                or grouped_source[0].numel() != expected_page_bytes
+                or not grouped_source[0].is_contiguous()
+                or grouped_source.stride(0) < expected_page_bytes
+                or (grouped_source.stride(0) % 4) != 0
+            ):
+                raise ValueError(
+                    "Packed 132B INT8 indexer transcoding requires page-contiguous "
+                    f"uint8 blocks of {expected_page_bytes} bytes with 4-byte-aligned "
+                    f"block stride, got shape={tuple(grouped_source.shape)}, "
+                    f"strides={tuple(grouped_source.stride())} for {layer_name}"
                 )
             counts = _valid_entries(
                 source_spec,
@@ -553,21 +1136,30 @@ def quantize_layer(
                 first_page,
                 num_valid_tokens,
             )
-            valid_entries = torch.tensor(
-                counts, dtype=torch.int32, device=source_block_ids.device
-            )
-            _transcode_int8_indexer_wire_kernel[
-                (source_block_ids.numel() * source_entries,)
-            ](
-                source,
-                destination,
-                source_block_ids,
-                valid_entries,
-                source.stride(0),
-                destination.stride(0),
-                source_entries,
-                HEAD_SIZE=128,
-            )
+            if grouped_source.is_cuda:
+                valid_entries = torch.tensor(
+                    counts, dtype=torch.int32, device=source_block_ids.device
+                )
+                _transcode_int8_indexer_wire_kernel[
+                    (source_block_ids.numel() * source_entries,)
+                ](
+                    grouped_source,
+                    destination,
+                    source_block_ids,
+                    valid_entries,
+                    grouped_source.stride(0),
+                    destination.stride(0),
+                    source_entries,
+                    HEAD_SIZE=128,
+                )
+            else:
+                _transcode_int8_indexer_wire_cpu(
+                    grouped_source,
+                    destination,
+                    source_block_ids,
+                    counts,
+                    source_entries,
+                )
             return
 
         # Split INT8 indexer: uint8 head_size=128 payload + FP32 scale plane.
@@ -692,17 +1284,27 @@ def quantize_layer(
             )
         d_entries = wire_entries // subpage_ratio
         d_page_bytes = d_entries * 132
-        _quantize_indexer_wire_kernel[(rows.shape[0],)](
-            rows,
-            destination,
-            slot_mapping,
-            rows.stride(0),
-            destination.stride(0),
-            d_entries,
-            HEAD_SIZE=128,
-            SUBPAGE_RATIO=subpage_ratio,
-            SUBPAGE_STRIDE=d_page_bytes if subpage_ratio > 1 else 0,
-        )
+        if rows.is_cuda:
+            _quantize_indexer_wire_kernel[(rows.shape[0],)](
+                rows,
+                destination,
+                slot_mapping,
+                rows.stride(0),
+                destination.stride(0),
+                d_entries,
+                HEAD_SIZE=128,
+                SUBPAGE_RATIO=subpage_ratio,
+                SUBPAGE_STRIDE=d_page_bytes if subpage_ratio > 1 else 0,
+            )
+        else:
+            _quantize_indexer_wire_cpu(
+                rows,
+                destination,
+                slot_mapping,
+                d_entries,
+                subpage_ratio=subpage_ratio,
+                subpage_stride=d_page_bytes if subpage_ratio > 1 else 0,
+            )
         return
 
     # REPACK_ONLY: split one larger P compressor page into D-sized wire pages.

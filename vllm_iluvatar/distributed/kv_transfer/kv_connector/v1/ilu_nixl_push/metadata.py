@@ -247,12 +247,13 @@ def requires_glm_or_pp_topology_compat_hash(vllm_config: Any) -> bool:
 def compute_ilu_push_compatibility_hash(
     vllm_config: "VllmConfig",
     transfer_mode: str = "push",
+    *,
+    include_dsv41_format_factors: bool = True,
 ) -> str:
     """Compute PP/speculator/backend-agnostic compatibility hash for PD handshake."""
     from vllm import __version__ as vllm_version
     from vllm.config.utils import hash_factors
 
-    from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
     from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
         get_glm_kv_compatibility,
     )
@@ -292,10 +293,13 @@ def compute_ilu_push_compatibility_hash(
         factors["loop_kv_cache_swa"] = bool(
             getattr(hf_text, "loop_kv_cache_swa", False)
         )
-    _, glm_factors = get_glm_kv_compatibility(vllm_config)
-    if glm_factors:
-        factors.update(glm_factors)
-    factors.update(format_factors(vllm_config))
+    if include_dsv41_format_factors:
+        from ..ilu_nixl_common.dsv41 import resolve_compat_format_factors
+
+        _, glm_factors = get_glm_kv_compatibility(vllm_config)
+        if glm_factors:
+            factors.update(glm_factors)
+        factors.update(resolve_compat_format_factors(vllm_config, hetero_enabled=False))
     return hash_factors(factors)
 
 

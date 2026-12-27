@@ -88,7 +88,9 @@ def test_topk_notification(monkeypatch, has_indexer, skip_topk, expected, model)
         events.append("attention")
 
     mla = Mock(side_effect=record_attention)
-    mla.use_rms_rope_fp8_kv_fusion = mla._decode_prepare_enabled = False
+    mla.use_rms_rope_fp8_kv_fusion = mla._decode_prepare_enabled = (
+        mla.use_int8_prepare_fusion
+    ) = False
     layer = SimpleNamespace(
         fused_qkv_a_proj=lambda x: (x,),
         q_lora_rank=1,

@@ -14,6 +14,11 @@
 
 ### Added
 
+- GLM-5.3（`glm_moe_dsa`）在 BI-V150 / BI-V150S（`ivcore11`）上新增 opt-in 624B INT8 主 MLA KV Cache、132B 页分组 INT8 Indexer K Cache 与 BI-V150 -> H100/H200 `fp8_ds_mla` 异构 PD wire staging：
+  - 主 MLA KV 支持通过 `VLLM_ILU_GLM_DSA_INT8_KV=1` 或 `--kv-cache-dtype int8_per_token_head` 启用（默认关闭，`ivcore30` / FP8 互斥 / `PCP>1` / `DCP>1` 均 fail-closed），新增 `VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB`（默认 `320` MiB，设为 `0` 关闭临时 BF16 反量化并直走零缓冲 `sparse_flash_attn_int8_kv`）。
+  - DSA Indexer K Cache 支持在 `ivcore11` 上通过 `VLLM_ILU_INDEXER_KV_DTYPE=int8` 启用 132B 页分组 INT8（默认 `bf16`；`ivcore11` 上设 `fp8` 保持 `bf16` 回退，`ivcore30` 支持 `bf16`/`fp8`），模型、Metadata Builder 与 Mooncake 命名空间统一复用模型侧解析逻辑。
+  - `IluNixlPushConnector` / `fp8_hetero` 新增 GLM-5.3 / DeepSeek-V3.2 656B `fp8_ds_mla` 模型声明式 wire 方言（支持 576B BF16、640B FP8、624B INT8 主 KV -> 656B 与 128B BF16 / 132B INT8 Indexer -> 132B FP8 转码），并通过 `compressed_kv_policy` 统一同构握手标签与兼容因子、确保异构与非目标模型隔离残留 `VLLM_ILU_DS41_*` 环境变量且 D 端零 `ixformer` 依赖。
+  - 详细开关组合、架构限制、回退确认与异构 PD 配置说明见[支持模型说明](docs/models/supported_models.md#glm-53-int8-kv--indexer-与异构-pd-传输bi-v150--bi-v150s)。
 - Hy4.1-Flash BF16 在 ivcore11 上接入 HY4 视觉编码器和多模态位置编码。图文请求保留 Engram 使用的原始 token ID，DFly2.1 根据每条请求的视觉位置偏移生成草稿。
 
 - Hy4.1-Flash 原生 BF16 文本权重在 ivcore11 上接入 Native 默认策略。
@@ -23,7 +28,6 @@
   保留 block-FP8 入口，[原精度回退示例](docs/design/2-moe-compute-and-weight-layout.md#ivcore11-原生-bf16fp16-expert-权重)。
   旧版 Hy4-Flash FP8 使用 `HYV4FlashForConditionalGeneration` 时默认加载视觉塔，TG-V300 DP8 实测每卡模型加载显存从 19.37 GiB 增至 20.29 GiB，可能减少可用 KV Cache 容量。
   纯文本部署可在启动时添加 `--limit-mm-per-prompt '{"image":0,"video":0}'` 关闭图像和视频输入并跳过视觉塔加载。
-
 - GLM-5.3-Flash（`glm5next`）在 BI-V150S（`ivcore11`）上新增压缩 MLA KV Cache（`i4g32` / `i8g64`）及端到端 PD / Decode 优化，并将 `Dockerfile` 的 `IXFORMER_COMMIT` 更新至 `70d6cfc8`（合入原生 `kpool=4` 压缩 MLA 算子）：
   - 新增通用压缩 KV 开关 `VLLM_ILU_COMPRESSED_KV_FORMAT`（默认空值，支持 `none` / `i4g32` / `i8g64`）：GLM-5.3-Flash 仅读取该通用变量、与旧版 `VLLM_ILU_DS41_COMPRESSED_KV_FORMAT` 严格隔离；DeepSeek-V4.1 在通用变量为空时保留旧变量兼容回退，显式设置通用变量（含 `none`）时优先生效。
   - 新增 GLM-5.3-Flash 混合页预算与对齐、Active-Block BF16 Prefill 反量化（`VLLM_ILU_GLM5_COMPRESSED_PREFILL_DEQUANT`，默认 `1`）、原生 `kpool=4` 压缩 MLA Decode（`VLLM_ILU_GLM5_COMPRESSED_DECODE_KPOOL4`，默认 `1`，旧版 `ixformer` 自动回退 `expand=True`），以及 Mooncake / `IluNixlPushConnector` 压缩 KV payload + FP16 scale 平面传输（非打包多物理页 `IluNixlConnector` / `IluNixlPullConnector` 初始化时显式拒绝）。

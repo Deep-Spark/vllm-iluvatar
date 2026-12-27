@@ -18,12 +18,16 @@ from vllm.v1.attention.backends.mla import index_group as upstream
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroup
 from vllm.v1.hisparse.runtime import create_hisparse_cache_handle
 
-# Single source for GLM/HYV4 packed-fp8 row width (512 e4m3 NoPE + 64 bf16 RoPE).
+# Single source for GLM/HYV4 packed-fp8 row width (512 e4m3 NoPE + 64 bf16 RoPE)
+# and GLM packed-int8 row width (512 int8 NoPE + 64 int8 RoPE + 9 fp32 scales + 12B pad).
 GLM_DSA_FP8_ROW_BYTES = 640
+GLM_DSA_INT8_ROW_BYTES = 624
 PACKED_FP8_LAYOUT = "fp8_glm_dsa"
+PACKED_INT8_LAYOUT = "int8_glm_dsa"
 NOPE_FP8_LAYOUT = "fp8_nope_e4m3"
 _LAYOUT_DTYPES = {
     PACKED_FP8_LAYOUT: torch.uint8,
+    PACKED_INT8_LAYOUT: torch.uint8,
     NOPE_FP8_LAYOUT: torch.float8_e4m3fn,
 }
 _ORIGINAL_REGISTER_LAYER = None
@@ -68,13 +72,17 @@ def hisparse_register_layout(
     use_fp8_packed: bool,
     head_size: int,
     kv_cache_dtype: str,
+    use_int8_packed: bool = False,
 ) -> tuple[int, str]:
     """``(head_size, kv_cache_dtype)`` passed to ``register_layer``.
 
-    Packed GLM/HYV4 fp8 rows are physical ``uint8[640]`` under ``fp8_glm_dsa``.
+    Packed GLM/HYV4 fp8 rows are physical ``uint8[640]`` under ``fp8_glm_dsa``;
+    packed GLM int8 rows are physical ``uint8[624]`` under ``int8_glm_dsa``.
     """
     if use_fp8_packed:
         return GLM_DSA_FP8_ROW_BYTES, PACKED_FP8_LAYOUT
+    if use_int8_packed:
+        return GLM_DSA_INT8_ROW_BYTES, PACKED_INT8_LAYOUT
     return head_size, kv_cache_dtype
 
 

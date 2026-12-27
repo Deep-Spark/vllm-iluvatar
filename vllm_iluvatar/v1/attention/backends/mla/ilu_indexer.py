@@ -110,10 +110,14 @@ def indexer_kv_dtype() -> str:
 def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
     """Single resolver for live indexer layout and Mooncake store identity.
 
-    Uses ``architectures`` (same predicate as GLM5Next platform checks), not
-    ``model_type`` string prefixes, so composite / renamed configs stay aligned.
+    Uses model-registered :class:`IndexerKVDtypePolicy` declarations (and
+    ``architectures`` for GLM5Next) so common indexer code does not hardcode
+    model-specific type lists or dtype rules.
     """
     from vllm_iluvatar.models.glm5next.state_layout import is_glm5next_config
+    from vllm_iluvatar.v1.attention.backends.mla.indexer_kv_policy import (
+        resolve_indexer_kv_dtype_policy,
+    )
 
     if is_glm5next_config(vllm_config):
         from vllm_iluvatar.models.glm5next.attention import (
@@ -123,6 +127,9 @@ def indexer_kv_dtype_for_config(vllm_config: Any) -> str:
         return resolve_glm5next_indexer_kv_dtype(
             getattr(vllm_config, "quant_config", None)
         )
+    policy = resolve_indexer_kv_dtype_policy(vllm_config)
+    if policy is not None:
+        return policy.resolve(vllm_config)
     return indexer_kv_dtype()
 
 
@@ -257,7 +264,7 @@ class IluDeepseekV32IndexerBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [32, 64, 128]
+        return [32, 64, 128, 132]
 
     @staticmethod
     def get_builder_cls() -> type["IluDeepseekV32IndexerMetadataBuilder"]:

@@ -29,7 +29,11 @@ from vllm_iluvatar.models.glm5next.state_layout import (
     is_glm5next_config,
 )
 
-from ..ilu_nixl_common.dsv41 import validate_wire_format_tags, wire_dsv41_layout
+from ..ilu_nixl_common.dsv41 import (
+    resolve_wire_format_tags,
+    validate_wire_format_tags,
+    wire_dsv41_layout,
+)
 from ..ilu_nixl_common.handshake_validation import validate_remote_num_blocks
 from ..ilu_nixl_common.pp_topology import parse_pp_stage_layer_sets
 from ..ilu_nixl_common.types import encode_push_reg_wire
@@ -641,23 +645,32 @@ class HandshakeMixin:
                             "prefill and decode (0 means disabled)."
                         )
 
+                    host_staging = getattr(self, "_host_staging_producer", False)
+                    hetero_enabled = bool(
+                        getattr(
+                            getattr(self, "_hetero_cfg", None),
+                            "enabled",
+                            False,
+                        )
+                    )
+                    local_layout = getattr(self, "dsv41_layout", None)
+                    local_main_fmt, local_idx_layout = resolve_wire_format_tags(
+                        local_layout,
+                        host_staging_producer=host_staging,
+                        hetero_enabled=hetero_enabled,
+                        vllm_config=getattr(self, "vllm_config", None),
+                    )
                     requires_compat = validate_wire_format_tags(
                         wire_dsv41_layout(
-                            getattr(self, "dsv41_layout", None),
-                            host_staging_producer=getattr(
-                                self, "_host_staging_producer", False
-                            ),
-                            hetero_enabled=bool(
-                                getattr(
-                                    getattr(self, "_hetero_cfg", None),
-                                    "enabled",
-                                    False,
-                                )
-                            ),
+                            local_layout,
+                            host_staging_producer=host_staging,
+                            hetero_enabled=hetero_enabled,
                         ),
                         remote_engine_id=expected_engine_id,
                         remote_main_kv_format=handshake_payload.main_kv_format,
                         remote_indexer_kv_layout=handshake_payload.indexer_kv_layout,
+                        local_main_kv_format=local_main_fmt,
+                        local_indexer_kv_layout=local_idx_layout,
                         vllm_config=getattr(self, "vllm_config", None),
                     )
 

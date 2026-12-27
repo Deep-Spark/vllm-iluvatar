@@ -133,6 +133,92 @@ def wire_dsv41_layout(
     return layout
 
 
+def resolve_wire_format_tags(
+    layout: Dsv41Layout | None,
+    *,
+    host_staging_producer: bool = False,
+    hetero_enabled: bool = False,
+    vllm_config: Any = None,
+) -> tuple[str, str]:
+    """Return ``(main_kv_format, indexer_kv_layout)`` visible on the wire.
+
+    Under ``hetero_kv_dtype`` / FP8 wire staging, both producer and consumer
+    speak ``("none", "legacy")``. For homogeneous non-DSV4.1 models
+    (``layout is None``), main KV format is resolved exclusively through the
+    registered ``CompressedKVPolicy`` (if any), so models without a compressed
+    KV policy ignore stale ``VLLM_ILU_DS41_*`` env vars and never import
+    ``ixformer`` on NVIDIA decode nodes.
+    """
+    if hetero_enabled:
+        return "none", "legacy"
+    wire = wire_dsv41_layout(
+        layout,
+        host_staging_producer=host_staging_producer,
+        hetero_enabled=hetero_enabled,
+    )
+    if wire is not None:
+        return wire.main_kv_format, wire.indexer_kv_layout
+    idx_layout = (
+        "legacy_int8"
+        if ilu_envs.is_set("VLLM_ILU_INDEXER_KV_DTYPE")
+        and ilu_envs.VLLM_ILU_INDEXER_KV_DTYPE == "int8"
+        else "legacy"
+    )
+    if vllm_config is not None:
+        from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+            resolve_compressed_kv_policy,
+        )
+
+        policy = resolve_compressed_kv_policy(vllm_config)
+        if policy is not None:
+            raw_fmt = policy.raw_format_name(vllm_config)
+            if raw_fmt != "none":
+                return resolve_quantized_kv_format(raw_fmt).name, idx_layout
+    return "none", idx_layout
+
+
+def resolve_compat_format_factors(
+    vllm_config: Any,
+    *,
+    hetero_enabled: bool = False,
+) -> dict[str, Any]:
+    """Return KV codec compatibility-hash factors for ``vllm_config``.
+
+    Hetero wire endpoints omit compute-side codecs; homogeneous models
+    registered in ``compressed_kv_policy`` (e.g. DeepSeek-V4.1, GLM-5.3-Flash)
+    delegate to their policy-scoped ``format_factors``; all other models only
+    include non-DSV4.1 indexer / GLM-DSA factors without importing ``ixformer``
+    or reading stale ``VLLM_ILU_DS41_*`` environment variables.
+    """
+    if hetero_enabled:
+        return {}
+    if is_dsv41_config(vllm_config):
+        from vllm_iluvatar.models.deepseek_v41.compressed_kv import format_factors
+
+        return format_factors(vllm_config)
+    from vllm_iluvatar.models.glm_moe_dsa.kv_compatibility import (
+        glm_dsa_int8_compat_factors,
+    )
+
+    factors: dict[str, Any] = glm_dsa_int8_compat_factors()
+    if vllm_config is not None:
+        from vllm_iluvatar.v1.worker.gpu.compressed_kv_policy import (
+            resolve_compressed_kv_policy,
+        )
+
+        policy = resolve_compressed_kv_policy(vllm_config)
+        if policy is not None and policy.raw_format_name(vllm_config) != "none":
+            from vllm_iluvatar.models.deepseek_v41.compressed_kv import (
+                main_kv_format_factors,
+                main_kv_format_for_config,
+            )
+
+            factors.update(
+                main_kv_format_factors(main_kv_format_for_config(vllm_config))
+            )
+    return factors
+
+
 def resolve_dsv41_layout(vllm_config: VllmConfig | Any) -> Dsv41Layout | None:
     """Derive V4.1 topology facts from ``vllm_config``, or None for other models."""
     if not is_dsv41_config(vllm_config):
@@ -342,24 +428,23 @@ def validate_wire_format_tags(
     (``none`` / ``legacy``) via the local_* overrides so P's compute codecs
     are not compared against D's native FP8 pages.
     """
-    local_main_fmt = (
-        local_main_kv_format
-        if local_main_kv_format is not None
-        else (
-            local_layout.main_kv_format
-            if local_layout is not None
-            else resolve_main_kv_format_name(vllm_config)
+    if local_main_kv_format is None or local_indexer_kv_layout is None:
+        default_main_fmt, default_idx_layout = resolve_wire_format_tags(
+            local_layout, vllm_config=vllm_config
         )
-    )
-    local_idx_layout = (
-        local_indexer_kv_layout
-        if local_indexer_kv_layout is not None
-        else (
-            local_layout.indexer_kv_layout
-            if local_layout is not None
-            else resolve_indexer_kv_layout_name()
+        local_main_fmt = (
+            local_main_kv_format
+            if local_main_kv_format is not None
+            else default_main_fmt
         )
-    )
+        local_idx_layout = (
+            local_indexer_kv_layout
+            if local_indexer_kv_layout is not None
+            else default_idx_layout
+        )
+    else:
+        local_main_fmt = local_main_kv_format
+        local_idx_layout = local_indexer_kv_layout
     requires_compat = validate_main_kv_format(
         local_main_fmt,
         remote_main_kv_format,

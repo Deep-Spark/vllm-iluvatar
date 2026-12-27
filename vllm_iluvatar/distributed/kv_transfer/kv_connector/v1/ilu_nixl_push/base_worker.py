@@ -32,6 +32,7 @@ from vllm_iluvatar.models.glm5next.state_layout import (
 from ..ilu_nixl_common.dsv41 import (
     effective_pp_producers,
     is_predictably_skipped_dsv41_stage,
+    resolve_wire_format_tags,
     validate_dsv41_peer_handshake,
     wire_dsv41_layout,
 )
@@ -533,6 +534,14 @@ class IluNixlPushWorkerMixin:
             pairings=pairings,
         )
 
+    def _uses_semantic_region_pairing(self) -> bool:
+        """Whether P/D pair regions by semantic identity (HMA or hetero wire)."""
+        hetero_cfg = getattr(self, "_hetero_cfg", None)
+        return bool(
+            getattr(self, "_is_hma_required", False)
+            or (hetero_cfg is not None and getattr(hetero_cfg, "enabled", False))
+        )
+
     def _select_pp_regions_and_pairings(
         self,
         nixl_agent_meta: IluNixlPushAgentMetadata,
@@ -563,7 +572,7 @@ class IluNixlPushWorkerMixin:
             remote_pp_rank=remote_pp_rank,
             remote_layer_region_ids=nixl_agent_meta.layer_region_ids,
             remote_region_ids_by_group=nixl_agent_meta.region_ids_by_group,
-            is_hma_required=self._is_hma_required,
+            is_hma_required=IluNixlPushWorkerMixin._uses_semantic_region_pairing(self),
             local_transfer_regions=self.transfer_regions,
             remote_transfer_regions=nixl_agent_meta.transfer_regions,
             include_final_stage_extra_layers=IluNixlPushWorkerMixin._mtp_enabled(self),
@@ -582,7 +591,16 @@ class IluNixlPushWorkerMixin:
     ) -> list[tuple[int, int, int]]:
         if not selected_local_region_ids:
             return []
-        if self._is_hma_required and not getattr(self, "_has_mamba", False):
+        if (
+            IluNixlPushWorkerMixin._uses_semantic_region_pairing(self)
+            and not getattr(self, "_has_mamba", False)
+            and (
+                getattr(self, "use_mla", False)
+                or all(
+                    self._is_region_replicated(rid) for rid in selected_local_region_ids
+                )
+            )
+        ):
             return [
                 (region_id, nixl_agent_meta.block_lens[region_id], 0)
                 for region_id in selected_remote_region_ids
@@ -1042,7 +1060,7 @@ class IluNixlPushWorkerMixin:
         )
         if inactive:
             return
-        if self._is_hma_required:
+        if IluNixlPushWorkerMixin._uses_semantic_region_pairing(self):
             self._validate_pp_hma_region_lengths(
                 metadata,
                 local_groups,
@@ -1078,20 +1096,32 @@ class IluNixlPushWorkerMixin:
                 "region_ids_by_group in the "
                 "IluNixlPush handshake metadata."
             )
-        if self._is_hma_required and nixl_agent_meta.transfer_regions is None:
+        if (
+            IluNixlPushWorkerMixin._uses_semantic_region_pairing(self)
+            and nixl_agent_meta.transfer_regions is None
+        ):
             raise RuntimeError(
                 "Heterogeneous PP with HMA requires transfer_regions in the "
                 "IluNixlPush handshake metadata."
             )
 
         engine_id = nixl_agent_meta.engine_id
+        host_staging = getattr(self, "_host_staging_producer", False)
+        hetero_enabled = bool(
+            getattr(getattr(self, "_hetero_cfg", None), "enabled", False)
+        )
+        local_layout = getattr(self, "dsv41_layout", None)
+        local_main_fmt, local_idx_layout = resolve_wire_format_tags(
+            local_layout,
+            host_staging_producer=host_staging,
+            hetero_enabled=hetero_enabled,
+            vllm_config=getattr(self, "vllm_config", None),
+        )
         validate_dsv41_peer_handshake(
             wire_dsv41_layout(
-                getattr(self, "dsv41_layout", None),
-                host_staging_producer=getattr(self, "_host_staging_producer", False),
-                hetero_enabled=bool(
-                    getattr(getattr(self, "_hetero_cfg", None), "enabled", False)
-                ),
+                local_layout,
+                host_staging_producer=host_staging,
+                hetero_enabled=hetero_enabled,
             ),
             remote_engine_id=engine_id,
             remote_swa_bounded_replay=getattr(
@@ -1106,6 +1136,8 @@ class IluNixlPushWorkerMixin:
             remote_indexer_kv_layout=getattr(
                 nixl_agent_meta, "indexer_kv_layout", "legacy"
             ),
+            local_main_kv_format=local_main_fmt,
+            local_indexer_kv_layout=local_idx_layout,
             vllm_config=getattr(self, "vllm_config", None),
         )
 
@@ -1258,7 +1290,7 @@ class IluNixlPushWorkerMixin:
         validate_remote_num_blocks(
             self.dst_num_blocks.get(engine_id), nixl_agent_meta.num_blocks
         )
-        if self._is_hma_required:
+        if IluNixlPushWorkerMixin._uses_semantic_region_pairing(self):
             self._validate_pp_hma_region_lengths(
                 nixl_agent_meta,
                 local_region_ids_by_group,

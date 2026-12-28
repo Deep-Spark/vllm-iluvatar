@@ -502,7 +502,13 @@ class PrefillQPackTest(unittest.TestCase):
                     kernel.glm_dsa_prepare.assert_not_called()
                     prepared = None
                 sparse._sparse_attend.assert_called_once_with(
-                    q_nope, q_rope, sparse.kv_cache, metadata, prepared, hisparse=False
+                    q_nope,
+                    q_rope,
+                    sparse.kv_cache,
+                    metadata,
+                    prepared,
+                    hisparse=False,
+                    prepared_q_bf16=None,
                 )
                 sparse.end_hisparse_kv_write.assert_called_once_with(None)
 

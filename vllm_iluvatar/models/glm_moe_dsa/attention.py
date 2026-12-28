@@ -43,7 +43,6 @@ import math
 from contextlib import nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
-from typing import Any
 
 import ixformer.inference.functions as ixf_ops
 import torch
@@ -81,7 +80,7 @@ from vllm.v1.attention.ops.pcp import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util import arch as _ilu_arch
 from vllm_iluvatar.model_executor.kernels.linear.scaled_mm.ilu_fp8_block_scaled_mm import (  # noqa: E501
     Fp8LinearInput,
     can_reuse_fp8_gemv_quant,
@@ -132,6 +131,11 @@ from vllm_iluvatar.v1.attention.backends.mla.index_group import (
 )
 
 logger = init_logger(__name__)
+
+
+def is_ivcore30() -> bool:
+    return _ilu_arch.is_ivcore30()
+
 
 # Row widths imported from index_group (single source); Q heads / e4m3 max stay local.
 _GLM_DSA_FP8_Q_HEADS = 64
@@ -2230,7 +2234,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             and kv_rms_weight is not None
             and kv_rms_weight.dtype == torch.bfloat16
             and kv_rms_weight.is_contiguous()
-            and kv_bound
+            and can_fuse_write
             and q.dtype == torch.bfloat16
             and kv_c.dtype == torch.bfloat16
             and k_pe.dtype == torch.bfloat16
@@ -2265,10 +2269,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             and can_fuse_write
             and self._can_fuse_prefill_q_pack(q, attn_metadata)
         )
-        if (
-            not (skip_split_norm_rope or fuse_prefill_q_pack)
-            and num_actual_toks > 0
-        ):
+        if not (skip_split_norm_rope or fuse_prefill_q_pack) and num_actual_toks > 0:
             q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
 
         # Absorbed k-up: (B, N, P) -> (B, N, kv_lora_rank).

@@ -14,7 +14,7 @@ from ixformer.inference.functions.models.glm5next import (
     global_pool_indices,
 )
 from torch import nn
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.logger import init_logger
@@ -607,6 +607,35 @@ class IluGlm5NextIndexerCache(DeepseekV32IndexerCache):
         )
         self._index_kpool = index_kpool
         self._scale_fmt = scale_fmt
+        self.logits_elements = 0
+        cfg = get_current_vllm_config_or_none()
+        if cfg is not None:
+            from vllm_iluvatar.v1.attention.backends.mla.ilu_indexer import (
+                indexer_logits_workspace_elements,
+            )
+
+            self.logits_elements = indexer_logits_workspace_elements(
+                cfg, compress_ratio=index_kpool
+            )
+            logger.info_once(
+                "GLM5Next kpool=%d indexer logits workspace: %d BF16 elems (%.2f MiB)",
+                index_kpool,
+                self.logits_elements,
+                self.logits_elements * 2 / (1024 * 1024),
+            )
+            # Reserve before MLA creates its shared q-concat workspace views.
+            self.logits_workspace()
+
+    def logits_workspace(self) -> torch.Tensor | None:
+        """Return flat BF16 scratch shared by prefill and decode logits."""
+        if self.logits_elements <= 0:
+            return None
+        # One shared scratch allocation, reused only after top-k consumes it.
+        # Avoid growing per-chunk allocations at long context, which can
+        # exhaust driver memory before a subsequent NCCL send allocates.
+        return current_workspace_manager().get_simultaneous(
+            ((self.logits_elements,), torch.bfloat16),
+        )[0]
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
         from dataclasses import replace

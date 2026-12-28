@@ -114,8 +114,12 @@ def test_glm5next_indexer_cache_reserves_shared_workspace(
     )
     decode_rows = min(token_budget, max_num_seqs * query_len)
     aligned_pool_len = round_up(cdiv(max_model_len, index_kpool), 32)
-    expected = max(
+    prefill_elements = min(
         logits_mb * 1024 * 1024 // elem_bytes + token_budget * 31,
+        token_budget * aligned_pool_len,
+    )
+    expected = max(
+        prefill_elements,
         decode_rows * aligned_pool_len,
         aligned_pool_len,
     )
@@ -124,6 +128,26 @@ def test_glm5next_indexer_cache_reserves_shared_workspace(
     assert calls[0] == ((expected,), torch.bfloat16)
     ws = cache.logits_workspace()
     assert ws is not None and ws.shape == (expected,) and ws.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("index_dtype", ["bf16", "fp8", "int8"])
+def test_short_context_caps_workspace_to_reachable_shape(monkeypatch, index_dtype):
+    """Short context must cap prefill scratch at tokens * aligned_pool_len."""
+    # Mirrors GLM-5.3-Flash short-context serve (8192 ctx, 2048 tokens, 64 reqs, MTP=3).
+    cfg = _make_cfg(
+        query_len=4,
+        token_budget=2048,
+        max_num_seqs=64,
+        max_model_len=8192,
+    )
+    monkeypatch.setattr(
+        ilu_indexer, "indexer_kv_dtype_for_config", lambda _c: index_dtype
+    )
+    monkeypatch.setattr(envs, "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", 512)
+
+    elems = ilu_indexer.indexer_logits_workspace_elements(cfg, compress_ratio=4)
+    # 2048 tokens * 2048 pools = 4,194,304 BF16 elems (8 MiB), not 256/512 MiB.
+    assert elems == 2048 * 2048
 
 
 @pytest.mark.parametrize(

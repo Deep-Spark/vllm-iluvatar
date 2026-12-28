@@ -768,9 +768,13 @@ def indexer_logits_workspace_elements(
     )
     max_pool_len = get_max_decode_context_len(vllm_config, compress_ratio)
     aligned_pool_len = round_up(max_pool_len, 32)
-    return max(
+    prefill_elements = min(
         envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // elem_bytes
         + tokens * 31,
+        tokens * aligned_pool_len,
+    )
+    return max(
+        prefill_elements,
         decode_rows * aligned_pool_len,
         aligned_pool_len,
     )

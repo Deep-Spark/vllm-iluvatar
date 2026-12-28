@@ -14,6 +14,10 @@
 
 ### Added
 
+- Mooncake Store 的 `lookup_exists` 和 `load_get` 日志增加 nearest-rank P50 和累计耗时。
+  GDS 指标按 Mooncake 后端计数拆分远端 RPC、本地 pinned restore 和默认 host restore，
+  `*_total_calls` 表示调用或批次数。远端 RPC 历史字段沿用原口径。
+  默认 host restore 仅采集 `get_offload_local_default_read_count`，该 getter 缺失时静默跳过。
 - CoreX GDS 的复制式 TP MLA KV 支持按原写入归属异步读取，再在 TP 组内复原。
   默认全量读取，设置 `MOONCAKE_MLA_TP_ALLGATHER_LOAD=1` 可开启分片读取。
   HMA 校验实际读取字节数，同步读失败时整个 TP 组在 forward 前抛出异常。

@@ -94,7 +94,7 @@ from .layout import (
     resolve_store_tp_size,
 )
 from .lookup_rpc import LookupKeyClient, LookupKeyServer
-from .metrics import MooncakeStoreConnectorStats
+from .metrics import GDS_OFFLOAD_RPC_FALLBACK, MooncakeStoreConnectorStats
 from .mla_tp_load import (
     FAILED,
     FATAL,
@@ -525,7 +525,7 @@ class IluMooncakeStoreWorker:
         )
         self._gds_enabled = bool(store_config.enable_gds and effective_global_seg > 0)
         self._gds_arena_bytes = effective_gds_arena
-        self._last_offload_rpc_read_count = 0
+        self._last_offload_read_counts: dict[str, int] = {}
         effective_local_buf = (
             store_config.local_buffer_size
             if (contribute_memory and rank_owns_store_kv)
@@ -1698,29 +1698,40 @@ class IluMooncakeStoreWorker:
             )
 
     def get_kv_connector_stats(self) -> MooncakeStoreConnectorStats | None:
-        if getattr(self, "_gds_enabled", False):
-            store = getattr(self, "store", None)
-            rpc_fn = getattr(store, "get_offload_rpc_read_count", None)
-            if callable(rpc_fn):
-                try:
-                    cur = int(rpc_fn())
-                    delta = cur - self._last_offload_rpc_read_count
-                    if delta > 0:
-                        self._last_offload_rpc_read_count = cur
-                        self._record_kv_connector_operation(
-                            "gds_offload_rpc_fallback",
-                            0.0,
-                            delta,
-                            status="ok",
-                        )
-                except Exception:
-                    pass
         with self._kv_connector_stats_lock:
+            if getattr(self, "_gds_enabled", False):
+                self._record_offload_read_call_counts()
             if self.kv_connector_stats.is_empty():
                 return None
             stats = self.kv_connector_stats
             self.kv_connector_stats = MooncakeStoreConnectorStats()
             return stats
+
+    def _record_offload_read_call_counts(self) -> None:
+        for getter, operation in (
+            ("get_offload_rpc_read_count", GDS_OFFLOAD_RPC_FALLBACK),
+            ("get_offload_local_pinned_read_count", "gds_offload_local_pinned_restore"),
+            (
+                "get_offload_local_default_read_count",
+                "gds_offload_local_default_restore",
+            ),
+        ):
+            read_count = getattr(self.store, getter, None)
+            if not callable(read_count):
+                continue
+            try:
+                count = int(read_count())
+            except Exception:
+                continue
+            delta = count - self._last_offload_read_counts.get(operation, 0)
+            if delta <= 0:
+                continue
+            if operation == GDS_OFFLOAD_RPC_FALLBACK:
+                # Preserve the legacy log and Prometheus fields for this operation.
+                self.kv_connector_stats.record_operation(operation, 0.0, delta)
+            else:
+                self.kv_connector_stats.record_call_count(operation, delta)
+            self._last_offload_read_counts[operation] = count
 
     def handle_preemptions(self, meta: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only or not self.can_put or self.kv_send_thread is None:

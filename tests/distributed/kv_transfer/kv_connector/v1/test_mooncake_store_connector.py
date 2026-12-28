@@ -28,12 +28,14 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -1596,6 +1598,193 @@ def test_dsv41_pp8_nonuniform_2p_paired_kv_sharing(tmp_path, monkeypatch) -> Non
             w.shutdown()
         for st in (*p1_states, *p2_states):
             st.release()
+
+
+@pytest.mark.parametrize(
+    ("store_version", "rpc_calls", "pinned_calls", "default_calls", "loopback_calls"),
+    [
+        pytest.param("no-counters", 3, 5, 7, 11, id="no-counters"),
+        pytest.param("rpc-only", 3, 5, 7, 11, id="rpc-getter-only"),
+        pytest.param("split", 3, 0, 0, 0, id="pure-rpc"),
+        pytest.param("split", 0, 5, 0, 0, id="pure-pinned"),
+        pytest.param("split", 0, 0, 7, 0, id="pure-default"),
+        pytest.param("split", 0, 0, 0, 11, id="pure-loopback"),
+        pytest.param("split", 3, 5, 7, 11, id="mixed-with-loopback"),
+        pytest.param("legacy", 3, 5, 7, 11, id="missing-default-getter"),
+    ],
+)
+def test_gds_offload_restore_call_counts(
+    tmp_path,
+    monkeypatch,
+    store_version,
+    rpc_calls,
+    pinned_calls,
+    default_calls,
+    loopback_calls,
+):
+    # The mocked Store setup should not export GDS defaults to later tests.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
+    cfg, kv_cfg, _ = _build_standard_setup("gds-restore-metrics")
+    cfg.kv_transfer_config.kv_connector_extra_config.update(
+        enable_gds=True, ssd_offload_path=str(tmp_path)
+    )
+    connector = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker = connector.connector_worker
+        assert worker is not None and worker._gds_enabled
+        counts = {
+            "rpc": rpc_calls,
+            "pinned": pinned_calls,
+            "default": default_calls,
+            "loopback": loopback_calls,
+        }
+        if store_version != "no-counters":
+            monkeypatch.setattr(
+                worker.store,
+                "get_offload_rpc_read_count",
+                lambda: counts["rpc"],
+                raising=False,
+            )
+        if store_version in ("legacy", "split"):
+            monkeypatch.setattr(
+                worker.store,
+                "get_offload_local_pinned_read_count",
+                lambda: counts["pinned"],
+                raising=False,
+            )
+            monkeypatch.setattr(
+                worker.store,
+                "get_offload_restore_read_count",
+                lambda: sum(counts.values()),
+                raising=False,
+            )
+        if store_version == "split":
+            monkeypatch.setattr(
+                worker.store,
+                "get_offload_local_default_read_count",
+                lambda: counts["default"],
+                raising=False,
+            )
+
+        rpc = "gds_offload_rpc_fallback"
+        pinned = "gds_offload_local_pinned_restore"
+        default = "gds_offload_local_default_restore"
+        expected = {}
+        if store_version != "no-counters" and rpc_calls:
+            expected[rpc] = rpc_calls
+        if store_version in ("legacy", "split") and pinned_calls:
+            expected[pinned] = pinned_calls
+        if store_version == "split" and default_calls:
+            expected[default] = default_calls
+
+        stats = connector.get_kv_connector_stats()
+        if not expected:
+            assert stats is None
+            return
+
+        assert stats is not None
+        assert set(stats.data) == set(expected)
+        reduced = stats.reduce()
+        for operation, calls in expected.items():
+            assert reduced[f"{operation}_total_calls"] == calls
+        if rpc in expected:
+            assert reduced[f"{rpc}_count"] == 1
+            assert reduced[f"{rpc}_total_keys"] == rpc_calls
+        assert f"{pinned}_total_keys" not in reduced
+        assert f"{default}_avg_ms" not in reduced
+        assert connector.get_kv_connector_stats() is None
+
+        counts.update(
+            rpc=rpc_calls + 1,
+            pinned=max(0, pinned_calls - 1),
+            default=default_calls + 2,
+            loopback=loopback_calls + 1,
+        )
+        stats = connector.get_kv_connector_stats()
+        assert stats is not None
+        reduced = stats.reduce()
+        assert reduced[f"{rpc}_total_keys"] == 1
+        if store_version == "split":
+            assert set(stats.data) == {rpc, default}
+            assert reduced[f"{default}_total_calls"] == 2
+        else:
+            assert set(stats.data) == {rpc}
+        assert connector.get_kv_connector_stats() is None
+    finally:
+        connector.shutdown()
+
+
+def test_lookup_exists_latency_reduces_across_snapshots(tmp_path, monkeypatch):
+    _install_fake_mooncake(monkeypatch, SharedDRAMCluster(), tmp_path)
+    cfg, kv_cfg, _ = _build_standard_setup("lookup-latency-metrics")
+    connector = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    try:
+        worker = connector.connector_worker
+        assert worker is not None
+        hashes = _make_hashes(list(range(32)), 16)
+        clock = iter(t for ms in range(10, 0, -1) for t in (0.0, ms / 1000))
+        samples = MooncakeStoreConnectorStats()
+        with monkeypatch.context() as clock_patch:
+            clock_patch.setattr(
+                mooncake_worker, "time", SimpleNamespace(perf_counter=clock.__next__)
+            )
+            for i in range(10):
+                assert worker.lookup(33, hashes).hit_length == 0
+                if i in (3, 9):
+                    stats = connector.get_kv_connector_stats()
+                    assert stats is not None
+                    samples.aggregate(stats)
+
+        assert samples.reduce() == {
+            "lookup_exists_count": 10,
+            "lookup_exists_avg_ms": 5.5,
+            "lookup_exists_p50_ms": 5.0,
+            "lookup_exists_p90_ms": 9.0,
+            "lookup_exists_total_ms": 55.0,
+            "lookup_exists_total_keys": 20,
+            "lookup_exists_total_bytes": 0,
+            "lookup_exists_failed_keys": 0,
+            "lookup_exists_error_count": 0,
+        }
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("operation", ["lookup_exists", "load_get"])
+def test_latency_p50_uses_nearest_rank_for_large_sample(operation):
+    stats = MooncakeStoreConnectorStats()
+    for duration_seconds in [0.001] * 16_385 + [0.1] * 16_385:
+        stats.record_operation(operation, duration_seconds, num_keys=1)
+
+    assert stats.reduce()[f"{operation}_p50_ms"] == 1.0
+
+
+def test_gds_restore_prometheus_counts_batches_without_latency_or_keys():
+    registry = CollectorRegistry()
+    metrics = IluMooncakeStoreConnector.build_prom_metrics(
+        _make_vllm_cfg("gds-restore-prom"),
+        {
+            metric: partial(metric, registry=registry)
+            for metric in (Counter, Gauge, Histogram)
+        },
+        [],
+        {0: []},
+    )
+    stats = MooncakeStoreConnectorStats()
+    operation = "gds_offload_local_pinned_restore"
+    stats.record_call_count(operation, 5)
+    stats.record_call_count(operation, 2)
+    assert stats.reduce() == {f"{operation}_total_calls": 7}
+    metrics.observe(stats.data)
+
+    labels = {"operation": operation, "status": "ok"}
+    assert registry.get_sample_value("vllm:mooncake_store_operation_total", labels) == 7
+    for metric_name in (
+        "vllm:mooncake_store_operation_keys_total",
+        "vllm:mooncake_store_operation_time_seconds_count",
+    ):
+        assert registry.get_sample_value(metric_name, labels) is None
 
 
 @pytest.mark.parametrize("result", [0, -1503, -802, -1, "event"])

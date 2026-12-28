@@ -8,7 +8,6 @@ from typing import Any
 
 import ixformer.inference.functions as ops
 import torch
-from vllm.logger import init_logger
 
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
@@ -21,8 +20,6 @@ from .ilu_compute_backend import (
     MoEWeightSpec,
     register_moe_backend,
 )
-
-logger = init_logger(__name__)
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
 _IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
@@ -412,12 +409,8 @@ def _run_ixmm_fc1_act_quant(
     fc1_out: torch.Tensor,
     act_out: torch.Tensor,
     act_scale_out: torch.Tensor,
-    routes_in: torch.Tensor | None = None,
-    routes_out: torch.Tensor | None = None,
-    perm_scratch: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if is_v4_weight(weights.w13_weight):
-        logger.info_once("IXMM W4A8 FC1 active: v4")
         v4_fc1(
             x,
             weights.w13_weight,
@@ -427,10 +420,6 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
         )
     elif can_use_v5_fc1(weights.w13_weight, fc1_out.dtype):
-        logger.info_once(
-            "IXMM W4A8 FC1 active: v5 (canonical NN, shape=%s)",
-            tuple(weights.w13_weight.shape),
-        )
         v5_fc1(
             x,
             weights.w13_weight,
@@ -453,21 +442,6 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
             backend="cpp",
         )
-    if routes_in is not None and routes_out is not None and perm_scratch is not None:
-        import ixformer._C as _ixf_c
-
-        limit = -1.0 if backend.limit is None else float(backend.limit)
-        _ixf_c.infer.moe_group_gemm_swiglu_quant_sort_routes(
-            act_out,
-            act_scale_out,
-            routes_out,
-            perm_scratch,
-            fc1_out,
-            group_layout,
-            routes_in,
-            limit,
-        )
-        return act_out, act_scale_out
     ixmm_swiglu = getattr(backend, "_ixmm_swiglu_quant", False)
     if ixmm_swiglu is False:
         ixmm_swiglu = _load_ixmm_swiglu_quant()
@@ -762,9 +736,6 @@ class IxMMW4A8Backend(MoEComputeBackend):
         fc1_out: torch.Tensor,
         act_out: torch.Tensor,
         act_scale_out: torch.Tensor,
-        routes_in: torch.Tensor | None = None,
-        routes_out: torch.Tensor | None = None,
-        perm_scratch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return _run_ixmm_fc1_act_quant(
             self,
@@ -775,7 +746,4 @@ class IxMMW4A8Backend(MoEComputeBackend):
             fc1_out=fc1_out,
             act_out=act_out,
             act_scale_out=act_scale_out,
-            routes_in=routes_in,
-            routes_out=routes_out,
-            perm_scratch=perm_scratch,
         )

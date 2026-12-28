@@ -161,8 +161,6 @@ class IxmmLLShapeBuffers:
     shared_scale: torch.Tensor | None = None
     shared_out: torch.Tensor | None = None
     shared_layout: torch.Tensor | None = None
-    routes_sorted: torch.Tensor | None = None
-    perm_scratch: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -197,8 +195,6 @@ class _BucketLocalScratch:
     shared_scale: torch.Tensor | None = None
     shared_out: torch.Tensor | None = None
     shared_layout: torch.Tensor | None = None
-    routes_sorted: torch.Tensor | None = None
-    perm_scratch: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -264,20 +260,11 @@ def _load_ixmm_ops() -> SimpleNamespace:
         router_gate_topk_workspace_size = None
 
     from ixmm.comm import groupgemm_combine_token as _gct
-    combine_doc = getattr(groupgemm_combine_token_w4i_a8i_bf16, "__doc__", "") or ""
+
     combine_v2 = getattr(_gct, "groupgemm_combine_token_v2_w4i_a8i_bf16", None)
     combine_v2_ws = getattr(
         _gct, "groupgemm_combine_token_v2_workspace_size", None
     )
-    combine_v2_doc = getattr(combine_v2, "__doc__", "") or ""
-    try:
-        import ixformer._C as _ixf_c
-
-        has_sort_routes = hasattr(
-            _ixf_c.infer, "moe_group_gemm_swiglu_quant_sort_routes"
-        )
-    except Exception:
-        has_sort_routes = False
     return SimpleNamespace(
         cuda_arch=getattr(ixmm, "__cuda_arch__", ""),
         uid_size=uid_size,
@@ -309,7 +296,6 @@ def _load_ixmm_ops() -> SimpleNamespace:
         combine_v2_supports_epilogue=_supports_keyword(combine_v2, "shared_x")
         if combine_v2 is not None
         else False,
-        has_sort_routes=has_sort_routes,
     )
 
 
@@ -952,8 +938,6 @@ class IxmmLLRuntime:
                 (router_max_tokens, spec.top_k), dtype=torch.int32, device=dev
             )
 
-        routes_sorted_pool = None
-        perm_scratch_pool = None
         buckets: dict[int, _BucketLocalScratch] = {}
         for tokens in self.sizes:
             rows = _recv_rows(spec, tokens)
@@ -996,16 +980,6 @@ class IxmmLLRuntime:
                 shared_layout=(
                     shared_layouts[tokens : tokens + 1]
                     if shared_layouts is not None
-                    else None
-                ),
-                routes_sorted=(
-                    routes_sorted_pool[:rows]
-                    if routes_sorted_pool is not None
-                    else None
-                ),
-                perm_scratch=(
-                    perm_scratch_pool[:rows]
-                    if perm_scratch_pool is not None
                     else None
                 ),
             )
@@ -1311,8 +1285,6 @@ class IxmmLLRuntime:
                 shared_scale=scratch.shared_scale,
                 shared_out=scratch.shared_out,
                 shared_layout=scratch.shared_layout,
-                routes_sorted=scratch.routes_sorted,
-                perm_scratch=scratch.perm_scratch,
             )
 
         buf = _group_stage(group, "bucket tensor views", make_buffers, local=True)
@@ -1987,13 +1959,6 @@ def try_fused_router_gate_topk(
 
     topk_weights = runtime.router_weights[:rows]
     topk_ids = runtime.router_ids[:rows]
-    logger.info_once(
-        "IXMM LL decode: fused router_gate_topk active (E=%d, K=%d, top_k=%d, scoring=%s)",
-        global_experts,
-        k,
-        top_k,
-        scoring_func,
-    )
     router_fn(
         hidden,
         weight,
@@ -2042,17 +2007,11 @@ def run_routed_experts(
         supports_epilogue = bool(
             getattr(state.runtime.ops, "combine_v2_supports_epilogue", False)
         )
-        # Compact deterministic dispatch_low_latency_v2 (ixmm 036f318a) already
-        # orders rows per expert by ascending (owner, token * topk + pick), so
-        # Combine V2 consumes buf.hot + buf.routes directly without sorting
-        # while preserving hot-first expert scheduling.
-        combine_layout = buf.hot
     else:
         combine_fn = state.runtime.ops.combine
         supports_epilogue = bool(
             getattr(state.runtime.ops, "combine_supports_shared_x", False)
         )
-        combine_layout = buf.hot
     out_buf = buf.out if out is None else out
     extra: dict[str, Any] = {}
     if supports_epilogue and (
@@ -2061,12 +2020,15 @@ def run_routed_experts(
         extra["shared_x"] = shared_x
         extra["router_scale"] = float(router_scale)
         extra["shared_scale"] = float(shared_scale)
+    # Compact deterministic dispatch_low_latency_v2 already orders rows per
+    # expert by ascending (owner, token * topk + pick), so both Combine V1 and
+    # Combine V2 consume buf.hot + buf.routes directly (hot-first scheduling).
     combine_fn(
         act,
         act_scale,
         state.weights.w2_weight,
         state.weights.w2_weight_scale,
-        combine_layout,
+        buf.hot,
         buf.routes,
         ids,
         topk_weights,
@@ -2184,12 +2146,6 @@ def forward(
                 and buf.shared_layout is not None
             ):
                 w_s13, s_s13, w_s2, s_s2, shared_limit = shared_params
-                logger.info_once(
-                    "IXMM LL decode: fused TP1 dispatch+shared active (k=%d, inter=%d, prequant=%s)",
-                    runtime.spec.hidden_size,
-                    runtime.spec.intermediate_size,
-                    dispatch_quant_input is not None,
-                )
                 if dispatch_quant_input is not None:
                     q_in, s_in = dispatch_quant_input
                     q_in = q_in if q_in.is_contiguous() else q_in.contiguous()

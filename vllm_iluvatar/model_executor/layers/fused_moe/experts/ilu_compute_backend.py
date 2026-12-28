@@ -343,9 +343,6 @@ class MoEComputeBackend(ABC):
         fc1_out: torch.Tensor,
         act_out: torch.Tensor,
         act_scale_out: torch.Tensor,
-        routes_in: torch.Tensor | None = None,
-        routes_out: torch.Tensor | None = None,
-        perm_scratch: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run grouped W4A8 NN FC1 + SwiGLU INT8 quantization on a 3-column layout."""
         raise NotImplementedError(

@@ -8,6 +8,7 @@ from typing import Any
 
 import ixformer.inference.functions as ops
 import torch
+from vllm.logger import init_logger
 
 from vllm_iluvatar.model_executor.layers.fused_moe.activation import swiglustep_limit
 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_int8_packed_prefill_dispatch import (
@@ -20,6 +21,8 @@ from .ilu_compute_backend import (
     MoEWeightSpec,
     register_moe_backend,
 )
+
+logger = init_logger(__name__)
 
 _IXMM_GROUPED_SWIGLU_ACTIVATIONS = ("silu", "swiglu")
 _IXMM_GROUPED_SWIGLU_WIDTHS = (128, 256, 288, 512, 576, 1024, 1152, 2048, 2304)
@@ -414,6 +417,7 @@ def _run_ixmm_fc1_act_quant(
     perm_scratch: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if is_v4_weight(weights.w13_weight):
+        logger.info_once("IXMM W4A8 FC1 active: v4")
         v4_fc1(
             x,
             weights.w13_weight,
@@ -423,6 +427,10 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
         )
     elif can_use_v5_fc1(weights.w13_weight, fc1_out.dtype):
+        logger.info_once(
+            "IXMM W4A8 FC1 active: v5 (canonical NN, shape=%s)",
+            tuple(weights.w13_weight.shape),
+        )
         v5_fc1(
             x,
             weights.w13_weight,

@@ -322,8 +322,9 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
         # the same [num_experts, hidden_size] dimensions.
         self.gate.use_bf16_small_batch_gate = True
         if getattr(config, "topk_method", None) == "noaux_tc":
+            bias_dtype = torch.float32 if is_ivcore30() else None
             self.gate.e_score_correction_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts)
+                torch.empty(config.n_routed_experts, dtype=bias_dtype)
             )
         else:
             self.gate.e_score_correction_bias = None
@@ -474,6 +475,14 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
                     if shared_gate_up_input is not None
                     else router_in
                 )
+                dispatch_quant_input = None
+                if shared_gate_up_input is not None:
+                    q_full, s_full, _ = shared_gate_up_input
+                    s_1d = s_full.reshape(-1)
+                    dispatch_quant_input = (
+                        q_full if q_full.is_contiguous() else q_full.contiguous(),
+                        s_1d if s_1d.is_contiguous() else s_1d.contiguous(),
+                    )
                 return ixmm_ll_decode_forward(
                     state,
                     capacity,
@@ -486,6 +495,7 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
                     None,
                     get_tp_group(),
                     use_fused_ag_ar=False,
+                    dispatch_quant_input=dispatch_quant_input,
                 ).view(org_shape)
 
         if self._use_decode_ep_override():

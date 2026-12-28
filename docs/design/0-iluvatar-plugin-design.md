@@ -172,6 +172,15 @@ NIXL 接收失败沿用上游处理。
 WRITE 结束才回收源页。全部参与写入的 rank 都证明从未提交 WRITE 时可走快速
 取消。
 
+#### CoreX GDS 合并读间隙
+
+`gds_read_coalesce_gap_bytes` 的配置优先级为环境变量
+`MOONCAKE_GDS_READ_COALESCE_GAP_BYTES`、connector 顶层字段、内联
+`mooncake_config`、JSON 文件，从高到低。未设置时使用 Mooncake 的默认间隙
+（256 KiB，受 `max_io_bytes` 限制）。显式设置 `0` 时仅合并相邻读，
+正值须为 4096 字节的倍数，例如 `65536` 允许跨越最多 64 KiB 的间隙。
+connector 在 `store.setup()` 期间下发配置，随后恢复进程原有的环境变量。
+
 #### 请求重入与异步写入
 
 改动 PD 或 KV 传输时，用请求代次和资源所有权区分同一 ID 的两次注册。检查部分注册后取消、断连重试、旧消息迟到和同 ID 重新入队。旧代清理不得移走新代目录或写入新一轮缓存。回收前核实参与方写入完成或已可靠撤销，同时验证不会永久持有引用。见[运行时契约](4-runtime-contracts-and-validation.md) R7。

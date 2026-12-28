@@ -14,6 +14,8 @@
 
 ### Added
 
+- 新增 `MOONCAKE_GDS_READ_COALESCE_GAP_BYTES` 用于透传 GDS 合并读间隙，
+  显式设为 `0` 时关闭跨空洞合并。
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 

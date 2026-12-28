@@ -4845,3 +4845,85 @@ def test_gds_pool_staging_validation_and_env_sanitization(
         assert env_m3["MOONCAKE_GDS_FSYNC_POLICY"] == "batch"
     finally:
         _clear_offload_env()
+
+
+def test_gds_read_coalesce_gap_config(monkeypatch, tmp_path):
+    gap_key = "MOONCAKE_GDS_READ_COALESCE_GAP_BYTES"
+    for key in (
+        "MOONCAKE_GDS_ENABLE",
+        "MOONCAKE_CONFIG_PATH",
+        gap_key,
+    ):
+        monkeypatch.delenv(key, raising=False)
+    config = {"enable_gds": True, "ssd_offload_path": str(tmp_path)}
+    defaults = IluMooncakeStoreConfig.load(config)
+    assert defaults.gds_read_coalesce_gap_bytes is None
+    assert gap_key not in build_gds_env(defaults)
+
+    path = tmp_path / "mooncake.json"
+    path.write_text('{"gds_read_coalesce_gap_bytes": 0}', encoding="utf-8")
+    config["mooncake_config_path"] = str(path)
+    assert build_gds_env(IluMooncakeStoreConfig.load(config))[gap_key] == "0"
+    config["mooncake_config"] = {"gds_read_coalesce_gap_bytes": "64KiB"}
+    assert build_gds_env(IluMooncakeStoreConfig.load(config))[gap_key] == "65536"
+    config["gds_read_coalesce_gap_bytes"] = 0
+    assert build_gds_env(IluMooncakeStoreConfig.load(config))[gap_key] == "0"
+    monkeypatch.setenv(gap_key, "65536")
+    assert build_gds_env(IluMooncakeStoreConfig.load(config))[gap_key] == "65536"
+    config["gds_read_coalesce_gap_bytes"] = 65536
+    monkeypatch.setenv(gap_key, "0")
+    assert build_gds_env(IluMooncakeStoreConfig.load(config))[gap_key] == "0"
+
+    for invalid in ("", " ", "-4096", "4097", "4096.5"):
+        monkeypatch.setenv(gap_key, invalid)
+        with pytest.raises(ValueError, match="gds_read_coalesce_gap_bytes"):
+            IluMooncakeStoreConfig.load(config)
+
+
+@pytest.mark.parametrize("external", [None, "0", "65536"])
+@pytest.mark.parametrize("first_gap", [None, 0, 65536])
+def test_gds_read_coalesce_gap_env_at_consecutive_setups(
+    monkeypatch, tmp_path, external, first_gap
+):
+    gap_key = "MOONCAKE_GDS_READ_COALESCE_GAP_BYTES"
+    monkeypatch.delenv(gap_key, raising=False)
+    if external is not None:
+        monkeypatch.setenv(gap_key, external)
+
+    captured = []
+
+    class Store:
+        def setup(self, *args, enable_ssd_offload=False, **kwargs):
+            assert enable_ssd_offload
+            captured.append(os.getenv(gap_key))
+            return 0
+
+    # Track setup's other environment variables for fixture cleanup.
+    config = IluMooncakeStoreConfig(
+        enable_gds=True,
+        enable_offload=True,
+        ssd_offload_path=str(tmp_path),
+        global_segment_size=64 * 1024**2,
+        gds_read_coalesce_gap_bytes=first_gap,
+    )
+    for key in build_gds_env(config).keys() - {gap_key}:
+        monkeypatch.setenv(key, "")
+    setup_ilu_mooncake_store(Store(), config, "localhost")
+    assert os.getenv(gap_key) == external
+    second = IluMooncakeStoreConfig.load(
+        {
+            "enable_offload": True,
+            "ssd_offload_path": str(tmp_path),
+            "mooncake_config": {"gds_read_coalesce_gap_bytes": None},
+        },
+        ignore_env_path=True,
+    )
+    assert second.gds_read_coalesce_gap_bytes == (
+        None if external is None else int(external)
+    )
+    setup_ilu_mooncake_store(Store(), second, "localhost")
+    assert captured == [
+        external if first_gap is None else str(first_gap),
+        external,
+    ]
+    assert os.getenv(gap_key) == external

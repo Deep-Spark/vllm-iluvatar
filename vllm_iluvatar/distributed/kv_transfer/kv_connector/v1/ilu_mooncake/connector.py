@@ -389,6 +389,7 @@ class IluMooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.role == KVConnectorRole.SCHEDULER:
             assert self.connector_scheduler is not None
             self.connector_scheduler.load_specs.clear()
+            self.connector_scheduler._shared_prefix_boundaries.clear()
             self._kv_cache_events = None
             return self.connector_scheduler.reset_store()
         return None

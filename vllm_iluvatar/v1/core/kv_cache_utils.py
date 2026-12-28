@@ -587,6 +587,7 @@ def _resize_wire_config(compute_config: KVCacheConfig) -> None:
 
 KV_CACHE_GROUP_PP_OWNERS_ATTR = "_ilu_kv_cache_group_pp_owners"
 KV_CACHE_PP_BYTES_PER_TOKEN_ATTR = "_ilu_kv_cache_pp_bytes_per_token"
+KV_CACHE_EAGLE_GROUP_IDS_ATTR = "_ilu_kv_cache_eagle_group_ids"
 
 
 def _stage_store_bytes_per_token(cfg: KVCacheConfig) -> float:
@@ -659,9 +660,15 @@ def _attach_group_pp_owners(
 
     propagated = tuple(tuple(sorted(stages)) for stages in owners_by_group)
     propagated_weights = tuple(stage_bytes_per_token)
+    eagle_group_ids = tuple(
+        gid
+        for gid in range(num_groups)
+        if any(cfg.kv_cache_groups[gid].is_eagle_group for cfg in configs)
+    )
     for cfg in configs:
         setattr(cfg, KV_CACHE_GROUP_PP_OWNERS_ATTR, propagated)
         setattr(cfg, KV_CACHE_PP_BYTES_PER_TOKEN_ATTR, propagated_weights)
+        setattr(cfg, KV_CACHE_EAGLE_GROUP_IDS_ATTR, eagle_group_ids)
 
 
 def make_get_kv_cache_configs(

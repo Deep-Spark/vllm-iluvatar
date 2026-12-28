@@ -727,3 +727,235 @@ def test_mooncake_glm_mtp_streaming_overlapping_async_saves_release_pins_and_sto
     finally:
         mc_sched.shutdown()
         worker.shutdown()
+
+
+@pytest.mark.parametrize("retention_interval", [0, 256])
+def test_mooncake_glm_mtp_hybrid_swa_end_to_end_resend_extension_and_junction(
+    monkeypatch, tmp_path, retention_interval
+):
+    """End-to-end hybrid Full(EAGLE)+SWA(non-EAGLE) with GLM MTP successor hashes."""
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_USE_V2_MODEL_RUNNER", True)
+    cluster = SharedDRAMCluster()
+    core = make_engine(False, num_gpu_blocks=64)
+    core.vllm_config.speculative_config.use_eagle_block_drop.return_value = True
+    core.vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
+    core.vllm_config.scheduler_config.max_num_batched_tokens = 256
+
+    mla_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    hybrid_kv_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["full_layer"], mla_spec, is_eagle_group=True),
+            KVCacheGroupSpec(["swa_layer"], swa_spec, is_eagle_group=False),
+        ],
+        prefix_cache_retention_interval=retention_interval,
+    )
+    # Rebuild scheduler with hybrid Full(EAGLE)+SWA(non-EAGLE) KV cache config.
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    core.scheduler = Scheduler(
+        vllm_config=core.vllm_config,
+        kv_cache_config=hybrid_kv_cfg,
+        structured_output_manager=core.scheduler.structured_output_manager,
+        block_size=64,
+    )
+    sched = core.scheduler
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    cfg = core.vllm_config
+    cfg.model_config.model = "GLM-5.4-SWA-MTP-Test"
+    cfg.model_config.dtype = torch.bfloat16
+    cfg.model_config.use_mla = True
+    cfg.parallel_config.world_size = 1
+    cfg.parallel_config.tensor_parallel_size = 1
+    cfg.parallel_config.pipeline_parallel_size = 1
+    cfg.parallel_config.data_parallel_size = 1
+    cfg.parallel_config.data_parallel_rank = 0
+    cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.cache_config.kv_cache_layout = "LBHNC"
+    cfg.kv_events_config = None
+    cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="IluMooncakeStoreConnector",
+        kv_role="kv_both",
+        engine_id=f"glm54-hybrid-swa-{retention_interval}",
+        kv_connector_extra_config={
+            "protocol": "tcp",
+            "mode": "standalone-store",
+            "master_server_address": "127.0.0.1:50051",
+            "metadata_server": "http://127.0.0.1:8080/metadata",
+            "local_hostname": "127.0.0.1",
+            "global_segment_size": 0,
+            "local_buffer_size": 0,
+            "load_async": True,
+            "lookup_async": False,
+            "save_decode_cache": False,
+        },
+    )
+    kv_caches = {
+        "full_layer": torch.zeros((64, 64, 128), dtype=torch.bfloat16),
+        "swa_layer": torch.zeros((64, 64, 128), dtype=torch.bfloat16),
+    }
+    worker = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, hybrid_kv_cfg)
+    worker.register_kv_caches(kv_caches)
+    mc_sched = IluMooncakeStoreConnector(cfg, KVConnectorRole.SCHEDULER, hybrid_kv_cfg)
+    sched.connector = mc_sched
+    mc_sched.bind_kv_cache_manager(sched.kv_cache_manager)
+    if core.request_block_hasher is None:
+        core.request_block_hasher = get_request_block_hasher(
+            sched.hash_block_size, get_hash_fn_by_name("sha256")
+        )
+
+    def _run_hybrid_worker_step(step):
+        mc_meta = _extract_mc_meta(step)
+        worker.bind_connector_metadata(mc_meta)
+        worker.handle_preemptions(mc_meta)
+        worker.start_load_kv(None)  # type: ignore[arg-type]
+        if worker.connector_worker is not None:
+            worker.connector_worker.recv_request_queue.join()
+        worker.wait_for_save()
+        if worker.connector_worker and worker.connector_worker.kv_send_thread:
+            worker.connector_worker.kv_send_thread.request_queue.join()
+        worker_meta = worker.build_connector_worker_meta()
+        done_sending, done_recving = worker.get_finished(set(step.finished_req_ids))
+        worker.clear_connector_metadata()
+        return KVConnectorOutput(
+            finished_sending=done_sending or None,
+            finished_recving=done_recving or None,
+            kv_connector_worker_meta=worker_meta,
+        )
+
+    def _run_prefill_to_done(req_name: str, token_ids: list[int], fill_val: float):
+        add(core, token_ids, params(1), req_name, resumable=False)
+        finished = False
+        while not finished:
+            step = sched.schedule()
+            if req_name not in step.num_scheduled_tokens:
+                # Async Mooncake KV load step (WAITING_FOR_REMOTE_KVS).
+                out = _run_hybrid_worker_step(step)
+                complete(sched, step, [], kv_connector_output=out)
+                continue
+            full_bids, swa_bids = sched.kv_cache_manager.get_block_ids(req_name)
+            for idx, bid in enumerate(full_bids):
+                if bid != 0 and kv_caches["full_layer"][bid].abs().sum() == 0:
+                    kv_caches["full_layer"][bid].fill_(fill_val + idx)
+            for idx, bid in enumerate(swa_bids):
+                if bid != 0 and kv_caches["swa_layer"][bid].abs().sum() == 0:
+                    kv_caches["swa_layer"][bid].fill_(fill_val + 1000.0 + idx)
+            out = _run_hybrid_worker_step(step)
+            req_obj = sched.requests[req_name]
+            is_last = req_obj.num_computed_tokens >= req_obj.num_tokens
+            complete(
+                sched,
+                step,
+                [[550]] if is_last else [[]],
+                kv_connector_output=out,
+            )
+            if is_last:
+                finished = True
+        cleanup = sched.schedule()
+        cleanup_out = _run_hybrid_worker_step(cleanup)
+        complete(sched, cleanup, [], kv_connector_output=cleanup_out)
+
+    try:
+        # 1. Request A: 643-token chunked prefill (chunk=256 -> 3 chunks: 256, 256, 131).
+        toks_a = list(range(643))
+        _run_prefill_to_done("req-a", toks_a, fill_val=10.0)
+
+        # Evict entire GPU prefix cache so subsequent requests MUST hit Mooncake DRAM!
+        assert sched.reset_prefix_cache()
+        kv_caches["full_layer"].zero_()
+        kv_caches["swa_layer"].zero_()
+
+        # 2. Exact resend (643 tokens) hits 576 tokens (9 blocks) from Mooncake DRAM
+        # via async load and restores bit-exact KV for both Full [0..8] and SWA [7, 8]!
+        req_resend, _ = core.preprocess_add_request(
+            raw("req-resend", toks_a, params(1))
+        )
+        matched_resend, is_async = mc_sched.get_num_new_matched_tokens(req_resend, 0)
+        assert (matched_resend, is_async) == (576, True)
+
+        add(core, toks_a, params(1), "req-resend-exec", resumable=False)
+        step_load = sched.schedule()
+        assert step_load.num_scheduled_tokens == {}
+        out_load = _run_hybrid_worker_step(step_load)
+        assert out_load.finished_recving == {"req-resend-exec"}
+        complete(sched, step_load, [], kv_connector_output=out_load)
+
+        step_r = sched.schedule()
+        assert step_r.num_scheduled_tokens == {"req-resend-exec": 643 - 576}
+        out_r = _run_hybrid_worker_step(step_r)
+        full_r, swa_r = sched.kv_cache_manager.get_block_ids("req-resend-exec")
+        assert torch.allclose(
+            kv_caches["full_layer"][full_r[0]],
+            torch.full((64, 128), 10.0, dtype=torch.bfloat16),
+        )
+        assert torch.allclose(
+            kv_caches["swa_layer"][swa_r[7]],
+            torch.full((64, 128), 1017.0, dtype=torch.bfloat16),
+        )
+        assert torch.allclose(
+            kv_caches["swa_layer"][swa_r[8]],
+            torch.full((64, 128), 1018.0, dtype=torch.bfloat16),
+        )
+        complete(sched, step_r, [[551]], kv_connector_output=out_r)
+        cleanup_r = sched.schedule()
+        complete(
+            sched,
+            cleanup_r,
+            [],
+            kv_connector_output=_run_hybrid_worker_step(cleanup_r),
+        )
+
+        # 3. Multi-turn extension (771 tokens sharing first 643) hits 576 tokens!
+        toks_ext = toks_a + list(range(2000, 2128))
+        req_ext, _ = core.preprocess_add_request(raw("req-ext", toks_ext, params(1)))
+        assert mc_sched.get_num_new_matched_tokens(req_ext, 0) == (576, True)
+
+        # 4. Shared-prefix sibling B (385 shared tokens so block 5's GLM MTP
+        # successor token at index 384 also matches -> Full hits 384 - 64 = 320)
+        # after GPU eviction:
+        assert sched.reset_prefix_cache()
+        toks_b = toks_a[:385] + list(range(6000, 6258))
+        req_b_probe, _ = core.preprocess_add_request(
+            raw("req-b-probe", toks_b, params(1))
+        )
+        matched_b, _ = mc_sched.get_num_new_matched_tokens(req_b_probe, 0)
+        if retention_interval == 256:
+            # Periodic checkpoints give immediate first-sibling hit at 256 + junction 320!
+            assert matched_b == 256
+            assert req_b_probe.shared_prefix_boundary == 320
+        else:
+            # Sparse retention_interval=0 discovers junction 320 from Mooncake DRAM!
+            assert matched_b == 0
+            assert req_b_probe.shared_prefix_boundary == 320
+
+        # Execute Request B -> async load + compute pins SWA checkpoint at junction 320!
+        _run_prefill_to_done("req-b-exec", toks_b, fill_val=20.0)
+        assert sched.reset_prefix_cache()
+
+        # Request C sharing the same 385-token prefix now hits 320 in BOTH modes!
+        toks_c = toks_a[:385] + list(range(9000, 9258))
+        req_c_probe, _ = core.preprocess_add_request(
+            raw("req-c-probe", toks_c, params(1))
+        )
+        assert mc_sched.get_num_new_matched_tokens(req_c_probe, 0) == (320, True)
+    finally:
+        mc_sched.shutdown()
+        worker.shutdown()

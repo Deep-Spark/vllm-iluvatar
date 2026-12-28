@@ -197,6 +197,24 @@ class MooncakeStoreCoordinator:
             gid for g in attention_groups if g.use_eagle for gid in g.group_ids
         }
 
+    def replay_boundaries(self, num_prompt_tokens: int | None) -> tuple[int, ...]:
+        """Positions a later request replaying this prompt can resume at.
+
+        Mirrors ``KVCacheCoordinator.get_replay_boundaries``: when any cache
+        group applies the EAGLE/MTP last-block drop on lookup, non-EAGLE sparse
+        groups (e.g. sliding-window attention) must retain checkpoints one
+        ``lcm_block_size`` below both the exact-resend and extension boundaries
+        so lookups after the EAGLE drop find their required contiguous window.
+        """
+        if num_prompt_tokens is None or num_prompt_tokens <= 0:
+            return ()
+        if not self.eagle_group_ids:
+            return (num_prompt_tokens - 1,)
+        block = self.lcm_block_size
+        resend = (num_prompt_tokens - 1) // block * block
+        extension = num_prompt_tokens // block * block
+        return tuple(sorted({max(resend - block, 0), max(extension - block, 0)}))
+
     def find_longest_cache_hit(
         self,
         block_hashes: Sequence[BlockHash],
@@ -205,14 +223,29 @@ class MooncakeStoreCoordinator:
         *,
         apply_eagle: bool = True,
     ) -> tuple[tuple[list[bool], ...], int]:
-        blocks_per_group, hit_length = self._find_hit_blocks(
+        masks, hit_length, _ = self.find_longest_cache_hit_with_junction(
             block_hashes, max_length, cached_block_pool, apply_eagle=apply_eagle
+        )
+        return masks, hit_length
+
+    def find_longest_cache_hit_with_junction(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        apply_eagle: bool = True,
+    ) -> tuple[tuple[list[bool], ...], int, int]:
+        blocks_per_group, hit_length, shared_prefix_boundary = (
+            self._find_hit_blocks_with_junction(
+                block_hashes, max_length, cached_block_pool, apply_eagle=apply_eagle
+            )
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
             for blocks in blocks_per_group
         )
-        return masks, hit_length
+        return masks, hit_length, shared_prefix_boundary
 
     def load_mask(
         self,
@@ -232,12 +265,14 @@ class MooncakeStoreCoordinator:
         aligned_token_len: int,
         start_token: int = 0,
         num_prompt_tokens: int | None = None,
+        shared_prefix_boundary: int = 0,
     ) -> tuple[list[bool] | None, ...]:
         return self._reachable_masks(
             aligned_token_len,
             start_token,
             retention_interval=self.retention_interval,
             num_prompt_tokens=num_prompt_tokens,
+            shared_prefix_boundary=shared_prefix_boundary,
             exclude_mamba=True,
         )
 
@@ -259,12 +294,19 @@ class MooncakeStoreCoordinator:
         *,
         retention_interval: int | None,
         num_prompt_tokens: int | None,
+        shared_prefix_boundary: int = 0,
         exclude_mamba: bool = False,
     ) -> tuple[list[bool] | None, ...]:
         mask_alignment = self.hit_alignment
         assert aligned_token_len % mask_alignment == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
             f"{mask_alignment}"
+        )
+        base_boundaries = self.replay_boundaries(num_prompt_tokens)
+        reachable_boundaries: tuple[int, ...] = (
+            (*base_boundaries, shared_prefix_boundary)
+            if shared_prefix_boundary > 0
+            else base_boundaries
         )
         masks: list[list[bool] | None] = []
         for g_idx, g in enumerate(self.kv_cache_groups):
@@ -277,9 +319,6 @@ class MooncakeStoreCoordinator:
             manager_cls = KVCacheSpecRegistry.get_manager_class(spec)
             assert manager_cls is not None
             use_eagle = g_idx in self.eagle_group_ids
-            reachable_boundaries = (
-                () if num_prompt_tokens is None else (num_prompt_tokens - 1,)
-            )
             mask = manager_cls.reachable_block_mask(
                 start_block=start_chunk,
                 end_block=end_chunk,
@@ -310,6 +349,19 @@ class MooncakeStoreCoordinator:
         *,
         apply_eagle: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        blocks_per_group, hit_length, _ = self._find_hit_blocks_with_junction(
+            block_hashes, max_length, cached_block_pool, apply_eagle=apply_eagle
+        )
+        return blocks_per_group, hit_length
+
+    def _find_hit_blocks_with_junction(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+        *,
+        apply_eagle: bool = True,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         alignment_tokens = self.hit_alignment
         if len(self.attention_groups) == 1:
             spec, group_ids, manager_cls, group_eagle = self.attention_groups[0]
@@ -326,10 +378,11 @@ class MooncakeStoreCoordinator:
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
             for gid, blks in zip(group_ids, hit_blocks, strict=True):
                 blocks_by_group[gid] = blks
-            return tuple(blocks_by_group), hit_length
+            return tuple(blocks_by_group), hit_length, 0
 
         num_groups = len(self.kv_cache_groups)
         hit_length = max_length
+        longest_hit_length = 0
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
         hit_length_by_group: list[int] = [0] * num_groups
 
@@ -386,11 +439,32 @@ class MooncakeStoreCoordinator:
                     hit_blocks_by_group[gid] = blocks
                     hit_length_by_group[gid] = _new_hit_length
 
+                longest_hit_length = max(longest_hit_length, curr_hit_length)
+
             if curr_hit_length >= hit_length:
                 break
             hit_length = curr_hit_length
             if is_simple_hybrid:
                 break
+
+        full_groups = [
+            g for g in self.attention_groups if isinstance(g.spec, FullAttentionSpec)
+        ]
+        if full_groups:
+            candidate_boundary = min(
+                hit_length_by_group[g.group_ids[0]] for g in full_groups
+            )
+            if (
+                apply_eagle
+                and self.eagle_group_ids
+                and not any(g.use_eagle for g in full_groups)
+            ):
+                candidate_boundary = max(0, candidate_boundary - self.lcm_block_size)
+        else:
+            candidate_boundary = longest_hit_length
+        shared_prefix_boundary = (
+            candidate_boundary if candidate_boundary > hit_length else 0
+        )
 
         for group in self.attention_groups:
             if not isinstance(group.spec, FullAttentionSpec):
@@ -405,4 +479,5 @@ class MooncakeStoreCoordinator:
         return (
             tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
             hit_length,
+            shared_prefix_boundary,
         )

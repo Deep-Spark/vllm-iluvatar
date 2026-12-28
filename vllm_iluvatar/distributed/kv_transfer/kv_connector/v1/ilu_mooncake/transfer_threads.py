@@ -712,6 +712,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             token_len,
             save_start,
             num_prompt_tokens=req_meta.num_prompt_tokens,
+            shared_prefix_boundary=req_meta.shared_prefix_boundary,
         )
         starts: list[int] = []
         ends: list[int] = []

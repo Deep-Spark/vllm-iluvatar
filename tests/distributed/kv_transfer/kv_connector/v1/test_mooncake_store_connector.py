@@ -641,7 +641,28 @@ def test_protocol_codec_and_ipc_socket_isolation() -> None:
             TailKeyBoundary(group_id=1, num_tokens=400),
         ),
     )
-    assert decode_lookup_response(encode_lookup_response(original)) == original
+    encoded_legacy = encode_lookup_response(original)
+    assert len(encoded_legacy) == 4 + 2 * 8
+    assert decode_lookup_response(encoded_legacy) == original
+
+    # Extended format carrying shared_prefix_boundary (> 0) with and without tail keys.
+    junction_only = MooncakeLookupResult(hit_length=0, shared_prefix_boundary=49920)
+    encoded_junction = encode_lookup_response(junction_only)
+    assert len(encoded_junction) == 8
+    assert decode_lookup_response(encoded_junction) == junction_only
+
+    junction_with_tails = MooncakeLookupResult(
+        hit_length=49152,
+        tail_key_boundaries=(TailKeyBoundary(group_id=0, num_tokens=49152),),
+        shared_prefix_boundary=49920,
+    )
+    encoded_both = encode_lookup_response(junction_with_tails)
+    assert len(encoded_both) == 16
+    assert decode_lookup_response(encoded_both) == junction_with_tails
+
+    for bad_len in (0, 3, 5, 6, 7):
+        with pytest.raises(ValueError, match="Invalid Mooncake lookup response length"):
+            decode_lookup_response(b"\x00" * bad_len)
 
     mk = lambda eid: SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_index=0),
@@ -3799,3 +3820,296 @@ def test_scheduler_shared_invalid_block_ids_keeps_peer_in_sync(
         assert metas_by_id["req-shared-2"].token_ids == tokens[48:64]
     finally:
         sched_conn.shutdown()
+
+
+def test_hybrid_swa_eagle_replay_boundaries_and_shared_prefix_junction() -> None:
+    """Hybrid Full(EAGLE) + SWA(non-EAGLE) aligns store boundaries & Marconi junctions."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.coordinator import (
+        ExternalCachedBlockPool,
+        MooncakeStoreCoordinator,
+    )
+
+    mla_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    groups = [
+        KVCacheGroupSpec(["layers.0.attn"], mla_spec, is_eagle_group=True),
+        KVCacheGroupSpec(["layers.26.cycle1.attn"], swa_spec, is_eagle_group=False),
+    ]
+
+    # 1. Sparse retention_interval=0: replay boundaries must mirror
+    # KVCacheCoordinator.get_replay_boundaries (EAGLE shift -1 block).
+    coord = MooncakeStoreCoordinator(
+        groups,
+        scheduler_block_size=64,
+        hash_block_size=64,
+        use_eagle=True,
+        retention_interval=0,
+    )
+    assert coord.eagle_group_ids == {0}
+    assert coord.replay_boundaries(75843) == (75776,)
+    assert coord.replay_boundaries(75840) == (75712, 75776)
+
+    def _simulate_store(
+        coordinator: MooncakeStoreCoordinator,
+        hashes: list[BlockHash],
+        prompt_len: int,
+        *,
+        chunk_tokens: int | None = None,
+        shared_prefix_boundary: int = 0,
+    ) -> set[tuple[int, bytes]]:
+        stored: set[tuple[int, bytes]] = set()
+        aligned_end = len(hashes) * 64
+        step = chunk_tokens or aligned_end
+        start = 0
+        while start < aligned_end:
+            end = min(aligned_end, start + step)
+            masks = coordinator.store_mask(
+                end,
+                start,
+                num_prompt_tokens=prompt_len,
+                shared_prefix_boundary=shared_prefix_boundary,
+            )
+            start_blk = start // 64
+            end_blk = end // 64
+            for g_idx, mask in enumerate(masks):
+                for blk in range(start_blk, end_blk):
+                    if mask is None or mask[blk - start_blk]:
+                        stored.add((g_idx, bytes(hashes[blk])))
+            start = end
+        return stored
+
+    # 1a. Non-aligned prompt (643 tokens = 10 full blocks + 3):
+    # SWA must save blocks [7, 8] (ending at 576 = 640 - 64), NOT [8, 9].
+    toks_a = list(range(643))
+    hashes_a = _make_hashes(toks_a, 64)
+    masks_a = coord.store_mask(640, 0, num_prompt_tokens=643)
+    assert masks_a[0] is None
+    assert masks_a[1] == [i in (7, 8) for i in range(10)]
+
+    # Verify both single-shot and chunked prefill (straddling [7, 8] at 512) hit 576.
+    for chunk_sz in (None, 256):
+        stored = _simulate_store(coord, hashes_a, 643, chunk_tokens=chunk_sz)
+        pool = ExternalCachedBlockPool(64, stored)
+        # Exact resend (max_length = 640, capped at 643 - 1 aligned = 640):
+        _, hit_resend, junc_resend = coord.find_longest_cache_hit_with_junction(
+            hashes_a, 640, pool
+        )
+        assert hit_resend == 576
+        assert junc_resend == 0
+        # Multi-turn extension (771 tokens sharing first 643):
+        ext_hashes = _make_hashes(toks_a + list(range(2000, 2128)), 64)
+        _, hit_ext, _ = coord.find_longest_cache_hit_with_junction(
+            ext_hashes, 768, pool
+        )
+        assert hit_ext == 576
+
+    # 1b. Block-aligned prompt (640 tokens = 10 full blocks):
+    # SWA must save [6, 7, 8] to cover both exact resend (512) and extension (576).
+    toks_aligned = list(range(640))
+    hashes_aligned = _make_hashes(toks_aligned, 64)
+    masks_aligned = coord.store_mask(640, 0, num_prompt_tokens=640)
+    assert masks_aligned[1] == [i in (6, 7, 8) for i in range(10)]
+    stored_aligned = _simulate_store(coord, hashes_aligned, 640)
+    pool_aligned = ExternalCachedBlockPool(64, stored_aligned)
+    # Exact resend: max usable length is align(640 - 1) = 576 -> EAGLE drops to 512.
+    _, hit_aligned_resend, _ = coord.find_longest_cache_hit_with_junction(
+        hashes_aligned, 576, pool_aligned
+    )
+    assert hit_aligned_resend == 512
+    # Multi-turn extension (704 tokens): Group 0 matches 640 -> EAGLE drops to 576.
+    hashes_aligned_ext = _make_hashes(toks_aligned + list(range(3000, 3064)), 64)
+    _, hit_aligned_ext, _ = coord.find_longest_cache_hit_with_junction(
+        hashes_aligned_ext, 704, pool_aligned
+    )
+    assert hit_aligned_ext == 576
+
+    # 2. Shared-prefix junction detection (Marconi after GPU eviction):
+    # Request B shares first 320 tokens (5 blocks) with Request A, then diverges.
+    stored_ab = _simulate_store(coord, hashes_a, 643)
+    toks_b = toks_a[:320] + list(range(5000, 5323))
+    hashes_b = _make_hashes(toks_b, 64)
+    _, hit_b, junc_b = coord.find_longest_cache_hit_with_junction(
+        hashes_b, 640, ExternalCachedBlockPool(64, stored_ab)
+    )
+    assert hit_b == 0
+    assert junc_b == 256  # Full hit 320 - 64 (EAGLE drop)
+
+    # Request B stores with shared_prefix_boundary=256 -> pins SWA [2, 3] + tail [7, 8].
+    stored_ab |= _simulate_store(
+        coord, hashes_b, 643, chunk_tokens=256, shared_prefix_boundary=junc_b
+    )
+    # Request C sharing the same 320-token prefix hits 256 directly from Mooncake!
+    toks_c = toks_a[:320] + list(range(9000, 9323))
+    hashes_c = _make_hashes(toks_c, 64)
+    _, hit_c, junc_c = coord.find_longest_cache_hit_with_junction(
+        hashes_c, 640, ExternalCachedBlockPool(64, stored_ab)
+    )
+    assert hit_c == 256
+    assert junc_c == 0
+
+    # 3. Periodic retention_interval=256: FIRST sibling hits immediately without warmup!
+    coord_periodic = MooncakeStoreCoordinator(
+        groups,
+        scheduler_block_size=64,
+        hash_block_size=64,
+        use_eagle=True,
+        retention_interval=256,
+    )
+    stored_p = _simulate_store(coord_periodic, hashes_a, 643, chunk_tokens=256)
+    # Request B2 shares 384 tokens (6 blocks) -> Full drops to 320, SWA hits period 256!
+    toks_b2 = toks_a[:384] + list(range(7000, 7259))
+    hashes_b2 = _make_hashes(toks_b2, 64)
+    _, hit_b2, junc_b2 = coord_periodic.find_longest_cache_hit_with_junction(
+        hashes_b2, 640, ExternalCachedBlockPool(64, stored_p)
+    )
+    assert hit_b2 == 256
+    assert junc_b2 == 320
+
+
+def test_pp_global_eagle_group_propagation_across_stages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Non-uniform PP propagates global is_eagle_group so rank 0 and owning stages agree."""
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.coordinator import (
+        ExternalCachedBlockPool,
+    )
+    from vllm_iluvatar.v1.core.kv_cache_utils import KV_CACHE_EAGLE_GROUP_IDS_ATTR
+
+    mla_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    swa_spec = SlidingWindowMLASpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+    )
+    draft_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+
+    # PP0 owns only full layer 0 (not the draft eagle group); PP1 owns full layer 1,
+    # SWA loop layer, and draft eagle group 2.
+    pp0_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.0.attn"], mla_spec, is_eagle_group=False),
+            KVCacheGroupSpec([], swa_spec, is_eagle_group=False),
+            KVCacheGroupSpec([], draft_spec, is_eagle_group=False),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    pp1_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["model.layers.1.attn"], mla_spec, is_eagle_group=False),
+            KVCacheGroupSpec(
+                ["model.layers.1.cycle1.attn"], swa_spec, is_eagle_group=False
+            ),
+            KVCacheGroupSpec(["mtp.layers.0.attn"], draft_spec, is_eagle_group=True),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    vllm_cfg_pp0 = _make_vllm_cfg(
+        "pp-eagle-prop",
+        use_mla=True,
+        block_size=64,
+        rank=0,
+        pp_size=2,
+        extra_config={
+            "protocol": "tcp",
+            "mode": "standalone-store",
+            "local_hostname": "127.0.0.1",
+            "global_segment_size": 0,
+            "local_buffer_size": 0,
+        },
+    )
+    vllm_cfg_pp0.speculative_config = SimpleNamespace(use_eagle_block_drop=lambda: True)
+    wrapped = make_get_kv_cache_configs(lambda *_args, **_kw: [pp0_cfg, pp1_cfg])
+    configs = wrapped(vllm_cfg_pp0, [{}, {}], [1024, 1024])
+    assert getattr(configs[0], KV_CACHE_EAGLE_GROUP_IDS_ATTR) == (2,)
+    assert getattr(configs[1], KV_CACHE_EAGLE_GROUP_IDS_ATTR) == (2,)
+
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    worker_pp0 = IluMooncakeStoreConnector(
+        vllm_cfg_pp0, KVConnectorRole.WORKER, configs[0]
+    )
+    vllm_cfg_pp1 = _make_vllm_cfg(
+        "pp-eagle-prop",
+        use_mla=True,
+        block_size=64,
+        rank=1,
+        pp_size=2,
+        extra_config=vllm_cfg_pp0.kv_transfer_config.kv_connector_extra_config,
+    )
+    vllm_cfg_pp1.speculative_config = vllm_cfg_pp0.speculative_config
+    worker_pp1 = IluMooncakeStoreConnector(
+        vllm_cfg_pp1, KVConnectorRole.WORKER, configs[1]
+    )
+    try:
+        assert worker_pp0.connector_worker is not None
+        assert worker_pp1.connector_worker is not None
+        # Without global propagation, PP0 would see no is_eagle_group and fall back
+        # to marking ALL groups {0, 1, 2} as EAGLE!
+        assert worker_pp0.connector_worker.coord.eagle_group_ids == {2}
+        assert worker_pp1.connector_worker.coord.eagle_group_ids == {2}
+        assert worker_pp0.connector_worker.coord.replay_boundaries(643) == (576,)
+        assert worker_pp1.connector_worker.coord.replay_boundaries(643) == (576,)
+
+        # 3-group separate-draft hybrid ([Full(non-eagle), SWA(non-eagle), Draft(Full, eagle)]):
+        # shared_prefix_boundary must reflect the post-EAGLE-drop Full hit, not pre-drop Group 0.
+        coord_3g = worker_pp0.connector_worker.coord
+        toks_a = list(range(643))
+        hashes_a = _make_hashes(toks_a, 64)
+        stored_3g: set[tuple[int, bytes]] = set()
+        masks_a = coord_3g.store_mask(640, start_token=0, num_prompt_tokens=643)
+        for gid, mask in enumerate(masks_a):
+            for idx in range(10):
+                if mask is None or mask[idx]:
+                    stored_3g.add((gid, bytes(hashes_a[idx])))
+
+        # Exact resend of 643 tokens hits 576 with NO spurious shared_prefix_boundary=640.
+        _, hit_resend, junc_resend = coord_3g.find_longest_cache_hit_with_junction(
+            hashes_a, 640, ExternalCachedBlockPool(64, stored_3g)
+        )
+        assert (hit_resend, junc_resend) == (576, 0)
+
+        # Sibling B shares 320 tokens (blocks 0..4): Group 0 hits 320, Draft drops to 256 ->
+        # SWA misses (0) and junction must be post-drop 256 (not 320).
+        toks_b = toks_a[:320] + list(range(5000, 5323))
+        hashes_b = _make_hashes(toks_b, 64)
+        _, hit_b, junc_b = coord_3g.find_longest_cache_hit_with_junction(
+            hashes_b, 640, ExternalCachedBlockPool(64, stored_3g)
+        )
+        assert (hit_b, junc_b) == (0, 256)
+
+        # Storing Sibling B with shared_prefix_boundary=256 pins SWA blocks [2, 3],
+        # so Sibling C sharing the same 320 tokens hits 256 with junction 0.
+        masks_b = coord_3g.store_mask(
+            640, start_token=0, num_prompt_tokens=643, shared_prefix_boundary=junc_b
+        )
+        for gid, mask in enumerate(masks_b):
+            for idx in range(10):
+                if mask is None or mask[idx]:
+                    stored_3g.add((gid, bytes(hashes_b[idx])))
+        toks_c = toks_a[:320] + list(range(8000, 8323))
+        hashes_c = _make_hashes(toks_c, 64)
+        _, hit_c, junc_c = coord_3g.find_longest_cache_hit_with_junction(
+            hashes_c, 640, ExternalCachedBlockPool(64, stored_3g)
+        )
+        assert (hit_c, junc_c) == (256, 0)
+    finally:
+        worker_pp0.shutdown()
+        worker_pp1.shutdown()

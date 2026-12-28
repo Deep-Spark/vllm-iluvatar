@@ -48,6 +48,9 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_iluvatar.v1.core.kv_cache_utils import (
+    KV_CACHE_EAGLE_GROUP_IDS_ATTR as STORE_EAGLE_GROUP_IDS_ATTR,
+)
+from vllm_iluvatar.v1.core.kv_cache_utils import (
     KV_CACHE_PP_BYTES_PER_TOKEN_ATTR as STORE_PP_BYTES_PER_TOKEN_ATTR,
 )
 
@@ -598,15 +601,22 @@ class IluMooncakeStoreWorker:
         model_config: Any,
         extra_config: Mapping[str, Any],
     ) -> None:
+        global_eagle_ids = set(
+            getattr(kv_cache_config, STORE_EAGLE_GROUP_IDS_ATTR, None) or ()
+        )
         self._kv_cache_groups = [
             dataclasses.replace(
-                group,
+                kv_cache_config.kv_cache_groups[gid],
                 kv_cache_spec=resolve_dcp_kv_cache_spec(
-                    group.kv_cache_spec,
+                    kv_cache_config.kv_cache_groups[gid].kv_cache_spec,
                     self.dcp_size,
                 ),
+                is_eagle_group=(
+                    kv_cache_config.kv_cache_groups[gid].is_eagle_group
+                    or gid in global_eagle_ids
+                ),
             )
-            for group in kv_cache_config.prefix_cacheable_groups
+            for gid in self._store_group_ids
         ]
         spec_cfg = getattr(vllm_config, "speculative_config", None)
         use_eagle_block_drop = bool(
@@ -1255,23 +1265,32 @@ class IluMooncakeStoreWorker:
             pos += count
 
         cached_block_pool = ExternalCachedBlockPool(self.hash_block_size, exists_set)
-        _, hit_length = self.coord.find_longest_cache_hit(
-            block_hashes,
-            token_len,
-            cached_block_pool,
+        _, hit_length, shared_prefix_boundary = (
+            self.coord.find_longest_cache_hit_with_junction(
+                block_hashes,
+                token_len,
+                cached_block_pool,
+            )
         )
         if hit_length >= num_tokens:
             usable = self.coord.align_lookup_length(num_tokens - 1)
             if usable <= 0:
                 return MooncakeLookupResult(0)
-            _, hit_length = self.coord.find_longest_cache_hit(
-                block_hashes,
-                usable,
-                cached_block_pool,
+            _, hit_length, shared_prefix_boundary = (
+                self.coord.find_longest_cache_hit_with_junction(
+                    block_hashes,
+                    usable,
+                    cached_block_pool,
+                )
             )
+        if shared_prefix_boundary >= num_tokens:
+            shared_prefix_boundary = self.coord.align_lookup_length(num_tokens - 1)
+        if shared_prefix_boundary <= hit_length:
+            shared_prefix_boundary = 0
         return MooncakeLookupResult(
             hit_length,
             self._tail_key_boundaries(block_hashes, hit_length, cached_block_pool),
+            shared_prefix_boundary=shared_prefix_boundary,
         )
 
     def _tail_key_boundaries(

@@ -177,7 +177,12 @@ def ilu_rearrange_expert_weights_allgather(
 
     if is_profile:
         if num_moe_layers > 0 and expert_weights and expert_weights[0]:
-            largest = max(expert_weights[0], key=lambda t: t.numel() * t.element_size())
+
+            def _profile_gather_bytes(t: torch.Tensor) -> int:
+                ce, eb = _chunk_size(t)
+                return ep_size * ce * eb
+
+            largest = max(expert_weights[0], key=_profile_gather_bytes)
             chunk_e, expert_nbytes = _chunk_size(largest)
             w_chunk_u8 = (
                 largest[:chunk_e]

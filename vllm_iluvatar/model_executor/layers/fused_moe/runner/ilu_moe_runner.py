@@ -649,12 +649,19 @@ class IluMoERunner(MoERunner):
                 else:
                     router_logits = F.linear(hidden_states, self._combined_gate_weight)
             elif zero_local_tokens:
-                gate_out_dtype = (
-                    getattr(self.gate, "out_dtype", None) or hidden_states.dtype
-                )
-                router_logits = hidden_states.new_empty(
-                    (0, int(self.gate.weight.shape[0])), dtype=gate_out_dtype
-                )
+                gate_w = getattr(self.gate, "weight", None)
+                if isinstance(gate_w, torch.Tensor):
+                    raw_out_dtype = getattr(self.gate, "out_dtype", None)
+                    gate_out_dtype = (
+                        raw_out_dtype
+                        if isinstance(raw_out_dtype, torch.dtype)
+                        else hidden_states.dtype
+                    )
+                    router_logits = hidden_states.new_empty(
+                        (0, int(gate_w.shape[0])), dtype=gate_out_dtype
+                    )
+                else:
+                    router_logits, _ = self.gate(hidden_states)
             else:
                 if (
                     not has_collective_dispatch

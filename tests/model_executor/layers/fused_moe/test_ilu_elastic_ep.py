@@ -619,3 +619,36 @@ class TestEplbDpSliceAndChunkedAllgather:
                 name=n, arch=a
             )
             assert method.supports_eplb is expected
+
+    def test_profile_picks_largest_chunked_gather_peak(self, monkeypatch):
+        """Profile selects tensor with max (ep_size * chunk_e * expert_nbytes), not max full size."""
+        import numpy as np
+
+        from vllm_iluvatar.model_executor.layers.fused_moe.runner import (
+            ilu_elastic_ep as ep_mod,
+        )
+
+        # Budget = 64 bytes, ep_size = 4, num_local = 4:
+        # w_big: 12B/expert -> chunk_e = 64 // (4*12) = 1 -> peak = 48B
+        # w_small: 8B/expert -> chunk_e = 64 // (4*8) = 2 -> peak = 64B (larger chunked peak!)
+        monkeypatch.setattr(ep_mod, "_ILU_EPLB_MAX_GATHER_BYTES", 64)
+        w_big = torch.zeros((4, 12), dtype=torch.uint8)
+        w_small = torch.zeros((4, 8), dtype=torch.uint8)
+        seen_nbytes: list[int] = []
+
+        def fake_ag(out, inp, group=None):
+            seen_nbytes.append(out.numel() * out.element_size())
+
+        monkeypatch.setattr(ep_mod, "all_gather_into_tensor", fake_ag)
+        ep_mod.ilu_rearrange_expert_weights_allgather(
+            num_moe_layers=1,
+            num_local_physical_experts=4,
+            ep_rank=0,
+            ep_size=4,
+            expert_weights=[[w_big, w_small]],
+            old_global_expert_indices_cpu=np.zeros((1, 16), dtype=np.int64),
+            new_global_expert_indices_cpu=np.zeros((1, 16), dtype=np.int64),
+            ep_group=None,
+            is_profile=True,
+        )
+        assert seen_nbytes == [64]

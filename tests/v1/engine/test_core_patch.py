@@ -1066,3 +1066,68 @@ def test_initial_coalesce_non_multiple_10ms_budget_exact_remainder(
     assert wrapped(engine) is True
     assert sleeps == pytest.approx(expected_slices)
     assert sum(sleeps) == pytest.approx(budget_s)
+
+
+@pytest.mark.parametrize("rearm", [True, False])
+def test_initial_coalesce_skips_when_upstream_throttles_regardless_of_rearm(
+    monkeypatch, rearm
+):
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=rearm,
+        initial_coalesce_s=0.030,
+    )
+    sleeps = []
+
+    def all_reduce(state, op, group):
+        state[0], state[1], state[2] = 1, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+    wrapped = core._make_process_engine_step(
+        lambda _self: True,
+        community_should_throttle=lambda _self: True,
+    )
+    assert wrapped(engine) is False
+    assert sleeps == []
+
+
+def test_initial_coalesce_resets_across_dp_waves(monkeypatch):
+    """Completing wave 1 in one step and bumping current_wave re-enables coalesce on wave 2."""
+    engine = _engine(waiting=[object()], engines_running=True)
+    engine.current_wave = 1
+    engine._ilu_dp_prefill_sync_state = core.DPPrefillSyncState(
+        enabled=True,
+        max_replacement_wait_s=0.0,
+        max_defer_steps=8,
+        sync_group=engine.dp_group,
+        rearm_after_admission=True,
+        initial_coalesce_s=0.020,
+    )
+    sleeps = []
+
+    def all_reduce(state, op, group):
+        state[0], state[1], state[2] = 1, 0, 0
+
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(core.time, "sleep", lambda s: sleeps.append(s))
+    wrapped = core._make_process_engine_step(lambda _self: True)
+
+    # Wave 1: spends 20ms budget and admits immediately.
+    assert wrapped(engine) is True
+    assert sleeps == pytest.approx([0.010, 0.010])
+
+    # Same wave still waiting: does NOT re-sleep (falls back to normal throttle).
+    sleeps.clear()
+    assert wrapped(engine) is False
+    assert sleeps == []
+
+    # Wave 2 begins (no intervening ready_ranks=0 vote): resets, coalesces, and admits.
+    engine.current_wave = 2
+    sleeps.clear()
+    assert wrapped(engine) is True
+    assert sleeps == pytest.approx([0.010, 0.010])

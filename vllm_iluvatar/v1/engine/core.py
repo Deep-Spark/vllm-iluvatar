@@ -166,6 +166,7 @@ class DPPrefillSyncState:
     partial_steps: int = 0
     force_throttle: bool = False
     coalesce_exhausted_while_waiting: bool = False
+    last_coalesce_wave: int | None = None
     sync_tensor: torch.Tensor | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -395,15 +396,34 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                 continuing_ranks,
             ) = _sync_votes()
 
-            if ready_ranks == 0 or decode_ranks > 0 or continuing_ranks > 0:
+            cur_wave = getattr(self, "current_wave", None)
+            if (
+                ready_ranks == 0
+                or decode_ranks > 0
+                or continuing_ranks > 0
+                or (
+                    cur_wave is not None
+                    and prefill_sync_state.last_coalesce_wave is not None
+                    and cur_wave != prefill_sync_state.last_coalesce_wave
+                )
+            ):
                 prefill_sync_state.coalesce_exhausted_while_waiting = False
 
-            admission_allowed = True
-            if (
-                prefill_sync_state.rearm_after_admission
-                and community_should_throttle is not None
-            ):
-                admission_allowed = not community_should_throttle(self)
+            upstream_throttled = (
+                community_should_throttle(self)
+                if community_should_throttle is not None
+                and (
+                    prefill_sync_state.rearm_after_admission
+                    or prefill_sync_state.initial_coalesce_s > 0
+                )
+                else False
+            )
+            coalesce_allowed = not upstream_throttled
+            admission_allowed = (
+                not upstream_throttled
+                if prefill_sync_state.rearm_after_admission
+                else True
+            )
 
             # Opt-in bounded idle-to-prefill burst coalescing: when waking from
             # idle and admission is allowed with only a subset of DP ranks
@@ -413,7 +433,7 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
             coalesced_initial_burst = False
             if (
                 prefill_sync_state.initial_coalesce_s > 0
-                and admission_allowed
+                and coalesce_allowed
                 and not prefill_sync_state.coalesce_exhausted_while_waiting
                 and decode_ranks == 0
                 and continuing_ranks == 0
@@ -460,6 +480,7 @@ def _make_process_engine_step(orig, *, community_should_throttle=None):
                         break
                 if decode_ranks == 0 and continuing_ranks == 0 and ready_ranks > 0:
                     prefill_sync_state.coalesce_exhausted_while_waiting = True
+                    prefill_sync_state.last_coalesce_wave = cur_wave
 
             if (
                 coalesced_initial_burst

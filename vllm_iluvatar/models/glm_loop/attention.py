@@ -77,8 +77,6 @@ from .layout import build_glm_mrope_axis_map
 
 logger = init_logger(__name__)
 
-# FP8 indexer K-cache: 128 e4m3 bytes + 4-byte fp32 ue8m0 scale per token.
-_INDEXER_FP8_SCALE_BYTES = 4
 _GLM_DSA_INT8_ROW_BYTES = 624
 _GLM_DSA_INT8_STRIDE_ALIGN = 2496  # lcm(624, 64) for BLNHC + INT8 paged_mqa
 # Match IluFp8BlockScaledMMKernel's TN_V2 GEMV cutoff so M <= 16 keeps GEMV.
@@ -997,7 +995,6 @@ class GlmLoopIndexer(nn.Module):
             k_cache_dtype = torch.uint8
             scale_fmt = "ue8m0"
         elif self.use_int8_indexer:
-            k_cache_dim = self.width + _INDEXER_FP8_SCALE_BYTES
             k_cache_dtype = torch.uint8
             scale_fmt = "None"
         else:

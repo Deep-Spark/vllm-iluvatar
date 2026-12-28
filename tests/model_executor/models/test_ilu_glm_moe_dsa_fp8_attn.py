@@ -484,9 +484,7 @@ def _make_sparse_mla(
     max_batched_tokens=8192,
 ):
     """Exercise the actual constructor, including TP1's 64 local heads."""
-    monkeypatch.setenv(
-        "VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", "1" if env_enabled else "0"
-    )
+    monkeypatch.setenv("VLLM_ILU_GLM_DSA_RMS_ROPE_FP8_KV", "1" if env_enabled else "0")
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE", "0.02" if scale_frozen else "")
     monkeypatch.setenv("VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH", "")
     monkeypatch.setattr(

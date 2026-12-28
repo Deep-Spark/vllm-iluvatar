@@ -95,9 +95,6 @@ from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
 from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
     IluW8A8Int8LinearBackend,
 )
-from vllm_iluvatar.model_executor.layers.quantization.compressed_tensors.schemes import (
-    IluCompressedTensorsW8A8Int8,
-)
 from vllm_iluvatar.model_executor.layers.sparse_attn_indexer import (
     IluSparseAttnIndexer,
 )

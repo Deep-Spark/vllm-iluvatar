@@ -120,6 +120,11 @@ class IxmmLLShapeSpec:
             )
 
 
+def _recv_rows(spec: IxmmLLShapeSpec, tokens: int) -> int:
+    """Compact dispatch_low_latency_v2 row capacity: min(E_local, top_k) * EP * T."""
+    return min(spec.local_experts, spec.top_k) * spec.ep_size * tokens
+
+
 def _combine_v1_supports_tokens(spec: IxmmLLShapeSpec, tokens: int) -> bool:
     if not 0 < tokens <= _MAX_COMBINE_V1_TOKENS_PER_RANK:
         return False
@@ -127,7 +132,7 @@ def _combine_v1_supports_tokens(spec: IxmmLLShapeSpec, tokens: int) -> bool:
     slots_cap = min(spec.local_experts, rows_cap)
     if (rows_cap + 31 * slots_cap) // 32 > _MAX_COMBINE_V1_BLOCKS:
         return False
-    rows = spec.local_experts * spec.ep_size * tokens
+    rows = _recv_rows(spec, tokens)
     return (
         rows * spec.hidden_size <= _INT32_MAX
         and rows * spec.intermediate_size <= _INT32_MAX
@@ -677,7 +682,6 @@ class IxmmLLRuntime:
             envs.VLLM_ILU_IXMM_COMBINE_V2
             and getattr(self.ops, "combine_v2", None) is not None
             and getattr(self.ops, "combine_v2_workspace_size", None) is not None
-            and getattr(self.ops, "has_sort_routes", False)
             and spec.ep_size in (1, 2, 4, 8, 16)
             and spec.local_experts <= 64
         )
@@ -687,7 +691,7 @@ class IxmmLLRuntime:
             max_cap = max(valid_caps)
             self.shared_combine_v2_bytes = int(
                 self.ops.combine_v2_workspace_size(
-                    spec.local_experts * spec.ep_size * max_cap,
+                    _recv_rows(spec, max_cap),
                     spec.hidden_size,
                     spec.local_experts,
                     spec.ep_size,
@@ -713,7 +717,7 @@ class IxmmLLRuntime:
             else:
                 combine_bytes = int(
                     self.ops.combine_workspace_size(
-                        spec.local_experts * spec.ep_size * tokens,
+                        _recv_rows(spec, tokens),
                         spec.hidden_size,
                         tokens,
                         spec.top_k,
@@ -810,15 +814,17 @@ class IxmmLLRuntime:
         if envs.VLLM_ILU_FUSED_TP_AR_NORM:
             try:
                 from ixmm.comm.fused_tp_ar_resadd_norm import (
-                    fused_tp_ar_resadd_norm_quant_i8_bf16,
+                    fused_tp_ar_resadd_norm_bf16,
                     fused_tp_ar_resadd_norm_workspace_size,
                 )
             except ImportError:
-                fused_tp_ar_resadd_norm_quant_i8_bf16 = None
+                fused_tp_ar_resadd_norm_bf16 = None
                 fused_tp_ar_resadd_norm_workspace_size = None
             if (
-                fused_tp_ar_resadd_norm_quant_i8_bf16 is not None
+                fused_tp_ar_resadd_norm_bf16 is not None
                 and fused_tp_ar_resadd_norm_workspace_size is not None
+                and _supports_keyword(fused_tp_ar_resadd_norm_bf16, "quant_out")
+                and _supports_keyword(fused_tp_ar_resadd_norm_bf16, "quant_scale_out")
             ):
                 ar_max_tokens = max(max(self.capacities) * size, 64)
                 ar_bytes = int(
@@ -827,7 +833,7 @@ class IxmmLLRuntime:
                     )
                 )
                 if ar_bytes > 0:
-                    self.ops.tp_ar_norm_quant = fused_tp_ar_resadd_norm_quant_i8_bf16
+                    self.ops.tp_ar_norm_quant = fused_tp_ar_resadd_norm_bf16
                     self.tp_ar_norm_workspace_bytes = ar_bytes
                     self.tp_ar_norm_max_tokens = ar_max_tokens
                     self.tp_ar_norm_tp_size = size
@@ -850,7 +856,7 @@ class IxmmLLRuntime:
         max_tokens = max(self.sizes)
         # Decode graphs run serially on this group. Scratch can overlap across
         # token buckets; dispatch/combine signal words stay private per bucket.
-        max_rows = spec.local_experts * spec.ep_size * max_tokens
+        max_rows = _recv_rows(spec, max_tokens)
         fc1 = torch.empty(
             (max_rows, 2 * spec.intermediate_size),
             dtype=torch.bfloat16,
@@ -946,19 +952,11 @@ class IxmmLLRuntime:
                 (router_max_tokens, spec.top_k), dtype=torch.int32, device=dev
             )
 
-        routes_sorted_pool = (
-            torch.full((max_rows,), -1, dtype=torch.int32, device=dev)
-            if self.use_combine_v2
-            else None
-        )
-        perm_scratch_pool = (
-            torch.zeros((max_rows,), dtype=torch.int32, device=dev)
-            if self.use_combine_v2
-            else None
-        )
+        routes_sorted_pool = None
+        perm_scratch_pool = None
         buckets: dict[int, _BucketLocalScratch] = {}
         for tokens in self.sizes:
-            rows = spec.local_experts * spec.ep_size * tokens
+            rows = _recv_rows(spec, tokens)
             natural = torch.zeros(
                 (spec.local_experts, 3), dtype=torch.int32, device=dev
             )
@@ -1132,7 +1130,7 @@ class IxmmLLRuntime:
                     local_ws.warmup_w2,
                     local_ws.warmup_w2_scale,
                     max_scratch.natural,
-                    max_scratch.routes_sorted,
+                    max_scratch.routes,
                     max_scratch.empty_ids,
                     max_scratch.empty_weights,
                     max_scratch.out,
@@ -1703,11 +1701,16 @@ def maybe_prepare_layer(
     if runtime is None or ixmm_weights is None:
         return None
 
-    from .experts.ilu_ixmm_w4a8 import pack_w13_v4_inplace
+    from .experts.ilu_ixmm_w4a8 import can_use_v5_fc1, pack_w13_v4_inplace
 
-    v4_packed = pack_w13_v4_inplace(
-        ixmm_weights.w13_weight, ixmm_weights.w13_weight_scale
-    )
+    if can_use_v5_fc1(ixmm_weights.w13_weight):
+        # TG-300 (ivcore30) V5 FC1 consumes canonical NN weights directly and
+        # outperforms V4 by ~23 us/layer without in-place weight repacking.
+        v4_packed = False
+    else:
+        v4_packed = pack_w13_v4_inplace(
+            ixmm_weights.w13_weight, ixmm_weights.w13_weight_scale
+        )
 
     state = IxmmLLLayerState(
         runtime=runtime,
@@ -2017,40 +2020,31 @@ def run_routed_experts(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Delegate FC1 + SwiGLU quant to W4A8 compute; run fused FC2 + combine."""
+    act, act_scale = state.compute.run_ixmm_fc1_act_quant(
+        buf.recv,
+        buf.recv_scale,
+        state.weights,
+        buf.hot,
+        fc1_out=buf.fc1,
+        act_out=buf.act,
+        act_scale_out=buf.act_scale,
+    )
     use_v2 = bool(getattr(state.runtime, "use_combine_v2", False))
     if use_v2:
-        act, act_scale = state.compute.run_ixmm_fc1_act_quant(
-            buf.recv,
-            buf.recv_scale,
-            state.weights,
-            buf.hot,
-            fc1_out=buf.fc1,
-            act_out=buf.act,
-            act_scale_out=buf.act_scale,
-            routes_in=buf.routes,
-            routes_out=buf.routes_sorted,
-            perm_scratch=buf.perm_scratch,
-        )
         combine_fn = state.runtime.ops.combine_v2
         supports_epilogue = bool(
             getattr(state.runtime.ops, "combine_v2_supports_epilogue", False)
         )
-        routes_arg = buf.routes_sorted
+        # Compact deterministic dispatch_low_latency_v2 (ixmm 036f318a) already
+        # orders rows per expert by ascending (owner, token * topk + pick), so
+        # Combine V2 consumes buf.natural + buf.routes directly without sorting.
+        combine_layout = buf.natural
     else:
-        act, act_scale = state.compute.run_ixmm_fc1_act_quant(
-            buf.recv,
-            buf.recv_scale,
-            state.weights,
-            buf.hot,
-            fc1_out=buf.fc1,
-            act_out=buf.act,
-            act_scale_out=buf.act_scale,
-        )
         combine_fn = state.runtime.ops.combine
         supports_epilogue = bool(
             getattr(state.runtime.ops, "combine_supports_shared_x", False)
         )
-        routes_arg = buf.routes
+        combine_layout = buf.hot
     out_buf = buf.out if out is None else out
     extra: dict[str, Any] = {}
     if supports_epilogue and (
@@ -2064,8 +2058,8 @@ def run_routed_experts(
         act_scale,
         state.weights.w2_weight,
         state.weights.w2_weight_scale,
-        buf.hot,
-        routes_arg,
+        combine_layout,
+        buf.routes,
         ids,
         topk_weights,
         out_buf,
@@ -2236,7 +2230,11 @@ def forward(
                     shared_scale=1.0,
                 )
 
-    buffers = runtime.dispatch_send(hidden, ids, quant_input=dispatch_quant_input)
+    buffers = (
+        runtime.dispatch_send(hidden, ids, quant_input=dispatch_quant_input)
+        if dispatch_quant_input is not None
+        else runtime.dispatch_send(hidden, ids)
+    )
     shared = shared_layer(shared_input)
     runtime.dispatch_recv(buffers)
 
@@ -2426,18 +2424,18 @@ def run_ixmm_fused_tp_ar_resadd_norm_quant(
     t, h = x.shape
     q_out = torch.empty((t, h), dtype=torch.int8, device=x.device)
     scales = torch.empty((t,), dtype=torch.float32, device=x.device)
-    norm_out = torch.empty_like(x) if return_normed else None
+    norm_out = torch.empty_like(x)
     op_fn(
         x,
         res,
         weight,
         float(eps),
         res,
-        q_out,
-        scales,
         norm_out,
         tp_size=tp_size,
         workspace=workspace,
         team=0,
+        quant_out=q_out,
+        quant_scale_out=scales,
     )
-    return q_out, norm_out, res, scales
+    return q_out, (norm_out if return_normed else None), res, scales

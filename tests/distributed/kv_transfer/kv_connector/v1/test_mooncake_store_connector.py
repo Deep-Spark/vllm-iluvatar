@@ -23,7 +23,9 @@ import json
 import os
 import sys
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from types import ModuleType, SimpleNamespace
@@ -33,6 +35,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
@@ -52,15 +55,19 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     IluMooncakeStoreConnector,
     IluMooncakeStoreKVEvents,
+    mla_tp_load,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     layout as mooncake_layout,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+    worker as mooncake_worker,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.config import (
     GDS_PAGE_SIZE_BYTES,
@@ -95,6 +102,8 @@ from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.protocol
     get_zmq_rpc_path_lookup,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.transfer_threads import (
+    KVCacheStoreRecvingThread,
+    KVCacheStoreSendingThread,
     _make_mooncake_group_id,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.skip_layers import (
@@ -237,7 +246,7 @@ class FakeMooncakeClient:
                         for a, s in zip(addrs, sizes, strict=True)
                     )
                 ):
-                    out.append(-1)
+                    out.append(-704)  # Mooncake OBJECT_NOT_FOUND
                     continue
                 cursor = 0
                 for addr, sz in zip(addrs, sizes, strict=True):
@@ -776,6 +785,7 @@ def test_dsv41_paired_layout_and_skip_layers(fmt_name: str, groups: int) -> None
     saved_skip = set(_SKIP_LAYERS)
     try:
         add_skip_layers("model.layers.5.attn", "model.layers.5.attn.indexer.k_cache")
+        storages: dict[int, torch.UntypedStorage] = {}
         per_group_regions, registrations = plan_group_store_regions(
             kv_cfg,
             kv_cfg.prefix_cacheable_group_ids,
@@ -783,8 +793,19 @@ def test_dsv41_paired_layout_and_skip_layers(fmt_name: str, groups: int) -> None
             forward_context=forward_ctx,
             coalesce=True,
             honor_skip_layers=False,
+            storage_by_addr=storages,
         )
         assert len(registrations) == 3
+        assert set(storages) == {addr for addr, _ in registrations}
+        for regions in per_group_regions:
+            for region in regions:
+                view = mla_tp_load.region_byte_view(
+                    region, storages[region.storage_addr], num_blocks
+                )
+                assert view.shape == (num_blocks, region.page_bytes)
+                assert (
+                    view[1].data_ptr() == region.base_addr + region.block_stride_bytes
+                )
         main_regions, idx_regions = per_group_regions
         assert (
             sum(r.page_bytes for r in main_regions)
@@ -1577,6 +1598,254 @@ def test_dsv41_pp8_nonuniform_2p_paired_kv_sharing(tmp_path, monkeypatch) -> Non
             st.release()
 
 
+@pytest.mark.parametrize("result", [0, -1503, -802, -1, "event"])
+def test_gds_write_through_save_keeps_unsafe_source_pages_pinned(
+    tmp_path, monkeypatch, result
+):
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    cfg, kv_cfg, caches = _build_standard_setup("gds-write-through")
+    cfg.kv_transfer_config.kv_connector_extra_config.update(
+        enable_gds=True,
+        gds_write_through=True,
+        ssd_offload_path=str(tmp_path),
+    )
+    connector = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    sched = IluMooncakeStoreConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    try:
+        sched.bind_gpu_block_pool(pool)
+        connector.register_kv_caches(caches)
+        worker = connector.connector_worker
+        sender = worker.kv_send_thread
+        assert worker._gds_enabled and worker.store_config.gds_write_through
+
+        blocks = pool.get_new_blocks(2)
+        ids = ([block.block_id for block in blocks],)
+        tokens = list(range(32))
+        req = _mock_req("aborted-save", tokens, _make_hashes(tokens, 16))
+        sched.update_state_after_alloc(req, _mock_blocks(ids), 0)
+        meta = sched.build_connector_meta(
+            _sched_output(
+                new_reqs=[_new_req_data(req.request_id, tokens, ids)],
+                num_scheduled_tokens={req.request_id: len(tokens)},
+            )
+        )
+        (save,) = meta.requests
+        assert save.can_save and save.store_job_id is not None
+        assert all(block.ref_cnt == 2 for block in blocks)
+        # Model the upstream cancellation releasing the request's references.
+        sched.request_finished_all_groups(req, ids)
+        pool.free_blocks(reversed(blocks))
+        assert all(block.ref_cnt == 1 for block in blocks)
+
+        def wait_for_event():
+            if result == "event":
+                raise RuntimeError("injected producer event failure")
+
+        put_calls = []
+
+        def batch_put(keys, *args):
+            put_calls.append(keys)
+            return [result] * len(keys)
+
+        worker._has_device_regions = True
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda *args, **kwargs: SimpleNamespace(
+                record=lambda: None, synchronize=wait_for_event
+            ),
+        )
+        monkeypatch.setattr(sender.store, "batch_put_from_multi_buffers", batch_put)
+        connector.bind_connector_metadata(meta)
+        connector.wait_for_save()
+        sender.request_queue.join()
+        assert len(put_calls) == (0 if result == "event" else 1)
+        assert sender._saved_offset.get(req.request_id) == (
+            len(tokens) if result == 0 else None
+        )
+
+        if result in (-802, -1, "event"):
+            assert sender.is_live_store_job(save)
+            assert not sender.take_completed_saves()
+            with pytest.raises(RuntimeError, match="Mooncake KV save"):
+                connector.get_finished({req.request_id})
+            with pytest.raises(RuntimeError, match="Mooncake KV save"):
+                connector.wait_for_save()
+            with pytest.raises(RuntimeError, match="Mooncake KV save"):
+                connector.build_connector_worker_meta()
+            assert sched.has_pending_push_work()
+            assert all(block.ref_cnt == 1 for block in blocks)
+        else:
+            worker_meta = connector.build_connector_worker_meta()
+            assert worker_meta.completed_saves == {save.store_job_id: 1}
+            sched.update_connector_output(
+                KVConnectorOutput(kv_connector_worker_meta=worker_meta)
+            )
+            assert not sched.has_pending_push_work()
+            assert all(block.ref_cnt == 0 for block in blocks)
+    finally:
+        connector.shutdown()
+        sched.shutdown()
+
+
+@pytest.mark.parametrize("result", [0, -1503, -802, -1, "event"])
+def test_gds_write_through_direct_shutdown_protects_unsafe_source_pages(
+    tmp_path, monkeypatch, result
+):
+    cluster = SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    retained: list[Any] = []
+    monkeypatch.setattr(mooncake_worker, "_RETAINED_UNSAFE_STORES", retained)
+    cfg, kv_cfg, caches = _build_standard_setup("gds-write-through-shutdown")
+    cfg.kv_transfer_config.kv_connector_extra_config.update(
+        enable_gds=True,
+        gds_write_through=True,
+        ssd_offload_path=str(tmp_path),
+    )
+    connector = IluMooncakeStoreConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    sched = IluMooncakeStoreConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    try:
+        sched.bind_gpu_block_pool(pool)
+        connector.register_kv_caches(caches)
+        worker = connector.connector_worker
+        sender = worker.kv_send_thread
+        store = worker.store
+        registered_addrs = list(worker._registered_buffer_addrs)
+        assert registered_addrs
+
+        unregistered: list[int] = []
+        close_calls = 0
+        orig_unregister = store.unregister_buffer
+        orig_close = store.close
+
+        def spy_unregister(addr: int) -> int:
+            unregistered.append(addr)
+            return orig_unregister(addr)
+
+        def spy_close() -> int:
+            nonlocal close_calls
+            close_calls += 1
+            return orig_close()
+
+        monkeypatch.setattr(store, "unregister_buffer", spy_unregister)
+        monkeypatch.setattr(store, "close", spy_close)
+
+        blocks = pool.get_new_blocks(2)
+        ids = ([block.block_id for block in blocks],)
+        tokens = list(range(32))
+        req = _mock_req("shutdown-save", tokens, _make_hashes(tokens, 16))
+        sched.update_state_after_alloc(req, _mock_blocks(ids), 0)
+        meta = sched.build_connector_meta(
+            _sched_output(
+                new_reqs=[_new_req_data(req.request_id, tokens, ids)],
+                num_scheduled_tokens={req.request_id: len(tokens)},
+            )
+        )
+
+        def wait_for_event():
+            if result == "event":
+                raise RuntimeError("injected producer event failure")
+
+        worker._has_device_regions = True
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda *args, **kwargs: SimpleNamespace(
+                record=lambda: None, synchronize=wait_for_event
+            ),
+        )
+        monkeypatch.setattr(
+            sender.store,
+            "batch_put_from_multi_buffers",
+            lambda keys, *args: [result] * len(keys),
+        )
+        connector.bind_connector_metadata(meta)
+        connector.wait_for_save()
+        sender.request_queue.join()
+
+        # Shut down directly before any subsequent model step checks save health.
+        connector.shutdown()
+        if result in (-802, -1, "event"):
+            assert unregistered == []
+            assert close_calls == 0
+            assert worker._registered_buffer_addrs == registered_addrs
+            assert worker._retained_unsafe_store is store
+            assert retained == [store]
+        else:
+            assert unregistered == list(reversed(registered_addrs))
+            assert close_calls == 1
+            assert worker._registered_buffer_addrs == []
+            assert retained == []
+    finally:
+        connector.shutdown()
+        sched.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("exact_bytes", "first_rc", "expected_ok", "expected_errors"),
+    [
+        # Ordinary single-group / MLA-fallback read: positive short or oversize
+        # read must fail and report current plus unloaded tail blocks.
+        (False, 4, False, [10, 11]),
+        (False, 12, False, [10, 11]),
+        # Legacy binding compatibility: 0 stays accepted when exact_bytes=False.
+        (False, 0, True, []),
+        # Strict mode rejects both legacy 0 and positive short reads.
+        (True, 0, False, [10, 11]),
+        (True, 4, False, [10, 11]),
+        # Exact byte count succeeds in both modes.
+        (False, 8, True, []),
+        (True, 8, True, []),
+    ],
+)
+def test_read_keys_rejects_positive_short_read_and_keeps_legacy_zero_compat(
+    exact_bytes: bool,
+    first_rc: int,
+    expected_ok: bool,
+    expected_errors: list[int],
+) -> None:
+    batch_returns = [[first_rc], [8]]
+    seen_keys: list[list[str]] = []
+
+    class _DummyStore:
+        def batch_get_into_multi_buffers(
+            self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]
+        ) -> list[int]:
+            seen_keys.append(list(keys))
+            return batch_returns[len(seen_keys) - 1]
+
+    recv = object.__new__(mooncake_worker.KVCacheStoreRecvingThread)
+    recv.store = _DummyStore()
+    recv.tp_rank = 0
+    recv.prefer_alloc_in_same_node = False
+    recv._accepts_prefer_same_node = False
+    recv.disk_offload_buffer_budget_bytes = 0
+    recv.usable_disk_offload_buffer_budget_bytes = None
+    recv.max_load_batch_keys = 1
+    recv.max_load_batch_bytes = 0
+    recv.max_load_retries = 0
+    recv._record_operation = lambda *args, **kwargs: None
+
+    reported: list[int] = []
+    ok = recv._read_keys(
+        "req-short-read",
+        ["k0", "k1"],
+        [[100], [200]],
+        [[8], [8]],
+        [10, 11],
+        reported.extend,
+        exact_bytes=exact_bytes,
+    )
+    assert ok is expected_ok
+    assert reported == expected_errors
+    assert seen_keys == ([["k0"], ["k1"]] if expected_ok else [["k0"]])
+
+
 def test_pressure_recovery_preemption_and_load_errors(tmp_path, monkeypatch) -> None:
     cluster = SharedDRAMCluster()
     _install_fake_mooncake(monkeypatch, cluster, tmp_path)
@@ -2307,7 +2576,7 @@ def test_b1_multibatch_load_failure_and_early_collect_exception(
         def _fail_first_batch(keys, addrs, sizes, *args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return [-1] * len(keys)
+            return [-1102] * len(keys)
 
         monkeypatch.setattr(recv_t, "_batch_get", _fail_first_batch)
         recv_t._handle_request(req_meta)
@@ -2601,7 +2870,7 @@ def test_b6_hma_atomic_finish_and_fail_draining(monkeypatch, tmp_path) -> None:
         monkeypatch.setattr(
             recv_t,
             "_batch_get",
-            lambda keys, addrs, sizes, *a, **kw: [-1] * len(keys),
+            lambda keys, addrs, sizes, *a, **kw: [-1102] * len(keys),
         )
         tokens = list(range(32))
         hashes = _make_hashes(tokens, 16)
@@ -3348,10 +3617,11 @@ def test_load_sub_batch_splitting_and_lease_expired_retry(
 
         def flaky_batch_get(keys: list[str], addrs, sizes) -> list[int]:
             calls.append(list(keys))
+            written = [sum(row) for row in sizes]
             # Fail second key of the first sub-batch once with LEASE_EXPIRED (-707).
             if len(calls) == 1:
-                return [128, MOONCAKE_ERROR_LEASE_EXPIRED]
-            return [128] * len(keys)
+                written[1] = MOONCAKE_ERROR_LEASE_EXPIRED
+            return written
 
         monkeypatch.setattr(recv_t, "_batch_get", flaky_batch_get)
         tokens = list(range(64))
@@ -3463,7 +3733,7 @@ def test_load_sub_batch_splitting_and_lease_expired_retry(
             nonlocal retry_calls
             retry_calls += 1
             if retry_calls == 1:
-                return [128, MOONCAKE_ERROR_LEASE_EXPIRED]
+                return [sum(sizes[0]), MOONCAKE_ERROR_LEASE_EXPIRED]
             raise RuntimeError("transient rpc error on retry")
 
         monkeypatch.setattr(recv_t, "_batch_get", fail_on_retry_exc)
@@ -3497,7 +3767,7 @@ def test_load_sub_batch_splitting_and_lease_expired_retry(
 
         def ok_batch_get(keys: list[str], addrs, sizes) -> list[int]:
             calls.append(list(keys))
-            return [128] * len(keys)
+            return [sum(row) for row in sizes]
 
         monkeypatch.setattr(recv_t, "_batch_get", ok_batch_get)
         req_bytes = ReqMeta(
@@ -4847,6 +5117,25 @@ def test_gds_pool_staging_validation_and_env_sanitization(
         _clear_offload_env()
 
 
+def test_mla_tp_load_config(monkeypatch):
+    key = "MOONCAKE_MLA_TP_ALLGATHER_LOAD"
+    monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
+    monkeypatch.delenv(key, raising=False)
+    assert not IluMooncakeStoreConfig().mla_tp_allgather_load
+    assert not IluMooncakeStoreConfig.load({"protocol": "tcp"}).mla_tp_allgather_load
+    assert IluMooncakeStoreConfig.load(
+        {"mla_tp_allgather_load": True}
+    ).mla_tp_allgather_load
+    monkeypatch.setenv(key, "1")
+    assert IluMooncakeStoreConfig.load(
+        {"mla_tp_allgather_load": False}
+    ).mla_tp_allgather_load
+    monkeypatch.setenv(key, "0")
+    assert not IluMooncakeStoreConfig.load(
+        {"mla_tp_allgather_load": True}
+    ).mla_tp_allgather_load
+
+
 def test_gds_read_coalesce_gap_config(monkeypatch, tmp_path):
     gap_key = "MOONCAKE_GDS_READ_COALESCE_GAP_BYTES"
     for key in (
@@ -4927,3 +5216,996 @@ def test_gds_read_coalesce_gap_env_at_consecutive_setups(
         external,
     ]
     assert os.getenv(gap_key) == external
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "mla", "gds", "enabled", "replicated", "load_async", "expected"),
+    [
+        (1, True, True, True, True, True, False),
+        (2, False, True, True, True, True, False),
+        (4, True, True, False, True, True, False),
+        (4, True, False, True, True, True, False),
+        (4, True, True, True, False, True, False),
+        (2, True, True, True, True, False, False),
+        (2, True, True, True, True, True, True),
+        (4, True, True, True, True, True, True),
+    ],
+)
+def test_mla_tp_load_fast_path_gate(
+    tp_size, mla, gds, enabled, replicated, load_async, expected
+):
+    worker = object.__new__(mooncake_worker.IluMooncakeStoreWorker)
+    worker.tp_size, worker.use_mla, worker._gds_enabled = tp_size, mla, gds
+    worker.load_async = load_async
+    worker.pcp_size = worker.dcp_size = 1
+    worker.store_config = IluMooncakeStoreConfig(mla_tp_allgather_load=enabled)
+    worker._kv_cache_groups = [
+        SimpleNamespace(
+            kv_cache_spec=MLAAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+            )
+        )
+    ]
+    worker._group_tp_replication_factors = (tp_size if replicated else 1,)
+    worker.token_dbs = [
+        SimpleNamespace(
+            store_layout=GroupStoreLayout(KeyMetadata("mla", 0, 0, 0, 0), 16, 16)
+        )
+    ]
+    assert worker._can_gather_mla_tp_load() == expected
+
+
+def test_mooncake_get_mem_pool_context(monkeypatch):
+    worker = object.__new__(mooncake_worker.IluMooncakeStoreWorker)
+    worker._mem_pool = None
+    assert worker.get_mem_pool_context() is None
+    pool_context = object()
+    worker._mem_pool = object()
+
+    def use_mem_pool(pool):
+        assert pool is worker._mem_pool
+        return pool_context
+
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", use_mem_pool)
+    assert worker.get_mem_pool_context() is pool_context
+
+
+def _register_mla_gloo_worker(
+    rank, tp_size, kv_cfg, caches, forward_context=None, case="same"
+):
+    cfg = _make_vllm_cfg("mla-gloo", use_mla=True, rank=7 * tp_size + rank, pp_size=8)
+    cfg.parallel_config.tensor_parallel_size = tp_size
+    cfg.parallel_config.world_size = 8 * tp_size
+    cfg.compilation_config.static_forward_context = forward_context or {}
+    cfg.kv_transfer_config.kv_connector_extra_config["cpu_bytes_to_use"] = "1GiB"
+    cfg.kv_transfer_config.kv_connector_extra_config["load_async"] = not (
+        rank == 1 and case == "sync"
+    )
+    cluster = SharedDRAMCluster()
+    worker = mooncake_worker.IluMooncakeStoreWorker(
+        cfg,
+        kv_cfg,
+        store_factory=lambda: FakeMooncakeClient(cluster),
+        replicate_config_factory=FakeReplicateConfig,
+    )
+    worker._gds_enabled = True
+    # Register real tensor storage and layout. Stand in for CUDA residency so
+    # the CPU test can exercise the same gate and byte views.
+    plan = mooncake_worker.plan_group_store_regions
+
+    def plan_with_test_storage(*args, storage_by_addr, **kwargs):
+        result = plan(*args, **kwargs, storage_by_addr=storage_by_addr)
+        if case.startswith("tenant-"):
+            # Use the same Store key and object size in every tenant, with
+            # different payloads for the two tenant identities.
+            block_hash = _make_hashes(list(range(16)), 16)[0]
+            db = worker.token_dbs[0]
+            key = db.store_layout.key_for(0, block_hash)
+            payload = b"A" if worker.store_config.tenant_id == "tenant-a" else b"B"
+            cluster.objects[key] = payload * (
+                2 * kv_cfg.kv_cache_groups[0].kv_cache_spec.page_size_bytes
+            )
+        if storage_by_addr and not (rank == 1 and case == "cpu_storage"):
+            for address, storage in storage_by_addr.items():
+                storage_by_addr[address] = SimpleNamespace(
+                    device=SimpleNamespace(type="cuda", index=worker.device_index),
+                    backing=storage,
+                )
+        return result
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mooncake_worker, "plan_group_store_regions", plan_with_test_storage)
+        mp.setattr(
+            mooncake_worker,
+            "region_byte_view",
+            lambda region, storage, blocks: mla_tp_load.region_byte_view(
+                region, storage.backing, blocks
+            ),
+        )
+        try:
+            worker.register_kv_caches(caches)
+        except Exception:
+            worker.close()
+            raise
+    assert worker.pp_rank == 7
+    return worker
+
+
+def _check_mla_gloo_dsv41_tail(tp):
+    # Two main/indexer pairs with different block geometries on the PP tail.
+    blocks = 6
+    groups, main_layers, indexer_layers = [], [], []
+    for pos, ratio, index_block_size in ((0, 1, 256), (1, 2, 512)):
+        fmt, rows, payload_b, _, main, idx = _make_dsv41_specs(
+            "i4g32", tokens_per_state=ratio, idx_block_size=index_block_size
+        )
+        layer = f"model.layers.{36 + pos}.attn"
+        indexer = f"{layer}.indexer.k_cache"
+        main_layers.append(layer)
+        indexer_layers.append(indexer)
+        groups.extend(
+            (
+                KVCacheGroupSpec([layer], main),
+                KVCacheGroupSpec([indexer], idx),
+            )
+        )
+
+    stride = 3 * PAYLOAD_PAGE_BYTES
+    assert all(
+        g.kv_cache_spec.page_size_bytes == idx.page_size_bytes for g in groups[1::2]
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_groups=[KVCacheGroupSpec([], groups[0].kv_cache_spec), *groups],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=blocks * stride,
+                layers=main_layers,
+                layer_stride=PAYLOAD_PAGE_BYTES,
+                block_stride=stride,
+                offset=0,
+            ),
+            KVCacheTensor(
+                size=blocks * stride,
+                layers=indexer_layers,
+                layer_stride=idx.page_size_bytes,
+                block_stride=stride,
+                offset=2 * PAYLOAD_PAGE_BYTES,
+            ),
+        ],
+    )
+    setattr(
+        kv_cfg, STORE_GROUP_PP_OWNERS_ATTR, ((1, 2), (5, 6, 7), (5, 6, 7), (7,), (7,))
+    )
+    caches, fwd_context, _main_state, _idx_state = _alloc_dsv41_paired_kv(
+        kv_cfg, fmt, rows, payload_b, idx, main_layers, indexer_layers, stride
+    )
+    bad_context = dict(fwd_context)
+    if tp.rank_in_group == 1:
+        del bad_context[indexer_layers[-1]]
+    with pytest.raises(
+        RuntimeError, match=r"registration failed on ranks \[1\]"
+    ) as exc:
+        _register_mla_gloo_worker(
+            tp.rank_in_group, tp.world_size, kv_cfg, caches, bad_context
+        )
+    if tp.rank_in_group == 1:
+        assert "missing paired kv_cache_scales tensor" in str(exc.value.__cause__)
+    worker = _register_mla_gloo_worker(
+        tp.rank_in_group, tp.world_size, kv_cfg, caches, fwd_context
+    )
+    try:
+        assert len(worker._mla_group_views) == 5
+        assert not worker._mla_group_views[0]
+        slots = []
+        references = []
+        for gid, group in enumerate(groups, start=1):
+            (layer,) = group.layer_names
+            payload = caches[layer]
+            scale = fwd_context[layer].kv_cache_scales
+            assert scale.dtype == (
+                torch.float32 if layer.endswith("k_cache") else torch.float16
+            )
+            assert [r.plane for r in worker.token_dbs[gid].store_layout.regions] == [
+                "payload",
+                "index_scale" if scale.dtype == torch.float32 else "main_scale",
+            ]
+            for plane, tensor in enumerate((payload, scale)):
+                expected = (
+                    torch.arange(tensor.numel()).reshape(tensor.shape) % 127
+                    + gid * 3
+                    + plane
+                ).to(tensor.dtype)
+                references.append((tensor, expected))
+                for block in range(blocks):
+                    if (block - gid) % tp.world_size == tp.rank_in_group:
+                        tensor[block].copy_(expected[block])
+            slots.extend(
+                (gid, (bid - gid) % tp.world_size, bid) for bid in range(blocks)
+            )
+        assert mla_tp_load.rebuild_mla_kv(tp, slots, worker._mla_group_views)
+        for actual, expected in references:
+            assert torch.equal(
+                actual.contiguous().view(torch.uint8),
+                expected.contiguous().view(torch.uint8),
+            )
+    finally:
+        worker.close()
+
+
+def _check_mla_gloo_multiple_windows(tp):
+    row_bytes = 4 * 1024**2
+    blocks = 64 * 1024**2 // row_bytes + 1
+    assert blocks * row_bytes > 64 * 1024**2
+    view = torch.zeros((blocks, row_bytes), dtype=torch.uint8)
+    slots = [(0, bid % tp.world_size, bid) for bid in range(blocks)]
+    for _, owner, block in slots:
+        if owner == tp.rank_in_group:
+            view[block].fill_(block + 1)
+    gather = torch.distributed.all_gather_into_tensor
+    windows = []
+
+    def timed_gather(out, inp, **kwargs):
+        windows.append(out.numel())
+        return gather(out, inp, **kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(torch.distributed, "all_gather_into_tensor", timed_gather)
+        assert mla_tp_load.rebuild_mla_kv(tp, slots, [(view,)])
+    assert windows == [64 * 1024**2, tp.world_size * row_bytes]
+    assert torch.equal(
+        view, torch.arange(1, blocks + 1, dtype=torch.uint8)[:, None].expand_as(view)
+    )
+
+
+def _check_mla_gloo_fallback(worker, tp, caches, case):
+    req = mooncake_layout.ReqMeta(
+        "fallback",
+        16,
+        ([1], [2]),
+        _make_hashes(list(range(16)), 16),
+        load_spec=mooncake_layout.LoadSpec(0, 16, True),
+    )
+    expected = {
+        name: (torch.arange(16 * 64 * 2) + 43 * idx).to(torch.uint8)
+        for idx, name in enumerate(caches, start=1)
+    }
+    for group, db in zip(worker._kv_cache_groups, worker.token_dbs, strict=True):
+        key = db.store_layout.key_for(0, req.block_hashes[0])
+        worker.store.cluster.objects[key] = b"".join(
+            bytes(expected[name].tolist()) for name in group.layer_names
+        )
+    meta = mooncake_layout.MooncakeStoreConnectorMetadata(set(), set())
+    meta.add_request(req)
+    code = {
+        "transfer-fallback": -800,
+        "sync-fatal-fallback": -802,
+        "internal-fatal-fallback": -1,
+    }.get(case)
+    fatal = case in ("sync-fatal-fallback", "internal-fatal-fallback")
+    failed_read = case == "short-fallback" or code is not None
+    release = threading.Event()
+    if tp.rank_in_group == 1 and failed_read:
+
+        def bad_read(keys, addrs, sizes):
+            assert release.wait(timeout=10)
+            if code is not None:
+                return [code] * len(keys)
+            return [sum(row) - 1 for row in sizes]
+
+        for receiver in worker.kv_recv_threads:
+            receiver._batch_get = bad_read
+    try:
+        worker.start_load_kv(meta)
+    finally:
+        release.set()
+    worker.recv_request_queue.join()
+    poll = mooncake_layout.MooncakeStoreConnectorMetadata(set(), set())
+    if fatal:
+        assert worker._ordinary_load_pending
+        with pytest.raises(RuntimeError, match="could not fence KV page access"):
+            worker.start_load_kv(poll)
+        assert worker._mla_load_fatal
+        assert not worker.get_transfer_results(set(), meta).finished_recving
+        return
+    worker.start_load_kv(poll)
+    assert not worker._mla_load_fatal
+    done = worker.get_transfer_results(set(), meta)
+    assert done.finished_recving == {req.req_id}
+    assert done.failed_recving == (
+        {req.req_id} if failed_read and tp.rank_in_group == 1 else set()
+    )
+    assert not worker.get_block_ids_with_load_errors()
+    for group, (block,) in zip(worker._kv_cache_groups, req.block_ids, strict=True):
+        for name in group.layer_names:
+            if not (failed_read and tp.rank_in_group == 1):
+                assert torch.equal(
+                    caches[name][block].view(torch.uint8).flatten(), expected[name]
+                )
+            assert not torch.count_nonzero(caches[name][0])
+
+    output = KVConnectorOutput(
+        finished_recving=done.finished_recving, failed_recving=done.failed_recving
+    )
+    outputs = [None] * tp.world_size
+    torch.distributed.all_gather_object(outputs, output, group=tp.cpu_group)
+    aggregator = KVOutputAggregator(expected_finished_count=tp.world_size)
+    for index, result in enumerate(outputs, start=1):
+        merged = aggregator.aggregate(
+            [
+                ModelRunnerOutput(
+                    req_ids=[], req_id_to_index={}, kv_connector_output=result
+                )
+            ]
+        )
+        assert merged.kv_connector_output.finished_recving == (
+            {req.req_id} if index == tp.world_size else None
+        )
+        assert merged.kv_connector_output.failed_recving == (
+            {req.req_id} if failed_read and index == tp.world_size else set()
+        )
+
+
+def _mla_gloo_rank(rank, tp_size, rendezvous):
+    dist = torch.distributed
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=tp_size,
+        timeout=timedelta(seconds=15),
+    )
+    tp = SimpleNamespace(
+        rank_in_group=rank,
+        world_size=tp_size,
+        cpu_group=dist.group.WORLD,
+        device_group=dist.group.WORLD,
+    )
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(mooncake_worker, "get_tp_group", lambda: tp)
+            for case in (
+                "same",
+                "env",
+                "sync",
+                "missing",
+                "width",
+                "empty",
+                "order",
+                "mask",
+                "normalized-tenant",
+                "tenant-fallback",
+                "tenant-allgather",
+                "cpu_storage",
+                "short-fallback",
+                "transfer-fallback",
+                "sync-fatal-fallback",
+                "internal-fatal-fallback",
+            ):
+                different_tenant = case.startswith("tenant-")
+                if case == "normalized-tenant" or different_tenant:
+                    mp.setenv(
+                        "MOONCAKE_TENANT_ID",
+                        " tenant-b "
+                        if rank == 1 and different_tenant
+                        else " tenant-a "
+                        if rank == 1
+                        else "tenant-a",
+                    )
+                else:
+                    mp.delenv("MOONCAKE_TENANT_ID", raising=False)
+                mp.setenv(
+                    "MOONCAKE_MLA_TP_ALLGATHER_LOAD",
+                    "0"
+                    if case == "tenant-fallback"
+                    or rank == 1
+                    and (case == "env" or case.endswith("-fallback"))
+                    else "1",
+                )
+                width = 32 if rank == 1 and case == "width" else 64
+                spec = MLAAttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=width, dtype=torch.bfloat16
+                )
+                if case == "mask":
+                    spec = SlidingWindowMLASpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=width,
+                        dtype=torch.bfloat16,
+                        sliding_window=32 if rank == 1 else 64,
+                    )
+                layers = ["a", "b", "c"]
+                if rank == 1 and case == "order":
+                    layers.reverse()
+                kv_cfg = KVCacheConfig(
+                    num_blocks=4,
+                    kv_cache_tensors=[],
+                    kv_cache_groups=[
+                        KVCacheGroupSpec(layers[:2], spec),
+                        KVCacheGroupSpec(layers[2:], spec),
+                    ],
+                )
+                caches = {
+                    name: torch.zeros(4, 16, width, dtype=torch.bfloat16)
+                    for name in layers
+                }
+                if rank == 1 and case in ("missing", "empty"):
+                    del caches["a" if case == "missing" else "c"]
+                if different_tenant or case in (
+                    "sync",
+                    "missing",
+                    "width",
+                    "empty",
+                    "order",
+                    "mask",
+                ):
+                    with pytest.raises(RuntimeError, match="TP ranks disagree"):
+                        _register_mla_gloo_worker(
+                            rank, tp_size, kv_cfg, caches, case=case
+                        )
+                    continue
+                worker = _register_mla_gloo_worker(
+                    rank, tp_size, kv_cfg, caches, case=case
+                )
+                try:
+                    assert bool(worker._mla_group_views) == (
+                        case in ("same", "normalized-tenant")
+                    ), (
+                        rank,
+                        case,
+                    )
+                    if not worker._mla_group_views:
+                        _check_mla_gloo_fallback(worker, tp, caches, case)
+                finally:
+                    worker.close()
+            if tp_size == 2:
+                mp.setenv("MOONCAKE_MLA_TP_ALLGATHER_LOAD", "1")
+                _check_mla_gloo_dsv41_tail(tp)
+                _check_mla_gloo_multiple_windows(tp)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_mla_tp_registration_and_rebuild_with_real_gloo(tp_size, tmp_path):
+    assert torch.distributed.is_gloo_available()
+    torch.multiprocessing.spawn(
+        _mla_gloo_rank,
+        args=(tp_size, (tmp_path / "gloo-rendezvous").as_uri()),
+        nprocs=tp_size,
+        join=True,
+    )
+
+
+def test_logical_store_tp_single_rank_missing_scale_exits_symmetrically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1 import (
+        logical_kv_capability as logical_cap,
+    )
+    from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+        layout as mooncake_layout,
+    )
+
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.uint8,
+        tokens_per_state=1,
+        cache_dtype_str="i4g32",
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["model.layers.0.attn"], spec)],
+    )
+    capability = SimpleNamespace(
+        supports_logical_store=True,
+        layout=SimpleNamespace(kv_source_layers=(0,)),
+    )
+    monkeypatch.setattr(
+        logical_cap, "resolve_logical_kv_capability", lambda _cfg: capability
+    )
+    monkeypatch.setattr(mooncake_layout, "get_skip_layers", set)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    exchange_lock = threading.Lock()
+    slot_values: list[Any] = [None, None]
+    gather_history: list[list[Any]] = []
+    rank_local = threading.local()
+
+    def fake_all_gather_object(out_list: list[Any], obj: Any, group: Any = None):
+        assert group == "tp-cpu-group"
+        rank = rank_local.rank
+        slot_values[rank] = obj
+        barrier.wait()
+        snapshot = list(slot_values)
+        out_list[:] = snapshot
+        if rank == 0:
+            with exchange_lock:
+                gather_history.append(snapshot)
+        barrier.wait()
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather_object)
+    tp_proxy = lambda: SimpleNamespace(
+        rank_in_group=rank_local.rank,
+        world_size=2,
+        cpu_group="tp-cpu-group",
+        device_group="tp-device-group",
+    )
+    monkeypatch.setattr(mooncake_worker, "get_tp_group", tp_proxy)
+    monkeypatch.setattr(mooncake_layout, "get_tp_group", tp_proxy)
+
+    register_calls: list[tuple[int, int, int]] = []
+
+    class _FakeStore:
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+
+        def register_buffer(self, addr: int, length: int) -> int:
+            register_calls.append((self.rank, addr, length))
+            return 0
+
+    def build_worker(rank: int) -> mooncake_worker.IluMooncakeStoreWorker:
+        w = object.__new__(mooncake_worker.IluMooncakeStoreWorker)
+        w.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=2,
+                pipeline_parallel_size=1,
+            ),
+            cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+            model_config=SimpleNamespace(use_mla=True),
+        )
+        w._kv_cache_config = kv_cfg
+        w._kv_cache_groups = kv_cfg.kv_cache_groups
+        w._store_group_ids = [0]
+        w._extra_config = {}
+        w._logical_store_id = "logical-rev-tp2"
+        w._capacity_only = False
+        w._decode_writer = False
+        w._gds_enabled = False
+        w._has_device_regions = False
+        w._registered_buffer_addrs = []
+        w._recv_load_fatal = threading.Event()
+        w._mla_load_fatal = False
+        w._mla_group_views = []
+        w._mla_loads = deque()
+        w._load_tp = None
+        w._tp_gds_reads = False
+        w._ordinary_load_pending = False
+        w.rank = rank
+        w.tp_rank = rank
+        w.tp_size = 2
+        w.pp_rank = 0
+        w.pp_size = 1
+        w.device_index = 0
+        w.load_async = True
+        w.store = _FakeStore(rank)
+        w.store_config = IluMooncakeStoreConfig(mla_tp_allgather_load=False)
+        meta = mooncake_layout.KeyMetadata(
+            model_name="deepseek-v4.1-flash",
+            tp_rank=rank,
+            pcp_rank=0,
+            dcp_rank=0,
+            pp_rank=0,
+            group_id=0,
+        )
+        w.token_dbs = [
+            mooncake_layout.ChunkedTokenDatabase(
+                meta,
+                block_size=16,
+                hash_block_size=16,
+                store_layout=mooncake_layout.GroupStoreLayout(meta, 16, 16),
+            )
+        ]
+        return w
+
+    def run_rank(rank: int) -> BaseException:
+        rank_local.rank = rank
+        worker = build_worker(rank)
+        payload = torch.zeros((4, 16, 64), dtype=torch.uint8)
+        scale = torch.zeros((4, 16, 4), dtype=torch.uint8)
+        caches = {"model.layers.0.attn": payload}
+        scales = {"model.layers.0.attn": scale} if rank == 0 else {}
+        with pytest.raises(RuntimeError) as exc_info:
+            worker.register_kv_caches(caches, kv_cache_scales=scales)
+        return exc_info.value
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(run_rank, 0)
+        f1 = pool.submit(run_rank, 1)
+        err0 = f0.result(timeout=5.0)
+        err1 = f1.result(timeout=5.0)
+
+    assert "Mooncake TP logical Store planning failed on ranks [1]" in str(err0)
+    assert "Mooncake TP logical Store planning failed on ranks [1]" in str(err1)
+    assert isinstance(err1.__cause__, ValueError)
+    assert "missing paired kv_cache_scales tensor" in str(err1.__cause__)
+    assert gather_history == [[True, False]]
+    assert register_calls == []
+
+
+def _mla_cpu_min_fault_rank(rank, rendezvous, fail_at, observation):
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    from vllm_iluvatar.ilu_patch.general_patches.executor import (
+        patch_mooncake_fatal_rpc,
+    )
+
+    dist = torch.distributed
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    tp = SimpleNamespace(
+        rank_in_group=rank,
+        world_size=2,
+        cpu_group=dist.group.WORLD,
+        device_group=dist.group.WORLD,
+    )
+    patch_mooncake_fatal_rpc.register()
+    all_reduce, all_gather = dist.all_reduce, dist.all_gather_into_tensor
+    min_calls = gather_calls = 0
+
+    def reduce_then_fail(*args, **kwargs):
+        nonlocal min_calls
+        min_calls += 1
+        all_reduce(*args, **kwargs)
+        if rank == 1 and min_calls == fail_at:
+            raise RuntimeError("injected single-rank Gloo MIN failure")
+
+    def gather(*args, **kwargs):
+        nonlocal gather_calls
+        gather_calls += 1
+        return all_gather(*args, **kwargs)
+
+    worker = object.__new__(mooncake_worker.IluMooncakeStoreWorker)
+    worker._capacity_only = worker._ordinary_load_pending = worker._mla_load_fatal = (
+        False
+    )
+    worker.kv_send_thread = None
+    worker.load_async = True
+    worker._recv_load_fatal = threading.Event()
+    worker._mla_group_views = [
+        (torch.zeros((3, 16), dtype=torch.uint8),) for _ in range(2)
+    ]
+    load = mla_tp_load.MLATPLoad(
+        mooncake_layout.ReqMeta("mla", 0, ([], []), []), 2, None
+    )
+    load.slots = [(group, owner, owner + 1) for group in range(2) for owner in range(2)]
+    load.read.set_result(True)
+    worker._mla_loads = deque([load])
+    finished = set()
+    worker.kv_recv_threads = [
+        SimpleNamespace(
+            finish_mla_tp_load=lambda load, ok: finished.add(load.request.req_id)
+        )
+    ]
+    meta = mooncake_layout.MooncakeStoreConnectorMetadata(set(), set())
+
+    def execute_model():
+        try:
+            worker.start_load_kv(meta)
+        except RuntimeError as exc:
+            if rank == 1:
+                assert str(exc) == "Mooncake TP CPU MIN failed"
+                assert worker._mla_load_fatal and list(worker._mla_loads) == [load]
+                assert not finished
+                with pytest.raises(RuntimeError, match="unrecoverable GPU work"):
+                    worker.start_load_kv(meta)
+                observation.send((min_calls, gather_calls))
+            raise
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(mooncake_worker, "get_tp_group", lambda: tp)
+        mp.setattr(dist, "all_reduce", reduce_then_fail)
+        mp.setattr(dist, "all_gather_into_tensor", gather)
+        proc = object.__new__(WorkerProc)
+        proc.worker = SimpleNamespace(execute_model=execute_model)
+        proc.rank = rank
+        proc.use_async_scheduling = False
+        proc.worker_response_mq = None
+        proc._execute_worker_rpc(("execute_model", (), {}, None))
+        # Model a peer that remains alive even if the final MIN returned.
+        threading.Event().wait()
+
+
+@pytest.mark.parametrize(("fail_at", "device_gathers"), [(1, 0), (4, 1), (5, 2)])
+def test_mla_single_rank_cpu_min_failure_stops_multiproc_workers(
+    tmp_path, monkeypatch, fail_at, device_gathers
+):
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProcHandle
+
+    ctx = torch.multiprocessing.get_context("spawn")
+    observation, child_observation = ctx.Pipe(duplex=False)
+    executor = object.__new__(MultiprocExecutor)
+    executor.workers = []
+    executor.is_failed = False
+    executor.rpc_broadcast_mq = None
+    engine_notified = threading.Event()
+    executor.register_failure_callback(engine_notified.set)
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "1")
+    rendezvous = (tmp_path / "gloo-min-fault").as_uri()
+    try:
+        for rank in range(2):
+            proc = ctx.Process(
+                target=_mla_cpu_min_fault_rank,
+                args=(rank, rendezvous, fail_at, child_observation),
+            )
+            proc.start()
+            executor.workers.append(WorkerProcHandle(proc, rank, None, []))
+        child_observation.close()
+        executor.start_worker_monitor()
+        assert observation.poll(30), "rank 1 did not report a fatal CPU MIN"
+        assert observation.recv() == (fail_at, device_gathers)
+        assert engine_notified.wait(10)
+        assert executor.is_failed
+        assert executor.workers[1].proc.exitcode == 1
+        assert not any(worker.proc.is_alive() for worker in executor.workers)
+    finally:
+        executor.shutdown()
+        observation.close()
+        child_observation.close()
+
+
+class _MLATestCollectives:
+    """Use bounded barriers so an unmatched collective fails the test."""
+
+    def __init__(self, tp_size):
+        self.barrier = threading.Barrier(tp_size, timeout=10)
+        self.locals = threading.local()
+        self.slots = [None] * tp_size
+        self.gathers = [0] * tp_size
+
+    def all_reduce(self, tensor, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        self.slots[self.locals.rank] = tensor.item()
+        self.barrier.wait()
+        tensor.fill_(min(self.slots))
+        self.barrier.wait()
+
+    def all_gather_into_tensor(self, output, input_, *, group):
+        rank = self.locals.rank
+        self.gathers[rank] += 1
+        self.slots[rank] = input_
+        self.barrier.wait()
+        torch.cat(self.slots, out=output)
+        self.barrier.wait()
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "hit_blocks", "failure"),
+    [
+        (2, 0, None),
+        (2, 1, None),
+        (2, 5, None),
+        (4, 2, None),
+        (4, 7, None),
+        (4, 7, "short"),
+        (2, 5, "exception"),
+    ],
+)
+def test_mla_tp_load_owned_keys_and_rebuild(monkeypatch, tp_size, hit_blocks, failure):
+    blocks = 12
+    block_size = 16
+    # Simulate a locally cached prefix and manager slots unrelated to chunk order.
+    bids = [4, 9, 1, 10, 3, 11, 2, 8][: hit_blocks + 1]
+    req = mooncake_layout.ReqMeta(
+        "mla-restore",
+        (hit_blocks + 1) * block_size,
+        (bids, bids[::-1]),
+        _make_hashes(list(range((hit_blocks + 1) * block_size)), block_size),
+        load_spec=mooncake_layout.LoadSpec(
+            block_size, (hit_blocks + 1) * block_size, True
+        ),
+    )
+    mask = [[True] * len(bids)] * 2
+    coord = SimpleNamespace(
+        store_mask=lambda *a, **k: mask,
+        load_mask=lambda *a, **k: mask,
+    )
+    collective = _MLATestCollectives(tp_size)
+    monkeypatch.setattr(mla_tp_load.dist, "all_reduce", collective.all_reduce)
+    monkeypatch.setattr(
+        mla_tp_load.dist, "all_gather_into_tensor", collective.all_gather_into_tensor
+    )
+    monkeypatch.setattr(
+        mooncake_worker,
+        "get_tp_group",
+        lambda: SimpleNamespace(
+            rank_in_group=collective.locals.rank,
+            world_size=tp_size,
+            cpu_group=object(),
+            device_group=object(),
+        ),
+    )
+    read_fences = [threading.Event() for _ in range(tp_size)]
+
+    def cuda_event():
+        rank = collective.locals.rank
+        recorded = threading.Event()
+
+        def synchronize():
+            assert recorded.is_set()
+            read_fences[rank].set()
+
+        return SimpleNamespace(record=recorded.set, synchronize=synchronize)
+
+    monkeypatch.setattr(torch.cuda, "Event", cuda_event)
+    unblock_reads = threading.Event()
+
+    # Use different storage offsets and strides for compressed payloads, FP16
+    # main scales, split int8 indexer payloads, and FP32 indexer scales.
+    geometry = [
+        [(torch.uint8, 13), (torch.float16, 5)],
+        [(torch.int8, 9), (torch.float32, 3)],
+    ]
+
+    def run_rank(rank):
+        cluster = SharedDRAMCluster()
+        client = FakeMooncakeClient(cluster)
+        dbs, views, expected = [], [], []
+        backing_tensors = []
+        for gid, planes in enumerate(geometry):
+            meta = KeyMetadata("mla", 0, 0, 0, 0, group_id=gid)
+            db = mooncake_layout.ChunkedTokenDatabase(meta, block_size)
+            group_views, group_expected, regions = [], [], []
+            for plane, (dtype, width) in enumerate(planes):
+                backing = torch.zeros((blocks, width + 5), dtype=dtype)
+                backing_tensors.append(backing)
+                source = (
+                    torch.arange(blocks * width, dtype=torch.float32)
+                    .reshape(blocks, width)
+                    .add_(17 + gid * 7 + plane * 11)
+                    .to(dtype)
+                )
+                storage = backing.untyped_storage()
+                elem = backing.element_size()
+                region = mooncake_layout.StoreRegion(
+                    str(plane),
+                    str(gid),
+                    storage.data_ptr(),
+                    storage.nbytes(),
+                    storage.data_ptr() + elem,
+                    backing.stride(0) * elem,
+                    width * elem,
+                )
+                assert client.register_buffer(storage.data_ptr(), storage.nbytes()) == 0
+                regions.append(region)
+                group_views.append(
+                    mla_tp_load.region_byte_view(region, storage, blocks)
+                )
+                group_expected.append(source.contiguous().view(torch.uint8))
+            db.store_layout.bind_regions(regions)
+            dbs.append(db)
+            views.append(group_views)
+            expected.append(group_expected)
+
+        send = KVCacheStoreSendingThread(
+            client,
+            coord,
+            dbs,
+            block_size,
+            rank,
+            [tp_size] * 2,
+            "kv_both",
+            threading.Event(),
+        )
+        write_starts, _, write_keys, groups, _, _ = send._collect_store_keys(
+            req, req.token_len_chunk, 0
+        )
+        expected_reads = set()
+        for start, key, gid in zip(write_starts, write_keys, groups, strict=True):
+            chunk = start // block_size
+            assert rank == (chunk - gid) % tp_size
+            block = req.block_ids[gid][chunk]
+            cluster.objects[key] = b"".join(
+                bytes(plane[block].tolist()) for plane in expected[gid]
+            )
+            if chunk > 0:
+                expected_reads.add(key)
+
+        original_get = client.batch_get_into_multi_buffers
+        read_keys = []
+
+        def checked_get(keys, addrs, sizes, prefer_same_node):
+            assert unblock_reads.wait(timeout=10)
+            assert read_fences[rank].is_set()
+            read_keys.extend(keys)
+            assert set(keys) <= expected_reads
+            if failure and rank == 1:
+                if failure == "exception":
+                    raise RuntimeError("disk read failed")
+                return [sum(row) - 1 for row in sizes]
+            return original_get(keys, addrs, sizes, prefer_same_node)
+
+        client.batch_get_into_multi_buffers = checked_get
+        ready = threading.Event()
+        recv = KVCacheStoreRecvingThread(
+            client,
+            coord,
+            dbs,
+            block_size,
+            rank,
+            ready,
+            is_hma_required=failure == "short",
+        )
+        recv.start()
+        assert ready.wait(timeout=10)
+        collective.locals.rank = rank
+        worker = object.__new__(mooncake_worker.IluMooncakeStoreWorker)
+        worker._capacity_only = False
+        worker._mla_group_views = views
+        worker._mla_loads = deque()
+        worker._mla_load_fatal = False
+        worker._recv_load_fatal = recv.load_fatal
+        worker._ordinary_load_pending = False
+        worker._tp_gds_reads = False
+        worker.tp_size = tp_size
+        worker.load_async = True
+        worker.recv_request_queue = recv.request_queue
+        worker.kv_recv_threads = [recv]
+        worker.kv_send_thread = None
+        step = mooncake_layout.MooncakeStoreConnectorMetadata({req.req_id}, set())
+        step.add_request(deepcopy(req))
+        try:
+            worker.start_load_kv(step)
+            if not hit_blocks:
+                recv.request_queue.join()
+            if hit_blocks:
+                assert recv.get_and_clear_finished_requests() == set()
+                collective.barrier.wait()
+                unblock_reads.set()
+            if worker._mla_loads:
+                worker._mla_loads[0].read.result(timeout=10)
+                worker.start_load_kv(
+                    mooncake_layout.MooncakeStoreConnectorMetadata({req.req_id}, set())
+                )
+            finished, failed = recv.get_and_clear_finished_and_failed_requests()
+            assert finished == {req.req_id}
+            assert failed == ({req.req_id} if failure == "short" else set())
+            if failure:
+                assert collective.gathers[rank] == 0
+                invalid = recv.get_and_clear_block_ids_with_load_errors()
+                assert invalid == (
+                    {bid for group in req.block_ids for bid in group[1:]}
+                    if failure == "exception"
+                    else set()
+                )
+            else:
+                assert collective.gathers[rank] == (2 if hit_blocks else 0)
+                assert recv.get_and_clear_block_ids_with_load_errors() == set()
+                for gid, group_views in enumerate(views):
+                    slots = req.block_ids[gid][1:]
+                    for actual, source in zip(group_views, expected[gid], strict=True):
+                        assert torch.equal(actual[slots], source[slots])
+                        assert not torch.count_nonzero(
+                            actual[sorted(set(range(blocks)) - set(slots))]
+                        )
+                for backing in backing_tensors:
+                    assert not torch.count_nonzero(backing[:, 0])
+                    assert not torch.count_nonzero(backing[:, -4:])
+            assert len(read_keys) == len(expected_reads)
+            assert set(read_keys) == expected_reads
+            return set(read_keys), set(write_keys)
+        finally:
+            unblock_reads.set()
+            recv.enqueue_stop()
+            recv.join(timeout=10)
+            assert not recv.is_alive()
+
+    with ThreadPoolExecutor(max_workers=tp_size) as executor:
+        ranks = list(executor.map(run_rank, range(tp_size)))
+    all_reads, all_writes = (set.union(set(), *(r[i] for r in ranks)) for i in (0, 1))
+    if not failure:
+        assert len(all_reads) == sum(len(reads) for reads, _ in ranks) == 2 * hit_blocks
+    assert len(all_writes) == sum(len(writes) for _, writes in ranks) == 2 * len(bids)

@@ -21,13 +21,16 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 
 from .coordinator import MooncakeStoreCoordinator
+from .errors import MooncakeWorkerFatalError
 from .layout import (
     ChunkedTokenDatabase,
     KeyMetadata,
     LogicalStoreLayout,
     ReqMeta,
     StoreShardId,
+    store_put_step_rank,
 )
+from .mla_tp_load import MLATPLoad, UnsafeKVLoadError
 
 logger = init_logger(__name__)
 _TRACE_BATCH_IDS = itertools.count(time.time_ns())
@@ -102,9 +105,17 @@ def _split_disk_offload_load_batches(
 
 
 MOONCAKE_ERROR_LEASE_EXPIRED = -707
+# Mooncake ErrorCode (mooncake-store/include/types.h).
+MOONCAKE_ERROR_INTERNAL = -1
+MOONCAKE_ERROR_GDS_DEVICE_SYNC_FAILED = -802
+_UNSAFE_IO_CODES = {MOONCAKE_ERROR_INTERNAL, MOONCAKE_ERROR_GDS_DEVICE_SYNC_FAILED}
 DEFAULT_MAX_LOAD_BATCH_KEYS = 512
 DEFAULT_MAX_LOAD_BATCH_BYTES = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_LOAD_RETRIES = 1
+
+
+class UnsafeKVSaveError(MooncakeWorkerFatalError):
+    """GPU access to the source KV pages could not be confirmed complete."""
 
 
 def batch_probe_no_lease(
@@ -357,6 +368,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self._completed_saves: dict[int, int] = {}
         self._completed_by: dict[int, tuple[str, ...]] = {}
         self.worker_id = worker_id
+        self._unsafe_save_error: str | None = None
         self.enable_kv_event = enable_kv_event
         self.replicate_config = replicate_config
         self.enable_group_semantics = enable_group_semantics
@@ -438,6 +450,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def take_completed_saves(self) -> dict[int, int]:
         return self.take_completed_reports()[0]
 
+    def check_save_health(self) -> None:
+        error = self._unsafe_save_error
+        if error is not None:
+            raise UnsafeKVSaveError(error)
+
     def _record_saved(self, req_meta: ReqMeta, token_len: int) -> None:
         with self.done_task_lock:
             if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
@@ -515,7 +532,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 continue
             db = self.token_databases[group_id]
             put_step = self.group_put_steps[group_id]
-            put_step_rank = (self.tp_rank + group_id) % put_step
+            put_step_rank = store_put_step_rank(self.tp_rank, group_id, put_step)
             if (boundary // db.block_size - 1) % put_step != put_step_rank:
                 continue
             addr, size = db.prepare_value_for_block(block_id)
@@ -554,7 +571,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 continue
             group_blocks = req_meta.block_ids[g_idx]
             put_step = self.group_put_steps[g_idx]
-            put_step_rank = (self.tp_rank + g_idx) % put_step
+            put_step_rank = store_put_step_rank(self.tp_rank, g_idx, put_step)
             last_block = cdiv(boundary, db.block_size) - 1
             for block_idx in range(
                 min(saved // db.block_size, last_block), last_block + 1
@@ -633,7 +650,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
         addrs, sizes, group_ids = prepare_buffers(missing_indices)
 
         if req_meta.current_event is not None:
-            req_meta.current_event.synchronize()
+            try:
+                req_meta.current_event.synchronize()
+            except Exception as exc:
+                raise UnsafeKVSaveError(
+                    f"Mooncake KV save could not synchronize source CUDA event "
+                    f"(req={req_id})"
+                ) from exc
         if (
             self.enable_group_semantics
             and self.supports_group_ids
@@ -706,6 +729,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         )
         if failed_indices:
             failed_codes = {res[i] for i in failed_indices}
+            if unsafe_codes := failed_codes & _UNSAFE_IO_CODES:
+                raise UnsafeKVSaveError(
+                    f"Mooncake KV save could not confirm source page access ended "
+                    f"(req={req_id}, codes={sorted(unsafe_codes)})"
+                )
             logger.warning(
                 "Mooncake batch_put failed: %d/%d keys failed "
                 "(codes=%s, bytes=%d, req=%s, first_key=%s)",
@@ -804,7 +832,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if not self.group_participates[g_idx]:
                 continue
             put_step = self.group_put_steps[g_idx]
-            put_step_rank = (self.tp_rank + g_idx) % put_step
+            put_step_rank = store_put_step_rank(self.tp_rank, g_idx, put_step)
             group_blocks = block_ids_per_group[g_idx]
             for start, end, block_hash in db.process_tokens(
                 token_len,
@@ -831,6 +859,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
         return starts, ends, keys, group_indices, store_shard_ids, event_specs
 
     def _handle_request(self, req_meta: ReqMeta) -> None:
+        if self._unsafe_save_error is not None:
+            return
         save_completed = False
         token_len = 0
         req_id = req_meta.req_id
@@ -984,15 +1014,19 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     token_ids_start,
                     event_token_ids,
                 )
+        except UnsafeKVSaveError as exc:
+            self._unsafe_save_error = str(exc)
+            logger.exception("Unrecoverable Mooncake KV save")
         finally:
-            if self.enable_kv_event and token_len:
-                self._update_retry_token_ids(
-                    req_meta,
-                    save_completed,
-                    token_ids_start,
-                    event_token_ids,
-                )
-            self.finish_store_job(req_meta)
+            if self._unsafe_save_error is None:
+                if self.enable_kv_event and token_len:
+                    self._update_retry_token_ids(
+                        req_meta,
+                        save_completed,
+                        token_ids_start,
+                        event_token_ids,
+                    )
+                self.finish_store_job(req_meta)
 
     def _emit_block_stored_events(
         self,
@@ -1064,6 +1098,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         request_queue: queue.Queue[Any] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        load_fatal: threading.Event | None = None,
         max_load_batch_keys: int = DEFAULT_MAX_LOAD_BATCH_KEYS,
         max_load_batch_bytes: int = DEFAULT_MAX_LOAD_BATCH_BYTES,
         max_load_retries: int = DEFAULT_MAX_LOAD_RETRIES,
@@ -1093,6 +1128,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = threading.Lock()
         self._invalid_block_ids: set[int] = set()
         self._is_hma_required = is_hma_required
+        self.load_fatal = load_fatal if load_fatal is not None else threading.Event()
         self._failed_requests: set[str] = set()
         self.max_load_batch_keys = max(0, int(max_load_batch_keys))
         self.max_load_batch_bytes = max(0, int(max_load_batch_bytes))
@@ -1207,6 +1243,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         req_meta: ReqMeta,
         token_len: int,
         mask_num: int,
+        mla_load: MLATPLoad | None = None,
     ) -> tuple[list[str], list[list[int]], list[list[int]], list[int]]:
         assert req_meta.load_spec is not None
         load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
@@ -1230,6 +1267,15 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 chunk_idx = start // db.block_size
                 if chunk_idx >= len(mask) or not mask[chunk_idx]:
                     continue
+                if mla_load is not None:
+                    block_id = req_meta.block_ids[g_idx][chunk_idx]
+                    # Invert the save residue using the absolute group chunk,
+                    # including when lookup selected an alternate tail hash.
+                    offset = store_put_step_rank(0, g_idx, mla_load.tp_size)
+                    owner = (chunk_idx - offset) % mla_load.tp_size
+                    mla_load.slots.append((g_idx, owner, block_id))
+                    if owner != self.tp_rank:
+                        continue
                 boundary_tokens = (
                     tail_key_boundaries.get(g_idx) if end == token_len else None
                 )
@@ -1256,196 +1302,292 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             block_id_list.extend(g_block_ids)
         return key_list, addr_list, size_list, block_id_list
 
-    def _handle_request(self, req_meta: ReqMeta) -> None:
-        req_id = req_meta.req_id
-        block_id_list: list[int] = []
-        request_failed = False
+    def _read_keys(
+        self,
+        req_id: str,
+        key_list: list[str],
+        addr_list: list[list[int]],
+        size_list: list[list[int]],
+        block_id_list: list[int],
+        report_error: Callable[[list[int]], None],
+        *,
+        exact_bytes: bool = False,
+        request: ReqMeta | None = None,
+    ) -> bool:
+        if not key_list:
+            return True
+
+        rotation = self.tp_rank % len(key_list)
+        key_list_c = _rotate_list(key_list, rotation)
+        addr_list_c = _rotate_list(addr_list, rotation)
+        size_list_c = _rotate_list(size_list, rotation)
+        block_id_list_c = _rotate_list(block_id_list, rotation)
+
+        load_batches = [(key_list_c, addr_list_c, size_list_c, block_id_list_c)]
+        if self.usable_disk_offload_buffer_budget_bytes is not None:
+            total_staging = sum(
+                _estimate_disk_offload_staging_bytes(s) for s in size_list_c
+            )
+            if total_staging > self.usable_disk_offload_buffer_budget_bytes:
+                assert self.disk_offload_buffer_budget_bytes is not None
+                split_batches, oversized_key = _split_disk_offload_load_batches(
+                    key_list_c,
+                    addr_list_c,
+                    size_list_c,
+                    self.usable_disk_offload_buffer_budget_bytes,
+                    self.disk_offload_buffer_budget_bytes,
+                )
+                if oversized_key is not None:
+                    report_error(block_id_list_c)
+                    logger.warning(
+                        "Skipping Mooncake load for req=%s: key %s exceeds "
+                        "staging budget %d",
+                        req_id,
+                        oversized_key,
+                        self.disk_offload_buffer_budget_bytes,
+                    )
+                    return False
+                load_batches = []
+                offset = 0
+                for b_keys, b_addrs, b_sizes in split_batches:
+                    next_off = offset + len(b_keys)
+                    load_batches.append(
+                        (
+                            b_keys,
+                            b_addrs,
+                            b_sizes,
+                            block_id_list_c[offset:next_off],
+                        )
+                    )
+                    offset = next_off
+
+        if self.max_load_batch_keys > 0 or self.max_load_batch_bytes > 0:
+            bounded_batches: list[
+                tuple[list[str], list[list[int]], list[list[int]], list[int]]
+            ] = []
+            for b_keys, b_addrs, b_sizes, b_bids in load_batches:
+                bounded_batches.extend(
+                    _split_load_batches_by_limits(
+                        b_keys,
+                        b_addrs,
+                        b_sizes,
+                        b_bids,
+                        self.max_load_batch_keys,
+                        self.max_load_batch_bytes,
+                    )
+                )
+            load_batches = bounded_batches
+
+        current_batch_keys = key_list_c
+        current_batch_block_ids = block_id_list_c
+        batch_bytes = 0
+        load_get_start = time.perf_counter()
         try:
+            for batch_idx, (
+                batch_keys,
+                batch_addrs,
+                batch_sizes,
+                batch_block_ids,
+            ) in enumerate(load_batches):
+                unloaded_tail = [
+                    bid
+                    for _, _, _, b_ids in load_batches[batch_idx + 1 :]
+                    for bid in b_ids
+                ]
+                attempt_keys = batch_keys
+                attempt_addrs = batch_addrs
+                attempt_sizes = batch_sizes
+                attempt_bids = batch_block_ids
+                failed: list[tuple[str, int, int]] = []
+                for attempt in range(self.max_load_retries + 1):
+                    current_batch_keys = attempt_keys
+                    current_batch_block_ids = attempt_bids + unloaded_tail
+                    batch_bytes = _sum_batch_bytes(attempt_sizes)
+                    load_get_start = time.perf_counter()
+                    res = (
+                        self._get_checked(
+                            attempt_keys, attempt_addrs, attempt_sizes, request
+                        )
+                        if request is not None
+                        else self._batch_get(attempt_keys, attempt_addrs, attempt_sizes)
+                    )
+                    if bad_codes := _UNSAFE_IO_CODES.intersection(res):
+                        raise UnsafeKVLoadError(
+                            f"Mooncake read returned unsafe codes {bad_codes} for req={req_id}"
+                        )
+                    failed = [
+                        (key, val, bid)
+                        for key, val, bid, sizes in zip(
+                            attempt_keys, res, attempt_bids, attempt_sizes, strict=True
+                        )
+                        if val < 0 or (val != sum(sizes) and (exact_bytes or val != 0))
+                    ]
+                    self._record_operation(
+                        "load_get",
+                        load_get_start,
+                        len(attempt_keys),
+                        num_bytes=batch_bytes,
+                        status="partial_failure" if failed else "ok",
+                        num_failed_keys=len(failed),
+                    )
+                    if not failed:
+                        break
+                    if attempt >= self.max_load_retries:
+                        break
+                    retry_indices = [
+                        i
+                        for i, val in enumerate(res)
+                        if val == MOONCAKE_ERROR_LEASE_EXPIRED
+                    ]
+                    if not retry_indices or len(retry_indices) != len(failed):
+                        break
+                    logger.warning(
+                        "Mooncake batch_get hit LEASE_EXPIRED (-707) on %d/%d keys "
+                        "(req=%s); retrying failed subset (%d/%d)",
+                        len(retry_indices),
+                        len(attempt_keys),
+                        req_id,
+                        attempt + 1,
+                        self.max_load_retries,
+                    )
+                    attempt_keys = [attempt_keys[i] for i in retry_indices]
+                    attempt_addrs = [attempt_addrs[i] for i in retry_indices]
+                    attempt_sizes = [attempt_sizes[i] for i in retry_indices]
+                    attempt_bids = [attempt_bids[i] for i in retry_indices]
+                if failed:
+                    report_error([bid for _, _, bid in failed] + unloaded_tail)
+                    logger.warning(
+                        "Mooncake batch_get failed on %d/%d keys (req=%s, sample=%s)",
+                        len(failed),
+                        len(batch_keys),
+                        req_id,
+                        [(k, v) for k, v, _ in failed[:3]],
+                    )
+                    return False
+        except UnsafeKVLoadError:
+            raise
+        except Exception as exc:
+            report_error(current_batch_block_ids)
+            self._record_operation(
+                "load_get",
+                load_get_start,
+                len(current_batch_keys),
+                num_bytes=batch_bytes,
+                status="error",
+                num_failed_keys=len(current_batch_keys),
+            )
+            logger.warning(
+                "Mooncake batch_get raised error for req=%s: %s", req_id, exc
+            )
+            return False
+        return True
+
+    def _request_load_keys(
+        self, req_meta: ReqMeta, mla_load: MLATPLoad | None = None
+    ) -> tuple[list[str], list[list[int]], list[list[int]], list[int]]:
+        assert req_meta.load_spec is not None
+        mask_num = (
+            req_meta.load_spec.vllm_cached_tokens // self.block_size * self.block_size
+        )
+        token_len = req_meta.load_spec.token_len
+        if mla_load is None:
+            return self._collect_load_keys(req_meta, token_len, mask_num)
+        return self._collect_load_keys(req_meta, token_len, mask_num, mla_load)
+
+    def finish_mla_tp_load(self, load: MLATPLoad, ok: bool) -> None:
+        req_meta = load.request
+        failed = False
+        if not ok:
             assert req_meta.load_spec is not None
-            token_len = req_meta.load_spec.token_len
             mask_num = (
                 req_meta.load_spec.vllm_cached_tokens
                 // self.block_size
                 * self.block_size
             )
-            key_list, addr_list, size_list, block_id_list = self._collect_load_keys(
-                req_meta, token_len, mask_num
+            token_len = req_meta.load_spec.token_len
+            block_ids = [
+                block_id
+                for g_idx, db in enumerate(self.token_databases)
+                if self.group_participates[g_idx]
+                for block_id in req_meta.block_ids[g_idx][
+                    cdiv(mask_num, db.block_size) : cdiv(token_len, db.block_size)
+                ]
+                if block_id != NULL_BLOCK_ID
+            ]
+            failed = (
+                self._report_load_error(req_meta.req_id, block_ids, defer_failed=True)
+                or not block_ids
             )
+        self.finish_request(req_meta.req_id, failed=failed)
 
-            if not key_list:
-                # Non-owning PP stage (e.g. DeepSeek-V4.1 PP8 stage 0) or SWA pre-window:
-                # acknowledge immediately so worker output aggregation completes cleanly.
-                return
+    def _read_mla_tp(self, load: MLATPLoad) -> None:
+        req_id = load.request.req_id
+        try:
+            keys, addrs, sizes, bids = self._request_load_keys(load.request, load)
+            if keys and load.before_read is not None:
+                try:
+                    load.before_read.synchronize()
+                except Exception as exc:
+                    raise UnsafeKVLoadError(
+                        f"Mooncake MLA TP read fence failed for req={req_id}"
+                    ) from exc
+            ok = self._read_keys(
+                req_id,
+                keys,
+                addrs,
+                sizes,
+                bids,
+                lambda _: None,
+                exact_bytes=True,
+                request=load.request,
+            )
+        except UnsafeKVLoadError as exc:
+            logger.exception("Unsafe Mooncake MLA TP load for req=%s", req_id)
+            self.load_fatal.set()
+            load.read.set_exception(exc)
+        except Exception:
+            logger.exception(
+                "Mooncake MLA TP load preparation failed for req=%s", req_id
+            )
+            load.read.set_result(False)
+        else:
+            load.read.set_result(ok)
 
-            rotation = self.tp_rank % len(key_list)
-            key_list_c = _rotate_list(key_list, rotation)
-            addr_list_c = _rotate_list(addr_list, rotation)
-            size_list_c = _rotate_list(size_list, rotation)
-            block_id_list_c = _rotate_list(block_id_list, rotation)
-
-            load_batches = [(key_list_c, addr_list_c, size_list_c, block_id_list_c)]
-            if self.usable_disk_offload_buffer_budget_bytes is not None:
-                total_staging = sum(
-                    _estimate_disk_offload_staging_bytes(s) for s in size_list_c
+    def _handle_request(self, req_meta: ReqMeta | MLATPLoad) -> None:
+        if self.load_fatal.is_set():
+            if isinstance(req_meta, MLATPLoad):
+                req_meta.read.set_exception(
+                    UnsafeKVLoadError("Mooncake KV load stopped")
                 )
-                if total_staging > self.usable_disk_offload_buffer_budget_bytes:
-                    assert self.disk_offload_buffer_budget_bytes is not None
-                    split_batches, oversized_key = _split_disk_offload_load_batches(
-                        key_list_c,
-                        addr_list_c,
-                        size_list_c,
-                        self.usable_disk_offload_buffer_budget_bytes,
-                        self.disk_offload_buffer_budget_bytes,
-                    )
-                    if oversized_key is not None:
-                        if self._report_load_error(
-                            req_id, block_id_list_c, defer_failed=True
-                        ):
-                            request_failed = True
-                        logger.warning(
-                            "Skipping Mooncake load for req=%s: key %s exceeds "
-                            "staging budget %d",
-                            req_id,
-                            oversized_key,
-                            self.disk_offload_buffer_budget_bytes,
-                        )
-                        return
-                    load_batches = []
-                    offset = 0
-                    for b_keys, b_addrs, b_sizes in split_batches:
-                        next_off = offset + len(b_keys)
-                        load_batches.append(
-                            (
-                                b_keys,
-                                b_addrs,
-                                b_sizes,
-                                block_id_list_c[offset:next_off],
-                            )
-                        )
-                        offset = next_off
+            return
+        if isinstance(req_meta, MLATPLoad):
+            self._read_mla_tp(req_meta)
+            return
+        req_id = req_meta.req_id
+        block_id_list: list[int] = []
+        request_failed = False
 
-            if self.max_load_batch_keys > 0 or self.max_load_batch_bytes > 0:
-                bounded_batches: list[
-                    tuple[list[str], list[list[int]], list[list[int]], list[int]]
-                ] = []
-                for b_keys, b_addrs, b_sizes, b_bids in load_batches:
-                    bounded_batches.extend(
-                        _split_load_batches_by_limits(
-                            b_keys,
-                            b_addrs,
-                            b_sizes,
-                            b_bids,
-                            self.max_load_batch_keys,
-                            self.max_load_batch_bytes,
-                        )
-                    )
-                load_batches = bounded_batches
+        def report_error(block_ids: list[int]) -> None:
+            nonlocal request_failed
+            if self._report_load_error(req_id, block_ids, defer_failed=True):
+                request_failed = True
 
-            current_batch_keys = key_list_c
-            current_batch_block_ids = block_id_list_c
-            batch_bytes = 0
-            load_get_start = time.perf_counter()
-            try:
-                for batch_idx, (
-                    batch_keys,
-                    batch_addrs,
-                    batch_sizes,
-                    batch_block_ids,
-                ) in enumerate(load_batches):
-                    unloaded_tail = [
-                        bid
-                        for _, _, _, b_ids in load_batches[batch_idx + 1 :]
-                        for bid in b_ids
-                    ]
-                    attempt_keys = batch_keys
-                    attempt_addrs = batch_addrs
-                    attempt_sizes = batch_sizes
-                    attempt_bids = batch_block_ids
-                    failed: list[tuple[str, int, int]] = []
-                    for attempt in range(self.max_load_retries + 1):
-                        current_batch_keys = attempt_keys
-                        current_batch_block_ids = attempt_bids + unloaded_tail
-                        batch_bytes = _sum_batch_bytes(attempt_sizes)
-                        load_get_start = time.perf_counter()
-                        res = self._get_checked(
-                            attempt_keys, attempt_addrs, attempt_sizes, req_meta
-                        )
-                        # Mooncake returns the object size. A shorter object can
-                        # fit the buffers while leaving a stale payload or scale.
-                        failed = [
-                            (key, val, bid)
-                            for key, val, bid, size in zip(
-                                attempt_keys,
-                                res,
-                                attempt_bids,
-                                attempt_sizes,
-                                strict=True,
-                            )
-                            if val < 0 or (self._logical_store and val != sum(size))
-                        ]
-                        self._record_operation(
-                            "load_get",
-                            load_get_start,
-                            len(attempt_keys),
-                            num_bytes=batch_bytes,
-                            status="partial_failure" if failed else "ok",
-                            num_failed_keys=len(failed),
-                        )
-                        if not failed:
-                            break
-                        if attempt >= self.max_load_retries:
-                            break
-                        retry_indices = [
-                            i
-                            for i, val in enumerate(res)
-                            if val == MOONCAKE_ERROR_LEASE_EXPIRED
-                        ]
-                        if not retry_indices or len(retry_indices) != len(failed):
-                            break
-                        logger.warning(
-                            "Mooncake batch_get hit LEASE_EXPIRED (-707) on %d/%d keys "
-                            "(req=%s); retrying failed subset (%d/%d)",
-                            len(retry_indices),
-                            len(attempt_keys),
-                            req_id,
-                            attempt + 1,
-                            self.max_load_retries,
-                        )
-                        attempt_keys = [attempt_keys[i] for i in retry_indices]
-                        attempt_addrs = [attempt_addrs[i] for i in retry_indices]
-                        attempt_sizes = [attempt_sizes[i] for i in retry_indices]
-                        attempt_bids = [attempt_bids[i] for i in retry_indices]
-                    if failed:
-                        if self._report_load_error(
-                            req_id,
-                            [bid for _, _, bid in failed] + unloaded_tail,
-                            defer_failed=True,
-                        ):
-                            request_failed = True
-                        logger.warning(
-                            "Mooncake batch_get failed on %d/%d keys (req=%s, sample=%s)",
-                            len(failed),
-                            len(batch_keys),
-                            req_id,
-                            [(k, v) for k, v, _ in failed[:3]],
-                        )
-                        break
-            except Exception as exc:
-                if self._report_load_error(
-                    req_id, current_batch_block_ids, defer_failed=True
-                ):
-                    request_failed = True
-                self._record_operation(
-                    "load_get",
-                    load_get_start,
-                    len(current_batch_keys),
-                    num_bytes=batch_bytes,
-                    status="error",
-                    num_failed_keys=len(current_batch_keys),
-                )
-                logger.warning(
-                    "Mooncake batch_get raised error for req=%s: %s", req_id, exc
-                )
+        try:
+            keys, addrs, sizes, block_id_list = self._request_load_keys(req_meta)
+            self._read_keys(
+                req_id,
+                keys,
+                addrs,
+                sizes,
+                block_id_list,
+                report_error,
+                exact_bytes=self._is_hma_required or self._logical_store,
+                request=req_meta,
+            )
+        except UnsafeKVLoadError:
+            logger.exception("Unsafe Mooncake KV load for req=%s", req_id)
+            self.load_fatal.set()
+            return
         except Exception as exc:
             fallback_block_ids = block_id_list or [
                 bid
@@ -1461,5 +1603,4 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             logger.warning(
                 "Mooncake load preparation raised error for req=%s: %s", req_id, exc
             )
-        finally:
-            self.finish_request(req_id, failed=request_failed)
+        self.finish_request(req_id, failed=request_failed)

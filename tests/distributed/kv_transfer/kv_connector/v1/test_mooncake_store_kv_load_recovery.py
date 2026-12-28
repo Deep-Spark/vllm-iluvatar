@@ -23,6 +23,10 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from dataclasses import replace
+from datetime import timedelta
 from types import ModuleType, SimpleNamespace
 from typing import Any, Literal
 
@@ -69,10 +73,15 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker import kv_connector_model_runner_mixin as runner_v1
+from vllm.v1.worker.gpu import kv_connector as runner_v2
 
 from vllm_iluvatar.distributed.kv_transfer import apply_kv_transfer_registrations
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
     IluMooncakeStoreConnector,
+)
+from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake import (
+    worker as mooncake_worker,
 )
 from vllm_iluvatar.distributed.kv_transfer.kv_connector.v1.ilu_mooncake.layout import (
     MooncakeStoreConnectorMetadata,
@@ -710,6 +719,12 @@ class _StubNixlPushWorker:
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         del forward_context, kwargs
+
+    def handle_preemptions(self, metadata: Any) -> None:
+        del metadata
+
+    def finish_forward(self) -> None:
+        pass
 
     def wait_for_save(self) -> None:
         pass
@@ -1819,72 +1834,530 @@ def test_single_group_invalid_blocks_still_fail_closed(
         harness.shutdown()
 
 
-def test_sync_load_failure_preserves_existing_behavior(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-) -> None:
+@pytest.mark.parametrize("runner", ["v1", "v2"])
+@pytest.mark.parametrize("outcome", [8191, 4096, 0, -1102, "exception", "async"])
+def test_ordinary_hma_load_runner_and_scheduler(monkeypatch, tmp_path, runner, outcome):
     cluster = _SharedDRAMCluster()
     _install_fake_mooncake(monkeypatch, cluster, tmp_path)
-    kv_cfg = _make_kv_cache_config(multi_group=True, mixed_precision=True)
-    tokens = list(range(PROMPT_TOKENS))
-
+    kv_cfg = _make_kv_cache_config()
+    for group in kv_cfg.kv_cache_groups:
+        group.kv_cache_spec = replace(group.kv_cache_spec, head_size=128)
+    load_async = outcome == "async"
     harness = _PrefillHarness(
-        engine_id="p-sync",
+        engine_id="p-hma-tp2",
         cluster=cluster,
         kv_cfg=kv_cfg,
-        load_async=False,
+        load_async=load_async,
+        max_load_retries=0,
     )
+    dist = torch.distributed
+    rank_local = threading.local()
+    rendezvous = dist.HashStore()
+    drained = [False, False]
+    read_ranks = set()
+    forwarded = []
+    release_reads = threading.Event()
+
+    def make_group(rank):
+        return dist.ProcessGroupGloo(rendezvous, rank, 2, timedelta(seconds=10))
+
+    def current_stream():
+        rank = rank_local.rank
+
+        def drain():
+            drained[rank] = True
+
+        return SimpleNamespace(synchronize=drain)
+
+    def read(rank, keys, addrs, sizes):
+        if load_async:
+            assert release_reads.wait(timeout=10)
+        assert load_async or drained[rank]
+        assert all(sum(row) == 8192 for row in sizes)
+        read_ranks.add(rank)
+        if rank == 1 and not load_async:
+            if outcome == "exception":
+                raise RuntimeError("injected read exception")
+            return [outcome] + [8192] * (len(keys) - 1)
+        return [8192] * len(keys)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    monkeypatch.setattr(
+        dist,
+        "all_reduce",
+        lambda tensor, *, op, group: group.allreduce(tensor, op).wait(),
+    )
+    monkeypatch.setattr(
+        runner_v1, "get_kv_transfer_group", lambda: harness.workers[rank_local.rank]
+    )
+    monkeypatch.setattr(runner_v1, "get_forward_context", SimpleNamespace)
+    monkeypatch.setattr(runner_v2, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(runner_v2, "get_forward_context", SimpleNamespace)
     try:
-        batch_get_start = len(cluster.batch_get_calls)
-        lookup_calls: list[int] = []
-        mc_sched = harness.mooncake_scheduler
+        scheduler = harness.scheduler
         monkeypatch.setattr(
-            mc_sched.client,
+            harness.mooncake_scheduler.client,
             "lookup",
-            lambda *args, **kwargs: (
-                lookup_calls.append(1) or MooncakeLookupResult(HIT_TOKENS)
-            ),
+            lambda *args, **kwargs: MooncakeLookupResult(HIT_TOKENS),
         )
         req = _make_request(
-            "req-sync", tokens, kv_transfer_params=_prefill_decode_params()
+            "req-hma-tp2",
+            list(range(PROMPT_TOKENS)),
+            kv_transfer_params=_prefill_decode_params(),
         )
-        harness.scheduler.add_request(req)
-        step0 = harness.scheduler.schedule()
-        assert req.status == RequestStatus.RUNNING
-        assert step0.num_scheduled_tokens.get(req.request_id) == (
-            PROMPT_TOKENS - HIT_TOKENS
+        scheduler.add_request(req)
+        first = scheduler.schedule()
+        assert first.has_sync_kv_loads == (not load_async)
+        assert req.status == (
+            RequestStatus.WAITING_FOR_REMOTE_KVS
+            if load_async
+            else RequestStatus.RUNNING
         )
-        meta0 = step0.kv_connector_metadata
 
-        plan = _FailPlan(10_000, persistent=True)
-        harness.prepare_rank_load(0, meta0, plan)
-        out0 = harness.collect_rank_output(0)
-        harness.prepare_rank_load(1, meta0, plan)
-        out1 = harness.collect_rank_output(1)
-        agg = KVOutputAggregator(expected_finished_count=harness.pp_size)
-        merged = agg.aggregate([out0, out1])
-        assert merged is not None
-        kv_out = merged.kv_connector_output
-        assert kv_out is not None
-        # load_async=False clears finished_recving in the worker, so the
-        # aggregator cannot release failed_recving in this phase.
-        assert not kv_out.failed_recving
-        assert not kv_out.finished_recving
-        finish_out = _mr_output_with_kv(
-            kv_out,
-            req_ids=[req.request_id],
-            sampled_token_ids=[[7]],
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for rank, group in enumerate(executor.map(make_group, range(2))):
+                worker = harness.mooncake_workers[rank].connector_worker
+                worker.tp_size = 2
+                worker.tp_rank = rank
+                worker._load_tp = SimpleNamespace(cpu_group=group)
+                worker._has_device_regions = True
+                for receiver in worker.kv_recv_threads:
+                    monkeypatch.setattr(
+                        receiver,
+                        "_batch_get",
+                        lambda *args, rank=rank: read(rank, *args),
+                    )
+
+            def run_rank(rank, step):
+                rank_local.rank = rank
+                wrapper = harness.workers[rank]
+                connector = object.__new__(runner_v2.ActiveKVConnector)
+                connector.kv_connector = wrapper
+                connector.vllm_config = harness.scheduler_cfg
+                connector._disabled = False
+                if load_async:
+                    if runner == "v1":
+                        return copy(
+                            runner_v1.KVConnectorModelRunnerMixin.kv_connector_no_forward(
+                                step, harness.scheduler_cfg
+                            )
+                        )
+                    return copy(connector.no_forward(step))
+                with pytest.raises(
+                    RuntimeError, match="synchronous HMA KV load failed"
+                ):
+                    if runner == "v1":
+                        with runner_v1.KVConnectorModelRunnerMixin._get_kv_connector_output(
+                            step
+                        ):
+                            forwarded.append(rank)
+                    else:
+                        connector.pre_forward(step)
+                        forwarded.append(rank)
+                wrapper.bind_connector_metadata(step.kv_connector_metadata)
+                return harness.collect_rank_output(rank)
+
+            aggregator = KVOutputAggregator(expected_finished_count=2)
+            try:
+                rank_outputs = list(executor.map(run_rank, range(2), (first, first)))
+            finally:
+                release_reads.set()
+            merged = aggregator.aggregate(rank_outputs)
+            assert not merged.kv_connector_output.finished_recving
+            if load_async:
+                assert not scheduler.update_from_output(first, merged)
+                assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                for mc in harness.mooncake_workers:
+                    mc.connector_worker.recv_request_queue.join()
+                poll = scheduler.schedule()
+                assert poll.total_num_scheduled_tokens == 0
+                rank_outputs = list(executor.map(run_rank, range(2), (poll, poll)))
+                merged = aggregator.aggregate(rank_outputs)
+
+        assert read_ranks == {0, 1}
+        assert not forwarded
+        assert not req.output_token_ids
+        assert not merged.kv_connector_output.failed_recving
+        if load_async:
+            assert merged.kv_connector_output.finished_recving == {req.request_id}
+            assert not scheduler.update_from_output(poll, merged)
+            assert scheduler.schedule().num_scheduled_tokens == {
+                req.request_id: PROMPT_TOKENS - HIT_TOKENS
+            }
+        else:
+            assert drained == [True, True]
+            assert not merged.kv_connector_output.finished_recving
+    finally:
+        harness.shutdown()
+
+
+class _MLALoadPlane:
+    """CPU plane that records the operations whose CUDA lifetime is under test."""
+
+    is_cuda = True
+
+    def __init__(self, tensor, plane, trace, failure):
+        self.tensor = tensor
+        self.shape = tensor.shape
+        self.device = tensor.device
+        self.plane = plane
+        self.trace = trace
+        self.failure = failure
+
+    def index_select(self, dim, ids):
+        self.trace.append(("pack", self.plane))
+        if self.plane == 1 and self.failure == "pack":
+            raise torch.OutOfMemoryError("injected second-plane pack OOM")
+        return self.tensor.index_select(dim, ids)
+
+    def index_copy_(self, dim, ids, rows):
+        self.trace.append(("scatter", self.plane))
+        if self.plane == 1 and self.failure == "scatter":
+            raise RuntimeError("injected second-plane scatter failure")
+        self.tensor.index_copy_(dim, ids, rows)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "runner"),
+    [
+        ("short", "v1"),
+        ("exception", "v2"),
+        ("pack", "v1"),
+        ("scatter", "v2"),
+        ("fence", "v1"),
+        ("allgather", "v2"),
+        ("first-min", "v1"),
+        ("event-create", "v2"),
+        ("event-record", "v1"),
+        ("event-wait", "v2"),
+        ("internal-error", "v1"),
+        ("gds-device-sync-fail", "v2"),
+        ("gds-transfer-fail", "v2"),
+        ("cancel", "v2"),
+    ],
+)
+def test_mla_tp_hma_load_scheduler_lifecycle(monkeypatch, tmp_path, scenario, runner):
+    cluster = _SharedDRAMCluster()
+    _install_fake_mooncake(monkeypatch, cluster, tmp_path)
+    monkeypatch.setenv("MOONCAKE_GDS_ENABLE", "1")
+    monkeypatch.setenv("MOONCAKE_SSD_OFFLOAD_PATH", str(tmp_path))
+    kv_cfg = _make_kv_cache_config()
+    kv_cfg.kv_cache_groups.extend(
+        replace(group, layer_names=[f"extra-{i}"])
+        for i, group in enumerate(kv_cfg.kv_cache_groups[:])
+    )
+    if scenario == "cancel":
+        monkeypatch.setattr(
+            mooncake_worker.envs, "VLLM_MOONCAKE_LOAD_RECV_THREADS", 2, raising=False
         )
-        harness.scheduler.update_from_output(step0, finish_out)
-        assert req.status == RequestStatus.FINISHED_LENGTH_CAPPED
-        assert len(lookup_calls) == 1
-        # Sync load failure keeps the baseline read pattern (no extra reads).
-        assert _batch_get_lengths_since(cluster, batch_get_start) == [
-            LOAD_KEYS_PER_RANK,
-            LOAD_KEYS_PER_RANK,
-            LOAD_KEYS_PER_RANK,
-            LOAD_KEYS_PER_RANK,
-        ]
+    harness = _PrefillHarness(engine_id="mla-tp-hma", cluster=cluster, kv_cfg=kv_cfg)
+    traces = [[], []]
+    rank_local = threading.local()
+    dist = torch.distributed
+    rendezvous = dist.HashStore()
+    min_calls = [0, 0]
+
+    def make_group(rank):
+        return dist.ProcessGroupGloo(rendezvous, rank, 2, timedelta(seconds=10))
+
+    def current_stream(device):
+        rank = rank_local.rank
+
+        def drain():
+            traces[rank].append(("sync", None))
+            if scenario == "fence" and rank == 1:
+                raise RuntimeError("injected CUDA stream sync failure")
+
+        return SimpleNamespace(synchronize=drain)
+
+    def cuda_event():
+        rank = rank_local.rank
+        if rank == 1 and scenario == "event-create":
+            raise RuntimeError("injected CUDA event creation failure")
+
+        def record():
+            if rank == 1 and scenario == "event-record":
+                raise RuntimeError("injected CUDA event recording failure")
+
+        def synchronize():
+            if rank == 1 and scenario == "event-wait":
+                raise RuntimeError("injected CUDA event wait failure")
+
+        return SimpleNamespace(record=record, synchronize=synchronize)
+
+    def all_reduce(tensor, *, op, group):
+        rank = rank_local.rank
+        min_calls[rank] += 1
+        if scenario == "first-min":
+            raise RuntimeError("injected TP CPU MIN failure")
+        group.allreduce(tensor, op).wait()
+
+    def all_gather(out, inp, *, group):
+        group._allgather_base(out, inp).wait()
+        if rank_local.rank == 1 and scenario == "allgather":
+            raise RuntimeError("injected device AllGather failure")
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    monkeypatch.setattr(torch.cuda, "Event", cuda_event)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", all_gather)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            groups = list(executor.map(make_group, range(2)))
+            monkeypatch.setattr(
+                mooncake_worker,
+                "get_tp_group",
+                lambda: SimpleNamespace(
+                    rank_in_group=rank_local.rank,
+                    world_size=2,
+                    cpu_group=groups[rank_local.rank],
+                    device_group=groups[rank_local.rank],
+                ),
+            )
+            workers = [
+                connector.connector_worker for connector in harness.mooncake_workers
+            ]
+            for rank, worker in enumerate(workers):
+                assert worker._gds_enabled
+                worker.tp_size = 2
+                worker.tp_rank = rank
+                worker._mla_group_views = [
+                    tuple(
+                        _MLALoadPlane(
+                            torch.full((NUM_BLOCKS, 4), rank + 1, dtype=torch.uint8),
+                            i,
+                            traces[rank],
+                            scenario if rank == 1 else None,
+                        )
+                        for i in range(2)
+                    )
+                    for _ in range(4)
+                ]
+                for recv in worker.kv_recv_threads:
+                    recv.tp_rank = rank
+                    recv.max_load_retries = 0
+
+                    def batch_get(keys, addrs, sizes, *, rank=rank):
+                        if rank == 1 and scenario == "exception":
+                            raise RuntimeError("injected read exception")
+                        if rank == 1 and scenario == "internal-error":
+                            return [-1] * len(keys)
+                        if rank == 1 and scenario == "gds-device-sync-fail":
+                            return [-802] * len(keys)
+                        if rank == 1 and scenario == "gds-transfer-fail":
+                            return [-800] * len(keys)
+                        short = int(rank == 1 and scenario == "short")
+                        return [sum(row) - short for row in sizes]
+
+                    monkeypatch.setattr(recv, "_batch_get", batch_get)
+
+            hit_tokens = 2 * BLOCK_SIZE
+            tokens = list(range(3 * BLOCK_SIZE))
+            monkeypatch.setattr(
+                harness.mooncake_scheduler.client,
+                "lookup",
+                lambda *args, **kwargs: MooncakeLookupResult(hit_tokens),
+            )
+            req = _make_request(
+                "mla-load-failure", tokens, kv_transfer_params=_prefill_decode_params()
+            )
+            scheduler = harness.scheduler
+            scheduler.add_request(req)
+            if scenario == "cancel":
+                later = _make_request(
+                    "mla-later",
+                    list(range(len(tokens), 2 * len(tokens))),
+                    kv_transfer_params=_prefill_decode_params(),
+                )
+                scheduler.add_request(later)
+            first = scheduler.schedule()
+            assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            assert first.total_num_scheduled_tokens == 0
+            assert not first.has_sync_kv_loads
+
+            # Keep every local read pending during the initial runner call.
+            with_read = threading.Event()
+            release_first = threading.Event()
+            for worker in workers:
+                for recv in worker.kv_recv_threads:
+                    read = recv._read_mla_tp
+
+                    def delayed_read(load, read=read):
+                        assert with_read.wait(timeout=10)
+                        if (
+                            scenario == "cancel"
+                            and load.request.req_id == req.request_id
+                        ):
+                            assert release_first.wait(timeout=10)
+                        read(load)
+
+                    monkeypatch.setattr(recv, "_read_mla_tp", delayed_read)
+
+            monkeypatch.setattr(
+                runner_v1,
+                "get_kv_transfer_group",
+                lambda: harness.workers[rank_local.rank],
+            )
+
+            def no_forward(rank, step):
+                rank_local.rank = rank
+                if runner == "v2":
+                    connector = object.__new__(runner_v2.ActiveKVConnector)
+                    connector.kv_connector = harness.workers[rank]
+                    connector.vllm_config = harness.scheduler_cfg
+                    connector._disabled = False
+                    return copy(connector.no_forward(step))
+                return copy(
+                    runner_v1.KVConnectorModelRunnerMixin.kv_connector_no_forward(
+                        step, harness.scheduler_cfg
+                    )
+                )
+
+            def run_step(step):
+                return list(executor.map(no_forward, range(2), (step, step)))
+
+            fatal_min_calls = {
+                "first-min": 1,
+                "event-create": 1,
+                "event-record": 1,
+                "event-wait": 2,
+                "internal-error": 2,
+                "gds-device-sync-fail": 2,
+                "allgather": 4,
+                "fence": 4,
+            }
+
+            def assert_fatal(step, match):
+                calls = [executor.submit(no_forward, rank, step) for rank in range(2)]
+                for call in calls:
+                    with pytest.raises(RuntimeError, match=match):
+                        call.result(timeout=15)
+                assert min_calls == [fatal_min_calls[scenario]] * 2
+                for rank, worker in enumerate(workers):
+                    assert worker._mla_load_fatal
+                    assert len(worker._mla_loads) == 1
+                    results = worker.get_transfer_results(
+                        set(), MooncakeStoreConnectorMetadata(set(), set())
+                    )
+                    assert not results.finished_recving and not results.failed_recving
+                    assert not worker.kv_recv_threads[0].finished_requests
+                    with pytest.raises(RuntimeError, match="unrecoverable GPU work"):
+                        worker.start_load_kv(
+                            MooncakeStoreConnectorMetadata(set(), set())
+                        )
+                    # A normal batch may already be queued when the earlier
+                    # batch's failure is delivered to the executor.
+                    rank_local.rank = rank
+                    with pytest.raises(RuntimeError, match="unrecoverable GPU work"):
+                        if runner == "v1":
+                            with runner_v1.KVConnectorModelRunnerMixin._get_kv_connector_output(
+                                step
+                            ):
+                                pytest.fail("forward after fatal Mooncake load")
+                        else:
+                            connector = object.__new__(runner_v2.ActiveKVConnector)
+                            connector.kv_connector = harness.workers[rank]
+                            connector._disabled = False
+                            connector.pre_forward(step)
+                            pytest.fail("forward after fatal Mooncake load")
+                assert not req.output_token_ids
+
+            if fatal_min_calls.get(scenario) == 1:
+                try:
+                    assert_fatal(first, "CPU MIN failed|could not fence KV page access")
+                finally:
+                    with_read.set()
+                return
+
+            aggregator = KVOutputAggregator(expected_finished_count=2)
+            try:
+                initial = aggregator.aggregate(run_step(first))
+                assert not initial.kv_connector_output.finished_recving
+                assert not initial.kv_connector_output.failed_recving
+                assert not scheduler.update_from_output(first, initial)
+                assert not req.output_token_ids
+            finally:
+                with_read.set()
+            if scenario == "cancel":
+                try:
+                    for worker in workers:
+                        assert worker._mla_loads[1].request.req_id == later.request_id
+                        assert worker._mla_loads[1].read.result(timeout=10)
+                        assert not worker._mla_loads[0].read.done()
+                    block_ids = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+                    assert block_ids[0]
+                    block = scheduler.kv_cache_manager.block_pool.blocks[
+                        block_ids[0][0]
+                    ]
+                    scheduler.finish_requests(
+                        req.request_id, RequestStatus.FINISHED_ABORTED
+                    )
+                    pending = scheduler.schedule()
+                    assert pending.total_num_scheduled_tokens == 0
+                    merged = aggregator.aggregate(run_step(pending))
+                    assert not merged.kv_connector_output.finished_recving
+                    scheduler.update_from_output(pending, merged)
+                    assert block.ref_cnt > 0
+                    assert not any(traces)
+                finally:
+                    release_first.set()
+            for worker in workers:
+                worker._mla_loads[0].read.exception(timeout=10)
+
+            waiting = scheduler.schedule()
+            assert waiting.total_num_scheduled_tokens == 0
+            if scenario == "cancel":
+                merged = aggregator.aggregate(run_step(waiting))
+                assert merged.kv_connector_output.finished_recving == {
+                    req.request_id,
+                    later.request_id,
+                }
+                assert not merged.kv_connector_output.failed_recving
+                assert all(trace[-1] == ("sync", None) for trace in traces)
+                scheduler.update_from_output(waiting, merged)
+                assert req.request_id not in scheduler.requests
+                assert block.ref_cnt == 0
+                assert not req.output_token_ids
+                assert scheduler.schedule().num_scheduled_tokens == {
+                    later.request_id: len(tokens) - hit_tokens
+                }
+                return
+            assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            if scenario in fatal_min_calls:
+                block_ids = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+                block = scheduler.kv_cache_manager.block_pool.blocks[block_ids[0][0]]
+                scheduler.finish_requests(
+                    req.request_id, RequestStatus.FINISHED_ABORTED
+                )
+                waiting = scheduler.schedule()
+                assert_fatal(waiting, "could not fence KV page access")
+                assert block.ref_cnt > 0
+                if scenario in ("allgather", "fence"):
+                    assert all(trace[-1] == ("sync", None) for trace in traces)
+                return
+
+            rank_outputs = run_step(waiting)
+            for trace in traces:
+                if scenario in ("pack", "scatter"):
+                    assert trace[-1] == ("sync", None)
+                    assert ("pack", 0) in trace
+                    assert (("scatter", 0) in trace) == (scenario == "scatter")
+                else:
+                    assert not trace
+            merged = aggregator.aggregate(rank_outputs)
+            assert merged.kv_connector_output.failed_recving == {req.request_id}
+            assert merged.kv_connector_output.finished_recving == {req.request_id}
+            assert not merged.kv_connector_output.invalid_block_ids
+            assert not scheduler.update_from_output(waiting, merged)
+            assert not req.output_token_ids
+            assert req.num_computed_tokens == 0
+            recompute = scheduler.schedule()
+            assert recompute.num_scheduled_tokens == {req.request_id: len(tokens)}
+            assert all(
+                item.load_spec is None
+                for item in recompute.kv_connector_metadata.metadata[1].requests
+            )
     finally:
         harness.shutdown()
 

@@ -9,11 +9,13 @@ import queue
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -22,6 +24,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -79,16 +82,30 @@ from .layout import (
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     RankNamespace,
+    StoreRegion,
     TPShardedStoreLayout,
+    _coalesce_adjacent_regions,
     bind_logical_layouts,
     build_pool_key_string,
     compute_store_topology_namespace,
     plan_group_store_regions,
+    prepare_logical_layouts,
     resolve_group_pp_owners,
     resolve_store_tp_size,
 )
 from .lookup_rpc import LookupKeyClient, LookupKeyServer
 from .metrics import MooncakeStoreConnectorStats
+from .mla_tp_load import (
+    FAILED,
+    FATAL,
+    PENDING,
+    READY,
+    MLATPLoad,
+    UnsafeKVLoadError,
+    rebuild_mla_kv,
+    region_byte_view,
+    sync_load_state,
+)
 from .protocol import MooncakeLookupResult, TailKeyBoundary
 from .transfer_threads import (
     DEFAULT_MAX_LOAD_BATCH_BYTES,
@@ -98,10 +115,26 @@ from .transfer_threads import (
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    UnsafeKVSaveError,
     batch_probe_no_lease,
 )
 
 logger = init_logger(__name__)
+
+# Keep unsafe store handles alive until process exit so Python GC cannot run
+# C++ teardown while background GPU DMA may still reference KV pages.
+_RETAINED_UNSAFE_STORES: list[Any] = []
+
+
+class _SyncedLogicalStorePlanningError(RuntimeError):
+    """Raised symmetrically on every TP rank when logical planning fails."""
+
+
+def _group_kv_specs(spec: KVCacheSpec) -> Sequence[KVCacheSpec]:
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return tuple(spec.kv_cache_specs.values())
+    return (spec,)
+
 
 __all__ = [
     "IluMooncakeStoreWorker",
@@ -351,6 +384,13 @@ class IluMooncakeStoreWorker:
                 load_failure_policy,
             )
         self.recv_request_queue: queue.Queue[Any] = queue.Queue()
+        self._recv_load_fatal = threading.Event()
+        self._load_tp = None
+        self._tp_gds_reads = False
+        self._ordinary_load_pending = False
+        self._mla_group_views: list[tuple[torch.Tensor, ...]] = []
+        self._mla_loads: deque[MLATPLoad] = deque()
+        self._mla_load_fatal = False
         self.finished_store_req: set[str] = set()
         self._registered_buffer_addrs: list[int] = []
         self._has_device_regions = False
@@ -781,11 +821,7 @@ class IluMooncakeStoreWorker:
     def _spec_tp_replication_factor(self, spec: KVCacheSpec) -> int:
         if self.dcp_size > 1:
             return 1
-        inner_specs = (
-            tuple(spec.kv_cache_specs.values())
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else (spec,)
-        )
+        inner_specs = _group_kv_specs(spec)
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
         if all(
@@ -896,15 +932,211 @@ class IluMooncakeStoreWorker:
             return None
         return torch.cuda.use_mem_pool(self._mem_pool)
 
-    def register_kv_caches(
+    def _can_gather_mla_tp_load(self) -> bool:
+        return (
+            getattr(self, "use_mla", False)
+            and self.tp_size > 1
+            and self.dcp_size == 1
+            and getattr(self, "_gds_enabled", False)
+            and getattr(self, "load_async", False)
+            and bool(
+                getattr(
+                    getattr(self, "store_config", None),
+                    "mla_tp_allgather_load",
+                    False,
+                )
+            )
+            and not getattr(self, "_logical_store_id", None)
+            and not getattr(self, "_decode_writer", False)
+            and bool(self.token_dbs)
+            and all(
+                isinstance(db.store_layout, GroupStoreLayout)
+                and factor == self.tp_size
+                and not getattr(group, "host_resident", False)
+                and all(
+                    isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    for spec in _group_kv_specs(group.kv_cache_spec)
+                )
+                for group, db, factor in zip(
+                    self._kv_cache_groups,
+                    self.token_dbs,
+                    self._group_tp_replication_factors,
+                    strict=True,
+                )
+            )
+        )
+
+    def _register_mla_tp_load(
+        self,
+        logical_regions: Sequence[Sequence[StoreRegion]],
+        sharded_objects: Sequence[tuple[str, tuple[int, ...], torch.dtype]],
+        group_participates: Sequence[bool],
+        storages: Mapping[int, torch.UntypedStorage],
+        num_blocks: int,
+        registration_error: Exception | None,
+    ) -> None:
+        if (
+            self.tp_size <= 1
+            or not dist.is_initialized()
+            or (tp := get_tp_group()).cpu_group is None
+        ):
+            if registration_error is not None:
+                raise registration_error
+            if self.tp_size <= 1:
+                return
+            if getattr(
+                getattr(self, "store_config", None), "mla_tp_allgather_load", False
+            ):
+                logger.warning(
+                    "Mooncake MLA TP AllGather disabled: TP CPU group unavailable"
+                )
+            return
+        self._load_tp = tp
+
+        # Compare the ordinary read protocol even on ranks that cannot gather.
+        # Logical regions are captured before local physical coalescing.
+        protocol = (
+            self.store_config.tenant_id,
+            self.load_async,
+            self._is_hma_required,
+            self.block_size,
+            self.coord.hit_alignment,
+            self._store_group_ids,
+            self._group_pp_owners,
+            self._group_tp_replication_factors,
+            tuple(group_participates),
+            tuple(
+                (
+                    tuple(group.layer_names),
+                    group.kv_cache_spec,
+                    db.hash_block_size,
+                    type(db.store_layout).__name__,
+                    dataclasses.replace(
+                        db.store_layout.metadata, tp_rank=0, dcp_rank=0
+                    ),
+                    len(db.store_layout.local_shard_ids),
+                )
+                for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True)
+            ),
+            tuple(
+                tuple((r.layer, r.plane, r.page_bytes) for r in regions)
+                for regions in logical_regions
+            ),
+            tuple(sharded_objects),
+        )
+        per_group_regions = [
+            db.store_layout.regions
+            if isinstance(db.store_layout, GroupStoreLayout)
+            else ()
+            for db in self.token_dbs
+        ]
+
+        geometry = None
+        views = []
+        if (
+            storages
+            and all(
+                bool(regions) == bool(group.layer_names)
+                for group, regions in zip(
+                    self._kv_cache_groups, per_group_regions, strict=True
+                )
+            )
+            and all(
+                storage.device.type == "cuda"
+                and storage.device.index == self.device_index
+                for storage in storages.values()
+            )
+        ):
+            try:
+                views = [
+                    tuple(
+                        region_byte_view(
+                            region, storages[region.storage_addr], num_blocks
+                        )
+                        for region in regions
+                    )
+                    for regions in per_group_regions
+                ]
+            except (KeyError, ValueError, RuntimeError):
+                logger.warning(
+                    "Mooncake MLA TP load has invalid KV storage", exc_info=True
+                )
+            else:
+                geometry = (
+                    num_blocks,
+                    tuple(
+                        tuple(
+                            (r.layer, r.plane, r.page_bytes, r.block_stride_bytes)
+                            for r in regions
+                        )
+                        for regions in per_group_regions
+                    ),
+                )
+
+        local = (
+            protocol,
+            self.store_config.mla_tp_allgather_load,
+            geometry,
+            self._gds_enabled,
+            registration_error is not None,
+        )
+        peers = [None] * tp.world_size
+        try:
+            dist.all_gather_object(peers, local, group=tp.cpu_group)
+        except Exception:
+            self._latch_kv_load_fatal()
+            raise
+        failed_ranks = [rank for rank, peer in enumerate(peers) if peer[4]]
+        if failed_ranks:
+            raise RuntimeError(
+                f"Mooncake TP KV cache registration failed on ranks {failed_ranks} "
+                f"(pp={self.pp_rank})"
+            ) from registration_error
+        if any(peer[0] != protocol for peer in peers):
+            raise RuntimeError(
+                f"Mooncake TP ranks disagree on the KV load protocol or logical "
+                f"store layout (pp={self.pp_rank})"
+            )
+        self._tp_gds_reads = any(peer[3] for peer in peers)
+        if geometry is not None and all(
+            enabled and geo == geometry for _, enabled, geo, _, _ in peers
+        ):
+            self._mla_group_views = views
+        elif any(peer[1] for peer in peers):
+            logger.warning(
+                "Mooncake MLA TP AllGather disabled for pp=%d: "
+                "falling back to ordinary reads with compatible store layout. "
+                "Per-rank (opt-in, valid geometry, matches TP rank 0)=%s",
+                self.pp_rank,
+                [
+                    (enabled, geo is not None, geo == peers[0][2])
+                    for _, enabled, geo, _, _ in peers
+                ],
+            )
+
+    def _resolve_tp_cpu_group(self) -> Any | None:
+        if self.tp_size <= 1 or not dist.is_initialized():
+            return None
+        tp = get_tp_group()
+        if getattr(tp, "cpu_group", None) is None:
+            return None
+        if int(getattr(tp, "world_size", 0)) != self.tp_size:
+            return None
+        return tp
+
+    def _bind_kv_cache_regions(
         self,
         kv_caches: Mapping[str, Any],
-        kv_cache_scales: Mapping[str, torch.Tensor] | None = None,
-    ) -> None:
-        if self._capacity_only:
-            return
-
-        num_blocks = int(self._kv_cache_config.num_blocks)
+        kv_cache_scales: Mapping[str, torch.Tensor] | None,
+        num_blocks: int,
+    ) -> tuple[
+        Sequence[Sequence[StoreRegion]],
+        Sequence[tuple[str, tuple[int, ...], torch.dtype]],
+        Mapping[int, torch.UntypedStorage],
+    ]:
+        logical_regions: Sequence[Sequence[StoreRegion]] = [()] * len(self.token_dbs)
+        sharded_objects: list[tuple[str, tuple[int, ...], torch.dtype]] = []
+        storages = {} if self._can_gather_mla_tp_load() else None
         uses_tp_sharded = bool(
             self.token_dbs
             and isinstance(self.token_dbs[0].store_layout, TPShardedStoreLayout)
@@ -914,14 +1146,17 @@ class IluMooncakeStoreWorker:
             store_layers = {
                 name for group in self._kv_cache_groups for name in group.layer_names
             }
-            cache_tensors = [
-                group_kernel_blocks(
-                    cache if isinstance(cache, torch.Tensor) else cache[0],
-                    num_blocks,
-                )
-                for name, cache in kv_caches.items()
-                if name in store_layers
-            ]
+            cache_tensors = []
+            for name, cache in kv_caches.items():
+                if name in store_layers:
+                    tensor = group_kernel_blocks(
+                        cache if isinstance(cache, torch.Tensor) else cache[0],
+                        num_blocks,
+                    )
+                    cache_tensors.append(tensor)
+                    sharded_objects.append(
+                        (name, tuple(tensor.shape[1:]), tensor.dtype)
+                    )
             seen_addrs: set[int] = set()
             for cache in cache_tensors:
                 storage = cache.untyped_storage()
@@ -956,22 +1191,62 @@ class IluMooncakeStoreWorker:
             honor_skip = parse_bool(
                 self._extra_config.get("honor_skip_layers", False), default=False
             )
-            per_group_regions, registrations = plan_group_store_regions(
-                self._kv_cache_config,
-                self._store_group_ids,
-                kv_caches,
-                forward_context=forward_context,
-                kv_cache_scales=kv_cache_scales,
-                coalesce=coalesce and not self._logical_store_id,
-                honor_skip_layers=honor_skip,
-            )
+            local_plan_error: Exception | None = None
+            prepared_logical = None
+            registrations: list[tuple[int, int]] = []
+            try:
+                logical_regions, registrations = plan_group_store_regions(
+                    self._kv_cache_config,
+                    self._store_group_ids,
+                    kv_caches,
+                    forward_context=forward_context,
+                    kv_cache_scales=kv_cache_scales,
+                    coalesce=False,
+                    honor_skip_layers=honor_skip,
+                    storage_by_addr=storages,
+                )
+                if self._logical_store_id:
+                    prepared_logical = prepare_logical_layouts(
+                        self.vllm_config,
+                        self._kv_cache_groups,
+                        logical_regions,
+                    )
+            except Exception as exc:
+                if not self._logical_store_id:
+                    raise
+                local_plan_error = exc
+
             if self._logical_store_id:
+                tp = self._resolve_tp_cpu_group()
+                if tp is not None:
+                    plan_ok: list[Any] = [None] * tp.world_size
+                    try:
+                        dist.all_gather_object(
+                            plan_ok, local_plan_error is None, group=tp.cpu_group
+                        )
+                    except Exception as exc:
+                        self._latch_kv_load_fatal()
+                        raise UnsafeKVLoadError(
+                            "Mooncake TP logical Store planning sync failed"
+                        ) from exc
+                    failed_ranks = [
+                        rank for rank, ok in enumerate(plan_ok) if ok is not True
+                    ]
+                    if failed_ranks:
+                        raise _SyncedLogicalStorePlanningError(
+                            f"Mooncake TP logical Store planning failed on ranks "
+                            f"{failed_ranks} (pp={self.pp_rank})"
+                        ) from local_plan_error
+                elif local_plan_error is not None:
+                    raise local_plan_error
+
                 bind_logical_layouts(
                     self.vllm_config,
                     self._kv_cache_groups,
                     self.token_dbs,
-                    per_group_regions,
+                    logical_regions,
                     self._logical_store_id,
+                    prepared=prepared_logical,
                 )
                 self._init_lookup_key_prefixes()
                 if self.rank == 0 and not self._decode_writer:
@@ -997,9 +1272,11 @@ class IluMooncakeStoreWorker:
                     self._registered_buffer_addrs.append(s_addr)
 
             if not self._logical_store_id:
-                for db, regions in zip(self.token_dbs, per_group_regions, strict=True):
+                for db, regions in zip(self.token_dbs, logical_regions, strict=True):
                     assert isinstance(db.store_layout, GroupStoreLayout)
-                    db.store_layout.bind_regions(regions)
+                    db.store_layout.bind_regions(
+                        _coalesce_adjacent_regions(regions) if coalesce else regions
+                    )
 
             if not skip_buffer_registration:
                 for value in kv_caches.values():
@@ -1016,10 +1293,42 @@ class IluMooncakeStoreWorker:
                         self._has_device_regions = True
                         break
 
+        return logical_regions, sharded_objects, storages or {}
+
+    def register_kv_caches(
+        self,
+        kv_caches: Mapping[str, Any],
+        kv_cache_scales: Mapping[str, torch.Tensor] | None = None,
+    ) -> None:
+        if self._capacity_only:
+            return
+
+        num_blocks = int(self._kv_cache_config.num_blocks)
+        registration_error = None
+        try:
+            logical_regions, sharded_objects, storages = self._bind_kv_cache_regions(
+                kv_caches, kv_cache_scales, num_blocks
+            )
+        except (_SyncedLogicalStorePlanningError, UnsafeKVLoadError):
+            raise
+        except Exception as exc:
+            # A local planning or registration error must still join the TP
+            # startup handshake so the healthy ranks can fail promptly.
+            registration_error = exc
+            logical_regions, sharded_objects, storages = (), (), {}
+
         group_participates = [
             group.kv_cache_spec.prefix_cacheable and db.store_layout.has_regions
             for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True)
         ]
+        self._register_mla_tp_load(
+            logical_regions,
+            sharded_objects,
+            group_participates,
+            storages,
+            num_blocks,
+            registration_error,
+        )
         total_regions = sum(
             len(db.store_layout.regions)
             if isinstance(db.store_layout, GroupStoreLayout)
@@ -1028,7 +1337,7 @@ class IluMooncakeStoreWorker:
         )
         logger.info(
             "Registered Mooncake KV caches on rank=%d (pp=%d, tp=%d): "
-            "groups=%d participating=%s regions=%d buffers=%d",
+            "groups=%d participating=%s regions=%d buffers=%d mla_tp_allgather=%s",
             self.rank,
             self.pp_rank,
             self.tp_rank,
@@ -1036,6 +1345,7 @@ class IluMooncakeStoreWorker:
             group_participates,
             total_regions,
             len(self._registered_buffer_addrs),
+            bool(getattr(self, "_mla_group_views", ())),
         )
 
         # Always start send/recv threads even on zero-region PP stages so global
@@ -1102,6 +1412,7 @@ class IluMooncakeStoreWorker:
                 request_queue=self.recv_request_queue,
                 group_participates=group_participates,
                 is_hma_required=self._is_hma_required,
+                load_fatal=self._recv_load_fatal,
                 max_load_batch_keys=self.max_load_batch_keys,
                 max_load_batch_bytes=self.max_load_batch_bytes,
                 max_load_retries=self.max_load_retries,
@@ -1114,22 +1425,175 @@ class IluMooncakeStoreWorker:
         for ev in ready_recvs:
             ev.wait()
 
+    def check_load_health(self) -> None:
+        # Runners bind metadata before forward even when they defer async loads
+        # to post-forward. Only a model-thread latch can reject that step.
+        if self._mla_load_fatal:
+            raise UnsafeKVLoadError("Mooncake KV load has unrecoverable GPU work")
+        self._check_save_health()
+
+    def _check_save_health(self) -> None:
+        check = getattr(self.kv_send_thread, "check_save_health", None)
+        if callable(check):
+            check()
+
+    def _is_recv_load_fatal(self) -> bool:
+        fatal = getattr(self, "_recv_load_fatal", None)
+        return fatal is not None and fatal.is_set()
+
+    def _is_save_unsafe(self) -> bool:
+        send_thread = getattr(self, "kv_send_thread", None)
+        check = getattr(send_thread, "check_save_health", None)
+        if not callable(check):
+            return False
+        try:
+            check()
+        except UnsafeKVSaveError:
+            return True
+        return False
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata) -> None:
         if self._capacity_only:
             return
+        self.check_load_health()
+        if not self._ordinary_load_pending and not self._mla_loads:
+            self._check_kv_load_fatal()
         enqueued = 0
+        before_read = None
+        event_error = None
         for request in metadata.requests:
             load_spec = request.load_spec
             if load_spec is None or not load_spec.can_load:
                 continue
             load_spec.token_len = load_spec.kvpool_cached_tokens
-            self.recv_request_queue.put(request)
+            if (
+                enqueued == 0
+                and not self.load_async
+                and self._is_hma_required
+                and self._has_device_regions
+            ):
+                # The runner can zero synchronous KV blocks on the model
+                # stream. Drain those writes before the backend writes raw addresses.
+                try:
+                    torch.cuda.current_stream().synchronize()
+                except Exception:
+                    logger.exception("Failed to fence Mooncake synchronous HMA load")
+                    self._recv_load_fatal.set()
+                    enqueued += 1
+                    break
+            if (
+                self.load_async
+                and self._mla_group_views
+                and load_spec.token_len > load_spec.vllm_cached_tokens
+            ):
+                if before_read is None and event_error is None:
+                    # The backend writes raw addresses, so CUDA stream ordering
+                    # alone cannot protect the destination from block zeroing.
+                    try:
+                        before_read = torch.cuda.Event()
+                        before_read.record()
+                    except Exception as exc:
+                        logger.exception("Failed to fence Mooncake MLA TP load")
+                        event_error = exc
+                load = MLATPLoad(request, self.tp_size, before_read)
+                self._mla_loads.append(load)
+                if event_error is not None:
+                    self._recv_load_fatal.set()
+                    load.read.set_exception(event_error)
+                else:
+                    self.recv_request_queue.put(load)
+            else:
+                self.recv_request_queue.put(request)
+                if self.load_async and self._tp_gds_reads:
+                    self._ordinary_load_pending = True
             enqueued += 1
         if enqueued > 0 and not self.load_async:
             self.recv_request_queue.join()
+            failed = set()
+            if self._is_hma_required:
+                for receiver in self.kv_recv_threads:
+                    failed.update(receiver.get_and_clear_failed_requests())
+            state = (
+                FATAL if self._recv_load_fatal.is_set() else FAILED if failed else READY
+            )
+            state = self._confirm_load_state(
+                state, sync_tp=self._is_hma_required or self._tp_gds_reads
+            )
+            if state == FAILED:
+                # Synchronous requests are already RUNNING. The aggregator
+                # releases failed_recving only with async finished_recving.
+                raise RuntimeError(
+                    "Mooncake synchronous HMA KV load failed before forward"
+                )
+        if self._ordinary_load_pending:
+            # GDS fallback also writes raw addresses. Keep polling as a group
+            # until every receiver completes or one reports an unsafe result.
+            state = PENDING if self.recv_request_queue.unfinished_tasks else READY
+            if self._recv_load_fatal.is_set():
+                state = FATAL
+            self._ordinary_load_pending = self._confirm_load_state(state) == PENDING
+        if self._mla_loads:
+            self._finish_mla_tp_loads()
+
+    def _latch_kv_load_fatal(self) -> None:
+        self._mla_load_fatal = True
+        self._recv_load_fatal.set()
+
+    def _check_kv_load_fatal(self) -> None:
+        if self._recv_load_fatal.is_set():
+            self._latch_kv_load_fatal()
+            raise UnsafeKVLoadError("Mooncake KV load could not fence KV page access")
+
+    def _confirm_load_state(self, state: int, *, sync_tp: bool = True) -> int:
+        try:
+            if sync_tp and self._load_tp is not None:
+                state = sync_load_state(self._load_tp, state)
+            if state == FATAL:
+                raise UnsafeKVLoadError(
+                    "Mooncake KV load could not fence KV page access"
+                )
+        except Exception:
+            self._latch_kv_load_fatal()
+            raise
+        return state
+
+    def _finish_mla_tp_loads(self) -> None:
+        # Pending work is driven from scheduler metadata on the model thread,
+        # including no-forward steps. Background receivers only publish I/O state.
+        try:
+            tp = get_tp_group()
+            receiver = self.kv_recv_threads[0]
+            while self._mla_loads:
+                load = self._mla_loads[0]
+                if self._recv_load_fatal.is_set():
+                    state = FATAL
+                elif not load.read.done():
+                    state = PENDING
+                elif load.read.exception() is not None:
+                    state = FATAL
+                else:
+                    state = READY if load.read.result() else FAILED
+                state = sync_load_state(tp, state)
+                if state == FATAL:
+                    raise UnsafeKVLoadError(
+                        "Mooncake MLA TP load could not fence KV page access"
+                    )
+                if state == PENDING:
+                    return
+                ok = state == READY and rebuild_mla_kv(
+                    tp, load.slots, self._mla_group_views
+                )
+                receiver.finish_mla_tp_load(load, ok)
+                self._mla_loads.popleft()
+        except Exception:
+            # Includes CPU MIN failures before or after rebuilding any window.
+            # Keep the request queued and let the executor stop the TP workers.
+            self._latch_kv_load_fatal()
+            raise
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata) -> None:
-        if self._capacity_only or not self.can_put:
+        self._check_save_health()
+        if self._capacity_only or not self.can_put or self._is_recv_load_fatal():
             return
         if metadata.preempted_req_ids and not getattr(
             metadata, "_preemptions_handled", False
@@ -1158,11 +1622,12 @@ class IluMooncakeStoreWorker:
     ) -> tuple[set[str], set[str]]:
         if self._capacity_only:
             return set(), set()
+        self._check_save_health()
         # Idle/dummy polls bind no metadata. With async scheduling, a prior
         # no_forward's invalid_block_ids may still sit in batch_queue; draining
         # finished_recving here can promote a failed prefix before those errors
         # apply (single-KV-group TP). Hold recv completions until the next bind.
-        if meta is None:
+        if meta is None or self._is_recv_load_fatal():
             return set(), set()
         if self.can_put and self.kv_send_thread is not None:
             self._close_ended_store_requests(finished_req_ids, meta)
@@ -1176,6 +1641,8 @@ class IluMooncakeStoreWorker:
         return done_sending, done_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
+        if self._is_recv_load_fatal():
+            return set()
         block_ids: set[int] = set()
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
@@ -1188,8 +1655,9 @@ class IluMooncakeStoreWorker:
     ) -> KVConnectorTransferResults:
         if self._capacity_only:
             return KVConnectorTransferResults(set(), set())
+        self._check_save_health()
         # See get_finished: keep finished_recving / failed_recving with bind.
-        if meta is None:
+        if meta is None or self._is_recv_load_fatal():
             return KVConnectorTransferResults(set(), set())
         if self.can_put and self.kv_send_thread is not None:
             self._close_ended_store_requests(finished_req_ids, meta)
@@ -1282,6 +1750,7 @@ class IluMooncakeStoreWorker:
     def build_connector_worker_meta(self) -> MooncakeStoreWorkerMetadata | None:
         if self.kv_send_thread is None:
             return None
+        self.kv_send_thread.check_save_health()
         completed, completed_by = self.kv_send_thread.take_completed_reports()
         if not completed:
             return None
@@ -1600,6 +2069,16 @@ class IluMooncakeStoreWorker:
                 "because background thread(s) did not stop in time: %s",
                 alive_threads,
             )
+            self._retained_unsafe_store = store
+            _RETAINED_UNSAFE_STORES.append(store)
+            return
+
+        if self._is_recv_load_fatal() or self._is_save_unsafe():
+            logger.error(
+                "Keeping Mooncake registrations because KV page access is unsafe"
+            )
+            self._retained_unsafe_store = store
+            _RETAINED_UNSAFE_STORES.append(store)
             return
 
         for addr in reversed(getattr(self, "_registered_buffer_addrs", [])):
@@ -1613,3 +2092,5 @@ class IluMooncakeStoreWorker:
             store.close()
         except Exception as exc:
             logger.warning("Error closing MooncakeDistributedStore: %s", exc)
+        self._mla_loads.clear()
+        self._mla_group_views.clear()

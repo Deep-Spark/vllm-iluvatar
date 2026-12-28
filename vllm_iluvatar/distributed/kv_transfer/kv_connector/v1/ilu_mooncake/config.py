@@ -296,7 +296,8 @@ class IluMooncakeStoreConfig:
     ``MOONCAKE_GDS_REQUIRE_AVAILABLE``, ``MOONCAKE_GDS_WRITE_THROUGH``,
     ``MOONCAKE_GDS_READ_WORKERS``, ``MOONCAKE_GDS_WRITE_WORKERS``,
     ``MOONCAKE_GDS_FSYNC_POLICY``, ``MOONCAKE_GDS_BANDWIDTH_LIMIT_MIBPS``,
-    and ``MOONCAKE_GDS_READ_COALESCE_GAP_BYTES``.
+    ``MOONCAKE_GDS_READ_COALESCE_GAP_BYTES``, and
+    ``MOONCAKE_MLA_TP_ALLGATHER_LOAD``.
     ``enable_gds=True`` requires ``enable_offload=True`` and an embedded rank
     segment; for host-only offload on the GDS arena backend set
     ``enable_offload=True``, ``enable_gds=False``, and
@@ -340,6 +341,7 @@ class IluMooncakeStoreConfig:
     gds_fsync_policy: str = ""
     gds_bandwidth_limit_mibps: int = 0
     gds_read_coalesce_gap_bytes: int | None = None
+    mla_tp_allgather_load: bool = False
 
     def __post_init__(self) -> None:
         self.protocol = self.protocol.strip().lower()
@@ -691,6 +693,9 @@ class IluMooncakeStoreConfig:
                     coalesce_gap, field_name="gds_read_coalesce_gap_bytes"
                 )
             ),
+            mla_tp_allgather_load=parse_bool(
+                raw.get("mla_tp_allgather_load", False), default=False
+            ),
         )
 
     @classmethod
@@ -765,6 +770,7 @@ class IluMooncakeStoreConfig:
             "gds_fsync_policy",
             "gds_bandwidth_limit_mibps",
             "gds_read_coalesce_gap_bytes",
+            "mla_tp_allgather_load",
         ):
             if key in extra and extra[key] is not None:
                 merged[key] = extra[key]
@@ -809,6 +815,7 @@ class IluMooncakeStoreConfig:
             ("MOONCAKE_GDS_STRICT_DIRECT", "gds_strict_direct"),
             ("MOONCAKE_GDS_REQUIRE_AVAILABLE", "gds_require_available"),
             ("MOONCAKE_GDS_WRITE_THROUGH", "gds_write_through"),
+            ("MOONCAKE_MLA_TP_ALLGATHER_LOAD", "mla_tp_allgather_load"),
         ):
             env_val = os.getenv(env_key)
             if env_val is not None and env_val.strip() != "":

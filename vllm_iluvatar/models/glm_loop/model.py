@@ -1979,16 +1979,34 @@ class GlmLoopForCausalLM(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEMode
             self.lm_head._ilu_load_generation = (
                 getattr(self.lm_head, "_ilu_load_generation", 0) + 1
             )
-            from .mtp import refresh_bound_fp8_head_proxies
+            from .mtp import _weight_version, refresh_bound_fp8_head_proxies
 
-            refresh_bound_fp8_head_proxies(self.lm_head)
+            if refresh_bound_fp8_head_proxies(self.lm_head) > 0:
+                weight = getattr(self.lm_head, "weight", None)
+                self.lm_head._ilu_skip_next_post_reload = (
+                    id(weight),
+                    _weight_version(weight)
+                    if isinstance(weight, torch.Tensor)
+                    else getattr(weight, "_version", None),
+                )
         return loaded
 
     def _ilu_post_weight_reload(self) -> None:
         lm_head = getattr(self, "lm_head", None)
         if lm_head is not None:
-            from .mtp import refresh_bound_fp8_head_proxies
+            from .mtp import _weight_version, refresh_bound_fp8_head_proxies
 
+            skip_token = getattr(lm_head, "_ilu_skip_next_post_reload", None)
+            lm_head._ilu_skip_next_post_reload = None
+            weight = getattr(lm_head, "weight", None)
+            cur_token = (
+                id(weight),
+                _weight_version(weight)
+                if isinstance(weight, torch.Tensor)
+                else getattr(weight, "_version", None),
+            )
+            if skip_token is not None and skip_token == cur_token:
+                return
             refresh_bound_fp8_head_proxies(lm_head)
 
 

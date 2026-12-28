@@ -256,14 +256,20 @@ def test_shared_lm_head_defers_fp8_proxy_and_gates_dp_sharding(monkeypatch):
     assert built == []
     assert model.supports_dp_sharded_top_tokens is False
 
-    # Default env (VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD=0) builds replicated proxy even with allow_dp_shard=True.
+    # Default env (VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD=0) keeps original shared
+    # target_lm_head without allocating an extra replicated FP8 copy.
     layer.shared_head.head = target_head
     model.prepare_fp8_draft_lm_head(allow_dp_shard=True)
+    assert built == []
+    assert model.supports_dp_sharded_top_tokens is False
+
+    # Opt-in env builds replicated proxy when eager fallback (allow_dp_shard=False),
+    # and upgrades to DP-sharded when allow_dp_shard=True.
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "1")
+    model.prepare_fp8_draft_lm_head(allow_dp_shard=False)
     assert built == [(target_head, None)]
     assert model.supports_dp_sharded_top_tokens is False
 
-    # Opt-in env upgrades the proxy to DP-sharded when allow_dp_shard=True.
-    monkeypatch.setenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "1")
     model.prepare_fp8_draft_lm_head(allow_dp_shard=True)
     assert built[-1] == (target_head, fake_dp)
     assert model.supports_dp_sharded_top_tokens is True
@@ -571,7 +577,7 @@ def test_prepare_fp8_draft_lm_head_handles_inference_mode_parameter(monkeypatch)
 
     monkeypatch.setattr(mtp_mod, "is_ivcore30", lambda: True)
     monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
-    monkeypatch.delenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "1")
 
     built = []
 
@@ -696,7 +702,7 @@ def test_prepare_fp8_draft_lm_head_refreshes_inplace_on_weight_reload(monkeypatc
 
     monkeypatch.setattr(mtp_mod, "is_ivcore30", lambda: True)
     monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
-    monkeypatch.delenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "1")
 
     built = []
     refreshed = []
@@ -765,7 +771,7 @@ def test_target_model_load_weights_auto_refreshes_bound_mtp_fp8_proxy(monkeypatc
 
     monkeypatch.setattr(mtp_mod, "is_ivcore30", lambda: True)
     monkeypatch.setenv("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1")
-    monkeypatch.delenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", raising=False)
+    monkeypatch.setenv("VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD", "1")
 
     refreshed = []
 
@@ -899,4 +905,87 @@ def test_target_model_post_weight_reload_refreshes_bound_mtp_fp8_proxy():
         head.weight.fill_(11.0)
     target._ilu_post_weight_reload()
     assert float(proxy.weight[0, 0]) == 11.0
+    assert proxy.weight.data_ptr() == orig_ptr
+
+
+def test_multimodal_post_weight_reload_forwards_and_deduplicates_checkpoint_refresh(
+    monkeypatch,
+):
+    """Outer VLM forwards _ilu_post_weight_reload and checkpoint reload refreshes once."""
+    from vllm_iluvatar.models.glm_loop import model as glm_model
+    from vllm_iluvatar.models.glm_loop import mtp as mtp_mod
+    from vllm_iluvatar.models.glm_loop import multimodal as glm_mm
+
+    class _FakeHead(torch.nn.Module):
+        def __init__(self, init_val: float):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.full((64, 32), init_val, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+
+    seen_vals: list[float] = []
+
+    class _RecordingProxy:
+        def __init__(self, head: _FakeHead):
+            self._source_weight_id = id(head.weight)
+            self.weight = head.weight.detach().clone()
+
+        def refresh_from_head(self, head: _FakeHead) -> None:
+            with torch.no_grad():
+                self.weight.copy_(head.weight.detach())
+            seen_vals.append(float(self.weight[0, 0]))
+
+    class _FakeLoader:
+        def __init__(self, target_model):
+            self.target = target_model
+
+        def load_weights(self, weights):
+            loaded = set()
+            for name, tensor in weights:
+                if name == "lm_head.weight":
+                    with torch.no_grad():
+                        self.target.lm_head.weight.copy_(tensor)
+                    loaded.add(name)
+            return loaded
+
+    monkeypatch.setattr(glm_model, "AutoWeightsLoader", _FakeLoader)
+    monkeypatch.setattr(glm_model, "remap_glm_loop_weight_name", lambda n, _l: n)
+
+    lm = object.__new__(glm_model.GlmLoopForCausalLM)
+    torch.nn.Module.__init__(lm)
+    lm.model = SimpleNamespace(layout=None)
+    head = _FakeHead(1.0)
+    lm.lm_head = head
+
+    outer = object.__new__(glm_mm.GlmLoopForConditionalGeneration)
+    torch.nn.Module.__init__(outer)
+    outer.language_model = lm
+
+    proxy = _RecordingProxy(head)
+    orig_ptr = proxy.weight.data_ptr()
+    mtp_mod._register_fp8_head_proxy(head, proxy)
+
+    # 1) Checkpoint reload (load_weights + outer._ilu_post_weight_reload) refreshes ONCE.
+    lm.load_weights(
+        [("lm_head.weight", torch.full((64, 32), 4.0, dtype=torch.bfloat16))]
+    )
+    outer._ilu_post_weight_reload()
+
+    # 2) Two kernel-format copy_() reloads through outer._ilu_post_weight_reload refresh ONCE each.
+    with torch.inference_mode():
+        head.weight.copy_(torch.full((64, 32), 7.0, dtype=torch.bfloat16))
+    outer._ilu_post_weight_reload()
+
+    with torch.inference_mode():
+        head.weight.copy_(torch.full((64, 32), 9.0, dtype=torch.bfloat16))
+    outer._ilu_post_weight_reload()
+
+    # 3) Second checkpoint reload refreshes ONCE.
+    lm.load_weights(
+        [("lm_head.weight", torch.full((64, 32), 11.0, dtype=torch.bfloat16))]
+    )
+    outer._ilu_post_weight_reload()
+
+    assert seen_vals == [4.0, 7.0, 9.0, 11.0]
     assert proxy.weight.data_ptr() == orig_ptr

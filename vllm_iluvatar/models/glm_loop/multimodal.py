@@ -384,6 +384,11 @@ class GlmLoopForConditionalGeneration(
             mapper = mapper | WeightsMapper(orig_to_new_prefix={"visual.": None})
         return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
 
+    def _ilu_post_weight_reload(self) -> None:
+        post_reload = getattr(self.language_model, "_ilu_post_weight_reload", None)
+        if callable(post_reload):
+            post_reload()
+
 
 def register_model():
     from vllm import ModelRegistry

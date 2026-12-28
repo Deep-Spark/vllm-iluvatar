@@ -802,8 +802,12 @@ class GlmLoopMTPModel(nn.Module, SupportsPP, GlmLoopTextMRoPE, GlmLoopMoEModel):
         loaded_layers = getattr(self, "_loaded_lm_head_layers", set())
         all_sharded = True
         for layer_key, layer in self.model.layers.items():
-            if only_loaded and layer_key not in loaded_layers:
-                # Defer until load_eagle_model attaches target_lm_head to sh.head.
+            if layer_key not in loaded_layers and (
+                only_loaded or not ilu_envs.VLLM_ILU_GLM_MTP_DP_SHARDED_LM_HEAD
+            ):
+                # Keep original shared target_lm_head unless DP-sharded draft
+                # head opt-in is enabled (avoids +907 MiB replicated FP8 copy
+                # on default paths after delayed target_lm_head mount).
                 all_sharded = False
                 continue
             head = layer.shared_head.head

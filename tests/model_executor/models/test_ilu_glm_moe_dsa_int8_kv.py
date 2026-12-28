@@ -47,6 +47,7 @@ def _make_vllm_config(
     )
     return SimpleNamespace(
         cache_config=SimpleNamespace(block_size=block_size, cache_dtype=cache_dtype),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
         model_config=SimpleNamespace(
             max_model_len=4096,
             hf_config=hf,

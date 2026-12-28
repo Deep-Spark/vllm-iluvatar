@@ -999,6 +999,92 @@ def test_multimodal_sparse_metadata_builder(tiny_engine_config, monkeypatch):
 
 
 @torch.inference_mode()
+def test_fp8_indexer_prefill_after_workspace_lock(tiny_engine_config, monkeypatch):
+    import ixformer.inference.functions as ops
+    from vllm.v1.worker import workspace
+
+    from vllm_iluvatar.model_executor.layers import sparse_attn_indexer as sparse
+    from vllm_iluvatar.models.glm_loop.attention import (
+        GlmLoopAttentionStep,
+        GlmLoopIndexer,
+    )
+    from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as backend
+
+    runtime = tiny_engine_config
+    rows, context = 2048, 65536
+    runtime.model_config.max_model_len = 131072
+    runtime.scheduler_config.max_num_batched_tokens = rows
+    cfg = runtime.model_config.hf_text_config
+    cfg.index_head_dim, cfg.qk_rope_head_dim = 128, 64
+    cfg.index_topk = 2048
+    monkeypatch.setenv("VLLM_ILU_INDEXER_KV_DTYPE", "fp8")
+    buffer = torch.empty(rows, cfg.index_topk, dtype=torch.int32)
+    indexer = GlmLoopIndexer(runtime, cfg, buffer, "indexer")
+    assert indexer.use_fp8_indexer
+
+    # Keep the FP8 control flow and shared indexer, replacing device kernels on CPU.
+    monkeypatch.setattr(ops, "linear", torch.nn.functional.linear)
+    monkeypatch.setattr(
+        ops, "fused_indexer_q_rope_quant", lambda q, p, c, w, *a: (q, w)
+    )
+    monkeypatch.setattr(ops, "hy4_indexer_k_norm_rope_fp8_insert", MagicMock())
+    monkeypatch.setattr(
+        torch.ops.vllm, "ilu_sparse_attn_indexer", sparse.ilu_sparse_attn_indexer
+    )
+    score = MagicMock()
+    monkeypatch.setattr(sparse, "_indexer_logits_and_topk", score)
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(workspace, "_manager", manager)
+    manager.get_simultaneous(((128 * 1024**2,), torch.uint8))
+
+    hidden = torch.zeros(rows, cfg.hidden_size)
+    qr = torch.zeros(rows, cfg.q_lora_rank)
+    slots = torch.arange(context - rows, context)
+    step = GlmLoopAttentionStep(None, cos_sin=torch.zeros(rows, 64), token_pos=slots)
+    # GLM Loop returns before the shared op during metadata-free profiling.
+    indexer._forward_cuda_fp8(hidden, qr, step)
+    score.assert_not_called()
+    manager.lock()
+
+    cache = indexer.k_cache
+    cache.bind_kv_cache(torch.empty(context // 64, 1, 64, 132, dtype=torch.uint8))
+    lengths = (slots + 1).int()
+    chunk = backend.IluDeepseekV32IndexerPrefillChunkMetadata(
+        block_table=torch.arange(context // 64, dtype=torch.int32)[None, :],
+        cu_seqlen_ks=torch.zeros_like(lengths),
+        cu_seqlen_ke=lengths,
+        valid_lens=lengths,
+        cu_seq_lens=torch.tensor([0, context], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32),
+        token_to_seq=torch.empty(0, dtype=torch.int32),
+        total_seq_lens=context,
+        token_start=0,
+        token_end=rows,
+        num_reqs=1,
+        max_context_len=context,
+        max_q_len=rows,
+        max_kv_len=context,
+    )
+    md = backend.IluDeepseekV32IndexerMetadata(
+        seq_lens=torch.tensor([context], dtype=torch.int32),
+        max_seq_len=context,
+        slot_mapping=slots,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=1,
+        num_prefill_tokens=rows,
+        prefill=backend.IluDeepseekV32IndexerPrefillMetadata([chunk]),
+    )
+    with set_forward_context({cache.prefix: md}, runtime):
+        indexer._forward_cuda_fp8(hidden, qr, step)
+    score.assert_called_once()
+    assert score.call_args.kwargs["is_prefill"]
+    # A shared BF16 output would need 256 MiB in the locked 128 MiB slot.
+    assert score.call_args.kwargs.get("logits") is None
+    assert score.call_args.kwargs["prefill_workspace"] is None
+
+
+@torch.inference_mode()
 def test_indexer_cuda_dispatch_weights_are_bf16(tiny_engine_config, monkeypatch):
     from vllm_iluvatar.models.glm_loop.attention import GlmLoopIndexer
 

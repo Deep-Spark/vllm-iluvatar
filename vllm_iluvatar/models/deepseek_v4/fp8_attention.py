@@ -59,6 +59,11 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_iluvatar.model_executor.layers.indexer_workspace import (
+    prefill_logits_elements,
+    prefill_logits_view,
+    reserve_prefill_logits,
+)
 from vllm_iluvatar.models.deepseek_v4.attention import (
     PREFILL_CHUNK_SIZE,
     IluDeepseekCompressor,
@@ -293,6 +298,10 @@ class IluDeepseekV4Fp8Indexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         self.prefix = prefix
 
+        self._prefill_logits_elems = prefill_logits_elements(
+            vllm_config, self.compress_ratio
+        )
+
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
             self.head_dim * self.n_head,
@@ -361,6 +370,7 @@ class IluDeepseekV4Fp8Indexer(nn.Module):
 
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
+            reserve_prefill_logits(self._prefill_logits_elems)
             return self.topk_indices_buffer
 
         md = attn_metadata.get(self.k_cache.prefix)
@@ -414,6 +424,9 @@ class IluDeepseekV4Fp8Indexer(nn.Module):
                     kv_cache,
                     chunk.block_table,
                     weights[chunk.token_start : chunk.token_end],
+                    logits=prefill_logits_view(
+                        chunk.token_end - chunk.token_start, chunk.max_context_len
+                    ),
                     max_q_len=chunk.max_q_len,
                     max_kv_len=chunk.max_kv_len,
                     max_context_len=chunk.max_context_len,

@@ -8,7 +8,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 from vllm.config import CUDAGraphMode
+from vllm.v1.worker.workspace import WorkspaceManager
 
+from vllm_iluvatar.model_executor.layers import indexer_workspace as ws
 from vllm_iluvatar.model_executor.layers import sparse_attn_indexer as sparse
 from vllm_iluvatar.models.glm_moe_dsa import attention as attn
 from vllm_iluvatar.v1.attention.backends.mla import ilu_indexer as backend
@@ -89,8 +91,11 @@ def make_indexer(
     )
     vc = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=64),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens),
         compilation_config=SimpleNamespace(static_forward_context={}),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1
+        ),
     )
     monkeypatch.setattr(attn, "get_current_vllm_config", lambda: vc)
     layer = attn.IluGlmMoeDsaIndexer(
@@ -149,6 +154,9 @@ class Rotary(torch.nn.Module):
 
 
 def install_metadata(monkeypatch, layer, slots, mode):
+    # The real cache in no_compile_layers enables prefill workspace reuse.
+    manager = WorkspaceManager(layer.k_cache.kv_cache.device)
+    monkeypatch.setattr(ws, "current_workspace_manager", lambda: manager)
     n = slots.numel()
     num_decode = n if mode == "decode" else n // 2 if mode == "mixed" else 0
     chunk = SimpleNamespace(
@@ -633,3 +641,122 @@ def test_prefill_invalid_mask_elision_opt_in_scoped_to_glm_dsa(
         128, torch.bfloat16, "default_k", SimpleNamespace(block_size=64)
     )
     assert default_cache.skip_prefill_invalid_mask is False
+
+
+@pytest.mark.parametrize("arch", ["ivcore11", "ivcore30"])
+@pytest.mark.parametrize("enabled", [False, True])
+@torch.inference_mode()
+def test_prefill_logits_workspace(monkeypatch, default_vllm_config, enabled, arch):
+    reference_ops(monkeypatch)
+    monkeypatch.setattr(sparse, "cuda_arch", arch)
+    monkeypatch.setattr(sparse.envs, "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS", False)
+    monkeypatch.setattr(
+        sparse.ilu_envs, "VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL", False
+    )
+    layer = make_indexer(monkeypatch)
+    slots = torch.arange(8, dtype=torch.int64)
+    ctx = install_metadata(monkeypatch, layer, slots, "mixed")
+    if not enabled:
+        ctx.no_compile_layers = {}
+    hidden = torch.zeros(8, 6144, dtype=torch.bfloat16)
+    args = hidden, hidden, slots, Rotary("cpu")
+    metadata, ctx.attn_metadata = ctx.attn_metadata, None
+    layer(*args)
+    ws.current_workspace_manager().lock()
+    ctx.attn_metadata = metadata
+    chunk = metadata[layer.k_cache.prefix].prefill.chunks[0]
+    chunk.valid_lens = torch.arange(13, 17, dtype=torch.int32)
+    chunk.cu_seqlen_ks = torch.zeros_like(chunk.valid_lens)
+    chunk.cu_seqlen_ke = chunk.valid_lens
+    score = Mock()
+    monkeypatch.setattr(sparse.ixfops, "dsa_indexer_mqa_logits_with_kvcache", score)
+    monkeypatch.setattr(sparse.ixfops, "dsa_update_topk_indices", Mock())
+    layer(*args)
+    prefill, decode = score.call_args_list
+    assert prefill.kwargs["packed_queries"]
+    expect_mask = not (enabled and arch == "ivcore30")
+    assert prefill.kwargs.get("mask_invalid", True) is expect_mask
+    assert decode.kwargs.get("mask_invalid", True)
+    assert decode.kwargs["logits"] is None
+    logits = prefill.kwargs.get("logits")
+    if enabled:
+        assert logits.shape == (4, 16) and logits.stride() == (32, 1)
+        assert logits.data_ptr() == ws.prefill_logits_view(8, 64).data_ptr()
+    else:
+        assert logits is None
+
+
+@torch.inference_mode()
+def test_bf16_prefill_topk_ignores_dirty_workspace(
+    monkeypatch, default_vllm_config, cuda_device
+):
+    if sparse.cuda_arch != "ivcore30":
+        pytest.skip("BF16 prefill mask elision requires ivcore30")
+    monkeypatch.setattr(sparse.envs, "VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS", False)
+    monkeypatch.setattr(
+        sparse.ilu_envs, "VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL", False
+    )
+    rows, cols, topk = 256, 4096, 2048
+    layer = make_indexer(monkeypatch, tokens=rows, device=cuda_device)
+    cache = layer.k_cache
+    cache.prefill_logits_elements = rows * cols
+    slots = torch.arange(cols - rows, cols, device=cuda_device)
+    ctx = install_metadata(monkeypatch, layer, slots, "prefill")
+    chunk = ctx.attn_metadata[cache.prefix].prefill.chunks[0]
+    chunk.max_context_len = chunk.max_kv_len = cols
+    chunk.max_q_len = rows
+    chunk.valid_lens = (slots + 1).int()
+    chunk.cu_seqlen_ks = torch.zeros_like(chunk.valid_lens)
+    chunk.cu_seqlen_ke = chunk.valid_lens
+    chunk.cu_seqlens_q = torch.tensor([0, rows], dtype=torch.int32, device=cuda_device)
+    chunk.cu_seq_lens = torch.tensor([0, cols], dtype=torch.int32, device=cuda_device)
+    chunk.block_table = torch.arange(cols // 64, dtype=torch.int32, device=cuda_device)[
+        None
+    ]
+    generator = torch.Generator(device=cuda_device).manual_seed(81)
+
+    def random_bf16(*shape):
+        return torch.randn(
+            *shape, dtype=torch.bfloat16, device=cuda_device, generator=generator
+        )
+
+    q = random_bf16(rows, 32, 128)
+    kv = random_bf16(cols // 64, 64, 128)
+    weights = random_bf16(rows, 32)
+    indices = torch.empty((rows, topk), dtype=torch.int32, device=cuda_device)
+    score = Mock(wraps=sparse.ixfops.dsa_indexer_mqa_logits_with_kvcache)
+    monkeypatch.setattr(sparse.ixfops, "dsa_indexer_mqa_logits_with_kvcache", score)
+
+    def run():
+        indices.fill_(-1)
+        sparse.ilu_sparse_attn_indexer(
+            q,
+            cache.prefix,
+            kv,
+            q,
+            None,
+            weights,
+            topk,
+            128,
+            cols,
+            cols,
+            indices,
+            skip_k_cache_insert=True,
+        )
+
+    ws.reserve_prefill_logits(cache.prefill_logits_elements)
+    ws.current_workspace_manager().lock()
+    scratch = ws.prefill_logits_view(rows, cols)
+    cache.skip_prefill_invalid_mask = False
+    run()
+    assert score.call_args.kwargs.get("mask_invalid", True)
+    expected = indices.clone()
+    assert ((expected >= 0) & (expected < chunk.valid_lens[:, None])).all()
+
+    scratch.fill_(torch.inf)
+    cache.skip_prefill_invalid_mask = True
+    run()
+    kwargs = score.call_args.kwargs
+    assert kwargs["logits"].data_ptr() == scratch.data_ptr()
+    assert kwargs["packed_queries"] and not kwargs.get("mask_invalid", True)
+    torch.testing.assert_close(indices, expected, rtol=0, atol=0)

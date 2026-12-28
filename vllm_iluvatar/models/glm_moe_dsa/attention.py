@@ -91,6 +91,9 @@ from vllm_iluvatar.model_executor.layers.fp8_backend_policy import (
     FP8_QUANT_OP,
     selected_native_backend,
 )
+from vllm_iluvatar.model_executor.layers.indexer_workspace import (
+    prefill_logits_elements,
+)
 from vllm_iluvatar.model_executor.layers.quantization.backends.w8a8.linear import (
     IluW8A8Int8LinearBackend,
 )
@@ -971,6 +974,10 @@ class IluGlmMoeDsaIndexer(nn.Module):
             cache_dtype_str=cache_dtype_str,
             skip_prefill_invalid_mask=True,
         )
+        # Opt in here: GLM Loop inherits the cache but skips the shared op
+        # during FP8 profiling. Joint PCP+DCP uses separate segmented scoring.
+        if not (pcp_size > 1 and dcp_size > 1):
+            self.k_cache.prefill_logits_elements = prefill_logits_elements(vllm_config)
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
 

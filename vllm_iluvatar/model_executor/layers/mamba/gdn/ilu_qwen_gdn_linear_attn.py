@@ -31,11 +31,11 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import _encode_layer_name
 
 from vllm_iluvatar import envs as ilu_envs
-from vllm_iluvatar.ilu_util.arch import is_ivcore30
+from vllm_iluvatar.ilu_util.arch import is_ivcore11, is_ivcore30
 from vllm_iluvatar.model_executor.layers.mamba.ops.ilu_causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -261,6 +261,46 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self._gdn_t_max = int(sched.max_num_batched_tokens)
         if self._qwen38_kernel() == "ixformer":
             self._check_ixformer_supported(vllm_config)
+
+    @torch.inference_mode()
+    def _ilu_warmup_prefill_conv1d(self) -> None:
+        """Compile the MTP1 prefill signatures after the real cache is bound."""
+        if (
+            not HAS_TRITON
+            or not is_ivcore11()
+            or self.num_spec != 1
+            or len(self.kv_cache) == 0
+        ):
+            return
+        state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            state = state.transpose(-1, -2)
+        weight = self.conv1d.weight.flatten(1)
+        dim = weight.size(0)
+        # A flat projection keeps Z in the backing storage of the QKV view.
+        stride = (
+            dim if self.gqa_interleaved_layout else dim + self.value_dim // self.tp_size
+        )
+        indices = torch.empty(2, device=weight.device, dtype=torch.int32)
+        # Triton specializes seqlen on divisibility by 16. Small representatives
+        # cover both classes without allocating a full prefill batch. A singleton
+        # block-table column keeps stride 2 with MTP1, mixed indices are packed.
+        for mixed, tokens in ((False, 16), (True, 16), (False, 2), (True, 6)):
+            x = torch.empty_strided(
+                (dim, tokens), (1, stride), dtype=state.dtype, device=weight.device
+            )
+            causal_conv1d_fn(
+                x,
+                weight,
+                self.conv1d.bias,
+                state,
+                query_start_loc=indices,
+                cache_indices=indices[:1] if mixed else indices[::2],
+                has_initial_state=indices[:1],
+                activation=self.activation,
+                input_index=indices if mixed else None,
+                _compile_only=True,
+            )
 
     def _qwen38_kernel(self) -> str:
         """CoreX30 uses ixformer CUDA; other arches keep plugin FLA."""

@@ -147,3 +147,59 @@ def test_causal_conv1d_update_matches_torch_reference(cuda_device):
 
     torch.testing.assert_close(out, expected_out, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(conv_state, expected_state, atol=1e-4, rtol=1e-4)
+
+
+def test_gdn_prefill_warmup_compiles_without_executing(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.mamba.gdn import (
+        ilu_qwen_gdn_linear_attn as gdn,
+    )
+
+    calls = []
+
+    class CompileOnly:
+        def warmup(self, *args, grid, **meta):
+            assert grid == (1, 1)
+            calls.append((args, meta))
+
+    monkeypatch.setattr(ilu_causal_conv1d, "_causal_conv1d_fwd_kernel", CompileOnly())
+    monkeypatch.setattr(gdn, "HAS_TRITON", True)
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(gdn, "is_ivcore11", lambda: True)
+    state = torch.zeros(3, 4, 32)
+    layer = SimpleNamespace(
+        conv1d=SimpleNamespace(weight=torch.empty(32, 1, 4), bias=None),
+        kv_cache=(state,),
+        num_spec=1,
+        gqa_interleaved_layout=False,
+        value_dim=32,
+        tp_size=2,
+        activation="silu",
+    )
+    warmup = gdn.IluQwenGatedDeltaNetAttention._ilu_warmup_prefill_conv1d
+    warmup(layer)
+    assert len(calls) == 4
+    assert {(meta["USE_INPUT_INDEX"], args[16] % 16 == 0) for args, meta in calls} == {
+        (False, True),
+        (True, True),
+        (False, False),
+        (True, False),
+    }
+    for args, meta in calls:
+        assert args[0].stride() == (1, 48)
+        assert args[3].stride() == (128, 1, 32)
+        assert args[4].stride(0) == (1 if meta["USE_INPUT_INDEX"] else 2)
+        assert meta["KERNEL_WIDTH"] == 4
+    assert torch.count_nonzero(state) == 0
+
+    calls.clear()
+    layer.num_spec = 0
+    warmup(layer)
+    layer.num_spec = 1
+    monkeypatch.setattr(gdn, "is_ivcore11", lambda: False)
+    warmup(layer)
+    monkeypatch.setattr(gdn, "is_ivcore11", lambda: True)
+    layer.kv_cache = ()
+    warmup(layer)
+    assert calls == []

@@ -626,7 +626,14 @@ def causal_conv1d_fn(
     else:
         stride_o_dim = out.stride(1)
         stride_o_token = out.stride(2)
-    stride_cache_indices = cache_indices.stride(0) if cache_indices is not None else 0
+    stride_cache_indices = 0
+    if cache_indices is not None:
+        # A one-element block-table column is contiguous even with stride > 1.
+        # Only row 0 is addressable, so share the packed multi-request constexpr
+        # without copying the tensor or changing strides for real strided inputs.
+        stride_cache_indices = (
+            1 if cache_indices.shape == (1,) else cache_indices.stride(0)
+        )
 
     if validate_data:
         assert x.dim() == 2

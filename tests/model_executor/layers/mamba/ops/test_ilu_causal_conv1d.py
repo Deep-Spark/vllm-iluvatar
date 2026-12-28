@@ -189,7 +189,7 @@ def test_gdn_prefill_warmup_compiles_without_executing(monkeypatch):
     for args, meta in calls:
         assert args[0].stride() == (1, 48)
         assert args[3].stride() == (128, 1, 32)
-        assert args[4].stride(0) == (1 if meta["USE_INPUT_INDEX"] else 2)
+        assert args[25] == 1  # stride_cache_indices
         assert meta["KERNEL_WIDTH"] == 4
     assert torch.count_nonzero(state) == 0
 
@@ -203,3 +203,36 @@ def test_gdn_prefill_warmup_compiles_without_executing(monkeypatch):
     layer.kv_cache = ()
     warmup(layer)
     assert calls == []
+
+
+def test_prefill_cache_stride_specialization(monkeypatch):
+    from vllm_iluvatar.v1.attention.backends.ilu_gdn_attn import _pack_int32_1d
+
+    kernel = _FakeKernel()
+    monkeypatch.setattr(ilu_causal_conv1d, "_causal_conv1d_fwd_kernel", kernel)
+    table = torch.arange(16, dtype=torch.int32).reshape(8, 2)
+    buf = torch.empty(8, dtype=torch.int32)
+
+    def launch_stride(indices):
+        n = indices.numel()
+        ilu_causal_conv1d.causal_conv1d_fn(
+            torch.empty(n * 16, 32).T,
+            torch.empty(32, 4),
+            None,
+            torch.zeros(16, 4, 32).transpose(1, 2),
+            torch.arange(n + 1, dtype=torch.int32) * 16,
+            cache_indices=indices,
+            has_initial_state=torch.zeros(n, dtype=torch.int32),
+        )
+        assert kernel.args[4] is indices
+        assert not kernel.meta["USE_INPUT_INDEX"]
+        return kernel.args[25]  # stride_cache_indices
+
+    for n in (1, 2, 8):
+        col = table[:n, 0]
+        packed = _pack_int32_1d(col, buf)
+        assert packed is not None
+        assert packed.stride(0) == (2 if n == 1 else 1)
+        assert launch_stride(packed) == 1
+    # A real strided vector must still address all its rows correctly.
+    assert launch_stride(table[:, 0]) == 2

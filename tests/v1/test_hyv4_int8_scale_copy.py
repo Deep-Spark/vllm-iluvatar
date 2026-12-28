@@ -88,6 +88,7 @@ def _copy_after_worker_init(monkeypatch, count, caches, scales):
 
     monkeypatch.setattr(IluvatarGPUModelRunner, "initialize_kv_cache", allocate)
     runner = object.__new__(GPUModelRunner)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.device = caches[0].device
     if runner.device.type == "cpu":
         monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)

@@ -283,8 +283,8 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         indices = torch.empty(2, device=weight.device, dtype=torch.int32)
         # Triton specializes seqlen on divisibility by 16. Small representatives
-        # cover both classes without allocating a full prefill batch. A singleton
-        # block-table column keeps stride 2 with MTP1, mixed indices are packed.
+        # cover both classes without allocating a full prefill batch. Singleton
+        # and packed multi-request indices share the same unit-stride signature.
         for mixed, tokens in ((False, 16), (True, 16), (False, 2), (True, 6)):
             x = torch.empty_strided(
                 (dim, tokens), (1, stride), dtype=state.dtype, device=weight.device
@@ -295,7 +295,7 @@ class IluQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 self.conv1d.bias,
                 state,
                 query_start_loc=indices,
-                cache_indices=indices[:1] if mixed else indices[::2],
+                cache_indices=indices[:1],
                 has_initial_state=indices[:1],
                 activation=self.activation,
                 input_index=indices if mixed else None,

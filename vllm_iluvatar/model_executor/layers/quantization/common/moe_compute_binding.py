@@ -410,9 +410,12 @@ class MoEComputeBindingMixin:
                 device_arch,
                 options.get("mode", "auto"),
                 source=self.compute_source,
+                required_spec=getattr(self, "required_weight_spec", None),
             )
             quant_method = options.get("quant_method", "legacy")
-            weight_spec = get_moe_backend(selection).weight_specs[selection.layout]
+            weight_spec = get_moe_backend(selection).get_weight_spec(
+                selection.layout, selection.group_size
+            )
             validate_moe_quant_method(
                 self.compute_source,
                 weight_spec.format_id,

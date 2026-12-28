@@ -249,11 +249,14 @@ def test_map_shared_checkpoint_rows_maps_file_directly_without_shm(
         },
         path,
     )
+    events = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("release"))
     registered = []
     unregistered = []
 
     class FakeCudart:
         def cudaHostRegister(self, ptr, size, flags):
+            events.append("register")
             registered.append((ptr, size, flags))
             return SimpleNamespace(value=0)
 
@@ -276,6 +279,7 @@ def test_map_shared_checkpoint_rows_maps_file_directly_without_shm(
     )
     assert host.shape == (16, dim)
     assert view is host
+    assert events == ["release", "register"]
     assert len(registered) == 1
     reg_base, reg_size, reg_flags = registered[0]
     assert reg_flags == 2

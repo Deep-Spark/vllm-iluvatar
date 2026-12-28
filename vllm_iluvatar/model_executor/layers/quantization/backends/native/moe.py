@@ -82,7 +82,7 @@ class IluNativeToW4A8MoEMethod(MoEComputeBindingMixin, FusedMoEMethodBase):
             raise ValueError(error)
         validate_w4a8_tn_min_experts(self.selection, layer, num_experts, self.moe)
         validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
-        spec = backend.weight_specs[layout]
+        spec = backend.get_weight_spec(layout)
         for group, n, k in (
             ("w13", 2 * compute.intermediate, compute.w13_k),
             ("w2", compute.w2_n, compute.w2_k),

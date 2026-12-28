@@ -287,6 +287,18 @@ GLM-5.2 的 block-FP8 Method 从当前计算 backend 取得输入能力。IxMM F
 
 为兼容已有启动方式，在未显式指定 `moe.mode` 时，150 的旧 `VLLM_ILU_MOE_RUNTIME_LAYOUT` 可以覆盖布局默认值。显式 mode 优先。本文默认项均指未作这类覆盖的行为。
 
+#### Hy4.1-Flash-INT4 混合权重
+
+使用原始 `Hy4.1-flash-INT4` 目录，保留 `config.json` 的 `compressed-tensors` 混合配置。服务读取模型配置选择量化方式，无需指定全局 INT4 转换。
+
+文本模型在独立的 `IluQuantConfig` 副本中提供融合 Linear 映射和 DFly 私有头的嵌套配置。自动分发复用 vLLM 的 W4A8 和 FP8 识别方法，再校验本地算子限制。融合专家按 vLLM 的约定查询专家 0 的 `gate_proj`、`up_proj`、`down_proj`，三者量化规格必须一致。只有支持该权重重排方式的加载器显式开启 `auto_select_methods`。显式指定的 `ilu_params.method` 优先通过 Registry 分发，否则由 `compressed_tensors.py` 按实际规格直接实例化 `IluFp8LinearMethod` 或 [`IluPackedInt4Group128MoE`](../../vllm_iluvatar/model_executor/layers/quantization/backends/w4a8/packed_int4_moe.py)，其他模型沿用原分发。支持静态对称权重，打包 INT4 Group128 专家接受动态对称逐 Token INT8 或 FP8 激活配置，两种架构执行时均从 BF16 动态量化为 INT8，Block FP8 Linear 要求动态逐张量或 Group128 FP8 激活。其中 checkpoint 忽略的首层注意力投影是 BF16，优先于通用 FP8 规则。无需改写模型文件或公共量化策略。
+使用 BF16 激活、TP1、PP1 和连续 EP 分片（ivcore11 DP16，ivcore30 建议 DP8，后者待实机验证），使用 V2 runner 和 `--all2all-backend allgather_reducescatter`。
+
+- 路由专家按 EP 连续分片加载。将每个 INT32 中低位在前的 8 个偏移编码重排成 NN 布局。默认 ivcore11 选择 `ixinfer_w4a8_nn_v1`，ivcore30 选择 `ixmm_w4a8_nn`（需要支持 Group128 的 ixFormer 和 ixMM），每 128 个 K 元素共用一个原始 scale。只转置 scale 并将 BF16 无损扩展为 FP32。ivcore11 也可以在 `--additional-config` 中设置 `{"ilu_compute":{"schema_version":1,"moe":{"mode":"ixmm_w4a8_nn"}}}` 使用 ixMM Group128。仅切换路由专家，DFly 校正层仍用 ixInfer NN v1。各 Backend 只在 `weight_specs` 中按布局和分组大小声明计算规格，未指定分组时按 `default_group_size` 精确查询。W4A8 默认为逐通道（-1），FP4FP8 为 256，MXFP4FP8 为 32。显式指定的 Group128 不受默认值和字典顺序影响。QuantMethod 决定是否重新量化。保留原始编码时，QuantMethod 通过 `required_weight_spec` 指定布局、分组、编码倍率及权重和 scale 类型。公共选择器按 `_EXPERT_MODES` 的顺序调用 `MoEWeightSpec.is_compatible()` 匹配编码。各 Backend 独立声明格式标识、对齐和最小 K 限制。移除该覆盖并重启服务即可恢复默认。
+- 已序列化的 128×128 Block FP8 Linear 复用已有后端，ivcore11 默认转为 W8A8，ivcore30 默认保留 FP8。未命中量化规则和被忽略的 Linear 沿用 `UnquantizedLinearMethod`，保留 BF16。视觉塔、路由门控和直接读取的 `kv_b_proj` 保持原路径。
+- 追加 `--speculative-config '{"method":"dfly","num_speculative_tokens":7}'` 启用 DFly2.1。草稿加载独立 Block FP8 LM Head。两种架构的校正层均使用 ixInfer NN v1 独立 Linear。需要包含对应架构 `w4a8_gemm_group128_ixinfer` 支持的 ixFormer，缺少该算子时按原始 scale 还原为 BF16。`out_proj` 的 K=128 只有一组，直接使用逐通道 scale，无需补零。移除投机参数可关闭草稿。
+- 回退至 BF16 需要将模型目录换回 Hy4.1-Flash BF16 并重启全部进程。不能将 INT4 分片当作 BF16 参数读取。
+
 #### ivcore11 原生 BF16/FP16 expert 权重
 
 Hy4.1-Flash 原生 BF16 文本 checkpoint 使用平台的 Native 策略，无需指定 `--quantization`。
@@ -304,7 +316,7 @@ Hy4.1-Flash 的内置 DFly2.1 使用 V2 runner、TP1、PP1。多卡可用 DP16 +
 可显式设置 `num_speculative_tokens` 为 1 至 7，超出范围会在配置阶段报错。
 ivcore11 上 DFly2.1 草稿 Attention 和 MLP 的适用 Linear 跟随主模型 Native 策略，默认使用 W8A8 INT8。
 logits 校正的 `gate_up_proj` 同样跟随 Native 策略，默认使用 W8A8 INT8。
-`kv_b_proj`、MTP Fusion 和校正层的 `down_proj`、`out_proj` 保留 BF16。草稿复用主模型的 LM Head，暂不支持独立草稿 LM Head。
+`kv_b_proj`、MTP Fusion 和校正层的 `down_proj`、`out_proj` 保留 BF16。BF16 草稿复用主模型的 LM Head。
 已有预量化 FP8 草稿沿用原配置。
 移除该选项可关闭投机解码。旧版 Hy4-Flash DFly2 继续使用 5 个草稿 token 和 6 个查询位置。
 

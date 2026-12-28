@@ -34,6 +34,24 @@ from .norm import sum_rms_norm
 from .quantization import PACKED_LINEAR_PROJECTIONS, flash_quant_config
 
 
+def _load_int4_experts(params, key, value, num_experts):
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.packed_int4_moe import (
+        load_expert_shard,
+    )
+
+    parent, leaf = key.rsplit(".", 1)
+    proj, kind = leaf.rsplit("_", 1)
+    group = {"gate_up_proj": "w13", "down_proj": "w2"}[proj]
+    dest = (
+        parent
+        + ".routed_experts."
+        + group
+        + {"packed": "_weight", "scale": "_weight_scale"}[kind]
+    )
+    load_expert_shard(params[dest], value, num_experts, is_scale=kind == "scale")
+    return dest
+
+
 class FlashMLP(nn.Module):
     def __init__(self, c, shared, prefix, quant_config):
         super().__init__()
@@ -286,6 +304,8 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
     @torch.no_grad()
     def load_weights(self, weights):
         params = dict(self.named_parameters())
+        quant = getattr(self, "quant_config", None)
+        mixed = getattr(quant, "quant_format", None) == "mixed-precision"
         loaded = set()
         packed_parts = {}
         shard_mapping = {
@@ -308,6 +328,13 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
                     continue  # max_model_len <= 2048 selects every causal token
                 if ".mlp.experts." in key:
                     projection = key.rsplit(".", 1)[1]
+                    if mixed:
+                        loaded.add(
+                            _load_int4_experts(
+                                params, key, value, self.config.n_routed_experts
+                            )
+                        )
+                        continue
                     is_scale = projection.endswith("_scale_inv")
                     source_proj = projection.removesuffix("_scale_inv")
                     if source_proj not in ("gate_up_proj", "down_proj"):
@@ -361,6 +388,8 @@ class HYV4FlashForCausalLM(nn.Module, SupportsPP, SupportsMRoPE):
                 and key + ".weight" not in params
             ):
                 continue
+            if mixed and key.endswith(".weight_scale") and key + "_inv" in params:
+                key += "_inv"
             if key.endswith((".hc_fn", ".hc_head_fn")):
                 key += ".weight"
             parent, _, projection = key.removesuffix(".weight").rpartition(".")

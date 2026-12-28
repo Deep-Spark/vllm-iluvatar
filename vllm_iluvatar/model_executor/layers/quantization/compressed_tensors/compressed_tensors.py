@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Iluvatar compressed-tensors linear method-selection wrapper.
+"""Iluvatar compressed-tensors method selection for Linear and MoE layers.
 
 Corresponds to: vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors.py
 
@@ -58,6 +58,19 @@ _DEFAULT_W8A8_ILU_PARAMS = {
     "mixed_strategy": "CHANNEL",
     "gemm_mode": "PERF",
 }
+
+
+def _scheme_difference(left, right, field=""):
+    if isinstance(left, QuantizationArgs) and isinstance(right, QuantizationArgs):
+        left, right = dict(left), dict(right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in sorted(left.keys() | right.keys()):
+            path = f"{field}.{key}" if field else key
+            if key not in left or key not in right:
+                return f"{path}: {left.get(key, '<missing>')!r} vs {right.get(key, '<missing>')!r}"
+            if left[key] != right[key]:
+                return _scheme_difference(left[key], right[key], path)
+    return f"{field or 'scheme'}: {left!r} vs {right!r}"
 
 
 def _is_legacy_ilu_deepseek_v4_w4a8(config: dict[str, Any]) -> bool:
@@ -211,38 +224,132 @@ class IluQuantConfig(CompressedTensorsConfig):
             )
         return target_scheme_map
 
-    # ----- Dispatch --------------------------------------------------------
-    def get_quant_method(
-        self, layer: torch.nn.Module, prefix: str
-    ) -> QuantizeMethodBase | None:
-        # Lazy imports to avoid heavy dependencies at config-class import time.
+    # Only loaders that can repack the checkpoint into the selected runtime
+    # layout opt in. Ordinary compressed-tensors models retain upstream dispatch.
+    auto_select_methods = False
+
+    def _expert_scheme(self, layer, prefix):
+        """Follow vLLM's get_moe_method without constructing its CUDA method."""
+        self._add_fused_moe_to_target_scheme_map()
+        base = prefix.removesuffix(".routed_experts")
+        names = [f"{base}.0.{proj}_proj" for proj in ("gate", "up", "down")]
+        schemes = [self.get_scheme_dict(layer, name) for name in names]
+        first = schemes[0]
+        for name, scheme in zip(names[1:], schemes[1:]):
+            if scheme != first:
+                detail = _scheme_difference(first, scheme)
+                raise ValueError(
+                    f"MoE schemes differ between {names[0]} and {name}: {detail}"
+                )
+        return first
+
+    @staticmethod
+    def _is_dynamic_symmetric_a8(scheme):
+        weight = scheme.get("weights")
+        activation = scheme.get("input_activations")
+        return (
+            weight is not None
+            and not weight.actorder
+            and activation is not None
+            and activation.num_bits == 8
+            and activation.symmetric
+            and activation.dynamic is True
+            and scheme.get("output_activations") is None
+        )
+
+    def _is_block_fp8_linear(self, scheme):
+        weight = scheme.get("weights")
+        activation = scheme.get("input_activations")
+        return (
+            scheme.get("format") == "float-quantized"
+            and self._is_dynamic_symmetric_a8(scheme)
+            and self._is_fp8_w8a8(weight, activation)
+            and weight.num_bits == 8
+            and weight.strategy == "block"
+            and list(weight.block_structure or ()) == [128, 128]
+            and (
+                activation.strategy == "tensor"
+                or (activation.strategy == "group" and activation.group_size == 128)
+            )
+        )
+
+    def _is_packed_int4_group128(self, scheme):
+        weight = scheme.get("weights")
+        activation = scheme.get("input_activations")
+        return (
+            scheme.get("format") == "pack-quantized"
+            and self._is_dynamic_symmetric_a8(scheme)
+            and weight.strategy == "group"
+            and weight.group_size == 128
+            and (
+                self._is_fp8_w4a8(weight, activation)
+                or self._is_dynamic_token_w4a8_int(weight, activation)
+            )
+        )
+
+    @staticmethod
+    def _unsupported_scheme(layer_name, scheme):
+        weight_quant = scheme.get("weights")
+        input_quant = scheme.get("input_activations")
+        output_quant = scheme.get("output_activations")
+        format = scheme.get("format")
+        return NotImplementedError(
+            f"No compressed-tensors compatible scheme was found for {layer_name=}, "
+            f"{weight_quant=}, {input_quant=}, {output_quant=}, {format=}"
+        )
+
+    def _get_registered_method(self, layer, scheme):
         from vllm.model_executor.layers.fused_moe import RoutedExperts
 
         from vllm_iluvatar.model_executor.layers.quantization import (
             IluvatarQuantRegistry,
         )
 
-        if isinstance(layer, (LinearBase, RoutedExperts)):
-            scheme_dict = self.get_scheme_dict(layer=layer, layer_name=prefix)
+        # Repeated lookups must not consume the configured method.
+        ilu_params = dict(scheme["ilu_params"])
+        method_name = ilu_params.pop("method")
+        method = IluvatarQuantRegistry.get_method(method_name)
+        if method is None:
+            raise ValueError(
+                f"Method {method_name!r} is not registered in IluvatarQuantRegistry"
+            )
+        if isinstance(layer, RoutedExperts):
+            return method(self, layer, ilu_params)
+        return method(self, ilu_params)
 
-            if scheme_dict is None:
-                return super().get_quant_method(layer=layer, prefix=prefix)
-            # Work on a copy: get_quant_method may be called more than once for
-            # the same target and must not consume method metadata.
-            ilu_params = dict(scheme_dict.get("ilu_params", {}))
-            method_name = ilu_params.pop("method", None)
-            if method_name is not None:
-                method = IluvatarQuantRegistry.get_method(method_name)
-                if method is None:
-                    raise ValueError(
-                        f"Method {method_name!r} is not registered in "
-                        "IluvatarQuantRegistry"
-                    )
-                if isinstance(layer, RoutedExperts):
-                    return method(self, layer, ilu_params)
-                return method(self, ilu_params)
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
 
-        return super().get_quant_method(layer=layer, prefix=prefix)
+        if not isinstance(layer, (LinearBase, RoutedExperts)):
+            return super().get_quant_method(layer=layer, prefix=prefix)
+
+        if self.auto_select_methods and isinstance(layer, RoutedExperts):
+            scheme = self._expert_scheme(layer, prefix) or {}
+        else:
+            scheme = self.get_scheme_dict(layer=layer, layer_name=prefix)
+
+        if (
+            scheme is not None
+            and scheme.get("ilu_params", {}).get("method") is not None
+        ):
+            return self._get_registered_method(layer, scheme)
+        if not self.auto_select_methods or scheme is None:
+            return super().get_quant_method(layer=layer, prefix=prefix)
+
+        if isinstance(layer, RoutedExperts):
+            from .compressed_tensors_moe.ilu_compressed_tensors_moe import (
+                IluCompressedTensorsMoEMethod,
+            )
+
+            return IluCompressedTensorsMoEMethod.get_auto_moe_method(
+                self, layer, prefix, scheme
+            )
+
+        from .ilu_compressed_tensors_linear import get_linear_method
+
+        return get_linear_method(self, prefix, scheme)
 
     def _get_scheme_from_parts(
         self,

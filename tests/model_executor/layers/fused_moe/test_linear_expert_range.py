@@ -375,7 +375,7 @@ def test_mxfp4_and_fp8_moe_methods_validate_non_divisible_linear_expert_map(
         requires_contiguous_experts=True,
         support_error=lambda *_: None,
         weight_spec=object(),
-        weight_specs={"NN": object()},
+        get_weight_spec=lambda *_: object(),
         intermediate=256,
         config=SimpleNamespace(w2_k_padded=None, w13_k_padded=None, w2_n_padded=None),
     )
@@ -865,7 +865,7 @@ def test_mxfp4_and_fp8_reject_tn_when_any_rank_has_single_expert_and_allow_nn(
     class StubBackend:
         requires_contiguous_experts = True
         weight_spec = object()
-        weight_specs = {"TN": object(), "NN": object()}
+        get_weight_spec = staticmethod(lambda *_: object())
         intermediate = 256
         config = SimpleNamespace(w2_k_padded=None, w13_k_padded=None, w2_n_padded=None)
 

@@ -214,7 +214,7 @@ class IluModelOptNvFp4MoEMethod(MoEComputeBindingMixin, ModelOptNvFp4FusedMoE):
         )
 
         selection = self._select_compute()
-        return get_moe_backend(selection).weight_specs[selection.layout]
+        return get_moe_backend(selection).get_weight_spec(selection.layout)
 
     @property
     def k_alignment(self):

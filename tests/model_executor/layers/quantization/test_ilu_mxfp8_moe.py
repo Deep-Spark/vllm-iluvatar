@@ -371,7 +371,7 @@ def test_native_load_mxfp8_w4a8_quant_method(tmp_path, mode, method):
         "ixformer_native"
     )
     selection = select_four_bit_expert_compute(arch, mode, source="MXFP8")
-    spec = get_moe_backend(selection).weight_specs[selection.layout]
+    spec = get_moe_backend(selection).get_weight_spec(selection.layout)
     local, h, m = 2, 256, 256
     layer = _layer(local, 1)
     loader = make_mxfp8_loader(

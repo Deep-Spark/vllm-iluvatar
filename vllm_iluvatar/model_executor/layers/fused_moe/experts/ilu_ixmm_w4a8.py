@@ -304,7 +304,7 @@ def _prepare_ixmm_nn_weights(
         w13_scale = w13_scale * multiplier
         w2_scale = w2_scale * multiplier
     return MoEWeights(
-        IxMMW4A8Backend.weight_specs["NN"],
+        IxMMW4A8Backend.get_weight_spec("NN"),
         weights.w13_weight,
         w13_scale.contiguous(),
         weights.w2_weight,
@@ -386,7 +386,18 @@ class IxMMW4A8Backend(MoEComputeBackend):
     _N_ALIGNMENT = 128
     _K_ALIGNMENT = 64
     supported_layouts = {"ivcore11": ("NN",), "ivcore30": ("NN",)}
-    weight_specs = {"NN": MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8)}
+    default_group_size = -1
+    weight_specs = {
+        ("NN", -1): MoEWeightSpec("ixmm_w4a8_nn", "NN", torch.int8),
+        ("NN", 128): MoEWeightSpec(
+            "ixmm_w4a8_nn_group128",
+            "NN",
+            torch.int8,
+            scale_group_size=128,
+            alignment=128,
+            min_k=256,
+        ),
+    }
 
     @classmethod
     def padded_config(cls, config):
@@ -461,6 +472,19 @@ class IxMMW4A8Backend(MoEComputeBackend):
 
     def gemm(self, weights, x, scale, prefix, layout, output=None, mode=None):
         weight = getattr(weights, prefix + "_weight")
+        if self.weight_spec.scale_group_size > 0:
+            # Per-group scales stay [E, K/group_size, N]. V4 is per-channel only.
+            return ops.moe_w4a8_group_gemm_ixmm(
+                a=x,
+                scale_a=scale.reshape(-1).contiguous(),
+                weight=weight,
+                weight_scale=getattr(weights, prefix + "_weight_scale"),
+                group_layout=layout,
+                output=output,
+                group_size=self.weight_spec.scale_group_size,
+                out_dtype=torch.bfloat16,
+                backend="ixmm",
+            )
         if prefix == "w13" and is_v4_weight(weight):
             w_scale = getattr(weights, prefix + "_weight_scale").flatten(1)
             if output is None:

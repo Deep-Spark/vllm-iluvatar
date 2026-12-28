@@ -90,8 +90,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
     name = "ixmm_fp4fp8"
     priority = 10
     supported_layouts = {"ivcore30": ("fp4fp8",)}
+    default_group_size = 256
     weight_specs = {
-        "fp4fp8": MoEWeightSpec(
+        ("fp4fp8", 256): MoEWeightSpec(
             "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
         )
     }
@@ -154,7 +155,7 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
         or N on the packed contract. Checking ``config.hidden % 32`` would
         reject a legal pad such as hidden 624 -> 768.
         """
-        spec = cls.weight_specs[layout]
+        spec = cls.get_weight_spec(layout)
         if min(config.w13_k, config.w2_n) < config.hidden:
             return (
                 f"{cls.name} runtime hidden dimensions are smaller than logical hidden"
@@ -487,8 +488,9 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
     name = "ixmm_mxfp4fp8"
     priority = 11
     supported_layouts = {"ivcore30": ("mxfp4fp8",)}
+    default_group_size = 32
     weight_specs = {
-        "mxfp4fp8": MoEWeightSpec(
+        ("mxfp4fp8", 32): MoEWeightSpec(
             name,
             "mxfp4fp8",
             torch.uint8,
@@ -505,7 +507,7 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
         )
 
         return pad_ixmm_mxfp4fp8_k_config(
-            config, cls.weight_specs["mxfp4fp8"].alignment
+            config, cls.get_weight_spec("mxfp4fp8").alignment
         )
 
     @classmethod
@@ -516,7 +518,7 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
         ``padded_config`` pads W2 K, ``intermediate=96`` would otherwise pass
         even though ``Mxfp4ToIxMMMXFP4FP8Loader`` still requires 64.
         """
-        spec = cls.weight_specs[layout]
+        spec = cls.get_weight_spec(layout)
         if config.hidden % spec.alignment or config.intermediate % spec.alignment:
             return (
                 f"{cls.name} requires hidden and intermediate aligned to "

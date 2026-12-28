@@ -92,7 +92,8 @@ def test_mxfp4_public_modes(monkeypatch, device, mode, expected):
     )
     selection = select_mxfp4_compute(device, ilu_compute.compute_options("moe")["mode"])
     assert (
-        get_moe_backend(selection).weight_specs[selection.layout].format_id == expected
+        get_moe_backend(selection).get_weight_spec(selection.layout).format_id
+        == expected
     )
 
 
@@ -180,6 +181,67 @@ def test_fp8_compute_modes(device, mode, backend, layout):
 def test_mxfp4_only_modes_reject_block_fp8(mode):
     with pytest.raises(ValueError, match="Unsupported block-FP8 mode"):
         ilu_compute.select_four_bit_expert_compute("ivcore30", mode, source="block-FP8")
+
+
+@pytest.mark.parametrize(
+    "device,mode",
+    [
+        ("ivcore11", "ixinfer_w4a8_nn_v1"),
+        ("ivcore11", "ixmm_w4a8_nn"),
+        ("ivcore30", "ixmm_w4a8_nn"),
+    ],
+)
+def test_int4_selection_preserves_converted_weight_specs(device, mode):
+    from dataclasses import replace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+        make_moe_compute,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.packed_int4_moe import (
+        IluPackedInt4Group128MoE,
+    )
+
+    required_spec = IluPackedInt4Group128MoE.required_weight_spec
+    select = ilu_compute.select_four_bit_expert_compute
+    config = MoEComputeConfig(1536, 1536, 2, 2)
+    direct = select(device, mode, source="Packed INT4", required_spec=required_spec)
+    grouped = make_moe_compute(config, direct)
+    converted = select(device, mode, source="block-FP8")
+    plain = make_moe_compute(config, converted)
+    assert type(grouped) is type(plain)
+    assert plain.weight_spec.scale_group_size == -1
+    assert grouped.weight_spec.format_id == f"{mode}_group128"
+    assert required_spec.is_compatible(grouped.weight_spec)
+    assert required_spec.is_compatible(
+        replace(grouped.weight_spec, alignment=64, min_k=128)
+    )
+    assert grouped.weight_spec.is_compatible(required_spec)
+    assert grouped.weight_spec != required_spec
+    assert not required_spec.is_compatible(replace(grouped.weight_spec, layout="TN"))
+    assert not required_spec.is_compatible(plain.weight_spec)
+    assert not required_spec.is_compatible(
+        replace(grouped.weight_spec, scale_dtype=grouped.weight_spec.weight_dtype)
+    )
+    assert not required_spec.is_compatible(
+        replace(grouped.weight_spec, weight_dtype=grouped.weight_spec.scale_dtype)
+    )
+    # Selection checks encoding. Only the backend validates the layer dimensions.
+    small = MoEComputeConfig(128, 128, 2, 2)
+    assert "K dimensions >= 256" in grouped.support_error(small, direct)
+    assert plain.get_weight_spec("NN", -1) == plain.weight_spec
+    with pytest.raises(ValueError, match="group_size=64"):
+        grouped.get_weight_spec("NN", 64)
+    if mode == "ixinfer_w4a8_nn_v1":
+        assert not grouped.supports_ixmm_decode
+    # A matching group size is insufficient if the scale unit differs.
+    with pytest.raises(ValueError, match="Unsupported"):
+        select(
+            device,
+            mode,
+            source="Packed INT4",
+            required_spec=replace(required_spec, code_multiplier=18),
+        )
 
 
 @pytest.mark.parametrize("source", ["block-FP8", "MXFP4", "MXFP8"])

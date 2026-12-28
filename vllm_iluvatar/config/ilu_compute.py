@@ -211,13 +211,38 @@ _IVCORE11_CONVERTED_SOURCES = ("block-FP8", "MXFP4", "MXFP8")
 _EXPERT_DEFAULTS = {"ivcore11": "ixinfer_w4a8_nn_v2", "ivcore30": "ixmm_fp4fp8"}
 
 
-def select_four_bit_expert_compute(arch, mode, *, source):
+def select_four_bit_expert_compute(arch, mode, *, source, required_spec=None):
     """Resolve one public mode before loading; reject unsupported overrides."""
     from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeSelection,
+        get_moe_backend,
         select_moe_backend,
     )
 
     modes = _EXPERT_MODES.get(arch, {})
+    if required_spec is not None:
+        # Direct loading preserves codes and scales. Public mode order breaks
+        # ties; the defaults below apply only to weight conversion.
+        compatible = {}
+        for key, (name, layout) in modes.items():
+            if layout != required_spec.layout:
+                continue
+            candidate = MoEComputeSelection(
+                name, layout, arch, required_spec.scale_group_size
+            )
+            backend = get_moe_backend(candidate)
+            spec = backend.weight_specs.get((layout, required_spec.scale_group_size))
+            if spec is not None and spec.is_compatible(required_spec):
+                compatible[key] = candidate
+        if mode == "auto" and compatible:
+            return next(iter(compatible.values()))
+        if isinstance(mode, str) and mode in compatible:
+            return compatible[mode]
+        raise ValueError(
+            f"Unsupported {source} mode {mode!r} on {arch} for {required_spec.format_id} "
+            f"(layout={required_spec.layout}, group_size={required_spec.scale_group_size}); "
+            f"supported: {tuple(compatible)}"
+        )
     if arch == "ivcore30" and source == "MXFP4":
         modes = {**modes, "ixmm_mxfp4fp8": ("ixmm_mxfp4fp8", "mxfp4fp8")}
     if mode == "auto":

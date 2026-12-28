@@ -269,6 +269,33 @@ def test_only_swigluoai_pays_for_the_interleave_buffer():
     )
 
 
+@pytest.mark.parametrize(
+    "name,layout,default",
+    [
+        ("ixinfer_w4a8", "NN", -1),
+        ("ixinfer_w4a8", "TN", -1),
+        ("ixinfer_w4a8_nn_v1", "NN", -1),
+        ("ixmm_w4a8", "NN", -1),
+        ("ixmm_fp4fp8", "fp4fp8", 256),
+        ("ixmm_mxfp4fp8", "mxfp4fp8", 32),
+    ],
+)
+def test_weight_spec_default_is_order_independent(monkeypatch, name, layout, default):
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_compute_backend as mod,
+    )
+
+    mod._load_builtin_backends()
+    backend = mod._BACKENDS[name]
+    specs = backend.weight_specs
+    monkeypatch.setattr(backend, "weight_specs", dict(reversed(list(specs.items()))))
+    assert backend.get_weight_spec(layout) is specs[layout, default]
+    for (candidate, group), spec in specs.items():
+        assert backend.get_weight_spec(candidate, group) is spec
+    with pytest.raises(ValueError, match="group_size=0"):
+        backend.get_weight_spec(layout, 0)
+
+
 def test_registration_and_explicit_priority(monkeypatch):
     from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
         ilu_compute_backend as mod,
@@ -283,6 +310,14 @@ def test_registration_and_explicit_priority(monkeypatch):
     class ExtraBackend(IxMMW4A8Backend):
         name = "test_extra"
         priority = 5
+
+    class MissingDefault(IxMMW4A8Backend):
+        name = "test_missing_default"
+        default_group_size = 64
+
+    with pytest.raises(ValueError, match="group_size=64"):
+        mod.register_moe_backend(MissingDefault)
+    assert MissingDefault.name not in mod._BACKENDS
 
     mod.register_moe_backend(ExtraBackend)
     assert mod.select_moe_backend("ivcore30").name == "test_extra"

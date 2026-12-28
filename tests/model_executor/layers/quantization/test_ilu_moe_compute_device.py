@@ -87,7 +87,7 @@ def test_w4a8_runtime_weight_contract(backend, layout, source):
     layer = torch.nn.Module()
     layer._map_global_expert_id_to_local_expert_id = lambda expert: expert
     selection = select_moe_backend(arch, name=backend, layout=layout)
-    spec = get_moe_backend(selection).weight_specs[layout]
+    spec = get_moe_backend(selection).get_weight_spec(layout)
     if source == "mxfp4":
         loader = make_mxfp4_loader(spec, Mxfp4LoadSpec(e, k, n // 2))
     else:
@@ -1108,3 +1108,89 @@ def test_ixinfer_w4a8_narrow_intermediate_n128(layout):
         )
         assert out.shape == (rows * topk, h)
         assert torch.isfinite(out).all()
+
+
+def test_w4a8_runtime_weight_contract_group128():
+    if cuda_arch() != "ivcore11":
+        pytest.skip("IxInfer NN v1 requires ivcore11")
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts.ilu_compute_backend import (
+        MoEComputeConfig,
+    )
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.packed_int4_moe import (
+        load_expert_shard,
+    )
+
+    torch.manual_seed(41)
+    e, n, k = 2, 512, 256
+    selection = MoEComputeSelection(
+        "ixinfer_w4a8_nn_v1", "NN", "ivcore11", group_size=128
+    )
+    compute = get_moe_backend(selection)(
+        MoEComputeConfig(k, n // 2, e, e, limit=10), selection
+    )
+    spec = compute.weight_spec
+    codes = torch.randint(-8, 8, (e, n, k), dtype=torch.int8)
+    digits = codes.int().unflatten(-1, (-1, 8)) + 8
+    packed = (digits << (torch.arange(8) * 4)).sum(-1).int()
+    scales = torch.tensor([0.125, 0.5]).expand(e, n, 2).clone()
+    scales[1] *= 2
+    scales[:, 1::2] *= 0.5
+    weight, runtime_scale = [
+        torch.empty(shape, dtype=dtype, device="cuda")
+        for shape, dtype in zip(
+            spec.shapes(e, n, k), (spec.weight_dtype, spec.scale_dtype)
+        )
+    ]
+    for param, value, is_scale in (
+        (weight, packed, False),
+        (runtime_scale, scales, True),
+    ):
+        param.local_expert_range = (0, e)
+        param.unpacked_dims = (n, k)
+        load_expert_shard(param, value, e, is_scale=is_scale)
+    weights = SimpleNamespace(w13_weight=weight, w13_weight_scale=runtime_scale)
+    a = torch.randint(-32, 32, (33, k), device="cuda", dtype=torch.int8)
+    sa = torch.full((33,), 0.0625, device="cuda")
+    out = torch.empty(33, n, dtype=torch.bfloat16, device="cuda")
+    counts = torch.tensor([17, 16], dtype=torch.int32)
+    device_counts = counts.cuda()
+
+    def run(decode):
+        compute.gemm(
+            weights,
+            a,
+            sa,
+            "w13",
+            device_counts if decode else counts,
+            out.dtype,
+            decode=decode,
+            output=out,
+        )
+
+    def check(split):
+        # Use original signed codes and checkpoint scales, never the runtime layout.
+        expected = []
+        for j, rows in enumerate((slice(None, split), slice(split, None))):
+            x = a[rows].cpu().float()
+            result = sum(
+                (x[:, start : start + 128] @ codes[j, :, start : start + 128].float().T)
+                * scales[j, :, group]
+                for group, start in enumerate((0, 128))
+            )
+            expected.append(result * sa[rows].cpu()[:, None])
+        torch.testing.assert_close(
+            out.cpu(), torch.cat(expected).bfloat16(), rtol=0.016, atol=0.016
+        )
+
+    run(False)
+    check(17)
+    run(True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(True)
+    for split in (17, 9):
+        device_counts.copy_(torch.tensor([split, 33 - split], dtype=torch.int32))
+        out.fill_(float("nan"))
+        graph.replay()
+        check(split)

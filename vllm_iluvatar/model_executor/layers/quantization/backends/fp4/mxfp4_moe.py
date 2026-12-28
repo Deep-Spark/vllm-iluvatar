@@ -304,7 +304,7 @@ def make_mxfp4_method(layer):
     selection = select_mxfp4_compute(arch, mode)
     quant_method = options.get("quant_method", "legacy")
     validate_mxfp4_quant_method(
-        get_moe_backend(selection).weight_specs[selection.layout], quant_method
+        get_moe_backend(selection).get_weight_spec(selection.layout), quant_method
     )
     init_logger(__name__).info_once(
         "MXFP4 compute: %s / %s on %s (streaming weights, quant_method=%s)",

@@ -172,7 +172,7 @@ def test_native_load_compute_contract(tmp_path, monkeypatch, mode, tp, ep, whole
         else "auto"
     )
     selection = select_four_bit_expert_compute(arch, mode, source="block-FP8")
-    spec = get_moe_backend(selection).weight_specs[selection.layout]
+    spec = get_moe_backend(selection).get_weight_spec(selection.layout)
     local, h, m = 2, 256, 256
     total = local * ep
     layer = torch.nn.Module()
@@ -528,7 +528,7 @@ def test_native_load_w4a8_quant_method(tmp_path, mode, method):
         "ixformer_native"
     )
     selection = select_four_bit_expert_compute(arch, mode, source="block-FP8")
-    spec = get_moe_backend(selection).weight_specs[selection.layout]
+    spec = get_moe_backend(selection).get_weight_spec(selection.layout)
     # Single expert suffices to verify quant_method parity; multi-expert EP/TP
     # routing is already exercised by test_source_views_tp_refinement_and_ep.
     local, h, m = 1, 256, 256
@@ -717,7 +717,7 @@ def test_dummy_fp8_ixmm_allocates_padded_runtime_shapes(monkeypatch):
     method.selection = selection
     method.quant_method = "legacy"
     method.create_weights(layer, experts, hidden, intermediate, torch.bfloat16)
-    spec = get_moe_backend(selection).weight_specs["fp4fp8"]
+    spec = get_moe_backend(selection).get_weight_spec("fp4fp8")
     assert padded.intermediate == 384
     assert padded.w13_k == 768
     assert padded.w2_k == 512

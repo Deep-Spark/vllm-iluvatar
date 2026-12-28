@@ -293,7 +293,11 @@ def resolve_draft_steps(hf, steps):
 
 
 def draft_query_width(hf, steps):
-    if getattr(hf, "dfly_has_own_lm_head", False):
+    if getattr(hf, "dfly_has_own_lm_head", False) and not (
+        hf.dfly_mtp_fusion == "fuse012"
+        and (getattr(hf, "quantization_config", None) or {}).get("format")
+        == "mixed-precision"
+    ):
         raise ValueError(
             "Flash DFly requires a shared LM head (dfly_has_own_lm_head=False)"
         )
@@ -325,6 +329,30 @@ def draft_query_width(hf, steps):
     raise ValueError(
         f"Unsupported Flash DFly fusion {hf.dfly_mtp_fusion}, steps={steps}"
     )
+
+
+def _read_draft_tensor(path, index, key):
+    """Resolve Tencent's private draft head and correction checkpoint names."""
+    from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.packed_int4_utils import (
+        dequantize_group128,
+        validate_packed_shape,
+    )
+
+    def read(name):
+        with safe_open(path / index[name], framework="pt") as f:
+            return f.get_tensor(name)
+
+    if key.endswith(".weight_scale_inv"):
+        key = key.removesuffix("_inv")
+    if ".logit_correction." in key:
+        weight = key.removesuffix("_packed")
+        if weight.endswith(".weight") and weight + "_packed" in index:
+            packed = read(weight + "_packed")
+            validate_packed_shape(packed, read(weight + "_shape"))
+            if key == weight:
+                return dequantize_group128(packed, read(weight + "_scale"))
+            return packed
+    return read(key)
 
 
 class DFly(nn.Module):
@@ -381,15 +409,40 @@ class DFly(nn.Module):
         )
         corr.act = SiluAndMul()
         rank = hf.dfly_logit_correction_rank if self.from_anchor else 3072
-        corr.down_proj = nn.Linear(3072, rank, bias=False)
+
+        def correction_linear(in_features, out_features, projection):
+            if getattr(correction_quant, "quant_format", None) != "mixed-precision":
+                return nn.Linear(in_features, out_features, bias=False)
+            return ReplicatedLinear(
+                in_features,
+                out_features,
+                bias=False,
+                return_bias=False,
+                quant_config=correction_quant,
+                prefix=f"model.dfly_layers.{name}.{projection}",
+            )
+
+        corr.down_proj = correction_linear(3072, rank, "down_proj")
         if self.from_anchor:
-            corr.out_proj = nn.Linear(rank, c.vocab_size, bias=False)
+            corr.out_proj = correction_linear(rank, c.vocab_size, "out_proj")
             corr.slot_scale = nn.Parameter(
                 torch.empty(hf.dfly_logit_correction_num_slots)
             )
         self.confidence_head = nn.Module()
         with_low = self.from_anchor and hf.dfly_confidence_head_with_lc
         self.confidence_head.proj = nn.Linear(3072 + (rank if with_low else 0), 1)
+        self.lm_head = None
+        if getattr(hf, "dfly_has_own_lm_head", False):
+            if getattr(layer_quant, "quant_format", None) != "mixed-precision":
+                raise ValueError("Private DFly head requires Flash INT4")
+            self.lm_head = ReplicatedLinear(
+                c.hidden_size,
+                c.vocab_size,
+                bias=False,
+                return_bias=False,
+                quant_config=layer_quant,
+                prefix="model.dfly_layers.lm_head",
+            )
         self.load_checkpoint(target.directory, target.weight_map)
         process_weights_after_loading(
             self, vc.model_config, self.final_norm.weight.device
@@ -400,6 +453,12 @@ class DFly(nn.Module):
 
     @torch.no_grad()
     def load_checkpoint(self, path, index):
+        def read(key):
+            if self.lm_head is not None:
+                return _read_draft_tensor(path, index, key)
+            with safe_open(path / index[key], framework="pt") as f:
+                return f.get_tensor(key)
+
         for name, par in self.named_parameters():
             suffix = (
                 name.removeprefix("layers.") if name.startswith("layers.") else name
@@ -409,15 +468,13 @@ class DFly(nn.Module):
             if projection in PACKED_LINEAR_PROJECTIONS:
                 for shard, leaf in enumerate(PACKED_LINEAR_PROJECTIONS[projection]):
                     source = f"{parent}.{leaf}.{role}"
-                    with safe_open(path / index[source], framework="pt") as f:
-                        par.weight_loader(par, f.get_tensor(source), shard)
+                    par.weight_loader(par, read(source), shard)
                 continue
-            with safe_open(path / index[key], framework="pt") as f:
-                value = f.get_tensor(key)
-                if hasattr(par, "weight_loader"):
-                    par.weight_loader(par, value)
-                else:
-                    par.copy_(value.reshape_as(par))
+            value = read(key)
+            if hasattr(par, "weight_loader"):
+                par.weight_loader(par, value)
+            else:
+                par.copy_(value.reshape_as(par))
 
     def forward(self, ids, positions, source, active, hidden, out):
         x = self.target.embed_input_ids(ids)
@@ -450,7 +507,12 @@ class DFly(nn.Module):
         prev = ids[:: self.width].long()
         if self.from_anchor:
             corr = self.logit_correction
-            base = self.target.compute_logits(x).view(rows, self.steps, -1)
+            logits = (
+                self.target.compute_logits(x)
+                if self.lm_head is None
+                else self.lm_head(x)
+            )
+            base = logits.view(rows, self.steps, -1)
         else:
             corr = self.hidden_correction
         for i in range(self.steps):

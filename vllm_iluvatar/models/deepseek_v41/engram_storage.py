@@ -107,6 +107,9 @@ def map_shared_checkpoint_rows(path, name, start, end, group, entry):
         page = mmap.PAGESIZE
         base = pointer - pointer % page
         aligned = ((num_bytes + (pointer - base) + page - 1) // page) * page
+        # The driver needs device page tables for the host mapping. Release
+        # cached blocks left by weight loading before registering each table.
+        torch.cuda.empty_cache()
         result = torch.cuda.cudart().cudaHostRegister(base, aligned, 2)
         if result.value != 0:
             _clear_cuda_last_error()

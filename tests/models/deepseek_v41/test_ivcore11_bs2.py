@@ -1015,7 +1015,7 @@ def test_dspark_ll_decode_default_off_and_rebind_and_v4_registry_guards(monkeypa
             torch.ones((24, 16), dtype=torch.float32),
         )
 
-    spec = IxMMW4A8Backend.weight_specs["NN"]
+    spec = IxMMW4A8Backend.get_weight_spec("NN")
     p13 = torch.nn.Parameter(
         torch.zeros((24, 8, 8), dtype=torch.int8), requires_grad=False
     )
@@ -1349,7 +1349,7 @@ def test_mhc_final_collapse_norm_none_weight_and_v4_rebind_on_gpu(
     torch.testing.assert_close(fused[0], ref_mhc, rtol=2e-2, atol=2e-2)
 
     # 2. Verify CUDA register_v4_weight + rebind_layer_weights across Parameter.data swap.
-    spec = IxMMW4A8Backend.weight_specs["NN"]
+    spec = IxMMW4A8Backend.get_weight_spec("NN")
     p13 = torch.nn.Parameter(
         torch.zeros((24, 64, 128), dtype=torch.int8, device=dev), requires_grad=False
     )

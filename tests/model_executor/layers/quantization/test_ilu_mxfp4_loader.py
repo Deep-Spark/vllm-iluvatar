@@ -121,7 +121,7 @@ def loader_for(
 ):
     arch = "ivcore11" if backend == "ixinfer_w4a8" else "ivcore30"
     selection = select_moe_backend(arch, name=backend, layout=layout)
-    spec = get_moe_backend(selection).weight_specs[layout]
+    spec = get_moe_backend(selection).get_weight_spec(layout)
     loader = make_mxfp4_loader(
         spec,
         Mxfp4LoadSpec(
@@ -596,7 +596,7 @@ def test_loader_checks_old_converter_before_creating_weights(monkeypatch, method
     converter = create_autospec(old_convert)
     monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
     selection = select_moe_backend("ivcore11", name="ixinfer_w4a8", layout="NN")
-    spec = get_moe_backend(selection).weight_specs["NN"]
+    spec = get_moe_backend(selection).get_weight_spec("NN")
     load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method=method)
     if method == "legacy":
         loader = make_mxfp4_loader(spec, load_spec)
@@ -643,7 +643,7 @@ def test_loader_rejects_ixformer_without_tn_or_ixmm_direct_quant_support(
     converter = create_autospec(nn_only_convert)
     monkeypatch.setattr(mxfp4_loader, "_native_converter", lambda _: converter)
     selection = select_moe_backend("ivcore11", name=backend, layout=layout)
-    spec = get_moe_backend(selection).weight_specs[layout]
+    spec = get_moe_backend(selection).get_weight_spec(layout)
     load_spec = Mxfp4LoadSpec(1, 512, 256, quant_method="mse_rescaled")
     if allowed:
         loader = make_mxfp4_loader(spec, load_spec)
@@ -681,7 +681,7 @@ def test_native_converter_does_not_fall_back_to_torch(monkeypatch):
 )
 def test_quant_method_rejects_other_weight_formats(method, arch, backend, layout):
     selection = select_moe_backend(arch, name=backend, layout=layout)
-    spec = get_moe_backend(selection).weight_specs[layout]
+    spec = get_moe_backend(selection).get_weight_spec(layout)
     with pytest.raises(
         ValueError,
         match="requires one of \\(ixinfer_w4a8_nn_v2, ixinfer_w4a8_tn_v2, ixmm_w4a8_nn\\)",
@@ -727,7 +727,7 @@ def test_ixmm_fp4fp8_tp8_slices_before_padding(monkeypatch):
     from vllm_iluvatar.model_executor.layers.quantization.common import mxfp4_loader
 
     selection = select_moe_backend("ivcore30", name="ixmm_fp4fp8", layout="fp4fp8")
-    spec = get_moe_backend(selection).weight_specs["fp4fp8"]
+    spec = get_moe_backend(selection).get_weight_spec("fp4fp8")
     loader = make_mxfp4_loader(spec, Mxfp4LoadSpec(2, 512, 288, 8, 7))
     layer = ExpertLayer()
     loader.create_weights(layer, {})
@@ -778,7 +778,7 @@ def test_ixinfer_nn_v1_mx_shards(source):
     selection = select_four_bit_expert_compute(
         "ivcore11", "ixinfer_w4a8_nn_v1", source=source
     )
-    spec = get_moe_backend(selection).weight_specs["NN"]
+    spec = get_moe_backend(selection).get_weight_spec("NN")
     cfg = (
         Mxfp4LoadSpec(1, 512, 256)
         if source == "MXFP4"
@@ -865,7 +865,7 @@ def test_dummy_mxfp4_ixmm_keeps_logical_n_and_pads_k(monkeypatch):
     method = IluMxfp4MoEMethod(layer.moe_config, selection)
     method.create_weights(layer, experts, hidden, intermediate, torch.bfloat16)
     compute = method._compute_config(layer)
-    spec = get_moe_backend(selection).weight_specs["fp4fp8"]
+    spec = get_moe_backend(selection).get_weight_spec("fp4fp8")
     assert compute.intermediate == unpadded
     assert compute.w2_k == 512
     assert 2 * compute.intermediate == 576

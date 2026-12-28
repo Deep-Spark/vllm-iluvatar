@@ -263,8 +263,9 @@ class IxMMFP4FP8Backend(MoEComputeBackend):
     name = "ixmm_fp4fp8"
     priority = 10
     supported_layouts = {"ivcore30": ("fp4fp8",)}
+    default_group_size = 256
     weight_specs = {
-        "fp4fp8": MoEWeightSpec(
+        ("fp4fp8", 256): MoEWeightSpec(
             "ixmm_fp4fp8", "fp4fp8", torch.uint8, scale_group_size=256, alignment=32
         )
     }
@@ -1944,8 +1945,9 @@ class IxMMMXFP4FP8Backend(IxMMFP4FP8Backend):
     name = "ixmm_mxfp4fp8"
     priority = 11
     supported_layouts = {"ivcore30": ("mxfp4fp8",)}
+    default_group_size = 32
     weight_specs = {
-        "mxfp4fp8": MoEWeightSpec(
+        ("mxfp4fp8", 32): MoEWeightSpec(
             name,
             "mxfp4fp8",
             torch.uint8,

@@ -250,7 +250,7 @@ class IluFp8MoEMethod(MoEComputeBindingMixin, Fp8MoEMethod):
         validate_w4a8_tn_min_experts(selection, layer, num_experts, self.moe)
         validate_contiguous_expert_map(backend, layer, num_experts, self.moe)
         loader = self._make_loader(
-            backend.weight_specs[selection.layout],
+            backend.get_weight_spec(selection.layout),
             num_experts,
             hidden_size,
             intermediate_size_per_partition if unpadded is None else unpadded,

@@ -109,6 +109,20 @@ class IluCompressedTensorsMoEMethod:
     """Wrapper surface installed onto community CompressedTensorsMoEMethod."""
 
     @staticmethod
+    def get_auto_moe_method(quant_config, layer, layer_name, scheme):
+        """Select a native MoE method for validated expert projections."""
+        if quant_config._is_packed_int4_group128(scheme):
+            from vllm_iluvatar.model_executor.layers.quantization.backends.w4a8.packed_int4_moe import (
+                IluPackedInt4Group128MoE,
+            )
+
+            return IluPackedInt4Group128MoE(
+                quant_config, layer, dict(scheme.get("ilu_params", {}))
+            )
+
+        raise quant_config._unsupported_scheme(layer_name, scheme)
+
+    @staticmethod
     def get_moe_method(
         quant_config,
         layer: torch.nn.Module,

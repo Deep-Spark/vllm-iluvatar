@@ -34,6 +34,17 @@ class MoEWeightSpec:
     # IxInfer v2 interprets INT4 codes as multiples of 18; IxMM does not.
     code_multiplier: int = 1
     alignment: int = 256
+    min_k: int = 1
+
+    def is_compatible(self, other: "MoEWeightSpec") -> bool:
+        """Compare weight encoding. Each backend validates its own kernel dimensions."""
+        return (
+            self.layout == other.layout
+            and self.weight_dtype == other.weight_dtype
+            and self.scale_dtype == other.scale_dtype
+            and self.scale_group_size == other.scale_group_size
+            and self.code_multiplier == other.code_multiplier
+        )
 
     def shapes(self, experts, n, k):
         if self.scale_group_size == 32:
@@ -42,6 +53,8 @@ class MoEWeightSpec:
             k = (k + 255) // 256 * 256
             return (experts, k // 2, n), (experts, k // 256, n)
         weight = (experts, n, k // 2) if self.layout == "TN" else (experts, k, n // 2)
+        if self.scale_group_size == 128:
+            return weight, (experts, k // 128, n)
         return weight, (experts, 1, n)
 
 
@@ -142,7 +155,9 @@ class MoEComputeBackend(ABC):
     # default layout; priority makes automatic choice independent of import order.
     name: ClassVar[str]
     supported_layouts: ClassVar[Mapping[str, tuple[str, ...]]]
-    weight_specs: ClassVar[Mapping[str, MoEWeightSpec]]
+    # Conversion uses the backend default unless a method requests a group.
+    default_group_size: ClassVar[int] = -1
+    weight_specs: ClassVar[Mapping[tuple[str, int], MoEWeightSpec]]
     priority: ClassVar[int]
     activation_dtype: ClassVar[torch.dtype] = torch.int8
     standard_layout_columns: ClassVar[int] = 2
@@ -178,10 +193,35 @@ class MoEComputeBackend(ABC):
             )
 
     @classmethod
+    def get_weight_spec(
+        cls, layout: str, group_size: int | None = None
+    ) -> MoEWeightSpec:
+        if group_size is None:
+            group_size = cls.default_group_size
+        spec = cls.weight_specs.get((layout, group_size))
+        if spec is None:
+            raise ValueError(
+                f"{cls.name} has no weight spec for {layout=} and {group_size=}"
+            )
+        return spec
+
+    @classmethod
     def support_error(cls, config, selection):
         layouts = cls.supported_layouts.get(selection.arch, ())
         if selection.name != cls.name or selection.layout not in layouts:
             return f"{cls.name} cannot consume {selection.layout} on {selection.arch}"
+        if selection.group_size is not None:
+            spec = cls.weight_specs.get((selection.layout, selection.group_size))
+            if spec is None:
+                return f"{cls.name} cannot consume {selection.layout} group_size={selection.group_size}"
+            if min(config.w13_k, config.w2_k) < spec.min_k:
+                return f"{spec.format_id} requires both K dimensions >= {spec.min_k}"
+            if spec.scale_group_size > 0 and any(
+                k % spec.scale_group_size for k in (config.w13_k, config.w2_k)
+            ):
+                return (
+                    f"{spec.format_id} requires K divisible by {spec.scale_group_size}"
+                )
         if min(config.hidden, config.intermediate, config.local_num_experts) <= 0:
             return "Expert dimensions and local expert count must be positive"
         dimensions = cls.dimension_error(config, selection.layout)
@@ -208,14 +248,14 @@ class MoEComputeBackend(ABC):
         overrides when its kernels state a rule per projection -- ``w13`` and
         ``w2`` do not use hidden and intermediate in the same role.
         """
-        spec = cls.weight_specs[layout]
+        spec = cls.get_weight_spec(layout)
         if config.hidden % spec.alignment or config.intermediate % spec.alignment:
             return f"{cls.name} requires {spec.alignment}-aligned dimensions"
         return None
 
     @property
     def weight_spec(self) -> MoEWeightSpec:
-        return self.weight_specs[self.selection.layout]
+        return self.get_weight_spec(self.selection.layout, self.selection.group_size)
 
     def validate_weights(self, weights):
         if weights.spec != self.weight_spec:
@@ -355,6 +395,7 @@ class MoEComputeSelection:
     name: str
     layout: str
     arch: str
+    group_size: int | None = None
 
 
 _BACKENDS: dict[str, type[MoEComputeBackend]] = {}
@@ -385,11 +426,16 @@ def register_moe_backend(cls):
         raise TypeError("A backend must implement MoEComputeBackend")
     if not cls.name or cls.name in _BACKENDS:
         raise ValueError(f"Duplicate/empty MoE backend name: {cls.name!r}")
-    if not cls.supported_layouts or any(
-        not layouts or any(layout not in cls.weight_specs for layout in layouts)
-        for layouts in cls.supported_layouts.values()
+    if any(
+        key != (spec.layout, spec.scale_group_size)
+        for key, spec in cls.weight_specs.items()
     ):
+        raise ValueError(f"Inconsistent weight spec key for {cls.name}")
+    if not cls.supported_layouts or not all(cls.supported_layouts.values()):
         raise ValueError(f"Incomplete weight contracts for {cls.name}")
+    for layouts in cls.supported_layouts.values():
+        for layout in layouts:
+            cls.get_weight_spec(layout)
     cls.supported_layouts = MappingProxyType(dict(cls.supported_layouts))
     cls.weight_specs = MappingProxyType(dict(cls.weight_specs))
     _BACKENDS[cls.name] = cls

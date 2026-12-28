@@ -63,8 +63,9 @@ class IxInferW4A8Backend(MoEComputeBackend):
     supported_layouts = {"ivcore11": ("NN", "TN"), "ivcore30": ("TN",)}
     supported_batched_activations = ("silu", "swiglu", *_SWIGLUOAI_ACTIVATIONS)
     supported_activations = ("silu", "swiglu", _SWIGLUSTEP, *_SWIGLUOAI_ACTIVATIONS)
+    default_group_size = -1
     weight_specs = {
-        layout: MoEWeightSpec(
+        (layout, -1): MoEWeightSpec(
             f"ixinfer_w4a8_{layout.lower()}_v2", layout, torch.int8, code_multiplier=18
         )
         for layout in ("TN", "NN")
@@ -94,6 +95,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         if (
             selection.arch == "ivcore11"
             and selection.layout == "NN"
+            and self.weight_spec.scale_group_size == -1
             and self.pack_version in (1, 2)
         ):
             try:
@@ -125,6 +127,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
         return (
             self.selection.arch == "ivcore11"
             and self.selection.layout == "NN"
+            and self.weight_spec.scale_group_size == -1
             and self.pack_version in (1, 2)
             and self._ixmm_decode_available
             and not self._nn_perf
@@ -304,7 +307,7 @@ class IxInferW4A8Backend(MoEComputeBackend):
             tokens_per_experts=counts,
             dst_to_src=order,
             format=0 if self.selection.layout == "NN" else 2,
-            group_size=-1,
+            group_size=self.weight_spec.scale_group_size,
             output=output,
         )
         if decode and self.pack_version == 1:
@@ -815,7 +818,18 @@ class IxInferW4A8NNV1Backend(IxInferW4A8Backend):
     pack_version = 1
     supports_batched_experts = False
     supported_layouts = {"ivcore11": ("NN",)}
-    weight_specs = {"NN": MoEWeightSpec("ixinfer_w4a8_nn_v1", "NN", torch.int8)}
+    default_group_size = -1
+    weight_specs = {
+        ("NN", -1): MoEWeightSpec("ixinfer_w4a8_nn_v1", "NN", torch.int8),
+        ("NN", 128): MoEWeightSpec(
+            "ixinfer_w4a8_nn_v1_group128",
+            "NN",
+            torch.int8,
+            scale_group_size=128,
+            alignment=128,
+            min_k=256,
+        ),
+    }
 
     @classmethod
     def support_error(cls, config, selection):

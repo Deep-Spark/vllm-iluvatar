@@ -234,9 +234,9 @@ class IluFp8Config(Fp8Config):
                     selection = select_four_bit_expert_compute(
                         device_arch, moe_mode, source="block-FP8"
                     )
-                    weight_spec = get_moe_backend(selection).weight_specs[
+                    weight_spec = get_moe_backend(selection).get_weight_spec(
                         selection.layout
-                    ]
+                    )
                     validate_moe_quant_method(
                         "block-FP8",
                         weight_spec.format_id,

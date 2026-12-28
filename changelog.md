@@ -14,6 +14,8 @@
 
 ### Added
 
+- 新增 [Hy4.1-Flash-INT4 混合权重加载](docs/design/2-moe-compute-and-weight-layout.md#hy41-flash-int4-混合权重)，支持两种架构的 ixMM Group128 INT4 专家（ivcore11 默认使用 ixInfer NN v1）、Block FP8 Linear 和 DFly2.1 独立草稿 LM Head。
+
 - GLM-5.3（`glm_moe_dsa`）在 BI-V150 / BI-V150S（`ivcore11`）上新增 opt-in 624B INT8 主 MLA KV Cache、132B 页分组 INT8 Indexer K Cache 与 BI-V150 -> H100/H200 `fp8_ds_mla` 异构 PD wire staging：
   - 主 MLA KV 支持通过 `VLLM_ILU_GLM_DSA_INT8_KV=1` 或 `--kv-cache-dtype int8_per_token_head` 启用（默认关闭，`ivcore30` / FP8 互斥 / `PCP>1` / `DCP>1` 均 fail-closed），新增 `VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB`（默认 `320` MiB，设为 `0` 关闭临时 BF16 反量化并直走零缓冲 `sparse_flash_attn_int8_kv`）。
   - DSA Indexer K Cache 支持在 `ivcore11` 上通过 `VLLM_ILU_INDEXER_KV_DTYPE=int8` 启用 132B 页分组 INT8（默认 `bf16`；`ivcore11` 上设 `fp8` 保持 `bf16` 回退，`ivcore30` 支持 `bf16`/`fp8`），模型、Metadata Builder 与 Mooncake 命名空间统一复用模型侧解析逻辑。
@@ -207,6 +209,8 @@
   `master@573eda3f`（已包含 V4.1 `739abab2`）。
 
 ### Fixed
+
+- 修复加载大型 Engram 表时，设备缓存占用导致 GPU 页表分配失败、共享主机内存无法注册的问题。
 
 - 修复 `IluCommunicator.__init__` 无条件调用父类 `CudaCommunicator.__init__` 导致所有 `world_size > 1` 通信组（`tp` / `pp` / `dp` / `edp` / `ep` 等）冗余创建未使用 `PyNcclCommunicator` 并额外占用启动显存的问题（如 DeepSeek-V4.1 `TP1×DP16` 每卡多占约 240–504 MiB HBM 击穿高 `gpu_memory_utilization` 启动阈值）：改为直接调用 `DeviceCommunicatorBase.__init__` 并保留 `CudaCommunicator` 契约属性与 `all2all_manager` 单次初始化，新增集体按需接口 `ensure_pynccl_comm()`，仅对上游 `eplb` 专用组在构造期自动初始化，以及在 `ivcore30` DeepSeek-V4.1 `_CQWorkerState.__init__` 经全组一致投票后按需为 `ep` 组初始化；不影响直接构造 `PyNcclCommunicator` 的 AFD 与 `weight_transfer` 路径。作用于 `ivcore11` / `ivcore30` 公共通信器路径；回退时切回上一版本插件并重启 worker。
 - 修复 Qwen4Exp 非投机推理路径调用 `qwen_ple_dilated_conv` 时未传 `has_initial_state` 导致新请求复用已释放 GDN slot 读入脏 `ple_conv_window` 状态的问题：`Qwen4ExpModelState` 新增持久化 `torch.uint8` 缓冲 `_ple_has_initial_state_buf`（`num_computed_tokens > 0` 置 `1`，新请求、padding 与 dummy 置 `0`），并通过 `Qwen4ExpModel` / `Qwen4ExpDecoderLayer` 透传至 `Qwen4ExpPLELayer._cuda_dilated_conv`。该修复默认生效；若需回退，可切回上一版本插件并重启服务。

@@ -85,7 +85,8 @@
   MXFP8/W4A8 在 DP>1 + EP、ivcore11、`VLLM_ILU_DISABLE_DEEPEP=1` 且 decode
   使用低延迟 backend 时，可在纯 Decode CUDA Graph 中使用 IXMM LL 通信和
   SwiGLU-OAI group GEMM；DSpark draft、其他层和开关关闭时保留 NVSM + NN GEMV
-  回退路径。开启时在 ivcore11 自动启用 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
+  回退路径。该模型专属开关不会自动启用 `VLLM_ILU_MALLOC_TAIL_PAD`；在
+  ivcore11 上需要 tail-pad 保护时请显式设置 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
   设置 `0` 并重启可回退。
 - DeepSeek V4.1 在 TG300 上支持异步 PP 打包传输，默认关闭。使用 V2
   eager、TP1、DP1、PP 大于 1 且关闭投机时，设置

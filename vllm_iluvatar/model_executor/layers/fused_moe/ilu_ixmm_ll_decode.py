@@ -2097,14 +2097,7 @@ def select_ixmm_ll_decode(owner, hidden, local_tokens):
     return state, capacity
 
 
-def prepare_model_decode(
-    model,
-    ep_group,
-    tp_group,
-    *,
-    switch_env: str = V41_IXMM_LL_DECODE_ENV,
-):
-    """Agree the target layer list before any rank enters per-layer collectives."""
+def _collect_model_decode_layers(model):
     from .ilu_fused_moe_ep import IluFusedMoEEP
 
     layers = {}
@@ -2124,24 +2117,54 @@ def prepare_model_decode(
         weights = getattr(method, "_runtime_weights", None)
         if compute is not None and weights is not None:
             layers[name] = (routed, compute, weights)
+    return layers
 
-    enabled = bool(getattr(envs, switch_env))
-    if enabled and layers:
-        enabled = all(
-            _ixmm_ll_decode_enabled(routed) for routed, _, _ in layers.values()
+
+def model_has_ixmm_ll_decode_layers(model) -> bool:
+    """Return True when the model side opted layers into IXMM LL decode."""
+    return bool(_collect_model_decode_layers(model))
+
+
+def prepare_model_decode(
+    model,
+    ep_group,
+    tp_group,
+    *,
+    switch_env: str | None = None,
+):
+    """Agree the target layer list before any rank enters per-layer collectives.
+
+    The model side calls ``enable_ixmm_ll_decode(..., switch_env=...)`` for each
+    opted-in layer; each layer carries its own switch env.  ``switch_env`` is an
+    optional explicit override for direct callers/tests.
+    """
+    layers = _collect_model_decode_layers(model)
+    layer_plan = tuple(
+        (
+            name,
+            switch_env
+            if switch_env is not None
+            else _ixmm_ll_decode_switch(layers[name][0]),
         )
+        for name in sorted(layers)
+    )
+    if layer_plan:
+        enabled = all(bool(getattr(envs, layer_switch)) for _, layer_switch in layer_plan)
+    else:
+        fallback_switch = switch_env or V41_IXMM_LL_DECODE_ENV
+        enabled = bool(getattr(envs, fallback_switch))
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
-        vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())
+        vote: tuple = (enabled, layer_plan, extra_vote_fn())
     else:
-        vote = (enabled, tuple(sorted(layers)))
+        vote = (enabled, layer_plan)
     votes = [None] * int(ep_group.world_size)
     dist.all_gather_object(votes, vote, group=ep_group.cpu_group)
     if callable(extra_vote_fn):
         model._ilu_decode_prepare_votes = [
             v[2] if isinstance(v, tuple) and len(v) >= 3 else None for v in votes
         ]
-    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layers:
+    if any(v[:2] != vote[:2] for v in votes) or not enabled or not layer_plan:
         if any(v[0] for v in votes) and int(ep_group.rank_in_group) == 0:
             logger.warning(
                 "IXMM LL decode layer plan unavailable or inconsistent; "
@@ -2149,5 +2172,5 @@ def prepare_model_decode(
                 ep_group.world_size,
             )
         return
-    for name in vote[1]:
+    for name in sorted(layers):
         maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)

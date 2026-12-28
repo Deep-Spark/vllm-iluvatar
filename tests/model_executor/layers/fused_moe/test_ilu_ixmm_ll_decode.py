@@ -2345,36 +2345,33 @@ def _decode_worker(model, model_type):
     return worker
 
 
-@pytest.mark.parametrize(
-    "model_type, enabled, tg300, expected",
-    [
-        ("deepseek_v41", False, False, True),
-        ("deepseek_v41_text", False, True, True),
-        ("glm_loop", False, True, True),
-        ("glm_moe_dsa_loop", False, False, True),
-        ("glm_moe_dsa", False, True, False),
-        ("glm_moe_dsa", True, False, False),
-        ("glm_moe_dsa", True, True, True),
-        ("llama", True, True, False),
-    ],
-)
-def test_worker_prepares_decode_for_opted_in_models(
-    monkeypatch, model_type, enabled, tg300, expected
+def _opt_in_decode_model(
+    switch_env: str = decode.V41_IXMM_LL_DECODE_ENV,
+    *,
+    opt_in: bool = True,
 ):
+    from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+        IluFusedMoEEP,
+    )
+
+    owner = IluFusedMoEEP()
+    routed = torch.nn.Module()
+    if opt_in:
+        decode.enable_ixmm_ll_decode(routed, (4,), switch_env=switch_env)
+    owner.experts = SimpleNamespace(
+        routed_experts=routed,
+        shared_experts=object(),
+        moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+        _quant_method=SimpleNamespace(_compute=object(), _runtime_weights=object()),
+    )
+    return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+
+def _run_worker_load_model(monkeypatch, model, model_type="llama"):
     import vllm.distributed
     import vllm.envs
     from vllm.v1.worker.gpu_worker import Worker
 
-    from vllm_iluvatar.models.glm_moe_dsa import model as glm
-    from vllm_iluvatar.models.glm_moe_dsa.fp8_model import IluGlmMoeDsaFp8ForCausalLM
-
-    monkeypatch.setattr(glm.ilu_envs, "VLLM_ILU_GLM_IXMM_LL_DECODE", enabled)
-    monkeypatch.setattr(glm, "is_ivcore30", lambda: tg300)
-    model = (
-        object.__new__(IluGlmMoeDsaFp8ForCausalLM)
-        if model_type == "glm_moe_dsa"
-        else torch.nn.Module()
-    )
     from vllm_iluvatar.v1.worker.gpu import merged_dp_sync
 
     worker = _decode_worker(model, model_type)
@@ -2389,12 +2386,70 @@ def test_worker_prepares_decode_for_opted_in_models(
     prepare = Mock()
     monkeypatch.setattr(decode, "prepare_model_decode", prepare)
     worker.load_model()
-    if expected:
-        prepare.assert_called_once_with(
-            model, ep_group, tp_group, switch_env=decode.V41_IXMM_LL_DECODE_ENV
+    return prepare, ep_group, tp_group
+
+
+def test_worker_prepares_decode_only_for_models_with_opt_in_layers(monkeypatch):
+    plain = torch.nn.Module()
+    prepare, _, _ = _run_worker_load_model(monkeypatch, plain, "deepseek_v41")
+    prepare.assert_not_called()
+
+    model = _opt_in_decode_model()
+    prepare, ep_group, tp_group = _run_worker_load_model(monkeypatch, model, "llama")
+    prepare.assert_called_once_with(model, ep_group, tp_group)
+
+
+def test_worker_does_not_prepare_m3_switch_off_model(monkeypatch):
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    model = _opt_in_decode_model(
+        decode.MINIMAX_M3_IXMM_LL_DECODE_ENV, opt_in=False
+    )
+    prepare, _, _ = _run_worker_load_model(monkeypatch, model, "minimax_m3")
+    prepare.assert_not_called()
+
+
+def test_prepare_model_decode_uses_layer_recorded_switch(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        decode, "maybe_prepare_layer", lambda *args, **kwargs: calls.append(args[0])
+    )
+
+    def gather(output, vote, group=None):
+        output[:] = [vote] * len(output)
+
+    monkeypatch.setattr(decode.dist, "all_gather_object", gather)
+    ep_group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
+    tp_group = SimpleNamespace(world_size=1)
+
+    def make_model(routed):
+        from vllm_iluvatar.model_executor.layers.fused_moe.ilu_fused_moe_ep import (
+            IluFusedMoEEP,
         )
-    else:
-        prepare.assert_not_called()
+
+        owner = IluFusedMoEEP()
+        owner.experts = SimpleNamespace(
+            routed_experts=routed,
+            shared_experts=object(),
+            moe_config=SimpleNamespace(in_dtype=torch.bfloat16),
+            _quant_method=SimpleNamespace(
+                _compute=object(), _runtime_weights=object()
+            ),
+        )
+        return SimpleNamespace(named_modules=lambda: [("layer", owner)])
+
+    monkeypatch.setenv("VLLM_ILU_V41_IXMM_LL_DECODE", "1")
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    m3_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(
+        m3_layer, (4,), switch_env=decode.MINIMAX_M3_IXMM_LL_DECODE_ENV
+    )
+    decode.prepare_model_decode(make_model(m3_layer), ep_group, tp_group)
+    assert calls == []
+
+    v41_layer = SimpleNamespace()
+    decode.enable_ixmm_ll_decode(v41_layer, (4,))
+    decode.prepare_model_decode(make_model(v41_layer), ep_group, tp_group)
+    assert calls == [v41_layer]
 
 
 def test_kernel_format_reload_refreshes_both_ixmm_scales_in_place(monkeypatch):

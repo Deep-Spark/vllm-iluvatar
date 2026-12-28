@@ -193,6 +193,58 @@ def test_maybe_enable_ixmm_ll_decode_requires_dp_and_opt_in(monkeypatch):
     ]
 
 
+def test_maybe_enable_ixmm_ll_decode_switch_off_does_not_opt_in(monkeypatch):
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_fused_moe_ep as ep,
+    )
+    from vllm_iluvatar.model_executor.layers.fused_moe import (
+        ilu_ixmm_ll_decode as decode_mod,
+    )
+    from vllm_iluvatar.models.minimax_m3 import model as m3_model
+
+    calls = []
+    monkeypatch.setenv("VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE", "0")
+    monkeypatch.setenv("VLLM_ILU_DISABLE_DEEPEP", "1")
+    monkeypatch.setattr(ep, "_DECODE_EP_BACKEND", "deepep_low_latency")
+    monkeypatch.setattr(ep, "decode_graph_token_capacities", lambda cfg, tp: (24,))
+    monkeypatch.setattr(decode_mod, "is_target_backbone_moe_layer", lambda p, c: True)
+    monkeypatch.setattr(
+        decode_mod,
+        "enable_ixmm_ll_decode",
+        lambda routed, capacities, **kw: calls.append((routed, capacities)),
+    )
+    routed = object()
+    moe = SimpleNamespace(
+        tp_size=16,
+        shared_experts=object(),
+        experts=SimpleNamespace(
+            routed_experts=routed,
+            moe_config=SimpleNamespace(
+                ep_size=16,
+                pcp_size=1,
+                in_dtype=torch.bfloat16,
+                moe_parallel_config=SimpleNamespace(
+                    all2all_backend="allgather_reducescatter"
+                ),
+            ),
+        ),
+    )
+    moe._should_use_forward_dp_ep = lambda: True
+    parallel = SimpleNamespace(
+        data_parallel_size=16,
+        enable_expert_parallel=True,
+        expert_placement_strategy="linear",
+        use_ubatching=False,
+        enable_eplb=False,
+    )
+    vllm_config = SimpleNamespace(parallel_config=parallel)
+    m3_model.maybe_enable_ixmm_ll_decode(
+        moe, vllm_config, "model.layers.3.block_sparse_moe", object()
+    )
+    assert calls == []
+    assert not hasattr(routed, decode_mod._CAPACITIES_ATTR)
+
+
 def test_m31_moe_classes_mixin_ep_and_keep_ixinfer_w4a8():
     for cls in (MiniMaxM3MoE, IluMiniMaxM3MoE):
         mro_names = [base.__name__ for base in cls.__mro__]

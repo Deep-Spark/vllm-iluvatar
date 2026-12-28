@@ -398,10 +398,13 @@ def _cq_dsv41_default() -> str:
 
 
 def _malloc_tail_pad_default() -> str:
-    """Auto-on only when IXMM LL decode is on and arch is ivcore11."""
-    if not (
-        _v41_ixmm_ll_decode_enabled() or _minimax_m3_ixmm_ll_decode_enabled()
-    ):
+    """Auto-on only for DSV4.1 V41 IXMM LL decode on ivcore11.
+
+    Model-specific switches such as ``VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`` do
+    not change this process-wide default; MiniMax-M3 launches that need the
+    workaround must set ``VLLM_ILU_MALLOC_TAIL_PAD=1`` explicitly.
+    """
+    if not _v41_ixmm_ll_decode_enabled():
         return "0"
     from vllm_iluvatar.ilu_util.arch import is_ivcore11
 
@@ -1458,7 +1461,8 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # (0, 1]; unset/blank -> None. 0 is rejected (baseline exclusive lower bound).
     "VLLM_ILU_CUDA_MEM_FRACTION": _cuda_mem_fraction_reader(),
     # Temporary UMD guard-page workaround: disabled by default and auto-enabled
-    # on ivcore11 (MR) only when VLLM_ILU_V41_IXMM_LL_DECODE=1.
+    # on ivcore11 (MR) only when VLLM_ILU_V41_IXMM_LL_DECODE=1. Model-specific
+    # switches (e.g. MiniMax-M3) do not alter this default.
     "VLLM_ILU_MALLOC_TAIL_PAD": _malloc_tail_pad_enabled,
     # Appended vs 1d9238b9 (refactor / not in that tree order).
     "VLLM_ILU_BACKEND_IMPORT_GUARD": _bool_reader("VLLM_ILU_BACKEND_IMPORT_GUARD", "1"),

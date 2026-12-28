@@ -318,12 +318,14 @@ A/B 定位。
 #### `VLLM_ILU_MINIMAX_M3_IXMM_LL_DECODE`
 
 - 默认值：`0`；独立于 DSV4.1 开关，设置为 `1` 并重启模型进程后生效。
-  `ivcore11` 上自动开启 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
+  该模型专属开关不会自动开启 `VLLM_ILU_MALLOC_TAIL_PAD`；`ivcore11` 上需要
+  tail-pad 保护时请显式设置 `VLLM_ILU_MALLOC_TAIL_PAD=1`。
 - 生效条件：MiniMax-M3（MXFP8/W4A8）、DP>1 + EP、配置的 all2all 为
   AG-RS 且 decode override 为 `deepep_low_latency`（或配置 backend 本身为
   `deepep_low_latency`）、`VLLM_ILU_DISABLE_DEEPEP=1`、EP size 为 2/4/8/16、
-  PCP=1、TP=1、linear 专家布局、未开启 ubatching/EPLB、目标 backbone MoE
-  带 shared experts、BF16 输入和 W4A8 NN 专家布局。
+  PCP=1、linear 专家布局、未开启 ubatching/EPLB、目标 backbone MoE
+  带 shared experts、BF16 输入和 W4A8 NN 专家布局。TP 不限于 1：TP=1 可用；
+  TP>1 时 fused TP join 要求 TP 为 2/4/8 且整除 EP size。
 - 作用：在纯 Decode CUDA Graph 中为目标 backbone MoE 使用 IXMM 低延迟通信与
   group GEMM（SwiGLU-OAI 走 `activation_swigluoai_dynamic_scaled_int8`）；
   DSpark draft、未命中上述条件的层以及开关为 `0` 时继续走 NVSM + NN GEMV

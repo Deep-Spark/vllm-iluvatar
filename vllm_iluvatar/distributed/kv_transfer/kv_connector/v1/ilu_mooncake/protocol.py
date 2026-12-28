@@ -39,14 +39,18 @@ class MooncakeLookupResult:
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    shared_prefix_boundary: int = 0
 
 
 def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
     hit_length = max(0, int(result.hit_length)).to_bytes(4, "big")
-    if not result.tail_key_boundaries:
+    shared_boundary = max(0, int(result.shared_prefix_boundary))
+    if not result.tail_key_boundaries and shared_boundary == 0:
         return hit_length
 
     payload = bytearray(hit_length)
+    if shared_boundary > 0:
+        payload.extend(shared_boundary.to_bytes(4, "big"))
     for boundary in result.tail_key_boundaries:
         payload.extend(int(boundary.group_id).to_bytes(4, "big"))
         payload.extend(int(boundary.num_tokens).to_bytes(4, "big"))
@@ -54,24 +58,40 @@ def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
 
 
 def decode_lookup_response(payload: bytes) -> MooncakeLookupResult:
-    if len(payload) < 4 or (len(payload) - 4) % TAIL_KEY_BOUNDARY_ENTRY_SIZE != 0:
+    if len(payload) < 4 or len(payload) % 4 != 0:
         raise ValueError(
             f"Invalid Mooncake lookup response length: {len(payload)} bytes"
         )
 
     hit_length = int.from_bytes(payload[:4], "big")
-    if len(payload) == 4:
-        return MooncakeLookupResult(hit_length)
+    # 4 + 8*k bytes: legacy format (shared_prefix_boundary == 0).
+    # 8 + 8*k bytes: extended format carrying shared_prefix_boundary at [4:8].
+    has_shared_boundary = (len(payload) - 4) % TAIL_KEY_BOUNDARY_ENTRY_SIZE != 0
+    if has_shared_boundary:
+        shared_prefix_boundary = int.from_bytes(payload[4:8], "big")
+        offset_start = 8
+    else:
+        shared_prefix_boundary = 0
+        offset_start = 4
+
+    if len(payload) == offset_start:
+        return MooncakeLookupResult(
+            hit_length, shared_prefix_boundary=shared_prefix_boundary
+        )
 
     boundaries: list[TailKeyBoundary] = []
-    for offset in range(4, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE):
+    for offset in range(offset_start, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE):
         boundaries.append(
             TailKeyBoundary(
                 group_id=int.from_bytes(payload[offset : offset + 4], "big"),
                 num_tokens=int.from_bytes(payload[offset + 4 : offset + 8], "big"),
             )
         )
-    return MooncakeLookupResult(hit_length, tuple(boundaries))
+    return MooncakeLookupResult(
+        hit_length,
+        tuple(boundaries),
+        shared_prefix_boundary=shared_prefix_boundary,
+    )
 
 
 def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:

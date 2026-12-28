@@ -111,6 +111,7 @@ class IluMooncakeStoreScheduler:
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
 
         self.load_specs: dict[str, LoadSpec] = {}
+        self._shared_prefix_boundaries: dict[str, int] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
         self._unfinished_requests: dict[str, tuple[Request, tuple[list[int], ...]]] = {}
         self._unfinished_request_ids: set[str] = set()
@@ -152,6 +153,7 @@ class IluMooncakeStoreScheduler:
             self._failed_external_hit_reqs = failed
         failed.add(req_id)
         self.load_specs.pop(req_id, None)
+        self._shared_prefix_boundaries.pop(req_id, None)
         pending = getattr(self, "_pending_async_loads", None)
         if isinstance(pending, dict):
             pending.pop(req_id, None)
@@ -178,6 +180,7 @@ class IluMooncakeStoreScheduler:
         if self.suppress_or_short_circuit(request.request_id):
             return 0, False
         self.load_specs.pop(request.request_id, None)
+        self._shared_prefix_boundaries.pop(request.request_id, None)
         if not self.enable_lookup or self.client is None:
             return 0, False
         if max_num_new_tokens is not None and max_num_new_tokens <= 0:
@@ -216,6 +219,23 @@ class IluMooncakeStoreScheduler:
         if max_num_new_tokens is not None:
             capped = (num_computed_tokens + max_num_new_tokens) // align * align
             num_external_hit_tokens = min(num_external_hit_tokens, capped)
+
+        ext_junction = int(getattr(lookup_result, "shared_prefix_boundary", 0) or 0)
+        if ext_junction >= request.num_tokens:
+            ext_junction = (request.num_tokens - 1) // align * align
+        if max_num_new_tokens is not None:
+            capped_junction = (
+                (num_computed_tokens + max_num_new_tokens) // align * align
+            )
+            ext_junction = min(ext_junction, capped_junction)
+        if ext_junction > num_external_hit_tokens:
+            local_junction = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+            merged_junction = max(local_junction, ext_junction)
+            self._shared_prefix_boundaries[request.request_id] = merged_junction
+            if hasattr(request, "shared_prefix_boundary") and (
+                merged_junction > local_junction
+            ):
+                request.shared_prefix_boundary = merged_junction
 
         if num_external_hit_tokens <= num_computed_tokens:
             return 0, False
@@ -287,6 +307,11 @@ class IluMooncakeStoreScheduler:
         prev_tracker = self._request_trackers.get(req_id)
         return prev_tracker.num_saved_tokens if prev_tracker is not None else 0
 
+    def _resolve_shared_prefix_boundary(self, req_id: str, request: Request) -> int:
+        local_junction = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+        ext_junction = self._shared_prefix_boundaries.get(req_id, 0)
+        return max(local_junction, ext_junction)
+
     def _track_and_add_meta(
         self,
         meta: MooncakeStoreConnectorMetadata,
@@ -300,6 +325,7 @@ class IluMooncakeStoreScheduler:
         load_spec: LoadSpec | None,
         skip_save: bool,
         token_ids: list[int] | None = None,
+        shared_prefix_boundary: int = 0,
     ) -> None:
         request_tracker = RequestTracker(
             req_id=req_id,
@@ -308,6 +334,7 @@ class IluMooncakeStoreScheduler:
             num_saved_tokens=num_saved_tokens,
             token_ids=token_ids,
             prefill_end_tokens=prefill_end_tokens,
+            shared_prefix_boundary=shared_prefix_boundary,
         )
         self._request_trackers[req_id] = request_tracker
         req_meta = ReqMeta.from_request_tracker(
@@ -334,6 +361,7 @@ class IluMooncakeStoreScheduler:
             if self.client is not None:
                 self.client.discard(finished_req_id)
             self.load_specs.pop(finished_req_id, None)
+            self._shared_prefix_boundaries.pop(finished_req_id, None)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._unfinished_request_ids.discard(finished_req_id)
@@ -349,6 +377,7 @@ class IluMooncakeStoreScheduler:
             if self.client is not None:
                 self.client.discard(req_id)
             self.load_specs.pop(req_id, None)
+            self._shared_prefix_boundaries.pop(req_id, None)
             pending_loads = getattr(self, "_pending_async_loads", None)
             if isinstance(pending_loads, dict):
                 pending_loads.pop(req_id, None)
@@ -399,6 +428,9 @@ class IluMooncakeStoreScheduler:
                 block_hashes=request_real.block_hashes,
                 load_spec=load_spec,
                 skip_save=skip_prefill_save,
+                shared_prefix_boundary=self._resolve_shared_prefix_boundary(
+                    request.req_id, request_real
+                ),
             )
 
         # 2. Cached (chunked prefill / decode / MRV1 resumed) requests
@@ -443,6 +475,9 @@ class IluMooncakeStoreScheduler:
                         block_hashes=request_real.block_hashes,
                         load_spec=load_spec,
                         skip_save=skip_prefill_save,
+                        shared_prefix_boundary=self._resolve_shared_prefix_boundary(
+                            req_id, request_real
+                        ),
                     )
                 else:
                     request_tracker = self._request_trackers.get(req_id)
@@ -524,6 +559,9 @@ class IluMooncakeStoreScheduler:
                     block_hashes=unfinished_req.block_hashes,
                     load_spec=load_spec,
                     skip_save=True,
+                    shared_prefix_boundary=self._resolve_shared_prefix_boundary(
+                        request_id, unfinished_req
+                    ),
                 )
                 pending_loads = getattr(self, "_pending_async_loads", None)
                 if not isinstance(pending_loads, dict):
@@ -785,6 +823,7 @@ class IluMooncakeStoreScheduler:
         if self.client is not None:
             self.client.discard(req_id)
         self.load_specs.pop(req_id, None)
+        self._shared_prefix_boundaries.pop(req_id, None)
         pending_loads = getattr(self, "_pending_async_loads", None)
         if isinstance(pending_loads, dict):
             pending_loads.pop(req_id, None)

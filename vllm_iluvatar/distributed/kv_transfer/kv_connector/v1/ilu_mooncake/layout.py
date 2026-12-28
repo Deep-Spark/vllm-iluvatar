@@ -1533,6 +1533,7 @@ class RequestTracker:
     token_ids: list[int] | None = None
     has_pending_offload: bool = False
     prefill_end_tokens: int = 0
+    shared_prefix_boundary: int = 0
 
     def reset(self) -> None:
         self.token_len = 0
@@ -1541,6 +1542,7 @@ class RequestTracker:
         self.token_ids = None
         self.has_pending_offload = False
         self.prefill_end_tokens = 0
+        self.shared_prefix_boundary = 0
 
     def update(self, new_block_ids: tuple[list[int], ...] | list[int]) -> None:
         if isinstance(new_block_ids, list):
@@ -1571,6 +1573,7 @@ class ReqMeta:
     token_ids: list[int] | None = None
     token_ids_start: int = 0
     num_prompt_tokens: int | None = None
+    shared_prefix_boundary: int = 0
     store_job_id: int | None = None
     boundary_state_offloads: list[tuple[int, int, int]] | None = None
 
@@ -1624,6 +1627,7 @@ class ReqMeta:
             token_ids=token_ids,
             token_ids_start=token_ids_start,
             num_prompt_tokens=tracker.prefill_end_tokens,
+            shared_prefix_boundary=tracker.shared_prefix_boundary,
         )
 
 

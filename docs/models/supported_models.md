@@ -28,6 +28,14 @@
 | 阶跃 StepFun | Step-3.5 | W4A8 |
 | 阶跃 StepFun | Step-3.7-Flash | W4A8 |
 
+## BI-V150 上的 GDN Conv1D 预编译
+
+使用 V2 Runner、插件 GDN 和单步投机解码（MTP1）时，Worker 绑定 KV cache 后
+会为本 rank 的首个 GDN 层预编译四种 Conv1D 特化，覆盖纯 Prefill 和混合批次
+中长度是否为 16 的倍数两种情况。相同布局的后续层复用编译结果。
+首次启动需要编译时间，服务收到首批请求时可减少 JIT 等待。此过程不发送请求，
+不执行卷积，不写入 KV cache。其他布局仍可按需编译。
+
 ## Qwen 稠密模型在 TG300 上的 Prefill
 
 Qwen3.5 和 Qwen3.8 的 FP8 稠密路径可复用融合量化输出。对满足分派条件的

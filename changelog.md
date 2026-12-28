@@ -14,6 +14,9 @@
 
 ### Added
 
+- ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
+  减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
+
 - GLM-5.3（`glm_moe_dsa`）在 BI-V150 / BI-V150S（`ivcore11`）上新增 opt-in 624B INT8 主 MLA KV Cache、132B 页分组 INT8 Indexer K Cache 与 BI-V150 -> H100/H200 `fp8_ds_mla` 异构 PD wire staging：
   - 主 MLA KV 支持通过 `VLLM_ILU_GLM_DSA_INT8_KV=1` 或 `--kv-cache-dtype int8_per_token_head` 启用（默认关闭，`ivcore30` / FP8 互斥 / `PCP>1` / `DCP>1` 均 fail-closed），新增 `VLLM_ILU_GLM_DSA_INT8_PREFILL_SCRATCH_MB`（默认 `320` MiB，设为 `0` 关闭临时 BF16 反量化并直走零缓冲 `sparse_flash_attn_int8_kv`）。
   - DSA Indexer K Cache 支持在 `ivcore11` 上通过 `VLLM_ILU_INDEXER_KV_DTYPE=int8` 启用 132B 页分组 INT8（默认 `bf16`；`ivcore11` 上设 `fp8` 保持 `bf16` 回退，`ivcore30` 支持 `bf16`/`fp8`），模型、Metadata Builder 与 Mooncake 命名空间统一复用模型侧解析逻辑。

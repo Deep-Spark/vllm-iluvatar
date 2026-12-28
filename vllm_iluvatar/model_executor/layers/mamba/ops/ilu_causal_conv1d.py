@@ -5,6 +5,8 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 
 
+from functools import partial
+
 import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
@@ -494,6 +496,8 @@ def causal_conv1d_fn(
     metadata=None,
     input_index=None,
     validate_data=False,
+    *,
+    _compile_only: bool = False,
 ):
     """support varlen + continuous batching when x is 2D tensor
 
@@ -567,7 +571,11 @@ def causal_conv1d_fn(
         out = torch.empty(
             (input_index.numel(), x_shape[0]), dtype=x.dtype, device=x.device
         ).transpose(0, 1)
-    if metadata is not None:
+    if _compile_only:
+        # Triton inspects pointer types and alignment only. Skip the CPU
+        # seqlen copy and grid construction for the compile-only call.
+        batch_ptr = token_chunk_offset_ptr = query_start_loc
+    elif metadata is not None:
         nums_dict = metadata.nums_dict
         args = nums_dict
         batch_ptr = metadata.batch_ptr
@@ -717,7 +725,12 @@ def causal_conv1d_fn(
         batch_ptr = batch_ptr.to(x.device)
         token_chunk_offset_ptr = token_chunk_offset_ptr.to(x.device)
 
-    _causal_conv1d_fwd_kernel[grid](
+    launch = (
+        partial(_causal_conv1d_fwd_kernel.warmup, grid=(1, 1))
+        if _compile_only
+        else _causal_conv1d_fwd_kernel[grid]
+    )
+    launch(
         # Pointers to matrices
         x,
         weight,
@@ -765,7 +778,7 @@ def causal_conv1d_fn(
         BLOCK_N=256,
         num_stages=2,
     )
-    return out
+    return None if _compile_only else out
 
 
 @triton.jit()

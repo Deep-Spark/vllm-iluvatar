@@ -868,6 +868,14 @@ class IluWorker(Worker):
                 if isinstance(self.model_runner, IluvatarGPUModelRunner):
                     self.model_runner.register_kv_cache_copy_views()
                 warmup_topp_split_kernels(self.model_runner)
+                # GDN layers share the same Conv1D specialization on this rank.
+                # Cache strides are constexpr and only known after KV binding.
+                context = self.model_runner.compilation_config.static_forward_context
+                for layer in context.values():
+                    warmup = getattr(layer, "_ilu_warmup_prefill_conv1d", None)
+                    if warmup is not None:
+                        warmup()
+                        break
             self._initialize_prefix_cache()
         except BaseException:
             if index_state is not None:

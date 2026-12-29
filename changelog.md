@@ -189,6 +189,12 @@
   升级后也可能无法命中旧缓存，需要重新预热。预填充和解码端须使用相同的索引精度。
   GLM5Next 沿用专用解析规则。V4.1/DS4 仍优先使用专用设置，
   其次使用显式设置的 `VLLM_ILU_INDEXER_KV_DTYPE`，默认使用 `fp8`。
+- 新增 `VLLM_ILU_MOE_SPLIT_GEMV_TILES`（默认 `0`，关闭），用于显式开启 `ivcore30`
+  公共 `IxMMFP4FP8Backend`（普通与 packed 两个 EP 路由入口）的成对分组 GEMV 专家分块
+  （`split_gemv_tiles`）。开启后还需满足 `mode=1`、`w13_gemm_mode in (None, 1)`、
+  三列布局及 `ixformer` 算子支持；在锁定版 `ixformer@70d6cfc8` 上遇到多热点拆出
+  `>= 8` 槽的偏斜负载存在 `+3.2% ~ +11.9%` 耗时回退风险，取消设置或显式设 `0` 并重启即可回退。
+  详见 [DP + EP 使用指南](docs/guides/5-how-to-use-dp-ep.md)。
 - **(迁移)** `VLLM_ILU_CUDA_MEM_FRACTION=0` 恢复为非法（须 `(0, 1]`）；未设置仍为不限。
 - **(迁移)** `VLLM_ILU_V41_PREFILL_FUSED_Q` 不再代表有效 fused-Q 开关（默认 False）；
   请读 `VLLM_ILU_V41_FUSED_Q_QUANT`（默认 ON，仍 OR 旧 PREFILL 名）。

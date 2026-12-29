@@ -486,6 +486,21 @@ DSpark 只支持 TP=1，要求目标和草稿共享同一份未量化的词表�
 
 该变量在 Python 模块 import 时读取并缓存，不能在服务运行中动态切换。
 
+#### `VLLM_ILU_MOE_SPLIT_GEMV_TILES`
+
+- 默认值：`0`（默认关闭，不启用分块，保留原有布局）。
+- 作用：控制 `ivcore30` 公共 `IxMMFP4FP8Backend` 中普通
+  （`moe_compute_token_index_ep_group_layout`）和 packed
+  （`moe_ep_unpack_index_expand_fp8`）两个 EP 路由入口是否向
+  `ixformer` 传入 `split_gemv_tiles=True`，对成对分组 GEMV 按 64 行拆分热点专家范围。
+- 适用条件：显式设为 `1` 后，还须同时满足成对 GEMV（`mode=1` 且
+  `w13_gemm_mode in (None, 1)`）、三列布局（`layout.shape[1] == 3`）以及当前
+  `ixformer` 路由算子签名支持 `split_gemv_tiles`。条件不满足时自动保留原布局。
+- 偏斜负载风险：在当前主线锁定的 `ixformer`（`70d6cfc8`）上，显式开启后若遇到多热点重度拆出
+  `>= 8` 个槽的偏斜负载，可能触发 `+3.2% ~ +11.9%` 的 Decode 耗时回退；因此默认保持关闭，
+  仅建议在确认少热点路由形态时按需开启，待 `ixformer` 设备侧补齐槽数上限保护并锁定后再评估放开。
+- 回退方法：取消设置 `VLLM_ILU_MOE_SPLIT_GEMV_TILES`，或在所有 rank 显式设为 `0` 后重启服务。
+
 ### 3.4 LL buffer 容量
 
 当 `VLLM_ILU_DISABLE_DEEPEP=1`、LL 使用 `BufferWrapper`/NVSM 路径时，

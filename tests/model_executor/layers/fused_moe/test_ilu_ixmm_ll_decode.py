@@ -352,7 +352,11 @@ def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
 
     def fake_fc1_gemm(x, w, sx, sw, layout, out, **kwargs):
         calls.append(("gemm", kwargs))
-        out.zero_()
+        assert layout is not None
+        for row in layout.tolist():
+            start, end = int(row[0]), int(row[1])
+            if start < end:
+                out[start:end].fill_(1.0)
 
     def fake_oai(**kwargs):
         calls.append(("oai", kwargs))
@@ -377,7 +381,7 @@ def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
     monkeypatch.setattr(
         w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
     )
-    fc1_out = torch.zeros((2, 512), dtype=torch.bfloat16)
+    fc1_out = torch.full((2, 512), 9.0, dtype=torch.bfloat16)
     act_out = torch.empty((2, 256), dtype=torch.int8)
     act_scale_out = torch.empty(2, dtype=torch.float32)
     out, scale = w4a8._run_ixmm_fc1_act_quant(
@@ -385,7 +389,7 @@ def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
         torch.zeros((2, 512), dtype=torch.bfloat16),
         torch.ones(2, dtype=torch.float32),
         weights,
-        torch.zeros((2, 3), dtype=torch.int32),
+        torch.tensor([[0, 1, 0], [0, 0, 1]], dtype=torch.int32),
         fc1_out=fc1_out,
         act_out=act_out,
         act_scale_out=act_scale_out,
@@ -399,6 +403,86 @@ def test_ixmm_fc1_act_quant_oai_passes_packed_dense_contract(monkeypatch):
     assert oai["output_format"] == 0
     assert oai["uninterleave"] is True
     assert (oai["limit"], oai["alpha"], oai["beta"]) == (7.0, 1.702, 1.0)
+    assert torch.equal(fc1_out[0], torch.ones(512, dtype=torch.bfloat16))
+    assert torch.equal(fc1_out[1], torch.zeros(512, dtype=torch.bfloat16))
+
+
+def test_ixmm_oai_quant_defines_unwritten_fc1_rows_across_replays(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_iluvatar.model_executor.layers.fused_moe.experts import (
+        ilu_ixmm_w4a8 as w4a8,
+    )
+
+    step = [0.0]
+    seen_inputs = []
+
+    def fake_fc1_gemm(x, w, sx, sw, layout, out, **kwargs):
+        step[0] += 1.0
+        for row in layout.tolist():
+            start, end = int(row[0]), int(row[1])
+            if start < end:
+                out[start:end].fill_(step[0])
+
+    def fake_oai(**kwargs):
+        seen_inputs.append(kwargs["input"].clone())
+        kwargs["i8_output"].fill_(1)
+        kwargs["output_scales"].fill_(0.5)
+        return kwargs["i8_output"], kwargs["output_scales"]
+
+    backend = SimpleNamespace(
+        config=SimpleNamespace(
+            activation="swigluoai_uninterleave",
+            limit=None,
+            alpha=None,
+            beta=None,
+        ),
+        _ixmm_fc1_gemm=fake_fc1_gemm,
+    )
+    weights = SimpleNamespace(
+        w13_weight=torch.zeros((1,), dtype=torch.int8),
+        w13_weight_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(w4a8, "is_v4_weight", lambda weight: False)
+    monkeypatch.setattr(
+        w4a8.ops, "activation_swigluoai_dynamic_scaled_int8", fake_oai
+    )
+    rows = 8
+    fc1_out = torch.full((rows, 512), 9.0, dtype=torch.bfloat16)
+    act_out = torch.empty((rows, 256), dtype=torch.int8)
+    act_scale_out = torch.empty(rows, dtype=torch.float32)
+    x = torch.zeros((rows, 512), dtype=torch.bfloat16)
+    scale_x = torch.ones(rows, dtype=torch.float32)
+    # Empty expert, hot-first rows, and non-contiguous hit intervals.
+    large_layout = torch.tensor(
+        [[1, 3, 2], [5, 7, 0], [0, 0, 1]], dtype=torch.int32
+    )
+    small_layout = torch.tensor(
+        [[2, 3, 1], [4, 4, 0]], dtype=torch.int32
+    )
+
+    for layout, expected_active, expected_value in (
+        (large_layout, {1, 2, 5, 6}, 1.0),
+        (small_layout, {2}, 2.0),
+        (large_layout, {1, 2, 5, 6}, 3.0),
+    ):
+        w4a8._run_ixmm_fc1_act_quant(
+            backend,
+            x,
+            scale_x,
+            weights,
+            layout,
+            fc1_out=fc1_out,
+            act_out=act_out,
+            act_scale_out=act_scale_out,
+        )
+        snapshot = seen_inputs[-1]
+        for row in range(rows):
+            expected = expected_value if row in expected_active else 0.0
+            assert torch.equal(
+                snapshot[row],
+                torch.full((512,), expected, dtype=torch.bfloat16),
+            ), f"row {row} after step {len(seen_inputs)}"
 
 
 def test_w4a8_nn_grouped_support_error_accepts_oai_coefficients(monkeypatch):

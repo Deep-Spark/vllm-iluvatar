@@ -363,6 +363,11 @@ def _run_ixmm_fc1_act_quant(
     act_out: torch.Tensor,
     act_scale_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    is_oai = backend.config.activation in _IXMM_OAI_ACTIVATIONS
+    if is_oai:
+        # FC1 group GEMM only writes layout [start, end) rows; the dense OAI
+        # quantization below reads every capacity row, so define the rest first.
+        fc1_out.zero_()
     if is_v4_weight(weights.w13_weight):
         v4_fc1(
             x,
@@ -386,7 +391,7 @@ def _run_ixmm_fc1_act_quant(
             fc1_out,
             backend="cpp",
         )
-    if backend.config.activation in _IXMM_OAI_ACTIVATIONS:
+    if is_oai:
         limit, alpha, beta = _swigluoai_coeffs(backend.config)
         ops.activation_swigluoai_dynamic_scaled_int8(
             input=fc1_out,

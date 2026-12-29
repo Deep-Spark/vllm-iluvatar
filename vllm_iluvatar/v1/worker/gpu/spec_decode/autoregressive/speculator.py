@@ -1273,7 +1273,7 @@ def _can_skip_subsequent_draft_attn_metadata(self) -> bool:
     ``req_id_per_token`` / ``query_start_loc`` / ``block_table`` written on
     step 1.
     """
-    inner = getattr(self.model, "model", None)
+    inner = getattr(getattr(self, "model", None), "model", None)
     layers = getattr(inner, "layers", None)
     if not isinstance(layers, torch.nn.ModuleDict) or not layers:
         return False

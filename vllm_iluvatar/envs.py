@@ -560,12 +560,12 @@ if TYPE_CHECKING:
     VLLM_ILU_MOE_RS_SHARED_OVERLAP: bool = False
     VLLM_ILU_MOE_SHARED_ROUTED_OVERLAP: bool = False
     VLLM_ILU_V41_IXMM_LL_DECODE: bool = False
-    # When IXMM LL decode is enabled, also select it for eager decode-only
-    # steps (MTP step0/tail) so fuse_norm INT8 can feed dispatch_send instead
-    # of falling back to NVSM BF16 re-quant. Capture path is unchanged.
-    VLLM_ILU_IXMM_LL_EAGER: bool = True
+    # Opt-in: when IXMM LL decode is enabled, also select it for eager
+    # decode-only steps (MTP step0/tail) so fuse_norm INT8 can feed
+    # dispatch_send instead of falling back to NVSM BF16 re-quant.
+    VLLM_ILU_IXMM_LL_EAGER: bool = False
     VLLM_ILU_IXMM_COMBINE_V2: bool = False
-    VLLM_ILU_FUSED_TP_AR_NORM: bool = True
+    VLLM_ILU_FUSED_TP_AR_NORM: bool = False
     VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP: bool = False
     VLLM_ILU_V41_AGRS_TP1_RS: bool = False
     VLLM_ILU_V41_DRAFT_MARKOV_BOUNDS: bool = False
@@ -1304,9 +1304,7 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
         "VLLM_ILU_MOE_DECODE_PREQUANT_FP8", "1"
     ),
     "VLLM_ILU_GLM_MTP_FP8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_FP8_LM_HEAD", "1"),
-    "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD": _bool_reader(
-        "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", "0"
-    ),
+    "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD": _bool_reader("VLLM_ILU_GLM_MTP_W4A8_LM_HEAD", "0"),
     "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE": _int_reader(
         "VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE", 128, minimum=0
     ),
@@ -1333,9 +1331,9 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     # Launches using only CLI --all2all-backend deepep_low_latency must set this
     # explicitly because env defaults are resolved before CLI config parsing.
     "VLLM_ILU_V41_IXMM_LL_DECODE": _v41_ixmm_ll_decode_enabled,
-    "VLLM_ILU_IXMM_LL_EAGER": _bool_reader("VLLM_ILU_IXMM_LL_EAGER", "1"),
+    "VLLM_ILU_IXMM_LL_EAGER": _bool_reader("VLLM_ILU_IXMM_LL_EAGER", "0"),
     "VLLM_ILU_IXMM_COMBINE_V2": _bool_reader("VLLM_ILU_IXMM_COMBINE_V2", "0"),
-    "VLLM_ILU_FUSED_TP_AR_NORM": _bool_reader("VLLM_ILU_FUSED_TP_AR_NORM", "1"),
+    "VLLM_ILU_FUSED_TP_AR_NORM": _bool_reader("VLLM_ILU_FUSED_TP_AR_NORM", "0"),
     "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP": _bool_reader(
         "VLLM_ILU_V41_LL_SHARED_DISPATCH_OVERLAP", "0"
     ),
@@ -1465,21 +1463,11 @@ _ILU_CANONICAL_ONLY_ENV_VARS: dict[str, Callable[[], Any]] = {
     "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH": _str_reader(
         "VLLM_ILU_GLM_DSA_FP8_KV_SCALE_PATH"
     ),
-    "VLLM_ILU_GLM_DCP_PACKED_TOPK": _bool_reader(
-        "VLLM_ILU_GLM_DCP_PACKED_TOPK", "0"
-    ),
-    "VLLM_ILU_GLM_DCP_PACKED_Q": _bool_reader(
-        "VLLM_ILU_GLM_DCP_PACKED_Q", "0"
-    ),
-    "VLLM_ILU_GLM_DCP_LOCAL_LOGITS": _bool_reader(
-        "VLLM_ILU_GLM_DCP_LOCAL_LOGITS", "1"
-    ),
-    "VLLM_ILU_GLM_DCP_FUSED_TOPK": _bool_reader(
-        "VLLM_ILU_GLM_DCP_FUSED_TOPK", "0"
-    ),
-    "VLLM_ILU_GLM_DCP_FUSED_LSE": _bool_reader(
-        "VLLM_ILU_GLM_DCP_FUSED_LSE", "1"
-    ),
+    "VLLM_ILU_GLM_DCP_PACKED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_TOPK", "0"),
+    "VLLM_ILU_GLM_DCP_PACKED_Q": _bool_reader("VLLM_ILU_GLM_DCP_PACKED_Q", "0"),
+    "VLLM_ILU_GLM_DCP_LOCAL_LOGITS": _bool_reader("VLLM_ILU_GLM_DCP_LOCAL_LOGITS", "1"),
+    "VLLM_ILU_GLM_DCP_FUSED_TOPK": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_TOPK", "0"),
+    "VLLM_ILU_GLM_DCP_FUSED_LSE": _bool_reader("VLLM_ILU_GLM_DCP_FUSED_LSE", "1"),
     # Unset/blank → None (auto-scale in patch_message_queue). Explicit 0 keeps
     # the community default of 10 and disables ILU auto-scale.
     "VLLM_ILU_MQ_MAX_CHUNKS": _int_reader(

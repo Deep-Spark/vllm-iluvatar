@@ -642,7 +642,7 @@ class IluMoERunner(MoERunner):
         # collective while reduce-scatter is active on the main stream.
         rs_shared_overlap = (
             schedule_shared
-            and self._rs_shared_overlap_enabled
+            and getattr(self, "_rs_shared_overlap_enabled", False)
             and has_collective_dispatch
             and self.moe_config.tp_size == 1
             and not packed_int8

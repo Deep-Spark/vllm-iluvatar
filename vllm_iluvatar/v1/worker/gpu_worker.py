@@ -428,10 +428,10 @@ class IluWorker(Worker):
             if (
                 is_ilu_dsv41_model_config(self.vllm_config.model_config)
                 or _is_glm_loop
-                or _model_type == "glm_moe_dsa"
                 or (use_ll_decode is not None and use_ll_decode())
             ):
                 from vllm.distributed import get_ep_group, get_tp_group
+
                 from vllm_iluvatar.model_executor.layers.fused_moe.ilu_ixmm_ll_decode import (  # noqa: E501
                     prepare_model_decode,
                 )
@@ -439,13 +439,18 @@ class IluWorker(Worker):
                 speculator = getattr(self.model_runner, "speculator", None)
                 draft_model = (
                     getattr(speculator, "model", None)
-                    if _model_type == "glm_moe_dsa"
+                    if getattr(model, "prepare_draft_model_ixmm_ll_decode", False)
                     else None
                 )
-                extra_models = (draft_model,) if draft_model is not None else ()
-                prepare_model_decode(
-                    model, get_ep_group(), get_tp_group(), extra_models=extra_models
-                )
+                if draft_model is not None:
+                    prepare_model_decode(
+                        model,
+                        get_ep_group(),
+                        get_tp_group(),
+                        extra_models=(draft_model,),
+                    )
+                else:
+                    prepare_model_decode(model, get_ep_group(), get_tp_group())
         configure = (
             getattr(self.model_runner.model_state, "configure_prefix_reuse", None)
             if self.vllm_config.use_v2_model_runner
@@ -786,12 +791,16 @@ class IluWorker(Worker):
             return budget.payload_bytes
         orig_cls = self._try_replace_model_runner_class()
         try:
-            if self.parallel_config.decode_context_parallel_size > 1:
-                from vllm_iluvatar.v1.spec_decode.glm_dcp import (
-                    release_dcp_graphs,
-                )
+            if getattr(self.parallel_config, "decode_context_parallel_size", 1) > 1:
+                from vllm.compilation.cuda_graph import CUDAGraphWrapper
 
-                release_dcp_graphs()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                for wrapper in list(CUDAGraphWrapper._all_instances):
+                    for entry in wrapper.concrete_cudagraph_entries.values():
+                        if entry.cudagraph is not None:
+                            entry.cudagraph.reset()
+                    wrapper.clear_graphs()
             from contextlib import nullcontext
 
             from vllm_iluvatar.models.deepseek_v41.indexer_kv import indexer_kv_layout

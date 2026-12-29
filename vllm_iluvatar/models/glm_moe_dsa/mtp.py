@@ -306,6 +306,7 @@ class IluGlmMoeDsaMTP(nn.Module, SupportsPP):
     """Top-level ilu GLM-5.2 W4A8 MTP draft model (``IluGlmMoeDsaMTPModel``)."""
 
     predictor_cls = IluGlmMoeDsaMultiTokenPredictor
+    remap_dcp_draft_slots = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

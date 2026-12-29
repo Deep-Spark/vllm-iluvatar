@@ -4,19 +4,6 @@
 from functools import wraps
 
 
-def release_dcp_graphs():
-    """Destroy graph executables before the worker's NCCL communicators."""
-    import torch
-    from vllm.compilation.cuda_graph import CUDAGraphWrapper
-
-    torch.cuda.synchronize()
-    for wrapper in list(CUDAGraphWrapper._all_instances):
-        for entry in wrapper.concrete_cudagraph_entries.values():
-            if entry.cudagraph is not None:
-                entry.cudagraph.reset()
-        wrapper.clear_graphs()
-
-
 def make_update_positions(orig):
     @wraps(orig)
     def update(
@@ -31,10 +18,8 @@ def make_update_positions(orig):
             block_size,
         )
         pc = self.vllm_config.parallel_config
-        if (
-            pc.decode_context_parallel_size > 1
-            and any(arch in ("IluGlmMoeDsaMTPModel", "IluGlmMoeDsaFp8MTPModel")
-                    for arch in (self.draft_model_config.hf_config.architectures or []))
+        if pc.decode_context_parallel_size > 1 and getattr(
+            getattr(self, "model", None), "remap_dcp_draft_slots", False
         ):
             from vllm.distributed import get_dcp_group
 

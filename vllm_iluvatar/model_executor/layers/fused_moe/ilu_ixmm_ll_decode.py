@@ -54,7 +54,7 @@ _INT32_MAX = (1 << 31) - 1
 _WORLD_PAIRS_ENV = "IXMM_FUSED_ROUTE_AG_SHARED_AR_WORLD_PAIRS"
 _BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 _AR_NORM_WORLD_PAIRS_ENV = "IXMM_FUSED_TP_AR_RESADD_NORM_WORLD_PAIRS"
-_ACTIVE_TP_AR_NORM: tuple[Any, torch.Tensor, int, int, int] | None = None
+_ACTIVE_TP_AR_NORM: dict[int, tuple[Any, torch.Tensor, int, int, int]] = {}
 
 _CAPACITIES_ATTR = "_ilu_ixmm_ll_capacities"
 _LAYER_STATE_ATTR = "_ilu_ixmm_ll_state"
@@ -230,13 +230,13 @@ def _load_ixmm_ops() -> SimpleNamespace:
     import ixmm
     from ixmm import comm as ixmm_comm
     from ixmm.comm import dispatch_low_latency_v2 as dispatch_mod
+    from ixmm.comm import groupgemm_combine_token as _gct
     from ixmm.comm.dispatch_low_latency_v2 import (
         dispatch_low_latency_v2_init,
         dispatch_low_latency_v2_recv_a8i,
         dispatch_low_latency_v2_send_a8i,
         dispatch_low_latency_v2_workspace_size,
     )
-    from ixmm.comm import groupgemm_combine_token as _gct
     from ixmm.comm.groupgemm_combine_token import (
         groupgemm_combine_token_w4i_a8i_bf16,
         groupgemm_combine_token_workspace_size,
@@ -259,12 +259,8 @@ def _load_ixmm_ops() -> SimpleNamespace:
         router_gate_topk = None
         router_gate_topk_workspace_size = None
 
-    from ixmm.comm import groupgemm_combine_token as _gct
-
     combine_v2 = getattr(_gct, "groupgemm_combine_token_v2_w4i_a8i_bf16", None)
-    combine_v2_ws = getattr(
-        _gct, "groupgemm_combine_token_v2_workspace_size", None
-    )
+    combine_v2_ws = getattr(_gct, "groupgemm_combine_token_v2_workspace_size", None)
     return SimpleNamespace(
         cuda_arch=getattr(ixmm, "__cuda_arch__", ""),
         uid_size=uid_size,
@@ -716,7 +712,6 @@ class IxmmLLRuntime:
 
     def close(self) -> None:
         """Drop borrowed PyTorch views before freeing symmetric heap blocks."""
-        global _ACTIVE_TP_AR_NORM
         self.closed = True
         self.buffers.clear()
         self.shared_combine_v2_workspace = None
@@ -728,12 +723,12 @@ class IxmmLLRuntime:
         self.router_ids = None
         self.router_max_tokens = 0
 
-        if (
-            _ACTIVE_TP_AR_NORM is not None
-            and self.tp_ar_norm_workspace is not None
-            and _ACTIVE_TP_AR_NORM[1] is self.tp_ar_norm_workspace
-        ):
-            _ACTIVE_TP_AR_NORM = None
+        if self.tp_ar_norm_workspace is not None:
+            dev_idx = self.tp_ar_norm_workspace.device.index
+            key = 0 if dev_idx is None else int(dev_idx)
+            active = _ACTIVE_TP_AR_NORM.get(key)
+            if active is not None and active[1] is self.tp_ar_norm_workspace:
+                _ACTIVE_TP_AR_NORM.pop(key, None)
         self.tp_ar_norm_workspace = None
 
     @property
@@ -1082,9 +1077,9 @@ class IxmmLLRuntime:
 
             def init_combine_v2():
                 offset = (-v2_addr) % 4096
-                ws = v2_storage[
-                    offset : offset + self.shared_combine_v2_bytes
-                ].view(torch.int8)
+                ws = v2_storage[offset : offset + self.shared_combine_v2_bytes].view(
+                    torch.int8
+                )
                 ws.zero_()
                 if is_cuda:
                     torch.cuda.current_stream(dev).synchronize()
@@ -1213,7 +1208,6 @@ class IxmmLLRuntime:
                     )
 
         if self.tp_ar_norm_workspace_bytes:
-            global _ACTIVE_TP_AR_NORM
             os.environ.setdefault(_AR_NORM_WORLD_PAIRS_ENV, "1")
             ar_alloc_bytes = self.tp_ar_norm_workspace_bytes + 255
             ar_addr, ar_storage = self._cache.alloc_symmetric_bytes(
@@ -1231,7 +1225,9 @@ class IxmmLLRuntime:
 
             _group_stage(group, "TP AR+norm workspace", init_ar_norm, local=True)
             if is_cuda and self.tp_ar_norm_workspace is not None:
-                _ACTIVE_TP_AR_NORM = (
+                dev_idx = self.tp_ar_norm_workspace.device.index
+                key = 0 if dev_idx is None else int(dev_idx)
+                _ACTIVE_TP_AR_NORM[key] = (
                     self.ops.tp_ar_norm_quant,
                     self.tp_ar_norm_workspace,
                     self.tp_ar_norm_tp_size,
@@ -1263,9 +1259,9 @@ class IxmmLLRuntime:
                 combine = self.shared_combine_v2_workspace
             else:
                 combine_offset = offset + ((dispatch_size + 4095) // 4096) * 4096
-                combine = storage[
-                    combine_offset : combine_offset + combine_size
-                ].view(torch.int8)
+                combine = storage[combine_offset : combine_offset + combine_size].view(
+                    torch.int8
+                )
             return IxmmLLShapeBuffers(
                 dispatch=dispatch,
                 combine=combine,
@@ -1329,9 +1325,7 @@ class IxmmLLRuntime:
         buf = self.buffers[x.shape[0]]
         if quant_input is not None:
             q, scale = quant_input
-            self.ops.dispatch_send(
-                q, scale, ids, buf.dispatch, self.spec.local_experts
-            )
+            self.ops.dispatch_send(q, scale, ids, buf.dispatch, self.spec.local_experts)
         else:
             self.ops.dispatch_send(
                 x, buf.scale, ids, buf.dispatch, self.spec.local_experts
@@ -1978,8 +1972,6 @@ def try_fused_router_gate_topk(
     return topk_weights, topk_ids
 
 
-
-
 def run_routed_experts(
     buf: IxmmLLShapeBuffers,
     state: IxmmLLLayerState,
@@ -2213,11 +2205,7 @@ def forward(
         if getattr(runtime, "use_combine_v2", False)
         else getattr(runtime.ops, "combine_supports_shared_x", False)
     )
-    if (
-        tp_chunk_sizes is None
-        and tp_world == 1
-        and combine_epilogue
-    ):
+    if tp_chunk_sizes is None and tp_world == 1 and combine_epilogue:
         if padding == 0:
             return run_routed_experts(
                 buffers,
@@ -2345,7 +2333,11 @@ def prepare_model_decode(model, ep_group, tp_group, *, extra_models=()):
             if compute is not None and weights is not None:
                 layers[f"{key_prefix}{name}"] = (routed, compute, weights)
 
-    enabled = bool(envs.VLLM_ILU_V41_IXMM_LL_DECODE)
+    use_ll_decode = getattr(model, "use_ixmm_ll_decode", None)
+    enabled = bool(
+        envs.VLLM_ILU_V41_IXMM_LL_DECODE
+        or (callable(use_ll_decode) and use_ll_decode())
+    )
     extra_vote_fn = getattr(model, "_ilu_decode_prepare_vote", None)
     if callable(extra_vote_fn):
         vote: tuple = (enabled, tuple(sorted(layers)), extra_vote_fn())
@@ -2369,9 +2361,28 @@ def prepare_model_decode(model, ep_group, tp_group, *, extra_models=()):
         maybe_prepare_layer(*layers[name], ep_group=ep_group, tp_group=tp_group)
 
 
-def can_use_ixmm_fused_tp_ar_resadd_norm(num_tokens: int, hidden_size: int) -> bool:
+def _active_tp_ar_norm_for_device(
+    device: torch.device | None = None,
+) -> tuple[Any, torch.Tensor, int, int, int] | None:
+    if not _ACTIVE_TP_AR_NORM:
+        return None
+    if device is not None:
+        if device.type != "cuda":
+            return None
+        dev_idx = 0 if device.index is None else int(device.index)
+        return _ACTIVE_TP_AR_NORM.get(dev_idx)
+    if torch.cuda.is_available():
+        return _ACTIVE_TP_AR_NORM.get(int(torch.cuda.current_device()))
+    return None
+
+
+def can_use_ixmm_fused_tp_ar_resadd_norm(
+    num_tokens: int,
+    hidden_size: int,
+    device: torch.device | None = None,
+) -> bool:
     """Return True when the active IXMM TP AR+ResAdd+RMSNorm+INT8 workspace fits."""
-    active = _ACTIVE_TP_AR_NORM
+    active = _active_tp_ar_norm_for_device(device)
     if active is None:
         return False
     _, _, _, active_hidden, max_tokens = active
@@ -2386,7 +2397,7 @@ def run_ixmm_fused_tp_ar_resadd_norm_quant(
     return_normed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Run fused TP AllReduce + ResidualAdd + RMSNorm + per-token INT8 quant."""
-    active = _ACTIVE_TP_AR_NORM
+    active = _active_tp_ar_norm_for_device(input_.device)
     assert active is not None
     op_fn, workspace, tp_size, _, _ = active
     x = input_ if input_.is_contiguous() else input_.contiguous()

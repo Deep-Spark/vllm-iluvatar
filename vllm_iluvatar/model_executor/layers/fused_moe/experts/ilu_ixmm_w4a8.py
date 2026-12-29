@@ -72,7 +72,10 @@ def _load_ixmm_v5_ops(device: torch.device | None = None):
         with torch.cuda.device(dev_idx):
             ws_bytes = int(gemm_i4_i8_fp16_graph_group_v5_workspace_size())
         result = (
-            (gemm_i4_i8_fp16_graph_group_v5, gemm_i4_i8_fp16_graph_group_v5_workspace_size)
+            (
+                gemm_i4_i8_fp16_graph_group_v5,
+                gemm_i4_i8_fp16_graph_group_v5_workspace_size,
+            )
             if ws_bytes > 0
             else None
         )
@@ -100,9 +103,7 @@ def _get_v5_workspace(device: torch.device) -> torch.Tensor:
     return ws
 
 
-def can_use_v5_fc1(
-    w: torch.Tensor | None, dtype: torch.dtype = torch.bfloat16
-) -> bool:
+def can_use_v5_fc1(w: torch.Tensor | None, dtype: torch.dtype = torch.bfloat16) -> bool:
     """Return True iff IXMM V5 FC1 (TG-300 ivcore30, canonical NN weight) is usable."""
     if (
         dtype != torch.bfloat16

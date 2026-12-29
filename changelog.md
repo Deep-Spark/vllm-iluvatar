@@ -14,6 +14,12 @@
 
 ### Added
 
+- GLM-5.3 FP8（`glm_moe_dsa`）在 TG300（`ivcore30`）上新增 DP16 / DCP 解码与 MTP 优化：
+  - 新增 DCP 稀疏注意力与草稿槽位重映射支持（`dcp_sparse_utils` / `glm_dcp`），并提供可选开关 `VLLM_ILU_GLM_DCP_PACKED_TOPK`、`VLLM_ILU_GLM_DCP_PACKED_Q`、`VLLM_ILU_GLM_DCP_FUSED_TOPK`（均默认关闭）与 `VLLM_ILU_GLM_DCP_FUSED_LSE`（GLM DCP 内部默认开启）。
+  - 扩展 IXMM Low-Latency Decode：支持 TG300 V5 FC1 权重复用、Combine V2（`VLLM_ILU_IXMM_COMBINE_V2`，默认 `0`）、eager 解码路径复用预量化 INT8（`VLLM_ILU_IXMM_LL_EAGER`，默认 `0`）、融合 TP AllReduce+ResidualAdd+RMSNorm+INT8（`VLLM_ILU_FUSED_TP_AR_NORM`，默认 `0`），以及通过模型能力标记同时准备 MTP 草稿 MoE 层。
+  - 新增可选 GLM-5.3 线性层优化开关（均默认关闭）：`VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8`（`hy4_kv_up_gate` FP8 `kv_b_proj`）、`VLLM_ILU_GLM_TARGET_W8A8_LM_HEAD`（目标模型 W8A8 INT8 LM Head）、`VLLM_ILU_GLM_MTP_W4A8_LM_HEAD` / `VLLM_ILU_GLM_MTP_W4A8_LM_HEAD_GROUP_SIZE`（草稿模型 W4A8 LM Head），以及 `VLLM_ILU_MOE_RS_SHARED_OVERLAP`（TP1 Reduce-Scatter 期间重叠共享专家）。
+  - 优化 GLM DSA MTP FULL CUDA Graph 多步解码循环，在 `skip_topk=True` 时跳过第 2 步及之后的冗余注意力元数据重建。
+
 - ivcore11 上的 V2 Runner 在绑定 KV cache 后预编译插件 GDN 的 MTP1 Conv1D 内核，
   减少首次纯 Prefill 和混合批次的 JIT 等待。预编译不执行卷积，不发送预热请求。
 
@@ -22,6 +28,7 @@
   - DSA Indexer K Cache 支持在 `ivcore11` 上通过 `VLLM_ILU_INDEXER_KV_DTYPE=int8` 启用 132B 页分组 INT8（默认 `bf16`；`ivcore11` 上设 `fp8` 保持 `bf16` 回退，`ivcore30` 支持 `bf16`/`fp8`），模型、Metadata Builder 与 Mooncake 命名空间统一复用模型侧解析逻辑。
   - `IluNixlPushConnector` / `fp8_hetero` 新增 GLM-5.3 / DeepSeek-V3.2 656B `fp8_ds_mla` 模型声明式 wire 方言（支持 576B BF16、640B FP8、624B INT8 主 KV -> 656B 与 128B BF16 / 132B INT8 Indexer -> 132B FP8 转码），并通过 `compressed_kv_policy` 统一同构握手标签与兼容因子、确保异构与非目标模型隔离残留 `VLLM_ILU_DS41_*` 环境变量且 D 端零 `ixformer` 依赖。
   - 详细开关组合、架构限制、回退确认与异构 PD 配置说明见[支持模型说明](docs/models/supported_models.md#glm-53-int8-kv--indexer-与异构-pd-传输bi-v150--bi-v150s)。
+
 - Hy4.1-Flash BF16 在 ivcore11 上接入 HY4 视觉编码器和多模态位置编码。图文请求保留 Engram 使用的原始 token ID，DFly2.1 根据每条请求的视觉位置偏移生成草稿。
 
 - Hy4.1-Flash 原生 BF16 文本权重在 ivcore11 上接入 Native 默认策略。

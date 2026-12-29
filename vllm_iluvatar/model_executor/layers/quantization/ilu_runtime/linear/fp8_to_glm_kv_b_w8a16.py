@@ -138,10 +138,9 @@ class IluFp8ToGlmKVBProjW8A16Method(IluGlmKVBProjW8A16Method):
         assert (n, k) == (heads * (nope + v), lora), (
             f"kv_b_proj weight shape {(n, k)} != ({heads * (nope + v)}, {lora})"
         )
-        full_scale = (
-            block_scale.repeat_interleave(bn, dim=0)[:n]
-            .repeat_interleave(bk, dim=1)[:, :k]
-        )
+        full_scale = block_scale.repeat_interleave(bn, dim=0)[:n].repeat_interleave(
+            bk, dim=1
+        )[:, :k]
         w_f32 = (weight.float() * full_scale).view(heads, nope + v, lora)
         del full_scale
 
@@ -181,10 +180,10 @@ class IluFp8ToGlmKVBProjW8A16Method(IluGlmKVBProjW8A16Method):
         from vllm.model_executor.layers.quantization.utils import replace_parameter
 
         import vllm_iluvatar.envs as ilu_envs
+        from vllm_iluvatar.ilu_util.arch import is_ivcore30
         from vllm_iluvatar.model_executor.layers.quantization.ilu_runtime.linear.fp8_to_w8a8 import (  # noqa: E501
             quantize_fp8_block_to_w8a8_int8,
         )
-        from vllm_iluvatar.ilu_util.arch import is_ivcore30
 
         if ilu_envs.VLLM_ILU_GLM_DSA_HY4_KV_UP_FP8 and is_ivcore30():
             self._process_hy4_fp8_weights(layer)

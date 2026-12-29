@@ -94,9 +94,7 @@ def merge_topk(logits, indices, valid_lens, group, interleave):
             and indices.dtype == torch.int32
             and hasattr(ops, "dcp_unpack_radix_topk_bf16")
         ):
-            logger.info_once(
-                "GLM DCP fused zero-atomic Radix Top-2048 unpack + select"
-            )
+            logger.info_once("GLM DCP fused zero-atomic Radix Top-2048 unpack + select")
             if indices.is_contiguous():
                 ops.dcp_unpack_radix_topk_bf16(
                     gathered, indices.shape[0], group.world_size, out=indices

@@ -702,10 +702,6 @@ def _mqa_logits(*args, **kwargs):
     kwargs["packed_queries"] = packed_queries
     if envs.VLLM_ILU_GLM_DSA_NATIVE_MQA_LOGITS and not is_prefill:
         kwargs.setdefault("backend", "ixformer_native")
-    # Top-k and DCP candidate packing strictly bound reads by valid_lens;
-    # skipping -inf tail writes avoids touching up to 250K unused columns/row.
-    if kwargs.get("valid_lens") is not None:
-        kwargs.setdefault("mask_invalid", False)
     return ixfops.dsa_indexer_mqa_logits_with_kvcache(*args, **kwargs)
 
 
@@ -1030,10 +1026,15 @@ def _indexer_logits_and_topk(
             mqa_extra_kwargs["mask_invalid"] = False
         if (
             candidate_blocks is None
-            and dcp_world_size == 1
             and kv_cache.dtype in (torch.bfloat16, torch.float16)
             and cuda_arch == "ivcore30"
-            and ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL
+            and (
+                (
+                    dcp_world_size == 1
+                    and ilu_envs.VLLM_ILU_SKIP_BF16_INDEXER_EXTERIOR_FILL
+                )
+                or (dcp_world_size > 1 and envs.VLLM_ILU_GLM_DCP_PACKED_TOPK)
+            )
         ):
             mqa_extra_kwargs["mask_invalid"] = False
         # The packed prefill consumer scans only the visible prefix of each

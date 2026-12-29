@@ -136,7 +136,9 @@ _FUSE_NORM_QUANT_WARNED = False
 
 def _use_ixmm_ll_decode() -> bool:
     # This entry decision must agree on all ranks, even with no local MoE layers.
-    return ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE and is_ivcore30()
+    return (
+        ilu_envs.VLLM_ILU_GLM_IXMM_LL_DECODE or ilu_envs.VLLM_ILU_V41_IXMM_LL_DECODE
+    ) and is_ivcore30()
 
 
 def _fuse_norm_quant_enabled() -> bool:
@@ -371,7 +373,8 @@ class IluGlmMoeDsaMoE(nn.Module, IluFusedMoEEP):
         if routed_experts is not None and vllm_config is not None:
             moe_cfg = self.experts.moe_config
             if (
-                self._should_use_forward_dp_ep()
+                _use_ixmm_ll_decode()
+                and self._should_use_forward_dp_ep()
                 and ilu_envs.VLLM_ILU_DISABLE_DEEPEP
                 and (
                     _DECODE_EP_BACKEND == "deepep_low_latency"
@@ -597,7 +600,12 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
                 if max_ll_tokens > 0:
                     ll_caps = tuple(c for c in ll_caps if c <= max_ll_tokens)
                 if ll_caps:
-                    enable_ixmm_ll_decode(self.mlp.experts.routed_experts, ll_caps)
+                    if not getattr(
+                        self.mlp.experts.routed_experts,
+                        "_ilu_ixmm_ll_capacities",
+                        (),
+                    ):
+                        enable_ixmm_ll_decode(self.mlp.experts.routed_experts, ll_caps)
                     self.mlp._ixmm_ll_decode_enabled = True
         else:
             self.mlp = IluGlmMoeDsaMLP(
@@ -612,9 +620,10 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        o_proj = self.self_attn.o_proj
+        o_proj = getattr(self.self_attn, "o_proj", None)
         self._o_proj_fusable = bool(
-            getattr(o_proj, "input_is_parallel", False)
+            o_proj is not None
+            and getattr(o_proj, "input_is_parallel", False)
             and getattr(o_proj, "reduce_results", False)
             and getattr(o_proj, "tp_size", 1) in (2, 4, 8)
         )
@@ -671,21 +680,24 @@ class IluGlmMoeDsaDecoderLayer(nn.Module):
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         use_fused_ar_norm = (
-            self._o_proj_fusable
+            getattr(self, "_o_proj_fusable", False)
             and self.fuse_norm_quant_int8
             and residual is not None
             and residual.dtype == torch.bfloat16
             and residual.ndim == 2
             and can_use_ixmm_fused_tp_ar_resadd_norm(
-                residual.shape[0], residual.shape[1]
+                residual.shape[0], residual.shape[1], device=residual.device
             )
         )
 
-        hidden_states = self.self_attn(
-            positions,
-            hidden_states,
-            skip_o_proj_allreduce=use_fused_ar_norm,
-        )
+        if use_fused_ar_norm:
+            hidden_states = self.self_attn(
+                positions,
+                hidden_states,
+                skip_o_proj_allreduce=True,
+            )
+        else:
+            hidden_states = self.self_attn(positions, hidden_states)
 
         # --- post-attn layernorm (+ fused INT8 for dense/MoE) ---
         out_dtype = residual.dtype
@@ -974,6 +986,7 @@ class IluGlmMoeDsaForCausalLM(nn.Module, SupportsPP):
 
     model_cls = IluGlmMoeDsaModel
     use_ixmm_ll_decode = staticmethod(_use_ixmm_ll_decode)
+    prepare_draft_model_ixmm_ll_decode = True
 
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],

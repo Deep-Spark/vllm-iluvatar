@@ -1482,7 +1482,9 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             self.dcp_group = get_dcp_group()
             self.dcp_rank = self.dcp_group.rank_in_group
             if not hasattr(ixf_ops, "dsa_sparse_attention_with_lse"):
-                raise RuntimeError("GLM DCP requires ixformer sparse attention with LSE")
+                raise RuntimeError(
+                    "GLM DCP requires ixformer sparse attention with LSE"
+                )
             logger.info_once(
                 "GLM DSA DCP enabled: size=%d, interleave=%d",
                 self.dcp_world_size,
@@ -1696,9 +1698,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             if self._can_use_hy4_kv_up(q_nope, proj.W_UK_FP8) and hasattr(
                 ixf_ops, "hy4_kv_up_gate"
             ):
-                return ixf_ops.hy4_kv_up_gate(
-                    q_nope, proj.W_UK_FP8, proj.W_UK_FP8_S
-                )
+                return ixf_ops.hy4_kv_up_gate(q_nope, proj.W_UK_FP8, proj.W_UK_FP8_S)
             a, a_s = ixf_ops.fp8_grouped_per_token_quant(q_nope, q_nope.shape[1])
             return ixf_ops.fp8_per_channel_einsum(
                 a, proj.W_UK_FP8, a_s, proj.W_UK_FP8_S
@@ -1728,9 +1728,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
                 and (out is None or out.is_contiguous())
                 and hasattr(ixf_ops, "hy4_kv_up_gate")
             ):
-                res = ixf_ops.hy4_kv_up_gate(
-                    x, proj.W_UV_FP8, proj.W_UV_FP8_S, out=out
-                )
+                res = ixf_ops.hy4_kv_up_gate(x, proj.W_UV_FP8, proj.W_UV_FP8_S, out=out)
                 return outputs if outputs is not None else res
             a, a_s = ixf_ops.fp8_grouped_per_token_quant(x, x.shape[1])
             res = ixf_ops.fp8_per_channel_einsum(
@@ -1888,9 +1886,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
         local_heads = q_nope.shape[1]
         q_scale = None
         packed_q = (
-            self.use_fp8_attn
-            and envs.VLLM_ILU_GLM_DCP_PACKED_Q
-            and num_tokens >= 4
+            self.use_fp8_attn and envs.VLLM_ILU_GLM_DCP_PACKED_Q and num_tokens >= 4
         )
         if packed_q:
             payload = (
@@ -1902,9 +1898,7 @@ class IluGlmMoeDsaSparseMLA(nn.Module, AttentionLayerBase, IluHiSparseMixin):
             query, q_scale = ixf_ops.dcp_unpack_fp8_q(
                 gathered, num_tokens, local_heads, group.world_size
             )
-            logger.info_once(
-                "GLM DCP local FP8 Q pack + combined payload AllGather"
-            )
+            logger.info_once("GLM DCP local FP8 Q pack + combined payload AllGather")
         else:
             query = group.all_gather(
                 torch.cat((q_nope, q_pe), dim=-1).contiguous(), dim=1
